@@ -114,27 +114,120 @@ def _shell_writes(command: str) -> list[str]:
     return [path for path in dict.fromkeys(written) if _output(path)]
 
 
+def _compact_diagnostics(raw: Any) -> dict[str, Any] | None:
+    """Compact diagnostic summary for panel timeline payloads (keeps ``by_check`` & ``error_tasks``)."""
+
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    out: dict[str, Any] = {}
+    if "passed" in raw:
+        out["passed"] = bool(raw["passed"])
+    if "max_violation_rate" in raw:
+        out["max_violation_rate"] = raw["max_violation_rate"]
+    elif "violation_rate" in raw:
+        out["max_violation_rate"] = raw["violation_rate"]
+    raw_bc = raw.get("by_check")
+    if isinstance(raw_bc, Mapping) and raw_bc:
+        by_check: dict[str, dict[str, Any]] = {}
+        for check_name, check_val in list(raw_bc.items())[:16]:
+            if not isinstance(check_val, Mapping):
+                continue
+            entry: dict[str, Any] = {
+                key: check_val[key]
+                for key in ("violations", "total", "violation_rate")
+                if key in check_val
+            }
+            if isinstance(check_val.get("tasks"), (list, tuple)):
+                entry["tasks"] = [str(task) for task in check_val["tasks"][:8]]
+            if entry:
+                by_check[str(check_name)] = entry
+        if by_check:
+            out["by_check"] = by_check
+    raw_err = raw.get("error_tasks")
+    if isinstance(raw_err, Mapping) and raw_err:
+        out["error_tasks"] = {str(key): cut(str(val), 120) for key, val in list(raw_err.items())[:8]}
+    return out or None
+
+
+def _compact_model_tool_errors(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Preserve non-zero ``model_tool_error*`` RPC failure telemetry in compact timeline entries."""
+
+    if not isinstance(source, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    raw_count = source.get("model_tool_error_count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+        out["model_tool_error_count"] = raw_count
+    raw_errors = source.get("model_tool_errors")
+    if isinstance(raw_errors, (list, tuple)):
+        errs = [cut(str(item), 240) for item in raw_errors[:5] if str(item).strip()]
+        if errs:
+            out["model_tool_errors"] = errs
+    raw_last = source.get("last_model_tool_error")
+    if isinstance(raw_last, str) and raw_last.strip():
+        out["last_model_tool_error"] = cut(raw_last.strip(), 240)
+    if out and "model_tool_error_count" not in out:
+        out["model_tool_error_count"] = len(out.get("model_tool_errors") or ()) or 1
+    return out
+
+
 def _condensed(tool: str, data: dict[str, Any] | None, text: str) -> dict[str, Any]:
     """What an ecogym tool answered, without what the panel shows elsewhere (full diffs, proposals)."""
 
     if data is None:  # a tool error is plain text
         return {"error": cut(text, RESULT_TEXT)} if text.strip() else {}
     if tool == "check_candidate":
-        smoke = data.get("smoke") or {}
-        return {"name": data.get("name"), "ok": data.get("ok"), "status": data.get("status"),
-                "digest": data.get("digest"), "summary": data.get("summary"), "base": data.get("base"),
-                "problems": data.get("problems") or [], "warnings": data.get("warnings") or [],
-                "changes": [{key: item.get(key) for key in ("path", "status", "added", "removed")}
-                            for item in data.get("changes") or [] if isinstance(item, dict)],
-                "smoke": {key: smoke.get(key) for key in ("status", "score", "incumbent_score", "coverage", "tasks")
-                          if key in smoke} if smoke else None}
+        smoke_in = data.get("smoke")
+        smoke_out: dict[str, Any] | None = None
+        if isinstance(smoke_in, Mapping) and smoke_in:
+            smoke_out = {
+                key: smoke_in.get(key)
+                for key in ("status", "score", "incumbent_score", "coverage", "tasks")
+                if key in smoke_in
+            }
+            if (diag := _compact_diagnostics(smoke_in.get("diagnostics"))) is not None:
+                smoke_out["diagnostics"] = diag
+            smoke_out.update(_compact_model_tool_errors(smoke_in))
+            if isinstance(smoke_in.get("diagnostic_warning"), str) and smoke_in["diagnostic_warning"].strip():
+                smoke_out["diagnostic_warning"] = cut(smoke_in["diagnostic_warning"].strip(), RESULT_TEXT)
+        out: dict[str, Any] = {
+            "name": data.get("name"), "ok": data.get("ok"), "status": data.get("status"),
+            "digest": data.get("digest"), "summary": data.get("summary"), "base": data.get("base"),
+            "problems": data.get("problems") or [], "warnings": data.get("warnings") or [],
+            "changes": [{key: item.get(key) for key in ("path", "status", "added", "removed")}
+                        for item in data.get("changes") or [] if isinstance(item, dict)],
+            "smoke": smoke_out,
+        }
+        if (top_diag := _compact_diagnostics(data.get("diagnostics"))) is not None:
+            out["diagnostics"] = top_diag
+        out.update(_compact_model_tool_errors(data))
+        if isinstance(data.get("diagnostic_warning"), str) and data["diagnostic_warning"].strip():
+            out["diagnostic_warning"] = cut(data["diagnostic_warning"].strip(), RESULT_TEXT)
+        return out
     if tool == "reset_candidate":
         return {key: data.get(key) for key in ("name", "base", "digest", "summary")}
     if tool == "screen_templates":  # the per-task scores stay in the transcript
-        return {"incumbent_mean": data.get("incumbent_mean"), "left": data.get("left"), "seconds": data.get("seconds"),
-                "variants": [{key: item.get(key) for key in ("name", "status", "mean", "gain", "better", "worse",
-                                                              "worst", "problem") if item.get(key) is not None}
-                             for item in data.get("variants") or [] if isinstance(item, dict)]}
+        variants_out: list[dict[str, Any]] = []
+        for item in data.get("variants") or []:
+            if not isinstance(item, dict):
+                continue
+            entry: dict[str, Any] = {
+                key: item.get(key)
+                for key in ("name", "status", "mean", "gain", "better", "worse", "worst", "problem")
+                if item.get(key) is not None
+            }
+            if (diag := _compact_diagnostics(item.get("diagnostics"))) is not None:
+                entry["diagnostics"] = diag
+            entry.update(_compact_model_tool_errors(item))
+            if isinstance(item.get("diagnostic_warning"), str) and item["diagnostic_warning"].strip():
+                entry["diagnostic_warning"] = cut(item["diagnostic_warning"].strip(), RESULT_TEXT)
+            variants_out.append(entry)
+        return {
+            "incumbent_mean": data.get("incumbent_mean"),
+            "left": data.get("left"),
+            "seconds": data.get("seconds"),
+            "variants": variants_out,
+        }
     if tool == "task_info":
         return {key: data.get(key) for key in ("minutes_left", "tokens_used", "tokens_left", "candidates")}
     return {key: (cut(value, RESULT_TEXT) if isinstance(value, str) else value) for key, value in data.items()}
@@ -338,7 +431,12 @@ def _bootstrap_evolver_session(
     round_ = gen_rounds[-1] if gen_rounds else None
     boot_round = (
         round_
-        if round_ is not None and (round_.get("bootstrap_graduation") or not round_.get("evolver"))
+        if round_ is not None
+        and bool(
+            round_.get("bootstrap_graduation")
+            or (round_.get("plan") or {}).get("bootstrap_graduation")
+            or (view.get("bootstrap_graduated") and not round_.get("evolver"))
+        )
         else None
     )
     directory = str((evolver.get("trajectory") or {}).get("dir") or "")
@@ -412,11 +510,17 @@ def _bootstrap_evolver_session(
         if selected_step is not None and selected_step.get("started_at")
         else (boot_round.get("started_at") if boot_round is not None else view.get("started_at"))
     )
-    notes = (
-        list(boot_round.get("notes") or ())
-        if boot_round is not None and boot_round.get("notes")
-        else (list(selected_step.get("notes") or ()) if selected_step is not None else [])
-    )
+    if stage is not None and selected_step is not None:
+        if "notes" in selected_step and selected_step.get("notes") is not None:
+            notes = list(selected_step.get("notes") or ())
+        else:
+            notes = list(boot_round.get("notes") or ()) if boot_round is not None else []
+    elif boot_round is not None and boot_round.get("notes"):
+        notes = list(boot_round.get("notes") or ())
+    elif selected_step is not None:
+        notes = list(selected_step.get("notes") or ())
+    else:
+        notes = []
     result: dict[str, Any] = {
         "run_id": view["run_id"],
         "generation": generation,

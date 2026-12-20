@@ -957,7 +957,7 @@ class V19ClientJsFixesTests(unittest.TestCase):
             assert.strictEqual(links.length, 1);
             links[0].props.onClick({ preventDefault: () => {} });
             assert.strictEqual(navCalls[0].page, "evolver");
-            assert.strictEqual(navCalls[0].id, "evo:boot1|1|2");
+            assert.strictEqual(navCalls[0].id, "evo:boot1|1|bootstrap_2");
 
             // Also test single-entry bootstrap_evolvers without bootstrap_steps
             const singleRound = {
@@ -978,7 +978,7 @@ class V19ClientJsFixesTests(unittest.TestCase):
             assert(renderText(singleTree).includes("Bootstrap step 1 improved baseline"));
             const singleLinks = findAll(singleTree, (n) => n.type === "a");
             singleLinks[0].props.onClick({ preventDefault: () => {} });
-            assert.strictEqual(navCalls[1].id, "evo:boot2|1");
+            assert.strictEqual(navCalls[1].id, "evo:boot2|1|bootstrap_1");
 
             // Empty finished round with neither evolver nor bootstrap_evolvers keeps original message
             resetHooks();
@@ -994,7 +994,7 @@ class V19ClientJsFixesTests(unittest.TestCase):
             """
         )
         self.assertTrue(out["ok"])
-        self.assertEqual(out["navIds"], ["evo:boot1|1|2", "evo:boot2|1"])
+        self.assertEqual(out["navIds"], ["evo:boot1|1|bootstrap_2", "evo:boot2|1|bootstrap_1"])
 
     def test_use_resource_discards_stale_overlapping_response_and_error(self) -> None:
         out = _run_client_vm(

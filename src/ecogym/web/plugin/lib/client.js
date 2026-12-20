@@ -1550,7 +1550,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         h("div", { hidden: section !== "overview" },
           view.active ? h(LiveCard, { view, catalog, go, liveEpisodes, liveInfo }) : null,
           h(RunSummary, { view, go }),
-          bootSteps.length ? h(BootstrapCard, { view }) : null,
+          bootSteps.length ? h(BootstrapCard, { view, go }) : null,
           (artList.length || failList.length) ? h(Card, {
             title: artCardTitle,
             hint: "在 Mode B 进化过程中严格基于 calibration_fit_prefix 独立训练的无 pickle 安全模型制品与避坑记录；点击徽章查看权重哈希、演进谱系、下游采纳/消融状态、训练脚本与样本外指标。",
@@ -1758,7 +1758,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     }
 
     /** Shadow template bootstrap progress & Top-2 frontier summary (cold-start Gen 0 -> Gen 1). */
-    function BootstrapCard({ view }) {
+    function BootstrapCard({ view, go = null }) {
       const steps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
       if (!steps.length) return null;
       const frontier = Array.isArray(view.bootstrap_frontier) ? view.bootstrap_frontier : [];
@@ -1792,8 +1792,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           const stepFrontier = Array.isArray(st?.frontier) ? st.frontier : [];
           const hardOk = stepFrontier.filter((f) => f && f.hard_gates_passed).length;
           const evSec = isNum(st?.evolver?.seconds) ? duration(st.evolver.seconds) : "–";
+          const bootGen = isNum(st?.evolver?.generation) ? st.evolver.generation : 1;
+          const openBootStep = typeof go === "function" && view?.run_id && st?.evolver?.trajectory?.dir
+            ? () => go({
+              page: "evolver",
+              id: `${view.run_id}|${bootGen}|bootstrap_${stepNum}`,
+              back: { page: "evolution", id: view.run_id },
+            })
+            : null;
           return h("tr", { key: `boot-${stepNum}` },
-            h("td", null, `Step ${stepNum}/${stepMax}`),
+            h("td", null, openBootStep
+              ? h(Link, { onClick: openBootStep }, `Step ${stepNum}/${stepMax} →`)
+              : `Step ${stepNum}/${stepMax}`),
             h("td", null, st?.finished ? (st.graduated ? h(Tag, { tone: "success" }, "毕业") : h(Tag, { tone: "neutral" }, "完成"))
               : h(Tag, { tone: "info" }, "进行中")),
             h("td", { className: "num" }, String(cands.length)),
@@ -2543,7 +2553,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const isBootstrapRound = Boolean(round.bootstrap_graduation || round.plan?.bootstrap_graduation);
       const rawBootSteps = Array.isArray(round.bootstrap_steps) && round.bootstrap_steps.length
         ? round.bootstrap_steps
-        : (isBootstrapRound && Array.isArray(view.bootstrap_steps)
+        : (Array.isArray(view.bootstrap_steps)
           ? view.bootstrap_steps.filter((st) => st && st.evolver && Number(st.evolver.generation ?? 1) === Number(round.generation))
           : []);
       const bootSteps = rawBootSteps
@@ -2552,7 +2562,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         .sort((a, b) => Number(a.step || 0) - Number(b.step || 0));
       const rawBootEvolvers = Array.isArray(round.bootstrap_evolvers) && round.bootstrap_evolvers.length
         ? round.bootstrap_evolvers
-        : (isBootstrapRound && Array.isArray(view.bootstrap_evolvers)
+        : (Array.isArray(view.bootstrap_evolvers)
           ? view.bootstrap_evolvers.filter((ev) => ev && Number(ev.generation ?? 1) === Number(round.generation))
           : []);
       const bootEntries = bootSteps.length
@@ -2572,18 +2582,37 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ? ([...bootEntries].reverse().find((item) => item.evolver?.trajectory?.dir) || bootEntries[bootEntries.length - 1]).step
         : null;
       const [selectedBootStep, setSelectedBootStep] = useState(defaultBootStep);
-      const activeBootEntry = !beamList && !round.evolver && bootEntries.length
+      const roundOwnedByBootstrap = isBootstrapRound
+        || Boolean(round.bootstrap_steps?.length || round.bootstrap_evolvers?.length);
+      const activeBootEntry = !beamList && !round.evolver && roundOwnedByBootstrap && bootEntries.length
         ? (bootEntries.find((item) => item.step === Number(selectedBootStep))
           || bootEntries.find((item) => item.step === defaultBootStep)
           || bootEntries[bootEntries.length - 1])
         : null;
       const usingBootstrap = Boolean(activeBootEntry);
-      const activeBootStage = usingBootstrap && bootEntries.length > 1 ? activeBootEntry.step : null;
+      const activeBootStage = usingBootstrap ? `bootstrap_${activeBootEntry.step}` : null;
       const evolver = beamList
         ? (beamList.find((item) => Number(item.beam_branch) === activeBranch) || round.evolver)
         : (round.evolver || activeBootEntry?.evolver || null);
       const recorded = Boolean(evolver?.trajectory?.dir);
       const { data: session, error } = useResource(recorded ? Api.evolverSession(view.run_id, round.generation, false, activeBootStage, activeBranch) : null);
+      const renderPriorBootstrapChips = () => (!usingBootstrap && bootEntries.length
+        ? h("div", { className: "eg-chip-row", style: { marginBottom: 8, flexWrap: "wrap", gap: "6px", alignItems: "center" } },
+          h("span", { className: "eg-faint", style: { fontSize: "12px" } }, "前序模板引导："),
+          bootEntries.map((item) => {
+            const label = `引导第 ${item.step} 步${isNum(item.stepInfo?.best_score) ? ` (${signed(item.stepInfo.best_score, 3)})` : ""}`;
+            const hasTraj = typeof go === "function" && Boolean(view?.run_id && item.evolver?.trajectory?.dir);
+            return hasTraj
+              ? h("button", {
+                key: `boot-jump-${item.step}`,
+                type: "button",
+                className: "eg-chip",
+                title: "查看本步模板引导评审会话",
+                onClick: () => go({ page: "evolver", id: `${view.run_id}|${round.generation}|bootstrap_${item.step}`, back }),
+              }, `${label} →`)
+              : h("span", { key: `boot-jump-${item.step}`, className: "eg-chip" }, label);
+          }))
+        : null);
       const renderRoundModelArtifacts = () => h(Fragment, null,
         (round.model_artifacts || []).length ? h(Fragment, null,
           h("div", { className: "eg-label" }, "本代独立训练模型制品（点击查看详情、谱系与下游采纳状态）"),
@@ -2602,9 +2631,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       if (!evolver) {
         const hasRoundArts = Boolean((round.model_artifacts || []).length);
         const hasRoundFails = Boolean((round.model_train_failures || []).length);
+        const priorBoot = renderPriorBootstrapChips();
         const waitingHint = hint(view.active && !round.finished ? "评审智能体正在阅读证据、编写候选…" : "这一代没有评审记录。");
-        if (!hasRoundArts && !hasRoundFails) return waitingHint;
-        return h(Fragment, null, waitingHint, renderRoundModelArtifacts());
+        if (!hasRoundArts && !hasRoundFails && !priorBoot) return waitingHint;
+        return h(Fragment, null, priorBoot, waitingHint, renderRoundModelArtifacts());
       }
       const page = () => go({
         page: "evolver",
@@ -2630,7 +2660,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         isNum(bootStepInfo?.step_gain) ? `步增益 ${signed(bootStepInfo.step_gain, 4)}` : null,
         bootStepInfo?.graduated ? "已毕业晋级终审" : null,
       ].filter(Boolean) : [];
+      const shownNotes = usingBootstrap && Array.isArray(bootStepInfo?.notes)
+        ? bootStepInfo.notes
+        : (round.notes || []);
       return h(Fragment, null,
+        renderPriorBootstrapChips(),
         beamList ? h("div", { className: "eg-chip-row", style: { marginBottom: 8 } },
           beamList.map((item) => {
             const b = Number(item.beam_branch || 0);
@@ -2676,8 +2710,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         final ? h(Fragment, null, h("div", { className: "eg-label" }, "评审的判断（会话最后的回复）"),
           h(Clamp, { height: 280 }, h(Markdown, { text: final }))) : null,
         renderRoundModelArtifacts(),
-        (round.notes || []).length ? h(Fragment, null, h("div", { className: "eg-label" }, "评审记下的笔记（以后各代的证据里会出现）"),
-          round.notes.map((note, i) => h("div", { key: i, className: "eg-note" }, h("span", { className: "eg-chip" }, NOTE_KIND[note.kind] || note.kind), " ", note.text))) : null);
+        shownNotes.length ? h(Fragment, null, h("div", { className: "eg-label" }, "评审记下的笔记（以后各代的证据里会出现）"),
+          shownNotes.map((note, i) => h("div", { key: i, className: "eg-note" }, h("span", { className: "eg-chip" }, NOTE_KIND[note.kind] || note.kind), " ", note.text))) : null);
     }
 
     const READ_GROUPS = { brief: "说明", guide: "说明", evidence: "证据", summary: "回合摘要", transcript: "回合会话记录", program: "回合的程序",
@@ -2790,18 +2824,97 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return stripped.split("\n").some((line) => line.trim() && !line.trim().startsWith("#"));
     };
 
+    function fmtViolationPct(rate) {
+      if (!isNum(rate)) return "–";
+      const pct = rate * 100;
+      return pct > 0 && pct < 0.1 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+    }
+
+    /** Extract violating sub-checks and diagnostic errors from an aggregated or per-task diagnostics object. */
+    function diagnosticsTelemetry(diagnostics) {
+      if (!diagnostics || typeof diagnostics !== "object") {
+        return { hasIssue: false, maxRate: null, checks: [], errorTasks: [], passed: true };
+      }
+      const maxRate = isNum(diagnostics.max_violation_rate)
+        ? diagnostics.max_violation_rate
+        : (isNum(diagnostics.violation_rate) ? diagnostics.violation_rate : null);
+      const rawByCheck = diagnostics.by_check && typeof diagnostics.by_check === "object" ? diagnostics.by_check : {};
+      const checks = Object.entries(rawByCheck)
+        .map(([name, item]) => {
+          if (!item || typeof item !== "object") return null;
+          const rate = isNum(item.violation_rate) ? item.violation_rate : null;
+          const violations = isNum(item.violations) ? item.violations : null;
+          const total = isNum(item.total) ? item.total : null;
+          const tasks = Array.isArray(item.tasks) ? item.tasks.map(String) : [];
+          return { name, rate, violations, total, tasks };
+        })
+        .filter((item) => item && ((isNum(item.rate) && item.rate > 0) || (isNum(item.violations) && item.violations > 0)))
+        .sort((a, b) => (b.rate ?? -1) - (a.rate ?? -1) || (b.violations ?? -1) - (a.violations ?? -1) || a.name.localeCompare(b.name));
+      const errorTasks = diagnostics.error_tasks && typeof diagnostics.error_tasks === "object"
+        ? Object.entries(diagnostics.error_tasks).map(([tid, st]) => [String(tid), String(st || "error")])
+        : [];
+      const passed = diagnostics.passed !== false && !checks.length && !errorTasks.length && !(isNum(maxRate) && maxRate > 0);
+      return { hasIssue: !passed, maxRate, checks, errorTasks, passed };
+    }
+
+    function formatDiagnosticCheck(item) {
+      const rateTxt = isNum(item.rate) ? fmtViolationPct(item.rate) : "";
+      const countTxt = isNum(item.violations) && isNum(item.total) && item.total > 0
+        ? `(${item.violations}/${item.total})`
+        : (isNum(item.violations) && item.violations > 0 ? `(${item.violations})` : "");
+      return `${item.name}${rateTxt ? ` ${rateTxt}` : ""}${countTxt ? ` ${countTxt}` : ""}`;
+    }
+
+    function formatDiagnosticsDetail(info, catalog) {
+      const parts = [];
+      if (info.checks.length) {
+        parts.push(info.checks.slice(0, 4).map(formatDiagnosticCheck).join("、"));
+      }
+      if (info.errorTasks.length) {
+        parts.push(`诊断缺失/错误：${info.errorTasks.slice(0, 4).map(([tid, st]) => `${taskShort(catalog, tid)}(${st})`).join("、")}`);
+      }
+      if (!parts.length && isNum(info.maxRate)) {
+        parts.push(`最高违例率 ${fmtViolationPct(info.maxRate)}`);
+      }
+      return parts.join("；");
+    }
+
+    /** Extract non-zero `ecogym_models` RPC error telemetry from a report/smoke/variant/scored object. */
+    function modelToolErrorTelemetry(source) {
+      if (!source || typeof source !== "object") return null;
+      const errors = Array.isArray(source.model_tool_errors)
+        ? source.model_tool_errors.map((e) => String(e || "").trim()).filter(Boolean)
+        : [];
+      const last = typeof source.last_model_tool_error === "string" ? source.last_model_tool_error.trim() : "";
+      if (!errors.length && last) errors.push(last);
+      const rawCount = source.model_tool_error_count;
+      const count = isNum(rawCount) && rawCount > 0 ? Math.round(rawCount) : errors.length;
+      if (count <= 0) return null;
+      return { count, errors, last: last || errors[0] || "" };
+    }
+
     /** The host's own check of a candidate after the session: problems, warnings, the template's local scores. */
     function CheckView({ candidate, catalog }) {
       const smoke = candidate.smoke;
       const tasks = Object.entries(smoke?.tasks || {});
       const problems = candidate.problems || [];
       const warnings = candidate.warnings || [];
+      const smokeDiag = diagnosticsTelemetry(smoke?.diagnostics || candidate.diagnostics);
+      const smokeMtErr = modelToolErrorTelemetry(smoke) || modelToolErrorTelemetry(candidate);
+      const diagWarnText = String(smoke?.diagnostic_warning || candidate.diagnostic_warning || "").trim();
       let body;
       if (tasks.length) {
         body = h(Table, { head: ["训练任务", ["候选的模板", "num"], ["在任的模板", "num"], ["差", "num"]] },
           tasks.map(([task, item]) => {
             const change = item.status === "ok" && isNum(item.score) && isNum(item.incumbent_score) ? item.score - item.incumbent_score : null;
-            return h("tr", { key: task }, h("td", null, h(TaskLabel, { catalog, id: task })),
+            const tDiag = diagnosticsTelemetry(item?.diagnostics);
+            const tMtErr = modelToolErrorTelemetry(item);
+            return h("tr", { key: task },
+              h("td", null, h(TaskLabel, { catalog, id: task }),
+                tDiag.hasIssue ? h(Fragment, null, " ", h(Tag, { tone: "warning", title: formatDiagnosticsDetail(tDiag, catalog) },
+                  isNum(tDiag.maxRate) ? `违例 ${fmtViolationPct(tDiag.maxRate)}` : "诊断异常")) : null,
+                tMtErr ? h(Fragment, null, " ", h(Tag, { tone: "warning", title: tMtErr.errors.join("；") },
+                  `RPC 错误 ×${tMtErr.count}`)) : null),
               h("td", { className: "num" }, item.status === "ok" ? signed(item.score, 3) : h("span", { className: "eg-bad" }, item.status)),
               h("td", { className: "num" }, signed(item.incumbent_score, 3)),
               h("td", { className: `num ${toneClass(change)}` }, signed(change, 3)));
@@ -2815,6 +2928,17 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h(Fragment, null,
         h("div", { className: "eg-label" }, "宿主的检查：能否加载、是否超限、有没有任务的专有名称；模板改了就在本地检验期上实际运行（不是隐藏期）"),
         body || null,
+        smokeDiag.hasIssue || diagWarnText ? h(Alert, { tone: "warning" },
+          h(Tag, { tone: "warning" },
+            isNum(smokeDiag.maxRate) ? `诊断违例 ${fmtViolationPct(smokeDiag.maxRate)}` : "诊断异常"),
+          " ",
+          smokeDiag.hasIssue ? formatDiagnosticsDetail(smokeDiag, catalog) : null,
+          diagWarnText ? h("div", { className: "eg-faint", style: { marginTop: "4px" } }, diagWarnText) : null) : null,
+        smokeMtErr ? h(Alert, { tone: "warning" },
+          h(Tag, { tone: "warning" }, `模型工具 RPC 错误 ×${smokeMtErr.count}`),
+          " ",
+          "本地检验期间 `ecogym_models` 调用失败（即使状态为 ok 也可能已被模板 try/except 静默回退）：",
+          smokeMtErr.errors.slice(0, 3).join("；") || "未知错误") : null,
         problems.length ? h(Alert, { tone: "warning" }, h("b", null, "没有通过的检查："), problems.map((item, i) => h("div", { key: i }, item))) : null,
         warnings.length ? h(Alert, { tone: "warning" }, h("b", null, "提醒（不阻止运行）："), warnings.map((item, i) => h("div", { key: i }, item))) : null);
     }
@@ -6884,6 +7008,9 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         .sort((a, b) => (timeOf(a[1].at) || 0) - (timeOf(b[1].at) || 0));
       const activity = finished.activity || {};
       const refs = scored?.references ? Object.entries(scored.references).filter(([name]) => name !== "naive").map(([name, value]) => `${name} ${signed(value, 3)}`).join("，") : "";
+      const scoredMtErr = modelToolErrorTelemetry(scored);
+      const scoredDiag = diagnosticsTelemetry(scored?.diagnostics);
+      const startMtErr = modelToolErrorTelemetry(record.start?.local);
       return h(Fragment, null,
         h("button", { className: "eg-back", onClick: () => go(back || { page: null }) },
           back?.focus ? `← 返回运行的第 ${back.focus.generation} 代` : "← 返回"),
@@ -6891,7 +7018,10 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-title-line" }, h("h1", null, record.label || record.episode),
             h(StatusTag, { map: EP_STATUS, keyName: epKey(record) }),
             finished.rescue_triggered ? h(Tag, { tone: "warning" }, "触发预算救援") : null,
-            finished.hook_fired ? h(Tag, { tone: "neutral" }, "触发审计钩子") : null),
+            finished.hook_fired ? h(Tag, { tone: "neutral" }, "触发审计钩子") : null,
+            scoredMtErr ? h(Tag, { tone: "warning" }, `RPC 错误 ×${scoredMtErr.count}`) : null,
+            scoredDiag.hasIssue ? h(Tag, { tone: "warning" },
+              isNum(scoredDiag.maxRate) ? `诊断违例 ${fmtViolationPct(scoredDiag.maxRate)}` : "诊断异常") : null),
           h("div", { className: "eg-meta" },
             h("span", null, h("b", null, "任务"), taskShort(catalog, record.task_id)),
             h("span", null, h("b", null, "Harness"), h(Mono, null, short(record.harness?.digest)), ` ${record.harness?.name || ""}`),
@@ -6915,6 +7045,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               : "未经复判确认（可能由本机高负载导致超时或中止），不计入版本比较与均分。")
           : null,
         scored?.errors?.length ? h(Alert, { tone: "warning" }, h("b", null, "程序在隐藏期上的错误："), scored.errors.slice(0, 3).join("；")) : null,
+        scoredMtErr ? h(Alert, { tone: "warning" },
+          h("b", null, `隐藏期模型工具 RPC 错误（${scoredMtErr.count} 次）：`),
+          "运行期间 `ecogym_models` 调用失败（即使状态为 ok 也可能已被 try/except 静默回退）：",
+          scoredMtErr.errors.slice(0, 3).join("；") || "未知错误") : null,
+        scoredDiag.hasIssue ? h(Alert, { tone: "warning" },
+          h("b", null, `隐藏期诊断违例${isNum(scoredDiag.maxRate) ? `（最高 ${fmtViolationPct(scoredDiag.maxRate)}）` : ""}：`),
+          formatDiagnosticsDetail(scoredDiag, catalog)) : null,
+        !scoredMtErr && startMtErr ? h(Alert, { tone: "warning" },
+          h("b", null, `起始模板模型工具 RPC 错误（${startMtErr.count} 次）：`),
+          startMtErr.errors.slice(0, 3).join("；") || "未知错误") : null,
         h("div", { className: "eg-stats" },
           h(Stat, { label: "隐藏期总分", value: scored ? h("span", { className: toneClass(scored.score, 4) }, signed(scored.score)) : "–",
             sub: scored ? `95% 区间 [${signed(scored.interval?.[0])}, ${signed(scored.interval?.[1])}] · ${scored.origins} 个起点` : "运行结束后计算" }),
@@ -6931,15 +7071,24 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         scored ? h(Card, { title: "隐藏期逐格技能", hint: `宿主用隐藏时期之前的全部数据拟合提交的程序，再逐个时间步送入新观测、在每个计分起点要求预报；技能相对朴素基线，大于 0 更好。同一批起点上的参考：${refs || "–"}` },
           h(CellMatrix, { task, cells: scored.cells })) : null,
         timeline.length ? h(Card, { title: "时间线", hint: "智能体在本地检验期上的检验和提交（隐藏期成绩只在结束后计算）。" },
-          h(Table, { head: [["分钟", "num"], "动作", ["本地总分", "num"], "状态", "说明"] }, timeline.map(([action, item], index) => h("tr", { key: index },
-            h("td", { className: "num" }, start !== null && timeOf(item.at) !== null ? ((timeOf(item.at) - start) / 60000).toFixed(1) : "–"),
-            h("td", null, action, action === "提交" ? h(Fragment, null, " ", !item.accepted ? h(Tag, { tone: "danger" }, "未接受")
-              : item.replaces_start === false ? h(Tag, { tone: "neutral" }, "已接受，不替换模板") : h(Tag, { tone: "success" }, "已接受")) : null,
-              item.local_selection?.reused_local ? h(Fragment, null, " ", h(Tag, { tone: "neutral" }, "复用缓存")) : null),
-            h("td", { className: `num ${toneClass(item.local?.score, 4)}` }, signed(item.local?.score),
-              isNum(item.local_selection?.pre_delta) ? h("div", { className: "eg-faint" }, `早折 ${signed(item.local_selection.pre_delta)}`) : null),
-            h("td", null, item.local?.status || ""),
-            h("td", null, item.note || ""))))) : null,
+          h(Table, { head: [["分钟", "num"], "动作", ["本地总分", "num"], "状态", "说明"] }, timeline.map(([action, item], index) => {
+            const localMtErr = modelToolErrorTelemetry(item.local);
+            const localDiag = diagnosticsTelemetry(item.local?.diagnostics || item.diagnostics);
+            return h("tr", { key: index },
+              h("td", { className: "num" }, start !== null && timeOf(item.at) !== null ? ((timeOf(item.at) - start) / 60000).toFixed(1) : "–"),
+              h("td", null, action, action === "提交" ? h(Fragment, null, " ", !item.accepted ? h(Tag, { tone: "danger" }, "未接受")
+                : item.replaces_start === false ? h(Tag, { tone: "neutral" }, "已接受，不替换模板") : h(Tag, { tone: "success" }, "已接受")) : null,
+                item.local_selection?.reused_local ? h(Fragment, null, " ", h(Tag, { tone: "neutral" }, "复用缓存")) : null),
+              h("td", { className: `num ${toneClass(item.local?.score, 4)}` }, signed(item.local?.score),
+                isNum(item.local_selection?.pre_delta) ? h("div", { className: "eg-faint" }, `早折 ${signed(item.local_selection.pre_delta)}`) : null),
+              h("td", null, item.local?.status || "",
+                localMtErr ? h(Fragment, null, " ", h(Tag, { tone: "warning", title: localMtErr.errors.join("；") }, `RPC 错误 ×${localMtErr.count}`)) : null,
+                localDiag.hasIssue ? h(Fragment, null, " ", h(Tag, { tone: "warning", title: formatDiagnosticsDetail(localDiag, catalog) },
+                  isNum(localDiag.maxRate) ? `违例 ${fmtViolationPct(localDiag.maxRate)}` : "诊断异常")) : null),
+              h("td", null, item.note || "",
+                localMtErr ? h("div", { className: "eg-warn" }, `RPC 错误：${localMtErr.errors.slice(0, 2).join("；")}`) : null,
+                localDiag.hasIssue ? h("div", { className: "eg-warn" }, `诊断分项：${formatDiagnosticsDetail(localDiag, catalog)}`) : null));
+          }))) : null,
         (record.notes || []).length ? h(Card, { title: "智能体的笔记", hint: "回合中记下的发现；导出训练数据时进入经验库。" },
           record.notes.map((note, index) => h("div", { key: index, className: "eg-note" }, h("span", { className: "eg-chip" }, note.kind), " ", note.text,
             (note.sources || []).length ? h("div", { className: "eg-faint" }, `来源：${note.sources.join("；")}`) : null))) : null,
@@ -7006,13 +7155,22 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         const smoke = data.smoke || {};
         const local = isNum(smoke.score) ? ` · 模板本地 ${signed(smoke.score, 3)}${isNum(smoke.incumbent_score) ? `（在任 ${signed(smoke.incumbent_score, 3)}）` : ""}` : "";
         const warned = (data.warnings || []).length ? ` · ${data.warnings.length} 条提醒` : "";
-        return `${data.ok ? "通过" : `没通过：${(CAND_STATUS[data.status] || [data.status])[0]}`}${local}${warned}`;
+        const diagInfo = diagnosticsTelemetry(smoke.diagnostics || data.diagnostics);
+        const diagTag = diagInfo.hasIssue ? ` · 诊断违例 ${fmtViolationPct(diagInfo.maxRate)}` : "";
+        const mtErr = modelToolErrorTelemetry(smoke) || modelToolErrorTelemetry(data);
+        const mtTag = mtErr ? ` · RPC错误×${mtErr.count}` : "";
+        return `${data.ok ? "通过" : `没通过：${(CAND_STATUS[data.status] || [data.status])[0]}`}${local}${warned}${diagTag}${mtTag}`;
       }
       if (tool === "reset_candidate") return data.reset ? "已重置" : "";
       if (tool === "screen_templates") {
-        const best = (data.variants || []).find((item) => isNum(item.gain));
-        return best ? `最好的 ${best.name}：本地平均 ${signed(best.gain, 4)}，${best.better} 个任务更好、${best.worse} 个更差`
-          : `${(data.variants || []).length} 个变体都没有正常完成`;
+        const rows = data.variants || [];
+        const best = rows.find((item) => isNum(item.gain));
+        const diagCount = rows.filter((item) => diagnosticsTelemetry(item?.diagnostics).hasIssue || Boolean(item?.diagnostic_warning)).length;
+        const mtCount = rows.filter((item) => Boolean(modelToolErrorTelemetry(item))).length;
+        const extra = [diagCount ? `诊断违例 ${diagCount} 个` : "", mtCount ? `RPC错误 ${mtCount} 个` : ""].filter(Boolean).join("、");
+        const base = best ? `最好的 ${best.name}：本地平均 ${signed(best.gain, 4)}，${best.better} 个任务更好、${best.worse} 个更差`
+          : `${rows.length} 个变体都没有正常完成`;
+        return extra ? `${base} · ${extra}` : base;
       }
       if (tool === "task_info") return isNum(data.minutes_left) ? `剩 ${data.minutes_left} 分钟` : "";
       if (tool === "evaluate_local") return `本地 ${signed(data.score, 3)} · ${data.status}`;
@@ -7113,9 +7271,18 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const head = h("span", { className: "eg-kind", "data-tool": "ecogym" }, toolName(ECOGYM_PREFIX + item.tool).label);
       if (result.error) return h(Fragment, null, head, h("span", { className: "eg-bad" }, `出错：${result.error}`));
       if (item.tool === "check_candidate") {
+        const diagInfo = diagnosticsTelemetry(result.smoke?.diagnostics || result.diagnostics);
+        const mtErr = modelToolErrorTelemetry(result.smoke) || modelToolErrorTelemetry(result);
+        const diagWarn = String(result.smoke?.diagnostic_warning || result.diagnostic_warning || "").trim();
         return h(Fragment, null, head, `候选 ${args.name ?? result.name}：`,
           h("b", { className: result.ok ? "eg-good" : "eg-bad" }, result.ok ? "通过" : `没有通过（${(CAND_STATUS[result.status] || [result.status])[0]}）`),
           result.smoke ? smokeLine(result.smoke, catalog) : " · 模板没有改动，不试运行",
+          diagInfo.hasIssue ? h(Fragment, null, " ", h(Tag, { tone: "warning" },
+            isNum(diagInfo.maxRate) ? `诊断违例 ${fmtViolationPct(diagInfo.maxRate)}` : "诊断异常")) : null,
+          mtErr ? h(Fragment, null, " ", h(Tag, { tone: "warning" }, `RPC 错误 ×${mtErr.count}`)) : null,
+          diagInfo.hasIssue ? h("div", { className: "eg-warn" }, `诊断分项：${formatDiagnosticsDetail(diagInfo, catalog)}`) : null,
+          !diagInfo.hasIssue && diagWarn ? h("div", { className: "eg-warn" }, `诊断预警：${diagWarn}`) : null,
+          mtErr ? h("div", { className: "eg-warn" }, `模型工具 RPC 错误（${mtErr.count} 次）：${mtErr.errors.slice(0, 2).join("；")}`) : null,
           (result.problems || []).length ? h("div", { className: "eg-bad" }, result.problems.join("；")) : null,
           (result.warnings || []).length ? h("div", { className: "eg-warn" }, `提醒：${result.warnings.join("；")}`) : null,
           (result.changes || []).length ? h("div", { className: "eg-faint" }, `相对在任版本改了：${result.changes.map((change) => `${change.path} +${change.added ?? 0}/${MINUS}${change.removed ?? 0}`).join("，")}`) : null);
@@ -7126,12 +7293,25 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       }
       if (item.tool === "screen_templates") {
         const rows = result.variants || [];
+        const diagRows = rows.map((row) => ({
+          name: row.name,
+          info: diagnosticsTelemetry(row?.diagnostics),
+          warn: String(row?.diagnostic_warning || "").trim(),
+        })).filter((entry) => entry.info.hasIssue || entry.warn);
+        const mtRows = rows.map((row) => ({
+          name: row.name,
+          mtErr: modelToolErrorTelemetry(row),
+        })).filter((entry) => Boolean(entry.mtErr));
         return h(Fragment, null, head, `在本地检验期上试了 ${rows.length} 个模板变体（在任版本的模板平均 ${signed(result.incumbent_mean, 3)}`
           + `${isNum(result.seconds) ? `，用时 ${duration(result.seconds)}` : ""}）：`,
+          diagRows.length ? h(Fragment, null, " ", h(Tag, { tone: "warning" }, `诊断违例 ${diagRows.length} 个变体`)) : null,
+          mtRows.length ? h(Fragment, null, " ", h(Tag, { tone: "warning" }, `RPC 错误 ${mtRows.length} 个变体`)) : null,
           h("div", { className: "eg-faint" }, rows.map((row) => (row.status === "ok"
             ? `${row.name} ${signed(row.gain, 4)}（${row.better} 个任务更好、${row.worse} 个更差）`
             : `${row.name} ${{ missing: "找不到", invalid: "不能用", failed: "没有正常完成", skipped: "没时间试" }[row.status] || row.status}`
-              + `${row.problem && row.status !== "skipped" ? `：${row.problem}` : ""}`)).join("；")));
+              + `${row.problem && row.status !== "skipped" ? `：${row.problem}` : ""}`)).join("；")),
+          diagRows.length ? h("div", { className: "eg-warn" }, `诊断分项：${diagRows.map((entry) => `${entry.name} [${entry.info.hasIssue ? formatDiagnosticsDetail(entry.info, catalog) : entry.warn}]`).join("；")}`) : null,
+          mtRows.length ? h("div", { className: "eg-warn" }, `模型工具 RPC 错误：${mtRows.map((entry) => `${entry.name} ×${entry.mtErr.count}${entry.mtErr.errors.length ? `（${entry.mtErr.errors[0]}）` : ""}`).join("；")}`) : null);
       }
       if (item.tool === "task_info") {
         const states = Object.entries(result.candidates || {}).map(([name, state]) => `${name} ${typeof state === "string" ? "未检查" : state.ok ? "通过" : "没通过"}`);
@@ -7207,15 +7387,31 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         document.getElementById(`eg-turn-${where[0]}-${where[1]}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
         setFlash(`${where[0]}-${where[1]}`);
       }, []);
-      const toRun = back || { page: "evolution", id: run, focus: { generation: Number(generation) } };
-      const returning = h("button", { className: "eg-back", onClick: () => go(toRun) }, `← 返回运行的第 ${generation} 代`);
+      const resolvedGen = isNum(data?.generation)
+        ? Number(data.generation)
+        : (/^\d+$/.test(String(generation).trim()) ? Number(generation) : null);
+      const toRun = back || (resolvedGen !== null
+        ? { page: "evolution", id: run, focus: { generation: resolvedGen } }
+        : { page: "evolution", id: run });
+      const returningLabel = resolvedGen !== null
+        ? `← 返回运行的第 ${resolvedGen} 代`
+        : (data?.bootstrap || /^(?:boot|bootstrap|b\d)/i.test(String(generation).trim())
+          ? "← 返回运行（模板引导）"
+          : "← 返回运行");
+      const returning = h("button", { className: "eg-back", onClick: () => go(toRun) }, returningLabel);
       if (error && !data) return h(Fragment, null, returning, h(Alert, { tone: "danger" }, `读不到评审会话：${error.message}`));
       if (!data) return h(Fragment, null, returning, hint("正在读取评审会话…"));
       const session = data.session || {};
       const trouble = sessionTrouble(session);
       const calls = session.activity?.tool_calls || {};
       const used = Object.values(calls).reduce((sum, count) => sum + count, 0);
-      const bootStepNum = data.bootstrap ? (stage ? Number(stage) : data.bootstrap_step) : null;
+      const stageTrim = String(stage || "").trim();
+      const parsedStageNum = /^\d+$/.test(stageTrim) ? Number(stageTrim) : null;
+      const bootTokenMatch = stageTrim.match(/^(?:(?:bootstrap|boot)[_-]?|b[_-]?)(\d+)$/i);
+      const parsedBootStageNum = parsedStageNum ?? (bootTokenMatch ? Number(bootTokenMatch[1]) : null);
+      const bootStepNum = data.bootstrap
+        ? (isNum(data.bootstrap_step) ? Number(data.bootstrap_step) : parsedBootStageNum)
+        : null;
       const bootSteps = data.bootstrap && Array.isArray(data.bootstrap_steps) && data.bootstrap_steps.length > 1
         ? data.bootstrap_steps : null;
       const stageLabel = data.bootstrap
@@ -7224,6 +7420,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const branchNum = branch ? Number(branch) : data.beam_branch;
       const branchLabel = branchNum ? ` · 束分支 ${branchNum}` : "";
       const beamBranches = Array.isArray(data.beam_branches) && data.beam_branches.length > 1 ? data.beam_branches : null;
+      const navGen = resolvedGen !== null ? resolvedGen : 1;
       return h(Fragment, null, returning,
         h("div", { className: "eg-head" }, h("div", { className: "eg-head-main" },
           h("div", { className: "eg-title-line" }, h("h1", null, `第 ${data.generation} 代${stageLabel}${branchLabel}的评审会话`), h(StatusTag, { map: SESSION_STATUS, keyName: session.status })),
@@ -7236,7 +7433,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 type: "button",
                 className: `eg-chip${active ? " eg-chip-active" : ""}`,
                 style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
-                onClick: () => go({ page: "evolver", id: `${run}|${generation}|${stepIdx}`, back }),
+                onClick: () => go({ page: "evolver", id: `${run}|${navGen}|bootstrap_${stepIdx}`, back }),
               }, `引导第 ${stepIdx} 步${isNum(item.best_score) ? ` (${signed(item.best_score, 3)})` : ""}`);
             })) : null,
           beamBranches ? h("div", { className: "eg-chip-row", style: { marginTop: 6, marginBottom: 6 } },
@@ -7248,7 +7445,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 type: "button",
                 className: `eg-chip${active ? " eg-chip-active" : ""}`,
                 style: active ? { fontWeight: 600, borderColor: "var(--dsw-alias-border-focus, currentColor)" } : undefined,
-                onClick: () => go({ page: "evolver", id: `${run}|${generation}|${stage}|${b}`, back }),
+                onClick: () => go({ page: "evolver", id: `${run}|${resolvedGen ?? generation}|${stage}|${b}`, back }),
               }, `束分支 ${b}${item.parent ? ` (${short(item.parent)})` : ""}`);
             })) : null,
           h("p", null, "评审智能体在自己的工作区里读证据、在候选目录里改 Harness，用宿主的工具检查。下面依次是它看过的材料、关键动作、产出的候选、最后的总结和完整的每一步。"),
