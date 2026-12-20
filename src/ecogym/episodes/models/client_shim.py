@@ -745,11 +745,34 @@ def predict_custom_model(
     return out["predictions"]
 
 
+def _extract_embedded_segment_id(obj: Any, expected_len: int | None = None) -> np.ndarray | None:
+    if obj is None:
+        return None
+    attrs = getattr(obj, "attrs", None)
+    if isinstance(attrs, dict) and attrs.get("segment_id") is not None:
+        seg = _to_segment_id_array(attrs["segment_id"])
+        if expected_len is None or seg.shape[0] == expected_len:
+            return seg
+    if hasattr(obj, "columns") and "segment_id" in obj.columns:
+        try:
+            seg = _to_segment_id_array(obj["segment_id"])
+            if expected_len is None or seg.shape[0] == expected_len:
+                return seg
+        except Exception:
+            return None
+    if isinstance(obj, dict) and "segment_id" in obj and obj["segment_id"] is not None:
+        seg = _to_segment_id_array(obj["segment_id"])
+        if expected_len is None or seg.shape[0] == expected_len:
+            return seg
+    return None
+
+
 def predict_artifact(
     digest: str,
     payload: Any,
     *,
     future: Any = None,
+    history_columns: list[str] | tuple[str, ...] | None = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
     segment_id: Any = None,
     spec: dict[str, Any] | None = None,
@@ -768,6 +791,7 @@ def predict_artifact(
             _spec_col_names.add(str(_t))
     hist_cols: list[str] = []
     fut_cols: list[str] = []
+    inferred_seg: np.ndarray | None = None
     if isinstance(payload, dict):
         if not payload:
             raise ModelToolError("predict_artifact payload dict must not be empty")
@@ -785,11 +809,15 @@ def predict_artifact(
                     arrays[sk] = mat
                     if cols and not hist_cols:
                         hist_cols = cols
+                    if inferred_seg is None:
+                        inferred_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
                 elif sk == "payload" and hasattr(v, "columns") and hasattr(v, "to_numpy"):
                     mat, cols = _to_numeric_matrix_with_cols(v, spec, align_targets=False)
                     arrays[sk] = mat
                     if cols and not hist_cols:
                         hist_cols = cols
+                    if inferred_seg is None:
+                        inferred_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
                 elif sk in ("future", "future_covariates"):
                     if v is not None:
                         fut_arr, cols = _to_future_array_with_cols(v)
@@ -804,6 +832,7 @@ def predict_artifact(
         elif spec is not None:
             mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
             arrays = {{"history_tail": mat}}
+            inferred_seg = _extract_embedded_segment_id(payload, expected_len=int(mat.shape[0]))
         else:
             arrays = {{
                 str(k): _to_artifact_array(str(k), v)
@@ -813,6 +842,7 @@ def predict_artifact(
     elif hasattr(payload, "columns") and hasattr(payload, "to_numpy"):
         mat, hist_cols = _to_numeric_matrix_with_cols(payload, spec, align_targets=False)
         arrays = {{"history_tail": mat}} if spec is not None else {{"payload": mat}}
+        inferred_seg = _extract_embedded_segment_id(payload, expected_len=int(mat.shape[0]))
     else:
         arr = _to_array(payload)
         arrays = {{"payload": arr}}
@@ -821,10 +851,14 @@ def predict_artifact(
         arrays["future"] = fut_arr
         if inferred_fut_cols and not fut_cols:
             fut_cols = inferred_fut_cols
+    if history_columns:
+        hist_cols = [str(c) for c in history_columns]
     if future_columns:
         fut_cols = [str(c) for c in future_columns]
     if segment_id is not None and "segment_id" not in arrays:
         arrays["segment_id"] = _to_segment_id_array(segment_id)
+    elif inferred_seg is not None and "segment_id" not in arrays:
+        arrays["segment_id"] = inferred_seg
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)

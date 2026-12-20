@@ -82,6 +82,15 @@ except ImportError:
                 return canonical_name
         return "other"
 
+# Import shared pure-numpy/stdlib tabular featurizer (works both inside ecogym and standalone model venvs).
+try:
+    from ecogym.episodes.models import tabular_features as _tabular_features  # type: ignore[import-not-found]
+except ImportError:
+    _worker_dir = str(Path(__file__).resolve().parent)
+    if _worker_dir not in sys.path:
+        sys.path.insert(0, _worker_dir)
+    import tabular_features as _tabular_features  # type: ignore[import-not-found]
+
 # Headless worker: override notebook backends (e.g. Colab's matplotlib_inline) before third-party imports.
 os.environ["MPLBACKEND"] = "Agg"
 
@@ -2007,6 +2016,126 @@ def _resolve_max_seconds(config: Mapping[str, Any]) -> float | None:
     return None
 
 
+_REALMLP_STANDALONE_DEFAULTS: dict[str, Any] = {
+    "k_ensemble": 4,
+    "hidden_dim": 192,
+    "n_blocks": 3,
+    "epochs": 120,
+    "lr": 1.5e-3,
+    "weight_decay": 3e-3,
+    "patience": 12,
+    "use_cosine_lr": True,
+}
+_TABM_STANDALONE_DEFAULTS: dict[str, Any] = {
+    "k_ensemble": 8,
+    "hidden_dim": 128,
+    "n_blocks": 3,
+    "epochs": 120,
+    "lr": 2.0e-3,
+    "weight_decay": 2e-3,
+    "patience": 12,
+    "use_cosine_lr": True,
+}
+_PYTABKIT_STRIP_KEYS = frozenset({
+    "epochs",
+    "max_seconds",
+    "time_budget_seconds",
+    "control_blind",
+    "early_stopping",
+    "refit_full",
+    "use_cosine_lr",
+    "k_ensemble",
+    "hidden_dim",
+})
+
+
+def _set_optimizer_lr(opt: Any, cur_lr: float) -> None:
+    pgs = getattr(opt, "param_groups", None)
+    if isinstance(pgs, list):
+        for pg in pgs:
+            if isinstance(pg, dict) and "lr" in pg:
+                pg["lr"] = cur_lr
+
+
+def _cosine_lr(base_lr: float, ep: int, total_epochs: int) -> float:
+    if total_epochs <= 1:
+        return base_lr
+    progress = min(1.0, max(0.0, float(ep) / float(total_epochs)))
+    return base_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
+def _prepare_pytabkit_kwargs(
+    model_id: str,
+    reg_cls: Any,
+    clean_cfg: Mapping[str, Any],
+    *,
+    device: str,
+    seed: int,
+) -> dict[str, Any]:
+    """Translate EcoGym tabular config keys to native ``pytabkit`` kwargs without unknown-key crashes."""
+
+    mapped: dict[str, Any] = {k: v for k, v in clean_cfg.items() if k not in _PYTABKIT_STRIP_KEYS}
+    mapped["device"] = device
+    mapped.setdefault("verbosity", 0)
+    mapped.setdefault("random_state", seed)
+    mapped.setdefault("n_threads", 1)
+
+    if "epochs" in clean_cfg and "n_epochs" not in mapped:
+        with contextlib.suppress(TypeError, ValueError):
+            mapped["n_epochs"] = max(1, int(clean_cfg["epochs"]))
+    if "max_time" not in mapped:
+        max_sec = _resolve_max_seconds(clean_cfg)
+        if max_sec is not None:
+            mapped["max_time"] = max_sec
+
+    if model_id == "tabm":
+        if "k_ensemble" in clean_cfg and "tabm_k" not in mapped:
+            with contextlib.suppress(TypeError, ValueError):
+                mapped["tabm_k"] = max(1, int(clean_cfg["k_ensemble"]))
+        if "hidden_dim" in clean_cfg and "d_block" not in mapped:
+            with contextlib.suppress(TypeError, ValueError):
+                mapped["d_block"] = max(8, int(clean_cfg["hidden_dim"]))
+    else:
+        mapped.pop("n_blocks", None)
+        if "hidden_dim" in clean_cfg and "hidden_sizes" not in mapped:
+            with contextlib.suppress(TypeError, ValueError):
+                hdim = max(8, int(clean_cfg["hidden_dim"]))
+                nblk = max(1, min(6, int(clean_cfg.get("n_blocks", 3))))
+                mapped["hidden_sizes"] = [hdim] * nblk
+
+    try:
+        params = inspect.signature(getattr(reg_cls, "__init__", reg_cls)).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not has_var_kw:
+            return {k: v for k, v in mapped.items() if k in params}
+        # Even when __init__ accepts **kwargs, drop keys known to be invalid on RealMLP unless explicitly declared.
+        if model_id == "realmlp" and "patience" not in params:
+            mapped.pop("patience", None)
+        return mapped
+    except Exception:
+        return mapped
+
+
+def _impute_finite_matrix(x: np.ndarray, col_med: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n_cols = arr.shape[1]
+    if col_med is None:
+        med = np.zeros(n_cols, dtype=np.float64)
+        for j in range(n_cols):
+            fin = arr[:, j][np.isfinite(arr[:, j])]
+            if fin.size > 0:
+                med[j] = float(np.median(fin))
+    else:
+        med = np.asarray(col_med, dtype=np.float64).reshape(-1)
+        if med.size != n_cols:
+            med = np.zeros(n_cols, dtype=np.float64)
+    clean = np.where(np.isfinite(arr), arr, med[None, :])
+    clean = np.clip(clean, -1e18, 1e18)
+    return clean, med
+
+
 def _fit_pytorch_tabm(
     x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -2020,10 +2149,13 @@ def _fit_pytorch_tabm(
     n_blocks = int(config.get("n_blocks", 2))
     epochs = max(0, int(config.get("epochs", config.get("n_epochs", 80))))
     lr = float(config.get("lr", 2.5e-3))
+    weight_decay = float(config.get("weight_decay", 2e-3))
     patience = max(1, int(config.get("patience", 8)))
+    use_cosine_lr = bool(config.get("use_cosine_lr", False))
+    refit_full = bool(config.get("refit_full", True))
     max_seconds = _resolve_max_seconds(config)
 
-    # Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
+    # Phase 1: Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
     n_rows = int(x.shape[0])
     val_frac = _resolve_val_fraction(config)
     use_es = False
@@ -2053,7 +2185,7 @@ def _fit_pytorch_tabm(
 
     dev = torch.device(device)
     net = _build_pytorch_tabm_net(x.shape[1], y.shape[1], k_ens, hidden_dim, n_blocks).to(dev)
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=2e-3)
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.SmoothL1Loss(beta=0.5)
 
     xt = torch.tensor(z_tr, dtype=torch.float32, device=dev)
@@ -2064,12 +2196,16 @@ def _fit_pytorch_tabm(
     bs = _resolve_tabm_batch_size(int(xt.shape[0]), dev.type, config)
     last_loss = float("nan")
     best_val = float("inf")
+    best_epoch = 0
     best_state: dict[str, Any] | None = None
     bad_epochs = 0
     epochs_ran = 0
+    phase1_timed_out = False
     t_start = time.monotonic()
 
     for ep in range(epochs):
+        if use_cosine_lr:
+            _set_optimizer_lr(opt, _cosine_lr(lr, ep, epochs))
         net.train()
         perm = torch.randperm(xt.shape[0], device=dev)
         epoch_loss: Any = None
@@ -2119,6 +2255,7 @@ def _fit_pytorch_tabm(
                     )
             if math.isfinite(val_loss) and val_loss + 1e-6 < best_val:
                 best_val = val_loss
+                best_epoch = epochs_ran
                 best_state = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
                 bad_epochs = 0
             else:
@@ -2127,10 +2264,87 @@ def _fit_pytorch_tabm(
                     break
 
         if max_seconds is not None and (time.monotonic() - t_start) >= max_seconds:
+            phase1_timed_out = True
             break
 
     if best_state is not None:
         net.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
+
+    # Phase 2: Full-data causal prefix refit for ``best_epoch`` epochs so the most recent 15% of rows
+    # are never discarded. Strictly bounded by remaining ``max_seconds`` with safe fallback to ``best_state``.
+    refit_done = False
+    refit_epochs_ran = 0
+    if use_es and refit_full and best_epoch > 0 and not phase1_timed_out:
+        budget_left = (max_seconds - (time.monotonic() - t_start)) if max_seconds is not None else None
+        if budget_left is None or budget_left > 0.0:
+            _seed_everything(seed)
+            med_full, mean_full, std_full = _fit_tabular_scaler(x)
+            z_full = _apply_tabular_scaler(x, med_full, mean_full, std_full).astype(np.float32)
+            y_mean_full = np.mean(y, axis=0)
+            y_std_raw_full = np.std(y, axis=0)
+            y_std_full = np.where(y_std_raw_full > 1e-8, y_std_raw_full, 1.0)
+            yn_full = ((y - y_mean_full[None, :]) / y_std_full[None, :]).astype(np.float32)
+
+            net_full = _build_pytorch_tabm_net(x.shape[1], y.shape[1], k_ens, hidden_dim, n_blocks).to(dev)
+            opt_full = torch.optim.AdamW(net_full.parameters(), lr=lr, weight_decay=weight_decay)
+            xt_full = torch.tensor(z_full, dtype=torch.float32, device=dev)
+            yt_full = torch.tensor(yn_full, dtype=torch.float32, device=dev)
+            bs_full = _resolve_tabm_batch_size(n_rows, dev.type, config)
+
+            refit_ok = True
+            refit_last_loss = float("nan")
+            for ep_r in range(best_epoch):
+                if max_seconds is not None and (time.monotonic() - t_start) >= max_seconds:
+                    refit_ok = False
+                    break
+                if use_cosine_lr:
+                    _set_optimizer_lr(opt_full, _cosine_lr(lr, ep_r, best_epoch))
+                net_full.train()
+                perm_f = torch.randperm(xt_full.shape[0], device=dev)
+                epoch_loss_f: Any = None
+                n_batches_f = 0
+                for s in range(0, xt_full.shape[0], bs_full):
+                    idx_f = perm_f[s : s + bs_full]
+                    pred_kf = net_full(xt_full[idx_f])
+                    tgt_kf = yt_full[idx_f].unsqueeze(1).expand_as(pred_kf)
+                    loss_f = loss_fn(pred_kf, tgt_kf)
+                    opt_full.zero_grad(set_to_none=True)
+                    loss_f.backward()
+                    torch.nn.utils.clip_grad_norm_(net_full.parameters(), 2.0)
+                    opt_full.step()
+                    loss_df = loss_f.detach()
+                    epoch_loss_f = loss_df if epoch_loss_f is None else (epoch_loss_f + loss_df)
+                    n_batches_f += 1
+                ep_loss_f = (
+                    float((epoch_loss_f / float(n_batches_f)).item())
+                    if (epoch_loss_f is not None and n_batches_f > 0)
+                    else float("nan")
+                )
+                if not math.isfinite(ep_loss_f):
+                    refit_ok = False
+                    break
+                refit_epochs_ran = ep_r + 1
+                refit_last_loss = ep_loss_f
+
+            if refit_ok and refit_epochs_ran == best_epoch:
+                for state_val in net_full.state_dict().values():
+                    arr_val = (
+                        state_val.detach().cpu().numpy()
+                        if hasattr(state_val, "detach")
+                        else np.asarray(state_val)
+                    )
+                    if not np.all(np.isfinite(arr_val)):
+                        refit_ok = False
+                        break
+
+            if refit_ok and refit_epochs_ran == best_epoch:
+                net = net_full
+                med, mean, std = med_full, mean_full, std_full
+                y_mean, y_std = y_mean_full, y_std_full
+                if math.isfinite(refit_last_loss):
+                    last_loss = refit_last_loss
+                refit_done = True
+
     net.eval()
     return {
         "kind": "pytorch_tabm", "net": net, "device": device,
@@ -2143,8 +2357,12 @@ def _fit_pytorch_tabm(
             **({"train_loss": last_loss} if math.isfinite(last_loss) else {}),
             **({"val_loss": best_val} if math.isfinite(best_val) else {}),
             "epochs_ran": float(epochs_ran),
+            **({"best_epoch": float(best_epoch)} if use_es and best_epoch > 0 else {}),
+            "refit_full": 1.0 if refit_done else 0.0,
+            "refit_epochs_ran": float(refit_epochs_ran),
             "batch_size": float(bs),
             "n_train": float(n_tr),
+            "n_train_final": float(n_rows if refit_done else n_tr),
             "n_val": float(n_val),
         },
     }
@@ -2522,34 +2740,58 @@ def _fit_tabular_estimator(
         }
 
     if model_id in ("tabm", "realmlp"):
+        pytabkit_err: str | None = None
         try:
             import pytabkit  # type: ignore[import-not-found]
 
             cls_name = "TabM_D_Regressor" if model_id == "tabm" else "RealMLP_TD_Regressor"
             reg_cls = getattr(pytabkit, cls_name)
+            x_clean, impute_med = _impute_finite_matrix(x)
+            x32 = x_clean.astype(np.float32)
+            req_dev = str(clean_cfg.get("device") or device).strip().lower()
+            dev_candidates = ["cpu"] if req_dev == "mps" else ([req_dev, "cpu"] if req_dev != "cpu" else ["cpu"])
             models = []
-            x32 = x.astype(np.float32)
+            used_dev = dev_candidates[0]
             for col in range(y.shape[1]):
                 kcols = kept_cols_per_target[col] if kept_cols_per_target is not None else None
                 if kcols is not None and not kcols:
                     models.append(_ConstantTabularPredictor(float(np.mean(y[:, col]))))
                     continue
                 x32_col = x32[:, kcols] if kcols is not None else x32
-                kw = _filter_init_kwargs(
-                    reg_cls, {"device": device, "verbosity": 0, "random_state": seed + col, **clean_cfg}
-                )
-                reg = reg_cls(**kw)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    reg.fit(x32_col, y[:, col].astype(np.float32))
+                y32_col = y[:, col].astype(np.float32)
+                reg = None
+                last_exc: Exception | None = None
+                for cand_dev in dev_candidates:
+                    kw = _prepare_pytabkit_kwargs(
+                        model_id, reg_cls, clean_cfg, device=cand_dev, seed=seed + col
+                    )
+                    try:
+                        cand_reg = reg_cls(**kw)
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            cand_reg.fit(x32_col, y32_col)
+                        reg = cand_reg
+                        used_dev = cand_dev
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        _clear_accelerator_cache()
+                        continue
+                if reg is None:
+                    if last_exc is not None:
+                        raise last_exc
+                    raise RuntimeError(f"pytabkit {cls_name} failed on {dev_candidates}")
                 models.append(reg)
             return {
                 "kind": "sk_multi", "models": models, "was_1d": was_1d,
+                "impute_med": impute_med,
                 **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
-                "dtype": "float32", "backend": f"pytabkit_{model_id}:{device}",
+                "dtype": "float32", "backend": f"pytabkit_{model_id}:{used_dev}",
             }
-        except Exception:
-            fb_cfg = clean_cfg if model_id == "tabm" else {"k_ensemble": 1, **clean_cfg}
+        except Exception as exc:
+            pytabkit_err = f"{type(exc).__name__}: {exc}"[:300]
+            fb_defaults = _TABM_STANDALONE_DEFAULTS if model_id == "tabm" else _REALMLP_STANDALONE_DEFAULTS
+            fb_cfg = {**fb_defaults, **clean_cfg}
             if kept_cols_per_target is not None and any(len(kc) != x.shape[1] for kc in kept_cols_per_target):
                 models_pt: list[Any] = []
                 for col in range(y.shape[1]):
@@ -2567,9 +2809,11 @@ def _fit_tabular_estimator(
                     "was_1d": was_1d,
                     "kept_cols": kept_cols_per_target,
                     "backend": f"pytorch_{model_id}:{device}",
+                    "metrics": {"pytabkit_fallback_reason": pytabkit_err},
                 }
             entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=fb_cfg)
             entry["backend"] = f"pytorch_{model_id}:{device}"
+            entry.setdefault("metrics", {})["pytabkit_fallback_reason"] = pytabkit_err
             return entry
 
     raise ValueError(f"unsupported tabular model_id {model_id!r}")
@@ -2583,7 +2827,8 @@ def _predict_tabular_entry(entry: Mapping[str, Any], x_test: np.ndarray) -> np.n
     if kind == "builtin_ridge_mlp":
         return entry["model"].predict(x)
     if kind in ("sk_multi", "lightgbm", "xgboost", "catboost"):
-        x_in = x.astype(np.float32) if entry.get("dtype") == "float32" else x
+        x_base = _impute_finite_matrix(x, entry["impute_med"])[0] if entry.get("impute_med") is not None else x
+        x_in = x_base.astype(np.float32) if entry.get("dtype") == "float32" else x_base
         kept_cols = entry.get("kept_cols")
         preds: list[np.ndarray] = []
         for idx, m in enumerate(entry["models"]):
@@ -4283,7 +4528,8 @@ def _save_standalone_artifact(
                 for col in range(y_prep.shape[1])
             ]
         clean_pt_cfg = {k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices")}
-        pt_cfg = {"k_ensemble": 1, **clean_pt_cfg} if trainer == "realmlp" else dict(clean_pt_cfg)
+        pt_defaults = _REALMLP_STANDALONE_DEFAULTS if trainer == "realmlp" else _TABM_STANDALONE_DEFAULTS
+        pt_cfg = {**pt_defaults, **clean_pt_cfg}
 
         if kept_cols_tab is not None and any(len(kc) != x_prep.shape[1] for kc in kept_cols_tab):
             if all(not kc for kc in kept_cols_tab):
@@ -5031,6 +5277,92 @@ def _load_artifact_model_cached(
     return loaded
 
 
+_BUILTIN_TABULAR_ARTIFACT_KINDS = frozenset({
+    "constant_tabular",
+    "builtin_ridge_mlp",
+    "builtin_ridge_mlp_multi",
+    "pytorch_tabm",
+    "pytorch_tabm_multi",
+    "lgb",
+    "ubj",
+    "cbm",
+})
+
+
+def _should_featurize_tabular_artifact(
+    arrays: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    spec: Mapping[str, Any] | None,
+    history_columns: Sequence[str] | None,
+) -> tuple[bool, np.ndarray | None]:
+    """Decide whether a built-in tabular artifact call supplies raw history rather than pre-featurized ``X_test``."""
+
+    if "X_test" in arrays:
+        return False, None
+    fschema = manifest.get("feature_schema")
+    if not isinstance(fschema, Mapping) or not _tabular_features.has_tabular_feature_schema(fschema):
+        return False, None
+    for key in ("history_tail", "history", "values"):
+        if key in arrays:
+            return True, arrays[key]
+    if "payload" in arrays:
+        arr = np.asarray(arrays["payload"])
+        if arr.ndim == 3 or bool(history_columns):
+            return True, arr
+        if isinstance(spec, Mapping) and bool(spec.get("targets")):
+            exp_dim = fschema.get("feature_dim")
+            spec_cols = [
+                (c["name"] if isinstance(c, Mapping) and c.get("name") else str(c))
+                for c in (spec.get("columns") or ())
+            ]
+            spec_targets = list(spec.get("targets") or ())
+            looks_prefeaturized = (
+                arr.ndim == 2
+                and isinstance(exp_dim, int)
+                and exp_dim > 0
+                and arr.shape[1] == exp_dim
+                and len(spec_cols) != exp_dim
+                and len(spec_targets) != exp_dim
+            )
+            if not looks_prefeaturized:
+                return True, arr
+    return False, None
+
+
+def _run_builtin_tabular_prediction(loaded: Mapping[str, Any], x_in: np.ndarray) -> np.ndarray:
+    kind = loaded["kind"]
+    if kind == "constant_tabular":
+        x_2d = _as_2d_predict_x(x_in)
+        n_rows = x_2d.shape[0]
+        vals = loaded["constant_values"]
+        return (
+            np.full((n_rows,), float(vals[0]), dtype=np.float64)
+            if loaded.get("was_1d", True)
+            else np.broadcast_to(vals[None, :], (n_rows, vals.size)).copy()
+        )
+    if kind in ("builtin_ridge_mlp_multi", "pytorch_tabm_multi"):
+        return _predict_tabular_entry(loaded["entry"], x_in)
+    if kind == "builtin_ridge_mlp":
+        x_use = x_in
+        kept_cols = loaded.get("kept_cols")
+        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
+            x_use = _as_2d_predict_x(x_use)[:, kept_cols[0]]
+        return np.asarray(loaded["model"].predict(x_use), dtype=np.float64)
+    if kind == "pytorch_tabm":
+        x_use = x_in
+        kept_cols = loaded.get("kept_cols")
+        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
+            x_use = _as_2d_predict_x(x_use)[:, kept_cols[0]]
+        return np.asarray(_predict_tabular_entry(loaded["entry"], x_use), dtype=np.float64)
+    if kind in ("lgb", "ubj", "cbm"):
+        x_2d = _as_2d_predict_x(x_in)
+        kept_cols = loaded.get("kept_cols")
+        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
+            x_2d = x_2d[:, kept_cols[0]]
+        return np.asarray(loaded["model"].predict(x_2d), dtype=np.float64)
+    raise ValueError(f"unsupported tabular artifact kind {kind!r}")
+
+
 def _predict_from_artifact(
     weights_path: Path,
     manifest: Mapping[str, Any],
@@ -5038,6 +5370,7 @@ def _predict_from_artifact(
     *,
     device: str,
     spec: Mapping[str, Any] | None = None,
+    history_columns: Sequence[str] | None = None,
     future_columns: Sequence[str] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     loaded = _load_artifact_model_cached(weights_path, manifest, device)
@@ -5056,30 +5389,61 @@ def _predict_from_artifact(
             return arrays["history"]
         return arrays.get("payload", next(iter(arrays.values())))
 
-    if kind == "constant_tabular":
-        x_in = _as_2d_predict_x(
-            arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        )
-        n_rows = x_in.shape[0]
-        vals = loaded["constant_values"]
-        pred = (
-            np.full((n_rows,), float(vals[0]), dtype=np.float64)
-            if loaded.get("was_1d", True)
-            else np.broadcast_to(vals[None, :], (n_rows, vals.size)).copy()
-        )
-        return {"predictions": pred}, {"output_kind": "array"}
-
-    if kind == "builtin_ridge_mlp_multi":
+    if kind in _BUILTIN_TABULAR_ARTIFACT_KINDS:
+        do_featurize, raw_hist = _should_featurize_tabular_artifact(arrays, manifest, spec, history_columns)
+        if do_featurize and raw_hist is not None:
+            fschema = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+            x_feat, row_meta, meta_info = _tabular_features.featurize_tabular_inference(
+                raw_hist,
+                future=fut_arr,
+                spec=spec,
+                feature_schema=fschema,
+                history_columns=history_columns,
+                future_columns=eff_fut_cols,
+                segment_id=arrays.get("segment_id"),
+            )
+            raw_pred = (
+                _run_builtin_tabular_prediction(loaded, x_feat)
+                if x_feat.shape[0] > 0
+                else np.zeros(0, dtype=np.float64)
+            )
+            n_origins = int(meta_info["n_origins"])
+            out_targets = list(meta_info["targets"])
+            out_horizons = list(meta_info["horizons"])
+            if n_origins == 1:
+                fc_mat = _tabular_features.reconstruct_tabular_forecast_array(
+                    raw_pred,
+                    row_meta,
+                    out_targets,
+                    out_horizons,
+                    n_origins=1,
+                    spec=spec,
+                    apply_postprocess=True,
+                    layout="targets_first",
+                )
+                return {"forecasts": fc_mat}, {
+                    "output_kind": "forecasts",
+                    "targets": out_targets,
+                    "horizons": out_horizons,
+                }
+            pred_3d = _tabular_features.reconstruct_tabular_forecast_array(
+                raw_pred,
+                row_meta,
+                out_targets,
+                out_horizons,
+                n_origins=n_origins,
+                spec=spec,
+                apply_postprocess=True,
+                layout="batch_horizons_targets",
+            )
+            return {"predictions": pred_3d}, {
+                "output_kind": "array",
+                "targets": out_targets,
+                "horizons": out_horizons,
+                "layout": "batch_horizons_targets",
+            }
         x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        return {"predictions": _predict_tabular_entry(loaded["entry"], x_in)}, {"output_kind": "array"}
-
-    if kind == "builtin_ridge_mlp":
-        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        kept_cols = loaded.get("kept_cols")
-        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
-            x_in = _as_2d_predict_x(x_in)[:, kept_cols[0]]
-        pred = loaded["model"].predict(x_in)
-        return {"predictions": pred}, {"output_kind": "array"}
+        return {"predictions": _run_builtin_tabular_prediction(loaded, x_in)}, {"output_kind": "array"}
 
     if kind == "builtin_seq_partitioned":
         hist = _pick_seq_history()
@@ -5115,17 +5479,6 @@ def _predict_from_artifact(
         return {"forecasts": fc}, {
             "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
         }
-
-    if kind == "pytorch_tabm":
-        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        kept_cols = loaded.get("kept_cols")
-        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
-            x_in = _as_2d_predict_x(x_in)[:, kept_cols[0]]
-        return {"predictions": _predict_tabular_entry(loaded["entry"], x_in)}, {"output_kind": "array"}
-
-    if kind == "pytorch_tabm_multi":
-        x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        return {"predictions": _predict_tabular_entry(loaded["entry"], x_in)}, {"output_kind": "array"}
 
     if kind == "torch_seq_partitioned":
         hist = _pick_seq_history()
@@ -5213,16 +5566,6 @@ def _predict_from_artifact(
             pred = pred.reshape(1) if (pred.ndim == 2 and pred.shape[1] == 1) else pred[0]
         return {"predictions": pred}, {"output_kind": "array"}
 
-    if kind in ("lgb", "ubj", "cbm"):
-        x_in = _as_2d_predict_x(
-            arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        )
-        kept_cols = loaded.get("kept_cols")
-        if kept_cols and isinstance(kept_cols, list) and kept_cols[0]:
-            x_in = x_in[:, kept_cols[0]]
-        pred = np.asarray(loaded["model"].predict(x_in), dtype=np.float64)
-        return {"predictions": pred}, {"output_kind": "array"}
-
     raise ValueError(f"unsupported cached artifact kind {kind!r}")
 
 
@@ -5282,8 +5625,8 @@ def _run_smoke_probe(model_id: str, requested_device: str) -> dict[str, Any]:
                 "lightgbm": {"n_estimators": 10},
                 "xgboost": {"n_estimators": 10},
                 "catboost": {"iterations": 10},
-                "tabm": {"epochs": 5, "n_epochs": 5},
-                "realmlp": {"epochs": 5, "n_epochs": 5},
+                "tabm": {"n_epochs": 5},
+                "realmlp": {"n_epochs": 5},
                 "tabicl_v2": {},
                 "tabpfn_v2": {},
                 "tabpfn_25": {},
@@ -5479,7 +5822,9 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         arrays = _load_npz(msg["req_ipc"])
         out_arrays, meta = _predict_from_artifact(
             Path(msg["weights_path"]), msg.get("manifest") or {}, arrays,
-            device=req_dev, spec=msg.get("spec"), future_columns=msg.get("future_columns"),
+            device=req_dev, spec=msg.get("spec"),
+            history_columns=msg.get("history_columns"),
+            future_columns=msg.get("future_columns"),
         )
         _save_npz(msg["resp_ipc"], out_arrays)
         return meta

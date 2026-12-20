@@ -46,6 +46,7 @@ from ...data.spec import canonical_role
 from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
+from . import tabular_features as _tabular_features
 from .artifacts import (
     ALLOWED_WEIGHT_SUFFIXES,
     FORBIDDEN_WEIGHT_SUFFIXES,
@@ -4477,6 +4478,11 @@ class ModelBroker:
         align_targets = manifest_targets or spec_targets_raw
         eff_fut_cols = [str(c) for c in (future_columns or ())]
         aligned_hist_cols: list[str] = []
+        is_tabular_featurized = (
+            not is_sandbox_py
+            and not manifest_kind.startswith("sequence")
+            and _tabular_features.has_tabular_feature_schema(manifest_fschema)
+        )
 
         if isinstance(payload, Mapping):
             in_arrays = {}
@@ -4489,7 +4495,28 @@ class ModelBroker:
                     in_arrays[sk] = _coerce_artifact_array(sk, v, preserve_int=is_sandbox_py)
         else:
             arr = np.asarray(payload, dtype=np.float64)
-            key = "history_tail" if manifest_kind.startswith("sequence") else "X_test"
+            if manifest_kind.startswith("sequence"):
+                key = "history_tail"
+            elif is_tabular_featurized:
+                spec_col_names_raw = _extract_spec_column_names(spec)
+                exp_fdim = manifest_fschema.get("feature_dim")
+                looks_prefeaturized = (
+                    not columns
+                    and arr.ndim == 2
+                    and isinstance(exp_fdim, int)
+                    and exp_fdim > 0
+                    and arr.shape[1] == exp_fdim
+                    and len(spec_col_names_raw) != exp_fdim
+                    and len(spec_targets_raw) != exp_fdim
+                )
+                is_raw_history = not looks_prefeaturized and (
+                    bool(columns)
+                    or arr.ndim == 3
+                    or (isinstance(spec, Mapping) and bool(spec.get("targets")))
+                )
+                key = "history_tail" if is_raw_history else "X_test"
+            else:
+                key = "X_test"
             in_arrays = {key: arr}
 
         if is_sandbox_py:
@@ -4519,6 +4546,11 @@ class ModelBroker:
             elif columns and "payload" in in_arrays and "history_tail" not in in_arrays and "values" not in in_arrays:
                 in_arrays["history_tail"] = in_arrays["payload"]
                 in_arrays["values"] = in_arrays["payload"]
+        elif is_tabular_featurized:
+            # Built-in tabular artifacts look up columns by exact name in tabular_features;
+            # preserve caller column ordering (also supporting 3D batched histories & 'values').
+            if columns:
+                aligned_hist_cols = [str(c) for c in columns]
         elif columns and align_targets:
             align_spec = {"targets": align_targets}
             align_keys: list[str] = [k for k in ("history_tail", "history") if k in in_arrays]
@@ -4637,6 +4669,7 @@ class ModelBroker:
                 "weights_path": weights_path,
                 "manifest": jsonable(manifest),
                 "spec": jsonable(dict(spec)) if spec else None,
+                **({"history_columns": aligned_hist_cols} if aligned_hist_cols else {}),
                 **({"future_columns": eff_fut_cols} if eff_fut_cols else {}),
             },
             in_arrays,
