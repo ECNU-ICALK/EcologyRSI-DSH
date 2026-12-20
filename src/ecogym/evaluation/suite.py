@@ -695,22 +695,46 @@ def aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> 
             if fv > 0.0:
                 per_task_rate[str(tid)] = round(fv, 6)
         raw_by_check = dsum.get("by_check")
-        if isinstance(raw_by_check, Mapping):
-            for chk_name, chk_body in raw_by_check.items():
+        check_sources: list[Mapping[str, Any]] = []
+        if isinstance(raw_by_check, Mapping) and raw_by_check:
+            check_sources.append(raw_by_check)
+        else:
+            by_diag = dsum.get("by_diagnostic")
+            if isinstance(by_diag, Mapping):
+                for diag_body in by_diag.values():
+                    if isinstance(diag_body, Mapping) and isinstance(diag_body.get("by_check"), Mapping):
+                        check_sources.append(diag_body["by_check"])
+        for src in check_sources:
+            for chk_name, chk_body in src.items():
                 if not isinstance(chk_body, Mapping):
                     continue
+                c_viol = chk_body.get("violations")
+                c_tot = chk_body.get("total")
+                iv = (
+                    int(c_viol)
+                    if isinstance(c_viol, (int, float))
+                    and not isinstance(c_viol, bool)
+                    and math.isfinite(float(c_viol))
+                    else 0
+                )
+                it = (
+                    int(c_tot)
+                    if isinstance(c_tot, (int, float))
+                    and not isinstance(c_tot, bool)
+                    and math.isfinite(float(c_tot))
+                    else 0
+                )
                 c_rate = chk_body.get("violation_rate")
-                if not (
+                if (
                     isinstance(c_rate, (int, float))
                     and not isinstance(c_rate, bool)
                     and math.isfinite(float(c_rate))
                 ):
+                    f_rate = float(c_rate)
+                elif it > 0:
+                    f_rate = float(iv) / float(it)
+                else:
                     continue
-                f_rate = float(c_rate)
-                c_viol = chk_body.get("violations")
-                c_tot = chk_body.get("total")
-                iv = int(c_viol) if isinstance(c_viol, (int, float)) and not isinstance(c_viol, bool) else 0
-                it = int(c_tot) if isinstance(c_tot, (int, float)) and not isinstance(c_tot, bool) else 0
                 c_tasks = [str(t) for t in (chk_body.get("tasks") or ()) if t]
                 if (iv > 0 or f_rate > 0.0) and str(tid) not in c_tasks:
                     c_tasks.append(str(tid))

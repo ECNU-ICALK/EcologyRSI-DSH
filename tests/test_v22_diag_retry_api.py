@@ -32,7 +32,12 @@ from ecogym.evaluation.suite import (
     extract_diagnostic_violation_rate,
     summarize_diagnostics,
 )
-from ecogym.evolution.evolver import EvolverSettings
+from ecogym.evolution.evolver import (
+    EvolverSettings,
+    _aggregate_diagnostic_summaries,
+    _format_diagnostic_by_check,
+    evaluate_program_diagnostics,
+)
 from ecogym.evolution.fold import fold, round_discovery
 from ecogym.evolution.loop import (
     Evolution,
@@ -391,6 +396,79 @@ class TestDiagnosticSubCheckBreakdown(unittest.TestCase):
         self.assertEqual(summary["by_check"]["pre_clip_bounds"]["total"], 10)
         self.assertEqual(summary["by_check"]["pre_clip_bounds"]["violation_rate"], 0.0)
         self.assertEqual(summary["by_check"]["pre_clip_bounds"]["tasks"], [])
+
+    def test_cross_branch_suite_and_evolver_diagnostic_pipeline(self) -> None:
+        """Cross-branch integration: evaluate_program_diagnostics -> aggregate -> _format_diagnostic_by_check."""
+
+        n = 10
+        origins = _FakeOrigins(
+            {
+                "log_sp1": np.zeros(n, dtype=np.float64),
+                "inoc_sp1_frac": np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], dtype=np.float64),
+            }
+        )
+        cell = Cell(target="log_sp1", horizon=1)
+        stage = StageData(
+            name="model_selection",
+            origins=origins,  # type: ignore[arg-type]
+            cells=(cell,),
+            observed=np.zeros((1, n)),
+            baseline=np.zeros((1, n)),
+            blocks=np.zeros(n, dtype=int),
+            scales=np.ones(1),
+            weights=np.ones(1),
+        )
+        raw_pred = np.array([[0.25, 0.15, 0.0, 0.0, 2.0, 2.5, 3.0, 3.1, 2.8, 2.9]])
+        ev = Evaluation(
+            genome=SimpleNamespace(name="cand"),  # type: ignore[arg-type]
+            stage=stage,
+            predicted=np.clip(raw_pred, 0.0, 8.0),
+            clipped=np.zeros(1, dtype=int),
+            raw_predicted=raw_pred,
+        )
+        diag_cfg = [{"id": ECOLOGY_DIAGNOSTIC.id, "lo": 0.0, "hi": 8.0, "zero_tol": 1e-6}]
+        fake_bench = SimpleNamespace(
+            task=SimpleNamespace(id="microcosm.b1.control@2", diagnostics=diag_cfg),
+            evaluate_diagnostics=lambda evaluation: evaluate_diagnostics(evaluation, diag_cfg),
+        )
+        dsum = evaluate_program_diagnostics(fake_bench, ev)  # type: ignore[arg-type]
+        assert dsum is not None
+        self.assertEqual(dsum["diagnostic_status"], "ok")
+        self.assertEqual(dsum["by_check"]["pre_clip_zero_inoculation"]["tasks"], ["microcosm.b1.control@2"])
+
+        # Nested-only by_diagnostic fallback & mixed counted + countless check aggregation stay 100% aligned.
+        by_task = {
+            "microcosm.b1.control@2": dsum,
+            "nested_only_task": {
+                "count": 1,
+                "passed": False,
+                "violation_rate": 0.15,
+                "by_diagnostic": {
+                    "custom@1": {
+                        "passed": False,
+                        "violation_rate": 0.15,
+                        "by_check": {
+                            "pre_clip_bounds": {"violations": 0, "total": 0, "violation_rate": 0.15, "tasks": []},
+                        },
+                    }
+                },
+            },
+        }
+        agg_suite = aggregate_diagnostic_summaries(by_task)
+        agg_evolver = _aggregate_diagnostic_summaries(by_task)
+        self.assertEqual(agg_evolver, agg_suite)
+        assert agg_evolver is not None
+        self.assertAlmostEqual(agg_evolver["by_check"]["pre_clip_zero_inoculation"]["violation_rate"], 0.5, places=6)
+        # Countless positive violation_rate (0.15) must NOT be zeroed out by counted 0/10 on another task.
+        self.assertAlmostEqual(agg_evolver["by_check"]["pre_clip_bounds"]["violation_rate"], 0.15, places=6)
+        self.assertEqual(agg_evolver["by_check"]["pre_clip_bounds"]["tasks"], ["nested_only_task"])
+
+        clause, hint, tag = _format_diagnostic_by_check(agg_evolver)
+        self.assertIn("pre_clip_zero_inoculation=50.0%", clause)
+        self.assertIn("pre_clip_bounds=15.0%", clause)
+        self.assertIn("NaN", hint)
+        self.assertIn("spec['bounds']", hint)
+        self.assertEqual(tag, ", pre_clip_zero_inoculation=50.0%")
 
 
 class TestTimedOutEmptyRetryDiscoveryInheritance(unittest.TestCase):

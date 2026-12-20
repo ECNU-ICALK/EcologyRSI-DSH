@@ -138,6 +138,7 @@ from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
     PLATEAU_TASK_TOLERANCE,
     adjusted_confidence,
+    aggregate_diagnostic_summaries,
     evaluate_probe_gate,
     report_horizon_scores,
     signed_rank_critical,
@@ -3484,90 +3485,7 @@ def _resolve_probe_gate_incumbent(
 
 
 def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
-    if not by_task:
-        return None
-    rates: list[float] = []
-    per_task_rate: dict[str, float] = {}
-    all_passed = True
-    check_acc: dict[str, dict[str, Any]] = {}
-    for tid, dsum in sorted(by_task.items()):
-        if not isinstance(dsum, Mapping):
-            continue
-        if dsum.get("passed") is False:
-            all_passed = False
-        vr = dsum.get("violation_rate")
-        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
-            fv = float(vr)
-            rates.append(fv)
-            if fv > 0.0:
-                per_task_rate[tid] = round(fv, 6)
-        raw_by_check = dsum.get("by_check")
-        check_sources: list[Mapping[str, Any]] = []
-        if isinstance(raw_by_check, Mapping) and raw_by_check:
-            check_sources.append(raw_by_check)
-        else:
-            by_diag = dsum.get("by_diagnostic")
-            if isinstance(by_diag, Mapping):
-                for diag_body in by_diag.values():
-                    if isinstance(diag_body, Mapping) and isinstance(diag_body.get("by_check"), Mapping):
-                        check_sources.append(diag_body["by_check"])
-        for src in check_sources:
-            for chk_name, chk_val in src.items():
-                if not isinstance(chk_val, Mapping):
-                    continue
-                cname = str(chk_name)
-                acc = check_acc.setdefault(
-                    cname,
-                    {"violations": 0, "total": 0, "max_rate": 0.0, "tasks": set()},
-                )
-                c_viol = int(chk_val.get("violations") or 0)
-                c_tot = int(chk_val.get("total") or 0)
-                c_rate_raw = chk_val.get("violation_rate")
-                c_rate = (
-                    float(c_rate_raw)
-                    if isinstance(c_rate_raw, (int, float))
-                    and not isinstance(c_rate_raw, bool)
-                    and math.isfinite(float(c_rate_raw))
-                    else (float(c_viol) / float(c_tot) if c_tot > 0 else 0.0)
-                )
-                acc["violations"] += c_viol
-                acc["total"] += c_tot
-                if c_rate > acc["max_rate"]:
-                    acc["max_rate"] = c_rate
-                raw_tasks = chk_val.get("tasks")
-                if isinstance(raw_tasks, (list, tuple, set)):
-                    for t_item in raw_tasks:
-                        if t_item:
-                            acc["tasks"].add(str(t_item))
-                if c_viol > 0 or c_rate > 0.0:
-                    acc["tasks"].add(str(tid))
-
-    merged_by_check: dict[str, dict[str, Any]] = {}
-    if check_acc:
-        built_items: list[tuple[str, dict[str, Any]]] = []
-        for cname, acc in check_acc.items():
-            tot = int(acc["total"])
-            viol = int(acc["violations"])
-            rate_v = (float(viol) / float(tot)) if tot > 0 else float(acc["max_rate"])
-            built_items.append((
-                cname,
-                {
-                    "violations": viol,
-                    "total": tot,
-                    "violation_rate": round(rate_v, 6),
-                    "tasks": sorted(acc["tasks"]),
-                },
-            ))
-        built_items.sort(key=lambda kv: (-float(kv[1]["violation_rate"]), -int(kv[1]["violations"]), kv[0]))
-        merged_by_check = dict(built_items)
-
-    return {
-        "tasks": len(by_task),
-        "passed": all_passed,
-        "max_violation_rate": round(max(rates), 6) if rates else None,
-        **({"nonzero_tasks": per_task_rate} if per_task_rate else {}),
-        **({"by_check": merged_by_check} if merged_by_check else {}),
-    }
+    return aggregate_diagnostic_summaries(by_task)
 
 
 def _format_diagnostic_by_check(
