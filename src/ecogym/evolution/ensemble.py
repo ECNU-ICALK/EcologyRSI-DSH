@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -271,6 +271,8 @@ def version_diversity(
     failures: list[str] | None = None,
     cache: dict[str, Evaluation | None] | None = None,
     incumbent_score: float | None = None,
+    ancestor_digests: Collection[str] | None = None,
+    tried_pairs: Collection[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Cross-version error correlation and equal-weight blend diagnostics across episodes AND fast-track runs.
 
@@ -291,6 +293,19 @@ def version_diversity(
     inc_digest = str(incumbent or view.get("incumbent") or "")
     seed_digest = str((view.get("seed") or {}).get("digest") or "")
     ancestor_incumbents: set[str] = {d for d in (inc_digest, seed_digest) if d}
+    past_incumbents: set[str] = {d for d in (seed_digest,) if d}
+    for ad in view.get("adoptions") or ():
+        if isinstance(ad, Mapping) and ad.get("digest"):
+            past_incumbents.add(str(ad["digest"]))
+    for anc in ancestor_digests or ():
+        if anc and str(anc).strip():
+            past_incumbents.add(str(anc).strip())
+    tried_set: set[frozenset[str]] = set()
+    for pair in tried_pairs or ():
+        if isinstance(pair, (tuple, list)) and len(pair) == 2:
+            px, py = str(pair[0] or "").strip(), str(pair[1] or "").strip()
+            if px and py and px != py:
+                tried_set.add(frozenset((px, py)))
     wanted: set[str] | None = None
     if digests is not None:
         wanted = {str(d) for d in digests.values() if d}
@@ -339,6 +354,11 @@ def version_diversity(
                         r_adopted.add(c_dig)
         if not r_inc and len(cand_parents) == 1:
             r_inc = next(iter(cand_parents))
+        if r_inc:
+            past_incumbents.add(r_inc)
+        if round_.get("incumbent_after"):
+            past_incumbents.add(str(round_["incumbent_after"]))
+        past_incumbents |= r_adopted
         for st in round_.get("relay_stages") or ():
             for cand in st.get("candidates") or ():
                 if isinstance(cand, Mapping) and not cand.get("carried_leader"):
@@ -442,6 +462,15 @@ def version_diversity(
             continue
         rep_evals.setdefault(h_dig, {})[task_id] = evs[0] if len(evs) == 1 else average(evs, label=h_dig[:12])
 
+    agent_rep_evals: dict[str, dict[str, Evaluation]] = {}
+    for (h_dig, task_id), (_gen, entries) in agent_by_ht_gen.items():
+        evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
+        if not evs:
+            continue
+        agent_rep_evals.setdefault(h_dig, {})[task_id] = (
+            evs[0] if len(evs) == 1 else average(evs, label=f"{h_dig[:12]}:ep")
+        )
+
     tpl_rep_evals: dict[str, dict[str, Evaluation]] = {}
     for (h_dig, task_id), (_gen, entries) in tpl_by_ht_gen.items():
         evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
@@ -483,10 +512,14 @@ def version_diversity(
             if corr is not None and math.isfinite(corr):
                 err_corr_vs_inc[h_dig] = round(corr, 4)
 
-    # Pairwise error correlation & equal-weight 50/50 blend score across bounded non-seed versions
+    # Pairwise error correlation & equal-weight 50/50 blend score across bounded non-superseded versions.
+    # Exclude seed and every superseded prior incumbent (all past incumbents except current inc_digest)
+    # so stale ancestor pairings never crowd out current-generation crossover candidates, while keeping
+    # err_corr_vs_incumbent intact for diversity/collapse tracking.
+    superseded_ancestors: set[str] = {d for d in past_incumbents if d and d != inc_digest}
     all_version_ids = sorted(
         d for d in (set(rep_evals) | set(tpl_rep_evals))
-        if not (seed_digest and d == seed_digest and d != inc_digest)
+        if d not in superseded_ancestors
     )
     if len(all_version_ids) <= MAX_PAIRWISE_VERSIONS:
         version_ids = all_version_ids
@@ -565,14 +598,28 @@ def version_diversity(
             "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
         }
 
+    eff_inc_score: float | None = None
+    if incumbent_score is not None and math.isfinite(incumbent_score):
+        eff_inc_score = float(incumbent_score)
+    else:
+        ref_inc_map = inc_tpl_map if (inc_tpl_map and len(inc_tpl_map) >= len(inc_map)) else inc_map
+        inc_vals = [s for ev in ref_inc_map.values() if math.isfinite(s := ev.score())]
+        if inc_vals:
+            eff_inc_score = float(sum(inc_vals) / len(inc_vals))
+
     pairwise: list[dict[str, Any]] = []
     template_direct_pairwise: list[dict[str, Any]] = []
     disqualified_pairwise: list[dict[str, Any]] = []
     for i in range(len(version_ids)):
         for j in range(i + 1, len(version_ids)):
             da, db = version_ids[i], version_ids[j]
+            if frozenset((da, db)) in tried_set:
+                continue
+            # Always keep each pair on a consistent evaluation basis: pure template-direct x template-direct
+            # or pure agent-episode x agent-episode, never mixing fixed template replay of A with multi-agent
+            # rewritten episodes of B when one version is missing a template prediction on a task.
             tpl_stats = _pair_blend_stats(tpl_rep_evals.get(da, {}), tpl_rep_evals.get(db, {}))
-            ep_stats = _pair_blend_stats(rep_evals.get(da, {}), rep_evals.get(db, {}))
+            ep_stats = _pair_blend_stats(agent_rep_evals.get(da, {}), agent_rep_evals.get(db, {}))
             if tpl_stats is None and ep_stats is None:
                 continue
             use_tpl_pair = tpl_stats is not None and (
@@ -598,6 +645,8 @@ def version_diversity(
                 }
                 if tpl_stats is not None:
                     row["template_blend"] = tpl_stats
+            if eff_inc_score is not None:
+                row["excess_over_incumbent"] = round(float(row["blend_score"]) - eff_inc_score, 4)
             crashed_pair = [d for d in (da, db) if d in tpl_crashed and d != inc_digest]
             if crashed_pair:
                 disqualified_pairwise.append({
@@ -609,35 +658,33 @@ def version_diversity(
             pairwise.append(row)
             if use_tpl_pair:
                 assert tpl_stats is not None
-                template_direct_pairwise.append({
+                tpl_row = {
                     "a_digest": da,
                     "b_digest": db,
                     **tpl_stats,
                     "eval_basis": "template_direct",
-                })
-
-    eff_inc_score: float | None = None
-    if incumbent_score is not None and math.isfinite(incumbent_score):
-        eff_inc_score = float(incumbent_score)
-    else:
-        ref_inc_map = inc_tpl_map if (inc_tpl_map and len(inc_tpl_map) >= len(inc_map)) else inc_map
-        inc_vals = [s for ev in ref_inc_map.values() if math.isfinite(s := ev.score())]
-        if inc_vals:
-            eff_inc_score = float(sum(inc_vals) / len(inc_vals))
+                }
+                if eff_inc_score is not None:
+                    tpl_row["excess_over_incumbent"] = round(float(tpl_stats["blend_score"]) - eff_inc_score, 4)
+                template_direct_pairwise.append(tpl_row)
 
     def _pair_sort_key(item: Mapping[str, Any]) -> tuple[int, int, float, float, float, str, str]:
         tasks_n = int(item.get("tasks") or 0)
         blend_sc = float(item["blend_score"])
-        competitive = 1 if (eff_inc_score is None or blend_sc >= eff_inc_score - 0.015) else 0
-        return (
-            -tasks_n,
-            -competitive,
-            -(float(item["blend_gain"])),
-            -blend_sc,
-            float(item["err_corr"]) if item["err_corr"] is not None else 1.0,
-            str(item["a_digest"]),
-            str(item["b_digest"]),
-        )
+        blend_gain = float(item["blend_gain"])
+        err_c = float(item["err_corr"]) if item["err_corr"] is not None else 1.0
+        a_d = str(item["a_digest"])
+        b_d = str(item["b_digest"])
+        if eff_inc_score is None:
+            return (-tasks_n, 0, -blend_gain, -blend_sc, err_c, a_d, b_d)
+        excess = blend_sc - eff_inc_score
+        if excess > 1e-6:
+            # Tier 0: strictly beats current incumbent with positive synergy; Tier 1: beats incumbent w/o synergy.
+            # Rank primarily by excess above incumbent (genuine lift over champion), then blend_gain & diversity.
+            tier = 0 if blend_gain > 0.0 else 1
+            return (-tasks_n, tier, -excess, -blend_gain, err_c, a_d, b_d)
+        # Tier 2: sub-incumbent (<= eff_inc_score) — never outranks incumbent-beating pairs regardless of self-gain.
+        return (-tasks_n, 2, -blend_sc, -blend_gain, err_c, a_d, b_d)
 
     pairwise.sort(key=_pair_sort_key)
     template_direct_pairwise.sort(key=_pair_sort_key)

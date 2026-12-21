@@ -419,6 +419,72 @@ def _attribution_rows(attribution: dict[str, Any], round_: dict[str, Any], recor
     return lines
 
 
+def _note_dedup_key(note: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Stable deduplication key for evolver notes across bootstrap steps and rounds."""
+
+    return (
+        str(note.get("at") or "").strip(),
+        str(note.get("kind") or "").strip(),
+        str(note.get("text") or "").strip(),
+    )
+
+
+def _collect_unmerged_bootstrap_notes(view: Mapping[str, Any]) -> list[tuple[int, Mapping[str, Any]]]:
+    """Collect deduplicated bootstrap-step evolver notes not already copied into any Gen >= 1 round."""
+
+    seen_exact: set[tuple[str, str, str]] = set()
+    seen_content: set[tuple[str, str]] = set()
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping) or int(round_.get("generation") or 0) <= 0:
+            continue
+        for note in round_.get("notes") or ():
+            if not isinstance(note, Mapping):
+                continue
+            exact_k = _note_dedup_key(note)
+            if exact_k[2]:
+                seen_exact.add(exact_k)
+                seen_content.add((exact_k[1], exact_k[2]))
+    collected: list[tuple[int, Mapping[str, Any]]] = []
+    for idx, step in enumerate(view.get("bootstrap_steps") or (), start=1):
+        if not isinstance(step, Mapping):
+            continue
+        raw_step = step.get("step")
+        step_num = int(raw_step) if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) else idx
+        for note in step.get("notes") or ():
+            if not isinstance(note, Mapping):
+                continue
+            exact_k = _note_dedup_key(note)
+            if not exact_k[2]:
+                continue
+            content_k = (exact_k[1], exact_k[2])
+            if exact_k in seen_exact or content_k in seen_content:
+                continue
+            seen_exact.add(exact_k)
+            seen_content.add(content_k)
+            collected.append((step_num, note))
+    return collected
+
+
+def _render_bootstrap_notes_lines(view: Mapping[str, Any]) -> list[str]:
+    """Render non-graduated bootstrap evolver notes once with explicit ``冷启动 Step k`` labels."""
+
+    boot_notes = _collect_unmerged_bootstrap_notes(view)
+    if not boot_notes:
+        return []
+    lines = [
+        "## 冷启动阶段评审笔记（Bootstrap，未晋级保留）",
+        "",
+        "以下笔记来自冷启动（Bootstrap）探索会话，虽未直接晋级为第 1 代起点，"
+        "但记录了已实证的领域陷阱与负结果，后续代数请直接参考以免重复试错：",
+        "",
+    ]
+    for step_num, note in boot_notes:
+        raw_text = str(note.get("text") or "")
+        kind = str(note.get("kind") or "note")
+        lines.append(f"- [冷启动 Step {step_num}] [{kind}] {_clip(raw_text, NOTE_LIMIT)}")
+    return lines
+
+
 def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Sequence[str],
              names: dict[str, str], ensembles: dict[str, dict[str, dict[str, Any]]] | None = None) -> str:
     """Scores of every version on every training task, its episodes' averaged forecasts (``ensembles``, see
@@ -693,6 +759,9 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                          f"{candidate['status']}，Δ {_signed(decision.get('delta'), 4)}，"
                          f"区间 [{_signed(low)}, {_signed(high)}]，{decision.get('reason')}。"
                          f"各任务：{per_task}{per_horizon}{per_group}")
+    boot_note_lines = _render_bootstrap_notes_lines(view)
+    if boot_note_lines:
+        lines += ["", *boot_note_lines]
     return "\n".join(lines) + "\n"
 
 
@@ -1762,6 +1831,9 @@ def archive(
              "每一代的候选、改动、结果和原因。没有被采纳的候选同样是证据：不要重复已证明无效的方向，"
              "但可以吸收其中在部分任务或格上有效的部分。", ""]
     lines += _render_archive_version_task_matrix(intel)
+    boot_note_lines = _render_bootstrap_notes_lines(view)
+    if boot_note_lines:
+        lines += [*boot_note_lines, ""]
     for round_ in view["rounds"]:
         if round_["generation"] == 0:
             continue
@@ -2848,6 +2920,27 @@ def _episode_has_skill_telemetry(record: Mapping[str, Any], transcript_text: str
     return bool(transcript_text)
 
 
+def _extract_incumbent_seed_tpl_context(
+    view: Mapping[str, Any],
+    template_scores: Mapping[tuple[str, str], float],
+) -> tuple[str, str, dict[str, float]]:
+    """Resolve current incumbent digest, seed digest, and incumbent per-task template scores from ``view``."""
+
+    inc_digest = str(view.get("incumbent") or "")
+    seed_digest = str((view.get("seed") or {}).get("digest") or "")
+    if not seed_digest:
+        for rnd in view.get("rounds") or ():
+            if isinstance(rnd, Mapping) and int(rnd.get("generation") or 0) == 0 and rnd.get("incumbent"):
+                seed_digest = str(rnd["incumbent"])
+                break
+    inc_tpl_scores: dict[str, float] = {}
+    if inc_digest:
+        for (h_dig, tid), sc in template_scores.items():
+            if h_dig == inc_digest and isinstance(sc, (int, float)) and np.isfinite(sc):
+                inc_tpl_scores[str(tid)] = float(sc)
+    return inc_digest, seed_digest, inc_tpl_scores
+
+
 def _extract_verified_inner_discoveries(
     scored_items: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     template_scores: Mapping[tuple[str, str], float],
@@ -2855,8 +2948,30 @@ def _extract_verified_inner_discoveries(
     *,
     min_hidden_lift: float = 0.02,
     max_rows: int = 8,
+    incumbent_digest: str | None = None,
+    seed_digest: str | None = None,
+    incumbent_template_scores: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect top inner-loop submissions with verified >= +0.02 hidden lift over the starting template."""
+    """Collect top inner-loop submissions with verified >= +0.02 hidden lift over the starting template.
+
+    Once the incumbent advances beyond ``seed`` (``incumbent_digest`` present and ``!= seed_digest``),
+    prioritizes discoveries that beat the current incumbent's template (Tier 0) and post-seed positive-lift
+    discoveries (Tier 1) ahead of superseded Gen-0 ``seed`` episodes (Tier 2 fallback), preventing Gen-0
+    ``tpl_score == 0.0`` lifts from permanently crowding out post-incumbent breakthroughs.
+    """
+
+    inc_dig = str(incumbent_digest or "")
+    seed_dig = str(seed_digest or "")
+    inc_active = bool(inc_dig and inc_dig != seed_dig)
+    inc_tpl_map: dict[str, float] = {}
+    if inc_active:
+        for (h_d, t_id), sc in template_scores.items():
+            if h_d == inc_dig and isinstance(sc, (int, float)) and np.isfinite(sc):
+                inc_tpl_map[str(t_id)] = float(sc)
+        if incumbent_template_scores:
+            for t_id, sc in incumbent_template_scores.items():
+                if isinstance(sc, (int, float)) and np.isfinite(sc):
+                    inc_tpl_map[str(t_id)] = float(sc)
 
     rows: list[dict[str, Any]] = []
     seen_key: set[tuple[str, str]] = set()
@@ -2901,6 +3016,16 @@ def _extract_verified_inner_discoveries(
                 ),
                 "",
             )
+        inc_tpl = inc_tpl_map.get(tid) if inc_active else None
+        lift_vs_inc = (hid_score - inc_tpl) if inc_tpl is not None else None
+        is_seed = bool(inc_active and seed_dig and h_id == seed_dig)
+        beats_inc = bool(inc_active and lift_vs_inc is not None and lift_vs_inc > 1e-9)
+        if not inc_active or beats_inc:
+            tier = 0
+        elif not is_seed:
+            tier = 1
+        else:
+            tier = 2
         ep_slug = ep_id.replace(":", "-")
         rows.append({
             "episode": ep_id,
@@ -2910,22 +3035,80 @@ def _extract_verified_inner_discoveries(
             "template_score": float(tpl_score),
             "hidden_score": hid_score,
             "hidden_lift": lift,
+            "incumbent_template_score": inc_tpl,
+            "lift_vs_incumbent": lift_vs_inc,
+            "tier": tier,
+            "_is_seed": is_seed,
             "code_dir": f"episodes/{ep_slug}/submission/",
             "best_attempt_dir": f"episodes/{ep_slug}/best_attempt/",
             "note": note,
         })
-    rows.sort(key=lambda r: (-r["hidden_lift"], r["task_id"], r["episode"]))
-    # Cap at 2 discoveries per task so one high-headroom task never crowds out other domains.
-    per_task: dict[str, int] = {}
-    selected: list[dict[str, Any]] = []
-    for r in rows:
-        cnt = per_task.get(r["task_id"], 0)
-        if cnt >= 2:
-            continue
-        per_task[r["task_id"]] = cnt + 1
-        selected.append(r)
-        if len(selected) >= max_rows:
-            break
+
+    if not inc_active:
+        rows.sort(key=lambda r: (-r["hidden_lift"], r["task_id"], r["episode"]))
+        # Cap at 2 discoveries per task so one high-headroom task never crowds out other domains.
+        per_task: dict[str, int] = {}
+        selected: list[dict[str, Any]] = []
+        for r in rows:
+            cnt = per_task.get(r["task_id"], 0)
+            if cnt >= 2:
+                continue
+            per_task[r["task_id"]] = cnt + 1
+            selected.append(r)
+            if len(selected) >= max_rows:
+                break
+    else:
+        def _active_sort_key(r: Mapping[str, Any]) -> tuple[int, float, int, float, str, str]:
+            tier_val = int(r["tier"])
+            l_inc = r.get("lift_vs_incumbent")
+            if tier_val == 0:
+                primary = -float(l_inc) if l_inc is not None else -float(r["hidden_lift"])
+                seed_pen = 1 if r.get("_is_seed") else 0
+                return (0, primary, seed_pen, -float(r["hidden_lift"]), str(r["task_id"]), str(r["episode"]))
+            if tier_val == 1:
+                primary = -float(l_inc) if l_inc is not None else 0.0
+                return (1, primary, 0, -float(r["hidden_lift"]), str(r["task_id"]), str(r["episode"]))
+            return (2, -float(r["hidden_lift"]), 1, -float(r["hidden_lift"]), str(r["task_id"]), str(r["episode"]))
+
+        rows.sort(key=_active_sort_key)
+        active_rows = [r for r in rows if int(r["tier"]) < 2]
+        fallback_rows = [r for r in rows if int(r["tier"]) >= 2]
+        per_task = {}
+        selected = []
+        picked_ids: set[str] = set()
+        # Pass 1: fair per-task cap (<= 2 per task) across Tier 0 (beats incumbent) and Tier 1 (post-seed).
+        for r in active_rows:
+            cnt = per_task.get(r["task_id"], 0)
+            if cnt >= 2:
+                continue
+            per_task[r["task_id"]] = cnt + 1
+            selected.append(r)
+            picked_ids.add(r["episode"])
+            if len(selected) >= max_rows:
+                break
+        # Pass 2: before falling back to superseded Gen-0 seed episodes, surface remaining Tier 0/1 discoveries.
+        if len(selected) < max_rows:
+            for r in active_rows:
+                if r["episode"] in picked_ids:
+                    continue
+                per_task[r["task_id"]] = per_task.get(r["task_id"], 0) + 1
+                selected.append(r)
+                picked_ids.add(r["episode"])
+                if len(selected) >= max_rows:
+                    break
+        # Pass 3: Tier 2 fallback (superseded Gen-0 seed) only when fewer than max_rows active discoveries exist.
+        if len(selected) < max_rows:
+            for r in fallback_rows:
+                cnt = per_task.get(r["task_id"], 0)
+                if cnt >= 2:
+                    continue
+                per_task[r["task_id"]] = cnt + 1
+                selected.append(r)
+                if len(selected) >= max_rows:
+                    break
+
+    for r in selected:
+        r.pop("_is_seed", None)
     return selected
 
 
@@ -3087,7 +3270,15 @@ def triage(
         if template_scores is not None
         else _template_score_map(view, records)
     )
-    top_discoveries = _extract_verified_inner_discoveries(scored_items, tpl_score_map, names)
+    inc_dig_ctx, seed_dig_ctx, inc_tpl_ctx = _extract_incumbent_seed_tpl_context(view, tpl_score_map)
+    top_discoveries = _extract_verified_inner_discoveries(
+        scored_items,
+        tpl_score_map,
+        names,
+        incumbent_digest=inc_dig_ctx or None,
+        seed_digest=seed_dig_ctx or None,
+        incumbent_template_scores=inc_tpl_ctx or None,
+    )
     high_local_attempts = [
         entry
         for entry in (innovation_entries or ())
@@ -3114,10 +3305,16 @@ def triage(
             ]
             for disc in top_discoveries:
                 note_txt = _clip(disc["note"], 120).replace("|", "/").replace("\n", " ") or "–"
+                l_inc = disc.get("lift_vs_incumbent")
+                lift_txt = (
+                    f"{disc['hidden_lift']:+.4f}（vs在任 {float(l_inc):+.4f}）"
+                    if isinstance(l_inc, (int, float)) and np.isfinite(l_inc)
+                    else f"{disc['hidden_lift']:+.4f}"
+                )
                 lines.append(
                     f"| `{disc['episode']}` | {disc['version']} | `{disc['task_id']}` | "
                     f"{_signed(disc['template_score'], 4)} | {_signed(disc['hidden_score'], 4)} | "
-                    f"{disc['hidden_lift']:+.4f} | `evidence/{disc['code_dir']}` | {note_txt} |"
+                    f"{lift_txt} | `evidence/{disc['code_dir']}` | {note_txt} |"
                 )
             lines.append("")
         if high_local_attempts:
@@ -4463,7 +4660,15 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                     and _entry_scored_usable(item, sc)
                 ):
                     pre_scored_items.append((item, rec))
-        for disc in _extract_verified_inner_discoveries(pre_scored_items, tpl_scores, names):
+        inc_dig_mat, seed_dig_mat, inc_tpl_mat = _extract_incumbent_seed_tpl_context(view, tpl_scores)
+        for disc in _extract_verified_inner_discoveries(
+            pre_scored_items,
+            tpl_scores,
+            names,
+            incumbent_digest=inc_dig_mat or None,
+            seed_digest=seed_dig_mat or None,
+            incumbent_template_scores=inc_tpl_mat or None,
+        ):
             if disc["episode"] in records:
                 materialize_set.add(disc["episode"])
         for _gap, _h, _t, ordered in contrast_pairs(view, records)[:CONTRAST_PAIRS]:

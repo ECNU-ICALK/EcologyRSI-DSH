@@ -3834,6 +3834,16 @@ def operator_schedule_section(
         and stagnant_rounds >= 1
         and (untouched_gpu or unused_acq)
     )
+    need_unused_acquired_reminder = bool(
+        eff_mode_b_training
+        and unused_acq
+        and not need_stagnation_gpu_nudge
+    )
+    need_incumbent_mode_b_reminder = bool(
+        eff_mode_b_training
+        and generation >= 3
+        and not (set(inc_fams) & _MODE_B_RUNTIME_FAMILIES)
+    )
     if (
         inc_fams
         or sat_fams
@@ -3841,6 +3851,8 @@ def operator_schedule_section(
         or mode_b_unexplored
         or need_standalone_ablation
         or need_stagnation_gpu_nudge
+        or need_unused_acquired_reminder
+        or need_incumbent_mode_b_reminder
     ):
         lines += ["", "### 模型族盘点与异构探索提示（AST 自动识别）", ""]
         lines.append(
@@ -3853,6 +3865,15 @@ def operator_schedule_section(
                 f"- **Mode B 尚未激活提醒**：本运行已开启 Mode B 模型工具，但截至目前尚未出现任何使用 "
                 f"`ecogym_models` 的候选模板；建议至少在候选 `{target_slot}` 上验证 Mode B 路线：{mode_b_slot_desc}"
             )
+        if need_incumbent_mode_b_reminder:
+            inc_mb_slot = names[-1] if len(names) >= 2 else names[0]
+            lines.append(
+                f"- **在任版本尚未集成 Mode B 模型/制品提醒（第 {generation} 代）**："
+                "当前在任模板本身仍未使用任何 Mode B 模型或独立训练制品（0 个 Mode B 模型族）；"
+                f"建议在探索槽位 `{inc_mb_slot}` 针对 `evidence/triage.md` 排名前列的瓶颈任务开展定向 Mode B "
+                "消融（如 `train_standalone_model` / `fit_sequence` / `fit_tabular` / `fit_custom_model`），"
+                "并用 `screen_templates` 与当前在任模板严格成对对比，仅在取得真实净增益时保留。"
+            )
         if need_standalone_ablation:
             ablation_slot = names[-1] if len(names) >= 2 else names[0]
             lines.append(
@@ -3863,6 +3884,14 @@ def operator_schedule_section(
                 "`eval_scope='fast'`，约 20–120s）调用 `train_standalone_model`，让真实样本外实证写入 "
                 "`evidence/model_artifacts.md`；随后在 `variants/` 中用 `screen_templates` 与无制品基线成对消融，"
                 "有稳定净增益则保留，无增益则果断移除。"
+            )
+        if need_unused_acquired_reminder:
+            acq_slot = names[-1] if len(names) >= 2 else names[0]
+            acq_desc = "、".join(f"`{r}`" for r in unused_acq)
+            lines.append(
+                f"- **已获取但尚未使用的外部资源提醒（{len(unused_acq)} 项）**：{acq_desc} 已安装/下载，"
+                f"但尚未在任何活跃候选模板中消融验证；请在探索槽位 `{acq_slot}` 中用 `screen_templates` "
+                "与无该资源基线做严格成对消融（有净增益则保留、无增益则放弃），或停止继续获取更多未使用的外部包与权重。"
             )
         if need_stagnation_gpu_nudge:
             nudge_slot = names[-1] if len(names) >= 2 else names[0]
@@ -3881,7 +3910,8 @@ def operator_schedule_section(
                 + "；".join(nudge_bits)
                 + f"。建议优先在探索槽位 `{nudge_slot}` 中落地验证上述正交路线"
                 "（`train_standalone_model` / `fit_sequence` / `fit_tabular` / `fit_custom_model`），"
-                "并用 `screen_templates` 与无制品基线成对消融，避免继续在已饱和 CPU 模型族上原地微调。"
+                "并用 `screen_templates` 与无制品基线成对消融（无增益则放弃，勿继续获取更多未使用外部资源），"
+                "避免继续在已饱和 CPU 模型族上原地微调。"
             )
         if sat_fams:
             sat_desc = "、".join(f"`{f}`（{_FAMILY_LABELS.get(f, f)}）" for f in sat_fams)
