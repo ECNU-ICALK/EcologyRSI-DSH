@@ -61,7 +61,10 @@ from ecogym.harness import seed
 from ecogym.kernel.ledger import Ledger
 from tests.ecogym.helpers import synthetic_bench
 
-_PY310_TORCH_EXE = Path("/Users/jiezhou/anaconda/envs/py310/bin/python")
+_PY310_TORCH_EXE = Path(
+    os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
+    or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
+)
 _MODELS_DIR = Path(worker_main_mod.__file__).resolve().parent
 
 
