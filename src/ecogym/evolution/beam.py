@@ -136,6 +136,44 @@ def _candidate_score(decision: Mapping[str, Any]) -> tuple[float | None, float, 
     return mean_score, win_rate, min_delta
 
 
+def _demoted_incumbent_stats(
+    decision: Mapping[str, Any],
+    *,
+    new_inc_score: float | None = None,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Derive ``(same_round_score, delta_vs_new_inc, win_rate, min_task_delta)`` for a demoted
+    incumbent directly from the same round's winning adoption ``decision``."""
+
+    tasks = [t for t in (decision.get("tasks") or ()) if isinstance(t, Mapping)]
+    task_deltas = [v for t in tasks if (v := finite_float(t.get("delta"))) is not None]
+    inc_scores = [v for t in tasks if (v := finite_float(t.get("incumbent"))) is not None]
+    win_delta = finite_float(decision.get("delta"))
+    if win_delta is not None:
+        demoted_delta: float | None = -win_delta
+    elif task_deltas:
+        demoted_delta = -(sum(task_deltas) / len(task_deltas))
+    else:
+        demoted_delta = None
+    if inc_scores:
+        demoted_score: float | None = sum(inc_scores) / len(inc_scores)
+    elif new_inc_score is not None and demoted_delta is not None:
+        demoted_score = new_inc_score + demoted_delta
+    else:
+        demoted_score = None
+    demoted_win_rate = (
+        (sum(1 for d in task_deltas if d < 0.0) / len(task_deltas))
+        if task_deltas
+        else None
+    )
+    if task_deltas:
+        demoted_min_task_delta: float | None = min(-d for d in task_deltas)
+    elif demoted_delta is not None:
+        demoted_min_task_delta = demoted_delta
+    else:
+        demoted_min_task_delta = None
+    return demoted_score, demoted_delta, demoted_win_rate, demoted_min_task_delta
+
+
 def _incumbent_score_from_episodes(
     episodes: Sequence[Mapping[str, Any]], incumbent_digest: str
 ) -> float | None:
@@ -274,11 +312,13 @@ def select_top_k_frontier(
             or (not prev_inc_digest and adopted_in_round)
         )
     )
+    adopted_decision: Mapping[str, Any] | None = None
     adopted_inc_h: dict[str, float] = {}
     if incumbent_changed:
         for cand in round_candidates:
             if str(cand.get("digest") or "") == incumbent_digest and isinstance(cand.get("decision"), Mapping):
-                adopted_inc_h = _extract_horizon_deltas(cand["decision"])
+                adopted_decision = cand["decision"]
+                adopted_inc_h = _extract_horizon_deltas(adopted_decision)
                 break
 
     # Retain eligible prior elites (always re-anchored against current incumbent_score; never keep superseded seed
@@ -293,7 +333,30 @@ def select_top_k_frontier(
             continue
         score = finite_float(item.get("score"))
         prior_delta = finite_float(item.get("delta"))
-        rel_delta = (score - inc_score) if (score is not None and inc_score is not None) else prior_delta
+        win_rate = float(item.get("win_rate") or 0.0)
+        min_task_delta = finite_float(item.get("min_task_delta"))
+        if incumbent_changed and dig == prev_inc_digest and adopted_decision is not None:
+            dem_score, dem_delta, dem_wr, dem_min_td = _demoted_incumbent_stats(
+                adopted_decision, new_inc_score=inc_score
+            )
+            if dem_score is not None:
+                score = dem_score
+            else:
+                ep_prev_score = _incumbent_score_from_episodes(round_episodes, prev_inc_digest)
+                if ep_prev_score is not None:
+                    score = ep_prev_score
+            if dem_delta is not None:
+                rel_delta: float | None = dem_delta
+            elif score is not None and inc_score is not None:
+                rel_delta = score - inc_score
+            else:
+                rel_delta = prior_delta
+            if dem_wr is not None:
+                win_rate = dem_wr
+            if dem_min_td is not None:
+                min_task_delta = dem_min_td
+        else:
+            rel_delta = (score - inc_score) if (score is not None and inc_score is not None) else prior_delta
         if rel_delta is not None and round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
         prev_h = _extract_horizon_deltas(item.get("horizon_deltas"))
@@ -313,8 +376,8 @@ def select_top_k_frontier(
             "label": str(item.get("label") or dig[:12]),
             "score": round(score, 6) if score is not None else None,
             "delta": round(rel_delta, 6) if rel_delta is not None else None,
-            "win_rate": float(item.get("win_rate") or 0.0),
-            "min_task_delta": finite_float(item.get("min_task_delta")),
+            "win_rate": round(win_rate, 4),
+            "min_task_delta": round(min_task_delta, 6) if min_task_delta is not None else None,
             "generation": int(item.get("generation") or 0),
             "role": "elite",
             "passed": False,

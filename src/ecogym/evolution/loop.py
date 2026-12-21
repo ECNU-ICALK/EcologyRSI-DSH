@@ -63,8 +63,10 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import gzip
 import hashlib
 import inspect
+import json
 import math
 import os
 import re
@@ -132,12 +134,16 @@ from ..evaluation.suite import (
     PARETO_MIN_DELTA,
     PARETO_TIE,
     PLATEAU_TASK_TOLERANCE,
+    STRATIFIED_GROUP_TOL,
+    STRATIFIED_MIN_WIN_SHARE,
     TaskPair,
     adjusted_confidence,
     compare_suite,
     evaluate_probe_gate,
     report_horizon_scores,
     signed_rank_critical,
+    signed_rank_interval,
+    t_quantile,
 )
 from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, resolve
 from ..kernel import clock
@@ -263,6 +269,8 @@ REUSE_CRASH_SCORE_THRESHOLD = -0.25  # catastrophic hidden score crash for stand
 REUSE_CRASH_PROBE_RATE_THRESHOLD = 0.50  # paired low probe pass rate flagging crash-outlier / naive-zero reuse anchor
 REUSE_PEER_CRASH_SCORE_THRESHOLD = -0.15  # negative score threshold for peer-divergent crash-outlier rejection
 REUSE_PEER_CRASH_MIN_PEER_SCORE = 0.05  # min healthy same-task peer score for peer-divergent / naive-zero rejection
+PROVIDER_STARVED_EXCESS_WAIT_SECONDS = 300.0  # slow-streaming LLM API wait threshold flagging provider starvation
+MAX_INCUMBENT_TIMEOUT_REPLACEMENTS_PER_ROUND = 2  # cap on targeted pre-compare incumbent replacement episodes per round
 REUSE_PEER_CRASH_SPREAD_THRESHOLD = 0.35  # min positive-peer spread for peer-divergent negative crash rejection
 REUSE_NAIVE_ZERO_EPS = 1e-6  # |score| <= eps identifying exact 0.0 naive-fallback episodes
 REUSE_RATCHET_PEER_DROP_THRESHOLD = 0.15  # min positive-peer drop flagging a 0-eval/0-sub ratchet outlier
@@ -688,6 +696,32 @@ def _extract_start_local_score(
     return None
 
 
+def _provider_starved_excess_wait(ep: Mapping[str, Any] | None) -> float | None:
+    """Extract finite ``excess_slow_wait_seconds`` from top-level or nested ``stats`` payload."""
+
+    if not isinstance(ep, Mapping):
+        return None
+    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
+    best: float | None = None
+    for source in (ep, stats):
+        val = finite_float(source.get("excess_slow_wait_seconds"))
+        if val is not None and (best is None or val > best):
+            best = val
+    return best
+
+
+def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
+    """True when an episode record/payload indicates slow-streaming upstream API starvation."""
+
+    if not isinstance(ep, Mapping):
+        return False
+    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
+    if bool(ep.get("provider_starved") or stats.get("provider_starved")):
+        return True
+    excess = _provider_starved_excess_wait(ep)
+    return excess is not None and excess >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS
+
+
 def _episode_health_fields(
     source: Mapping[str, Any],
     *,
@@ -727,6 +761,11 @@ def _episode_health_fields(
         ),
         "start_local_score": round(float(start_local), 6) if start_local is not None else None,
     }
+    if _is_provider_starved(source):
+        out["provider_starved"] = True
+    excess_wait = _provider_starved_excess_wait(source)
+    if excess_wait is not None and excess_wait > 0.0:
+        out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
     if budget_seconds is not None and is_finite(budget_seconds):
         out["budget_seconds"] = round(float(budget_seconds), 1)
     return out
@@ -1214,14 +1253,110 @@ def _select_bootstrap_frontier(
     return selected
 
 
+def _is_check_candidate_tool_name(name: Any) -> bool:
+    s = str(name or "").strip()
+    return s == "check_candidate" or s.endswith("__check_candidate")
+
+
+def _parse_check_candidate_rejection_result(raw_result: Any) -> bool:
+    """True when a completed in-session ``check_candidate`` MCP result is a deterministic gate rejection."""
+
+    if isinstance(raw_result, Mapping):
+        return (
+            raw_result.get("ok") is False
+            and raw_result.get("status") == "invalid"
+            and bool(raw_result.get("problems"))
+            and not bool(raw_result.get("collect_timed_out"))
+        )
+    if not isinstance(raw_result, str) or not raw_result.strip():
+        return False
+    text = raw_result.strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, Mapping):
+        return (
+            parsed.get("ok") is False
+            and parsed.get("status") == "invalid"
+            and bool(parsed.get("problems"))
+            and not bool(parsed.get("collect_timed_out"))
+        )
+    # Truncated JSON (>20KB mcp_calls.jsonl limit): inspect leading fields emitted before ``smoke``.
+    head = text[:4096]
+    if '"ok": false' not in head or '"status": "invalid"' not in head or '"collect_timed_out": true' in head:
+        return False
+    prob_match = re.search(r'"problems"\s*:\s*\[([^\]]*)', head, re.DOTALL)
+    return bool(prob_match and prob_match.group(1).strip())
+
+
+def _completed_in_session_check_candidate_failures(outcome: Mapping[str, Any]) -> int | None:
+    """Count completed in-session ``check_candidate`` deterministic gate rejections from explicit telemetry
+    or the sealed on-disk ``mcp_calls.jsonl(.gz)`` log (which closes BEFORE post-session ``collect()`` runs).
+    Returns ``None`` when neither source is available."""
+
+    for container in (outcome, outcome.get("session")):
+        if not isinstance(container, Mapping):
+            continue
+        for key in ("in_session_check_candidate_failures", "check_candidate_failures"):
+            val = container.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return max(0, val)
+    session = outcome.get("session")
+    traj = session.get("trajectory") if isinstance(session, Mapping) else None
+    traj_dir = traj.get("dir") if isinstance(traj, Mapping) else None
+    if isinstance(traj_dir, (str, Path)) and str(traj_dir).strip():
+        base = Path(str(traj_dir))
+        for fname, is_gz in (("mcp_calls.jsonl.gz", True), ("mcp_calls.jsonl", False)):
+            path = base / fname
+            if not path.is_file():
+                continue
+            count = 0
+            try:
+                opener = gzip.open if is_gz else open
+                with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(rec, Mapping):
+                            continue
+                        if not _is_check_candidate_tool_name(rec.get("tool")) or rec.get("error"):
+                            continue
+                        if _parse_check_candidate_rejection_result(rec.get("result")):
+                            count += 1
+                return count
+            except OSError:
+                continue
+    return None
+
+
 def _has_deterministic_gate_rejections(outcome: Mapping[str, Any], *, min_failures: int = 2) -> bool:
-    """True when an evolver session with 0 proposed candidates already failed >= ``min_failures`` deterministic
-    ``check_candidate`` quality/probe gates (rather than stalling before checking candidates)."""
+    """True when an evolver session with 0 proposed candidates already failed >= ``min_failures`` completed
+    in-session deterministic ``check_candidate`` quality/probe gates (excluding host post-session ``collect()``
+    invalidations on unverified or timed-out drafts)."""
 
     threshold = max(1, int(min_failures))
-    explicit = outcome.get("check_candidate_failures")
-    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit >= threshold:
-        return True
+    completed_failures = _completed_in_session_check_candidate_failures(outcome)
+    if completed_failures is not None:
+        return completed_failures >= threshold
+
+    # Fallback when neither an explicit counter nor an on-disk MCP log is present: require BOTH >= threshold
+    # in-session ``check_candidate`` tool calls AND >= 1 invalid candidate not attributable solely to collect().
+    session = outcome.get("session")
+    activity = session.get("activity") if isinstance(session, Mapping) else None
+    tool_calls = activity.get("tool_calls") if isinstance(activity, Mapping) else None
+    check_calls = 0
+    if isinstance(tool_calls, Mapping):
+        for tname, raw_cnt in tool_calls.items():
+            if _is_check_candidate_tool_name(tname) and isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+                check_calls += raw_cnt
+    if check_calls < threshold:
+        return False
     candidates = outcome.get("candidates") or ()
     invalid_gate_cands = sum(
         1
@@ -1230,15 +1365,11 @@ def _has_deterministic_gate_rejections(outcome: Mapping[str, Any], *, min_failur
         and item.get("status") == "invalid"
         and bool(item.get("problems"))
         and not bool(item.get("collect_timed_out"))
+        and not bool(item.get("from_collect"))
+        and item.get("checked_in_session") is not False
+        and item.get("source") != "collect"
     )
-    if invalid_gate_cands >= threshold:
-        return True
-    session = outcome.get("session")
-    activity = session.get("activity") if isinstance(session, Mapping) else None
-    tool_calls = activity.get("tool_calls") if isinstance(activity, Mapping) else None
-    raw_checks = tool_calls.get("check_candidate") if isinstance(tool_calls, Mapping) else None
-    check_calls = int(raw_checks) if isinstance(raw_checks, int) and not isinstance(raw_checks, bool) else 0
-    return check_calls >= threshold and invalid_gate_cands >= 1
+    return invalid_gate_cands >= 1
 
 
 TRIVIAL_DOC_SHELL_PATHS = frozenset({"memory/lessons.md", "instructions.md"})
@@ -1526,7 +1657,180 @@ def _should_retry_degenerate_episode(
         and not_kept_start
         and score_nonpositive
     )
-    return bool(degenerate_zero or zero_progress_abort or naive_start_timeout_zero)
+    provider_starved_zero_progress = (
+        finished.get("status") == "timeout"
+        and _is_provider_starved(finished)
+        and no_local_evals
+        and no_submissions
+        and no_ratchet
+        and not_kept_start
+    )
+    return bool(degenerate_zero or zero_progress_abort or naive_start_timeout_zero or provider_starved_zero_progress)
+
+
+def _check_timeout_incumbent_sensitivity(
+    decision: Mapping[str, Any],
+    pairs: Sequence[TaskPair],
+    clean_pairs: Sequence[TaskPair],
+    corrupted_tasks: Sequence[str],
+    gates: Any,
+    seed: Any,
+    *,
+    confidence: float,
+    deterministic: bool,
+    max_under_replicated: int,
+) -> tuple[bool, dict[str, Any]]:
+    """Defense-in-depth sensitivity gate when ``decision["adopted"]`` is True despite one or more
+    incumbent tasks being under-replicated with zero ``status == "finished"`` replicates (100% timeouts).
+
+    Requires the adoption to hold BOTH:
+    1. On the unaffected ``clean_pairs`` alone (with sufficient remaining clean tasks), via ``compare_suite``;
+    2. Under empirical worst-case non-positive (Manski) imputation over all ``len(pairs)`` tasks, where each
+       corrupted task's delta is conservatively bounded by ``min(observed_delta, 0.0, min_clean_delta)`` so a
+       timeout-depressed incumbent cannot mask downside risk already observed on clean tasks, while genuine
+       clean-sweep improvements (where all clean tasks are positive) continue to adopt cleanly.
+    """
+
+    corrupted_set = set(corrupted_tasks)
+    n_total = len(pairs)
+    min_clean_tasks = max(2, n_total - max(0, int(max_under_replicated))) if n_total >= 2 else n_total
+    if len(clean_pairs) < min_clean_tasks or not clean_pairs:
+        return False, {
+            "passed": False,
+            "reason": "too_few_clean_tasks",
+            "clean_tasks": len(clean_pairs),
+            "min_clean_tasks": min_clean_tasks,
+        }
+
+    clean_dec = compare_suite(
+        clean_pairs,
+        gates,
+        seed,
+        confidence=confidence,
+        **({"deterministic": True} if deterministic else {}),
+    ).to_dict()
+    if not clean_dec.get("adopted"):
+        return False, {
+            "passed": False,
+            "reason": f"clean_tasks_failed:{clean_dec.get('reason')}",
+            "clean_tasks": len(clean_pairs),
+            "clean_delta": clean_dec.get("delta"),
+            "clean_interval": clean_dec.get("interval"),
+        }
+
+    task_rows = [t for t in (decision.get("tasks") or ()) if isinstance(t, Mapping)]
+    clean_deltas = [
+        val
+        for t in task_rows
+        if str(t.get("task") or "") not in corrupted_set
+        and (val := finite_float(t.get("delta"))) is not None
+    ]
+    if len(clean_deltas) < min_clean_tasks:
+        return False, {
+            "passed": False,
+            "reason": "too_few_clean_deltas",
+            "clean_tasks": len(clean_deltas),
+            "min_clean_tasks": min_clean_tasks,
+        }
+    empirical_floor = min(0.0, min(clean_deltas))
+    cons_deltas: list[float] = []
+    group_by_task = {p.task: (p.group or p.task) for p in pairs}
+    cons_group_gains: dict[str, list[float]] = {}
+    for t in task_rows:
+        tid = str(t.get("task") or "")
+        obs = finite_float(t.get("delta"))
+        if obs is None:
+            return False, {"passed": False, "reason": "nonfinite_task_delta", "clean_tasks": len(clean_pairs)}
+        cons = min(obs, empirical_floor) if tid in corrupted_set else obs
+        cons_deltas.append(cons)
+        cons_group_gains.setdefault(group_by_task.get(tid, tid), []).append(cons)
+
+    cons_arr = np.array(cons_deltas, dtype=float)
+    cons_mean = float(cons_arr.mean())
+    min_delta = float(getattr(gates, "min_delta", 0.0) or 0.0)
+    is_pareto = deterministic and decision.get("reason") == "pareto_improvement"
+    req_delta = (
+        (max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * min_delta) if min_delta > 0.0 else 0.0)
+        if is_pareto
+        else min_delta
+    )
+    if not math.isfinite(cons_mean) or cons_mean <= req_delta:
+        return False, {
+            "passed": False,
+            "reason": "conservative_below_min_delta",
+            "empirical_floor": round(empirical_floor, 6),
+            "conservative_delta": round(cons_mean, 6),
+            "clean_delta": clean_dec.get("delta"),
+            "clean_interval": clean_dec.get("interval"),
+        }
+
+    basis = str(decision.get("basis") or "")
+    tail = 1.0 - float(confidence)
+    cons_interval: list[float | None] = [None, None]
+    if basis == "tasks_signed_rank" and signed_rank_critical(cons_arr.size, tail) >= 0:
+        lo, hi = signed_rank_interval(cons_arr, tail)
+        cons_interval = [round(float(lo), 6), round(float(hi), 6)]
+        if not is_pareto and (not math.isfinite(lo) or lo <= 0.0):
+            return False, {
+                "passed": False,
+                "reason": "conservative_interval_crosses_zero",
+                "empirical_floor": round(empirical_floor, 6),
+                "conservative_delta": round(cons_mean, 6),
+                "conservative_interval": cons_interval,
+                "clean_delta": clean_dec.get("delta"),
+                "clean_interval": clean_dec.get("interval"),
+            }
+    elif basis == "tasks_t" and cons_arr.size >= 2:
+        sd = float(cons_arr.std(ddof=1))
+        half = t_quantile(1.0 - tail, cons_arr.size - 1) * sd / math.sqrt(cons_arr.size)
+        lo, hi = cons_mean - half, cons_mean + half
+        cons_interval = [round(float(lo), 6), round(float(hi), 6)]
+        if not is_pareto and (not math.isfinite(lo) or lo <= 0.0):
+            return False, {
+                "passed": False,
+                "reason": "conservative_interval_crosses_zero",
+                "empirical_floor": round(empirical_floor, 6),
+                "conservative_delta": round(cons_mean, 6),
+                "conservative_interval": cons_interval,
+                "clean_delta": clean_dec.get("delta"),
+                "clean_interval": clean_dec.get("interval"),
+            }
+    elif basis == "stratified_bootstrap":
+        task_cap = float(getattr(gates, "task_cap", 0.0) or 0.0)
+        group_tol = min(STRATIFIED_GROUP_TOL, task_cap) if task_cap > 0.0 else STRATIFIED_GROUP_TOL
+        for grp, vals in sorted(cons_group_gains.items()):
+            if len(vals) >= 2 and float(np.mean(vals)) < -group_tol - 1e-12:
+                return False, {
+                    "passed": False,
+                    "reason": f"conservative_group_regression:{grp}",
+                    "empirical_floor": round(empirical_floor, 6),
+                    "conservative_delta": round(cons_mean, 6),
+                    "clean_delta": clean_dec.get("delta"),
+                    "clean_interval": clean_dec.get("interval"),
+                }
+        better_count = sum(1 for d in cons_deltas if d > PARETO_TIE)
+        req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(cons_deltas))
+        if not is_pareto and better_count < req_better:
+            return False, {
+                "passed": False,
+                "reason": "conservative_insufficient_task_breadth",
+                "empirical_floor": round(empirical_floor, 6),
+                "conservative_delta": round(cons_mean, 6),
+                "conservative_better": better_count,
+                "required_better": req_better,
+                "clean_delta": clean_dec.get("delta"),
+                "clean_interval": clean_dec.get("interval"),
+            }
+
+    return True, {
+        "passed": True,
+        "empirical_floor": round(empirical_floor, 6),
+        "conservative_delta": round(cons_mean, 6),
+        **({"conservative_interval": cons_interval} if cons_interval[0] is not None else {}),
+        "clean_tasks": len(clean_pairs),
+        "clean_delta": clean_dec.get("delta"),
+        "clean_interval": clean_dec.get("interval"),
+    }
 
 
 def _normalize_template_sig(sig: Any) -> tuple[str, ...] | None:
@@ -2210,43 +2514,48 @@ class Evolution:
         """Every remaining round; the recorded result when the run had already finished, else None."""
 
         self._open_benches()
+        prev_stop = getattr(self, "_active_stop", None)
+        self._active_stop = stop
         resumed = True
-        while True:
-            view = self.view(run_id)
-            if view["status"] == "finished":
-                return view["result"]
-            if view["suite"]["digest"] != self.suite.digest:
-                raise ValueError("the suite differs from the one this run started with")
-            if (self.method_registry is not None
-                    and view.get("method_registry_digest") != self.method_registry.identity()):
-                raise ValueError("the approved method registry differs from the one this run started with")
-            if resumed:  # checks an interruption cut short, or that failed, are tried again once per resume
-                resumed = False
-                from .verify import unchecked
+        try:
+            while True:
+                view = self.view(run_id)
+                if view["status"] == "finished":
+                    return view["result"]
+                if view["suite"]["digest"] != self.suite.digest:
+                    raise ValueError("the suite differs from the one this run started with")
+                if (self.method_registry is not None
+                        and view.get("method_registry_digest") != self.method_registry.identity()):
+                    raise ValueError("the approved method registry differs from the one this run started with")
+                if resumed:  # checks an interruption cut short, or that failed, are tried again once per resume
+                    resumed = False
+                    from .verify import unchecked
 
-                self._check_adoptions(run_id, unchecked(view))
-            self._watch(run_id, view)
-            state = self.state(view)
-            if state.generation > self.config.generations:
-                return None
-            if stop is not None and stop():
-                raise RunStopped(f"stopped before round {state.generation}")
-            if state.generation == 1:
-                if self._should_run_bootstrap(view, state):
-                    grad_cand = self._run_bootstrap(run_id, view, state, stop=stop)
-                    view = self.view(run_id)
-                    state = self.state(view)
-                    if stop is not None and stop():
-                        raise RunStopped(f"stopped before round {state.generation}")
-                    if grad_cand is not None:
-                        self._round(run_id, view, state, graduated_candidate=grad_cand)
-                        continue
-                else:
-                    pending_grad = self._pending_graduated_candidate(view, state)
-                    if pending_grad is not None:
-                        self._round(run_id, view, state, graduated_candidate=pending_grad)
-                        continue
-            self._round(run_id, view, state)
+                    self._check_adoptions(run_id, unchecked(view))
+                self._watch(run_id, view)
+                state = self.state(view)
+                if state.generation > self.config.generations:
+                    return None
+                if stop is not None and stop():
+                    raise RunStopped(f"stopped before round {state.generation}")
+                if state.generation == 1:
+                    if self._should_run_bootstrap(view, state):
+                        grad_cand = self._run_bootstrap(run_id, view, state, stop=stop)
+                        view = self.view(run_id)
+                        state = self.state(view)
+                        if stop is not None and stop():
+                            raise RunStopped(f"stopped before round {state.generation}")
+                        if grad_cand is not None:
+                            self._round(run_id, view, state, graduated_candidate=grad_cand)
+                            continue
+                    else:
+                        pending_grad = self._pending_graduated_candidate(view, state)
+                        if pending_grad is not None:
+                            self._round(run_id, view, state, graduated_candidate=pending_grad)
+                            continue
+                self._round(run_id, view, state)
+        finally:
+            self._active_stop = prev_stop
 
     def _watch(self, run_id: str, view: dict[str, Any]) -> None:
         """A gate for each model the run uses: its agents' (pinned, or the current incumbent's) and the evolver's.
@@ -4574,6 +4883,7 @@ class Evolution:
         state: State,
         *,
         graduated_candidate: dict[str, Any] | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> None:
         generation = state.generation
         self._active_run_id = run_id
@@ -4991,6 +5301,28 @@ class Evolution:
                 run_id, generation, jobs, snapshot, plan["id"],
                 **_filter_optional_kwargs(self._episodes, ep_opt_kwargs),
             )
+            eff_stop = stop if stop is not None else getattr(self, "_active_stop", None)
+            if (
+                generation > 0
+                and self.config.repeats >= 2
+                and candidates
+                and not self.cancel.is_set()
+                and not (eff_stop is not None and eff_stop())
+            ):
+                entries = self._replace_under_replicated_timeout_incumbents(
+                    run_id,
+                    generation,
+                    incumbent,
+                    candidates,
+                    snapshot,
+                    plan["id"],
+                    entries,
+                    view,
+                    measurement,
+                    allow_pool=allow_prune_pool,
+                    required_replicates=self.config.repeats,
+                    stop=eff_stop,
+                )
         shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
         if any(usable(entry) for entry in entries):
             shared_probe_cache = self._prefetch_round_v2_metadata(
@@ -5095,6 +5427,8 @@ class Evolution:
             pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
                          for entry in entries)
             pairs, missing, under_replicated = [], [], []
+            clean_pairs: list[TaskPair] = []
+            timeout_only_under_rep_incumbent: list[str] = []
             compared_entries: list[dict[str, Any]] = []
             within_round_task_deltas: list[float] = []
             within_round_complete = True
@@ -5112,6 +5446,14 @@ class Evolution:
                     continue
                 if have < needed:
                     under_replicated.append(task.id)
+                inc_timeout_only_under_rep = (
+                    not pruned
+                    and required_replicates >= 2
+                    and len(theirs) < required_replicates
+                    and not any(e.get("status") == "finished" for e in theirs)
+                )
+                if inc_timeout_only_under_rep:
+                    timeout_only_under_rep_incumbent.append(task.id)
                 compared_entries.extend(own)
                 compared_entries.extend(theirs)
                 inc_pool_count += len(theirs)
@@ -5130,7 +5472,7 @@ class Evolution:
                     task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
                     incumbent_entries=theirs, shared_probe_cache=shared_probe_cache,
                 )
-                pairs.append(TaskPair(
+                pair = TaskPair(
                     task.id,
                     own_evals,
                     tuple(self._evaluation(entry) for entry in theirs),
@@ -5142,13 +5484,18 @@ class Evolution:
                     probe_status=v2_meta["probe_status"],
                     diagnostic_status=v2_meta["diagnostic_status"],
                     incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
-                ))
+                )
+                pairs.append(pair)
+                if not inc_timeout_only_under_rep:
+                    clean_pairs.append(pair)
             too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
             blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
             body: dict[str, Any] = {"generation": generation, "name": candidate["name"], "digest": candidate["digest"],
                                     "missing": blocking_missing}
             if under_replicated and not too_few_replicates:
                 body["under_replicated"] = under_replicated
+            if timeout_only_under_rep_incumbent:
+                body["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
             if fast_tracked:
                 body["fast_track"] = True
             if pairs:
@@ -5170,12 +5517,35 @@ class Evolution:
                 decision["incumbent_round_count"] = inc_round_count
                 if under_replicated and not too_few_replicates:
                     decision["under_replicated"] = under_replicated
+                if timeout_only_under_rep_incumbent:
+                    decision["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
                 if pruned:
                     decision["adopted"], decision["reason"] = False, "pruned_after_replicate_0"
                     decision["scope"] = "replicate_0_pruned"
                 elif blocking_missing:
                     decision["adopted"], decision["reason"] = False, "missing_tasks:" + ",".join(blocking_missing)
                     decision["scope"] = "partial_task_suite"
+                elif decision.get("adopted") and timeout_only_under_rep_incumbent:
+                    sens_ok, sens_report = _check_timeout_incumbent_sensitivity(
+                        decision,
+                        pairs,
+                        clean_pairs,
+                        timeout_only_under_rep_incumbent,
+                        self.suite.gates,
+                        {
+                            "run": run_id,
+                            "generation": generation,
+                            "candidate": candidate["name"],
+                            "sensitivity": "clean_incumbent",
+                        },
+                        confidence=confidence,
+                        deterministic=pair_det,
+                        max_under_replicated=max_under_replicated,
+                    )
+                    decision["timeout_incumbent_sensitivity"] = sens_report
+                    if not sens_ok:
+                        decision["adopted"] = False
+                        decision["reason"] = "under_replicated_timeout_incumbent"
             else:
                 reason = "pruned_after_replicate_0" if pruned else "missing_tasks:" + ",".join(blocking_missing)
                 decision = {"adopted": False, "reason": reason, "delta": None,
@@ -5486,6 +5856,7 @@ class Evolution:
                 starts.append({"status": "ok", "source": "episode_start", "episode": entry["episode"],
                                "score": score, "coverage": covered, "origins": evaluation.stage.size,
                                "horizons": by_horizon,
+                               **({"predictions": str(entry["predictions"])} if entry.get("predictions") else {}),
                                "predictions_digest": entry["predictions_digest"],
                                "forecast_digest": _forecast_fingerprint(evaluation)})
         req_reps = max(1, int(expected_repeats)) if expected_repeats is not None else self.config.repeats
@@ -5515,8 +5886,13 @@ class Evolution:
         deadline = started + attr_budget
         per_job = attr_budget / math.ceil(len(pending) / workers)
         model_context = self._ensure_model_context()
+        attr_dir = (
+            self.ledger_path.parent / "trajectories" / "template-attribution"
+            if getattr(self, "ledger_path", None) is not None
+            else ecogym_home() / "trajectories" / "template-attribution"
+        )
 
-        def replay(bench: Bench, template: Path) -> dict[str, Any]:
+        def replay(key: str, bench: Bench, template: Path) -> dict[str, Any]:
             seconds = min(limits.total_seconds, per_job, deadline - clock.now())
             if seconds <= 0:
                 return {"status": "budget_exhausted"}
@@ -5547,12 +5923,26 @@ class Evolution:
             if report["status"] == "ok" and math.isfinite(report["score"]):
                 result.update({"score": report["score"], "forecast_digest": _forecast_fingerprint(evaluation),
                                "horizons": _horizon_scores(evaluation)})
+                if isinstance(evaluation, Evaluation):
+                    tmp_path: Path | None = None
+                    try:
+                        attr_dir.mkdir(parents=True, exist_ok=True)
+                        pred_path = attr_dir / f"{key[:24]}.npz"
+                        tmp_path = attr_dir / f".{key[:24]}.{uuid.uuid4().hex[:8]}.npz.tmp"
+                        save_predictions(tmp_path, bench, evaluation)
+                        tmp_path.replace(pred_path)
+                        result["predictions"] = str(pred_path)
+                        result["predictions_digest"] = file_digest(pred_path)
+                    except (OSError, ValueError, TypeError, AttributeError):
+                        if tmp_path is not None:
+                            with contextlib.suppress(OSError):
+                                tmp_path.unlink()
             elif report["status"] == "ok":
                 result["status"] = "invalid_score"
             return result
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-attribution") as pool:
-            futures = {key: pool.submit(replay, *item) for key, item in pending.items()}
+            futures = {key: pool.submit(replay, key, *item) for key, item in pending.items()}
             try:
                 for key, future in futures.items():
                     references[key].update(future.result())
@@ -7865,8 +8255,13 @@ class Evolution:
                 else self.config.minutes * 60.0
             )
             rec_start_local = _extract_start_local_score(finished, started=started)
+            max_rec_deg_reruns = (
+                min(2, max(1, int(self.config.retries)))
+                if (record["status"] == "timeout" and _is_provider_starved(finished))
+                else 1
+            )
             if (
-                prior_scored == 0
+                prior_scored < max_rec_deg_reruns
                 and self.config.retries > 0
                 and _should_retry_degenerate_episode(
                     finished,
@@ -8236,6 +8631,79 @@ class Evolution:
         ]
         return [*reused, *wave1_results, *run_batch(kept_specs), *pruned_entries]
 
+    def _replace_under_replicated_timeout_incumbents(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        candidates: Sequence[Mapping[str, Any]],
+        snapshot: Snapshot,
+        plan_id: str,
+        entries: list[dict[str, Any]],
+        view: Mapping[str, Any],
+        measurement: str,
+        *,
+        allow_pool: bool,
+        required_replicates: int,
+        stop: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Attempt at most 1 targeted replacement episode per affected incumbent task (capped at
+        ``MAX_INCUMBENT_TIMEOUT_REPLACEMENTS_PER_ROUND``) when ``required_replicates >= 2`` and the task's
+        surviving incumbent replicates are under-replicated with zero ``status == "finished"`` replicates."""
+
+        if (
+            required_replicates < 2
+            or not candidates
+            or self.cancel.is_set()
+            or (stop is not None and stop())
+        ):
+            return entries
+        has_live_candidate = any(
+            not any(e.get("status") == "pruned" and e.get("candidate") == c["name"] for e in entries)
+            and any(e.get("role") == "candidate" and e.get("candidate") == c["name"] and usable(e) for e in entries)
+            for c in candidates
+        )
+        if not has_live_candidate:
+            return entries
+        pre_pool = self._pool_incumbent_entries(
+            view, incumbent, snapshot, measurement, generation, entries, allow_pool=allow_pool,
+        )
+        with self._reuse_ledger([e for vals in pre_pool.values() for e in vals]) as pre_ledger:
+            pre_filtered = {
+                tid: _filter_degenerate_arm_entries(vals, ledger=pre_ledger)
+                for tid, vals in pre_pool.items()
+            }
+        affected: list[TaskSpec] = []
+        for task in self.tasks:
+            surv = pre_filtered.get(task.id, [])
+            if 0 < len(surv) < required_replicates and not any(e.get("status") == "finished" for e in surv):
+                affected.append(task)
+        if not affected:
+            return entries
+        affected = affected[:MAX_INCUMBENT_TIMEOUT_REPLACEMENTS_PER_ROUND]
+        recovered, attempts = self._recover_episodes(run_id, generation, plan_id, snapshot)
+        specs: list[tuple[Harness, str, str | None, TaskSpec, int]] = []
+        for task in affected:
+            max_rep = max(
+                (
+                    int(e["replicate"])
+                    for e in entries
+                    if e.get("role") == "incumbent"
+                    and e.get("task") == task.id
+                    and isinstance(e.get("replicate"), int)
+                    and not isinstance(e.get("replicate"), bool)
+                ),
+                default=-1,
+            )
+            rep_idx = max(required_replicates, max_rep + 1)
+            specs.append((incumbent, "incumbent", None, task, rep_idx))
+        if not specs or self.cancel.is_set() or (stop is not None and stop()):
+            return entries
+        replacements = self._run_episode_pool(
+            specs, recovered, attempts, run_id, generation, snapshot, plan_id, prefix="inc-replace",
+        )
+        return [*entries, *replacements]
+
     def _episode(self, run_id: str, generation: int, harness: Harness, role: str, name: str | None,
                  task: TaskSpec, replicate: int, snapshot: Snapshot, plan_id: str,
                  first_attempt: int, *, relay_stage: int | None = None) -> dict[str, Any]:
@@ -8323,6 +8791,12 @@ class Evolution:
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)
+                is_provider_starved = result.get("status") == "timeout" and _is_provider_starved(result)
+                max_degenerate_reruns = (
+                    min(2, max(1, int(self.config.retries)))
+                    if is_provider_starved
+                    else 1
+                )
                 if (
                     _should_retry_degenerate_episode(
                         result,
@@ -8331,7 +8805,7 @@ class Evolution:
                         score=result.get("score"),
                         start_local_score=ep_start_local,
                     )
-                    and degenerate_reruns < 1
+                    and degenerate_reruns < max_degenerate_reruns
                     and self.config.retries > 0
                 ):
                     degenerate_reruns += 1
@@ -8703,15 +9177,17 @@ def _recent_template_attribution_voi(
                 break
         if target_arm is None:
             continue
-        usable_eps = [e for e in agents if usable(e)]
-        arm_eps = [e for e in usable_eps if matched_harness and e.get("harness") == matched_harness] or usable_eps
-        if len(arm_eps) < max(1, int(min_episodes)):
-            continue
         tasks_map = target_arm.get("tasks")
         if not isinstance(tasks_map, Mapping):
             continue
+        usable_eps = [e for e in agents if usable(e)]
+        arm_eps = [e for e in usable_eps if matched_harness and e.get("harness") == matched_harness] or usable_eps
         tpl_scores: list[float] = []
         ep_overs: list[float] = []
+        pooled_ep_count = 0
+        pooled_scored_start = 0
+        pooled_tasks_with_ep_count = 0
+        pooled_tasks_with_start_count = 0
         for tdata in tasks_map.values():
             if not isinstance(tdata, Mapping):
                 continue
@@ -8730,8 +9206,19 @@ def _recent_template_attribution_voi(
                 continue
             tpl_scores.append(float(t_sc))
             ep_overs.append(float(over))
+            ec = tdata.get("episode_count")
+            if isinstance(ec, int) and not isinstance(ec, bool) and ec > 0:
+                pooled_ep_count += ec
+                pooled_tasks_with_ep_count += 1
+                sc = tdata.get("scored_start_count")
+                if isinstance(sc, int) and not isinstance(sc, bool) and sc >= 0:
+                    pooled_scored_start += min(sc, ec)
+                    pooled_tasks_with_start_count += 1
         n = len(ep_overs)
         if n < max(1, int(min_tasks)):
+            continue
+        effective_n_episodes = max(len(arm_eps), pooled_ep_count)
+        if effective_n_episodes < max(1, int(min_episodes)):
             continue
         mean_tpl = sum(tpl_scores) / n
         mean_over = sum(ep_overs) / n
@@ -8750,14 +9237,19 @@ def _recent_template_attribution_voi(
             se = 0.0
             ucb = mean_over
             ucb_pos = mean_pos
-        keep_rate = (
-            sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)
-            if arm_eps
-            else None
-        )
+        if (
+            pooled_ep_count > len(arm_eps)
+            and pooled_tasks_with_ep_count > 0
+            and pooled_tasks_with_start_count == pooled_tasks_with_ep_count
+        ):
+            keep_rate: float | None = pooled_scored_start / pooled_ep_count
+        elif arm_eps:
+            keep_rate = sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)
+        else:
+            keep_rate = None
         return {
             "n": n,
-            "n_episodes": len(arm_eps),
+            "n_episodes": effective_n_episodes,
             "mean_tpl": mean_tpl,
             "mean_over": mean_over,
             "se": se,
