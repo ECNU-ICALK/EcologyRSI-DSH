@@ -16,7 +16,7 @@ from __future__ import annotations
 import ast
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -282,6 +282,7 @@ _MODE_B_RUNTIME_FAMILIES = frozenset({
     "standalone_artifact",
     "custom_model",
 })
+_NON_BLACKLISTABLE_TRANSPORT_TAGS = frozenset({"standalone_artifact"})
 
 _UNKNOWN_CONST = object()
 _DICT_MUTATING_METHODS = frozenset({"update", "pop", "popitem", "clear", "setdefault"})
@@ -1129,10 +1130,15 @@ def resolve_live_ecogym_model_calls(
         if fn_name is None:
             continue
         had_em_call = True
-        if fn_name in _ECOGYM_MODEL_CALLS:
+        if fn_name in _ECOGYM_MODEL_CALLS or fn_name in _ECOGYM_ARTIFACT_CALLS:
+            kw_names = (
+                ("model_id", "trainer_id")
+                if fn_name in _ECOGYM_MODEL_CALLS
+                else ("digest", "artifact", "artifact_id", "alias")
+            )
             arg_nodes = [
                 *node.args[:1],
-                *(kw.value for kw in node.keywords if kw.arg in ("model_id", "trainer_id")),
+                *(kw.value for kw in node.keywords if kw.arg in kw_names),
             ]
             all_falsy = bool(arg_nodes)
             resolved_ids: set[str] = set()
@@ -1159,31 +1165,130 @@ def resolve_live_ecogym_model_calls(
     return had_em_call, active
 
 
-def _manifest_only_families(template_dir: Path) -> set[str]:
-    """Extract canonical model families declared in ``template/model_tools.json`` (without scanning dead .py code)."""
+def _normalize_artifact_family(raw_val: Any) -> str | None:
+    if not isinstance(raw_val, str):
+        return None
+    text = raw_val.strip()
+    if not text:
+        return None
+    spec = ALL_MODEL_TOOLS.get(text)
+    if spec is not None:
+        return spec.family
+    return text
+
+
+def _build_artifact_family_lookup(
+    artifact_family_map: Mapping[str, str] | None,
+) -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    if not isinstance(artifact_family_map, Mapping):
+        return lookup
+    for raw_key, raw_val in artifact_family_map.items():
+        if not isinstance(raw_key, str):
+            continue
+        k = raw_key.strip().lower()
+        fam = _normalize_artifact_family(raw_val)
+        if k and fam:
+            lookup[k] = fam
+    return lookup
+
+
+def _resolve_artifact_family(
+    ref: str,
+    *,
+    lookup: Mapping[str, str],
+    alias_to_digest: Mapping[str, str] | None = None,
+) -> str | None:
+    key = ref.strip().lower()
+    if not key or not lookup:
+        return None
+    candidates = [key]
+    if alias_to_digest:
+        mapped = alias_to_digest.get(key)
+        if mapped:
+            candidates.insert(0, mapped)
+    for cand in candidates:
+        if cand in lookup:
+            return lookup[cand]
+    for cand in candidates:
+        if len(cand) >= 8:
+            matches = {
+                fam
+                for dig_key, fam in lookup.items()
+                if dig_key.startswith(cand) or cand.startswith(dig_key)
+            }
+            if len(matches) == 1:
+                return next(iter(matches))
+    return None
+
+
+def _inspect_manifest_families(
+    template_dir: Path,
+    *,
+    artifact_family_lookup: Mapping[str, str] | None = None,
+) -> tuple[set[str], set[str], dict[str, str]]:
+    """Extract canonical model families from ``template/model_tools.json`` plus artifact resolution maps.
+
+    Returns ``(all_manifest_families, resolved_artifact_families, alias_to_digest_lower)``.
+    """
 
     scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
     manifest_path = scan_dir / "model_tools.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
-        return set()
+        return set(), set(), {}
     try:
         loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return set()
+        return set(), set(), {}
     if not isinstance(loaded, dict):
-        return set()
+        return set(), set(), {}
     fams: set[str] = set()
+    resolved_art_fams: set[str] = set()
+    alias_to_digest: dict[str, str] = {}
+    lookup = artifact_family_lookup or {}
     for section in ("pretrained", "trainers"):
         for item in loaded.get(section) or ():
             if isinstance(item, dict) and isinstance(item.get("model_id"), str):
                 spec = ALL_MODEL_TOOLS.get(item["model_id"])
                 if spec is not None:
                     fams.add(spec.family)
-    if any(
-        isinstance(item, dict) and isinstance(item.get("digest"), str) and item["digest"].strip()
-        for item in (loaded.get("artifacts") or ())
-    ):
-        fams.add("standalone_artifact")
+    for item in loaded.get("artifacts") or ():
+        if not isinstance(item, dict):
+            continue
+        raw_dig = item.get("digest")
+        dig = raw_dig.strip() if isinstance(raw_dig, str) else ""
+        if not dig:
+            continue
+        raw_alias = item.get("alias")
+        alias = raw_alias.strip() if isinstance(raw_alias, str) else ""
+        if alias:
+            alias_to_digest[alias.lower()] = dig.lower()
+        resolved = _resolve_artifact_family(dig, lookup=lookup, alias_to_digest=alias_to_digest)
+        if not resolved and alias:
+            resolved = _resolve_artifact_family(alias, lookup=lookup, alias_to_digest=alias_to_digest)
+        if not resolved:
+            resolved = _normalize_artifact_family(item.get("family")) or _normalize_artifact_family(
+                item.get("trainer")
+            )
+        if resolved and resolved not in _NON_BLACKLISTABLE_TRANSPORT_TAGS:
+            fams.add(resolved)
+            resolved_art_fams.add(resolved)
+        else:
+            fams.add("standalone_artifact")
+    return fams, resolved_art_fams, alias_to_digest
+
+
+def _manifest_only_families(
+    template_dir: Path,
+    *,
+    artifact_family_map: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Extract canonical model families declared in ``template/model_tools.json`` (without scanning dead .py code)."""
+
+    lookup = _build_artifact_family_lookup(artifact_family_map)
+    fams, _resolved_art, _alias_map = _inspect_manifest_families(
+        template_dir, artifact_family_lookup=lookup
+    )
     return fams
 
 
@@ -1192,6 +1297,7 @@ def extract_model_families(
     *,
     require_used: bool = False,
     runtime_reports: Mapping[str, Mapping[str, Any]] | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
 ) -> frozenset[str]:
     """Static AST + ``template/model_tools.json`` extraction of canonical ML/time-series model families.
 
@@ -1201,14 +1307,20 @@ def extract_model_families(
     private/helper definitions. When ``require_used=True``, imported module/symbol tokens and
     ``template/model_tools.json`` entries are only counted if actively used in live code. When
     ``runtime_reports`` are provided with zero Mode B judge telemetry, Mode B foundation/artifact
-    families are stripped.
+    families are stripped. When ``artifact_family_map`` maps artifact digests to their actual trainer
+    family (e.g. ``deep_ts`` / ``deep_tabular`` / ``sciml_neural`` / ``custom_model``), artifact
+    references resolve to those concrete families instead of collapsing into generic
+    ``standalone_artifact``.
     """
 
     if template_dir is None or not template_dir.is_dir():
         return frozenset()
 
     families: set[str] = set()
-    manifest_families = _manifest_only_families(template_dir)
+    artifact_lookup = _build_artifact_family_lookup(artifact_family_map)
+    manifest_families, manifest_resolved_art_fams, manifest_alias_to_digest = _inspect_manifest_families(
+        template_dir, artifact_family_lookup=artifact_lookup
+    )
     if not require_used:
         families.update(manifest_families)
 
@@ -1316,7 +1428,21 @@ def extract_model_families(
             if fn_name in _ECOGYM_ARTIFACT_CALLS:
                 had_active_em_call = True
                 uses_ecogym_models = True
-                families.add("standalone_artifact")
+                matched_art_fam = False
+                for cand_ref in resolved_vals:
+                    resolved_fam = _resolve_artifact_family(
+                        cand_ref,
+                        lookup=artifact_lookup,
+                        alias_to_digest=manifest_alias_to_digest,
+                    )
+                    if resolved_fam and resolved_fam not in _NON_BLACKLISTABLE_TRANSPORT_TAGS:
+                        families.add(resolved_fam)
+                        matched_art_fam = True
+                if not matched_art_fam:
+                    if manifest_resolved_art_fams:
+                        families.update(manifest_resolved_art_fams)
+                    else:
+                        families.add("standalone_artifact")
             elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
                 had_active_em_call = True
                 uses_ecogym_models = True
@@ -1418,14 +1544,22 @@ def unused_ml_families(
             if mids and fam_id not in used:
                 names = " / ".join(f"`{m}`" for m in mids[:4])
                 hints.append(f"{names}（{desc}）")
-        if (
-            getattr(getattr(model_context, "config", None), "model_training_enabled", False)
-            and "standalone_artifact" not in used
-        ):
-            hints.append(
-                "`train_standalone_model` + `ecogym_models.predict_artifact`"
-                "（Mode B 领域无关独立模型制品，严格基于 `calibration_fit_prefix` 训练）"
+        if getattr(getattr(model_context, "config", None), "model_training_enabled", False):
+            trainable_fams = {
+                fam_id
+                for fam_id in ("deep_ts", "deep_tabular", "sciml_neural")
+                if by_fam.get(fam_id)
+            }
+            all_trainable_covered = (
+                bool(trainable_fams)
+                and trainable_fams.issubset(used)
+                and "custom_model" in used
             )
+            if not all_trainable_covered:
+                hints.append(
+                    "`train_standalone_model` + `ecogym_models.predict_artifact`"
+                    "（Mode B 领域无关独立模型制品，严格基于 `calibration_fit_prefix` 训练）"
+                )
     if "random_forest" not in used and has_sklearn:
         hints.append(
             "`ExtraTreesRegressor` / `RandomForestRegressor`"
@@ -1487,6 +1621,7 @@ class ArchivePoint:
     tpl_score: float | None = None
     tpl_tasks: dict[str, float] = field(default_factory=dict)
     tpl_crashes: dict[str, float] = field(default_factory=dict)
+    base: str = ""
 
 
 def extract_template_direct_scores(
@@ -2171,28 +2306,62 @@ def clade_progress(
             for dig, entry in extract_absolute_scores(other).items():
                 abs_map.setdefault(dig, entry)
 
+    def _abs_shared_diff(cand_dig: str, ref_dig: str) -> float | None:
+        if not cand_dig or not ref_dig or cand_dig not in abs_map or ref_dig not in abs_map:
+            return None
+        r_tasks = abs_map[ref_dig].get("tasks") or {}
+        c_tasks = abs_map[cand_dig].get("tasks") or {}
+        shared = sorted(set(r_tasks) & set(c_tasks))
+        if shared:
+            return float(sum(c_tasks[t] - r_tasks[t] for t in shared) / len(shared))
+        if r_tasks and c_tasks:
+            return None
+        r_score = finite_float(abs_map[ref_dig].get("score"))
+        c_score = finite_float(abs_map[cand_dig].get("score"))
+        if r_score is not None and c_score is not None:
+            return float(c_score - r_score)
+        return None
+
     def _incremental_gain(origin: str, child: str, raw_delta: float) -> float | None:
         if origin and child and origin in abs_map and child in abs_map:
-            o_tasks = (abs_map[origin].get("tasks") or {})
-            c_tasks = (abs_map[child].get("tasks") or {})
-            shared = sorted(set(o_tasks) & set(c_tasks))
-            if shared:
-                return float(sum(c_tasks[t] - o_tasks[t] for t in shared) / len(shared))
-            # Parent and child were both evaluated on explicit task maps with ZERO overlap:
-            # subtracting raw aggregate scores across disjoint tasks would invent pseudo-gain.
-            if o_tasks and c_tasks:
-                return None
-            o_score = finite_float(abs_map[origin].get("score"))
-            c_score = finite_float(abs_map[child].get("score"))
-            if o_score is not None and c_score is not None:
-                return float(c_score - o_score)
+            return _abs_shared_diff(child, origin)
         return raw_delta
 
+    view_inc = str(view.get("incumbent") or "")
+    adopted_digests: set[str] = {view_inc} if view_inc else set()
+    for other in (*prior, view):
+        for round_ in other.get("rounds") or ():
+            if round_.get("finished") is False:
+                continue
+            if round_.get("outcome") == "adopted" and round_.get("incumbent_after"):
+                adopted_digests.add(str(round_["incumbent_after"]))
+            adopted_name = round_.get("adopted")
+            for cand in round_.get("candidates") or ():
+                if not isinstance(cand, Mapping):
+                    continue
+                c_dig = str(cand.get("digest") or "")
+                dec = cand.get("decision") or {}
+                if c_dig and (
+                    cand.get("status") == "adopted"
+                    or bool(dec.get("adopted"))
+                    or (adopted_name and cand.get("name") == adopted_name)
+                ):
+                    adopted_digests.add(c_dig)
+
     parent_of: dict[str, str] = {}
-    records: list[tuple[str, str, float]] = []  # (origin_digest, child_digest, gain)
+    # (origin_digest, child_digest, gain, beats_inc, is_adopted, child_abs_score)
+    records: list[tuple[str, str, float, bool, bool, float | None]] = []
     seen_edges: set[tuple[str, str]] = set()
 
-    def _record_edge(origin: str, child: str, delta: float, cand_parent: str, cur_inc: str) -> None:
+    def _record_edge(
+        origin: str,
+        child: str,
+        delta: float,
+        cand_parent: str,
+        cur_inc: str,
+        round_inc: str,
+        child_adopted: bool = False,
+    ) -> None:
         edge = (origin, child) if child else None
         if edge is not None:
             if edge in seen_edges:
@@ -2210,7 +2379,19 @@ def clade_progress(
             and origin != cand_parent
         ):
             return
-        records.append((origin, child, gain))
+        is_adopted = bool(child_adopted or (child and child in adopted_digests))
+        if is_adopted:
+            beats_inc = True
+        else:
+            vs_inc = _abs_shared_diff(child, view_inc) if (child and view_inc) else None
+            if vs_inc is not None:
+                beats_inc = vs_inc > 0.0
+            elif not view_inc or round_inc == view_inc:
+                beats_inc = delta > 0.0
+            else:
+                beats_inc = False
+        child_score = finite_float((abs_map.get(child) or {}).get("score")) if child else None
+        records.append((origin, child, gain, beats_inc, is_adopted, child_score))
 
     def _resolve_origin(cand: Mapping[str, Any], round_inc: str) -> str:
         base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
@@ -2228,6 +2409,7 @@ def clade_progress(
             if round_.get("finished") is False:
                 continue
             round_inc = str(round_.get("incumbent") or "")
+            adopted_name = round_.get("adopted")
             # Prefer authoritative final round decisions over intermediate relay stage records
             for cand in round_.get("candidates") or ():
                 origin = _resolve_origin(cand, round_inc)
@@ -2238,7 +2420,12 @@ def clade_progress(
                 delta = finite_float(dec.get("delta"))
                 if origin and delta is not None and not cand.get("missing"):
                     cand_parent = str(cand.get("parent") or round_inc)
-                    _record_edge(origin, child, delta, cand_parent, cur_inc)
+                    c_adopted = bool(
+                        cand.get("status") == "adopted"
+                        or dec.get("adopted")
+                        or (adopted_name and cand.get("name") == adopted_name)
+                    )
+                    _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, c_adopted)
             for stage in round_.get("relay_stages") or ():
                 rankings = {str(r.get("name") or ""): r for r in (stage.get("ranking") or ()) if isinstance(r, Mapping)}
                 for cand in stage.get("candidates") or ():
@@ -2252,16 +2439,25 @@ def clade_progress(
                     delta = finite_float(rk.get("mean_delta"))
                     if origin and delta is not None:
                         cand_parent = str(cand.get("parent") or round_inc)
-                        _record_edge(origin, child, delta, cand_parent, cur_inc)
+                        _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, False)
 
     buckets: dict[str, list[float]] = {}
-    for origin, _child, delta in records:
+    beats_buckets: dict[str, list[bool]] = {}
+    adopted_buckets: dict[str, list[bool]] = {}
+    score_buckets: dict[str, list[float | None]] = {}
+    desc_buckets: dict[str, set[str]] = {}
+    for origin, child, delta, beats_inc, is_adopted, child_score in records:
         seen: set[str] = set()
         cur = origin
         depth = 0
         while cur and cur not in seen and depth < 12:
             seen.add(cur)
             buckets.setdefault(cur, []).append(delta)
+            beats_buckets.setdefault(cur, []).append(beats_inc)
+            adopted_buckets.setdefault(cur, []).append(is_adopted)
+            score_buckets.setdefault(cur, []).append(child_score)
+            if child and child != cur:
+                desc_buckets.setdefault(cur, set()).add(child)
             cur = parent_of.get(cur, "")
             depth += 1
 
@@ -2271,12 +2467,37 @@ def clade_progress(
         max_gain = max(gains) if gains else -math.inf
         pos = sum(1 for g in gains if g >= CLADE_STAGNANT_MIN_GAIN)
         neg = sum(1 for g in gains if g < 0.0)
-        stagnant = count >= CLADE_STAGNANT_CHILDREN and max_gain < CLADE_STAGNANT_MIN_GAIN
+        beats_flags = beats_buckets.get(dig) or []
+        adopted_flags = adopted_buckets.get(dig) or []
+        inc_beating = sum(1 for b in beats_flags if b)
+        adopted_cnt = sum(1 for a in adopted_flags if a)
+        orig_vs_inc = _abs_shared_diff(dig, view_inc) if (view_inc and dig != view_inc) else None
+        sub_incumbent = bool(orig_vs_inc is not None and orig_vs_inc < 0.0)
+        c_scores = score_buckets.get(dig) or []
+        latest_failed = False
+        if count >= 2:
+            if len(c_scores) == count and all(s is not None for s in c_scores):
+                finite_scores = [float(s) for s in c_scores if s is not None]
+                latest_failed = finite_scores[-1] <= max(finite_scores[:-1])
+            else:
+                latest_failed = gains[-1] <= max(gains[:-1])
+        base_stagnant = count >= CLADE_STAGNANT_CHILDREN and max_gain < CLADE_STAGNANT_MIN_GAIN
+        hole_stagnant = bool(
+            sub_incumbent
+            and count >= CLADE_STAGNANT_CHILDREN
+            and (inc_beating == 0 or latest_failed)
+        )
+        stagnant = base_stagnant or hole_stagnant
         stats[dig] = {
             "children": count,
             "max_gain": round(max_gain, 6) if math.isfinite(max_gain) else None,
             "positive": pos,
             "negative": neg,
+            "incumbent_beating": inc_beating,
+            "adopted_descendants": adopted_cnt,
+            "sub_incumbent": sub_incumbent,
+            "latest_failed_to_improve": latest_failed,
+            "descendants": sorted(desc_buckets.get(dig) or ()),
             "stagnant": stagnant,
         }
     return stats
@@ -2478,6 +2699,8 @@ def extract_points(
             for tid, sc in tpl_tasks.items():
                 if tid in inc_abs_tpl_tasks and (sc - inc_abs_tpl_tasks[tid]) < TEMPLATE_TASK_CRASH_THRESHOLD:
                     tpl_crashes[tid] = round(sc - inc_abs_tpl_tasks[tid], 6)
+        base_obj = candidate.get("base") if isinstance(candidate.get("base"), Mapping) else {}
+        cand_base = str(base_obj.get("digest") or "")
         points.append(
             ArchivePoint(
                 label=label,
@@ -2501,6 +2724,7 @@ def extract_points(
                 tpl_score=tpl_score,
                 tpl_tasks=tpl_tasks,
                 tpl_crashes=tpl_crashes,
+                base=cand_base,
             )
         )
     return points
@@ -2580,25 +2804,63 @@ def crossover_pairs(
     min_niche_advantage: float = 0.001,
     max_overall_drop: float = -0.015,
     incumbent_abs: Mapping[str, Any] | None = None,
+    incumbent_digest: str | None = None,
+    ancestor_digests: Collection[str] | None = None,
+    tried_pairs: Collection[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Suggest complementary parent pairs whose strengths lie on different horizons, groups, or tasks.
 
     Cross-generation pairs (different ``parent``) are allowed whenever both points carry comparable
     absolute scores (``abs_score is not None``) and comparable absolute breakdowns, and blocked when
     absolute breakdowns are absent. Candidates with severe per-task template crashes
-    (``tpl_task_delta < -0.03``) are disqualified.
+    (``tpl_task_delta < -0.03``), the current incumbent, and direct ancestor incumbents are
+    disqualified. When ``incumbent_abs`` carries horizon/group/task baselines, each claimed niche
+    win must genuinely exceed ``incumbent_abs`` and synergy is scored by above-incumbent excess
+    (preventing stale sub-incumbent holes from fabricating crossover synergy). Already-tried pairs
+    in ``tried_pairs`` are excluded.
     """
+
+    excluded_digests: set[str] = set()
+    if incumbent_digest and str(incumbent_digest).strip():
+        excluded_digests.add(str(incumbent_digest).strip())
+    for anc in ancestor_digests or ():
+        if anc and str(anc).strip():
+            excluded_digests.add(str(anc).strip())
+
+    tried_set: set[frozenset[str]] = set()
+    for pair in tried_pairs or ():
+        if isinstance(pair, (tuple, list)) and len(pair) == 2:
+            x, y = str(pair[0] or "").strip(), str(pair[1] or "").strip()
+            if x and y and x != y:
+                tried_set.add(frozenset((x, y)))
 
     inc_tpl_tasks: dict[str, float] = {
         str(k): v
         for k, raw in ((incumbent_abs or {}).get("template_tasks") or {}).items()
         if (v := finite_float(raw)) is not None
     }
+    inc_h: dict[HorizonKey, float] = {
+        hk: v
+        for k, raw in ((incumbent_abs or {}).get("horizons") or {}).items()
+        if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
+    }
+    inc_g: dict[str, float] = {
+        str(k): v
+        for k, raw in ((incumbent_abs or {}).get("groups") or {}).items()
+        if (v := finite_float(raw)) is not None
+    }
+    inc_t: dict[str, float] = {
+        str(k): v
+        for k, raw in ((incumbent_abs or {}).get("tasks") or {}).items()
+        if (v := finite_float(raw)) is not None
+    }
+
     prior_tpl_by_gen = _prior_best_tpl_by_gen(points, inc_tpl_tasks=inc_tpl_tasks)
     viable = [
         pt
         for pt in points
-        if math.isfinite(_effective_delta(pt))
+        if pt.digest not in excluded_digests
+        and math.isfinite(_effective_delta(pt))
         and _effective_delta(pt) > max_overall_drop
         and not _point_template_crashes(
             pt,
@@ -2617,11 +2879,24 @@ def crossover_pairs(
             a, b = viable[i], viable[j]
             if a.digest == b.digest:
                 continue
+            if (
+                (a.parent and a.parent == b.digest)
+                or (b.parent and b.parent == a.digest)
+                or (a.base and a.base == b.digest)
+                or (b.base and b.base == a.digest)
+            ):
+                continue
+            if (
+                frozenset((a.digest, b.digest)) in tried_set
+                or frozenset((a.label, b.label)) in tried_set
+            ):
+                continue
             cross_parent = bool(a.parent and b.parent and a.parent != b.parent)
             if cross_parent and (a.abs_score is None or b.abs_score is None):
                 continue
-            a_wins: list[tuple[str, float]] = []
-            b_wins: list[tuple[str, float]] = []
+            # Each entry: (niche_label, head_to_head_diff, excess_over_incumbent_or_None)
+            a_wins: list[tuple[str, float, float | None]] = []
+            b_wins: list[tuple[str, float, float | None]] = []
 
             # For cross-parent pairs, strictly compare on absolute breakdowns (never fall back to
             # incomparable relative deltas anchored against different parents).
@@ -2640,34 +2915,67 @@ def crossover_pairs(
                 g_keys = groups
                 t_keys = tasks
 
+            def _over_inc(
+                val_in_cmp: float,
+                abs_map_pt: Mapping[Any, float],
+                inc_map: Mapping[Any, float],
+                key: Any,
+                is_cross: bool,
+            ) -> float | None:
+                if key not in inc_map:
+                    return None
+                if is_cross:
+                    return val_in_cmp - inc_map[key]
+                if key in abs_map_pt and math.isfinite(abs_map_pt[key]):
+                    return abs_map_pt[key] - inc_map[key]
+                return val_in_cmp
+
             for h in h_keys:
                 if h in h_a and h in h_b and math.isfinite(h_a[h]) and math.isfinite(h_b[h]):
                     diff = h_a[h] - h_b[h]
                     if diff >= min_niche_advantage:
-                        a_wins.append((f"h={h}", diff))
+                        over = _over_inc(h_a[h], a.abs_horizons, inc_h, h, cross_parent)
+                        if over is None or over >= min_niche_advantage:
+                            a_wins.append((f"h={h}", diff, over))
                     elif -diff >= min_niche_advantage:
-                        b_wins.append((f"h={h}", -diff))
+                        over = _over_inc(h_b[h], b.abs_horizons, inc_h, h, cross_parent)
+                        if over is None or over >= min_niche_advantage:
+                            b_wins.append((f"h={h}", -diff, over))
             for g in g_keys:
                 if g in g_a and g in g_b and math.isfinite(g_a[g]) and math.isfinite(g_b[g]):
                     diff = g_a[g] - g_b[g]
                     if diff >= min_niche_advantage:
-                        a_wins.append((f"组 {g}", diff))
+                        over = _over_inc(g_a[g], a.abs_groups, inc_g, g, cross_parent)
+                        if over is None or over >= min_niche_advantage:
+                            a_wins.append((f"组 {g}", diff, over))
                     elif -diff >= min_niche_advantage:
-                        b_wins.append((f"组 {g}", -diff))
+                        over = _over_inc(g_b[g], b.abs_groups, inc_g, g, cross_parent)
+                        if over is None or over >= min_niche_advantage:
+                            b_wins.append((f"组 {g}", -diff, over))
             if not (a_wins and b_wins):
+                t_a_wins: list[tuple[str, float, float | None]] = []
+                t_b_wins: list[tuple[str, float, float | None]] = []
                 task_thresh = max(0.0015, 1.5 * min_niche_advantage)
                 for t in t_keys:
                     if t in t_a and t in t_b and math.isfinite(t_a[t]) and math.isfinite(t_b[t]):
                         diff = t_a[t] - t_b[t]
                         if diff >= task_thresh:
-                            a_wins.append((f"任务 {t}", diff))
+                            over = _over_inc(t_a[t], a.abs_tasks, inc_t, t, cross_parent)
+                            if over is None or over >= min_niche_advantage:
+                                t_a_wins.append((f"任务 {t}", diff, over))
                         elif -diff >= task_thresh:
-                            b_wins.append((f"任务 {t}", -diff))
+                            over = _over_inc(t_b[t], b.abs_tasks, inc_t, t, cross_parent)
+                            if over is None or over >= min_niche_advantage:
+                                t_b_wins.append((f"任务 {t}", -diff, over))
+                if t_a_wins and t_b_wins:
+                    a_wins, b_wins = t_a_wins, t_b_wins
             if a_wins and b_wins:
-                best_a = max(a_wins, key=lambda item: item[1])
-                best_b = max(b_wins, key=lambda item: item[1])
+                best_a = max(a_wins, key=lambda item: (item[2] if item[2] is not None else item[1], item[1]))
+                best_b = max(b_wins, key=lambda item: (item[2] if item[2] is not None else item[1], item[1]))
+                a_syn = best_a[2] if best_a[2] is not None else best_a[1]
+                b_syn = best_b[2] if best_b[2] is not None else best_b[1]
                 fam_bonus = 0.002 if (a.families and b.families and a.families != b.families) else 0.0
-                synergy = min(best_a[1], best_b[1]) + 0.25 * (_effective_delta(a) + _effective_delta(b)) + fam_bonus
+                synergy = min(a_syn, b_syn) + 0.25 * (_effective_delta(a) + _effective_delta(b)) + fam_bonus
                 scored.append((
                     synergy,
                     {
@@ -2675,8 +2983,8 @@ def crossover_pairs(
                         "b": b.label,
                         "a_digest": a.digest,
                         "b_digest": b.digest,
-                        "a_strength": f"{best_a[0]}（+{best_a[1]:.4f}）",
-                        "b_strength": f"{best_b[0]}（+{best_b[1]:.4f}）",
+                        "a_strength": f"{best_a[0]}（+{a_syn:.4f}）",
+                        "b_strength": f"{best_b[0]}（+{b_syn:.4f}）",
                         "synergy": round(synergy, 4),
                         "cross_generation": cross_parent,
                         "distinct_families": bool(a.families and b.families and a.families != b.families),
@@ -2745,14 +3053,17 @@ def _clade_exhaustion(
     digest: str,
     counts: Mapping[str, int],
     clade_stats: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    eff_delta: float | None = None,
 ) -> tuple[int, bool, bool]:
     """Return ``(children, stagnant_clade, exhausted)`` for island/stepping-stone eviction.
 
     Productive clades (with ``positive > 0`` or ``max_gain >= CLADE_STAGNANT_MIN_GAIN`` and not
-    flagged ``stagnant``) are retained even when ``children >= 2``. Only genuinely stagnant clades
-    (flagged ``stagnant=True``, or ``>= CLADE_EVICT_CHILDREN`` (3) failing/negative children with
-    zero positive descendants) or zero-progress exhausted lineages (``children >= 2`` with zero
-    recorded positive/improving descendants) are marked ``exhausted`` and evicted.
+    flagged ``stagnant``) are retained even when ``children >= 2``. However, sub-incumbent
+    hole-climbing clades (``eff_delta < 0`` with ``children >= 2`` and zero incumbent-beating/adopted
+    descendants, or whose latest child failed to improve over its best prior child) are marked both
+    ``stagnant`` and ``exhausted`` so degraded parents cannot live forever by spawning slightly less
+    bad sub-incumbent children.
     """
 
     children = max(0, int(counts.get(digest, 0)))
@@ -2760,19 +3071,43 @@ def _clade_exhaustion(
     clade_children = max(children, int(st.get("children") or 0))
     clade_positive = int(st.get("positive") or 0)
     clade_max_gain = finite_float(st.get("max_gain"))
+    is_sub_incumbent = bool(
+        (eff_delta is not None and math.isfinite(eff_delta) and eff_delta < 0.0)
+        or st.get("sub_incumbent")
+    )
+    has_inc_key = "incumbent_beating" in st
+    inc_beating = int(st.get("incumbent_beating") or 0) if has_inc_key else None
+    adopted_desc = int(st.get("adopted_descendants") or 0) if "adopted_descendants" in st else 0
+    latest_failed = bool(st.get("latest_failed_to_improve", False))
+    if has_inc_key:
+        zero_inc_beating = inc_beating == 0 and adopted_desc == 0
+    elif is_sub_incumbent and eff_delta is not None and clade_max_gain is not None:
+        zero_inc_beating = (eff_delta + clade_max_gain) <= 0.0
+    else:
+        zero_inc_beating = False
+    hole_climbing_exhausted = bool(
+        is_sub_incumbent
+        and clade_children >= CLADE_STAGNANT_CHILDREN
+        and (zero_inc_beating or latest_failed)
+    )
     productive_clade = bool(
         st
         and not st.get("stagnant")
+        and not hole_climbing_exhausted
         and (
             clade_positive > 0
             or (clade_max_gain is not None and clade_max_gain >= CLADE_STAGNANT_MIN_GAIN)
         )
     )
-    stagnant_clade = bool(st.get("stagnant")) or (
-        bool(st)
-        and clade_children >= CLADE_EVICT_CHILDREN
-        and clade_positive == 0
-        and (clade_max_gain is None or clade_max_gain < CLADE_STAGNANT_MIN_GAIN)
+    stagnant_clade = (
+        bool(st.get("stagnant"))
+        or hole_climbing_exhausted
+        or (
+            bool(st)
+            and clade_children >= CLADE_EVICT_CHILDREN
+            and clade_positive == 0
+            and (clade_max_gain is None or clade_max_gain < CLADE_STAGNANT_MIN_GAIN)
+        )
     )
     exhausted = bool(stagnant_clade or (children >= 2 and not productive_clade))
     return children, stagnant_clade, exhausted
@@ -2809,7 +3144,7 @@ def select_stepping_stone_parent(
             prior_best_tpl=prior_tpl_by_gen.get(int(pt.generation or 0)),
         ):
             continue
-        children, stagnant_clade, _ = _clade_exhaustion(pt.digest, counts, clade_stats)
+        children, stagnant_clade, _ = _clade_exhaustion(pt.digest, counts, clade_stats, eff_delta=eff_d)
         if stagnant_clade:
             continue
         if (
@@ -2821,7 +3156,10 @@ def select_stepping_stone_parent(
         eligible.append(pt)
     if not eligible:
         return None
-    unexhausted = [pt for pt in eligible if not _clade_exhaustion(pt.digest, counts, clade_stats)[2]]
+    unexhausted = [
+        pt for pt in eligible
+        if not _clade_exhaustion(pt.digest, counts, clade_stats, eff_delta=_effective_delta(pt))[2]
+    ]
     pool = unexhausted or eligible
     positive = [pt for pt in pool if _effective_delta(pt) > 0.0]
     ranked = dgm_parent_weights(positive or pool, counts, clade_stats=clade_stats)
@@ -2886,24 +3224,81 @@ def build_island_table(
         )
     )
 
+    # Suppress any parent ``pt`` in ``pool`` when a non-crashed descendant in ``pool`` strictly dominates
+    # ``pt``'s absolute score (or effective delta when ``abs_score`` is absent), preventing degraded parents
+    # like Run #3 ``g8b`` from being re-seeded ahead of strictly stronger descendants like ``g9b``.
+    direct_children_in_pool: dict[str, set[str]] = {}
+    for pt in pool:
+        if pt.parent and pt.parent != pt.digest:
+            direct_children_in_pool.setdefault(pt.parent, set()).add(pt.digest)
+        if pt.base and pt.base != pt.digest:
+            direct_children_in_pool.setdefault(pt.base, set()).add(pt.digest)
+    pool_by_digest: dict[str, ArchivePoint] = {pt.digest: pt for pt in pool}
+
+    def _descendants_in_pool(root_dig: str) -> set[str]:
+        found: set[str] = set()
+        stack: list[str] = list(direct_children_in_pool.get(root_dig, ()))
+        if clade_stats and isinstance(clade_stats.get(root_dig), Mapping):
+            stack.extend(str(d) for d in (clade_stats[root_dig].get("descendants") or ()) if d)
+        while stack:
+            cur = stack.pop()
+            if not cur or cur == root_dig or cur in found:
+                continue
+            found.add(cur)
+            for nxt in direct_children_in_pool.get(cur, ()):
+                if nxt not in found:
+                    stack.append(nxt)
+            if clade_stats and isinstance(clade_stats.get(cur), Mapping):
+                for nxt in clade_stats[cur].get("descendants") or ():
+                    nxt_s = str(nxt)
+                    if nxt_s and nxt_s not in found:
+                        stack.append(nxt_s)
+        return found
+
+    dominated_parents: set[str] = set()
+    for pt in pool:
+        pt_eff = _effective_delta(pt)
+        for desc_dig in _descendants_in_pool(pt.digest):
+            desc = pool_by_digest.get(desc_dig)
+            if desc is None or desc.digest in crashed_by_digest:
+                continue
+            if desc.abs_score is not None and pt.abs_score is not None:
+                if desc.abs_score > pt.abs_score + 1e-9:
+                    dominated_parents.add(pt.digest)
+                    break
+            elif _effective_delta(desc) > pt_eff + 1e-9:
+                dominated_parents.add(pt.digest)
+                break
+
     # Island 0: CMP-weighted stepping stones (evict stagnant clades and severe template crashes from leader)
     i0_floor = max(eff_specialist_floor, -0.005)
     i0_eligible = [
-        pt for pt in pool if _effective_delta(pt) >= i0_floor and pt.digest not in crashed_by_digest
+        pt
+        for pt in pool
+        if _effective_delta(pt) >= i0_floor
+        and pt.digest not in crashed_by_digest
+        and pt.digest not in dominated_parents
     ]
     i0_ranked = dgm_parent_weights(i0_eligible, counts, clade_stats=clade_stats)
     i0_leader = next(
         (
             item
             for item in i0_ranked
-            if not _clade_exhaustion(str(item["digest"]), counts, clade_stats)[1]
+            if not _clade_exhaustion(
+                str(item["digest"]),
+                counts,
+                clade_stats,
+                eff_delta=finite_float(item.get("delta")),
+            )[1]
         ),
         None,
     )
 
     # Island 1: Behaviorally diverse / heterogeneous paradigm niche (scale-adaptive drop floor)
-    # Productive clades are retained; stagnant/zero-progress clades are evicted and severe template
-    # crashes (tpl_task_delta < -0.03) are disqualified from leadership.
+    # Productive clades are retained; stagnant/zero-progress/hole-climbing clades and dominated parents are
+    # evicted, severe template crashes (tpl_task_delta < -0.03) are disqualified, and score degradation
+    # carries an explicit penalty so noisier degraded candidates cannot outrank higher-scoring peers purely
+    # by lowering err_corr.
     i1_candidates: list[tuple[tuple[float, int, float, str], dict[str, Any]]] = []
     i1_evicted: list[str] = []
     i1_disqualified_crash: list[str] = []
@@ -2919,13 +3314,25 @@ def build_island_table(
         if pt.digest in crashed_by_digest:
             i1_disqualified_crash.append(pt.label)
             continue
-        children, stagnant_clade, exhausted = _clade_exhaustion(pt.digest, counts, clade_stats)
+        if pt.digest in dominated_parents:
+            i1_evicted.append(pt.label)
+            continue
+        children, stagnant_clade, exhausted = _clade_exhaustion(
+            pt.digest, counts, clade_stats, eff_delta=eff_d
+        )
         if exhausted:
             i1_evicted.append(pt.label)
             continue
-        # Prioritize larger behavioral distance (lower novelty_rank is better)
+        # Prioritize genuine behavioral distance while penalizing score drops (prevents noisy degraded
+        # candidates with lower abs_score from outranking stronger peers purely via lower err_corr).
         eff_dist = b_dist if b_dist is not None else (0.10 if has_new_family else 0.0)
-        novelty_rank = -eff_dist - (0.02 if has_new_family else 0.0) + 0.02 * min(children, 5)
+        score_drop_penalty = 5.0 * max(0.0, -eff_d) - 2.0 * max(0.0, eff_d)
+        novelty_rank = (
+            -eff_dist
+            - (0.02 if has_new_family else 0.0)
+            + 0.02 * min(children, 5)
+            + score_drop_penalty
+        )
         reason_bits = []
         if pt.err_corr is not None:
             reason_bits.append(f"err_corr={pt.err_corr:.3f}")
@@ -2980,7 +3387,9 @@ def build_island_table(
         eff_d = _effective_delta(pt)
         if not math.isfinite(eff_d) or eff_d < eff_specialist_floor:
             continue
-        children, stagnant_clade, exhausted = _clade_exhaustion(pt.digest, counts, clade_stats)
+        children, stagnant_clade, exhausted = _clade_exhaustion(
+            pt.digest, counts, clade_stats, eff_delta=eff_d
+        )
         best_gain = -math.inf
         niche_desc = ""
         is_fallback = 0
@@ -3015,7 +3424,7 @@ def build_island_table(
             if pt.digest in crashed_by_digest:
                 i2_disqualified_crash.append(pt.label)
                 continue
-            if exhausted:
+            if exhausted or pt.digest in dominated_parents:
                 i2_evicted.append(pt.label)
                 continue
             entry = {
@@ -3206,34 +3615,58 @@ def operator_schedule_section(
     structural_directives: Sequence[str] = (),
     fast_track_active: bool = False,
     mode_b: bool = False,
-    mode_b_training: bool = True,
+    mode_b_training: bool | None = None,
+    mode_b_pretrained: bool | None = None,
     model_artifact_count: int | None = None,
     stagnant_rounds: int = 0,
+    unused_acquired: Sequence[str] | None = None,
+    untouched_gpu_families: Sequence[str] | None = None,
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
     if not names:
         return ""
     lines: list[str] = []
-    mode_b_slot_desc = (
-        "先调用 `list_model_tools()` 查清就绪 GPU/CPU 模型与训练器速度档位（`speed_tier`），"
-        "按数据形态**自主决策工具路线**（绝不强行炼丹）："
-        "① **长连续时序任务**（百步以上连续序列）：优先用 `probe_pretrained_model` 探测 "
-        "`chronos3_cov`（配 `max_covariates=8`）/ `chronos3_univar` / `timesfm25` 并结合在线因果残差校准；"
-        "② **短轨迹/分段面板任务**（每段步数较短或含分段间隔）：TSFM 表现偏弱属预期物理规律，"
-        "**切勿因此放弃 Mode B**——应优先用 `probe_pretrained_model('tabpfn_v2')` 与 "
-        "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 批量推理）以及 `ecogym_models.fit_tabular`"
-        "（`tabpfn_v2` / `tabicl_v2` / `catboost` / `realmlp` / `tabm`）；"
-        + (
-            "③ 仅当经典/预训练/按任务现训工具仍留有跨任务结构性缺口时，再自主调用 `train_standalone_model`"
-            "（内置或自定义 `.py` 训练脚本；迭代旧制品时先读 `evidence/model_artifacts.md` 与 `evidence/trainers/`"
-            " 并传 `parent_artifact_digest` + `optimization_note`），叠加严格因果分段块 OOF 门控与本地残差融合；"
-            "集成任何制品前须用 `screen_templates` 与无制品基线消融，未增益则从 `template/model_tools.json` 移除；"
-            if mode_b_training
-            else "并叠加严格因果分段块 OOF 门控与本地残差融合防止负迁移；"
+    eff_mode_b_training = bool(mode_b) if mode_b_training is None else bool(mode_b_training)
+    eff_mode_b_pretrained = bool(mode_b) if mode_b_pretrained is None else bool(mode_b_pretrained)
+    mode_b_enabled = bool(mode_b or eff_mode_b_training or eff_mode_b_pretrained)
+    sat_fams = sorted({
+        str(f)
+        for f in saturated_families
+        if f and str(f) not in _NON_BLACKLISTABLE_TRANSPORT_TAGS
+    })
+    if eff_mode_b_pretrained:
+        mode_b_slot_desc = (
+            "先调用 `list_model_tools()` 查清就绪 GPU/CPU 模型与训练器速度档位（`speed_tier`），"
+            "按数据形态**自主决策工具路线**（绝不强行炼丹）："
+            "① **长连续时序任务**（百步以上连续序列）：优先用 `probe_pretrained_model` 探测 "
+            "`chronos3_cov`（配 `max_covariates=8`）/ `chronos3_univar` / `timesfm25` 并结合在线因果残差校准；"
+            "② **短轨迹/分段面板任务**（每段步数较短或含分段间隔）：TSFM 表现偏弱属预期物理规律，"
+            "**切勿因此放弃 Mode B**——应优先用 `probe_pretrained_model('tabpfn_v2')` 与 "
+            "`probe_pretrained_model('tabicl_v2')`（保留原生 NaN + 批量推理）以及 `ecogym_models.fit_tabular`"
+            "（`tabpfn_v2` / `tabicl_v2` / `catboost` / `realmlp` / `tabm`）；"
+            + (
+                "③ 仅当经典/预训练/按任务现训工具仍留有跨任务结构性缺口时，再自主调用 `train_standalone_model`"
+                "（内置或自定义 `.py` 训练脚本；迭代旧制品时先读 `evidence/model_artifacts.md` 与 `evidence/trainers/`"
+                " 并传 `parent_artifact_digest` + `optimization_note`），叠加严格因果分段块 OOF 门控与本地残差融合；"
+                "集成任何制品前须用 `screen_templates` 与无制品基线消融，未增益则从 `template/model_tools.json` 移除；"
+                if eff_mode_b_training
+                else "并叠加严格因果分段块 OOF 门控与本地残差融合防止负迁移；"
+            )
+            + "务必正确写入 `template/model_tools.json` 与 `import ecogym_models`。"
         )
-        + "务必正确写入 `template/model_tools.json` 与 `import ecogym_models`。"
-    )
+    else:
+        mode_b_slot_desc = (
+            "先调用 `list_model_tools()` 查清就绪 GPU/CPU 训练器速度档位（`speed_tier`）与已获取资源，"
+            "按数据形态**自主决策建模路线**（绝不强行炼丹）："
+            "① 优先结合内置 GPU 独占训练器（`ecogym_models.fit_sequence` / `ecogym_models.fit_tabular`："
+            "`dlinear_revin` / `patchtst_revin` / `tabm` / `realmlp` / `mirnn_masked`）与单任务 `fit_custom_model`；"
+            "② 跨任务结构性缺口可调用 `train_standalone_model`"
+            "（内置训练器或自定义 `.py` 训练脚本，迭代旧制品时读 `evidence/model_artifacts.md` 与 `evidence/trainers/` "
+            "并传 `parent_artifact_digest` + `optimization_note`），叠加严格因果分段块 OOF 门控与本地残差融合；"
+            "集成任何制品前须用 `screen_templates` 与无制品基线消融，未增益则从 `template/model_tools.json` 移除；"
+            "务必正确写入 `template/model_tools.json` 与 `import ecogym_models`。"
+        )
     if len(names) >= 2:
         clean_slate = set(clean_slate_slots)
         dgm_pool = (
@@ -3261,7 +3694,7 @@ def operator_schedule_section(
                 "（如 `Ridge` / `HuberRegressor` + `SplineTransformer` / 跨目标因果滞后 + O(1) 尾部推理），"
                 "建立稳健、低方差的第一条进化谱系。"
             )
-            if mode_b and len(names) == 2:
+            if mode_b_enabled and len(names) == 2:
                 lines.append(
                     f"- **候选 `{names[1]}`（范式 B：Mode B 预测模型工具 / 领域模型探索槽）**："
                     f"刻意与候选 `{names[0]}` 形成强异构盆地（`err_corr < 0.95`）：{mode_b_slot_desc}"
@@ -3280,7 +3713,7 @@ def operator_schedule_section(
                 "严格保留在任版本已验证有效的核心机制。"
             )
             if names[1] in clean_slate:
-                sat_txt = "、".join(f"`{f}`" for f in sorted(saturated_families)) or "在任同类模型族"
+                sat_txt = "、".join(f"`{f}`" for f in sat_fams) or "在任同类模型族"
                 lines.append(
                     f"- **候选 `{names[1]}`（Clean-Slate 岛屿重置 / 强制范式跃迁）**："
                     "近期或全部已比较候选均坍缩至高误差相关盆地（`err_corr > 0.985`），"
@@ -3356,10 +3789,15 @@ def operator_schedule_section(
                     " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
                 )
             elif generation == 1 and is_seed_start:
-                if mode_b and extra_idx == 0:
+                if mode_b_enabled and extra_idx == 0:
+                    mode_b_slot_verb = (
+                        "验证开源预训练模型与/或独立领域模型制品"
+                        if eff_mode_b_pretrained
+                        else "验证内置 GPU 训练器、自定义架构或独立领域模型制品"
+                    )
                     lines.append(
                         f"- **候选 `{extra}`（范式 C：Mode B 预测模型工具 / 领域模型探索槽）**："
-                        "本代开启了 Mode B，请务必预留本槽位专项验证开源预训练模型与/或独立领域模型制品，"
+                        f"本代开启了 Mode B，请务必预留本槽位专项{mode_b_slot_verb}，"
                         f"切勿将全部 3 个 Gen-1 槽位锁死在纯 sklearn 上：{mode_b_slot_desc}"
                     )
                 else:
@@ -3383,15 +3821,27 @@ def operator_schedule_section(
     # AST Model-Family Inventory + Saturated-Family Blacklist + Unused Installed ML Libraries
     inc_fams = sorted({str(f) for f in incumbent_families if f})
     all_used = sorted({str(f) for f in used_families if f} | set(inc_fams))
-    sat_fams = sorted({str(f) for f in saturated_families if f})
-    mode_b_unexplored = mode_b and not (set(all_used) & _MODE_B_RUNTIME_FAMILIES)
+    untouched_gpu = [str(f).strip() for f in (untouched_gpu_families or ()) if str(f).strip()]
+    unused_acq = [str(r).strip() for r in (unused_acquired or ()) if str(r).strip()]
+    mode_b_unexplored = mode_b_enabled and not (set(all_used) & _MODE_B_RUNTIME_FAMILIES)
     need_standalone_ablation = (
-        mode_b
-        and mode_b_training
+        eff_mode_b_training
         and model_artifact_count == 0
         and (generation >= 2 or stagnant_rounds >= 1)
     )
-    if inc_fams or sat_fams or unused_ml_hints or mode_b_unexplored or need_standalone_ablation:
+    need_stagnation_gpu_nudge = bool(
+        eff_mode_b_training
+        and stagnant_rounds >= 1
+        and (untouched_gpu or unused_acq)
+    )
+    if (
+        inc_fams
+        or sat_fams
+        or unused_ml_hints
+        or mode_b_unexplored
+        or need_standalone_ablation
+        or need_stagnation_gpu_nudge
+    ):
         lines += ["", "### 模型族盘点与异构探索提示（AST 自动识别）", ""]
         lines.append(
             f"- **在任模板模型族**：`{format_families(inc_fams)}`；"
@@ -3413,6 +3863,25 @@ def operator_schedule_section(
                 "`eval_scope='fast'`，约 20–120s）调用 `train_standalone_model`，让真实样本外实证写入 "
                 "`evidence/model_artifacts.md`；随后在 `variants/` 中用 `screen_templates` 与无制品基线成对消融，"
                 "有稳定净增益则保留，无增益则果断移除。"
+            )
+        if need_stagnation_gpu_nudge:
+            nudge_slot = names[-1] if len(names) >= 2 else names[0]
+            nudge_bits: list[str] = []
+            if untouched_gpu:
+                gpu_desc = "、".join(
+                    f"`{f}`（{_FAMILY_LABELS[f]}）" if f in _FAMILY_LABELS else f"`{f}`"
+                    for f in untouched_gpu
+                )
+                nudge_bits.append(f"尚未尝试的就绪 GPU 模型族：{gpu_desc}")
+            if unused_acq:
+                acq_desc = "、".join(f"`{r}`" for r in unused_acq)
+                nudge_bits.append(f"已获取但尚未使用的资源：{acq_desc}")
+            lines.append(
+                f"- **停滞破局 GPU / 已获取资源探索建议（连续停滞 {stagnant_rounds} 代）**："
+                + "；".join(nudge_bits)
+                + f"。建议优先在探索槽位 `{nudge_slot}` 中落地验证上述正交路线"
+                "（`train_standalone_model` / `fit_sequence` / `fit_tabular` / `fit_custom_model`），"
+                "并用 `screen_templates` 与无制品基线成对消融，避免继续在已饱和 CPU 模型族上原地微调。"
             )
         if sat_fams:
             sat_desc = "、".join(f"`{f}`（{_FAMILY_LABELS.get(f, f)}）" for f in sat_fams)

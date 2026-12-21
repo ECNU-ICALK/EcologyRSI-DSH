@@ -191,6 +191,9 @@ from .lifecycle import (
     stale,
 )
 from .relay import (
+    DEFAULT_TASK_CAP,
+    MAJORITY_CATASTROPHIC_LOSS_CAP_MULT,
+    _hodges_lehmann,
     effective_relay_batch,
     effective_relay_candidates,
     effective_relay_finalists,
@@ -995,7 +998,15 @@ def _episode_healthy_for_reuse(
             and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD
         ):
             return False
-        if abs(score_val) <= REUSE_NAIVE_ZERO_EPS and peers:
+        is_normal_finished_work = (
+            status == "finished"
+            and exit_code in (0, None)
+            and (
+                (local_evals is not None and local_evals >= 1)
+                or (submissions is not None and submissions >= 1)
+            )
+        )
+        if abs(score_val) <= REUSE_NAIVE_ZERO_EPS and peers and not is_normal_finished_work:
             is_naive_scored_start = (scored_start is True) and (
                 start_local is None or start_local <= WEAK_START_THRESHOLD
             )
@@ -1282,6 +1293,136 @@ def _fast_track_eligible_candidates(candidates: Sequence[Mapping[str, Any]]) -> 
     return bool(candidates) and all(
         item.get("template_only") or item.get("trivial_doc_edit") for item in candidates
     )
+
+
+def _relay_elite_candidates_for_frontier(
+    relay_stages: Sequence[Mapping[str, Any]],
+    *,
+    total_tasks: int,
+    incumbent_digest: str,
+    task_cap: float | None = DEFAULT_TASK_CAP,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], float | None]:
+    """Extract full-coverage relay leaders eligible to compete for a non-incumbent frontier elite slot
+    when ``relay_no_viable_candidate`` ends a round before the final adoption gate.
+
+    Requires full suite coverage (all ``total_tasks`` paired across stages), ``win_rate >= 0.75``,
+    positive ``mean_delta`` and ``hl_delta``, and no catastrophic single-task crash
+    (``worst_loss <= 3.5 * task_cap``). Never adopts a candidate as incumbent.
+    """
+
+    eff_cap = max(1e-9, float(task_cap)) if (task_cap is not None and is_finite(task_cap)) else DEFAULT_TASK_CAP
+    relay_episodes: list[dict[str, Any]] = []
+    merged: dict[str, dict[str, Any]] = {}
+    inc_by_task: dict[str, list[float]] = {}
+    for stage_rec in relay_stages:
+        if not isinstance(stage_rec, Mapping):
+            continue
+        stage_num = int(stage_rec.get("stage") or 0)
+        for ep in stage_rec.get("episodes") or ():
+            if isinstance(ep, Mapping):
+                relay_episodes.append(dict(ep))
+        by_name = {
+            str(item["name"]): item
+            for item in (stage_rec.get("candidates") or ())
+            if isinstance(item, Mapping) and item.get("name") and item.get("digest")
+        }
+        for row in stage_rec.get("ranking") or ():
+            if not isinstance(row, Mapping):
+                continue
+            cand = by_name.get(str(row.get("name") or ""))
+            if not cand:
+                continue
+            dig = str(cand.get("digest") or "")
+            if not dig or dig == incumbent_digest:
+                continue
+            key = str(cand.get("behavior") or dig)
+            bucket = merged.get(key)
+            if bucket is None:
+                bucket = {
+                    "cand": dict(cand),
+                    "stage": stage_num,
+                    "name": str(cand["name"]),
+                    "digest": dig,
+                    "behavior": key,
+                    "task_deltas": {},
+                    "task_cands": {},
+                    "task_incs": {},
+                }
+                merged[key] = bucket
+            elif stage_num > bucket["stage"] and not cand.get("carried_leader"):
+                bucket["cand"] = dict(cand)
+                bucket["stage"] = stage_num
+                bucket["name"] = str(cand["name"])
+            for td in row.get("task_deltas") or ():
+                if not isinstance(td, Mapping):
+                    continue
+                tid = str(td.get("task") or "")
+                d_val = finite_float(td.get("delta"))
+                if not tid or d_val is None:
+                    continue
+                bucket["task_deltas"].setdefault(tid, []).append(d_val)
+                if (c_val := finite_float(td.get("candidate"))) is not None:
+                    bucket["task_cands"].setdefault(tid, []).append(c_val)
+                if (i_val := finite_float(td.get("incumbent"))) is not None:
+                    bucket["task_incs"].setdefault(tid, []).append(i_val)
+                    inc_by_task.setdefault(tid, []).append(i_val)
+
+    elites: list[dict[str, Any]] = []
+    for bucket in merged.values():
+        task_deltas = bucket["task_deltas"]
+        paired = len(task_deltas)
+        if total_tasks <= 0 or paired < total_tasks:
+            continue
+        per_task_rows: list[dict[str, Any]] = []
+        deltas: list[float] = []
+        for tid in sorted(task_deltas):
+            d_vals = task_deltas[tid]
+            d_mean = sum(d_vals) / len(d_vals)
+            deltas.append(d_mean)
+            c_vals = bucket["task_cands"].get(tid) or ()
+            i_vals = bucket["task_incs"].get(tid) or ()
+            row_item: dict[str, Any] = {"task": tid, "delta": round(d_mean, 6)}
+            if c_vals:
+                row_item["candidate"] = round(sum(c_vals) / len(c_vals), 6)
+            if i_vals:
+                row_item["incumbent"] = round(sum(i_vals) / len(i_vals), 6)
+            per_task_rows.append(row_item)
+        better = sum(1 for d in deltas if d > 0.0)
+        win_rate = better / paired
+        mean_delta = sum(deltas) / paired
+        hl_delta = _hodges_lehmann(deltas)
+        worst_loss = max(0.0, -min(deltas))
+        if (
+            win_rate < 0.75
+            or mean_delta <= 0.0
+            or hl_delta is None
+            or hl_delta <= 0.0
+            or worst_loss > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * eff_cap
+        ):
+            continue
+        rec: dict[str, Any] = {
+            "name": bucket["name"],
+            "digest": bucket["digest"],
+            "behavior": bucket["behavior"],
+            "status": "not_adopted",
+            "decision": {
+                "adopted": False,
+                "reason": "relay_elite",
+                "delta": round(mean_delta, 6),
+                "tasks": per_task_rows,
+            },
+        }
+        for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
+            if bucket["cand"].get(meta_key) is not None:
+                rec[meta_key] = bucket["cand"][meta_key]
+        elites.append(rec)
+
+    inc_score = (
+        sum(sum(vs) / len(vs) for vs in inc_by_task.values()) / len(inc_by_task)
+        if total_tasks > 0 and len(inc_by_task) >= total_tasks
+        else None
+    )
+    return elites, relay_episodes, inc_score
 
 
 def _filter_degenerate_arm_entries(
@@ -4761,18 +4902,41 @@ class Evolution:
                 plan["id"] = digest({"run": run_id, **plan})
             self._log(run_id, "round_planned", plan)
         if generation and not candidates:
-            outcome = (
-                "relay_no_viable_candidate"
-                if self.config.stages > 1 and any(
-                    st.get("ranking") for st in (self.view(run_id)["rounds"][-1].get("relay_stages") or ())
-                )
-                else "no_candidates"
+            cur_round = self.view(run_id)["rounds"][-1]
+            relay_stages = cur_round.get("relay_stages") or ()
+            is_relay_empty = bool(
+                self.config.stages > 1 and any(st.get("ranking") for st in relay_stages)
             )
+            outcome = "relay_no_viable_candidate" if is_relay_empty else "no_candidates"
+            next_frontier = [dict(item) for item in state.frontier[: self.config.beam_width]]
+            if is_relay_empty and self.config.beam_width > 1:
+                relay_elites, relay_eps, relay_inc_score = _relay_elite_candidates_for_frontier(
+                    relay_stages,
+                    total_tasks=len(self.tasks),
+                    incumbent_digest=incumbent.digest,
+                    task_cap=self.suite.gates.task_cap,
+                )
+                if relay_elites:
+                    inc_label = str(state.frontier[0].get("label") if state.frontier else "incumbent")
+                    next_frontier = select_top_k_frontier(
+                        state.frontier,
+                        incumbent_digest=incumbent.digest,
+                        incumbent_behavior=_safe_behavior(incumbent, incumbent.digest),
+                        incumbent_label=inc_label,
+                        incumbent_score=relay_inc_score,
+                        generation=generation,
+                        round_candidates=relay_elites,
+                        round_episodes=relay_eps,
+                        beam_width=self.config.beam_width,
+                        seed_digest=str(view["seed"].get("digest") or ""),
+                    )
             self._log(run_id, "round_finished", {
                 "generation": generation, "incumbent": incumbent.digest,
                 "adopted": None, "outcome": outcome,
-                "frontier": [dict(item) for item in state.frontier[: self.config.beam_width]],
+                "frontier": next_frontier,
             })
+            if is_relay_empty:
+                self._record_round_playbook(run_id, generation)
             return
         jobs = [(incumbent, "incumbent", None)] + [(item["harness"], "candidate", item["name"]) for item in candidates]
         if pre_entries is not None:
@@ -5633,19 +5797,23 @@ class Evolution:
         ``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE`` expires, cutting incumbent SE substantially.
         """
 
-        pool: dict[str, list[dict[str, Any]]] = {}
-        seen_eps: set[str] = set()
+        raw_current: dict[str, list[dict[str, Any]]] = {}
+        current_inc_list: list[dict[str, Any]] = []
+        seen_cur_eps: set[str] = set()
         for entry in current_entries:
             if entry.get("role") == "incumbent" and usable(entry):
                 tid = str(entry.get("task") or "")
                 ep_id = str(entry.get("episode") or "")
                 if ep_id:
-                    if ep_id in seen_eps:
+                    if ep_id in seen_cur_eps:
                         continue
-                    seen_eps.add(ep_id)
-                pool.setdefault(tid, []).append(entry)
-        if not allow_pool or not pool:
-            return pool
+                    seen_cur_eps.add(ep_id)
+                raw_current.setdefault(tid, []).append(entry)
+                current_inc_list.append(entry)
+        if not raw_current:
+            return {}
+        if not allow_pool:
+            return raw_current
 
         max_pool_reps = max(6, int(self.config.repeats) * 3)
         max_pool_age = max(INCUMBENT_REUSE_MAX_AGE_ROUNDS, 6)
@@ -5656,12 +5824,10 @@ class Evolution:
             for e in (round_.get("episodes") or ())
             if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent"
         ]
-        if not candidate_hist:
-            return pool
         base_meas = self._base_measurement()
         peer_pool = _group_usable_task_peers(
             [
-                *(e for e in current_entries if isinstance(e, Mapping) and e.get("role") == "incumbent"),
+                *current_inc_list,
                 *(
                     e
                     for round_ in (view.get("rounds") or ())
@@ -5680,48 +5846,64 @@ class Evolution:
             ],
             harness=incumbent.digest,
         )
-        with self._reuse_ledger(candidate_hist) as ledger:
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
-                    continue
-                src_gen = int(round_.get("generation", -1))
-                if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
-                    continue
-                if not self._plan_measurement_matches(
-                    round_.get("plan"),
-                    measurement=measurement,
-                    harness=incumbent,
-                    base_measurement=base_meas,
-                ):
-                    continue
-                for entry in round_.get("episodes") or ():
-                    if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
+        pool: dict[str, list[dict[str, Any]]] = {tid: [] for tid in raw_current}
+        seen_eps: set[str] = set()
+        with self._reuse_ledger([*current_inc_list, *candidate_hist]) as ledger:
+            # Apply identical health/outlier filtering to current_entries and prior rounds' incumbent entries
+            for tid, cur_vals in raw_current.items():
+                peers_t = peer_pool.get(tid)
+                for entry in cur_vals:
+                    if _episode_healthy_for_reuse(entry, ledger=ledger, peers=peers_t):
+                        ep_id = str(entry.get("episode") or "")
+                        if ep_id:
+                            seen_eps.add(ep_id)
+                        pool[tid].append(entry)
+            if candidate_hist:
+                for round_ in reversed(view.get("rounds") or ()):
+                    if not round_.get("finished"):
                         continue
-                    tid = str(entry.get("task") or "")
-                    if (
-                        entry.get("harness") != incumbent.digest
-                        or entry.get("fast_track")
-                        or entry.get("reused")
-                        or not usable(entry)
-                        or entry.get("score_limits_match") is False
-                        or entry.get("score_stage") not in (None, SCORED_STAGE)
-                        or entry.get("judge_protocol") not in (None, self._judge_protocol())
-                        or not _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
+                    src_gen = int(round_.get("generation", -1))
+                    if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
+                        continue
+                    if not self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
                     ):
                         continue
-                    if tid not in pool or len(pool[tid]) >= max_pool_reps:
-                        continue
-                    if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
-                        continue
-                    ep_id = str(entry.get("episode") or "")
-                    if not ep_id or ep_id in seen_eps:
-                        continue
-                    try:
-                        self._evaluation(dict(entry))
-                    except (OSError, ValueError, KeyError, TypeError):
-                        continue
-                    seen_eps.add(ep_id)
-                    pool[tid].append(dict(entry))
+                    for entry in round_.get("episodes") or ():
+                        if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
+                            continue
+                        tid = str(entry.get("task") or "")
+                        if (
+                            entry.get("harness") != incumbent.digest
+                            or entry.get("fast_track")
+                            or entry.get("reused")
+                            or not usable(entry)
+                            or entry.get("score_limits_match") is False
+                            or entry.get("score_stage") not in (None, SCORED_STAGE)
+                            or entry.get("judge_protocol") not in (None, self._judge_protocol())
+                            or not _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
+                        ):
+                            continue
+                        if tid not in pool or len(pool[tid]) >= max_pool_reps:
+                            continue
+                        if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
+                            continue
+                        ep_id = str(entry.get("episode") or "")
+                        if not ep_id or ep_id in seen_eps:
+                            continue
+                        try:
+                            self._evaluation(dict(entry))
+                        except (OSError, ValueError, KeyError, TypeError):
+                            continue
+                        seen_eps.add(ep_id)
+                        pool[tid].append(dict(entry))
+            # Safe fallback: never empty a task's pool if every replicate failed health filtering
+            for tid, cur_vals in raw_current.items():
+                if not pool[tid]:
+                    pool[tid] = list(cur_vals)
         return pool
 
     def _incumbent_prior_scores(

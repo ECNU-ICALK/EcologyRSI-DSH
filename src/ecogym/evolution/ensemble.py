@@ -270,6 +270,7 @@ def version_diversity(
     digests: Mapping[str, str] | None = None,
     failures: list[str] | None = None,
     cache: dict[str, Evaluation | None] | None = None,
+    incumbent_score: float | None = None,
 ) -> dict[str, Any]:
     """Cross-version error correlation and equal-weight blend diagnostics across episodes AND fast-track runs.
 
@@ -615,9 +616,24 @@ def version_diversity(
                     "eval_basis": "template_direct",
                 })
 
-    def _pair_sort_key(item: Mapping[str, Any]) -> tuple[float, float, str, str]:
+    eff_inc_score: float | None = None
+    if incumbent_score is not None and math.isfinite(incumbent_score):
+        eff_inc_score = float(incumbent_score)
+    else:
+        ref_inc_map = inc_tpl_map if (inc_tpl_map and len(inc_tpl_map) >= len(inc_map)) else inc_map
+        inc_vals = [s for ev in ref_inc_map.values() if math.isfinite(s := ev.score())]
+        if inc_vals:
+            eff_inc_score = float(sum(inc_vals) / len(inc_vals))
+
+    def _pair_sort_key(item: Mapping[str, Any]) -> tuple[int, int, float, float, float, str, str]:
+        tasks_n = int(item.get("tasks") or 0)
+        blend_sc = float(item["blend_score"])
+        competitive = 1 if (eff_inc_score is None or blend_sc >= eff_inc_score - 0.015) else 0
         return (
+            -tasks_n,
+            -competitive,
             -(float(item["blend_gain"])),
+            -blend_sc,
             float(item["err_corr"]) if item["err_corr"] is not None else 1.0,
             str(item["a_digest"]),
             str(item["b_digest"]),

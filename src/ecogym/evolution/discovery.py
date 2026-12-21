@@ -555,12 +555,12 @@ def _collect_ready_builtin_trainers(
         )
         backend = "pytabkit" if "pytabkit" in all_pkgs else ("torch" if "torch" in req_pkgs else "")
         invocation = (
-            f"train_standalone_model(trainer='{trainer_id}', ...) | "
+            f"train_standalone_model(trainer_or_script='{trainer_id}', ...) | "
             f"ecogym_models.fit_sequence('{trainer_id}', history, spec, future=...) + "
             "ecogym_models.predict_sequence(handle, history, future=...)"
             if is_seq
             else (
-                f"train_standalone_model(trainer='{trainer_id}', ...) | "
+                f"train_standalone_model(trainer_or_script='{trainer_id}', ...) | "
                 f"ecogym_models.fit_tabular('{trainer_id}', X, y) + "
                 "ecogym_models.predict_tabular(handle, X)"
             )
@@ -617,13 +617,14 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
     if seq_ids:
         training_tracks.append(
             "builtin_sequence_future_conditioned "
-            "(train_standalone_model(trainer=<id>) | ecogym_models.fit_sequence(<id>, history, spec, future=...)): "
+            "(train_standalone_model(trainer_or_script=<id>) | "
+            "ecogym_models.fit_sequence(<id>, history, spec, future=...)): "
             + ", ".join(seq_ids)
         )
     if tab_ids:
         training_tracks.append(
             "builtin_tabular "
-            "(train_standalone_model(trainer=<id>) | ecogym_models.fit_tabular(<id>, X, y)): "
+            "(train_standalone_model(trainer_or_script=<id>) | ecogym_models.fit_tabular(<id>, X, y)): "
             + ", ".join(tab_ids)
         )
     training_tracks.extend([
@@ -1196,7 +1197,8 @@ def discover_methods(
         acquire_guidance = (
             "- 下游进化评审员拥有**两条平等开放的自主路线**（可单独采用，也可结合）：\n"
             "  - **路线 A（从零自主设计与训练）**：在 `model-python` 无网 GPU 沙箱内用 PyTorch/`torchdiffeq`/GBDT/"
-            "ONNX/SafeTensors 自主编写模型结构，经 `train_standalone_model(script=...)`（接收 `fit_future` 并导出 "
+            "ONNX/SafeTensors 自主编写模型结构，经 `train_standalone_model(trainer_or_script=...)`"
+            "（接收 `fit_future` 并导出 "
             "Track-1 `.onnx` 或 Track-2 `model_def.py` + `.safetensors`）或单任务 `fit_custom_model` 从零训练；\n"
             "  - **路线 B（依据调研证据动态获取开源框架与权重）**：若公开文献/评测表明某开源 PyPI 建模框架或 "
             "HuggingFace 公开权重仓库切合当前任务形态，"
@@ -1211,7 +1213,7 @@ def discover_methods(
             if mode_b_acquire
             else (
                 "- 下游进化评审员**可以直接实现并从零训练你在本阶段设计的模型架构**："
-                "既可通过 `train_standalone_model(script=...)` 接收含 `fit_future` 的跨任务前缀数据并导出 "
+                "既可通过 `train_standalone_model(trainer_or_script=...)` 接收含 `fit_future` 的跨任务前缀数据并导出 "
                 "Track-1 `.onnx` 或 Track-2 `model_def.py` + `.safetensors`，"
                 "也可在 `template/predictor.py` 中通过 `fit_custom_model` 在单任务 `Predictor.fit()` 阶段"
                 "按任务独立从零因果现训。\n"
@@ -1266,19 +1268,21 @@ def discover_methods(
                     f"  - **GPU 独占序列/已知未来条件训练器（`sequence_future_conditioned`）**：{seq_desc}"
                 )
                 tr_lines.append(
-                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer_or_script=\"<id>\", ...)`；"
                     "单任务模板内 `ecogym_models.fit_sequence(\"<id>\", history, spec, future=...)` + "
                     "`ecogym_models.predict_sequence(handle, history, future=...)`"
-                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                    "（需在 `template/model_tools.json` 声明 "
+                    "`\"trainers\": [{\"alias\": \"<alias>\", \"model_id\": \"<id>\"}]`）。"
                 )
             if gpu_tab_tr:
                 gpu_tab_desc = "；".join(_fmt_trainer(t) for t in gpu_tab_tr)
                 tr_lines.append(f"  - **GPU 独占深度表格训练器（`deep_tabular`）**：{gpu_tab_desc}")
                 tr_lines.append(
-                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer_or_script=\"<id>\", ...)`；"
                     "单任务模板内 `ecogym_models.fit_tabular(\"<id>\", X, y)` + "
                     "`ecogym_models.predict_tabular(handle, X)`"
-                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                    "（需在 `template/model_tools.json` 声明 "
+                    "`\"trainers\": [{\"alias\": \"<alias>\", \"model_id\": \"<id>\"}]`）。"
                 )
             if existing_mdls:
                 acq_mdl_desc = "、".join(
@@ -1293,10 +1297,11 @@ def discover_methods(
                 cpu_tab_desc = "；".join(_fmt_trainer(t) for t in (*native_cpu_tr, *other_cpu_tr))
                 tr_lines.append(f"  - **CPU 表格训练器（`tabular`）**：{cpu_tab_desc}")
                 tr_lines.append(
-                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer=\"<id>\", ...)`；"
+                    "    - 调用契约：跨任务独立制品 `train_standalone_model(trainer_or_script=\"<id>\", ...)`；"
                     "单任务模板内 `ecogym_models.fit_tabular(\"<id>\", X, y)` + "
                     "`ecogym_models.predict_tabular(handle, X)`"
-                    "（需在 `template/model_tools.json` 声明 `\"trainers\": [\"<id>\"]`）。"
+                    "（需在 `template/model_tools.json` 声明 "
+                    "`\"trainers\": [{\"alias\": \"<alias>\", \"model_id\": \"<id>\"}]`）。"
                 )
             native_names = " / ".join(f"`{t['id']}`" for t in native_cpu_tr) or "`lightgbm` / `xgboost`"
             tr_lines.append(
@@ -1498,7 +1503,8 @@ def method_guidance(mode: str, *, generation: int, registry: MethodRegistry | No
             lines.append(
                 "独立调研在候选工作区创建前已经结束。先读下面冻结的 **Model Architecture Blueprints（模型架构蓝图）**"
                 "与竞争证据；本轮已开启 Mode B 自主 GPU 建模底座（PyTorch/`torchdiffeq`/GBDT/ONNX/SafeTensors），"
-                "**你可以直接把蓝图落地实现为自定义训练脚本（`train_standalone_model(script=...)`，接收 `fit_future` "
+                "**你可以直接把蓝图落地实现为自定义训练脚本（`train_standalone_model(trainer_or_script=...)`，"
+                "接收 `fit_future` "
                 "并导出 `.onnx` 或 `model_def.py` + `.safetensors`）或单任务因果现训架构（`fit_custom_model`）"
                 f"{acquire_clause}**，"
                 "并在本地严格样本外检验与反事实探针上定量验证。URL 已匹配公开搜索返回；年份、比较成绩、路线与蓝图"
