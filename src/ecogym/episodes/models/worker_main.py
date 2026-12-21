@@ -708,6 +708,38 @@ def _fit_future_scaler(fut_windows: Sequence[np.ndarray]) -> tuple[np.ndarray, n
     return _fit_tabular_scaler(flat)
 
 
+def _validate_series_future_shape(
+    hist: np.ndarray,
+    raw: np.ndarray,
+    *,
+    series_idx: int = 0,
+) -> np.ndarray:
+    """Validate and coerce an explicitly supplied training ``future`` array against ``hist``."""
+
+    hist_arr = np.asarray(hist)
+    n_rows = int(hist_arr.shape[0]) if hist_arr.ndim >= 1 else 0
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.ndim not in (2, 3):
+        raise ValueError(
+            f"fit_sequence future[{series_idx}] must be 2D (N, C_fut) or 3D (N, H, C_fut) "
+            f"aligned to history length N={n_rows}, got shape {arr.shape}"
+        )
+    if arr.shape[0] != n_rows:
+        raise ValueError(
+            f"fit_sequence future[{series_idx}] leading dimension ({arr.shape[0]}) does not match "
+            f"history length ({n_rows}) (got future shape {arr.shape}). "
+            "Pass full-history 2D (N, C_fut) aligned rows, 3D (N, max_h, C_fut), or "
+            "Predictor.fit's dict[col, ndarray(N, max_h)] — not a single-origin (max_h, C_fut) window."
+        )
+    if arr.shape[-1] <= 0 or (arr.ndim == 3 and arr.shape[1] <= 0):
+        raise ValueError(
+            f"fit_sequence future[{series_idx}] has empty feature/horizon dimension: got shape {arr.shape}"
+        )
+    return arr
+
+
 def _align_series_futures(
     histories: Sequence[np.ndarray],
     future: np.ndarray | None,
@@ -726,18 +758,13 @@ def _align_series_futures(
 
     parsed: list[np.ndarray | None] = []
     widths: set[int] = set()
-    for hist, raw in zip(histories, raw_list, strict=True):
+    for idx, (hist, raw) in enumerate(zip(histories, raw_list, strict=True)):
         if raw is None:
             parsed.append(None)
             continue
-        arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        if arr.ndim in (2, 3) and arr.shape[0] == hist.shape[0] and arr.shape[-1] > 0:
-            parsed.append(arr)
-            widths.add(int(arr.shape[-1]))
-        else:
-            parsed.append(None)
+        arr = _validate_series_future_shape(hist, raw, series_idx=idx)
+        parsed.append(arr)
+        widths.add(int(arr.shape[-1]))
 
     if len(widths) != 1:
         return [None] * n_hist
@@ -3797,6 +3824,16 @@ def _fit_sequence_estimator(
             ] or None
     fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
 
+    if trainer_id == "chronos_lora":
+        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
+
+    if future is not None:
+        _validate_series_future_shape(history, future, series_idx=0)
+    if extra_histories and extra_futures is not None:
+        for e_idx, (e_hist, e_fut) in enumerate(zip(extra_histories, extra_futures, strict=False), start=1):
+            if e_fut is not None:
+                _validate_series_future_shape(e_hist, e_fut, series_idx=e_idx)
+
     if trainer_id == "builtin_ridge_mlp":
         tgt_list = targets or [f"t{i}" for i in range(n_targets)]
         model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
@@ -3819,9 +3856,6 @@ def _fit_sequence_estimator(
             "metrics": metrics,
             "backend": "numpy_seq_ridge_mlp",
         }
-
-    if trainer_id == "chronos_lora":
-        raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
 
     import torch  # type: ignore[import-not-found]
 

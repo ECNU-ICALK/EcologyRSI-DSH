@@ -126,7 +126,7 @@ def _is_records_sequence(obj: Any) -> bool:
     )
 
 
-def _try_numeric_1d(val: Any) -> np.ndarray | None:
+def _try_numeric_array(val: Any) -> np.ndarray | None:
     if val is None or isinstance(val, (str, bytes, bytearray)):
         return None
     val_dtype = getattr(val, "dtype", None)
@@ -150,9 +150,16 @@ def _try_numeric_1d(val: Any) -> np.ndarray | None:
     if raw.dtype.kind in ("M", "m", "U", "S"):
         return None
     try:
-        return np.asarray(raw, dtype=np.float64).reshape(-1)
+        return np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError):
         return None
+
+
+def _try_numeric_1d(val: Any) -> np.ndarray | None:
+    arr = _try_numeric_array(val)
+    if arr is None:
+        return None
+    return arr.reshape(-1)
 
 
 def _records_to_matrix_and_cols(
@@ -389,10 +396,39 @@ def _to_future_array_with_cols(
             obj, requested_columns=requested_columns, extract_seg=False
         )
         return mat, cols_out
-    if (hasattr(obj, "columns") and hasattr(obj, "to_numpy")) or isinstance(obj, Mapping):
+    if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
         return _to_numeric_matrix_with_cols(
             obj, align_targets=False, requested_columns=requested_columns
         )
+    if isinstance(obj, Mapping):
+        key_map = {{str(k): k for k in obj.keys() if str(k) != "segment_id"}}
+        if requested_columns:
+            req = [str(c) for c in requested_columns if str(c) != "segment_id" and str(c) in key_map]
+            cand_keys = req if req else list(key_map.keys())
+        else:
+            cand_keys = list(key_map.keys())
+        valid_keys: list[str] = []
+        raw_arrs: list[np.ndarray] = []
+        for sk in cand_keys:
+            arr = _try_numeric_array(obj[key_map[sk]])
+            if arr is not None:
+                valid_keys.append(sk)
+                raw_arrs.append(arr)
+        if not raw_arrs:
+            return np.zeros((0, 0), dtype=np.float64), []
+        if all(a.ndim == 2 for a in raw_arrs):
+            shapes = {{a.shape for a in raw_arrs}}
+            if len(shapes) != 1:
+                raise ValueError(
+                    f"future mapping 2D arrays must share identical (N, H) shape; got {{sorted(shapes)}}"
+                )
+            return np.stack(raw_arrs, axis=-1), valid_keys
+        if any(a.ndim >= 2 for a in raw_arrs):
+            dims = {{k: tuple(a.shape) for k, a in zip(valid_keys, raw_arrs)}}
+            raise ValueError(
+                f"future mapping contains inconsistent array ranks/shapes: {{dims}}"
+            )
+        return np.column_stack([a.reshape(-1) for a in raw_arrs]), valid_keys
     return (
         np.asarray(obj, dtype=np.float64),
         [str(c) for c in requested_columns] if requested_columns else [],

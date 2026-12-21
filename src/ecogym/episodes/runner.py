@@ -1125,7 +1125,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                 "score": scored["score"], "local_check": LOCAL_STAGE,
-                "kept_start": bool(tools.kept_start is not None),
+                "kept_start": bool(tools.kept_start is not None and scored.get("start")),
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
             }
             events("episode_finished", finished)

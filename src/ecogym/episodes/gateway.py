@@ -965,10 +965,38 @@ class _ToolLoopBreaker:
                 pass
         return cmd_text
 
+    @staticmethod
+    def _extract_workdir(raw_args: str) -> str:
+        if raw_args:
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    for key in ("workdir", "cwd", "Cwd", "working_directory", "dir"):
+                        val = parsed.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+            except ValueError:
+                pass
+        return ""
+
     @classmethod
     def _exact_action_sig(cls, name: str, raw_args: str) -> str:
         short_name = name.lower().split("__")[-1].split(":")[-1]
-        norm_full = _WS_RUN_RE.sub(" ", cls._extract_cmd_text(raw_args).strip())
+        body = cls._extract_cmd_text(raw_args).strip()
+        if raw_args:
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    has_cmd = any(isinstance(parsed.get(k), str) for k in ("command", "cmd", "CommandLine", "script"))
+                    if has_cmd:
+                        wd = cls._extract_workdir(raw_args)
+                        if wd:
+                            body = f"[wd={wd}] {body}"
+                    else:
+                        body = json.dumps(parsed, sort_keys=True, ensure_ascii=False)
+            except ValueError:
+                pass
+        norm_full = _WS_RUN_RE.sub(" ", body)
         body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
         return f"{short_name}:{norm_full[:120]}#{body_hash}"
 
@@ -978,6 +1006,7 @@ class _ToolLoopBreaker:
         short_name = lname.split("__")[-1].split(":")[-1]
         is_progress = short_name in _WRITE_OR_PROGRESS_TOOLS or "submit" in short_name or "evaluate" in short_name
         stripped = cls._extract_cmd_text(raw_args).strip()
+        wd = cls._extract_workdir(raw_args)
         is_shell = short_name in _SHELL_TOOL_NAMES
         is_poll = is_shell and _is_polling_bash(stripped)
         is_noop = is_poll or (is_shell and bool(_NOOP_BASH_RE.match(stripped)))
@@ -985,10 +1014,12 @@ class _ToolLoopBreaker:
             # Preserve exact normalized arguments for non-shell tools (e.g. paginated `read` with
             # advancing offset/limit or distinct file paths) and multi-line / long shell scripts
             # (e.g. Python EDA heredocs sharing identical import headers).
-            norm_full = _WS_RUN_RE.sub(" ", stripped)
+            scoped = f"[wd={wd}] {stripped}" if (is_shell and wd) else stripped
+            norm_full = _WS_RUN_RE.sub(" ", scoped)
             body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
             return f"{short_name}:{norm_full[:120]}#{body_hash}", False, False, is_progress
-        skeleton = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", stripped))[:160]
+        skeleton_src = f"[wd={wd}] {stripped}" if (is_shell and wd and not is_noop) else stripped
+        skeleton = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", skeleton_src))[:160]
         return f"{short_name}:{skeleton}", is_noop, is_poll, is_progress
 
     def _reset_poll(self) -> None:
@@ -1003,7 +1034,12 @@ class _ToolLoopBreaker:
         self._pending_hint = None
         self._hint_emitted_for_streak = False
 
-    def _observe_request_outcomes(self, request: Any) -> str | None:
+    def _observe_request_outcomes(
+        self,
+        request: Any,
+        *,
+        next_action_sig: str | None = None,
+    ) -> str | None:
         outcomes = _extract_trailing_tool_outcomes(request)
         if not outcomes:
             return None
@@ -1020,6 +1056,11 @@ class _ToolLoopBreaker:
             self._error_streak_sig = pair
             self._error_streak_count = 1
         if self._error_streak_count >= self.error_repeat_threshold:
+            # Do not abort when the agent's new reply already changed its next tool call away
+            # from the failing action signature (e.g. adding/fixing bash workdir or arguments).
+            if next_action_sig is not None and next_action_sig != pair[0]:
+                self._reset_error()
+                return None
             return (
                 f"degenerate repeated action-error loop ({pair[0][:80]!r} failed identically "
                 f"{self._error_streak_count} consecutive turns)"
@@ -1036,8 +1077,10 @@ class _ToolLoopBreaker:
             return None
 
         # Rule 0 (OpenHands-style): >= error_repeat_threshold consecutive identical failing Action-Error turns
-        # (applies even to progress/write tools such as repeated failing edits or failing bash scripts).
-        err_hit = self._observe_request_outcomes(request)
+        # (applies even to progress/write tools such as repeated failing edits or failing bash scripts),
+        # unless the new reply already changed its next tool call away from the failing action.
+        next_action_sig = "|".join(self._exact_action_sig(name, raw_args) for name, raw_args in calls)
+        err_hit = self._observe_request_outcomes(request, next_action_sig=next_action_sig)
         if err_hit is not None:
             return err_hit
 

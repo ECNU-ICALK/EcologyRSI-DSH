@@ -539,7 +539,8 @@ def _model_tools_section(model_context: Any) -> str:
                     acquired_lines.append(
                         "  - **已下载的本地只读权重仓库**："
                         + "、".join(mod_items)
-                        + "（在 `fit_custom_model` / Track-2 `model_def.py` / `train_standalone_model(script=...)` "
+                        + "（在 `fit_custom_model` / Track-2 `model_def.py` / "
+                        "`train_standalone_model(trainer_or_script=...)` "
                         "的隔离 `model-python` 沙箱内用 `ecogym_models.acquired_model_path(repo_id)` "
                         "获取本地路径并配合 `local_files_only=True` 离线加载；切勿直接在 `predictor.py` 主进程加载）"
                     )
@@ -687,7 +688,7 @@ def _model_tools_section(model_context: Any) -> str:
             "`os.environ['ECOGYM_ACQUIRED_MODELS_DIR']`，"
             "务必传 `local_files_only=True`）必须在隔离 `model-python` 沙箱内进行——"
             "即 `fit_custom_model` / `predict_custom_model` 脚本、"
-            "Track-2 `model_def.py` 或 `train_standalone_model(script=...)`。"
+            "Track-2 `model_def.py` 或 `train_standalone_model(trainer_or_script=...)`。"
         )
 
     section_title = (

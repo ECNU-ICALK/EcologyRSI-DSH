@@ -2011,7 +2011,69 @@ _LEGACY_FIXED_MARGIN_RULE = re.compile(
     r"只有本地(?:总分)?比(?:起始)?(?:模板|程序)高\s*(?:≥|>=|至少)?\s*0\.02\s*(?:才会被|才|方能)?(?:评分|计分|替换)",
     re.IGNORECASE,
 )
+_HARDCODED_THRESHOLD_EXEMPT = (
+    "不再", "不是", "并非", "反模式", "误称", "旧规则", "过时",
+    "不要硬编码", "切勿硬编码", "勿硬编码", "避免硬编码", "不必强求", "无需强求", "不要强求",
+    "no longer", "obsolete", "deprecated", "outdated",
+    "do not hardcode", "don't hardcode", "avoid hardcoding", "anti-pattern",
+)
+_LOSS_CAP_CONTEXT = (
+    "退化", "回撤", "单窗", "子窗口", "时距", "探针",
+    "loss_cap", "loss cap", "regression", "horizon", "probe", "window_loss",
+)
+_SUBMIT_GATE_ACTION_RE = re.compile(
+    r"(?:(?:不要|切勿|勿|禁止|拒绝|不可|不予|无需|跳过|放弃|别|不建议).{0,20}(?:提交|`?submit`?|替换))"
+    r"|(?:(?:才|方可|方能|才能|再|才调用|才可|仅在|只在).{0,16}(?:提交|`?submit`?|替换))"
+    r"|(?:(?:仅|只|只有|必须|须|需要|需).{0,28}(?:提交|`?submit`?|替换))"
+    r"|(?:(?:提交|替换|`?submit`?).{0,16}(?:门槛|阈值|要求|条件|标准|下限))"
+    r"|(?:(?:do\s+not|don['’]t|never|avoid|skip|refuse\s+to|refrain\s+from)\b.{0,32}\bsubmit(?:ting)?\b)"
+    r"|(?:(?:only|must|require[sd]?|before|prior\s+to)\b.{0,32}\bsubmit(?:ting)?\b)"
+    r"|(?:\bsubmit(?:ting)?\b.{0,28}(?:only\s+(?:if|when)|unless|require[sd]?|threshold|margin|gate))",
+    re.IGNORECASE,
+)
+_GAIN_THRESHOLD_NUM_RE = re.compile(
+    r"(?:"
+    r"(?:(?:双折|两折|前滚|本地|总分|平均|净|相对(?:起始|基线)?|"
+    r"walk[-_ ]?forward|local|mean|avg|average|net|overall|"
+    r"replace(?:ment)?|submi(?:t|ssion))\s*){0,3}"
+    r"(?:增益|提升|余量|门槛|阈值|差值|净增|高出?|gain|delta|margin|improvement|lift|threshold)"
+    r"\s*(?:(?:不[足到及满]|未达(?:到)?|小于|低于|大于|高于|达到|超过|至少|须达(?:到)?|需达(?:到)?|为|"
+    r"is|of|at\s+least|above|over|below|under|less\s+than|greater\s+than|"
+    r">=|<=|≥|≤|>|<|=|:|：)\s*){1,2}"
+    r"\+?(?P<val1>0?\.\d+)"
+    r"|"
+    r"(?:不[足到及满]|未达(?:到)?|小于|低于|大于|高于|达到|超过|至少|"
+    r"at\s+least|above|over|below|under|less\s+than|greater\s+than|>=|<=|≥|≤|>|<)\s*"
+    r"\+?(?P<val2>0?\.\d+)\s*(?:的\s*)?"
+    r"(?:(?:双折|两折|前滚|本地|平均|净|walk[-_ ]?forward|local|mean|avg|average|net)\s*){0,2}"
+    r"(?:增益|提升|余量|门槛|阈值|差值|净增|gain|delta|margin|improvement|lift)"
+    r")",
+    re.IGNORECASE,
+)
 _WALK_FORWARD_HINTS = ("前滚", "双折", "walk_forward", "有效替换门槛", "自适应门槛", "剩余空间")
+
+
+def _find_hardcoded_submit_gain_threshold(line: str) -> float | None:
+    """Return a hardcoded numeric submission-gain threshold stricter than ``WALK_FORWARD_MEAN_MARGIN``, if any."""
+
+    low = line.lower()
+    if any(ex in low for ex in _HARDCODED_THRESHOLD_EXEMPT):
+        return None
+    if any(ctx in low for ctx in _LOSS_CAP_CONTEXT):
+        return None
+    if not _SUBMIT_GATE_ACTION_RE.search(line):
+        return None
+    for match in _GAIN_THRESHOLD_NUM_RE.finditer(line):
+        raw = match.group("val1") or match.group("val2")
+        if not raw:
+            continue
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        if WALK_FORWARD_MEAN_MARGIN + 1e-9 < val < 0.5:
+            return val
+    return None
 _NEGATED_HINT = (
     "不再", "不是", "并非", "切勿", "不要", "禁止", "避免", "慎用", "切忌", "反模式", "误称", "旧规则", "过时",
 )
@@ -2075,6 +2137,17 @@ def instruction_warnings(staging: Path, *, local_selection: str = DEFAULT_LOCAL_
                 "建议同步当前规则（若从早期跨运行存档迁移模板，"
                 "请用 reset_candidate(..., scope=\"template\") 保留当前指令层）。"
             )
+        elif local_selection == WALK_FORWARD_SELECTION:
+            hardcoded_thr = next(
+                (thr for line in lines if (thr := _find_hardcoded_submit_gain_threshold(line)) is not None),
+                None,
+            )
+            if hardcoded_thr is not None:
+                warnings.append(
+                    f"{rel} 硬编码了严于 `{local_selection}` 自适应门槛的提交增益阈值（+{hardcoded_thr:g} > "
+                    f"+{WALK_FORWARD_MEAN_MARGIN:g}）：请改为以宿主返回的 `local_selection.passed` 为准，"
+                    "避免过滤掉已通过自适应门槛的有效改进。"
+                )
         if any(
             _BASELINE_EVAL_SUBMIT.search(line)
             and not any(g in line for g in (*_NEGATED_HINT, *_NO_START_GUARD, "scored_now"))
@@ -4163,6 +4236,9 @@ class EpisodeTools:
                   **({"probes": cached_probes} if cached_probes is not None else {})}
         self._record(self.submissions, record)
         replaces = self.replaces_start(record)
+        if replaces:
+            with self._lock:
+                self.kept_start = None
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
             audit_warnings = [probe_guard_warn, *audit_warnings][:HOOK_MAX_WARNINGS]

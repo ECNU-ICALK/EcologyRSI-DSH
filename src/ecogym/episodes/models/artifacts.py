@@ -1339,25 +1339,88 @@ def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[
     return imports_models, sorted(model_ids), sorted(artifact_digests), has_custom_model
 
 
+def resolve_artifact_family(
+    meta_or_digest: Mapping[str, Any] | str,
+    *,
+    store: ArtifactStore | None = None,
+) -> str | None:
+    """Resolve a standalone artifact's metadata or digest to its trainer-specific canonical family."""
+
+    meta: Mapping[str, Any] | None = None
+    if isinstance(meta_or_digest, Mapping):
+        meta = meta_or_digest
+    elif isinstance(meta_or_digest, str) and meta_or_digest.strip():
+        art_store = store or ArtifactStore()
+        try:
+            target = art_store.artifact_dir(meta_or_digest.strip())
+            meta = art_store._read_manifest(target)
+        except ArtifactError:
+            return None
+    if not isinstance(meta, Mapping):
+        return None
+    trainer = str(meta.get("trainer") or meta.get("model_id") or "").strip()
+    if trainer:
+        spec = ALL_MODEL_TOOLS.get(trainer) or ALL_MODEL_TOOLS.get(trainer.lower())
+        if spec is not None:
+            return spec.family
+    if (
+        meta.get("model_def_file")
+        or str(meta.get("inference_track") or "").strip().lower() in ("sandbox_py", "onnx")
+        or trainer.lower().startswith("custom")
+        or str(meta.get("kind") or "").strip().lower().startswith("custom")
+        or bool(meta.get("acquired_models"))
+    ):
+        return "custom_model"
+    return None
+
+
+def _lookup_digest_family(digest: str, family_map: Mapping[str, str] | None) -> str | None:
+    if not family_map or not digest:
+        return None
+    ref = str(digest).strip().lower()
+    if not ref:
+        return None
+    if ref in family_map:
+        fam = str(family_map[ref] or "").strip()
+        return fam or None
+    for key, val in family_map.items():
+        k_norm = str(key).strip().lower()
+        if k_norm and (k_norm.startswith(ref) or ref.startswith(k_norm)):
+            fam = str(val or "").strip()
+            if fam:
+                return fam
+    return None
+
+
 def _families_from_ids(
     model_ids: Iterable[str],
     has_artifacts: bool,
     *,
     has_custom_model: bool = False,
+    artifact_families: Iterable[str] = (),
+    include_generic_artifact_tag: bool = True,
 ) -> set[str]:
     fams: set[str] = set()
     for mid in model_ids:
         spec = ALL_MODEL_TOOLS.get(mid)
         if spec is not None:
             fams.add(spec.family)
-    if has_artifacts:
+    resolved_art_fams = {str(f).strip() for f in artifact_families if str(f).strip()}
+    fams.update(resolved_art_fams)
+    if has_artifacts and (include_generic_artifact_tag or not resolved_art_fams):
         fams.add("standalone_artifact")
     if has_custom_model:
         fams.add("custom_model")
     return fams
 
 
-def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
+def scan_harness_model_tools(
+    harness_root: Path | str,
+    *,
+    store: ArtifactStore | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
+    resolve_artifacts: bool = False,
+) -> dict[str, Any]:
     """Inspect a harness or template directory for ``model_tools.json`` and ``ecogym_models`` usage."""
 
     root = Path(harness_root)
@@ -1370,6 +1433,7 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
     pretrained_ids: list[str] = []
     trainer_ids: list[str] = []
     artifact_digests: list[str] = []
+    inline_artifact_families: set[str] = set()
 
     if has_manifest:
         try:
@@ -1385,6 +1449,10 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
                 for item in loaded.get("artifacts") or []:
                     if isinstance(item, dict) and isinstance(item.get("digest"), str):
                         artifact_digests.append(item["digest"])
+                        if item.get("trainer") or item.get("model_id"):
+                            inline_fam = resolve_artifact_family(item)
+                            if inline_fam:
+                                inline_artifact_families.add(inline_fam)
             else:
                 manifest_error = "model_tools.json must contain a JSON object"
         except (OSError, ValueError) as exc:
@@ -1393,7 +1461,31 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
     imports_models, code_models, code_artifacts, has_custom_model = _scan_python_model_calls(template_dir)
     all_models = sorted(set(pretrained_ids) | set(trainer_ids) | set(code_models))
     all_artifacts = sorted(set(artifact_digests) | set(code_artifacts))
-    families = sorted(_families_from_ids(all_models, bool(all_artifacts), has_custom_model=has_custom_model))
+
+    resolved_artifact_fams: set[str] = set(inline_artifact_families)
+    explicit_artifact_fams: set[str] = set(inline_artifact_families)
+    if all_artifacts:
+        art_store = store if store is not None else ArtifactStore()
+        for dig in all_artifacts:
+            mapped_fam = _lookup_digest_family(dig, artifact_family_map)
+            if mapped_fam:
+                resolved_artifact_fams.add(mapped_fam)
+                explicit_artifact_fams.add(mapped_fam)
+                continue
+            store_fam = resolve_artifact_family(dig, store=art_store)
+            if store_fam:
+                resolved_artifact_fams.add(store_fam)
+                if store is not None or resolve_artifacts:
+                    explicit_artifact_fams.add(store_fam)
+
+    families = sorted(
+        _families_from_ids(
+            all_models,
+            bool(all_artifacts),
+            has_custom_model=has_custom_model,
+            artifact_families=explicit_artifact_fams,
+        )
+    )
 
     return {
         "has_manifest": has_manifest,
@@ -1406,6 +1498,7 @@ def scan_harness_model_tools(harness_root: Path | str) -> dict[str, Any]:
         "pretrained_ids": sorted(set(pretrained_ids)),
         "trainer_ids": sorted(set(trainer_ids)),
         "artifact_digests": all_artifacts,
+        "artifact_families": sorted(resolved_artifact_fams),
         "code_referenced_models": code_models,
         "code_referenced_artifacts": code_artifacts,
         "families": families,
@@ -1456,7 +1549,11 @@ def validate_model_tools_manifest(
     else:
         for item in pretrained:
             if not isinstance(item, dict):
-                problems.append("pretrained entry must be an object")
+                example_id = item if isinstance(item, str) and item.strip() else "<model_id>"
+                problems.append(
+                    f'pretrained entry must be an object matching {{"alias": "...", "model_id": "{example_id}"}}, '
+                    f"got {type(item).__name__}: {item!r}"
+                )
                 continue
             check_alias(item, "pretrained")
             mid = item.get("model_id")
@@ -1475,12 +1572,27 @@ def validate_model_tools_manifest(
     else:
         for item in trainers:
             if not isinstance(item, dict):
-                problems.append("trainers entry must be an object")
+                example_id = item if isinstance(item, str) and item.strip() else "<trainer_id>"
+                problems.append(
+                    f'trainers entry must be an object matching {{"alias": "...", "model_id": "{example_id}"}}, '
+                    f"got {type(item).__name__}: {item!r}"
+                )
                 continue
             check_alias(item, "trainers")
             mid = item.get("model_id")
             if not isinstance(mid, str) or not _CUSTOM_ID_RE.fullmatch(mid):
-                problems.append(f"trainers: invalid trainer model_id {mid!r}")
+                if mid is None and "trainer_id" in item:
+                    wrong_val = item.get("trainer_id")
+                    example_id = wrong_val if isinstance(wrong_val, str) and wrong_val.strip() else "<trainer_id>"
+                    problems.append(
+                        f'trainers: invalid trainer model_id {mid!r}; use key "model_id" instead of "trainer_id" '
+                        f'(expected object schema {{"alias": "...", "model_id": "{example_id}"}})'
+                    )
+                else:
+                    problems.append(
+                        f"trainers: invalid trainer model_id {mid!r} "
+                        '(expected object schema {"alias": "...", "model_id": "..."})'
+                    )
             elif mid in MODEL_CATALOG:
                 problems.append(
                     f"trainers: model_id {mid!r} is a pretrained model and must be declared under 'pretrained'"
@@ -1501,7 +1613,11 @@ def validate_model_tools_manifest(
         art_store = store or ArtifactStore()
         for item in artifacts:
             if not isinstance(item, dict):
-                problems.append("artifacts entry must be an object")
+                example_dig = item if isinstance(item, str) and item.strip() else "<digest>"
+                problems.append(
+                    f'artifacts entry must be an object matching {{"alias": "...", "digest": "{example_dig}"}}, '
+                    f"got {type(item).__name__}: {item!r}"
+                )
                 continue
             check_alias(item, "artifacts")
             digest = item.get("digest")
@@ -1522,11 +1638,27 @@ def validate_model_tools_manifest(
     return problems
 
 
-def extract_model_tools_families(harness_root: Path | str) -> set[str]:
+def extract_model_tools_families(
+    harness_root: Path | str,
+    *,
+    store: ArtifactStore | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
+    resolve_artifacts: bool = False,
+    include_generic_artifact_tag: bool = True,
+) -> set[str]:
     """Extract canonical Pareto model families from ``model_tools.json`` and ``ecogym_models.*`` calls."""
 
-    scan = scan_harness_model_tools(harness_root)
-    return set(scan["families"])
+    scan = scan_harness_model_tools(
+        harness_root,
+        store=store,
+        artifact_family_map=artifact_family_map,
+        resolve_artifacts=resolve_artifacts,
+    )
+    fams = set(scan["families"])
+    if not include_generic_artifact_tag and scan.get("artifact_families"):
+        fams.update(scan["artifact_families"])
+        fams.discard("standalone_artifact")
+    return fams
 
 
 def bundle_harness_with_artifacts(
@@ -1933,6 +2065,7 @@ __all__ = [
     "list_artifacts",
     "load_safetensors",
     "load_weight_tensors",
+    "resolve_artifact_family",
     "save_artifact",
     "save_safetensors",
     "scan_harness_model_tools",
