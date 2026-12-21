@@ -1,5 +1,27 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-22 V24 四路实跑深度审计 13 项根因闭环修复：慢流饥饿防误采、进化器时间/预检/交叉治理、Mode B 紧凑负载与探针安全融合）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V23 真实运行账本与轨迹深度审计，完成 13 项跨模块系统级根因修复（新增 5 套 V24 专项与跨分支集成测试 `test_v24_{episodes_models,loop_beam,evidence_ensemble,evolver,integration}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：
+
+- **慢流 HTTP-200 上游饥饿遥测、分级重试与防假阳性采纳**（`episodes/{gateway,runner,agent}.py`、`evolution/{discovery,loop,beam}.py`）：
+  - **上游慢流饥饿检测与全链路遥测**：`gateway.py` 严格按上游 LLM API HTTP 耗时统计 `slow_call_count`（`>=90s` 或 TTFB `>=60s`）、`excess_slow_wait_seconds` 与 `llm_wait_seconds`，并在 `Gateway.to_dict()`、`agent.Session.to_dict()`、`discovery.include_discovery()` 及 `runner.py` 顶层/`stats` 全链路导出 `budget_hints_emitted`/`noop_hints_emitted`/`slow_call_count`/`excess_slow_wait_seconds`/`llm_wait_seconds`；`runner.py` 将零进展慢流饥饿超时归类为 `infra_failed` 并打标 `provider_starved=True`（永不误伤本地计算密集型回合），`loop.py` 对 `provider_starved` 退化超时将重试上限升至 `min(2, retries)`；
+  - **两层阻断欠复本全超时在任任务的假阳性采纳**：`loop.py` 在 `required_replicates >= 2` 轮次比对前，对全为超时的欠复本在任任务执行定向补跑（单轮至多 2 任务、每任务 1 次）；并在 `_compare_round` 增加纵深防御 Manski 最坏洁净任务敏感性复核（`under_replicated_timeout_incumbent`），仅当候选在未受损洁净任务与最坏保守插补下双双通过时才允许采纳（实测回放拦截 Run #2 Gen 5 假阳性 `g5a` 且保留 Gen 4 真胜 `g4a`）；
+  - **降级在任前沿一致性与 `collect()` 门控隔离**：`beam.py:select_top_k_frontier` 在 `incumbent_changed` 时直接由当轮胜出 `decision` 推导旧在任的 `score`、`delta = -winning_decision.delta`、`win_rate`、`min_task_delta` 与倒置 `horizon_deltas`；`loop.py:_has_deterministic_gate_rejections` 仅统计会话内已完成的 `check_candidate` 确定性拒绝（剥离宿主后置 `collect()` 失效记录），恢复超时草稿的 `timeout_retry (high->low)`；
+  - **归因 VOI 池化与 `fixed_replay` 预测落盘**：`loop.py:_recent_template_attribution_voi` 在检查 `min_episodes` 时使用池化在任回合数（解除 4 任务 `incumbent_refresh_repeats=1` 跳轮）；`_replay_templates` 原子持久化 `fixed_replay` `.npz` 预测并透传 `predictions_digest`，使 `ensemble.version_diversity` 稳定保持 `eval_basis="template_direct"`。
+- **内循环探针合规选型与进化器时间感知/快筛预检/交叉治理**（`episodes/tools.py`、`evolution/{evolver,evidence,ensemble}.py`）：
+  - **`EpisodeTools.final()` 探针合规优先**：提取 `_select_best_passing()`，开启 `require_probes` 时先优先无错达到 `min_probe_pass_rate` 的提交；即使在种子 `0.50` 下限下，只要存在达标校准探针（`>= 0.70` / `probe_passed`）且目标分落在 `PROBE_REPAIR_SKILL_TOL=0.015` 容差内的提交，优先保留探针修复成果；
+  - **进化器预算节奏提示与 `screen_templates` 全量预检**：`run_evolver()` 挂载线程安全一次性 `gateway.budget_hint_callback`（在 ~55%、~75%/`<=6m`、~88% 预算节点通报未校验候选槽位并提醒收口运行 `check_candidate`）；`screen_templates` 复用每任务 `>=25%` 零技能格塌陷、模块化、硬编码与基于 AST 可达性的未导入临时脚本检测（`_smoke.py`/`debug_*.py`/`tmp_*.py`），前置输出 `check_candidate_blockers`/`warnings`，并将探针拒绝文案中的“门槛下限”与“实际在任通过率”明确区分；
+  - **冷启动笔记留存与内循环突破防挤出**：`evidence.py` 在 `overview.md`/`archive.md` 去重渲染未毕业 `[冷启动 Step k]` 笔记（防止 `boot2` 关键诊断丢失）；`_extract_verified_inner_discoveries` 在 `incumbent != seed` 时按相对当前在任模板增益 `lift_vs_incumbent` 分层两阶段选优，将旧 `seed` 回合降级为兜底，避免 Gen 0 永久占满 `triage.md` Section 0；
+  - **消除过期祖先复活与低分对抢排**：`ensemble.py:version_diversity` 与 `evolver.py:render_crossover_brief`（经 `run_evolver()` 统一透传 `ancestor_digests` 与 `tried_pairs`）同步剔除过期祖先（含 `seed`、历史采纳及 `bootstrap_graduated_candidate`）与已试配对，严格将超越当前在任的组合（`blend_score > eff_inc_score + 1e-6`）排在低于在任的组合之前，并保持 `agent_rep_evals` 纯净来源。
+- **Mode B 紧凑负载、探针安全融合降权、动态权重发现与 Colab `--token=` 修复**（`evolution/{evolver,pareto}.py`、`episodes/models/{catalog,worker_main,acquire}.py`、`colab/*.ipynb`）：
+  - **LLM 侧紧凑制品摘要与表格推理契约**：新增 `_compact_artifact_summary_for_llm()` 在 `list_model_tools()` 与 `train_standalone_model()` 返回中剥离 `*_col_stats*` 并将 `tensor_schema` 压至 `<200B` 计数摘要（磁盘完整清单不变），同时为全部就绪内置训练器（含 `tabm`/`realmlp`）标注 `artifact_predict_contract`；
+  - **探针安全 `blend_w` 降权搜索与校准 `probe_passed`**：扩充 `BLEND_WEIGHT_GRID` 至 `(0.05..0.50)`，当无约束峰值 `blend_w` 未达探针基准时沿网格降权寻找最大探针安全正增益权重（保留 `unconstrained_blend_*` 供追溯），并将独立制品 `probe_passed` 与 `CALIBRATED_PROBE_FLOOR=0.70` 对齐（并列暴露严格 `all_probes_passed`）；
+  - **`acquired_models_root()` 发现、伴随框架告警与 `unused_acquired` 常驻提醒**：`catalog.py` 与 `worker_main.py` 优先识别并离线加载 `acquired_models_root()` 下的 HuggingFace 权重快照；`acquire.py:download_model_weights` 在伴随框架未安装时返回清晰非阻断 `warning`；`pareto.py:operator_schedule_section` 在 `stagnant_rounds == 0` 下也持续展示 `unused_acquired` 并在 `generation >= 3` 且在任无 Mode B 族时给出专项提醒；
+  - **Colab `dsh remote` 前导 `-` 令牌修复（V24-13）**：双 V16 Colab Notebook Cell 3 将 `"--token", service_token` 改为 `f"--token={service_token}"`，彻底消除 `secrets.token_urlsafe(32)` 偶发前导 `-` 触发 `argparse` 失败（1/64 概率）。
+- **全仓验证与交付同步**：
+  - 全仓验证：`make test`（**1,803 项单测全部通过，0 失败 / 0 错误**，57 项按预期跳过）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）；基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 V16 Colab Notebook `EXPECTED_SRC_SHA` 与 V24 摘要。
+
 ## ecogym 0.6.0（2026-12-21 V23 四路 18h 实跑深度审计闭环修复：Mode B 3D 未来与自主调度、晚代帕累托/交叉/岛屿解锁、接力排序与无偏复用）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V21/V22 18h 真实长跑账本与轨迹深度审计（`run1_cd_a`、`run2_gh_b`、`run3_mc2_a`、`run4_mc2_b`），完成 3 大工作流晚代瓶颈与 Mode B 运行时系统级修复（新增 3 套 V23 专项回归测试 `test_v23_{models_episodes,evolver_modeb,late_gen_evolution}_fixes.py`）、跨模块集成收口、遗留单测同步与双 V16 Colab 交付 Notebook 同步：

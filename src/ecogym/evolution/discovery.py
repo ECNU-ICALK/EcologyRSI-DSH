@@ -1466,10 +1466,11 @@ def include_discovery(session: Session, discovery: Session) -> None:
     """Keep one round-level spending record and both independently archived trajectories."""
 
     for field in ("tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls", "refused_calls",
-                  "unsettled"):
-        setattr(session, field, getattr(session, field) + getattr(discovery, field))
-    for field in ("seconds", "asleep_seconds", "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds"):
-        setattr(session, field, round(getattr(session, field) + getattr(discovery, field), 1))
+                  "unsettled", "budget_hints_emitted", "noop_hints_emitted", "slow_call_count"):
+        setattr(session, field, getattr(session, field, 0) + getattr(discovery, field, 0))
+    for field in ("seconds", "asleep_seconds", "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds",
+                  "excess_slow_wait_seconds", "llm_wait_seconds"):
+        setattr(session, field, round(getattr(session, field, 0.0) + getattr(discovery, field, 0.0), 1))
     session.trajectory["discovery"] = discovery.trajectory
     for key in ("sessions", "subagents"):
         session.activity[key] = session.activity.get(key, 0) + discovery.activity.get(key, 0)

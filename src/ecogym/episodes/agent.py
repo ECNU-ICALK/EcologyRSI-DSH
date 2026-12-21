@@ -116,6 +116,11 @@ class Session:
     tool_loop_aborted: bool = False  # True when cross-turn repetitive/no-op tool-call breaker tripped
     mcp_tools_missing: bool = False  # True when turn-1 gateway preflight saw zero required mcp__ecogym__* tools
     termination_reason: str = ""  # finished|wall_timeout|token_budget_exhausted|tool_loop_aborted|mcp_tools_missing|...
+    budget_hints_emitted: int = 0  # budget-pacing tool hints injected by gateway
+    noop_hints_emitted: int = 0  # repetitive/no-op loop warning hints injected by gateway
+    slow_call_count: int = 0  # upstream LLM HTTP calls exceeding slow-call or TTFB thresholds
+    excess_slow_wait_seconds: float = 0.0  # excess LLM HTTP wait seconds above baseline across slow calls
+    llm_wait_seconds: float = 0.0  # total active upstream LLM HTTP wait seconds
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -894,7 +899,14 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       token_budget_refused=budget_refused,
                       tool_loop_aborted=tool_loop_aborted,
                       mcp_tools_missing=mcp_tools_missing,
-                      termination_reason=termination_reason)
+                      termination_reason=termination_reason,
+                      budget_hints_emitted=int(getattr(gateway, "budget_hints_emitted", 0) or 0),
+                      noop_hints_emitted=int(getattr(gateway, "noop_hints_emitted", 0) or 0),
+                      slow_call_count=int(getattr(gateway, "slow_call_count", 0) or 0),
+                      excess_slow_wait_seconds=round(
+                          float(getattr(gateway, "excess_slow_wait_seconds", 0.0) or 0.0), 1
+                      ),
+                      llm_wait_seconds=round(float(getattr(gateway, "llm_wait_seconds", 0.0) or 0.0), 1))
     if cancelled is not None:
         cancelled.session = session
         raise cancelled

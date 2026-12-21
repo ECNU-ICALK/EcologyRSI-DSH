@@ -19544,6 +19544,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     inc_score = finite_float((inc_abs or {}).get("score"))
     if inc_score is None:
         inc_score = finite_float((inc_abs or {}).get("template_score"))
+    run_own_archived = archive_versions(view, incumbent, ())
+    eff_bootstrap_frontier = _select_persisted_bootstrap_frontier(view, bootstrap_frontier)
+    ancestor_digests = _collect_ancestor_digests(view, incumbent.digest)
+    early_label_to_digest: dict[str, str] = {lbl: h.digest for lbl, h in run_own_archived.items()}
+    for bf_entry in eff_bootstrap_frontier:
+        bf_lbl = str(bf_entry.get("label") or "").strip()
+        bf_dig = str(bf_entry.get("digest") or "").strip()
+        if bf_lbl and bf_dig:
+            early_label_to_digest.setdefault(bf_lbl, bf_dig)
+    for extra_lbl, extra_h in (extra_archived or {}).items():
+        if extra_lbl and getattr(extra_h, "digest", None):
+            early_label_to_digest.setdefault(str(extra_lbl), str(extra_h.digest))
+    early_tried_pairs = _collect_tried_crossover_pairs(view, label_to_digest=early_label_to_digest)
     prediction_cache: dict[str, Evaluation | None] = {}
     diversity = version_diversity(
         view,
@@ -19551,6 +19564,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         incumbent=incumbent.digest,
         cache=prediction_cache,
         incumbent_score=inc_score,
+        ancestor_digests=ancestor_digests,
+        tried_pairs=early_tried_pairs,
     )
     all_collapsed_985 = bool(diversity.get("all_collapsed_985"))
     all_collapsed_990 = bool(diversity.get("all_collapsed_990"))
@@ -19560,7 +19575,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     collapsed_990 = all_collapsed_990 or recent_collapsed_990
 
     # Pre-scan current run's model-family inventory & saturation (resolving artifact digests & excluding dead bridges)
-    run_own_archived = archive_versions(view, incumbent, ())
     inc_cached_reports: Mapping[str, Any] | None = None
     if inc_tpl is not None and (inc_tpl / "predictor.py").is_file():
         inv_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
@@ -19908,7 +19922,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         install_pyshim(root)
     fork(incumbent, work / "incumbent")
     archived = archive_versions(view, incumbent, prior)
-    eff_bootstrap_frontier = _select_persisted_bootstrap_frontier(view, bootstrap_frontier)
     for bf_entry in eff_bootstrap_frontier:
         bf_lbl = str(bf_entry.get("label") or "").strip()
         bf_dig = str(bf_entry.get("digest") or "").strip()
@@ -20006,8 +20019,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if eff_bootstrap_frontier:
             arch_text = arch_text.rstrip() + "\n\n" + _render_bootstrap_frontier_md(eff_bootstrap_frontier)
         (work / "archive" / "README.md").write_text(arch_text, encoding="utf-8")
-    ancestor_digests = _collect_ancestor_digests(view, incumbent.digest)
-    tried_pairs = _collect_tried_crossover_pairs(view, label_to_digest=archived_digests)
+    tried_pairs = early_tried_pairs | _collect_tried_crossover_pairs(view, label_to_digest=archived_digests)
     pairs = (
         crossover_pairs(
             all_points,

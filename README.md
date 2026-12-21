@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
-![Tests: 1743 OK](https://img.shields.io/badge/tests-1743%20OK-2ea44f)
+![Tests: 1803 OK](https://img.shields.io/badge/tests-1803%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 > **一句话看懂**：大模型本身权重冻结，进化的对象是智能体带进任务的 **Harness**（普通文件构成的工作说明、技能、代码模板 `template/` 与经验库）。框架支持 **Mode A（纯 CPU 进化 Harness）** 与 **Mode B（零预下载自主 GPU 建模与训练 + 智能体按需动态获取开源 PyPI 框架与 HuggingFace 权重，支持从零自主设计架构或离线封装微调）**，持续沉淀可跨任务迁移的 Harness 资产与带客观结果标注的多轮训练轨迹。
@@ -225,7 +225,7 @@ ecogym dsh install    # 将「生态进化」插件安装到 DSH web profile
     --generations 6 --candidates 2 --concurrency 8 --minutes 30 --evolver-minutes 45 \
     --auto-fast-track --reuse-incumbent
   ```
-- **方式 C · Google Colab 云端长跑（内置全 5 域 19/19 套件数据缓存、Drive 持久化与远程面板）**：直接打开 [`colab/`](colab/) 中的 **最终交付笔记本（已同步至 V23 基线）**——纯 CPU Mode A（[`EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)）或 L4 GPU Mode B（[`EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)，零预下载、自动回放动态获取资源与轨迹/验收持久化），本地可用 `ecogym dsh remote <URL> --token <TOKEN>` 直连监控。
+- **方式 C · Google Colab 云端长跑（内置全 5 域 19/19 套件数据缓存、Drive 持久化与远程面板）**：直接打开 [`colab/`](colab/) 中的 **最终交付笔记本（已同步至 V24 基线）**——纯 CPU Mode A（[`EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)）或 L4 GPU Mode B（[`EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)，零预下载、自动回放动态获取资源与轨迹/验收持久化），本地可用 `ecogym dsh remote <URL> --token=<TOKEN>` 直连监控。
 
 <details>
 <summary>展开查看外部公开数据一键拉取命令（水域 / 水文 / 生物反应器 / 温室 AGC）</summary>
@@ -297,7 +297,7 @@ src/ecogym/
 ### 开发与验证
 
 ```bash
-make test                                              # 运行全量单元测试（1,743 项；缺外部数据依赖时自动跳过）
+make test                                              # 运行全量单元测试（1,803 项；缺外部数据依赖时自动跳过）
 make lint                                              # ruff 代码规范检查（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验
