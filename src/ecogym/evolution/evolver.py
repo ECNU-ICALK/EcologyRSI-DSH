@@ -226,26 +226,6 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def _call_with_optional_kwargs(
-    fn: Any,
-    *args: Any,
-    optional_kwargs: Mapping[str, Any] = (),  # type: ignore[assignment]
-    **kwargs: Any,
-) -> Any:
-    """Invoke ``fn`` forwarding entries of ``optional_kwargs`` only when accepted by ``fn``'s signature."""
-
-    extra = {k: v for k, v in dict(optional_kwargs).items() if _accepts_kwarg(fn, k)}
-    if not extra:
-        return fn(*args, **kwargs)
-    try:
-        return fn(*args, **kwargs, **extra)
-    except TypeError as exc:
-        msg = str(exc)
-        if "unexpected keyword argument" in msg and any(k in msg for k in extra):
-            return fn(*args, **kwargs)
-        raise
-
-
 _GPU_TRAINER_FAMILIES: tuple[str, ...] = ("deep_tabular", "deep_ts", "sciml_neural")
 _GPU_LINEAGE_FAMILIES: frozenset[str] = frozenset({
     "deep_ts",
@@ -412,42 +392,14 @@ def _extract_model_families_resolved(
 
     if template_dir is None or not template_dir.is_dir():
         return frozenset()
-    used_afm = False
-    if _accepts_kwarg(extract_model_families, "artifact_family_map"):
-        try:
-            fams = set(
-                extract_model_families(
-                    template_dir,
-                    require_used=require_used,
-                    runtime_reports=runtime_reports,
-                    artifact_family_map=artifact_family_map or None,
-                )
-            )
-            used_afm = True
-        except TypeError as exc:
-            if "unexpected keyword argument" in str(exc) and "artifact_family_map" in str(exc):
-                used_afm = False
-            else:
-                raise
-    if not used_afm:
-        fams = set(
-            extract_model_families(
-                template_dir,
-                require_used=require_used,
-                runtime_reports=runtime_reports,
-            )
+    fams = set(
+        extract_model_families(
+            template_dir,
+            require_used=require_used,
+            runtime_reports=runtime_reports,
+            artifact_family_map=artifact_family_map or None,
         )
-        if "standalone_artifact" in fams and artifact_family_map:
-            resolved_fams: set[str] = set()
-            with contextlib.suppress(Exception):
-                scanned = scan_harness_model_tools(template_dir)
-                for dig in scanned.get("artifact_digests") or ():
-                    fam = _lookup_digest_entry(str(dig), artifact_family_map)
-                    if fam:
-                        resolved_fams.add(str(fam))
-            if resolved_fams:
-                fams.discard("standalone_artifact")
-                fams |= resolved_fams
+    )
     if _telemetry_shows_dead_mode_b(runtime_reports):
         fams -= set(_MODE_B_RUNTIME_FAMILIES)
     return frozenset(fams)
@@ -511,7 +463,7 @@ def _collect_run_family_inventory(
     inc_tel = incumbent_reports if incumbent_reports else smoke_by_digest.get(incumbent.digest)
     inc_families = _extract_model_families_resolved(
         inc_tpl,
-        require_used=True,
+        require_used=False,
         runtime_reports=inc_tel,
         artifact_family_map=artifact_family_map,
     )
@@ -528,7 +480,7 @@ def _collect_run_family_inventory(
             tpl_dir_by_digest[h_obj.digest] = h_tpl
         run_families_by_digest[h_obj.digest] = _extract_model_families_resolved(
             h_tpl,
-            require_used=True,
+            require_used=False,
             runtime_reports=smoke_by_digest.get(h_obj.digest),
             artifact_family_map=artifact_family_map,
         )
@@ -549,7 +501,7 @@ def _collect_run_family_inventory(
                 tpl_dir_by_digest[c_dig] = c_tpl
                 fams = _extract_model_families_resolved(
                     c_tpl,
-                    require_used=True,
+                    require_used=False,
                     runtime_reports=cand_smoke,
                     artifact_family_map=artifact_family_map,
                 )
@@ -18466,13 +18418,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if inc_score is None:
         inc_score = finite_float((inc_abs or {}).get("template_score"))
     prediction_cache: dict[str, Evaluation | None] = {}
-    diversity = _call_with_optional_kwargs(
-        version_diversity,
+    diversity = version_diversity(
         view,
         benches.__getitem__,
         incumbent=incumbent.digest,
         cache=prediction_cache,
-        optional_kwargs={"incumbent_score": inc_score},
+        incumbent_score=inc_score,
     )
     all_collapsed_985 = bool(diversity.get("all_collapsed_985"))
     all_collapsed_990 = bool(diversity.get("all_collapsed_990"))
@@ -18866,7 +18817,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             h_root = getattr(h_obj, "root", None)
             families_by_digest[h_obj.digest] = _extract_model_families_resolved(
                 (h_root / "template") if isinstance(h_root, Path) else None,
-                require_used=True,
+                require_used=False,
                 runtime_reports=smoke_by_digest.get(h_obj.digest),
                 artifact_family_map=artifact_family_map,
             )
@@ -18930,18 +18881,21 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         (work / "archive" / "README.md").write_text(arch_text, encoding="utf-8")
     ancestor_digests = _collect_ancestor_digests(view, incumbent.digest)
     tried_pairs = _collect_tried_crossover_pairs(view, label_to_digest=archived_digests)
-    crossover_opt_kwargs = {
-        "incumbent_digest": incumbent.digest,
-        "ancestor_digests": ancestor_digests,
-        "tried_pairs": tried_pairs,
-    }
     pairs = (
-        _call_with_optional_kwargs(
-            crossover_pairs, all_points, incumbent_abs=inc_abs, optional_kwargs=crossover_opt_kwargs
+        crossover_pairs(
+            all_points,
+            incumbent_abs=inc_abs,
+            incumbent_digest=incumbent.digest,
+            ancestor_digests=ancestor_digests,
+            tried_pairs=tried_pairs,
         )
         or (
-            _call_with_optional_kwargs(
-                crossover_pairs, cross_points, incumbent_abs=inc_abs, optional_kwargs=crossover_opt_kwargs
+            crossover_pairs(
+                cross_points,
+                incumbent_abs=inc_abs,
+                incumbent_digest=incumbent.digest,
+                ancestor_digests=ancestor_digests,
+                tried_pairs=tried_pairs,
             )
             if cross_points
             else []
@@ -19239,9 +19193,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if mode_b_training_on
         else []
     )
-    op_supports_mb_pre = _accepts_kwarg(operator_schedule_section, "mode_b_pretrained")
-    op_guide = _call_with_optional_kwargs(
-        operator_schedule_section,
+    op_guide = operator_schedule_section(
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
         generation=generation, is_seed_start=is_seed_start, islands=islands,
@@ -19250,15 +19202,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
         structural_directives=struct_directives,
         fast_track_active=bool(fast_track_note),
-        mode_b=(mode_b_any_on if op_supports_mb_pre else mode_b_pretrained_on),
+        mode_b=mode_b_any_on,
         mode_b_training=mode_b_training_on,
+        mode_b_pretrained=mode_b_pretrained_on,
         model_artifact_count=artifact_count,
         stagnant_rounds=stagnant,
-        optional_kwargs={
-            "mode_b_pretrained": mode_b_pretrained_on,
-            "unused_acquired": unused_acquired_resources,
-            "untouched_gpu_families": untouched_gpu_fams,
-        },
+        unused_acquired=unused_acquired_resources,
+        untouched_gpu_families=untouched_gpu_fams,
     )
     if mode_b and not mode_b_pretrained_on:
         mode_b_fams = frozenset({
@@ -19289,40 +19239,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 "结合 `METHOD_RESEARCH.md` 与 `list_model_tools()` 验证自主建模路线——"
                 "既可自主设计架构经 `train_standalone_model` / `fit_custom_model` 从零训练"
                 f"{acq_hint}，并在 `variants/` 中用 `screen_templates` 与基线严格消融。"
-            )
-        if (
-            not op_supports_mb_pre
-            and mode_b_training_on
-            and artifact_count == 0
-            and (generation >= 2 or stagnant >= 1)
-            and "独立制品轻量消融建议" not in op_guide
-        ):
-            ablation_slot = names[-1] if len(names) >= 2 else names[0]
-            extra_mb_notes.append(
-                f"- **第 {generation} 代独立制品轻量消融建议（`artifacts == 0`）**："
-                f"截至目前尚无已归档独立模型制品，建议在候选 `{ablation_slot}` 执行 1 次快速跨任务独立制品消融"
-                "（调用 `train_standalone_model(..., eval_scope='fast')` "
-                "并在 `variants/` 中用 `screen_templates` 严格消融）。"
-            )
-        if (
-            not op_supports_mb_pre
-            and mode_b_training_on
-            and stagnant >= 1
-            and (untouched_gpu_fams or unused_acquired_resources)
-        ):
-            nudge_parts: list[str] = []
-            if untouched_gpu_fams:
-                nudge_parts.append(
-                    "尚未训练/使用的就绪 GPU 模型族：" + "、".join(f"`{f}`" for f in untouched_gpu_fams)
-                )
-            if unused_acquired_resources:
-                nudge_parts.append(
-                    "已获取但尚未使用的框架/权重：" + "、".join(f"`{r}`" for r in unused_acquired_resources[:6])
-                )
-            extra_mb_notes.append(
-                f"- **停滞期自主 Mode B 资源利用提醒**：当前已连续 {stagnant} 代停滞，"
-                + "；".join(nudge_parts)
-                + "；请优先利用上述未探索 GPU 训练器或已下载离线权重突破局部平台。"
             )
         if extra_mb_notes:
             mb_block = "\n".join(extra_mb_notes) + "\n"

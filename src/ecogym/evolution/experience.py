@@ -27,8 +27,6 @@ never read.
 from __future__ import annotations
 
 import ast
-import inspect
-import json
 import math
 import re
 import textwrap
@@ -893,67 +891,6 @@ def _extract_live_artifact_call_digests(
     return digests
 
 
-def _extract_template_model_families_safe(
-    template_dir: Path,
-    *,
-    require_used: bool = True,
-    artifact_family_map: Mapping[str, str] | None = None,
-) -> set[str]:
-    """Call ``pareto.extract_model_families`` with ``artifact_family_map`` when supported, with local fallback."""
-
-    try:
-        sig = inspect.signature(extract_model_families)
-        supports_afm = "artifact_family_map" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-    except (TypeError, ValueError):
-        supports_afm = False
-    if supports_afm:
-        try:
-            return set(
-                extract_model_families(
-                    template_dir,
-                    require_used=require_used,
-                    artifact_family_map=artifact_family_map or None,
-                )
-            )
-        except TypeError as exc:
-            if not ("unexpected keyword argument" in str(exc) and "artifact_family_map" in str(exc)):
-                raise
-    fams = set(extract_model_families(template_dir, require_used=require_used))
-    if "standalone_artifact" in fams and artifact_family_map:
-        scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
-        manifest_digests: list[str] = []
-        manifest_path = scan_dir / "model_tools.json"
-        if manifest_path.is_file() and not manifest_path.is_symlink():
-            try:
-                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    for item in loaded.get("artifacts") or ():
-                        if isinstance(item, dict) and isinstance(item.get("digest"), str) and item["digest"].strip():
-                            manifest_digests.append(item["digest"].strip())
-            except (OSError, ValueError):
-                pass
-        py_blob = ""
-        if not manifest_digests:
-            parts: list[str] = []
-            for py_path, _tree in collect_live_template_py_files(template_dir):
-                try:
-                    parts.append(py_path.read_text(encoding="utf-8", errors="replace")[:120_000])
-                except OSError:
-                    continue
-            py_blob = "\n".join(parts)
-        resolved = _resolve_artifact_families_from_ids(
-            manifest_digests,
-            artifact_family_map,
-            fallback_blob=py_blob,
-        )
-        if resolved:
-            fams.discard("standalone_artifact")
-            fams |= resolved
-    return fams
-
-
 def _extract_unparsed_code_signals(
     unparsed_blob: str,
     *,
@@ -1045,10 +982,12 @@ def _extract_code_model_families(
 
     found: set[str] = set()
     if template_dir is not None and template_dir.is_dir():
-        found |= _extract_template_model_families_safe(
-            template_dir,
-            require_used=True,
-            artifact_family_map=artifact_family_map,
+        found |= set(
+            extract_model_families(
+                template_dir,
+                require_used=True,
+                artifact_family_map=artifact_family_map or None,
+            )
         )
     else:
         if parsed_py_sources:

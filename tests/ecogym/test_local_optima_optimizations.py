@@ -2718,23 +2718,38 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertIn("SEED_BASELINE_TEMPLATE", cap_stagnant["b_pred"])
                 self.assertIn("Clean-Slate", cap_stagnant["evolve_md"])
 
-                # Case C: h_het has 2 DIRECT children (children == 2) AND a productive clade
-                # (child1 improved +0.005 over h_het, stagnant=False) -> pareto._clade_exhaustion retains it!
-                view_two_productive = copy.deepcopy(view_clade_stagnant)
-                view_two_productive["rounds"][1]["episodes"][1]["score"] = 0.200
-                view_two_productive["rounds"][1]["candidates"][1]["decision"] = {
+                # Case C: Under V23 (#244 P1 #2), sub-incumbent hole-climbing clades (h_het at 0.195 < 0.210 with
+                # 2 direct sub-incumbent children [0.200, 0.1652] and zero incumbent-beating descendants) are
+                # exhausted & trigger Clean-Slate; when a heterogeneous descendant genuinely beats incumbent
+                # (0.215 > 0.210), build_island_table suppresses the dominated parent h_het and advances Island 1
+                # to the stronger descendant rather than clinging to h_het or prematurely Clean-Slating!
+                view_two_hole_climb = copy.deepcopy(view_clade_stagnant)
+                view_two_hole_climb["rounds"][1]["episodes"][1]["score"] = 0.200
+                view_two_hole_climb["rounds"][1]["candidates"][1]["decision"] = {
                     "adopted": False, "delta": -0.010, "interval": [-0.02, 0.0], "reason": "kept",
                     "tasks": [{"task": task.id, "candidate": 0.200, "incumbent": 0.210, "delta": -0.010}],
                 }
-                view_two_productive["rounds"][2]["candidates"][1]["base"] = {"label": "g1b", "digest": h_het.digest}
+                view_two_hole_climb["rounds"][2]["candidates"][1]["base"] = {"label": "g1b", "digest": h_het.digest}
+                cap_hole = _run_and_capture(view_two_hole_climb, 4)
+                self.assertIn("SEED_BASELINE_TEMPLATE", cap_hole["b_pred"])
+                self.assertIn("Clean-Slate", cap_hole["evolve_md"])
+
+                view_two_productive = copy.deepcopy(view_two_hole_climb)
+                view_two_productive["rounds"][2]["episodes"][1]["score"] = 0.215
+                view_two_productive["rounds"][2]["episodes"][1]["predictions"] = str(p_het)
+                view_two_productive["rounds"][2]["episodes"][1]["predictions_digest"] = d_het
+                view_two_productive["rounds"][2]["candidates"][1]["decision"] = {
+                    "adopted": False, "delta": 0.005, "interval": [-0.005, 0.015], "reason": "kept",
+                    "tasks": [{"task": task.id, "candidate": 0.215, "incumbent": 0.210, "delta": 0.005}],
+                }
                 cap_prod = _run_and_capture(view_two_productive, 4)
-                self.assertIn("ISLAND1_HETERO", cap_prod["b_pred"])
+                self.assertIn("CHILD2", cap_prod["b_pred"])
                 self.assertIn("Island 1 异构正交岛", cap_prod["evolve_md"])
                 self.assertNotIn("Clean-Slate", cap_prod["evolve_md"])
 
                 # Case C2: h_het has 2 DIRECT children with zero progress (both <= h_het's 0.195) ->
                 # exhausted by pareto._clade_exhaustion & triggers Clean-Slate!
-                view_two_children = copy.deepcopy(view_two_productive)
+                view_two_children = copy.deepcopy(view_two_hole_climb)
                 view_two_children["rounds"][1]["episodes"][1]["score"] = 0.194
                 view_two_children["rounds"][1]["candidates"][1]["decision"] = {
                     "adopted": False, "delta": -0.016, "interval": [-0.03, 0.0], "reason": "kept",

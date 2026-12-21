@@ -1020,7 +1020,7 @@ class TestV20IntelDiscoveryModeBFixes(unittest.TestCase):
             self.assertIn("`lightgbm`", profile_md)
             self.assertIn("ecogym_models.fit_sequence", profile_md)
             self.assertIn("ecogym_models.fit_tabular", profile_md)
-            self.assertIn("train_standalone_model(trainer=", profile_md)
+            self.assertIn("train_standalone_model(trainer_or_script=", profile_md)
             self.assertIn("template/model_tools.json", profile_md)
 
             # Strict neutrality: zero pretrained brand tokens leak into TASK_PROFILE.md

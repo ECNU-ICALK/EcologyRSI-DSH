@@ -1176,10 +1176,10 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
         ranked = select_finalists(stages, limit=5)
         self.assertEqual([item["digest"] for item in ranked], ["d3b", "d3a", "d2a", "d1a", "d1b"])
 
-        # Tail penalty uses normalized min(norm_per_task), matching hl_norm units:
+        # Tail penalty uses 0.5x raw min(per_task) for modest dips (<= 2*task_cap), preventing headroom amplification:
         # incumbent = 0.6 (headroom = 0.4): task deltas [+0.04 (+0.10 norm), +0.04 (+0.10 norm), -0.02 (-0.05 norm)]
         # Walsh averages of [0.10, 0.10, -0.05]: [-0.05, 0.025, 0.025, 0.10, 0.10, 0.10] -> hl_norm = 0.0625
-        # Aligned tail_penalty = max(0, 0.05 - TAIL_TOLERANCE) = 0.0495 -> robust_norm_delta = 0.0130
+        # Raw 0.5x tail_penalty = 0.5 * max(0, 0.02 - TAIL_TOLERANCE) = 0.00975 -> robust_norm_delta = 0.05275
         tail_stage = [{
             "stage": 1,
             "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "dt", "behavior": "bt"}],
@@ -1194,7 +1194,7 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
             }],
         }]
         out = select_finalists(tail_stage, limit=1)
-        expected_robust = round(0.0625 - (0.05 - TAIL_TOLERANCE), 6)
+        expected_robust = round(0.0625 - 0.5 * (0.02 - TAIL_TOLERANCE), 6)
         self.assertAlmostEqual(out[0]["relay_origin"]["robust_norm_delta"], expected_robust, places=5)
 
     def test_relay_duplicate_behavior_same_stage_merges_without_overwriting(self):

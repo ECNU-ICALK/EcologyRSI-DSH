@@ -1,5 +1,24 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-21 V23 四路 18h 实跑深度审计闭环修复：Mode B 3D 未来与自主调度、晚代帕累托/交叉/岛屿解锁、接力排序与无偏复用）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V21/V22 18h 真实长跑账本与轨迹深度审计（`run1_cd_a`、`run2_gh_b`、`run3_mc2_a`、`run4_mc2_b`），完成 3 大工作流晚代瓶颈与 Mode B 运行时系统级修复（新增 3 套 V23 专项回归测试 `test_v23_{models_episodes,evolver_modeb,late_gen_evolution}_fixes.py`）、跨模块集成收口、遗留单测同步与双 V16 Colab 交付 Notebook 同步：
+
+- **Mode B 3D 序列未来输入、制品族解析、网关工作目录去重与内循环守卫**（`episodes/models/{client_shim,worker_main,artifacts}.py`、`episodes/{workspace,gateway,tools,runner}.py`）：
+  - **修复 3D 已知未来字典压平与静默丢弃**：`client_shim.py:_to_future_array_with_cols` 对 `Predictor.fit` 传入的 `Mapping[str, ndarray(N, H)]` 改为沿 `axis=-1` 堆叠为 `(N, H, C_fut)` 并保留列序；`worker_main.py` 在 `_align_series_futures` 与 `_fit_sequence_estimator` 新增 `_validate_series_future_shape`，显式未来维数错配时抛出可操作 `ValueError` 而非静默降级 `n_fut=0`；
+  - **契约与制品族对齐**：统一 `workspace.py` / `discovery.py` 的 `train_standalone_model(trainer_or_script=...)` 与 `model_tools.json` 对象清单示例；`artifacts.py` 细化 `validate_model_tools_manifest` 错误提示（拦截裸字符串与 `"trainer_id"` 误用），并新增 `resolve_artifact_family` 与可选 `artifact_family_map` 保留训练器具体模型族；
+  - **网关循环熔断与内循环遥测修正**：`gateway.py` 将 `workdir`/`cwd` 纳入 `_ToolLoopBreaker` 动作签名并在切换工具调用时重置连续错误计数避免误杀；`tools.submit()` 在 `replaces=True` 时清空 `self.kept_start` 且 `runner.py` 按 `scored.get("start")` 落盘；扩展 `instruction_warnings` 拦截严于 `WALK_FORWARD_MEAN_MARGIN`（`0.015`）的中英硬编码提交增益门槛。
+- **进化器自主 Mode B 调度、制品族死桥隔离、遥测去重与交叉/死胡同守卫**（`evolution/{evolver,experience}.py`）：
+  - **死桥隔离与血统去重**：`_collect_run_family_inventory` / `_extract_model_families_resolved` 将独立制品摘要解析至真实训练器家族（`deep_ts`/`deep_tabular`/`sciml_neural`/`custom_model`），剔除 `0s` 或 `100%` 报错死桥，按训练器/制品血统根去重失败计数，永不将通用传输标签 `"standalone_artifact"` 列入饱和黑名单；`experience.py` 同步支持制品摘要解析与死桥剔除；
+  - **自主 Mode B 调度与文档/遥测闭环**：将 `mode_b`、`mode_b_pretrained`、`unused_acquired`、`untouched_gpu_families` 直连 `operator_schedule_section`，在自主 Mode B（`mode_b_pretrained=False`）下无品牌泄漏激活 `artifacts == 0` 独立制品消融与停滞期未用 GPU/已获取资源提醒；在 `brief()` 补充 3 行规范 `template/model_tools.json` 示例；通过 `_suppress_inner_model_telemetry()` 与非重叠墙钟统计消除 `train_standalone_model` / `probe_pretrained_model` 的 `model_tool_seconds` 双重计费；
+  - **交叉透传与死胡同基线修正**：`run_evolver` 将 `incumbent_digest`/`ancestor_digests`/`tried_pairs` 透传 `crossover_pairs`、`incumbent_score` 透传 `version_diversity` 与 `render_crossover_brief`；`EvolverTools._dead_end_family_escaped` 扣除 `incumbent_families` 防止在任家族逃逸误判。
+- **晚代帕累托/交叉/岛屿解锁、凸尾损接力排序与无偏复用/前沿更新**（`evolution/{pareto,ensemble,relay,loop,discovery}.py`）：
+  - **消除伪跨代交叉锁死与低分洞穴爬坡**：`crossover_pairs` 排除在任、祖先、直接父子边与 `tried_pairs`，要求生态位胜出严格超越 `incumbent_abs` 并按超额协同打分；`clade_progress`/`_clade_exhaustion` 将连续 2 子代未超在任或未超越前最优子代的低分洞穴支系标为耗尽；`build_island_table` 抑制被非崩盘后代严格支配的父代并为 Island 1 `novelty_rank` 加入降分惩罚；`ensemble.py:version_diversity` 优先排序全任务且具在任竞争力的互补对；
+  - **接力凸尾损校准与双段胜者保护**：`relay.py:_robust_norm_from_deltas` 在 `<= 2.0 * task_cap` 温和单任务回撤区间采用 `0.5×` 原始 `per_task` 尾损（消除高在任基线 headroom 放大误伤 8 任务领跑者 `g3r1c`），在 `> 2.0 * task_cap` 严重尾崩区间升级为 `2.0×` 边际凸惩罚（守住全胜候选击败尾崩候选与 `parents_with_failed_final_child` 负稳健过滤），并禁止单阶段候选在 Stage-2 原始 `hl_delta` 与 `mean_delta` 均落后时抢夺 `h2h_champion`；
+  - **对称复用清洗与 `relay_no_viable_candidate` 闭环**：`loop.py:_episode_healthy_for_reuse` 将 `REUSE_NAIVE_ZERO_EPS` 仅限基建/超时/零评估退化回合（不再删改正常完成 `local_evaluations >= 1` 的 0 分回合），`_pool_incumbent_entries` 对当轮与历史在任池施加完全一致的健康过滤；`relay_no_viable_candidate` 时仍执行 `_record_round_playbook` 并允许全覆盖高胜率接力领跑者竞争非在任前沿精英槽；`relay.py:_relay_tail_loss_rejected` 在 `paired >= 8` 下纳入 `R=1 kept_start` 方差缓冲（仍严格受 `3.5 * task_cap` 硬红线约束）。
+- **全仓验证与交付同步**：
+  - 全仓验证：`make test`（**1,743 项单测全部通过，0 失败 / 0 错误**，57 项按预期跳过）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）；基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 V16 Colab Notebook `EXPECTED_SRC_SHA` 与 V23 摘要。
+
 ## ecogym 0.6.0（2026-12-21 V22 全仓安全/Mode B 序列推理/进化器加速/领域物理与 Web 遥测闭环修复）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 Run #4 实跑审计与全仓逐模块深度复核，完成 5 大工作流系统级修复（新增 `sequence_features.py` 与 7 套 V22 专项回归测试 `test_sequence_predict_artifact.py`、`test_v22_diag_retry_api.py`、`test_v22_review_{models,episodes_sec,evolver,evo_domains,web_process}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：

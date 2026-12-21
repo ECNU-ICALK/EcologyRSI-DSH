@@ -913,8 +913,18 @@ def pick_stage_leader(
     return elites[0]
 
 
-def _robust_norm_from_deltas(per_task: Sequence[float], norm_per_task: Sequence[float]) -> float | None:
-    """Outlier-robust headroom-normalized gain with raw-scale 0.5x tail penalty."""
+def _robust_norm_from_deltas(
+    per_task: Sequence[float],
+    norm_per_task: Sequence[float],
+    *,
+    task_cap: float | None = DEFAULT_TASK_CAP,
+) -> float | None:
+    """Outlier-robust headroom-normalized gain with convex raw-scale tail penalty.
+
+    Applies ``0.5x`` weight to raw worst-task losses up to ``2.0 * task_cap`` so modest dips on
+    high-incumbent tasks are not headroom-amplified into false negatives, and escalates to ``2.0x``
+    marginal weight above ``2.0 * task_cap`` so severe tail crashes cannot beat undefeated peers.
+    """
 
     values = norm_per_task if norm_per_task else per_task
     if not values:
@@ -923,7 +933,10 @@ def _robust_norm_from_deltas(per_task: Sequence[float], norm_per_task: Sequence[
     if hl_norm is None:
         return None
     raw_vals = per_task if per_task else values
-    tail_penalty = 0.5 * max(0.0, -min(raw_vals) - TAIL_TOLERANCE)
+    eff_cap = _coalesce_task_cap(task_cap)
+    severe_thresh = MAJORITY_MAX_LOSS_CAP_MULT * eff_cap
+    worst_loss = max(0.0, -min(raw_vals) - TAIL_TOLERANCE)
+    tail_penalty = 0.5 * min(worst_loss, severe_thresh) + 2.0 * max(0.0, worst_loss - severe_thresh)
     return round(hl_norm - tail_penalty, 6)
 
 
@@ -1156,7 +1169,7 @@ def select_finalists(
         if st_td:
             stage_per_task = [sum(vals) / len(vals) for vals in st_td.values()]
             stage_norm_per_task = [sum(vals) / len(vals) for vals in stage_task_norm_deltas[(key, stage_num)].values()]
-            row_signal = _robust_norm_from_deltas(stage_per_task, stage_norm_per_task)
+            row_signal = _robust_norm_from_deltas(stage_per_task, stage_norm_per_task, task_cap=eff_cap)
             loc_signal = _hodges_lehmann(stage_norm_per_task or stage_per_task)
             st_paired = len(stage_per_task)
             st_better = sum(1 for d in stage_per_task if d > 0.0)
@@ -1463,7 +1476,9 @@ def select_finalists(
             norm_per_task = [sum(vals) / len(vals) for vals in bucket["task_norm_deltas"].values()]
             norm_mean_delta: float | None = (round(sum(norm_per_task) / len(norm_per_task), 6) if norm_per_task
                                              else mean_delta)
-            robust_norm_delta: float | None = _robust_norm_from_deltas(per_task, norm_per_task)
+            robust_norm_delta: float | None = _robust_norm_from_deltas(
+                per_task, norm_per_task, task_cap=eff_cap
+            )
             if robust_norm_delta is None:
                 robust_norm_delta = norm_mean_delta
             win_rate = better / paired
@@ -1637,6 +1652,7 @@ def select_finalists(
             and (
                 has_final_stage_winner
                 or (rob_val is not None and float(rob_val) <= 0.0)
+                or (raw_rob_val is not None and float(raw_rob_val) <= 0.0)
                 or (cal is not None and float(cal) < eff_min)
             )
         ):

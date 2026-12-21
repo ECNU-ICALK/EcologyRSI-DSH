@@ -966,7 +966,10 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
             "scored_start": False,
             "probes": {"probe_status": "passed", "probe_pass_rate": 0.90},
         }
-        # 1) Exact Run #1 ep:d33ffd917af5 (score=0.0, exit_code=0, scored_start=True on naive seed) -> REJECTED!
+        # 1) Normal finished local-gate-rejection 0.0 episodes (status="finished", exit_code=0,
+        #    local_evaluations >= 1) are KEPT in V23 (#245 P1 #2) so incumbent baselines are not
+        #    asymmetrically inflated, while genuine zero-eval / timeout / non-zero-exit degenerate 0.0
+        #    episodes remain REJECTED!
         run1_zero = {
             "episode": "ep:d33ffd917af5",
             "task": "b1",
@@ -978,9 +981,13 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
             "start_local_score": 0.0,
             "score": 0.0,
         }
-        self.assertFalse(_episode_healthy_for_reuse(run1_zero, peers=[run1_zero, healthy_peer]))
+        self.assertTrue(_episode_healthy_for_reuse(run1_zero, peers=[run1_zero, healthy_peer]))
+        run1_zero_degenerate = {**run1_zero, "local_evaluations": 0, "submissions": 0}
+        self.assertFalse(_episode_healthy_for_reuse(run1_zero_degenerate, peers=[run1_zero_degenerate, healthy_peer]))
+        run1_zero_timeout = {**run1_zero, "status": "timeout", "exit_code": 124}
+        self.assertFalse(_episode_healthy_for_reuse(run1_zero_timeout, peers=[run1_zero_timeout, healthy_peer]))
 
-        # 2) Exact Run #2 Gen 0 fallback (score=0.0, exit_code=0, probe_pass_rate=0.40 < 0.50) -> REJECTED!
+        # 2) Normal finished low-probe 0.0 episode is KEPT, while zero-eval / timeout low-probe 0.0 is REJECTED!
         run2_zero = {
             "episode": "ep:r2_zero",
             "task": "b1",
@@ -992,7 +999,9 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
             "score": 0.0,
             "probes": {"probe_status": "failed", "probe_pass_rate": 0.40},
         }
-        self.assertFalse(_episode_healthy_for_reuse(run2_zero, peers=[run2_zero, healthy_peer]))
+        self.assertTrue(_episode_healthy_for_reuse(run2_zero, peers=[run2_zero, healthy_peer]))
+        run2_zero_degenerate = {**run2_zero, "status": "timeout", "exit_code": 124}
+        self.assertFalse(_episode_healthy_for_reuse(run2_zero_degenerate, peers=[run2_zero_degenerate, healthy_peer]))
 
         # 3) Exact Run #4 ep:5deb550d (score=-0.1897 < -0.15, peer=+0.2193 > 0.05, spread=0.409 > 0.35) -> REJECTED!
         run4_neg = {

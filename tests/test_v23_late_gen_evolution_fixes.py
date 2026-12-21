@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -67,14 +68,10 @@ from ecogym.kernel import clock
 from ecogym.solvers import Genome
 from tests.ecogym.helpers import synthetic_bench, synthetic_frame, synthetic_task
 
-RUN3_AUDIT_PATH = Path(
-    "/Users/jiezhou/.gemini/antigravity/brain/9460883b-791d-4dc9-9fda-d4a55e4c57e7"
-    "/scratch/v23_audit/run3_mc2_a/evolution_detail.json"
-)
-RUN1_AUDIT_PATH = Path(
-    "/Users/jiezhou/.gemini/antigravity/brain/9460883b-791d-4dc9-9fda-d4a55e4c57e7"
-    "/scratch/v23_audit/run1_cd_a/evolution_detail.json"
-)
+_RUN3_ENV = os.environ.get("ECOGYM_V23_RUN3_AUDIT", "").strip()
+_RUN1_ENV = os.environ.get("ECOGYM_V23_RUN1_AUDIT", "").strip()
+RUN3_AUDIT_PATH = Path(_RUN3_ENV) if _RUN3_ENV else None
+RUN1_AUDIT_PATH = Path(_RUN1_ENV) if _RUN1_ENV else None
 
 
 def _eval_with_score(stage: Any, target_score: float, *, noise_seed: int = 0) -> Evaluation:
@@ -211,7 +208,7 @@ class TestV23LateGenEvolutionFixes(unittest.TestCase):
             self.assertNotEqual({p["a_digest"], p["b_digest"]}, {"d_g8a", "d_g9a"})
 
         # (d) Direct replay against Run #3 evolution_detail.json (G6-G10) if available on disk
-        if RUN3_AUDIT_PATH.is_file():
+        if RUN3_AUDIT_PATH is not None and RUN3_AUDIT_PATH.is_file():
             r3 = json.loads(RUN3_AUDIT_PATH.read_text(encoding="utf-8"))
             task_groups = {
                 "microcosm.b1.control@2": "microcosm_algae_b1_2026_v2_disjoint",
@@ -438,7 +435,7 @@ class TestV23LateGenEvolutionFixes(unittest.TestCase):
         self.assertNotIn("g8b", [m["label"] for m in isl_g10["island_1"]["members"]])
 
         # Direct Run #3 G10 audit replay if available on disk
-        if RUN3_AUDIT_PATH.is_file():
+        if RUN3_AUDIT_PATH is not None and RUN3_AUDIT_PATH.is_file():
             r3 = json.loads(RUN3_AUDIT_PATH.read_text(encoding="utf-8"))
             cp_r3 = clade_progress(r3)
             g8b_dig = next(
@@ -843,7 +840,7 @@ class TestV23LateGenEvolutionFixes(unittest.TestCase):
         self.assertFalse(chosen_guard[1]["relay_origin"]["h2h_champion"])
 
         # Direct replay against Run #1 evolution_detail.json Gen 3 if available on disk
-        if RUN1_AUDIT_PATH.is_file():
+        if RUN1_AUDIT_PATH is not None and RUN1_AUDIT_PATH.is_file():
             r1 = json.loads(RUN1_AUDIT_PATH.read_text(encoding="utf-8"))
             rd3 = next(rd for rd in r1["rounds"] if rd.get("generation") == 3)
             fins3 = select_finalists(rd3["relay_stages"], limit=1)
@@ -1133,7 +1130,7 @@ class TestV23LateGenEvolutionFixes(unittest.TestCase):
             self.assertEqual(playbook_calls, [("evo:test_relay_empty", 4)])
 
         # Direct replay against Run #1 evolution_detail.json Gen 0/1/4 if available on disk
-        if RUN1_AUDIT_PATH.is_file():
+        if RUN1_AUDIT_PATH is not None and RUN1_AUDIT_PATH.is_file():
             r1 = json.loads(RUN1_AUDIT_PATH.read_text(encoding="utf-8"))
             for g_num, ep_target in ((0, "ep:93f19f669bc4"), (1, "ep:7cd9453c2a04")):
                 rd = next(r for r in r1["rounds"] if r.get("generation") == g_num)

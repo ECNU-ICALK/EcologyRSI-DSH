@@ -628,7 +628,8 @@ class TestBatchAGatesLoopAndModeBFixes(unittest.TestCase):
         self.assertIn("calibrated_robust", chosen[0]["relay_origin"])
 
         # Case D: negative calibrated_robust runner-up filtered out in multi-slot selection
-        s1_d = _mk_stage(1, tasks1, {"anchor": [0.07] * 4, "runner": [0.065, 0.065, 0.065, -0.04]})
+        # (beats_incumbent=True, raw_robust>0, robust_norm>0, calibrated_delta>0, but calibrated_robust=-0.00775<=0)
+        s1_d = _mk_stage(1, tasks1, {"anchor": [0.07] * 4, "runner": [0.065, 0.065, 0.065, -0.065]})
         s2_d = _mk_stage(2, tasks2, {"anchor": [0.03] * 4, "winner": [0.055] * 4}, carry="anchor")
         chosen_d = relay_mod.select_finalists([s1_d, s2_d], limit=3)
         self.assertNotIn("runner", [c["name"] for c in chosen_d])
