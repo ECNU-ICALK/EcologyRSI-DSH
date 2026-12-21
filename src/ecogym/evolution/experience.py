@@ -27,6 +27,8 @@ never read.
 from __future__ import annotations
 
 import ast
+import inspect
+import json
 import math
 import re
 import textwrap
@@ -44,6 +46,7 @@ from .pareto import (
     _FAMILY_LABELS,
     _FAMILY_TOKENS,
     _LINALG_SOLVERS,
+    _MODE_B_RUNTIME_FAMILIES,
     _parse_horizon_key,
     collect_live_ast_modules,
     collect_live_template_py_files,
@@ -788,7 +791,175 @@ def _parse_py_patch_hunks(patch: str, filename: str) -> tuple[list[tuple[str, as
     return parsed, unparsed
 
 
-def _extract_unparsed_code_signals(unparsed_blob: str) -> tuple[set[str], set[str]]:
+def _artifact_trainer_family(art: Mapping[str, Any]) -> str:
+    """Resolve one artifact metadata record to its canonical trainer model family."""
+
+    trainer = str(art.get("trainer") or "").strip()
+    if trainer:
+        spec = ALL_MODEL_TOOLS.get(trainer) or ALL_MODEL_TOOLS.get(trainer.lower())
+        if spec is not None and spec.family:
+            return str(spec.family)
+    raw_fam = str(art.get("family") or "").strip()
+    if raw_fam and raw_fam != "standalone_artifact":
+        return raw_fam
+    return "custom_model"
+
+
+def _build_artifact_family_map(model_artifacts: Sequence[Mapping[str, Any]] = ()) -> dict[str, str]:
+    """Build ``{digest_lower: canonical_family}`` from artifact metadata records."""
+
+    mapping: dict[str, str] = {}
+    for art in model_artifacts or ():
+        if not isinstance(art, Mapping):
+            continue
+        dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
+        if not dig:
+            continue
+        mapping[dig] = _artifact_trainer_family(art)
+    return mapping
+
+
+def _resolve_artifact_families_from_ids(
+    raw_ids: Iterable[str],
+    artifact_family_map: Mapping[str, str] | None,
+    *,
+    fallback_blob: str = "",
+) -> set[str]:
+    """Resolve artifact digest strings (or digests referenced in ``fallback_blob``) to canonical families."""
+
+    if not artifact_family_map:
+        return set()
+    norm_map = {str(k).strip().lower(): str(v).strip() for k, v in artifact_family_map.items() if k and v}
+    if not norm_map:
+        return set()
+
+    resolved: set[str] = set()
+    for raw in raw_ids or ():
+        cand = str(raw or "").strip().lower()
+        if not cand:
+            continue
+        exact = norm_map.get(cand)
+        if exact:
+            resolved.add(exact)
+            continue
+        if len(cand) >= 8:
+            for dig, fam in norm_map.items():
+                if dig.startswith(cand) or cand.startswith(dig):
+                    resolved.add(fam)
+    if not resolved and fallback_blob:
+        blob_l = fallback_blob.lower()
+        for dig, fam in norm_map.items():
+            if dig in blob_l or (len(dig) >= 12 and dig[:12] in blob_l):
+                resolved.add(fam)
+    return resolved
+
+
+def _extract_live_artifact_call_digests(
+    live_nodes: Sequence[ast.AST],
+    *,
+    em_aliases: set[str],
+    em_direct_fns: Mapping[str, str],
+    str_name_vals: Mapping[str, set[str]],
+    str_attr_vals: Mapping[str, set[str]],
+) -> set[str]:
+    """Extract digest strings passed to ``predict_artifact`` / ``load_artifact_tensors`` on live AST nodes."""
+
+    digests: set[str] = set()
+    for node in live_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        fn_name: str | None = None
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in em_aliases
+        ):
+            fn_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in em_direct_fns:
+            fn_name = em_direct_fns[node.func.id]
+        if fn_name not in _ECOGYM_ARTIFACT_CALLS:
+            continue
+        arg_nodes = [
+            *node.args[:1],
+            *(kw.value for kw in node.keywords if kw.arg == "digest"),
+        ]
+        for arg_node in arg_nodes:
+            if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str) and arg_node.value.strip():
+                digests.add(arg_node.value.strip())
+            elif isinstance(arg_node, ast.Name):
+                digests.update(str_name_vals.get(arg_node.id, ()))
+            elif isinstance(arg_node, ast.Attribute):
+                digests.update(str_attr_vals.get(arg_node.attr, ()))
+    return digests
+
+
+def _extract_template_model_families_safe(
+    template_dir: Path,
+    *,
+    require_used: bool = True,
+    artifact_family_map: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Call ``pareto.extract_model_families`` with ``artifact_family_map`` when supported, with local fallback."""
+
+    try:
+        sig = inspect.signature(extract_model_families)
+        supports_afm = "artifact_family_map" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_afm = False
+    if supports_afm:
+        try:
+            return set(
+                extract_model_families(
+                    template_dir,
+                    require_used=require_used,
+                    artifact_family_map=artifact_family_map or None,
+                )
+            )
+        except TypeError as exc:
+            if not ("unexpected keyword argument" in str(exc) and "artifact_family_map" in str(exc)):
+                raise
+    fams = set(extract_model_families(template_dir, require_used=require_used))
+    if "standalone_artifact" in fams and artifact_family_map:
+        scan_dir = (template_dir / "template") if (template_dir / "template").is_dir() else template_dir
+        manifest_digests: list[str] = []
+        manifest_path = scan_dir / "model_tools.json"
+        if manifest_path.is_file() and not manifest_path.is_symlink():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for item in loaded.get("artifacts") or ():
+                        if isinstance(item, dict) and isinstance(item.get("digest"), str) and item["digest"].strip():
+                            manifest_digests.append(item["digest"].strip())
+            except (OSError, ValueError):
+                pass
+        py_blob = ""
+        if not manifest_digests:
+            parts: list[str] = []
+            for py_path, _tree in collect_live_template_py_files(template_dir):
+                try:
+                    parts.append(py_path.read_text(encoding="utf-8", errors="replace")[:120_000])
+                except OSError:
+                    continue
+            py_blob = "\n".join(parts)
+        resolved = _resolve_artifact_families_from_ids(
+            manifest_digests,
+            artifact_family_map,
+            fallback_blob=py_blob,
+        )
+        if resolved:
+            fams.discard("standalone_artifact")
+            fams |= resolved
+    return fams
+
+
+def _extract_unparsed_code_signals(
+    unparsed_blob: str,
+    *,
+    artifact_family_map: Mapping[str, str] | None = None,
+    fallback_blob: str = "",
+) -> tuple[set[str], set[str]]:
     """Extract canonical model families and Mode B mechanism tags from unparsed (comment-stripped) Python text."""
 
     families: set[str] = set()
@@ -808,7 +979,15 @@ def _extract_unparsed_code_signals(unparsed_blob: str) -> tuple[set[str], set[st
         args_text = match.group(2)
         raw_ids = [m.group(2).strip() for m in _QUOTED_STR_RE.finditer(args_text) if m.group(2).strip()]
         if fn_name in _ECOGYM_ARTIFACT_CALLS:
-            families.add("standalone_artifact")
+            resolved_art = _resolve_artifact_families_from_ids(
+                raw_ids,
+                artifact_family_map,
+                fallback_blob=fallback_blob or unparsed_blob,
+            )
+            if resolved_art:
+                families |= resolved_art
+            else:
+                families.add("standalone_artifact")
             mode_b_tags.add("standalone_model_artifact")
         elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
             families.add("custom_model")
@@ -860,12 +1039,17 @@ def _extract_code_model_families(
     unparsed_code_blob: str = "",
     template_dir: Path | None = None,
     runtime_reports: Mapping[str, Any] | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Objectively extract live model families from template AST / changed code (zero prose keyword regexes)."""
 
     found: set[str] = set()
     if template_dir is not None and template_dir.is_dir():
-        found |= set(extract_model_families(template_dir, require_used=True))
+        found |= _extract_template_model_families_safe(
+            template_dir,
+            require_used=True,
+            artifact_family_map=artifact_family_map,
+        )
     else:
         if parsed_py_sources:
             tokens: set[str] = set()
@@ -955,9 +1139,24 @@ def _extract_code_model_families(
                     str_name_vals=str_name_vals,
                     str_attr_vals=str_attr_vals,
                 )
+                art_call_digests = _extract_live_artifact_call_digests(
+                    live_nodes,
+                    em_aliases=em_aliases,
+                    em_direct_fns=em_direct_fns,
+                    str_name_vals=str_name_vals,
+                    str_attr_vals=str_attr_vals,
+                )
                 for fn_name, resolved_vals in active_em_calls:
                     if fn_name in _ECOGYM_ARTIFACT_CALLS:
-                        found.add("standalone_artifact")
+                        resolved_art = _resolve_artifact_families_from_ids(
+                            set(resolved_vals) | art_call_digests,
+                            artifact_family_map,
+                            fallback_blob=code_blob,
+                        )
+                        if resolved_art:
+                            found |= resolved_art
+                        else:
+                            found.add("standalone_artifact")
                     elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
                         found.add("custom_model")
                     elif fn_name in _ECOGYM_MODEL_CALLS:
@@ -978,13 +1177,23 @@ def _extract_code_model_families(
             if has_linalg_solve:
                 found.add("linear_ridge")
         if unparsed_code_blob:
-            u_fams, _ = _extract_unparsed_code_signals(unparsed_code_blob)
+            u_fams, _ = _extract_unparsed_code_signals(
+                unparsed_code_blob,
+                artifact_family_map=artifact_family_map,
+                fallback_blob=code_blob,
+            )
             found |= u_fams
         elif not parsed_py_sources and code_blob:
-            u_fams, _ = _extract_unparsed_code_signals(code_blob)
+            u_fams, _ = _extract_unparsed_code_signals(
+                code_blob,
+                artifact_family_map=artifact_family_map,
+                fallback_blob=code_blob,
+            )
             found |= u_fams
     if runtime_reports:
         found = set(filter_families_by_runtime_telemetry(found, runtime_reports))
+        if _has_zero_model_tool_telemetry(runtime_reports):
+            found -= set(_MODE_B_RUNTIME_FAMILIES)
     return sorted(found)
 
 
@@ -1059,11 +1268,11 @@ def _strip_python_comments_and_docstrings(lines: Sequence[str]) -> list[str]:
 
 
 def _has_zero_model_tool_telemetry(runtime_reports: Mapping[str, Any] | None) -> bool:
-    """True when executed judge telemetry explicitly records zero Mode B tool usage."""
+    """True when executed judge telemetry explicitly records zero or 100%-erroring Mode B tool usage."""
 
     if not isinstance(runtime_reports, Mapping) or not runtime_reports:
         return False
-    tel_keys = ("model_tool_seconds", "model_cache_hits", "model_cache_misses")
+    tel_keys = ("model_tool_seconds", "model_cache_hits", "model_cache_misses", "model_tool_error_count")
     if "status" in runtime_reports and isinstance(runtime_reports.get("status"), str):
         items: list[Mapping[str, Any]] = [runtime_reports]
         if not any(k in runtime_reports for k in tel_keys) and isinstance(runtime_reports.get("tasks"), Mapping):
@@ -1086,7 +1295,13 @@ def _has_zero_model_tool_telemetry(runtime_reports: Mapping[str, Any] | None) ->
     tot_sec = sum(finite_float(rep.get("model_tool_seconds")) or 0.0 for rep in ok_with_tel)
     tot_hits = sum(int(rep.get("model_cache_hits") or 0) for rep in ok_with_tel)
     tot_misses = sum(int(rep.get("model_cache_misses") or 0) for rep in ok_with_tel)
-    return tot_sec <= 0.0 and tot_hits == 0 and tot_misses == 0
+    tot_errs = sum(int(rep.get("model_tool_error_count") or 0) for rep in ok_with_tel)
+    has_cache_counts = any("model_cache_hits" in rep and "model_cache_misses" in rep for rep in ok_with_tel)
+    if tot_sec <= 0.0 and tot_hits == 0 and tot_misses == 0:
+        return True
+    if tot_errs > 0 and tot_hits == 0 and tot_misses == 0:
+        return True
+    return bool(has_cache_counts and tot_hits == 0 and tot_misses == 0)
 
 
 def _active_ast_lines_and_mode_b_tags(
@@ -1403,6 +1618,7 @@ def extract_change_profile(
     inferred: list[str] = []
     model_families: list[str] = []
     if not is_prose_only:
+        artifact_family_map = _build_artifact_family_map(model_artifacts)
         mt_tags = set(_extract_model_tools_tags(changes, blob=code_blob, model_artifacts=model_artifacts))
         model_families = _extract_code_model_families(
             parsed_py_sources,
@@ -1410,10 +1626,15 @@ def extract_change_profile(
             unparsed_code_blob=unparsed_code_blob,
             template_dir=template_dir,
             runtime_reports=runtime_reports,
+            artifact_family_map=artifact_family_map,
         )
         unparsed_mode_b_tags: set[str] = set()
         if template_dir is None and unparsed_code_blob:
-            _, unparsed_mode_b_tags = _extract_unparsed_code_signals(unparsed_code_blob)
+            _, unparsed_mode_b_tags = _extract_unparsed_code_signals(
+                unparsed_code_blob,
+                artifact_family_map=artifact_family_map,
+                fallback_blob=code_blob,
+            )
         mode_b_candidates = mt_tags | ast_mode_b_tags | unparsed_mode_b_tags
         if zero_runtime_mt:
             mode_b_candidates = set()

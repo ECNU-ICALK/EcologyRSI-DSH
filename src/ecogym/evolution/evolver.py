@@ -195,6 +195,7 @@ from .experience import (
     summarize_screen_batch,
 )
 from .pareto import (
+    _MODE_B_RUNTIME_FAMILIES,
     HorizonKey,
     _clade_exhaustion,
     _horizon_sort_key,
@@ -223,6 +224,653 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     except (TypeError, ValueError):
         return False
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_with_optional_kwargs(
+    fn: Any,
+    *args: Any,
+    optional_kwargs: Mapping[str, Any] = (),  # type: ignore[assignment]
+    **kwargs: Any,
+) -> Any:
+    """Invoke ``fn`` forwarding entries of ``optional_kwargs`` only when accepted by ``fn``'s signature."""
+
+    extra = {k: v for k, v in dict(optional_kwargs).items() if _accepts_kwarg(fn, k)}
+    if not extra:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs, **extra)
+    except TypeError as exc:
+        msg = str(exc)
+        if "unexpected keyword argument" in msg and any(k in msg for k in extra):
+            return fn(*args, **kwargs)
+        raise
+
+
+_GPU_TRAINER_FAMILIES: tuple[str, ...] = ("deep_tabular", "deep_ts", "sciml_neural")
+_GPU_LINEAGE_FAMILIES: frozenset[str] = frozenset({
+    "deep_ts",
+    "deep_tabular",
+    "sciml_neural",
+    "custom_model",
+    "tsfm_foundation",
+    "tabfm_foundation",
+})
+
+
+def _artifact_record_family(art: Mapping[str, Any]) -> str:
+    """Resolve an artifact metadata entry to its canonical trainer model family."""
+
+    trainer = str(art.get("trainer") or "").strip()
+    if trainer:
+        spec = ALL_MODEL_TOOLS.get(trainer) or ALL_MODEL_TOOLS.get(trainer.lower())
+        if spec is not None and spec.family:
+            return str(spec.family)
+    raw_fam = str(art.get("family") or "").strip()
+    if raw_fam and raw_fam != "standalone_artifact":
+        return raw_fam
+    return "custom_model"
+
+
+def _build_artifact_family_and_lineage(
+    view: Mapping[str, Any] | None = None,
+    *,
+    model_context: Any | None = None,
+    artifact_store: Any | None = None,
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Build ``(artifact_family_map, artifact_lineage_meta)`` from ``ArtifactStore`` and folded ``view``.
+
+    ``artifact_family_map`` maps lowercase digest -> canonical family (``deep_ts``, ``deep_tabular``,
+    ``sciml_neural``, ``custom_model``, etc.).
+    ``artifact_lineage_meta`` maps lowercase digest -> ``{family, trainer, root_digest, lineage_key}``
+    so multiple failed candidates reusing the same artifact/trainer lineage deduplicate cleanly.
+    """
+
+    raw_records: list[Mapping[str, Any]] = []
+    store_obj = artifact_store if artifact_store is not None else getattr(model_context, "artifacts", None)
+    if store_obj is not None and callable(getattr(store_obj, "list", None)):
+        with contextlib.suppress(Exception):
+            for item in store_obj.list() or ():
+                if isinstance(item, Mapping):
+                    raw_records.append(item)
+    if isinstance(view, Mapping):
+        for item in view.get("model_artifacts") or ():
+            if isinstance(item, Mapping):
+                raw_records.append(item)
+        for rd in view.get("rounds") or ():
+            if isinstance(rd, Mapping):
+                for item in rd.get("model_artifacts") or ():
+                    if isinstance(item, Mapping):
+                        raw_records.append(item)
+
+    by_dig: dict[str, dict[str, str]] = {}
+    for art in raw_records:
+        dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
+        if not dig:
+            continue
+        trainer = str(art.get("trainer") or "").strip()
+        parent = str(art.get("parent_artifact_digest") or "").strip().lower()
+        fam = _artifact_record_family(art)
+        prev = by_dig.get(dig)
+        if prev is None:
+            by_dig[dig] = {"family": fam, "trainer": trainer.lower(), "parent": parent}
+        else:
+            if trainer and not prev["trainer"]:
+                prev["trainer"] = trainer.lower()
+                prev["family"] = fam
+            elif fam != "custom_model" and prev["family"] == "custom_model":
+                prev["family"] = fam
+            if parent and not prev["parent"]:
+                prev["parent"] = parent
+
+    artifact_family_map: dict[str, str] = {}
+    lineage_meta: dict[str, dict[str, str]] = {}
+    for dig, info in by_dig.items():
+        fam = info["family"]
+        trainer_l = info["trainer"]
+        root_dig = dig
+        seen: set[str] = {dig}
+        cur_parent = info["parent"]
+        while cur_parent and cur_parent not in seen:
+            seen.add(cur_parent)
+            root_dig = cur_parent
+            cur_parent = (by_dig.get(cur_parent) or {}).get("parent", "")
+        if trainer_l and (trainer_l in ALL_MODEL_TOOLS):
+            lineage_key = f"trainer:{trainer_l}"
+        else:
+            lineage_key = f"artifact_lineage:{root_dig}"
+        artifact_family_map[dig] = fam
+        lineage_meta[dig] = {
+            "family": fam,
+            "trainer": trainer_l,
+            "root_digest": root_dig,
+            "lineage_key": lineage_key,
+        }
+    return artifact_family_map, lineage_meta
+
+
+def _lookup_digest_entry(digest: str, mapping: Mapping[str, Any]) -> Any:
+    """Resolve exact lowercase digest or >=8-char prefix match in ``mapping``."""
+
+    cand = str(digest or "").strip().lower()
+    if not cand or not mapping:
+        return None
+    if cand in mapping:
+        return mapping[cand]
+    if len(cand) >= 8:
+        for key, val in mapping.items():
+            key_l = str(key).strip().lower()
+            if key_l.startswith(cand) or cand.startswith(key_l):
+                return val
+    return None
+
+
+def _telemetry_shows_dead_mode_b(runtime_reports: Mapping[str, Any] | None) -> bool:
+    """True when judge telemetry proves Mode B tools never executed or errored 100% (0 hits and 0 misses)."""
+
+    if not isinstance(runtime_reports, Mapping) or not runtime_reports:
+        return False
+    tel_keys = ("model_tool_seconds", "model_cache_hits", "model_cache_misses", "model_tool_error_count")
+    if "status" in runtime_reports and isinstance(runtime_reports.get("status"), str):
+        items: list[Mapping[str, Any]] = [runtime_reports]
+        if not any(k in runtime_reports for k in tel_keys) and isinstance(runtime_reports.get("tasks"), Mapping):
+            task_items = [v for v in runtime_reports["tasks"].values() if isinstance(v, Mapping)]
+            if any(any(k in rep for k in tel_keys) for rep in task_items):
+                items = task_items
+    elif isinstance(runtime_reports.get("tasks"), Mapping):
+        items = [v for v in runtime_reports["tasks"].values() if isinstance(v, Mapping)]
+        if not any(any(k in rep for k in tel_keys) for rep in items):
+            items = [runtime_reports]
+    else:
+        items = [v for v in runtime_reports.values() if isinstance(v, Mapping)]
+    ok_with_tel = [
+        rep
+        for rep in items
+        if rep.get("status") == "ok" and any(k in rep for k in tel_keys)
+    ]
+    if not ok_with_tel:
+        return False
+    tot_sec = sum(finite_float(rep.get("model_tool_seconds")) or 0.0 for rep in ok_with_tel)
+    tot_hits = sum(int(rep.get("model_cache_hits") or 0) for rep in ok_with_tel)
+    tot_misses = sum(int(rep.get("model_cache_misses") or 0) for rep in ok_with_tel)
+    tot_errs = sum(int(rep.get("model_tool_error_count") or 0) for rep in ok_with_tel)
+    has_cache_counts = any("model_cache_hits" in rep and "model_cache_misses" in rep for rep in ok_with_tel)
+    if tot_sec <= 0.0 and tot_hits == 0 and tot_misses == 0:
+        return True
+    if tot_errs > 0 and tot_hits == 0 and tot_misses == 0:
+        return True
+    return bool(has_cache_counts and tot_hits == 0 and tot_misses == 0)
+
+
+def _extract_model_families_resolved(
+    template_dir: Path | None,
+    *,
+    require_used: bool = False,
+    runtime_reports: Mapping[str, Any] | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Extract canonical model families resolving artifact digests and stripping dead/erroring Mode B bridges."""
+
+    if template_dir is None or not template_dir.is_dir():
+        return frozenset()
+    used_afm = False
+    if _accepts_kwarg(extract_model_families, "artifact_family_map"):
+        try:
+            fams = set(
+                extract_model_families(
+                    template_dir,
+                    require_used=require_used,
+                    runtime_reports=runtime_reports,
+                    artifact_family_map=artifact_family_map or None,
+                )
+            )
+            used_afm = True
+        except TypeError as exc:
+            if "unexpected keyword argument" in str(exc) and "artifact_family_map" in str(exc):
+                used_afm = False
+            else:
+                raise
+    if not used_afm:
+        fams = set(
+            extract_model_families(
+                template_dir,
+                require_used=require_used,
+                runtime_reports=runtime_reports,
+            )
+        )
+        if "standalone_artifact" in fams and artifact_family_map:
+            resolved_fams: set[str] = set()
+            with contextlib.suppress(Exception):
+                scanned = scan_harness_model_tools(template_dir)
+                for dig in scanned.get("artifact_digests") or ():
+                    fam = _lookup_digest_entry(str(dig), artifact_family_map)
+                    if fam:
+                        resolved_fams.add(str(fam))
+            if resolved_fams:
+                fams.discard("standalone_artifact")
+                fams |= resolved_fams
+    if _telemetry_shows_dead_mode_b(runtime_reports):
+        fams -= set(_MODE_B_RUNTIME_FAMILIES)
+    return frozenset(fams)
+
+
+def _template_gpu_lineage_keys(
+    template_dir: Path | None,
+    *,
+    artifact_meta: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, set[str]]:
+    """Map Mode B GPU/artifact families referenced by ``template_dir`` to deduplicated trainer/artifact lineage keys."""
+
+    out: dict[str, set[str]] = {}
+    if template_dir is None or not template_dir.is_dir():
+        return out
+    with contextlib.suppress(Exception):
+        scanned = scan_harness_model_tools(template_dir)
+        for dig in scanned.get("artifact_digests") or ():
+            meta = _lookup_digest_entry(str(dig), artifact_meta or {})
+            if isinstance(meta, Mapping) and meta.get("family") and meta.get("lineage_key"):
+                out.setdefault(str(meta["family"]), set()).add(str(meta["lineage_key"]))
+        all_mids = (
+            *(scanned.get("trainer_ids") or ()),
+            *(scanned.get("pretrained_ids") or ()),
+            *(scanned.get("code_referenced_models") or ()),
+        )
+        for mid in all_mids:
+            mid_s = str(mid or "").strip()
+            spec = ALL_MODEL_TOOLS.get(mid_s) or ALL_MODEL_TOOLS.get(mid_s.lower())
+            if spec is not None and spec.family in _GPU_LINEAGE_FAMILIES:
+                out.setdefault(str(spec.family), set()).add(f"trainer:{spec.id.lower()}")
+    return out
+
+
+def _collect_run_family_inventory(
+    view: Mapping[str, Any],
+    incumbent: Harness,
+    *,
+    run_own_archived: Mapping[str, Harness] | None = None,
+    model_context: Any | None = None,
+    incumbent_reports: Mapping[str, Any] | None = None,
+    collapsed_985: bool = False,
+) -> dict[str, Any]:
+    """Compute run-level model family inventory, dead-bridge-safe saturation, and artifact family map."""
+
+    artifact_family_map, artifact_meta = _build_artifact_family_and_lineage(view, model_context=model_context)
+    smoke_by_digest: dict[str, Mapping[str, Any]] = {}
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        for cand in rd.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            c_dig = str(cand.get("digest") or "")
+            sm = cand.get("smoke")
+            if c_dig and isinstance(sm, Mapping):
+                smoke_by_digest[c_dig] = sm
+
+    inc_root = getattr(incumbent, "root", None)
+    inc_tpl = (inc_root / "template") if isinstance(inc_root, Path) else None
+    inc_tel = incumbent_reports if incumbent_reports else smoke_by_digest.get(incumbent.digest)
+    inc_families = _extract_model_families_resolved(
+        inc_tpl,
+        require_used=True,
+        runtime_reports=inc_tel,
+        artifact_family_map=artifact_family_map,
+    )
+
+    own_archived = run_own_archived if run_own_archived is not None else archive_versions(view, incumbent, ())
+    run_families_by_digest: dict[str, frozenset[str]] = {incumbent.digest: inc_families}
+    tpl_dir_by_digest: dict[str, Path] = {}
+    if isinstance(inc_tpl, Path):
+        tpl_dir_by_digest[incumbent.digest] = inc_tpl
+    for h_obj in own_archived.values():
+        h_root = getattr(h_obj, "root", None)
+        h_tpl = (h_root / "template") if isinstance(h_root, Path) else None
+        if isinstance(h_tpl, Path):
+            tpl_dir_by_digest[h_obj.digest] = h_tpl
+        run_families_by_digest[h_obj.digest] = _extract_model_families_resolved(
+            h_tpl,
+            require_used=True,
+            runtime_reports=smoke_by_digest.get(h_obj.digest),
+            artifact_family_map=artifact_family_map,
+        )
+
+    fam_fail_counts: dict[str, set[str]] = {}
+    for _round, cand in _compared(view, finished_only=True):
+        c_dig = str(cand.get("digest") or "")
+        dec = cand.get("decision") or {}
+        if not c_dig or dec.get("adopted") or str(dec.get("reason") or "") == "pruned_after_replicate_0":
+            continue
+        cand_smoke = cand.get("smoke") if isinstance(cand.get("smoke"), Mapping) else smoke_by_digest.get(c_dig)
+        fams = run_families_by_digest.get(c_dig)
+        c_tpl = tpl_dir_by_digest.get(c_dig)
+        if fams is None:
+            with contextlib.suppress(HarnessError):
+                h_res = resolve(c_dig)
+                c_tpl = h_res.root / "template"
+                tpl_dir_by_digest[c_dig] = c_tpl
+                fams = _extract_model_families_resolved(
+                    c_tpl,
+                    require_used=True,
+                    runtime_reports=cand_smoke,
+                    artifact_family_map=artifact_family_map,
+                )
+                run_families_by_digest[c_dig] = fams
+        elif cand_smoke is not None and _telemetry_shows_dead_mode_b(cand_smoke):
+            fams = frozenset(set(fams) - set(_MODE_B_RUNTIME_FAMILIES))
+            run_families_by_digest[c_dig] = fams
+
+        lineage_by_fam = _template_gpu_lineage_keys(c_tpl, artifact_meta=artifact_meta)
+        for fam in fams or ():
+            if fam == "standalone_artifact":
+                continue  # NEVER blacklist the generic artifact transport tag
+            if fam in _GPU_LINEAGE_FAMILIES:
+                keys = lineage_by_fam.get(fam) or {f"cand:{c_dig}"}
+                fam_fail_counts.setdefault(fam, set()).update(keys)
+            else:
+                fam_fail_counts.setdefault(fam, set()).add(c_dig)
+
+    run_used_families: set[str] = set(inc_families)
+    for fams in run_families_by_digest.values():
+        run_used_families |= set(fams)
+    saturated_families: set[str] = {fam for fam, keys in fam_fail_counts.items() if len(keys) >= 2}
+    if collapsed_985:
+        saturated_families |= set(inc_families)
+    saturated_families.discard("standalone_artifact")
+    return {
+        "artifact_family_map": artifact_family_map,
+        "artifact_meta": artifact_meta,
+        "smoke_by_digest": smoke_by_digest,
+        "inc_families": inc_families,
+        "run_families_by_digest": run_families_by_digest,
+        "fam_fail_counts": fam_fail_counts,
+        "run_used_families": run_used_families,
+        "saturated_families": saturated_families,
+    }
+
+
+def _norm_pkg_key(raw: str) -> str:
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", str(raw or ""))
+    base = m.group(1) if m else str(raw or "").strip()
+    return re.sub(r"[-_.]+", "-", base).lower()
+
+
+def _compute_unused_acquired_resources(
+    view: Mapping[str, Any],
+    acq_snapshot: Mapping[str, Any] | None = None,
+    *,
+    active_template_dirs: Sequence[Path] = (),
+) -> list[str]:
+    """Return acquired HF weights and PyPI packages with 0 observed usage across artifacts and live templates."""
+
+    weights_map: dict[str, str] = {}  # repo_id_lower -> display label
+    pkgs_map: dict[str, str] = {}  # norm_pkg_key -> display label
+
+    def _add_weight(repo: str) -> None:
+        clean = str(repo or "").strip()
+        if clean:
+            weights_map.setdefault(clean.lower(), clean)
+
+    def _add_pkg(name: str, version: str = "") -> None:
+        clean = str(name or "").strip()
+        key = _norm_pkg_key(clean)
+        if not key:
+            return
+        ver = str(version or "").strip()
+        label = f"{clean}=={ver}" if (ver and ver.lower() != "unknown" and "==" not in clean) else clean
+        if key not in pkgs_map or ("==" in label and "==" not in pkgs_map[key]):
+            pkgs_map[key] = label
+
+    for entry in view.get("acquired_resources") or ():
+        if not isinstance(entry, Mapping) or entry.get("ok") is False:
+            continue
+        kind = str(entry.get("kind") or "").strip().lower()
+        if kind == "weights" or entry.get("repo_id"):
+            _add_weight(str(entry.get("repo_id") or ""))
+        if kind == "package" or entry.get("installed_versions") or entry.get("packages"):
+            inst = entry.get("installed_versions")
+            if isinstance(inst, Mapping) and inst:
+                for p_name, p_ver in inst.items():
+                    _add_pkg(str(p_name), str(p_ver or ""))
+            else:
+                for spec_s in entry.get("packages") or ():
+                    _add_pkg(str(spec_s))
+
+    snap = acq_snapshot if isinstance(acq_snapshot, Mapping) else {}
+    for mod in snap.get("models") or ():
+        if isinstance(mod, Mapping) and mod.get("repo_id"):
+            _add_weight(str(mod["repo_id"]))
+    for pkg in snap.get("packages") or ():
+        if isinstance(pkg, Mapping):
+            _add_pkg(str(pkg.get("name") or pkg.get("spec") or ""), str(pkg.get("version") or ""))
+
+    if not weights_map and not pkgs_map:
+        return []
+
+    used_weights: set[str] = set()
+    used_pkgs: set[str] = set()
+
+    def _mark_artifact_usage(art: Mapping[str, Any]) -> None:
+        for am in art.get("acquired_models") or ():
+            if isinstance(am, Mapping) and am.get("repo_id"):
+                used_weights.add(str(am["repo_id"]).strip().lower())
+            elif isinstance(am, str) and am.strip():
+                used_weights.add(am.strip().lower())
+        for ap in art.get("acquired_packages") or ():
+            if isinstance(ap, Mapping):
+                k = _norm_pkg_key(str(ap.get("name") or ap.get("spec") or ""))
+                if k:
+                    used_pkgs.add(k)
+            elif isinstance(ap, str) and ap.strip():
+                k = _norm_pkg_key(ap)
+                if k:
+                    used_pkgs.add(k)
+
+    for art in view.get("model_artifacts") or ():
+        if isinstance(art, Mapping):
+            _mark_artifact_usage(art)
+    for rd in view.get("rounds") or ():
+        if isinstance(rd, Mapping):
+            for art in rd.get("model_artifacts") or ():
+                if isinstance(art, Mapping):
+                    _mark_artifact_usage(art)
+
+    if active_template_dirs:
+        code_blobs: list[str] = []
+        for tpl_dir in active_template_dirs:
+            if not isinstance(tpl_dir, Path) or not tpl_dir.is_dir():
+                continue
+            for py_file in sorted(tpl_dir.rglob("*.py"))[:16]:
+                if py_file.is_symlink() or py_file.name == "backtest.py":
+                    continue
+                with contextlib.suppress(OSError):
+                    code_blobs.append(py_file.read_text(encoding="utf-8", errors="replace")[:80_000])
+        joined_l = "\n".join(code_blobs).lower()
+        if joined_l:
+            for w_key in weights_map:
+                if w_key in joined_l:
+                    used_weights.add(w_key)
+            for p_key in pkgs_map:
+                stems = {p_key, p_key.replace("-", "_"), p_key.split("-")[0]}
+                for stem in stems:
+                    if len(stem) >= 3 and re.search(rf"\b{re.escape(stem)}\b", joined_l):
+                        used_pkgs.add(p_key)
+                        break
+
+    unused: list[str] = [lbl for k, lbl in weights_map.items() if k not in used_weights]
+    unused.extend(lbl for k, lbl in pkgs_map.items() if k not in used_pkgs)
+    return unused
+
+
+def _compute_untouched_gpu_families(
+    model_context: Any | None,
+    *,
+    used_families: Iterable[str] = (),
+    tested_trainers: Iterable[str] = (),
+) -> list[str]:
+    """Return ready GPU trainer families (``deep_tabular``/``deep_ts``/``sciml_neural``) not yet trained or used."""
+
+    if model_context is None or not getattr(model_context, "enabled", False):
+        return []
+    cfg = getattr(model_context, "config", None)
+    if not bool(getattr(cfg, "model_training_enabled", True)):
+        return []
+    caps_models: dict[str, dict[str, Any]] = {}
+    runtime_ready = False
+    try:
+        from ..episodes.models.catalog import probe_capabilities
+
+        caps = probe_capabilities(getattr(cfg, "model_device", "auto"))
+        caps_models = dict(caps.get("models") or {})
+        runtime_ready = bool(caps.get("model_runtime_ready", False))
+    except Exception:
+        pass
+
+    def _is_ready(mid: str) -> bool:
+        st = str((caps_models.get(mid) or {}).get("status") or "")
+        if st in ("gated", "unsupported", "cuda_only"):
+            return False
+        return not (runtime_ready and st == "missing_dep")
+
+    ready_fams: set[str] = set()
+    for mid, spec in TRAINER_CATALOG.items():
+        if (
+            spec.supported
+            and spec.family in _GPU_TRAINER_FAMILIES
+            and model_context.is_model_allowed(mid, category="trainer")
+            and _is_ready(mid)
+        ):
+            ready_fams.add(spec.family)
+
+    touched: set[str] = {str(f) for f in (used_families or ()) if f}
+    for tr in tested_trainers or ():
+        tr_s = str(tr or "").strip()
+        spec = ALL_MODEL_TOOLS.get(tr_s) or ALL_MODEL_TOOLS.get(tr_s.lower())
+        if spec is not None and spec.family:
+            touched.add(str(spec.family))
+    return [fam for fam in _GPU_TRAINER_FAMILIES if fam in ready_fams and fam not in touched]
+
+
+def _collect_ancestor_digests(view: Mapping[str, Any], incumbent_digest: str) -> set[str]:
+    """Collect seed, prior adopted/round incumbents, and explicit stepping-stone ancestors of ``incumbent_digest``."""
+
+    ancestors: set[str] = set()
+    seed_dig = str((view.get("seed") or {}).get("digest") or "").strip()
+    if seed_dig:
+        ancestors.add(seed_dig)
+    for item in view.get("ancestry") or ():
+        if isinstance(item, str) and item.strip():
+            ancestors.add(item.strip())
+        elif isinstance(item, Mapping) and item.get("digest"):
+            ancestors.add(str(item["digest"]).strip())
+    for item in view.get("adoptions") or ():
+        if isinstance(item, Mapping) and item.get("digest"):
+            ancestors.add(str(item["digest"]).strip())
+
+    cand_by_digest: dict[str, Mapping[str, Any]] = {}
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        for key in ("incumbent", "incumbent_after"):
+            dig = str(rd.get(key) or "").strip()
+            if dig:
+                ancestors.add(dig)
+        for cand in rd.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            c_dig = str(cand.get("digest") or "").strip()
+            if c_dig:
+                cand_by_digest.setdefault(c_dig, cand)
+                if (cand.get("decision") or {}).get("adopted"):
+                    ancestors.add(c_dig)
+
+    cur = str(incumbent_digest or "").strip()
+    visited: set[str] = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        rec = cand_by_digest.get(cur)
+        if rec is None:
+            break
+        base_obj = rec.get("base") if isinstance(rec.get("base"), Mapping) else {}
+        base_dig = str(base_obj.get("digest") or "").strip()
+        beam_dig = str(rec.get("beam_parent") or "").strip()
+        par_dig = str(rec.get("parent") or "").strip()
+        for anc in (base_dig, beam_dig, par_dig):
+            if anc and anc != cur:
+                ancestors.add(anc)
+        next_cur = (
+            base_dig
+            if base_dig and base_dig != cur and base_dig not in visited
+            else (
+                beam_dig
+                if beam_dig and beam_dig != cur and beam_dig not in visited
+                else (par_dig if par_dig and par_dig != cur and par_dig not in visited else "")
+            )
+        )
+        cur = next_cur
+    ancestors.discard(str(incumbent_digest or "").strip())
+    ancestors.discard("")
+    return ancestors
+
+
+_CROSSOVER_PAIR_RE = re.compile(
+    r"\b(g\d+[a-z0-9_]+)\b(?:\s*[（(][^）)\n]{0,80}[）)])?\s*(?:[×✕]|\s+[xX]\s+)\s*\b(g\d+[a-z0-9_]+)\b"
+)
+_LABEL_TOKEN_RE = re.compile(r"\b(g\d+[a-z0-9_]+)\b")
+_CROSSOVER_HINT_RE = re.compile(r"(?:[×✕]|交叉|crossover|合并|融合)", re.IGNORECASE)
+
+
+def _collect_tried_crossover_pairs(
+    view: Mapping[str, Any],
+    *,
+    label_to_digest: Mapping[str, str],
+) -> set[tuple[str, str]]:
+    """Extract unordered digest pairs ``(min_dig, max_dig)`` for crossover combinations already tried in ``view``."""
+
+    l2d: dict[str, str] = {str(k): str(v) for k, v in (label_to_digest or {}).items() if k and v}
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        gen = int(rd.get("generation") or 0)
+        for cand in rd.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            nm = str(cand.get("name") or "").strip()
+            dig = str(cand.get("digest") or "").strip()
+            if gen > 0 and nm and dig:
+                l2d.setdefault(f"g{gen}{nm}", dig)
+
+    tried: set[tuple[str, str]] = set()
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping) or rd.get("finished") is False:
+            continue
+        round_inc = str(rd.get("incumbent") or "").strip()
+        for cand in rd.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            c_dig = str(cand.get("digest") or "").strip()
+            base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+            base_lbl = str(base_obj.get("label") or "").strip()
+            base_dig = str(base_obj.get("digest") or l2d.get(base_lbl) or "").strip()
+            hyp = cand.get("hypothesis") if isinstance(cand.get("hypothesis"), Mapping) else {}
+            text = "\n".join(
+                str(part)
+                for part in (
+                    cand.get("summary") or "",
+                    cand.get("proposal") or "",
+                    hyp.get("falsification") or "",
+                )
+                if part
+            )
+            for m in _CROSSOVER_PAIR_RE.finditer(text):
+                da = l2d.get(m.group(1), "")
+                db = l2d.get(m.group(2), "")
+                if da and db and da != db and c_dig not in (da, db):
+                    tried.add((min(da, db), max(da, db)))
+            if base_dig and base_dig != round_inc and _CROSSOVER_HINT_RE.search(text):
+                for m_lbl in _LABEL_TOKEN_RE.finditer(text):
+                    other_dig = l2d.get(m_lbl.group(1), "")
+                    if other_dig and other_dig not in (base_dig, round_inc, c_dig):
+                        tried.add((min(base_dig, other_dig), max(base_dig, other_dig)))
+    return tried
 
 
 def _call_judge_program(
@@ -1933,6 +2581,7 @@ def dead_ends(
     current: str,
     task_groups: Mapping[str, str] | None = None,
     exclude_digests: Iterable[str] | None = None,
+    artifact_family_map: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Candidates of these runs compared on all their training tasks that did not pass and gained less than
     ``min_delta``, with their added lines (``patch_lines``), classified mechanism clusters, and diagnostic
@@ -2073,7 +2722,19 @@ def dead_ends(
                 if cand_digest:
                     with contextlib.suppress(HarnessError, OSError):
                         h_obj = resolve(cand_digest)
-                        families = sorted(extract_model_families(h_obj.root / "template", require_used=True))
+                        eff_afm = (
+                            artifact_family_map
+                            if artifact_family_map is not None
+                            else _build_artifact_family_and_lineage(view)[0]
+                        )
+                        families = sorted(
+                            _extract_model_families_resolved(
+                                h_obj.root / "template",
+                                require_used=True,
+                                runtime_reports=smoke_obj if smoke_obj else None,
+                                artifact_family_map=eff_afm,
+                            )
+                        )
                 smoke_pr = finite_float((smoke_obj.get("probes") or {}).get("pass_rate")) if isinstance(
                     smoke_obj.get("probes"), Mapping
                 ) else None
@@ -4227,6 +4888,7 @@ class EvolverTools:
                  stepping_stone_digests: Iterable[str] = (),
                  frontier_local_scores: Mapping[str, float] | None = None,
                  excluded_frontier_digests: Iterable[str] = (),
+                 artifact_family_map: Mapping[str, str] | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -4343,6 +5005,12 @@ class EvolverTools:
         self._blackbox_audit_cache: dict[tuple[str, tuple[str, ...]], tuple[list[str], list[str]]] = {}
         self._model_tool_seconds_total: float = 0.0
         self._model_devices_used: set[str] = set()
+        self._telemetry_local = threading.local()
+        self._artifact_family_map: dict[str, str] = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in (artifact_family_map or {}).items()
+            if k and v
+        }
         self.frontier_local_scores: dict[str, float] = {
             str(lbl): float(sc)
             for lbl, raw_sc in (frontier_local_scores or {}).items()
@@ -5123,14 +5791,49 @@ class EvolverTools:
                     return merged
         return None
 
+    def _effective_artifact_family_map(self) -> dict[str, str]:
+        """Merge session-initial artifact family map with any newly trained artifacts in ``ArtifactStore``."""
+
+        afm = dict(self._artifact_family_map)
+        if self.model_context is not None and getattr(self.model_context, "artifacts", None) is not None:
+            store_afm, _ = _build_artifact_family_and_lineage(model_context=self.model_context)
+            afm.update(store_afm)
+        return afm
+
+    def _extract_families(
+        self,
+        template_dir: Path | None,
+        *,
+        require_used: bool = True,
+        runtime_reports: Mapping[str, Any] | None = None,
+    ) -> frozenset[str]:
+        return _extract_model_families_resolved(
+            template_dir,
+            require_used=require_used,
+            runtime_reports=runtime_reports,
+            artifact_family_map=self._effective_artifact_family_map(),
+        )
+
+    def _incumbent_model_families(self) -> frozenset[str]:
+        if self.incumbent is None:
+            return frozenset()
+        inc_root = getattr(self.incumbent, "root", None)
+        if not isinstance(inc_root, Path):
+            return frozenset()
+        inc_tpl = inc_root / "template"
+        inc_dig = self._incumbent_template_digest() if inc_tpl.is_dir() else None
+        inc_reps = self._any_cached_template_reports(inc_dig) if inc_dig else None
+        return self._extract_families(inc_tpl, require_used=True, runtime_reports=inc_reps)
+
     @staticmethod
     def _dead_end_family_escaped(
         item: Mapping[str, Any],
         cand_families: Iterable[str] | None,
         *,
         template_changed: bool = True,
+        incumbent_families: Iterable[str] | None = None,
     ) -> bool:
-        """True when a template-edited candidate introduces an actually used ML family absent from a known dead end."""
+        """True when a template-edited candidate introduces a live ML family absent from dead end and incumbent."""
 
         if not template_changed or "families" not in item or item.get("families") is None:
             return False
@@ -5138,7 +5841,8 @@ class EvolverTools:
         if not cand_fam_set:
             return False
         item_fams = {str(f) for f in (item.get("families") or ()) if f}
-        return bool(cand_fam_set - item_fams)
+        inc_fams = {str(f) for f in (incumbent_families or ()) if f}
+        return bool(cand_fam_set - item_fams - inc_fams)
 
     @staticmethod
     def _dead_end_targeted_repair(
@@ -5271,6 +5975,7 @@ class EvolverTools:
             if violation_cap is not None
             else finite_float(getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None))
         )
+        inc_fams = self._incumbent_model_families()
         problems: list[str] = []
         for item in self.dead_ends:
             same_run = bool(item.get("same_run", "-" not in str(item.get("label") or "")))
@@ -5282,7 +5987,9 @@ class EvolverTools:
                     name, item, mine, template_changed=template_changed
                 ):
                     continue
-                if self._dead_end_family_escaped(item, cand_families, template_changed=template_changed):
+                if self._dead_end_family_escaped(
+                    item, cand_families, template_changed=template_changed, incumbent_families=inc_fams
+                ):
                     continue  # genuinely new model family sharing prior scaffolding stays a warning, not a hard block
                 if self._dead_end_targeted_repair(
                     item,
@@ -5333,6 +6040,7 @@ class EvolverTools:
             if violation_cap is not None
             else finite_float(getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None))
         )
+        inc_fams = self._incumbent_model_families()
         found = []
         for item in self.dead_ends:
             share = edit_overlap(mine, item["lines"])
@@ -5361,7 +6069,9 @@ class EvolverTools:
                 and same_run
                 and share >= HARD_DEAD_END_OVERLAP
                 and not soft_exempt
-                and not self._dead_end_family_escaped(item, cand_families, template_changed=template_changed)
+                and not self._dead_end_family_escaped(
+                    item, cand_families, template_changed=template_changed, incumbent_families=inc_fams
+                )
                 and not repair_reason
             ):
                 continue  # already hard-rejected by dead_end_problems
@@ -5801,14 +6511,14 @@ class EvolverTools:
             except (OSError, ValueError):
                 return False, None, False
             my_fams = (
-                extract_model_families(
+                self._extract_families(
                     my_tpl, require_used=True, runtime_reports=self._any_cached_template_reports(my_dig)
                 )
                 if my_dig
                 else frozenset()
             )
             other_fams = (
-                extract_model_families(
+                self._extract_families(
                     other_tpl, require_used=True, runtime_reports=self._any_cached_template_reports(other_dig)
                 )
                 if other_dig
@@ -6324,7 +7034,7 @@ class EvolverTools:
         )
         cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
         cand_tpl_families = (
-            extract_model_families(
+            self._extract_families(
                 staging / "template",
                 require_used=True,
                 runtime_reports=self._any_cached_template_reports(cand_tpl_digest_full),
@@ -6414,6 +7124,8 @@ class EvolverTools:
             else:
                 checked_tpl_digest = cand_tpl_digest
                 checked_tpl_families = filter_families_by_runtime_telemetry(cand_tpl_families, reports)
+                if _telemetry_shows_dead_mode_b(reports):
+                    checked_tpl_families = frozenset(set(checked_tpl_families) - set(_MODE_B_RUNTIME_FAMILIES))
                 predictor_changed = any(item["path"] == "template/predictor.py" for item in changes)
                 predictor_code_changed = any(
                     item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
@@ -6671,13 +7383,13 @@ class EvolverTools:
                                 f_ref_evals: dict[str, Any] | None = None
                                 if f_label and f_label in self.archived:
                                     f_arch_tpl = self.archived[f_label].root / "template"
-                                    f_ref_fams = extract_model_families(f_arch_tpl)
+                                    f_ref_fams = self._extract_families(f_arch_tpl, require_used=True)
                                     with contextlib.suppress(OSError):
                                         f_ref_evals = self._get_cached_evals(
                                             LOCAL_STAGE, template_digest(f_arch_tpl), f_all_benches
                                         )
                                 else:
-                                    f_ref_fams = extract_model_families(self.incumbent.root / "template")
+                                    f_ref_fams = self._incumbent_model_families()
                                 if f_ref_evals is None:
                                     f_ref_evals = self._get_cached_evals(
                                         LOCAL_STAGE, self._incumbent_template_digest(), f_all_benches
@@ -7180,7 +7892,7 @@ class EvolverTools:
                 ):
                     cand_gain = (cand_mean - inc_mean) if (cand_mean is not None and inc_mean is not None) else 0.0
                     if cand_gain < PARADIGM_SWITCH_BREAKTHROUGH_GAIN:
-                        inc_tpl_fams = extract_model_families(self.incumbent.root / "template")
+                        inc_tpl_fams = self._incumbent_model_families()
                         eff_cand_fams_nov = checked_tpl_families or cand_tpl_families
                         added_fams = sorted(eff_cand_fams_nov - inc_tpl_fams)
                         paired_local_deltas = [
@@ -7753,12 +8465,14 @@ class EvolverTools:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="template-check") as pool:
             judged_pairs = list(pool.map(one, range(len(benches))))
         reports = [pair[0] for pair in judged_pairs]
-        mt_batch_sec = sum(
-            finite_float(r.get("model_tool_seconds")) or 0.0
+        mt_task_secs = [
+            sec
             for r in reports
-            if isinstance(r, Mapping)
-        )
-        if mt_batch_sec > 0.0:
+            if isinstance(r, Mapping) and (sec := finite_float(r.get("model_tool_seconds"))) is not None and sec > 0.0
+        ]
+        if mt_task_secs and not self._inner_model_telemetry_suppressed():
+            eff_parallel = max(1, min(workers, len(mt_task_secs)))
+            mt_batch_sec = max(max(mt_task_secs), sum(mt_task_secs) / eff_parallel)
             self._record_model_telemetry(seconds=mt_batch_sec)
         evals = {
             bench.task.id: pair[1]
@@ -8692,11 +9406,7 @@ class EvolverTools:
                 if self.paradigm_switch_slots
                 else ""
             )
-            inc_screen_fams = (
-                extract_model_families(self.incumbent.root / "template")
-                if self.incumbent is not None
-                else frozenset()
-            )
+            inc_screen_fams = self._incumbent_model_families()
             for item in results:
                 ec_val = item.get("err_corr")
                 gain_val = item.get("gain")
@@ -8713,7 +9423,7 @@ class EvolverTools:
                 ):
                     vdir_nov = _resolve_variant_template(self.work / "variants" / str(item.get("name") or ""))
                     v_fams = (
-                        extract_model_families(vdir_nov, require_used=True)
+                        self._extract_families(vdir_nov, require_used=True)
                         if vdir_nov.is_dir()
                         else frozenset()
                     )
@@ -9753,6 +10463,20 @@ class EvolverTools:
             except Exception:
                 pass
         return (lbl, h_obj, tdig, mean_sc)
+
+    def _inner_model_telemetry_suppressed(self) -> bool:
+        return int(getattr(self._telemetry_local, "suppress_depth", 0)) > 0
+
+    @contextlib.contextmanager
+    def _suppress_inner_model_telemetry(self) -> Any:
+        """Suppress overlapping inner ``_judge_template_stage`` telemetry when outer wall time is recorded."""
+
+        depth = int(getattr(self._telemetry_local, "suppress_depth", 0))
+        self._telemetry_local.suppress_depth = depth + 1
+        try:
+            yield
+        finally:
+            self._telemetry_local.suppress_depth = depth
 
     def _record_model_telemetry(self, *, seconds: float = 0.0, device: str = "") -> None:
         """Accumulate Mode B model-tool wall seconds and active compute devices across the session."""
@@ -14035,15 +14759,16 @@ class EvolverTools:
             timer.start()
             try:
                 self._render_pretrained_probe_template(tpl_dir, mid, clean_params)
-                result = self._evaluate_probe_template(
-                    tpl_dir,
-                    label=f"pretrained:{mid}",
-                    scope=scope_norm,
-                    cancel_override=composite_cancel,
-                    budget_event=probe_timed_out,
-                    task_total_cap=probe_task_cap,
-                    budget_seconds=probe_budget,
-                )
+                with self._suppress_inner_model_telemetry():
+                    result = self._evaluate_probe_template(
+                        tpl_dir,
+                        label=f"pretrained:{mid}",
+                        scope=scope_norm,
+                        cancel_override=composite_cancel,
+                        budget_event=probe_timed_out,
+                        task_total_cap=probe_task_cap,
+                        budget_seconds=probe_budget,
+                    )
             finally:
                 timer.cancel()
                 shutil.rmtree(folder, ignore_errors=True)
@@ -14406,13 +15131,14 @@ class EvolverTools:
                             channel_independent=channel_independent,
                             feature_schema=resolved_schema,
                         )
-                    eval_result = self._evaluate_probe_template(
-                        tpl_dir,
-                        label=f"artifact:{clean_name}",
-                        scope=eval_scope_norm,
-                        run_probes=tasks_have_probes,
-                        evaluate_blend_gates=True,
-                    )
+                    with self._suppress_inner_model_telemetry():
+                        eval_result = self._evaluate_probe_template(
+                            tpl_dir,
+                            label=f"artifact:{clean_name}",
+                            scope=eval_scope_norm,
+                            run_probes=tasks_have_probes,
+                            evaluate_blend_gates=True,
+                        )
                     if (
                         eval_result.get("status") not in ("ok", "budget_capped")
                         and not eval_result.get("task_diagnostics")
@@ -15994,6 +16720,38 @@ def _seed_stepping_stone_slot(
     return "full", False
 
 
+def _rank_crossover_pairwise_rows(
+    pairwise_rows: Sequence[Mapping[str, Any]],
+    *,
+    incumbent_score: float | None = None,
+) -> list[Mapping[str, Any]]:
+    """Prioritize full-task coverage and incumbent-competitive blend scores over stale partial-task relics."""
+
+    rows = [row for row in (pairwise_rows or ()) if isinstance(row, Mapping)]
+    if not rows:
+        return []
+    max_tasks = max((int(row.get("tasks") or 0) for row in rows), default=0)
+    inc_floor = (float(incumbent_score) - 0.015) if incumbent_score is not None else None
+
+    def _row_key(row: Mapping[str, Any]) -> tuple[int, int, int, float, float, float]:
+        t_cnt = int(row.get("tasks") or 0)
+        b_score = finite_float(row.get("blend_score"))
+        b_gain = finite_float(row.get("blend_gain"))
+        ec = finite_float(row.get("err_corr"))
+        is_full = 0 if t_cnt >= max_tasks else 1
+        is_competitive = 0 if (inc_floor is None or (b_score is not None and b_score >= inc_floor - 1e-12)) else 1
+        return (
+            is_full,
+            is_competitive,
+            -t_cnt,
+            -(b_gain if b_gain is not None else -1e9),
+            -(b_score if b_score is not None else -1e9),
+            ec if ec is not None else 1.0,
+        )
+
+    return sorted(rows, key=_row_key)
+
+
 def render_crossover_brief(
     incumbent: Harness,
     archived: Mapping[str, Harness],
@@ -16003,6 +16761,7 @@ def render_crossover_brief(
     max_diff_chars: int = 10_000,
     diversity: Mapping[str, Any] | None = None,
     families_by_label: Mapping[str, frozenset[str]] | None = None,
+    incumbent_score: float | None = None,
 ) -> str:
     """AlphaEvolve-style Inspiration Context: side-by-side unified diffs of complementary stepping stones relative
     to ``incumbent``, enriched with pairwise error correlations, 50/50 blend gain estimates (including fast-track
@@ -16011,7 +16770,26 @@ def render_crossover_brief(
     label_by_digest = {h.digest: lbl for lbl, h in archived.items()}
     label_by_digest[incumbent.digest] = "incumbent"
     err_vs_inc: Mapping[str, float] = (diversity or {}).get("err_corr_vs_incumbent") or {}
-    pairwise_rows: Sequence[Mapping[str, Any]] = (diversity or {}).get("pairwise") or ()
+    raw_pairwise_rows: Sequence[Mapping[str, Any]] = (diversity or {}).get("pairwise") or ()
+    eff_inc_score = finite_float(incumbent_score)
+    if eff_inc_score is None:
+        inc_candidates: list[tuple[int, float]] = []
+        for row in raw_pairwise_rows:
+            if not isinstance(row, Mapping):
+                continue
+            t_cnt = int(row.get("tasks") or 0)
+            if str(row.get("a_digest") or "") == incumbent.digest:
+                sc = finite_float(row.get("score_a"))
+                if sc is not None:
+                    inc_candidates.append((t_cnt, sc))
+            elif str(row.get("b_digest") or "") == incumbent.digest:
+                sc = finite_float(row.get("score_b"))
+                if sc is not None:
+                    inc_candidates.append((t_cnt, sc))
+        if inc_candidates:
+            inc_candidates.sort(key=lambda item: (-item[0], -item[1]))
+            eff_inc_score = inc_candidates[0][1]
+    pairwise_rows = _rank_crossover_pairwise_rows(raw_pairwise_rows, incumbent_score=eff_inc_score)
     pair_lookup: dict[tuple[str, str], Mapping[str, Any]] = {}
     for row in pairwise_rows:
         da, db = str(row.get("a_digest") or ""), str(row.get("b_digest") or "")
@@ -16979,8 +17757,15 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
                 "`pretrained` / `trainers` / `artifacts`。"
                 "**所有 `alias` 必须为领域无关标识符**（满足 `term_problems` 校验，禁止出现任务/领域专有词）。"
+                "`pretrained`/`trainers` 每项**必须**是含 `\"alias\"` 与 `\"model_id\"` 的 JSON 对象"
+                "（**禁止写 `\"trainer_id\"` 或裸字符串**），`artifacts` 每项**必须**含 `\"alias\"` 与 `\"digest\"`；"
                 "跨任务独立训练制品应基于列无关/角色投影特征或通道独立时序输入；"
-                "依赖特定列结构的模型请优先使用 `fit_custom_model` / `fit_tabular` / `fit_sequence` 按任务因果现训。",
+                "依赖特定列结构的模型请优先使用 `fit_custom_model` / `fit_tabular` / `fit_sequence` 按任务因果现训：",
+                "  ```json",
+                '  {"schema": "ecogym.model-tools/1", "pretrained": [{"alias": "tsfm_a", "model_id": "chronos3_cov"}],',
+                '   "trainers": [{"alias": "seq_a", "model_id": "dlinear_revin"}],',
+                '   "artifacts": [{"alias": "art_a", "digest": "<64-hex-digest>"}]}',
+                "  ```",
                 "",
             ]
         else:
@@ -17149,7 +17934,15 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "- **`template/model_tools.json` 声明规范**：使用 `\"schema\": \"ecogym.model-tools/1\"` 声明 "
                 "`trainers` / `artifacts`。"
                 "**所有 `alias` 与 `kind` 必须为领域无关标识符**"
-                "（满足 `term_problems` 校验，禁止出现任务/领域专有词）。",
+                "（满足 `term_problems` 校验，禁止出现任务/领域专有词）；"
+                "`trainers` 每项**必须**是含 `\"alias\"` 与 `\"model_id\"` 的 JSON 对象"
+                "（**禁止写 `\"trainer_id\"` 或裸字符串**），`artifacts` 每项**必须**含 `\"alias\"` 与 `\"digest\"`"
+                "（未用到的数组可省略或留空 `[]`）：",
+                "  ```json",
+                '  {"schema": "ecogym.model-tools/1",',
+                '   "trainers": [{"alias": "seq_a", "model_id": "dlinear_revin"}],',
+                '   "artifacts": [{"alias": "art_a", "digest": "<64-hex-digest>"}]}',
+                "  ```",
                 "",
             ]
     return "\n".join([
@@ -17669,44 +18462,54 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     }
     abs_by_digest = extract_absolute_scores(view, task_groups=task_groups, task_steps=task_steps)
     inc_abs = abs_by_digest.get(incumbent.digest)
+    inc_score = finite_float((inc_abs or {}).get("score"))
+    if inc_score is None:
+        inc_score = finite_float((inc_abs or {}).get("template_score"))
     prediction_cache: dict[str, Evaluation | None] = {}
-    diversity = version_diversity(view, benches.__getitem__, incumbent=incumbent.digest, cache=prediction_cache)
+    diversity = _call_with_optional_kwargs(
+        version_diversity,
+        view,
+        benches.__getitem__,
+        incumbent=incumbent.digest,
+        cache=prediction_cache,
+        optional_kwargs={"incumbent_score": inc_score},
+    )
     all_collapsed_985 = bool(diversity.get("all_collapsed_985"))
     all_collapsed_990 = bool(diversity.get("all_collapsed_990"))
     recent_collapsed_985 = bool(diversity.get("recent_collapsed_985"))
     recent_collapsed_990 = bool(diversity.get("recent_collapsed_990"))
     collapsed_985 = all_collapsed_985 or recent_collapsed_985
     collapsed_990 = all_collapsed_990 or recent_collapsed_990
-    inc_families = extract_model_families(inc_tpl)
 
-    # Pre-scan current run's model-family inventory & saturation for both discovery and EVOLVE.md
+    # Pre-scan current run's model-family inventory & saturation (resolving artifact digests & excluding dead bridges)
     run_own_archived = archive_versions(view, incumbent, ())
-    run_families_by_digest: dict[str, frozenset[str]] = {incumbent.digest: inc_families}
-    for h_obj in run_own_archived.values():
-        h_root = getattr(h_obj, "root", None)
-        run_families_by_digest[h_obj.digest] = extract_model_families(
-            (h_root / "template") if isinstance(h_root, Path) else None
-        )
-    fam_fail_counts: dict[str, set[str]] = {}
-    for _round, cand in _compared(view, finished_only=True):
-        c_dig = str(cand.get("digest") or "")
-        dec = cand.get("decision") or {}
-        if not c_dig or dec.get("adopted") or str(dec.get("reason") or "") == "pruned_after_replicate_0":
-            continue
-        fams = run_families_by_digest.get(c_dig)
-        if fams is None:
-            with contextlib.suppress(HarnessError):
-                h_res = resolve(c_dig)
-                fams = extract_model_families(h_res.root / "template")
-                run_families_by_digest[c_dig] = fams
-        for fam in fams or ():
-            fam_fail_counts.setdefault(fam, set()).add(c_dig)
-    run_used_families: set[str] = set(inc_families)
-    for fams in run_families_by_digest.values():
-        run_used_families |= set(fams)
-    saturated_families: set[str] = {fam for fam, digs in fam_fail_counts.items() if len(digs) >= 2}
-    if collapsed_985:
-        saturated_families |= set(inc_families)
+    inc_cached_reports: Mapping[str, Any] | None = None
+    if inc_tpl is not None and (inc_tpl / "predictor.py").is_file():
+        inv_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
+        if inv_benches:
+            with contextlib.suppress(OSError):
+                inc_inv_key = smoke_cache_key(
+                    LOCAL_STAGE,
+                    template_digest(inc_tpl),
+                    tuple(b.digest for b in inv_benches),
+                    limits,
+                    model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
+                )
+                inc_cached_reports = session_shared_judged.get(inc_inv_key)
+    fam_inv = _collect_run_family_inventory(
+        view,
+        incumbent,
+        run_own_archived=run_own_archived,
+        model_context=(model_context if mode_b else None),
+        incumbent_reports=inc_cached_reports,
+        collapsed_985=collapsed_985,
+    )
+    artifact_family_map: dict[str, str] = fam_inv["artifact_family_map"]
+    smoke_by_digest: dict[str, Mapping[str, Any]] = fam_inv["smoke_by_digest"]
+    inc_families: frozenset[str] = fam_inv["inc_families"]
+    run_families_by_digest: dict[str, frozenset[str]] = fam_inv["run_families_by_digest"]
+    run_used_families: set[str] = fam_inv["run_used_families"]
+    saturated_families: set[str] = fam_inv["saturated_families"]
     unused_ml_hints = unused_ml_families(
         run_used_families, runtime=runtime, model_context=(model_context if mode_b else None)
     )
@@ -18061,8 +18864,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     for label, h_obj in archived.items():
         if h_obj.digest not in families_by_digest:
             h_root = getattr(h_obj, "root", None)
-            families_by_digest[h_obj.digest] = extract_model_families(
-                (h_root / "template") if isinstance(h_root, Path) else None
+            families_by_digest[h_obj.digest] = _extract_model_families_resolved(
+                (h_root / "template") if isinstance(h_root, Path) else None,
+                require_used=True,
+                runtime_reports=smoke_by_digest.get(h_obj.digest),
+                artifact_family_map=artifact_family_map,
             )
         families_by_label[label] = families_by_digest[h_obj.digest]
 
@@ -18122,9 +18928,24 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if eff_bootstrap_frontier:
             arch_text = arch_text.rstrip() + "\n\n" + _render_bootstrap_frontier_md(eff_bootstrap_frontier)
         (work / "archive" / "README.md").write_text(arch_text, encoding="utf-8")
+    ancestor_digests = _collect_ancestor_digests(view, incumbent.digest)
+    tried_pairs = _collect_tried_crossover_pairs(view, label_to_digest=archived_digests)
+    crossover_opt_kwargs = {
+        "incumbent_digest": incumbent.digest,
+        "ancestor_digests": ancestor_digests,
+        "tried_pairs": tried_pairs,
+    }
     pairs = (
-        crossover_pairs(all_points, incumbent_abs=inc_abs)
-        or (crossover_pairs(cross_points, incumbent_abs=inc_abs) if cross_points else [])
+        _call_with_optional_kwargs(
+            crossover_pairs, all_points, incumbent_abs=inc_abs, optional_kwargs=crossover_opt_kwargs
+        )
+        or (
+            _call_with_optional_kwargs(
+                crossover_pairs, cross_points, incumbent_abs=inc_abs, optional_kwargs=crossover_opt_kwargs
+            )
+            if cross_points
+            else []
+        )
     )
     brief_points = all_points if len(all_points) >= 2 else [*all_points, *cross_points]
     stagnant = _trailing_stagnant_rounds(view)
@@ -18319,6 +19140,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     crossover_md = render_crossover_brief(
         incumbent, archived, pairs, brief_points,
         diversity=diversity, families_by_label=families_by_label,
+        incumbent_score=inc_score,
     )
     if crossover_md:
         (work / "evidence" / "crossover_brief.md").write_text(crossover_md, encoding="utf-8")
@@ -18339,6 +19161,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         current=run_id,
         task_groups=task_groups,
         exclude_digests=active_stone_digests,
+        artifact_family_map=artifact_family_map,
     )
     sat = saturated_mechanisms(failed)
     custom_seeded_bases = {c: b for c, b in seeded_bases.items() if b != seed_base_label}
@@ -18386,10 +19209,39 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     is_seed_start = str((view.get("seed") or {}).get("digest") or "") == incumbent.digest
     artifact_count = len(view.get("model_artifacts") or ())
+    tested_trainers_run = sorted({
+        str(a.get("trainer") or "").strip()
+        for a in (view.get("model_artifacts") or ())
+        if isinstance(a, Mapping) and str(a.get("trainer") or "").strip()
+    })
     mode_b_pretrained_on = bool(
         mode_b and getattr(getattr(model_context, "config", None), "model_pretrained_enabled", False)
     )
-    op_guide = operator_schedule_section(
+    mode_b_any_on = bool(mode_b_pretrained_on or mode_b_training_on)
+    live_tpl_dirs: list[Path] = []
+    if isinstance(inc_tpl, Path) and not _telemetry_shows_dead_mode_b(inc_cached_reports):
+        live_tpl_dirs.append(inc_tpl)
+    for h_obj in run_own_archived.values():
+        h_root = getattr(h_obj, "root", None)
+        if isinstance(h_root, Path) and not _telemetry_shows_dead_mode_b(smoke_by_digest.get(h_obj.digest)):
+            live_tpl_dirs.append(h_root / "template")
+    unused_acquired_resources = (
+        _compute_unused_acquired_resources(view, acq_round_snap, active_template_dirs=live_tpl_dirs)
+        if mode_b
+        else []
+    )
+    untouched_gpu_fams = (
+        _compute_untouched_gpu_families(
+            model_context,
+            used_families=(set(run_used_families) | set(inc_families)),
+            tested_trainers=tested_trainers_run,
+        )
+        if mode_b_training_on
+        else []
+    )
+    op_supports_mb_pre = _accepts_kwarg(operator_schedule_section, "mode_b_pretrained")
+    op_guide = _call_with_optional_kwargs(
+        operator_schedule_section,
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
         generation=generation, is_seed_start=is_seed_start, islands=islands,
@@ -18398,10 +19250,15 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         saturated_families=saturated_families, unused_ml_hints=unused_ml_hints,
         structural_directives=struct_directives,
         fast_track_active=bool(fast_track_note),
-        mode_b=mode_b_pretrained_on,
-        mode_b_training=bool(mode_b and model_context is not None and model_context.config.model_training_enabled),
+        mode_b=(mode_b_any_on if op_supports_mb_pre else mode_b_pretrained_on),
+        mode_b_training=mode_b_training_on,
         model_artifact_count=artifact_count,
         stagnant_rounds=stagnant,
+        optional_kwargs={
+            "mode_b_pretrained": mode_b_pretrained_on,
+            "unused_acquired": unused_acquired_resources,
+            "untouched_gpu_families": untouched_gpu_fams,
+        },
     )
     if mode_b and not mode_b_pretrained_on:
         mode_b_fams = frozenset({
@@ -18413,7 +19270,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             "standalone_artifact",
             "custom_model",
         })
-        if not ((set(run_used_families) | set(inc_families)) & mode_b_fams):
+        extra_mb_notes: list[str] = []
+        if (
+            not ((set(run_used_families) | set(inc_families)) & mode_b_fams)
+            and "Mode B 尚未激活提醒" not in op_guide
+            and "Mode B 自主建模探索提醒" not in op_guide
+        ):
             target_slot = names[-1] if len(names) >= 2 else names[0]
             acq_hint = (
                 "，或按调研证据通过 `install_model_package` / `download_model_weights` "
@@ -18421,14 +19283,50 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 if mode_b_acquire_on
                 else ""
             )
-            mb_note = (
+            extra_mb_notes.append(
                 f"- **Mode B 自主建模探索提醒**：本运行已开启自主 Mode B（零预下载模型权重），"
                 f"截至目前尚无使用 `ecogym_models` 的候选模板；建议至少在候选 `{target_slot}` "
                 "结合 `METHOD_RESEARCH.md` 与 `list_model_tools()` 验证自主建模路线——"
                 "既可自主设计架构经 `train_standalone_model` / `fit_custom_model` 从零训练"
                 f"{acq_hint}，并在 `variants/` 中用 `screen_templates` 与基线严格消融。"
             )
-            op_guide = (op_guide.rstrip() + "\n" + mb_note + "\n") if op_guide.strip() else (mb_note + "\n")
+        if (
+            not op_supports_mb_pre
+            and mode_b_training_on
+            and artifact_count == 0
+            and (generation >= 2 or stagnant >= 1)
+            and "独立制品轻量消融建议" not in op_guide
+        ):
+            ablation_slot = names[-1] if len(names) >= 2 else names[0]
+            extra_mb_notes.append(
+                f"- **第 {generation} 代独立制品轻量消融建议（`artifacts == 0`）**："
+                f"截至目前尚无已归档独立模型制品，建议在候选 `{ablation_slot}` 执行 1 次快速跨任务独立制品消融"
+                "（调用 `train_standalone_model(..., eval_scope='fast')` "
+                "并在 `variants/` 中用 `screen_templates` 严格消融）。"
+            )
+        if (
+            not op_supports_mb_pre
+            and mode_b_training_on
+            and stagnant >= 1
+            and (untouched_gpu_fams or unused_acquired_resources)
+        ):
+            nudge_parts: list[str] = []
+            if untouched_gpu_fams:
+                nudge_parts.append(
+                    "尚未训练/使用的就绪 GPU 模型族：" + "、".join(f"`{f}`" for f in untouched_gpu_fams)
+                )
+            if unused_acquired_resources:
+                nudge_parts.append(
+                    "已获取但尚未使用的框架/权重：" + "、".join(f"`{r}`" for r in unused_acquired_resources[:6])
+                )
+            extra_mb_notes.append(
+                f"- **停滞期自主 Mode B 资源利用提醒**：当前已连续 {stagnant} 代停滞，"
+                + "；".join(nudge_parts)
+                + "；请优先利用上述未探索 GPU 训练器或已下载离线权重突破局部平台。"
+            )
+        if extra_mb_notes:
+            mb_block = "\n".join(extra_mb_notes) + "\n"
+            op_guide = (op_guide.rstrip() + "\n" + mb_block) if op_guide.strip() else mb_block
     if sat:
         sat_lines = [
             "### 历史饱和死胡同预警（请勿重复微调）",
@@ -18448,11 +19346,6 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     # assembly overhead never subtracts from the evolver's allotted minutes.
     deadline = gateway.deadline = clock.now() + base_budget
     deadline_fn = getattr(gateway, "effective_deadline", None)
-    tested_trainers_run = sorted({
-        str(a.get("trainer") or "").strip()
-        for a in (view.get("model_artifacts") or ())
-        if isinstance(a, Mapping) and str(a.get("trainer") or "").strip()
-    })
     acquired_res_count = max(
         len([r for r in (view.get("acquired_resources") or ()) if isinstance(r, Mapping)]),
         len(acq_round_snap.get("packages") or ()) + len(acq_round_snap.get("models") or ()),
@@ -18592,7 +19485,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          stepping_stone_labels=active_stone_labels,
                          stepping_stone_digests=active_stone_digests,
                          frontier_local_scores=frontier_local_scores or None,
-                         excluded_frontier_digests=disqualified_frontier_digests)
+                         excluded_frontier_digests=disqualified_frontier_digests,
+                         artifact_family_map=artifact_family_map)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
