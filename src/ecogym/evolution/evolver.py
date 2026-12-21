@@ -728,13 +728,27 @@ def _collect_ancestor_digests(view: Mapping[str, Any], incumbent_digest: str) ->
             dig = str(rd.get(key) or "").strip()
             if dig:
                 ancestors.add(dig)
+        rd_adopted_name = str(rd.get("adopted") or "").strip()
+        rd_inc_after = str(rd.get("incumbent_after") or "").strip()
         for cand in rd.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
             c_dig = str(cand.get("digest") or "").strip()
             if c_dig:
                 cand_by_digest.setdefault(c_dig, cand)
-                if (cand.get("decision") or {}).get("adopted"):
+                c_status = str(cand.get("status") or "").strip()
+                c_name = str(cand.get("name") or "").strip()
+                if (
+                    c_status == "adopted"
+                    or (bool(rd.get("finished")) and bool(rd_adopted_name) and c_name == rd_adopted_name)
+                    or (
+                        not c_status
+                        and not rd_adopted_name
+                        and not rd_inc_after
+                        and rd.get("finished") is not False
+                        and bool((cand.get("decision") or {}).get("adopted"))
+                    )
+                ):
                     ancestors.add(c_dig)
 
     cur = str(incumbent_digest or "").strip()

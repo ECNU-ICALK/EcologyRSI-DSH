@@ -33,11 +33,12 @@ import numpy as np
 
 from ecogym.data.frame import Frame
 from ecogym.data.spec import ColumnSpec
-from ecogym.episodes.judge import Limits, calibration_pre_stage
+from ecogym.episodes.judge import Limits, calibration_pre_stage, file_digest, save_predictions
 from ecogym.episodes.models import ArtifactStore, ModelToolsConfig, ModelToolsContext
 from ecogym.episodes.workspace import LOCAL_STAGE
 from ecogym.evaluation.harness import Evaluation
 from ecogym.evolution import evolver
+from ecogym.evolution.ensemble import version_diversity
 from ecogym.evolution.evolver import (
     CALIBRATED_PROBE_FLOOR,
     DEFAULT_LOCAL_SELECTION,
@@ -57,7 +58,7 @@ from ecogym.evolution.evolver import (
     target_stem_hardcoding_problems,
     template_scratch_file_problems,
 )
-from ecogym.evolution.pareto import ArchivePoint
+from ecogym.evolution.pareto import ArchivePoint, crossover_pairs
 from ecogym.harness import Harness, normalize, seed, store
 from ecogym.kernel import clock
 from ecogym.kernel.ledger import Ledger
@@ -1043,6 +1044,275 @@ class TestV24Task3CrossoverBriefNoAncestorResurrectionAndTieredRanking(unittest.
                     (min(h_b1b.digest, h_g4b.digest), max(h_b1b.digest, h_g4b.digest)),
                     seen_kwargs[0]["tried_pairs"],
                 )
+
+    def test_double_pass_runner_up_not_banned_as_ancestor_across_diversity_pairs_and_brief(self) -> None:
+        # Regression for Run #3 Gen 5 double-pass round:
+        # BOTH g5a (status="adopted", winner) and g5b (status="passed", runner-up, NOT incumbent)
+        # carry decision.adopted=True. _collect_ancestor_digests MUST NOT classify g5b as an ancestor,
+        # so g5b stays eligible in version_diversity, crossover_pairs, and render_crossover_brief.
+        bench = synthetic_bench(
+            task=synthetic_task(id="v24.dp@2", dataset="ds_dp", horizons=(1, 2, 4, 8)),
+            frame=synthetic_frame(days=24, seed=55),
+        )
+        stg = bench.stage("model_selection")
+        obs = np.asarray(stg.observed, dtype=np.float64)
+        base = np.asarray(stg.baseline, dtype=np.float64)
+        diff_arr = obs - base
+
+        def _make_orth_eval(scale: float, noise_seed: int, noise_amp: float, solver: str) -> Evaluation:
+            rng = np.random.default_rng(noise_seed)
+            pred = base + scale * diff_arr + rng.normal(0.0, noise_amp * float(np.std(diff_arr)), size=obs.shape)
+            return Evaluation(SimpleNamespace(solver=solver), stg, pred, np.zeros(len(stg.cells), dtype=np.int64))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h_seed = _make_harness(root / "seed", name="seed", predictor_code="# seed\nclass Predictor: pass\n")
+            h_g1a = _make_harness(root / "g1a", name="g1a", predictor_code="# g1a old inc\nclass Predictor: pass\n")
+            h_g4b = _make_harness(root / "g4b", name="g4b", predictor_code="# g4b peer\nclass Predictor: pass\n")
+            h_g5a = _make_harness(root / "g5a", name="g5a", predictor_code="# g5a winner\nclass Predictor: pass\n")
+            h_g5b = _make_harness(root / "g5b", name="g5b", predictor_code="# g5b runner-up\nclass Predictor: pass\n")
+            h_g6a = _make_harness(root / "g6a", name="g6a", predictor_code="# g6a next inc\nclass Predictor: pass\n")
+
+            ep_by_lbl: dict[str, dict] = {}
+            for lbl, h, sc, nseed, namp in (
+                ("seed", h_seed, 0.05, 1, 0.30),
+                ("g1a", h_g1a, 0.25, 2, 0.25),
+                ("g4b", h_g4b, 0.27, 3, 0.22),
+                ("g5a", h_g5a, 0.30, 4, 0.20),
+                ("g5b", h_g5b, 0.295, 5, 0.20),
+            ):
+                ev = _make_orth_eval(sc, nseed, namp, lbl)
+                p = root / f"{lbl}.npz"
+                save_predictions(p, bench, ev)
+                ep_by_lbl[lbl] = {
+                    "episode": f"ep:{lbl}",
+                    "harness": h.digest,
+                    "role": "incumbent" if lbl in ("seed", "g1a", "g5a") else "candidate",
+                    "task": bench.task.id,
+                    "status": "finished",
+                    "score_status": "ok",
+                    "score": float(ev.score()),
+                    "fast_track": True,
+                    "predictions": str(p),
+                    "predictions_digest": file_digest(p),
+                }
+
+            view = {
+                "run_id": "run:v24dp",
+                "seed": {"digest": h_seed.digest, "name": "seed"},
+                "incumbent": h_g5a.digest,
+                "adoptions": [
+                    {"generation": 1, "name": "a", "digest": h_g1a.digest},
+                    {"generation": 5, "name": "a", "digest": h_g5a.digest},
+                ],
+                "rounds": [
+                    {
+                        "generation": 1,
+                        "finished": True,
+                        "outcome": "adopted",
+                        "adopted": "a",
+                        "incumbent": h_seed.digest,
+                        "incumbent_after": h_g1a.digest,
+                        "episodes": [ep_by_lbl["seed"], ep_by_lbl["g1a"]],
+                        "candidates": [
+                            {
+                                "name": "a",
+                                "digest": h_g1a.digest,
+                                "parent": h_seed.digest,
+                                "status": "adopted",
+                                "decision": {"adopted": True, "delta": 0.03},
+                            }
+                        ],
+                    },
+                    {
+                        "generation": 4,
+                        "finished": True,
+                        "outcome": "kept",
+                        "adopted": None,
+                        "incumbent": h_g1a.digest,
+                        "incumbent_after": h_g1a.digest,
+                        "episodes": [ep_by_lbl["g4b"]],
+                        "candidates": [
+                            {
+                                "name": "b",
+                                "digest": h_g4b.digest,
+                                "parent": h_g1a.digest,
+                                "status": "not_adopted",
+                                "decision": {"adopted": False, "delta": 0.005},
+                            }
+                        ],
+                    },
+                    {
+                        "generation": 5,
+                        "finished": True,
+                        "outcome": "adopted",
+                        "adopted": "a",
+                        "incumbent": h_g1a.digest,
+                        "incumbent_after": h_g5a.digest,
+                        "episodes": [ep_by_lbl["g5a"], ep_by_lbl["g5b"]],
+                        "candidates": [
+                            {
+                                "name": "a",
+                                "digest": h_g5a.digest,
+                                "parent": h_g1a.digest,
+                                "status": "adopted",
+                                "decision": {"adopted": True, "delta": 0.0135},
+                            },
+                            {
+                                "name": "b",
+                                "digest": h_g5b.digest,
+                                "parent": h_g1a.digest,
+                                "status": "passed",
+                                "decision": {"adopted": True, "delta": 0.0117},
+                            },
+                        ],
+                    },
+                ],
+            }
+
+            anc = _collect_ancestor_digests(view, h_g5a.digest)
+            self.assertIn(h_seed.digest, anc)
+            self.assertIn(h_g1a.digest, anc)
+            self.assertNotIn(h_g5a.digest, anc)
+            self.assertNotIn(h_g5b.digest, anc)
+
+            # Even after a subsequent Gen 6 adopts g6a (superseding g5a), g5b STILL is not an ancestor!
+            view_g6 = {
+                **view,
+                "incumbent": h_g6a.digest,
+                "rounds": [
+                    *view["rounds"],
+                    {
+                        "generation": 6,
+                        "finished": True,
+                        "outcome": "adopted",
+                        "adopted": "a",
+                        "incumbent": h_g5a.digest,
+                        "incumbent_after": h_g6a.digest,
+                        "candidates": [
+                            {
+                                "name": "a",
+                                "digest": h_g6a.digest,
+                                "parent": h_g5a.digest,
+                                "status": "adopted",
+                                "decision": {"adopted": True, "delta": 0.01},
+                            }
+                        ],
+                    },
+                ],
+            }
+            anc_g6 = _collect_ancestor_digests(view_g6, h_g6a.digest)
+            self.assertIn(h_g5a.digest, anc_g6)
+            self.assertNotIn(h_g5b.digest, anc_g6)
+
+            # Minimal legacy fixture without status / rd["adopted"] / rd["incumbent_after"] preserves fallback,
+            # while status="passed" without rd["adopted"]/rd["incumbent_after"] still NEVER bans g5b.
+            legacy_view = {
+                "rounds": [
+                    {
+                        "generation": 1,
+                        "candidates": [
+                            {"digest": h_g1a.digest, "decision": {"adopted": True}},
+                        ],
+                    },
+                    {
+                        "generation": 2,
+                        "candidates": [
+                            {"digest": h_g5b.digest, "status": "passed", "decision": {"adopted": True}},
+                        ],
+                    },
+                ],
+            }
+            anc_legacy = _collect_ancestor_digests(legacy_view, h_g5a.digest)
+            self.assertIn(h_g1a.digest, anc_legacy)
+            self.assertNotIn(h_g5b.digest, anc_legacy)
+
+            # 1) version_diversity keeps g5a x g5b while still excluding superseded ancestor g1a
+            inc_sc = ep_by_lbl["g5a"]["score"]
+            div = version_diversity(
+                view,
+                lambda tid: bench if tid == bench.task.id else None,
+                incumbent=h_g5a.digest,
+                incumbent_score=inc_sc,
+                ancestor_digests=anc,
+            )
+            pair_sets = [{row["a_digest"], row["b_digest"]} for row in div["pairwise"]]
+            self.assertIn({h_g5a.digest, h_g5b.digest}, pair_sets)
+            self.assertFalse(any(h_g1a.digest in ps for ps in pair_sets))
+
+            # 2) crossover_pairs keeps g5b eligible
+            inc_abs = {"score": 0.2788, "horizons": {1: 0.300, 8: 0.250}, "groups": {}, "tasks": {}}
+            points = [
+                ArchivePoint(
+                    label="g1a",
+                    digest=h_g1a.digest,
+                    delta=0.03,
+                    win_share=1.0,
+                    horizons={1: 0.03, 8: 0.03},
+                    groups={},
+                    status="adopted",
+                    parent=h_seed.digest,
+                    abs_score=0.265,
+                    abs_horizons={1: 0.290, 8: 0.240},
+                ),
+                ArchivePoint(
+                    label="g5b",
+                    digest=h_g5b.digest,
+                    delta=0.0117,
+                    win_share=0.75,
+                    horizons={1: 0.005, 8: 0.025},
+                    groups={},
+                    status="passed",
+                    parent=h_g1a.digest,
+                    abs_score=0.2770,
+                    abs_horizons={1: 0.295, 8: 0.265},
+                ),
+                ArchivePoint(
+                    label="g4b",
+                    digest=h_g4b.digest,
+                    delta=0.0054,
+                    win_share=0.75,
+                    horizons={1: 0.025, 8: 0.002},
+                    groups={},
+                    status="not_adopted",
+                    parent=h_g1a.digest,
+                    abs_score=0.2740,
+                    abs_horizons={1: 0.312, 8: 0.245},
+                ),
+            ]
+            xo_pairs = crossover_pairs(
+                points,
+                incumbent_abs=inc_abs,
+                incumbent_digest=h_g5a.digest,
+                ancestor_digests=anc,
+            )
+            self.assertTrue(any({p["a"], p["b"]} == {"g5b", "g4b"} for p in xo_pairs))
+
+            # 3) render_crossover_brief surfaces g5b cleanly (both via pairwise incumbent-pair mode and pairs)
+            archived = {"seed": h_seed, "g1a": h_g1a, "g4b": h_g4b, "g5b": h_g5b}
+            md_div = render_crossover_brief(
+                h_g5a,
+                archived,
+                pairs=(),
+                points=points,
+                diversity=div,
+                incumbent_score=inc_sc,
+                ancestor_digests=anc,
+            )
+            self.assertIn("`g5b`", md_div)
+            self.assertNotIn("`g1a`", md_div)
+
+            md_pairs = render_crossover_brief(
+                h_g5a,
+                archived,
+                pairs=xo_pairs,
+                points=points,
+                diversity=div,
+                incumbent_score=inc_sc,
+                ancestor_digests=anc,
+            )
+            self.assertIn("`g5b`", md_pairs)
+            self.assertNotIn("`g1a`", md_pairs)
 
 
 # ---------------------------------------------------------------------------
