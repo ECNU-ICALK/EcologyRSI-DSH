@@ -23,15 +23,69 @@ from pathlib import Path
 from typing import Any
 
 from ..sandbox import ecogym_home
+from .acquire import ACQUIRED_MODELS_DIR_ENV, acquired_models_root
 from .config import VALID_MODEL_DEVICES
 
 CAPABILITY_CACHE_TTL = 60.0
 CHECK_CACHE_TTL = 600.0
 
 _CAP_LOCK = threading.Lock()
-_CAP_CACHE: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+_CAP_CACHE: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
 _CHECK_LOCK = threading.Lock()
 _CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+_MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
+    ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
+})
+_MODEL_CONFIG_NAMES: frozenset[str] = frozenset({
+    "config.json", "model_config.json", "generation_config.json",
+    "preprocessor_config.json", "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+})
+
+
+def _dir_has_model_files(path: Path) -> bool:
+    """Return True when ``path`` is a non-symlink directory containing at least one non-empty model weight/config."""
+
+    if not path.is_dir() or path.is_symlink():
+        return False
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            base = Path(dirpath)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                low = fname.lower()
+                if low in _MODEL_CONFIG_NAMES or Path(low).suffix in _MODEL_WEIGHT_EXTS:
+                    fpath = base / fname
+                    try:
+                        st = fpath.lstat()
+                    except OSError:
+                        continue
+                    if st.st_size > 0:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_acquired_model_weights(acq_root: Path, repo_id: str) -> bool:
+    """Return True when ``acq_root`` contains a non-empty local snapshot for HuggingFace ``repo_id``."""
+
+    if not repo_id or not acq_root.is_dir() or acq_root.is_symlink():
+        return False
+    slug = repo_id.replace("/", "__")
+    if _dir_has_model_files(acq_root / slug):
+        return True
+    try:
+        for child in sorted(acq_root.iterdir(), key=lambda p: p.name):
+            if child.name.startswith(slug + "@") and _dir_has_model_files(child):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -699,12 +753,66 @@ if present.get("chronos"):
 
 _hf_root = Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
 hf_home = Path(os.environ.get("HF_HUB_CACHE") or (_hf_root / "hub"))
+_acq_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else ""
+if _acq_arg:
+    _acq_root = Path(_acq_arg).expanduser()
+elif os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip():
+    _acq_root = Path(os.environ["ECOGYM_ACQUIRED_MODELS_DIR"].strip()).expanduser()
+else:
+    _eco_home = os.environ.get("ECOGYM_HOME", "").strip()
+    _acq_root = (Path(_eco_home).expanduser() if _eco_home else (Path.home() / ".ecogym")) / "acquired_models"
+
+_WEIGHT_EXTS = {
+    ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
+}
+_CONFIG_NAMES = {
+    "config.json", "model_config.json", "generation_config.json",
+    "preprocessor_config.json", "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+}
+
+def _has_model_files(path: Path) -> bool:
+    if not path.is_dir() or path.is_symlink():
+        return False
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            base = Path(dirpath)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                low = fname.lower()
+                if low in _CONFIG_NAMES or Path(low).suffix in _WEIGHT_EXTS:
+                    try:
+                        if (base / fname).lstat().st_size > 0:
+                            return True
+                    except OSError:
+                        continue
+    except OSError:
+        return False
+    return False
+
 repos = json.loads(sys.argv[1])
 cached = {}
 for repo in repos:
     folder = hf_home / ("models--" + repo.replace("/", "--"))
     snaps = folder / "snapshots"
-    cached[repo] = snaps.is_dir() and any(snaps.iterdir())
+    in_hf_hub = snaps.is_dir() and any(snaps.iterdir())
+    in_acquired = False
+    if not in_hf_hub and _acq_root.is_dir() and not _acq_root.is_symlink():
+        slug = repo.replace("/", "__")
+        if _has_model_files(_acq_root / slug):
+            in_acquired = True
+        else:
+            try:
+                for child in sorted(_acq_root.iterdir(), key=lambda p: p.name):
+                    if child.name.startswith(slug + "@") and _has_model_files(child):
+                        in_acquired = True
+                        break
+            except OSError:
+                pass
+    cached[repo] = bool(in_hf_hub or in_acquired)
 
 _hf_token_path = Path(os.environ.get("HF_TOKEN_PATH") or (_hf_root / "token"))
 _has_token_file = False
@@ -839,11 +947,15 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         req_device = "auto"
 
     model_py = resolve_model_python()
+    acq_root = acquired_models_root()
     cache_key = (
         req_device,
         str(model_py or ""),
         os.environ.get("ECOGYM_HOME", ""),
         os.environ.get("ECOGYM_MODEL_ARTIFACT_DIR", ""),
+        os.environ.get(ACQUIRED_MODELS_DIR_ENV, ""),
+        os.environ.get("HF_HUB_CACHE", ""),
+        os.environ.get("HF_HOME", ""),
     )
     now = time.monotonic()
     if not refresh:
@@ -864,7 +976,7 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
     if model_py is not None:
         try:
             proc = subprocess.run(
-                [str(model_py), "-c", _PROBE_SNIPPET, json.dumps(repos)],
+                [str(model_py), "-c", _PROBE_SNIPPET, json.dumps(repos), str(acq_root)],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -897,6 +1009,10 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
             hardware = _host_fallback_hardware(req_device)
     else:
         hardware = _host_fallback_hardware(req_device)
+
+    for repo in repos:
+        if not cached_repos.get(repo) and _has_acquired_model_weights(acq_root, repo):
+            cached_repos[repo] = True
 
     model_runtime_ready = model_py is not None
     effective_device = str(hardware["effective_device"])

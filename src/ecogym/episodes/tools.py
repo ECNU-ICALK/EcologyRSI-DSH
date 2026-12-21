@@ -95,6 +95,7 @@ PRE_HORIZON_CATASTROPHIC_CAP = 0.10  # bounded single-horizon collapse cap on pr
 PROBE_FIX_MIN_GAIN = 0.10  # minimum probe pass-rate gain (+10pp) to unblock strong-start probe-fix submissions
 PROBE_REPAIR_MIN_GAIN = 0.15  # minimum probe jump (+15pp) when repairing a probe-failing strong start
 PROBE_REPAIR_SKILL_TOL = 0.015  # bounded local skill tolerance (-0.015) when repairing a probe-failing strong start
+PROBE_COMPLIANCE_PREFERENCE_FLOOR = 0.70  # calibrated probe floor preferred in final() within PROBE_REPAIR_SKILL_TOL
 KEEP_START_ZERO_EVAL_FLOOR = 0.10  # minimum start score (raised to max_ref_local) to permit 0-eval keep_start()
 SUBMISSION_TIE_TOL = 1e-4  # score tie tolerance within which higher probe_pass_rate wins before earliest -n
 SE_WINDOW_Z = 2.0  # sub-window drawdown multiplier on paired sub-window SE
@@ -4146,9 +4147,12 @@ class EpisodeTools:
                     "local_selection": selection,
                     **({"probes": local_probes} if local_probes is not None else {}),
                 }
-                if (self._best_passing_eval is None
-                        or self._rank_key(cand) > self._rank_key(self._best_passing_eval)):
+                if self._best_passing_eval is None:
                     self._best_passing_eval = cand
+                else:
+                    picked = self._select_best_passing([self._best_passing_eval, cand])
+                    if picked is cand:
+                        self._best_passing_eval = cand
             unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
@@ -4342,19 +4346,58 @@ class EpisodeTools:
                 **({"budget_rescue": rescue} if rescue else {}),
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
-    def final(self) -> dict[str, Any] | None:
-        """Pick a qualifying submission under the recorded policy.
+    def _item_probe_compliance(self, item: Mapping[str, Any]) -> tuple[float | None, bool, bool]:
+        """Extract ``(probe_pass_rate, has_probe_error, probe_passed_flag)`` for a submission/eval record."""
 
-        Within ``SUBMISSION_TIE_TOL`` (1e-4) on ``(walk_forward_score, candidate_score)``, prefers
-        higher counterfactual ``probe_pass_rate`` before breaking remaining ties by earliest ``-n``.
-        """
+        sel = item.get("local_selection") if isinstance(item.get("local_selection"), Mapping) else {}
+        probes = item.get("probes") if isinstance(item.get("probes"), Mapping) else None
+        sel_status = str(sel.get("probe_status") or "").strip().lower()
+        p_status = str((probes or {}).get("status") or (probes or {}).get("probe_status") or "").strip().lower()
+        raw_p_errors = (probes or {}).get("probe_errors")
+        has_p_errors = (
+            (isinstance(raw_p_errors, (int, float)) and not isinstance(raw_p_errors, bool) and float(raw_p_errors) > 0)
+            or (isinstance(raw_p_errors, (list, tuple, dict, set)) and len(raw_p_errors) > 0)
+            or bool((probes or {}).get("error"))
+        )
+        has_error = bool(
+            sel.get("probe_error")
+            or sel_status in ("error", "start_error", "missing")
+            or p_status in ("error", "missing")
+            or has_p_errors
+        )
+        if has_error:
+            return None, True, False
 
-        passing = [item for item in self.submissions if self.replaces_start(item)]
-        if not passing:
-            return None
-        if self.selection_policy == SINGLE_WINDOW_SELECTION:
-            return passing[-1]
-        scored = [(item, self._item_scores(item)) for item in passing]
+        pr: float | None = None
+        raw_sel_pr = sel.get("probe_pass_rate")
+        if (
+            isinstance(raw_sel_pr, (int, float))
+            and not isinstance(raw_sel_pr, bool)
+            and math.isfinite(float(raw_sel_pr))
+        ):
+            pr = float(raw_sel_pr)
+        elif probes is not None:
+            parsed = _probe_pass_rate(probes)
+            if parsed is not None:
+                pr = float(parsed)
+            else:
+                raw_p_pr = probes.get("probe_pass_rate")
+                if (
+                    isinstance(raw_p_pr, (int, float))
+                    and not isinstance(raw_p_pr, bool)
+                    and math.isfinite(float(raw_p_pr))
+                ):
+                    pr = float(raw_p_pr)
+
+        passed_flag = bool(
+            sel.get("probe_passed") is True
+            or (probes is not None and (probes.get("all_passed") is True or probes.get("probe_passed") is True))
+            or p_status == "passed"
+        )
+        return pr, False, passed_flag
+
+    def _pick_by_score(self, items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        scored = [(item, self._item_scores(item)) for item in items]
         if self.selection_policy == WALK_FORWARD_SELECTION:
             best_wf = max(s[0] for _, s in scored)
             wf_tied = [(item, s) for item, s in scored if best_wf - s[0] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
@@ -4364,6 +4407,68 @@ class EpisodeTools:
         best_cand = max(s[1] for _, s in scored)
         cand_tied = [(item, s) for item, s in scored if best_cand - s[1] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
         return max(cand_tied, key=lambda pair: (pair[1][2], pair[1][1], pair[1][3]))[0]
+
+    def _select_best_passing(self, passing: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+        if not passing:
+            return None
+        if self.selection_policy == SINGLE_WINDOW_SELECTION:
+            return passing[-1]
+        if len(passing) == 1 or not self.require_probes:
+            return self._pick_by_score(passing)
+
+        pool = list(passing)
+        if self.min_probe_pass_rate is not None and self.min_probe_pass_rate > 0.0:
+            floor = float(self.min_probe_pass_rate)
+            min_compliant: list[dict[str, Any]] = []
+            for item in pool:
+                pr, has_err, passed_flag = self._item_probe_compliance(item)
+                if not has_err and ((pr is not None and pr >= floor - 1e-9) or (pr is None and passed_flag)):
+                    min_compliant.append(item)
+            if min_compliant:
+                pool = min_compliant
+
+        overall_best = self._pick_by_score(pool)
+        target_floor = max(PROBE_COMPLIANCE_PREFERENCE_FLOOR, float(self.min_probe_pass_rate or 0.0))
+
+        def _is_calibrated(item: Mapping[str, Any]) -> bool:
+            pr, has_err, passed_flag = self._item_probe_compliance(item)
+            if has_err:
+                return False
+            if pr is not None:
+                return pr >= target_floor - 1e-9
+            return passed_flag
+
+        if not _is_calibrated(overall_best):
+            cal_pool = [item for item in pool if _is_calibrated(item)]
+            if cal_pool:
+                best_cal = self._pick_by_score(cal_pool)
+                overall_scores = self._item_scores(overall_best)
+                cal_scores = self._item_scores(best_cal)
+                obj_idx = 0 if self.selection_policy == WALK_FORWARD_SELECTION else 1
+                if (
+                    math.isfinite(overall_scores[obj_idx])
+                    and math.isfinite(cal_scores[obj_idx])
+                    and overall_scores[obj_idx] - cal_scores[obj_idx] <= PROBE_REPAIR_SKILL_TOL + SCORE_TOLERANCE
+                ):
+                    return best_cal
+        return overall_best
+
+    def final(self) -> dict[str, Any] | None:
+        """Pick a qualifying submission under the recorded policy.
+
+        When ``require_probes`` is enabled and multiple submissions qualify:
+        1. If ``min_probe_pass_rate`` is set, prefers probe-compliant submissions
+           (``probe_pass_rate >= min_probe_pass_rate - 1e-9`` with zero probe errors) when any exist.
+        2. Even when ``min_probe_pass_rate`` is below ``PROBE_COMPLIANCE_PREFERENCE_FLOOR`` (0.70,
+           e.g. a seed 0.50 floor), prefers the best calibrated-probe-passing submission
+           (``>= 0.70`` or ``probe_passed``) whose objective stays within ``PROBE_REPAIR_SKILL_TOL``
+           (0.015) of the top non-calibrated submission so probe-repair submissions are never discarded.
+        3. Within ``SUBMISSION_TIE_TOL`` (1e-4) on ``(walk_forward_score, candidate_score)``, prefers
+           higher counterfactual ``probe_pass_rate`` before breaking remaining ties by earliest ``-n``.
+        """
+
+        passing = [item for item in self.submissions if self.replaces_start(item)]
+        return self._select_best_passing(passing)
 
     def keep_start(self, reason: str) -> dict[str, Any]:
         """Explicitly declare that the healthy starting template should be kept after investigation."""
@@ -4469,7 +4574,8 @@ __all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_S
            "MIN_REPLACE_MARGIN", "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_STRONG_WF_SCORE",
            "NEGATIVE_START_PRE_SOFT_FLOOR", "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
            "PRE_ASYMMETRY_MIN_GAP", "PRE_ASYMMETRY_SOFT_FLOOR", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
-           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_FIX_MIN_GAIN", "REPLACE_MARGIN", "ROLLING_SELECTION",
+           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
+           "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
            "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",

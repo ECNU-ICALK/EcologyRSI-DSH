@@ -83,6 +83,9 @@ STREAM_TIMEOUT = 180.0  # idle silence between chunks once the upstream response
 CALL_TIMEOUT = 300.0
 STREAM_CALL_TIMEOUT = 1200.0
 MIN_STREAM_BYTES_PER_SEC = 16.0
+SLOW_CALL_THRESHOLD_SECONDS = 90.0  # answered non-search LLM HTTP call wait classified as slow
+SLOW_TTFB_THRESHOLD_SECONDS = 60.0  # first-byte wait classified as slow even if body finishes quickly
+SLOW_CALL_BASELINE_SECONDS = 60.0  # normal reasoning call baseline subtracted for excess slow-wait accounting
 STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
@@ -1834,6 +1837,9 @@ class Gateway:
         self.noop_hints_emitted = 0
         self.budget_hint_callback: Callable[[], str | None] | None = budget_hint_callback
         self.budget_hints_emitted = 0
+        self.slow_call_count = 0
+        self.excess_slow_wait_seconds = 0.0
+        self.llm_wait_seconds = 0.0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
@@ -1993,6 +1999,25 @@ class Gateway:
     def usage(self) -> dict[str, Any]:
         return {"tokens_used": self.metered, "tokens_left": max(0, self.token_budget - self.metered),
                 "tokens_total": self.tokens, "llm_calls": self.calls}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Export gateway call, hint, and LLM HTTP slow-wait telemetry for session/episode records."""
+
+        with self._lock:
+            return {
+                "tokens": int(self.tokens),
+                "metered_tokens": int(self.metered),
+                "llm_calls": int(self.calls),
+                "answered_calls": int(self.answered),
+                "failed_calls": int(self.failed),
+                "refused_calls": int(self.refused),
+                "degenerate_aborts": int(self.degenerate_aborts),
+                "budget_hints_emitted": int(self.budget_hints_emitted),
+                "noop_hints_emitted": int(self.noop_hints_emitted),
+                "slow_call_count": int(self.slow_call_count),
+                "excess_slow_wait_seconds": round(float(self.excess_slow_wait_seconds), 1),
+                "llm_wait_seconds": round(float(self.llm_wait_seconds), 1),
+            }
 
     @property
     def calls_started(self) -> int:
@@ -2194,9 +2219,42 @@ class Gateway:
                     self._degenerate_streak = 0
                 # an empty/invalid 200 is no answer: a provider coming back from an outage sent those, and sessions
                 # whose only "answers" were empty/keepalive/HTML/garbage would otherwise count as having run
+                raw_up = entry.get("upstream_seconds")
+                raw_sec = entry.get("seconds")
+                queued_raw = float(entry.get("queued_seconds") or 0.0)
+                if isinstance(raw_up, (int, float)) and not isinstance(raw_up, bool) and math.isfinite(float(raw_up)):
+                    call_wait = max(0.0, float(raw_up))
+                elif (
+                    isinstance(raw_sec, (int, float))
+                    and not isinstance(raw_sec, bool)
+                    and math.isfinite(float(raw_sec))
+                ):
+                    call_wait = max(0.0, float(raw_sec) - max(0.0, queued_raw))
+                elif ended is not None and ended > began:
+                    call_wait = max(0.0, float(ended - began) - max(0.0, queued_raw))
+                else:
+                    call_wait = 0.0
+                raw_ttfb = entry.get("first_byte_seconds")
+                ttfb = (
+                    max(0.0, float(raw_ttfb))
+                    if isinstance(raw_ttfb, (int, float))
+                    and not isinstance(raw_ttfb, bool)
+                    and math.isfinite(float(raw_ttfb))
+                    else None
+                )
                 if valid_reply:
                     self.answered += 1
                     self._outcomes.append((began, True))
+                    self.llm_wait_seconds += call_wait
+                    if (
+                        call_wait >= SLOW_CALL_THRESHOLD_SECONDS
+                        or (ttfb is not None and ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
+                    ):
+                        self.slow_call_count += 1
+                        self.excess_slow_wait_seconds += max(
+                            0.0, max(call_wait, ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
+                        )
+                        entry["slow_call"] = True
                     loop_hit = self._tool_loop_breaker.observe(
                         entry.get("reply"),
                         request=entry.get("request"),
@@ -2254,6 +2312,17 @@ class Gateway:
                         idle = float(entry.get("stream_idle_seconds") or 0.0)
                         if idle >= 15.0 and stop > began:
                             self._cutoff_stalled_spans.append((max(began, stop - idle), stop))
+                        active_wait = max(0.0, call_wait - (idle if idle >= 15.0 else 0.0))
+                        self.llm_wait_seconds += active_wait
+                        if (
+                            active_wait >= SLOW_CALL_THRESHOLD_SECONDS
+                            or (ttfb is not None and ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
+                        ):
+                            self.slow_call_count += 1
+                            self.excess_slow_wait_seconds += max(
+                                0.0, max(active_wait, ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
+                            )
+                            entry["slow_call"] = True
                 else:
                     self.failed += 1
                     self._outcomes.append((began, False))
@@ -2643,6 +2712,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 elif text:
                     entry["response"] = text[:RAW_LOG_LIMIT]
                 entry["seconds"] = round(time.monotonic() - started, 3)
+                entry["upstream_seconds"] = round(max(0.0, time.monotonic() - upstream_started), 3)
                 gateway.record(
                     entry,
                     started=awake,
@@ -3036,6 +3106,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",

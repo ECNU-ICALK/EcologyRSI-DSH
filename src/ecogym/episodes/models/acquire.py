@@ -58,6 +58,32 @@ _CORE_PROTECTED_PACKAGES: tuple[str, ...] = (
     "onnxruntime",
     "safetensors",
 )
+# Known HuggingFace repo prefixes -> (import_module_name, pip_package_hint) for non-blocking runtime checks.
+_REPO_COMPANION_FRAMEWORKS: tuple[tuple[str, str, str], ...] = (
+    ("ibm-granite/granite-timeseries-ttm", "tsfm_public", "granite-tsfm"),
+    ("ibm-granite/granite-timeseries", "tsfm_public", "granite-tsfm"),
+    ("ibm/ttm", "tsfm_public", "granite-tsfm"),
+    ("google/timesfm", "timesfm", "timesfm[torch]"),
+    ("amazon/chronos", "chronos", "chronos-forecasting"),
+    ("autogluon/chronos", "chronos", "chronos-forecasting"),
+    ("nx-ai/tirex", "tirex2", "tirex-2"),
+    ("jingang/tabicl", "tabicl", "tabicl"),
+    ("prior-labs/tabpfn", "tabpfn", "tabpfn"),
+    ("salesforce/moirai", "uni2ts", "uni2ts"),
+    ("autonlab/moment", "momentfm", "momentfm"),
+)
+_COMPANION_IMPORT_PROBE_SCRIPT = (
+    "import importlib, importlib.util, json, sys\n"
+    "mod = sys.argv[1]\n"
+    "if importlib.util.find_spec(mod) is None:\n"
+    "    print(json.dumps({'importable': False, 'error': f'ModuleNotFoundError: No module named {mod!r}'}))\n"
+    "else:\n"
+    "    try:\n"
+    "        importlib.import_module(mod)\n"
+    "        print(json.dumps({'importable': True}))\n"
+    "    except Exception as exc:\n"
+    "        print(json.dumps({'importable': False, 'error': f'{type(exc).__name__}: {exc}'[:240]}))\n"
+)
 _DOWNLOAD_META_FILENAME = ".ecogym_download_meta.json"
 
 _FORBIDDEN_SPEC_SUBSTRINGS: tuple[str, ...] = (
@@ -1435,6 +1461,82 @@ def _read_download_meta(target_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def _companion_framework_for_repo(repo_id: str) -> tuple[str, str] | None:
+    """Return ``(import_module, pip_package_hint)`` for a known HuggingFace repo prefix, or None."""
+
+    low = str(repo_id or "").strip().lower()
+    for prefix, mod_name, pip_hint in _REPO_COMPANION_FRAMEWORKS:
+        if low.startswith(prefix):
+            return mod_name, pip_hint
+    return None
+
+
+def _check_companion_framework_warning(
+    repo_id: str,
+    *,
+    model_python: Path | str | None,
+    timeout: float = 15.0,
+    cancel: threading.Event | None = None,
+) -> str | None:
+    """Non-blocking check whether a known repo's companion Python framework is importable in ``model_python``."""
+
+    companion = _companion_framework_for_repo(repo_id)
+    if companion is None:
+        return None
+    mod_name, pip_hint = companion
+    py_exe = _resolve_hf_subprocess_python(model_python)
+    if py_exe is None:
+        # No isolated model_python found: fall back to host find_spec without blocking or crashing.
+        in_host = mod_name in sys.modules and sys.modules[mod_name] is not None
+        if not in_host:
+            with contextlib.suppress(ImportError, ValueError):
+                in_host = importlib.util.find_spec(mod_name) is not None
+        if in_host:
+            return None
+        return (
+            f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {repo_id!r} "
+            "is not currently importable (model_python runtime not found or package not installed). "
+            f"Weights are cached offline, but loading this checkpoint requires installing {pip_hint!r} "
+            "or reading the safetensors weights with custom PyTorch code."
+        )
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")
+    }
+    clean_env["HF_HUB_OFFLINE"] = "1"
+    clean_env["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        proc, timed_out, cancelled = _run_subprocess_bounded(
+            [str(py_exe), "-I", "-B", "-c", _COMPANION_IMPORT_PROBE_SCRIPT, mod_name],
+            timeout=max(2.0, float(timeout)),
+            cancel=cancel,
+            env=clean_env,
+        )
+    except OSError:
+        return None
+    if cancelled or timed_out or proc is None:
+        return None
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return None
+    parsed: dict[str, Any] | None = None
+    with contextlib.suppress(ValueError):
+        obj = json.loads(raw_out.splitlines()[-1])
+        if isinstance(obj, dict):
+            parsed = obj
+    if parsed is None or parsed.get("importable") is True:
+        return None
+    detail = str(parsed.get("error") or f"module {mod_name!r} not importable")[:240]
+    return (
+        f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {repo_id!r} "
+        f"is not importable in model_python ({detail}). "
+        f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
+        "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
+    )
+
+
 def _target_dir_name(repo_id: str, revision: str | None) -> str:
     owner, repo = repo_id.split("/", 1)
     if revision is not None:
@@ -1616,6 +1718,12 @@ def download_model_weights(
                             allow_patterns=clean_allow,
                             ignore_patterns=clean_ignore,
                         )
+                        companion_warn = _check_companion_framework_warning(
+                            clean_repo,
+                            model_python=model_python,
+                            timeout=min(15.0, max(2.0, deadline - time.monotonic())),
+                            cancel=cancel,
+                        )
                         return {
                             "ok": True,
                             "repo_id": clean_repo,
@@ -1627,6 +1735,7 @@ def download_model_weights(
                             "files_count": files_count,
                             "cached": True,
                             "reason": clean_reason,
+                            **({"warning": companion_warn} if companion_warn else {}),
                         }
 
         # Disk quota pre-check before starting any download.
@@ -1816,6 +1925,16 @@ def download_model_weights(
                 ignore_patterns=clean_ignore,
                 downloaded_at=downloaded_at,
             )
+            with contextlib.suppress(Exception):
+                from .catalog import invalidate_capability_cache
+
+                invalidate_capability_cache()
+            companion_warn = _check_companion_framework_warning(
+                clean_repo,
+                model_python=model_python,
+                timeout=min(15.0, max(2.0, deadline - time.monotonic())),
+                cancel=cancel,
+            )
             return {
                 "ok": True,
                 "repo_id": clean_repo,
@@ -1827,6 +1946,7 @@ def download_model_weights(
                 "files_count": files_count,
                 "cached": False,
                 "reason": clean_reason,
+                **({"warning": companion_warn} if companion_warn else {}),
             }
         finally:
             if staging_dir is not None and staging_dir.exists():

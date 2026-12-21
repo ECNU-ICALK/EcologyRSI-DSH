@@ -111,6 +111,10 @@ STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for mor
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout/non-zero exit with zero evals/subs after stalls is infra_failed
 NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
 NO_SUBMISSION_TIMEOUT_LOST_SHARE = 0.45
+SLOW_STARVE_BUDGET_SHARE = 0.25  # excess LLM API slow-wait share of budget marking timeout as provider_starved
+SLOW_STARVE_MIN_CALLS = 3  # minimum slow LLM HTTP calls before marking provider_starved
+SLOW_STARVE_LOW_PROGRESS_SECONDS = 300.0  # absolute excess LLM API slow-wait threshold when progress is low
+SLOW_STARVE_LOW_PROGRESS_MIN_CALLS = 4  # minimum slow LLM HTTP calls for low-progress absolute threshold
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
 STRONG_START_KEEP_SCORE = 0.08  # starting template threshold for zero-eval stuck guard
 STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
@@ -337,8 +341,102 @@ def _episode_prompt(
     return text
 
 
-def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> str | None:
-    """Return a stall diagnostic when uncompensated provider stalls or queueing invalidated an episode."""
+def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, Any]:
+    """Extract LLM HTTP slow-wait and gateway hint counters from ``gateway`` (or ``session`` fallback)."""
+
+    gw_dict: dict[str, Any] = {}
+    if gateway is not None:
+        to_dict_fn = getattr(gateway, "to_dict", None)
+        if callable(to_dict_fn):
+            with contextlib.suppress(Exception):
+                raw = to_dict_fn()
+                if isinstance(raw, dict):
+                    gw_dict = raw
+
+    def _int_metric(key: str) -> int:
+        val = gw_dict.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return max(0, int(val))
+        for src in (gateway, session):
+            if src is None:
+                continue
+            attr = getattr(src, key, None)
+            if isinstance(attr, (int, float)) and not isinstance(attr, bool) and math.isfinite(float(attr)):
+                return max(0, int(attr))
+        return 0
+
+    def _float_metric(key: str) -> float:
+        val = gw_dict.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return round(max(0.0, float(val)), 1)
+        for src in (gateway, session):
+            if src is None:
+                continue
+            attr = getattr(src, key, None)
+            if isinstance(attr, (int, float)) and not isinstance(attr, bool) and math.isfinite(float(attr)):
+                return round(max(0.0, float(attr)), 1)
+        return 0.0
+
+    return {
+        "budget_hints_emitted": _int_metric("budget_hints_emitted"),
+        "noop_hints_emitted": _int_metric("noop_hints_emitted"),
+        "slow_call_count": _int_metric("slow_call_count"),
+        "excess_slow_wait_seconds": _float_metric("excess_slow_wait_seconds"),
+        "llm_wait_seconds": _float_metric("llm_wait_seconds"),
+    }
+
+
+def _is_slow_stream_provider_starved(
+    session: Any,
+    tools: Any,
+    budget: float,
+    *,
+    gateway: Any | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Detect HTTP-200 slow-streaming provider starvation strictly from LLM API wait metrics.
+
+    Never fires on compute-heavy local Python tool episodes (whose LLM HTTP calls are fast) or on
+    episodes that finished cleanly within budget.
+    """
+
+    telem = _gateway_telemetry(session, gateway)
+    if getattr(session, "status", None) != "timeout":
+        return False, telem
+    slow_calls = int(telem["slow_call_count"])
+    excess_slow = float(telem["excess_slow_wait_seconds"])
+    if slow_calls <= 0 or excess_slow <= 0.0:
+        return False, telem
+    eff_budget = max(60.0, float(budget))
+    if excess_slow >= SLOW_STARVE_BUDGET_SHARE * eff_budget and slow_calls >= SLOW_STARVE_MIN_CALLS:
+        return True, telem
+    final_fn = getattr(tools, "final", None)
+    has_passing_sub = (
+        (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
+    )
+    best_passing_fn = getattr(tools, "best_passing_eval", None)
+    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+    evals = int(getattr(tools, "evaluations", 0) or 0)
+    subs = len(getattr(tools, "submissions", ()) or ())
+    low_progress = (not has_passing) and evals <= 1 and subs == 0
+    if (
+        low_progress
+        and excess_slow >= SLOW_STARVE_LOW_PROGRESS_SECONDS
+        and slow_calls >= SLOW_STARVE_LOW_PROGRESS_MIN_CALLS
+    ):
+        return True, telem
+    return False, telem
+
+
+def _provider_starved(
+    session: Session,
+    tools: EpisodeTools,
+    budget: float,
+    *,
+    gateway: Any | None = None,
+    workspace_edited: bool = False,
+) -> str | None:
+    """Return a stall diagnostic when uncompensated provider stalls, queueing, or zero-progress
+    HTTP-200 slow-streaming starvation invalidated an episode."""
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     lost = max(session.stalled_seconds, float(getattr(session, "lost_seconds", 0.0) or 0.0))
@@ -377,6 +475,21 @@ def _provider_starved(session: Session, tools: EpisodeTools, budget: float) -> s
                     "starved the episode to timeout without a passing submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds{comp_note}) "
                 "starved the episode to timeout without a passing submission")
+    slow_starved, telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
+    if (
+        slow_starved
+        and tools.evaluations == 0
+        and len(tools.submissions) == 0
+        and getattr(tools, "kept_start", None) is None
+        and not workspace_edited
+    ):
+        slow_calls = int(telem["slow_call_count"])
+        excess_slow = float(telem["excess_slow_wait_seconds"])
+        return (
+            f"provider slow-stream starvation ({slow_calls} slow LLM calls, "
+            f"{excess_slow:.0f}s excess API wait of {budget:.0f}s budget) "
+            "starved the episode to timeout before any local evaluation, submission, or workspace edit"
+        )
     return None
 
 
@@ -993,9 +1106,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         final = None
         selection_error = None
         pending_workspace: tuple[str, Path] | None = None
+        workspace_submission_edited = False
 
         def close_tools() -> None:
-            nonlocal final, selection_error, pending_workspace
+            nonlocal final, selection_error, pending_workspace, workspace_submission_edited
             http_cancel.set()
             if ep_model_ctx is not None:
                 with contextlib.suppress(Exception):
@@ -1013,15 +1127,25 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                         ws_digest = snapshot(root / "work" / "submission", ws_dir)
                     except ToolError:
                         ws_digest = ""
+                    if ws_digest:
+                        start_dig = (tools.start or {}).get("digest") if isinstance(tools.start, dict) else None
+                        if start_dig is None or ws_digest != start_dig:
+                            workspace_submission_edited = True
                     if ws_digest and not tools.has_evaluated_digest(ws_digest):
                         pending_workspace = (ws_digest, ws_dir)
             except Exception as error:
                 selection_error = error
 
         def _provider_stalling() -> bool:
+            slow_calls = int(getattr(gateway, "slow_call_count", 0) or 0)
+            excess_slow = float(getattr(gateway, "excess_slow_wait_seconds", 0.0) or 0.0)
             return bool(
                 gateway.failing
                 or gateway.stalled_seconds() >= CONTINUE_PROVIDER_STALL_SHARE * base_budget
+                or (
+                    slow_calls >= SLOW_STARVE_MIN_CALLS
+                    and excess_slow >= CONTINUE_PROVIDER_STALL_SHARE * max(60.0, base_budget)
+                )
             )
 
         session: Session | None = None
@@ -1048,16 +1172,46 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 raise selection_error
             status = session.status
             budget = base_budget
-            stalled_note = _provider_starved(session, tools, budget) if status != "infra_failed" else None
+            slow_starved, gw_telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
+            stalled_note = (
+                _provider_starved(
+                    session,
+                    tools,
+                    budget,
+                    gateway=gateway,
+                    workspace_edited=workspace_submission_edited,
+                )
+                if status != "infra_failed"
+                else None
+            )
             if stalled_note is not None:
                 status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
+            provider_starved_flag = bool(
+                stalled_note is not None
+                or slow_starved
+                or (
+                    status == "infra_failed"
+                    and not bool(getattr(session, "mcp_tools_missing", False))
+                    and int(getattr(session, "answered_calls", 0) or 0) == 0
+                )
+            )
+            stats_payload = {
+                "provider_starved": provider_starved_flag,
+                "slow_call_count": gw_telem["slow_call_count"],
+                "excess_slow_wait_seconds": gw_telem["excess_slow_wait_seconds"],
+                "llm_wait_seconds": gw_telem["llm_wait_seconds"],
+                "budget_hints_emitted": gw_telem["budget_hints_emitted"],
+                "noop_hints_emitted": gw_telem["noop_hints_emitted"],
+            }
             if status == "infra_failed":
                 # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
                 finished = {
-                    **session.to_dict(), "status": status, "local_evaluations": tools.evaluations,
+                    **session.to_dict(), **gw_telem, "status": status, "local_evaluations": tools.evaluations,
                     "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                     "score": None, "local_check": LOCAL_STAGE,
                     "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+                    "provider_starved": provider_starved_flag,
+                    "stats": dict(stats_payload),
                 }
                 if stalled_note is not None:
                     finished["stalled"] = stalled_note
@@ -1076,13 +1230,20 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     raise
                 except Exception:
                     ws_cand = None
-                if ws_cand is not None and (
-                    final is None
-                    or final.get("start")
-                    or final.get("auto")
-                    or tools._rank_key(ws_cand) > tools._rank_key(final)
-                ):
-                    final = ws_cand
+                if ws_cand is not None:
+                    prefer_ws = (
+                        final is None
+                        or final.get("start")
+                        or final.get("auto")
+                    )
+                    if not prefer_ws:
+                        select_fn = getattr(tools, "_select_best_passing", None)
+                        if callable(select_fn):
+                            prefer_ws = select_fn([final, ws_cand]) is ws_cand
+                        else:
+                            prefer_ws = tools._rank_key(ws_cand) > tools._rank_key(final)
+                    if prefer_ws:
+                        final = ws_cand
             if final is not None:
                 if not session.trajectory["files"].get("workspace.tar.gz"):
                     raise RuntimeError("the selected program could not be archived")
@@ -1122,11 +1283,13 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                            "predictions_digest": file_digest(stored)})
             events("episode_scored", scored)
             finished = {
-                **session.to_dict(), "status": session.status, "local_evaluations": tools.evaluations,
+                **session.to_dict(), **gw_telem, "status": session.status, "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                 "score": scored["score"], "local_check": LOCAL_STAGE,
                 "kept_start": bool(tools.kept_start is not None and scored.get("start")),
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
+                "provider_starved": provider_starved_flag,
+                "stats": dict(stats_payload),
             }
             events("episode_finished", finished)
             finished_logged = True
@@ -1134,10 +1297,14 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         except BaseException as error:  # agent, judge, or post-judge persistence stopped: emit episode_finished
             if logged and not finished_logged:
                 status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
+                err_telem = _gateway_telemetry(session, gateway)
                 record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
                           "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
                           "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
                           "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
+                          **err_telem,
+                          "provider_starved": False,
+                          "stats": {"provider_starved": False, **err_telem},
                           "trajectory": {"dir": str(trajectory)}}
                 err_session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
                 if not isinstance(err_session, Session):
@@ -1157,5 +1324,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
 
 
 __all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
-           "PREDICTIONS", "PROMPT", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
-           "EpisodeConfig", "Events", "_provider_starved", "run_episode"]
+           "PREDICTIONS", "PROMPT", "SLOW_STARVE_BUDGET_SHARE", "SLOW_STARVE_LOW_PROGRESS_MIN_CALLS",
+           "SLOW_STARVE_LOW_PROGRESS_SECONDS", "SLOW_STARVE_MIN_CALLS", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
+           "EpisodeConfig", "Events", "_gateway_telemetry", "_is_slow_stream_provider_starved", "_provider_starved",
+           "run_episode"]

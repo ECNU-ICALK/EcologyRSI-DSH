@@ -1314,6 +1314,117 @@ class BuiltinSequenceModel:
         return obj
 
 
+_MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
+    ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
+})
+_MODEL_CONFIG_NAMES: frozenset[str] = frozenset({
+    "config.json", "model_config.json", "generation_config.json",
+    "preprocessor_config.json", "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+})
+
+
+def _acquired_models_root() -> Path:
+    """Resolve ``ECOGYM_ACQUIRED_MODELS_DIR`` or ``$ECOGYM_HOME/acquired_models`` (standalone, zero ecogym imports)."""
+
+    configured = os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    eco_home = os.environ.get("ECOGYM_HOME", "").strip()
+    base = Path(eco_home).expanduser() if eco_home else (Path.home() / ".ecogym")
+    return base / "acquired_models"
+
+
+def _dir_has_model_files(path: Path) -> bool:
+    if not path.is_dir() or path.is_symlink():
+        return False
+    try:
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            base = Path(dirpath)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                low = fname.lower()
+                if low in _MODEL_CONFIG_NAMES or Path(low).suffix in _MODEL_WEIGHT_EXTS:
+                    try:
+                        if (base / fname).lstat().st_size > 0:
+                            return True
+                    except OSError:
+                        continue
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_acquired_hf_source(repo_id: str) -> str:
+    """Resolve an existing local snapshot under ``acquired_models_root()`` for ``repo_id`` before HF hub fallback."""
+
+    raw = str(repo_id or "").strip()
+    if not raw:
+        return raw
+    direct = Path(raw)
+    if direct.is_dir() and not direct.is_symlink():
+        return str(direct.resolve())
+    acq_root = _acquired_models_root()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return raw
+    try:
+        resolved_root = acq_root.resolve()
+    except OSError:
+        return raw
+
+    def _valid_child(cand: Path) -> str | None:
+        if not cand.is_dir() or cand.is_symlink():
+            return None
+        try:
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(resolved_root) or resolved == resolved_root:
+                return None
+        except (OSError, ValueError):
+            return None
+        if _dir_has_model_files(resolved):
+            return str(resolved)
+        return None
+
+    slug = raw.replace("/", "__")
+    hit = _valid_child(acq_root / slug)
+    if hit is not None:
+        return hit
+
+    reg_path = acq_root / "registry.json"
+    if reg_path.is_file() and not reg_path.is_symlink():
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            models = data.get("models") if isinstance(data, dict) else None
+            if isinstance(models, dict):
+                default_entry = models.get(raw)
+                entries = [default_entry] if isinstance(default_entry, dict) else []
+                entries.extend(
+                    models[k] for k in sorted(models)
+                    if k != raw and isinstance(models[k], dict) and models[k].get("repo_id") == raw
+                )
+                for entry in entries:
+                    lp = str(entry.get("local_path") or "").strip()
+                    if lp:
+                        hit = _valid_child(Path(lp))
+                        if hit is not None:
+                            return hit
+        except (OSError, ValueError):
+            pass
+
+    try:
+        for child in sorted(acq_root.iterdir(), key=lambda p: p.name):
+            if child.name.startswith(slug + "@"):
+                hit = _valid_child(child)
+                if hit is not None:
+                    return hit
+    except OSError:
+        pass
+    return raw
+
+
 def _load_chronos(repo_id: str, device: str) -> Any:
     key = f"chronos::{repo_id}::{device}"
     if key in _MODEL_CACHE:
@@ -1322,11 +1433,12 @@ def _load_chronos(repo_id: str, device: str) -> Any:
     import torch  # type: ignore[import-not-found]
     from chronos import BaseChronosPipeline  # type: ignore[import-not-found]
 
+    source = _resolve_acquired_hf_source(repo_id)
     dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
     try:
-        pipe = BaseChronosPipeline.from_pretrained(repo_id, device_map=device, dtype=dtype)
+        pipe = BaseChronosPipeline.from_pretrained(source, device_map=device, dtype=dtype)
     except TypeError:
-        pipe = BaseChronosPipeline.from_pretrained(repo_id, device_map=device, torch_dtype=dtype)
+        pipe = BaseChronosPipeline.from_pretrained(source, device_map=device, torch_dtype=dtype)
     _MODEL_CACHE[key] = pipe
     return pipe
 
@@ -1369,10 +1481,11 @@ def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32)
         raise RuntimeError("timesfm package does not expose TimesFM_2p5_200M_torch")
     if hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
+    source = _resolve_acquired_hf_source("google/timesfm-2.5-200m-pytorch")
     try:
-        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained("google/timesfm-2.5-200m-pytorch", device=device)
+        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(source, device=device)
     except TypeError:
-        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained("google/timesfm-2.5-200m-pytorch")
+        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(source)
         if hasattr(model, "model") and hasattr(model.model, "to"):
             model.model.to(device)
         elif hasattr(model, "to"):
@@ -1410,15 +1523,23 @@ def _load_tirex2(device: str) -> tuple[Any, Any]:
     _release_model_cache(keep_key=key)
     from tirex2 import TimeseriesType, load_model  # type: ignore[import-not-found]
 
-    for dev in ([device, "cpu"] if device != "cpu" else ["cpu"]):
-        try:
-            model = load_model("NX-AI/TiRex-2", device=dev)
-            res = (model, TimeseriesType)
-            _MODEL_CACHE[key] = res
-            return res
-        except Exception:
-            if dev == "cpu":
-                raise
+    repo_id = "NX-AI/TiRex-2"
+    source = _resolve_acquired_hf_source(repo_id)
+    sources = [source, repo_id] if source != repo_id else [repo_id]
+    devs = [device, "cpu"] if device != "cpu" else ["cpu"]
+    last_exc: Exception | None = None
+    for dev in devs:
+        for src in sources:
+            try:
+                model = load_model(src, device=dev)
+                res = (model, TimeseriesType)
+                _MODEL_CACHE[key] = res
+                return res
+            except Exception as exc:
+                last_exc = exc
+                continue
+    if last_exc is not None:
+        raise last_exc
     raise RuntimeError("failed to load NX-AI/TiRex-2")
 
 
