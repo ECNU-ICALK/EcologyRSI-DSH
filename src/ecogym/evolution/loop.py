@@ -715,6 +715,8 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
 
     if not isinstance(ep, Mapping):
         return False
+    if ep.get("status") == "finished":
+        return False
     stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
     if bool(ep.get("provider_starved") or stats.get("provider_starved")):
         return True
@@ -1282,11 +1284,15 @@ def _parse_check_candidate_rejection_result(raw_result: Any) -> bool:
             and bool(parsed.get("problems"))
             and not bool(parsed.get("collect_timed_out"))
         )
-    # Truncated JSON (>20KB mcp_calls.jsonl limit): inspect leading fields emitted before ``smoke``.
-    head = text[:4096]
-    if '"ok": false' not in head or '"status": "invalid"' not in head or '"collect_timed_out": true' in head:
+    # Truncated JSON (>20KB mcp_calls.jsonl limit): inspect the full retained payload (not just [:4096])
+    # and accept both pretty-printed ("ok": false) and compact ("ok":false) JSON formatting.
+    if (
+        not re.search(r'"ok"\s*:\s*false\b', text)
+        or not re.search(r'"status"\s*:\s*"invalid"', text)
+        or re.search(r'"collect_timed_out"\s*:\s*true\b', text)
+    ):
         return False
-    prob_match = re.search(r'"problems"\s*:\s*\[([^\]]*)', head, re.DOTALL)
+    prob_match = re.search(r'"problems"\s*:\s*\[([^\]]*)', text, re.DOTALL)
     return bool(prob_match and prob_match.group(1).strip())
 
 
@@ -1572,6 +1578,95 @@ def _filter_degenerate_arm_entries(
         if _episode_healthy_for_reuse(entry, ledger=ledger, check_crash_outlier=False)
     ]
     return healthy if healthy else entries_list
+
+
+def _is_timeout_only_incumbent_arm(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    required_replicates: int,
+) -> bool:
+    """True when ``required_replicates >= 2``, at least one surviving incumbent replicate exists,
+    and ZERO surviving replicates ended ``status == "finished"`` (100% timeouts / non-finished,
+    whether under-replicated at ``len == 1`` or full-count fallback at ``len >= required_replicates``)."""
+
+    return (
+        required_replicates >= 2
+        and len(entries) > 0
+        and not any(e.get("status") == "finished" for e in entries)
+    )
+
+
+def _extract_fast_track_model_telemetry(
+    report: Mapping[str, Any],
+    *,
+    model_context_active: bool = False,
+) -> dict[str, Any]:
+    """Copy Mode B model-tool latency, cache, error, and device telemetry from a judge report."""
+
+    py_sec = finite_float(report.get("python_seconds"))
+    sec = finite_float(report.get("model_tool_seconds"))
+    raw_hits = report.get("model_cache_hits") if "model_cache_hits" in report else report.get("model_tool_cache_hits")
+    raw_misses = (
+        report.get("model_cache_misses") if "model_cache_misses" in report else report.get("model_tool_cache_misses")
+    )
+    raw_errs = report.get("model_tool_error_count")
+    hits = int(raw_hits) if isinstance(raw_hits, int) and not isinstance(raw_hits, bool) else None
+    misses = int(raw_misses) if isinstance(raw_misses, int) and not isinstance(raw_misses, bool) else None
+    err_cnt = int(raw_errs) if isinstance(raw_errs, int) and not isinstance(raw_errs, bool) else None
+    has_dev = "model_tool_device_used" in report
+    raw_dev = report.get("model_tool_device_used")
+    dev_used = str(raw_dev).strip() or None if raw_dev is not None else None
+    has_devs = "model_tool_devices_used" in report
+    raw_devs = report.get("model_tool_devices_used")
+    devs_used = (
+        [str(d).strip() for d in raw_devs if str(d).strip()]
+        if isinstance(raw_devs, Sequence) and not isinstance(raw_devs, (str, bytes))
+        else None
+    )
+    raw_err_list = report.get("model_tool_errors")
+    err_list = (
+        [str(e).strip() for e in raw_err_list if str(e).strip()]
+        if isinstance(raw_err_list, Sequence) and not isinstance(raw_err_list, (str, bytes))
+        else []
+    )
+    raw_last_err = report.get("last_model_tool_error")
+    last_err = str(raw_last_err).strip() if isinstance(raw_last_err, str) and raw_last_err.strip() else None
+
+    active = bool(
+        model_context_active
+        or (sec is not None and sec > 0.0)
+        or (hits is not None and hits > 0)
+        or (misses is not None and misses > 0)
+        or (err_cnt is not None and err_cnt > 0)
+        or bool(err_list)
+        or bool(last_err)
+        or bool(dev_used)
+        or bool(devs_used)
+    )
+    if not active:
+        return {}
+    out: dict[str, Any] = {}
+    if py_sec is not None:
+        out["python_seconds"] = round(float(py_sec), 3)
+    if sec is not None:
+        out["model_tool_seconds"] = round(float(sec), 3)
+    if hits is not None:
+        out["model_cache_hits"] = hits
+        out["model_tool_cache_hits"] = hits
+    if misses is not None:
+        out["model_cache_misses"] = misses
+        out["model_tool_cache_misses"] = misses
+    if err_cnt is not None:
+        out["model_tool_error_count"] = err_cnt
+    if err_list:
+        out["model_tool_errors"] = err_list
+    if last_err:
+        out["last_model_tool_error"] = last_err
+    if has_dev:
+        out["model_tool_device_used"] = dev_used
+    if has_devs and devs_used is not None:
+        out["model_tool_devices_used"] = devs_used
+    return out
 
 
 def _should_retry_degenerate_episode(
@@ -2849,6 +2944,64 @@ class Evolution:
             return max(base_repeats, min(4, self.config.concurrency // n_tasks))
         return base_repeats
 
+    def _max_incumbent_pool_reps(self) -> int:
+        """Maximum unbiased ``role=="incumbent"`` replicates pooled per task (newest-first)."""
+
+        repeats = int(getattr(getattr(self, "config", None), "repeats", 2) or 2)
+        return max(8, repeats * 4)
+
+    def _round_relay_incumbent_entries(
+        self,
+        round_: Mapping[str, Any],
+        incumbent: Harness,
+        *,
+        measurement: str | None,
+        base_measurement: str | None,
+        require_stage_finished: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Extract unbiased non-fast-track ``role=="incumbent"`` relay refresh entries matching ``measurement``."""
+
+        plan_obj = round_.get("plan")
+        plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
+        plan_matches = (
+            measurement is None
+            or plan_meas is None
+            or self._plan_measurement_matches(
+                plan_obj,
+                measurement=measurement,
+                harness=incumbent,
+                base_measurement=base_measurement,
+            )
+        )
+        out: list[dict[str, Any]] = []
+        for st in round_.get("relay_stages") or ():
+            if not isinstance(st, Mapping) or st.get("fast_track"):
+                continue
+            if require_stage_finished and not st.get("finished"):
+                continue
+            st_meas = st.get("measurement")
+            if measurement is not None:
+                if st_meas is not None:
+                    if not self._plan_measurement_matches(
+                        st,
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_measurement,
+                    ):
+                        continue
+                elif not plan_matches:
+                    continue
+            for ep in st.get("episodes") or ():
+                if (
+                    isinstance(ep, Mapping)
+                    and ep.get("harness") == incumbent.digest
+                    and ep.get("role") == "incumbent"
+                    and not ep.get("fast_track")
+                    and not ep.get("reused")
+                ):
+                    out.append(dict(ep))
+        return out
+
     def _unbiased_incumbent_pool_entries(
         self,
         view: Mapping[str, Any],
@@ -2856,57 +3009,98 @@ class Evolution:
         snapshot: Snapshot,
         measurement: str,
         generation: int,
+        *,
+        include_current_relay: bool = True,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Collect verified unbiased healthy ``role=="incumbent"`` historical replicates per task for ``incumbent``."""
+        """Collect verified unbiased healthy ``role=="incumbent"`` replicates per task for ``incumbent``,
+        pooling newest-first across all same-measurement / same-guidance rounds (including unbiased relay
+        refresh episodes) up to ``_max_incumbent_pool_reps()`` without dropping Gen 0 at Gen 5 or Gen 7."""
 
-        max_pool_age = max(INCUMBENT_REUSE_MAX_AGE_ROUNDS, 6)
-        candidate_hist = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (round_.get("episodes") or ())
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent"
-        ]
-        if not candidate_hist:
-            return {}
-        by_task: dict[str, list[dict[str, Any]]] = {}
-        seen_eps: set[str] = set()
+        max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
-        peer_pool = _group_usable_task_peers(
-            [
-                e
-                for round_ in (view.get("rounds") or ())
-                if round_.get("finished")
-                and self._plan_measurement_matches(
+        rounds = view.get("rounds") or ()
+        candidate_hist: list[Mapping[str, Any]] = []
+        matching_peer_eps: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if round_.get("finished") and 0 <= src_gen < generation:
+                plan_ok = self._plan_measurement_matches(
                     round_.get("plan"),
                     measurement=measurement,
                     harness=incumbent,
                     base_measurement=base_meas,
                 )
-                for e in (round_.get("episodes") or ())
-                if isinstance(e, Mapping)
-                and e.get("harness") == incumbent.digest
-                and e.get("role") == "incumbent"
-            ],
-            harness=incumbent.digest,
-        )
+                for e in round_.get("episodes") or ():
+                    if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent":
+                        candidate_hist.append(e)
+                        if plan_ok:
+                            matching_peer_eps.append(e)
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=False,
+                )
+                candidate_hist.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+            elif include_current_relay and not round_.get("finished") and src_gen == generation:
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=True,
+                )
+                candidate_hist.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+        if not candidate_hist:
+            return {}
+        by_task: dict[str, list[dict[str, Any]]] = {}
+        seen_eps: set[str] = set()
+        peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
         with self._reuse_ledger(candidate_hist) as ledger:
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping):
                     continue
                 src_gen = int(round_.get("generation", -1))
-                if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
+                round_candidates: list[Mapping[str, Any]] = []
+                if round_.get("finished") and 0 <= src_gen < generation:
+                    if self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    ):
+                        round_candidates.extend(
+                            e
+                            for e in (round_.get("episodes") or ())
+                            if isinstance(e, Mapping) and e.get("role") == "incumbent"
+                        )
+                    round_candidates.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=False,
+                        )
+                    )
+                elif include_current_relay and not round_.get("finished") and src_gen == generation:
+                    round_candidates.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=True,
+                        )
+                    )
+                else:
                     continue
-                if not self._plan_measurement_matches(
-                    round_.get("plan"),
-                    measurement=measurement,
-                    harness=incumbent,
-                    base_measurement=base_meas,
-                ):
-                    continue
-                for entry in round_.get("episodes") or ():
-                    if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
-                        continue
+                for entry in round_candidates:
                     tid = str(entry.get("task") or "")
                     if (
                         entry.get("harness") != incumbent.digest
@@ -2922,6 +3116,8 @@ class Evolution:
                     if tid not in snapshot.guidance:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
+                        continue
+                    if len(by_task.get(tid, ())) >= max_pool_reps:
                         continue
                     ep_id = str(entry.get("episode") or "")
                     if not ep_id or ep_id in seen_eps:
@@ -2956,13 +3152,37 @@ class Evolution:
         generation: int,
     ) -> int | None:
         """When stochastic incumbent reuse expired (age > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE) but the unbiased
-        healthy historical pool already holds >= 2 reps/task, refresh incrementally with 1 rep/task instead of full."""
+        healthy historical pool already holds >= 2 reps/task (or same-gen relay already refreshed >= 1 rep/task
+        for every task), refresh incrementally instead of running redundant full-repeat incumbent episodes."""
 
         if not self.config.reuse_incumbent or generation <= 0 or self.config.repeats < 2 or not self.tasks:
             return None
-        counts = self._unbiased_incumbent_pool_counts(view, incumbent, snapshot, measurement, generation)
-        if all(counts.get(task.id, 0) >= 2 for task in self.tasks):
+        entries_map = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        if all(len(entries_map.get(task.id, ())) >= 2 for task in self.tasks):
             return 1
+        # If same-generation relay stages already produced >= 1 fresh healthy incumbent episode per task
+        # (e.g. a newly adopted stochastic incumbent with 0 prior unbiased reps), only run the remaining repeats.
+        base_meas = self._base_measurement()
+        cur_relay_by_task: dict[str, set[str]] = {}
+        for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping) or round_.get("finished"):
+                continue
+            if int(round_.get("generation", -1)) != generation:
+                continue
+            for ep in self._round_relay_incumbent_entries(
+                round_,
+                incumbent,
+                measurement=measurement,
+                base_measurement=base_meas,
+                require_stage_finished=True,
+            ):
+                tid = str(ep.get("task") or "")
+                ep_id = str(ep.get("episode") or "")
+                if tid and ep_id and any(str(e.get("episode") or "") == ep_id for e in entries_map.get(tid, ())):
+                    cur_relay_by_task.setdefault(tid, set()).add(ep_id)
+        if all(len(cur_relay_by_task.get(task.id, ())) >= 1 for task in self.tasks):
+            min_cur = min(len(cur_relay_by_task[task.id]) for task in self.tasks)
+            return max(1, self.config.repeats - min_cur)
         return None
 
     def _episode_start_local_score(self, episode_id: str | None) -> float | None:
@@ -2995,30 +3215,46 @@ class Evolution:
         if not self.config.reuse_incumbent or generation <= 0:
             return None
         task_ids = [task.id for task in self.tasks]
-        all_round_eps = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (round_.get("episodes") or ())
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
-        ]
         base_meas = self._base_measurement()
-        peer_pool = _group_usable_task_peers(
-            [
-                e
-                for round_ in (view.get("rounds") or ())
-                if round_.get("finished")
-                and self._plan_measurement_matches(
+        rounds = view.get("rounds") or ()
+        all_round_eps: list[Mapping[str, Any]] = []
+        matching_peer_eps: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if round_.get("finished") and 0 <= src_gen < generation:
+                plan_ok = self._plan_measurement_matches(
                     round_.get("plan"),
                     measurement=measurement,
                     harness=incumbent,
                     base_measurement=base_meas,
                 )
-                for e in (round_.get("episodes") or ())
-                if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
-            ],
-            harness=incumbent.digest,
-        )
+                for e in round_.get("episodes") or ():
+                    if isinstance(e, Mapping) and e.get("harness") == incumbent.digest:
+                        all_round_eps.append(e)
+                        if plan_ok:
+                            matching_peer_eps.append(e)
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=False,
+                )
+                all_round_eps.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+            elif not round_.get("finished") and src_gen == generation:
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=True,
+                )
+                all_round_eps.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+        peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
         hist_pool_cache: dict[str, list[dict[str, Any]]] | None = None
 
         def _get_hist_pool() -> dict[str, list[dict[str, Any]]]:
@@ -3031,24 +3267,53 @@ class Evolution:
 
         newest_inc_gen_by_task: dict[str, int] = {}
         with self._reuse_ledger(all_round_eps) as ledger:
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping):
                     continue
                 src_gen = int(round_.get("generation", -1))
-                if src_gen >= generation:
-                    continue
-                if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
-                    break
-                if not self._plan_measurement_matches(
-                    round_.get("plan"),
-                    measurement=measurement,
-                    harness=incumbent,
-                    base_measurement=base_meas,
-                ):
+                is_cur_unfinished = (not round_.get("finished")) and src_gen == generation
+                if not is_cur_unfinished:
+                    if not round_.get("finished"):
+                        continue
+                    if src_gen >= generation:
+                        continue
+                    if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
+                        break
+                round_eps: list[Mapping[str, Any]] = []
+                if is_cur_unfinished:
+                    round_eps.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=True,
+                        )
+                    )
+                else:
+                    if self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    ):
+                        round_eps.extend(
+                            e for e in (round_.get("episodes") or ()) if isinstance(e, Mapping)
+                        )
+                    round_eps.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=False,
+                        )
+                    )
+                if not round_eps:
                     continue
                 by_task: dict[str, list[dict[str, Any]]] = {}
                 seen_eps: set[str] = set()
-                for entry in round_.get("episodes") or ():
+                for entry in round_eps:
                     task_id = str(entry.get("task") or "")
                     if (
                         entry.get("harness") != incumbent.digest
@@ -3069,11 +3334,11 @@ class Evolution:
                     if not ep_id or ep_id in seen_eps:
                         continue
                     try:
-                        self._evaluation(entry)
+                        self._evaluation(dict(entry))
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
                     seen_eps.add(ep_id)
-                    by_task.setdefault(task_id, []).append(entry)
+                    by_task.setdefault(task_id, []).append(dict(entry))
                     if entry.get("role") == "incumbent" and task_id not in newest_inc_gen_by_task:
                         newest_inc_gen_by_task[task_id] = src_gen
                 if all(len(by_task.get(tid, ())) >= self.config.repeats for tid in task_ids):
@@ -3122,7 +3387,7 @@ class Evolution:
                     for tid in task_ids:
                         for rep_idx, entry in enumerate(selected_by_task[tid]):
                             reused.append({
-                                **entry,
+                                **{k: v for k, v in entry.items() if k != "relay_stage"},
                                 "role": "incumbent",
                                 "candidate": None,
                                 "replicate": rep_idx,
@@ -3130,16 +3395,25 @@ class Evolution:
                                 "reused_from_generation": src_gen,
                             })
                     return reused, src_gen
-        # Pooled-refresh reuse: after incremental 1-rep/task top-ups accumulate >= 4 unbiased healthy reps/task
-        # (no single recent round had >= repeats reps alone), reuse cleanly while the newest refresh is within age.
+        # Pooled-refresh reuse: after incremental 1-rep/task or same-gen relay top-ups accumulate >= 4 unbiased
+        # healthy reps/task (no single recent round had >= repeats reps alone), reuse cleanly while the newest
+        # refresh is within freshness age (eliminating duplicate Final incumbent refreshes after Relay refresh).
         if (
             self.config.repeats >= 2
             and task_ids
             and all(tid in newest_inc_gen_by_task for tid in task_ids)
         ):
             fresh_gen = min(newest_inc_gen_by_task[tid] for tid in task_ids)
-            if (generation - fresh_gen) <= STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
-                hist_pool = _get_hist_pool()
+            hist_pool = _get_hist_pool()
+            pool_entries_all = [e for tid in task_ids for e in hist_pool.get(tid, ())]
+            pool_scored = [bool(e.get("scored_start")) for e in pool_entries_all if "scored_start" in e]
+            pool_is_stochastic = bool(pool_scored) and (
+                sum(pool_scored) / len(pool_scored) < AUTO_FAST_TRACK_KEEP
+            )
+            pool_max_age = (
+                STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if pool_is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
+            )
+            if (generation - fresh_gen) <= pool_max_age:
                 min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
                 if all(
                     len(hist_pool.get(tid, ())) >= min_needed
@@ -3150,7 +3424,7 @@ class Evolution:
                     for tid in task_ids:
                         for rep_idx, entry in enumerate(hist_pool[tid][: self.config.repeats]):
                             reused_pooled.append({
-                                **entry,
+                                **{k: v for k, v in entry.items() if k != "relay_stage"},
                                 "role": "incumbent",
                                 "candidate": None,
                                 "replicate": rep_idx,
@@ -3175,52 +3449,98 @@ class Evolution:
         if not self.config.reuse_incumbent or generation <= 0 or not self.tasks:
             return None
         task_ids = [task.id for task in self.tasks]
-        all_round_eps = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (round_.get("episodes") or ())
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
-        ]
-        if not all_round_eps:
-            return None
-        hist_pool = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
         base_meas = self._base_measurement()
-        peer_pool = _group_usable_task_peers(
-            [
-                e
-                for round_ in (view.get("rounds") or ())
-                if round_.get("finished")
-                and self._plan_measurement_matches(
+        rounds = view.get("rounds") or ()
+        all_round_eps: list[Mapping[str, Any]] = []
+        matching_peer_eps: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if round_.get("finished") and 0 <= src_gen < generation:
+                plan_ok = self._plan_measurement_matches(
                     round_.get("plan"),
                     measurement=measurement,
                     harness=incumbent,
                     base_measurement=base_meas,
                 )
-                for e in (round_.get("episodes") or ())
-                if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
-            ],
-            harness=incumbent.digest,
-        )
+                for e in round_.get("episodes") or ():
+                    if isinstance(e, Mapping) and e.get("harness") == incumbent.digest:
+                        all_round_eps.append(e)
+                        if plan_ok:
+                            matching_peer_eps.append(e)
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=False,
+                )
+                all_round_eps.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+            elif not round_.get("finished") and src_gen == generation:
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=True,
+                )
+                all_round_eps.extend(relay_eps)
+                matching_peer_eps.extend(relay_eps)
+        if not all_round_eps:
+            return None
+        hist_pool = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
+        newest_inc_gen_by_task: dict[str, int] = {}
         with self._reuse_ledger(all_round_eps) as ledger:
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping):
                     continue
                 src_gen = int(round_.get("generation", -1))
-                if src_gen >= generation:
-                    continue
-                if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
-                    break
-                if not self._plan_measurement_matches(
-                    round_.get("plan"),
-                    measurement=measurement,
-                    harness=incumbent,
-                    base_measurement=base_meas,
-                ):
+                is_cur_unfinished = (not round_.get("finished")) and src_gen == generation
+                if not is_cur_unfinished:
+                    if not round_.get("finished"):
+                        continue
+                    if src_gen >= generation:
+                        continue
+                    if src_gen < 0 or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS:
+                        break
+                round_eps: list[Mapping[str, Any]] = []
+                if is_cur_unfinished:
+                    round_eps.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=True,
+                        )
+                    )
+                else:
+                    if self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    ):
+                        round_eps.extend(
+                            e for e in (round_.get("episodes") or ()) if isinstance(e, Mapping)
+                        )
+                    round_eps.extend(
+                        self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=False,
+                        )
+                    )
+                if not round_eps:
                     continue
                 by_task: dict[str, list[dict[str, Any]]] = {}
                 seen_eps: set[str] = set()
-                for entry in round_.get("episodes") or ():
+                for entry in round_eps:
                     task_id = str(entry.get("task") or "")
                     if (
                         entry.get("harness") != incumbent.digest
@@ -3241,11 +3561,13 @@ class Evolution:
                     if not ep_id or ep_id in seen_eps:
                         continue
                     try:
-                        self._evaluation(entry)
+                        self._evaluation(dict(entry))
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
                     seen_eps.add(ep_id)
-                    by_task.setdefault(task_id, []).append(entry)
+                    by_task.setdefault(task_id, []).append(dict(entry))
+                    if entry.get("role") == "incumbent" and task_id not in newest_inc_gen_by_task:
+                        newest_inc_gen_by_task[task_id] = src_gen
                 if not by_task:
                     continue
                 matched_all = [e for vals in by_task.values() for e in vals]
@@ -3271,7 +3593,7 @@ class Evolution:
                     if has_enough and not is_unstable:
                         for rep_idx, entry in enumerate(selected):
                             reused_stable.append({
-                                **entry,
+                                **{k: v for k, v in entry.items() if k != "relay_stage"},
                                 "role": "incumbent",
                                 "candidate": None,
                                 "replicate": rep_idx,
@@ -3307,6 +3629,42 @@ class Evolution:
                             refresh_tasks[tid] = 1
                 if reused_stable and refresh_tasks:
                     return reused_stable, refresh_tasks
+        # Partial pooled-refresh reuse (e.g., same-gen relay refreshed 7/8 tasks cleanly while 1 task failed/omitted)
+        if self.config.repeats >= 2 and newest_inc_gen_by_task:
+            pool_entries_all = [e for tid in task_ids for e in hist_pool.get(tid, ())]
+            pool_scored = [bool(e.get("scored_start")) for e in pool_entries_all if "scored_start" in e]
+            pool_is_stochastic = bool(pool_scored) and (
+                sum(pool_scored) / len(pool_scored) < AUTO_FAST_TRACK_KEEP
+            )
+            pool_max_age = (
+                STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if pool_is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
+            )
+            min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+            partial_reused: list[dict[str, Any]] = []
+            partial_refresh: dict[str, int] = {}
+            for tid in task_ids:
+                hist_t = hist_pool.get(tid, ())
+                t_gen = newest_inc_gen_by_task.get(tid)
+                is_fresh_pooled = (
+                    t_gen is not None
+                    and (generation - t_gen) <= pool_max_age
+                    and len(hist_t) >= min_needed
+                    and not _task_entries_unstable_for_reuse(hist_t)
+                )
+                if is_fresh_pooled:
+                    for rep_idx, entry in enumerate(hist_t[: self.config.repeats]):
+                        partial_reused.append({
+                            **{k: v for k, v in entry.items() if k != "relay_stage"},
+                            "role": "incumbent",
+                            "candidate": None,
+                            "replicate": rep_idx,
+                            "reused": True,
+                            "reused_from_generation": t_gen,
+                        })
+                else:
+                    partial_refresh[tid] = 1 if len(hist_t) >= 2 else self.config.repeats
+            if partial_reused and partial_refresh:
+                return partial_reused, partial_refresh
         return None
 
     def _episode_scored_meta(self, episode_id: str | None) -> dict[str, Any] | None:
@@ -3564,9 +3922,6 @@ class Evolution:
                     continue
                 harness = cand_by_name[cname].get("harness")
             elif role == "incumbent":
-                # Collect incumbent probes only in calibrated mode so incumbent_probe_pass_rate is available.
-                if not (require_probes and min_probe_rate is not None):
-                    continue
                 harness = incumbent_harness
             else:
                 continue
@@ -3575,19 +3930,32 @@ class Evolution:
             has_diags = bool(getattr(task, "diagnostics", None))
             if not has_probes and not has_diags:
                 continue
-            ev = self._evaluation(entry)
             prog_dig = str(entry.get("program_digest") or "")
-            need_diag = bool(role == "candidate" and has_diags and not isinstance(entry.get("diagnostics"), Mapping))
+            need_diag = bool(has_diags and not isinstance(entry.get("diagnostics"), Mapping))
             need_probe = bool(
                 has_probes
                 and require_probes
+                and (role == "candidate" or min_probe_rate is not None)
                 and not isinstance(entry.get("probes"), Mapping)
                 and not (prog_dig and (tid, prog_dig) in shared_probe_cache)
             )
             if not need_diag and not need_probe:
-                if prog_dig and (tid, prog_dig) in shared_probe_cache and not isinstance(entry.get("probes"), Mapping):
+                if (
+                    has_probes
+                    and require_probes
+                    and (role == "candidate" or min_probe_rate is not None)
+                    and prog_dig
+                    and (tid, prog_dig) in shared_probe_cache
+                    and not isinstance(entry.get("probes"), Mapping)
+                ):
                     entry["probes"] = dict(shared_probe_cache[(tid, prog_dig)])
                 continue
+            try:
+                ev = self._evaluation(entry)
+            except (OSError, ValueError, KeyError, TypeError):
+                if role == "incumbent":
+                    continue
+                raise
             if need_probe or (need_diag and ev.raw_predicted is None and int(np.sum(ev.clipped)) > 0):
                 need_runtime = True
             if need_probe:
@@ -3629,6 +3997,7 @@ class Evolution:
                             "entry": entry,
                             "ev": ev,
                             "harness": harness,
+                            "require_diags": require_diags if role == "candidate" else False,
                         })
             elif need_diag:
                 diag_only_jobs.append({
@@ -3636,6 +4005,7 @@ class Evolution:
                     "entry": entry,
                     "ev": ev,
                     "harness": harness,
+                    "require_diags": require_diags if role == "candidate" else False,
                 })
 
         if not probe_jobs and not diag_only_jobs:
@@ -3672,7 +4042,7 @@ class Evolution:
                 model_context=model_context,
                 need_diag=bool(job["primary_need_diag"]),
                 need_probe=True,
-                require_diags=require_diags,
+                require_diags=(require_diags if job["has_candidate"] else False),
                 non_fatal_probe=non_fatal,
                 should_skip_probe=_should_skip,
             )
@@ -3697,7 +4067,7 @@ class Evolution:
                 model_context=model_context,
                 need_diag=True,
                 need_probe=False,
-                require_diags=require_diags,
+                require_diags=bool(djob.get("require_diags", require_diags)),
             )
             if dsum is not None:
                 with state_lock:
@@ -5119,6 +5489,17 @@ class Evolution:
                 fast_tracked = False
             elif self.config.stages > 1 and (resuming_relay or not self._fast_track_regime(generation, view)):
                 candidates = self._relay_propose(run_id, generation, incumbent, view, state, snapshot, measurement)
+                # Refresh view after relay stages so same-generation incumbent refresh episodes logged in
+                # relay_stage_finished are immediately visible to _plan_incumbent_strategy and _pool_incumbent_entries.
+                with contextlib.suppress(Exception):
+                    refreshed_view = self.view(run_id)
+                    refreshed_rounds = refreshed_view.get("rounds") or ()
+                    if (
+                        refreshed_rounds
+                        and int(refreshed_rounds[-1].get("generation", -1)) == generation
+                        and refreshed_rounds[-1].get("relay_stages")
+                    ):
+                        view = refreshed_view
                 fast_tracked = self._fast_track(generation, candidates, view)
             else:
                 candidates = self._propose(run_id, generation, incumbent, view, state, snapshot)
@@ -5446,13 +5827,11 @@ class Evolution:
                     continue
                 if have < needed:
                     under_replicated.append(task.id)
-                inc_timeout_only_under_rep = (
+                inc_timeout_only = (
                     not pruned
-                    and required_replicates >= 2
-                    and len(theirs) < required_replicates
-                    and not any(e.get("status") == "finished" for e in theirs)
+                    and _is_timeout_only_incumbent_arm(theirs, required_replicates=required_replicates)
                 )
-                if inc_timeout_only_under_rep:
+                if inc_timeout_only:
                     timeout_only_under_rep_incumbent.append(task.id)
                 compared_entries.extend(own)
                 compared_entries.extend(theirs)
@@ -5486,7 +5865,7 @@ class Evolution:
                     incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
                 )
                 pairs.append(pair)
-                if not inc_timeout_only_under_rep:
+                if not inc_timeout_only:
                     clean_pairs.append(pair)
             too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
             blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
@@ -6039,28 +6418,46 @@ class Evolution:
 
         pooled: dict[str, list[float]] = {}
         seen_eps: set[str] = set()
-        candidate_entries = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (
-                *(round_.get("episodes") or ()),
-                *(
-                    ep
-                    for st in (round_.get("relay_stages") or ())
-                    if isinstance(st, Mapping)
-                    for ep in (st.get("episodes") or ())
-                ),
+        max_pool_reps = self._max_incumbent_pool_reps()
+        base_meas = self._base_measurement()
+        rounds = view.get("rounds") or ()
+        candidate_entries: list[Mapping[str, Any]] = []
+        matching_peer_eps: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping) or not round_.get("finished"):
+                continue
+            plan_obj = round_.get("plan")
+            plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
+            plan_ok = (
+                measurement is None
+                or plan_meas is None
+                or self._plan_measurement_matches(
+                    plan_obj,
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
             )
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest
-        ]
+            for e in round_.get("episodes") or ():
+                if isinstance(e, Mapping) and e.get("harness") == incumbent.digest:
+                    candidate_entries.append(e)
+                    if plan_ok:
+                        matching_peer_eps.append(e)
+            relay_eps = self._round_relay_incumbent_entries(
+                round_,
+                incumbent,
+                measurement=measurement,
+                base_measurement=base_meas,
+                require_stage_finished=False,
+            )
+            candidate_entries.extend(relay_eps)
+            matching_peer_eps.extend(relay_eps)
 
-        peer_pool = _group_usable_task_peers(candidate_entries, harness=incumbent.digest)
-        has_fresh_within_stoch_age = False
+        peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
+        fresh_tasks: set[str] = set()
         with self._reuse_ledger(candidate_entries) as ledger:
             def _collect(
                 ep_list: Sequence[Any],
-                by_task: dict[str, list[float]],
                 matched_entries: list[dict[str, Any]],
                 round_seen: set[str],
                 *,
@@ -6082,7 +6479,7 @@ class Evolution:
                         and entry.get("score_stage") in (None, SCORED_STAGE)
                         and entry.get("judge_protocol") in (None, self._judge_protocol())
                         and _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
-                        and (score := finite_float(entry.get("score"))) is not None
+                        and finite_float(entry.get("score")) is not None
                         and (entry.get("guidance") or None) == snapshot.guidance.get(entry["task"])
                     ):
                         ep_id = str(entry.get("episode") or "")
@@ -6090,19 +6487,14 @@ class Evolution:
                             if ep_id in seen_eps or ep_id in round_seen:
                                 continue
                             round_seen.add(ep_id)
-                        by_task.setdefault(entry["task"], []).append(score)
                         matched_entries.append(dict(entry))
 
-            base_meas = self._base_measurement()
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping) or not round_.get("finished"):
                     continue
                 src_gen = int(round_.get("generation", -1))
-                if generation is not None and (
-                    src_gen < 0 or src_gen >= generation or (generation - src_gen) > INCUMBENT_REUSE_MAX_AGE_ROUNDS
-                ):
+                if generation is not None and (src_gen < 0 or src_gen >= generation):
                     continue
-                by_task: dict[str, list[float]] = {}
                 matched_entries: list[dict[str, Any]] = []
                 round_seen: set[str] = set()
                 plan_obj = round_.get("plan")
@@ -6117,25 +6509,16 @@ class Evolution:
                         base_measurement=base_meas,
                     )
                 ):
-                    _collect(round_.get("episodes") or (), by_task, matched_entries, round_seen, incumbent_only=False)
-                if len(by_task) < len(self.tasks):
-                    relay_eps = [
-                        ep
-                        for st in (round_.get("relay_stages") or ())
-                        if isinstance(st, Mapping)
-                        and (
-                            measurement is None
-                            or st.get("measurement") is None
-                            or self._plan_measurement_matches(
-                                st,
-                                measurement=measurement,
-                                harness=incumbent,
-                                base_measurement=base_meas,
-                            )
-                        )
-                        for ep in (st.get("episodes") or ())
-                    ]
-                    _collect(relay_eps, by_task, matched_entries, round_seen, incumbent_only=True)
+                    _collect(round_.get("episodes") or (), matched_entries, round_seen, incumbent_only=False)
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=False,
+                )
+                if relay_eps:
+                    _collect(relay_eps, matched_entries, round_seen, incumbent_only=True)
                 if not matched_entries:
                     continue
                 scored_flags = [bool(e.get("scored_start")) for e in matched_entries if "scored_start" in e]
@@ -6147,25 +6530,48 @@ class Evolution:
                 # round run 1 fresh contemporary incumbent episode per task to obtain an unbiased baseline.
                 if is_stochastic and all(e.get("role") == "candidate" for e in matched_entries):
                     continue
-                if (
-                    generation is not None
-                    and is_stochastic
-                    and (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE
-                ):
-                    # Expire standalone stale baselines so fresh replicates are collected; once a fresh round
-                    # within STOCHASTIC_INCUMBENT_REUSE_MAX_AGE has been gathered, pool unbiased older
-                    # role=="incumbent" rounds (e.g. Gen 0's 16 reps) to slash stochastic baseline SE.
-                    if not has_fresh_within_stoch_age or any(e.get("role") != "incumbent" for e in matched_entries):
-                        continue
+                if generation is not None:
+                    # Decouple freshness gating (requiring >= 1 fresh round within the freshness horizon to confirm
+                    # measurement/environment stability) from unbiased historical pooling (once a task has a fresh
+                    # round, pool all same-measurement/same-guidance role=="incumbent" rounds newest-first up to
+                    # max_pool_reps without dropping Gen 0's replicates at Gen 5 or Gen 7).
+                    freshness_limit = (
+                        STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
+                    )
+                    is_fresh_round = (generation - src_gen) <= freshness_limit
+                    for entry in matched_entries:
+                        tid = str(entry.get("task") or "")
+                        score = finite_float(entry.get("score"))
+                        if not tid or score is None:
+                            continue
+                        if is_fresh_round:
+                            if is_stochastic and entry.get("role") != "incumbent":
+                                continue
+                            fresh_tasks.add(tid)
+                        else:
+                            if entry.get("role") != "incumbent" or tid not in fresh_tasks:
+                                continue
+                        bucket = pooled.setdefault(tid, [])
+                        if len(bucket) < max_pool_reps:
+                            ep_id = str(entry.get("episode") or "")
+                            if ep_id:
+                                seen_eps.add(ep_id)
+                            bucket.append(score)
                 else:
-                    has_fresh_within_stoch_age = True
-                seen_eps.update(round_seen)
-                for task_id, scores in by_task.items():
-                    if scores:
-                        pooled.setdefault(task_id, []).extend(scores)
-                # Without a generation cutoff (legacy callers) stop once every task is covered by the newest valid round
-                if generation is None and len(pooled) >= len(self.tasks):
-                    break
+                    for entry in matched_entries:
+                        tid = str(entry.get("task") or "")
+                        score = finite_float(entry.get("score"))
+                        if not tid or score is None:
+                            continue
+                        bucket = pooled.setdefault(tid, [])
+                        if len(bucket) < max_pool_reps:
+                            ep_id = str(entry.get("episode") or "")
+                            if ep_id:
+                                seen_eps.add(ep_id)
+                            bucket.append(score)
+                    # Without a generation cutoff (legacy callers) stop once every task is covered by the newest round
+                    if len(pooled) >= len(self.tasks):
+                        break
         return {task_id: sum(scores) / len(scores) for task_id, scores in pooled.items() if scores}
 
     def _pool_incumbent_entries(
@@ -6182,9 +6588,9 @@ class Evolution:
         """Build per-task incumbent replicate pool for full-gate comparison.
 
         When ``allow_pool=True`` (``reuse_incumbent`` on non-fast-track rounds), pools the round's incumbent
-        replicates with prior verified unbiased ``role=="incumbent"`` full-round replicates of the same
-        ``incumbent.digest`` (same measurement & guidance) instead of discarding Gen 0's 16 replicates once
-        ``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE`` expires, cutting incumbent SE substantially.
+        replicates with verified unbiased ``role=="incumbent"`` replicates (including same-generation and prior
+        relay refresh episodes) of the same ``incumbent.digest`` (same measurement & guidance) newest-first up to
+        ``_max_incumbent_pool_reps()``, without hard-dropping Gen 0's replicates at Gen 5 or Gen 7.
         """
 
         raw_current: dict[str, list[dict[str, Any]]] = {}
@@ -6205,35 +6611,48 @@ class Evolution:
         if not allow_pool:
             return raw_current
 
-        max_pool_reps = max(6, int(self.config.repeats) * 3)
-        max_pool_age = max(INCUMBENT_REUSE_MAX_AGE_ROUNDS, 6)
-        candidate_hist = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (round_.get("episodes") or ())
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent"
-        ]
+        max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
+        rounds = view.get("rounds") or ()
+        candidate_hist: list[Mapping[str, Any]] = []
+        matching_hist_peers: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if round_.get("finished") and 0 <= src_gen < generation:
+                plan_ok = self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
+                for e in round_.get("episodes") or ():
+                    if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent":
+                        candidate_hist.append(e)
+                        if plan_ok:
+                            matching_hist_peers.append(e)
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=False,
+                )
+                candidate_hist.extend(relay_eps)
+                matching_hist_peers.extend(relay_eps)
+            elif not round_.get("finished") and src_gen == generation:
+                relay_eps = self._round_relay_incumbent_entries(
+                    round_,
+                    incumbent,
+                    measurement=measurement,
+                    base_measurement=base_meas,
+                    require_stage_finished=True,
+                )
+                candidate_hist.extend(relay_eps)
+                matching_hist_peers.extend(relay_eps)
         peer_pool = _group_usable_task_peers(
-            [
-                *current_inc_list,
-                *(
-                    e
-                    for round_ in (view.get("rounds") or ())
-                    if round_.get("finished")
-                    and self._plan_measurement_matches(
-                        round_.get("plan"),
-                        measurement=measurement,
-                        harness=incumbent,
-                        base_measurement=base_meas,
-                    )
-                    for e in (round_.get("episodes") or ())
-                    if isinstance(e, Mapping)
-                    and e.get("harness") == incumbent.digest
-                    and e.get("role") == "incumbent"
-                ),
-            ],
+            [*current_inc_list, *matching_hist_peers],
             harness=incumbent.digest,
         )
         pool: dict[str, list[dict[str, Any]]] = {tid: [] for tid in raw_current}
@@ -6249,22 +6668,45 @@ class Evolution:
                             seen_eps.add(ep_id)
                         pool[tid].append(entry)
             if candidate_hist:
-                for round_ in reversed(view.get("rounds") or ()):
-                    if not round_.get("finished"):
+                for round_ in reversed(rounds):
+                    if not isinstance(round_, Mapping):
                         continue
                     src_gen = int(round_.get("generation", -1))
-                    if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
+                    round_candidates: list[Mapping[str, Any]] = []
+                    if round_.get("finished") and 0 <= src_gen < generation:
+                        if self._plan_measurement_matches(
+                            round_.get("plan"),
+                            measurement=measurement,
+                            harness=incumbent,
+                            base_measurement=base_meas,
+                        ):
+                            round_candidates.extend(
+                                e
+                                for e in (round_.get("episodes") or ())
+                                if isinstance(e, Mapping) and e.get("role") == "incumbent"
+                            )
+                        round_candidates.extend(
+                            self._round_relay_incumbent_entries(
+                                round_,
+                                incumbent,
+                                measurement=measurement,
+                                base_measurement=base_meas,
+                                require_stage_finished=False,
+                            )
+                        )
+                    elif not round_.get("finished") and src_gen == generation:
+                        round_candidates.extend(
+                            self._round_relay_incumbent_entries(
+                                round_,
+                                incumbent,
+                                measurement=measurement,
+                                base_measurement=base_meas,
+                                require_stage_finished=True,
+                            )
+                        )
+                    else:
                         continue
-                    if not self._plan_measurement_matches(
-                        round_.get("plan"),
-                        measurement=measurement,
-                        harness=incumbent,
-                        base_measurement=base_meas,
-                    ):
-                        continue
-                    for entry in round_.get("episodes") or ():
-                        if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
-                            continue
+                    for entry in round_candidates:
                         tid = str(entry.get("task") or "")
                         if (
                             entry.get("harness") != incumbent.digest
@@ -6305,59 +6747,86 @@ class Evolution:
         generation: int,
         measurement: str | None = None,
     ) -> dict[str, list[float]]:
-        """Collect unbiased prior ``role=="incumbent"`` full-round scores to pool with fresh 1-rep relay draws."""
+        """Collect unbiased prior ``role=="incumbent"`` scores (both full-round and relay refresh episodes)
+        newest-first up to ``_max_incumbent_pool_reps()`` without dropping Gen 0 at Gen 5 or Gen 7."""
 
-        max_pool_age = max(INCUMBENT_REUSE_MAX_AGE_ROUNDS, 6)
-        candidate_hist = [
-            e
-            for round_ in (view.get("rounds") or ())
-            if round_.get("finished")
-            for e in (round_.get("episodes") or ())
-            if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent"
-        ]
+        max_pool_reps = self._max_incumbent_pool_reps()
+        base_meas = self._base_measurement()
+        rounds = view.get("rounds") or ()
+        candidate_hist: list[Mapping[str, Any]] = []
+        matching_peer_eps: list[Mapping[str, Any]] = []
+        for round_ in rounds:
+            if not isinstance(round_, Mapping) or not round_.get("finished"):
+                continue
+            src_gen = int(round_.get("generation", -1))
+            if src_gen < 0 or src_gen >= generation:
+                continue
+            plan_obj = round_.get("plan")
+            plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
+            plan_ok = (
+                measurement is None
+                or plan_meas is None
+                or self._plan_measurement_matches(
+                    plan_obj,
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
+            )
+            for e in round_.get("episodes") or ():
+                if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent":
+                    candidate_hist.append(e)
+                    if plan_ok:
+                        matching_peer_eps.append(e)
+            relay_eps = self._round_relay_incumbent_entries(
+                round_,
+                incumbent,
+                measurement=measurement,
+                base_measurement=base_meas,
+                require_stage_finished=False,
+            )
+            candidate_hist.extend(relay_eps)
+            matching_peer_eps.extend(relay_eps)
         if not candidate_hist:
             return {}
         out: dict[str, list[float]] = {}
         seen_eps: set[str] = set()
-        base_meas = self._base_measurement()
-        peer_pool = _group_usable_task_peers(
-            [
-                e
-                for round_ in (view.get("rounds") or ())
-                if round_.get("finished")
-                and (
+        peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
+        with self._reuse_ledger(candidate_hist) as ledger:
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping) or not round_.get("finished"):
+                    continue
+                src_gen = int(round_.get("generation", -1))
+                if src_gen < 0 or src_gen >= generation:
+                    continue
+                round_candidates: list[Mapping[str, Any]] = []
+                plan_obj = round_.get("plan")
+                plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
+                if (
                     measurement is None
+                    or plan_meas is None
                     or self._plan_measurement_matches(
-                        round_.get("plan"),
+                        plan_obj,
                         measurement=measurement,
                         harness=incumbent,
                         base_measurement=base_meas,
                     )
-                )
-                for e in (round_.get("episodes") or ())
-                if isinstance(e, Mapping)
-                and e.get("harness") == incumbent.digest
-                and e.get("role") == "incumbent"
-            ],
-            harness=incumbent.digest,
-        )
-        with self._reuse_ledger(candidate_hist) as ledger:
-            for round_ in reversed(view.get("rounds") or ()):
-                if not round_.get("finished"):
-                    continue
-                src_gen = int(round_.get("generation", -1))
-                if src_gen < 0 or src_gen >= generation or (generation - src_gen) > max_pool_age:
-                    continue
-                if measurement is not None and not self._plan_measurement_matches(
-                    round_.get("plan"),
-                    measurement=measurement,
-                    harness=incumbent,
-                    base_measurement=base_meas,
                 ):
-                    continue
-                for entry in round_.get("episodes") or ():
-                    if not isinstance(entry, Mapping) or entry.get("role") != "incumbent":
-                        continue
+                    round_candidates.extend(
+                        e
+                        for e in (round_.get("episodes") or ())
+                        if isinstance(e, Mapping) and e.get("role") == "incumbent"
+                    )
+                round_candidates.extend(
+                    self._round_relay_incumbent_entries(
+                        round_,
+                        incumbent,
+                        measurement=measurement,
+                        base_measurement=base_meas,
+                        require_stage_finished=False,
+                    )
+                )
+                for entry in round_candidates:
                     tid = str(entry.get("task") or "")
                     if (
                         entry.get("harness") != incumbent.digest
@@ -6372,6 +6841,8 @@ class Evolution:
                     ):
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
+                        continue
+                    if len(out.get(tid, ())) >= max_pool_reps:
                         continue
                     ep_id = str(entry.get("episode") or "")
                     if ep_id:
@@ -8063,6 +8534,13 @@ class Evolution:
                     stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
                 )
                 _require_replies(stage_entries)
+                inc_relay_entries = [
+                    e for e in stage_entries if e.get("role") == "incumbent" and usable(e)
+                ]
+                if inc_relay_entries:
+                    self._prefetch_round_v2_metadata(
+                        run_id, generation, [], inc_relay_entries, incumbent_harness=incumbent,
+                    )
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
@@ -8479,6 +8957,9 @@ class Evolution:
             save_predictions(pred_path, bench, evaluation)
             pred_digest = file_digest(pred_path)
             ft_step = str(getattr(getattr(bench, "frame", None), "step", "") or "").strip()
+            ft_model_telemetry = _extract_fast_track_model_telemetry(
+                report, model_context_active=(model_context is not None),
+            )
             entry.update({
                 "status": "finished",
                 "score": report["score"],
@@ -8492,6 +8973,7 @@ class Evolution:
                 "score_rejudged": "rejudged" in report,
                 "score_limits_match": True,
                 "seconds": report["seconds"],
+                **ft_model_telemetry,
                 **({"step": ft_step} if ft_step else {}),
                 "horizons": {
                     str(h): round(float(val), 4)
@@ -8676,7 +9158,7 @@ class Evolution:
         affected: list[TaskSpec] = []
         for task in self.tasks:
             surv = pre_filtered.get(task.id, [])
-            if 0 < len(surv) < required_replicates and not any(e.get("status") == "finished" for e in surv):
+            if _is_timeout_only_incumbent_arm(surv, required_replicates=required_replicates):
                 affected.append(task)
         if not affected:
             return entries

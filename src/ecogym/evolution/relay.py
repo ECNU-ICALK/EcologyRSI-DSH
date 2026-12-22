@@ -451,6 +451,21 @@ def _relay_beats_incumbent(
     return True
 
 
+def _entry_kept_start(entry: Mapping[str, Any]) -> bool:
+    """True when a clean finished episode scored on its start template (excluding timeouts/crashes)."""
+
+    if entry.get("status") != "finished":
+        return False
+    if entry.get("exit_code") not in (0, None) or bool(entry.get("tool_loop_aborted")):
+        return False
+    score_status = entry.get("score_status")
+    if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
+        return False
+    if "scored_start" in entry:
+        return bool(entry.get("scored_start"))
+    return bool(entry.get("kept_start"))
+
+
 def rank_stage_candidates(
     candidates: Sequence[Mapping[str, Any]],
     entries: Sequence[Mapping[str, Any]],
@@ -483,8 +498,7 @@ def rank_stage_candidates(
         elif entry.get("role") == "candidate" and entry.get("candidate"):
             cname = str(entry["candidate"])
             cand_scores.setdefault((cname, task_id), []).append(score)
-            is_ks = bool(entry.get("kept_start")) and entry.get("scored_start") is not False
-            cand_kept_start.setdefault((cname, task_id), []).append(is_ks)
+            cand_kept_start.setdefault((cname, task_id), []).append(_entry_kept_start(entry))
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
@@ -495,16 +509,20 @@ def rank_stage_candidates(
             for v in ((incumbent_prior_scores or {}).get(task_id) or ())
             if is_finite(v)
         ]
-        sd_samples = [*(contemporary or ()), *prior_vals]
-        if len(sd_samples) >= 2:
-            sd_mean = sum(sd_samples) / len(sd_samples)
-            sd_var = sum((x - sd_mean) ** 2 for x in sd_samples) / (len(sd_samples) - 1)
-            inc_sd_by_task[task_id] = math.sqrt(max(0.0, sd_var))
+        unified_pool: list[float] = []
         if contemporary:
-            pooled_inc = [*contemporary, *prior_vals] if prior_vals else contemporary
-            inc_mean_by_task[task_id] = (sum(pooled_inc) / len(pooled_inc), False)
+            unified_pool = [*contemporary, *prior_vals] if prior_vals else list(contemporary)
+            inc_mean_by_task[task_id] = (sum(unified_pool) / len(unified_pool), False)
         elif incumbent_baseline and is_finite(incumbent_baseline.get(task_id)):
-            inc_mean_by_task[task_id] = (float(incumbent_baseline[task_id]), True)
+            if prior_vals:
+                unified_pool = list(prior_vals)
+                inc_mean_by_task[task_id] = (sum(unified_pool) / len(unified_pool), True)
+            else:
+                inc_mean_by_task[task_id] = (float(incumbent_baseline[task_id]), True)
+        if len(unified_pool) >= 2:
+            sd_mean = sum(unified_pool) / len(unified_pool)
+            sd_var = sum((x - sd_mean) ** 2 for x in unified_pool) / (len(unified_pool) - 1)
+            inc_sd_by_task[task_id] = math.sqrt(max(0.0, sd_var))
 
     ranked: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -822,7 +840,36 @@ def pick_stage_elites(
     if len(chosen) >= limit:
         return chosen
     top = ranked[0] if (ranked and not chosen) else None
-    for item in fallback_elites:
+    ordered_fallbacks: Sequence[Mapping[str, Any]] = fallback_elites
+    if chosen and len(fallback_elites) > 1:
+        def _fallback_sort_key(indexed: tuple[int, Mapping[str, Any]]) -> tuple[int, float, int]:
+            idx, item = indexed
+            dig = str(item.get("digest") or "")
+            key = str(item.get("behavior") or dig)
+            prior_role = str(item.get("role") or "")
+            is_prior_non_inc = bool(
+                item.get("stepping_stone")
+                or prior_role in ("elite", "stage_winner", "stepping_stone")
+                or (item.get("advanced") and item.get("name"))
+            )
+            own_row = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+            own_delta = (
+                0.0
+                if (prior_role == "incumbent" and item.get("mean_delta") is None and item.get("delta") is None)
+                else item.get("mean_delta", item.get("delta"))
+            )
+            eff_delta = finite_float(own_row.get("mean_delta")) if own_row is not None else finite_float(own_delta)
+            is_inc = prior_role == "incumbent" or (not is_prior_non_inc and not prior_role)
+            if not is_inc and eff_delta is not None and eff_delta > 0.0:
+                return (2, eff_delta, -idx)
+            if is_inc:
+                return (1, eff_delta if eff_delta is not None else 0.0, -idx)
+            return (0, eff_delta if eff_delta is not None else -math.inf, -idx)
+
+        ordered_fallbacks = [
+            item for _, item in sorted(enumerate(fallback_elites), key=_fallback_sort_key, reverse=True)
+        ]
+    for item in ordered_fallbacks:
         dig = str(item.get("digest") or "")
         if not dig:
             continue
@@ -1017,8 +1064,7 @@ def select_finalists(
             ep_tid = str(ep.get("task") or "")
             if ep_tid and ep_cand is not None:
                 ep_key = str(ep_cand.get("behavior") or ep_cand["digest"])
-                is_ks = bool(ep.get("kept_start")) and ep.get("scored_start") is not False
-                stage_ep_kept_start.setdefault((ep_key, ep_tid), []).append(is_ks)
+                stage_ep_kept_start.setdefault((ep_key, ep_tid), []).append(_entry_kept_start(ep))
         for row in stage_rec.get("ranking") or []:
             cand = by_name.get(str(row.get("name") or ""))
             if not cand or not cand.get("digest"):
@@ -1926,6 +1972,27 @@ def render_relay_brief(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def is_locally_degraded_smoke(
+    mean_delta: float | None,
+    improved_tasks: int,
+    total_tasks: int,
+) -> bool:
+    """Canonical predicate for locally degraded visible ``calibration_uq`` smoke scores.
+
+    Requires at least 2 paired tasks and a finite ``mean_delta``. Returns ``True`` when either zero
+    tasks improved with ``mean_delta < -0.001`` or ``mean_delta <= -0.005`` with at most half the
+    paired tasks improving (``improved_tasks <= total_tasks // 2``).
+    """
+
+    if int(total_tasks) < 2:
+        return False
+    delta = finite_float(mean_delta)
+    if delta is None:
+        return False
+    better = int(improved_tasks)
+    return (better == 0 and delta < -0.001) or (delta <= -0.005 and better <= int(total_tasks) // 2)
+
+
 def _local_smoke_stats(smoke: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Summarize strictly visible local-check (``calibration_uq``) paired deltas against the incumbent."""
 
@@ -1951,7 +2018,7 @@ def _local_smoke_stats(smoke: Mapping[str, Any] | None) -> dict[str, Any] | None
     better = sum(1 for d in deltas if d > 1e-9)
     hl_delta = _hodges_lehmann(deltas)
     min_delta = min(deltas)
-    degraded = (better == 0 and mean_delta < -0.001) or (mean_delta <= -0.005 and better <= paired // 2)
+    degraded = is_locally_degraded_smoke(mean_delta, better, paired)
     tail_loss = max(0.0, -min_delta - TAIL_TOLERANCE)
     # Soften single-task tail penalty on short noisy calibration_uq so one -0.004 local dip does not invert a
     # broad +0.003 (6/8) gain below an unscreened smoke=None candidate.
@@ -2089,6 +2156,7 @@ __all__ = [
     "effective_relay_finalists",
     "effective_relay_stages",
     "effective_stage_minutes",
+    "is_locally_degraded_smoke",
     "pick_stage_elites",
     "pick_stage_leader",
     "rank_stage_candidates",
