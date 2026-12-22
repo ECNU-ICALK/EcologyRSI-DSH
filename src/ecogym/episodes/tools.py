@@ -1595,6 +1595,8 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
         "model_tool_error_count",
         "model_tool_errors",
         "last_model_tool_error",
+        "model_tool_device_used",
+        "model_tool_devices_used",
         "median_ms_per_origin",
         "stage_steps",
         "target_count",
@@ -2916,6 +2918,7 @@ class EpisodeTools:
         self._unique_eval_scores: list[tuple[str, float]] = []
         self._unique_eval_deltas: list[tuple[str, float]] = []
         self._best_passing_eval: dict[str, Any] | None = None
+        self._model_tool_devices_used: set[str] = set()
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
         self._start_pre_failures = 0
@@ -2986,6 +2989,51 @@ class EpisodeTools:
             self._counter += 1
             return self._counter
 
+    def _record_report_devices(self, report: Mapping[str, Any] | None) -> None:
+        if not isinstance(report, Mapping):
+            return
+        found: list[str] = []
+        raw_list = report.get("model_tool_devices_used")
+        if isinstance(raw_list, (list, tuple, set)):
+            for item in raw_list:
+                txt = str(item or "").strip().lower()
+                if txt.startswith("cuda") or txt == "gpu":
+                    found.append("cuda")
+                elif txt.startswith("mps"):
+                    found.append("mps")
+                elif txt == "cpu":
+                    found.append("cpu")
+        raw_single = report.get("model_tool_device_used")
+        if raw_single:
+            txt = str(raw_single).strip().lower()
+            if txt.startswith("cuda") or txt == "gpu":
+                found.append("cuda")
+            elif txt.startswith("mps"):
+                found.append("mps")
+            elif txt == "cpu":
+                found.append("cpu")
+        if found:
+            with self._lock:
+                self._model_tool_devices_used.update(found)
+
+    def model_tool_devices_used(self) -> list[str]:
+        """Sorted unique normalized compute devices observed across local model-tool checks."""
+
+        with self._lock:
+            return sorted(self._model_tool_devices_used)
+
+    def model_tool_device_used(self) -> str | None:
+        """Primary compute device observed across local model-tool checks (preferring CUDA/MPS)."""
+
+        devs = self.model_tool_devices_used()
+        if not devs:
+            return None
+        if "cuda" in devs:
+            return "cuda"
+        if "mps" in devs:
+            return "mps"
+        return devs[0]
+
     def _judge_stage(self, program: Path, digest: str | None, stage: str, *,
                      cancel: threading.Event | None = None,
                      check_open: bool = True,
@@ -2994,6 +3042,7 @@ class EpisodeTools:
             with self._lock:
                 cached = self._local_cache.get((digest, stage))
             if cached is not None:
+                self._record_report_devices(cached[0])
                 return cached[0], cached[1], True
         with self._slots:
             if check_open:
@@ -3002,6 +3051,7 @@ class EpisodeTools:
                 with self._lock:
                     cached = self._local_cache.get((digest, stage))
                 if cached is not None:
+                    self._record_report_devices(cached[0])
                     return cached[0], cached[1], True
             stop_event = (self.closing if check_open else None) if cancel is None else cancel
             judge_extra: dict[str, Any] = (
@@ -3030,6 +3080,7 @@ class EpisodeTools:
                 report, evaluation, inline_runs = raw
             else:
                 report, evaluation = raw
+            self._record_report_devices(report)
             if self._reuse_local and digest and _healthy(report):
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
@@ -4150,7 +4201,10 @@ class EpisodeTools:
                 if self._best_passing_eval is None:
                     self._best_passing_eval = cand
                 else:
-                    picked = self._select_best_passing([self._best_passing_eval, cand])
+                    picked = self._select_best_passing(
+                        [self._best_passing_eval, cand],
+                        prefer_last_single_window=False,
+                    )
                     if picked is cand:
                         self._best_passing_eval = cand
             unique_evals = len(self._unique_eval_digests)
@@ -4408,10 +4462,15 @@ class EpisodeTools:
         cand_tied = [(item, s) for item, s in scored if best_cand - s[1] <= SUBMISSION_TIE_TOL + SCORE_TOLERANCE]
         return max(cand_tied, key=lambda pair: (pair[1][2], pair[1][1], pair[1][3]))[0]
 
-    def _select_best_passing(self, passing: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    def _select_best_passing(
+        self,
+        passing: Sequence[dict[str, Any]],
+        *,
+        prefer_last_single_window: bool = True,
+    ) -> dict[str, Any] | None:
         if not passing:
             return None
-        if self.selection_policy == SINGLE_WINDOW_SELECTION:
+        if prefer_last_single_window and self.selection_policy == SINGLE_WINDOW_SELECTION:
             return passing[-1]
         if len(passing) == 1 or not self.require_probes:
             return self._pick_by_score(passing)

@@ -890,6 +890,7 @@ class TestV24Task3ModeBAcquiredModelsDiscoveryAndCompanionWarning(unittest.TestC
             ch_dir = acq_root / "amazon__chronos-2"
             ch_dir.mkdir(parents=True)
             (ch_dir / "config.json").write_text("{}", encoding="utf-8")
+            (ch_dir / "model.safetensors").write_bytes(b"chronos-weights")
             tx_dir = acq_root / "NX-AI__TiRex-2"
             tx_dir.mkdir(parents=True)
             (tx_dir / "model.ckpt").write_bytes(b"ckpt")

@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -36,36 +37,34 @@ _CHECK_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 
 _MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
     ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
-    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
-})
-_MODEL_CONFIG_NAMES: frozenset[str] = frozenset({
-    "config.json", "model_config.json", "generation_config.json",
-    "preprocessor_config.json", "model.safetensors.index.json",
-    "pytorch_model.bin.index.json",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz", ".joblib", ".pkl",
 })
 
 
 def _dir_has_model_files(path: Path) -> bool:
-    """Return True when ``path`` is a non-symlink directory containing at least one non-empty model weight/config."""
+    """Return True when ``path`` is a non-symlink directory containing at least one regular non-empty weight file."""
 
     if not path.is_dir() or path.is_symlink():
         return False
     try:
-        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        root_resolved = path.resolve()
+        for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
             base = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()
+            ]
             for fname in filenames:
                 if fname.startswith("."):
                     continue
-                low = fname.lower()
-                if low in _MODEL_CONFIG_NAMES or Path(low).suffix in _MODEL_WEIGHT_EXTS:
-                    fpath = base / fname
-                    try:
-                        st = fpath.lstat()
-                    except OSError:
-                        continue
-                    if st.st_size > 0:
-                        return True
+                if Path(fname.lower()).suffix not in _MODEL_WEIGHT_EXTS:
+                    continue
+                fpath = base / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    return True
     except OSError:
         return False
     return False
@@ -702,7 +701,7 @@ def setup_model_runtime(
 
 
 _PROBE_SNIPPET = r"""
-import importlib.util, json, os, platform, sys
+import importlib.util, json, os, platform, stat, sys
 from pathlib import Path
 
 mods = [
@@ -764,31 +763,30 @@ else:
 
 _WEIGHT_EXTS = {
     ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
-    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
-}
-_CONFIG_NAMES = {
-    "config.json", "model_config.json", "generation_config.json",
-    "preprocessor_config.json", "model.safetensors.index.json",
-    "pytorch_model.bin.index.json",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz", ".joblib", ".pkl",
 }
 
 def _has_model_files(path: Path) -> bool:
     if not path.is_dir() or path.is_symlink():
         return False
     try:
-        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        root_resolved = path.resolve()
+        for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
             base = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()
+            ]
             for fname in filenames:
                 if fname.startswith("."):
                     continue
-                low = fname.lower()
-                if low in _CONFIG_NAMES or Path(low).suffix in _WEIGHT_EXTS:
-                    try:
-                        if (base / fname).lstat().st_size > 0:
-                            return True
-                    except OSError:
-                        continue
+                if Path(fname.lower()).suffix not in _WEIGHT_EXTS:
+                    continue
+                try:
+                    st = (base / fname).lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        return True
+                except OSError:
+                    continue
     except OSError:
         return False
     return False

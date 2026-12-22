@@ -47,7 +47,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -339,6 +339,62 @@ def _episode_prompt(
                 "（或带 `future` 的 `fit_sequence` / `fit_tabular`）从零因果现训自研架构并与轻量模型融合验证。"
             )
     return text
+
+
+def _normalize_model_device(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("cuda") or txt == "gpu":
+        return "cuda"
+    if txt.startswith("mps"):
+        return "mps"
+    if txt == "cpu":
+        return "cpu"
+    return ""
+
+
+def _collect_episode_model_devices(
+    *,
+    report: Mapping[str, Any] | None = None,
+    tools: Any | None = None,
+) -> tuple[str | None, list[str]]:
+    devs: set[str] = set()
+
+    def _add_from_mapping(obj: Mapping[str, Any] | None) -> None:
+        if not isinstance(obj, Mapping):
+            return
+        raw_list = obj.get("model_tool_devices_used")
+        if isinstance(raw_list, (list, tuple, set)):
+            for item in raw_list:
+                norm = _normalize_model_device(item)
+                if norm:
+                    devs.add(norm)
+        raw_single = obj.get("model_tool_device_used")
+        norm_single = _normalize_model_device(raw_single)
+        if norm_single:
+            devs.add(norm_single)
+
+    _add_from_mapping(report)
+    if tools is not None:
+        devs_fn = getattr(tools, "model_tool_devices_used", None)
+        if callable(devs_fn):
+            for item in devs_fn() or ():
+                norm = _normalize_model_device(item)
+                if norm:
+                    devs.add(norm)
+        else:
+            dev_fn = getattr(tools, "model_tool_device_used", None)
+            if callable(dev_fn):
+                norm = _normalize_model_device(dev_fn())
+                if norm:
+                    devs.add(norm)
+    sorted_devs = sorted(devs)
+    if not sorted_devs:
+        return None, []
+    if "cuda" in sorted_devs:
+        return "cuda", sorted_devs
+    if "mps" in sorted_devs:
+        return "mps", sorted_devs
+    return sorted_devs[0], sorted_devs
 
 
 def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, Any]:
@@ -1204,6 +1260,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
             }
             if status == "infra_failed":
+                infra_dev, infra_devs = _collect_episode_model_devices(tools=tools)
+                infra_stats = {
+                    **stats_payload,
+                    "model_tool_device_used": infra_dev,
+                    "model_tool_devices_used": infra_devs,
+                }
                 # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
                 finished = {
                     **session.to_dict(), **gw_telem, "status": status, "local_evaluations": tools.evaluations,
@@ -1211,7 +1273,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "score": None, "local_check": LOCAL_STAGE,
                     "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
                     "provider_starved": provider_starved_flag,
-                    "stats": dict(stats_payload),
+                    "model_tool_device_used": infra_dev,
+                    "model_tool_devices_used": infra_devs,
+                    "stats": infra_stats,
                 }
                 if stalled_note is not None:
                     finished["stalled"] = stalled_note
@@ -1239,7 +1303,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     if not prefer_ws:
                         select_fn = getattr(tools, "_select_best_passing", None)
                         if callable(select_fn):
-                            prefer_ws = select_fn([final, ws_cand]) is ws_cand
+                            try:
+                                prefer_ws = (
+                                    select_fn([final, ws_cand], prefer_last_single_window=False) is ws_cand
+                                )
+                            except TypeError:
+                                prefer_ws = select_fn([final, ws_cand]) is ws_cand
                         else:
                             prefer_ws = tools._rank_key(ws_cand) > tools._rank_key(final)
                     if prefer_ws:
@@ -1270,7 +1339,13 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "model_tool_error_count",
                     "model_tool_errors",
                     "last_model_tool_error",
+                    "model_tool_device_used",
+                    "model_tool_devices_used",
                 ):
+                    if extra_key in report:
+                        scored[extra_key] = report[extra_key]
+            elif report.get("model_tool_device_used") or report.get("model_tool_devices_used"):
+                for extra_key in ("model_tool_device_used", "model_tool_devices_used"):
                     if extra_key in report:
                         scored[extra_key] = report[extra_key]
             if "rejudged" in report:  # the first judging ended as the machine's load can make it end (``judge_steady``)
@@ -1282,6 +1357,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                            "start": bool(final.get("start")) if final else False, "predictions": PREDICTIONS,
                            "predictions_digest": file_digest(stored)})
             events("episode_scored", scored)
+            ep_dev_used, ep_devs_used = _collect_episode_model_devices(report=report, tools=tools)
+            stats_payload["model_tool_device_used"] = ep_dev_used
+            stats_payload["model_tool_devices_used"] = ep_devs_used
             finished = {
                 **session.to_dict(), **gw_telem, "status": session.status, "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
@@ -1289,6 +1367,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "kept_start": bool(tools.kept_start is not None and scored.get("start")),
                 "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
                 "provider_starved": provider_starved_flag,
+                "model_tool_device_used": ep_dev_used,
+                "model_tool_devices_used": ep_devs_used,
                 "stats": dict(stats_payload),
             }
             events("episode_finished", finished)

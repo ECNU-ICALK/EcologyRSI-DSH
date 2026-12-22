@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -716,6 +716,28 @@ def _rows(values: np.ndarray) -> list[list[float | None]]:
     return [[float(item) if np.isfinite(item) else None for item in row] for row in values]
 
 
+def _normalize_model_device(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("cuda") or txt == "gpu":
+        return "cuda"
+    if txt.startswith("mps"):
+        return "mps"
+    if txt == "cpu":
+        return "cpu"
+    return ""
+
+
+def _primary_model_device(devices: Iterable[Any]) -> str | None:
+    uniq = sorted({d for d in (_normalize_model_device(x) for x in devices) if d})
+    if not uniq:
+        return None
+    if "cuda" in uniq:
+        return "cuda"
+    if "mps" in uniq:
+        return "mps"
+    return uniq[0]
+
+
 @dataclass(slots=True)
 class Run:
     predicted: np.ndarray  # (targets, horizons, origins)
@@ -732,6 +754,8 @@ class Run:
     model_tool_error_count: int = 0
     model_tool_errors: list[str] = field(default_factory=list)
     last_model_tool_error: str | None = None
+    model_tool_device_used: str | None = None
+    model_tool_devices_used: list[str] = field(default_factory=list)
     median_ms_per_origin: float = 0.0
     stage_steps: int = 0
     tabular_calls: int = 0
@@ -1161,6 +1185,7 @@ class _JudgeSession:
         self.model_tool_error_count = 0
         self.model_tool_errors: list[str] = []
         self.last_model_tool_error: str | None = None
+        self.model_tool_devices_used: set[str] = set()
         self.tool_extension_used = 0.0
         self.max_tool_extension = (
             max(limits.total_seconds, self.warmup_call_limit * 2.0)
@@ -1366,6 +1391,14 @@ def _await_predictor_reply(
                 session.model_cache_hits += 1
             elif hit is False:
                 session.model_cache_misses += 1
+            raw_dev = response.get("device_used") or response.get("device")
+            if not raw_dev and isinstance(response.get("result"), dict):
+                raw_dev = response["result"].get("device_used") or response["result"].get("device")
+            dev_norm = _normalize_model_device(raw_dev)
+            if dev_norm:
+                devs_set = getattr(session, "model_tool_devices_used", None)
+                if isinstance(devs_set, set):
+                    devs_set.add(dev_norm)
         if session.collect_stage_telemetry and position is not None and position >= 0:
             if req_method in ("predict_tabular", "predict_tabular_batch"):
                 session.tabular_calls += 1
@@ -2232,6 +2265,7 @@ def _run_in(
     main_model_tool_error_count: int | None = None
     main_model_tool_errors: list[str] | None = None
     main_last_model_tool_error: str | None = None
+    main_model_tool_devices_used: list[str] | None = None
     inline_probe_preds: list[np.ndarray] | None = None
     inline_probe_status = "ok"
     inline_probe_errors: list[str] = []
@@ -2243,6 +2277,7 @@ def _run_in(
     probe_model_tool_error_count: int | None = None
     probe_model_tool_errors: list[str] | None = None
     probe_last_model_tool_error: str | None = None
+    probe_model_tool_devices_used: list[str] | None = None
     user_probes_completed_cleanly = False
     future_sensitivity: dict[str, Any] | None = None
 
@@ -2324,6 +2359,7 @@ def _run_in(
             main_model_tool_error_count = session.model_tool_error_count
             main_model_tool_errors = list(session.model_tool_errors)
             main_last_model_tool_error = session.last_model_tool_error
+            main_model_tool_devices_used = sorted(session.model_tool_devices_used)
             session.model_tool_errors.clear()
             session.last_model_tool_error = None
 
@@ -2352,19 +2388,25 @@ def _run_in(
                     probe_misses_before = session.model_cache_misses
                     probe_err_count_before = session.model_tool_error_count
                     probe_errs_len_before = len(session.model_tool_errors)
-                    inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
-                        session,
-                        stream,
-                        user_scenarios,
-                        targets=targets,
-                        horizons=horizons,
-                        limits=limits,
-                        step=step,
-                        has_step=has_step,
-                        base_predicted=base_pred_map,
-                        need_initial_reset=True,
-                        release_snapshot_on_last=not run_joint_future,
-                    )
+                    saved_main_devs = set(session.model_tool_devices_used)
+                    session.model_tool_devices_used = set()
+                    try:
+                        inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
+                            session,
+                            stream,
+                            user_scenarios,
+                            targets=targets,
+                            horizons=horizons,
+                            limits=limits,
+                            step=step,
+                            has_step=has_step,
+                            base_predicted=base_pred_map,
+                            need_initial_reset=True,
+                            release_snapshot_on_last=not run_joint_future,
+                        )
+                    finally:
+                        probe_model_tool_devices_used = sorted(session.model_tool_devices_used)
+                        session.model_tool_devices_used = saved_main_devs | session.model_tool_devices_used
                     probe_total_seconds = max(
                         0.0, (time.monotonic() - probe_t0) - (session.slot_wait_seconds - probe_slot_wait_before)
                     )
@@ -2452,6 +2494,12 @@ def _run_in(
         if main_model_tool_error_count is not None
         else session.last_model_tool_error
     )
+    model_tool_devices_used = (
+        list(main_model_tool_devices_used)
+        if main_model_tool_devices_used is not None
+        else sorted(session.model_tool_devices_used)
+    )
+    model_tool_device_used = _primary_model_device(model_tool_devices_used)
 
     built_probe_runs: list[Run] | None = None
     if probe_scenarios is not None:
@@ -2472,6 +2520,8 @@ def _run_in(
                     model_tool_error_count=model_tool_error_count,
                     model_tool_errors=list(model_tool_errors),
                     last_model_tool_error=last_model_tool_error,
+                    model_tool_device_used=model_tool_device_used,
+                    model_tool_devices_used=list(model_tool_devices_used),
                 )
                 for scen in user_scenarios
             ]
@@ -2496,6 +2546,12 @@ def _run_in(
                 if probe_model_tool_error_count is not None
                 else last_model_tool_error
             )
+            p_devs = (
+                list(probe_model_tool_devices_used)
+                if probe_model_tool_devices_used is not None
+                else list(model_tool_devices_used)
+            )
+            p_dev = _primary_model_device(p_devs)
             built_probe_runs = [
                 Run(
                     pred_arr,
@@ -2512,6 +2568,8 @@ def _run_in(
                     model_tool_error_count=p_err_cnt,
                     model_tool_errors=list(p_errs),
                     last_model_tool_error=p_last_err,
+                    model_tool_device_used=p_dev,
+                    model_tool_devices_used=list(p_devs),
                 )
                 for pred_arr in inline_probe_preds
             ]
@@ -2532,6 +2590,8 @@ def _run_in(
         model_tool_error_count=model_tool_error_count,
         model_tool_errors=model_tool_errors,
         last_model_tool_error=last_model_tool_error,
+        model_tool_device_used=model_tool_device_used,
+        model_tool_devices_used=model_tool_devices_used,
         median_ms_per_origin=median_ms,
         stage_steps=stage_steps,
         tabular_calls=session.tabular_calls,
@@ -2681,6 +2741,8 @@ def _run_scenarios_in(
         session.close()
 
     total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
+    scen_devs = sorted(session.model_tool_devices_used)
+    scen_dev = _primary_model_device(scen_devs)
     return [
         Run(
             pred_arr,
@@ -2697,6 +2759,8 @@ def _run_scenarios_in(
             model_tool_error_count=session.model_tool_error_count,
             model_tool_errors=list(session.model_tool_errors),
             last_model_tool_error=session.last_model_tool_error,
+            model_tool_device_used=scen_dev,
+            model_tool_devices_used=list(scen_devs),
         )
         for pred_arr in predicted_list
     ]
@@ -2777,6 +2841,21 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         else max(0.0, (run.seconds - run.model_tool_seconds) if run is not None else 0.0),
         3,
     )
+    run_devs = sorted({
+        d
+        for d in (
+            _normalize_model_device(x)
+            for x in (run.model_tool_devices_used if run is not None else ())
+        )
+        if d
+    })
+    run_dev = (
+        _normalize_model_device(run.model_tool_device_used) or None
+        if (run is not None and run.model_tool_device_used)
+        else _primary_model_device(run_devs)
+    )
+    if run_dev and run_dev not in run_devs:
+        run_devs = sorted({*run_devs, run_dev})
     out: dict[str, Any] = {
         "stage": stage,
         "judge_protocol": resolved_protocol,
@@ -2794,6 +2873,8 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "model_cache_hits": int(run.model_cache_hits) if run is not None else 0,
         "model_cache_misses": int(run.model_cache_misses) if run is not None else 0,
         "model_tool_error_count": int(run.model_tool_error_count) if run is not None else 0,
+        "model_tool_device_used": run_dev,
+        "model_tool_devices_used": run_devs,
         "median_ms_per_origin": round(float(run.median_ms_per_origin), 3) if run is not None else 0.0,
         "stage_steps": int(run.stage_steps) if run is not None else 0,
         "tabular_calls": int(run.tabular_calls) if run is not None else 0,

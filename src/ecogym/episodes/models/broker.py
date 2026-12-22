@@ -203,6 +203,46 @@ def _cpu_model_slot(cancel: threading.Event | None = None):
     return _governor_slot("cpu_model_governor", _FALLBACK_CPU_MODEL_LOCK, cancel=cancel)
 
 
+def _normalize_device_label(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("cuda") or txt == "gpu":
+        return "cuda"
+    if txt.startswith("mps"):
+        return "mps"
+    if txt == "cpu":
+        return "cpu"
+    return ""
+
+
+def _extract_device_used(meta_obj: Mapping[str, Any] | None) -> str:
+    if not isinstance(meta_obj, Mapping):
+        return ""
+    metrics_obj = meta_obj.get("metrics")
+    candidates = [
+        meta_obj.get("device_used"),
+        meta_obj.get("device"),
+        metrics_obj.get("device_used") if isinstance(metrics_obj, Mapping) else None,
+        metrics_obj.get("device") if isinstance(metrics_obj, Mapping) else None,
+    ]
+    backend_str = str(meta_obj.get("backend") or "")
+    if ":" in backend_str:
+        candidates.append(backend_str.split(":")[-1])
+    for raw in candidates:
+        norm = _normalize_device_label(raw)
+        if norm:
+            return norm
+    return ""
+
+
+def _record_meta_device(meta_out: dict[str, Any] | None, device_used: str) -> None:
+    if meta_out is None:
+        return
+    norm = _normalize_device_label(device_used)
+    if norm:
+        meta_out["device"] = norm
+        meta_out["device_used"] = norm
+
+
 def _classify_worker_lane(op: str, meta: Mapping[str, Any]) -> str:
     """Route lightweight CPU models/artifacts away from the heavy GPU worker lane."""
 
@@ -1284,6 +1324,7 @@ class _ResidentWorker(_SubprocessWorkerMixin):
         self._can_recycle = can_recycle
         self._init_subprocess_state(stderr_maxlen=128)
         self._pending_recycle = False
+        self.resolved_device: str = ""
         self._worker_script = Path(__file__).resolve().with_name("worker_main.py")
 
     def _read_line_bounded(
@@ -1361,6 +1402,7 @@ class _ResidentWorker(_SubprocessWorkerMixin):
         if parsed.get("op") != "ready":
             self._kill_locked()
             raise RuntimeError(f"unexpected worker handshake: {parsed!r}")
+        self.resolved_device = _normalize_device_label(parsed.get("device"))
 
     def is_alive(self) -> bool:
         proc = self._proc
@@ -1661,8 +1703,22 @@ def _open_rpc_sender() -> Any:
     return send
 
 
+def _detect_device() -> str:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
 def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) -> int:
-    send({"op": "ready", "pid": os.getpid()})
+    device_used = _detect_device()
+    send({"op": "ready", "pid": os.getpid(), "device": device_used, "device_used": device_used})
     for line in sys.stdin:
         text = line.strip()
         if not text:
@@ -1683,7 +1739,12 @@ def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) ->
                 send({
                     "id": req_id,
                     "ok": True,
-                    "result": {"output_kind": "forecasts", "forecasts": _json_safe_forecasts(out)},
+                    "result": {
+                        "output_kind": "forecasts",
+                        "forecasts": _json_safe_forecasts(out),
+                        "device": device_used,
+                        "device_used": device_used,
+                    },
                 })
             else:
                 arr = np.asarray(out, dtype=np.float64)
@@ -1693,7 +1754,12 @@ def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) ->
                 send({
                     "id": req_id,
                     "ok": True,
-                    "result": {"output_kind": "array", "shape": list(arr.shape)},
+                    "result": {
+                        "output_kind": "array",
+                        "shape": list(arr.shape),
+                        "device": device_used,
+                        "device_used": device_used,
+                    },
                 })
         except Exception as exc:
             send({
@@ -2160,6 +2226,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
         self._work_dir.mkdir(parents=True, exist_ok=True)
         self._profile_path = self._base_dir / "infer.sb"
         self._init_subprocess_state(stderr_maxlen=64)
+        self.resolved_device: str = ""
         self._closed = False
 
     def _read_line_bounded(
@@ -2235,6 +2302,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
         if parsed.get("op") != "ready":
             self._kill_locked()
             raise RuntimeError(f"unexpected sandboxed inference handshake: {parsed!r}")
+        self.resolved_device = _normalize_device_label(parsed.get("device_used") or parsed.get("device"))
 
     def predict(
         self,
@@ -2342,6 +2410,7 @@ class ModelBroker:
 
         self._warmup_lock = threading.Lock()
         self._stage_warmup_lru: collections.OrderedDict[tuple[str, str], np.ndarray] = collections.OrderedDict()
+        self._stage_warmup_device: dict[tuple[str, str], str] = {}
         # lru_key -> (expires_at, error_msg, failed_timeout, model_id, stage, stage_key, is_timeout)
         self._warmup_failures: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._warmup_inflight_lock = threading.Lock()
@@ -2594,11 +2663,23 @@ class ModelBroker:
                         f"model worker op {op!r} timed out waiting for {eff_lane} compute slot lock "
                         f"after {eff_timeout:.1f}s"
                     )
-                result = self._get_worker(lane=eff_lane).call(
+                worker = self._get_worker(lane=eff_lane)
+                result = worker.call(
                     payload,
                     timeout=rem,
                     cancel=cancel,
                 )
+                if isinstance(result, dict) and not _extract_device_used(result):
+                    fallback_dev = (
+                        "cpu"
+                        if eff_lane == "cpu"
+                        else (
+                            _normalize_device_label(getattr(worker, "resolved_device", ""))
+                            or _normalize_device_label(payload.get("device"))
+                        )
+                    )
+                    if fallback_dev:
+                        result = {**result, "device": fallback_dev, "device_used": fallback_dev}
 
             out_arrays: dict[str, np.ndarray] = {}
             if expect_out_arrays and resp_path.is_file():
@@ -2883,6 +2964,7 @@ class ModelBroker:
             self._cleanup_custom_handle_records(all_custom)
         with self._warmup_lock:
             self._stage_warmup_lru.clear()
+            self._stage_warmup_device.clear()
             self._warmup_failures.clear()
         with self._artifact_pred_lock:
             self._artifact_pred_lru.clear()
@@ -2923,6 +3005,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[dict[str, list[float]], bool]:
         eff_cache = cache if cache is not None else self.cache
         eff_device = str(device or self.device).strip().lower()
@@ -2966,10 +3049,12 @@ class ModelBroker:
         cache_key = eff_cache.make_key("infer", key_meta, in_arrays)
         cached = eff_cache.get("infer", cache_key)
         if cached is not None:
-            arrays, _meta = cached
+            arrays, c_meta = cached
+            c_dev = _extract_device_used(c_meta) or _normalize_device_label(eff_device)
+            _record_meta_device(meta_out, c_dev)
             return _forecasts_matrix_to_dict(arrays["forecasts"], spec), True
 
-        _res, out_arrays = self._worker_call_with_arrays(
+        res, out_arrays = self._worker_call_with_arrays(
             "forecast_tsfm",
             {"model_id": model_id, "spec": dict(spec), "params": eff_params},
             in_arrays,
@@ -2979,7 +3064,14 @@ class ModelBroker:
             cancel=cancel,
         )
         fc_mat = out_arrays["forecasts"]
-        eff_cache.put("infer", cache_key, {"forecasts": fc_mat}, meta=key_meta)
+        dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+        _record_meta_device(meta_out, dev_used)
+        eff_cache.put(
+            "infer",
+            cache_key,
+            {"forecasts": fc_mat},
+            meta={**key_meta, **({"device_used": dev_used} if dev_used else {})},
+        )
         return _forecasts_matrix_to_dict(fc_mat, spec), False
 
     def clear_warmup_failures(self, *, model_id: str | None = None, stage: str | None = None) -> int:
@@ -3254,21 +3346,39 @@ class ModelBroker:
         with self._warmup_lock:
             if lru_key in self._stage_warmup_lru:
                 self._stage_warmup_lru.move_to_end(lru_key)
-                return {"forecasts": self._stage_warmup_lru[lru_key], "cache_hit": True, "stage_key": stage_key}
+                c_dev = self._stage_warmup_device.get(lru_key) or _normalize_device_label(eff_device)
+                return {
+                    "forecasts": self._stage_warmup_lru[lru_key],
+                    "cache_hit": True,
+                    "stage_key": stage_key,
+                    **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
+                }
             _check_warmup_circuit_locked()
 
         with self._warmup_key_lock(lru_key, cancel=cancel, deadline=warmup_deadline):
             with self._warmup_lock:
                 if lru_key in self._stage_warmup_lru:
                     self._stage_warmup_lru.move_to_end(lru_key)
-                    return {"forecasts": self._stage_warmup_lru[lru_key], "cache_hit": True, "stage_key": stage_key}
+                    c_dev = self._stage_warmup_device.get(lru_key) or _normalize_device_label(eff_device)
+                    return {
+                        "forecasts": self._stage_warmup_lru[lru_key],
+                        "cache_hit": True,
+                        "stage_key": stage_key,
+                        **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
+                    }
                 _check_warmup_circuit_locked()
 
             cached = eff_cache.get("infer", stage_key)
             if cached is not None:
                 dense = cached[0]["forecasts"]
-                self._remember_stage_warmup(lru_key, dense)
-                return {"forecasts": dense, "cache_hit": True, "stage_key": stage_key}
+                c_dev = _extract_device_used(cached[1]) or _normalize_device_label(eff_device)
+                self._remember_stage_warmup(lru_key, dense, device_used=c_dev)
+                return {
+                    "forecasts": dense,
+                    "cache_hit": True,
+                    "stage_key": stage_key,
+                    **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
+                }
 
             windows = _build_dense_causal_windows(fit_aligned, stage_aligned, int(context_length))
             in_arrays = self._build_tsfm_warmup_arrays(
@@ -3325,11 +3435,27 @@ class ModelBroker:
                         )
                 raise
             dense = out_arrays["forecasts"]
-            eff_cache.put("infer", stage_key, {"forecasts": dense}, meta={**key_meta, "guard": res.get("guard")})
+            dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+            eff_cache.put(
+                "infer",
+                stage_key,
+                {"forecasts": dense},
+                meta={
+                    **key_meta,
+                    "guard": res.get("guard"),
+                    **({"device_used": dev_used} if dev_used else {}),
+                },
+            )
             with self._warmup_lock:
                 self._warmup_failures.pop(lru_key, None)
-            self._remember_stage_warmup(lru_key, dense)
-            return {"forecasts": dense, "cache_hit": False, "stage_key": stage_key, "guard": res.get("guard")}
+            self._remember_stage_warmup(lru_key, dense, device_used=dev_used)
+            return {
+                "forecasts": dense,
+                "cache_hit": False,
+                "stage_key": stage_key,
+                "guard": res.get("guard"),
+                **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+            }
 
     def warmup_probe_tsfm(
         self,
@@ -3411,21 +3537,26 @@ class ModelBroker:
         # Fast-path reuse: if an identical full dense stage warmup is ALREADY cached (e.g. unperturbed
         # univariate/past-only TSFM, or unperturbed base check), slice pos_arr directly with 0 GPU work!
         dense_lru_key = (str(eff_cache.root.resolve()), dense_key)
+        dense_dev = ""
         with self._warmup_lock:
             cached_dense = self._stage_warmup_lru.get(dense_lru_key)
             if cached_dense is not None:
                 self._stage_warmup_lru.move_to_end(dense_lru_key)
+                dense_dev = self._stage_warmup_device.get(dense_lru_key) or ""
         if cached_dense is None:
             disk_dense = eff_cache.get("infer", dense_key)
             if disk_dense is not None:
                 cached_dense = disk_dense[0]["forecasts"]
-                self._remember_stage_warmup(dense_lru_key, cached_dense)
+                dense_dev = _extract_device_used(disk_dense[1])
+                self._remember_stage_warmup(dense_lru_key, cached_dense, device_used=dense_dev)
         if cached_dense is not None:
+            eff_dense_dev = dense_dev or _normalize_device_label(eff_device)
             return {
                 "forecasts": np.ascontiguousarray(cached_dense[pos_arr]),
                 "positions": pos_arr,
                 "cache_hit": True,
                 "stage_key": dense_key,
+                **({"device": eff_dense_dev, "device_used": eff_dense_dev} if eff_dense_dev else {}),
             }
 
         probe_meta: dict[str, Any] = {**dense_meta, "op": "warmup_probe_tsfm", "probe_positions": pos_arr.tolist()}
@@ -3445,22 +3576,26 @@ class ModelBroker:
         with self._warmup_lock:
             if lru_key in self._stage_warmup_lru:
                 self._stage_warmup_lru.move_to_end(lru_key)
+                c_dev = self._stage_warmup_device.get(lru_key) or _normalize_device_label(eff_device)
                 return {
                     "forecasts": self._stage_warmup_lru[lru_key],
                     "positions": pos_arr,
                     "cache_hit": True,
                     "stage_key": probe_key,
+                    **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                 }
 
         with self._warmup_key_lock(lru_key, cancel=cancel, deadline=warmup_deadline):
             with self._warmup_lock:
                 if lru_key in self._stage_warmup_lru:
                     self._stage_warmup_lru.move_to_end(lru_key)
+                    c_dev = self._stage_warmup_device.get(lru_key) or _normalize_device_label(eff_device)
                     return {
                         "forecasts": self._stage_warmup_lru[lru_key],
                         "positions": pos_arr,
                         "cache_hit": True,
                         "stage_key": probe_key,
+                        **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                     }
 
             windows = _build_sparse_causal_windows(fit_aligned, stage_aligned, pos_arr, int(context_length))
@@ -3488,13 +3623,15 @@ class ModelBroker:
                 cancel=cancel,
             )
             sparse_fc = out_arrays["forecasts"]
-            self._remember_stage_warmup(lru_key, sparse_fc)
+            dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+            self._remember_stage_warmup(lru_key, sparse_fc, device_used=dev_used)
             return {
                 "forecasts": sparse_fc,
                 "positions": pos_arr,
                 "cache_hit": False,
                 "stage_key": probe_key,
                 "guard": res.get("guard"),
+                **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
             }
 
     @contextlib.contextmanager
@@ -3535,12 +3672,18 @@ class ModelBroker:
                 if entry[1] <= 0:
                     self._warmup_inflight.pop(lru_key, None)
 
-    def _remember_stage_warmup(self, key: tuple[str, str], dense: np.ndarray) -> None:
+    def _remember_stage_warmup(
+        self, key: tuple[str, str], dense: np.ndarray, *, device_used: str = ""
+    ) -> None:
+        norm_dev = _normalize_device_label(device_used)
         with self._warmup_lock:
             self._stage_warmup_lru[key] = dense
+            if norm_dev:
+                self._stage_warmup_device[key] = norm_dev
             self._stage_warmup_lru.move_to_end(key)
             while len(self._stage_warmup_lru) > _STAGE_LRU_MAX:
-                self._stage_warmup_lru.popitem(last=False)
+                evicted_key, _ = self._stage_warmup_lru.popitem(last=False)
+                self._stage_warmup_device.pop(evicted_key, None)
 
     def fit_tabular(
         self,
@@ -3556,6 +3699,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
         eff_cache = cache if cache is not None else self.cache
         eff_device = str(device or self.device).strip().lower()
@@ -3582,6 +3726,8 @@ class ModelBroker:
             cancel=cancel,
         )
         handle = str(res["handle"])
+        dev_used = _extract_device_used(res) or ("cpu" if tab_lane == "cpu" else _normalize_device_label(eff_device))
+        _record_meta_device(meta_out, dev_used)
         fit_fp = eff_cache.make_key(
             "infer",
             {
@@ -3593,7 +3739,16 @@ class ModelBroker:
             },
             {"X_train": x_arr, "y_train": y_arr},
         )
-        self._remember_handle(str(session_id), handle, {"kind": "tabular", "fp": fit_fp, "lane": tab_lane})
+        self._remember_handle(
+            str(session_id),
+            handle,
+            {
+                "kind": "tabular",
+                "fp": fit_fp,
+                "lane": tab_lane,
+                **({"device_used": dev_used} if dev_used else {}),
+            },
+        )
         return handle, False
 
     def predict_tabular(
@@ -3605,6 +3760,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, bool]:
         eff_cache = cache if cache is not None else self.cache
         rec = self._get_handle_record(str(session_id), str(handle), kind="tabular")
@@ -3626,8 +3782,10 @@ class ModelBroker:
             if cached is not None:
                 self._handle_pred_lru.move_to_end(mem_key)
         if cached is not None:
+            c_dev = _extract_device_used(cached[1]) or _normalize_device_label(rec.get("device_used"))
+            _record_meta_device(meta_out, c_dev)
             return cached[0]["predictions"].copy(), True
-        _res, out = self._worker_call_with_arrays(
+        res, out = self._worker_call_with_arrays(
             "predict_tabular",
             {"handle": str(handle), "session_id": str(session_id)},
             {"X_test": x_arr},
@@ -3637,8 +3795,13 @@ class ModelBroker:
             cancel=cancel,
         )
         pred = out["predictions"]
+        dev_used = _extract_device_used(res) or _normalize_device_label(rec.get("device_used"))
+        _record_meta_device(meta_out, dev_used)
         with self._handle_pred_lock:
-            self._handle_pred_lru[mem_key] = ({"predictions": np.array(pred, copy=True)}, {})
+            self._handle_pred_lru[mem_key] = (
+                {"predictions": np.array(pred, copy=True)},
+                {"device_used": dev_used} if dev_used else {},
+            )
             self._handle_pred_lru.move_to_end(mem_key)
             while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
                 self._handle_pred_lru.popitem(last=False)
@@ -3652,6 +3815,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[np.ndarray], bool]:
         if not requests:
             return [], True
@@ -3663,6 +3827,7 @@ class ModelBroker:
                 cache=cache,
                 timeout=timeout,
                 cancel=cancel,
+                meta_out=meta_out,
             )
             return [pred], hit
 
@@ -3674,8 +3839,9 @@ class ModelBroker:
         misses_by_lane: dict[str, list[tuple[str, str, np.ndarray, list[int]]]] = {}
         miss_index: dict[tuple[str, str], list[int]] = {}
         any_miss = False
+        batch_devs: set[str] = set()
 
-        prepared: list[tuple[int, str, str, str, np.ndarray]] = []
+        prepared: list[tuple[int, str, str, str, np.ndarray, str]] = []
         for idx, (handle, x_test) in enumerate(requests):
             h_str = str(handle)
             rec = self._get_handle_record(sid, h_str, kind="tabular")
@@ -3692,16 +3858,22 @@ class ModelBroker:
                 {"X_test": x_arr},
             )
             lane = str(rec.get("lane") or "cpu")
-            prepared.append((idx, h_str, lane, mem_key, x_arr))
+            rec_dev = _normalize_device_label(rec.get("device_used"))
+            prepared.append((idx, h_str, lane, mem_key, x_arr, rec_dev))
 
         with self._handle_pred_lock:
-            for idx, h_str, lane, mem_key, x_arr in prepared:
+            for idx, h_str, lane, mem_key, x_arr, rec_dev in prepared:
                 cached = self._handle_pred_lru.get(mem_key)
                 if cached is not None:
                     self._handle_pred_lru.move_to_end(mem_key)
                     results[idx] = cached[0]["predictions"].copy()
+                    c_dev = _extract_device_used(cached[1]) or rec_dev
+                    if c_dev:
+                        batch_devs.add(c_dev)
                 else:
                     any_miss = True
+                    if rec_dev:
+                        batch_devs.add(rec_dev)
                     dedup_key = (lane, mem_key)
                     existing_targets = miss_index.get(dedup_key)
                     if existing_targets is not None:
@@ -3712,12 +3884,18 @@ class ModelBroker:
                         misses_by_lane.setdefault(lane, []).append((mem_key, h_str, x_arr, targets))
 
         if not any_miss:
+            pri_dev = (
+                "cuda"
+                if "cuda" in batch_devs
+                else ("mps" if "mps" in batch_devs else (sorted(batch_devs)[0] if batch_devs else ""))
+            )
+            _record_meta_device(meta_out, pri_dev)
             return [r for r in results if r is not None], True
 
         for lane, lane_misses in misses_by_lane.items():
             in_arrays = {f"X_{j}": x_arr for j, (_, _, x_arr, _) in enumerate(lane_misses)}
             handles = [h_str for _, h_str, _, _ in lane_misses]
-            _res, out = self._worker_call_with_arrays(
+            res, out = self._worker_call_with_arrays(
                 "predict_tabular_batch",
                 {"handles": handles, "session_id": sid},
                 in_arrays,
@@ -3726,16 +3904,28 @@ class ModelBroker:
                 timeout=timeout,
                 cancel=cancel,
             )
+            lane_dev = _extract_device_used(res) or ("cpu" if lane == "cpu" else "")
+            if lane_dev:
+                batch_devs.add(lane_dev)
             with self._handle_pred_lock:
                 for j, (mem_key, _, _, targets) in enumerate(lane_misses):
                     pred = out[f"pred_{j}"]
-                    self._handle_pred_lru[mem_key] = ({"predictions": np.array(pred, copy=True)}, {})
+                    self._handle_pred_lru[mem_key] = (
+                        {"predictions": np.array(pred, copy=True)},
+                        {"device_used": lane_dev} if lane_dev else {},
+                    )
                     self._handle_pred_lru.move_to_end(mem_key)
                     for orig_idx in targets:
                         results[orig_idx] = np.array(pred, copy=True)
                 while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
                     self._handle_pred_lru.popitem(last=False)
 
+        pri_dev = (
+            "cuda"
+            if "cuda" in batch_devs
+            else ("mps" if "mps" in batch_devs else (sorted(batch_devs)[0] if batch_devs else ""))
+        )
+        _record_meta_device(meta_out, pri_dev)
         return [r for r in results if r is not None], False
 
     def fit_sequence(
@@ -3758,6 +3948,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
         eff_cache = cache if cache is not None else self.cache
         eff_device = str(device or self.device).strip().lower()
@@ -3796,6 +3987,8 @@ class ModelBroker:
             cancel=cancel,
         )
         handle = str(res["handle"])
+        dev_used = _extract_device_used(res) or ("cpu" if seq_lane == "cpu" else _normalize_device_label(eff_device))
+        _record_meta_device(meta_out, dev_used)
         fit_fp = eff_cache.make_key(
             "infer",
             {
@@ -3819,6 +4012,7 @@ class ModelBroker:
                 "targets": list(spec_dict.get("targets") or []),
                 "horizons": [int(h) for h in (spec_dict.get("horizons") or [])],
                 "future_columns": fut_cols,
+                **({"device_used": dev_used} if dev_used else {}),
             },
         )
         return handle, False
@@ -3837,6 +4031,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[dict[str, list[float]], bool]:
         eff_cache = cache if cache is not None else self.cache
         rec = self._get_handle_record(str(session_id), str(handle), kind="sequence")
@@ -3867,6 +4062,8 @@ class ModelBroker:
                 self._handle_pred_lru.move_to_end(mem_key)
         if cached is not None:
             c_arrays, c_meta = cached
+            c_dev = _extract_device_used(c_meta) or _normalize_device_label(rec.get("device_used"))
+            _record_meta_device(meta_out, c_dev)
             trained_targets = list(c_meta.get("targets") or rec.get("targets") or [])
             trained_horizons = [int(h) for h in (c_meta.get("horizons") or rec.get("horizons") or [])]
             eff_spec = spec or {"targets": trained_targets, "horizons": trained_horizons}
@@ -3893,13 +4090,19 @@ class ModelBroker:
             cancel=cancel,
         )
         fc_mat = out["forecasts"]
+        dev_used = _extract_device_used(res) or _normalize_device_label(rec.get("device_used"))
+        _record_meta_device(meta_out, dev_used)
         trained_targets = list(res.get("targets") or rec.get("targets") or [])
         trained_horizons = [int(h) for h in (res.get("horizons") or rec.get("horizons") or [])]
         eff_spec = spec or {"targets": trained_targets, "horizons": trained_horizons}
         with self._handle_pred_lock:
             self._handle_pred_lru[mem_key] = (
                 {"forecasts": np.array(fc_mat, copy=True)},
-                {"targets": trained_targets, "horizons": trained_horizons},
+                {
+                    "targets": trained_targets,
+                    "horizons": trained_horizons,
+                    **({"device_used": dev_used} if dev_used else {}),
+                },
             )
             self._handle_pred_lru.move_to_end(mem_key)
             while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
@@ -3929,6 +4132,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 180.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[str, bool]:
         """Train an agent-designed model strictly on causal ``history``/``future`` in a no-network sandbox."""
 
@@ -4112,6 +4316,7 @@ class ModelBroker:
                 },
                 in_arrays,
             )
+            fit_dev_used = _normalize_device_label(fit_meta.get("device_used")) or "cpu"
             self._remember_handle(
                 str(session_id),
                 handle,
@@ -4122,10 +4327,11 @@ class ModelBroker:
                     "handle_dir": str(handle_dir),
                     "ro_dir": str(ro_handle_dir),
                     "weights_file": wf,
-                    "device_used": str(fit_meta.get("device_used") or "cpu"),
+                    "device_used": fit_dev_used,
                     "allow_gpu": allow_gpu,
                 },
             )
+            _record_meta_device(meta_out, fit_dev_used)
             handle_dir = None  # ownership transferred to session handle table
             return handle, False
         finally:
@@ -4146,6 +4352,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[Any, bool]:
         """Run sandboxed no-network inference on a handle produced by ``fit_custom_model``."""
 
@@ -4159,6 +4366,7 @@ class ModelBroker:
             fit_fp = str(live_rec["fp"])
             weights_file = str(live_rec["weights_file"])
             allow_gpu = bool(live_rec.get("allow_gpu", False))
+            rec_dev_used = _normalize_device_label(live_rec.get("device_used"))
 
         hist_arr = _align_target_columns(np.asarray(history, dtype=np.float64), columns, spec or {})
         spec_dict = jsonable(dict(spec or {}))
@@ -4191,6 +4399,8 @@ class ModelBroker:
                 self._handle_pred_lru.move_to_end(mem_key)
         if cached is not None:
             c_arrays, c_meta = cached
+            c_dev = _extract_device_used(c_meta) or rec_dev_used
+            _record_meta_device(meta_out, c_dev)
             if c_meta.get("output_kind") == "forecasts":
                 return {k: list(v) for k, v in c_meta["forecasts"].items()}, True
             return c_arrays["predictions"].copy(), True
@@ -4219,6 +4429,13 @@ class ModelBroker:
         slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
         with self._borrow_sandbox_worker(worker_key, _make_custom_worker) as worker, slot_cm:
             res, out_arrays = worker.predict(in_arrays, spec=spec_dict, timeout=timeout, cancel=cancel)
+            dev_used = (
+                _extract_device_used(res)
+                or _normalize_device_label(getattr(worker, "resolved_device", ""))
+                or rec_dev_used
+                or ("cpu" if not allow_gpu else "")
+            )
+        _record_meta_device(meta_out, dev_used)
 
         if res.get("output_kind") == "forecasts":
             restored = {
@@ -4226,7 +4443,14 @@ class ModelBroker:
                 for k, vals in (res.get("forecasts") or {}).items()
             }
             with self._handle_pred_lock:
-                self._handle_pred_lru[mem_key] = ({}, {"output_kind": "forecasts", "forecasts": restored})
+                self._handle_pred_lru[mem_key] = (
+                    {},
+                    {
+                        "output_kind": "forecasts",
+                        "forecasts": restored,
+                        **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+                    },
+                )
                 self._handle_pred_lru.move_to_end(mem_key)
                 while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
                     self._handle_pred_lru.popitem(last=False)
@@ -4234,7 +4458,13 @@ class ModelBroker:
 
         pred = out_arrays["predictions"]
         with self._handle_pred_lock:
-            self._handle_pred_lru[mem_key] = ({"predictions": np.array(pred, copy=True)}, {"output_kind": "array"})
+            self._handle_pred_lru[mem_key] = (
+                {"predictions": np.array(pred, copy=True)},
+                {
+                    "output_kind": "array",
+                    **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+                },
+            )
             self._handle_pred_lru.move_to_end(mem_key)
             while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
                 self._handle_pred_lru.popitem(last=False)
@@ -4277,25 +4507,16 @@ class ModelBroker:
         eff_cache = cache if cache is not None else self.cache
         eff_artifacts = artifacts if artifacts is not None else self.artifacts
         eff_device = str(device or self.device).strip().lower()
-
-        def _extract_device_used(meta_obj: Mapping[str, Any]) -> str:
-            metrics_obj = meta_obj.get("metrics")
-            candidates = [
-                meta_obj.get("device_used"),
-                metrics_obj.get("device_used") if isinstance(metrics_obj, Mapping) else None,
-            ]
-            backend_str = str(meta_obj.get("backend") or "")
-            if ":" in backend_str:
-                candidates.append(backend_str.split(":")[-1])
-            for raw in candidates:
-                txt = str(raw or "").strip().lower()
-                if txt.startswith("cuda") or txt == "gpu":
-                    return "cuda"
-                if txt.startswith("mps"):
-                    return "mps"
-                if txt == "cpu":
-                    return "cpu"
-            return ""
+        raw_series_slices = (
+            eff_config.get("series_slices")
+            if "series_slices" in eff_config
+            else (
+                train_data.get("series_slices")
+                if isinstance(train_data, Mapping) and train_data.get("series_slices") is not None
+                else (feature_schema.get("series_slices") if isinstance(feature_schema, Mapping) else None)
+            )
+        )
+        json_series_slices = jsonable(raw_series_slices) if raw_series_slices else None
 
         in_arrays: dict[str, np.ndarray] = {}
         spec = train_data.get("spec")
@@ -4352,6 +4573,7 @@ class ModelBroker:
             "config": eff_config,
             "seed": int(seed),
             "spec": dict(spec) if isinstance(spec, Mapping) else None,
+            **({"series_slices": json_series_slices} if json_series_slices else {}),
         }
         train_cache_key = eff_cache.make_key("trained", train_cache_meta, in_arrays)
         cached_train = eff_cache.get("trained", train_cache_key)
@@ -4395,6 +4617,7 @@ class ModelBroker:
                     "config": eff_config,
                     "seed": int(seed),
                     "spec": dict(spec) if isinstance(spec, Mapping) else None,
+                    **({"series_slices": json_series_slices} if json_series_slices else {}),
                 },
                 in_arrays,
                 expect_out_arrays=False,
@@ -4505,6 +4728,7 @@ class ModelBroker:
         forbidden_tasks: Sequence[str] | None = None,
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[Any, bool]:
         eff_cache = cache if cache is not None else self.cache
         eff_artifacts = artifacts if artifacts is not None else self.artifacts
@@ -4820,6 +5044,12 @@ class ModelBroker:
                 self._artifact_pred_lru.move_to_end(mem_key)
         if cached is not None:
             c_arrays, c_meta = cached
+            c_dev = (
+                _extract_device_used(c_meta)
+                or _extract_device_used(manifest)
+                or _normalize_device_label(eff_device)
+            )
+            _record_meta_device(meta_out, c_dev)
             if c_meta.get("output_kind") == "forecasts":
                 if "forecasts_dict" in c_meta:
                     return {k: list(v) for k, v in c_meta["forecasts_dict"].items()}, True
@@ -4859,6 +5089,13 @@ class ModelBroker:
                     timeout=timeout,
                     cancel=cancel,
                 )
+                dev_used = (
+                    _extract_device_used(res)
+                    or _normalize_device_label(getattr(sb_worker, "resolved_device", ""))
+                    or _extract_device_used(manifest)
+                    or _normalize_device_label(eff_device)
+                )
+            _record_meta_device(meta_out, dev_used)
             if res.get("output_kind") == "forecasts":
                 restored = {
                     str(k): [float("nan") if v is None else float(v) for v in vals]
@@ -4867,7 +5104,11 @@ class ModelBroker:
                 with self._artifact_pred_lock:
                     self._artifact_pred_lru[mem_key] = (
                         {},
-                        {"output_kind": "forecasts", "forecasts_dict": restored},
+                        {
+                            "output_kind": "forecasts",
+                            "forecasts_dict": restored,
+                            **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+                        },
                     )
                     self._artifact_pred_lru.move_to_end(mem_key)
                     while len(self._artifact_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
@@ -4877,7 +5118,10 @@ class ModelBroker:
             with self._artifact_pred_lock:
                 self._artifact_pred_lru[mem_key] = (
                     {"predictions": np.array(pred, copy=True)},
-                    {"output_kind": "array"},
+                    {
+                        "output_kind": "array",
+                        **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+                    },
                 )
                 self._artifact_pred_lru.move_to_end(mem_key)
                 while len(self._artifact_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
@@ -4899,10 +5143,20 @@ class ModelBroker:
             timeout=timeout,
             cancel=cancel,
         )
+        dev_used = (
+            _extract_device_used(res)
+            or _extract_device_used(manifest)
+            or _normalize_device_label(eff_device)
+        )
+        _record_meta_device(meta_out, dev_used)
+        saved_res = dict(res)
+        if dev_used:
+            saved_res["device"] = dev_used
+            saved_res["device_used"] = dev_used
         with self._artifact_pred_lock:
             self._artifact_pred_lru[mem_key] = (
                 {k: np.array(v, copy=True) for k, v in out_arrays.items()},
-                dict(res),
+                saved_res,
             )
             self._artifact_pred_lru.move_to_end(mem_key)
             while len(self._artifact_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
@@ -5005,6 +5259,7 @@ class ModelBroker:
         timeout: float | None,
         cancel: threading.Event | None,
         check_allowed: Callable[[str, str | None], None],
+        meta_out: dict[str, Any] | None = None,
     ) -> tuple[str, Any, bool | None] | None:
         """Execute RPC methods shared identically between judge reverse-RPC and agent HTTP RPC.
 
@@ -5014,6 +5269,7 @@ class ModelBroker:
 
         eff_device, eff_cache, eff_artifacts, art_store = self._resolve_rpc_context(context)
         to_kw: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+        meta_kw: dict[str, Any] = {"meta_out": meta_out} if meta_out is not None else {}
         eff_spec = payload.get("spec") or default_spec
 
         if method == "list_available":
@@ -5037,6 +5293,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "json", {"handle": handle}, hit
 
@@ -5048,6 +5305,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "pred_array", pred, hit
 
@@ -5059,6 +5317,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "pred_batch", preds, hit
 
@@ -5087,6 +5346,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "json", {"handle": handle}, hit
 
@@ -5103,6 +5363,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "json", {"forecasts": _json_safe_forecasts(fc)}, hit
 
@@ -5124,6 +5385,7 @@ class ModelBroker:
                 cache=eff_cache,
                 timeout=max(1.0, eff_custom_to),
                 cancel=cancel,
+                **meta_kw,
             )
             return "json", {"handle": handle}, hit
 
@@ -5139,6 +5401,7 @@ class ModelBroker:
                 cache=eff_cache,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "artifact_out", out, hit
 
@@ -5158,6 +5421,7 @@ class ModelBroker:
                 forbidden_tasks=forbidden_tasks,
                 cancel=cancel,
                 **to_kw,
+                **meta_kw,
             )
             return "artifact_out", out, hit
 
@@ -5274,6 +5538,7 @@ class ModelBroker:
                                 if keep_ch:
                                     fit_fut_last = np.ascontiguousarray(ff_arr[-1][:, keep_ch], dtype=np.float64)
                                     fit_f2p = np.asarray(raw_f2p[keep_ch], dtype=np.int32)
+                        tsfm_meta: dict[str, Any] = {}
                         fc, hit = self.forecast_tsfm(
                             model_id,
                             fit_aligned,
@@ -5286,7 +5551,9 @@ class ModelBroker:
                             cache=eff_cache,
                             timeout=timeout,
                             cancel=cancel,
+                            meta_out=tsfm_meta,
                         )
+                        tsfm_dev = _extract_device_used(tsfm_meta)
                     else:
                         spec_targets = list(spec.get("targets") or [])
                         spec_horizons = [int(h) for h in (spec.get("horizons") or [1])]
@@ -5336,6 +5603,7 @@ class ModelBroker:
                                 trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
                             )
                             hit = bool(warmed["cache_hit"])
+                            tsfm_dev = _extract_device_used(warmed)
                         else:
                             warmed = self.warmup_stage_tsfm(
                                 model_id,
@@ -5366,8 +5634,10 @@ class ModelBroker:
                                 trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
                             )
                             hit = bool(warmed["cache_hit"])
+                            tsfm_dev = _extract_device_used(warmed)
                 else:
                     hist = req_arrays["history"]
+                    tsfm_meta = {}
                     fc, hit = self.forecast_tsfm(
                         model_id,
                         hist,
@@ -5381,9 +5651,18 @@ class ModelBroker:
                         cache=eff_cache,
                         timeout=timeout,
                         cancel=cancel,
+                        meta_out=tsfm_meta,
                     )
-                return {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "error": None, "cache_hit": hit}
+                    tsfm_dev = _extract_device_used(tsfm_meta)
+                return {
+                    "ok": True,
+                    "result": {"forecasts": _json_safe_forecasts(fc)},
+                    "error": None,
+                    "cache_hit": hit,
+                    **({"device": tsfm_dev, "device_used": tsfm_dev} if tsfm_dev else {}),
+                }
 
+            call_meta: dict[str, Any] = {}
             shared = self._dispatch_shared_rpc_method(
                 method,
                 payload,
@@ -5394,18 +5673,22 @@ class ModelBroker:
                 timeout=timeout,
                 cancel=cancel,
                 check_allowed=_check_allowed,
+                meta_out=call_meta,
             )
             if shared is None:
                 return {"ok": False, "result": None, "error": f"unknown judge RPC method {method!r}", "cache_hit": None}
             rkind, val, hit = shared
+            dev_used = _extract_device_used(call_meta)
+            dev_extra: dict[str, Any] = {"device": dev_used, "device_used": dev_used} if dev_used else {}
             if rkind == "json":
-                return {"ok": True, "result": val, "error": None, "cache_hit": hit}
+                return {"ok": True, "result": val, "error": None, "cache_hit": hit, **dev_extra}
             if rkind == "pred_array":
                 return {
                     "ok": True,
                     "result": _serialize_judge_prediction(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
+                    **dev_extra,
                 }
             if rkind == "pred_batch":
                 return {
@@ -5413,6 +5696,7 @@ class ModelBroker:
                     "result": _serialize_judge_prediction_batch(val, ipc_path),
                     "error": None,
                     "cache_hit": hit,
+                    **dev_extra,
                 }
             if rkind == "artifact_out":
                 if isinstance(val, dict):
@@ -5421,6 +5705,7 @@ class ModelBroker:
                         "result": {"forecasts": _json_safe_forecasts(val), "output_kind": "forecasts"},
                         "error": None,
                         "cache_hit": hit,
+                        **dev_extra,
                     }
                 return {
                     "ok": True,
@@ -5429,11 +5714,12 @@ class ModelBroker:
                     ),
                     "error": None,
                     "cache_hit": hit,
+                    **dev_extra,
                 }
             # rkind == "tensors"
             resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
             _save_npz_safe(ipc_path / resp_name, val)
-            return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True}
+            return {"ok": True, "result": {"result_ipc": resp_name}, "error": None, "cache_hit": True, **dev_extra}
         except WarmupCircuitBreakerOpen as exc:
             return {
                 "ok": False,
@@ -5602,6 +5888,7 @@ class ModelBroker:
                     }
                 model_id = str(payload["model_id"])
                 _check_allowed(model_id, category="pretrained")
+                http_tsfm_meta: dict[str, Any] = {}
                 fc, hit = self.forecast_tsfm(
                     model_id,
                     arrays["history"],
@@ -5614,9 +5901,17 @@ class ModelBroker:
                     device=eff_device,
                     cache=eff_cache,
                     cancel=cancel,
+                    meta_out=http_tsfm_meta,
                 )
-                return 200, {"ok": True, "result": {"forecasts": _json_safe_forecasts(fc)}, "cache_hit": hit}
+                tsfm_dev = _extract_device_used(http_tsfm_meta)
+                return 200, {
+                    "ok": True,
+                    "result": {"forecasts": _json_safe_forecasts(fc)},
+                    "cache_hit": hit,
+                    **({"device": tsfm_dev, "device_used": tsfm_dev} if tsfm_dev else {}),
+                }
 
+            http_meta: dict[str, Any] = {}
             shared = self._dispatch_shared_rpc_method(
                 method,
                 payload,
@@ -5627,12 +5922,15 @@ class ModelBroker:
                 timeout=None,
                 cancel=cancel,
                 check_allowed=_check_allowed,
+                meta_out=http_meta,
             )
             if shared is None:
                 return 400, {"ok": False, "error": f"unsupported RPC method {method!r}"}
             rkind, val, hit = shared
+            http_dev = _extract_device_used(http_meta)
+            http_dev_extra: dict[str, Any] = {"device": http_dev, "device_used": http_dev} if http_dev else {}
             if rkind == "json":
-                body: dict[str, Any] = {"ok": True, "result": val}
+                body: dict[str, Any] = {"ok": True, "result": val, **http_dev_extra}
                 if hit is not None:
                     body["cache_hit"] = hit
                 return 200, body
@@ -5642,9 +5940,10 @@ class ModelBroker:
                     "result": {},
                     "arrays_npz_b64": _encode_npz_b64({"predictions": val}),
                     "cache_hit": hit,
+                    **http_dev_extra,
                 }
             if rkind == "pred_batch":
-                body = {"ok": True, "result": {"count": len(val)}, "cache_hit": hit}
+                body = {"ok": True, "result": {"count": len(val)}, "cache_hit": hit, **http_dev_extra}
                 if val:
                     body["arrays_npz_b64"] = _encode_npz_b64({f"pred_{i}": p for i, p in enumerate(val)})
                 return 200, body
@@ -5654,15 +5953,23 @@ class ModelBroker:
                         "ok": True,
                         "result": {"forecasts": _json_safe_forecasts(val), "output_kind": "forecasts"},
                         "cache_hit": hit,
+                        **http_dev_extra,
                     }
                 return 200, {
                     "ok": True,
                     "result": {"output_kind": "array"},
                     "arrays_npz_b64": _encode_npz_b64({"predictions": np.asarray(val)}),
                     "cache_hit": hit,
+                    **http_dev_extra,
                 }
             # rkind == "tensors"
-            return 200, {"ok": True, "result": {}, "arrays_npz_b64": _encode_npz_b64(val), "cache_hit": True}
+            return 200, {
+                "ok": True,
+                "result": {},
+                "arrays_npz_b64": _encode_npz_b64(val),
+                "cache_hit": True,
+                **http_dev_extra,
+            }
         except PermissionError as exc:
             return 403, {"ok": False, "error": str(exc)}
         except (ArtifactError, KeyError, ValueError, zipfile.BadZipFile, EOFError) as exc:

@@ -22,6 +22,7 @@ import math
 import os
 import random
 import re
+import stat
 import struct
 import sys
 import time
@@ -1316,12 +1317,7 @@ class BuiltinSequenceModel:
 
 _MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
     ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx",
-    ".msgpack", ".h5", ".gguf", ".ot", ".npz",
-})
-_MODEL_CONFIG_NAMES: frozenset[str] = frozenset({
-    "config.json", "model_config.json", "generation_config.json",
-    "preprocessor_config.json", "model.safetensors.index.json",
-    "pytorch_model.bin.index.json",
+    ".msgpack", ".h5", ".gguf", ".ot", ".npz", ".joblib", ".pkl",
 })
 
 
@@ -1340,19 +1336,23 @@ def _dir_has_model_files(path: Path) -> bool:
     if not path.is_dir() or path.is_symlink():
         return False
     try:
-        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        root_resolved = path.resolve()
+        for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
             base = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()
+            ]
             for fname in filenames:
                 if fname.startswith("."):
                     continue
-                low = fname.lower()
-                if low in _MODEL_CONFIG_NAMES or Path(low).suffix in _MODEL_WEIGHT_EXTS:
-                    try:
-                        if (base / fname).lstat().st_size > 0:
-                            return True
-                    except OSError:
-                        continue
+                if Path(fname.lower()).suffix not in _MODEL_WEIGHT_EXTS:
+                    continue
+                try:
+                    st = (base / fname).lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        return True
+                except OSError:
+                    continue
     except OSError:
         return False
     return False
@@ -1435,10 +1435,23 @@ def _load_chronos(repo_id: str, device: str) -> Any:
 
     source = _resolve_acquired_hf_source(repo_id)
     dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-    try:
-        pipe = BaseChronosPipeline.from_pretrained(source, device_map=device, dtype=dtype)
-    except TypeError:
-        pipe = BaseChronosPipeline.from_pretrained(source, device_map=device, torch_dtype=dtype)
+    sources = [source, repo_id] if source != repo_id else [repo_id]
+    last_exc: Exception | None = None
+    pipe = None
+    for src in sources:
+        try:
+            try:
+                pipe = BaseChronosPipeline.from_pretrained(src, device_map=device, dtype=dtype)
+            except TypeError:
+                pipe = BaseChronosPipeline.from_pretrained(src, device_map=device, torch_dtype=dtype)
+            break
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if pipe is None:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"failed to load Chronos model {repo_id!r}")
     _MODEL_CACHE[key] = pipe
     return pipe
 
@@ -1481,15 +1494,29 @@ def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32)
         raise RuntimeError("timesfm package does not expose TimesFM_2p5_200M_torch")
     if hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
-    source = _resolve_acquired_hf_source("google/timesfm-2.5-200m-pytorch")
-    try:
-        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(source, device=device)
-    except TypeError:
-        model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(source)
-        if hasattr(model, "model") and hasattr(model.model, "to"):
-            model.model.to(device)
-        elif hasattr(model, "to"):
-            model.to(device)
+    repo_id = "google/timesfm-2.5-200m-pytorch"
+    source = _resolve_acquired_hf_source(repo_id)
+    sources = [source, repo_id] if source != repo_id else [repo_id]
+    last_exc: Exception | None = None
+    model = None
+    for src in sources:
+        try:
+            try:
+                model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(src, device=device)
+            except TypeError:
+                model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(src)
+                if hasattr(model, "model") and hasattr(model.model, "to"):
+                    model.model.to(device)
+                elif hasattr(model, "to"):
+                    model.to(device)
+            break
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if model is None:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"failed to load TimesFM model {repo_id!r}")
     cfg_kw = {
         "max_context": ctx_cap, "max_horizon": hor_cap, "normalize_inputs": True,
         "use_continuous_quantile_head": True, "force_flip_invariance": True,
@@ -2111,6 +2138,165 @@ def _prepare_tabular_xy(
     return x, y, was_1d
 
 
+def _normalize_device_label(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if txt.startswith("cuda") or txt == "gpu":
+        return "cuda"
+    if txt.startswith("mps"):
+        return "mps"
+    if txt == "cpu":
+        return "cpu"
+    return ""
+
+
+def _entry_device_used(entry: Mapping[str, Any] | None, default: str = "") -> str:
+    if isinstance(entry, Mapping):
+        for cand in (entry.get("device_used"), entry.get("device")):
+            norm = _normalize_device_label(cand)
+            if norm:
+                return norm
+        backend_str = str(entry.get("backend") or "")
+        if ":" in backend_str:
+            norm = _normalize_device_label(backend_str.split(":")[-1])
+            if norm:
+                return norm
+        kind = str(entry.get("kind") or "")
+        if kind in ("builtin_ridge_mlp", "builtin_seq", "lightgbm", "xgboost", "catboost", "constant_tabular"):
+            return "cpu"
+        if kind == "pytorch_tabm_multi":
+            for sub in entry.get("models") or ():
+                if isinstance(sub, Mapping):
+                    sub_dev = _entry_device_used(sub)
+                    if sub_dev:
+                        return sub_dev
+    return _normalize_device_label(default)
+
+
+def _normalize_series_slices(
+    series_slices: Sequence[Any] | None,
+    n_rows: int,
+) -> list[tuple[int, int, int]]:
+    """Validate and normalize ``series_slices`` into contiguous ``(start, end, horizon)`` over ``[0, n_rows)``."""
+
+    if not series_slices or n_rows <= 0:
+        return []
+    parsed: list[tuple[int, int, int]] = []
+    for item in series_slices:
+        if isinstance(item, Mapping):
+            raw_s = item.get("start")
+            raw_e = item.get("end")
+            raw_h = item.get("horizon", 0)
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            raw_s = item[0]
+            raw_e = item[1]
+            raw_h = item[2] if len(item) >= 3 else 0
+        else:
+            return []
+        try:
+            s = int(raw_s)
+            e = int(raw_e)
+            h = max(0, int(raw_h or 0))
+        except (TypeError, ValueError):
+            return []
+        if s < 0 or e > n_rows or e <= s:
+            return []
+        parsed.append((s, e, h))
+    parsed.sort(key=lambda t: (t[0], t[1]))
+    cursor = 0
+    for s, e, _h in parsed:
+        if s != cursor:
+            return []
+        cursor = e
+    if cursor != n_rows:
+        return []
+    return parsed
+
+
+def _align_series_slices_to_y(
+    series_slices: Sequence[Any] | None,
+    y_train: np.ndarray,
+) -> list[tuple[int, int, int]] | None:
+    """Remap ``series_slices`` indices cleanly if ``_prepare_tabular_xy`` dropped non-finite ``y`` rows."""
+
+    if not series_slices:
+        return None
+    y_arr = np.asarray(y_train, dtype=np.float64)
+    if y_arr.ndim == 1:
+        y_arr = y_arr[:, None]
+    n_orig = int(y_arr.shape[0])
+    norm = _normalize_series_slices(series_slices, n_orig)
+    if not norm:
+        return None
+    valid = np.all(np.isfinite(y_arr), axis=1)
+    if bool(np.all(valid)):
+        return norm
+    prefix = np.concatenate(([0], np.cumsum(valid.astype(np.int64))))
+    remapped: list[tuple[int, int, int]] = []
+    for s, e, h in norm:
+        ns = int(prefix[s])
+        ne = int(prefix[e])
+        if ne > ns:
+            remapped.append((ns, ne, h))
+    return remapped or None
+
+
+def _per_series_embargo_split(
+    n_rows: int,
+    *,
+    series_slices: Sequence[Any] | None = None,
+    val_frac: float = 0.15,
+    embargo: int | None = None,
+    min_rows: int = 40,
+    min_train: int = 24,
+    min_val: int = 4,
+    default_flat_embargo: int = 0,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Strictly causal ``(train_idx, val_idx)`` splitter with per-series tail holdout and per-series ``h``-step embargo.
+
+    When ``series_slices`` partitions ``[0, n_rows)`` into per-``(task, target, horizon)`` blocks, takes the
+    causal last ``~val_frac`` of EACH series as validation and enforces an embargo gap of at least ``h`` rows
+    between training and validation inside every series (zero horizon overlap across train/val, balanced across
+    every task/target/horizon). Falls back gracefully to a flat causal tail split when ``series_slices`` is absent.
+    """
+
+    n_total = int(n_rows)
+    if n_total < int(min_rows):
+        return None
+    vf = float(val_frac)
+    if not math.isfinite(vf) or vf <= 0.0 or vf >= 0.5:
+        vf = 0.15
+
+    norm_slices = _normalize_series_slices(series_slices, n_total)
+    if norm_slices:
+        tr_idx: list[int] = []
+        va_idx: list[int] = []
+        exp_emb = None if embargo is None else max(0, int(embargo))
+        for s_idx, e_idx, h_slice in norm_slices:
+            hn = e_idx - s_idx
+            eff_emb = max(h_slice, exp_emb) if exp_emb is not None else h_slice
+            if hn >= 8 and (hn - eff_emb) >= 5:
+                v_n = min(max(1, round(hn * vf)), hn - eff_emb - 4)
+                tr_n = hn - v_n - eff_emb
+                if tr_n >= 4 and v_n >= 1:
+                    tr_idx.extend(range(s_idx, s_idx + tr_n))
+                    va_idx.extend(range(e_idx - v_n, e_idx))
+                    continue
+            tr_idx.extend(range(s_idx, e_idx))
+        if len(tr_idx) >= int(min_train) and len(va_idx) >= int(min_val):
+            return np.asarray(tr_idx, dtype=np.int64), np.asarray(va_idx, dtype=np.int64)
+        return None
+
+    val_n = max(int(min_val), round(n_total * vf))
+    flat_emb = max(0, int(embargo)) if embargo is not None else max(0, int(default_flat_embargo))
+    tr_end = n_total - val_n - flat_emb
+    if tr_end < int(min_train) or val_n < int(min_val):
+        return None
+    return (
+        np.arange(0, tr_end, dtype=np.int64),
+        np.arange(n_total - val_n, n_total, dtype=np.int64),
+    )
+
+
 def _resolve_tabm_batch_size(n_train: int, device_type: str, config: Mapping[str, Any]) -> int:
     raw_bs = config.get("batch_size")
     if raw_bs is not None and not isinstance(raw_bs, bool):
@@ -2308,8 +2494,16 @@ def _impute_finite_matrix(x: np.ndarray, col_med: np.ndarray | None = None) -> t
 
 
 def _fit_pytorch_tabm(
-    x_train: np.ndarray, y_train: np.ndarray, *, device: str, seed: int, config: Mapping[str, Any]
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    *,
+    device: str,
+    seed: int,
+    config: Mapping[str, Any],
+    series_slices: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
+    raw_slices = series_slices if series_slices is not None else config.get("series_slices")
+    aligned_slices = _align_series_slices_to_y(raw_slices, y_train)
     x, y, was_1d = _prepare_tabular_xy(x_train, y_train, seed)
 
     import torch  # type: ignore[import-not-found]
@@ -2326,20 +2520,43 @@ def _fit_pytorch_tabm(
     refit_full = bool(config.get("refit_full", True))
     max_seconds = _resolve_max_seconds(config)
 
-    # Phase 1: Strictly causal 15% tail validation holdout (zero future leakage into scaler or weights)
+    # Phase 1: Strictly causal per-series tail validation holdout with per-series h-step embargo
+    # (falls back to flat causal tail split when series_slices is absent; zero future leakage into scaler/weights).
     n_rows = int(x.shape[0])
     val_frac = _resolve_val_fraction(config)
-    use_es = False
-    n_val = 0
-    if bool(config.get("early_stopping", True)) and n_rows >= 40 and epochs >= 2:
-        cand_val = max(4, round(n_rows * val_frac))
-        if (n_rows - cand_val) >= 24 and cand_val >= 4:
-            use_es = True
-            n_val = cand_val
-    n_tr = n_rows - n_val
+    raw_emb = config.get("embargo")
+    exp_emb = None if raw_emb is None else max(0, int(raw_emb))
+    split = (
+        _per_series_embargo_split(
+            n_rows,
+            series_slices=aligned_slices,
+            val_frac=val_frac,
+            embargo=exp_emb,
+            min_rows=40,
+            min_train=24,
+            min_val=4,
+            default_flat_embargo=0,
+        )
+        if bool(config.get("early_stopping", True)) and epochs >= 2
+        else None
+    )
+    use_es = split is not None
+    if split is not None:
+        tr_idx, va_idx = split
+        n_tr = int(tr_idx.size)
+        n_val = int(va_idx.size)
+        x_tr = x[tr_idx]
+        y_tr = y[tr_idx]
+        x_va = x[va_idx]
+        y_va = y[va_idx]
+    else:
+        n_tr = n_rows
+        n_val = 0
+        x_tr = x
+        y_tr = y
+        x_va = None
+        y_va = None
 
-    x_tr = x[:n_tr]
-    y_tr = y[:n_tr]
     med, mean, std = _fit_tabular_scaler(x_tr)
     z_tr = _apply_tabular_scaler(x_tr, med, mean, std).astype(np.float32)
     y_mean = np.mean(y_tr, axis=0)
@@ -2347,9 +2564,9 @@ def _fit_pytorch_tabm(
     y_std = np.where(y_std_raw > 1e-8, y_std_raw, 1.0)
     yn_tr = ((y_tr - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
 
-    if use_es:
-        z_va: np.ndarray | None = _apply_tabular_scaler(x[n_tr:], med, mean, std).astype(np.float32)
-        yn_va: np.ndarray | None = ((y[n_tr:] - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
+    if use_es and x_va is not None and y_va is not None:
+        z_va: np.ndarray | None = _apply_tabular_scaler(x_va, med, mean, std).astype(np.float32)
+        yn_va: np.ndarray | None = ((y_va - y_mean[None, :]) / y_std[None, :]).astype(np.float32)
     else:
         z_va = None
         yn_va = None
@@ -2548,7 +2765,10 @@ def _fit_tabular_estimator(
     config: Mapping[str, Any],
     seed: int,
     action_monotonicity: Sequence[Any] | None = None,
+    series_slices: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
+    raw_slices = series_slices if series_slices is not None else config.get("series_slices")
+    eff_series_slices = _align_series_slices_to_y(raw_slices, y_train)
     x, y, was_1d = _prepare_tabular_xy(x_train, y_train, seed)
     raw_mono = action_monotonicity if action_monotonicity is not None else config.get("action_monotonicity")
     raw_act_idx = config.get("action_feature_indices")
@@ -2557,7 +2777,9 @@ def _fit_tabular_estimator(
         if raw_mono is not None
         else None
     )
-    clean_cfg = {k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices")}
+    clean_cfg = {
+        k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices", "series_slices")
+    }
 
     kept_cols_per_target: list[list[int]] | None = None
     mono_vecs_per_target: list[list[int]] | None = None
@@ -2772,15 +2994,21 @@ def _fit_tabular_estimator(
             "kv_cache": bool(models) and kv_cols == len(models),
         }
 
-    def _embargo_val_split(n_rows: int) -> tuple[slice, slice] | None:
-        if n_rows < 60 or not bool(clean_cfg.get("early_stopping", True)):
+    def _embargo_val_split(n_rows: int) -> tuple[np.ndarray, np.ndarray] | None:
+        if not bool(clean_cfg.get("early_stopping", True)):
             return None
-        val_n = max(12, round(n_rows * 0.15))
-        embargo = min(24, max(3, int(clean_cfg.get("embargo", n_rows // 20))))
-        tr_end = n_rows - val_n - embargo
-        if tr_end < 24:
-            return None
-        return slice(0, tr_end), slice(n_rows - val_n, n_rows)
+        raw_emb = clean_cfg.get("embargo")
+        exp_emb = None if raw_emb is None else max(0, int(raw_emb))
+        return _per_series_embargo_split(
+            n_rows,
+            series_slices=eff_series_slices,
+            val_frac=_resolve_val_fraction(clean_cfg),
+            embargo=exp_emb,
+            min_rows=60,
+            min_train=24,
+            min_val=12,
+            default_flat_embargo=min(24, max(3, n_rows // 20)),
+        )
 
     def _fit_gbdt_columns(
         reg_cls: Any,
@@ -2788,7 +3016,7 @@ def _fit_tabular_estimator(
         *,
         seed_key: str,
         iter_key: str,
-        probe_fit: Callable[[Any, np.ndarray, slice, slice, int, dict[str, Any]], int],
+        probe_fit: Callable[[Any, np.ndarray, slice | np.ndarray, slice | np.ndarray, int, dict[str, Any]], int],
         mono_as_tuple: bool = False,
     ) -> list[Any]:
         base_kw = {**defaults, **{k: v for k, v in clean_cfg.items() if k not in ("early_stopping", "embargo")}}
@@ -2821,7 +3049,9 @@ def _fit_tabular_estimator(
     if model_id == "lightgbm":
         import lightgbm as lgb  # type: ignore[import-not-found]
 
-        def _lgb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _lgb_probe(
+            cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
+        ) -> int:
             probe = cls(**_filter_init_kwargs(cls, kw))
             probe.fit(
                 x_col[tr],
@@ -2855,7 +3085,9 @@ def _fit_tabular_estimator(
     if model_id == "xgboost":
         import xgboost as xgb  # type: ignore[import-not-found]
 
-        def _xgb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _xgb_probe(
+            cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
+        ) -> int:
             probe = cls(**_filter_init_kwargs(cls, {**kw, "early_stopping_rounds": 25}))
             probe.fit(x_col[tr], y[tr, col], eval_set=[(x_col[va], y[va, col])], verbose=False)
             raw_best = getattr(probe, "best_iteration", None)
@@ -2885,7 +3117,9 @@ def _fit_tabular_estimator(
     if model_id == "catboost":
         from catboost import CatBoostRegressor  # type: ignore[import-not-found]
 
-        def _cb_probe(cls: Any, x_col: np.ndarray, tr: slice, va: slice, col: int, kw: dict[str, Any]) -> int:
+        def _cb_probe(
+            cls: Any, x_col: np.ndarray, tr: slice | np.ndarray, va: slice | np.ndarray, col: int, kw: dict[str, Any]
+        ) -> int:
             probe = cls(**_filter_init_kwargs(cls, kw))
             probe.fit(x_col[tr], y[tr, col], eval_set=(x_col[va], y[va, col]), early_stopping_rounds=25, verbose=False)
             raw_best = probe.get_best_iteration()
@@ -2999,7 +3233,12 @@ def _fit_tabular_estimator(
                     )
                     fb_done += 1
                     sub_entry = _fit_pytorch_tabm(
-                        x[:, kcols], y[:, col], device=device, seed=seed + col, config=sub_cfg
+                        x[:, kcols],
+                        y[:, col],
+                        device=device,
+                        seed=seed + col,
+                        config=sub_cfg,
+                        **({"series_slices": eff_series_slices} if eff_series_slices else {}),
                     )
                     models_pt.append(sub_entry)
                 return {
@@ -3010,7 +3249,14 @@ def _fit_tabular_estimator(
                     "backend": f"pytorch_{model_id}:{device}",
                     "metrics": {"pytabkit_fallback_reason": pytabkit_err},
                 }
-            entry = _fit_pytorch_tabm(x, y[:, 0] if was_1d else y, device=device, seed=seed, config=fb_cfg)
+            entry = _fit_pytorch_tabm(
+                x,
+                y[:, 0] if was_1d else y,
+                device=device,
+                seed=seed,
+                config=fb_cfg,
+                **({"series_slices": eff_series_slices} if eff_series_slices else {}),
+            )
             entry["backend"] = f"pytorch_{model_id}:{device}"
             entry.setdefault("metrics", {})["pytabkit_fallback_reason"] = pytabkit_err
             return entry
@@ -4532,6 +4778,7 @@ def _save_standalone_artifact(
     config: Mapping[str, Any],
     seed: int,
     spec: Mapping[str, Any] | None = None,
+    series_slices: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     if trainer == "chronos_lora":
@@ -4841,8 +5088,10 @@ def _save_standalone_artifact(
             "device_used": "cpu",
         }
 
+    raw_tab_slices = series_slices if series_slices is not None else config.get("series_slices")
     if trainer in ("tabm", "realmlp"):
         # Always use the pickle-free PyTorch SafeTensors backend for standalone artifacts even when pytabkit is present.
+        aligned_tab_slices = _align_series_slices_to_y(raw_tab_slices, arrays["y_train"])
         x_prep, y_prep, was_1d_tab = _prepare_tabular_xy(arrays["X_train"], arrays["y_train"], seed)
         raw_mono = config.get("action_monotonicity")
         raw_act_idx = config.get("action_feature_indices")
@@ -4858,9 +5107,14 @@ def _save_standalone_artifact(
                 [j for j in range(x_prep.shape[1]) if not (bool(cons_np[j, col]) and float(sign_np[j, col]) == 0.0)]
                 for col in range(y_prep.shape[1])
             ]
-        clean_pt_cfg = {k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices")}
+        clean_pt_cfg = {
+            k: v
+            for k, v in config.items()
+            if k not in ("action_monotonicity", "action_feature_indices", "series_slices")
+        }
         pt_defaults = _REALMLP_STANDALONE_DEFAULTS if trainer == "realmlp" else _TABM_STANDALONE_DEFAULTS
         pt_cfg = {**pt_defaults, **clean_pt_cfg}
+        slices_kw: dict[str, Any] = {"series_slices": aligned_tab_slices} if aligned_tab_slices else {}
 
         if kept_cols_tab is not None and any(len(kc) != x_prep.shape[1] for kc in kept_cols_tab):
             if all(not kc for kc in kept_cols_tab):
@@ -4878,6 +5132,7 @@ def _save_standalone_artifact(
                     device=device,
                     seed=seed,
                     config=pt_cfg,
+                    **slices_kw,
                 )
                 entry["kept_cols"] = kept_cols_tab
                 entry["backend"] = f"pytorch_{trainer}:{device}"
@@ -4901,7 +5156,12 @@ def _save_standalone_artifact(
                     )
                     pt_done += 1
                     sub_entry = _fit_pytorch_tabm(
-                        x_prep[:, kcols], y_prep[:, col], device=device, seed=seed + col, config=sub_cfg
+                        x_prep[:, kcols],
+                        y_prep[:, col],
+                        device=device,
+                        seed=seed + col,
+                        config=sub_cfg,
+                        **slices_kw,
                     )
                     models_pt.append(sub_entry)
                 entry = {
@@ -4914,14 +5174,25 @@ def _save_standalone_artifact(
                 }
         else:
             entry = _fit_pytorch_tabm(
-                x_prep, y_prep[:, 0] if was_1d_tab else y_prep, device=device, seed=seed, config=pt_cfg
+                x_prep,
+                y_prep[:, 0] if was_1d_tab else y_prep,
+                device=device,
+                seed=seed,
+                config=pt_cfg,
+                **slices_kw,
             )
             if kept_cols_tab is not None:
                 entry["kept_cols"] = kept_cols_tab
             entry["backend"] = f"pytorch_{trainer}:{device}"
     else:
         entry = _fit_tabular_estimator(
-            trainer, arrays["X_train"], arrays["y_train"], device=device, config=config, seed=seed
+            trainer,
+            arrays["X_train"],
+            arrays["y_train"],
+            device=device,
+            config=config,
+            seed=seed,
+            **({"series_slices": raw_tab_slices} if raw_tab_slices else {}),
         )
     ekind = entry["kind"]
     if ekind == "builtin_ridge_mlp":
@@ -5266,6 +5537,7 @@ def _load_artifact_model_cached(
         if mkind == "constant_tabular":
             loaded = {
                 "kind": "constant_tabular",
+                "device_used": "cpu",
                 "constant_values": np.asarray(tensors["constant_values"], dtype=np.float64).reshape(-1),
                 "was_1d": bool(int(tensors["was_1d"][0])) if "was_1d" in tensors else True,
             }
@@ -5281,6 +5553,7 @@ def _load_artifact_model_cached(
                     models_rm_loaded.append(BuiltinRidgeMLPModel.from_tensors(ctensors))
             loaded = {
                 "kind": "builtin_ridge_mlp_multi",
+                "device_used": "cpu",
                 "entry": {
                     "kind": "sk_multi",
                     "models": models_rm_loaded,
@@ -5291,6 +5564,7 @@ def _load_artifact_model_cached(
         elif mkind == "builtin_ridge_mlp" or ("ridge_w" in tensors and "seq_meta" not in tensors):
             loaded = {
                 "kind": "builtin_ridge_mlp",
+                "device_used": "cpu",
                 "model": BuiltinRidgeMLPModel.from_tensors(tensors),
                 **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
             }
@@ -5317,6 +5591,7 @@ def _load_artifact_model_cached(
                 raise ValueError("builtin_seq_partitioned artifact contains no partitions")
             loaded = {
                 "kind": "builtin_seq_partitioned",
+                "device_used": "cpu",
                 "partitions": loaded_bparts,
             }
         elif mkind == "builtin_seq" or "seq_meta" in tensors:
@@ -5326,7 +5601,7 @@ def _load_artifact_model_cached(
                 targets=trained_targets or None,
                 future_columns=cfg.get("future_columns") or None,
             )
-            loaded = {"kind": "builtin_seq", "model": seq_model}
+            loaded = {"kind": "builtin_seq", "device_used": "cpu", "model": seq_model}
         elif mkind == "pytorch_tabm":
             import torch  # type: ignore[import-not-found]
 
@@ -5342,6 +5617,7 @@ def _load_artifact_model_cached(
             loaded = {
                 "kind": "pytorch_tabm",
                 "uses_torch": True,
+                "device_used": _normalize_device_label(device) or "cpu",
                 **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
                 "entry": {
                     "kind": "pytorch_tabm", "net": net, "device": device,
@@ -5382,9 +5658,11 @@ def _load_artifact_model_cached(
                         "y_std": ctensors["y_std"],
                         "was_1d": bool(int(ctensors["was_1d"][0])),
                     })
+            has_torch_sub = any(isinstance(m, Mapping) for m in models_pt_loaded)
             loaded = {
                 "kind": "pytorch_tabm_multi",
-                "uses_torch": True,
+                "uses_torch": has_torch_sub,
+                "device_used": (_normalize_device_label(device) or "cpu") if has_torch_sub else "cpu",
                 "entry": {
                     "kind": "pytorch_tabm_multi",
                     "models": models_pt_loaded,
@@ -5418,6 +5696,7 @@ def _load_artifact_model_cached(
             loaded = {
                 "kind": "torch_seq",
                 "uses_torch": True,
+                "device_used": _normalize_device_label(device) or "cpu",
                 "trained_targets": trained_targets,
                 "trained_horizons": trained_horizons,
                 "entry": {
@@ -5528,6 +5807,7 @@ def _load_artifact_model_cached(
             loaded = {
                 "kind": "torch_seq_partitioned",
                 "uses_torch": True,
+                "device_used": _normalize_device_label(device) or "cpu",
                 "partitions": loaded_parts,
             }
         else:
@@ -5565,8 +5845,11 @@ def _load_artifact_model_cached(
         fschema = dict(manifest.get("feature_schema") or {})
         trained_targets = list(cfg.get("targets") or fschema.get("targets") or [])
         trained_horizons = [int(h) for h in (cfg.get("horizons") or fschema.get("horizons") or [])]
+        active_provs = list(sess.get_providers()) if hasattr(sess, "get_providers") else list(providers)
+        onnx_dev = "cuda" if any("CUDA" in str(p).upper() for p in active_provs) else "cpu"
         loaded = {
             "kind": "onnx",
+            "device_used": onnx_dev,
             "session": sess,
             "inputs": input_specs,
             "outputs": output_names,
@@ -5581,6 +5864,7 @@ def _load_artifact_model_cached(
 
         loaded = {
             "kind": "lgb",
+            "device_used": "cpu",
             "model": lgb.Booster(model_file=str(weights_path)),
             **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
         }
@@ -5591,6 +5875,7 @@ def _load_artifact_model_cached(
         reg.load_model(str(weights_path))
         loaded = {
             "kind": "ubj",
+            "device_used": "cpu",
             "model": reg,
             **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
         }
@@ -5601,6 +5886,7 @@ def _load_artifact_model_cached(
         reg.load_model(str(weights_path), format="cbm")
         loaded = {
             "kind": "cbm",
+            "device_used": "cpu",
             "model": reg,
             **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
         }
@@ -5609,6 +5895,7 @@ def _load_artifact_model_cached(
         if "ridge_w" in tensors:
             loaded = {
                 "kind": "builtin_ridge_mlp",
+                "device_used": "cpu",
                 "model": BuiltinRidgeMLPModel.from_tensors(tensors),
                 **({"kept_cols": cfg["kept_cols"]} if cfg.get("kept_cols") is not None else {}),
             }
@@ -5824,6 +6111,15 @@ def _run_builtin_sequence_artifact(
         unit = _resolve_builtin_sequence_target_unit(loaded, spec, hist_cols=hist_n_cols)
 
     if prebuilt:
+        seq_dev = (
+            "cpu"
+            if unit["runner"] == "builtin_seq"
+            else (
+                _normalize_device_label(unit["entry"].get("device"))
+                or _normalize_device_label(loaded.get("device_used"))
+                or "cpu"
+            )
+        )
         if unit["runner"] == "builtin_seq":
             fc_raw = unit["model"].predict(
                 hist_np,
@@ -5871,6 +6167,8 @@ def _run_builtin_sequence_artifact(
             "output_kind": "forecasts",
             "targets": out_targets,
             "horizons": out_horizons,
+            "device": seq_dev,
+            "device_used": seq_dev,
         }
 
     prep = _sequence_features.featurize_sequence_inference(
@@ -5994,11 +6292,22 @@ def _run_builtin_sequence_artifact(
             )
             per_origin_fc.append(fc_post)
 
+    seq_dev = (
+        "cpu"
+        if unit["runner"] == "builtin_seq"
+        else (
+            _normalize_device_label(unit["entry"].get("device"))
+            or _normalize_device_label(loaded.get("device_used"))
+            or "cpu"
+        )
+    )
     if n_origins == 1:
         return {"forecasts": per_origin_fc[0]}, {
             "output_kind": "forecasts",
             "targets": out_targets,
             "horizons": out_horizons,
+            "device": seq_dev,
+            "device_used": seq_dev,
         }
     pred_3d = np.transpose(np.stack(per_origin_fc, axis=0), (0, 2, 1)).copy()
     return {"predictions": pred_3d}, {
@@ -6006,6 +6315,8 @@ def _run_builtin_sequence_artifact(
         "targets": out_targets,
         "horizons": out_horizons,
         "layout": "batch_horizons_targets",
+        "device": seq_dev,
+        "device_used": seq_dev,
     }
 
 
@@ -6035,6 +6346,9 @@ def _predict_from_artifact(
         return arrays.get("payload", next(iter(arrays.values())))
 
     if kind in _BUILTIN_TABULAR_ARTIFACT_KINDS:
+        tab_dev = _normalize_device_label(loaded.get("device_used")) or (
+            _normalize_device_label(device) if loaded.get("uses_torch") else "cpu"
+        ) or "cpu"
         do_featurize, raw_hist = _should_featurize_tabular_artifact(arrays, manifest, spec, history_columns)
         if do_featurize and raw_hist is not None:
             fschema = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
@@ -6070,6 +6384,8 @@ def _predict_from_artifact(
                     "output_kind": "forecasts",
                     "targets": out_targets,
                     "horizons": out_horizons,
+                    "device": tab_dev,
+                    "device_used": tab_dev,
                 }
             pred_3d = _tabular_features.reconstruct_tabular_forecast_array(
                 raw_pred,
@@ -6086,9 +6402,15 @@ def _predict_from_artifact(
                 "targets": out_targets,
                 "horizons": out_horizons,
                 "layout": "batch_horizons_targets",
+                "device": tab_dev,
+                "device_used": tab_dev,
             }
         x_in = arrays.get("X_test") if "X_test" in arrays else arrays.get("payload", next(iter(arrays.values())))
-        return {"predictions": _run_builtin_tabular_prediction(loaded, x_in)}, {"output_kind": "array"}
+        return {"predictions": _run_builtin_tabular_prediction(loaded, x_in)}, {
+            "output_kind": "array",
+            "device": tab_dev,
+            "device_used": tab_dev,
+        }
 
     if kind in _BUILTIN_SEQUENCE_ARTIFACT_KINDS:
         return _run_builtin_sequence_artifact(
@@ -6103,6 +6425,7 @@ def _predict_from_artifact(
         )
 
     if kind == "onnx":
+        onnx_dev = _normalize_device_label(loaded.get("device_used")) or "cpu"
         feed, added_batch = _resolve_onnx_feed(loaded["inputs"], arrays)
         raw_outs = loaded["session"].run(None, feed)
         pred = np.asarray(raw_outs[0], dtype=np.float64)
@@ -6137,11 +6460,15 @@ def _predict_from_artifact(
                 fc_mat = fc_mat.T
             fc, out_targets, out_horizons = _select_artifact_forecasts(fc_mat, eff_targets, eff_horizons, spec)
             return {"forecasts": fc}, {
-                "output_kind": "forecasts", "targets": out_targets, "horizons": out_horizons,
+                "output_kind": "forecasts",
+                "targets": out_targets,
+                "horizons": out_horizons,
+                "device": onnx_dev,
+                "device_used": onnx_dev,
             }
         if added_batch and pred.ndim >= 2 and pred.shape[0] == 1:
             pred = pred.reshape(1) if (pred.ndim == 2 and pred.shape[1] == 1) else pred[0]
-        return {"predictions": pred}, {"output_kind": "array"}
+        return {"predictions": pred}, {"output_kind": "array", "device": onnx_dev, "device_used": onnx_dev}
 
     raise ValueError(f"unsupported cached artifact kind {kind!r}")
 
@@ -6309,7 +6636,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         )
         out_arr = fc[0] if single else fc
         _save_npz(msg["resp_ipc"], {"forecasts": out_arr})
-        return {"shape": list(out_arr.shape), "guard": ginfo}
+        tsfm_dev = _normalize_device_label(req_dev) or "cpu"
+        return {"shape": list(out_arr.shape), "guard": ginfo, "device": tsfm_dev, "device_used": tsfm_dev}
 
     if op == "fit_tabular":
         arrays = _load_npz(msg["req_ipc"])
@@ -6320,7 +6648,13 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         )
         handle = f"tab_{uuid.uuid4().hex[:16]}"
         _SESSIONS.setdefault(sid, {})[handle] = entry
-        return {"handle": handle, "backend": entry.get("backend", str(msg["model_id"]))}
+        tab_dev = _entry_device_used(entry, default=req_dev) or "cpu"
+        return {
+            "handle": handle,
+            "backend": entry.get("backend", str(msg["model_id"])),
+            "device": tab_dev,
+            "device_used": tab_dev,
+        }
 
     if op == "predict_tabular":
         sid = str(msg.get("session_id") or "default")
@@ -6331,7 +6665,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         arrays = _load_npz(msg["req_ipc"])
         pred = _predict_tabular_entry(entry, arrays["X_test"])
         _save_npz(msg["resp_ipc"], {"predictions": pred})
-        return {"shape": list(pred.shape)}
+        tab_dev = _entry_device_used(entry, default=req_dev) or "cpu"
+        return {"shape": list(pred.shape), "device": tab_dev, "device_used": tab_dev}
 
     if op == "predict_tabular_batch":
         sid = str(msg.get("session_id") or "default")
@@ -6340,6 +6675,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         arrays = _load_npz(msg["req_ipc"]) if msg.get("req_ipc") else {}
         out_arrays: dict[str, np.ndarray] = {}
         shapes: list[list[int]] = []
+        batch_devs: set[str] = set()
         for idx, handle in enumerate(handles):
             entry = sess.get(handle)
             if entry is None:
@@ -6347,8 +6683,16 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             pred = _predict_tabular_entry(entry, arrays[f"X_{idx}"])
             out_arrays[f"pred_{idx}"] = pred
             shapes.append(list(pred.shape))
+            b_dev = _entry_device_used(entry, default=req_dev)
+            if b_dev:
+                batch_devs.add(b_dev)
         _save_npz(msg["resp_ipc"], out_arrays)
-        return {"count": len(handles), "shapes": shapes}
+        pri_dev = (
+            "cuda"
+            if "cuda" in batch_devs
+            else ("mps" if "mps" in batch_devs else (sorted(batch_devs)[0] if batch_devs else "cpu"))
+        )
+        return {"count": len(handles), "shapes": shapes, "device": pri_dev, "device_used": pri_dev}
 
     if op == "fit_sequence":
         arrays = _load_npz(msg["req_ipc"])
@@ -6366,7 +6710,13 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         )
         handle = f"seq_{uuid.uuid4().hex[:16]}"
         _SESSIONS.setdefault(sid, {})[handle] = entry
-        return {"handle": handle, "backend": entry.get("backend", str(msg["trainer_id"]))}
+        seq_dev = _entry_device_used(entry, default=("cpu" if entry.get("kind") == "builtin_seq" else req_dev)) or "cpu"
+        return {
+            "handle": handle,
+            "backend": entry.get("backend", str(msg["trainer_id"])),
+            "device": seq_dev,
+            "device_used": seq_dev,
+        }
 
     if op == "predict_sequence":
         sid = str(msg.get("session_id") or "default")
@@ -6385,7 +6735,14 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         _save_npz(msg["resp_ipc"], {"forecasts": fc})
         targets = entry["model"].targets if entry["kind"] == "builtin_seq" else list(entry.get("targets") or [])
         horizons = entry["model"].horizons if entry["kind"] == "builtin_seq" else list(entry.get("horizons") or [])
-        return {"shape": list(fc.shape), "targets": targets, "horizons": horizons}
+        seq_dev = _entry_device_used(entry, default=("cpu" if entry.get("kind") == "builtin_seq" else req_dev)) or "cpu"
+        return {
+            "shape": list(fc.shape),
+            "targets": targets,
+            "horizons": horizons,
+            "device": seq_dev,
+            "device_used": seq_dev,
+        }
 
     if op == "train_standalone":
         arrays = _load_npz(msg["req_ipc"])
@@ -6393,6 +6750,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             str(msg["trainer"]), str(msg.get("kind") or "tabular_regressor"), arrays,
             Path(msg["output_dir"]), device=req_dev, config=msg.get("config") or {},
             seed=int(msg.get("seed", 0)), spec=msg.get("spec"),
+            **({"series_slices": msg["series_slices"]} if msg.get("series_slices") is not None else {}),
         )
 
     if op == "predict_artifact":

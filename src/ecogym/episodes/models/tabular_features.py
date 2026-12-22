@@ -1562,9 +1562,10 @@ def build_tabular_train_dataset(
                 if common_set and all(len(nl) == len(common_set) for nl in name_lists):
                     shared_future_columns[b] = [c for c in name_lists[0] if c in common_set]
 
-    # 5. Materialize training rows
+    # 5. Materialize training rows (recording causal per-(task, target, horizon) slice boundaries)
     x_rows: list[np.ndarray] = []
     y_rows: list[float] = []
+    series_slices: list[list[int]] = []
     for (
         tid,
         spec,
@@ -1602,6 +1603,7 @@ def build_tabular_train_dataset(
             for h in horizons:
                 if n <= h + 4:
                     continue
+                slice_start = len(y_rows)
                 start = max(2, n - h - max_samples_per_series)
                 use_s_anchor = task_s > 1 and h in task_sh_set
                 for idx in range(start, n - h):
@@ -1655,6 +1657,9 @@ def build_tabular_train_dataset(
                         parts.append(_future_slot_features_from_2d(vals, idx, h, fut_2d, slot_groups_t))
                     x_rows.append(np.concatenate(parts, axis=0))
                     y_rows.append(max(-DEFAULT_RESIDUAL_CLIP, min(DEFAULT_RESIDUAL_CLIP, (y_fut - anchor) / scale)))
+                slice_end = len(y_rows)
+                if slice_end > slice_start:
+                    series_slices.append([int(slice_start), int(slice_end), int(h)])
 
     if len(y_rows) < 8:
         raise ValueError("insufficient calibration_fit_prefix samples for tabular standalone training")
@@ -1665,6 +1670,7 @@ def build_tabular_train_dataset(
     resolved_schema["tabular_feature_version"] = TABULAR_FEATURE_VERSION
     resolved_schema["feature_dim"] = int(x_mat.shape[1])
     resolved_schema["shared_exog"] = active_exog
+    resolved_schema["series_slices"] = series_slices
     if trained_targets_order:
         resolved_schema["trained_targets"] = trained_targets_order
     if trained_horizons_set:
