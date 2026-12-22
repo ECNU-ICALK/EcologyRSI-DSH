@@ -7519,6 +7519,17 @@ class Evolution:
         beam_parent: str | None = None,
     ) -> None:
         session = outcome["session"]
+        ev_tel: dict[str, Any] = {}
+        for tel_key in (
+            "model_tool_seconds",
+            "device_used",
+            "devices_used",
+            "model_tool_device_used",
+            "model_tool_devices_used",
+        ):
+            val = outcome.get(tel_key) if tel_key in outcome else session.get(tel_key)
+            if val is not None and val != "" and val != []:
+                ev_tel[tel_key] = val
         self._log(run_id, "evolver_finished", {
             "generation": generation,
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),
@@ -7531,6 +7542,7 @@ class Evolution:
                                                  "answered_calls", "failed_calls", "trajectory", "activity",
                                                  "upstream_error", "continuations", "stalled_seconds",
                                                  "queued_seconds", "lost_seconds", "extended_seconds")},
+            **ev_tel,
             "final_text": session["final_text"][-4000:],
             "candidates": [{"name": item["name"], "status": item["status"]} for item in outcome["candidates"]],
             **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
@@ -8750,6 +8762,8 @@ class Evolution:
                 )
             ):
                 continue
+            rec_dev = finished.get("model_tool_device_used") or scored.get("model_tool_device_used")
+            rec_devs = finished.get("model_tool_devices_used") or scored.get("model_tool_devices_used")
             entry = {
                 "task": task, "harness": started["harness"]["digest"], "role": context["role"],
                 "candidate": context.get("candidate"), "replicate": context["replicate"],
@@ -8761,6 +8775,8 @@ class Evolution:
                 "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
                 **_episode_health_fields(finished, budget_seconds=rec_budget, scored=scored, started=started),
                 **_scored_program(scored),
+                **({"model_tool_device_used": rec_dev} if rec_dev else {}),
+                **({"model_tool_devices_used": list(rec_devs)} if rec_devs else {}),
                 "score_limits_match": started.get("limits") == asdict(self.config.limits),
             }
             if not usable(entry):
@@ -9263,10 +9279,14 @@ class Evolution:
                 scored=scored,
                 started={"start": {"local": {"score": ep_start_local}}} if ep_start_local is not None else None,
             )
+            ep_dev = result.get("model_tool_device_used") or scored.get("model_tool_device_used")
+            ep_devs = result.get("model_tool_devices_used") or scored.get("model_tool_devices_used")
             entry.update({"episode": result["episode"], "status": result["status"], "score": result["score"],
                           "predictions": result["predictions"],
                           "predictions_digest": scored.get("predictions_digest"), **_scored_program(scored),
                           **health_fields,
+                          **({"model_tool_device_used": ep_dev} if ep_dev else {}),
+                          **({"model_tool_devices_used": list(ep_devs)} if ep_devs else {}),
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})

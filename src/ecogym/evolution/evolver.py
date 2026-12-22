@@ -220,6 +220,7 @@ from .pareto import (
     select_stepping_stone_parent,
     unused_ml_families,
 )
+from .relay import is_locally_degraded_smoke
 
 
 def _accepts_kwarg(fn: Any, name: str) -> bool:
@@ -2854,21 +2855,7 @@ def _template_content_lines(root: Path) -> set[str]:
     return lines
 
 
-# V25 integrator: deduplicate by importing is_locally_degraded_smoke from .relay
-def _is_locally_degraded_smoke(
-    mean_delta: float | None,
-    improved_tasks: int,
-    total_tasks: int,
-) -> bool:
-    """Canonical local smoke degradation predicate mirroring ``relay.select_local_finalists``."""
-
-    if total_tasks < 2:
-        return False
-    md = finite_float(mean_delta)
-    if md is None:
-        return False
-    imp = max(0, int(improved_tasks))
-    return (imp == 0 and md < -0.001) or (md <= -0.005 and imp <= total_tasks // 2)
+_is_locally_degraded_smoke = is_locally_degraded_smoke
 
 
 def _smoke_degradation_stats(
@@ -7816,7 +7803,9 @@ class EvolverTools:
                 4,
             )
             if self._model_tools_enabled() and any(
-                k in report
+                k in r
+                for r in reports.values()
+                if isinstance(r, Mapping)
                 for k in (
                     "model_tool_seconds",
                     "model_cache_hits",
@@ -20295,7 +20284,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         incumbent=incumbent.digest,
         cache=prediction_cache,
         incumbent_score=inc_score,
-        # V25 integrator: pass incumbent_template_score=inc_tpl_score
+        incumbent_template_score=inc_tpl_score,
         ancestor_digests=ancestor_digests,
         tried_pairs=early_tried_pairs,
     )
@@ -21406,20 +21395,26 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         act_dict["model_tool_seconds"] = tel_secs
         if tel_dev:
             act_dict["device_used"] = tel_dev
+            act_dict["model_tool_device_used"] = tel_dev
         if tel_devs:
             act_dict["devices_used"] = tel_devs
+            act_dict["model_tool_devices_used"] = tel_devs
         session_dict["activity"] = act_dict
         session_dict["model_tool_seconds"] = tel_secs
         if tel_dev:
             session_dict["device_used"] = tel_dev
+            session_dict["model_tool_device_used"] = tel_dev
+        if tel_devs:
+            session_dict["devices_used"] = tel_devs
+            session_dict["model_tool_devices_used"] = tel_devs
     outcome = {
         "session": session_dict,
         "candidates": candidates,
         **(
             {
                 "model_tool_seconds": tel_secs,
-                **({"device_used": tel_dev} if tel_dev else {}),
-                **({"devices_used": tel_devs} if tel_devs else {}),
+                **({"device_used": tel_dev, "model_tool_device_used": tel_dev} if tel_dev else {}),
+                **({"devices_used": tel_devs, "model_tool_devices_used": tel_devs} if tel_devs else {}),
             }
             if has_model_tel
             else {}

@@ -1,5 +1,30 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-22 V25 四路 20h 过夜实跑与 V24 审计闭环修复：无偏在任池与双超时防绕过、交叉血统与非在任基线归因、同尺度交叉/本地退化硬门控、按序列隔离带表格早停与全链路 `device_used` 遥测）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V24 20h 过夜实跑（`run1_cd_a`、`run2_cd_b`、`run3_mc2_a`、`run4_mc2_b`）及 V24 深度审计，完成 5 大工作流全部已证实根因闭环修复（新增 6 套 V25 专项与跨分支集成测试 `test_v25_{episodes_models,loop_relay,evidence_ensemble,experience_playbook,evolver,integration}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：
+
+- **外循环在任无偏池解耦、2-超时防绕过、接力精英排序与 Gen 3 去重刷新**（`evolution/{loop,relay}.py`）：
+  - **新鲜度判定与历史在任池解耦及接力 Mean/SD 统一**：将 `_incumbent_baseline` 的逐任务新鲜度确认（`STOCHASTIC_INCUMBENT_REUSE_MAX_AGE=2` / `INCUMBENT_REUSE_MAX_AGE_ROUNDS=4`）与历史无偏池化（上限 `_max_incumbent_pool_reps() = max(8, repeats*4)`）彻底解耦，消除 Gen 5 Age-4 与 Gen 7 Age-6 历史复本截断；跨全部 4 处基线/池化入口通过 `_round_relay_incumbent_entries` 纳入按回合 ID 去重的 `role=="incumbent"` 接力刷新回合，并统一 `relay.rank_stage_candidates` 的 `inc_mean_by_task` 与 `inc_sd_by_task` 至同一 `unified_pool` 消除 Mean/SD 分裂；
+  - **封堵 2-退化超时在任臂绕过**：新增 `_is_timeout_only_incumbent_arm(entries, required_replicates=...)` 检测 `required_replicates >= 2` 且 `finished_inc_count == 0` 的全超时在任臂（无论欠复本 `len==1` 还是全额退化 `len>=required_replicates`），同步接入 `_replace_under_replicated_timeout_incumbents` 与 `_round` Manski 敏感性门控；
+  - **接力精英排序、规范本地退化谓词与 P2 闭环**：`pick_stage_elites` 在 `len(chosen) >= 1` 时将正增益非在任精英排在 `incumbent (0.0)` 与非正精英之前；`relay.py` 导出规范 `is_locally_degraded_smoke()`；`_relay_propose` 预取接力在任刷新探针/诊断且 `_round` 直接复用接力刷新回合消除 Gen 3 重复 8 任务刷新；`relay._entry_kept_start` 严限干净完成回合，`_is_provider_starved` 豁免 `status=="finished"`，`_parse_check_candidate_rejection_result` 全文兼容紧凑 JSON，`_fast_track_templates` 完整透传 Mode B 延迟/缓存/错误/`model_tool_device_used` 遥测。
+- **非在任 `base` 同因对比归因与交叉子代采纳干线保护**（`evolution/{experience,playbook}.py`）：
+  - **非在任基线控制变量归因**：`experience.py:build_attribution_records()` 按同尺度（`template` vs `episode`）计算相对候选自身 `base_digest` 的 `base_hidden_delta`/`base_deficit`/`base_groups`；当候选相对自身 `base` 有正向增益或处于噪声带（`>= -0.0005`）而仅因既有 `base_deficit` 落后在任时，严禁误判 `LOCAL_TO_HIDDEN_ILLUSION`/`CONFIRMED_REGRESSION`；`playbook.py` 同步增加 `_has_non_incumbent_base_protection()` 纵深防护；
+  - **交叉子代采纳干线防截断**：`_infer_prior_base_candidate` 与 `_inferred_parents_by_digest` 禁止按行重叠将旧于已采纳父代的交叉供体覆盖为 `base_digest`（改为记录次级 `crossover_donors`），`build_lineage_chain()` 新增 `_edge_reaches()` 保护已采纳 `parent` 干线不被截断并在 `render_lineage_chain()` 呈现 `[交叉←<donor>]`。
+- **同尺度交叉基线、退化超时与过时 `seed` 对比降级及晚代内循环突破准入**（`evolution/{ensemble,evidence}.py`）：
+  - **`version_diversity` 同尺度交叉排序**：新增 `incumbent_template_score: float | None = None`（由 `evolver.run_evolver` 透传并支持自动推导），`template_direct` 组合严格按模板尺度比较、`episode` 组合按智能体尺度比较，并持久化 `incumbent_ref_score` 与同尺度 `excess_over_incumbent` 杜绝跨尺度污染；
+  - **`contrast_pairs` / `widest` 与晚代突破准入**：`_is_degenerate_contrast_episode` 过滤零进展/零分/崩盘超时对比回合；`incumbent != seed` 时将后种子/在任对比排为 Tier 0 并跳过过时 `seed`-only 对比作为 `widest`；`_extract_verified_inner_discoveries` 在 `incumbent != seed` 时提前计算 `lift_vs_inc`，准入同时超越自身模板与在任模板（均 `>= 0.005`）的晚代验证突破。
+- **进化器交叉过滤、校验一致性、跟进过滤、基线纠偏与 Mode B 探针/设备遥测**（`evolution/evolver.py`）：
+  - **祖先过滤、同尺度排序与规范本地退化硬门控**：`_collect_ancestor_digests` 停止无条件屏蔽未采纳的 Gen 1 毕业候选；`_rank_crossover_pairwise_rows` / `render_crossover_brief` / `version_diversity` 全线对齐 `incumbent_template_score`；复用 `relay.is_locally_degraded_smoke`，在 `screen_templates` 前置提示并在 `check_candidate` 拦截相对正基线在任退化的候选（保留单槽位、末 60s 与朴素种子豁免）；
+  - **跟进去重、伪预置 `base` 纠偏与融合探针校准**：`_select_follow_up_widest` 过滤过时 `seed`、退化超时与已复核对并在无新后在任对比时跳过 `force_template_only` 散文跟进；`_reconcile_candidate_base` 根据提案声明与唯一行留存纠偏过期宿主预置 `self.bases`；`train_standalone_model` 融合探针门控对齐 `suite.py` 校准棘轮上限（`CALIBRATED_PROBE_RATCHET_CAP=0.90`、`probe_regression_tol=0.02`），空 `step_blend` 回退清空陈旧 `blend_*`/`frontier_blend_*` 键，并增加有界墙钟 `budget_event` 预算保护。
+- **内循环单窗棘轮、按序列隔离带表格早停、获取目录加固与端到端 `device_used` 传播**（`episodes/{tools,runner,judge}.py`、`episodes/models/{tabular_features,broker,worker_main,catalog}.py`）：
+  - **单窗棘轮严禁退步**：`EpisodeTools._select_best_passing(..., prefer_last_single_window=False)` 应用于 `evaluate_local()` 自动棘轮与 `runner.py` 超时工作区棘轮，确保棘轮始终锁定最高分（且探针合规优先）通过候选，同时保持 `final()` 单窗最新策略不变；
+  - **按 `(task, target, horizon)` 因果验证切分 + `h` 步隔离带**：`tabular_features.build_tabular_train_dataset` 在 `resolved_schema` 写入连续 `series_slices`（保持 3 元组签名），经 `evolver._prepare_standalone_train_data` -> `broker.train_standalone` 透传至 `worker_main._per_series_embargo_split`（覆盖 PyTorch TabM、`realmlp`/TabM 回退与 GBDT 早停），使全部任务均进入训练与验证集并彻底消除跨任务尾部验证偏移；
+  - **权重目录验真与 HF Hub 回退**：`catalog.py`、`_PROBE_SNIPPET` 与 `worker_main.py` 统一加固 `_dir_has_model_files`（要求至少一个常规非空权重文件，拒绝仅 `config.json` 目录、悬空/越界符号链接与零字节文件），`_load_chronos`/`_load_timesfm` 增加 `[acquired_source, repo_id]` HF Hub 回退；
+  - **端到端 `model_tool_device_used` / `model_tool_devices_used` 遥测闭环**：自 `worker_main.py` -> `broker.py`（含 LRU 命中与未命中）-> `judge.py`（`_JudgeSession`/`Run`/`report_of`）-> `tools.py`/`runner.py` -> `loop.py`（快通、回合、恢复与 `evolver_finished`）及 `evolver.py`（`_judge_template_stage`、多任务 `smoke` 与会话遥测）全链路打通真实计算设备上报。
+- **全仓验证与交付同步**：
+  - 全仓验证：`make test`（**1,872 项单测全部通过，0 失败 / 0 错误**，57 项按预期跳过）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）；基于最终源码提交通过 `git archive | gzip -9n` 可复现重建精简归档 `dist/ecogym-src-v16-final.tar.gz` 并同步双 V16 Colab Notebook `EXPECTED_SRC_SHA` 与 V25 摘要。
+
 ## ecogym 0.6.0（2026-12-22 V24 四路实跑深度审计 13 项根因闭环修复：慢流饥饿防误采、进化器时间/预检/交叉治理、Mode B 紧凑负载与探针安全融合）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V23 真实运行账本与轨迹深度审计，完成 13 项跨模块系统级根因修复（新增 5 套 V24 专项与跨分支集成测试 `test_v24_{episodes_models,loop_beam,evidence_ensemble,evolver,integration}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：
