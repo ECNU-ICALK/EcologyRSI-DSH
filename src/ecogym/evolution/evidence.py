@@ -149,6 +149,38 @@ def _entry_scored_usable(item: Mapping[str, Any], scored: Mapping[str, Any] | No
     return score_usable(status, rejudged)
 
 
+def _is_degenerate_contrast_episode(item: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    """Whether an episode is a degenerate zero-progress timeout/crash that would fabricate artificial contrast gaps."""
+
+    finished = record.get("finished") if isinstance(record.get("finished"), Mapping) else {}
+    scored = record.get("scored") if isinstance(record.get("scored"), Mapping) else {}
+    is_timeout = (
+        str(item.get("status") or "").strip() == "timeout"
+        or str(record.get("status") or "").strip() == "timeout"
+        or str(finished.get("status") or "").strip() == "timeout"
+    )
+    if not is_timeout:
+        return False
+    score_val = finite_float(scored.get("score"))
+    subs = record.get("submissions")
+    sub_count = (
+        len(subs)
+        if isinstance(subs, Sequence) and not isinstance(subs, (str, bytes))
+        else int(finished.get("submissions") or item.get("submissions") or 0)
+    )
+    has_ratchet = bool(scored.get("auto_ratchet") or scored.get("auto_workspace_ratchet"))
+    no_submissions = sub_count == 0 and not has_ratchet
+    zero_or_neg_score = score_val is None or score_val <= 1e-9
+    score_status = str(scored.get("status") if "status" in scored else (item.get("score_status") or "")).strip()
+    crashed = (
+        (bool(score_status) and score_status != "ok")
+        or bool(finished.get("error") or finished.get("crashed"))
+        or bool(finished.get("provider_starved") or item.get("provider_starved"))
+        or bool(finished.get("stalled") or item.get("stalled"))
+    )
+    return bool(no_submissions or zero_or_neg_score or crashed)
+
+
 def episode_summary(record: dict[str, Any], *, role: str) -> str:
     scored, finished = record.get("scored") or {}, record.get("finished") or {}
     harness = record.get("harness") or {}
@@ -1976,16 +2008,23 @@ def _template_score_map(
 
     found: dict[tuple[str, str], float] = {}
     for round_ in view.get("rounds") or ():
-        attr = round_.get("template_attribution") or {}
-        for arm in (attr.get("arms") or {}).values():
-            if not isinstance(arm, Mapping):
+        attr_pools = [round_.get("template_attribution")] + [
+            st.get("template_attribution")
+            for st in (round_.get("relay_stages") or ())
+            if isinstance(st, Mapping)
+        ]
+        for attr in attr_pools:
+            if not isinstance(attr, Mapping):
                 continue
-            h_dig = str(arm.get("harness") or "")
-            for tid, row in (arm.get("tasks") or {}).items():
-                tpl = (row.get("template") or {}) if isinstance(row, Mapping) else {}
-                sc = tpl.get("score")
-                if h_dig and tpl.get("status") == "ok" and isinstance(sc, (int, float)) and is_finite(sc):
-                    found[(h_dig, str(tid))] = float(sc)
+            for arm in (attr.get("arms") or {}).values():
+                if not isinstance(arm, Mapping):
+                    continue
+                h_dig = str(arm.get("harness") or "")
+                for tid, row in (arm.get("tasks") or {}).items():
+                    tpl = (row.get("template") or {}) if isinstance(row, Mapping) else {}
+                    sc = tpl.get("score")
+                    if h_dig and tpl.get("status") == "ok" and isinstance(sc, (int, float)) and is_finite(sc):
+                        found[(h_dig, str(tid))] = float(sc)
         for item in round_episodes(round_):
             if (
                 item.get("fast_track")
@@ -2160,20 +2199,29 @@ def program_diff(before: dict[str, bytes], after: dict[str, bytes], limit: int =
 def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> list[tuple[float, str, str,
                                                                                          list[dict[str, Any]]]]:
     """(gap, harness, task, episodes from worst to best) for every version and task whose best and worst scored
-    episodes differ by at least ``CONTRAST_GAP``, the widest gap first."""
+    episodes differ by at least ``CONTRAST_GAP``.
+
+    Excludes degenerate zero-progress timeout episodes so stalled/unsubmitted timeouts never fabricate artificial
+    gaps. Once the incumbent advances beyond ``seed``, tier-sorts current-incumbent and post-seed pairs (Tier 0)
+    ahead of obsolete ``seed``-only fallback pairs (Tier 1), ordering each tier by widest gap first.
+    """
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     seen_eps: set[str] = set()
     for round_ in view["rounds"]:
         for item in round_episodes(round_):
             ep_id = item.get("episode") or ""
-            if item.get("reused") or (ep_id and ep_id in seen_eps):
+            if item.get("reused") or item.get("fast_track") or (ep_id and ep_id in seen_eps):
                 continue
             if ep_id:
                 seen_eps.add(ep_id)
             record = records.get(ep_id)
-            if (record is not None and _entry_scored_usable(item, record.get("scored"))
-                    and isinstance((record.get("scored") or {}).get("score"), float)):
+            if (
+                record is not None
+                and _entry_scored_usable(item, record.get("scored"))
+                and not _is_degenerate_contrast_episode(item, record)
+                and isinstance((record.get("scored") or {}).get("score"), float)
+            ):
                 groups.setdefault((item["harness"], item["task"]), []).append(record)
     pairs = []
     for (harness, task), members in groups.items():
@@ -2181,7 +2229,18 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
         gap = ordered[-1]["scored"]["score"] - ordered[0]["scored"]["score"] if len(ordered) > 1 else 0.0
         if gap >= CONTRAST_GAP:
             pairs.append((gap, harness, task, ordered))
-    pairs.sort(key=lambda item: -item[0])
+    inc_digest = str(view.get("incumbent") or "")
+    seed_digest = str((view.get("seed") or {}).get("digest") or "")
+    if not seed_digest:
+        for rnd in view.get("rounds") or ():
+            if isinstance(rnd, Mapping) and int(rnd.get("generation") or 0) == 0 and rnd.get("incumbent"):
+                seed_digest = str(rnd["incumbent"])
+                break
+    inc_active = bool(inc_digest and seed_digest and inc_digest != seed_digest)
+    if inc_active:
+        pairs.sort(key=lambda item: (1 if item[1] == seed_digest else 0, -item[0], item[1], item[2]))
+    else:
+        pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
     return pairs
 
 
@@ -2947,17 +3006,22 @@ def _extract_verified_inner_discoveries(
     names: Mapping[str, str],
     *,
     min_hidden_lift: float = 0.02,
+    min_incumbent_lift: float = 0.005,
     max_rows: int = 8,
     incumbent_digest: str | None = None,
     seed_digest: str | None = None,
     incumbent_template_scores: Mapping[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect top inner-loop submissions with verified >= +0.02 hidden lift over the starting template.
+    """Collect top inner-loop submissions with verified hidden lift over the starting template.
 
-    Once the incumbent advances beyond ``seed`` (``incumbent_digest`` present and ``!= seed_digest``),
-    prioritizes discoveries that beat the current incumbent's template (Tier 0) and post-seed positive-lift
-    discoveries (Tier 1) ahead of superseded Gen-0 ``seed`` episodes (Tier 2 fallback), preventing Gen-0
-    ``tpl_score == 0.0`` lifts from permanently crowding out post-incumbent breakthroughs.
+    Admits verified submissions achieving ``>= min_hidden_lift`` (default ``+0.02``) over their own
+    starting template. Once the incumbent advances beyond ``seed`` (``incumbent_digest`` present and
+    ``!= seed_digest``), also admits post-seed submissions beating BOTH their own template
+    (``>= min_incumbent_lift``, default ``+0.005``) AND the current incumbent's template
+    (``>= min_incumbent_lift``) so late-generation incumbent-beating breakthroughs are never dropped by
+    the ``+0.02`` own-template pre-filter, while keeping the ``+0.02`` bar for non-incumbent-beating and
+    ``seed`` episodes. Prioritizes incumbent-beating discoveries (Tier 0) and post-seed positive-lift
+    discoveries (Tier 1) ahead of superseded Gen-0 ``seed`` episodes (Tier 2 fallback).
     """
 
     inc_dig = str(incumbent_digest or "")
@@ -2993,7 +3057,17 @@ def _extract_verified_inner_discoveries(
         if tpl_score is None:
             continue
         lift = hid_score - float(tpl_score)
-        if lift < min_hidden_lift - 1e-12:
+        inc_tpl = inc_tpl_map.get(tid) if inc_active else None
+        lift_vs_inc = (hid_score - inc_tpl) if inc_tpl is not None else None
+        is_seed = bool(inc_active and seed_dig and h_id == seed_dig)
+        beats_inc_breakthrough = bool(
+            inc_active
+            and not is_seed
+            and lift_vs_inc is not None
+            and lift >= min_incumbent_lift - 1e-12
+            and lift_vs_inc >= min_incumbent_lift - 1e-12
+        )
+        if lift < min_hidden_lift - 1e-12 and not beats_inc_breakthrough:
             continue
         ep_id = str(rec.get("episode") or "")
         dedup_k = (tid, str(scored.get("digest") or ep_id))
@@ -3016,9 +3090,6 @@ def _extract_verified_inner_discoveries(
                 ),
                 "",
             )
-        inc_tpl = inc_tpl_map.get(tid) if inc_active else None
-        lift_vs_inc = (hid_score - inc_tpl) if inc_tpl is not None else None
-        is_seed = bool(inc_active and seed_dig and h_id == seed_dig)
         beats_inc = bool(inc_active and lift_vs_inc is not None and lift_vs_inc > 1e-9)
         if not inc_active or beats_inc:
             tier = 0
@@ -3291,7 +3362,8 @@ def triage(
     high_local_attempts.sort(key=lambda e: (-float(e.get("delta") or 0.0), str(e.get("episode") or "")))
     if top_discoveries or high_local_attempts:
         lines += [
-            "## 0. Top Verified Inner-Loop Discoveries（相对模板隐藏期增益 ≥ +0.02，优先蒸馏进模板）",
+            "## 0. Top Verified Inner-Loop Discoveries"
+            "（相对模板增益 ≥ +0.02 或双超模板/在任 ≥ +0.005，优先蒸馏进模板）",
             "",
             "以下内循环程序已在本运行中取得显著隐藏期（或高置信多窗本地）实证提升；"
             "请优先直接阅读对应代码目录并蒸馏其核心特征/损失/建模机制至候选 `template/`，"
@@ -4898,7 +4970,11 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             encoding="utf-8",
         )
     widest = None  # the widest contrast whose two sessions are both on file (best first): a follow-up reads them
-    for _, _, _, ordered in contrast_pairs(view, records):
+    inc_dig_w, seed_dig_w, _ = _extract_incumbent_seed_tpl_context(view, tpl_scores)
+    inc_active_w = bool(inc_dig_w and seed_dig_w and inc_dig_w != seed_dig_w)
+    for _, h_dig, _, ordered in contrast_pairs(view, records):
+        if inc_active_w and h_dig == seed_dig_w:
+            continue
         files = [f"episodes/{record['episode'].replace(':', '-')}/transcript.md"
                  for record in (ordered[-1], ordered[0])]
         if all((target / name).is_file() for name in files):
