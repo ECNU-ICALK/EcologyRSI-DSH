@@ -27,6 +27,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,10 +45,12 @@ from ecogym.episodes.models import worker_main as worker_main_mod
 from ecogym.episodes.workspace import SCORED_STAGE
 from ecogym.evaluation.harness import Evaluation, Genome
 from ecogym.evolution import evolver, relay
+from ecogym.evolution import loop as loop_mod
 from ecogym.evolution.ensemble import version_diversity
 from ecogym.evolution.evolver import (
     EvolverSettings,
     EvolverTools,
+    _aggregate_smoke_model_telemetry,
     _is_locally_degraded_smoke,
     _rank_crossover_pairwise_rows,
     copy_tree,
@@ -567,6 +570,239 @@ class TestV25DeviceUsedEndToEndPipeline(unittest.TestCase):
                 self.assertEqual(ev_rows[0]["model_tool_device_used"], "cuda")
                 self.assertEqual(ev_rows[0]["model_tool_devices_used"], ["cpu", "cuda"])
                 self.assertEqual(ev_rows[0]["device_used"], "cuda")
+
+    def test_episode_retry_clears_stale_device_telemetry_and_guards_str_and_empty_outcome(self) -> None:
+        b1 = synthetic_bench(
+            task=synthetic_task(id="v25.retry1@1", dataset="ds_r1"),
+            frame=synthetic_frame(days=20, seed=41),
+        )
+        stage1 = b1.stage(SCORED_STAGE)
+        ev1 = _eval_with_error(stage1, np.zeros_like(stage1.observed), solver="retry_tpl")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(os.environ, {"ECOGYM_HOME": str(root / "ecogym_home")}):
+                h_cand = _make_harness(root / "cand_retry", tag="g2r")
+                pred_path = root / "pred_retry.npz"
+                save_predictions(pred_path, b1, ev1)
+                pred_dig = loop_mod.file_digest(pred_path)
+                suite = SimpleNamespace(
+                    id="v25.retry",
+                    title="v25",
+                    train=[b1.task.id],
+                    holdout=[],
+                    digest="sd_v25retry",
+                    gates=SuiteGates(),
+                    tasks=lambda _: [b1.task],
+                )
+                ledger_path = root / "ledger.sqlite3"
+                with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                    evo = Evolution(EvolveConfig(suite="v25.retry", repeats=1, retries=1), ledger_path)
+                evo.benches = {b1.task.id: b1}
+                snap = Snapshot(0, {b1.task.id: None})
+
+                # 1) Attempt 0 uses CUDA & triggers degenerate retry; attempt 1 finishes without model tools
+                #    -> stale GPU telemetry from attempt 0 MUST be cleared from returned entry.
+                attempt_results = [
+                    {
+                        "episode": "ep:deg0",
+                        "status": "timeout",
+                        "exit_code": 124,
+                        "score": 0.0,
+                        "predictions": str(pred_path),
+                        "scored": {"status": "ok", "score": 0.0, "predictions_digest": pred_dig},
+                        "tokens": 100,
+                        "metered_tokens": 100,
+                        "seconds": 300.0,
+                        "local_evaluations": 0,
+                        "submissions": 0,
+                        "model_tool_device_used": "cuda",
+                        "model_tool_devices_used": ["cpu", "cuda"],
+                    },
+                    {
+                        "episode": "ep:ok1",
+                        "status": "finished",
+                        "score": 0.42,
+                        "predictions": str(pred_path),
+                        "scored": {"status": "ok", "score": 0.42, "predictions_digest": pred_dig},
+                        "tokens": 120,
+                        "metered_tokens": 120,
+                        "seconds": 40.0,
+                        "local_evaluations": 2,
+                        "submissions": 1,
+                    },
+                ]
+                with (
+                    patch.object(evo, "_gate", return_value=None),
+                    patch.object(evo, "_ensure_model_context", return_value=None),
+                    patch.object(evo, "_notify"),
+                    patch("ecogym.evolution.loop.run_episode", side_effect=attempt_results),
+                ):
+                    entry_clean = evo._episode(
+                        "evo:v25retry", 1, h_cand, "candidate", "a", b1.task, 0, snap, "plan1", 0
+                    )
+                self.assertEqual(entry_clean["episode"], "ep:ok1")
+                self.assertEqual(entry_clean["attempt"], 1)
+                self.assertNotIn("model_tool_device_used", entry_clean)
+                self.assertNotIn("model_tool_devices_used", entry_clean)
+
+                # 2) Attempt 0 uses CUDA & triggers degenerate retry; attempt 1 raises and exhausts retries
+                #    -> stale GPU telemetry from attempt 0 MUST also be cleared on error path.
+                with (
+                    patch.object(evo, "_gate", return_value=None),
+                    patch.object(evo, "_ensure_model_context", return_value=None),
+                    patch.object(evo, "_notify"),
+                    patch(
+                        "ecogym.evolution.loop.run_episode",
+                        side_effect=[attempt_results[0], RuntimeError("boom1"), RuntimeError("boom2")],
+                    ),
+                ):
+                    entry_err = evo._episode(
+                        "evo:v25retry", 1, h_cand, "candidate", "a", b1.task, 0, snap, "plan1", 0
+                    )
+                self.assertEqual(entry_err["status"], "error")
+                self.assertNotIn("model_tool_device_used", entry_err)
+                self.assertNotIn("model_tool_devices_used", entry_err)
+
+                # 3) Bare string in model_tool_devices_used must NOT split into chars in _episode/_recover_episodes
+                str_dev_res = {
+                    **attempt_results[1],
+                    "episode": "ep:strdev",
+                    "model_tool_device_used": "cuda",
+                    "model_tool_devices_used": "cuda",
+                }
+                with (
+                    patch.object(evo, "_gate", return_value=None),
+                    patch.object(evo, "_ensure_model_context", return_value=None),
+                    patch.object(evo, "_notify"),
+                    patch("ecogym.evolution.loop.run_episode", return_value=str_dev_res),
+                ):
+                    entry_str = evo._episode(
+                        "evo:v25retry", 1, h_cand, "candidate", "a", b1.task, 0, snap, "plan1", 0
+                    )
+                self.assertEqual(entry_str["model_tool_devices_used"], ["cuda"])
+
+                ctx = {
+                    "evolution": "evo:v25rec",
+                    "generation": 1,
+                    "role": "candidate",
+                    "candidate": "a",
+                    "replicate": 0,
+                    "attempt": 0,
+                    "round_plan": "plan_rec",
+                }
+                with Ledger(ledger_path) as led:
+                    led.append(
+                        "ep:rec_str",
+                        "episode_started",
+                        {
+                            "task_id": b1.task.id,
+                            "harness": {"digest": h_cand.digest},
+                            "context": ctx,
+                            "minutes": 5.0,
+                            "limits": asdict(evo.config.limits),
+                        },
+                    )
+                    led.append(
+                        "ep:rec_str",
+                        "episode_scored",
+                        {
+                            "status": "ok",
+                            "score": 0.42,
+                            "start": False,
+                            "digest": "p_rec",
+                            "predictions": pred_path.name,
+                            "predictions_digest": pred_dig,
+                        },
+                    )
+                    led.append(
+                        "ep:rec_str",
+                        "episode_finished",
+                        {
+                            "status": "finished",
+                            "seconds": 30.0,
+                            "tokens": 100,
+                            "metered_tokens": 100,
+                            "submissions": 1,
+                            "local_evaluations": 1,
+                            "score": 0.42,
+                            "model_tool_device_used": "cuda",
+                            "model_tool_devices_used": "cuda",
+                            "trajectory": {"dir": str(root)},
+                        },
+                    )
+                rec, _ = evo._recover_episodes("evo:v25rec", 1, "plan_rec", snap)
+                resumed = next(iter(rec.values()))
+                self.assertEqual(resumed["model_tool_device_used"], "cuda")
+                self.assertEqual(resumed["model_tool_devices_used"], ["cuda"])
+
+                # 4) _log_evolver_finished falls back to session when outcome maps telemetry keys to None/""/[]
+                #    while preserving numeric 0.0 on outcome.
+                base_sess = {
+                    "status": "finished",
+                    "seconds": 10.0,
+                    "tokens": 100,
+                    "metered_tokens": 100,
+                    "llm_calls": 1,
+                    "answered_calls": 1,
+                    "failed_calls": 0,
+                    "trajectory": {},
+                    "activity": {},
+                    "final_text": "done",
+                    "model_tool_seconds": 2.5,
+                    "device_used": "cuda",
+                    "devices_used": ["cpu", "cuda"],
+                    "model_tool_device_used": "cuda",
+                    "model_tool_devices_used": ["cpu", "cuda"],
+                }
+                evo._log_evolver_finished(
+                    "evo:v25fb",
+                    1,
+                    {
+                        "session": base_sess,
+                        "candidates": [],
+                        "model_tool_seconds": None,
+                        "device_used": "",
+                        "devices_used": [],
+                        "model_tool_device_used": None,
+                        "model_tool_devices_used": [],
+                    },
+                )
+                evo._log_evolver_finished(
+                    "evo:v25zero",
+                    1,
+                    {
+                        "session": {**base_sess, "model_tool_seconds": 9.9},
+                        "candidates": [],
+                        "model_tool_seconds": 0.0,
+                    },
+                )
+                with Ledger(ledger_path) as db:
+                    fb_rows = [e.body for e in db.events("evo:v25fb") if e.kind == "evolver_finished"]
+                    z_rows = [e.body for e in db.events("evo:v25zero") if e.kind == "evolver_finished"]
+                self.assertEqual(fb_rows[0]["model_tool_seconds"], 2.5)
+                self.assertEqual(fb_rows[0]["device_used"], "cuda")
+                self.assertEqual(fb_rows[0]["devices_used"], ["cpu", "cuda"])
+                self.assertEqual(fb_rows[0]["model_tool_device_used"], "cuda")
+                self.assertEqual(fb_rows[0]["model_tool_devices_used"], ["cpu", "cuda"])
+                self.assertEqual(z_rows[0]["model_tool_seconds"], 0.0)
+
+                # 5) _aggregate_smoke_model_telemetry ignores non-Mapping entries in reports
+                agg = _aggregate_smoke_model_telemetry({
+                    "bad_none": None,
+                    "bad_str": "not-a-dict",
+                    "t_gpu": {
+                        "model_tool_seconds": 1.25,
+                        "model_cache_hits": 3,
+                        "model_cache_misses": 1,
+                        "model_tool_device_used": "cuda",
+                        "model_tool_devices_used": ["cpu", "cuda"],
+                    },
+                })
+                self.assertEqual(agg["model_tool_seconds"], 1.25)
+                self.assertEqual(agg["model_cache_hits"], 3)
+                self.assertEqual(agg["model_cache_misses"], 1)
+                self.assertEqual(agg["model_tool_device_used"], "cuda")
+                self.assertEqual(agg["model_tool_devices_used"], ["cpu", "cuda"])
 
 
 class TestV25TabularSeriesSlicesPipeline(unittest.TestCase):

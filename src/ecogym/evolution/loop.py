@@ -1669,6 +1669,28 @@ def _extract_fast_track_model_telemetry(
     return out
 
 
+def _extract_model_tool_device_fields(
+    primary: Mapping[str, Any],
+    fallback: Mapping[str, Any],
+) -> tuple[str | None, list[str] | None]:
+    """Extract normalized ``(model_tool_device_used, model_tool_devices_used)`` without splitting strings."""
+
+    raw_dev = primary.get("model_tool_device_used") or fallback.get("model_tool_device_used")
+    dev = str(raw_dev).strip() or None if raw_dev is not None else None
+    raw_devs = primary.get("model_tool_devices_used") or fallback.get("model_tool_devices_used")
+    devs: list[str] | None = None
+    if isinstance(raw_devs, str):
+        s_dev = raw_devs.strip()
+        if s_dev:
+            devs = [s_dev]
+    elif isinstance(raw_devs, (Sequence, set, frozenset)) and not isinstance(raw_devs, bytes):
+        items = sorted(raw_devs) if isinstance(raw_devs, (set, frozenset)) else raw_devs
+        cleaned = [str(d).strip() for d in items if str(d).strip()]
+        if cleaned:
+            devs = cleaned
+    return dev, devs
+
+
 def _should_retry_degenerate_episode(
     finished: Mapping[str, Any],
     scored: Mapping[str, Any],
@@ -7527,7 +7549,9 @@ class Evolution:
             "model_tool_device_used",
             "model_tool_devices_used",
         ):
-            val = outcome.get(tel_key) if tel_key in outcome else session.get(tel_key)
+            val = outcome.get(tel_key)
+            if val is None or val == "" or val == []:
+                val = session.get(tel_key)
             if val is not None and val != "" and val != []:
                 ev_tel[tel_key] = val
         self._log(run_id, "evolver_finished", {
@@ -8762,8 +8786,7 @@ class Evolution:
                 )
             ):
                 continue
-            rec_dev = finished.get("model_tool_device_used") or scored.get("model_tool_device_used")
-            rec_devs = finished.get("model_tool_devices_used") or scored.get("model_tool_devices_used")
+            rec_dev, rec_devs = _extract_model_tool_device_fields(finished, scored)
             entry = {
                 "task": task, "harness": started["harness"]["digest"], "role": context["role"],
                 "candidate": context.get("candidate"), "replicate": context["replicate"],
@@ -8776,7 +8799,7 @@ class Evolution:
                 **_episode_health_fields(finished, budget_seconds=rec_budget, scored=scored, started=started),
                 **_scored_program(scored),
                 **({"model_tool_device_used": rec_dev} if rec_dev else {}),
-                **({"model_tool_devices_used": list(rec_devs)} if rec_devs else {}),
+                **({"model_tool_devices_used": rec_devs} if rec_devs else {}),
                 "score_limits_match": started.get("limits") == asdict(self.config.limits),
             }
             if not usable(entry):
@@ -9263,6 +9286,8 @@ class Evolution:
                 # ``episode``: set by run_episode once the episode was logged, so the run's page links to it
                 entry.update({"episode": getattr(error, "episode", None), "status": "error",
                               "error": f"{type(error).__name__}: {error}"[:1000], "attempt": attempt})
+                entry.pop("model_tool_device_used", None)
+                entry.pop("model_tool_devices_used", None)
                 failures += 1
                 if failures > self.config.retries:
                     break
@@ -9279,17 +9304,22 @@ class Evolution:
                 scored=scored,
                 started={"start": {"local": {"score": ep_start_local}}} if ep_start_local is not None else None,
             )
-            ep_dev = result.get("model_tool_device_used") or scored.get("model_tool_device_used")
-            ep_devs = result.get("model_tool_devices_used") or scored.get("model_tool_devices_used")
+            ep_dev, ep_devs = _extract_model_tool_device_fields(result, scored)
             entry.update({"episode": result["episode"], "status": result["status"], "score": result["score"],
                           "predictions": result["predictions"],
                           "predictions_digest": scored.get("predictions_digest"), **_scored_program(scored),
                           **health_fields,
-                          **({"model_tool_device_used": ep_dev} if ep_dev else {}),
-                          **({"model_tool_devices_used": list(ep_devs)} if ep_devs else {}),
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})
+            if ep_dev:
+                entry["model_tool_device_used"] = ep_dev
+            else:
+                entry.pop("model_tool_device_used", None)
+            if ep_devs:
+                entry["model_tool_devices_used"] = ep_devs
+            else:
+                entry.pop("model_tool_devices_used", None)
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)

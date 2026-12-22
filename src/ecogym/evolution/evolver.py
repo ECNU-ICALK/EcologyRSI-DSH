@@ -4919,6 +4919,57 @@ def _normalize_device_used(raw: Any) -> str:
     return ""
 
 
+def _aggregate_smoke_model_telemetry(reports: Mapping[str, Any]) -> dict[str, Any]:
+    """Aggregate Mode B model-tool telemetry across multi-task smoke ``reports`` safely."""
+
+    valid_reports = [r for r in reports.values() if isinstance(r, Mapping)]
+    if not any(
+        k in r
+        for r in valid_reports
+        for k in (
+            "model_tool_seconds",
+            "model_cache_hits",
+            "model_cache_misses",
+            "model_tool_error_count",
+            "model_tool_device_used",
+            "model_tool_devices_used",
+        )
+    ):
+        return {}
+    out: dict[str, Any] = {
+        "model_tool_seconds": round(
+            sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in valid_reports), 3
+        ),
+        "model_cache_hits": sum(int(r.get("model_cache_hits") or 0) for r in valid_reports),
+        "model_cache_misses": sum(int(r.get("model_cache_misses") or 0) for r in valid_reports),
+    }
+    smoke_mt_devs: list[str] = []
+    for r in valid_reports:
+        raw_r_devs = r.get("model_tool_devices_used")
+        if isinstance(raw_r_devs, (list, tuple, set)):
+            for d_item in raw_r_devs:
+                dn = _normalize_device_used(d_item)
+                if dn and dn not in smoke_mt_devs:
+                    smoke_mt_devs.append(dn)
+        elif isinstance(raw_r_devs, str):
+            dn = _normalize_device_used(raw_r_devs)
+            if dn and dn not in smoke_mt_devs:
+                smoke_mt_devs.append(dn)
+        for k_dev in ("model_tool_device_used", "device_used"):
+            dn = _normalize_device_used(r.get(k_dev))
+            if dn and dn not in smoke_mt_devs:
+                smoke_mt_devs.append(dn)
+    if smoke_mt_devs:
+        smoke_mt_devs.sort()
+        primary_smoke_dev = (
+            "cuda" if "cuda" in smoke_mt_devs
+            else ("mps" if "mps" in smoke_mt_devs else smoke_mt_devs[0])
+        )
+        out["model_tool_device_used"] = primary_smoke_dev
+        out["model_tool_devices_used"] = smoke_mt_devs
+    return out
+
+
 def _import_acquire_module() -> Any:
     """Import ``ecogym.episodes.models.acquire`` lazily on the host."""
 
@@ -7802,46 +7853,8 @@ class EvolverTools:
                 ),
                 4,
             )
-            if self._model_tools_enabled() and any(
-                k in r
-                for r in reports.values()
-                if isinstance(r, Mapping)
-                for k in (
-                    "model_tool_seconds",
-                    "model_cache_hits",
-                    "model_cache_misses",
-                    "model_tool_error_count",
-                    "model_tool_device_used",
-                    "model_tool_devices_used",
-                )
-            ):
-                smoke["model_tool_seconds"] = round(
-                    sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in reports.values()), 3
-                )
-                smoke["model_cache_hits"] = sum(int(r.get("model_cache_hits") or 0) for r in reports.values())
-                smoke["model_cache_misses"] = sum(int(r.get("model_cache_misses") or 0) for r in reports.values())
-                smoke_mt_devs: list[str] = []
-                for r in reports.values():
-                    if not isinstance(r, Mapping):
-                        continue
-                    raw_r_devs = r.get("model_tool_devices_used")
-                    if isinstance(raw_r_devs, (list, tuple, set)):
-                        for d_item in raw_r_devs:
-                            dn = _normalize_device_used(d_item)
-                            if dn and dn not in smoke_mt_devs:
-                                smoke_mt_devs.append(dn)
-                    for k_dev in ("model_tool_device_used", "device_used"):
-                        dn = _normalize_device_used(r.get(k_dev))
-                        if dn and dn not in smoke_mt_devs:
-                            smoke_mt_devs.append(dn)
-                if smoke_mt_devs:
-                    smoke_mt_devs.sort()
-                    primary_smoke_dev = (
-                        "cuda" if "cuda" in smoke_mt_devs
-                        else ("mps" if "mps" in smoke_mt_devs else smoke_mt_devs[0])
-                    )
-                    smoke["model_tool_device_used"] = primary_smoke_dev
-                    smoke["model_tool_devices_used"] = smoke_mt_devs
+            if self._model_tools_enabled():
+                smoke.update(_aggregate_smoke_model_telemetry(reports))
             mt_err_count, mt_errs, mt_last_err = _collect_model_tool_errors(reports)
             if mt_err_count > 0 or mt_errs:
                 smoke["model_tool_error_count"] = mt_err_count
