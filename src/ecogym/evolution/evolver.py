@@ -137,6 +137,10 @@ from ..episodes.tools import (
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
+    CALIBRATED_PROBE_FLOOR as SUITE_CALIBRATED_PROBE_FLOOR,
+)
+from ..evaluation.suite import (
+    CALIBRATED_PROBE_RATCHET_CAP,
     PLATEAU_TASK_TOLERANCE,
     adjusted_confidence,
     aggregate_diagnostic_summaries,
@@ -716,9 +720,9 @@ def _collect_ancestor_digests(view: Mapping[str, Any], incumbent_digest: str) ->
     for item in view.get("adoptions") or ():
         if isinstance(item, Mapping) and item.get("digest"):
             ancestors.add(str(item["digest"]).strip())
-    boot_grad = view.get("bootstrap_graduated_candidate")
-    if isinstance(boot_grad, Mapping) and boot_grad.get("digest"):
-        ancestors.add(str(boot_grad["digest"]).strip())
+    # Do NOT unconditionally add view["bootstrap_graduated_candidate"] here: if Gen 1 rejects the
+    # graduated candidate (not_adopted), it was never an incumbent and must remain eligible for crossover.
+    # Adopted graduated candidates are already captured via view["adoptions"] and rounds[*].incumbent(_after).
 
     cand_by_digest: dict[str, Mapping[str, Any]] = {}
     for rd in view.get("rounds") or ():
@@ -1237,6 +1241,26 @@ BOOTSTRAP_PROBE_FLOOR_OFFSET = 0.10  # bootstrap pre-screen relaxation below min
 DEAD_END_REPAIR_PROBE_GAIN = 0.05  # probe pass-rate gain that downgrades dead-end hard block to warning
 DEAD_END_REPAIR_MIN_GROUP_GAIN = 0.03  # worst-group local gain that downgrades dead-end hard block to warning
 CALIBRATED_PROBE_FLOOR = 0.70  # calibrated probe pass-rate floor for standalone artifacts & blend safety fallback
+LOCAL_DEGRADED_PIVOT_RESERVE_SECONDS = 60.0  # allow final-second degraded fallback only when <= this reserve remains
+STANDALONE_EVAL_BUDGET_CAP_SECONDS = 300.0  # bounded wall-clock cap for train_standalone_model auto OOF + blend probes
+STANDALONE_EVAL_MIN_BUDGET_SECONDS = 45.0  # minimum wall-clock budget for standalone auto-evaluation
+BLEND_PROBE_STEPDOWN_CAP_SECONDS = 120.0  # bounded wall-clock cap for sequential blend-probe weight step-down
+_FOLLOW_UP_CONTRAST_GAP = 0.02  # mirrors evidence.CONTRAST_GAP for follow-up contrast eligibility
+_BLEND_METRIC_KEYS: tuple[str, ...] = (
+    "blend_pre_gain",
+    "blend_uq_gain",
+    "blend_uq_score",
+    "blend_wf_gain",
+    "blend_group_gains",
+    "blend_group_split",
+)
+_FRONTIER_BLEND_KEY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("blend_w", "frontier_blend_w"),
+    ("blend_pre_gain", "frontier_blend_pre_gain"),
+    ("blend_uq_gain", "frontier_blend_uq_gain"),
+    ("blend_uq_score", "frontier_blend_uq_score"),
+    ("blend_wf_gain", "frontier_blend_wf_gain"),
+)
 BLEND_WEIGHT_GRID: tuple[float, ...] = (0.05, 0.10, 0.15, 0.20, 0.35, 0.50)  # fixed calibration_pre grid
 ORTHOGONAL_ERR_CORR_MAX = 0.985  # max err_corr vs incumbent to qualify for orthogonal pre-screen track
 ORTHOGONAL_MIN_SOLO_GAIN = -0.05  # solo gain floor for orthogonal blend candidates
@@ -2807,6 +2831,102 @@ def edit_overlap(first: set[str], second: set[str]) -> float:
     """Share of added or changed lines two candidates have in common (Jaccard); 0 when either has none."""
 
     return len(first & second) / len(first | second) if first and second else 0.0
+
+
+def _template_content_lines(root: Path) -> set[str]:
+    """Return normalized non-empty ``template/<rel>:<stripped_line>`` lines for parent-base similarity checks."""
+
+    try:
+        files = [path for path in content_files(root) if path.as_posix().startswith("template/")]
+    except (HarnessError, OSError):
+        return set()
+    lines: set[str] = set()
+    for relative in files:
+        key = relative.as_posix()
+        try:
+            text = (root / relative).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_ln in text.splitlines():
+            s = raw_ln.strip()
+            if s:
+                lines.add(f"{key}:{s}")
+    return lines
+
+
+# V25 integrator: deduplicate by importing is_locally_degraded_smoke from .relay
+def _is_locally_degraded_smoke(
+    mean_delta: float | None,
+    improved_tasks: int,
+    total_tasks: int,
+) -> bool:
+    """Canonical local smoke degradation predicate mirroring ``relay.select_local_finalists``."""
+
+    if total_tasks < 2:
+        return False
+    md = finite_float(mean_delta)
+    if md is None:
+        return False
+    imp = max(0, int(improved_tasks))
+    return (imp == 0 and md < -0.001) or (md <= -0.005 and imp <= total_tasks // 2)
+
+
+def _smoke_degradation_stats(
+    smoke: Mapping[str, Any] | None,
+) -> tuple[float, int, int, float | None] | None:
+    """Return ``(mean_delta, improved_tasks, total_tasks, inc_suite_mean)`` from ``check_candidate`` smoke."""
+
+    if not isinstance(smoke, Mapping):
+        return None
+    tasks = smoke.get("tasks")
+    if not isinstance(tasks, Mapping) or not tasks:
+        return None
+    deltas: list[float] = []
+    inc_scores: list[float] = []
+    for item in tasks.values():
+        if not isinstance(item, Mapping) or item.get("status") != "ok":
+            continue
+        sc = finite_float(item.get("score"))
+        inc_sc = finite_float(item.get("incumbent_score"))
+        if inc_sc is not None:
+            inc_scores.append(inc_sc)
+        if sc is not None and inc_sc is not None:
+            deltas.append(sc - inc_sc)
+    if len(deltas) < 2:
+        return None
+    mean_delta = sum(deltas) / len(deltas)
+    improved = sum(1 for d in deltas if d > 1e-9)
+    inc_mean = finite_float(smoke.get("incumbent_suite_score"))
+    if inc_mean is None and inc_scores:
+        inc_mean = sum(inc_scores) / len(inc_scores)
+    return mean_delta, improved, len(deltas), inc_mean
+
+
+def _smoke_is_degraded(smoke: Mapping[str, Any] | None) -> bool:
+    """True when ``smoke`` triggers ``_is_locally_degraded_smoke``."""
+
+    stats = _smoke_degradation_stats(smoke)
+    if stats is None:
+        return False
+    return _is_locally_degraded_smoke(stats[0], stats[1], stats[2])
+
+
+def _calibrated_blend_probe_bar(ref_rate: float | None, *, suite_gates: Any = None) -> float:
+    """Compute calibrated blend-probe pass-rate bar aligned with ``evaluation.suite.evaluate_probe_gate``."""
+
+    min_rate = finite_float(getattr(suite_gates, "min_probe_pass_rate", None))
+    raw_tol = finite_float(getattr(suite_gates, "probe_regression_tol", 0.02))
+    tol = max(0.0, raw_tol) if raw_tol is not None else 0.02
+    if ref_rate is None or not math.isfinite(float(ref_rate)):
+        if min_rate is not None:
+            return round(min(min_rate, CALIBRATED_PROBE_FLOOR), 4)
+        return CALIBRATED_PROBE_FLOOR
+    ref_v = float(ref_rate)
+    eff_min = min_rate if min_rate is not None else CALIBRATED_PROBE_FLOOR
+    ratchet_cap = max(eff_min, CALIBRATED_PROBE_RATCHET_CAP)
+    if ref_v >= eff_min - 1e-9:
+        return round(min(1.0, max(eff_min, min(ref_v - tol, ratchet_cap))), 4)
+    return round(max(0.0, min(eff_min, max(SUITE_CALIBRATED_PROBE_FLOOR, ref_v - tol))), 4)
 
 
 def placeholder_proposal(name: str, summary: str, changes: Sequence[Mapping[str, Any]], base: str | None) -> str:
@@ -7365,6 +7485,98 @@ class EvolverTools:
         result, staging, _epoch, _raw_prop, _edit_pair, _sig = self._inspect(name)
         return result, staging
 
+    def _reconcile_candidate_base(
+        self,
+        name: str,
+        *,
+        staging: Path,
+        raw_proposal: str,
+        base_label: str | None,
+        base_scope: str | None,
+        upgraded_bt: bool,
+        seeded_beh: str | None,
+        epoch: int,
+    ) -> tuple[str | None, str | None, bool, str | None]:
+        """Reconcile stale host-pre-seeded ``self.bases[name]`` when the candidate overwrote it via bash.
+
+        When ``base_label`` was pre-seeded to an archived non-incumbent harness ``B``, ``proposals/<name>.md``
+        explicitly declares ``base: incumbent`` (or another archived label ``D``), and the candidate's
+        ``template/`` content matches ``D`` strictly better than ``B`` (retaining ``D``'s unique diff lines
+        rather than ``B``'s), update ``self.bases[name]`` so ``candidate_proposed.base`` and clade accounting
+        record the true parent.
+        """
+
+        if not base_label or base_label not in self.archived or self.incumbent is None:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        base_arch = self.archived[base_label]
+        if base_arch.digest == self.incumbent.digest:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        hyp = parse_hypothesis(raw_proposal)
+        if not hyp.has_frontmatter or not hyp.base:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        raw_decl = hyp.base.strip().strip("`\"'")
+        if not raw_decl:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        decl_tok = re.split(r"[\s(（,，/]+", raw_decl, maxsplit=1)[0].strip().strip("`\"'")
+        inc_name = str(getattr(self.incumbent, "name", "") or "").strip()
+        target_label: str | None = None
+        target_harness: Harness | None = None
+        if (
+            raw_decl.lower() == "incumbent"
+            or decl_tok.lower() == "incumbent"
+            or (inc_name and (decl_tok == inc_name or inc_name.endswith(f"-{decl_tok}")))
+        ):
+            target_label = None
+            target_harness = self.incumbent
+        elif decl_tok in self.archived and decl_tok != base_label:
+            cand_arch = self.archived[decl_tok]
+            if cand_arch.digest == self.incumbent.digest:
+                target_label = None
+                target_harness = self.incumbent
+            else:
+                target_label = decl_tok
+                target_harness = cand_arch
+        else:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+
+        lines_c = _template_content_lines(staging)
+        lines_b = _template_content_lines(base_arch.root)
+        lines_d = _template_content_lines(target_harness.root)
+        if not lines_c or not lines_b or not lines_d:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        unique_b = lines_b - lines_d
+        unique_d = lines_d - lines_b
+        if not (unique_b or unique_d):
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        union_d = len(lines_c | lines_d)
+        union_b = len(lines_c | lines_b)
+        sim_d = (len(lines_c & lines_d) / union_d) if union_d > 0 else 0.0
+        sim_b = (len(lines_c & lines_b) / union_b) if union_b > 0 else 0.0
+        if sim_d <= sim_b + 1e-9:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+        retain_d = (len(lines_c & unique_d) / len(unique_d)) if unique_d else 1.0
+        retain_b = (len(lines_c & unique_b) / len(unique_b)) if unique_b else 0.0
+        unique_match = (
+            (bool(unique_d) and bool(unique_b) and retain_d > retain_b + 1e-9)
+            or (bool(unique_b) and not unique_d and retain_b < 0.5)
+            or (bool(unique_d) and not unique_b and retain_d > 0.5)
+        )
+        if not unique_match:
+            return base_label, base_scope, upgraded_bt, seeded_beh
+
+        new_scope = None if target_label is None else "template"
+        with self._lock:
+            if self._reset_epochs.get(name, 0) == epoch:
+                if target_label is None:
+                    self.bases.pop(name, None)
+                    self._base_scopes.pop(name, None)
+                else:
+                    self.bases[name] = target_label
+                    self._base_scopes[name] = "template"
+                self._upgraded_backtests.discard(name)
+                self._seeded_behaviors.pop(name, None)
+        return target_label, new_scope, False, None
+
     def _inspect(
         self, name: str
     ) -> tuple[dict[str, Any], Path | None, int, str, tuple[set[str], set[str]] | None, tuple[str, ...] | None]:
@@ -7401,6 +7613,16 @@ class EvolverTools:
                     self._clear_candidate_cache(name)
                     self.checks[name] = dict(err_res)
             return err_res, None, epoch, "", None, None
+        base_label, base_scope, upgraded_bt, seeded_beh = self._reconcile_candidate_base(
+            name,
+            staging=staging,
+            raw_proposal=raw_proposal,
+            base_label=base_label,
+            base_scope=base_scope,
+            upgraded_bt=upgraded_bt,
+            seeded_beh=seeded_beh,
+            epoch=epoch,
+        )
         problems = term_problems(staging, self.forbidden)
         problems.extend(template_scratch_file_problems(staging))
         problems.extend(target_stem_hardcoding_problems(staging, [b.task for b in self._all_benches()]))
@@ -7595,13 +7817,42 @@ class EvolverTools:
             )
             if self._model_tools_enabled() and any(
                 k in report
-                for k in ("model_tool_seconds", "model_cache_hits", "model_cache_misses", "model_tool_error_count")
+                for k in (
+                    "model_tool_seconds",
+                    "model_cache_hits",
+                    "model_cache_misses",
+                    "model_tool_error_count",
+                    "model_tool_device_used",
+                    "model_tool_devices_used",
+                )
             ):
                 smoke["model_tool_seconds"] = round(
                     sum(finite_float(r.get("model_tool_seconds")) or 0.0 for r in reports.values()), 3
                 )
                 smoke["model_cache_hits"] = sum(int(r.get("model_cache_hits") or 0) for r in reports.values())
                 smoke["model_cache_misses"] = sum(int(r.get("model_cache_misses") or 0) for r in reports.values())
+                smoke_mt_devs: list[str] = []
+                for r in reports.values():
+                    if not isinstance(r, Mapping):
+                        continue
+                    raw_r_devs = r.get("model_tool_devices_used")
+                    if isinstance(raw_r_devs, (list, tuple, set)):
+                        for d_item in raw_r_devs:
+                            dn = _normalize_device_used(d_item)
+                            if dn and dn not in smoke_mt_devs:
+                                smoke_mt_devs.append(dn)
+                    for k_dev in ("model_tool_device_used", "device_used"):
+                        dn = _normalize_device_used(r.get(k_dev))
+                        if dn and dn not in smoke_mt_devs:
+                            smoke_mt_devs.append(dn)
+                if smoke_mt_devs:
+                    smoke_mt_devs.sort()
+                    primary_smoke_dev = (
+                        "cuda" if "cuda" in smoke_mt_devs
+                        else ("mps" if "mps" in smoke_mt_devs else smoke_mt_devs[0])
+                    )
+                    smoke["model_tool_device_used"] = primary_smoke_dev
+                    smoke["model_tool_devices_used"] = smoke_mt_devs
             mt_err_count, mt_errs, mt_last_err = _collect_model_tool_errors(reports)
             if mt_err_count > 0 or mt_errs:
                 smoke["model_tool_error_count"] = mt_err_count
@@ -8970,10 +9221,32 @@ class EvolverTools:
             for r in reports
             if isinstance(r, Mapping) and (sec := finite_float(r.get("model_tool_seconds"))) is not None and sec > 0.0
         ]
-        if mt_task_secs and not self._inner_model_telemetry_suppressed():
-            eff_parallel = max(1, min(workers, len(mt_task_secs)))
-            mt_batch_sec = max(max(mt_task_secs), sum(mt_task_secs) / eff_parallel)
-            self._record_model_telemetry(seconds=mt_batch_sec)
+        mt_devices: list[str] = []
+        for r in reports:
+            if not isinstance(r, Mapping):
+                continue
+            raw_devs = r.get("model_tool_devices_used")
+            if isinstance(raw_devs, (list, tuple, set)):
+                for d_item in raw_devs:
+                    dn = _normalize_device_used(d_item)
+                    if dn and dn not in mt_devices:
+                        mt_devices.append(dn)
+            for k_dev in ("model_tool_device_used", "device_used"):
+                dn = _normalize_device_used(r.get(k_dev))
+                if dn and dn not in mt_devices:
+                    mt_devices.append(dn)
+        if (mt_task_secs or mt_devices) and not self._inner_model_telemetry_suppressed():
+            if mt_task_secs:
+                eff_parallel = max(1, min(workers, len(mt_task_secs)))
+                mt_batch_sec = max(max(mt_task_secs), sum(mt_task_secs) / eff_parallel)
+            else:
+                mt_batch_sec = 0.0
+            if mt_devices:
+                self._record_model_telemetry(seconds=mt_batch_sec, device=mt_devices[0])
+                for extra_dev in mt_devices[1:]:
+                    self._record_model_telemetry(device=extra_dev)
+            else:
+                self._record_model_telemetry(seconds=mt_batch_sec)
         evals = {
             bench.task.id: pair[1]
             for bench, pair in zip(benches, judged_pairs, strict=True)
@@ -9449,6 +9722,41 @@ class EvolverTools:
                     f"（{', '.join(non_tpl[:3])}），会导致整代放弃 2 分钟模板直评快速通道并退回耗时数小时的"
                     "完整智能体回合；若非刻意修改内循环指令/技能，请还原这些非模板文件并重新 check_candidate。",
                 ]
+        if shown.get("ok") and isinstance(shown.get("smoke"), Mapping):
+            deg_stats = _smoke_degradation_stats(shown["smoke"])
+            if deg_stats is not None:
+                deg_mean_delta, deg_improved, deg_total, deg_inc_mean = deg_stats
+                has_positive_inc_baseline = (
+                    deg_inc_mean is not None and deg_inc_mean > COLD_START_NAIVE_LOCAL_SCORE
+                )
+                if has_positive_inc_baseline and _is_locally_degraded_smoke(
+                    deg_mean_delta, deg_improved, deg_total
+                ):
+                    with self._lock:
+                        other_non_degraded_ok = any(
+                            other != name
+                            and self.checks.get(other, {}).get("ok")
+                            and not _smoke_is_degraded(self.checks.get(other, {}).get("smoke"))
+                            for other in self.names
+                        )
+                    time_left = self._current_deadline() - clock.now()
+                    has_budget_to_pivot = (
+                        (not math.isfinite(time_left))
+                        or time_left > LOCAL_DEGRADED_PIVOT_RESERVE_SECONDS
+                    )
+                    if other_non_degraded_ok or (len(self.names) >= 2 and has_budget_to_pivot):
+                        shown["problems"] = [
+                            *shown.get("problems", []),
+                            f"本地检验整体退化硬拦截（local_smoke_degraded）：候选 {name} "
+                            "在训练任务本地检验期上整体弱于在任模板"
+                            f"（均值差 {deg_mean_delta:+.4f}，仅 {deg_improved}/{deg_total} 个任务更好）；"
+                            "即使此处放行，会话结束后 `select_local_finalists` 也会以 `local_pruned` "
+                            "直接剪枝并白白浪费本候选槽位。"
+                            "请立即修复回归任务或切换正交方向后重新 `check_candidate`。",
+                        ]
+                        shown["ok"] = False
+                        shown["status"] = "invalid"
+                        rejected_post = True
         if rejected_post:
             shown["template_only"] = False
             with self._lock:
@@ -9888,6 +10196,36 @@ class EvolverTools:
                     "切勿用固定大增益硬编码地板覆盖漂移任务，请改用按残差尺度自适应或 OOF 缩放的控制响应。"
                 )
                 collapse_warn_variants.append(f"{item['name']}({worst_tid.split('.')[-1]}={worst_sc:+.3f})")
+        inc_has_positive_baseline = base is not None and base > COLD_START_NAIVE_LOCAL_SCORE
+        for item in results:
+            if item.get("status") != "ok":
+                continue
+            t_map = item.get("tasks") or {}
+            paired_d = [
+                float(d)
+                for t_entry in t_map.values()
+                if isinstance(t_entry, Mapping) and (d := finite_float(t_entry.get("delta"))) is not None
+            ]
+            if len(paired_d) < 2:
+                continue
+            md_val = sum(paired_d) / len(paired_d)
+            imp_cnt = sum(1 for d in paired_d if d > 1e-9)
+            if _is_locally_degraded_smoke(md_val, imp_cnt, len(paired_d)):
+                item["local_smoke_degraded"] = True
+                deg_msg = (
+                    f"⚠ 本地检验整体退化（local_smoke_degraded）：均值差 {md_val:+.4f}，"
+                    f"仅 {imp_cnt}/{len(paired_d)} 个任务优于在任模板；"
+                    + (
+                        "直接提交将在 check_candidate / select_local_finalists 被本地初筛剪枝（local_pruned），"
+                        "请先修复回归任务或切换方向后再占用候选槽位。"
+                        if inc_has_positive_baseline
+                        else "建议先修复回归任务后再提交候选。"
+                    )
+                )
+                if inc_has_positive_baseline:
+                    item["local_smoke_degraded_warning"] = deg_msg
+                else:
+                    item["local_smoke_degraded_advisory"] = deg_msg
         screen_cap_vr = finite_float(getattr(suite_gates, "max_diagnostic_violation_rate", None))
         if screen_cap_vr is not None:
             for item in results:
@@ -10110,7 +10448,13 @@ class EvolverTools:
                 if static_hits:
                     static_blocker_variants.append(f"{vname}({'/'.join(dict.fromkeys(static_hits))})")
 
-            for blk_key in ("probe_warning", "collapse_warning", "diagnostic_warning", "novelty_warning"):
+            for blk_key in (
+                "probe_warning",
+                "collapse_warning",
+                "diagnostic_warning",
+                "novelty_warning",
+                "local_smoke_degraded_warning",
+            ):
                 if item.get(blk_key):
                     _add_blocker(str(item[blk_key]))
             for warn_key in (
@@ -10121,6 +10465,7 @@ class EvolverTools:
                 "model_tool_error_warning",
                 "future_known_drop_warning",
                 "origin_mutation_warning",
+                "local_smoke_degraded_advisory",
             ):
                 if item.get(warn_key):
                     _add_warn(str(item[warn_key]))
@@ -13867,6 +14212,27 @@ class EvolverTools:
                                 eff_probe_cancel = (
                                     cancel_override if cancel_override is not None else self._judge_cancel
                                 )
+                                step_budget_event = threading.Event()
+                                step_rem = self._current_deadline() - clock.now()
+                                if math.isfinite(step_rem):
+                                    step_cap_sec = min(
+                                        BLEND_PROBE_STEPDOWN_CAP_SECONDS,
+                                        max(15.0, step_rem - 30.0),
+                                    )
+                                else:
+                                    step_cap_sec = BLEND_PROBE_STEPDOWN_CAP_SECONDS
+                                if budget_seconds is not None and math.isfinite(float(budget_seconds)):
+                                    step_cap_sec = min(step_cap_sec, max(15.0, float(budget_seconds)))
+                                step_timer = threading.Timer(step_cap_sec, step_budget_event.set)
+                                step_timer.daemon = True
+                                eff_blend_probe_cancel = _CompositeCancel(eff_probe_cancel, step_budget_event)
+
+                                def _blend_budget_expired() -> bool:
+                                    return bool(
+                                        (budget_event is not None and budget_event.is_set())
+                                        or step_budget_event.is_set()
+                                    )
+
                                 probe_lim = (
                                     Limits(
                                         fit_seconds=self.limits.fit_seconds,
@@ -13903,7 +14269,7 @@ class EvolverTools:
                                         )
                                         b_probe_by_task: dict[str, Mapping[str, Any]] = {}
                                         for b in probe_benches_b:
-                                            if budget_event is not None and budget_event.is_set():
+                                            if _blend_budget_expired():
                                                 break
                                             try:
                                                 psum_b = run_program_counterfactual_probes(
@@ -13914,13 +14280,13 @@ class EvolverTools:
                                                     limits=probe_lim,
                                                     base_evaluation=None,
                                                     sample_size=FAST_SCREEN_PROBE_SAMPLE_SIZE,
-                                                    cancel=eff_probe_cancel,
+                                                    cancel=eff_blend_probe_cancel,
                                                     model_context=(
                                                         self.model_context if self._model_tools_enabled() else None
                                                     ),
                                                 )
                                             except Cancelled:
-                                                if budget_event is not None and budget_event.is_set():
+                                                if _blend_budget_expired():
                                                     break
                                                 raise
                                             except Exception as exc:
@@ -13939,7 +14305,7 @@ class EvolverTools:
                                         shutil.rmtree(b_tpl_dir, ignore_errors=True)
 
                                 # Resolve probe safety bar from the blend reference / incumbent probe pass rate,
-                                # falling back to CALIBRATED_PROBE_FLOOR when unavailable.
+                                # aligned with suite.py calibrated ratchet cap & regression tolerance.
                                 ref_probe_map: dict[str, Mapping[str, Any]] = {}
                                 if frontier_ref is not None:
                                     cached_f_reps = self._any_cached_template_reports(blend_ref_tpl_dig) or {}
@@ -13973,129 +14339,145 @@ class EvolverTools:
                                     ref_probe_map,
                                     getattr(self, "incumbent_episode_probe_rate", None),
                                 )
+                                raw_ref_pr: float | None = None
                                 if ref_tpl_pr is not None and (
                                     not inc_is_naive or ref_tpl_pr >= CALIBRATED_PROBE_FLOOR - 1e-9
                                 ):
-                                    probe_bar = ref_tpl_pr
+                                    raw_ref_pr = ref_tpl_pr
                                 elif inc_ep_pr is not None:
-                                    probe_bar = inc_ep_pr
-                                else:
-                                    probe_bar = CALIBRATED_PROBE_FLOOR
+                                    raw_ref_pr = inc_ep_pr
+                                probe_bar = _calibrated_blend_probe_bar(
+                                    raw_ref_pr,
+                                    suite_gates=getattr(self, "suite_gates", None),
+                                )
 
-                                blend_probe_agg, b_pr = _eval_blend_probes_at_w(bw, "base")
-                                if blend_probe_agg is not None:
-                                    res["blend_probes"] = blend_probe_agg
-                                    res["blend_probe_bar"] = round(probe_bar, 4)
-                                    if b_pr is not None:
-                                        res["blend_probe_pass_rate"] = round(b_pr, 4)
-                                        if frontier_ref is not None:
-                                            res["frontier_blend_probe_pass_rate"] = round(b_pr, 4)
-                                    unconstrained_safe = bool(
-                                        b_pr is not None
-                                        and b_pr >= probe_bar - 1e-9
-                                        and int(blend_probe_agg.get("probe_errors") or 0) == 0
-                                    )
-                                    if unconstrained_safe:
-                                        res["blend_probe_safe"] = True
-                                    else:
-                                        # Probe-safe blend_w step-down search over smaller positive weights in
-                                        # BLEND_WEIGHT_GRID so high-gain artifacts aren't discarded untested when
-                                        # unconstrained peak-pre bw slightly trims counterfactual probes.
-                                        res["blend_probe_safe"] = False
-                                        smaller_weights = [
-                                            w for w in sorted(BLEND_WEIGHT_GRID, reverse=True) if 0.0 < w < bw - 1e-9
-                                        ]
-                                        can_fix_w = _accepts_kwarg(self._compute_causal_blend, "fixed_weight")
-                                        chosen_safe: (
-                                            tuple[float, dict[str, Any], dict[str, Any], float] | None
-                                        ) = None
-                                        best_safe_fallback: (
-                                            tuple[float, dict[str, Any], dict[str, Any], float] | None
-                                        ) = None
-                                        if (
-                                            smaller_weights
-                                            and blend_ref_tpl_dir is not None
-                                            and (blend_ref_tpl_dir / "predictor.py").is_file()
-                                        ):
-                                            for idx_s, w_step in enumerate(smaller_weights):
-                                                if budget_event is not None and budget_event.is_set():
-                                                    break
-                                                step_probe_agg, step_pr = _eval_blend_probes_at_w(
-                                                    w_step, f"s{idx_s}"
-                                                )
-                                                if step_probe_agg is None or step_pr is None:
-                                                    continue
-                                                step_safe = bool(
-                                                    step_pr >= probe_bar - 1e-9
-                                                    and int(step_probe_agg.get("probe_errors") or 0) == 0
-                                                )
-                                                if not step_safe:
-                                                    continue
-                                                step_blend = (
-                                                    self._compute_causal_blend(
-                                                        cand_dig,
-                                                        active_benches=active_benches,
-                                                        pre_benches=pre_benches,
-                                                        task_groups=task_groups,
-                                                        ref_tpl_digest=blend_ref_tpl_dig,
-                                                        fixed_weight=w_step,
-                                                    )
-                                                    if can_fix_w
-                                                    else {"blend_w": w_step}
-                                                )
-                                                if not step_blend:
-                                                    step_blend = {"blend_w": w_step}
-                                                step_pre_g = finite_float(step_blend.get("blend_pre_gain"))
-                                                step_uq_g = finite_float(step_blend.get("blend_uq_gain"))
-                                                cand_tuple = (w_step, step_blend, step_probe_agg, step_pr)
-                                                if best_safe_fallback is None:
-                                                    best_safe_fallback = cand_tuple
-                                                else:
-                                                    prev_pre = finite_float(best_safe_fallback[1].get("blend_pre_gain"))
-                                                    if (
-                                                        step_pre_g is not None
-                                                        and (prev_pre is None or step_pre_g > prev_pre + 1e-12)
-                                                    ):
-                                                        best_safe_fallback = cand_tuple
-                                                has_pos_gain = (
-                                                    (step_pre_g is not None and step_pre_g > 0.0)
-                                                    or (
-                                                        step_pre_g is None
-                                                        and step_uq_g is not None
-                                                        and step_uq_g > 0.0
-                                                    )
-                                                )
-                                                if has_pos_gain:
-                                                    chosen_safe = cand_tuple
-                                                    break
-                                        if chosen_safe is None:
-                                            chosen_safe = best_safe_fallback
-                                        if chosen_safe is not None:
-                                            w_safe, safe_blend, safe_probe_agg, safe_pr = chosen_safe
-                                            res["unconstrained_blend_w"] = bw
-                                            if b_pr is not None:
-                                                res["unconstrained_blend_probe_pass_rate"] = round(b_pr, 4)
-                                            if "blend_pre_gain" in blend_info:
-                                                res["unconstrained_blend_pre_gain"] = blend_info["blend_pre_gain"]
-                                            if "blend_uq_gain" in blend_info:
-                                                res["unconstrained_blend_uq_gain"] = blend_info["blend_uq_gain"]
-                                            res.update(safe_blend)
-                                            res["blend_w"] = w_safe
-                                            res["blend_probes"] = safe_probe_agg
-                                            res["blend_probe_pass_rate"] = round(safe_pr, 4)
-                                            res["blend_probe_safe"] = True
+                                step_timer.start()
+                                try:
+                                    blend_probe_agg, b_pr = _eval_blend_probes_at_w(bw, "base")
+                                    if blend_probe_agg is not None:
+                                        res["blend_probes"] = blend_probe_agg
+                                        res["blend_probe_bar"] = round(probe_bar, 4)
+                                        if b_pr is not None:
+                                            res["blend_probe_pass_rate"] = round(b_pr, 4)
                                             if frontier_ref is not None:
-                                                for bk, fk in (
-                                                    ("blend_w", "frontier_blend_w"),
-                                                    ("blend_pre_gain", "frontier_blend_pre_gain"),
-                                                    ("blend_uq_gain", "frontier_blend_uq_gain"),
-                                                    ("blend_uq_score", "frontier_blend_uq_score"),
-                                                    ("blend_wf_gain", "frontier_blend_wf_gain"),
-                                                ):
-                                                    if bk in safe_blend:
-                                                        res[fk] = safe_blend[bk]
-                                                res["frontier_blend_probe_pass_rate"] = round(safe_pr, 4)
-                                            _eval_blend_diagnostics_at_w(w_safe)
+                                                res["frontier_blend_probe_pass_rate"] = round(b_pr, 4)
+                                        unconstrained_safe = bool(
+                                            b_pr is not None
+                                            and b_pr >= probe_bar - 1e-9
+                                            and int(blend_probe_agg.get("probe_errors") or 0) == 0
+                                        )
+                                        if unconstrained_safe:
+                                            res["blend_probe_safe"] = True
+                                        else:
+                                            # Probe-safe blend_w step-down search over smaller positive weights in
+                                            # BLEND_WEIGHT_GRID so high-gain artifacts aren't discarded untested when
+                                            # unconstrained peak-pre bw trims counterfactual probes below probe_bar.
+                                            res["blend_probe_safe"] = False
+                                            smaller_weights = [
+                                                w
+                                                for w in sorted(BLEND_WEIGHT_GRID, reverse=True)
+                                                if 0.0 < w < bw - 1e-9
+                                            ]
+                                            can_fix_w = _accepts_kwarg(self._compute_causal_blend, "fixed_weight")
+                                            chosen_safe: (
+                                                tuple[float, dict[str, Any], dict[str, Any], float] | None
+                                            ) = None
+                                            best_safe_fallback: (
+                                                tuple[float, dict[str, Any], dict[str, Any], float] | None
+                                            ) = None
+                                            if (
+                                                smaller_weights
+                                                and blend_ref_tpl_dir is not None
+                                                and (blend_ref_tpl_dir / "predictor.py").is_file()
+                                            ):
+                                                for idx_s, w_step in enumerate(smaller_weights):
+                                                    if _blend_budget_expired():
+                                                        break
+                                                    step_probe_agg, step_pr = _eval_blend_probes_at_w(
+                                                        w_step, f"s{idx_s}"
+                                                    )
+                                                    if step_probe_agg is None or step_pr is None:
+                                                        continue
+                                                    step_safe = bool(
+                                                        step_pr >= probe_bar - 1e-9
+                                                        and int(step_probe_agg.get("probe_errors") or 0) == 0
+                                                    )
+                                                    if not step_safe:
+                                                        continue
+                                                    step_blend = (
+                                                        self._compute_causal_blend(
+                                                            cand_dig,
+                                                            active_benches=active_benches,
+                                                            pre_benches=pre_benches,
+                                                            task_groups=task_groups,
+                                                            ref_tpl_digest=blend_ref_tpl_dig,
+                                                            fixed_weight=w_step,
+                                                        )
+                                                        if can_fix_w
+                                                        else {"blend_w": w_step}
+                                                    )
+                                                    if not step_blend:
+                                                        step_blend = {"blend_w": w_step}
+                                                    step_pre_g = finite_float(step_blend.get("blend_pre_gain"))
+                                                    step_uq_g = finite_float(step_blend.get("blend_uq_gain"))
+                                                    cand_tuple = (w_step, step_blend, step_probe_agg, step_pr)
+                                                    if best_safe_fallback is None:
+                                                        best_safe_fallback = cand_tuple
+                                                    else:
+                                                        prev_pre = finite_float(
+                                                            best_safe_fallback[1].get("blend_pre_gain")
+                                                        )
+                                                        if (
+                                                            step_pre_g is not None
+                                                            and (prev_pre is None or step_pre_g > prev_pre + 1e-12)
+                                                        ):
+                                                            best_safe_fallback = cand_tuple
+                                                    has_pos_gain = (
+                                                        (step_pre_g is not None and step_pre_g > 0.0)
+                                                        or (
+                                                            step_pre_g is None
+                                                            and step_uq_g is not None
+                                                            and step_uq_g > 0.0
+                                                        )
+                                                    )
+                                                    if has_pos_gain:
+                                                        chosen_safe = cand_tuple
+                                                        break
+                                            if chosen_safe is None:
+                                                chosen_safe = best_safe_fallback
+                                            if chosen_safe is not None:
+                                                w_safe, safe_blend, safe_probe_agg, safe_pr = chosen_safe
+                                                res["unconstrained_blend_w"] = bw
+                                                if b_pr is not None:
+                                                    res["unconstrained_blend_probe_pass_rate"] = round(b_pr, 4)
+                                                if "blend_pre_gain" in blend_info:
+                                                    res["unconstrained_blend_pre_gain"] = blend_info["blend_pre_gain"]
+                                                if "blend_uq_gain" in blend_info:
+                                                    res["unconstrained_blend_uq_gain"] = blend_info["blend_uq_gain"]
+                                                for stale_k in _BLEND_METRIC_KEYS:
+                                                    if stale_k not in safe_blend:
+                                                        res.pop(stale_k, None)
+                                                res.update(safe_blend)
+                                                res["blend_w"] = w_safe
+                                                res["blend_probes"] = safe_probe_agg
+                                                res["blend_probe_pass_rate"] = round(safe_pr, 4)
+                                                res["blend_probe_safe"] = True
+                                                if frontier_ref is not None:
+                                                    for bk, fk in _FRONTIER_BLEND_KEY_PAIRS:
+                                                        if bk == "blend_w":
+                                                            res[fk] = w_safe
+                                                        elif bk in safe_blend:
+                                                            res[fk] = safe_blend[bk]
+                                                        else:
+                                                            res.pop(fk, None)
+                                                    res["frontier_blend_probe_pass_rate"] = round(safe_pr, 4)
+                                                _eval_blend_diagnostics_at_w(w_safe)
+                                    if step_budget_event.is_set() and not (
+                                        budget_event is not None and budget_event.is_set()
+                                    ):
+                                        res["blend_probe_stepdown_capped"] = True
+                                finally:
+                                    step_timer.cancel()
             if timed_out_uq or (budget_event is not None and budget_event.is_set()):
                 if completed_uq and "mean" not in res:
                     task_map = res.get("tasks") or {}
@@ -15926,14 +16308,38 @@ class EvolverTools:
                             channel_independent=channel_independent,
                             feature_schema=resolved_schema,
                         )
-                    with self._suppress_inner_model_telemetry():
-                        eval_result = self._evaluate_probe_template(
-                            tpl_dir,
-                            label=f"artifact:{clean_name}",
-                            scope=eval_scope_norm,
-                            run_probes=tasks_have_probes,
-                            evaluate_blend_gates=True,
+                    eval_rem = self._current_deadline() - clock.now()
+                    if math.isfinite(eval_rem):
+                        eval_budget = min(
+                            STANDALONE_EVAL_BUDGET_CAP_SECONDS,
+                            max(STANDALONE_EVAL_MIN_BUDGET_SECONDS, 0.35 * max(0.0, eval_rem)),
                         )
+                        if 0.0 < eval_rem <= SCREEN_RESERVE:
+                            eval_budget = max(15.0, min(eval_budget, 0.5 * eval_rem))
+                        elif eval_rem <= 0.0:
+                            eval_budget = 15.0
+                    else:
+                        eval_budget = STANDALONE_EVAL_BUDGET_CAP_SECONDS
+                    eval_timed_out = threading.Event()
+                    eval_cancel = _CompositeCancel(self._judge_cancel, eval_timed_out)
+                    eval_timer = threading.Timer(eval_budget, eval_timed_out.set)
+                    eval_timer.daemon = True
+                    eval_timer.start()
+                    try:
+                        with self._suppress_inner_model_telemetry():
+                            eval_result = self._evaluate_probe_template(
+                                tpl_dir,
+                                label=f"artifact:{clean_name}",
+                                scope=eval_scope_norm,
+                                cancel_override=eval_cancel,
+                                budget_event=eval_timed_out,
+                                task_total_cap=eval_budget,
+                                budget_seconds=eval_budget,
+                                run_probes=tasks_have_probes,
+                                evaluate_blend_gates=True,
+                            )
+                    finally:
+                        eval_timer.cancel()
                     if (
                         eval_result.get("status") not in ("ok", "budget_capped")
                         and not eval_result.get("task_diagnostics")
@@ -16504,24 +16910,287 @@ class EvolverTools:
 
 
 FOLLOW_UP_SHARE = 0.5  # an evolver that ends with more than this share of its time left gets one follow-up session
+_EPISODE_ID_RE = re.compile(r"\bep[:\-][A-Za-z0-9_:\-]+\b")
 
 
-def evolver_follow_up(*, deadline: float, minutes: float, widest: Sequence[str] | None,
-                      deadline_fn: Callable[[], float | None] | None = None,
-                      ) -> Callable[[int, str], str | None]:
+def _normalize_follow_up_episode_id(raw: Any) -> str:
+    """Normalize an episode ID or transcript path (e.g. ``episodes/ep-abc/transcript.md``) to slug ``ep-abc``."""
+
+    txt = str(raw or "").strip().strip("`\"'")
+    if not txt:
+        return ""
+    if txt.startswith("evidence/"):
+        txt = txt[len("evidence/"):]
+    if txt.startswith("episodes/"):
+        txt = txt[len("episodes/"):]
+    if txt.endswith("/transcript.md"):
+        txt = txt[: -len("/transcript.md")]
+    txt = txt.strip("/").rstrip(":-")
+    return txt.replace(":", "-")
+
+
+def _collect_reviewed_contrast_pairs(view: Mapping[str, Any] | None) -> set[frozenset[str]]:
+    """Collect unordered episode pairs already assigned to or analyzed by prior rounds' follow-ups."""
+
+    reviewed: set[frozenset[str]] = set()
+    if not isinstance(view, Mapping):
+        return reviewed
+
+    def _add_pair(a_raw: Any, b_raw: Any) -> None:
+        a = _normalize_follow_up_episode_id(a_raw)
+        b = _normalize_follow_up_episode_id(b_raw)
+        if a and b and a != b:
+            reviewed.add(frozenset((a, b)))
+
+    def _scan_text(text: Any) -> None:
+        if not isinstance(text, str) or not text:
+            return
+        ids = list(dict.fromkeys(_normalize_follow_up_episode_id(m) for m in _EPISODE_ID_RE.findall(text)))
+        if len(ids) < 2:
+            return
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                _add_pair(ids[i], ids[j])
+
+    def _scan_session(sess: Any) -> None:
+        if not isinstance(sess, Mapping):
+            return
+        for container in (sess, sess.get("activity")):
+            if not isinstance(container, Mapping):
+                continue
+            fw = container.get("follow_up_widest")
+            if isinstance(fw, (list, tuple)) and len(fw) >= 2:
+                _add_pair(fw[0], fw[1])
+            for rp in container.get("reviewed_contrasts") or ():
+                if isinstance(rp, (list, tuple)) and len(rp) >= 2:
+                    _add_pair(rp[0], rp[1])
+        _scan_text(sess.get("final_text"))
+
+    for rp in view.get("reviewed_contrasts") or ():
+        if isinstance(rp, (list, tuple)) and len(rp) >= 2:
+            _add_pair(rp[0], rp[1])
+    for note in view.get("notes") or ():
+        if isinstance(note, Mapping):
+            _scan_text(note.get("text") or note.get("note"))
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        _scan_session(rd.get("evolver"))
+        for key in ("earlier_evolvers", "beam_evolvers", "relay_evolvers"):
+            for sess in rd.get(key) or ():
+                _scan_session(sess)
+        for st in rd.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            _scan_session(st.get("evolver"))
+            for key in ("earlier_evolvers", "beam_evolvers"):
+                for sess in st.get(key) or ():
+                    _scan_session(sess)
+        for note in rd.get("notes") or ():
+            if isinstance(note, Mapping):
+                _scan_text(note.get("text") or note.get("note"))
+    return reviewed
+
+
+def _select_follow_up_widest(
+    evidence_widest: Sequence[str] | None,
+    *,
+    view: Mapping[str, Any] | None,
+    incumbent_digest: str | None,
+    evidence_dir: Path | None = None,
+    force_template_only: bool = False,
+) -> list[str] | None:
+    """Filter ``evidence_widest`` against superseded ``seed`` pairs, already-reviewed contrasts, and fast-track.
+
+    When ``incumbent != seed``, excludes superseded ``seed``-only pairs and pairs already reviewed in prior
+    rounds' follow-ups/notes, falling back to the widest remaining fresh post-seed contrast pair in ``view``
+    whose transcripts exist on disk. When ``force_template_only=True``, skips prose-oriented follow-ups
+    unless a fresh post-incumbent contrast pair exists.
+    """
+
+    raw_pair = [str(evidence_widest[0]), str(evidence_widest[1])] if (
+        evidence_widest is not None and len(evidence_widest) >= 2
+    ) else None
+    if not isinstance(view, Mapping):
+        if force_template_only:
+            return None
+        return raw_pair
+
+    seed_dig = str((view.get("seed") or {}).get("digest") or "").strip()
+    inc_dig = str(incumbent_digest or view.get("incumbent") or "").strip()
+    post_seed = bool(inc_dig and seed_dig and inc_dig != seed_dig)
+    ancestors = _collect_ancestor_digests(view, inc_dig) if inc_dig else set()
+    reviewed_pairs = _collect_reviewed_contrast_pairs(view)
+
+    inc_adopted_gen = 0
+    if inc_dig:
+        for ad in view.get("adoptions") or ():
+            if isinstance(ad, Mapping) and str(ad.get("digest") or "").strip() == inc_dig:
+                inc_adopted_gen = max(inc_adopted_gen, int(ad.get("generation") or 0))
+        for rd in view.get("rounds") or ():
+            if isinstance(rd, Mapping) and str(rd.get("incumbent_after") or "").strip() == inc_dig:
+                inc_adopted_gen = max(inc_adopted_gen, int(rd.get("generation") or 0))
+
+    ep_meta: dict[str, dict[str, Any]] = {}
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    seen_group_eps: set[str] = set()
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        rd_gen = int(rd.get("generation") or 0)
+        rd_eps: list[Mapping[str, Any]] = []
+        for st in rd.get("relay_stages") or ():
+            if isinstance(st, Mapping):
+                rd_eps.extend(e for e in (st.get("episodes") or ()) if isinstance(e, Mapping))
+        rd_eps.extend(e for e in (rd.get("episodes") or ()) if isinstance(e, Mapping))
+        for item in rd_eps:
+            ep_id = _normalize_follow_up_episode_id(item.get("episode"))
+            if not ep_id:
+                continue
+            h_dig = str(item.get("harness") or "").strip()
+            t_id = str(item.get("task") or "").strip()
+            sc = finite_float(item.get("score"))
+            st_val = str(item.get("status") or "").strip()
+            ft_val = bool(item.get("fast_track"))
+            reused = bool(item.get("reused"))
+            sc_status = item.get("score_status")
+            sc_rejudged = bool(item.get("score_rejudged"))
+            score_ok = sc is not None and (sc_status in (None, "ok") or sc_rejudged)
+            meta_entry = {
+                "episode": ep_id,
+                "harness": h_dig,
+                "task": t_id,
+                "score": sc,
+                "status": st_val,
+                "fast_track": ft_val,
+                "generation": rd_gen,
+                "score_ok": score_ok,
+            }
+            if ep_id not in ep_meta or not reused:
+                ep_meta[ep_id] = meta_entry
+            if reused or ep_id in seen_group_eps:
+                continue
+            seen_group_eps.add(ep_id)
+            is_degen_timeout = st_val == "timeout" and (sc is None or sc <= 1e-9)
+            if (
+                h_dig
+                and t_id
+                and score_ok
+                and not ft_val
+                and st_val not in ("error", "crashed", "cancelled")
+                and not is_degen_timeout
+            ):
+                groups.setdefault((h_dig, t_id), []).append(meta_entry)
+
+    def _is_pair_eligible(ep_a: str, ep_b: str) -> bool:
+        if not ep_a or not ep_b or ep_a == ep_b:
+            return False
+        if frozenset((ep_a, ep_b)) in reviewed_pairs:
+            return False
+        ma = ep_meta.get(ep_a)
+        mb = ep_meta.get(ep_b)
+        if ma is None or mb is None:
+            return not force_template_only
+        if ma["fast_track"] or mb["fast_track"]:
+            return False
+        for m in (ma, mb):
+            if m["status"] == "timeout" and (m["score"] is None or m["score"] <= 1e-9):
+                return False
+        ha, hb = ma["harness"], mb["harness"]
+        if post_seed and seed_dig and (ha == seed_dig or hb == seed_dig):
+            return False
+        if force_template_only:
+            if seed_dig and (ha == seed_dig or hb == seed_dig):
+                return False
+            if (ha and ha in ancestors) or (hb and hb in ancestors):
+                return False
+            is_inc_pair = bool(inc_dig and ha == inc_dig and hb == inc_dig)
+            is_fresh_post_inc = (
+                post_seed
+                and bool(ha)
+                and ha == hb
+                and max(ma["generation"], mb["generation"]) >= inc_adopted_gen
+            )
+            if not (is_inc_pair or is_fresh_post_inc):
+                return False
+        return True
+
+    if raw_pair is not None:
+        ep_best = _normalize_follow_up_episode_id(raw_pair[0])
+        ep_worst = _normalize_follow_up_episode_id(raw_pair[1])
+        if _is_pair_eligible(ep_best, ep_worst):
+            return raw_pair
+
+    candidates: list[tuple[int, float, list[str]]] = []
+    for (h_dig, _task_id), members in groups.items():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda m: float(m["score"]))
+        best_found: tuple[float, list[str]] | None = None
+        for hi_idx in range(len(ordered) - 1, 0, -1):
+            hi = ordered[hi_idx]
+            for lo_idx in range(hi_idx):
+                lo = ordered[lo_idx]
+                gap = float(hi["score"]) - float(lo["score"])
+                if gap < _FOLLOW_UP_CONTRAST_GAP:
+                    break
+                if best_found is not None and gap <= best_found[0]:
+                    break
+                if not _is_pair_eligible(hi["episode"], lo["episode"]):
+                    continue
+                files = [
+                    f"episodes/{ep.replace(':', '-')}/transcript.md"
+                    for ep in (hi["episode"], lo["episode"])
+                ]
+                if evidence_dir is not None and not all((evidence_dir / p).is_file() for p in files):
+                    continue
+                best_found = (gap, files)
+                break
+        if best_found is not None:
+            tier = 0 if (inc_dig and h_dig == inc_dig) else (1 if h_dig not in ancestors else 2)
+            candidates.append((tier, -best_found[0], best_found[1]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][2]
+
+
+def evolver_follow_up(
+    *,
+    deadline: float,
+    minutes: float,
+    widest: Sequence[str] | None,
+    deadline_fn: Callable[[], float | None] | None = None,
+    force_template_only: bool = False,
+    view: Mapping[str, Any] | None = None,
+    incumbent_digest: str | None = None,
+    evidence_dir: Path | None = None,
+) -> Callable[[int, str], str | None]:
     """The prompt of the one follow-up an evolver gets when it ends early: read the two sessions of the widest
     contrast, then keep or revise the candidates.
 
-    Evolvers end early, like the inner agents (2026-11-01: 271 s and 278 s of 15 minutes), and neither of those
-    sessions opened a single transcript although both read ``contrasts.md`` and the instructions asked for it.
-    The raw sessions are what Meta-Harness found a proposer needs most, so the spare time goes to them."""
+    Filters out obsolete ``seed``-only pairs (when ``incumbent != seed``) and already-reviewed contrast pairs
+    from prior rounds' follow-ups/notes, and skips prose-oriented follow-ups under ``force_template_only=True``
+    when no fresh post-incumbent contrast pair exists."""
+
+    effective_widest = (
+        _select_follow_up_widest(
+            widest,
+            view=view,
+            incumbent_digest=incumbent_digest,
+            evidence_dir=evidence_dir,
+            force_template_only=force_template_only,
+        )
+        if (view is not None or force_template_only)
+        else (list(widest[:2]) if widest is not None and len(widest) >= 2 else None)
+    )
 
     def ask(n: int, reply: str) -> str | None:
         current_dl = float(dl) if (deadline_fn is not None and (dl := deadline_fn()) is not None) else deadline
         left = current_dl - clock.now()
-        if n > 1 or not widest or left < FOLLOW_UP_SHARE * minutes * 60:
+        if n > 1 or not effective_widest or left < FOLLOW_UP_SHARE * minutes * 60:
             return None
-        best, worst = widest
+        best, worst = effective_widest
         return "\n".join([
             f"这是同一个评审会话的第 2 段。上一段已经结束，但还剩约 {left / 60:.0f} 分钟（共 {minutes:g} 分钟）；"
             "候选目录、提案和检查结果都还在，用 task_info 查看。",
@@ -17666,7 +18335,7 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
     if len(paired_deltas) >= 2:
         mean_delta = sum(paired_deltas) / len(paired_deltas)
         better = sum(1 for d in paired_deltas if d > 1e-9)
-        if (better == 0 and mean_delta < -0.001) or (mean_delta <= -0.005 and better <= len(paired_deltas) // 2):
+        if _is_locally_degraded_smoke(mean_delta, better, len(paired_deltas)):
             found.append(
                 f"本地整体退化提醒：模板在训练任务本地检验期上整体弱于在任模板"
                 f"（均值差 {mean_delta:+.4f}，仅 {better}/{len(paired_deltas)} 个任务更好）；"
@@ -17708,15 +18377,17 @@ def _rank_crossover_pairwise_rows(
     pairwise_rows: Sequence[Mapping[str, Any]],
     *,
     incumbent_score: float | None = None,
+    incumbent_template_score: float | None = None,
     ancestor_digests: Collection[str] | None = None,
     tried_pairs: Collection[tuple[str, str]] | None = None,
 ) -> list[Mapping[str, Any]]:
-    """Prioritize full-task coverage and strictly incumbent-beating blend scores over stale/sub-incumbent relics.
+    """Prioritize full-task coverage and strictly same-scale incumbent-beating blend scores over stale relics.
 
     Excludes any row involving a superseded digest in ``ancestor_digests`` or an already-tried pair
-    in ``tried_pairs``. When ``incumbent_score`` is provided, strictly tiers ``blend_score > incumbent_score + 1e-6``
-    above sub-incumbent blends (ranking incumbent-beating pairs by excess over ``incumbent_score`` / ``blend_score``
-    so sub-incumbent blends with high internal ``blend_gain`` can never outrank incumbent-beating pairs).
+    in ``tried_pairs``. Compares ``eval_basis == "template_direct"`` rows strictly against
+    ``row["incumbent_ref_score"]`` or ``incumbent_template_score`` (template scale) and only uses
+    ``incumbent_score`` (agent scale) for ``agent_episode`` / ``episode`` rows, preventing cross-scale
+    inversion between template-direct blends and agent-episode incumbents.
     """
 
     anc_set = {str(d).strip() for d in (ancestor_digests or ()) if str(d).strip()}
@@ -17739,8 +18410,19 @@ def _rank_crossover_pairwise_rows(
     if not rows:
         return []
     max_tasks = max((int(row.get("tasks") or 0) for row in rows), default=0)
-    eff_inc = finite_float(incumbent_score)
-    inc_floor = (float(eff_inc) - 0.015) if eff_inc is not None else None
+    eff_inc_agent = finite_float(incumbent_score)
+    eff_inc_tpl = finite_float(incumbent_template_score)
+
+    def _row_ref_score(row: Mapping[str, Any]) -> float | None:
+        explicit_ref = finite_float(row.get("incumbent_ref_score"))
+        if explicit_ref is not None:
+            return explicit_ref
+        basis = str(row.get("eval_basis") or "").strip().lower()
+        if basis == "template_direct":
+            return eff_inc_tpl
+        return eff_inc_agent
+
+    has_any_ref = any(_row_ref_score(r) is not None for r in rows)
 
     def _row_key(row: Mapping[str, Any]) -> tuple[int, int, int, int, float, float, float]:
         t_cnt = int(row.get("tasks") or 0)
@@ -17748,19 +18430,26 @@ def _rank_crossover_pairwise_rows(
         b_gain = finite_float(row.get("blend_gain"))
         ec = finite_float(row.get("err_corr"))
         is_full = 0 if t_cnt >= max_tasks else 1
-        if eff_inc is not None:
-            beats_inc = 0 if (b_score is not None and b_score > eff_inc + 1e-6) else 1
+        row_ref = _row_ref_score(row)
+        if row_ref is not None:
+            inc_floor = float(row_ref) - 0.015
+            beats_inc = 0 if (b_score is not None and b_score > row_ref + 1e-6) else 1
             is_competitive = (
                 0
-                if (b_score is not None and inc_floor is not None and b_score >= inc_floor - 1e-12)
+                if (b_score is not None and b_score >= inc_floor - 1e-12)
                 else 1
             )
             if beats_inc == 0:
-                primary = -(b_score - eff_inc) if b_score is not None else 1e9
+                primary = -(b_score - row_ref) if b_score is not None else 1e9
                 secondary = -(b_gain if b_gain is not None else -1e9)
             else:
-                primary = -(b_score if b_score is not None else -1e9)
+                primary = -(b_score - row_ref) if b_score is not None else 1e9
                 secondary = -(b_gain if b_gain is not None else -1e9)
+        elif has_any_ref:
+            beats_inc = 1
+            is_competitive = 0 if (b_gain is not None and b_gain > 0.0) else 1
+            primary = -(b_gain if b_gain is not None else -1e9)
+            secondary = -(b_score if b_score is not None else -1e9)
         else:
             beats_inc = 0
             is_competitive = 0
@@ -17789,6 +18478,7 @@ def render_crossover_brief(
     diversity: Mapping[str, Any] | None = None,
     families_by_label: Mapping[str, frozenset[str]] | None = None,
     incumbent_score: float | None = None,
+    incumbent_template_score: float | None = None,
     ancestor_digests: Collection[str] | None = None,
     tried_pairs: Collection[tuple[str, str]] | None = None,
 ) -> str:
@@ -17818,10 +18508,13 @@ def render_crossover_brief(
     err_vs_inc: Mapping[str, float] = (diversity or {}).get("err_corr_vs_incumbent") or {}
     raw_pairwise_rows: Sequence[Mapping[str, Any]] = (diversity or {}).get("pairwise") or ()
     eff_inc_score = finite_float(incumbent_score)
+    eff_inc_tpl_score = finite_float(incumbent_template_score)
     if eff_inc_score is None:
         inc_candidates: list[tuple[int, float]] = []
         for row in raw_pairwise_rows:
             if not isinstance(row, Mapping):
+                continue
+            if str(row.get("eval_basis") or "").strip().lower() == "template_direct":
                 continue
             t_cnt = int(row.get("tasks") or 0)
             if str(row.get("a_digest") or "") == incumbent.digest:
@@ -17835,9 +18528,32 @@ def render_crossover_brief(
         if inc_candidates:
             inc_candidates.sort(key=lambda item: (-item[0], -item[1]))
             eff_inc_score = inc_candidates[0][1]
+    if eff_inc_tpl_score is None:
+        tpl_inc_candidates: list[tuple[int, float]] = []
+        for row in raw_pairwise_rows:
+            if not isinstance(row, Mapping):
+                continue
+            if str(row.get("eval_basis") or "").strip().lower() != "template_direct":
+                continue
+            t_cnt = int(row.get("tasks") or 0)
+            ref_sc = finite_float(row.get("incumbent_ref_score"))
+            if ref_sc is not None:
+                tpl_inc_candidates.append((t_cnt, ref_sc))
+            elif str(row.get("a_digest") or "") == incumbent.digest:
+                sc = finite_float(row.get("score_a"))
+                if sc is not None:
+                    tpl_inc_candidates.append((t_cnt, sc))
+            elif str(row.get("b_digest") or "") == incumbent.digest:
+                sc = finite_float(row.get("score_b"))
+                if sc is not None:
+                    tpl_inc_candidates.append((t_cnt, sc))
+        if tpl_inc_candidates:
+            tpl_inc_candidates.sort(key=lambda item: (-item[0], -item[1]))
+            eff_inc_tpl_score = tpl_inc_candidates[0][1]
     pairwise_rows = _rank_crossover_pairwise_rows(
         raw_pairwise_rows,
         incumbent_score=eff_inc_score,
+        incumbent_template_score=eff_inc_tpl_score,
         ancestor_digests=excluded_ancestors,
         tried_pairs=tried_set,
     )
@@ -19556,8 +20272,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     abs_by_digest = extract_absolute_scores(view, task_groups=task_groups, task_steps=task_steps)
     inc_abs = abs_by_digest.get(incumbent.digest)
     inc_score = finite_float((inc_abs or {}).get("score"))
+    inc_tpl_score = finite_float((inc_abs or {}).get("template_score"))
     if inc_score is None:
-        inc_score = finite_float((inc_abs or {}).get("template_score"))
+        inc_score = inc_tpl_score
     run_own_archived = archive_versions(view, incumbent, ())
     eff_bootstrap_frontier = _select_persisted_bootstrap_frontier(view, bootstrap_frontier)
     ancestor_digests = _collect_ancestor_digests(view, incumbent.digest)
@@ -19578,6 +20295,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         incumbent=incumbent.digest,
         cache=prediction_cache,
         incumbent_score=inc_score,
+        # V25 integrator: pass incumbent_template_score=inc_tpl_score
         ancestor_digests=ancestor_digests,
         tried_pairs=early_tried_pairs,
     )
@@ -20248,6 +20966,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         incumbent, archived, pairs, brief_points,
         diversity=diversity, families_by_label=families_by_label,
         incumbent_score=inc_score,
+        incumbent_template_score=inc_tpl_score,
         ancestor_digests=ancestor_digests,
         tried_pairs=tried_pairs,
     )
@@ -20575,8 +21294,23 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     agent = AgentSpec(model=settings.model, reasoning_effort=settings.reasoning_effort,
                       web_search=agent_web_search,
                       subagent_depth=1, parallel_tool_calls=10)
-    follow_up = evolver_follow_up(deadline=deadline, minutes=settings.minutes, widest=evidence.get("widest"),
-                                  deadline_fn=deadline_fn)
+    selected_widest = _select_follow_up_widest(
+        evidence.get("widest"),
+        view=view,
+        incumbent_digest=incumbent.digest,
+        evidence_dir=work / "evidence",
+        force_template_only=force_template_only,
+    )
+    follow_up = evolver_follow_up(
+        deadline=deadline,
+        minutes=settings.minutes,
+        widest=selected_widest,
+        deadline_fn=deadline_fn,
+        force_template_only=force_template_only,
+        view=view,
+        incumbent_digest=incumbent.digest,
+        evidence_dir=work / "evidence",
+    )
     ev_http_cancel = threading.Event()
     if cancel is not None and cancel.is_set():
         ev_http_cancel.set()
@@ -20655,6 +21389,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if discovery_session is not None:
         include_discovery(session, discovery_session)
     session_dict = session.to_dict()
+    if selected_widest and int(session_dict.get("continuations") or 0) > 0:
+        act_dict_fu = dict(session_dict.get("activity") or {})
+        act_dict_fu["follow_up_widest"] = list(selected_widest)
+        session_dict["activity"] = act_dict_fu
     raw_model_tel = (
         tools.model_telemetry_summary() if callable(getattr(tools, "model_telemetry_summary", None)) else {}
     )

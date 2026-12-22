@@ -1606,9 +1606,10 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
             self.assertAlmostEqual(m_metrics["probe_pass_rate"], 0.933, places=4)
 
     def test_probe_safe_blend_w_step_down_recovers_nsm_ude_pulse_scenario(self) -> None:
-        # Reproduces Run #4 Gen 7 nsm_ude_pulse:
-        # Incumbent has 0.94 probe pass rate; unconstrained peak-pre bw=0.35 gets blend_probe_pass_rate=0.9174 (<0.94);
-        # step-down checks 0.20 (0.925 < 0.94), then 0.15 (0.945 >= 0.94 with positive gain) -> promotes w=0.15!
+        # Reproduces Run #4 Gen 7 nsm_ude_pulse (calibrated probe_bar aligned with suite.py:381-383 = 0.90):
+        # Incumbent has 0.94 probe pass rate -> calibrated probe_bar = min(0.94 - 0.02, 0.90) = 0.90;
+        # unconstrained peak-pre bw=0.35 gets 0.8700 (<0.90); step-down checks 0.20 (0.8850 < 0.90),
+        # then 0.15 (0.9150 >= 0.90 with positive gain) -> promotes w=0.15!
         bench = _make_action_bench(task_id="v24.blend@1", dataset="ds_bl", with_probes=True, seed_val=43)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1683,11 +1684,11 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
                 w_val = float(w_line.split("=", 1)[1].strip())
                 probed_weights.append(w_val)
                 rate_by_w = {
-                    0.35: 0.9174,
-                    0.20: 0.9250,
-                    0.15: 0.9450,
-                    0.10: 0.9550,
-                    0.05: 0.9600,
+                    0.35: 0.8700,
+                    0.20: 0.8850,
+                    0.15: 0.9150,
+                    0.10: 0.9350,
+                    0.05: 0.9500,
                 }
                 pr = rate_by_w[round(w_val, 2)]
                 return {
@@ -1716,13 +1717,14 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
             self.assertEqual(probed_weights, [0.35, 0.20, 0.15])
             # Primary recommendation promoted to probe-safe w=0.15
             self.assertAlmostEqual(res["blend_w"], 0.15, places=4)
-            self.assertAlmostEqual(res["blend_probe_pass_rate"], 0.945, places=4)
+            self.assertAlmostEqual(res["blend_probe_pass_rate"], 0.915, places=4)
+            self.assertAlmostEqual(res["blend_probe_bar"], 0.90, places=4)
             self.assertTrue(res["blend_probe_safe"])
             self.assertGreater(res["blend_pre_gain"], 0.0)
             self.assertGreater(res["blend_uq_gain"], 0.0)
             # Unconstrained peak-pre weight & probe rate preserved transparently!
             self.assertAlmostEqual(res["unconstrained_blend_w"], 0.35, places=4)
-            self.assertAlmostEqual(res["unconstrained_blend_probe_pass_rate"], 0.9174, places=4)
+            self.assertAlmostEqual(res["unconstrained_blend_probe_pass_rate"], 0.87, places=4)
             self.assertGreater(res["unconstrained_blend_pre_gain"], res["blend_pre_gain"])
 
     def test_probe_safe_blend_w_fallback_to_calibrated_floor_and_fast_path_when_safe(self) -> None:
