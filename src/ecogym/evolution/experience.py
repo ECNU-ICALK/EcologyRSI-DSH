@@ -1939,6 +1939,11 @@ def _classify_verdict(
     ci_crosses_zero: bool | None = None,
     template_gain: float | None = None,
     decision_reason: str = "",
+    base_hidden_delta: float | None = None,
+    base_deficit: float | None = None,
+    base_template_delta: float | None = None,
+    base_groups: Mapping[str, float] | None = None,
+    base_label: str = "",
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -1962,18 +1967,45 @@ def _classify_verdict(
         )
         return VERDICT_INCONCLUSIVE_NOISE, flags
 
+    # Ceteris paribus attribution for non-incumbent bases:
+    # When a candidate was built on an archived non-incumbent base (base_digest != round_incumbent),
+    # attribute mechanism reversal/regression against its actual base (`base_hidden_delta`) rather than
+    # blaming a pre-existing base-vs-incumbent deficit (`base_hidden_mean < inc_hidden_mean`) on the edit.
+    eff_base_deficit = base_deficit
+    if eff_base_deficit is None and base_hidden_delta is not None:
+        eff_base_deficit = hidden_delta - base_hidden_delta
+    non_inc_base_protected = bool(
+        base_hidden_delta is not None
+        and (
+            base_hidden_delta > 0.0
+            or (
+                base_hidden_delta >= -0.0005
+                and (
+                    (eff_base_deficit is not None and eff_base_deficit < -0.0005)
+                    or hidden_delta > 0.0
+                )
+            )
+        )
+    )
+    attr_delta = base_hidden_delta if base_hidden_delta is not None else hidden_delta
+    eff_template_gain = base_template_delta if base_template_delta is not None else template_gain
+
     # Scissors divergence protection: when fixed-template direct hidden evaluation genuinely improved
     # (template_gain >= +0.005, or transferred >=50% of positive local gain above +0.002), a negative
     # noisy episode delta reflects inner-loop episode noise / anchoring rather than a local-to-hidden illusion.
-    tpl_scissors = template_gain is not None and round(template_gain, 6) >= 0.005
-    tpl_transferred_local = bool(
-        template_gain is not None
-        and local_uq_delta is not None
-        and local_uq_delta > 0.0
-        and template_gain > 0.002
-        and template_gain >= 0.5 * local_uq_delta
+    tpl_scissors = (
+        (template_gain is not None and round(template_gain, 6) >= 0.005)
+        or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
     )
-    tpl_not_positive = template_gain is None or template_gain <= 0.0
+    tpl_transferred_local = bool(
+        local_uq_delta is not None
+        and local_uq_delta > 0.0
+        and any(
+            tg is not None and tg > 0.002 and tg >= 0.5 * local_uq_delta
+            for tg in (template_gain, base_template_delta)
+        )
+    )
+    tpl_not_positive = eff_template_gain is None or eff_template_gain <= 0.0
 
     # Check local-to-hidden illusion (IDM high surprise).
     # When the incumbent template is still naive (local <= 0.05) while hidden evaluation runs full agent
@@ -1981,10 +2013,23 @@ def _classify_verdict(
     # (vs ~0.14 agent baseline) are on incompatible baselines; only flag illusion if the candidate's own
     # absolute score genuinely collapsed from local to hidden.
     if tpl_scissors or tpl_transferred_local:
-        if hidden_delta <= 0.0 and template_gain is not None:
+        shown_tpl = (
+            base_template_delta
+            if (base_template_delta is not None and (template_gain is None or base_template_delta > template_gain))
+            else template_gain
+        )
+        if hidden_delta <= 0.0 and shown_tpl is not None:
             flags.append(
-                f"模板直评正向 ({template_gain:+.4f}) 与噪声回合 ({hidden_delta:+.4f}) 出现剪刀差"
+                f"模板直评正向 ({shown_tpl:+.4f}) 与噪声回合 ({hidden_delta:+.4f}) 出现剪刀差"
                 "（不判本地→隐藏期假象，不证伪机制）"
+            )
+    elif non_inc_base_protected:
+        if hidden_delta <= 0.0 and base_hidden_delta is not None:
+            b_lbl = base_label or "非在任起点"
+            def_txt = f"，起点基线差 {eff_base_deficit:+.4f}" if eff_base_deficit is not None else ""
+            flags.append(
+                f"相对自身起点 `{b_lbl}` 隐藏期 {base_hidden_delta:+.4f}"
+                f"（低于在任 {hidden_delta:+.4f}{def_txt}，不判本地→隐藏期假象/退化）"
             )
     elif local_baseline_mismatch:
         if (
@@ -1999,15 +2044,22 @@ def _classify_verdict(
             flags.append(f"本地模板绝对分 {local_cand_mean:+.4f} → 隐藏绝对分 {hidden_cand_mean:+.4f} 明显坍塌")
             return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
     elif local_uq_delta is not None and (
-        (local_uq_delta >= 0.005 and hidden_delta <= 0.0)
-        or (local_uq_delta >= 0.002 and hidden_delta <= -0.001 and (local_uq_delta - hidden_delta) >= 0.003)
-        or (local_uq_delta >= 0.02 and hidden_delta <= 0.001)
+        (local_uq_delta >= 0.005 and attr_delta <= 0.0)
+        or (local_uq_delta >= 0.002 and attr_delta <= -0.001 and (local_uq_delta - attr_delta) >= 0.003)
+        or (local_uq_delta >= 0.02 and attr_delta <= 0.001)
     ):
-        flags.append(f"本地 {local_uq_delta:+.4f} → 隐藏 {hidden_delta:+.4f} 明显反转/缩水")
+        if base_hidden_delta is not None:
+            b_lbl = base_label or "非在任起点"
+            flags.append(
+                f"本地 {local_uq_delta:+.4f} → 相对起点 `{b_lbl}` 隐藏 {base_hidden_delta:+.4f} 明显反转/缩水"
+            )
+        else:
+            flags.append(f"本地 {local_uq_delta:+.4f} → 隐藏 {hidden_delta:+.4f} 明显反转/缩水")
         return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
 
     # Confirmed regression vs high-gain / mixed-signal trade-off veto
-    max_group_gain = max(groups.values()) if groups else (max(task_deltas) if task_deltas else 0.0)
+    eff_groups = base_groups if (base_hidden_delta is not None and base_groups) else groups
+    max_group_gain = max(eff_groups.values()) if eff_groups else (max(task_deltas) if task_deltas else 0.0)
     non_neg_or_ci_zero = hidden_delta >= 0.0 or (
         hidden_delta > -0.002 and (ci_crosses_zero is True or ci_crosses_zero is None)
     )
@@ -2024,34 +2076,39 @@ def _classify_verdict(
 
     # Never classify as CONFIRMED_REGRESSION when:
     # (1) fixed-template hidden gain is genuinely positive (scissors divergence), OR
-    # (2) |hidden_delta| < 0.005 (sub-practical noise magnitude), OR
-    # (3) 95% CI crosses zero unless backed by a genuine credible-regression veto AND template_gain <= 0.
-    has_practical_regression_mag = abs(hidden_delta) >= 0.005
+    # (2) non-incumbent-base candidate improved over (or stayed within noise of) its own base, OR
+    # (3) |attr_delta| < 0.005 (sub-practical noise magnitude against own base/incumbent), OR
+    # (4) 95% CI crosses zero unless backed by a genuine credible-regression veto AND eff_template_gain <= 0.
+    has_practical_regression_mag = abs(attr_delta) >= 0.005
     ci_blocks_regression = (ci_crosses_zero is True) and not (credible_veto and tpl_not_positive)
     if (
         not tpl_scissors
+        and not non_inc_base_protected
         and has_practical_regression_mag
         and hidden_delta < 0.0
+        and attr_delta < 0.0
         and not ci_blocks_regression
         and (
             credible_veto
-            or hidden_delta <= -0.002
-            or (hidden_delta <= -0.0015 and win_share < 0.5)
-            or (hidden_delta < -0.0005 and win_share <= 0.25)
+            or attr_delta <= -0.002
+            or (attr_delta <= -0.0015 and win_share < 0.5)
+            or (attr_delta < -0.0005 and win_share <= 0.25)
         )
     ):
         if credible_veto:
             flags.append("触发单任务可信退化否决")
         return VERDICT_CONFIRMED_REGRESSION, flags
-    if not tpl_scissors and hidden_delta < 0.0 and (ci_blocks_regression or not has_practical_regression_mag):
+    if not tpl_scissors and not non_inc_base_protected and hidden_delta < 0.0 and (
+        ci_blocks_regression or not has_practical_regression_mag
+    ):
         if ci_crosses_zero is True:
             flags.append("95% 置信区间跨零（未触发有效模板退化否决，不判确认退化）")
         elif not has_practical_regression_mag:
-            flags.append(f"隐藏期幅度 |Δ|={abs(hidden_delta):.4f} < 0.005（噪声量级，不判确认退化）")
+            flags.append(f"隐藏期幅度 |Δ|={abs(attr_delta):.4f} < 0.005（噪声量级，不判确认退化）")
 
     # Ineffective no-op (HGM-Dual ineffective edit): genuinely near-identical outputs, not canceling swings
     max_abs_task = max((abs(d) for d in task_deltas), default=abs(hidden_delta))
-    if abs(hidden_delta) < 0.001 and (
+    if abs(hidden_delta) < 0.001 and abs(attr_delta) < 0.001 and (
         (err_corr is not None and err_corr >= 0.998)
         or max_abs_task < 0.0005
     ):
@@ -2063,8 +2120,16 @@ def _classify_verdict(
     # Avoid downgrading broad high-gain candidates (all horizons & groups positive, win_share >= 0.625,
     # no credible task veto, and only mild stochastic noise dips > -0.020) from CONFIRMED_MICRO_STEP.
     h_vals = list(horizons.values())
-    h_tradeoff = len(h_vals) >= 2 and max(h_vals) >= 0.004 and min(h_vals) <= -0.002
-    g_vals = list(groups.values())
+    suppress_inc_horizon_split = bool(
+        non_inc_base_protected and eff_base_deficit is not None and eff_base_deficit < -0.001
+    )
+    h_tradeoff = (
+        not suppress_inc_horizon_split
+        and len(h_vals) >= 2
+        and max(h_vals) >= 0.004
+        and min(h_vals) <= -0.002
+    )
+    g_vals = list(eff_groups.values())
     g_tradeoff = len(g_vals) >= 2 and (
         (max(g_vals) >= 0.003 and min(g_vals) <= -0.002)
         or (max(g_vals) >= 0.015 and min(g_vals) <= -0.001)
@@ -2084,9 +2149,9 @@ def _classify_verdict(
             worst_h = min(horizons, key=horizons.__getitem__)
             flags.append(f"时距分化：h={best_h} {horizons[best_h]:+.4f} vs h={worst_h} {horizons[worst_h]:+.4f}")
         if g_tradeoff:
-            best_g = max(groups, key=groups.__getitem__)
-            worst_g = min(groups, key=groups.__getitem__)
-            flags.append(f"数据组分化：{best_g} {groups[best_g]:+.4f} vs {worst_g} {groups[worst_g]:+.4f}")
+            best_g = max(eff_groups, key=eff_groups.__getitem__)
+            worst_g = min(eff_groups, key=eff_groups.__getitem__)
+            flags.append(f"数据组分化：{best_g} {eff_groups[best_g]:+.4f} vs {worst_g} {eff_groups[worst_g]:+.4f}")
         if t_tradeoff and not (h_tradeoff or g_tradeoff):
             flags.append(f"任务分化：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
         return VERDICT_TRADE_OFF_SPECIALIST, flags
@@ -2113,12 +2178,16 @@ def _check_expectations(
     template_gain: float | None = None,
     local_baseline_mismatch: bool = False,
     verdict: str = "",
+    base_hidden_delta: float | None = None,
+    base_template_delta: float | None = None,
+    non_inc_base_protected: bool = False,
 ) -> dict[str, Any]:
     """Compare structured pre-test expectations against actual hidden outcomes (IDM Surprise)."""
 
     checked = 0
     matched = 0
     surprises: list[str] = []
+    attr_delta = base_hidden_delta if base_hidden_delta is not None else hidden_delta
 
     def _matches(expected: str, actual: float) -> bool:
         if expected == "+":
@@ -2142,7 +2211,7 @@ def _check_expectations(
         label = key
         norm_key = str(key).strip().lower()
         if norm_key in ("overall", "total", "mean"):
-            actual = hidden_delta
+            actual = attr_delta
             label = "overall"
         elif key in horizons:
             actual = horizons[key]
@@ -2200,26 +2269,31 @@ def _check_expectations(
                 else:
                     surprises.append(f"预期组 {hit}:{exp_dir}，实测 {groups[hit]:+.4f}")
 
-    tpl_scissors = template_gain is not None and round(template_gain, 6) >= 0.005
+    tpl_scissors = (
+        (template_gain is not None and round(template_gain, 6) >= 0.005)
+        or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
+    )
     tpl_transferred_local = bool(
-        template_gain is not None
-        and local_uq_delta is not None
+        local_uq_delta is not None
         and local_uq_delta > 0.0
-        and template_gain > 0.002
-        and template_gain >= 0.5 * local_uq_delta
+        and any(
+            tg is not None and tg > 0.002 and tg >= 0.5 * local_uq_delta
+            for tg in (template_gain, base_template_delta)
+        )
     )
     suppress_reversal = (
         tpl_scissors
         or tpl_transferred_local
+        or non_inc_base_protected
         or (local_baseline_mismatch and verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION)
     )
     if (
         local_uq_delta is not None
         and local_uq_delta >= 0.003
-        and hidden_delta <= -0.001
+        and attr_delta <= -0.001
         and not suppress_reversal
     ):
-        surprises.append(f"本地→隐藏期符号反转（本地 {local_uq_delta:+.4f} vs 隐藏 {hidden_delta:+.4f}）")
+        surprises.append(f"本地→隐藏期符号反转（本地 {local_uq_delta:+.4f} vs 隐藏 {attr_delta:+.4f}）")
     return {"checked": checked, "matched": matched, "surprises": surprises}
 
 
@@ -2309,8 +2383,16 @@ def _infer_prior_base_candidate(
     spec_base: str,
     cand_tpl_lines: set[str],
     prior_candidates: Sequence[tuple[int, str, str, str, set[str]]],
+    parent_generation: int = 0,
+    parent_is_adopted: bool = False,
 ) -> tuple[str, str] | None:
-    """Auto-infer a prior stepping-stone / frontier base when copied without ``reset_candidate``."""
+    """Auto-infer a prior stepping-stone / frontier base when copied without ``reset_candidate``.
+
+    When ``parent_is_adopted`` is True, line-overlap inference only considers post-parent stepping stones
+    (``prev_gen > parent_generation``): a candidate whose diff against an adopted ``parent`` contains
+    lines from an older pre-parent branch (``prev_gen <= parent_generation``) is a crossover child that
+    merged donor lines into ``parent``, NOT a copy of that older branch replacing ``parent``.
+    """
 
     clean_spec_base = str(spec_base or "").strip()
     if clean_spec_base and clean_spec_base.lower() not in ("incumbent", "seed"):
@@ -2325,6 +2407,8 @@ def _infer_prior_base_candidate(
     best_match: tuple[tuple[float, float, int], str, str] | None = None
     for prev_gen, prev_lbl, _prev_origin, prev_dig, prev_lines in prior_candidates:
         if prev_gen >= generation or not prev_dig or prev_dig in (digest_id, parent_digest):
+            continue
+        if parent_is_adopted and prev_gen <= parent_generation:
             continue
         if len(prev_lines) < 15:
             continue
@@ -2341,6 +2425,335 @@ def _infer_prior_base_candidate(
     if best_match is None:
         return None
     return best_match[1], best_match[2]
+
+
+def _infer_crossover_donors(
+    *,
+    generation: int,
+    digest_id: str,
+    parent_digest: str,
+    cand_tpl_lines: set[str],
+    prior_candidates: Sequence[tuple[int, str, str, str, set[str]]],
+    parent_generation: int,
+    parent_is_adopted: bool,
+) -> list[str]:
+    """Identify secondary pre-parent crossover donor digests whose template lines were merged into ``parent``."""
+
+    if not parent_is_adopted or len(cand_tpl_lines) < 15:
+        return []
+    donors: list[tuple[tuple[float, float, int], str]] = []
+    for prev_gen, _prev_lbl, _prev_origin, prev_dig, prev_lines in prior_candidates:
+        if prev_gen >= generation or prev_gen > parent_generation:
+            continue
+        if not prev_dig or prev_dig in (digest_id, parent_digest) or len(prev_lines) < 15:
+            continue
+        shared = len(cand_tpl_lines & prev_lines)
+        if shared < 12:
+            continue
+        containment = shared / len(prev_lines)
+        union = len(cand_tpl_lines | prev_lines)
+        jaccard = (shared / union) if union > 0 else 0.0
+        if containment >= 0.65 and (jaccard >= 0.40 or containment >= 0.75):
+            donors.append(((containment, jaccard, prev_gen), prev_dig))
+    donors.sort(key=lambda item: item[0], reverse=True)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for _, dig in donors:
+        if dig not in seen:
+            seen.add(dig)
+            ordered.append(dig)
+    return ordered
+
+
+def _ingest_container_hidden_scores(
+    container: Mapping[str, Any],
+    *,
+    tpl_map: dict[str, dict[str, float]],
+    llm_ep_map: dict[str, dict[str, float]],
+    dec_map: dict[str, dict[str, float]],
+) -> None:
+    """Ingest per-digest template-direct and episode hidden scores from one round or relay stage."""
+
+    from ..episodes.judge import score_usable
+
+    tattr_tpl_set: set[tuple[str, str]] = set()
+    tattr_ep_set: set[tuple[str, str]] = set()
+    tattr = container.get("template_attribution")
+    if isinstance(tattr, Mapping):
+        for arm in (tattr.get("arms") or {}).values():
+            if not isinstance(arm, Mapping):
+                continue
+            h_dig = str(arm.get("harness") or "")
+            if not h_dig:
+                continue
+            for tid, row in (arm.get("tasks") or {}).items():
+                if not isinstance(row, Mapping):
+                    continue
+                tid_s = str(tid)
+                tpl_obj = row.get("template") if isinstance(row.get("template"), Mapping) else {}
+                if tpl_obj.get("status") == "ok" and (tsc := finite_float(tpl_obj.get("score"))) is not None:
+                    tpl_map.setdefault(h_dig, {})[tid_s] = tsc
+                    tattr_tpl_set.add((h_dig, tid_s))
+                if (esc := finite_float(row.get("episode_mean"))) is not None:
+                    llm_ep_map.setdefault(h_dig, {})[tid_s] = esc
+                    tattr_ep_set.add((h_dig, tid_s))
+
+    ft_vals: dict[tuple[str, str], list[float]] = {}
+    start_vals: dict[tuple[str, str], list[float]] = {}
+    llm_vals: dict[tuple[str, str], list[float]] = {}
+    ft_digests: set[str] = set()
+    llm_digests: set[str] = set()
+    for ep in container.get("episodes") or ():
+        if not isinstance(ep, Mapping):
+            continue
+        st = str(ep.get("status") or "")
+        if st and st not in ("finished", "timeout"):
+            continue
+        if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
+            continue
+        h_dig = str(ep.get("harness") or "")
+        tid_s = str(ep.get("task") or "")
+        sc = finite_float(ep.get("score"))
+        if not h_dig or not tid_s or sc is None:
+            continue
+        if ep.get("fast_track"):
+            ft_digests.add(h_dig)
+            ft_vals.setdefault((h_dig, tid_s), []).append(sc)
+        else:
+            llm_digests.add(h_dig)
+            llm_vals.setdefault((h_dig, tid_s), []).append(sc)
+            if ep.get("scored_start"):
+                start_vals.setdefault((h_dig, tid_s), []).append(sc)
+
+    for (h_dig, tid_s), vs in ft_vals.items():
+        if (h_dig, tid_s) not in tattr_tpl_set:
+            tpl_map.setdefault(h_dig, {})[tid_s] = float(sum(vs) / len(vs))
+    for (h_dig, tid_s), vs in start_vals.items():
+        if (h_dig, tid_s) not in tattr_tpl_set and (h_dig, tid_s) not in ft_vals:
+            tpl_map.setdefault(h_dig, {}).setdefault(tid_s, float(sum(vs) / len(vs)))
+    for (h_dig, tid_s), vs in llm_vals.items():
+        if (h_dig, tid_s) not in tattr_ep_set:
+            llm_ep_map.setdefault(h_dig, {})[tid_s] = float(sum(vs) / len(vs))
+
+    ft_only_digests = ft_digests - llm_digests
+    container_inc = str(container.get("incumbent") or "")
+    for cand in container.get("candidates") or ():
+        if not isinstance(cand, Mapping):
+            continue
+        c_dig = str(cand.get("digest") or "")
+        inline_tpl = cand.get("template_scores")
+        if c_dig and isinstance(inline_tpl, Mapping):
+            for tid, raw in inline_tpl.items():
+                if (tsc := finite_float(raw)) is not None:
+                    tpl_map.setdefault(c_dig, {}).setdefault(str(tid), tsc)
+        dec = cand.get("decision")
+        if not isinstance(dec, Mapping):
+            continue
+        c_is_ft = bool(cand.get("fast_track") or container.get("fast_track") or (c_dig and c_dig in ft_only_digests))
+        c_has_llm = bool(c_dig and c_dig in llm_digests)
+        c_par = str(cand.get("parent") or container_inc)
+        par_is_ft = bool(container.get("fast_track") or (c_par and c_par in ft_only_digests))
+        par_has_llm = bool(c_par and c_par in llm_digests)
+        for item in dec.get("tasks") or ():
+            if not isinstance(item, Mapping):
+                continue
+            tid_s = str(item.get("task") or "")
+            if not tid_s:
+                continue
+            if c_dig and (cv := finite_float(item.get("candidate"))) is not None:
+                dec_map.setdefault(c_dig, {})[tid_s] = cv
+                if c_is_ft and (c_dig, tid_s) not in tattr_tpl_set:
+                    tpl_map.setdefault(c_dig, {}).setdefault(tid_s, cv)
+                elif c_has_llm and (c_dig, tid_s) not in tattr_ep_set:
+                    llm_ep_map.setdefault(c_dig, {})[tid_s] = cv
+            if c_par and (iv := finite_float(item.get("incumbent"))) is not None:
+                dec_map.setdefault(c_par, {})[tid_s] = iv
+                if par_is_ft and (c_par, tid_s) not in tattr_tpl_set:
+                    tpl_map.setdefault(c_par, {}).setdefault(tid_s, iv)
+                elif par_has_llm and (c_par, tid_s) not in tattr_ep_set:
+                    llm_ep_map.setdefault(c_par, {})[tid_s] = iv
+
+
+def _paired_task_mean_diff(
+    cand_map: Mapping[str, float],
+    base_map: Mapping[str, float],
+    inc_map: Mapping[str, float],
+    *,
+    expected_tasks: int = 0,
+) -> tuple[float, float, float | None, dict[str, float]] | None:
+    """Return ``(base_mean, cand_minus_base, inc_mean_or_None, task_diffs)`` on paired tasks."""
+
+    shared = [t for t in cand_map if t in base_map]
+    if not shared:
+        return None
+    min_req = max(1, (expected_tasks + 1) // 2) if expected_tasks > 0 else 1
+    if len(shared) < min_req:
+        return None
+    c_mean = float(sum(cand_map[t] for t in shared) / len(shared))
+    b_mean = float(sum(base_map[t] for t in shared) / len(shared))
+    inc_shared = [t for t in shared if t in inc_map]
+    i_mean = float(sum(inc_map[t] for t in inc_shared) / len(inc_shared)) if len(inc_shared) == len(shared) else None
+    diffs = {t: float(cand_map[t] - base_map[t]) for t in shared}
+    return b_mean, c_mean - b_mean, i_mean, diffs
+
+
+def _resolve_base_hidden_comparison(
+    round_: Mapping[str, Any],
+    cand: Mapping[str, Any],
+    *,
+    name: str,
+    digest_id: str,
+    base_digest: str,
+    tasks_list: Sequence[Any],
+    tpl_map: Mapping[str, Mapping[str, float]],
+    llm_ep_map: Mapping[str, Mapping[str, float]],
+    dec_map: Mapping[str, Mapping[str, float]],
+    local_baseline_mismatch: bool,
+    task_groups: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compute scale-matched ceteris paribus hidden comparison against a non-incumbent ``base_digest``."""
+
+    cand_dec: dict[str, float] = {}
+    inc_dec: dict[str, float] = {}
+    for item in tasks_list:
+        if not isinstance(item, Mapping):
+            continue
+        tid_s = str(item.get("task") or "")
+        if not tid_s:
+            continue
+        if (cv := finite_float(item.get("candidate"))) is not None:
+            cand_dec[tid_s] = cv
+        if (iv := finite_float(item.get("incumbent"))) is not None:
+            inc_dec[tid_s] = iv
+
+    cand_tattr_tpl: dict[str, float] = {}
+    cand_tattr_ep: dict[str, float] = {}
+    inc_tattr_tpl: dict[str, float] = {}
+    inc_tattr_ep: dict[str, float] = {}
+    tattr = round_.get("template_attribution")
+    if isinstance(tattr, Mapping) and isinstance(tattr.get("arms"), Mapping):
+        arms = tattr["arms"]
+        inc_arm = arms.get("incumbent")
+        cand_arm = arms.get(name) if name else None
+        if not isinstance(cand_arm, Mapping) and digest_id:
+            for arm_lbl, arm_val in arms.items():
+                if (
+                    arm_lbl != "incumbent"
+                    and isinstance(arm_val, Mapping)
+                    and str(arm_val.get("harness") or "") == digest_id
+                ):
+                    cand_arm = arm_val
+                    break
+        for arm_obj, tpl_dst, ep_dst in (
+            (cand_arm, cand_tattr_tpl, cand_tattr_ep),
+            (inc_arm, inc_tattr_tpl, inc_tattr_ep),
+        ):
+            if not isinstance(arm_obj, Mapping):
+                continue
+            for tid, row in (arm_obj.get("tasks") or {}).items():
+                if not isinstance(row, Mapping):
+                    continue
+                tid_s = str(tid)
+                tpl_obj = row.get("template") if isinstance(row.get("template"), Mapping) else {}
+                if tpl_obj.get("status") == "ok" and (tsc := finite_float(tpl_obj.get("score"))) is not None:
+                    tpl_dst[tid_s] = tsc
+                if (esc := finite_float(row.get("episode_mean"))) is not None:
+                    ep_dst[tid_s] = esc
+
+    cand_eps = [
+        ep
+        for ep in (round_.get("episodes") or ())
+        if isinstance(ep, Mapping)
+        and ep.get("role") == "candidate"
+        and ((name and ep.get("candidate") == name) or (digest_id and ep.get("harness") == digest_id))
+    ]
+    cand_is_ft = bool(
+        cand.get("fast_track")
+        or round_.get("fast_track")
+        or (cand_eps and all(ep.get("fast_track") for ep in cand_eps))
+    )
+    cand_has_llm = bool(cand_eps and any(not ep.get("fast_track") for ep in cand_eps))
+
+    inline_tpl: dict[str, float] = {}
+    if isinstance(cand.get("template_scores"), Mapping):
+        for tid, raw in cand["template_scores"].items():
+            if (tsc := finite_float(raw)) is not None:
+                inline_tpl[str(tid)] = tsc
+
+    cand_tpl = cand_tattr_tpl or (cand_dec if cand_is_ft else inline_tpl)
+    inc_tpl = inc_tattr_tpl or (inc_dec if cand_is_ft else {})
+    cand_llm = (
+        cand_dec
+        if (cand_dec and not cand_is_ft and (cand_has_llm or cand_tattr_ep))
+        else cand_tattr_ep
+    )
+    inc_llm = (
+        inc_dec
+        if (inc_dec and not cand_is_ft and (cand_has_llm or inc_tattr_ep))
+        else inc_tattr_ep
+    )
+
+    base_tpl = tpl_map.get(base_digest) or {}
+    base_llm = llm_ep_map.get(base_digest) or {}
+    base_dec = dec_map.get(base_digest) or {}
+
+    tpl_pair = (
+        _paired_task_mean_diff(cand_tpl, base_tpl, inc_tpl, expected_tasks=len(cand_tpl))
+        if (cand_tpl and base_tpl)
+        else None
+    )
+    chosen: tuple[float, float, float | None, dict[str, float]] | None = None
+    scale = ""
+    if cand_is_ft:
+        if tpl_pair is not None:
+            chosen, scale = tpl_pair, "template"
+        elif cand_dec and base_dec and not base_llm:
+            chosen = _paired_task_mean_diff(cand_dec, base_dec, inc_dec, expected_tasks=len(cand_dec))
+            scale = "template" if chosen is not None else ""
+    elif cand_llm:
+        if base_llm:
+            chosen = _paired_task_mean_diff(cand_llm, base_llm, inc_llm, expected_tasks=len(cand_llm))
+            scale = "episode" if chosen is not None else ""
+        if chosen is None and tpl_pair is not None:
+            # Candidate ran LLM episodes with template_attribution while base only ran fast-track templates:
+            # compare strictly on the matching template-direct scale.
+            chosen, scale = tpl_pair, "template"
+        if chosen is None and cand_dec and base_dec:
+            base_dec_mean = float(sum(base_dec.values()) / len(base_dec))
+            if (base_digest not in tpl_map) or (not local_baseline_mismatch and base_dec_mean > 0.05):
+                chosen = _paired_task_mean_diff(cand_dec, base_dec, inc_dec, expected_tasks=len(cand_dec))
+                scale = "episode" if chosen is not None else ""
+    else:
+        if cand_dec and base_dec:
+            chosen = _paired_task_mean_diff(cand_dec, base_dec, inc_dec, expected_tasks=len(cand_dec))
+            scale = "episode" if chosen is not None else ""
+        elif tpl_pair is not None:
+            chosen, scale = tpl_pair, "template"
+
+    if chosen is None:
+        return {}
+    base_mean, base_delta, inc_ref_mean, task_diffs = chosen
+    base_deficit = (base_mean - inc_ref_mean) if inc_ref_mean is not None else None
+    g_buckets: dict[str, list[float]] = {}
+    for tid, dv in task_diffs.items():
+        grp = _infer_task_group(tid, task_groups)
+        g_buckets.setdefault(grp, []).append(dv)
+    base_groups = (
+        {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(g_buckets.items()) if vs}
+        if len(g_buckets) >= 1
+        else {}
+    )
+    out: dict[str, Any] = {
+        "base_hidden_mean": base_mean,
+        "base_hidden_delta": base_delta,
+        "base_hidden_scale": scale,
+        "base_groups": base_groups,
+    }
+    if base_deficit is not None:
+        out["base_deficit"] = base_deficit
+    if tpl_pair is not None:
+        out["base_template_delta"] = tpl_pair[1]
+    return out
 
 
 def build_attribution_records(
@@ -2361,6 +2774,7 @@ def build_attribution_records(
         cv = finite_float(pair.get("err_corr"))
         if da and db and cv is not None:
             pairwise_corr[(min(da, db), max(da, db))] = cv
+    seed_dig = str((view.get("seed") or {}).get("digest") or "")
     view_inc = str(view.get("incumbent") or "")
     screens = view.get("screens") or ()
     all_model_artifacts = tuple(
@@ -2368,12 +2782,34 @@ def build_attribution_records(
     )
     records: list[dict[str, Any]] = []
     prior_candidates: list[tuple[int, str, str, str, set[str]]] = []
+    adopted_gen_by_digest: dict[str, int] = {}
+    tpl_tasks_by_digest: dict[str, dict[str, float]] = {}
+    llm_ep_tasks_by_digest: dict[str, dict[str, float]] = {}
+    dec_tasks_by_digest: dict[str, dict[str, float]] = {}
 
     for round_ in view.get("rounds") or ():
         gen = int(round_.get("generation") or 0)
-        if gen <= 0 or round_.get("finished") is False:
+        if round_.get("finished") is False:
             continue
+        if gen <= 0:
+            _ingest_container_hidden_scores(
+                round_,
+                tpl_map=tpl_tasks_by_digest,
+                llm_ep_map=llm_ep_tasks_by_digest,
+                dec_map=dec_tasks_by_digest,
+            )
+            continue
+        for st in round_.get("relay_stages") or ():
+            if isinstance(st, Mapping):
+                _ingest_container_hidden_scores(
+                    st,
+                    tpl_map=tpl_tasks_by_digest,
+                    llm_ep_map=llm_ep_tasks_by_digest,
+                    dec_map=dec_tasks_by_digest,
+                )
         round_inc = str(round_.get("incumbent") or "")
+        if round_inc and round_inc != seed_dig and gen > 1 and round_inc not in adopted_gen_by_digest:
+            adopted_gen_by_digest[round_inc] = max(1, gen - 1)
         gen_screened_variants: set[str] = {
             str(var.get("name") or "").strip()
             for batch in screens
@@ -2421,6 +2857,10 @@ def build_attribution_records(
                 base_label = str(base_obj.get("label") or "incumbent")
                 base_digest = str(cand.get("parent") or round_inc)
             parent_digest = str(cand.get("parent") or round_inc)
+            parent_is_adopted = bool(
+                parent_digest and parent_digest != seed_dig and parent_digest in adopted_gen_by_digest
+            )
+            parent_generation = adopted_gen_by_digest.get(parent_digest, 0)
 
             proposal = str(cand.get("proposal") or "")
             summary = str(cand.get("summary") or "")
@@ -2439,6 +2879,7 @@ def build_attribution_records(
                 ablation_variants=tuple(str(x) for x in (hyp_raw.get("ablation_variants") or ())),
             )
             base_inferred = False
+            crossover_donors: list[str] = []
             if not base_obj.get("digest") and not (beam_parent_dig and beam_parent_dig != round_inc):
                 inferred = _infer_prior_base_candidate(
                     generation=gen,
@@ -2447,10 +2888,22 @@ def build_attribution_records(
                     spec_base=spec.base,
                     cand_tpl_lines=cand_tpl_lines,
                     prior_candidates=prior_candidates,
+                    parent_generation=parent_generation,
+                    parent_is_adopted=parent_is_adopted,
                 )
                 if inferred is not None:
                     base_label, base_digest = inferred
                     base_inferred = True
+                elif parent_is_adopted:
+                    crossover_donors = _infer_crossover_donors(
+                        generation=gen,
+                        digest_id=digest_id,
+                        parent_digest=parent_digest,
+                        cand_tpl_lines=cand_tpl_lines,
+                        prior_candidates=prior_candidates,
+                        parent_generation=parent_generation,
+                        parent_is_adopted=parent_is_adopted,
+                    )
             round_artifacts = tuple(
                 item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
             )
@@ -2560,6 +3013,47 @@ def build_attribution_records(
             early_pruned = reason == "pruned_after_replicate_0"
             timeout_contaminated, jto_count, cand_ep_total = candidate_judge_timeout_info(round_, cand)
             template_gain = _extract_candidate_template_gain(round_, cand, name=name, digest_id=digest_id)
+            base_cmp = (
+                _resolve_base_hidden_comparison(
+                    round_,
+                    cand,
+                    name=name,
+                    digest_id=digest_id,
+                    base_digest=base_digest,
+                    tasks_list=tasks_list,
+                    tpl_map=tpl_tasks_by_digest,
+                    llm_ep_map=llm_ep_tasks_by_digest,
+                    dec_map=dec_tasks_by_digest,
+                    local_baseline_mismatch=local_baseline_mismatch,
+                    task_groups=task_groups,
+                )
+                if (base_digest and base_digest != round_inc and base_digest != digest_id)
+                else {}
+            )
+            base_hidden_mean = finite_float(base_cmp.get("base_hidden_mean"))
+            base_hidden_delta = finite_float(base_cmp.get("base_hidden_delta"))
+            base_deficit = finite_float(base_cmp.get("base_deficit"))
+            base_hidden_scale = str(base_cmp.get("base_hidden_scale") or "")
+            base_template_delta = finite_float(base_cmp.get("base_template_delta"))
+            base_groups = base_cmp.get("base_groups") if isinstance(base_cmp.get("base_groups"), Mapping) else {}
+            eff_base_deficit_rec = (
+                base_deficit
+                if base_deficit is not None
+                else ((hidden_delta - base_hidden_delta) if base_hidden_delta is not None else None)
+            )
+            non_inc_base_protected_rec = bool(
+                base_hidden_delta is not None
+                and (
+                    base_hidden_delta > 0.0
+                    or (
+                        base_hidden_delta >= -0.0005
+                        and (
+                            (eff_base_deficit_rec is not None and eff_base_deficit_rec < -0.0005)
+                            or hidden_delta > 0.0
+                        )
+                    )
+                )
+            )
             interval = decision.get("interval") or [None, None]
             ci_lo = finite_float(interval[0]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
             ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
@@ -2589,16 +3083,24 @@ def build_attribution_records(
                     ci_crosses_zero=ci_crosses_zero,
                     template_gain=template_gain,
                     decision_reason=reason,
+                    base_hidden_delta=base_hidden_delta,
+                    base_deficit=base_deficit,
+                    base_template_delta=base_template_delta,
+                    base_groups=base_groups,
+                    base_label=base_label,
                 )
             exp_check = _check_expectations(
                 spec,
                 hidden_delta=hidden_delta,
                 horizons=horizons,
-                groups=groups,
+                groups=base_groups if (base_hidden_delta is not None and base_groups) else groups,
                 local_uq_delta=local_uq,
                 template_gain=template_gain,
                 local_baseline_mismatch=local_baseline_mismatch,
                 verdict=verdict,
+                base_hidden_delta=base_hidden_delta,
+                base_template_delta=base_template_delta,
+                non_inc_base_protected=non_inc_base_protected_rec,
             )
             cand_probe_rate = finite_float(decision.get("probe_pass_rate"))
             inc_probe_rate = finite_float(decision.get("incumbent_probe_pass_rate"))
@@ -2627,27 +3129,34 @@ def build_attribution_records(
             local_ref = (
                 local_wf if (local_wf is not None and (not screen_unmatched or local_uq is None)) else local_uq
             )
-            tpl_scissors_rec = template_gain is not None and round(template_gain, 6) >= 0.005
-            tpl_transferred_rec = bool(
-                template_gain is not None
-                and local_ref is not None
-                and local_ref > 0.0
-                and template_gain > 0.002
-                and template_gain >= 0.5 * local_ref
+            tpl_scissors_rec = (
+                (template_gain is not None and round(template_gain, 6) >= 0.005)
+                or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
             )
+            tpl_transferred_rec = bool(
+                local_ref is not None
+                and local_ref > 0.0
+                and any(
+                    tg is not None and tg > 0.002 and tg >= 0.5 * local_ref
+                    for tg in (template_gain, base_template_delta)
+                )
+            )
+            attr_delta_rec = base_hidden_delta if base_hidden_delta is not None else hidden_delta
             if local_ref is None:
                 local_hidden_consistency = "no_local_signal"
             elif (tpl_scissors_rec or tpl_transferred_rec) and hidden_delta <= 0.0:
                 local_hidden_consistency = "template_episode_scissors"
+            elif non_inc_base_protected_rec and hidden_delta <= 0.0:
+                local_hidden_consistency = "base_improved_below_incumbent"
             elif local_baseline_mismatch and verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
                 local_hidden_consistency = "baseline_mismatch"
-            elif local_ref >= 0.002 and hidden_delta <= -0.001:
+            elif local_ref >= 0.002 and attr_delta_rec <= -0.001:
                 local_hidden_consistency = "local_to_hidden_reversal"
-            elif local_ref > 0.0 and hidden_delta > 0.0:
+            elif local_ref > 0.0 and attr_delta_rec > 0.0:
                 local_hidden_consistency = "consistent_positive"
-            elif local_ref <= 0.0 and hidden_delta <= 0.0:
+            elif local_ref <= 0.0 and attr_delta_rec <= 0.0:
                 local_hidden_consistency = "consistent_negative"
-            elif local_ref <= 0.0 and hidden_delta > 0.0:
+            elif local_ref <= 0.0 and attr_delta_rec > 0.0:
                 local_hidden_consistency = "hidden_only_positive"
             else:
                 local_hidden_consistency = "local_only_positive"
@@ -2665,6 +3174,13 @@ def build_attribution_records(
                 "base_label": base_label,
                 "base_digest": base_digest,
                 **({"base_inferred": True} if base_inferred else {}),
+                **({"crossover_donors": crossover_donors} if crossover_donors else {}),
+                **({"base_hidden_mean": round(base_hidden_mean, 6)} if base_hidden_mean is not None else {}),
+                **({"base_hidden_delta": round(base_hidden_delta, 6)} if base_hidden_delta is not None else {}),
+                **({"base_hidden_scale": base_hidden_scale} if base_hidden_scale else {}),
+                **({"base_deficit": round(base_deficit, 6)} if base_deficit is not None else {}),
+                **({"base_template_delta": round(base_template_delta, 6)} if base_template_delta is not None else {}),
+                **({"base_groups": dict(base_groups)} if base_groups else {}),
                 **({"beam_branch": int(cand["beam_branch"])} if cand.get("beam_branch") is not None else {}),
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
@@ -2712,6 +3228,14 @@ def build_attribution_records(
             })
             if digest_id:
                 prior_candidates.append((gen, label, origin_label, digest_id, cand_tpl_lines))
+                if adopted:
+                    adopted_gen_by_digest[digest_id] = gen
+        _ingest_container_hidden_scores(
+            round_,
+            tpl_map=tpl_tasks_by_digest,
+            llm_ep_map=llm_ep_tasks_by_digest,
+            dec_map=dec_tasks_by_digest,
+        )
     return records
 
 
@@ -2887,7 +3411,65 @@ def build_lineage_chain(
             for orig in origins:
                 target_map.setdefault(orig, []).append(rec)
 
-    # Walk backward from incumbent to seed along explicit stepping-stone base_digest (when archived) or parent
+    adopted_digests: set[str] = set(adopted_by_digest)
+    digest_gen: dict[str, int] = {seed_dig: 0} if seed_dig else {}
+    for rec in attribution_records:
+        dig = str(rec.get("digest") or "")
+        if dig:
+            digest_gen[dig] = int(rec.get("generation") or 0)
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping) or round_.get("finished") is False:
+            continue
+        rgen = int(round_.get("generation") or 0)
+        r_inc = str(round_.get("incumbent") or "")
+        if r_inc and r_inc != seed_dig and rgen > 1:
+            adopted_digests.add(r_inc)
+            digest_gen.setdefault(r_inc, max(1, rgen - 1))
+        r_after = str(round_.get("incumbent_after") or "")
+        if r_after and r_after != seed_dig and round_.get("adopted"):
+            adopted_digests.add(r_after)
+            digest_gen.setdefault(r_after, rgen)
+    for adopt in view.get("adoptions") or ():
+        if isinstance(adopt, Mapping):
+            adig = str(adopt.get("digest") or adopt.get("harness") or "")
+            if adig and adig != seed_dig:
+                adopted_digests.add(adig)
+                if adopt.get("generation") is not None:
+                    digest_gen.setdefault(adig, int(adopt["generation"]))
+
+    def _edge_reaches(start: str, target: str) -> bool:
+        """Whether walking ancestral edges from ``start`` reaches ``target`` (post-parent stepping stone)."""
+
+        if not start or not target:
+            return False
+        cur_n = start
+        seen_n: set[str] = set()
+        while cur_n and cur_n not in seen_n and len(seen_n) < MAX_LINEAGE_HOPS:
+            if cur_n == target:
+                return True
+            seen_n.add(cur_n)
+            r_n = adopted_by_digest.get(cur_n) or by_digest.get(cur_n)
+            if r_n is None:
+                break
+            b_n = str(r_n.get("base_digest") or "")
+            p_n = str(r_n.get("parent") or "")
+            bp_n = str(r_n.get("beam_parent") or "")
+            inf_n = bool(r_n.get("base_inferred"))
+            # Explicit beam branch genuinely follows beam_parent rather than parent
+            if bp_n and bp_n != p_n and not inf_n and (bp_n in by_digest or bp_n == seed_dig):
+                nxt_candidates = [bp_n]
+            else:
+                nxt_candidates = [d for d in (b_n, bp_n, p_n) if d and d != cur_n]
+            if target in nxt_candidates:
+                return True
+            nxt = next((d for d in nxt_candidates if d in by_digest or d == seed_dig), "")
+            if not nxt:
+                break
+            cur_n = nxt
+        return cur_n == target
+
+    # Walk backward from incumbent to seed along the true adoption parent chain and post-parent stepping stones.
+    # Never let an inferred or older crossover donor base_digest replace/sever an adopted parent edge.
     hops_rev: list[dict[str, Any]] = []
     cur = incumbent
     visited: set[str] = set()
@@ -2899,12 +3481,39 @@ def build_lineage_chain(
         base_dig = str(rec.get("base_digest") or "")
         par_dig = str(rec.get("parent") or "")
         beam_par_dig = str(rec.get("beam_parent") or "")
+        base_inferred = bool(rec.get("base_inferred"))
         step_dig = base_dig if (base_dig and base_dig != par_dig) else beam_par_dig
-        if step_dig and step_dig != cur and step_dig != par_dig and (step_dig in by_digest or step_dig == seed_dig):
-            parent_dig = step_dig
-        else:
-            parent_dig = par_dig or base_dig or seed_dig
-        hops_rev.append({
+        step_valid = bool(
+            step_dig
+            and step_dig != cur
+            and step_dig != par_dig
+            and (step_dig in by_digest or step_dig == seed_dig)
+        )
+        is_explicit_beam = bool(beam_par_dig and step_dig == beam_par_dig and not base_inferred)
+        par_is_adopted = bool(par_dig and par_dig != seed_dig and par_dig in adopted_digests)
+        crossover_donors: list[str] = []
+        for donor in rec.get("crossover_donors") or ():
+            ds = str(donor or "")
+            if ds and ds != cur and ds != par_dig and ds not in crossover_donors:
+                crossover_donors.append(ds)
+
+        use_step = False
+        if step_valid:
+            if not par_is_adopted or is_explicit_beam or _edge_reaches(step_dig, par_dig):
+                use_step = True
+            else:
+                step_gen = digest_gen.get(step_dig, -1)
+                par_gen = digest_gen.get(par_dig, 0)
+                if base_inferred or (0 <= step_gen < par_gen):
+                    # Secondary crossover link: keep adopted parent on the trunk instead of severing it.
+                    use_step = False
+                    if step_dig not in crossover_donors:
+                        crossover_donors.append(step_dig)
+                else:
+                    use_step = True
+
+        parent_dig = step_dig if use_step else (par_dig or base_dig or seed_dig)
+        hop_obj: dict[str, Any] = {
             "digest": cur,
             "parent": parent_dig,
             "label": str(rec.get("label") or cur[:12]),
@@ -2913,7 +3522,10 @@ def build_lineage_chain(
             "record": rec,
             "failed_branches": list(branches_by_origin.get(cur, ())),
             "passed_alternatives": list(passed_alts_by_origin.get(cur, ())),
-        })
+        }
+        if crossover_donors:
+            hop_obj["crossover_donors"] = crossover_donors
+        hops_rev.append(hop_obj)
         if parent_dig == cur:
             break
         cur = parent_dig
@@ -2985,6 +3597,11 @@ def render_lineage_chain(
             "| 跳次 | 父本 → 子本 | 核心机制 / 变更符号 | 隐藏 Δ (胜率) | 分时距 Δ | 摘要 |",
             "|---:|---|---|---:|---|---|",
         ]
+        label_by_dig = {
+            str(r.get("digest") or ""): str(r.get("label") or "")
+            for r in attribution_records
+            if r.get("digest") and r.get("label")
+        }
         for idx, hop in enumerate(hops, 1):
             rec = hop["record"]
             mechs = ", ".join(rec.get("mechanism_tags") or ()) or "未分类"
@@ -2995,6 +3612,10 @@ def render_lineage_chain(
                 for h, v in sorted((rec.get("horizons") or {}).items(), key=lambda kv: _horizon_sort_key(kv[0]))
             ) or "–"
             role_tag = " [踏脚石]" if hop.get("is_stepping_stone") else ""
+            donors = hop.get("crossover_donors") or ()
+            if donors:
+                donor_txt = "+".join(label_by_dig.get(str(d), str(d)[:8]) for d in donors[:2])
+                role_tag += f" [交叉←{donor_txt}]"
             lines.append(
                 f"| {idx} | `{hop['parent'][:8]}` → **`{hop['label']}`**{role_tag} (`{hop['digest'][:8]}`) | "
                 f"{m_txt.replace('|', '/')} | {_signed(rec.get('hidden_delta'), 4)} "

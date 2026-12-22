@@ -151,6 +151,28 @@ def _has_positive_template_scissors(rec: Mapping[str, Any] | None) -> bool:
     return tg is not None and round(tg, 6) >= 0.005
 
 
+def _has_non_incumbent_base_protection(rec: Mapping[str, Any] | None) -> bool:
+    """Whether a non-incumbent-base candidate improved over (or stayed within noise of) its own base,
+    meaning a negative delta vs incumbent reflects pre-existing base deficit rather than mechanism failure."""
+
+    if not isinstance(rec, Mapping):
+        return False
+    bhd = finite_float(rec.get("base_hidden_delta"))
+    if bhd is None:
+        return False
+    if bhd > 0.0:
+        return True
+    if bhd >= -0.0005:
+        bdef = finite_float(rec.get("base_deficit"))
+        if bdef is None:
+            hd = finite_float(rec.get("hidden_delta"))
+            if hd is not None:
+                bdef = hd - bhd
+        if bdef is not None and bdef < -0.0005:
+            return True
+    return False
+
+
 def _is_non_refutable_single_candidate(
     rec: Mapping[str, Any] | None,
     *,
@@ -161,14 +183,15 @@ def _is_non_refutable_single_candidate(
 
     Blocks false refutations from:
     1) template-positive scissors divergence (`template_gain >= +0.005`),
-    2) multi-mechanism (`>= 3` template tags) bundles from a single candidate,
-    3) naive-template vs strong-agent `local_baseline_mismatch=True` (except isolated single-tag
+    2) non-incumbent-base candidates that improved over (or stayed within noise of) their actual base,
+    3) multi-mechanism (`>= 3` template tags) bundles from a single candidate,
+    4) naive-template vs strong-agent `local_baseline_mismatch=True` (except isolated single-tag
        absolute hidden collapse `LOCAL_TO_HIDDEN_ILLUSION` without positive template gain).
     """
 
     if not isinstance(rec, Mapping):
         return False
-    if _has_positive_template_scissors(rec):
+    if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
         return True
     eff_verdict = verdict or str(rec.get("verdict") or "")
     mechs = _template_mech_tags(
@@ -206,7 +229,7 @@ def _ref_stats(
             pos += 1
             pos_gens.add(gen)
         elif verdict in _NEGATIVE_VERDICTS:
-            if _has_positive_template_scissors(rec):
+            if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
                 noise += 1
                 continue
             neg += 1
@@ -227,6 +250,11 @@ def _ref_stats(
     trailing_two_bad = len(ordered) >= 2 and all(
         str(r.get("verdict") or "") in _BAD_TRAILING_VERDICTS
         and not _has_positive_template_scissors(
+            records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
+            if records_by_key
+            else None
+        )
+        and not _has_non_incumbent_base_protection(
             records_by_key.get((int(r.get("gen") or 0), str(r.get("cand") or "")))
             if records_by_key
             else None
@@ -305,6 +333,8 @@ def _inferred_parents_by_digest(
         return inferred
     from .experience import _infer_prior_base_candidate, _template_added_lines, parse_hypothesis
 
+    seed_dig = str((view.get("seed") or {}).get("digest") or "")
+    adopted_gen_by_digest: dict[str, int] = {}
     prior_candidates: list[tuple[int, str, str, str, set[str]]] = []
     for round_ in view.get("rounds") or ():
         if not isinstance(round_, Mapping):
@@ -313,6 +343,8 @@ def _inferred_parents_by_digest(
         if gen <= 0 or round_.get("finished") is False:
             continue
         round_inc = str(round_.get("incumbent") or "")
+        if round_inc and round_inc != seed_dig and gen > 1 and round_inc not in adopted_gen_by_digest:
+            adopted_gen_by_digest[round_inc] = max(1, gen - 1)
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
@@ -323,6 +355,10 @@ def _inferred_parents_by_digest(
             label = f"g{gen}{name}"
             origin = str(cand.get("origin_label") or label).strip()
             parent_dig = str(cand.get("parent") or round_inc)
+            parent_is_adopted = bool(
+                parent_dig and parent_dig != seed_dig and parent_dig in adopted_gen_by_digest
+            )
+            parent_generation = adopted_gen_by_digest.get(parent_dig, 0)
             base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
             beam_parent_dig = str(cand.get("beam_parent") or "")
             tpl_lines = _template_added_lines(cand.get("changes") or ())
@@ -340,10 +376,17 @@ def _inferred_parents_by_digest(
                     spec_base=spec_base,
                     cand_tpl_lines=tpl_lines,
                     prior_candidates=prior_candidates,
+                    parent_generation=parent_generation,
+                    parent_is_adopted=parent_is_adopted,
                 )
                 if hit is not None:
                     inferred[dig] = hit[1]
             prior_candidates.append((gen, label, origin, dig, tpl_lines))
+            is_adopted = (cand.get("status") == "adopted") or (
+                bool(round_.get("finished")) and bool(name) and round_.get("adopted") == name
+            )
+            if is_adopted:
+                adopted_gen_by_digest[dig] = gen
     # Also respect any explicit hypothesis.base on records not found in view
     rec_by_label: dict[str, tuple[int, str]] = {}
     for rec in attribution_records:
@@ -457,16 +500,25 @@ def _synthesize_deterministic_entries(
             gen = int(rec.get("generation") or 0)
             rec_tags = tags_by_rec_id.get(id(rec), [])
             is_scissors = _has_positive_template_scissors(rec)
-            if ld is not None and abs(ld) >= 0.001 and not rec.get("local_baseline_mismatch") and not is_scissors:
+            is_base_protected = _has_non_incumbent_base_protection(rec)
+            bhd = finite_float(rec.get("base_hidden_delta"))
+            cmp_hd = bhd if bhd is not None else hd
+            if (
+                ld is not None
+                and abs(ld) >= 0.001
+                and not rec.get("local_baseline_mismatch")
+                and not is_scissors
+                and not (is_base_protected and cmp_hd <= 0.0)
+            ):
                 l2h_total += 1
-                if (ld > 0 and hd > 0) or (ld < 0 and hd < 0):
+                if (ld > 0 and cmp_hd > 0) or (ld < 0 and cmp_hd < 0):
                     l2h_hits += 1
             if verdict in _POSITIVE_VERDICTS:
                 helpful += 1
                 supporting_gens.add(gen)
                 recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
-                if is_scissors:
+                if is_scissors or is_base_protected:
                     neutral += 1
                     recent_outcomes.append("noise")
                 else:
@@ -481,7 +533,7 @@ def _synthesize_deterministic_entries(
                         illusions += 1
                         if not non_refutable:
                             refutable_illusions += 1
-                    if hd <= -0.005 and not rec.get("confounded") and not non_refutable:
+                    if cmp_hd <= -0.005 and not rec.get("confounded") and not non_refutable:
                         severe_unconfounded = True
             elif verdict == VERDICT_INEFFECTIVE_NOOP:
                 neutral += 1
@@ -500,12 +552,24 @@ def _synthesize_deterministic_entries(
                 adopted_on_trunk = True
                 adopted_gens.append(gen)
 
-            for h, hv in (rec.get("horizons") or {}).items():
-                is_int_h = (isinstance(h, int) and not isinstance(h, bool)) or str(h).isdigit()
-                hk: int | str = int(h) if is_int_h else str(h)
-                h_effects.setdefault(hk, []).append(float(hv))
-            for g, gv in (rec.get("groups") or {}).items():
-                g_effects.setdefault(str(g), []).append(float(gv))
+            bdef = finite_float(rec.get("base_deficit"))
+            if bdef is None and bhd is not None:
+                bdef = hd - bhd
+            shifted_non_inc = bool(
+                bhd is not None and is_base_protected and hd <= 0.0 and bdef is not None and bdef < -0.001
+            )
+            if not shifted_non_inc:
+                for h, hv in (rec.get("horizons") or {}).items():
+                    is_int_h = (isinstance(h, int) and not isinstance(h, bool)) or str(h).isdigit()
+                    hk: int | str = int(h) if is_int_h else str(h)
+                    h_effects.setdefault(hk, []).append(float(hv))
+            rec_base_groups = rec.get("base_groups") if isinstance(rec.get("base_groups"), Mapping) else None
+            if shifted_non_inc and rec_base_groups:
+                for g, gv in rec_base_groups.items():
+                    g_effects.setdefault(str(g), []).append(float(gv))
+            elif not shifted_non_inc:
+                for g, gv in (rec.get("groups") or {}).items():
+                    g_effects.setdefault(str(g), []).append(float(gv))
             refs.append({
                 "gen": gen,
                 "cand": str(rec.get("label") or rec.get("name") or ""),
@@ -519,6 +583,7 @@ def _synthesize_deterministic_entries(
             if int(r.get("generation") or 0) > last_adopted_gen
             and r.get("verdict") in _NEGATIVE_VERDICTS
             and not _has_positive_template_scissors(r)
+            and not _has_non_incumbent_base_protection(r)
         )
         post_adopt_micro = sum(
             1 for r in recs
@@ -752,6 +817,9 @@ def verify_playbook_delta(
                 break
             if op_type in ("REFUTE", "DEPRECATE") and _has_positive_template_scissors(matched):
                 bad_reason = f"template_positive_scissors_evidence:{matched.get('label')}"
+                break
+            if op_type in ("REFUTE", "DEPRECATE") and _has_non_incumbent_base_protection(matched):
+                bad_reason = f"non_incumbent_base_improved_evidence:{matched.get('label')}"
                 break
             if op_type in ("REFUTE", "DEPRECATE") and (
                 matched.get("early_pruned") or str(matched.get("reason") or "") == "pruned_after_replicate_0"
@@ -1216,6 +1284,7 @@ def curate_round_deltas(
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
                 # Never emit permanent REFUTE ops from template-positive scissors divergence,
+                # non-incumbent-base candidates that improved over their own base,
                 # multi-mechanism (>=3 tags) bundles, or naive-incumbent local_baseline_mismatch=True.
                 if _is_non_refutable_single_candidate(rec, target_mechs=target_mechs, verdict=verdict):
                     continue
