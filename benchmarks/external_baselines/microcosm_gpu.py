@@ -344,9 +344,9 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
     def _fit_from_buffer(self) -> None:
         df = self._buffer_dataframe()
         fut = self._buffer_future_dict()
-        self.vary_env = detect_varying_env_cols(df)
+        cand_vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays(
-            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=fut
+            df, self.targets, self.horizons, cand_vary_env, native_nan=True, include_y_vec=True, future=fut
         )
         new_models: dict[int, Any] = {}
         used_dev = self.device
@@ -369,6 +369,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
                     raise
             new_models[h] = model
         if new_models:
+            self.vary_env = cand_vary_env
             self.models.clear()
             self.models = new_models
             self._refit_count += 1
@@ -1260,6 +1261,70 @@ def extract_causal_well_prefix(
     return y_pref, obs_pref, inoc_w, active, env_w, rich_w, d_cur
 
 
+def _extract_causal_well_past_dilution(
+    batch: CausalBatch,
+    origin_idx: int,
+    d_cur: int,
+    *,
+    pd0: np.ndarray | None = None,
+    dsd0: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Extract strictly causal ``(past_dil_ev[1..d_cur], post_dil_cur, dsd_cur)`` for the current well."""
+    past_days = np.arange(1, d_cur + 1, dtype=np.float32)
+    default_dil = (past_days == 7.0).astype(np.float32)
+    avail_cols = set(batch.columns)
+
+    if "dilution_event" in avail_cols:
+        steps, vals = batch.window_array(origin_idx, columns=["culture_day", "dilution_event"], lookback=12)
+        past_dil = default_dil.copy()
+        if vals.shape[0] > 0:
+            start_row = vals.shape[0] - 1
+            while start_row > 0:
+                cd_prev = vals[start_row - 1, 0]
+                cd_next = vals[start_row, 0]
+                if (
+                    np.isfinite(cd_prev)
+                    and (steps[start_row] - steps[start_row - 1] == 1)
+                    and (round(float(cd_next - cd_prev)) == 1)
+                ):
+                    start_row -= 1
+                else:
+                    break
+            for row in vals[start_row:]:
+                if np.isfinite(row[0]):
+                    d = round(float(row[0]))
+                    if 1 <= d <= d_cur and np.isfinite(row[1]):
+                        past_dil[d - 1] = 1.0 if row[1] > 0.5 else 0.0
+        in_post = False
+        dsd_val = 0.0
+        for d_i in range(d_cur):
+            if past_dil[d_i] > 0.5:
+                in_post = True
+                dsd_val = 1.0
+            elif in_post:
+                dsd_val += 1.0
+        return past_dil, (1.0 if in_post else 0.0), dsd_val
+
+    past_dil = default_dil
+    if pd0 is not None and dsd0 is not None:
+        pd_raw = float(pd0[origin_idx])
+        dsd_raw = float(dsd0[origin_idx])
+        post_d = (1.0 if pd_raw > 0.5 else 0.0) if np.isfinite(pd_raw) else (1.0 if d_cur >= 7 else 0.0)
+        dsd = max(0.0, dsd_raw) if np.isfinite(dsd_raw) else (max(0.0, float(d_cur - 6)) if post_d > 0.5 else 0.0)
+        return past_dil, post_d, (dsd if post_d > 0.5 else 0.0)
+
+    if "post_dilution" in avail_cols and "days_since_dilution" in avail_cols:
+        pd_raw = float(batch.current("post_dilution")[origin_idx])
+        dsd_raw = float(batch.current("days_since_dilution")[origin_idx])
+        post_d = (1.0 if pd_raw > 0.5 else 0.0) if np.isfinite(pd_raw) else (1.0 if d_cur >= 7 else 0.0)
+        dsd = max(0.0, dsd_raw) if np.isfinite(dsd_raw) else (max(0.0, float(d_cur - 6)) if post_d > 0.5 else 0.0)
+        return past_dil, post_d, (dsd if post_d > 0.5 else 0.0)
+
+    post_d = 1.0 if d_cur >= 7 else 0.0
+    dsd = max(0.0, float(d_cur - 6)) if post_d > 0.5 else 0.0
+    return past_dil, post_d, dsd
+
+
 def _fit_well_y_scale(wells: Sequence[WellTrajectory]) -> float:
     """Fit-only robust positive density scale (95th percentile across active observed days)."""
     vals: list[np.ndarray] = []
@@ -1386,14 +1451,38 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             self,
             day_t: torch.Tensor,
             dil_override: torch.Tensor | None = None,
+            post_dil_override: torch.Tensor | None = None,
+            dsd_override: torch.Tensor | None = None,
         ) -> torch.Tensor:
             d_norm = day_t / 12.0
-            post_d = (day_t >= 6.5).to(day_t.dtype)
+            if post_dil_override is not None:
+                post_d = (post_dil_override > 0.5).to(day_t.dtype)
+            else:
+                post_d = (day_t >= 6.5).to(day_t.dtype)
             if dil_override is not None:
                 dil_next = (dil_override > 0.5).to(day_t.dtype)
             else:
                 dil_next = (torch.abs(day_t - 6.0) < 0.25).to(day_t.dtype)
-            dsd = torch.clamp(day_t - 6.0, min=0.0) / 6.0
+            if dsd_override is not None:
+                dsd = (
+                    torch.where(
+                        post_d > 0.5,
+                        torch.clamp(dsd_override.to(day_t.dtype), min=0.0),
+                        torch.zeros_like(day_t),
+                    )
+                    / 6.0
+                )
+            elif post_dil_override is not None:
+                dsd = (
+                    torch.where(
+                        post_d > 0.5,
+                        torch.clamp(day_t - 6.0, min=0.0),
+                        torch.zeros_like(day_t),
+                    )
+                    / 6.0
+                )
+            else:
+                dsd = torch.clamp(day_t - 6.0, min=0.0) / 6.0
             return torch.cat([d_norm, post_d, dil_next, dsd], dim=-1)
 
         def forward_step(
@@ -1408,13 +1497,20 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             rich: torch.Tensor,
             day_1based: int | torch.Tensor,
             dil_override: torch.Tensor | None = None,
+            post_dil_override: torch.Tensor | None = None,
+            dsd_override: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             bsz = y_in.shape[0]
             if isinstance(day_1based, int):
                 day_t = torch.full((bsz, 1), float(day_1based), dtype=y_in.dtype, device=y_in.device)
             else:
                 day_t = day_1based
-            proto = self.step_protocol_tensor(day_t, dil_override=dil_override)
+            proto = self.step_protocol_tensor(
+                day_t,
+                dil_override=dil_override,
+                post_dil_override=post_dil_override,
+                dsd_override=dsd_override,
+            )
             y_norm = y_in / self.y_scale
             gru_in = torch.cat(
                 [y_norm, obs_flag, dt_obs / 3.0, inoc, active, env, rich / float(max(self.n_sp, 1)), proto],
@@ -1456,6 +1552,8 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
             *,
             dil_overrides: torch.Tensor | None = None,
             env_steps: torch.Tensor | None = None,
+            init_post_dil: torch.Tensor | None = None,
+            init_dsd: torch.Tensor | None = None,
         ) -> list[torch.Tensor]:
             # Assimilate current observation at start_day_1based preserving true dt_obs (e.g. 2.0 on Day 9),
             # then roll open-loop with obs_flag=0 and incrementing dt_roll.
@@ -1464,6 +1562,22 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
                 day0_t = torch.full((bsz, 1), float(start_day_1based), dtype=y_cur.dtype, device=y_cur.device)
             else:
                 day0_t = start_day_1based
+            if init_post_dil is not None:
+                post_d_roll = (init_post_dil > 0.5).to(day0_t.dtype)
+            else:
+                post_d_roll = (day0_t >= 6.5).to(day0_t.dtype)
+            if init_dsd is not None:
+                dsd_roll = torch.where(
+                    post_d_roll > 0.5,
+                    torch.clamp(init_dsd.to(day0_t.dtype), min=0.0),
+                    torch.zeros_like(day0_t),
+                )
+            else:
+                dsd_roll = torch.where(
+                    post_d_roll > 0.5,
+                    torch.clamp(day0_t - 6.0, min=0.0),
+                    torch.zeros_like(day0_t),
+                )
             preds: list[torch.Tensor] = []
             h_roll = h
             y_roll = y_cur
@@ -1479,9 +1593,29 @@ def _build_mirnn_module(n_sp: int, n_env: int, hidden_dim: int = 20, y_scale: fl
                 dil_ov = dil_overrides[:, step : step + 1] if dil_overrides is not None else None
                 env_step = env_steps[:, step, :] if env_steps is not None else env
                 h_roll, y_roll = self.forward_step(
-                    h_roll, y_roll, obs_f, dt_use, inoc, active, env_step, rich, cur_d, dil_override=dil_ov
+                    h_roll,
+                    y_roll,
+                    obs_f,
+                    dt_use,
+                    inoc,
+                    active,
+                    env_step,
+                    rich,
+                    cur_d,
+                    dil_override=dil_ov,
+                    post_dil_override=post_d_roll,
+                    dsd_override=dsd_roll,
                 )
                 preds.append(y_roll)
+                is_dil_step = (dil_ov > 0.5) if dil_ov is not None else (torch.abs(cur_d - 6.0) < 0.25)
+                post_d_next = torch.where(is_dil_step, torch.ones_like(post_d_roll), post_d_roll)
+                dsd_next = torch.where(
+                    is_dil_step,
+                    torch.ones_like(dsd_roll),
+                    torch.where(post_d_roll > 0.5, dsd_roll + 1.0, torch.zeros_like(dsd_roll)),
+                )
+                post_d_roll = post_d_next
+                dsd_roll = dsd_next
                 if step == 0:
                     dt_roll = torch.where(obs_f > 0.5, torch.ones_like(dt_roll), dt_roll + 1.0)
                 else:
@@ -1750,7 +1884,11 @@ class MiRNNMaskedPredictor:
                 0.0,
             ).astype(np.float32)
 
-        groups: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]] = {}
+        avail_cols = set(batch.columns)
+        pd0_arr = batch.current("post_dilution") if "post_dilution" in avail_cols else None
+        dsd0_arr = batch.current("days_since_dilution") if "days_since_dilution" in avail_cols else None
+
+        groups: dict[int, list[tuple[Any, ...]]] = {}
         for i in range(batch.n_origins):
             extracted = extract_causal_well_prefix(
                 batch, i, self.targets, self.vary_env, self.env_mean, self.env_std
@@ -1758,7 +1896,12 @@ class MiRNNMaskedPredictor:
             if extracted is None:
                 continue
             y_pref, obs_pref, inoc_w, active, env_w, rich_w, d_cur = extracted
-            groups.setdefault(d_cur, []).append((i, y_pref, obs_pref, inoc_w, active, env_w, rich_w))
+            past_dil, post_d_cur, dsd_cur = _extract_causal_well_past_dilution(
+                batch, i, d_cur, pd0=pd0_arr, dsd0=dsd0_arr
+            )
+            groups.setdefault(d_cur, []).append(
+                (i, y_pref, obs_pref, inoc_w, active, env_w, rich_w, past_dil, post_d_cur, dsd_cur)
+            )
 
         with torch.no_grad():
             for d_cur, items in groups.items():
@@ -1769,6 +1912,9 @@ class MiRNNMaskedPredictor:
                 act_t = torch.tensor(np.stack([it[4] for it in items]), dtype=torch.float32, device=dev)
                 env_t = torch.tensor(np.stack([it[5] for it in items]), dtype=torch.float32, device=dev)
                 rich_t = torch.tensor([[it[6]] for it in items], dtype=torch.float32, device=dev)
+                past_dil_t = torch.tensor(np.stack([it[7] for it in items]), dtype=torch.float32, device=dev)
+                init_post_dil_t = torch.tensor([[it[8]] for it in items], dtype=torch.float32, device=dev)
+                init_dsd_t = torch.tensor([[it[9]] for it in items], dtype=torch.float32, device=dev)
 
                 dil_ov_t: Any = None
                 if fut_dil_all is not None:
@@ -1795,14 +1941,37 @@ class MiRNNMaskedPredictor:
                     h = net.initial_hidden(inoc_t, act_t, env_t, rich_t)
                     y_hat_prev = y_t[:, 0, :] * act_t
                     dt_since = torch.zeros((n_g, 1), dtype=torch.float32, device=dev)
+                    post_d_pref = (past_dil_t[:, 0:1] > 0.5).to(y_t.dtype)
+                    dsd_pref = post_d_pref.clone()
 
                     for d_idx in range(d_cur - 1):
                         m_c = obs_t[:, d_idx : d_idx + 1]
                         y_in = torch.where(m_c > 0.5, y_t[:, d_idx, :], y_hat_prev) * act_t
                         dt_in = dt_since
+                        dil_step = past_dil_t[:, d_idx + 1 : d_idx + 2]
                         h, y_hat_prev = net.forward_step(
-                            h, y_in, m_c, dt_in, inoc_t, act_t, env_t, rich_t, d_idx + 1
+                            h,
+                            y_in,
+                            m_c,
+                            dt_in,
+                            inoc_t,
+                            act_t,
+                            env_t,
+                            rich_t,
+                            d_idx + 1,
+                            dil_override=dil_step,
+                            post_dil_override=post_d_pref,
+                            dsd_override=dsd_pref,
                         )
+                        is_dil_pref = dil_step > 0.5
+                        post_d_next = torch.where(is_dil_pref, torch.ones_like(post_d_pref), post_d_pref)
+                        dsd_next = torch.where(
+                            is_dil_pref,
+                            torch.ones_like(dsd_pref),
+                            torch.where(post_d_pref > 0.5, dsd_pref + 1.0, torch.zeros_like(dsd_pref)),
+                        )
+                        post_d_pref = post_d_next
+                        dsd_pref = dsd_next
                         dt_since = torch.where(m_c > 0.5, torch.ones_like(dt_since), dt_since + 1.0)
 
                     m_now = obs_t[:, d_cur - 1 : d_cur]
@@ -1820,6 +1989,8 @@ class MiRNNMaskedPredictor:
                         max_h,
                         dil_overrides=dil_ov_t,
                         env_steps=env_step_t,
+                        init_post_dil=init_post_dil_t,
+                        init_dsd=init_dsd_t,
                     )
                     for step, y_pred in enumerate(roll_out, start=1):
                         if step in h_to_idx:
@@ -1913,9 +2084,15 @@ def _build_nsm_ude_module(n_sp: int, n_env: int, n_med: int = 3, y_scale: float 
             env: torch.Tensor,
             day_t: torch.Tensor,
             rich: torch.Tensor,
+            *,
+            post_dil_t: torch.Tensor | None = None,
+            dsd_t: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            post_d = (day_t >= 6.5).to(y_now.dtype)
-            day_in_phase = torch.where(day_t >= 6.5, day_t - 6.0, day_t) / 6.0
+            post_d = (post_dil_t > 0.5).to(y_now.dtype) if post_dil_t is not None else (day_t >= 6.5).to(y_now.dtype)
+            if dsd_t is not None:
+                day_in_phase = torch.where(post_d > 0.5, torch.clamp(dsd_t.to(y_now.dtype), min=0.0), day_t) / 6.0
+            else:
+                day_in_phase = torch.where(post_d > 0.5, torch.clamp(day_t - 6.0, min=0.0), day_t) / 6.0
             inp = torch.cat(
                 [
                     y_now / self.y_scale,
@@ -1939,9 +2116,13 @@ def _build_nsm_ude_module(n_sp: int, n_env: int, n_med: int = 3, y_scale: float 
             env: torch.Tensor,
             t_day_t: torch.Tensor,
             post_dil_t: torch.Tensor,
+            dsd_t: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             bsz = y.shape[0]
-            day_in_phase = torch.where(post_dil_t > 0.5, torch.clamp(t_day_t - 6.0, min=0.0), t_day_t) / 6.0
+            if dsd_t is not None:
+                day_in_phase = torch.where(post_dil_t > 0.5, torch.clamp(dsd_t, min=0.0), t_day_t) / 6.0
+            else:
+                day_in_phase = torch.where(post_dil_t > 0.5, torch.clamp(t_day_t - 6.0, min=0.0), t_day_t) / 6.0
             t_feats = torch.cat([day_in_phase, post_dil_t], dim=-1)
 
             env_in = env if env.shape[1] > 0 else torch.zeros((bsz, 1), dtype=y.dtype, device=y.device)
@@ -1997,34 +2178,62 @@ def _build_nsm_ude_module(n_sp: int, n_env: int, n_med: int = 3, y_scale: float 
             *,
             dil_override: torch.Tensor | None = None,
             post_dil_override: torch.Tensor | None = None,
+            dsd_start_override: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            if dil_override is not None:
-                is_dil = dil_override > 0.5
-            else:
-                is_dil = torch.abs(from_day_t - 6.0) < 0.25
+            is_dil = (dil_override > 0.5) if dil_override is not None else (torch.abs(from_day_t - 6.0) < 0.25)
             y_j, m_j = self.apply_dilution_jump(y, m, active, env, rich)
             y = torch.where(is_dil, y_j, y)
             m = torch.where(is_dil, m_j, m)
 
             # Clean [from_day_t, from_day_t + 1.0] RK4 integration (NO +0.5 time-overlap shift!)
-            # Post-transfer regrowth on [6.0+, 7.0] uses post_dil_t = 1.0 matching Days 7..12.
+            # Post-transfer regrowth on [t_dil+, t_dil + 1.0] uses post_dil_t = 1.0 with dsd sweeping 0.0 -> 1.0.
             if post_dil_override is not None:
-                post_dil_t = post_dil_override.to(from_day_t.dtype)
+                post_dil_t = torch.where(
+                    is_dil,
+                    torch.ones_like(from_day_t),
+                    (post_dil_override > 0.5).to(from_day_t.dtype),
+                )
             else:
-                post_dil_t = (from_day_t >= 5.75).to(from_day_t.dtype)
+                post_dil_t = torch.where(
+                    is_dil,
+                    torch.ones_like(from_day_t),
+                    (from_day_t >= 5.75).to(from_day_t.dtype),
+                )
+            if dsd_start_override is not None:
+                dsd_base = torch.where(
+                    is_dil,
+                    torch.zeros_like(from_day_t),
+                    torch.where(
+                        post_dil_t > 0.5,
+                        torch.clamp(dsd_start_override.to(from_day_t.dtype), min=0.0),
+                        torch.zeros_like(from_day_t),
+                    ),
+                )
+            else:
+                dsd_base = torch.where(
+                    is_dil,
+                    torch.zeros_like(from_day_t),
+                    torch.where(
+                        post_dil_t > 0.5,
+                        torch.clamp(from_day_t - 6.0, min=0.0),
+                        torch.zeros_like(from_day_t),
+                    ),
+                )
             dt = 1.0 / float(substeps)
             for s in range(substeps):
-                ts = from_day_t + (s * dt)
-                k1_y, k1_m = self.ode_rhs(y, m, active, env, ts, post_dil_t)
+                offset = s * dt
+                ts = from_day_t + offset
+                ds = dsd_base + offset
+                k1_y, k1_m = self.ode_rhs(y, m, active, env, ts, post_dil_t, dsd_t=ds)
                 y2 = torch.clamp(y + 0.5 * dt * k1_y, TARGET_BOUNDS[0], TARGET_BOUNDS[1]) * active
                 m2 = torch.clamp(m + 0.5 * dt * k1_m, 0.0, 10.0)
-                k2_y, k2_m = self.ode_rhs(y2, m2, active, env, ts + 0.5 * dt, post_dil_t)
+                k2_y, k2_m = self.ode_rhs(y2, m2, active, env, ts + 0.5 * dt, post_dil_t, dsd_t=ds + 0.5 * dt)
                 y3 = torch.clamp(y + 0.5 * dt * k2_y, TARGET_BOUNDS[0], TARGET_BOUNDS[1]) * active
                 m3 = torch.clamp(m + 0.5 * dt * k2_m, 0.0, 10.0)
-                k3_y, k3_m = self.ode_rhs(y3, m3, active, env, ts + 0.5 * dt, post_dil_t)
+                k3_y, k3_m = self.ode_rhs(y3, m3, active, env, ts + 0.5 * dt, post_dil_t, dsd_t=ds + 0.5 * dt)
                 y4 = torch.clamp(y + dt * k3_y, TARGET_BOUNDS[0], TARGET_BOUNDS[1]) * active
                 m4 = torch.clamp(m + dt * k3_m, 0.0, 10.0)
-                k4_y, k4_m = self.ode_rhs(y4, m4, active, env, ts + dt, post_dil_t)
+                k4_y, k4_m = self.ode_rhs(y4, m4, active, env, ts + dt, post_dil_t, dsd_t=ds + dt)
                 y = (
                     torch.clamp(
                         y + (dt / 6.0) * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y),
@@ -2047,7 +2256,12 @@ def _build_nsm_ude_module(n_sp: int, n_env: int, n_med: int = 3, y_scale: float 
 
 
 def _causal_prefix_summary_np(
-    y_pref: np.ndarray, obs_pref: np.ndarray, active: np.ndarray, d_cur: int
+    y_pref: np.ndarray,
+    obs_pref: np.ndarray,
+    active: np.ndarray,
+    d_cur: int,
+    *,
+    past_dil_pref: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute strictly causal ``(y_now, y_init, dy1, y_phase_cum)`` from ``days 1..d_cur``."""
     y_now = y_pref[d_cur - 1] * active
@@ -2062,8 +2276,12 @@ def _causal_prefix_summary_np(
     else:
         dy1 = np.zeros_like(y_now)
 
-    # Cumulative observed biomass in the current growth phase (1..6 or 7..12) up to d_cur
-    p_start = 6 if d_cur >= 7 else 0
+    # Cumulative observed biomass in the current growth phase up to d_cur
+    if past_dil_pref is not None:
+        dil_days = np.flatnonzero(past_dil_pref[:d_cur] > 0.5)
+        p_start = int(dil_days[-1]) if dil_days.size > 0 else 0
+    else:
+        p_start = 6 if d_cur >= 7 else 0
     phase_obs = obs_pref[p_start:d_cur] > 0.5
     if np.any(phase_obs):
         y_phase_cum = (np.sum(y_pref[p_start:d_cur][phase_obs], axis=0) / 6.0).astype(np.float32) * active
@@ -2274,9 +2492,14 @@ class NSMUDEPulsePredictor:
         max_h = max(self.horizons)
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
 
+        avail_cols = set(batch.columns)
+        pd0_arr = batch.current("post_dilution") if "post_dilution" in avail_cols else None
+        dsd0_arr = batch.current("days_since_dilution") if "days_since_dilution" in avail_cols else None
+
         orig_idxs: list[int] = []
         y0_list, yinit_list, dy1_list, ycum_list = [], [], [], []
         act_list, env_list, rich_list, day0_list = [], [], [], []
+        post0_list, dsd0_list = [], []
         for i in range(batch.n_origins):
             extracted = extract_causal_well_prefix(
                 batch, i, self.targets, self.vary_env, self.env_mean, self.env_std
@@ -2284,7 +2507,12 @@ class NSMUDEPulsePredictor:
             if extracted is None:
                 continue
             y_pref, obs_pref, _inoc_w, active, env_w, rich_w, d_cur = extracted
-            y_now, y_init, dy1, y_cum = _causal_prefix_summary_np(y_pref, obs_pref, active, d_cur)
+            past_dil, post_d_cur, dsd_cur = _extract_causal_well_past_dilution(
+                batch, i, d_cur, pd0=pd0_arr, dsd0=dsd0_arr
+            )
+            y_now, y_init, dy1, y_cum = _causal_prefix_summary_np(
+                y_pref, obs_pref, active, d_cur, past_dil_pref=past_dil
+            )
             orig_idxs.append(i)
             y0_list.append(y_now)
             yinit_list.append(y_init)
@@ -2294,6 +2522,8 @@ class NSMUDEPulsePredictor:
             env_list.append(env_w)
             rich_list.append([rich_w])
             day0_list.append([float(d_cur)])
+            post0_list.append([post_d_cur])
+            dsd0_list.append([dsd_cur])
 
         if not orig_idxs:
             return preds
@@ -2306,6 +2536,8 @@ class NSMUDEPulsePredictor:
         env_t = torch.tensor(np.stack(env_list), dtype=torch.float32, device=dev)
         rich_t = torch.tensor(rich_list, dtype=torch.float32, device=dev)
         day0_t = torch.tensor(day0_list, dtype=torch.float32, device=dev)
+        init_post_t = torch.tensor(post0_list, dtype=torch.float32, device=dev)
+        init_dsd_t = torch.tensor(dsd0_list, dtype=torch.float32, device=dev)
 
         has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
         fut_dil_all = (
@@ -2339,29 +2571,45 @@ class NSMUDEPulsePredictor:
         acc = np.zeros((len(orig_idxs), len(self.targets), len(self.horizons)), dtype=np.float64)
         with torch.no_grad():
             for net in self.models:
-                m_state = net.encode_mediator(y_t, yinit_t, dy_t, ycum_t, env_t, day0_t, rich_t)
+                m_state = net.encode_mediator(
+                    y_t,
+                    yinit_t,
+                    dy_t,
+                    ycum_t,
+                    env_t,
+                    day0_t,
+                    rich_t,
+                    post_dil_t=init_post_t,
+                    dsd_t=init_dsd_t,
+                )
                 y_state = y_t * act_t
-                post_dil_state = (day0_t >= 6.5).to(day0_t.dtype)
+                post_dil_state = init_post_t.clone()
+                dsd_state = init_dsd_t.clone()
                 for step in range(1, max_h + 1):
                     env_s = env_step_tensors[step - 1] if env_step_tensors else env_t
-                    if dil_ov_steps:
-                        dil_s = dil_ov_steps[step - 1]
-                        post_dil_state = torch.maximum(post_dil_state, (dil_s > 0.5).to(day0_t.dtype))
-                        y_state, m_state = net.integrate_one_day(
-                            y_state,
-                            m_state,
-                            act_t,
-                            env_s,
-                            rich_t,
-                            day0_t + float(step - 1),
-                            substeps=2,
-                            dil_override=dil_s,
-                            post_dil_override=post_dil_state,
-                        )
-                    else:
-                        y_state, m_state = net.integrate_one_day(
-                            y_state, m_state, act_t, env_s, rich_t, day0_t + float(step - 1), substeps=2
-                        )
+                    cur_d = day0_t + float(step - 1)
+                    dil_s = dil_ov_steps[step - 1] if dil_ov_steps else None
+                    is_dil_step = (dil_s > 0.5) if dil_s is not None else (torch.abs(cur_d - 6.0) < 0.25)
+                    post_dil_next = torch.where(is_dil_step, torch.ones_like(post_dil_state), post_dil_state)
+                    dsd_start = torch.where(is_dil_step, torch.zeros_like(dsd_state), dsd_state)
+                    y_state, m_state = net.integrate_one_day(
+                        y_state,
+                        m_state,
+                        act_t,
+                        env_s,
+                        rich_t,
+                        cur_d,
+                        substeps=2,
+                        dil_override=dil_s,
+                        post_dil_override=post_dil_next,
+                        dsd_start_override=dsd_start,
+                    )
+                    post_dil_state = post_dil_next
+                    dsd_state = torch.where(
+                        is_dil_step,
+                        torch.ones_like(dsd_state),
+                        torch.where(post_dil_next > 0.5, dsd_state + 1.0, torch.zeros_like(dsd_state)),
+                    )
                     if step in h_to_idx:
                         acc[:, :, h_to_idx[step]] += y_state.cpu().numpy().astype(np.float64)
 
@@ -2459,15 +2707,41 @@ class Chronos2ShortSeqControlPredictor:
 
     def _collect_well_items(
         self, batch: CausalBatch
-    ) -> list[tuple[int, int, np.ndarray, int, dict[str, float], dict[str, np.ndarray], np.ndarray | None]]:
-        """Collect strictly causal well prefixes (+ known-future env & dilution vectors on v2)."""
-        items: list[tuple[int, int, np.ndarray, int, dict[str, float], dict[str, np.ndarray], np.ndarray | None]] = []
+    ) -> list[
+        tuple[
+            int,
+            int,
+            np.ndarray,
+            int,
+            dict[str, float],
+            dict[str, np.ndarray],
+            np.ndarray | None,
+            np.ndarray | None,
+        ]
+    ]:
+        """Collect strictly causal well prefixes (+ known-future env & past/future dilution vectors on v2)."""
+        items: list[
+            tuple[
+                int,
+                int,
+                np.ndarray,
+                int,
+                dict[str, float],
+                dict[str, np.ndarray],
+                np.ndarray | None,
+                np.ndarray | None,
+            ]
+        ] = []
         n_sp = len(self.targets)
         max_h = max(self.horizons)
         inoc_cols = [inoc_col_for(t) for t in self.targets]
+        has_past_dil = "dilution_event" in set(batch.columns)
         cols = list(self.targets) + inoc_cols + ["culture_day"] + list(self.vary_env)
+        if has_past_dil:
+            cols.append("dilution_event")
         cd_pos = 2 * n_sp
         env_start = 2 * n_sp + 1
+        dil_pos = env_start + len(self.vary_env) if has_past_dil else -1
 
         has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
         fut_dil_all = (
@@ -2518,6 +2792,13 @@ class Chronos2ShortSeqControlPredictor:
                     fut_env_map[c] = np.where(np.isfinite(fv), fv, float(val)).astype(np.float32)
                 else:
                     fut_env_map[c] = np.full(max_h, float(val), dtype=np.float32)
+            past_dil_vec: np.ndarray | None = None
+            if has_past_dil:
+                past_dil_vec = np.full(d_cur, np.nan, dtype=np.float32)
+                for row in sub:
+                    d = round(float(row[cd_pos]))
+                    if 1 <= d <= d_cur and np.isfinite(row[dil_pos]):
+                        past_dil_vec[d - 1] = 1.0 if row[dil_pos] > 0.5 else 0.0
             fut_dil_vec = fut_dil_all[i].copy() if fut_dil_all is not None else None
             for s in range(n_sp):
                 inoc_s = sub[-1, n_sp + s]
@@ -2528,7 +2809,7 @@ class Chronos2ShortSeqControlPredictor:
                     d = int(round(float(row[cd_pos])))
                     if 1 <= d <= d_cur and np.isfinite(row[s]):
                         series[d - 1] = float(np.clip(row[s], TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
-                items.append((i, s, series, d_cur, env_map, fut_env_map, fut_dil_vec))
+                items.append((i, s, series, d_cur, env_map, fut_env_map, fut_dil_vec, past_dil_vec))
         return items
 
     @staticmethod
@@ -2539,36 +2820,59 @@ class Chronos2ShortSeqControlPredictor:
         max_h: int,
         fut_env_map: dict[str, np.ndarray] | None = None,
         fut_dil_vec: np.ndarray | None = None,
+        past_dil_vec: np.ndarray | None = None,
     ) -> dict[str, Any]:
         past_days = np.arange(1, d_cur + 1, dtype=np.float32)
         fut_days = np.arange(d_cur + 1, d_cur + max_h + 1, dtype=np.float32)
-        past_dil_ev = (past_days == 7.0).astype(np.float32)
+        if past_dil_vec is not None and past_dil_vec.size >= d_cur:
+            pv = np.asarray(past_dil_vec[:d_cur], dtype=np.float32)
+            past_dil_ev = np.where(
+                np.isfinite(pv),
+                (pv > 0.5).astype(np.float32),
+                (past_days == 7.0).astype(np.float32),
+            ).astype(np.float32)
+        else:
+            past_dil_ev = (past_days == 7.0).astype(np.float32)
         if fut_dil_vec is not None and fut_dil_vec.size >= max_h:
+            fv = np.asarray(fut_dil_vec[:max_h], dtype=np.float32)
             fut_dil_ev = np.where(
-                np.isfinite(fut_dil_vec[:max_h]),
-                (fut_dil_vec[:max_h] > 0.5).astype(np.float32),
+                np.isfinite(fv),
+                (fv > 0.5).astype(np.float32),
                 (fut_days == 7.0).astype(np.float32),
             ).astype(np.float32)
         else:
             fut_dil_ev = (fut_days == 7.0).astype(np.float32)
 
-        past_post = (past_days >= 7.0).astype(np.float32)
-        fut_post = np.maximum(
-            float(past_post[-1]) if past_post.size else 0.0,
-            np.maximum.accumulate(fut_dil_ev),
-        ).astype(np.float32)
+        all_dil_ev = np.concatenate([past_dil_ev, fut_dil_ev])
+        all_post = np.zeros(d_cur + max_h, dtype=np.float32)
+        all_dsd = np.zeros(d_cur + max_h, dtype=np.float32)
+        in_post = False
+        dsd_val = 0.0
+        for idx_t in range(d_cur + max_h):
+            if all_dil_ev[idx_t] > 0.5:
+                in_post = True
+                dsd_val = 1.0
+            elif in_post:
+                dsd_val += 1.0
+            all_post[idx_t] = 1.0 if in_post else 0.0
+            all_dsd[idx_t] = dsd_val
+
+        past_post = all_post[:d_cur]
+        fut_post = all_post[d_cur:]
+        past_dsd = all_dsd[:d_cur]
+        fut_dsd = all_dsd[d_cur:]
 
         past_cov: dict[str, np.ndarray] = {
             "culture_day": past_days,
             "dilution_event": past_dil_ev,
             "post_dilution": past_post,
-            "days_since_dilution": np.maximum(0.0, past_days - 6.0).astype(np.float32),
+            "days_since_dilution": past_dsd,
         }
         fut_cov: dict[str, np.ndarray] = {
             "culture_day": fut_days,
             "dilution_event": fut_dil_ev,
             "post_dilution": fut_post,
-            "days_since_dilution": np.maximum(0.0, fut_days - 6.0).astype(np.float32),
+            "days_since_dilution": fut_dsd,
         }
         for col, val in env_map.items():
             past_cov[col] = np.full(d_cur, float(val), dtype=np.float32)
@@ -2647,7 +2951,7 @@ class Chronos2ShortSeqControlPredictor:
     def _predict_with_guard_and_backoff(
         self,
         pipe: Any,
-        items: list[tuple[int, int, np.ndarray, int, dict[str, float]]],
+        items: Sequence[tuple[Any, ...]],
         model_inputs: list[Any],
         max_h: int,
         extra_kwargs: dict[str, Any],
@@ -2697,8 +3001,16 @@ class Chronos2ShortSeqControlPredictor:
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
 
         dict_inputs = [
-            self._build_dict_input(series, d_cur, env_map, max_h, fut_env_map=fut_env_map, fut_dil_vec=fut_dil_vec)
-            for (_orig_i, _sp_i, series, d_cur, env_map, fut_env_map, fut_dil_vec) in items
+            self._build_dict_input(
+                series,
+                d_cur,
+                env_map,
+                max_h,
+                fut_env_map=fut_env_map,
+                fut_dil_vec=fut_dil_vec,
+                past_dil_vec=past_dil_vec,
+            )
+            for (_orig_i, _sp_i, series, d_cur, env_map, fut_env_map, fut_dil_vec, past_dil_vec) in items
         ]
         try:
             mapped = self._predict_with_guard_and_backoff(pipe, items, dict_inputs, max_h, extra_kwargs)

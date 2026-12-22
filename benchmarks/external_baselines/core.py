@@ -16,6 +16,7 @@ Strict invariants enforced by this module:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import gc
 import hashlib
@@ -33,7 +34,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,12 +49,17 @@ from ecogym.episodes.judge import (
     Stream,
     episode_of,
     predictor_spec,
-    score as ecogym_score,
     stage_stream,
-    timestamps as ecogym_timestamps,
     visible_columns,
 )
+from ecogym.episodes.judge import (
+    score as ecogym_score,
+)
+from ecogym.episodes.judge import (
+    timestamps as ecogym_timestamps,
+)
 from ecogym.evaluation.harness import Bench, Evaluation, StageData
+from ecogym.evaluation.probes import probe_history_overrides, probe_stage_values
 from ecogym.evaluation.suite import (
     extract_diagnostic_violation_rate,
     signed_rank_critical,
@@ -498,7 +504,13 @@ def clear_accelerator_cache() -> None:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        elif (
+            hasattr(torch, "backends")
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+            and hasattr(torch, "mps")
+            and hasattr(torch.mps, "empty_cache")
+        ):
             torch.mps.empty_cache()
     except Exception:
         pass
@@ -931,6 +943,13 @@ def task_episode(task_ref: str) -> str:
     return spec.episodes[0]
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def resolve_data_root(data_root: str | Path | None = None) -> Path:
     """Resolve ``ECOGYM_DATA_ROOT`` with safe local & Colab fallbacks."""
     if data_root is not None and str(data_root).strip():
@@ -946,10 +965,12 @@ def resolve_data_root(data_root: str | Path | None = None) -> Path:
         Path("/content/drive/MyDrive/ecogym_data"),
     )
     for path in candidates:
-        if (path / "greenhouse" / "agc_cucumber_2018").is_dir() or (path / "greenhouse" / "agc_tomato_2019").is_dir():
+        if _safe_is_dir(path / "greenhouse" / "agc_cucumber_2018") or _safe_is_dir(
+            path / "greenhouse" / "agc_tomato_2019"
+        ):
             return path
     for path in candidates:
-        if path.is_dir():
+        if _safe_is_dir(path):
             return path
     return Path.home() / ".ecogym" / "data"
 
@@ -960,10 +981,10 @@ def open_bench(task_ref: str, *, data_root: str | Path | None = None) -> Bench:
     spec = task_spec(task_ref)
     dspec = dataset_spec(spec.dataset)
     resolved = resolve_data_root(data_root)
-    if (resolved / dspec.path).is_dir():
+    if _safe_is_dir(resolved / dspec.path):
         return Bench.open(spec, root=resolved)
     # Note: ecogym.data.catalog.dataset_dir only checks bundled_dir when root is None.
-    if dspec.bundled_dir is not None and dspec.bundled_dir.is_dir():
+    if dspec.bundled_dir is not None and _safe_is_dir(dspec.bundled_dir):
         return Bench.open(spec, root=None)
     return Bench.open(spec, root=resolved)
 
@@ -1370,6 +1391,11 @@ class CausalBatch:
             self.future_fingerprint: str = hashlib.sha256(fp_arr.tobytes()).hexdigest()[:16]
         else:
             self.future_fingerprint = "none"
+        if all_values.size:
+            hist_arr = np.where(np.isfinite(all_values), all_values, -9.87654321e15)
+            self.history_fingerprint: str = hashlib.sha256(hist_arr.tobytes()).hexdigest()[:16]
+        else:
+            self.history_fingerprint = "none"
 
         fit_steps_arr.setflags(write=False)
         fit_values_arr.setflags(write=False)
@@ -1380,9 +1406,66 @@ class CausalBatch:
         fit_unix.setflags(write=False)
         self.fit_unix_steps: np.ndarray = fit_unix
         self._fill_cache: dict[tuple[str, int], np.ndarray] = {}
-        self._ewma_cache: dict[tuple[str, float, tuple[int, ...], float], tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]] = {}
+        self._ewma_full_cache: dict[
+            tuple[str, float, tuple[int, ...], float], tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]
+        ] = {}
+        self._ewma_cache: dict[
+            tuple[str, float, tuple[int, ...], float], tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]
+        ] = {}
         self._zeros_episode: np.ndarray = np.zeros(all_steps.size, dtype=np.int32)
         self._zeros_episode.setflags(write=False)
+
+    def select_origins(self, indices: Sequence[int] | np.ndarray) -> CausalBatch:
+        """Return a lightweight strictly causal view over a subset of origins sharing read-only history."""
+        idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
+        if idx_arr.size and (int(idx_arr.min()) < 0 or int(idx_arr.max()) >= self.n_origins):
+            raise IndexError(f"select_origins indices out of range [0, {self.n_origins})")
+        child = object.__new__(CausalBatch)
+        child.spec = self.spec
+        child.regime = self.regime
+        child.task_ref = self.task_ref
+        child.dataset = self.dataset
+        child.episode = self.episode
+        child.step = self.step
+        child.columns = self.columns
+        child._col_index = self._col_index
+        child.targets = self.targets
+        child.horizons = self.horizons
+        child.max_horizon = self.max_horizon
+        child.future_columns = self.future_columns
+        child._fut_col_index = self._fut_col_index
+        child.future_pairings = self.future_pairings
+        child._fit_len = self._fit_len
+        child._all_steps = self._all_steps
+        child._all_values = self._all_values
+        child._origin_pos = self._origin_pos[idx_arr].copy()
+        child._origin_pos.setflags(write=False)
+        child.origin_steps = self.origin_steps[idx_arr].copy()
+        child.origin_steps.setflags(write=False)
+        child.origin_times = self.origin_times[idx_arr]
+        child.origin_unix_steps = self.origin_unix_steps[idx_arr].copy()
+        child.origin_unix_steps.setflags(write=False)
+        child._fit_future = self._fit_future
+        if self._origin_future is not None:
+            of = self._origin_future[idx_arr].copy()
+            of.setflags(write=False)
+            child._origin_future = of
+            fp_arr = np.where(np.isfinite(of), of, -9.87654321e15)
+            child.future_fingerprint = hashlib.sha256(fp_arr.tobytes()).hexdigest()[:16]
+        else:
+            child._origin_future = None
+            child.future_fingerprint = "none"
+        child.has_known_future = bool(child.future_columns and child._origin_future is not None)
+        child.history_fingerprint = self.history_fingerprint
+        child._fit_values = self._fit_values
+        child.fit_steps = self.fit_steps
+        child.fit_times = self.fit_times
+        child.fit_unix_steps = self.fit_unix_steps
+        child._fill_cache = self._fill_cache
+        child._ewma_full_cache = self._ewma_full_cache
+        child._ewma_cache = {}
+        child._zeros_episode = self._zeros_episode
+        return child
 
     @property
     def n_origins(self) -> int:
@@ -1522,11 +1605,20 @@ class CausalBatch:
         key = (column, round(float(alpha), 8), h_tuple, round(float(fallback_median), 8))
         cached = self._ewma_cache.get(key)
         if cached is None:
-            unix_all = steps_to_unix_steps(self._all_steps, self.step)
-            vals = self._all_values[:, self._col_index[column]]
-            anc_all, anom_all, da_all = compute_causal_ewma_diurnal(
-                unix_all, vals, h_tuple, alpha=alpha, fallback_median=fallback_median
-            )
+            full_cached = self._ewma_full_cache.get(key)
+            if full_cached is None:
+                unix_all = steps_to_unix_steps(self._all_steps, self.step)
+                vals = self._all_values[:, self._col_index[column]]
+                anc_all, anom_all, da_all = compute_causal_ewma_diurnal(
+                    unix_all, vals, h_tuple, alpha=alpha, fallback_median=fallback_median
+                )
+                for h in h_tuple:
+                    anc_all[h].setflags(write=False)
+                anom_all.setflags(write=False)
+                da_all.setflags(write=False)
+                full_cached = (anc_all, anom_all, da_all)
+                self._ewma_full_cache[key] = full_cached
+            anc_all, anom_all, da_all = full_cached
             pos = self._origin_pos
             sliced = (
                 {h: anc_all[h][pos].copy() for h in h_tuple},
@@ -1939,6 +2031,8 @@ def _slice_stream_and_stage(stream: Stream, data: StageData, max_origins: int | 
     ask_sub = stream.ask[:k].copy()
     last_pos = int(ask_sub[-1]) + 1 if ask_sub.size else 0
     raw_sf = getattr(stream, "stage_future", None)
+    raw_fseg = getattr(stream, "fit_segment_id", None)
+    raw_sseg = getattr(stream, "stage_segment_id", None)
     sliced_stream = Stream(
         stage=stream.stage,
         columns=stream.columns,
@@ -1950,6 +2044,8 @@ def _slice_stream_and_stage(stream: Stream, data: StageData, max_origins: int | 
         future_columns=tuple(getattr(stream, "future_columns", ()) or ()),
         fit_future=getattr(stream, "fit_future", None),
         stage_future=raw_sf[:last_pos].copy() if raw_sf is not None else None,
+        fit_segment_id=raw_fseg,
+        stage_segment_id=raw_sseg[:last_pos].copy() if raw_sseg is not None else None,
     )
     return sliced_stream, sliced_data
 
@@ -1961,6 +2057,586 @@ def _should_run_v2_audits(bench: Bench, explicit: bool | None) -> bool:
     return bool(t.known_future_roles or t.strata_column or t.probes or t.diagnostics)
 
 
+@dataclass(slots=True)
+class _PreparedProbeScenario:
+    ask: np.ndarray
+    origin_times: np.ndarray
+    has_future_override: bool
+    has_history_perturbation: bool
+    pert_future: np.ndarray | None
+    pert_stage_values: np.ndarray | None
+    pert_fit_values: np.ndarray | None
+    pert_stage_future: np.ndarray | None
+    stream: Stream
+    batch: CausalBatch
+
+
+class _CapturedProbeOrigins(Exception):
+    def __init__(self, origins_list: list[Any]) -> None:
+        self.origins_list = origins_list
+
+
+def _plan_probe_origins(
+    bench: Bench,
+    stage: str,
+    *,
+    equal_history: bool,
+    sample_size: int,
+) -> list[Any]:
+    """Deterministically capture the exact ``eval_origins`` list requested by ``run_counterfactual_probe``."""
+    if not getattr(bench.task, "probes", None):
+        return []
+
+    class _Planner:
+        def predict_many(self, origins_list: Sequence[Any], _ctx: Any) -> list[dict[str, np.ndarray]]:
+            raise _CapturedProbeOrigins(list(origins_list))
+
+    try:
+        bench.run_counterfactual_probe(
+            _Planner(),
+            stage,
+            equal_history=equal_history,
+            sample_size=sample_size,
+        )
+    except _CapturedProbeOrigins as captured:
+        return captured.origins_list
+    return []
+
+
+def _prepare_probe_scenario(
+    probe_origins: Any,
+    bench: Bench,
+    stream: Stream,
+    data: StageData,
+    spec: dict[str, Any],
+    regime: str,
+    *,
+    shared_unperturbed_caches: tuple[dict[Any, Any], dict[Any, Any]] | None = None,
+) -> _PreparedProbeScenario:
+    """Build a non-mutating probe ``Stream`` + ``CausalBatch`` propagating both history and future perturbations."""
+    n_p = int(probe_origins.size)
+    horizons = tuple(bench.task.horizons)
+    max_h = max(horizons)
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    base_sf = getattr(stream, "stage_future", None)
+    orig_times = np.asarray(probe_origins.time, dtype=np.int64).copy()
+
+    if n_p == 0:
+        ask_sub = np.empty(0, dtype=np.int64)
+        pert_future = np.empty((0, max_h, len(fcols)), dtype=np.float64) if fcols else None
+        pert_stage_values = None
+        pert_fit_values = None
+        pert_stage_future = None
+        has_history_perturbation = False
+        has_future_override = False
+    else:
+        ask_sub = np.searchsorted(stream.time, orig_times).astype(np.int64)
+        if int(ask_sub.max()) >= stream.time.size or np.any(stream.time[ask_sub] != orig_times):
+            raise ValueError(f"{bench.task.id}: probe origins not aligned with stage stream timestamps")
+
+        pert_future = None
+        if fcols:
+            pert_future = np.full((n_p, max_h, len(fcols)), np.nan, dtype=np.float64)
+            for ci, fcol in enumerate(fcols):
+                for h in range(1, max_h + 1):
+                    pert_future[:, h - 1, ci] = probe_origins.future_known(fcol, h)
+
+        pert_stage_values = probe_stage_values(
+            probe_origins,
+            stream.time,
+            stream.columns,
+            base_values=stream.values,
+        )
+        pert_fit_values = (
+            probe_stage_values(
+                probe_origins,
+                stream.fit_time,
+                stream.columns,
+                base_values=stream.fit_values,
+            )
+            if stream.fit_time.size > 0
+            else None
+        )
+        if pert_stage_values is not None:
+            pert_stage_values.setflags(write=False)
+        if pert_fit_values is not None:
+            pert_fit_values.setflags(write=False)
+        has_history_perturbation = (pert_stage_values is not None) or (pert_fit_values is not None)
+
+        has_future_override = getattr(probe_origins, "_future_override", None) is not None
+        pert_stage_future = None
+        if (
+            base_sf is not None
+            and fcols
+            and pert_future is not None
+            and (has_history_perturbation or has_future_override)
+        ):
+            sf_copy = np.asarray(base_sf, dtype=np.float64).copy()
+            if has_history_perturbation:
+                hist_ov = probe_history_overrides(probe_origins, bench.frame)
+                if hist_ov:
+                    ep_code = int(probe_origins.episode[0])
+                    ep_rows = np.flatnonzero(probe_origins._frame.episode == ep_code)
+                    ep_times = probe_origins._frame.time[ep_rows]
+                    for ci, fcol in enumerate(fcols):
+                        ov_arr = hist_ov.get(fcol)
+                        if ov_arr is None:
+                            continue
+                        ep_vals = ov_arr[ep_rows]
+                        for h in range(1, max_h + 1):
+                            fin_mask = np.isfinite(sf_copy[:, h - 1, ci])
+                            if not np.any(fin_mask):
+                                continue
+                            target_t = stream.time[fin_mask] + h
+                            idx = np.searchsorted(ep_times, target_t)
+                            clipped_idx = np.minimum(idx, max(ep_times.size - 1, 0))
+                            ok = (idx < ep_times.size) & (ep_times[clipped_idx] == target_t)
+                            fin_pos = np.flatnonzero(fin_mask)
+                            if np.any(ok):
+                                sf_copy[fin_pos[ok], h - 1, ci] = ep_vals[clipped_idx[ok]]
+            sf_copy[ask_sub] = pert_future
+            if not np.array_equal(sf_copy, base_sf, equal_nan=True):
+                sf_copy.setflags(write=False)
+                pert_stage_future = sf_copy
+                has_future_override = True
+            else:
+                has_future_override = False
+        elif fcols and pert_future is not None and base_sf is None:
+            has_future_override = getattr(probe_origins, "_future_override", None) is not None
+
+    eff_fit_values = pert_fit_values if pert_fit_values is not None else stream.fit_values
+    eff_stage_values = pert_stage_values if pert_stage_values is not None else stream.values
+    eff_stage_future = pert_stage_future if pert_stage_future is not None else base_sf
+    probe_stream = Stream(
+        stage=stream.stage,
+        columns=stream.columns,
+        fit_time=stream.fit_time,
+        fit_values=eff_fit_values,
+        time=stream.time,
+        values=eff_stage_values,
+        ask=ask_sub,
+        future_columns=fcols,
+        fit_future=getattr(stream, "fit_future", None),
+        stage_future=eff_stage_future,
+        fit_segment_id=getattr(stream, "fit_segment_id", None),
+        stage_segment_id=getattr(stream, "stage_segment_id", None),
+    )
+    probe_batch = CausalBatch(
+        bench,
+        probe_stream,
+        data,
+        spec,
+        regime=regime,
+        origin_future_override=pert_future,
+    )
+    if not has_history_perturbation and shared_unperturbed_caches is not None:
+        probe_batch._fill_cache = shared_unperturbed_caches[0]
+        probe_batch._ewma_full_cache = shared_unperturbed_caches[1]
+
+    return _PreparedProbeScenario(
+        ask=ask_sub,
+        origin_times=orig_times,
+        has_future_override=has_future_override,
+        has_history_perturbation=has_history_perturbation,
+        pert_future=pert_future,
+        pert_stage_values=pert_stage_values,
+        pert_fit_values=pert_fit_values,
+        pert_stage_future=pert_stage_future,
+        stream=probe_stream,
+        batch=probe_batch,
+    )
+
+
+def _pred_3d_to_cell_map(
+    pred_3d: np.ndarray,
+    targets: Sequence[str],
+    horizons: Sequence[int],
+) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for ti, tname in enumerate(targets):
+        for hi, h in enumerate(horizons):
+            out[f"{tname}@{h}"] = pred_3d[ti, hi, :].copy()
+    return out
+
+
+def _clone_predictor_or_none(predictor: Any) -> Any | None:
+    try:
+        return copy.deepcopy(predictor)
+    except Exception:
+        return None
+
+
+def _matches_precomputed_scenarios(
+    origins_list: Sequence[Any],
+    planned_scenarios: Sequence[_PreparedProbeScenario],
+    bench: Bench,
+    stream: Stream,
+) -> bool:
+    if len(origins_list) != len(planned_scenarios):
+        return False
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    max_h = max(int(h) for h in bench.task.horizons)
+    for orig, sc in zip(origins_list, planned_scenarios, strict=True):
+        if int(orig.size) != int(sc.origin_times.size):
+            return False
+        if orig.size == 0:
+            continue
+        if not np.array_equal(np.asarray(orig.time, dtype=np.int64), sc.origin_times):
+            return False
+        pert_stage = probe_stage_values(orig, stream.time, stream.columns, base_values=stream.values)
+        if sc.pert_stage_values is None:
+            if pert_stage is not None:
+                return False
+        elif pert_stage is None or not np.array_equal(pert_stage, sc.pert_stage_values, equal_nan=True):
+            return False
+        if fcols and sc.pert_future is not None:
+            for ci, fcol in enumerate(fcols):
+                for h in range(1, max_h + 1):
+                    if not np.array_equal(orig.future_known(fcol, h), sc.pert_future[:, h - 1, ci], equal_nan=True):
+                        return False
+    return True
+
+
+def _future_df_from_stream(
+    stream: Stream,
+    pos: int,
+    step: str,
+    max_h: int,
+) -> pd.DataFrame | None:
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    stage_future = getattr(stream, "stage_future", None)
+    if not fcols or stage_future is None:
+        return None
+    t_pos = int(stream.time[pos])
+    f_steps = np.arange(t_pos + 1, t_pos + max_h + 1, dtype=np.int64)
+    return _build_dataframe(f_steps, stage_future[pos], fcols, step)
+
+
+def _replay_online_causal_probes(
+    base_snapshot: Any,
+    scenarios: Sequence[_PreparedProbeScenario],
+    bench: Bench,
+    stream: Stream,
+    data: StageData,
+    spec: dict[str, Any],
+    regime: str,
+    *,
+    has_probe_causal: bool,
+    rebuild_fitted: Callable[[], Any] | None = None,
+) -> list[np.ndarray]:
+    """Strictly causal point-in-time probe replay for ``predict_online_causal`` predictors."""
+    targets = tuple(bench.task.target_names)
+    horizons = tuple(bench.task.horizons)
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    base_sf = getattr(stream, "stage_future", None)
+    base_fseg = getattr(stream, "fit_segment_id", None)
+    base_sseg = getattr(stream, "stage_segment_id", None)
+
+    out_preds = [
+        np.full((len(targets), len(horizons), int(sc.ask.size)), np.nan, dtype=np.float64)
+        for sc in scenarios
+    ]
+    pos_to_requests: dict[int, list[tuple[int, int]]] = {}
+    for g_idx, sc in enumerate(scenarios):
+        for local_idx, raw_pos in enumerate(sc.ask):
+            pos_to_requests.setdefault(int(raw_pos), []).append((g_idx, local_idx))
+
+    def _fresh_runner() -> Any:
+        if base_snapshot is not None:
+            cloned = _clone_predictor_or_none(base_snapshot)
+            if cloned is not None:
+                return cloned
+        if rebuild_fitted is not None:
+            return rebuild_fitted()
+        raise RuntimeError("failed to clone fitted R3_online predictor for point-in-time probe replay")
+
+    for pos in sorted(pos_to_requests):
+        requests = pos_to_requests[pos]
+        prefix_len = pos + 1
+        prefix_ask = stream.ask[stream.ask <= pos]
+        if prefix_ask.size == 0 or int(prefix_ask[-1]) != pos:
+            prefix_ask = np.unique(np.append(prefix_ask, pos)).astype(np.int64)
+
+        if has_probe_causal:
+            runner = _fresh_runner()
+            prefix_stream = Stream(
+                stage=stream.stage,
+                columns=stream.columns,
+                fit_time=stream.fit_time,
+                fit_values=stream.fit_values,
+                time=stream.time[:prefix_len],
+                values=stream.values[:prefix_len],
+                ask=prefix_ask,
+                future_columns=fcols,
+                fit_future=getattr(stream, "fit_future", None),
+                stage_future=base_sf[:prefix_len] if base_sf is not None else None,
+                fit_segment_id=base_fseg,
+                stage_segment_id=base_sseg[:prefix_len] if base_sseg is not None else None,
+            )
+            prefix_batch = CausalBatch(bench, prefix_stream, data, spec, regime=regime)
+            runner.predict_online_causal(prefix_batch)
+            for g_idx, local_idx in requests:
+                sub_batch = scenarios[g_idx].batch.select_origins([local_idx])
+                raw_p = runner.predict_probe_causal(sub_batch)
+                pred_3d = _extract_batch_forecast(raw_p, targets, horizons, 1)
+                out_preds[g_idx][:, :, local_idx] = pred_3d[:, :, 0]
+        else:
+            for g_idx, local_idx in requests:
+                sc = scenarios[g_idx]
+                runner = _fresh_runner()
+                pref_vals = sc.stream.values[:prefix_len]
+                pref_fit_vals = sc.stream.fit_values
+                src_sf = sc.stream.stage_future if sc.has_history_perturbation else base_sf
+                pref_sf = src_sf[:prefix_len] if src_sf is not None else None
+                of_override: np.ndarray | None = None
+                if fcols and sc.pert_future is not None:
+                    if pref_sf is not None:
+                        of_override = np.asarray(pref_sf[prefix_ask], dtype=np.float64).copy()
+                    else:
+                        of_override = np.full((prefix_ask.size, max(horizons), len(fcols)), np.nan, dtype=np.float64)
+                    of_override[-1] = sc.pert_future[local_idx]
+                pref_stream = Stream(
+                    stage=stream.stage,
+                    columns=stream.columns,
+                    fit_time=stream.fit_time,
+                    fit_values=pref_fit_vals,
+                    time=stream.time[:prefix_len],
+                    values=pref_vals,
+                    ask=prefix_ask,
+                    future_columns=fcols,
+                    fit_future=getattr(stream, "fit_future", None),
+                    stage_future=pref_sf,
+                    fit_segment_id=base_fseg,
+                    stage_segment_id=base_sseg[:prefix_len] if base_sseg is not None else None,
+                )
+                pref_batch = CausalBatch(
+                    bench,
+                    pref_stream,
+                    data,
+                    spec,
+                    regime=regime,
+                    origin_future_override=of_override,
+                )
+                raw_p = runner.predict_online_causal(pref_batch)
+                pred_3d = _extract_batch_forecast(raw_p, targets, horizons, int(prefix_ask.size))
+                out_preds[g_idx][:, :, local_idx] = pred_3d[:, :, -1]
+    return out_preds
+
+
+def _replay_streaming_probes(
+    base_snapshot: Any,
+    scenarios: Sequence[_PreparedProbeScenario],
+    raw_stream: Stream,
+    step: str,
+    targets: Sequence[str],
+    horizons: Sequence[int],
+    *,
+    use_step: bool,
+    has_probe_causal: bool,
+    rebuild_fitted: Callable[[], Any] | None = None,
+) -> list[np.ndarray]:
+    """Chronological point-in-time replay of ``scenarios`` from a fitted streaming ``R3_online`` predictor."""
+    out_preds = [
+        np.full((len(targets), len(horizons), int(sc.ask.size)), np.nan, dtype=np.float64)
+        for sc in scenarios
+    ]
+    all_max = [int(sc.ask.max()) for sc in scenarios if sc.ask.size > 0]
+    if not all_max:
+        return out_preds
+    max_pos = max(all_max)
+
+    def _fresh_runner() -> Any:
+        if base_snapshot is not None:
+            cloned = _clone_predictor_or_none(base_snapshot)
+            if cloned is not None:
+                return cloned
+        if rebuild_fitted is not None:
+            return rebuild_fitted()
+        raise RuntimeError("failed to clone fitted R3_online streaming predictor for probe replay")
+
+    runner = _fresh_runner()
+    trunc_len = max_pos + 1
+    raw_sf = getattr(raw_stream, "stage_future", None)
+    raw_sseg = getattr(raw_stream, "stage_segment_id", None)
+    replay_stream = Stream(
+        stage=raw_stream.stage,
+        columns=raw_stream.columns,
+        fit_time=raw_stream.fit_time,
+        fit_values=raw_stream.fit_values,
+        time=raw_stream.time[:trunc_len],
+        values=raw_stream.values[:trunc_len],
+        ask=np.empty(0, dtype=np.int64),
+        future_columns=tuple(getattr(raw_stream, "future_columns", ()) or ()),
+        fit_future=getattr(raw_stream, "fit_future", None),
+        stage_future=raw_sf[:trunc_len] if raw_sf is not None else None,
+        fit_segment_id=getattr(raw_stream, "fit_segment_id", None),
+        stage_segment_id=raw_sseg[:trunc_len] if raw_sseg is not None else None,
+    )
+    _, probe_preds = _run_stream_with_probes(
+        runner,
+        replay_stream,
+        raw_stream,
+        step,
+        targets,
+        horizons,
+        use_step=use_step,
+        only_asked=False,
+        scenarios=scenarios,
+        has_probe_causal=has_probe_causal,
+        fitted_snapshot=base_snapshot,
+        rebuild_fitted=rebuild_fitted,
+    )
+    return probe_preds
+
+
+class _ProbeCallable:
+    """Zero-leakage probe adapter supporting both single ``__call__`` and batched ``predict_many``."""
+
+    def __init__(
+        self,
+        predictor: Any,
+        bench: Bench,
+        stream: Stream,
+        data: StageData,
+        spec: dict[str, Any],
+        regime: str,
+        *,
+        fitted_snapshot: Any = None,
+        rebuild_fitted: Callable[[], Any] | None = None,
+        precomputed_scenarios: Sequence[_PreparedProbeScenario] | None = None,
+        precomputed_preds: Sequence[np.ndarray] | None = None,
+    ) -> None:
+        self._predictor = predictor
+        self._bench = bench
+        self._stream = stream
+        self._data = data
+        self._spec = spec
+        self._regime = regime
+        self._fitted_snapshot = fitted_snapshot
+        self._rebuild_fitted = rebuild_fitted
+        self._precomputed_scenarios = precomputed_scenarios
+        self._precomputed_preds = precomputed_preds
+        self._targets = tuple(bench.task.target_names)
+        self._horizons = tuple(bench.task.horizons)
+        self._has_probe_causal = callable(getattr(predictor, "predict_probe_causal", None))
+        self._has_causal = callable(getattr(predictor, "predict_causal", None))
+        self._has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
+        self._has_step = callable(getattr(predictor, "forecast_step", None))
+        self._has_forecast = callable(getattr(predictor, "forecast", None))
+        self._point_in_time_probes = bool(getattr(predictor, "point_in_time_probes", False))
+
+    def predict_many(self, origins_list: Sequence[Any], ctx: Any) -> list[dict[str, np.ndarray]]:
+        if not origins_list:
+            return []
+        if (
+            self._precomputed_scenarios is not None
+            and self._precomputed_preds is not None
+            and _matches_precomputed_scenarios(origins_list, self._precomputed_scenarios, self._bench, self._stream)
+        ):
+            return [
+                (
+                    {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+                    if int(orig.size) == 0
+                    else _pred_3d_to_cell_map(pred_3d, self._targets, self._horizons)
+                )
+                for orig, pred_3d in zip(origins_list, self._precomputed_preds, strict=True)
+            ]
+
+        shared_caches: tuple[dict[Any, Any], dict[Any, Any]] = ({}, {})
+        scenarios = [
+            _prepare_probe_scenario(
+                orig,
+                self._bench,
+                self._stream,
+                self._data,
+                self._spec,
+                self._regime,
+                shared_unperturbed_caches=shared_caches,
+            )
+            for orig in origins_list
+        ]
+
+        if self._regime == "R3_online":
+            if self._has_online_causal:
+                if self._point_in_time_probes and self._has_probe_causal:
+                    results: list[dict[str, np.ndarray]] = []
+                    for orig, sc in zip(origins_list, scenarios, strict=True):
+                        if int(orig.size) == 0:
+                            results.append({cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells})
+                            continue
+                        raw = self._predictor.predict_probe_causal(sc.batch)
+                        pred_3d = _extract_batch_forecast(raw, self._targets, self._horizons, int(orig.size))
+                        results.append(_pred_3d_to_cell_map(pred_3d, self._targets, self._horizons))
+                    return results
+
+                base_snap = self._fitted_snapshot if self._fitted_snapshot is not None else self._predictor
+                preds_list = _replay_online_causal_probes(
+                    base_snap,
+                    scenarios,
+                    self._bench,
+                    self._stream,
+                    self._data,
+                    self._spec,
+                    self._regime,
+                    has_probe_causal=self._has_probe_causal,
+                    rebuild_fitted=self._rebuild_fitted,
+                )
+                return [
+                    (
+                        {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+                        if int(orig.size) == 0
+                        else _pred_3d_to_cell_map(pred_3d, self._targets, self._horizons)
+                    )
+                    for orig, pred_3d in zip(origins_list, preds_list, strict=True)
+                ]
+
+            if self._has_step or self._has_forecast:
+                base_snap = self._fitted_snapshot if self._fitted_snapshot is not None else self._predictor
+                preds_list = _replay_streaming_probes(
+                    base_snap,
+                    scenarios,
+                    self._stream,
+                    self._bench.frame.step,
+                    self._targets,
+                    self._horizons,
+                    use_step=self._has_step,
+                    has_probe_causal=self._has_probe_causal,
+                    rebuild_fitted=self._rebuild_fitted,
+                )
+                return [
+                    (
+                        {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
+                        if int(orig.size) == 0
+                        else _pred_3d_to_cell_map(pred_3d, self._targets, self._horizons)
+                    )
+                    for orig, pred_3d in zip(origins_list, preds_list, strict=True)
+                ]
+
+        results = []
+        for orig, sc in zip(origins_list, scenarios, strict=True):
+            n_p = int(orig.size)
+            if n_p == 0:
+                results.append({cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells})
+                continue
+            if self._has_probe_causal:
+                raw = self._predictor.predict_probe_causal(sc.batch)
+                pred_3d = _extract_batch_forecast(raw, self._targets, self._horizons, n_p)
+                results.append(_pred_3d_to_cell_map(pred_3d, self._targets, self._horizons))
+            elif self._has_causal:
+                raw = self._predictor.predict_causal(sc.batch)
+                pred_3d = _extract_batch_forecast(raw, self._targets, self._horizons, n_p)
+                results.append(_pred_3d_to_cell_map(pred_3d, self._targets, self._horizons))
+            else:
+                from ecogym.evaluation.probes import _predict_streaming_predictor
+
+                target_pred = self._fitted_snapshot if self._fitted_snapshot is not None else self._predictor
+                results.append(_predict_streaming_predictor(target_pred, orig, ctx))
+        return results
+
+    def __call__(self, probe_origins: Any, ctx: Any) -> dict[str, np.ndarray]:
+        return self.predict_many([probe_origins], ctx)[0]
+
+
 def _make_probe_callable(
     predictor: Any,
     bench: Bench,
@@ -1968,78 +2644,25 @@ def _make_probe_callable(
     data: StageData,
     spec: dict[str, Any],
     regime: str,
+    *,
+    fitted_snapshot: Any = None,
+    rebuild_fitted: Callable[[], Any] | None = None,
+    precomputed_scenarios: Sequence[_PreparedProbeScenario] | None = None,
+    precomputed_preds: Sequence[np.ndarray] | None = None,
 ) -> Callable[[Any, Any], dict[str, np.ndarray]]:
     """Build a zero-leakage ``Origins -> {cell.key: ndarray}`` adapter for counterfactual probes."""
-    targets = tuple(bench.task.target_names)
-    horizons = tuple(bench.task.horizons)
-    max_h = max(horizons)
-    fcols = tuple(getattr(stream, "future_columns", ()) or ())
-    has_probe_causal = callable(getattr(predictor, "predict_probe_causal", None))
-    has_causal = callable(getattr(predictor, "predict_causal", None))
-    has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
-
-    def _predict_probe(probe_origins: Any, ctx: Any) -> dict[str, np.ndarray]:
-        n_p = int(probe_origins.size)
-        if n_p == 0:
-            return {cell.key: np.empty(0, dtype=np.float64) for cell in ctx.task.cells}
-
-        # Map probe origin steps into stream.time (strict subset of model_selection stage)
-        ask_sub = np.searchsorted(stream.time, probe_origins.time).astype(np.int64)
-        if ask_sub.max() >= stream.time.size or np.any(stream.time[ask_sub] != probe_origins.time):
-            raise ValueError(f"{bench.task.id}: probe origins not aligned with stage stream timestamps")
-
-        pert_future: np.ndarray | None = None
-        if fcols:
-            pert_future = np.full((n_p, max_h, len(fcols)), np.nan, dtype=np.float64)
-            for ci, fcol in enumerate(fcols):
-                for h in range(1, max_h + 1):
-                    pert_future[:, h - 1, ci] = probe_origins.future_known(fcol, h)
-
-        probe_stream = Stream(
-            stage=stream.stage,
-            columns=stream.columns,
-            fit_time=stream.fit_time,
-            fit_values=stream.fit_values,
-            time=stream.time,
-            values=stream.values,
-            ask=ask_sub,
-            future_columns=fcols,
-            fit_future=getattr(stream, "fit_future", None),
-            stage_future=getattr(stream, "stage_future", None),
-        )
-        probe_batch = CausalBatch(
-            bench,
-            probe_stream,
-            data,
-            spec,
-            regime=regime,
-            origin_future_override=pert_future,
-        )
-
-        if has_probe_causal:
-            raw = predictor.predict_probe_causal(probe_batch)
-            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
-        elif has_causal and regime != "R3_online":
-            raw = predictor.predict_causal(probe_batch)
-            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
-        elif has_online_causal:
-            raw = predictor.predict_online_causal(probe_batch)
-            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
-        elif has_causal:
-            raw = predictor.predict_causal(probe_batch)
-            pred_3d = _extract_batch_forecast(raw, targets, horizons, n_p)
-        else:
-            from ecogym.evaluation.probes import _predict_streaming_predictor
-
-            return _predict_streaming_predictor(predictor, probe_origins, ctx)
-
-        out: dict[str, np.ndarray] = {}
-        for ti, tname in enumerate(targets):
-            for hi, h in enumerate(horizons):
-                out[f"{tname}@{h}"] = pred_3d[ti, hi, :].copy()
-        return out
-
-    return _predict_probe
+    return _ProbeCallable(
+        predictor,
+        bench,
+        stream,
+        data,
+        spec,
+        regime,
+        fitted_snapshot=fitted_snapshot,
+        rebuild_fitted=rebuild_fitted,
+        precomputed_scenarios=precomputed_scenarios,
+        precomputed_preds=precomputed_preds,
+    )
 
 
 def evaluate_builtin(
@@ -2250,8 +2873,60 @@ def evaluate_method(
 
         has_causal_batch = callable(getattr(predictor, "predict_causal", None))
         has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
+        has_probe_causal = callable(getattr(predictor, "predict_probe_causal", None))
         has_step = callable(getattr(predictor, "forecast_step", None))
         has_forecast = callable(getattr(predictor, "forecast", None))
+        point_in_time_probes = bool(getattr(predictor, "point_in_time_probes", False))
+
+        should_audit = _should_run_v2_audits(bench, run_v2_audits)
+        will_run_probes = bool(should_audit and bench.task.probes)
+        eff_probe_sample = min(int(probe_sample_size), int(data.size)) if will_run_probes else 0
+
+        def _rebuild_fitted_predictor() -> Any:
+            set_global_seed(seed)
+            fresh = make_predictor(spec, seed=int(seed)) if accepts_seed else make_predictor(spec)
+            if isinstance(getattr(fresh, "runtime_meta", None), dict) and fresh.runtime_meta is extra_meta:
+                fresh.runtime_meta = {}
+            if fit_future_dict is not None and _accepts_future_arg(fresh.fit, 1):
+                fresh.fit(fit_df.copy(), future={k: v.copy() for k, v in fit_future_dict.items()})
+            else:
+                fresh.fit(fit_df.copy())
+            return fresh
+
+        fitted_snapshot: Any = None
+        planned_scenarios: list[_PreparedProbeScenario] | None = None
+        precomputed_probe_preds: list[np.ndarray] | None = None
+
+        if will_run_probes:
+            if regime == "R3_online" and not has_online_causal and (has_step or has_forecast):
+                planned_origins = _plan_probe_origins(
+                    bench,
+                    stage,
+                    equal_history=(regime != "R1_cal_fit"),
+                    sample_size=eff_probe_sample,
+                )
+                if planned_origins:
+                    shared_caches: tuple[dict[Any, Any], dict[Any, Any]] = ({}, {})
+                    planned_scenarios = [
+                        _prepare_probe_scenario(
+                            orig,
+                            bench,
+                            raw_stream,
+                            raw_data,
+                            spec,
+                            regime,
+                            shared_unperturbed_caches=shared_caches,
+                        )
+                        for orig in planned_origins
+                    ]
+                    if (not has_probe_causal) and has_step and any(
+                        sc.has_history_perturbation for sc in planned_scenarios
+                    ):
+                        fitted_snapshot = _clone_predictor_or_none(predictor)
+            elif (
+                regime == "R3_online" and has_online_causal and not (point_in_time_probes and has_probe_causal)
+            ) or (regime != "R3_online" and not has_causal_batch and not has_probe_causal and has_step):
+                fitted_snapshot = _clone_predictor_or_none(predictor)
 
         if regime == "R3_online":
             if has_online_causal:
@@ -2259,15 +2934,31 @@ def evaluate_method(
                 raw = predictor.predict_online_causal(batch)
                 predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
             elif has_step or has_forecast:
-                predicted = _run_stream(
-                    predictor,
-                    stream,
-                    bench.frame.step,
-                    targets,
-                    horizons,
-                    use_step=has_step,
-                    only_asked=False,
-                )
+                if planned_scenarios:
+                    predicted, precomputed_probe_preds = _run_stream_with_probes(
+                        predictor,
+                        stream,
+                        raw_stream,
+                        bench.frame.step,
+                        targets,
+                        horizons,
+                        use_step=has_step,
+                        only_asked=False,
+                        scenarios=planned_scenarios,
+                        has_probe_causal=has_probe_causal,
+                        fitted_snapshot=fitted_snapshot,
+                        rebuild_fitted=_rebuild_fitted_predictor,
+                    )
+                else:
+                    predicted = _run_stream(
+                        predictor,
+                        stream,
+                        bench.frame.step,
+                        targets,
+                        horizons,
+                        use_step=has_step,
+                        only_asked=False,
+                    )
             else:
                 raise TypeError(
                     f"Method {method!r} in R3_online must implement forecast_step(ts, row), "
@@ -2317,19 +3008,29 @@ def evaluate_method(
         strata_rep: dict[str, Any] | None = None
         diag_rep: dict[str, Any] | None = None
         probe_rep: dict[str, Any] | None = None
-        if _should_run_v2_audits(bench, run_v2_audits):
+        if should_audit:
             if bench.task.strata_column:
                 strata_rep = bench.evaluate_strata(evaluation)
             if bench.task.diagnostics:
                 diag_rep = bench.evaluate_diagnostics(evaluation)
             if bench.task.probes:
-                eff_sample = min(int(probe_sample_size), int(data.size))
-                probe_fn = _make_probe_callable(predictor, bench, raw_stream, raw_data, spec, regime)
+                probe_fn = _make_probe_callable(
+                    predictor,
+                    bench,
+                    raw_stream,
+                    raw_data,
+                    spec,
+                    regime,
+                    fitted_snapshot=fitted_snapshot,
+                    rebuild_fitted=_rebuild_fitted_predictor,
+                    precomputed_scenarios=planned_scenarios,
+                    precomputed_preds=precomputed_probe_preds,
+                )
                 probe_rep = bench.run_counterfactual_probe(
                     probe_fn,
                     stage,
                     equal_history=(regime != "R1_cal_fit"),
-                    sample_size=eff_sample,
+                    sample_size=eff_probe_sample,
                 )
 
         wall_seconds = time.monotonic() - t_start
@@ -2340,10 +3041,8 @@ def evaluate_method(
     finally:
         close_fn = getattr(predictor, "close", None)
         if callable(close_fn):
-            try:
+            with contextlib.suppress(Exception):
                 close_fn()
-            except Exception:
-                pass
 
     return _evaluation_to_task_result(
         bench,
@@ -2357,6 +3056,275 @@ def evaluate_method(
         diagnostics=diag_rep,
         extra=task_extra,
     )
+
+
+def _run_stream_with_probes(
+    predictor: Any,
+    stream: Stream,
+    raw_stream: Stream,
+    step: str,
+    targets: Sequence[str],
+    horizons: Sequence[int],
+    *,
+    use_step: bool,
+    only_asked: bool,
+    scenarios: Sequence[_PreparedProbeScenario],
+    has_probe_causal: bool,
+    fitted_snapshot: Any = None,
+    rebuild_fitted: Callable[[], Any] | None = None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Run strictly causal streaming passive pass while capturing point-in-time counterfactual probes."""
+    n_targets = len(targets)
+    n_horizons = len(horizons)
+    max_h = max(int(h) for h in horizons)
+    predicted = np.full((n_targets, n_horizons, stream.ask.size), np.nan, dtype=np.float64)
+    scenario_preds = [
+        np.full((n_targets, n_horizons, int(sc.ask.size)), np.nan, dtype=np.float64)
+        for sc in scenarios
+    ]
+    asked = {int(pos): idx for idx, pos in enumerate(stream.ask)}
+    columns = list(stream.columns)
+    stream_times = _steps_to_datetime_index(stream.time, step)
+    fcols = tuple(getattr(stream, "future_columns", ()) or ())
+    stage_future = getattr(stream, "stage_future", None)
+    n_stream = int(stream.time.size)
+
+    inline_indices: list[int] = []
+    hist_replay_indices: list[int] = []
+    for g_idx, sc in enumerate(scenarios):
+        if (not has_probe_causal) and use_step and sc.has_history_perturbation:
+            hist_replay_indices.append(g_idx)
+        else:
+            inline_indices.append(g_idx)
+
+    inline_by_pos: dict[int, list[tuple[int, int]]] = {}
+    beyond_stream_by_g: dict[int, list[int]] = {}
+    beyond_by_pos: dict[int, list[tuple[int, int]]] = {}
+    for g_idx in inline_indices:
+        for local_idx, raw_pos in enumerate(scenarios[g_idx].ask):
+            pos = int(raw_pos)
+            if pos < n_stream:
+                inline_by_pos.setdefault(pos, []).append((g_idx, local_idx))
+            else:
+                beyond_stream_by_g.setdefault(g_idx, []).append(local_idx)
+                beyond_by_pos.setdefault(pos, []).append((g_idx, local_idx))
+
+    def _clone_live(obj: Any) -> Any:
+        try:
+            return copy.deepcopy(obj)
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to deepcopy R3_online streaming predictor for point-in-time probe evaluation: {exc}"
+            ) from exc
+
+    def _clone_fitted() -> Any:
+        if fitted_snapshot is not None:
+            cloned = _clone_predictor_or_none(fitted_snapshot)
+            if cloned is not None:
+                return cloned
+        if rebuild_fitted is not None:
+            return rebuild_fitted()
+        raise RuntimeError("failed to clone fitted R3_online streaming predictor for historical probe replay")
+
+    if use_step:
+        takes_future = bool(fcols and stage_future is not None) and _accepts_future_arg(predictor.forecast_step, 2)
+        for pos in range(n_stream):
+            ts = stream_times[pos]
+            row_vals = stream.values[pos]
+            row_map = {col: float(val) for col, val in zip(columns, row_vals, strict=True)}
+            base_fut = _future_df_from_stream(stream, pos, step, max_h) if takes_future else None
+            reqs = inline_by_pos.get(pos)
+
+            if (not has_probe_causal) and reqs:
+                for g_idx, local_idx in reqs:
+                    sc = scenarios[g_idx]
+                    if sc.has_future_override:
+                        probe_runner = _clone_live(predictor)
+                        pert_fut = sc.batch.future_frame(local_idx) if takes_future else None
+                        p_res = (
+                            probe_runner.forecast_step(ts, row_map, future=pert_fut)
+                            if takes_future
+                            else probe_runner.forecast_step(ts, row_map)
+                        )
+                        _extract_step_forecast(p_res, targets, horizons, scenario_preds[g_idx], local_idx)
+
+            if takes_future:
+                result = predictor.forecast_step(ts, row_map, future=base_fut)
+            else:
+                result = predictor.forecast_step(ts, row_map)
+            if pos in asked:
+                _extract_step_forecast(result, targets, horizons, predicted, asked[pos])
+
+            if reqs:
+                if has_probe_causal:
+                    for g_idx, local_idx in reqs:
+                        sub_batch = scenarios[g_idx].batch.select_origins([local_idx])
+                        raw_p = predictor.predict_probe_causal(sub_batch)
+                        pred_3d = _extract_batch_forecast(raw_p, targets, horizons, 1)
+                        scenario_preds[g_idx][:, :, local_idx] = pred_3d[:, :, 0]
+                else:
+                    for g_idx, local_idx in reqs:
+                        if not scenarios[g_idx].has_future_override:
+                            _extract_step_forecast(result, targets, horizons, scenario_preds[g_idx], local_idx)
+
+        if beyond_stream_by_g:
+            if has_probe_causal:
+                for g_idx, rem_locals in beyond_stream_by_g.items():
+                    sub_batch = scenarios[g_idx].batch.select_origins(rem_locals)
+                    raw_p = predictor.predict_probe_causal(sub_batch)
+                    pred_3d = _extract_batch_forecast(raw_p, targets, horizons, len(rem_locals))
+                    for k, loc_i in enumerate(rem_locals):
+                        scenario_preds[g_idx][:, :, loc_i] = pred_3d[:, :, k]
+            else:
+                cont_runner = _clone_live(predictor)
+                raw_times = _steps_to_datetime_index(raw_stream.time, step)
+                max_beyond = max(beyond_by_pos)
+                for pos in range(n_stream, max_beyond + 1):
+                    ts = raw_times[pos]
+                    row_map = {col: float(val) for col, val in zip(columns, raw_stream.values[pos], strict=True)}
+                    base_fut = _future_df_from_stream(raw_stream, pos, step, max_h) if takes_future else None
+                    reqs = beyond_by_pos.get(pos)
+                    if reqs:
+                        for g_idx, local_idx in reqs:
+                            sc = scenarios[g_idx]
+                            if sc.has_future_override:
+                                probe_runner = _clone_live(cont_runner)
+                                pert_fut = sc.batch.future_frame(local_idx) if takes_future else None
+                                p_res = (
+                                    probe_runner.forecast_step(ts, row_map, future=pert_fut)
+                                    if takes_future
+                                    else probe_runner.forecast_step(ts, row_map)
+                                )
+                                _extract_step_forecast(p_res, targets, horizons, scenario_preds[g_idx], local_idx)
+                    res_c = (
+                        cont_runner.forecast_step(ts, row_map, future=base_fut)
+                        if takes_future
+                        else cont_runner.forecast_step(ts, row_map)
+                    )
+                    if reqs:
+                        for g_idx, local_idx in reqs:
+                            if not scenarios[g_idx].has_future_override:
+                                _extract_step_forecast(res_c, targets, horizons, scenario_preds[g_idx], local_idx)
+
+        if hist_replay_indices:
+            raw_times = _steps_to_datetime_index(raw_stream.time, step)
+            for g_idx in hist_replay_indices:
+                sc = scenarios[g_idx]
+                if sc.ask.size == 0:
+                    continue
+                ask_map: dict[int, list[int]] = {}
+                for local_idx, raw_pos in enumerate(sc.ask):
+                    ask_map.setdefault(int(raw_pos), []).append(local_idx)
+                replay_runner = _clone_fitted()
+                max_g = int(sc.ask.max())
+                sc_takes_future = bool(fcols and sc.stream.stage_future is not None) and _accepts_future_arg(
+                    replay_runner.forecast_step, 2
+                )
+                for pos in range(max_g + 1):
+                    ts = raw_times[pos]
+                    row_map = {col: float(val) for col, val in zip(columns, sc.stream.values[pos], strict=True)}
+                    if sc_takes_future:
+                        fut_df = _future_df_from_stream(sc.stream, pos, step, max_h)
+                        res_h = replay_runner.forecast_step(ts, row_map, future=fut_df)
+                    else:
+                        res_h = replay_runner.forecast_step(ts, row_map)
+                    want = ask_map.get(pos)
+                    if want:
+                        for local_idx in want:
+                            _extract_step_forecast(res_h, targets, horizons, scenario_preds[g_idx], local_idx)
+        return predicted, scenario_preds
+
+    # forecast(history_df[, future=...]) streaming path
+    takes_future = bool(fcols and stage_future is not None) and _accepts_future_arg(predictor.forecast, 1)
+    n_fit = int(stream.fit_time.size)
+    all_steps = np.concatenate([stream.fit_time, stream.time]).astype(np.int64)
+    all_values = np.vstack([stream.fit_values, stream.values]).astype(np.float64)
+    all_times = _steps_to_datetime_index(all_steps, step)
+
+    positions = stream.ask.tolist() if only_asked else list(range(n_stream))
+    for pos in positions:
+        pos_i = int(pos)
+        end = n_fit + pos_i + 1
+        hist_df = pd.DataFrame(all_values[:end].copy(), index=all_times[:end], columns=columns)
+        base_fut = _future_df_from_stream(stream, pos_i, step, max_h) if takes_future else None
+        reqs = inline_by_pos.get(pos_i)
+
+        if (not has_probe_causal) and reqs:
+            for g_idx, local_idx in reqs:
+                sc = scenarios[g_idx]
+                if sc.has_future_override or sc.has_history_perturbation:
+                    probe_runner = _clone_live(predictor)
+                    pert_hist = sc.batch.window(local_idx)
+                    pert_fut = sc.batch.future_frame(local_idx) if takes_future else None
+                    p_res = (
+                        probe_runner.forecast(pert_hist, future=pert_fut)
+                        if takes_future
+                        else probe_runner.forecast(pert_hist)
+                    )
+                    _extract_step_forecast(p_res, targets, horizons, scenario_preds[g_idx], local_idx)
+
+        result = predictor.forecast(hist_df, future=base_fut) if takes_future else predictor.forecast(hist_df)
+        if pos_i in asked:
+            _extract_step_forecast(result, targets, horizons, predicted, asked[pos_i])
+
+        if reqs:
+            if has_probe_causal:
+                for g_idx, local_idx in reqs:
+                    sub_batch = scenarios[g_idx].batch.select_origins([local_idx])
+                    raw_p = predictor.predict_probe_causal(sub_batch)
+                    pred_3d = _extract_batch_forecast(raw_p, targets, horizons, 1)
+                    scenario_preds[g_idx][:, :, local_idx] = pred_3d[:, :, 0]
+            else:
+                for g_idx, local_idx in reqs:
+                    sc = scenarios[g_idx]
+                    if not (sc.has_future_override or sc.has_history_perturbation):
+                        _extract_step_forecast(result, targets, horizons, scenario_preds[g_idx], local_idx)
+
+    if beyond_stream_by_g:
+        if has_probe_causal:
+            for g_idx, rem_locals in beyond_stream_by_g.items():
+                sub_batch = scenarios[g_idx].batch.select_origins(rem_locals)
+                raw_p = predictor.predict_probe_causal(sub_batch)
+                pred_3d = _extract_batch_forecast(raw_p, targets, horizons, len(rem_locals))
+                for k, loc_i in enumerate(rem_locals):
+                    scenario_preds[g_idx][:, :, loc_i] = pred_3d[:, :, k]
+        else:
+            cont_runner = _clone_live(predictor)
+            raw_all_steps = np.concatenate([raw_stream.fit_time, raw_stream.time]).astype(np.int64)
+            raw_all_values = np.vstack([raw_stream.fit_values, raw_stream.values]).astype(np.float64)
+            raw_all_times = _steps_to_datetime_index(raw_all_steps, step)
+            raw_n_fit = int(raw_stream.fit_time.size)
+            max_beyond = max(beyond_by_pos)
+            for pos_i in range(n_stream, max_beyond + 1):
+                end = raw_n_fit + pos_i + 1
+                hist_df = pd.DataFrame(raw_all_values[:end].copy(), index=raw_all_times[:end], columns=columns)
+                base_fut = _future_df_from_stream(raw_stream, pos_i, step, max_h) if takes_future else None
+                reqs = beyond_by_pos.get(pos_i)
+                if reqs:
+                    for g_idx, local_idx in reqs:
+                        sc = scenarios[g_idx]
+                        if sc.has_future_override or sc.has_history_perturbation:
+                            probe_runner = _clone_live(cont_runner)
+                            pert_hist = sc.batch.window(local_idx)
+                            pert_fut = sc.batch.future_frame(local_idx) if takes_future else None
+                            p_res = (
+                                probe_runner.forecast(pert_hist, future=pert_fut)
+                                if takes_future
+                                else probe_runner.forecast(pert_hist)
+                            )
+                            _extract_step_forecast(p_res, targets, horizons, scenario_preds[g_idx], local_idx)
+                res_c = (
+                    cont_runner.forecast(hist_df, future=base_fut)
+                    if takes_future
+                    else cont_runner.forecast(hist_df)
+                )
+                if reqs:
+                    for g_idx, local_idx in reqs:
+                        sc = scenarios[g_idx]
+                        if not (sc.has_future_override or sc.has_history_perturbation):
+                            _extract_step_forecast(res_c, targets, horizons, scenario_preds[g_idx], local_idx)
+
+    return predicted, scenario_preds
 
 
 def _run_stream(
@@ -2378,13 +3346,6 @@ def _run_stream(
     stage_future = getattr(stream, "stage_future", None)
     max_h = max(int(h) for h in horizons)
 
-    def _future_df_at(pos: int) -> pd.DataFrame | None:
-        if not fcols or stage_future is None:
-            return None
-        t_pos = int(stream.time[pos])
-        f_steps = np.arange(t_pos + 1, t_pos + max_h + 1, dtype=np.int64)
-        return _build_dataframe(f_steps, stage_future[pos], fcols, step)
-
     if use_step:
         takes_future = bool(fcols and stage_future is not None) and _accepts_future_arg(predictor.forecast_step, 2)
         for pos in range(stream.time.size):
@@ -2392,7 +3353,9 @@ def _run_stream(
             row_vals = stream.values[pos]
             row_map = {col: float(val) for col, val in zip(columns, row_vals, strict=True)}
             if takes_future:
-                result = predictor.forecast_step(ts, row_map, future=_future_df_at(pos))
+                result = predictor.forecast_step(
+                    ts, row_map, future=_future_df_from_stream(stream, pos, step, max_h)
+                )
             else:
                 result = predictor.forecast_step(ts, row_map)
             if pos in asked:
@@ -2412,7 +3375,9 @@ def _run_stream(
         end = n_fit + int(pos) + 1
         hist_df = pd.DataFrame(all_values[:end].copy(), index=all_times[:end], columns=columns)
         if takes_future:
-            result = predictor.forecast(hist_df, future=_future_df_at(int(pos)))
+            result = predictor.forecast(
+                hist_df, future=_future_df_from_stream(stream, int(pos), step, max_h)
+            )
         else:
             result = predictor.forecast(hist_df)
         if int(pos) in asked:
@@ -2464,13 +3429,16 @@ def _aggregate_task_extras(
     if max_diffs:
         merged["batch_independence_max_diff"] = max(max_diffs)
         merged["batch_independence_passed"] = all(
-            bool(e.get("batch_independence_passed", True)) for e in per_task_extras if "batch_independence_max_diff" in e
+            bool(e.get("batch_independence_passed", True))
+            for e in per_task_extras
+            if "batch_independence_max_diff" in e
         )
 
     eff_bs = [
         int(e["effective_batch_size"])
         for e in per_task_extras
-        if isinstance(e.get("effective_batch_size"), (int, float)) and not isinstance(e.get("effective_batch_size"), bool)
+        if isinstance(e.get("effective_batch_size"), (int, float))
+        and not isinstance(e.get("effective_batch_size"), bool)
     ]
     if eff_bs:
         merged["effective_batch_size_min"] = min(eff_bs)
@@ -2680,7 +3648,7 @@ def summarize_dataset_results(
         "track": resolved_track,
         "status": status,
         "error": "; ".join(errors) if errors else None,
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seed": seed,
         "seeds": [int(s) for s in seeds] if seeds else [int(seed)],
         "hardware": hw,
@@ -2762,7 +3730,7 @@ def record_skipped_method(
             "track": resolved_track,
             "status": "skipped",
             "error": str(reason),
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "seed": None,
             "seeds": [],
             "hardware": hw,
@@ -2828,7 +3796,11 @@ def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dic
     items = [per_seed[s] for s in seed_list]
     base = copy.deepcopy(items[0])
     ok_all = all(it.get("status") == "ok" for it in items)
-    scores = [float(it["score"]) for it in items if isinstance(it.get("score"), (int, float)) and math.isfinite(it["score"])]
+    scores = [
+        float(it["score"])
+        for it in items
+        if isinstance(it.get("score"), (int, float)) and math.isfinite(it["score"])
+    ]
     coverages = [float(it.get("coverage") or 0.0) for it in items]
     base["status"] = "ok" if (ok_all and len(scores) == len(items) and min(coverages) >= 1.0 - 1e-12) else (
         "partial" if any(it.get("status") == "ok" for it in items) else "error"
@@ -2879,7 +3851,9 @@ def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dic
             vals = [
                 float(c[num_k])
                 for c in matched
-                if isinstance(c.get(num_k), (int, float)) and not isinstance(c.get(num_k), bool) and math.isfinite(float(c[num_k]))
+                if isinstance(c.get(num_k), (int, float))
+                and not isinstance(c.get(num_k), bool)
+                and math.isfinite(float(c[num_k]))
             ]
             if vals:
                 mcell[num_k] = float(np.mean(vals)) if len(vals) == len(items) else None
@@ -3220,10 +4194,9 @@ def paired_task_comparison(
         from scipy.stats import wilcoxon  # type: ignore[import-not-found]
 
         nz = gains[np.abs(gains) > 1e-12]
-        if nz.size >= 1:
-            wilcoxon_p = float(wilcoxon(nz, alternative="two-sided", method="exact").pvalue)
-        else:
-            wilcoxon_p = 1.0
+        wilcoxon_p = (
+            float(wilcoxon(nz, alternative="two-sided", method="exact").pvalue) if nz.size >= 1 else 1.0
+        )
     except Exception:
         wilcoxon_p = None
 
@@ -3252,10 +4225,10 @@ def paired_task_comparison(
 
 
 __all__ = [
+    "ALLOWED_STAGE",
     "ALL_DATASETS",
     "ALL_DATASETS_V2",
     "ALL_DATASET_TASKS",
-    "ALLOWED_STAGE",
     "BUILTIN_METHODS",
     "BUILTIN_REGIMES",
     "DATASET_TASKS",

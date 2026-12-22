@@ -1454,6 +1454,7 @@ class OnlineEW4dAdaptiveARPredictor:
         self.refit_every = max(1, int(refit_every))
         self.half_life_hours = float(half_life_hours)
         self.buffer_: _OnlineCausalHistoryBuffer | None = None
+        self.target_medians_: dict[str, float] = {}
         self.phis_: dict[tuple[str, int], np.ndarray] = {}
         self._steps_since_refit: int = 0
         self._n_refits: int = 0
@@ -1497,6 +1498,11 @@ class OnlineEW4dAdaptiveARPredictor:
         self.runtime_meta["n_refits"] = self._n_refits
 
     def fit(self, fit_df: pd.DataFrame) -> None:
+        self.target_medians_ = {}
+        for tname in self.targets:
+            y0 = fit_df[tname].to_numpy(dtype=np.float64)
+            fin = y0[np.isfinite(y0)]
+            self.target_medians_[tname] = float(np.median(fin)) if fin.size else 0.0
         self.buffer_ = _OnlineCausalHistoryBuffer(
             fit_df, ewma_targets=self.targets, ewma_horizons=self.horizons, alpha=self.alpha
         )
@@ -1537,7 +1543,8 @@ class OnlineEW4dAdaptiveARPredictor:
     def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
         for tname in self.targets:
-            anc_map, a0, da = batch.causal_ewma_diurnal(tname, self.horizons, alpha=self.alpha, fallback_median=0.0)
+            med = self.target_medians_.get(tname, 0.0)
+            anc_map, a0, da = batch.causal_ewma_diurnal(tname, self.horizons, alpha=self.alpha, fallback_median=med)
             feat = np.column_stack([a0, da])
             preds = np.full((batch.n_origins, len(self.horizons)), np.nan, dtype=np.float64)
             for hi, h in enumerate(self.horizons):

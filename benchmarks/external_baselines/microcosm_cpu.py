@@ -1813,12 +1813,12 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
     def _fit_from_buffer(self) -> None:
         df = self._buffer_dataframe()
         fut = self._buffer_future_dict()
-        self.vary_env = detect_varying_env_cols(df)
+        cand_vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays(
             df,
             self.targets,
             self.horizons,
-            self.vary_env,
+            cand_vary_env,
             native_nan=False,
             include_y_vec=True,
             future=fut,
@@ -1837,6 +1837,7 @@ class ExtraTreesOnlinePredictor(_OnlineWellBufferMixin):
             model.fit(x_tr, y_dir)
             new_models[h] = model
         if new_models:
+            self.vary_env = cand_vary_env
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
@@ -1955,9 +1956,9 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
     def _fit_from_buffer(self, *, calibrate_iters: bool = False) -> None:
         df = self._buffer_dataframe()
         fut = self._buffer_future_dict()
-        self.vary_env = detect_varying_env_cols(df)
+        cand_vary_env = detect_varying_env_cols(df)
         train_tables = build_pooled_train_arrays_with_groups(
-            df, self.targets, self.horizons, self.vary_env, native_nan=True, include_y_vec=True, future=fut
+            df, self.targets, self.horizons, cand_vary_env, native_nan=True, include_y_vec=True, future=fut
         )
         new_models: dict[int, _TargetCenteredRegressor] = {}
         for h in self.horizons:
@@ -1994,6 +1995,7 @@ class CatBoostOnlinePredictor(_OnlineWellBufferMixin):
                 est_full.fit(x_tr, y_dir)
             new_models[h] = est_full
         if new_models:
+            self.vary_env = cand_vary_env
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
@@ -2449,17 +2451,18 @@ class _OneStepEcologicalPulsePredictor:
         dsd: float,
         env_vals: list[float],
     ) -> list[float]:
-        day_in_phase = (cd - 6.0) if post_d > 0.5 else cd
+        dsd_pos = max(0.0, float(dsd))
+        day_in_phase = dsd_pos if post_d > 0.5 else float(cd)
         if self.mode == "glv_abundance":
             # Canonical abundance-space gLV (Stein et al. 2013):
             # d ln(1 + x_i) / dt = r_i + sum_j a_ij (x_j / x_scale_j) + sat(x_i) + c_i^T u
             x_lin = np.maximum(np.expm1(np.clip(y_vec, TARGET_BOUNDS[0], TARGET_BOUNDS[1]) * LN10), 0.0)
             x_scaled = np.clip(x_lin / self.x_scale_, 0.0, 4.0)
             sat_self = float(x_scaled[si] / (1.0 + x_scaled[si]))
-            return x_scaled.tolist() + [sat_self, inoc_s, day_in_phase / 6.0, post_d, dsd / 6.0] + env_vals
+            return [*x_scaled.tolist(), sat_self, inoc_s, day_in_phase / 6.0, post_d, dsd_pos / 6.0, *env_vals]
         # Canonical MAR(1) / discrete-time Gompertz (Ives et al. 2003):
         # y_i(t+1) - y_i(t) = a_i + sum_j b_ij y_j(t) + c_i^T u(t)
-        return y_vec.tolist() + [inoc_s, day_in_phase / 6.0, post_d, dsd / 6.0] + env_vals
+        return [*y_vec.tolist(), inoc_s, day_in_phase / 6.0, post_d, dsd_pos / 6.0, *env_vals]
 
     @staticmethod
     def _dil_features(y_phys: np.ndarray, si: int, inoc_s: float, env_vals: list[float]) -> list[float]:
@@ -2724,9 +2727,13 @@ class PySINDyDiscretePulsePredictor:
         cd: float,
         post_d: float,
         env_vals: list[float],
+        dsd: float | None = None,
     ) -> tuple[list[float], list[float]]:
-        day_in_phase = (cd - 6.0) if post_d > 0.5 else cd
-        return y_vec.tolist(), [inoc_s, day_in_phase / 6.0, post_d] + env_vals
+        if post_d > 0.5:
+            day_in_phase = max(0.0, float(dsd)) if dsd is not None else max(0.0, float(cd) - 6.0)
+        else:
+            day_in_phase = float(cd)
+        return y_vec.tolist(), [inoc_s, day_in_phase / 6.0, post_d, *env_vals]
 
     @staticmethod
     def _dil_features(y_phys: np.ndarray, si: int, inoc_s: float, env_vals: list[float]) -> list[float]:
@@ -2736,7 +2743,7 @@ class PySINDyDiscretePulsePredictor:
         self.vary_env = detect_varying_env_cols(fit_df)
         steps = df_day_steps(fit_df)
         _, row_group = assign_well_and_community_groups(fit_df)
-        pd_arr, _, _, step_dil_next = extract_fit_microcosm_schedule(fit_df, self.horizons, future=future)
+        pd_arr, dsd_arr, _, step_dil_next = extract_fit_microcosm_schedule(fit_df, self.horizons, future=future)
         n = len(fit_df)
 
         y_mat = np.column_stack([fit_df[t].to_numpy(dtype=np.float64) for t in self.targets])
@@ -2784,7 +2791,8 @@ class PySINDyDiscretePulsePredictor:
                     dys.append(float(y_next - y_phys[si]))
                 else:
                     post_d = float(pd_arr[i]) if np.isfinite(pd_arr[i]) else (1.0 if cd >= 7.0 else 0.0)
-                    st_v, ctrl_v = self._state_control(y_vec * act, float(inoc_s), float(cd), post_d, env_vals)
+                    dsd = float(dsd_arr[i]) if np.isfinite(dsd_arr[i]) else max(0.0, cd - 6.0)
+                    st_v, ctrl_v = self._state_control(y_vec * act, float(inoc_s), float(cd), post_d, env_vals, dsd=dsd)
                     xs_state.append(st_v)
                     us_ctrl.append(ctrl_v)
                     ys.append(float(y_next - y_vec[si]))
@@ -2895,7 +2903,7 @@ class PySINDyDiscretePulsePredictor:
         y0_mat = np.column_stack([batch.current(t) for t in self.targets])
         inoc_mat = np.column_stack([batch.current(inoc_col_for(t)) for t in self.targets])
         cd0 = batch.current("culture_day")
-        pd0, _, _ = extract_batch_microcosm_schedule(batch, self.horizons)
+        pd0, dsd0, _ = extract_batch_microcosm_schedule(batch, self.horizons)
         max_h = max(self.horizons)
         h_to_idx = {h: hi for hi, h in enumerate(self.horizons)}
         has_fut_dil = batch.has_known_future and ("dilution_event" in set(batch.future_columns))
@@ -2916,6 +2924,7 @@ class PySINDyDiscretePulsePredictor:
             act = (np.isfinite(inoc_v) & (inoc_v > 0.0)).astype(np.float64)
             y_cur = safe_clip(y0_mat[i]) * act
             post_d_cur = float(pd0[i]) if np.isfinite(pd0[i]) else (1.0 if cd0[i] >= 7.0 else 0.0)
+            dsd_cur = float(dsd0[i]) if np.isfinite(dsd0[i]) else max(0.0, float(cd0[i]) - 6.0)
 
             for step in range(1, max_h + 1):
                 env_vals = env_by_step[step][i].tolist() if self.vary_env else []
@@ -2943,6 +2952,7 @@ class PySINDyDiscretePulsePredictor:
                             dy = float(rg_d.predict(sc_d.transform([feat_d]))[0])
                         y_next[si] = float(np.clip(y_phys[si] + dy, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
                     post_d_cur = 1.0
+                    dsd_cur = 1.0
                 else:
                     for si in range(n_sp):
                         if act[si] < 0.5:
@@ -2952,7 +2962,9 @@ class PySINDyDiscretePulsePredictor:
                             y_next[si] = y_cur[si]
                             continue
                         kind, obj, sc, payload = entry
-                        st_v, ctrl_v = self._state_control(y_cur, float(inoc_v[si]), cd_step, post_d_cur, env_vals)
+                        st_v, ctrl_v = self._state_control(
+                            y_cur, float(inoc_v[si]), cd_step, post_d_cur, env_vals, dsd=dsd_cur
+                        )
                         z_row = sc.transform(np.asarray([st_v + ctrl_v], dtype=np.float64))
                         if kind == "pysindy_sindy":
                             sp_col, y_mean = payload
@@ -2971,6 +2983,8 @@ class PySINDyDiscretePulsePredictor:
                             th = self._poly2(z_row)
                             dy = float(intercept + (th @ coef)[0])
                         y_next[si] = float(np.clip(y_cur[si] + dy, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
+                    if post_d_cur > 0.5:
+                        dsd_cur += 1.0
                 y_cur = y_next
                 if step in h_to_idx:
                     hi = h_to_idx[step]

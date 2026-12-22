@@ -39,9 +39,12 @@ Operational resilience for Google Colab GPUs (T4 / L4 / A100) and Apple MPS:
 from __future__ import annotations
 
 import argparse
+import gc
+import hashlib
 import inspect
 import math
 import sys
+import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -135,14 +138,21 @@ def resolve_torch_device(requested: str = "auto") -> str:
     return "cpu"
 
 
-def _release_model_cache(keep_prefix: str | None = None) -> None:
+def _clear_device_cache(device: str | None = None) -> None:
+    if device == "cpu":
+        gc.collect()
+        return
+    clear_accelerator_cache()
+
+
+def _release_model_cache(keep_prefix: str | None = None, *, device: str | None = None) -> None:
     keys = list(_MODEL_CACHE.keys())
     for k in keys:
         if keep_prefix is None or not k.startswith(keep_prefix):
             _MODEL_CACHE.pop(k, None)
     if keep_prefix is None:
         _CHRONOS_RAW_CACHE.clear()
-    clear_accelerator_cache()
+    _clear_device_cache(device)
 
 
 def _disable_cross_learning_kwargs(pipe: Any, fn: Any) -> dict[str, Any]:
@@ -383,6 +393,77 @@ def _select_top_exog_by_fit_corr(
     return [col for _, col in scores[: int(max_exog)]]
 
 
+def _horizon_baseline_flags(
+    spec: Mapping[str, Any],
+    targets: Sequence[str],
+    horizons: Sequence[int],
+) -> tuple[int, tuple[bool, ...], tuple[bool, ...]]:
+    """Return ``(season_steps, horizon_is_seasonal, step_is_seasonal)`` matching ``_compute_spec_baseline_anchor``."""
+    baselines = spec.get("baselines") or {}
+    season = max(0, int(spec.get("season_steps", 24)))
+    h_list = [int(h) for h in horizons]
+    max_h = max(h_list) if h_list else 0
+
+    def _is_seas_h(h: int) -> bool:
+        if season <= 0 or h > season or not targets:
+            return False
+        n_seas = sum(1 for t in targets if baselines.get(f"{t}@{h}", "persistence") == "seasonal")
+        return n_seas > 0 and n_seas * 2 >= len(targets)
+
+    horizon_is_seasonal = tuple(_is_seas_h(h) for h in h_list)
+    any_seasonal = any(horizon_is_seasonal)
+    h_to_seas = {h: flag for h, flag in zip(h_list, horizon_is_seasonal, strict=True)}
+    step_flags: list[bool] = []
+    for s in range(1, max_h + 1):
+        if s in h_to_seas:
+            step_flags.append(h_to_seas[s])
+        elif any_seasonal and season > 0 and s <= season:
+            step_flags.append(True)
+        else:
+            step_flags.append(False)
+    return season, horizon_is_seasonal, tuple(step_flags)
+
+
+def _compute_anchor_aligned_future_deltas(
+    kf_past: np.ndarray,
+    kf_fut: np.ndarray,
+    *,
+    spec: Mapping[str, Any],
+    targets: Sequence[str],
+    horizons: Sequence[int],
+) -> np.ndarray:
+    """Compute strictly causal anchor-aligned known-future deltas of shape ``(N, max_h, C_f)``.
+
+    For each future step ``s = 1..max_h``:
+    - Seasonal-anchored steps (e.g. ``h=6, 24`` on greenhouse) subtract the same-hour-yesterday
+      causal past reference ``p(t + s - season)`` (lag ``season - s >= 0``), eliminating the
+      diurnal wave error injected by subtracting current ``p(t)``.
+    - Persistence-anchored steps (e.g. ``h=1`` or ``s > season``) subtract current ``p(t)`` (lag 0).
+    """
+    n, max_h, c_f = kf_fut.shape
+    if n == 0 or max_h == 0 or c_f == 0:
+        return np.zeros((n, max_h, c_f), dtype=np.float32)
+    past_lb = int(kf_past.shape[1])
+    if past_lb <= 0:
+        return np.asarray(kf_fut, dtype=np.float32)
+
+    season, _h_seas, step_is_seasonal = _horizon_baseline_flags(spec, targets, horizons)
+    ref = np.empty((n, max_h, c_f), dtype=np.float64)
+    p_now = kf_past[:, -1, :]
+    for j in range(max_h):
+        s = j + 1
+        use_seas = j < len(step_is_seasonal) and step_is_seasonal[j]
+        if use_seas and season > 0 and s <= season:
+            lag_k = season - s  # strictly >= 0 (never future)
+            if lag_k < past_lb:
+                ref[:, j, :] = kf_past[:, past_lb - 1 - lag_k, :]
+            else:
+                ref[:, j, :] = p_now
+        else:
+            ref[:, j, :] = p_now
+    return (np.asarray(kf_fut, dtype=np.float64) - ref).astype(np.float32)
+
+
 def _compute_spec_baseline_anchor(
     src: CausalBatch | _FitCausalSource,
     targets: Sequence[str],
@@ -440,7 +521,7 @@ def _load_chronos_pipeline(model_id: str, device: str, *, force_fp32: bool = Fal
     cache_key = f"chronos::{model_id}::{device}::{prec_tag}"
     if cache_key in _MODEL_CACHE:
         return _MODEL_CACHE[cache_key]
-    _release_model_cache(keep_prefix="chronos::")
+    _release_model_cache(keep_prefix="chronos::", device=device)
     torch = _import_torch()
     from chronos import BaseChronosPipeline  # type: ignore[import-not-found]
 
@@ -556,9 +637,19 @@ class ChronosTSFMPredictor:
         self.known_future_cols_: list[str] = []
         self.fut_stats_: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self.target_medians_: dict[str, float] = {}
+        self._cache_hits: int = 0
+        self._cache_misses: int = 0
+        self._primary_cache_hit: bool | None = None
+        self._primary_upstream_infer_s: float | None = None
+        self._reused_upstream_infer_s: float = 0.0
         self.runtime_meta: dict[str, Any] = {}
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._primary_cache_hit = None
+        self._primary_upstream_infer_s = None
+        self._reused_upstream_infer_s = 0.0
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
@@ -638,6 +729,10 @@ class ChronosTSFMPredictor:
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         use_kf = bool(self.use_future_covariates and self.known_future_cols_ and batch.has_known_future)
+        orig_steps_arr = np.asarray(batch.origin_steps, dtype=np.int64)
+        steps_fp = hashlib.sha256(orig_steps_arr.tobytes()).hexdigest()[:16] if orig_steps_arr.size else "empty"
+        hist_fp = str(getattr(batch, "history_fingerprint", ""))
+        mode_tag = "future_cov" if use_kf else ("cov" if self.use_covariates else "univar")
         cache_key = (
             self.model_id,
             self.use_covariates,
@@ -645,16 +740,44 @@ class ChronosTSFMPredictor:
             self.context_length,
             batch.task_ref,
             batch.n_origins,
-            int(batch.origin_steps[0]) if batch.n_origins else -1,
-            int(batch.origin_steps[-1]) if batch.n_origins else -1,
+            steps_fp,
+            hist_fp,
             batch.future_fingerprint if use_kf else "",
         )
         cached = _CHRONOS_RAW_CACHE.get(cache_key)
         if cached is not None:
             raw_map, meta_map = cached
-            self.runtime_meta = dict(meta_map)
+            upstream_s = meta_map.get("upstream_base_inference_seconds")
+            self._cache_hits += 1
+            if isinstance(upstream_s, (int, float)) and math.isfinite(float(upstream_s)):
+                self._reused_upstream_infer_s += float(upstream_s)
+            if self._primary_cache_hit is None:
+                self._primary_cache_hit = True
+                self._primary_upstream_infer_s = (
+                    float(upstream_s)
+                    if isinstance(upstream_s, (int, float)) and math.isfinite(float(upstream_s))
+                    else None
+                )
+            self.runtime_meta = {
+                **dict(meta_map),
+                "chronos_raw_cache_hit": bool(self._primary_cache_hit),
+                "chronos_raw_cache_hits": int(self._cache_hits),
+                "chronos_raw_cache_misses": int(self._cache_misses),
+                "upstream_base_cache_reused": bool(self._primary_cache_hit),
+                "upstream_base_inference_seconds": (
+                    round(self._primary_upstream_infer_s, 4) if self._primary_upstream_infer_s is not None else None
+                ),
+                "upstream_base_reused_seconds": round(self._reused_upstream_infer_s, 4),
+                "runtime_mode": (
+                    f"cached_chronos_raw_{mode_tag}" if self._primary_cache_hit else f"fresh_chronos_raw_{mode_tag}"
+                ),
+                "wall_time_scope": (
+                    "reused_cached_base_inference" if self._primary_cache_hit else "end_to_end_inference"
+                ),
+            }
             return {k: v.copy() for k, v in raw_map.items()}
 
+        t0_infer = time.monotonic()
         pipe, prec_tag = _load_chronos_pipeline(self.model_id, self.device)
         is_bolt = "bolt" in self.model_id.lower() or "bolt" in type(pipe).__name__.lower()
         n_origins = batch.n_origins
@@ -778,7 +901,12 @@ class ChronosTSFMPredictor:
                 preds[:, hi] = np.where(np.isfinite(col), col, fallback)
             out[tname] = preds
 
-        self.runtime_meta = {
+        infer_s = round(time.monotonic() - t0_infer, 4)
+        self._cache_misses += 1
+        if self._primary_cache_hit is None:
+            self._primary_cache_hit = False
+            self._primary_upstream_infer_s = infer_s
+        cache_meta = {
             "batch_independence_max_diff": worst_max_diff,
             "batch_independence_passed": all_passed,
             "effective_batch_size": min_eff_bs,
@@ -789,8 +917,26 @@ class ChronosTSFMPredictor:
             "n_live_exog": len(self.live_exog_),
             "use_future_covariates": use_kf,
             "n_known_future": len(self.known_future_cols_) if use_kf else 0,
+            "upstream_base_inference_seconds": infer_s,
         }
-        _CHRONOS_RAW_CACHE[cache_key] = ({k: v.copy() for k, v in out.items()}, dict(self.runtime_meta))
+        self.runtime_meta = {
+            **cache_meta,
+            "chronos_raw_cache_hit": bool(self._primary_cache_hit),
+            "chronos_raw_cache_hits": int(self._cache_hits),
+            "chronos_raw_cache_misses": int(self._cache_misses),
+            "upstream_base_cache_reused": bool(self._primary_cache_hit),
+            "upstream_base_inference_seconds": (
+                round(self._primary_upstream_infer_s, 4) if self._primary_upstream_infer_s is not None else infer_s
+            ),
+            "upstream_base_reused_seconds": round(self._reused_upstream_infer_s, 4),
+            "runtime_mode": (
+                f"cached_chronos_raw_{mode_tag}" if self._primary_cache_hit else f"fresh_chronos_raw_{mode_tag}"
+            ),
+            "wall_time_scope": (
+                "reused_cached_base_inference" if self._primary_cache_hit else "end_to_end_inference"
+            ),
+        }
+        _CHRONOS_RAW_CACHE[cache_key] = ({k: v.copy() for k, v in out.items()}, dict(cache_meta))
         return out
 
 
@@ -812,7 +958,7 @@ def _load_timesfm_model(device: str, *, return_backcast: bool = False) -> tuple[
     if weights_key in _MODEL_CACHE:
         model = _MODEL_CACHE[weights_key]
     else:
-        _release_model_cache(keep_prefix="timesfm25")
+        _release_model_cache(keep_prefix="timesfm25", device=device)
         if not hasattr(timesfm, "TimesFM_2p5_200M_torch"):
             raise RuntimeError(
                 "Installed `timesfm` package does not expose `TimesFM_2p5_200M_torch` "
@@ -1055,7 +1201,7 @@ def _load_tirex2_model(device: str, *, allow_cpu_fallback: bool = False) -> tupl
     cache_key = f"tirex2::{device}::fb={int(allow_cpu_fallback)}"
     if cache_key in _MODEL_CACHE:
         return _MODEL_CACHE[cache_key]
-    _release_model_cache(keep_prefix="tirex2::")
+    _release_model_cache(keep_prefix="tirex2::", device=device)
 
     try:
         from tirex2 import TimeseriesType, load_model  # type: ignore[import-not-found]
@@ -1391,12 +1537,16 @@ class OnlineChronos2BiasCalPredictor:
 
     Because Chronos-2 weights are 100% frozen during ``model_selection``, ``predict_online_causal``
     first obtains strictly causal, ``verify_batch_independence``-verified frozen base forecasts
-    in GPU batches (reusing the in-process Chronos-2 raw cache when ``Chronos2_Covariates`` ran
-    immediately before it — zero redundant forward passes and zero 9,000-step sequential hangs!),
-    then applies a strictly causal chronological loop over origins where each bias state
-    ``bias[(target, h)]`` is updated ONLY from realized targets ``y(t_origin + h)`` satisfying
-    ``t_origin + h <= t_now`` via ``CausalBatch.lag(tname, k >= 0)``.
+    in GPU batches (reusing the in-process Chronos-2 raw cache when ``Chronos2_Covariates`` or
+    ``Chronos2_FutureCov`` ran immediately before it, transparently surfacing cache-hit and
+    upstream inference timing metadata), then applies a strictly causal chronological loop over
+    origins where each bias state ``bias[(target, h)]`` is updated ONLY from realized targets
+    ``y(t_origin + h)`` satisfying ``t_origin + h <= t_now`` via ``CausalBatch.lag(tname, k >= 0)``.
+    Per-origin causal adjustments are retained so ``predict_probe_causal`` applies exact
+    point-in-time causal bias at each probed origin without end-of-stage leakage.
     """
+
+    point_in_time_probes: bool = True
 
     def __init__(
         self,
@@ -1437,10 +1587,14 @@ class OnlineChronos2BiasCalPredictor:
         )
         self.target_stds_: dict[str, float] = {}
         self.final_adj_: dict[str, np.ndarray] = {}
+        self.origin_adj_steps_: np.ndarray = np.empty(0, dtype=np.int64)
+        self.origin_adj_: dict[str, np.ndarray] = {}
         self.runtime_meta: dict[str, Any] = {}
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         self.base_predictor_.fit(fit_df, future=future)
+        self.origin_adj_steps_ = np.empty(0, dtype=np.int64)
+        self.origin_adj_ = {}
         for tname in self.targets:
             vals = fit_df[tname].to_numpy(dtype=np.float64, copy=False)
             fin = vals[np.isfinite(vals)]
@@ -1453,16 +1607,21 @@ class OnlineChronos2BiasCalPredictor:
             "use_covariates": self.use_covariates,
             "use_future_covariates": self.use_future_covariates,
             "total_bias_updates": 0,
+            "chronos_raw_cache_hit": False,
+            "upstream_base_cache_reused": False,
         }
 
     def predict_online_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         """Fast verified-independent frozen Chronos-2 base + 2-sigma James-Stein horizon-shrunk causal EWMA bias."""
         raw_out = self.base_predictor_.predict_causal(batch)
+        t_cal_start = time.monotonic()
         unix_steps = _src_unix_steps(batch)
         n_origins = batch.n_origins
         total_updates = 0
         ewma_n_cap = (2.0 - self.alpha_bias) / max(self.alpha_bias, 1e-6)
         out: dict[str, np.ndarray] = {}
+        self.origin_adj_steps_ = np.asarray(batch.origin_steps, dtype=np.int64).copy()
+        self.origin_adj_ = {}
 
         for tname in self.targets:
             raw_mat = raw_out[tname]  # (n_origins, len(horizons))
@@ -1474,6 +1633,7 @@ class OnlineChronos2BiasCalPredictor:
             pending: dict[tuple[int, int], float] = {}
             lag_cache: dict[int, np.ndarray] = {0: y_now_arr}
             cal_mat = np.empty_like(raw_mat, dtype=np.float64)
+            adj_mat = np.zeros((n_origins, len(self.horizons)), dtype=np.float64)
 
             for i in range(n_origins):
                 t_now = int(unix_steps[i])
@@ -1516,9 +1676,12 @@ class OnlineChronos2BiasCalPredictor:
                         shrink = ramp * js_gate
                     else:
                         shrink = 0.0
-                    cal_mat[i, hi] = rv + shrink * bias[hi]
+                    adj_val = shrink * bias[hi]
+                    adj_mat[i, hi] = adj_val
+                    cal_mat[i, hi] = rv + adj_val
 
-            # Save final online shrunk bias adjustment for non-mutating counterfactual probes
+            self.origin_adj_[tname] = adj_mat
+            # Retain final online shrunk bias summary (probes use point-in-time origin_adj_ instead)
             final_adj = np.zeros(len(self.horizons), dtype=np.float64)
             for hi, h in enumerate(self.horizons):
                 n_eff = min(float(n_upd[hi]), ewma_n_cap) / float(max(h, 1))
@@ -1532,25 +1695,68 @@ class OnlineChronos2BiasCalPredictor:
             self.final_adj_[tname] = final_adj
             out[tname] = cal_mat
 
+        cal_s = round(time.monotonic() - t_cal_start, 4)
+        base_meta = dict(self.base_predictor_.runtime_meta)
+        cache_hit = bool(base_meta.get("chronos_raw_cache_hit", False))
+        upstream_s = base_meta.get("upstream_base_inference_seconds")
+        has_upstream_s = isinstance(upstream_s, (int, float)) and math.isfinite(float(upstream_s))
+        est_unamortized = round(float(upstream_s) + cal_s, 4) if has_upstream_s else None
+        if cache_hit:
+            up_txt = f"{float(upstream_s):.2f}s" if has_upstream_s else "unknown"
+            timing_note = (
+                f"Reused in-process _CHRONOS_RAW_CACHE for {self.model_id} "
+                f"(upstream base inference {up_txt} excluded from incremental wall_seconds)"
+            )
+        else:
+            timing_note = f"End-to-end fresh {self.model_id} base inference + causal EWMA calibration"
+
         self.runtime_meta = {
-            **dict(self.base_predictor_.runtime_meta),
+            **base_meta,
             "alpha_bias": self.alpha_bias,
             "shrink_k": self.shrink_k,
             "min_eff_blocks": self.min_eff_blocks,
             "use_covariates": self.use_covariates,
             "use_future_covariates": self.use_future_covariates,
             "online_calibration_mode": "batched_frozen_base_causal_ewma",
+            "runtime_mode": (
+                "cached_frozen_base_causal_ewma" if cache_hit else "fresh_frozen_base_causal_ewma"
+            ),
             "shrinkage_policy": "james_stein_2sigma_overlap_adjusted",
             "total_bias_updates": total_updates,
+            "point_in_time_probes": True,
+            "calibration_seconds": cal_s,
+            "chronos_raw_cache_hit": cache_hit,
+            "upstream_base_cache_reused": cache_hit,
+            "upstream_base_inference_seconds": round(float(upstream_s), 4) if has_upstream_s else None,
+            "estimated_unamortized_wall_seconds": est_unamortized,
+            "wall_time_scope": (
+                "incremental_calibration_only_cache_hit" if cache_hit else "end_to_end_base_plus_calibration"
+            ),
+            "timing_note": timing_note,
         }
         return out
 
     def predict_probe_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
+        """Apply exact point-in-time causal bias at each probed origin (zero end-of-stage leakage)."""
         raw_out = self.base_predictor_.predict_causal(batch)
+        probe_steps = np.asarray(batch.origin_steps, dtype=np.int64)
+        hist_steps = self.origin_adj_steps_
+        if hist_steps.size > 0 and probe_steps.size > 0:
+            idx = np.searchsorted(hist_steps, probe_steps, side="right") - 1
+            valid = idx >= 0
+            safe_idx = np.clip(idx, 0, hist_steps.size - 1)
+        else:
+            valid = np.zeros(probe_steps.size, dtype=bool)
+            safe_idx = np.zeros(probe_steps.size, dtype=np.int64)
+
         out: dict[str, np.ndarray] = {}
         for tname in self.targets:
-            adj = self.final_adj_.get(tname, np.zeros(len(self.horizons), dtype=np.float64))
-            out[tname] = raw_out[tname] + adj[None, :]
+            hist_adj = self.origin_adj_.get(tname)
+            if hist_adj is not None and hist_adj.shape[0] == hist_steps.size and hist_steps.size > 0:
+                adj = np.where(valid[:, None], hist_adj[safe_idx], 0.0)
+            else:
+                adj = np.zeros((batch.n_origins, len(self.horizons)), dtype=np.float64)
+            out[tname] = raw_out[tname] + adj
         return out
 
 
@@ -1618,7 +1824,7 @@ def _build_revin_modules() -> dict[str, Any]:
             return anchor + std * delta_norm
 
     class DLinearRevINExogNet(nn.Module):
-        """DLinear + known-future linear projection head for control & NWP conditioning."""
+        """Regularized DLinear + past-exog summary + horizon-aligned known-future control/NWP fusion head."""
 
         def __init__(
             self,
@@ -1628,43 +1834,186 @@ def _build_revin_modules() -> dict[str, Any]:
             n_fut: int = 0,
             max_h: int = 24,
             kernel: int = 25,
+            *,
+            n_exog: int = 0,
+            n_clock: int = 0,
+            horizons: Sequence[int] | None = None,
+            horizon_is_seasonal: Sequence[bool] | None = None,
+            step_is_seasonal: Sequence[bool] | None = None,
+            target_scales: Sequence[float] | None = None,
+            dropout: float = 0.2,
         ) -> None:
             super().__init__()
-            self.revin = RevIN()
-            self.decomp = MovingAvgDecomp(kernel_size=kernel)
-            self.trend_heads = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
-            self.seas_heads = nn.ModuleList([nn.Linear(seq_len, n_horizons) for _ in range(n_targets)])
-            init_val = 1.0 / float(seq_len)
-            for head in list(self.trend_heads) + list(self.seas_heads):
-                nn.init.constant_(head.weight, init_val)
-                nn.init.zeros_(head.bias)
+            self.seq_len = int(seq_len)
+            self.n_targets = int(n_targets)
+            self.n_horizons = int(n_horizons)
+            self.n_exog = int(n_exog)
+            self.n_clock = int(n_clock)
             self.n_fut = int(n_fut)
             self.max_h = int(max_h)
+            if horizons is not None:
+                h_tuple = tuple(int(h) for h in horizons)
+            elif self.n_horizons == 1:
+                h_tuple = (self.max_h,)
+            else:
+                h_tuple = tuple(min(self.max_h, i + 1) for i in range(self.n_horizons))
+            if len(h_tuple) != self.n_horizons:
+                raise ValueError(f"len(horizons)={len(h_tuple)} != n_horizons={self.n_horizons}")
+            self.horizons: tuple[int, ...] = h_tuple
+            self.horizon_is_seasonal: tuple[bool, ...] = (
+                tuple(bool(x) for x in horizon_is_seasonal)
+                if horizon_is_seasonal is not None
+                else tuple(False for _ in range(self.n_horizons))
+            )
+            self.step_is_seasonal: tuple[bool, ...] = (
+                tuple(bool(x) for x in step_is_seasonal)
+                if step_is_seasonal is not None
+                else tuple(False for _ in range(self.max_h))
+            )
+
+            self.revin_y = RevIN()
+            self.revin_e = RevIN()
+            self.decomp = MovingAvgDecomp(kernel_size=kernel)
+            self.drop = nn.Dropout(dropout)
+
+            # Fit-only target-scale buffer keeps exogenous/future responses well-conditioned
+            # instead of multiplying them by volatile per-window RevIN std.
+            if target_scales is not None and len(target_scales) == self.n_targets:
+                ts = torch.tensor(
+                    [max(float(s), 1e-4) for s in target_scales], dtype=torch.float32
+                ).view(1, 1, self.n_targets)
+                self.register_buffer("target_scale", ts)
+                self._has_target_scale = True
+            else:
+                self.register_buffer("target_scale", torch.ones(1, 1, self.n_targets, dtype=torch.float32))
+                self._has_target_scale = False
+
+            self.trend_heads = nn.ModuleList(
+                [nn.Linear(self.seq_len, self.n_horizons) for _ in range(self.n_targets)]
+            )
+            self.seas_heads = nn.ModuleList(
+                [nn.Linear(self.seq_len, self.n_horizons) for _ in range(self.n_targets)]
+            )
+            init_std = 1e-3 / math.sqrt(max(self.seq_len, 1))
+            for head in list(self.trend_heads) + list(self.seas_heads):
+                nn.init.normal_(head.weight, mean=0.0, std=init_std)
+                nn.init.zeros_(head.bias)
+
+            # Compact, strictly causal past-exogenous + clock summary branch:
+            # per exog channel -> [latest, 6h delta, 24h delta] + latest clock harmonics.
+            self.exog_feat_dim = 3 * self.n_exog + self.n_clock
+            if self.exog_feat_dim > 0:
+                self.exog_heads = nn.ModuleList(
+                    [nn.Linear(self.exog_feat_dim, self.n_horizons) for _ in range(self.n_targets)]
+                )
+                for eh in self.exog_heads:
+                    nn.init.zeros_(eh.weight)
+                    nn.init.zeros_(eh.bias)
+            else:
+                self.exog_heads = nn.ModuleList()
+
+            # Horizon-aligned known-future fusion head: per (target, horizon) consumes
+            # [f_end(t+h), f_window_mean(1..h) - f_end(t+h)] (2 * n_fut compact features)
+            # instead of an unregularized flattened (max_h * n_fut) projection.
             if self.n_fut > 0:
                 self.fut_heads = nn.ModuleList(
-                    [nn.Linear(self.max_h * self.n_fut, n_horizons) for _ in range(n_targets)]
+                    [
+                        nn.ModuleList([nn.Linear(2 * self.n_fut, 1) for _ in range(self.n_horizons)])
+                        for _ in range(self.n_targets)
+                    ]
                 )
-                for fh in self.fut_heads:
-                    nn.init.zeros_(fh.weight)
-                    nn.init.zeros_(fh.bias)
+                for tgt_heads in self.fut_heads:
+                    for fh in tgt_heads:
+                        nn.init.zeros_(fh.weight)
+                        nn.init.zeros_(fh.bias)
             else:
                 self.fut_heads = nn.ModuleList()
+
+        def _extract_exog_summary(
+            self, exog_hist: Any, clock_hist: Any, *, batch_size: int, device: Any
+        ) -> Any:
+            parts: list[Any] = []
+            if self.n_exog > 0:
+                if exog_hist is not None and exog_hist.shape[2] > 0:
+                    en, _, _ = self.revin_e.normalize(exog_hist)
+                    en = 6.0 * torch.tanh(en / 6.0)
+                    seq_l = int(en.shape[1])
+                    e_now = en[:, -1, :]
+                    e_d6 = e_now - en[:, -min(6, seq_l) :, :].mean(dim=1)
+                    e_d24 = e_now - en[:, -min(24, seq_l) :, :].mean(dim=1)
+                    parts.extend([e_now, e_d6, e_d24])
+                else:
+                    parts.append(torch.zeros((batch_size, 3 * self.n_exog), dtype=torch.float32, device=device))
+            if self.n_clock > 0:
+                if clock_hist is not None and clock_hist.shape[2] > 0:
+                    parts.append(clock_hist[:, -1, :])
+                else:
+                    parts.append(torch.zeros((batch_size, self.n_clock), dtype=torch.float32, device=device))
+            if not parts:
+                return None
+            return torch.cat(parts, dim=-1)
+
+        def _horizon_future_features(self, fut_traj: Any, hi: int) -> Any:
+            h = max(1, min(int(self.horizons[hi]), int(fut_traj.shape[1])))
+            f_end = fut_traj[:, h - 1, :]
+            if h == 1:
+                f_ramp = torch.zeros_like(f_end)
+            else:
+                is_seas = hi < len(self.horizon_is_seasonal) and self.horizon_is_seasonal[hi]
+                if is_seas and len(self.step_is_seasonal) >= h:
+                    sel = [j for j in range(h) if self.step_is_seasonal[j]]
+                    f_mean = fut_traj[:, sel, :].mean(dim=1) if sel else fut_traj[:, :h, :].mean(dim=1)
+                else:
+                    f_mean = fut_traj[:, :h, :].mean(dim=1)
+                f_ramp = f_mean - f_end
+            feat = torch.cat([f_end, f_ramp], dim=-1)
+            return 6.0 * torch.tanh(feat / 6.0)
 
         def forward(
             self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
         ) -> Any:
-            del exog_hist, clock_hist
-            yn, _mean, std = self.revin.normalize(y_hist)
+            b = int(y_hist.shape[0])
+            yn, _mean, std = self.revin_y.normalize(y_hist)
             trend, seas = self.decomp(yn)
-            fut_flat = fut_traj.reshape(y_hist.shape[0], -1) if (self.n_fut > 0 and fut_traj is not None) else None
-            outs = []
-            for c in range(y_hist.shape[2]):
-                o = self.trend_heads[c](trend[:, :, c]) + self.seas_heads[c](seas[:, :, c])
-                if fut_flat is not None:
-                    o = o + self.fut_heads[c](fut_flat)
-                outs.append(o)
-            delta_norm = torch.stack(outs, dim=-1)
-            return anchor + std * delta_norm
+            trend_d = self.drop(trend)
+            seas_d = self.drop(seas)
+
+            endo_outs = []
+            for c in range(self.n_targets):
+                endo_outs.append(self.trend_heads[c](trend_d[:, :, c]) + self.seas_heads[c](seas_d[:, :, c]))
+            delta_endo = torch.stack(endo_outs, dim=-1)
+
+            if self._has_target_scale:
+                endo_scale = torch.minimum(torch.clamp(std, min=1e-3), 3.0 * self.target_scale)
+                ext_scale = self.target_scale
+            else:
+                endo_scale = std
+                ext_scale = std
+
+            delta_ext = torch.zeros_like(delta_endo)
+            if self.exog_feat_dim > 0 and len(self.exog_heads) == self.n_targets:
+                exog_feat = self._extract_exog_summary(
+                    exog_hist, clock_hist, batch_size=b, device=y_hist.device
+                )
+                if exog_feat is not None:
+                    exog_feat = self.drop(exog_feat)
+                    exog_outs = [self.exog_heads[c](exog_feat) for c in range(self.n_targets)]
+                    delta_ext = delta_ext + torch.stack(exog_outs, dim=-1)
+
+            if (
+                self.n_fut > 0
+                and fut_traj is not None
+                and fut_traj.shape[2] > 0
+                and len(self.fut_heads) == self.n_targets
+            ):
+                fut_feats = [self.drop(self._horizon_future_features(fut_traj, hi)) for hi in range(self.n_horizons)]
+                fut_outs = []
+                for c in range(self.n_targets):
+                    h_cols = [self.fut_heads[c][hi](fut_feats[hi]) for hi in range(self.n_horizons)]
+                    fut_outs.append(torch.cat(h_cols, dim=1))
+                delta_ext = delta_ext + torch.stack(fut_outs, dim=-1)
+
+            return anchor + endo_scale * delta_endo + ext_scale * delta_ext
 
     class PatchTSTRevINNet(nn.Module):
         """Canonical Channel-Independent PatchTST (Nie et al., ICLR 2023) with end-replication padding."""
@@ -1803,7 +2152,7 @@ def _build_revin_modules() -> dict[str, Any]:
             return endo
 
     class TimeXerRevINNet(nn.Module):
-        """Canonical TimeXer (Wang et al., NeurIPS 2024): end-padded patches, non-duplicated exo bank, all-variate RevIN."""
+        """Canonical TimeXer (Wang et al., NeurIPS 2024) with learnable variable-identity & modality embeddings."""
 
         def __init__(
             self,
@@ -1820,27 +2169,84 @@ def _build_revin_modules() -> dict[str, Any]:
             nhead: int = 4,
             num_layers: int = 2,
             dropout: float = 0.2,
+            *,
+            target_scales: Sequence[float] | None = None,
         ) -> None:
             super().__init__()
-            del n_exog, n_clock
-            self.n_targets = n_targets
+            self.n_targets = int(n_targets)
+            self.n_exog = int(n_exog)
+            self.n_clock = int(n_clock)
             self.n_fut = int(n_fut)
-            self.patch_len = patch_len
-            self.stride = stride
-            self.pad_end = nn.ReplicationPad1d((0, stride))
-            self.n_patches = (seq_len + stride - patch_len) // stride + 1
+            self.n_horizons = int(n_horizons)
+            self.max_h = int(max_h)
+            self.patch_len = int(patch_len)
+            self.stride = int(stride)
+            self.d_model = int(d_model)
+            self.pad_end = nn.ReplicationPad1d((0, self.stride))
+            self.n_patches = (int(seq_len) + self.stride - self.patch_len) // self.stride + 1
             self.revin_y = RevIN()
             self.revin_e = RevIN()
-            self.patch_proj = nn.Linear(patch_len, d_model)
-            self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, d_model) * 0.02)
-            self.glb_tokens = nn.Parameter(torch.randn(n_targets, 1, 1, d_model) * 0.02)
-            self.exo_proj = nn.Linear(seq_len, d_model)
-            self.fut_proj = nn.Linear(max_h, d_model) if self.n_fut > 0 else None
+
+            if target_scales is not None and len(target_scales) == self.n_targets:
+                ts = torch.tensor(
+                    [max(float(s), 1e-4) for s in target_scales], dtype=torch.float32
+                ).view(1, 1, self.n_targets)
+                self.register_buffer("target_scale", ts)
+                self._has_target_scale = True
+            else:
+                self.register_buffer("target_scale", torch.ones(1, 1, self.n_targets, dtype=torch.float32))
+                self._has_target_scale = False
+
+            emb_std = 1.0 / math.sqrt(float(self.d_model))
+            self.patch_proj = nn.Linear(self.patch_len, self.d_model)
+            self.pos_emb = nn.Parameter(torch.randn(1, self.n_patches, self.d_model) * 0.02)
+            self.glb_tokens = nn.Parameter(torch.randn(self.n_targets, 1, 1, self.d_model) * emb_std)
+
+            # Learnable variable-identity embeddings per semantic variate group + past/future modality embeddings.
+            # Ensures cross-attention cleanly distinguishes every actuator and exogenous channel.
+            self.target_var_emb = nn.Parameter(torch.randn(1, self.n_targets, self.d_model) * emb_std)
+            self.exog_var_emb = (
+                nn.Parameter(torch.randn(1, self.n_exog, self.d_model) * emb_std) if self.n_exog > 0 else None
+            )
+            self.clock_var_emb = (
+                nn.Parameter(torch.randn(1, self.n_clock, self.d_model) * emb_std) if self.n_clock > 0 else None
+            )
+            self.fut_var_emb = (
+                nn.Parameter(torch.randn(1, self.n_fut, self.d_model) * emb_std) if self.n_fut > 0 else None
+            )
+            self.modality_emb = nn.Parameter(torch.randn(2, 1, 1, self.d_model) * emb_std)
+
+            self.exo_proj = nn.Linear(int(seq_len), self.d_model)
+            if self.n_fut > 0:
+                # Zero-bias value projection: routine days (delta == 0) emit zero future residual,
+                # while fut_var_emb + modality_emb[1] carry distinct channel identities into keys.
+                self.fut_proj = nn.Linear(self.max_h, self.d_model, bias=False)
+                self.fut_horizon_q = nn.Parameter(
+                    torch.randn(self.n_targets, self.n_horizons, self.d_model) * emb_std
+                )
+                self.fut_norm_q = nn.LayerNorm(self.d_model)
+                self.fut_norm_k = nn.LayerNorm(self.d_model)
+                self.fut_cross_attn = nn.MultiheadAttention(
+                    self.d_model, nhead, dropout=dropout, bias=False, batch_first=True
+                )
+                self.fut_out_heads = nn.ModuleList(
+                    [nn.Linear(self.d_model, 1, bias=False) for _ in range(self.n_targets)]
+                )
+                for fh in self.fut_out_heads:
+                    nn.init.normal_(fh.weight, mean=0.0, std=1e-3)
+            else:
+                self.fut_proj = None
+                self.fut_horizon_q = None
+                self.fut_norm_q = None
+                self.fut_norm_k = None
+                self.fut_cross_attn = None
+                self.fut_out_heads = nn.ModuleList()
+
             self.drop = nn.Dropout(dropout)
-            self.blocks = nn.ModuleList([TimeXerBlock(d_model, nhead, dropout) for _ in range(num_layers)])
-            self.norm = nn.LayerNorm(d_model)
+            self.blocks = nn.ModuleList([TimeXerBlock(self.d_model, nhead, dropout) for _ in range(num_layers)])
+            self.norm = nn.LayerNorm(self.d_model)
             self.heads = nn.ModuleList(
-                [nn.Linear((self.n_patches + 1) * d_model, n_horizons) for _ in range(n_targets)]
+                [nn.Linear((self.n_patches + 1) * self.d_model, self.n_horizons) for _ in range(self.n_targets)]
             )
             for head in self.heads:
                 nn.init.normal_(head.weight, mean=0.0, std=0.01)
@@ -1849,31 +2255,56 @@ def _build_revin_modules() -> dict[str, Any]:
         def forward(
             self, y_hist: Any, anchor: Any, exog_hist: Any = None, clock_hist: Any = None, fut_traj: Any = None
         ) -> Any:
-            b = y_hist.shape[0]
+            b = int(y_hist.shape[0])
             yn, _mean, std = self.revin_y.normalize(y_hist)
-            aux_parts = []
+
+            aux_toks: list[Any] = []
             if exog_hist is not None and exog_hist.shape[2] > 0:
                 en, _, _ = self.revin_e.normalize(exog_hist)
-                aux_parts.append(en)
+                en_tok = self.exo_proj(en.transpose(1, 2))
+                if self.exog_var_emb is not None:
+                    en_tok = en_tok + self.exog_var_emb[:, : en.shape[2], :]
+                aux_toks.append(en_tok + self.modality_emb[0])
             if clock_hist is not None and clock_hist.shape[2] > 0:
-                aux_parts.append(clock_hist)
-            aux_bank = torch.cat(aux_parts, dim=2) if aux_parts else None
-            fut_tok = (
-                self.drop(self.fut_proj(fut_traj.transpose(1, 2)))
-                if (self.fut_proj is not None and fut_traj is not None and fut_traj.shape[2] > 0)
-                else None
-            )
+                ck_tok = self.exo_proj(clock_hist.transpose(1, 2))
+                if self.clock_var_emb is not None:
+                    ck_tok = ck_tok + self.clock_var_emb[:, : clock_hist.shape[2], :]
+                aux_toks.append(ck_tok + self.modality_emb[0])
+            aux_tok_bank = torch.cat(aux_toks, dim=1) if aux_toks else None
 
-            outs = []
+            fut_val: Any = None
+            fut_tok: Any = None
+            fut_key: Any = None
+            if self.fut_proj is not None and fut_traj is not None and fut_traj.shape[2] > 0:
+                fut_c = 6.0 * torch.tanh(fut_traj / 6.0)
+                fut_val = self.fut_proj(fut_c.transpose(1, 2))
+                fut_id = self.fut_var_emb[:, : fut_c.shape[2], :] if self.fut_var_emb is not None else 0.0
+                fut_tok_raw = fut_val + fut_id + self.modality_emb[1]
+                fut_tok = self.drop(fut_tok_raw)
+                assert self.fut_norm_k is not None
+                fut_key = self.fut_norm_k(fut_tok_raw)
+
+            endo_outs: list[Any] = []
+            fut_outs: list[Any] = []
             for c in range(self.n_targets):
                 other_idx = [j for j in range(self.n_targets) if j != c]
-                exo_parts = [yn[:, :, other_idx]] if other_idx else []
-                if aux_bank is not None:
-                    exo_parts.append(aux_bank)
-                exo_bank = torch.cat(exo_parts, dim=2) if exo_parts else yn
-                exo_tok = self.drop(self.exo_proj(exo_bank.transpose(1, 2)))
-                if fut_tok is not None:
-                    exo_tok = torch.cat([exo_tok, fut_tok], dim=1)
+                past_toks: list[Any] = []
+                if other_idx:
+                    ot_tok = (
+                        self.exo_proj(yn[:, :, other_idx].transpose(1, 2))
+                        + self.target_var_emb[:, other_idx, :]
+                        + self.modality_emb[0]
+                    )
+                    past_toks.append(ot_tok)
+                if aux_tok_bank is not None:
+                    past_toks.append(aux_tok_bank)
+                if past_toks:
+                    exo_tok = self.drop(torch.cat(past_toks, dim=1))
+                else:
+                    exo_tok = self.drop(
+                        self.exo_proj(yn.transpose(1, 2)) + self.target_var_emb + self.modality_emb[0]
+                    )
+                kv_tok = torch.cat([exo_tok, fut_tok], dim=1) if fut_tok is not None else exo_tok
 
                 yc_pad = self.pad_end(yn[:, :, c : c + 1].transpose(1, 2)).squeeze(1)
                 patches = yc_pad.unfold(dimension=1, size=self.patch_len, step=self.stride)
@@ -1881,11 +2312,35 @@ def _build_revin_modules() -> dict[str, Any]:
                 glb = self.glb_tokens[c].expand(b, -1, -1)
                 endo = torch.cat([p_tok, glb], dim=1)
                 for blk in self.blocks:
-                    endo = blk(endo, exo_tok)
+                    endo = blk(endo, kv_tok)
                 endo = self.norm(endo)
-                outs.append(self.heads[c](endo.reshape(b, -1)))
-            delta_norm = torch.stack(outs, dim=-1)
-            return anchor + std * delta_norm
+                endo_outs.append(self.heads[c](endo.reshape(b, -1)))
+
+                if (
+                    fut_val is not None
+                    and fut_key is not None
+                    and self.fut_cross_attn is not None
+                    and self.fut_horizon_q is not None
+                    and self.fut_norm_q is not None
+                ):
+                    glb_out = endo[:, -1:, :]
+                    q_fut = self.fut_norm_q(glb_out + self.fut_horizon_q[c].unsqueeze(0))
+                    fut_ctx, _ = self.fut_cross_attn(q_fut, fut_key, self.drop(fut_val), need_weights=False)
+                    fut_outs.append(self.fut_out_heads[c](fut_ctx).squeeze(-1))
+
+            delta_endo = torch.stack(endo_outs, dim=-1)
+            if self._has_target_scale:
+                endo_scale = torch.minimum(torch.clamp(std, min=1e-3), 3.0 * self.target_scale)
+                ext_scale = self.target_scale
+            else:
+                endo_scale = std
+                ext_scale = std
+
+            pred = anchor + endo_scale * delta_endo
+            if fut_outs:
+                delta_fut = torch.stack(fut_outs, dim=-1)
+                pred = pred + ext_scale * delta_fut
+            return pred
 
     class GRUResidualNet(nn.Module):
         """Compact 2-layer GRU predicting anchor-relative residuals over RevIN-normalized inputs."""
@@ -1981,7 +2436,13 @@ class DeepRevINTimeSeriesPredictor:
         self.weight_decay = float(weight_decay)
         self.seed = int(seed)
         self.uses_known_future = arch in ("DLinear_RevIN_Exog", "TimeXer_RevIN_Future")
-        self.uses_exog = arch in ("TimeXer_RevIN", "TimeXer_RevIN_Future", "iTransformer_RevIN", "GRU_Residual")
+        self.uses_exog = arch in (
+            "DLinear_RevIN_Exog",
+            "TimeXer_RevIN",
+            "TimeXer_RevIN_Future",
+            "iTransformer_RevIN",
+            "GRU_Residual",
+        )
         self.future_pairings: dict[str, str] = dict(spec.get("future_pairings") or {})
 
         self.live_exog_: list[str] = []
@@ -2034,16 +2495,24 @@ class DeepRevINTimeSeriesPredictor:
             and fut_stats is not None
             and getattr(src, "has_known_future", False)
         ):
+            season = max(0, int(self.spec.get("season_steps", 24)))
+            past_lb = max(lb, season)
             kf_past, kf_fut = _extract_past_and_future_series(
                 src,
-                lb,
+                past_lb,
                 self.max_h,
                 known_future_cols,
                 self.future_pairings,
                 fut_stats,
                 standardize=True,
             )
-            fut_win = (kf_fut - kf_past[:, -1:, :]).astype(np.float32)
+            fut_win = _compute_anchor_aligned_future_deltas(
+                kf_past,
+                kf_fut,
+                spec=self.spec,
+                targets=self.targets,
+                horizons=self.horizons,
+            )
         else:
             fut_win = np.zeros((src.n_origins, self.max_h, 0), dtype=np.float32)
 
@@ -2064,7 +2533,13 @@ class DeepRevINTimeSeriesPredictor:
             exog_win = np.zeros((src.n_origins, lb, 0), dtype=np.float32)
         return y_win, anchor, exog_win, clock_win, fut_win
 
-    def _make_model(self, n_exog: int, n_clock: int, n_fut: int = 0) -> Any:
+    def _make_model(
+        self,
+        n_exog: int,
+        n_clock: int,
+        n_fut: int = 0,
+        target_scales: Sequence[float] | None = None,
+    ) -> Any:
         nets = _build_revin_modules()
         cls = nets[self.arch]
         n_targets = len(self.targets)
@@ -2072,10 +2547,70 @@ class DeepRevINTimeSeriesPredictor:
         if self.arch in ("DLinear_RevIN", "PatchTST_RevIN"):
             return cls(self.lookback, n_targets, n_horizons)
         if self.arch == "DLinear_RevIN_Exog":
-            return cls(self.lookback, n_targets, n_horizons, n_fut=n_fut, max_h=self.max_h)
+            _season, h_is_seas, s_is_seas = _horizon_baseline_flags(self.spec, self.targets, self.horizons)
+            return cls(
+                self.lookback,
+                n_targets,
+                n_horizons,
+                n_fut=n_fut,
+                max_h=self.max_h,
+                n_exog=n_exog,
+                n_clock=n_clock,
+                horizons=self.horizons,
+                horizon_is_seasonal=h_is_seas,
+                step_is_seasonal=s_is_seas,
+                target_scales=target_scales,
+            )
         if self.arch == "TimeXer_RevIN_Future":
-            return cls(self.lookback, n_targets, n_exog, n_clock, n_horizons, n_fut=n_fut, max_h=self.max_h)
+            return cls(
+                self.lookback,
+                n_targets,
+                n_exog,
+                n_clock,
+                n_horizons,
+                n_fut=n_fut,
+                max_h=self.max_h,
+                target_scales=target_scales,
+            )
+        if self.arch == "TimeXer_RevIN":
+            return cls(
+                self.lookback,
+                n_targets,
+                n_exog,
+                n_clock,
+                n_horizons,
+                target_scales=target_scales,
+            )
         return cls(self.lookback, n_targets, n_exog, n_clock, n_horizons)
+
+    def _build_optimizer(self, model: Any) -> Any:
+        torch = _import_torch()
+        base_wd = self.weight_decay
+        if self.arch == "DLinear_RevIN_Exog":
+            base_wd = max(base_wd, 5e-2)
+        elif self.arch == "TimeXer_RevIN_Future":
+            base_wd = max(base_wd, 2e-2)
+        decay_params: list[Any] = []
+        emb_params: list[Any] = []
+        no_decay_params: list[Any] = []
+        emb_tokens = ("var_emb", "pos_emb", "glb_tokens", "modality_emb", "horizon_q")
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if any(tok in name for tok in emb_tokens):
+                emb_params.append(param)
+            elif param.ndim <= 1 or name.endswith(".bias") or "norm" in name.lower():
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+        groups: list[dict[str, Any]] = []
+        if decay_params:
+            groups.append({"params": decay_params, "weight_decay": base_wd})
+        if emb_params:
+            groups.append({"params": emb_params, "weight_decay": min(base_wd, 1e-3)})
+        if no_decay_params:
+            groups.append({"params": no_decay_params, "weight_decay": 0.0})
+        return torch.optim.AdamW(groups, lr=self.lr)
 
     def _cell_base_rmse(self, anchor: np.ndarray, y_fut: np.ndarray, target_scales: np.ndarray) -> np.ndarray:
         err2 = (anchor.astype(np.float64) - y_fut.astype(np.float64)) ** 2
@@ -2096,13 +2631,19 @@ class DeepRevINTimeSeriesPredictor:
         va_bundle: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
         epochs: int,
         seed: int,
+        target_scales: Sequence[float] | None = None,
     ) -> tuple[Any, int]:
         torch = _import_torch()
         set_global_seed(seed)
         n_tr = int(tr_y.shape[0])
-        model = self._make_model(int(tr_e.shape[2]), int(tr_c.shape[2]), int(tr_f.shape[2])).to(self.device)
+        model = self._make_model(
+            int(tr_e.shape[2]),
+            int(tr_c.shape[2]),
+            int(tr_f.shape[2]),
+            target_scales=target_scales,
+        ).to(self.device)
         rmse_t = torch.tensor(cell_rmse, dtype=torch.float32, device=self.device).unsqueeze(0)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+        optimizer = self._build_optimizer(model)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-5)
 
         t_tr_y = torch.from_numpy(tr_y)
@@ -2122,7 +2663,7 @@ class DeepRevINTimeSeriesPredictor:
 
         rng = np.random.default_rng(seed)
         best_val = float("inf")
-        best_epoch = epochs
+        best_epoch = 1 if va_bundle is not None else epochs
         best_state: dict[str, Any] | None = None
         stale = 0
         bs = max(8, min(self.batch_size, n_tr))
@@ -2167,7 +2708,7 @@ class DeepRevINTimeSeriesPredictor:
         return model, best_epoch
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
-        _release_model_cache()
+        _release_model_cache(device=self.device)
         set_global_seed(self.seed)
 
         self.known_future_cols_ = (
@@ -2257,11 +2798,14 @@ class DeepRevINTimeSeriesPredictor:
                 va_bundle=(y_v[va_idx], anc_v[va_idx], e_v[va_idx], c_v[va_idx], f_v[va_idx], lbl_v[va_idx]),
                 epochs=self.max_epochs,
                 seed=self.seed,
+                target_scales=tr_scales,
             )
+            tr_frac = float(tr_idx.size) / float(max(valid_pos.size, 1))
             del probe_model
-            clear_accelerator_cache()
+            _clear_device_cache(self.device)
         else:
-            best_epoch = min(25, self.max_epochs)
+            best_epoch = min(20, self.max_epochs)
+            tr_frac = 1.0
 
         self.live_exog_ = _select_top_exog_by_fit_corr(fit_df, all_live_exog, self.targets, max_exog=8)
         self.target_medians_, self.target_scales_, self.exog_stats_ = self._compute_fit_stats(
@@ -2283,7 +2827,9 @@ class DeepRevINTimeSeriesPredictor:
         y_v, anc_v, e_v, c_v, f_v = y_full[valid], anc_full[valid], e_full[valid], c_full[valid], f_full[valid]
         lbl_v = y_fut_all[valid].astype(np.float32)
         cell_rmse_full = self._cell_base_rmse(anc_v, lbl_v, self.target_scales_)
-        refit_epochs = max(5, min(self.max_epochs, int(best_epoch)))
+        refit_cap = min(self.max_epochs, 40)
+        scaled_epoch = round(float(best_epoch) * tr_frac)
+        refit_epochs = max(2, min(refit_cap, scaled_epoch))
 
         self.model_, _ = self._train_model(
             y_v,
@@ -2296,13 +2842,16 @@ class DeepRevINTimeSeriesPredictor:
             va_bundle=None,
             epochs=refit_epochs,
             seed=self.seed + 1000,
+            target_scales=self.target_scales_,
         )
         self.runtime_meta = {
             "mean_best_epoch": int(best_epoch),
             "refit_epochs": int(refit_epochs),
+            "refit_epoch_cap": int(refit_cap),
             "n_exog_used": len(self.live_exog_),
             "n_known_future": len(self.known_future_cols_),
             "use_known_future": bool(self.known_future_cols_),
+            "anchor_aligned_future": bool(self.known_future_cols_),
             "autocast_dtype": select_autocast_dtype(self.device),
             "full_fit_refit": True,
         }
@@ -2350,7 +2899,7 @@ class DeepRevINTimeSeriesPredictor:
         if self.model_ is not None:
             self.model_ = self.model_.to("cpu")
             self.model_ = None
-        clear_accelerator_cache()
+        _clear_device_cache(self.device)
 
 
 # ---------------------------------------------------------------------------
@@ -2436,7 +2985,7 @@ class TabICLv2AnomalyPredictor:
         return removed
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
-        _release_model_cache()
+        _release_model_cache(device=self.device)
         set_global_seed(self.seed)
         self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
         self.known_future_cols_ = (
@@ -2561,7 +3110,7 @@ class TabICLv2AnomalyPredictor:
 
     def close(self) -> None:
         self.models_.clear()
-        clear_accelerator_cache()
+        _clear_device_cache(self.device)
 
 
 # ---------------------------------------------------------------------------
@@ -2805,7 +3354,7 @@ class TabMAnomalyPredictor:
             return est
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
-        _release_model_cache()
+        _release_model_cache(device=self.device)
         set_global_seed(self.seed)
         self.live_exog_ = filter_live_exog_columns(fit_df, self.targets)
         self.known_future_cols_ = (
@@ -2916,7 +3465,7 @@ class TabMAnomalyPredictor:
                 if hasattr(est, "to_cpu"):
                     est.to_cpu()
         self.ensembles_.clear()
-        clear_accelerator_cache()
+        _clear_device_cache(self.device)
 
 
 # ---------------------------------------------------------------------------
@@ -3723,16 +4272,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             h_all = (payload.get("horizon_means") or {}).get("all") or {}
             h_str = "/".join(_fmt_score(h_all.get(str(h))).strip() for h in (1, 6, 24))
             probe_sum = payload.get("probe_summary") or {}
+            if isinstance(probe_sum, Mapping) and "all" in probe_sum and isinstance(probe_sum["all"], Mapping):
+                probe_sum = probe_sum["all"]
             probe_tag = ""
             if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
                 probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
+            task_extras = [
+                t.get("extra") or {}
+                for t in (payload.get("tasks") or {}).values()
+                if isinstance(t, Mapping)
+            ]
+            cache_tag = ""
+            if any(bool(e.get("upstream_base_cache_reused")) for e in task_extras):
+                up_vals = [
+                    float(e["upstream_base_inference_seconds"])
+                    for e in task_extras
+                    if isinstance(e.get("upstream_base_inference_seconds"), (int, float))
+                    and math.isfinite(float(e["upstream_base_inference_seconds"]))
+                ]
+                cache_tag = (
+                    f" (reused cached base ~{sum(up_vals):.1f}s)" if up_vals else " (reused cached base)"
+                )
             print(
                 f"  [{status.upper():7s}] {ds:22s} | {method:30s} ({regime:9s} | {track:17s}) | "
                 f"train={_fmt_score(payload.get('train_mean'))} "
                 f"holdout={_fmt_score(payload.get('holdout_mean'))} "
                 f"all={_fmt_score(payload.get('all_mean'))} | "
                 f"1/6/24h={h_str}{probe_tag} | cov={payload.get('coverage_min', 0.0):.3f} | "
-                f"{payload.get('wall_seconds', 0.0):.2f}s",
+                f"{payload.get('wall_seconds', 0.0):.2f}s{cache_tag}",
                 flush=True,
             )
             if payload.get("error"):
@@ -3748,9 +4315,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "TimesFM25_Univar",
             "TiRex2_Univar",
         ):
-            _release_model_cache()
+            _release_model_cache(device=device)
 
-    _release_model_cache()
+    _release_model_cache(device=device)
     return 1 if had_error else 0
 
 
