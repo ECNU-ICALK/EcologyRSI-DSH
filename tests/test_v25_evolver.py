@@ -1671,6 +1671,19 @@ class TestV25Task6BlendProbeHardeningAndDeviceUsed(unittest.TestCase):
             self.assertEqual(tel_leg["device_used"], "")
             self.assertEqual(tel_leg["devices_used"], [])
 
+            # (d) Bare-string / frozenset model_tool_devices_used without scalar device_used still records device
+            tools_str = _make_tools(root / "evo_str", benches=[bench])
+            fake_rep_str = {
+                **fake_rep_legacy,
+                "model_tool_seconds": 0.0,
+                "model_tool_devices_used": "cuda",
+            }
+            with patch.object(evolver, "judge_program", return_value=(fake_rep_str, None)):
+                tools_str._judge_template(tpl_dir, root / "chk_str")
+            tel_str = tools_str.model_telemetry_summary()
+            self.assertEqual(tel_str["device_used"], "cuda")
+            self.assertEqual(tel_str["devices_used"], ["cuda"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -804,6 +804,48 @@ class TestV25DeviceUsedEndToEndPipeline(unittest.TestCase):
                 self.assertEqual(agg["model_tool_device_used"], "cuda")
                 self.assertEqual(agg["model_tool_devices_used"], ["cpu", "cuda"])
 
+                # 6) _extract_model_tool_device_fields falls back when primary has whitespace-only values
+                dev_fb, devs_fb = loop_mod._extract_model_tool_device_fields(
+                    {"model_tool_device_used": "   ", "model_tool_devices_used": ["  "]},
+                    {"model_tool_device_used": "cuda", "model_tool_devices_used": "cuda"},
+                )
+                self.assertEqual(dev_fb, "cuda")
+                self.assertEqual(devs_fb, ["cuda"])
+
+                # 7) _extract_fast_track_model_telemetry normalizes bare string & frozenset devices
+                ft_str = loop_mod._extract_fast_track_model_telemetry({"model_tool_devices_used": "cuda"})
+                self.assertEqual(ft_str["model_tool_devices_used"], ["cuda"])
+                ft_set = loop_mod._extract_fast_track_model_telemetry(
+                    {"model_tool_devices_used": frozenset({"cuda", "cpu"})}
+                )
+                self.assertEqual(ft_set["model_tool_devices_used"], ["cpu", "cuda"])
+                self.assertEqual(
+                    loop_mod._extract_fast_track_model_telemetry(
+                        {"model_tool_device_used": "   ", "model_tool_devices_used": ["  "]}
+                    ),
+                    {},
+                )
+
+                # 8) _log_evolver_finished falls back on whitespace-only outcome devices & normalizes bare string
+                evo._log_evolver_finished(
+                    "evo:v25ws",
+                    1,
+                    {
+                        "session": {**base_sess, "devices_used": "cuda", "model_tool_devices_used": "cuda"},
+                        "candidates": [],
+                        "device_used": "   ",
+                        "devices_used": ["  "],
+                        "model_tool_device_used": "  ",
+                        "model_tool_devices_used": "  ",
+                    },
+                )
+                with Ledger(ledger_path) as db:
+                    ws_rows = [e.body for e in db.events("evo:v25ws") if e.kind == "evolver_finished"]
+                self.assertEqual(ws_rows[0]["device_used"], "cuda")
+                self.assertEqual(ws_rows[0]["devices_used"], ["cuda"])
+                self.assertEqual(ws_rows[0]["model_tool_device_used"], "cuda")
+                self.assertEqual(ws_rows[0]["model_tool_devices_used"], ["cuda"])
+
 
 class TestV25TabularSeriesSlicesPipeline(unittest.TestCase):
     """Glue 4: tabular_features -> evolver -> broker.train_standalone -> worker_main per-series split."""

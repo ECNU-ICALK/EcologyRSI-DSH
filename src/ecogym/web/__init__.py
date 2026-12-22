@@ -196,6 +196,20 @@ def configure_remote(*, url: str | None = None, token: str | None = None, proxy:
     }
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def status(*, profile: str = "web") -> dict[str, Any]:
     directory = profile_dir(profile)
     manifest = _manifest(directory)
@@ -208,13 +222,20 @@ def status(*, profile: str = "web") -> dict[str, Any]:
     raw_env = settings.get("env") if settings else None
     env = raw_env if isinstance(raw_env, dict) else {}
     raw_home = settings.get("home") if settings else None
-    home = Path(raw_home if isinstance(raw_home, str) and raw_home.strip() else Path.home() / ".ecogym")
-    raw_runtime = env.get("ECOGYM_RUNTIME_PYTHON")
-    runtime = Path(raw_runtime if isinstance(raw_runtime, str) and raw_runtime.strip()
-                   else home / "runtime" / "python" / "bin" / "python")
+    home = Path(
+        raw_home
+        if isinstance(raw_home, str) and raw_home.strip()
+        else (os.environ.get("ECOGYM_HOME") or Path.home() / ".ecogym")
+    ).expanduser()
+    raw_runtime = env.get("ECOGYM_RUNTIME_PYTHON") or os.environ.get("ECOGYM_RUNTIME_PYTHON")
+    runtime = Path(
+        raw_runtime
+        if isinstance(raw_runtime, str) and raw_runtime.strip()
+        else home / "runtime" / "python" / "bin" / "python"
+    ).expanduser()
     remote_url = (settings or {}).get("remote_url") or os.environ.get("ECOGYM_REMOTE_URL") or None
     py = settings.get("python") if settings else None
-    python_found = isinstance(py, str) and bool(py.strip()) and Path(py).is_file()
+    python_found = isinstance(py, str) and bool(py.strip()) and _safe_is_file(Path(py))
     return {
         "mode": "remote" if remote_url else "local",
         "remote_url": remote_url,
@@ -228,7 +249,7 @@ def status(*, profile: str = "web") -> dict[str, Any]:
         "python_found": python_found,
         "home": str(home),
         "agent_runtime": str(runtime),
-        "agent_runtime_found": runtime.exists(),
+        "agent_runtime_found": _safe_exists(runtime),
         "data_root": env.get("ECOGYM_DATA_ROOT"),
     }
 

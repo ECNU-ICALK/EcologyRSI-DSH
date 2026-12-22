@@ -69,6 +69,14 @@ except Exception:
     _REAL_TORCH = None
     _HAS_TORCH = False
 
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 _PY310_TORCH_EXE = Path(
     os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
     or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
@@ -1132,7 +1140,7 @@ class V21ModelsModeBFixesTests(unittest.TestCase):
             np.testing.assert_allclose(fc_mat, reconstructed, rtol=0.0, atol=1e-12)
 
     @unittest.skipUnless(
-        _HAS_HOST_ECOGYM and _PY310_TORCH_EXE.is_file(),
+        _HAS_HOST_ECOGYM and _safe_is_file(_PY310_TORCH_EXE),
         "requires host ecogym + py310 PyTorch environment for cross-venv broker round-trip",
     )
     def test_09_cross_venv_broker_real_pytorch_realmlp_roundtrip(self) -> None:

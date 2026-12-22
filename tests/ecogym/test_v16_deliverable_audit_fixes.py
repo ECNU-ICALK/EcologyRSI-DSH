@@ -1536,6 +1536,20 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
             unverified = acq_dir / "org__unverified"
             unverified.mkdir(parents=True)
             (unverified / "model.safetensors").write_bytes(b"unverified")
+            # Dir 4: ONLY config.json + matching download meta -> MUST NOT skip (aligned with V25 _dir_has_model_files)!
+            cfg_only = acq_dir / "org__cfg_only"
+            cfg_only.mkdir(parents=True)
+            (cfg_only / "config.json").write_text('{"arch": "demo"}', encoding="utf-8")
+            (cfg_only / acquire_mod._DOWNLOAD_META_FILENAME).write_text(
+                json.dumps({"resolved_revision": "3" * 40}), encoding="utf-8"
+            )
+            # Dir 5: 0-byte weight file + matching download meta -> MUST NOT skip!
+            zero_wt = acq_dir / "org__zero_wt"
+            zero_wt.mkdir(parents=True)
+            (zero_wt / "model.safetensors").write_bytes(b"")
+            (zero_wt / acquire_mod._DOWNLOAD_META_FILENAME).write_text(
+                json.dumps({"resolved_revision": "4" * 40}), encoding="utf-8"
+            )
             (acq_dir / "registry.json").write_text(
                 json.dumps({
                     "schema": "ecogym.acquired-resources/1",
@@ -1565,6 +1579,22 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
                             "local_path": str(unverified),
                             "reason": "test",
                         },
+                        "org/cfg_only": {
+                            "repo_id": "org/cfg_only",
+                            "requested_revision": "",
+                            "revision": "main",
+                            "resolved_revision": "3" * 40,
+                            "local_path": str(cfg_only),
+                            "reason": "test",
+                        },
+                        "org/zero_wt": {
+                            "repo_id": "org/zero_wt",
+                            "requested_revision": "",
+                            "revision": "main",
+                            "resolved_revision": "4" * 40,
+                            "local_path": str(zero_wt),
+                            "reason": "test",
+                        },
                     },
                 }),
                 encoding="utf-8",
@@ -1588,10 +1618,18 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
                 redirect_stdout(buf),
             ):
                 exec(compile(replay_src or "", "mode_b_replay_v16", "exec"), {})
-            self.assertEqual(len(dl_calls), 2, dl_calls)
+            self.assertEqual(len(dl_calls), 4, dl_calls)
             replayed_map = {item["repo_id"]: item["revision"] for item in dl_calls}
-            self.assertEqual(replayed_map, {"org/meta_only": "a" * 40, "org/unverified": "2" * 40})
-            self.assertIn("models(replayed=2,skipped=1,failed=0)", buf.getvalue())
+            self.assertEqual(
+                replayed_map,
+                {
+                    "org/meta_only": "a" * 40,
+                    "org/unverified": "2" * 40,
+                    "org/cfg_only": "3" * 40,
+                    "org/zero_wt": "4" * 40,
+                },
+            )
+            self.assertIn("models(replayed=4,skipped=1,failed=0)", buf.getvalue())
 
         # Fix 6: Slim archive excludes colab/*.ipynb (zero self-reference) and matches EXPECTED_SRC_SHA
         if self.SLIM_TAR.is_file():

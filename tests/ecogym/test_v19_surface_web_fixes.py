@@ -506,6 +506,30 @@ class V19WebInitFixesTests(unittest.TestCase):
                 self.assertEqual(st_ok["python"], str(real_py))
                 self.assertTrue(st_ok["python_found"])
 
+                # 6) Respects ECOGYM_HOME / ECOGYM_RUNTIME_PYTHON when unset in settings and guards OSError
+                alt_home = Path(tmp) / "alt_home"
+                alt_rt = alt_home / "runtime" / "python" / "bin" / "python"
+                alt_rt.parent.mkdir(parents=True, exist_ok=True)
+                alt_rt.write_text("#!/bin/sh\n", encoding="utf-8")
+                settings_file.write_text(json.dumps({"remote_url": "https://demo.trycloudflare.com"}), encoding="utf-8")
+                with patch.dict(
+                    os.environ,
+                    {"ECOGYM_HOME": str(alt_home), "ECOGYM_RUNTIME_PYTHON": ""},
+                    clear=False,
+                ):
+                    st_env = status(profile="web")
+                self.assertEqual(st_env["home"], str(alt_home))
+                self.assertEqual(st_env["agent_runtime"], str(alt_rt))
+                self.assertTrue(st_env["agent_runtime_found"])
+                with (
+                    patch.object(Path, "is_file", side_effect=PermissionError("denied")),
+                    patch.object(Path, "exists", side_effect=PermissionError("denied")),
+                ):
+                    settings_file.write_text(json.dumps({"python": str(real_py), "home": tmp}), encoding="utf-8")
+                    st_perm = status(profile="web")
+                self.assertFalse(st_perm["python_found"])
+                self.assertFalse(st_perm["agent_runtime_found"])
+
     def test_configure_remote_writes_token_atomically_with_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "dsh-plugin.json"

@@ -347,8 +347,8 @@ class TestSequenceCovariatesMultiFutureAndActionSlots(unittest.TestCase):
             self.assertEqual(res["config"]["lookback"], 24)
             self.assertEqual(res["config"]["n_exog"], 2)
             self.assertEqual(res["config"]["n_fut"], 2)
-            self.assertFalse(res["config"]["episodic_wells"])
-            self.assertTrue(res["config"]["has_episodic_histories"])
+            self.assertEqual(res["config"]["future_columns"], ["u0", "u1"])
+            self.assertNotIn("episodic_wells", res["config"])
             manifest = {
                 "digest": "b" * 64,
                 "trainer": "dlinear_revin",

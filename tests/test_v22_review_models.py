@@ -59,6 +59,14 @@ from ecogym.episodes.models import tabular_features as tf  # noqa: E402
 from ecogym.episodes.models import worker_main  # noqa: E402
 from ecogym.episodes.models.config import ModelToolsConfig, ModelToolsContext  # noqa: E402
 
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 _PY310_TORCH_EXE = Path(
     os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
     or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
@@ -364,7 +372,7 @@ class V22ReviewModelsTests(unittest.TestCase):
         assert h_seg is not None
         np.testing.assert_array_equal(h_seg, [0, 0, 0])
 
-    @unittest.skipUnless(_PANDAS31_EXE.is_file(), "requires pandas 3.1.0 runtime Python")
+    @unittest.skipUnless(_safe_is_file(_PANDAS31_EXE), "requires pandas 3.1.0 runtime Python")
     def test_02b_real_pandas31_future_history_and_shim_extraction(self) -> None:
         """Live pandas 3.1.0 verification: reordered columns, StringDtype, datetime64, bool, and shim."""
 
@@ -639,7 +647,7 @@ class V22ReviewModelsTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. [#209 P1 #4] Real PyTorch two_stage_orthogonal + action_monotonicity reload
     # ------------------------------------------------------------------
-    @unittest.skipUnless(_PY310_TORCH_EXE.is_file(), "requires py310 PyTorch environment")
+    @unittest.skipUnless(_safe_is_file(_PY310_TORCH_EXE), "requires py310 PyTorch environment")
     def test_04_two_stage_monotonicity_stage1_early_exit_reload_stays_control_inactive(self) -> None:
         """Real PyTorch save/reload (single & partitioned) must keep control_head_active=False after Stage 1 exit."""
 
@@ -1407,7 +1415,7 @@ class V22ReviewModelsTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 10. Standalone isolated Py3.10 worker_main import check
     # ------------------------------------------------------------------
-    @unittest.skipUnless(_PY310_TORCH_EXE.is_file(), "requires py310 interpreter")
+    @unittest.skipUnless(_safe_is_file(_PY310_TORCH_EXE), "requires py310 interpreter")
     def test_10_isolated_py310_worker_import_clean(self) -> None:
         """worker_main.py, tabular_features.py, sequence_features.py import cleanly under python -I -B."""
 

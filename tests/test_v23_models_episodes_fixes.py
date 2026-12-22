@@ -61,6 +61,14 @@ from ecogym.harness import seed
 from ecogym.kernel.ledger import Ledger
 from tests.ecogym.helpers import synthetic_bench
 
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 _PY310_TORCH_EXE = Path(
     os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
     or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
@@ -411,7 +419,7 @@ class TestV23B1SequenceFutureCovariates(unittest.TestCase):
         self.assertIsNotNone(aligned[0])
         self.assertIsNone(aligned[1])
 
-    @unittest.skipUnless(_PY310_TORCH_EXE.is_file(), "requires py310 PyTorch environment")
+    @unittest.skipUnless(_safe_is_file(_PY310_TORCH_EXE), "requires py310 PyTorch environment")
     def test_py310_torch_dlinear_3d_future_and_mismatch_error(self) -> None:
         script = textwrap.dedent(
             f"""

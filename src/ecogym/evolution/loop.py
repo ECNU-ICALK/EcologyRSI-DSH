@@ -1596,6 +1596,28 @@ def _is_timeout_only_incumbent_arm(
     )
 
 
+def _normalize_device_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    return s or None
+
+
+def _normalize_device_list(raw: Any, *, preserve_empty: bool = False) -> list[str] | None:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            return [s]
+        return [] if preserve_empty else None
+    if isinstance(raw, (Sequence, set, frozenset)) and not isinstance(raw, bytes):
+        items = sorted(raw) if isinstance(raw, (set, frozenset)) else raw
+        cleaned = [str(d).strip() for d in items if str(d).strip()]
+        if cleaned:
+            return cleaned
+        return [] if preserve_empty else None
+    return None
+
+
 def _extract_fast_track_model_telemetry(
     report: Mapping[str, Any],
     *,
@@ -1614,15 +1636,9 @@ def _extract_fast_track_model_telemetry(
     misses = int(raw_misses) if isinstance(raw_misses, int) and not isinstance(raw_misses, bool) else None
     err_cnt = int(raw_errs) if isinstance(raw_errs, int) and not isinstance(raw_errs, bool) else None
     has_dev = "model_tool_device_used" in report
-    raw_dev = report.get("model_tool_device_used")
-    dev_used = str(raw_dev).strip() or None if raw_dev is not None else None
+    dev_used = _normalize_device_name(report.get("model_tool_device_used"))
     has_devs = "model_tool_devices_used" in report
-    raw_devs = report.get("model_tool_devices_used")
-    devs_used = (
-        [str(d).strip() for d in raw_devs if str(d).strip()]
-        if isinstance(raw_devs, Sequence) and not isinstance(raw_devs, (str, bytes))
-        else None
-    )
+    devs_used = _normalize_device_list(report.get("model_tool_devices_used"), preserve_empty=True)
     raw_err_list = report.get("model_tool_errors")
     err_list = (
         [str(e).strip() for e in raw_err_list if str(e).strip()]
@@ -1675,19 +1691,12 @@ def _extract_model_tool_device_fields(
 ) -> tuple[str | None, list[str] | None]:
     """Extract normalized ``(model_tool_device_used, model_tool_devices_used)`` without splitting strings."""
 
-    raw_dev = primary.get("model_tool_device_used") or fallback.get("model_tool_device_used")
-    dev = str(raw_dev).strip() or None if raw_dev is not None else None
-    raw_devs = primary.get("model_tool_devices_used") or fallback.get("model_tool_devices_used")
-    devs: list[str] | None = None
-    if isinstance(raw_devs, str):
-        s_dev = raw_devs.strip()
-        if s_dev:
-            devs = [s_dev]
-    elif isinstance(raw_devs, (Sequence, set, frozenset)) and not isinstance(raw_devs, bytes):
-        items = sorted(raw_devs) if isinstance(raw_devs, (set, frozenset)) else raw_devs
-        cleaned = [str(d).strip() for d in items if str(d).strip()]
-        if cleaned:
-            devs = cleaned
+    dev = _normalize_device_name(primary.get("model_tool_device_used")) or _normalize_device_name(
+        fallback.get("model_tool_device_used")
+    )
+    devs = _normalize_device_list(primary.get("model_tool_devices_used")) or _normalize_device_list(
+        fallback.get("model_tool_devices_used")
+    )
     return dev, devs
 
 
@@ -7542,18 +7551,19 @@ class Evolution:
     ) -> None:
         session = outcome["session"]
         ev_tel: dict[str, Any] = {}
-        for tel_key in (
-            "model_tool_seconds",
-            "device_used",
-            "devices_used",
-            "model_tool_device_used",
-            "model_tool_devices_used",
-        ):
-            val = outcome.get(tel_key)
-            if val is None or val == "" or val == []:
-                val = session.get(tel_key)
-            if val is not None and val != "" and val != []:
-                ev_tel[tel_key] = val
+        sec_val = outcome.get("model_tool_seconds")
+        if sec_val is None or sec_val == "":
+            sec_val = session.get("model_tool_seconds")
+        if sec_val is not None and sec_val != "":
+            ev_tel["model_tool_seconds"] = sec_val
+        for dev_key in ("device_used", "model_tool_device_used"):
+            d_val = _normalize_device_name(outcome.get(dev_key)) or _normalize_device_name(session.get(dev_key))
+            if d_val is not None:
+                ev_tel[dev_key] = d_val
+        for devs_key in ("devices_used", "model_tool_devices_used"):
+            ds_val = _normalize_device_list(outcome.get(devs_key)) or _normalize_device_list(session.get(devs_key))
+            if ds_val is not None:
+                ev_tel[devs_key] = ds_val
         self._log(run_id, "evolver_finished", {
             "generation": generation,
             **({"relay_stage": relay_stage} if relay_stage is not None else {}),

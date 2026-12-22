@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![Domains: 5 Ecological Domains](https://img.shields.io/badge/domains-5%20Ecological%20Domains-0e8a16)
-![Tests: 1872 OK](https://img.shields.io/badge/tests-1872%20OK-2ea44f)
+![Tests: 1895 OK](https://img.shields.io/badge/tests-1895%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 > **一句话看懂**：大模型本身权重冻结，进化的对象是智能体带进任务的 **Harness**（普通文件构成的工作说明、技能、代码模板 `template/` 与经验库）。框架支持 **Mode A（纯 CPU 进化 Harness）** 与 **Mode B（零预下载自主 GPU 建模与训练 + 智能体按需动态获取开源 PyPI 框架与 HuggingFace 权重，支持从零自主设计架构或离线封装微调）**，持续沉淀可跨任务迁移的 Harness 资产与带客观结果标注的多轮训练轨迹。
@@ -74,7 +74,7 @@ flowchart LR
     - **v2 跨领域 `@1` 突破 `≥90%` 因果 + 超越专家**：开启硬探针与不变量门控后，V16-Final Mode A 达 **`0.3420`**（较双域专家 `+0.0542`，8/8 全胜，探针 **`92.5%`**；G7a 候选达 `0.3442` / **`95.0%`**）；V21 Mode B（G4a）达 **`0.3065`**（8/8 全胜，探针 **`93.0%`**，违约 `0.00%`；温室探针 **`95.0%`**、微宇宙 `@1` 技能 **`0.4221`** 超专家 `+0.0737`）。
   - **当前短板（下一步靶心）**：
     - **v2 进化尚未做留出与封存独立验收**：V16–V23 全部 v2 成绩目前均仅来自 `model_selection` 训练集，尚未运行 `ecogym evolve verify --holdout` / `--sealed validation` 验证未见任务与未来期泛化。
-    - **跨领域温室精度与预训练权重接入仍滞后**：跨领域联合运行时，温室被动技能（`~0.19`）仍落后于温室专家（`0.2273`）与零样本 `Chronos-3`（`0.4192`）；Mode B 已能自主下载 `TimesFM-2.5` / `Granite-TTM` / `TiRex-2` 权重，但尚未接入已采纳 v2 模板，且 `@2` 上 Mode B 总分（`0.2738–0.2803`）暂落后 Mode A（`0.2895–0.2948`）约 `0.015`（V24 已针对这两点做闭环修复）。
+    - **跨领域温室精度与预训练权重接入仍滞后**：跨领域联合运行时，温室被动技能（`~0.19`）仍落后于温室专家（`0.2273`）与零样本 `Chronos-3`（`0.4192`）；Mode B 已能自主下载 `TimesFM-2.5` / `Granite-TTM` / `TiRex-2` 权重，但尚未接入已采纳 v2 模板，且 `@2` 上 Mode B 总分（`0.2738–0.2803`）暂落后 Mode A（`0.2895–0.2948`）约 `0.015`（V24/V25 已针对这两点完成闭环修复与加固）。
     - **外部基线待按现行口径补齐**：现有 118 项外部 v2 基线运行于 `2026-12-16` 的 `@1` 旧探针口径，尚未覆盖 `@2` 物理孔隔离套件、现行 `probes.py` 及 3 个新领域（水域 / 水文 / 生物反应器）。
 
 下面用**三个递进实验**展开完整证据：
@@ -194,7 +194,7 @@ v2 将任务升级为**可控生态世界模型（`当前状态 + 未来控制�
 | **V23 Mode A CPU**（`evo:35569f83f15f`） | 运行中（第 5/10 代，0 采纳） | `0.2642 →` G4a `0.2914`<br>*（`+0.0256`, CI 跨 0）* | `0.1879`（探针 `90.0%`） | `0.3948`（探针 `90.7%`） | `90.4%` | **`0.00%`** |
 | *(历史对照)* **V15 Mode A CPU**（`evo:3ea29ec3b82d`） | 早期无硬门控（G1 采纳） | `0.2361 → 0.2925` | `0.2302` | `0.3548` | `65.2%`（GH `72.5%` / MC `57.9%`） | `0.00%` |
 
-> \*注：① 表 1/2 中 `past_only` 探针均按现行 `HEAD` 口径实测（微宇宙恒定环境列历史同步扰动使 `past_only` 达 `70.1%`，但全部稀释探针仍 `0%`；跨领域 `past_only` 现行 `55.0%` 对应 `2026-12-16` 旧口径 `35.0%`）。② `evo:5c57fd1ed636` 数据源自 [`reports/v16-4runs-live-audit-2026-12-18.md`](reports/v16-4runs-live-audit-2026-12-18.md) 法医审计（报告未单列 G3a 分域均分；G3a 在硬探针与不变量门控下采纳）。③ `evo:c70344731012` 第 5 代候选 G5a（`0.3002`）系在任任务欠复本超时引发的假阳性采纳，已在 **V24 Manski 最坏洁净任务复核**中回放拦截（同时保留 G4a 真胜 `0.3065`），故本表仅认 G4a 为有效采纳。④ 上述全部 v2 进化运行均**尚未执行** `ecogym evolve verify --holdout` / `--sealed validation` 独立验收，当前成绩仅反映 `model_selection` 训练集隐藏期水平；Mode B 自主下载的 `TimesFM-2.5` / `Granite-TTM` / `TiRex-2` 权重尚未接入已采纳模板（V24 已补齐离线发现与 `unused_acquired` 调度）。
+> \*注：① 表 1/2 中 `past_only` 探针均按现行 `HEAD` 口径实测（微宇宙恒定环境列历史同步扰动使 `past_only` 达 4 任务均率 `70.1%`、汇总 `42/60 = 70.0%`，但全部稀释探针仍 `0%`；跨领域 `past_only` 现行 8 任务均率 `55.0%` 对应 `2026-12-16` 旧口径 `35.0%`）。② `evo:5c57fd1ed636` 数据源自 [`reports/v16-4runs-live-audit-2026-12-18.md`](reports/v16-4runs-live-audit-2026-12-18.md) 法医审计（报告未单列 G3a 分域均分；G3a 在硬探针与不变量门控下采纳）。③ `evo:c70344731012` 第 5 代候选 G5a（`0.3002`）系在任任务欠复本超时引发的假阳性采纳，已在 **V24 Manski 最坏洁净任务复核**中回放拦截（同时保留 G4a 真胜 `0.3065`），故本表仅认 G4a 为有效采纳。④ 上述全部 v2 进化运行均**尚未执行** `ecogym evolve verify --holdout` / `--sealed validation` 独立验收，当前成绩仅反映 `model_selection` 训练集隐藏期水平；Mode B 自主下载的 `TimesFM-2.5` / `Granite-TTM` / `TiRex-2` 权重尚未接入已采纳模板（V24/V25 已补齐离线发现、`unused_acquired` 调度、权重目录验真与 HF Hub 回退）。
 
 ---
 
@@ -328,11 +328,12 @@ src/ecogym/
 - **外循环与接力稳健性**：解耦在任新鲜度检查与历史无偏池化并统一接力 Mean/SD 池；封堵 2-退化超时在任臂绕过；优化接力精英排序并消除 Gen 3 重复在任刷新；导出规范 `relay.is_locally_degraded_smoke()`；全链路透传 Mode B 快通/回合设备遥测。
 - **经验归因与交叉演化**：对非在任 `base` 实施同尺度控制变量归因防止误证伪；保护交叉子代的已采纳 `parent` 干线血统；`version_diversity` 与 `render_crossover_brief` 统一按同尺度（`template_direct` vs `episode`）比较；过滤退化超时与过时 `seed` 对比并放宽晚代超越在任的内循环突破准入。
 - **进化器、内循环与 Mode B 训练**：统一 `screen_templates`/`check_candidate`/`select_local_finalists` 本地退化硬门控；去重过期跟进并纠偏过期预置 `base`；单窗自动/工作区棘轮严禁退步；按 `(task, target, horizon)` 连续 `series_slices` 执行 `h` 步因果隔离带早停（修复跨任务尾部验证偏移）；加固权重目录验真、补齐 Chronos/TimesFM HF Hub 回退并端到端透传 `model_tool_device_used` / `model_tool_devices_used`。
+- **外部基准脚本审计修复与交付加固**：在 `benchmarks/external_baselines/{core,greenhouse_gpu,microcosm_gpu,microcosm_cpu,greenhouse_cpu}.py` 中补齐反事实探针历史处理透传、`R3_online` 逐时刻因果探针回放、温室 GPU 通道身份嵌入/季节锚点对齐/`uses_exog`/缓存耗时透明化及微宇宙脉冲稀释状态追踪（新增 22 项回归单测并在 ML 环境下全部实跑通过）；将 Mode B Colab VM 恢复权重校验统一至 V25 `catalog._dir_has_model_files`、补齐 `web.status()` `ECOGYM_HOME`/`OSError` 容错、统一 `loop.py`/`evolver.py` 设备遥测规范化，并加固 6 份可选跨环境测试的沙箱访问守卫（全仓 1,895 项单测零导入失败）。
 
 ### 开发与验证
 
 ```bash
-make test                                              # 运行全量单元测试（1,872 项；缺外部数据依赖时自动跳过）
+make test                                              # 运行全量单元测试（1,895 项；缺可选 ML/外部数据依赖时自动跳过）
 make lint                                              # ruff 代码规范检查（0 错误）
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

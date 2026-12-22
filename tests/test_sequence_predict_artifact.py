@@ -56,6 +56,14 @@ from ecogym.kernel import clock  # noqa: E402
 from ecogym.task.suite import SuiteGates  # noqa: E402
 from tests.ecogym.helpers import synthetic_bench  # noqa: E402
 
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 _PY310_TORCH_EXE = Path(
     os.environ.get("ECOGYM_TEST_TORCH_PYTHON")
     or (Path.home() / "anaconda" / "envs" / "py310" / "bin" / "python")
@@ -287,7 +295,7 @@ class SequencePredictArtifactTests(unittest.TestCase):
         np.testing.assert_allclose(ev_payload["futures"][0], payload["futures"][0], equal_nan=True)
 
     @unittest.skipUnless(
-        _PY310_TORCH_EXE.is_file(),
+        _safe_is_file(_PY310_TORCH_EXE),
         "requires py310 PyTorch environment for real timexer_revin forward pass",
     )
     def test_02_real_pytorch_run4_timexer_broker_raw_inputs_and_physical_postprocess(self) -> None:
@@ -1091,7 +1099,7 @@ class SequencePredictArtifactTests(unittest.TestCase):
             self.assertIn("NaN", diag_probs[0])
 
     @unittest.skipUnless(
-        _PY310_TORCH_EXE.is_file(),
+        _safe_is_file(_PY310_TORCH_EXE),
         "requires py310 PyTorch environment for full judge_program -> client_shim -> broker -> worker round-trip",
     )
     def test_09_end_to_end_sandboxed_predictor_calls_direct_timexer_predict_artifact(self) -> None:

@@ -97,24 +97,38 @@ _CUCUMBER_EPISODES = ("AiCU", "DeepGreens", "Croperators", "iGrow", "Sonoma")
 _TOMATO_EPISODES = ("AICU", "Automatoes", "Digilog", "TheAutomators", "IUACAAS")
 
 
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def is_synthetic_data_root(data_root: str | Path) -> bool:
     """Return True if ``data_root`` was generated as a Tier 3 synthetic smoke fixture."""
     root = Path(data_root)
-    return (root / SYNTHETIC_MARKER_NAME).is_file() or (root / "greenhouse" / SYNTHETIC_MARKER_NAME).is_file()
+    return _safe_is_file(root / SYNTHETIC_MARKER_NAME) or _safe_is_file(root / "greenhouse" / SYNTHETIC_MARKER_NAME)
 
 
 def validate_dataset(dataset: str, data_root: Path | None = None) -> dict[str, Any]:
     """Validate that ``dataset`` exists and matches ``ecogym.data.loaders.source_files``."""
     load_domains()
     spec = dataset_spec(dataset)
-    if data_root is not None and (data_root / spec.path).is_dir():
+    if data_root is not None and _safe_is_dir(data_root / spec.path):
         ds_dir = data_root / spec.path
     elif data_root is None:
         ds_dir = dataset_dir(spec, root=None)
     else:
         ds_dir = data_root / spec.path
 
-    if not ds_dir.is_dir():
+    if not _safe_is_dir(ds_dir):
         return {"dataset": dataset, "ok": False, "path": str(ds_dir), "file_count": 0, "reason": "directory missing"}
 
     files = source_files(spec, ds_dir)
@@ -507,7 +521,7 @@ def prepare_greenhouse_data(
         if root in seen:
             continue
         seen.add(root)
-        if not root.is_dir() or is_synthetic_data_root(root):
+        if not _safe_is_dir(root) or is_synthetic_data_root(root):
             continue
         checks = {ds: validate_dataset(ds, data_root=root) for ds in datasets}
         if all(c["ok"] for c in checks.values()):
@@ -532,7 +546,7 @@ def prepare_greenhouse_data(
         arc_candidates.append(Path(archive_path).expanduser().resolve())
     arc_candidates.extend(DEFAULT_ARCHIVE_CANDIDATES)
     for arc in arc_candidates:
-        if not arc.is_file():
+        if not _safe_is_file(arc):
             continue
         target_root.mkdir(parents=True, exist_ok=True)
         low = arc.name.lower()

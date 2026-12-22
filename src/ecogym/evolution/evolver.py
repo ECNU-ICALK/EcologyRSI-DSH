@@ -4946,7 +4946,7 @@ def _aggregate_smoke_model_telemetry(reports: Mapping[str, Any]) -> dict[str, An
     smoke_mt_devs: list[str] = []
     for r in valid_reports:
         raw_r_devs = r.get("model_tool_devices_used")
-        if isinstance(raw_r_devs, (list, tuple, set)):
+        if isinstance(raw_r_devs, (list, tuple, set, frozenset)):
             for d_item in raw_r_devs:
                 dn = _normalize_device_used(d_item)
                 if dn and dn not in smoke_mt_devs:
@@ -9228,11 +9228,15 @@ class EvolverTools:
             if not isinstance(r, Mapping):
                 continue
             raw_devs = r.get("model_tool_devices_used")
-            if isinstance(raw_devs, (list, tuple, set)):
+            if isinstance(raw_devs, (list, tuple, set, frozenset)):
                 for d_item in raw_devs:
                     dn = _normalize_device_used(d_item)
                     if dn and dn not in mt_devices:
                         mt_devices.append(dn)
+            elif isinstance(raw_devs, str):
+                dn = _normalize_device_used(raw_devs)
+                if dn and dn not in mt_devices:
+                    mt_devices.append(dn)
             for k_dev in ("model_tool_device_used", "device_used"):
                 dn = _normalize_device_used(r.get(k_dev))
                 if dn and dn not in mt_devices:

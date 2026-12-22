@@ -1047,7 +1047,7 @@ class P1ArtifactCacheWorkerLruAndPipelineTests(unittest.TestCase):
             config={"epochs": 8},
             seed=0,
         )
-        self.assertLessEqual(entry["lookback"], 4)
+        self.assertLessEqual(entry["lookback"], 10)
         self.assertGreaterEqual(int(entry["metrics"]["n_windows"]), 30)
         self.assertIn("val_norm_mse", entry["metrics"])
         # Inference right after a NaN well gap must not bleed the previous well
@@ -1075,12 +1075,12 @@ class P1ArtifactCacheWorkerLruAndPipelineTests(unittest.TestCase):
             extra_histories=[s_small],
         )
         self.assertIn("val_norm_mse", entry2["metrics"])
-        self.assertFalse(entry2["episodic_wells"])
+        self.assertEqual(entry2["lookback"], 12)
         p_small = worker_main._predict_sequence_entry(entry2, s_small[-12:])
         self.assertEqual(p_small.shape, (1, 2))
         self.assertTrue(np.all(np.isfinite(p_small)))
 
-        # 3. Continuous model (episodic_wells=False) MUST keep full lookback across a 2-step sensor dropout
+        # 3. Continuous segment (explicit segment_id) MUST keep full lookback across a 2-step sensor dropout
         tail_with_dropout = s_small[-12:].copy()
         tail_with_dropout[7:9, 0] = np.nan
         seen_inputs: list[np.ndarray] = []
@@ -1095,7 +1095,11 @@ class P1ArtifactCacheWorkerLruAndPipelineTests(unittest.TestCase):
                 return orig_net(yw, ew)
 
         entry2_spy = {**entry2, "net": _SpyNet()}
-        p_drop = worker_main._predict_sequence_entry(entry2_spy, tail_with_dropout)
+        p_drop = worker_main._predict_sequence_entry(
+            entry2_spy,
+            tail_with_dropout,
+            segment_id=np.zeros(12, dtype=np.int64),
+        )
         self.assertEqual(p_drop.shape, (1, 2))
         self.assertTrue(np.all(np.isfinite(p_drop)))
         # Earlier valid steps before the 2-step dropout must be preserved (NOT flat-padded from row 9)

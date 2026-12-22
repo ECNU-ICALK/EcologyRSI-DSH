@@ -670,7 +670,11 @@ class WebSearchAuthCircuitBreakerTests(unittest.TestCase):
 class RealSnapshotReplayTests(unittest.TestCase):
     def test_evo_bf0c6c988b25_counterfactual_adopts_gen1_and_detects_broken_search(self) -> None:
         snap = Path.home() / ".ecogym" / "colab-backups" / "evo-bf0c6c988b25-live.json"
-        if not snap.is_file():
+        try:
+            has_snap = snap.is_file()
+        except OSError:
+            has_snap = False
+        if not has_snap:
             self.skipTest("local colab backup snapshot not present")
         data = json.loads(snap.read_text(encoding="utf-8"))
         n_tasks = len(data["suite"]["train"])

@@ -230,7 +230,11 @@ class MicrocosmDomainTests(unittest.TestCase):
         runtime_py = os.environ.get("ECOGYM_RUNTIME_PYTHON") or str(
             Path.home() / ".ecogym" / "runtime" / "python" / "bin" / "python"
         )
-        if not Path(runtime_py).is_file():
+        try:
+            has_runtime = Path(runtime_py).is_file()
+        except OSError:
+            has_runtime = False
+        if not has_runtime:
             self.skipTest("agent runtime python not installed")
         with mock.patch.dict(os.environ, {"ECOGYM_RUNTIME_PYTHON": runtime_py}):
             runtime = discover_runtime()

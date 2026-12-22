@@ -544,7 +544,7 @@ class Invariant1AffineZeroCrossingTests(unittest.TestCase):
             kw: dict[str, Any] = {"horizons": [1, 2, 3]}
             if "train_target_std" in sig.parameters:
                 kw["train_target_std"] = train_std
-            net = worker_main._build_torch_sequence_net("dlinear_revin", 16, 2, 0, 3, cfg, **kw)
+            net = worker_main._build_torch_sequence_net("dlinear_revin", 16, 2, 0, 3, cfg, **kw).double()
             revin = getattr(net, "revin", None)
             if revin is not None and hasattr(revin, "train_target_std"):
                 with torch.no_grad():
@@ -552,13 +552,15 @@ class Invariant1AffineZeroCrossingTests(unittest.TestCase):
                     buf.copy_(torch.as_tensor(train_std, dtype=buf.dtype, device=buf.device).reshape(buf.shape))
             return net
 
-        base_std = np.array([2.0, 0.5], dtype=np.float32)
+        base_std = np.array([2.0, 0.5], dtype=np.float64)
         # Include one normal varying sample and one strictly constant sample (std == 0, triggering floor!).
+        # Evaluate in float64 so large-shift cancellation (b=5000.0 -> 1 ULP ~4.9e-4 in float32) does not
+        # obscure true mathematical affine invariance of RevIN.normalize/denormalize.
         rng = np.random.default_rng(42)
-        y_var = rng.normal(loc=10.0, scale=2.0, size=(1, 16, 2)).astype(np.float32)
-        y_const = np.full((1, 16, 2), 10.0, dtype=np.float32)
-        y_base = torch.tensor(np.concatenate([y_var, y_const], axis=0), dtype=torch.float32)
-        latent_out = torch.tensor(rng.normal(size=(2, 3, 2)).astype(np.float32))
+        y_var = rng.normal(loc=10.0, scale=2.0, size=(1, 16, 2)).astype(np.float64)
+        y_const = np.full((1, 16, 2), 10.0, dtype=np.float64)
+        y_base = torch.tensor(np.concatenate([y_var, y_const], axis=0), dtype=torch.float64)
+        latent_out = torch.tensor(rng.normal(size=(2, 3, 2)).astype(np.float64), dtype=torch.float64)
 
         for residual_mode in (True, False):
             net_ref = _build_net(residual_mode, base_std)
@@ -582,8 +584,8 @@ class Invariant1AffineZeroCrossingTests(unittest.TestCase):
                 np.testing.assert_allclose(
                     recovered.cpu().numpy(),
                     den0.cpu().numpy(),
-                    rtol=1e-5,
-                    atol=1e-5,
+                    rtol=1e-9,
+                    atol=1e-9,
                     err_msg=f"RevIN.denormalize violated affine invariance (residual={residual_mode}, {label})",
                 )
 
