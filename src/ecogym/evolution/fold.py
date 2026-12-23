@@ -30,7 +30,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..kernel.canonical import canonical_json
 from ..kernel.ledger import Event, Ledger
+
+EVAL_SCALE_TEMPLATE = "template_direct"
+EVAL_SCALE_EPISODE = "agent_episode"
+_UNCONFIRMED_SCORE_STATUSES = frozenset({"timeout", "fit_timeout", "crashed", "fit_failed"})
 
 START = "evolve_started"
 EVENT_KINDS = frozenset({
@@ -76,6 +81,90 @@ _EVOLVER_SIDE_FIELDS = {
     "evolver_model_train_failed": "model_train_failures",
     "evolver_resource_acquired": "acquired_resources",
 }
+
+
+def _dedupe_entries(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    for item in entries:
+        key = canonical_json(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
+
+
+def _prepend_unique(
+    prefix: Sequence[dict[str, Any]], existing: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Idempotently prepend ``prefix`` before ``existing``, deduplicating identical entries in order."""
+
+    return _dedupe_entries([*prefix, *existing])
+
+
+def _is_usable_for_scale(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    role = item.get("role")
+    if role is not None and role not in ("candidate", "incumbent"):
+        return False
+    status = item.get("status")
+    if status is not None and status not in SCORED_STATUSES:
+        return False
+    return not (item.get("score_status") in _UNCONFIRMED_SCORE_STATUSES and not item.get("score_rejudged"))
+
+
+def round_eval_scale(round_: Mapping[str, Any]) -> str:
+    """Return ``'template_direct'`` for fast-track rounds or rounds whose usable entries are all fast-track,
+    otherwise ``'agent_episode'``."""
+
+    plan = round_.get("plan")
+    if bool(round_.get("fast_track")) or (isinstance(plan, Mapping) and bool(plan.get("fast_track"))):
+        return EVAL_SCALE_TEMPLATE
+    usable_eps = [item for item in (round_.get("episodes") or ()) if _is_usable_for_scale(item)]
+    if usable_eps:
+        return EVAL_SCALE_TEMPLATE if all(bool(item.get("fast_track")) for item in usable_eps) else EVAL_SCALE_EPISODE
+    stages = [st for st in (round_.get("relay_stages") or ()) if isinstance(st, Mapping)]
+    usable_stage_eps = [
+        item for st in stages for item in (st.get("episodes") or ()) if _is_usable_for_scale(item)
+    ]
+    if usable_stage_eps:
+        return (
+            EVAL_SCALE_TEMPLATE
+            if all(bool(item.get("fast_track")) for item in usable_stage_eps)
+            else EVAL_SCALE_EPISODE
+        )
+    finished_stages = [st for st in stages if st.get("finished")]
+    if finished_stages and all(bool(st.get("fast_track")) for st in finished_stages):
+        return EVAL_SCALE_TEMPLATE
+    if round_.get("eval_scale") == EVAL_SCALE_TEMPLATE:
+        return EVAL_SCALE_TEMPLATE
+    return EVAL_SCALE_EPISODE
+
+
+def finished_rounds(view: Mapping[str, Any], *, include_gen0: bool = True) -> list[dict[str, Any]]:
+    """Canonical deduplicated list of finalized (``finished=True``) rounds, latest per generation, ordered by
+    generation."""
+
+    by_gen: dict[int, dict[str, Any]] = {}
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping) or not round_.get("finished"):
+            continue
+        raw_gen = round_.get("generation")
+        if isinstance(raw_gen, bool):
+            continue
+        if isinstance(raw_gen, int):
+            gen = raw_gen
+        else:
+            try:
+                gen = int(raw_gen)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+        if not include_gen0 and gen <= 0:
+            continue
+        by_gen[gen] = round_ if isinstance(round_, dict) else dict(round_)
+    return [by_gen[gen] for gen in sorted(by_gen)]
 
 
 def _record_beam_evolver(container: dict[str, Any], body: dict[str, Any]) -> None:
@@ -128,7 +217,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             "passed": True,
         }],
         "adoptions": [],
-        "verification": {"holdout": None, "sealed": {}},
+        "verification": {"holdout": None, "sealed": {}, "sealed_tasks": []},
         "last_seq": events[-1].seq,
     }
     current: dict[str, Any] | None = None
@@ -157,8 +246,12 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         if event.kind == "template_attribution_checked":
             target = next((item for item in reversed(view["rounds"]) if item["generation"] == body.get("generation")
                            and item["finished"] and (item.get("plan") or {}).get("id") == body.get("round_plan")), None)
-            if target is not None and "template_attribution" not in target:
-                target["template_attribution"] = body
+            if target is not None:
+                held = target.get("template_attribution")
+                held_is_err = isinstance(held, Mapping) and (bool(held.get("error")) or held.get("status") == "error")
+                body_is_err = bool(body.get("error")) or body.get("status") == "error"
+                if held is None or (held_is_err and not body_is_err):
+                    target["template_attribution"] = body
             continue
         if event.kind == "playbook_updated":
             entry = {"at": event.at, **body}
@@ -305,6 +398,7 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
                 view["bootstrap_exit_reason"] = body.get("exit_reason")
             if isinstance(body.get("graduated_candidate"), Mapping):
                 view["bootstrap_graduated_candidate"] = dict(body["graduated_candidate"])
+            current_bootstrap = None
             continue
         if event.kind == "evolver_finished" and body.get("bootstrap_step") is not None:
             step_num = int(body["bootstrap_step"])
@@ -366,9 +460,10 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:
-            if event.kind in ("evolve_finished", "evolve_failed", "holdout_verified", "sealed_verified"):
+            if event.kind in ("evolve_finished", "evolve_failed", "holdout_verified", "sealed_task", "sealed_verified"):
                 if event.kind in ("evolve_finished", "evolve_failed"):
                     waiting_by_model.clear()
+                    current_bootstrap = None
                 _closing(view, event)
             continue
         elif event.kind == "round_planned":
@@ -449,6 +544,8 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             current["candidates"][body["name"]] = {**body, "status": status, "decision": None}
         elif event.kind == "episodes_finished":
             current["episodes"] = body["episodes"]
+            if body.get("fast_track"):
+                current["fast_track"] = True
             if body.get("incumbent_reused"):
                 current["incumbent_reused"] = True
             else:
@@ -481,18 +578,19 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         else:
             if event.kind in ("evolve_finished", "evolve_failed"):
                 waiting_by_model.clear()
+                current_bootstrap = None
             _closing(view, event)
     boot_evolvers = [dict(ev) for ev in (view.get("bootstrap_evolvers") or ()) if isinstance(ev, Mapping)]
     boot_steps_with_ev = [
         dict(st) for st in (view.get("bootstrap_steps") or ()) if isinstance(st, Mapping) and st.get("evolver")
     ]
     boot_side_entries: dict[str, list[dict[str, Any]]] = {
-        field: [
+        field: _dedupe_entries([
             item
             for st in (view.get("bootstrap_steps") or ())
             if isinstance(st, Mapping)
             for item in (st.get(field) or ())
-        ]
+        ])
         for field in _EVOLVER_SIDE_FIELDS.values()
     }
     for round_ in view["rounds"]:
@@ -509,9 +607,10 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             for field, items in boot_side_entries.items():
                 if items:
                     existing_items = list(round_.get(field) or ())
-                    round_[field] = [*items, *existing_items]
+                    round_[field] = _prepend_unique(items, existing_items)
         if research := round_research(round_):
             round_["method_research"] = research
+        round_["eval_scale"] = round_eval_scale(round_)
     return view
 
 
@@ -608,6 +707,8 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         held = view["verification"].get("holdout")
         if not (event.body.get("complete") is False and held and held.get("complete") is not False):
             view["verification"]["holdout"] = {"at": event.at, **event.body}
+    elif event.kind == "sealed_task":
+        view["verification"].setdefault("sealed_tasks", []).append({"at": event.at, **event.body})
     elif event.kind == "sealed_verified":
         stage = event.body["stage"]
         held = view["verification"]["sealed"].get(stage)
@@ -638,12 +739,17 @@ def round_episodes(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-def all_round_episodes(view: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Every episode recorded in the run's rounds and intra-generation relay stages (deduplicated by episode id)."""
+def all_round_episodes(view: Mapping[str, Any], *, include_unfinished: bool = False) -> list[dict[str, Any]]:
+    """Every episode recorded in the run's rounds and intra-generation relay stages (deduplicated by episode id).
+
+    By default only finalized rounds (``finished_rounds``) are included so in-progress or interrupted rounds do not
+    corrupt aggregates; pass ``include_unfinished=True`` to include unfinished rounds as well.
+    """
 
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for round_ in view["rounds"]:
+    rounds = list(view.get("rounds") or ()) if include_unfinished else finished_rounds(view)
+    for round_ in rounds:
         for item in round_episodes(round_):
             ep = item.get("episode")
             if ep and ep in seen:
@@ -736,14 +842,23 @@ def verified_gains(view: dict[str, Any]) -> dict[str, dict[str, Any]]:
             for name, body in checks if body and (decision := body.get("decision"))}
 
 
-def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[str, Any]:
+def summary(
+    view: dict[str, Any],
+    spent: dict[str, Any] | None = None,
+    *,
+    include_unfinished: bool = False,
+) -> dict[str, Any]:
     """A run's listing. ``episodes`` counts the agent episodes its comparisons used (``fast_evaluations`` counts
     deterministic template evaluations); with ``spent`` (``spending``), ``tokens`` is what the run spent on every
     attempt and session, ``attempts`` how many episodes it started. Without it, ``tokens`` covers those comparison
     episodes and the recorded evolver sessions only."""
 
-    rounds = view["rounds"]
-    episodes = [item for item in all_round_episodes(view) if not item.get("reused") and item.get("status") != "pruned"]
+    rounds = list(view.get("rounds") or ()) if include_unfinished else finished_rounds(view)
+    episodes = [
+        item
+        for item in all_round_episodes(view, include_unfinished=include_unfinished)
+        if not item.get("reused") and item.get("status") != "pruned"
+    ]
     agent_episodes = [item for item in episodes if not item.get("fast_track")]
     fast_evaluations = [item for item in episodes if item.get("fast_track")]
     sessions = [*episodes, *evolver_sessions(view)]
@@ -770,10 +885,10 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
         "started_at": view["started_at"], "updated_at": view["updated_at"], "finished_at": view.get("finished_at"),
         "suite": view["suite"], "seed": view["seed"], "incumbent": view["incumbent"],
         "generations": view["config"]["generations"],
-        "rounds_finished": sum(1 for round_ in rounds if round_["finished"] and round_["generation"] > 0),
+        "rounds_finished": len(finished_rounds(view, include_gen0=False)),
         "adoptions": len(view["adoptions"]), "episodes": len(agent_episodes),
         "fast_evaluations": len(fast_evaluations),
-        "candidates": sum(len(round_["candidates"]) for round_ in rounds),
+        "candidates": sum(len(round_.get("candidates") or ()) for round_ in rounds),
         "tokens": sum(item.get("tokens") or 0 for item in sessions),
         "metered_tokens": sum(item.get("metered_tokens") or 0 for item in sessions),
         "verified": {"holdout": view["verification"]["holdout"] is not None,
@@ -793,5 +908,21 @@ def summary(view: dict[str, Any], spent: dict[str, Any] | None = None) -> dict[s
     }
 
 
-__all__ = ["EVENT_KINDS", "SCORED_STATUSES", "START", "all_round_episodes", "evolver_sessions", "fold",
-           "round_discovery", "round_episodes", "round_research", "round_sessions", "spending", "summary"]
+__all__ = [
+    "EVAL_SCALE_EPISODE",
+    "EVAL_SCALE_TEMPLATE",
+    "EVENT_KINDS",
+    "SCORED_STATUSES",
+    "START",
+    "all_round_episodes",
+    "evolver_sessions",
+    "finished_rounds",
+    "fold",
+    "round_discovery",
+    "round_episodes",
+    "round_eval_scale",
+    "round_research",
+    "round_sessions",
+    "spending",
+    "summary",
+]

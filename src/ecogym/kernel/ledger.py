@@ -22,12 +22,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 from .canonical import canonical_json, jsonable
 
 SCHEMA_VERSION = "ecogym.ledger/1"
 _GENESIS = "0" * 64
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[tuple[str, int, int]] = set()
+_LEASE_LOCK = threading.Lock()
+_ACTIVE_LEASES: dict[tuple[str, str], RunWriterLease] = {}
 _SQLITE_CHUNK = 400
 
 _SCHEMA = """
@@ -201,12 +208,48 @@ class Ledger:
         try:
             yield self._db
         except BaseException:
-            self._db.execute("ROLLBACK")
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
             raise
         else:
             self._db.execute("COMMIT")
         finally:
             self._harden_files()
+
+    def _append_locked(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        kind: str,
+        text: str,
+        at: str,
+        *,
+        after: int | None = None,
+        expected_hash: str | None = None,
+    ) -> Event:
+        if after is not None or expected_hash is not None:
+            tip_row = db.execute(
+                "SELECT seq, hash FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            newest_seq = 0 if tip_row is None else int(tip_row[0])
+            newest_hash = "" if tip_row is None else str(tip_row[1])
+            if after is not None and newest_seq != after:
+                raise LedgerConflict(f"{run_id} changed meanwhile (newest event {newest_seq}, expected {after})")
+            if expected_hash is not None and newest_hash != expected_hash:
+                raise LedgerConflict(
+                    f"{run_id} tip hash mismatch at seq {newest_seq} "
+                    f"(found {newest_hash!r}, expected {expected_hash!r})"
+                )
+        row = db.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+        prev = row[0] if row else _GENESIS
+        event_hash = _event_hash(prev, run_id, kind, at, text)
+        cursor = db.execute(
+            "INSERT INTO events (run_id, kind, at, body, prev, hash) VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, kind, at, text, prev, event_hash),
+        )
+        seq = int(cursor.lastrowid)
+        return Event(seq, run_id, kind, at, json.loads(text), event_hash)
 
     def append(self, run_id: str, kind: str, body: Any, *, after: int | None = None) -> Event:
         """Append one event. ``after``: only if the run's newest event still has that sequence number
@@ -216,20 +259,31 @@ class Ledger:
         text = canonical_json(jsonable(body))
         at = _now()
         with self._transaction() as db:
-            if after is not None:
-                newest = int(db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?",
-                                        (run_id,)).fetchone()[0])
-                if newest != after:
-                    raise LedgerConflict(f"{run_id} changed meanwhile (newest event {newest}, expected {after})")
-            row = db.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
-            prev = row[0] if row else _GENESIS
-            event_hash = _event_hash(prev, run_id, kind, at, text)
-            cursor = db.execute(
-                "INSERT INTO events (run_id, kind, at, body, prev, hash) VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, kind, at, text, prev, event_hash),
-            )
-            seq = int(cursor.lastrowid)
-        return Event(seq, run_id, kind, at, json.loads(text), event_hash)
+            return self._append_locked(db, run_id, kind, text, at, after=after)
+
+    def append_checked(
+        self,
+        run_id: str,
+        kind: str,
+        body: Any,
+        *,
+        after: int,
+        expected_hash: str | None = None,
+    ) -> Event:
+        """Optimistically checked append requiring an explicit non-negative ``after`` cursor for ``run_id``.
+
+        When ``expected_hash`` is supplied, both the run's newest sequence number and its event hash must match
+        (``""`` when ``after == 0``). Checked and committed inside one ``BEGIN IMMEDIATE`` transaction.
+        """
+
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ValueError(f"after must be a non-negative integer, got {after!r}")
+        if expected_hash is not None and after == 0 and expected_hash != "":
+            raise LedgerConflict(f"{run_id} expected empty tip hash at seq 0, got {expected_hash!r}")
+        text = canonical_json(jsonable(body))
+        at = _now()
+        with self._transaction() as db:
+            return self._append_locked(db, run_id, kind, text, at, after=after, expected_hash=expected_hash)
 
     def events(self, run_id: str | None = None, kind: str | None = None) -> list[Event]:
         query = "SELECT seq, run_id, kind, at, body, hash FROM events"
@@ -324,6 +378,37 @@ class Ledger:
 
         return int(self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0])
 
+    def run_last_seq(self, run_id: str) -> int:
+        """The sequence number of ``run_id``'s newest event (0 when the run has no events yet)."""
+
+        return int(
+            self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]
+        )
+
+    def run_tip(self, run_id: str) -> tuple[int, str]:
+        """``(seq, hash)`` of ``run_id``'s newest event, or ``(0, '')`` when the run has no events yet."""
+
+        row = self._db.execute(
+            "SELECT seq, hash FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (run_id,)
+        ).fetchone()
+        return (0, "") if row is None else (int(row[0]), str(row[1]))
+
+    @contextmanager
+    def writer_lease(
+        self,
+        run_id: str,
+        *,
+        after: int | None = None,
+        file_lock: bool = True,
+    ) -> Iterator[RunWriterLease]:
+        """Acquire a single-writer optimistic lease for ``run_id`` on this ledger."""
+
+        lease = RunWriterLease.acquire(self, run_id, after=after, file_lock=file_lock)
+        try:
+            yield lease
+        finally:
+            lease.release()
+
     def tip(self) -> tuple[int, str]:
         """``(seq, hash)`` of the newest event, or ``(0, '')`` for an empty ledger."""
 
@@ -410,4 +495,259 @@ class Ledger:
         ]
 
 
-__all__ = ["SCHEMA_VERSION", "Event", "Ledger", "LedgerConflict", "LedgerError"]
+def _lease_lock_path(ledger_path: Path, run_id: str) -> Path:
+    lock_dir = ledger_path.parent / f".{ledger_path.name}.locks"
+    digest_name = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24]
+    return lock_dir / f"{digest_name}.lock"
+
+
+def _acquire_file_lock(ledger_path: Path, run_id: str) -> int | None:
+    if fcntl is None:
+        return None
+    lock_path = _lease_lock_path(ledger_path, run_id)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(lock_path.parent, 0o700)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, open_flags, 0o600)
+    with suppress(OSError):
+        os.chmod(lock_path, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise LedgerConflict(f"{run_id} is already leased by another writer process") from None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+class RunWriterLease:
+    """Single-writer lease with optimistic tip verification for one ``run_id`` on a ``Ledger``.
+
+    Combines:
+    1. In-process mutual exclusion per ``(ledger, run_id)``.
+    2. Optional non-blocking POSIX ``flock`` per ``(ledger_path, run_id)`` for cross-process exclusion.
+    3. Optimistic compare-and-swap ``(seq, hash)`` checks inside every SQLite ``BEGIN IMMEDIATE`` append so
+       even raw out-of-band appends from another writer are caught immediately as ``LedgerConflict``.
+
+    Safe for multi-threaded use within the owning process: file-backed leases automatically open a short-lived
+    ``Ledger`` when invoked from a worker thread other than the acquiring thread.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        ledger: Ledger | None,
+        path: Path | None,
+        owner_thread: int,
+        last_seq: int,
+        last_hash: str,
+        registry_key: tuple[str, str],
+        lock_fd: int | None,
+    ) -> None:
+        self.run_id = run_id
+        self._ledger = ledger
+        self._path = path
+        self._owner_thread = owner_thread
+        self._last_seq = last_seq
+        self._last_hash = last_hash
+        self._registry_key = registry_key
+        self._lock_fd = lock_fd
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @classmethod
+    def acquire(
+        cls,
+        target: Ledger | str | Path,
+        run_id: str,
+        *,
+        after: int | None = None,
+        file_lock: bool = True,
+    ) -> RunWriterLease:
+        if not run_id:
+            raise ValueError("run_id must be non-empty")
+        if after is not None and (isinstance(after, bool) or not isinstance(after, int) or after < 0):
+            raise ValueError(f"after must be a non-negative integer, got {after!r}")
+
+        bound_ledger: Ledger | None
+        path: Path | None
+        if isinstance(target, Ledger):
+            bound_ledger = target
+            path = None if target._is_memory else target.path.resolve()
+            ledger_key = f"memory:{id(target)}" if target._is_memory else str(path)
+        else:
+            bound_ledger = None
+            raw = str(target)
+            if raw == ":memory:":
+                raise ValueError("pass an existing Ledger instance to acquire a lease on an in-memory ledger")
+            path = Path(target).resolve()
+            ledger_key = str(path)
+
+        registry_key = (ledger_key, run_id)
+        with _LEASE_LOCK:
+            if registry_key in _ACTIVE_LEASES:
+                raise LedgerConflict(f"{run_id} already has an active writer lease in this process")
+            placeholder = cls(
+                run_id=run_id,
+                ledger=bound_ledger,
+                path=path,
+                owner_thread=threading.get_ident(),
+                last_seq=0,
+                last_hash="",
+                registry_key=registry_key,
+                lock_fd=None,
+            )
+            _ACTIVE_LEASES[registry_key] = placeholder
+
+        lock_fd: int | None = None
+        try:
+            if file_lock and path is not None:
+                lock_fd = _acquire_file_lock(path, run_id)
+            if bound_ledger is not None:
+                cur_seq, cur_hash = bound_ledger.run_tip(run_id)
+            else:
+                assert path is not None
+                with Ledger(path) as db:
+                    cur_seq, cur_hash = db.run_tip(run_id)
+            if after is not None and cur_seq != after:
+                raise LedgerConflict(f"{run_id} changed meanwhile (newest event {cur_seq}, expected {after})")
+            placeholder._last_seq = cur_seq
+            placeholder._last_hash = cur_hash
+            placeholder._lock_fd = lock_fd
+            return placeholder
+        except BaseException:
+            if lock_fd is not None:
+                with suppress(OSError):
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                with suppress(OSError):
+                    os.close(lock_fd)
+            with _LEASE_LOCK:
+                if _ACTIVE_LEASES.get(registry_key) is placeholder:
+                    _ACTIVE_LEASES.pop(registry_key, None)
+            placeholder._closed = True
+            raise
+
+    @property
+    def last_seq(self) -> int:
+        with self._lock:
+            return self._last_seq
+
+    @property
+    def last_hash(self) -> str:
+        with self._lock:
+            return self._last_hash
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return not self._closed
+
+    @contextmanager
+    def _open_ledger(self) -> Iterator[Ledger]:
+        if self._ledger is not None and threading.get_ident() == self._owner_thread:
+            yield self._ledger
+            return
+        if self._path is None:
+            raise LedgerError(f"in-memory writer lease for {self.run_id} cannot be used across threads")
+        with Ledger(self._path) as db:
+            yield db
+
+    def verify_tip(self) -> tuple[int, str]:
+        """Confirm no other writer appended to ``run_id`` since this lease's last observed event."""
+
+        with self._lock:
+            if self._closed:
+                raise LedgerError(f"writer lease for {self.run_id} is closed")
+            with self._open_ledger() as db:
+                cur_seq, cur_hash = db.run_tip(self.run_id)
+            if cur_seq != self._last_seq or cur_hash != self._last_hash:
+                raise LedgerConflict(
+                    f"{self.run_id} changed meanwhile (newest event {cur_seq}, expected {self._last_seq})"
+                )
+            return (cur_seq, cur_hash)
+
+    def sync_tip(self) -> tuple[int, str]:
+        """Explicitly refresh this lease's cursor to ``run_id``'s current ledger tip."""
+
+        with self._lock:
+            if self._closed:
+                raise LedgerError(f"writer lease for {self.run_id} is closed")
+            with self._open_ledger() as db:
+                cur_seq, cur_hash = db.run_tip(self.run_id)
+            self._last_seq = cur_seq
+            self._last_hash = cur_hash
+            return (cur_seq, cur_hash)
+
+    def append(self, kind: str, body: Any) -> Event:
+        """Append one event guarded by this lease's optimistic ``(seq, hash)`` cursor."""
+
+        with self._lock:
+            if self._closed:
+                raise LedgerError(f"writer lease for {self.run_id} is closed")
+            with self._open_ledger() as db:
+                event = db.append_checked(
+                    self.run_id,
+                    kind,
+                    body,
+                    after=self._last_seq,
+                    expected_hash=self._last_hash,
+                )
+            self._last_seq = event.seq
+            self._last_hash = event.hash
+            return event
+
+    def release(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            fd = self._lock_fd
+            self._lock_fd = None
+        if fd is not None:
+            with suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+        with _LEASE_LOCK:
+            if _ACTIVE_LEASES.get(self._registry_key) is self:
+                _ACTIVE_LEASES.pop(self._registry_key, None)
+
+    def __enter__(self) -> RunWriterLease:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+@contextmanager
+def writer_lease(
+    target: Ledger | str | Path,
+    run_id: str,
+    *,
+    after: int | None = None,
+    file_lock: bool = True,
+) -> Iterator[RunWriterLease]:
+    """Context manager acquiring a ``RunWriterLease`` on a ``Ledger`` instance or ledger file path."""
+
+    lease = RunWriterLease.acquire(target, run_id, after=after, file_lock=file_lock)
+    try:
+        yield lease
+    finally:
+        lease.release()
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "Event",
+    "Ledger",
+    "LedgerConflict",
+    "LedgerError",
+    "RunWriterLease",
+    "writer_lease",
+]
