@@ -296,6 +296,76 @@ class TestFiveLayerProbeContractPlumbing(unittest.TestCase):
             # Without incumbent data, falls back cleanly to suite min_probe_pass_rate (0.70)
             self.assertEqual(evo._calibrated_target_probe_bar({}, "seed", mode="outer"), 0.70)
 
+    def test_incumbent_probe_summary_per_task_fresh_and_no_dropped_tasks(self) -> None:
+        tasks = [SimpleNamespace(id=f"t{i}", dataset="d0", probes=("p1",)) for i in range(1, 4)]
+        suite = SimpleNamespace(
+            id="s_ps", title="s_ps", train=[t.id for t in tasks], holdout=[], digest="sd_ps",
+            gates=SuiteGates(min_delta=0.005, require_probes=True, min_probe_pass_rate=0.70),
+            tasks=lambda _: tasks,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.sqlite3"
+            cfg = EvolveConfig(suite="s_ps", generations=2, candidates=1, repeats=1, concurrency=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+
+            # Exact Critic #3 repro: Gen 1 has 1 agent episode for H_INC on t1 (0.80), while fresh
+            # Relay extra_entries has fast_track=True incumbent episodes t1=0.92, t2=0.96.
+            view = {
+                "incumbent": "H_INC",
+                "rounds": [{
+                    "generation": 1,
+                    "finished": True,
+                    "episodes": [
+                        _make_ep(
+                            "ep:g1:t1", "t1", 0.25, harness="H_INC", role="incumbent", fast_track=False,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.80, "probe_passed": True},
+                        ),
+                    ],
+                }],
+            }
+            stage_entries = [
+                _make_ep(
+                    "fast:r1:t1", "t1", 0.26, harness="H_INC", role="incumbent", fast_track=True,
+                    probes={"probe_status": "passed", "probe_pass_rate": 0.92, "probe_passed": True},
+                ),
+                _make_ep(
+                    "fast:r1:t2", "t2", 0.26, harness="H_INC", role="incumbent", fast_track=True,
+                    probes={"probe_status": "passed", "probe_pass_rate": 0.96, "probe_passed": True},
+                ),
+            ]
+            by_task, agg = evo._incumbent_probe_summary(view, "H_INC", extra_entries=stage_entries)
+            # Must keep BOTH t1 (fresh 0.92, not shadowed by stale 0.80!) AND t2 (0.96, not dropped!)
+            self.assertEqual(sorted(by_task), ["t1", "t2"])
+            self.assertAlmostEqual(by_task["t1"]["probe_pass_rate"], 0.92, places=4)
+            self.assertAlmostEqual(by_task["t2"]["probe_pass_rate"], 0.96, places=4)
+            self.assertAlmostEqual(agg or 0.0, 0.94, places=4)
+
+            # Mixed coverage: Gen 1 fills uncovered t1 (0.80) and t3 (0.84) while fresh extra_entries keeps t2 (0.96)
+            view_mix = {
+                "incumbent": "H_INC",
+                "rounds": [{
+                    "generation": 1,
+                    "finished": True,
+                    "episodes": [
+                        _make_ep(
+                            "ep:g1:t1", "t1", 0.25, harness="H_INC", role="incumbent", fast_track=False,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.80, "probe_passed": True},
+                        ),
+                        _make_ep(
+                            "ep:g1:t3", "t3", 0.25, harness="H_INC", role="incumbent", fast_track=False,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.84, "probe_passed": True},
+                        ),
+                    ],
+                }],
+            }
+            by_task_mix, agg_mix = evo._incumbent_probe_summary(view_mix, "H_INC", extra_entries=[stage_entries[1]])
+            self.assertEqual(sorted(by_task_mix), ["t1", "t2", "t3"])
+            self.assertAlmostEqual(by_task_mix["t1"]["probe_pass_rate"], 0.80, places=4)
+            self.assertAlmostEqual(by_task_mix["t2"]["probe_pass_rate"], 0.96, places=4)
+            self.assertAlmostEqual(by_task_mix["t3"]["probe_pass_rate"], 0.84, places=4)
+            self.assertAlmostEqual(agg_mix or 0.0, round((0.80 + 0.96 + 0.84) / 3.0, 4), places=4)
+
     def test_bootstrap_note_receives_calibrated_probe_target_not_static_070(self) -> None:
         bench = synthetic_bench()
         stage = bench.stage("model_selection")
@@ -1366,8 +1436,182 @@ class TestColdStartProtectionAndQuarantinedDrafts(unittest.TestCase):
             self.assertEqual(len(captured_ev_kwargs), 1)
             self.assertIn("cold_start_drafts", captured_ev_kwargs[0])
             self.assertEqual(captured_ev_kwargs[0]["cold_start_drafts"][0]["digest"], "0bda3312")
-            self.assertEqual(captured_ev_kwargs[0]["drafts_dir"], lp.parent / "drafts")
+            self.assertEqual(captured_ev_kwargs[0]["drafts_dir"], evo._drafts_dir(run_id))
+            self.assertEqual(disk_meta["run_id"], run_id)
             self.assertIn(d_rec["base_ref"], captured_ev_kwargs[0]["relay_note"])
+
+    def test_cold_start_drafts_are_run_scoped_and_never_leak_across_runs(self) -> None:
+        tasks = [SimpleNamespace(id="t0", dataset="d0")]
+        suite = SimpleNamespace(
+            id="s_iso", title="s_iso", train=["t0"], holdout=[], digest="sd_iso",
+            gates=SuiteGates(min_delta=0.005),
+            tasks=lambda _: tasks,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            lp = tmp_path / "ledger.sqlite3"
+            cfg = EvolveConfig(suite="s_iso", generations=2, candidates=1, repeats=1, concurrency=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            seed_h = _make_template_harness(tmp_path, "seed", "def predict(x): return 0.0\n")
+            cand_a_h = _make_template_harness(tmp_path, "cand_A_digest", "def predict(x): return 1.0\n")
+            cand_b_h = _make_template_harness(tmp_path, "cand_B_digest", "def predict(x): return 2.0\n")
+            for rid in ("evo:run_A", "evo:run_B"):
+                with Ledger(lp) as ledger:
+                    ledger.append(rid, "evolve_started", {
+                        "config": cfg.to_dict(),
+                        "suite": {"id": suite.id, "train": ["t0"], "digest": suite.digest},
+                        "seed": {"digest": "seed", "behavior": "beh_seed", "name": "seed"},
+                    })
+
+            # Run A persists a cold_start_draft from built-in seed
+            rec_a = evo._persist_cold_start_draft(
+                "evo:run_A", 1, seed_h,
+                {"name": "g1a", "digest": "cand_A_digest", "harness": cand_a_h, "local_score": 0.25},
+                source="relay",
+            )
+            self.assertEqual(rec_a["run_id"], "evo:run_A")
+            self.assertIn("evo_run_A", rec_a["draft_dir"])
+
+            # Independent Run B sharing the SAME ledger.sqlite and SAME seed MUST NOT see Run A's draft!
+            view_b = evo.view("evo:run_B")
+            drafts_b = evo._collect_cold_start_drafts(view_b, seed_h, run_id="evo:run_B")
+            self.assertEqual(drafts_b, [])
+
+            # Run B persisting a draft with the SAME name MUST NOT overwrite Run A's directory!
+            rec_b = evo._persist_cold_start_draft(
+                "evo:run_B", 1, seed_h,
+                {"name": "g1a", "digest": "cand_B_digest", "harness": cand_b_h, "local_score": 0.30},
+                source="relay",
+            )
+            self.assertNotEqual(rec_a["draft_dir"], rec_b["draft_dir"])
+            disk_a = json.loads(Path(rec_a["draft_dir"], "draft.json").read_text(encoding="utf-8"))
+            disk_b = json.loads(Path(rec_b["draft_dir"], "draft.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_a["digest"], "cand_A_digest")
+            self.assertEqual(disk_b["digest"], "cand_B_digest")
+            got_a = evo._collect_cold_start_drafts(evo.view("evo:run_A"), seed_h, run_id="evo:run_A")
+            got_b = evo._collect_cold_start_drafts(evo.view("evo:run_B"), seed_h, run_id="evo:run_B")
+            self.assertEqual([d["digest"] for d in got_a], ["cand_A_digest"])
+            self.assertEqual([d["digest"] for d in got_b], ["cand_B_digest"])
+
+    def test_compare_suite_rejected_finalists_persist_quarantined_cold_start_draft(self) -> None:
+        bench = synthetic_bench()
+        stage = bench.stage("model_selection")
+        tasks = [
+            SimpleNamespace(id="gh0", dataset="gh", probes=("p1",), diagnostics=("d1",)),
+            SimpleNamespace(id="gh1", dataset="gh", probes=("p1",), diagnostics=("d1",)),
+            SimpleNamespace(id="mc0", dataset="mc", probes=("p1",), diagnostics=("d1",)),
+            SimpleNamespace(id="mc1", dataset="mc", probes=("p1",), diagnostics=("d1",)),
+        ]
+        suite = SimpleNamespace(
+            id="s_cmp_rej", title="s_cmp_rej", train=[t.id for t in tasks], holdout=[], digest="sd_crj",
+            gates=SuiteGates(
+                min_delta=0.005, task_cap=0.03, require_probes=True,
+                min_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05,
+            ),
+            tasks=lambda _: tasks,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            lp = tmp_path / "ledger.sqlite3"
+            cfg = EvolveConfig(
+                suite="s_cmp_rej", generations=3, candidates=1, repeats=2, concurrency=1,
+                reuse_incumbent=False, relay_stages=1,
+            )
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            evo.benches = {t.id: bench for t in tasks}
+            seed_h = _make_template_harness(tmp_path, "seed", "def predict(x): return 0.0\n")
+            cand_h = _make_template_harness(tmp_path, "cand_probe77", "def predict(x): return 0.35\n")
+            harnesses = {"seed": seed_h, "cand_probe77": cand_h}
+            run_id = "evo:v26:cmp_rej"
+            with Ledger(lp) as ledger:
+                ledger.append(run_id, "evolve_started", {
+                    "config": cfg.to_dict(),
+                    "suite": {"id": suite.id, "train": list(suite.train), "digest": suite.digest},
+                    "seed": {"digest": "seed", "behavior": "beh_seed", "name": "seed"},
+                })
+                ledger.append(run_id, "round_started", {"generation": 0, "incumbent": "seed"})
+                ledger.append(run_id, "round_planned", {"id": "p0", "generation": 0, "measurement": "m1"})
+                ledger.append(run_id, "episodes_finished", {
+                    "generation": 0,
+                    "episodes": [
+                        _make_ep(
+                            f"ep:g0:{t.id}", t.id, 0.25,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.85, "probe_passed": True},
+                        )
+                        for t in tasks
+                    ],
+                })
+                ledger.append(run_id, "round_finished", {"generation": 0, "incumbent": "seed", "outcome": "baseline"})
+                ledger.append(run_id, "template_attribution_checked", {
+                    "generation": 0,
+                    "round_plan": "p0",
+                    "arms": {
+                        "incumbent": {
+                            "harness": "seed",
+                            "tasks": {
+                                t.id: {
+                                    "episode_count": 4, "episode_mean": 0.25,
+                                    "template": {"status": "ok", "score": 0.0},
+                                }
+                                for t in tasks
+                            },
+                        }
+                    },
+                })
+
+            def fake_propose(rid, gen, inc, v, st, snap):
+                return [{"name": "a", "digest": "cand_probe77", "harness": cand_h, "template_only": False}]
+
+            def fake_episodes(rid, gen, jobs, snap, plan_id, **kw):
+                eps = []
+                for t in tasks:
+                    for r in range(2):
+                        eps.append(_make_ep(
+                            f"ep:g1:inc:{t.id}:{r}", t.id, 0.25, harness="seed", role="incumbent", rep=r,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.85, "probe_passed": True},
+                            diagnostics={"count": 1, "passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
+                        ))
+                        # Strong score (+0.10) BUT probe=0.77 < calibrated 0.83 -> rejected by compare_suite!
+                        eps.append(_make_ep(
+                            f"ep:g1:cand:{t.id}:{r}", t.id, 0.35, harness="cand_probe77", role="candidate",
+                            candidate="a", rep=r,
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.77, "probe_passed": False},
+                            diagnostics={"count": 1, "passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
+                        ))
+                return eps
+
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect=harnesses.get),
+                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh_{h.digest}"),
+                patch("ecogym.evolution.loop._safe_behavior", side_effect=lambda h, d: f"beh_{d}"),
+                patch("ecogym.episodes.expert.guidance", return_value=[]),
+                patch.object(evo, "_measurement", return_value="m1"),
+                patch.object(evo, "_propose", side_effect=fake_propose),
+                patch.object(evo, "_episodes", side_effect=fake_episodes),
+                patch.object(evo, "_evaluation", side_effect=lambda e: _eval_with_score(stage, float(e["score"]))),
+                patch.object(evo, "_record_template_attribution"),
+                patch.object(evo, "_record_round_playbook"),
+            ):
+                v1 = evo.view(run_id)
+                evo._round(run_id, v1, evo.state(v1))
+
+            v_after = evo.view(run_id)
+            self.assertEqual(v_after["incumbent"], "seed")
+            self.assertEqual(v_after["rounds"][-1]["outcome"], "kept")
+            draft_notes = [n for n in v_after.get("notes") or () if n.get("kind") == "cold_start_draft"]
+            self.assertEqual(len(draft_notes), 1)
+            rec = draft_notes[0]["cold_start_draft"]
+            self.assertEqual(rec["source"], "compare_rejected")
+            self.assertEqual(rec["run_id"], run_id)
+            self.assertEqual(rec["digest"], "cand_probe77")
+            self.assertAlmostEqual(rec["local_score"], 0.35, places=3)
+            self.assertAlmostEqual(rec["probe_pass_rate"], 0.77, places=3)
+            self.assertTrue(any("probe" in b for b in rec["blockers"]))
+            self.assertTrue(rec["quarantined"])
+            self.assertFalse(rec["adoptable"])
+            self.assertTrue(Path(rec["template_dir"], "predictor.py").is_file())
 
     def test_bootstrap_non_graduated_persists_quarantined_cold_start_draft(self) -> None:
         bench = synthetic_bench()

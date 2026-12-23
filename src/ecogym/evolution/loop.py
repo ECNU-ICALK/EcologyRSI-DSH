@@ -2866,7 +2866,15 @@ class Evolution:
         *,
         extra_entries: Sequence[Mapping[str, Any]] = (),
     ) -> tuple[dict[str, dict[str, Any]], float | None]:
-        """Collect per-task empirical probe pass rates and aggregate rate for ``incumbent_digest``."""
+        """Collect per-task empirical probe pass rates and aggregate rate for ``incumbent_digest``.
+
+        Resolves per task (never dropping uncovered tasks or letting older rounds shadow fresh probes):
+        1. Fresh ``extra_entries`` incumbent probes take precedence per task (preferring non-``fast_track``
+           within ``extra_entries`` for that task when both exist).
+        2. Any task still missing is filled per task newest-first from ``view["rounds"]`` (stopping per task
+           at the newest finished round/stage containing that task, preferring non-``fast_track`` within that
+           round for that task when both exist).
+        """
 
         target_digest = str(incumbent_digest or "").strip()
         if not target_digest and isinstance(view, Mapping):
@@ -2874,53 +2882,93 @@ class Evolution:
             if not target_digest and isinstance(view.get("seed"), Mapping):
                 target_digest = str(view["seed"].get("digest") or "").strip()
 
-        by_task_agent: dict[str, list[float]] = {}
-        by_task_any: dict[str, list[float]] = {}
+        resolved_vals: dict[str, list[float]] = {}
         seen_eps: set[str] = set()
 
-        def _consume(entry: Mapping[str, Any]) -> None:
-            if not isinstance(entry, Mapping):
-                return
-            if entry.get("reused") or not usable(entry):
-                return
-            if target_digest and entry.get("harness") != target_digest:
-                return
-            if not target_digest and entry.get("role") != "incumbent":
-                return
-            ep_id = str(entry.get("episode") or "")
-            if ep_id:
-                if ep_id in seen_eps:
-                    return
-                seen_eps.add(ep_id)
-            tid = str(entry.get("task") or "")
-            rate = _entry_probe_pass_rate(entry)
-            if not tid or rate is None:
-                return
-            by_task_any.setdefault(tid, []).append(rate)
-            if not entry.get("fast_track"):
-                by_task_agent.setdefault(tid, []).append(rate)
+        def _collect_bucket(
+            entries: Sequence[Any],
+            *,
+            require_incumbent_role: bool = False,
+            skip_tasks: set[str] | None = None,
+        ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+            bucket_agent: dict[str, list[float]] = {}
+            bucket_any: dict[str, list[float]] = {}
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                if require_incumbent_role and entry.get("role") != "incumbent":
+                    continue
+                if entry.get("reused") or not usable(entry):
+                    continue
+                if target_digest and entry.get("harness") != target_digest:
+                    continue
+                if not target_digest and entry.get("role") != "incumbent":
+                    continue
+                tid = str(entry.get("task") or "")
+                if not tid or (skip_tasks is not None and tid in skip_tasks):
+                    continue
+                ep_id = str(entry.get("episode") or "")
+                if ep_id:
+                    if ep_id in seen_eps:
+                        continue
+                    seen_eps.add(ep_id)
+                rate = _entry_probe_pass_rate(entry)
+                if rate is None:
+                    continue
+                bucket_any.setdefault(tid, []).append(rate)
+                if not entry.get("fast_track"):
+                    bucket_agent.setdefault(tid, []).append(rate)
+            return bucket_agent, bucket_any
 
-        for entry in extra_entries:
-            if isinstance(entry, Mapping) and entry.get("role") == "incumbent":
-                _consume(entry)
+        def _commit_bucket(
+            bucket_agent: Mapping[str, list[float]],
+            bucket_any: Mapping[str, list[float]],
+        ) -> None:
+            for tid, vals_any in bucket_any.items():
+                if tid in resolved_vals:
+                    continue
+                vals_agent = bucket_agent.get(tid)
+                resolved_vals[tid] = list(vals_agent) if vals_agent else list(vals_any)
+
+        if extra_entries:
+            ex_agent, ex_any = _collect_bucket(extra_entries, require_incumbent_role=True)
+            _commit_bucket(ex_agent, ex_any)
+
         if isinstance(view, Mapping):
             for round_ in reversed(view.get("rounds") or ()):
                 if not isinstance(round_, Mapping):
                     continue
+                covered = set(resolved_vals)
+                r_agent: dict[str, list[float]] = {}
+                r_any: dict[str, list[float]] = {}
                 if round_.get("finished"):
-                    for ep in round_.get("episodes") or ():
-                        _consume(ep)
+                    ep_agent, ep_any = _collect_bucket(
+                        round_.get("episodes") or (),
+                        require_incumbent_role=False,
+                        skip_tasks=covered,
+                    )
+                    for tid, vals in ep_any.items():
+                        r_any.setdefault(tid, []).extend(vals)
+                    for tid, vals in ep_agent.items():
+                        r_agent.setdefault(tid, []).extend(vals)
                 for st in reversed(round_.get("relay_stages") or ()):
                     if isinstance(st, Mapping) and (round_.get("finished") or st.get("finished")):
-                        for ep in st.get("episodes") or ():
-                            if isinstance(ep, Mapping) and ep.get("role") == "incumbent":
-                                _consume(ep)
+                        st_agent, st_any = _collect_bucket(
+                            st.get("episodes") or (),
+                            require_incumbent_role=True,
+                            skip_tasks=covered,
+                        )
+                        for tid, vals in st_any.items():
+                            r_any.setdefault(tid, []).extend(vals)
+                        for tid, vals in st_agent.items():
+                            r_agent.setdefault(tid, []).extend(vals)
+                if r_any:
+                    _commit_bucket(r_agent, r_any)
 
-        chosen = by_task_agent if by_task_agent else by_task_any
-        if not chosen:
+        if not resolved_vals:
             return {}, None
         by_task: dict[str, dict[str, Any]] = {}
-        for tid, vals in chosen.items():
+        for tid, vals in resolved_vals.items():
             mean_r = round(sum(vals) / len(vals), 4)
             by_task[tid] = {
                 "probe_pass_rate": mean_r,
@@ -3036,24 +3084,33 @@ class Evolution:
                         return sc
         return None
 
-    def _drafts_dir(self) -> Path:
-        """Quarantined cold-start drafts directory colocated with the run ledger (compatible with evolver.py)."""
+    def _drafts_dir(self, run_id: str | None = None) -> Path:
+        """Run-scoped quarantined cold-start drafts directory (compatible with evolver.py ``drafts_dir``)."""
 
-        return self.ledger_path.parent / "drafts"
+        raw_run = str(run_id or getattr(self, "_active_run_id", "") or "").strip()
+        safe_run = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_run).strip("_")
+        base = self.ledger_path.parent / "drafts"
+        return (base / safe_run) if safe_run else base
 
     def _collect_cold_start_drafts(
         self,
         view: Mapping[str, Any],
         incumbent: Harness,
+        *,
+        run_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read quarantined non-adoptable ``cold_start_draft`` records for ``incumbent`` from ledger notes & disk."""
+        """Read run-scoped quarantined non-adoptable ``cold_start_draft`` records for ``incumbent``."""
 
+        eff_run_id = str(run_id or view.get("run_id") or getattr(self, "_active_run_id", "") or "").strip()
         by_id: dict[str, dict[str, Any]] = {}
         for note in view.get("notes") or ():
             if not isinstance(note, Mapping) or note.get("kind") != "cold_start_draft":
                 continue
             payload = note.get("cold_start_draft")
             if not isinstance(payload, Mapping):
+                continue
+            note_run = str(payload.get("run_id") or "").strip()
+            if eff_run_id and note_run and note_run != eff_run_id:
                 continue
             inc_dig = str(payload.get("incumbent_digest") or "")
             if inc_dig and inc_dig != incumbent.digest:
@@ -3062,7 +3119,7 @@ class Evolution:
             if not draft_id:
                 continue
             by_id[draft_id] = {**dict(payload), "quarantined": True, "adoptable": False}
-        drafts_root = self._drafts_dir()
+        drafts_root = self._drafts_dir(eff_run_id or None)
         if drafts_root.is_dir():
             for meta_path in sorted(drafts_root.glob("*/draft.json")):
                 try:
@@ -3070,6 +3127,9 @@ class Evolution:
                 except (OSError, ValueError):
                     continue
                 if not isinstance(raw, Mapping):
+                    continue
+                raw_run = str(raw.get("run_id") or "").strip()
+                if eff_run_id and raw_run != eff_run_id:
                     continue
                 inc_dig = str(raw.get("incumbent_digest") or "")
                 if inc_dig and inc_dig != incumbent.digest:
@@ -3089,14 +3149,14 @@ class Evolution:
         source: str,
         bootstrap_step: int | None = None,
     ) -> dict[str, Any]:
-        """Persist one quarantined non-adoptable ``cold_start_draft`` on disk and via additive ``evolver_note``."""
+        """Persist one run-scoped quarantined non-adoptable ``cold_start_draft`` on disk and via ``evolver_note``."""
 
         raw_label = str(draft.get("draft_id") or draft.get("label") or draft.get("name") or f"g{generation}").strip()
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_label).strip("_") or f"g{generation}_draft"
         if not safe_id.startswith(("b", "g", "d")):
             prefix = f"b{bootstrap_step}_" if bootstrap_step is not None else f"g{generation}_"
             safe_id = f"{prefix}{safe_id}"
-        draft_dir = self._drafts_dir() / safe_id
+        draft_dir = self._drafts_dir(run_id) / safe_id
         template_dir = draft_dir / "template"
         existing_tpl_dir = str(draft.get("template_dir") or "").strip()
         harness_obj = draft.get("harness")
@@ -3140,6 +3200,7 @@ class Evolution:
 
         tpl_dig = str(draft.get("template_digest") or _safe_template_digest(harness_obj) or "")
         record: dict[str, Any] = {
+            "run_id": str(run_id),
             "draft_id": safe_id,
             "label": f"draft:{safe_id}",
             "base_ref": f"draft:{safe_id}",
@@ -3184,6 +3245,46 @@ class Evolution:
             "cold_start_draft": record,
         })
         return record
+
+    @staticmethod
+    def _relay_stage_draft_candidates(relay_stages: Sequence[Any]) -> list[dict[str, Any]]:
+        """Extract cold-start draft candidate records from completed relay stages."""
+
+        draft_candidates: list[dict[str, Any]] = []
+        for st in relay_stages:
+            if not isinstance(st, Mapping):
+                continue
+            st_tasks = list(st.get("tasks") or ())
+            by_name = {
+                str(c.get("name") or ""): c
+                for c in (st.get("candidates") or ())
+                if isinstance(c, Mapping) and c.get("name")
+            }
+            for row in st.get("ranking") or ():
+                if not isinstance(row, Mapping):
+                    continue
+                cname = str(row.get("name") or "")
+                cmeta = by_name.get(cname, {})
+                merged_d: dict[str, Any] = {**dict(cmeta), **dict(row)}
+                merged_d["name"] = cname or str(cmeta.get("name") or "")
+                merged_d.setdefault("digest", cmeta.get("digest"))
+                td_list = row.get("task_deltas") or ()
+                if st_tasks:
+                    merged_d["coverage_complete"] = len(td_list) >= len(st_tasks)
+                if merged_d.get("local_score") is None:
+                    cand_vals = [
+                        sc
+                        for td in td_list
+                        if isinstance(td, Mapping) and (sc := finite_float(td.get("candidate"))) is not None
+                    ]
+                    if cand_vals:
+                        merged_d["local_score"] = sum(cand_vals) / len(cand_vals)
+                if row.get("feasible") is True or (
+                    row.get("probe_feasible") is True and row.get("diag_feasible") is True
+                ):
+                    merged_d["gate_passed_relay"] = True
+                draft_candidates.append(merged_d)
+        return draft_candidates
 
     @staticmethod
     def _render_cold_start_draft_note(drafts: Sequence[Mapping[str, Any]]) -> str:
@@ -6554,40 +6655,7 @@ class Evolution:
             if inc_tpl_now is None:
                 inc_tpl_now = self._incumbent_local_score(view, incumbent)
             if inc_tpl_now is not None and inc_tpl_now <= COLD_START_NAIVE_LOCAL_SCORE:
-                draft_candidates: list[dict[str, Any]] = []
-                for st in relay_stages:
-                    if not isinstance(st, Mapping):
-                        continue
-                    st_tasks = list(st.get("tasks") or ())
-                    by_name = {
-                        str(c.get("name") or ""): c
-                        for c in (st.get("candidates") or ())
-                        if isinstance(c, Mapping) and c.get("name")
-                    }
-                    for row in st.get("ranking") or ():
-                        if not isinstance(row, Mapping):
-                            continue
-                        cname = str(row.get("name") or "")
-                        cmeta = by_name.get(cname, {})
-                        merged_d: dict[str, Any] = {**dict(cmeta), **dict(row)}
-                        merged_d["name"] = cname or str(cmeta.get("name") or "")
-                        merged_d.setdefault("digest", cmeta.get("digest"))
-                        td_list = row.get("task_deltas") or ()
-                        if st_tasks:
-                            merged_d["coverage_complete"] = len(td_list) >= len(st_tasks)
-                        if merged_d.get("local_score") is None:
-                            cand_vals = [
-                                sc
-                                for td in td_list
-                                if isinstance(td, Mapping) and (sc := finite_float(td.get("candidate"))) is not None
-                            ]
-                            if cand_vals:
-                                merged_d["local_score"] = sum(cand_vals) / len(cand_vals)
-                        if row.get("feasible") is True or (
-                            row.get("probe_feasible") is True and row.get("diag_feasible") is True
-                        ):
-                            merged_d["gate_passed_relay"] = True
-                        draft_candidates.append(merged_d)
+                draft_candidates = self._relay_stage_draft_candidates(relay_stages)
                 for rc in cur_round.get("candidates") or ():
                     if isinstance(rc, Mapping) and rc.get("digest"):
                         draft_candidates.append(dict(rc))
@@ -7005,6 +7073,107 @@ class Evolution:
             beam_width=self.config.beam_width,
             seed_digest=str(view["seed"].get("digest") or ""),
         )
+        if generation > 0 and adopted is None:
+            inc_tpl_post = self._measured_incumbent_template_score(view, incumbent)
+            if inc_tpl_post is None:
+                inc_tpl_post = self._incumbent_local_score(view, incumbent)
+            if inc_tpl_post is not None and inc_tpl_post <= COLD_START_NAIVE_LOCAL_SCORE:
+                cand_by_name_post = {
+                    str(c.get("name") or ""): c for c in candidates if isinstance(c, Mapping) and c.get("name")
+                }
+                post_draft_cands: list[dict[str, Any]] = []
+                for rec in compared_records:
+                    dec = rec.get("decision") if isinstance(rec.get("decision"), Mapping) else {}
+                    cname = str(rec.get("name") or "")
+                    cmeta = cand_by_name_post.get(cname, {})
+                    t_rows = [t for t in (dec.get("tasks") or ()) if isinstance(t, Mapping)]
+                    cand_scores = [
+                        sc for t in t_rows if (sc := finite_float(t.get("candidate"))) is not None
+                    ]
+                    mean_sc = (sum(cand_scores) / len(cand_scores)) if cand_scores else None
+                    p_rate = finite_float(dec.get("probe_pass_rate"))
+                    if p_rate is None:
+                        p_vals = [
+                            pr for t in t_rows if (pr := finite_float(t.get("probe_pass_rate"))) is not None
+                        ]
+                        if p_vals:
+                            p_rate = sum(p_vals) / len(p_vals)
+                    d_viols = dec.get("diagnostic_violations")
+                    d_errs = dec.get("diagnostic_errors")
+                    d_vals = [
+                        dv
+                        for t in t_rows
+                        if (dv := finite_float(t.get("diagnostic_violation_rate"))) is not None
+                    ]
+                    if isinstance(d_viols, Mapping):
+                        d_vals.extend(
+                            dv for v in d_viols.values() if (dv := finite_float(v)) is not None
+                        )
+                    max_dv = max(d_vals) if d_vals else None
+                    p_fails = dec.get("probe_failures")
+                    reason_str = str(dec.get("reason") or "")
+                    probe_ok = (not p_fails) and not reason_str.startswith("probe_")
+                    diag_ok = (not d_viols) and (not d_errs) and not reason_str.startswith("diagnostic_")
+                    task_diags: dict[str, Any] = {}
+                    for t in t_rows:
+                        tid = str(t.get("task") or "")
+                        if tid:
+                            task_diags[tid] = {
+                                "score": t.get("candidate"),
+                                "delta": t.get("delta"),
+                                **(
+                                    {"probe_pass_rate": t["probe_pass_rate"]}
+                                    if t.get("probe_pass_rate") is not None
+                                    else {}
+                                ),
+                                **(
+                                    {"diagnostic_violation_rate": t["diagnostic_violation_rate"]}
+                                    if t.get("diagnostic_violation_rate") is not None
+                                    else {}
+                                ),
+                            }
+                    relay_origin = cmeta.get("relay_origin")
+                    gate_passed_relay = bool(
+                        (isinstance(relay_origin, Mapping) and relay_origin.get("feasible") is True)
+                        or (probe_ok and diag_ok)
+                    )
+                    missing_list = list(rec.get("missing") or ())
+                    post_draft_cands.append({
+                        "name": cname,
+                        "label": f"g{generation}{cname}" if cname else f"g{generation}",
+                        "digest": str(rec.get("digest") or cmeta.get("digest") or ""),
+                        "harness": cmeta.get("harness"),
+                        "missing": missing_list,
+                        "coverage_complete": (not missing_list) and len(t_rows) >= len(self.tasks),
+                        "local_score": mean_sc,
+                        "probe_pass_rate": p_rate,
+                        "probe_passed": probe_ok,
+                        "max_diagnostic_violation_rate": max_dv,
+                        "diag_passed": diag_ok,
+                        "diagnostic_violations": dict(d_viols) if isinstance(d_viols, Mapping) else {},
+                        "diagnostic_errors": dict(d_errs) if isinstance(d_errs, Mapping) else {},
+                        "blockers": [reason_str] if reason_str else [],
+                        "task_diagnostics": task_diags,
+                        "gate_passed_relay": gate_passed_relay,
+                    })
+                cur_rounds = (self.view(run_id).get("rounds") or ())
+                cur_relay_stages = (
+                    (cur_rounds[-1].get("relay_stages") or ())
+                    if (cur_rounds and int(cur_rounds[-1].get("generation", -1)) == generation)
+                    else ()
+                )
+                post_draft_cands.extend(self._relay_stage_draft_candidates(cur_relay_stages))
+                post_draft_cands.extend(getattr(self, "_last_session_drafts", ()))
+                policy_post = self._gate_policy()
+                best_post_draft = _select_cold_start_draft(
+                    post_draft_cands,
+                    target_probe_bar=getattr(self, "_active_target_probe_bar", None),
+                    max_diagnostic_violation_rate=policy_post.max_diagnostic_violation_rate,
+                )
+                if best_post_draft is not None:
+                    self._persist_cold_start_draft(
+                        run_id, generation, incumbent, best_post_draft, source="compare_rejected"
+                    )
         self._log(run_id, "round_finished", {
             "generation": generation, "incumbent": final_incumbent,
             "adopted": adopted["name"] if adopted else None, "outcome": "adopted" if adopted else "kept",
@@ -8281,7 +8450,7 @@ class Evolution:
         if inc_tpl_meas is None:
             inc_tpl_meas = self._incumbent_local_score(view, incumbent)
         cold_drafts = (
-            self._collect_cold_start_drafts(view, incumbent)
+            self._collect_cold_start_drafts(view, incumbent, run_id=run_id)
             if (bootstrap_mode or (inc_tpl_meas is not None and inc_tpl_meas <= COLD_START_NAIVE_LOCAL_SCORE))
             else []
         )
@@ -8370,7 +8539,7 @@ class Evolution:
                     "bootstrap_frontier": effective_bf,
                     "force_template_only": eff_force_template_only,
                     "bootstrap_probe_floor": bootstrap_probe_floor,
-                    "drafts_dir": self._drafts_dir(),
+                    "drafts_dir": self._drafts_dir(run_id),
                 }
                 if cold_drafts:
                     ev_opt_payload["cold_start_drafts"] = cold_drafts
