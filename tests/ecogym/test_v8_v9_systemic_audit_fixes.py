@@ -724,10 +724,11 @@ class V8V9SystemicAuditFixesTests(unittest.TestCase):
             src_a = f"from sklearn.linear_model import Ridge\ndef fit(frame):\n{scaf}\n    # CLONE_A\n    return None\n"
             (root2 / "work" / "candidates" / "b" / "template" / "predictor.py").write_text(src_b, encoding="utf-8")
             (root2 / "work" / "candidates" / "a" / "template" / "predictor.py").write_text(src_a, encoding="utf-8")
-            # Put b in variants/vb so screen_templates(scope="fast") caches b ONLY on b_easy (1 task), while
-            # check_candidate("a") judges a on BOTH b_easy (0.25) and b_hard (0.05) -> 2-task mean 0.15 vs 1-task 0.25!
-            v_b = root2 / "work" / "variants" / "vb"
-            copy_tree(root2 / "work" / "candidates" / "b" / "template", v_b)
+            # Put a in variants/va so screen_templates(scope="fast") caches a ONLY on b_easy (1 task), while
+            # check_candidate("b") (preceded by "a" in canonical self.names order) judges b on BOTH b_easy (0.25)
+            # and b_hard (0.05) -> 2-task mean 0.15 vs 1-task 0.25; common-task comparison still catches the clone!
+            v_a = root2 / "work" / "variants" / "va"
+            copy_tree(root2 / "work" / "candidates" / "a" / "template", v_a)
             tools2 = EvolverTools(
                 root=root2, incumbent=inc, names=("a", "b"), tag="subsetclone", runtime=None,
                 smoke=b_easy, others=[b_hard], limits=Limits(), forbidden=(),
@@ -758,11 +759,11 @@ class V8V9SystemicAuditFixesTests(unittest.TestCase):
                 return rep, ev
 
             with patch("ecogym.evolution.evolver.judge_program", side_effect=judge_subset_clone):
-                # Cache b ONLY on b_easy (simulating scope="fast" subset screen)
-                tools2._judge_template(v_b, root2 / "checks" / "fast-b", benches=[b_easy])
-                res_clone_a = tools2.check_candidate("a")
-            self.assertFalse(res_clone_a["ok"], res_clone_a)
-            self.assertTrue(any("改动重叠度高达" in p for p in res_clone_a["problems"]), res_clone_a["problems"])
+                # Cache a ONLY on b_easy (simulating scope="fast" subset screen)
+                tools2._judge_template(v_a, root2 / "checks" / "fast-a", benches=[b_easy])
+                res_clone_b = tools2.check_candidate("b")
+            self.assertFalse(res_clone_b["ok"], res_clone_b)
+            self.assertTrue(any("改动重叠度高达" in p for p in res_clone_b["problems"]), res_clone_b["problems"])
 
         # Verify client.js renders stepping-stone label distinctly from strict stage win
         client_js = (

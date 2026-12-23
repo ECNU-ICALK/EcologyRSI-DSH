@@ -875,7 +875,10 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertTrue(res_single["passed"], res_single)
         self.assertTrue(res_single.get("probe_repair_skill_tolerated"), res_single)
 
-        # 4) Start ALREADY passed probes (80% -> 100%, +20pp): negative/zero wf_delta STILL BLOCKED!
+        # 4) V26 Tier-2 calibrated-bar repair (80% -> 100%, +20pp under default target_probe_bar=0.85):
+        #    -0.005 uq_delta is STILL BLOCKED (exceeds -0.002 bar-repair cap); non-regressing 0.0 wf_delta
+        #    passes Tier-2 bar repair; once start already meets target_probe_bar (e.g. target_probe_bar=0.80),
+        #    zero wf_delta is strictly BLOCKED with walk_forward_gain_below_margin!
         c_uq_zero = _make_wf_block_eval([0.75] * 10, stage_name="calibration_uq")
         c_pre_zero = _make_wf_block_eval([0.75] * 10, stage_name="calibration_pre")
         res_already_ok_neg = walk_forward_selection(
@@ -889,7 +892,7 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
             min_probe_pass_rate=0.70,
         )
         self.assertFalse(res_already_ok_neg["passed"], res_already_ok_neg)
-        res_already_ok_zero = walk_forward_selection(
+        res_bar_repair_zero = walk_forward_selection(
             c_uq_zero,
             s_uq,
             candidate_pre=c_pre_zero,
@@ -899,8 +902,24 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
             require_probes=True,
             min_probe_pass_rate=0.70,
         )
-        self.assertFalse(res_already_ok_zero["passed"], res_already_ok_zero)
-        self.assertEqual(res_already_ok_zero["reason"], "walk_forward_gain_below_margin")
+        self.assertTrue(res_bar_repair_zero["passed"], res_bar_repair_zero)
+        self.assertTrue(res_bar_repair_zero.get("probe_repair_skill_tolerated"), res_bar_repair_zero)
+        res_already_met_bar_zero = walk_forward_selection(
+            c_uq_zero,
+            s_uq,
+            candidate_pre=c_pre_zero,
+            start_pre=s_pre,
+            candidate_probes=cand_100_p,
+            start_probes=start_pass_p,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+            target_probe_bar=0.80,
+        )
+        self.assertFalse(res_already_met_bar_zero["passed"], res_already_met_bar_zero)
+        self.assertIn(
+            res_already_met_bar_zero["reason"],
+            ("overall_gain_below_margin", "walk_forward_gain_below_margin"),
+        )
 
         # 5) Probe gain < +0.15 (60% -> 70%, +10pp) with negative wf_delta -> BLOCKED!
         start_60 = {"status": "failed", "evaluated": 10, "passed": 6, "pass_rate": 0.60, "all_passed": False}

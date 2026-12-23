@@ -186,11 +186,18 @@ class TestV17GatewayLoopBreaker(unittest.TestCase):
         self.assertIsNotNone(hit)
         self.assertIn("polling", str(hit).lower())
 
-        # Compound polling commands (varied passive commands) trip at turn 3
+        # V26: Compound polling commands (sleep && passive inspect) are decoupled from pure-noop threshold=3
+        # and trip at poll_turn_threshold=8 (or cumulative poll_wall_seconds=180s), avoiding false early aborts.
         breaker2 = _ToolLoopBreaker()
-        self.assertIsNone(breaker2.observe(_bash_reply("sleep 20 && ps aux | grep python"), now=0.0))
-        self.assertIsNone(breaker2.observe(_bash_reply("sleep 25; tail -n 20 notes/run.log"), now=20.0))
-        hit2 = breaker2.observe(_bash_reply("sleep 15 && ls -la notes/ && wc -l notes/run.log"), now=45.0)
+        self.assertEqual(breaker2.poll_turn_threshold, 8)
+        poll_cmds = (
+            "sleep 20 && ps aux | grep python",
+            "sleep 25; tail -n 20 notes/run.log",
+            "sleep 15 && ls -la notes/ && wc -l notes/run.log",
+        )
+        for i in range(7):
+            self.assertIsNone(breaker2.observe(_bash_reply(poll_cmds[i % 3]), now=float(i * 15)))
+        hit2 = breaker2.observe(_bash_reply(poll_cmds[1]), now=105.0)
         self.assertIsNotNone(hit2)
         self.assertIn("polling", str(hit2).lower())
 
@@ -296,9 +303,18 @@ class TestV17GatewayLoopBreaker(unittest.TestCase):
     def test_gateway_records_and_aborts_on_polling_loop_with_default_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gw = Gateway(key="k", token="tok", log_path=Path(tmp) / "llm.jsonl")
-            for idx, cmd in enumerate(
-                ("sleep 30 && ps aux", "sleep 30 && tail -n 5 notes/log.txt", "sleep 30 && ls notes/")
-            ):
+            # Bare sleep loop trips at default noop_threshold=3; compound polling trips at poll_wall_seconds=180s
+            # or poll_turn_threshold=8 (decoupled from pure no-ops in V26).
+            cmds = (
+                "sleep 30 && ps aux",
+                "sleep 30 && tail -n 5 notes/log.txt",
+                "sleep 30 && ls notes/",
+                "sleep 30 && ps aux",
+                "sleep 30 && tail -n 5 notes/log.txt",
+                "sleep 30 && ls notes/",
+                "sleep 30 && ps aux",
+            )
+            for idx, cmd in enumerate(cmds):
                 gw.record(
                     {
                         "path": "/deepseek/chat/completions",

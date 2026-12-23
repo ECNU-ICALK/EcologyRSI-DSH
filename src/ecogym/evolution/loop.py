@@ -1857,11 +1857,11 @@ def _should_retry_degenerate_episode(
         finished.get("tool_loop_aborted")
         or str(finished.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
     )
-    # Closed Retry vs Reuse partition (Dead Zone 2): ANY tool_loop_aborted episode that
+    # Closed Retry vs Reuse partition (Dead Zone 2): ANY zero-submission tool_loop_aborted episode that
     # _episode_healthy_for_reuse marks unusable (including evals >= 1, subs == 0, elapsed >= 0.5*budget,
     # start_local > 0) MUST be eligible for retry while retry slots remain; conversely, a valid
-    # auto_workspace_ratchet recovery that _episode_healthy_for_reuse keeps does NOT waste a retry.
-    if is_tool_loop_aborted:
+    # auto_workspace_ratchet recovery (or an explicit submissions >= 1 win) does NOT waste a retry.
+    if is_tool_loop_aborted and no_submissions:
         tla_probe_entry: dict[str, Any] = {
             "status": finished.get("status"),
             "exit_code": finished.get("exit_code"),
@@ -2851,7 +2851,7 @@ class Evolution:
     def _task_groups_map(self, tasks: Sequence[TaskSpec] | None = None) -> dict[str, str]:
         """Map task IDs to their dataset/domain group label for per-group probe enforcement."""
 
-        chosen = self.tasks if tasks is None else tasks
+        chosen = getattr(self, "tasks", ()) if tasks is None else tasks
         groups: dict[str, str] = {}
         for task in chosen:
             grp = str(getattr(task, "dataset", "") or str(task.id).partition(":")[0]).strip()
@@ -9700,7 +9700,11 @@ class Evolution:
 
         gates = getattr(getattr(self, "suite", None), "gates", None)
         policy = self._gate_policy()
-        live_view = view if isinstance(view, Mapping) else self.view(run_id)
+        live_view = (
+            view
+            if isinstance(view, Mapping)
+            else (self.view(run_id) if getattr(self, "ledger_path", None) is not None else {})
+        )
         all_stage_eps = [
             ep
             for st in completed_stages
@@ -9711,7 +9715,7 @@ class Evolution:
         fin_inc_probes, fin_inc_probe_rate = self._incumbent_probe_summary(
             live_view, incumbent.digest, extra_entries=all_stage_eps
         )
-        fin_has_probes = any(getattr(t, "probes", None) for t in self.tasks) or any(
+        fin_has_probes = any(getattr(t, "probes", None) for t in getattr(self, "tasks", ())) or any(
             isinstance(ep.get("probes"), Mapping) for ep in all_stage_eps
         )
         fin_req_probe = (

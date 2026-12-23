@@ -1099,6 +1099,8 @@ def rank_stage_candidates(
             row_out["task_probes"] = resolved_task_probes
         if resolved_inc_probes:
             row_out["incumbent_task_probes"] = dict(resolved_inc_probes)
+        if eff_task_groups:
+            row_out["task_groups"] = dict(eff_task_groups)
         if resolved_task_diags:
             row_out["task_diagnostics"] = resolved_task_diags
         if min_delta_task_sd is not None:
@@ -1266,6 +1268,11 @@ def _fallback_item_feasible(
     eff_inc = incumbent_probes
     if eff_inc is None and isinstance(item.get("incumbent_task_probes"), Mapping):
         eff_inc = item["incumbent_task_probes"]
+    eff_groups = (
+        task_groups
+        if task_groups is not None
+        else (item.get("task_groups") if isinstance(item.get("task_groups"), Mapping) else None)
+    )
     meta = _evaluate_relay_constraints(
         task_probes=fb_tp,
         agg_probe=fb_ap,
@@ -1273,7 +1280,7 @@ def _fallback_item_feasible(
         agg_diag=fb_ad,
         required_probe_pass_rate=required_probe_pass_rate,
         max_diagnostic_violation_rate=max_diagnostic_violation_rate,
-        task_groups=task_groups,
+        task_groups=eff_groups,
         min_group_probe_rate=min_group_probe_rate,
         incumbent_probes=eff_inc,
     )
@@ -1302,6 +1309,11 @@ def _row_constraint_summary(
                 parsed_ip = _extract_probe_dict(raw_ip)
                 if parsed_ip is not None:
                     merged_inc[str(tid)] = parsed_ip
+        eff_groups = (
+            task_groups
+            if task_groups is not None
+            else (row.get("task_groups") if isinstance(row.get("task_groups"), Mapping) else None)
+        )
         return _evaluate_relay_constraints(
             task_probes=fb_tp,
             agg_probe=fb_ap,
@@ -1309,7 +1321,7 @@ def _row_constraint_summary(
             agg_diag=fb_ad,
             required_probe_pass_rate=required_probe_pass_rate,
             max_diagnostic_violation_rate=max_diagnostic_violation_rate,
-            task_groups=task_groups,
+            task_groups=eff_groups,
             min_group_probe_rate=min_group_probe_rate,
             incumbent_probes=merged_inc or None,
         )
@@ -1376,11 +1388,19 @@ def _is_feasible_non_tail_vetoed(
     min_d = finite_float(row.get("min_delta"))
     if min_d is not None:
         worst_loss = max(0.0, -min_d)
+        cat_cap = MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * eff_cap
+        if worst_loss > cat_cap:
+            return False
         hl_d = finite_float(row.get("hl_delta"))
         better = int(row.get("better") or 0)
         worst_sd = _stepping_stone_worst_task_sd(row, incumbent_task_sd)
         raw_reps = row.get("candidate_replicates")
         cand_reps = int(raw_reps) if isinstance(raw_reps, int) and not isinstance(raw_reps, bool) else None
+        is_single_rep = cand_reps == 1 or cand_reps is None
+        if is_single_rep and worst_sd is not None and worst_sd > 0.0:
+            sd_limit = min(cat_cap, MAJORITY_MAX_LOSS_CAP_MULT * eff_cap + MAJORITY_SD_TAIL_RELAX_MULT * worst_sd)
+            if worst_loss <= sd_limit:
+                return True
         if _relay_tail_loss_rejected(
             worst_loss=worst_loss,
             hl_delta=hl_d,
@@ -1885,6 +1905,7 @@ def select_finalists(
     merged: dict[str, dict[str, Any]] = {}
     inc_ep_probes_all: dict[str, list[dict[str, Any]]] = {}
     row_inc_probes_all: dict[str, Any] = {}
+    row_task_groups_all: dict[str, str] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
     final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_signal)
     final_carried_keys: set[str] = set()
@@ -1958,6 +1979,11 @@ def select_finalists(
                     parsed_ip = _extract_probe_dict(inc_val)
                     if parsed_ip is not None:
                         row_inc_probes_all.setdefault(str(inc_tid), parsed_ip)
+            if isinstance(row.get("task_groups"), Mapping):
+                for g_tid, g_val in row["task_groups"].items():
+                    g_str = str(g_val or "").strip()
+                    if g_tid and g_str:
+                        row_task_groups_all.setdefault(str(g_tid), g_str)
             cand = by_name.get(str(row.get("name") or ""))
             if not cand or not cand.get("digest"):
                 continue
@@ -2558,6 +2584,9 @@ def select_finalists(
                 parsed_ip = _extract_probe_dict(raw_ip)
                 if parsed_ip is not None:
                     resolved_final_inc_probes[str(inc_tid)] = parsed_ip
+        eff_final_groups: Mapping[str, str] | None = (
+            task_groups if task_groups is not None else (row_task_groups_all or None)
+        )
         if explicit_constraints:
             c_meta = _evaluate_relay_constraints(
                 task_probes=merged_tp,
@@ -2566,7 +2595,7 @@ def select_finalists(
                 agg_diag=merged_ad,
                 required_probe_pass_rate=eff_req_probe,
                 max_diagnostic_violation_rate=eff_diag_cap,
-                task_groups=task_groups,
+                task_groups=eff_final_groups,
                 min_group_probe_rate=eff_group_floor,
                 incumbent_probes=resolved_final_inc_probes or None,
             )
@@ -2578,7 +2607,7 @@ def select_finalists(
                 agg_diag=merged_ad,
                 required_probe_pass_rate=None,
                 max_diagnostic_violation_rate=None,
-                task_groups=task_groups,
+                task_groups=eff_final_groups,
                 min_group_probe_rate=None,
                 incumbent_probes=resolved_final_inc_probes or None,
             )

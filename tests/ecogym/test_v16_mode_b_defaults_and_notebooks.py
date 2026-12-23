@@ -751,7 +751,11 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
         self.assertIn("_all5_dirs_ok", cell2)
         self.assertIn("_all_suites_full_ready", cell2)
         self.assertIn("ecogym-data-all5.tar.gz", cell2)
-        self.assertIn('"mode": "v16_mode_a_c32"', cell3)
+        self.assertIn('"mode": f"mode_a_cpu_c{_eff_conc}"', cell3)
+        self.assertIn('"concurrency": _eff_conc', cell3)
+        self.assertNotIn('"mode": "v16_mode_a_c32"', cell3)
+        self.assertIn('("ecology.control.cross_domain@2",', cell4)
+        self.assertNotIn('("ecology.control.cross_domain@1",', cell4)
 
         # P1-9: Clean stale V14/V15 comments and include 5domain/4domain configs with Mode A flags OFF
         self.assertNotIn("V15:", cell4)
@@ -800,7 +804,11 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
         self.assertIn("install_model_package", cell3)
         self.assertIn("download_model_weights", cell3)
         self.assertIn("ACQUIRED_REPLAY_SUMMARY", cell3)
-        self.assertIn('"mode": "v16_mode_b_gpu_c16"', cell3)
+        self.assertIn('"mode": f"mode_b_gpu_c{_eff_conc}"', cell3)
+        self.assertIn('"concurrency": _eff_conc', cell3)
+        self.assertNotIn('"mode": "v16_mode_b_gpu_c16"', cell3)
+        self.assertIn('("ecology.control.cross_domain@2",', cell4)
+        self.assertNotIn('("ecology.control.cross_domain@1",', cell4)
 
         # P1-12: Canary HF_TOKEN security check using custom_trainer_env(prog, allow_gpu=True)
         self.assertIn("custom_trainer_env", cell3)
@@ -894,9 +902,15 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
                 self.assertIn("local_only", r1)
                 self.assertFalse((drv / "verifications.tar.gz").is_file())
 
-                # Sync 2: Drive recovers -> verifications.tar.gz MUST be retried and uploaded!
-                r2 = ns["_sync_backup"](runs_summary=["evo:1:running"])
+                # Sync 2: Drive recovers -> verifications.tar.gz MUST be retried and uploaded,
+                # and meta.json must truthfully reflect actual mode + concurrency (never legacy c32/c16 tags)!
+                with patch.dict(os.environ, {"ECOGYM_MAX_CONCURRENT_EPISODES": "8"}, clear=False):
+                    r2 = ns["_sync_backup"](runs_summary=["evo:1:running"])
                 self.assertIn("drive_ok", r2)
+                meta_written = json.loads((drv / "meta.json").read_text(encoding="utf-8"))
+                expected_mode = "mode_b_gpu_c8" if nb_path == V16_MODE_B_NOTEBOOK else "mode_a_cpu_c8"
+                self.assertEqual(meta_written["mode"], expected_mode)
+                self.assertEqual(meta_written["concurrency"], 8)
                 self.assertTrue((drv / "verifications.tar.gz").is_file())
                 self.assertTrue((drv / "trajectories" / "ep1" / "workspace.tar.gz").is_file())
                 self.assertTrue((drv / "trajectories" / "ep1" / "predictions.npz").is_file())

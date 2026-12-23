@@ -423,7 +423,8 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(entry["degenerate_reruns"], 1)
         self.assertAlmostEqual(entry["score"], 0.245, places=4)
 
-        # Control: if local_evaluations > 0 and score > 0, tool_loop_aborted must NOT discard real work
+        # Control: V26 closed TLA retry/reuse partition — real work preserved via submissions>=1 or
+        # auto_workspace_ratchet=True must NOT be discarded by retry; submissions=0 without ratchet retries.
         attempts.clear()
 
         def fake_run_episode_with_eval(cfg, ledger_path, **kw):
@@ -433,7 +434,7 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 "status": "finished",
                 "score": 0.210,
                 "predictions": "/tmp/p3.npz",
-                "scored": {"start": False, "predictions_digest": "d3", "digest": "p3"},
+                "scored": {"start": False, "predictions_digest": "d3", "digest": "p3", "auto_workspace_ratchet": True},
                 "tokens": 200000,
                 "metered_tokens": 200000,
                 "seconds": 1800.0,

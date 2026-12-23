@@ -635,8 +635,19 @@ class TestBatchAGatesLoopAndModeBFixes(unittest.TestCase):
         self.assertNotIn("runner", [c["name"] for c in chosen_d])
 
     def test_item12_recover_episodes_latest_attempt_kept_start_and_pareto_disjoint(self) -> None:
-        # 1) kept_start=True with score=0.0 must NOT trigger degenerate retry
+        # 1) V26 closed TLA retry/reuse partition: kept_start=True WITHOUT tool_loop_aborted (or TLA with
+        #    auto_workspace_ratchet=True) does NOT trigger degenerate retry; TLA with submissions=0 & kept_start=True
+        #    is unusable and IS eligible for retry.
         self.assertFalse(
+            _should_retry_degenerate_episode(
+                {"status": "finished", "seconds": 763, "submissions": 0, "local_evaluations": 1,
+                 "tool_loop_aborted": False, "kept_start": True},
+                {"start": True},
+                budget_seconds=2700.0,
+                score=0.0,
+            )
+        )
+        self.assertTrue(
             _should_retry_degenerate_episode(
                 {"status": "finished", "seconds": 763, "submissions": 0, "local_evaluations": 1,
                  "tool_loop_aborted": True, "kept_start": True},

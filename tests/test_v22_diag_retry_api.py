@@ -852,6 +852,12 @@ class TestTimedOutEmptyRetryDiscoveryInheritance(unittest.TestCase):
                 }
 
             state = State(generation=1, incumbent=seed.digest, tried=set(), frontier=[])
+            state_adopted = State(
+                generation=2,
+                incumbent="adopted_h1",
+                tried={seed.digest, "adopted_h1"},
+                frontier=[{"digest": "adopted_h1", "label": "g1a"}],
+            )
             with patch.object(evo, "_run_evolver_session", side_effect=fake_session):
                 evo._plan_relay_stage(
                     "evo:b2g1", 1, 1, 2, seed, seed, "incumbent", state, snap, "m1", [], {}, set(),
@@ -861,13 +867,19 @@ class TestTimedOutEmptyRetryDiscoveryInheritance(unittest.TestCase):
                     "evo:b2g1", 1, 2, 2, seed, seed, "incumbent", state, snap, "m1", [], {}, set(),
                     stage_cands=2, stage_minutes=35.0, stage_tokens=50_000,
                 )
+                # V26 cold-start guard: Gen 2 Stage 1 on seed-only frontier suppresses redundant discovery,
+                # whereas once a non-seed frontier member is adopted, Gen 2 keeps cross-gen discovery open!
                 evo._plan_relay_stage(
                     "evo:b2g1", 2, 1, 2, seed, seed, "incumbent", state, snap, "m1", [], {}, set(),
                     stage_cands=2, stage_minutes=35.0, stage_tokens=50_000,
                 )
+                evo._plan_relay_stage(
+                    "evo:b2g1", 2, 1, 2, seed, seed, "incumbent", state_adopted, snap, "m1", [], {}, set(),
+                    stage_cands=2, stage_minutes=35.0, stage_tokens=50_000,
+                )
                 # Also verify single-stage _propose on Gen 1 vs Gen 2
                 evo._propose("evo:b2g1", 1, seed, view, state, snap)
-                evo._propose("evo:b2g1", 2, seed, view, state, snap)
+                evo._propose("evo:b2g1", 2, seed, view, state_adopted, snap)
 
             # Gen 1 Stage 1: skips redundant re-discovery and inherits Boot 1's GPU/TiDE blueprint.
             self.assertFalse(captured[0]["allow_discovery"])
@@ -875,14 +887,16 @@ class TestTimedOutEmptyRetryDiscoveryInheritance(unittest.TestCase):
             # Gen 1 Stage 2: also inherits Boot 1's blueprint even though Stage 1 didn't emit fresh discovery.
             self.assertFalse(captured[1]["allow_discovery"])
             self.assertEqual(captured[1]["inherited_discovery"]["records"][0]["family"], "tide")
-            # Gen 2 Stage 1: cross-generation discovery refresh remains completely intact.
-            self.assertTrue(captured[2]["allow_discovery"])
-            self.assertIsNone(captured[2]["inherited_discovery"])
-            # Single-stage _propose: Gen 1 inherits, Gen 2 keeps discovery open.
-            self.assertFalse(captured[3]["allow_discovery"])
-            self.assertEqual(captured[3]["inherited_discovery"]["records"][0]["family"], "tide")
-            self.assertTrue(captured[4]["allow_discovery"])
-            self.assertIsNone(captured[4]["inherited_discovery"])
+            # Gen 2 Stage 1 on seed-only cold-start frontier suppresses redundant re-discovery.
+            self.assertFalse(captured[2]["allow_discovery"])
+            # Gen 2 Stage 1 once an adopted frontier member exists: cross-generation discovery refresh intact!
+            self.assertTrue(captured[3]["allow_discovery"])
+            self.assertIsNone(captured[3]["inherited_discovery"])
+            # Single-stage _propose: Gen 1 inherits, post-adoption Gen 2 keeps discovery open.
+            self.assertFalse(captured[4]["allow_discovery"])
+            self.assertEqual(captured[4]["inherited_discovery"]["records"][0]["family"], "tide")
+            self.assertTrue(captured[5]["allow_discovery"])
+            self.assertIsNone(captured[5]["inherited_discovery"])
 
     def test_bootstrap_completed_discovery_prefers_complete_and_reads_earlier_evolvers(self) -> None:
         view = {

@@ -2205,13 +2205,16 @@ class Gateway:
                 # and never opens a phantom ongoing failure streak past the answered call.
                 ordered_ev = sorted(events, key=lambda item: (item[1], item[0], 1 if item[2] else 0))
                 failing_since: float | None = None
+                pending_fail_spans: list[tuple[float, float]] = []
                 for began, finished, ok in ordered_ev:
                     if until is not None and began >= end:
                         if ok and failing_since is not None:
                             stop_at = min(max(began, failing_since), end)
                             if stop_at > failing_since:
                                 intervals.append((failing_since, stop_at))
+                            intervals.extend(pending_fail_spans)
                             failing_since = None
+                            pending_fail_spans.clear()
                         continue
                     if ok:
                         if failing_since is not None:
@@ -2220,21 +2223,24 @@ class Gateway:
                                 stop_at = min(stop_at, end)
                             if stop_at > failing_since:
                                 intervals.append((failing_since, stop_at))
+                            intervals.extend(pending_fail_spans)
                             failing_since = None
+                            pending_fail_spans.clear()
                     else:
                         if finished > began:
                             clamped = min(finished, end) if until is not None else finished
                             if clamped > began:
-                                intervals.append((began, clamped))
+                                pending_fail_spans.append((began, clamped))
                         if failing_since is None:
                             failing_since = began
                 if (
                     include_ongoing
                     and (not require_answered or answered > 0)
                     and failing_since is not None
-                    and end > failing_since
                 ):
-                    intervals.append((failing_since, end))
+                    intervals.extend(pending_fail_spans)
+                    if end > failing_since:
+                        intervals.append((failing_since, end))
             else:
                 failing_since_legacy: float | None = None
                 for began, ok in ordered:

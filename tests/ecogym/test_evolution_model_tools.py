@@ -747,9 +747,10 @@ class EvolverModeBTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            # Slow GPU warmup (model_tool_seconds=95s) but fast Python (python_seconds=15s < 90s) -> ALLOWED
+            # Slow one-time GPU warmup (fit_seconds=95.5s, model_tool_seconds=95s), fast Python (15s < 90s) -> OK
             rep_gpu_ok = {
                 **fake_rep,
+                "fit_seconds": 95.5,
                 "seconds": 110.0,
                 "model_tool_seconds": 95.0,
                 "python_seconds": 15.0,

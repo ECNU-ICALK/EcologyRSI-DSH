@@ -359,7 +359,12 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
             self.assertTrue(sel["passed"], sel)
             sel_ok, _ = tools._apply_local_probe_guard(sel, probes_pass, accepted=True)
             self.assertTrue(sel_ok["passed"], sel_ok)
-            sel_bad, _ = tools._apply_local_probe_guard(sel, probes_fail, accepted=True)
+            # V26 floor-inversion fix: strict double improvement (1/5=20% -> 2/5=40%) passes without reverting to 20%
+            sel_imp, _ = tools._apply_local_probe_guard(sel, probes_fail, accepted=True)
+            self.assertTrue(sel_imp["passed"], sel_imp)
+            # Flat non-improving probe below 50% floor (20% -> 20%) is still blocked with probe_below_required_floor
+            probes_flat = {"status": "failed", "evaluated": 5, "passed": 1, "pass_rate": 0.20, "all_passed": False}
+            sel_bad, _ = tools._apply_local_probe_guard(sel, probes_flat, accepted=True)
             self.assertFalse(sel_bad["passed"], sel_bad)
             self.assertEqual(sel_bad["reason"], "probe_below_required_floor")
 
@@ -540,14 +545,21 @@ class TestV18ProbeFloorVerdictAndDeduplicatedO2Warnings(unittest.TestCase):
         self.assertIn("50.0%", warn)
         self.assertNotIn("大幅退步", warn)
 
-        # 2) Improvement (20% -> 40%) still below 50% floor also emits probe_below_required_floor
+        # 2) V26 floor-inversion fix: strict double improvement (20% -> 40%) with zero probe errors passes
+        #    so a strictly better candidate is never reverted to a worse 20% start; flat 20% -> 20% still blocks.
         start_20 = {"status": "failed", "evaluated": 5, "passed": 1, "pass_rate": 0.20, "all_passed": False}
         cand_40 = {"status": "failed", "evaluated": 5, "passed": 2, "pass_rate": 0.40, "all_passed": False}
         upd_imp, _ = apply_probe_non_regression_guard(
             sel, cand_40, start_20, require_probes=True, min_probe_pass_rate=0.70
         )
-        self.assertFalse(upd_imp["passed"])
-        self.assertEqual(upd_imp["reason"], "probe_below_required_floor")
+        self.assertTrue(upd_imp["passed"])
+        self.assertAlmostEqual(upd_imp["required_probe_pass_rate"], 0.20, places=4)
+        cand_20_flat = {"status": "failed", "evaluated": 5, "passed": 1, "pass_rate": 0.20, "all_passed": False}
+        upd_flat, _ = apply_probe_non_regression_guard(
+            sel, cand_20_flat, start_20, require_probes=True, min_probe_pass_rate=0.70
+        )
+        self.assertFalse(upd_flat["passed"])
+        self.assertEqual(upd_flat["reason"], "probe_below_required_floor")
 
         # 3) Genuine regression (100% -> 50%, drop 50% > 15% cap, below local_cap 60%)
         #    STILL emits probe_regression_above_cap!

@@ -313,17 +313,26 @@ class TestCheckCandidateCoverageAndDiagnosticsGate(unittest.TestCase):
                 res_viol["problems"],
             )
 
-            # Incumbent already violated cap (0.20): candidate improves to 0.10 -> warning only (no deadlock);
-            # candidate worsens to 0.35 -> BLOCKED!
+            # V26 strict diagnostic gate (no silent preexisting_diag warning downgrade):
+            # Even when incumbent already violated cap (0.20), a candidate still above cap (0.10 > 0.05) is
+            # HARD-BLOCKED so it cannot waste a full outer round; fixing violation below cap (0.03 <= 0.05) passes!
             inc_viol = {tid_a: _rep(0.10, diag_vr=0.0), tid_b: _rep(0.10, diag_vr=0.20)}
-            cand_better_vr = {tid_a: _rep(0.15, diag_vr=0.0), tid_b: _rep(0.15, diag_vr=0.10)}
+            cand_still_above_vr = {tid_a: _rep(0.15, diag_vr=0.0), tid_b: _rep(0.15, diag_vr=0.10)}
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_viol),
-                patch.object(tools, "_judge_template", return_value=cand_better_vr),
+                patch.object(tools, "_judge_template", return_value=cand_still_above_vr),
             ):
-                res_better = tools.check_candidate("a")
-            self.assertFalse(any("诊断门控" in p for p in res_better["problems"]), res_better["problems"])
-            self.assertTrue(any("违例率" in w for w in res_better["warnings"]), res_better["warnings"])
+                res_above = tools.check_candidate("a")
+            self.assertFalse(res_above["ok"])
+            self.assertTrue(any("诊断门控未通过" in p for p in res_above["problems"]), res_above["problems"])
+
+            cand_fixed_vr = {tid_a: _rep(0.15, diag_vr=0.0), tid_b: _rep(0.15, diag_vr=0.03)}
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_viol),
+                patch.object(tools, "_judge_template", return_value=cand_fixed_vr),
+            ):
+                res_fixed = tools.check_candidate("a")
+            self.assertFalse(any("诊断门控" in p for p in res_fixed["problems"]), res_fixed["problems"])
 
             cand_worse_vr = {tid_a: _rep(0.15, diag_vr=0.0), tid_b: _rep(0.15, diag_vr=0.35)}
             with (
@@ -1796,13 +1805,15 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
             self.assertEqual(entry.get("degenerate_reruns"), 1)
             self.assertAlmostEqual(entry["score"], 0.35, places=4)
 
-            # Case 2: Late tool_loop_aborted (2100s > 50% of 2700s) with local_evaluations=1 & score>0 -> NO retry!
+            # Case 2: V26 closed TLA retry/reuse partition (Dead Zone 2):
+            # tool_loop_aborted with submissions=0 and no valid workspace ratchet IS unusable and retried once,
+            # whereas a valid auto_workspace_ratchet recovery is healthy and NOT retried!
             calls_late = [0]
 
             def _run_late(*_a, **_kw):
                 calls_late[0] += 1
                 return {
-                    "episode": "ep:late1",
+                    "episode": f"ep:late{calls_late[0]}",
                     "status": "finished",
                     "score": 0.28,
                     "predictions": None,
@@ -1819,8 +1830,33 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
                 entry_late = evo._episode(
                     "evo:test", 1, harness, "candidate", "b", bench.task, 0, snap, "plan:1", 1
                 )
-            self.assertEqual(calls_late[0], 1)
-            self.assertNotIn("degenerate_reruns", entry_late)
+            self.assertEqual(calls_late[0], 2)
+            self.assertEqual(entry_late.get("degenerate_reruns"), 1)
+
+            calls_ratchet = [0]
+
+            def _run_ratchet(*_a, **_kw):
+                calls_ratchet[0] += 1
+                return {
+                    "episode": "ep:ratchet1",
+                    "status": "finished",
+                    "score": 0.28,
+                    "predictions": None,
+                    "seconds": 2100.0,
+                    "tokens": 1000,
+                    "metered_tokens": 1000,
+                    "submissions": 0,
+                    "local_evaluations": 1,
+                    "tool_loop_aborted": True,
+                    "scored": {"status": "ok", "score": 0.28, "auto_workspace_ratchet": True},
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=_run_ratchet):
+                entry_ratchet = evo._episode(
+                    "evo:test", 1, harness, "candidate", "b", bench.task, 1, snap, "plan:1", 1
+                )
+            self.assertEqual(calls_ratchet[0], 1)
+            self.assertNotIn("degenerate_reruns", entry_ratchet)
 
             # Case 3: Early tool_loop_aborted AFTER a real submission (submissions=1) -> NO retry (never discard win)!
             calls_sub = [0]
@@ -1848,13 +1884,40 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
             self.assertEqual(calls_sub[0], 1)
             self.assertNotIn("degenerate_reruns", entry_sub)
 
-            # Case 4: Deliberate keep_start=True + early tool_loop_aborted during wrap-up -> NO retry!
-            calls_keep = [0]
+            # Case 4: Deliberate keep_start=True WITHOUT tool_loop_aborted -> NO retry;
+            # V26 Dead Zone 2: tool_loop_aborted=True with submissions=0 and kept_start=True IS retried once!
+            calls_keep_clean = [0]
 
-            def _run_keep(*_a, **_kw):
-                calls_keep[0] += 1
+            def _run_keep_clean(*_a, **_kw):
+                calls_keep_clean[0] += 1
                 return {
-                    "episode": "ep:keep1",
+                    "episode": "ep:keep_clean1",
+                    "status": "finished",
+                    "score": 0.30,
+                    "predictions": None,
+                    "seconds": 400.0,
+                    "tokens": 1000,
+                    "metered_tokens": 1000,
+                    "submissions": 0,
+                    "local_evaluations": 1,
+                    "kept_start": True,
+                    "tool_loop_aborted": False,
+                    "scored": {"status": "ok", "score": 0.30},
+                }
+
+            with patch("ecogym.evolution.loop.run_episode", side_effect=_run_keep_clean):
+                entry_keep_clean = evo._episode(
+                    "evo:test", 1, harness, "candidate", "d", bench.task, 0, snap, "plan:1", 1
+                )
+            self.assertEqual(calls_keep_clean[0], 1)
+            self.assertNotIn("degenerate_reruns", entry_keep_clean)
+
+            calls_keep_tla = [0]
+
+            def _run_keep_tla(*_a, **_kw):
+                calls_keep_tla[0] += 1
+                return {
+                    "episode": f"ep:keep_tla{calls_keep_tla[0]}",
                     "status": "finished",
                     "score": 0.30,
                     "predictions": None,
@@ -1868,12 +1931,12 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
                     "scored": {"status": "ok", "score": 0.30},
                 }
 
-            with patch("ecogym.evolution.loop.run_episode", side_effect=_run_keep):
-                entry_keep = evo._episode(
-                    "evo:test", 1, harness, "candidate", "d", bench.task, 0, snap, "plan:1", 1
+            with patch("ecogym.evolution.loop.run_episode", side_effect=_run_keep_tla):
+                entry_keep_tla = evo._episode(
+                    "evo:test", 1, harness, "candidate", "d", bench.task, 1, snap, "plan:1", 1
                 )
-            self.assertEqual(calls_keep[0], 1)
-            self.assertNotIn("degenerate_reruns", entry_keep)
+            self.assertEqual(calls_keep_tla[0], 2)
+            self.assertEqual(entry_keep_tla.get("degenerate_reruns"), 1)
 
 
 class TestSeedInstructionsTimeDiscipline(unittest.TestCase):

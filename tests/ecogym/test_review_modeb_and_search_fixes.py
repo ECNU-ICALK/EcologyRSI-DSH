@@ -163,12 +163,11 @@ class WorkerMainAbsentSegmentIdTests(unittest.TestCase):
         self.assertEqual(sliced_lead2.shape, (3, 1))
         self.assertEqual(float(sliced_lead2[0, 0]), 10.0)
 
-        # Trailing 2-step NaN after an earlier 2-step barrier excludes old segment & keeps origin pinned
+        # V26 strict segment isolation: trailing >=2 all-target-NaN barrier never leaks prior segment forward
         trail2 = np.array([[9999.0], [9999.0], [np.nan], [np.nan], [100.0], [200.0], [np.nan], [np.nan]])
         sliced_trail2 = wm._slice_segment_history_tail(trail2, n_targets=1)
-        self.assertEqual(sliced_trail2.shape, (4, 1))
-        self.assertEqual(float(sliced_trail2[0, 0]), 100.0)
-        self.assertTrue(np.isnan(sliced_trail2[-1, 0]))
+        self.assertEqual(sliced_trail2.shape, (2, 1))
+        self.assertTrue(np.all(np.isnan(sliced_trail2)))
 
         # All-NaN array
         all_nan = np.full((5, 2), np.nan, dtype=np.float64)
@@ -212,8 +211,9 @@ import numpy as np
 def predict(weights_path, arrays, manifest, spec=None):
     sp = dict(spec or {})
     # Encode ALL spec properties (step, season_steps, columns, future_columns, bounds, baselines, task, custom keys)
+    # Keep values strictly inside [0, 50] bounds so Track-2 physical postprocessing never clips distinct outputs.
     canon = json.dumps(sp, sort_keys=True, separators=(",", ":"))
-    h_val = float(int(hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8], 16) % 100000)
+    h_val = float(int(hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8], 16) % 30000) / 1000.0
     tail = np.asarray(arrays.get("history_tail", arrays.get("payload")), dtype=np.float64)
     base = float(tail[-1, 0]) if tail.ndim == 2 else float(tail[-1])
     horizons = list(sp.get("horizons") or [1])

@@ -1386,12 +1386,12 @@ class VerifyGuardsTests(unittest.TestCase):
                     allowed_train_tasks=("t1",),
                     forbidden_tasks=("h1",),
                 )
-            assert ctx is not None
-            # Acquired chronos2 catalog models are allowed during holdout/sealed replay
-            self.assertTrue(ctx.is_model_allowed("chronos2_cov"))
-            self.assertTrue(ctx.is_model_allowed("chronos2_univar"))
-            # Unacquired pretrained models remain strictly blocked!
-            self.assertFalse(ctx.is_model_allowed("timesfm25"))
+                assert ctx is not None
+                # Acquired chronos2 catalog models are allowed during holdout/sealed replay
+                self.assertTrue(ctx.is_model_allowed("chronos2_cov"))
+                self.assertTrue(ctx.is_model_allowed("chronos2_univar"))
+                # Unacquired pretrained models remain strictly blocked!
+                self.assertFalse(ctx.is_model_allowed("timesfm25"))
 
             # When model_acquire_enabled=False, pretrained models stay strictly blocked
             cfg_no_acq = EvolveConfig(
@@ -1408,8 +1408,8 @@ class VerifyGuardsTests(unittest.TestCase):
                     allowed_train_tasks=("t1",),
                     forbidden_tasks=("h1",),
                 )
-            assert ctx_no_acq is not None
-            self.assertFalse(ctx_no_acq.is_model_allowed("chronos2_cov"))
+                assert ctx_no_acq is not None
+                self.assertFalse(ctx_no_acq.is_model_allowed("chronos2_cov"))
 
 
 if __name__ == "__main__":

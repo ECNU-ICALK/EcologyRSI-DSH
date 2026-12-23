@@ -460,21 +460,21 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                 patch.object(tools_mod, "run_local_counterfactual_probes", side_effect=fake_run_probes),
             ):
                 _rep, _ev, _reused = tools._judge_stage(sub_dir, "cand-dig-1", LOCAL_STAGE, run_inline_probes=True)
-                # Transient error inline hit MUST NOT be cached in _inline_probe_results or _local_probe_cache!
-                self.assertNotIn("cand-dig-1", tools._inline_probe_results)
+                # V26: inline probe error IS held in _inline_probe_results so _run_local_probes consumes it
+                # without wasting a duplicate standalone run, while NEVER poisoning _local_probe_cache!
+                self.assertIn("cand-dig-1", tools._inline_probe_results)
                 self.assertNotIn("cand-dig-1", tools._local_probe_cache)
-                # _run_local_probes cleanly falls back to standalone probe execution and succeeds!
                 res = tools._run_local_probes(
                     sub_dir, "cand-dig-1", ev_good, {"status": "ok", "fit_seconds": 0.1}
                 )
-            self.assertEqual(probe_calls, [{"inline": True}, {"inline": False}])
+            self.assertEqual(probe_calls, [{"inline": True}])
             self.assertIsNotNone(res)
             assert res is not None
-            self.assertEqual(res["status"], "passed")
-            self.assertIn("cand-dig-1", tools._local_probe_cache)
+            self.assertEqual(res["status"], "error")
+            self.assertEqual(res["error"], "probe_run_timeout")
+            self.assertNotIn("cand-dig-1", tools._local_probe_cache)
 
-            # Even if a transient error was injected directly into _inline_probe_results, _run_local_probes ignores it
-            # and falls back to standalone; if standalone ALSO errors, require_probes still fails closed!
+            # Inline error returned directly (no duplicate standalone run) and require_probes STILL fails closed!
             tools._inline_probe_results["cand-dig-2"] = {
                 "status": "error",
                 "error": "probe_run_timeout",
@@ -497,11 +497,11 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                 res2 = tools._run_local_probes(
                     sub_dir, "cand-dig-2", ev_good, {"status": "ok", "fit_seconds": 0.1}
                 )
-            sa_mock.assert_called_once()
+            sa_mock.assert_not_called()
             self.assertIsNotNone(res2)
             assert res2 is not None
             self.assertEqual(res2["status"], "error")
-            self.assertEqual(res2["error"], "probe_run_crashed")
+            self.assertEqual(res2["error"], "probe_run_timeout")
             self.assertNotIn("cand-dig-2", tools._local_probe_cache)
             blocked, _warn = apply_probe_non_regression_guard(
                 {"passed": True, "reason": "passed"},

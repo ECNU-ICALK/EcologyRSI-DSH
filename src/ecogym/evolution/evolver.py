@@ -8112,9 +8112,9 @@ class EvolverTools:
     def _is_incumbent_naive_local(self) -> bool:
         """True when incumbent local template mean is known to be naive (<= COLD_START_NAIVE_LOCAL_SCORE)."""
 
-        if self.smoke is None or self.incumbent is None:
+        if getattr(self, "smoke", None) is None or getattr(self, "incumbent", None) is None:
             return False
-        if self._incumbent_smoke is not None:
+        if getattr(self, "_incumbent_smoke", None) is not None:
             inc_mean = self._reports_mean_score(self._incumbent_smoke)
             return inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
         try:
@@ -9569,12 +9569,20 @@ class EvolverTools:
                 if diag_agg is not None:
                     max_vr = finite_float(diag_agg.get("max_violation_rate"))
                     if max_vr is not None and cap_vr is not None:
-                        cand_task_diags = {
-                            b.task.id: (reports.get(b.task.id) or {}).get("diagnostics")
-                            for b in diag_benches
-                            if isinstance(reports.get(b.task.id), Mapping)
-                            and reports[b.task.id].get("status") == "ok"
+                        cand_task_diags: dict[str, Any] = {
+                            tid_d: rep_d.get("diagnostics")
+                            for tid_d, rep_d in reports.items()
+                            if isinstance(rep_d, Mapping)
+                            and rep_d.get("status") == "ok"
+                            and isinstance(rep_d.get("diagnostics"), Mapping)
                         }
+                        for b in diag_benches:
+                            if (
+                                b.task.id not in cand_task_diags
+                                and isinstance(reports.get(b.task.id), Mapping)
+                                and reports[b.task.id].get("status") == "ok"
+                            ):
+                                cand_task_diags[b.task.id] = (reports.get(b.task.id) or {}).get("diagnostics")
                         diag_policy = GatePolicy.from_suite_gates(
                             self.suite_gates, allow_preexisting_diag_exemption=False
                         )
@@ -11805,7 +11813,7 @@ class EvolverTools:
 
                 top_var = max(full_ok_candidates, key=_snap_rank)
                 top_rank = _snap_rank(top_var)
-                prev_meta = self._best_screened_meta
+                prev_meta = getattr(self, "_best_screened_meta", None)
                 prev_rank = (
                     (
                         -int(bool(prev_meta.get("has_blockers"))),
@@ -12243,7 +12251,7 @@ class EvolverTools:
                     res["problem"] = f"{res.get('problem') or ''}；{hint_msg}".lstrip("；")
         if res.get("status") == "ok":
             proj_rt = _project_hidden_runtime(
-                reports, active, limits=self.limits, mode_b=self._model_tools_enabled()
+                reports, active, limits=getattr(self, "limits", None) or Limits(), mode_b=self._model_tools_enabled()
             )
             if proj_rt.get("worst_projected_hidden_seconds") is not None:
                 res["projected_hidden_seconds"] = proj_rt["worst_projected_hidden_seconds"]
@@ -17694,17 +17702,18 @@ class EvolverTools:
                 already_acquired_repos = {str(r).strip().lower() for r in acquire_mod.acquired_repo_ids()}
         is_cached_repo = clean_repo.lower() in already_acquired_repos
         if not is_cached_repo:
-            with self._lock:
+            lock = getattr(self, "_lock", None)
+            with lock if lock is not None else contextlib.nullcontext():
                 has_passing_base = bool(
-                    self._validated
-                    or self.frontier_local_scores
-                    or self.bootstrap_frontier
-                    or any(c.get("ok") for c in self.checks.values())
+                    getattr(self, "_validated", None)
+                    or getattr(self, "frontier_local_scores", None)
+                    or getattr(self, "bootstrap_frontier", None)
+                    or any(c.get("ok") for c in (getattr(self, "checks", None) or {}).values())
                 )
             if not has_passing_base and self._is_incumbent_naive_local():
                 rem_dl = self._current_deadline() - clock.now()
                 if (
-                    self._cold_start_downloads_count >= 1
+                    getattr(self, "_cold_start_downloads_count", 0) >= 1
                     or (math.isfinite(rem_dl) and rem_dl < FINALIZE_RESERVE_SECONDS + 180.0)
                 ):
                     raise ToolError(

@@ -310,7 +310,7 @@ class P02QueueAccountingAndCompensationTests(unittest.TestCase):
                     {"status": 200, "queued_seconds": 300.0, "reply": {"message": {"content": "ok"}}},
                     started=t0, ended=t0 + 310.0,
                 )
-                gw2.record({"status": 502, "error": "bad gateway"}, started=t0 + 200.0, ended=t0 + 250.0)
+                gw2.record({"status": 502, "error": "bad gateway"}, started=t0 + 200.0, ended=t0 + 350.0)
                 gw2.record(
                     {"status": 200, "queued_seconds": 0.0, "reply": {"message": {"content": "ok2"}}},
                     started=t0 + 500.0, ended=t0 + 510.0,

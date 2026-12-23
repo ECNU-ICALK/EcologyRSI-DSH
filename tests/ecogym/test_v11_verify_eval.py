@@ -588,13 +588,18 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
             patch.object(verify, "_evaluations", return_value=(object(),)),
             patch.object(verify, "_compare", return_value={"adopted": True, "delta": 0.08}),
         ):
-            val_body = verify.verify_sealed(self.ledger, self.run, "validation")
-            ft_body = verify.verify_sealed(self.ledger, self.run, "final_test")
+            # V26 refuses mixed scope (template_direct vs episodes) by default before burning exposures
+            with self.assertRaises(ValueError):
+                verify.verify_sealed(self.ledger, self.run, "validation")
+            # Explicit opt-in with allow_mixed_scope=True verifies validation -> final_test cleanly
+            val_body = verify.verify_sealed(self.ledger, self.run, "validation", allow_mixed_scope=True)
+            ft_body = verify.verify_sealed(self.ledger, self.run, "final_test", allow_mixed_scope=True)
 
         self.assertTrue(val_body["complete"])
         self.assertEqual(val_body["status"], "verified")
         self.assertEqual(val_body["scope"], "mixed")
         self.assertEqual(val_body["mode"], "mixed")
+        self.assertTrue(val_body["mixed_scope"])
         self.assertEqual(val_body["versions"]["final"]["tasks"]["train_a"]["mode"], verify.TEMPLATE_DIRECT)
 
         self.assertTrue(ft_body["complete"])
@@ -608,8 +613,8 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
             patch.object(verify, "_open", return_value=bench),
             patch.object(verify, "judge_program") as judge_again,
         ):
-            val_again = verify.verify_sealed(self.ledger, self.run, "validation")
-            ft_again = verify.verify_sealed(self.ledger, self.run, "final_test")
+            val_again = verify.verify_sealed(self.ledger, self.run, "validation", allow_mixed_scope=True)
+            ft_again = verify.verify_sealed(self.ledger, self.run, "final_test", allow_mixed_scope=True)
         judge_again.assert_not_called()
         self.assertEqual(val_again["scope"], "mixed")
         self.assertEqual(ft_again["scope"], "mixed")

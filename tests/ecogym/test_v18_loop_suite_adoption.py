@@ -471,9 +471,12 @@ class TestP0OutlierAwareIncumbentReuse(unittest.TestCase):
             **run4_crash, "probes": {"probe_status": "passed", "probe_pass_rate": 0.80},
         }))
 
-        # Symmetry guard: _filter_degenerate_arm_entries keeps candidate modeling crashes in-round
+        # V26 symmetry fix: _filter_degenerate_arm_entries symmetrically censors catastrophic probe-failing crash
+        # outliers when a healthy replicate remains, while never emptying an all-crashed arm or dropping mild negatives.
         kept = _filter_degenerate_arm_entries([run4_crash, healthy_rep])
-        self.assertEqual(len(kept), 2)
+        self.assertEqual([e["episode"] for e in kept], [healthy_rep["episode"]])
+        self.assertEqual(len(_filter_degenerate_arm_entries([run4_crash, {**run4_crash, "episode": "ep:c2"}])), 2)
+        self.assertEqual(len(_filter_degenerate_arm_entries([{**run4_crash, "score": -0.10}, healthy_rep])), 2)
 
     def test_unstable_task_triggers_targeted_per_task_refresh_with_and_without_probes(self) -> None:
         for mode in ("with_probe_crash", "without_probes_extreme_spread", "moderate_spread_gt_025"):

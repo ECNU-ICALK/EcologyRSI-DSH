@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,15 @@ from ecogym.kernel.ledger import (
     writer_lease,
 )
 
-V25_RUNS_ROOT = Path("/Users/jiezhou/.gemini/antigravity/brain/881960a8-4918-47c6-bcc8-4e8fbbb068a4/scratch/v25_runs")
+V25_SNAPSHOT_ENV = "ECOGYM_V25_SNAPSHOT_DIR"
+
+
+def _v25_runs_root() -> Path | None:
+    raw = os.environ.get(V25_SNAPSHOT_ENV, "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_dir() else None
 
 
 def _start_body(
@@ -648,8 +657,9 @@ class V25SnapshotReplayTests(unittest.TestCase):
     """Read-only replay verification against V25 Run 1-4 SQLite snapshots (skips cleanly when absent on CI)."""
 
     def test_v25_runs_verify_fold_eval_scale_and_provenance_read_only(self) -> None:
-        if not V25_RUNS_ROOT.is_dir():
-            self.skipTest(f"V25 snapshot directory not present: {V25_RUNS_ROOT}")
+        runs_root = _v25_runs_root()
+        if runs_root is None:
+            self.skipTest(f"{V25_SNAPSHOT_ENV} not set or not a directory")
 
         expected = {
             "run1": {
@@ -684,7 +694,7 @@ class V25SnapshotReplayTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             for name, spec in expected.items():
-                src_db = V25_RUNS_ROOT / name / "ledger.sqlite3"
+                src_db = runs_root / name / "ledger.sqlite3"
                 if not src_db.is_file():
                     self.skipTest(f"Missing snapshot ledger: {src_db}")
                 # Copy to temp dir so original V25 snapshots are never touched

@@ -202,6 +202,7 @@ class TestMultiUnitHorizonKeysEndToEnd(unittest.TestCase):
                 {
                     "generation": 1,
                     "finished": True,
+                    "fast_track": True,
                     "incumbent": "seed",
                     "episodes": [],
                     "candidates": [
@@ -210,6 +211,7 @@ class TestMultiUnitHorizonKeysEndToEnd(unittest.TestCase):
                             "digest": "cand_a",
                             "parent": "seed",
                             "status": "adopted",
+                            "fast_track": True,
                             "decision": {
                                 "delta": 0.05,
                                 "tasks": [

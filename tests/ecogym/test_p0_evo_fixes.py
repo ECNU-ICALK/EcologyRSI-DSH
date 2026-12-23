@@ -586,16 +586,42 @@ class P03FailClosedAdoptionGatesTests(unittest.TestCase):
         self.assertEqual(d_err["diagnostic_status"], "error")
         self.assertIsNone(d_err["violation_rate"])
 
-        # 6) verify._compare still adopts sealed comparisons when suite.gates has require_probes=True
+        # 6) verify._compare enforces require_probes / max_diagnostic_violation_rate fail-closed when missing,
+        #    and adopts once verified probes+diagnostics (or explicit allow_unverified_gates=True) are supplied.
         ev_better = _improved_eval(ev_sel, improve=0.4)
+        strict_gates = SuiteGates(
+            min_delta=0.005, resamples=200, require_probes=True, max_diagnostic_violation_rate=0.05
+        )
         with mock.patch("ecogym.evolution.verify.task_spec", return_value=task):
-            dec_sealed = verify._compare(
+            dec_missing = verify._compare(
                 {"final": {task.id: (ev_better,)}, "seed": {task.id: (ev_sel,)}},
-                SuiteGates(min_delta=0.005, resamples=200, require_probes=True, max_diagnostic_violation_rate=0.05),
+                strict_gates,
                 "seal-seed",
             )
-        assert dec_sealed is not None
-        self.assertTrue(dec_sealed["adopted"], dec_sealed)
+            dec_verified = verify._compare(
+                {"final": {task.id: (ev_better,)}, "seed": {task.id: (ev_sel,)}},
+                strict_gates,
+                "seal-seed",
+                probes_by_version={
+                    "final": {task.id: {"probe_passed": True, "probe_pass_rate": 1.0, "probe_status": "passed"}},
+                    "seed": {task.id: {"probe_passed": True, "probe_pass_rate": 1.0, "probe_status": "passed"}},
+                },
+                diagnostics_by_version={
+                    "final": {task.id: {"violation_rate": 0.0, "diagnostic_status": "ok"}},
+                },
+            )
+            dec_waived = verify._compare(
+                {"final": {task.id: (ev_better,)}, "seed": {task.id: (ev_sel,)}},
+                strict_gates,
+                "seal-seed",
+                allow_unverified_gates=True,
+            )
+        assert dec_missing is not None and dec_verified is not None and dec_waived is not None
+        self.assertFalse(dec_missing["adopted"], dec_missing)
+        self.assertTrue(dec_missing["reason"].startswith("probe_gate_failed:"), dec_missing)
+        self.assertTrue(dec_verified["adopted"], dec_verified)
+        self.assertTrue(dec_waived["adopted"], dec_waived)
+        self.assertTrue(dec_waived.get("gates_waived"), dec_waived)
 
 
 class P04FrameDigestDeterminismTests(unittest.TestCase):
