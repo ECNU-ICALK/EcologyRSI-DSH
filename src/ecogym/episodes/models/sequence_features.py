@@ -835,6 +835,40 @@ def build_sequence_train_payload(
         for fname, pair_ms in t_map.items():
             future_col_stats_pooled.setdefault(fname, list(pair_ms))
 
+    # Backfill zero-std entries in per-task buckets from pooled stats BEFORE building role tensors
+    # so constant-action tasks inherit healthy cross-task normalization scale instead of collapsing to 0.
+    for tid_p, _spec_p, _vals_p, _cidx_p, _exo_p, buckets_p, _ffut_p, fut_buckets_p, _seg_p in seq_prepared:
+        if buckets_p is not None and exog_col_stats_pooled:
+            for b in ROLE_BUCKETS:
+                entries_b = buckets_p.get(b)
+                if not entries_b:
+                    continue
+                updated_b: list[tuple[int, str, float, float]] = []
+                for ci_b, cname_b, mv_b, sv_b in entries_b:
+                    if not (math.isfinite(sv_b) and sv_b > 1e-8) and cname_b in exog_col_stats_pooled:
+                        pmv, psv = exog_col_stats_pooled[cname_b]
+                        updated_b.append((ci_b, cname_b, float(pmv), float(psv)))
+                        if tid_p:
+                            exog_col_stats_by_task.setdefault(tid_p, {})[cname_b] = [float(pmv), float(psv)]
+                    else:
+                        updated_b.append((ci_b, cname_b, mv_b, sv_b))
+                buckets_p[b] = updated_b
+        if fut_buckets_p is not None and future_col_stats_pooled:
+            for b in ROLE_BUCKETS:
+                entries_fb = fut_buckets_p.get(b)
+                if not entries_fb:
+                    continue
+                updated_fb: list[tuple[int, str, int | None, float, float]] = []
+                for fci_b, fname_b, pci_b, mv_b, sv_b in entries_fb:
+                    if not (math.isfinite(sv_b) and sv_b > 1e-8) and fname_b in future_col_stats_pooled:
+                        pmv, psv = future_col_stats_pooled[fname_b]
+                        updated_fb.append((fci_b, fname_b, pci_b, float(pmv), float(psv)))
+                        if tid_p:
+                            future_col_stats_by_task.setdefault(tid_p, {})[fname_b] = [float(pmv), float(psv)]
+                    else:
+                        updated_fb.append((fci_b, fname_b, pci_b, mv_b, sv_b))
+                fut_buckets_p[b] = updated_fb
+
     action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
     histories: list[np.ndarray] = []
     futures_seq: list[np.ndarray | None] = []
@@ -864,10 +898,15 @@ def build_sequence_train_payload(
             if (use_role_future and fut_buckets_i is not None)
             else None
         )
+        has_seg_i = bool(
+            seg_i is not None
+            and (bool(np.any(seg_i < 0)) or int(np.unique(seg_i).size) > 1)
+        )
         part_meta = {
             "step": str(spec.get("step") or "").strip(),
             "horizons": task_horizons,
             "season_steps": int(spec.get("season_steps") or 1),
+            "has_segments": has_seg_i,
         }
         for t_name in spec.get("targets") or ():
             if t_name in col_idx:
@@ -1006,11 +1045,16 @@ def _build_serve_exog_and_future_buckets(
         pairings = dict((spec or {}).get("future_pairings") or {}) if isinstance(spec, Mapping) else {}
         hist_col_idx = {c: i for i, c in enumerate(hist_cols)}
         for fci, fcol in enumerate(fut_cols):
-            bucket = _tf.canonical_role_bucket(fut_roles.get(fcol, ""))
+            raw_role = fut_roles.get(fcol, "")
+            bucket = _tf.canonical_role_bucket(raw_role)
             if bucket not in fut_buckets:
                 bucket = role_buckets[-1]
-            if control_blind and bucket == "action":
-                continue
+            if control_blind:
+                # Fail closed: mask declared action columns AND any undeclared future column whose role is unknown.
+                if bucket == "action":
+                    continue
+                if not raw_role and _tf.canonical_role_bucket(fcol) not in ("environment", "calendar", "forecast"):
+                    continue
             past_name = pairings.get(fcol, fcol)
             past_ci_opt = hist_col_idx.get(past_name)
 
@@ -1032,29 +1076,24 @@ def _build_serve_exog_and_future_buckets(
                 fut_buckets[bucket].append((fci, fcol, p_stat[0], p_stat[1], p_stat[2]))
                 continue
 
-            # 3. Future window statistics (and legacy short-tail fallback when past is constant
-            #    while future steps to a distinct value, e.g. binary dilution pulse on short tail)
-            if fut_2d is not None and fut_2d.ndim >= 2 and fci < fut_2d.shape[-1]:
-                sl = fut_2d[..., fci]
-                fin = sl[np.isfinite(sl)]
-                if fin.size > 0:
-                    mv = float(np.median(fin))
-                    sv = float(np.std(fin))
-                    if math.isfinite(sv) and sv > 1e-8:
-                        fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv, sv))
-                        continue
-                    if past_ci_opt is not None and hist_2d.ndim == 2 and past_ci_opt < hist_2d.shape[1]:
-                        p_col = hist_2d[:, past_ci_opt]
-                        p_fin = p_col[np.isfinite(p_col)]
-                        if p_fin.size > 0:
-                            comb = np.concatenate([p_fin, fin])
-                            c_sv = float(np.std(comb))
-                            if math.isfinite(c_sv) and c_sv > 1e-8:
-                                fut_buckets[bucket].append((fci, fcol, past_ci_opt, float(np.median(p_fin)), c_sv))
-                                continue
+            # 3. Strictly causal constant-past / unseen-domain fallback: avoid leaking horizon H>1 stats
+            #    into h=1 and never zero out constant counterfactual step actions when past was constant.
+            if p_stat is not None:
+                med_p = float(p_stat[1]) if math.isfinite(float(p_stat[1])) else 0.0
+                sv_p = max(abs(med_p), 1.0)
+                fut_buckets[bucket].append((fci, fcol, p_stat[0], med_p, sv_p))
+                continue
             if bucket == "action":
-                med_p = p_stat[1] if p_stat is not None else 0.0
-                fut_buckets[bucket].append((fci, fcol, past_ci_opt, med_p, 0.0))
+                fut_buckets[bucket].append((fci, fcol, past_ci_opt, 0.0, 1.0))
+                continue
+            if fut_2d is not None and fut_2d.ndim >= 2 and fci < fut_2d.shape[-1]:
+                first_step = fut_2d[..., 0, fci] if fut_2d.ndim >= 3 else fut_2d[0:1, fci]
+                fin0 = first_step[np.isfinite(first_step)]
+                if fin0.size > 0:
+                    mv0 = float(np.median(fin0))
+                    sv0 = max(abs(mv0), 1.0)
+                    fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv0, sv0))
+                    continue
 
     return ex_buckets, fut_buckets
 
@@ -1204,6 +1243,7 @@ def featurize_sequence_inference(
     history_columns: Sequence[str] | None = None,
     future_columns: Sequence[str] | None = None,
     segment_id: np.ndarray | Sequence[int] | None = None,
+    origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
     trained_targets: Sequence[str] = (),
     trained_horizons: Sequence[int] = (),
     trained_future_columns: Sequence[str] = (),
@@ -1293,9 +1333,21 @@ def featurize_sequence_inference(
         eff_targets = list(model_targets)
 
     # Normalize single-origin 2D vs batched 3D history/future/segment inputs
+    v_lens = (
+        np.asarray(origin_valid_lengths, dtype=np.int64).reshape(-1)
+        if origin_valid_lengths is not None
+        else None
+    )
     if hist_arr.ndim == 3:
         n_origins = int(hist_arr.shape[0])
-        hist_list = [hist_arr[oi] for oi in range(n_origins)]
+        hist_list: list[np.ndarray] = []
+        for oi in range(n_origins):
+            h_oi = hist_arr[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < h_oi.shape[0]:
+                    h_oi = h_oi[-k_len:]
+            hist_list.append(h_oi)
     else:
         n_origins = 1
         hist_list = [hist_arr]
@@ -1307,7 +1359,12 @@ def featurize_sequence_inference(
         if eff_seg_raw is None:
             seg_list.append(None)
         elif isinstance(eff_seg_raw, np.ndarray) and eff_seg_raw.ndim == 2 and oi < eff_seg_raw.shape[0]:
-            seg_list.append(_tf._coerce_segment_id(eff_seg_raw[oi], expected_len=n_r))
+            s_oi = eff_seg_raw[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < s_oi.shape[0]:
+                    s_oi = s_oi[-k_len:]
+            seg_list.append(_tf._coerce_segment_id(s_oi, expected_len=n_r))
         else:
             seg_list.append(_tf._coerce_segment_id(eff_seg_raw, expected_len=n_r))
 

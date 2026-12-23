@@ -385,6 +385,59 @@ def _object(text: str) -> dict[str, Any] | None:
     return None
 
 
+_TEXT_PAYLOAD_KEYS = ("content", "reasoning_content", "reasoning", "reasoning_text")
+
+
+def _content_has_payload(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                return True
+            if isinstance(item, dict):
+                if item.get("type") in ("tool_use", "server_tool_use", "tool_call"):
+                    return True
+                for key in ("text", "thinking", "content"):
+                    piece = item.get(key)
+                    if isinstance(piece, str) and piece.strip():
+                        return True
+    return False
+
+
+def _choice_has_payload(obj: dict[str, Any] | None) -> bool:
+    """Return True only when a chat completion chunk/body carries substantive reply payload.
+
+    Matches ``gateway._is_valid_model_reply`` so empty ``delta: {}`` / role-only 200 keepalive
+    responses are rejected as ``"down"`` rather than masking degraded-empty outages.
+    """
+
+    if not isinstance(obj, dict):
+        return False
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        for container_key in ("delta", "message"):
+            container = choice.get(container_key)
+            if not isinstance(container, dict):
+                continue
+            for key in _TEXT_PAYLOAD_KEYS:
+                if _content_has_payload(container.get(key)):
+                    return True
+            tool_calls = container.get("tool_calls")
+            if isinstance(tool_calls, list) and any(isinstance(tc, dict) and tc for tc in tool_calls):
+                return True
+            fn_call = container.get("function_call")
+            if isinstance(fn_call, dict) and fn_call:
+                return True
+        if isinstance(choice.get("text"), str) and choice["text"].strip():
+            return True
+    return False
+
+
 def answers(
     ref: str,
     *,
@@ -424,16 +477,16 @@ def answers(
                 if data == "[DONE]":
                     break
                 chunk = _object(data)
-                if chunk and chunk.get("choices"):
+                if _choice_has_payload(chunk):
                     return "ok", "ok"
                 if chunk and chunk.get("error") and not problem:
                     problem = _message(data)
         text = b"".join(lines).decode("utf-8", "replace")
-        if not streamed and (_object(text) or {}).get("choices"):
+        if not streamed and _choice_has_payload(_object(text)):
             return "ok", "ok"
         if not text.strip():
             return "down", "the reply was empty"
-        return "down", f"the reply had no choice ({problem or _message(text)})"
+        return "down", f"the reply had no substantive choice payload ({problem or _message(text)})"
     except urllib.error.HTTPError as error:  # a 400 about tools mid-run is waited out: that one lasted an hour
         with contextlib.closing(error):
             detail = f"answered {error.code}: {_message(error.read(4000).decode('utf-8', 'replace'))}"

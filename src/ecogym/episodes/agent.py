@@ -33,7 +33,7 @@ import subprocess
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -114,6 +114,7 @@ class Session:
     degenerate_aborts: int = 0  # SSE streams or tool-call loops terminated due to degenerate model repetition
     token_budget_refused: bool = False  # True when gateway refused calls due to session token budget exhaustion
     tool_loop_aborted: bool = False  # True when cross-turn repetitive/no-op tool-call breaker tripped
+    tool_loop_reason: str = ""  # Exact rule/cause reported by gateway tool-loop breaker when tripped
     mcp_tools_missing: bool = False  # True when turn-1 gateway preflight saw zero required mcp__ecogym__* tools
     termination_reason: str = ""  # finished|wall_timeout|token_budget_exhausted|tool_loop_aborted|mcp_tools_missing|...
     budget_hints_emitted: int = 0  # budget-pacing tool hints injected by gateway
@@ -124,6 +125,92 @@ class Session:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
+    "status",
+    "termination_reason",
+    "seconds",
+    "tokens",
+    "metered_tokens",
+    "llm_calls",
+    "answered_calls",
+    "failed_calls",
+    "refused_calls",
+    "trajectory",
+    "activity",
+    "upstream_error",
+    "continuations",
+    "stalled_seconds",
+    "queued_seconds",
+    "lost_seconds",
+    "extended_seconds",
+    "degenerate_aborts",
+    "token_budget_refused",
+    "tool_loop_aborted",
+    "tool_loop_reason",
+    "mcp_tools_missing",
+    "budget_hints_emitted",
+    "noop_hints_emitted",
+    "slow_call_count",
+    "excess_slow_wait_seconds",
+    "llm_wait_seconds",
+)
+
+_SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
+    "status": "",
+    "termination_reason": "",
+    "seconds": 0.0,
+    "tokens": 0,
+    "metered_tokens": 0,
+    "llm_calls": 0,
+    "answered_calls": 0,
+    "failed_calls": 0,
+    "refused_calls": 0,
+    "trajectory": {},
+    "activity": {},
+    "upstream_error": "",
+    "continuations": 0,
+    "stalled_seconds": 0.0,
+    "queued_seconds": 0.0,
+    "lost_seconds": 0.0,
+    "extended_seconds": 0.0,
+    "degenerate_aborts": 0,
+    "token_budget_refused": False,
+    "tool_loop_aborted": False,
+    "tool_loop_reason": "",
+    "mcp_tools_missing": False,
+    "budget_hints_emitted": 0,
+    "noop_hints_emitted": 0,
+    "slow_call_count": 0,
+    "excess_slow_wait_seconds": 0.0,
+    "llm_wait_seconds": 0.0,
+}
+
+
+def session_telemetry_dict(session: Session | Mapping[str, Any] | Any) -> dict[str, Any]:
+    """Losslessly export canonical ``SESSION_TELEMETRY_KEYS`` from a ``Session`` or mapping/namespace."""
+
+    if isinstance(session, Session):
+        raw = session.to_dict()
+        return {key: raw[key] for key in SESSION_TELEMETRY_KEYS}
+    if isinstance(session, Mapping):
+        out: dict[str, Any] = {}
+        for key in SESSION_TELEMETRY_KEYS:
+            if key in session:
+                out[key] = session[key]
+            else:
+                default = _SESSION_TELEMETRY_DEFAULTS[key]
+                out[key] = dict(default) if isinstance(default, dict) else default
+        return out
+    out = {}
+    for key in SESSION_TELEMETRY_KEYS:
+        if hasattr(session, key):
+            out[key] = getattr(session, key)
+        else:
+            default = _SESSION_TELEMETRY_DEFAULTS[key]
+            out[key] = dict(default) if isinstance(default, dict) else default
+    return out
 
 
 def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
@@ -845,14 +932,9 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     base_deadline = float(gateway.deadline) if getattr(gateway, "deadline", None) is not None else deadline
     comp_fn = getattr(gateway, "compensated_seconds", None)
     extended_seconds = round(float(comp_fn(ended, include_ongoing=False)), 1) if callable(comp_fn) else 0.0
-    stalled_until = max(ended, base_deadline) if gateway.failing else ended
-    stalled_seconds = round(gateway.stalled_seconds(stalled_until), 1)
-    queued_fn = getattr(gateway, "queued_seconds", None)
-    queued_seconds = round(float(queued_fn(ended)), 1) if callable(queued_fn) else 0.0
-    lost_fn = getattr(gateway, "lost_seconds", None)
-    lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
     budget_refused = bool(getattr(gateway, "token_budget_refused", False))
     tool_loop_aborted = bool(getattr(gateway, "tool_loop_aborted", False))
+    tool_loop_reason = str(getattr(gateway, "tool_loop_reason", "") or "")
     mcp_tools_missing = bool(getattr(gateway, "mcp_tools_missing", False))
     wall_timed_out = (
         killed
@@ -863,11 +945,38 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
+    mid_session_crashed = (
+        cancelled is None
+        and not crashed
+        and not mcp_tools_missing
+        and gateway.answered > 0
+        and not timed_out
+        and exit_code is not None
+        and exit_code != 0
+    )
+    # Extrapolate an unfinished failure run to ``base_deadline`` only when the session aborted/failed
+    # before deadline (never when DSH exited cleanly with code 0 after answered calls).
+    clean_finish_with_replies = (
+        cancelled is None
+        and not crashed
+        and not mid_session_crashed
+        and not timed_out
+        and not mcp_tools_missing
+        and gateway.answered > 0
+        and exit_code == 0
+    )
+    stalled_until = max(ended, base_deadline) if (gateway.failing and not clean_finish_with_replies) else ended
+    stalled_seconds = round(gateway.stalled_seconds(stalled_until), 1)
+    queued_fn = getattr(gateway, "queued_seconds", None)
+    queued_seconds = round(float(queued_fn(ended)), 1) if callable(queued_fn) else 0.0
+    lost_fn = getattr(gateway, "lost_seconds", None)
+    lost_seconds = round(float(lost_fn(stalled_until)), 1) if callable(lost_fn) else stalled_seconds
     status = (
         "interrupted" if cancelled is not None
         else "error" if crashed
         else "infra_failed" if (mcp_tools_missing or gateway.answered == 0)
         else "timeout" if timed_out
+        else "crashed" if mid_session_crashed
         else "finished"
     )
     termination_reason = (
@@ -878,6 +987,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         else "tool_loop_aborted" if tool_loop_aborted
         else "token_budget_exhausted" if budget_refused
         else "wall_timeout" if wall_timed_out
+        else "crashed" if mid_session_crashed
         else "finished"
     )
     final_text = _tail(stdout_path)[-8000:]
@@ -898,6 +1008,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       degenerate_aborts=gateway.degenerate_aborts,
                       token_budget_refused=budget_refused,
                       tool_loop_aborted=tool_loop_aborted,
+                      tool_loop_reason=tool_loop_reason,
                       mcp_tools_missing=mcp_tools_missing,
                       termination_reason=termination_reason,
                       budget_hints_emitted=int(getattr(gateway, "budget_hints_emitted", 0) or 0),
@@ -915,6 +1026,6 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     return session
 
 
-__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "AgentCrashed", "AgentSpec", "Cancelled", "Session",
-           "dsh_patch", "dsh_version", "install_shims", "make_gateway", "resolve_search_mode", "run_agent",
-           "session_env", "web_search_disabled"]
+__all__ = ["DISABLE_WEB_SEARCH_ENV", "SEARCH_MODE_ENV", "SESSION_TELEMETRY_KEYS", "AgentCrashed", "AgentSpec",
+           "Cancelled", "Session", "dsh_patch", "dsh_version", "install_shims", "make_gateway",
+           "resolve_search_mode", "run_agent", "session_env", "session_telemetry_dict", "web_search_disabled"]

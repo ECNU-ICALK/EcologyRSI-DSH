@@ -105,8 +105,10 @@ def main():
     r._setup_judge_model_rpc()
     history = None
     predictor = None
+    module = None
     spec = None
     has_step = False
+    fit_mode = "none"
     forecast_mode = "none"
     future_columns = []
     step_delta = pd.Timedelta(hours=1)
@@ -143,7 +145,9 @@ def main():
                     else r._future_dispatch_mode(predictor.forecast, 1)
                 )
                 fit_started = time.monotonic()
+                r._set_current_segment_id(predictor, history.last_segment_id)
                 r._invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
+                r._set_current_segment_id(predictor, history.last_segment_id)
                 fit_seconds = round(time.monotonic() - fit_started, 3)
                 snapshot_seconds = 0.0
                 if message.get("keep_fit_snapshot"):
@@ -160,6 +164,56 @@ def main():
                     "has_step": bool(has_step),
                     "has_fit_snapshot": fitted_snapshot is not None,
                 })
+            except Exception as error:
+                r.send(r.failure(error))
+                return
+        elif op == "refit_short":
+            started = time.monotonic()
+            try:
+                random.seed(0)
+                np.random.seed(0)
+                history = r.History(
+                    message["columns"],
+                    message["time"],
+                    message["rows"],
+                    int(message["stream"]),
+                    segment_ids=message.get("segment_id"),
+                )
+                step_delta = r._step_delta(spec, history)
+                fit_future = r._load_fit_future(message, future_columns)
+                predictor = module.Predictor(spec)
+                r._set_current_segment_id(predictor, history.last_segment_id)
+                r._invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
+                r._set_current_segment_id(predictor, history.last_segment_id)
+                r.send({"op": "refit_ok", "seconds": round(time.monotonic() - started, 4)})
+            except Exception as error:
+                r.send(r.failure(error))
+                return
+        elif op == "step_advance":
+            started = time.monotonic()
+            try:
+                times_list = message.get("times") or []
+                rows_list = message.get("rows") or []
+                futs_list = message.get("futures")
+                segs_list = message.get("segment_ids")
+                max_sec = float(message.get("max_seconds") or 12.0)
+                done_steps = 0
+                for idx in range(len(rows_list)):
+                    if idx > 0 and (time.monotonic() - started) >= max_sec:
+                        break
+                    seg_val = segs_list[idx] if (segs_list is not None and idx < len(segs_list)) else None
+                    history.append(times_list[idx], rows_list[idx], segment_id=seg_val)
+                    fut_raw = futs_list[idx] if (futs_list is not None and idx < len(futs_list)) else None
+                    fut_frame = r._build_future_frame(
+                        times_list[idx], fut_raw, future_columns, step_delta, tz=history.tz
+                    )
+                    r._set_current_segment_id(predictor, history.last_segment_id)
+                    row_map = dict(zip(history.columns, history.last_values, strict=True))
+                    r._invoke_with_future(
+                        predictor.forecast_step, forecast_mode, (pd.Timestamp(times_list[idx]), row_map), fut_frame
+                    )
+                    done_steps += 1
+                r.send({"op": "advance_ok", "steps": done_steps, "seconds": round(time.monotonic() - started, 4)})
             except Exception as error:
                 r.send(r.failure(error))
                 return
@@ -181,6 +235,7 @@ def main():
                     int(message["stream"]),
                     segment_ids=message.get("segment_id"),
                 )
+                r._set_current_segment_id(predictor, history.last_segment_id)
                 r.send({"op": "history_ok", "seconds": round(time.monotonic() - started, 4)})
             except Exception as error:
                 r.send(r.failure(error))
@@ -767,6 +822,10 @@ class Run:
     quadratic_probe: dict[str, Any] | None = None
     future_sensitivity: dict[str, Any] | None = None
     probe_runs: list[Run] | None = None
+    step_scaling_ratio: float = 1.0
+    probe_error_count: int = 0
+    probe_asked_count: int = 0
+    probe_error_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if self.python_seconds is None:
@@ -1048,6 +1107,11 @@ def _execute_judge_tool_call(
             if stream.stage in SEALED_STAGES:
                 raise PermissionError(f"probe_positions cannot be used on sealed stage {stream.stage}")
             extra_future["probe_positions"] = probe_positions
+        if stream.fit_segment_id is not None or stream.stage_segment_id is not None:
+            if _accepts_kwarg(broker.handle_judge_call, "fit_segment_id"):
+                extra_future["fit_segment_id"] = stream.fit_segment_id
+            if _accepts_kwarg(broker.handle_judge_call, "stage_segment_id"):
+                extra_future["stage_segment_id"] = stream.stage_segment_id
         return broker.handle_judge_call(
             method,
             payload,
@@ -1691,13 +1755,17 @@ def _probe_quadratic_scaling_in_slot(
             for pos in range(len(stage_rows)):
                 session.stop_if_cancelled()
                 tool_before = session.model_tool_seconds
+                slot_wait_before = session.slot_wait_seconds
                 step_t0 = time.monotonic()
                 if not session.program.send(_build_step_msg(pos)):
                     session.status = "crashed"
                     return "crashed", phase_ms
                 rep = session.await_reply(probe_limits.forecast_seconds, pos)
                 step_py_ms = max(
-                    0.0, (time.monotonic() - step_t0) - (session.model_tool_seconds - tool_before)
+                    0.0,
+                    (time.monotonic() - step_t0)
+                    - (session.model_tool_seconds - tool_before)
+                    - (session.slot_wait_seconds - slot_wait_before),
                 ) * 1000.0
                 if rep is None:
                     session.status = "crashed"
@@ -1711,11 +1779,142 @@ def _probe_quadratic_scaling_in_slot(
                 phase_ms.append(step_py_ms)
             return "ok", phase_ms
 
+        def _run_forecast_step_phases() -> tuple[str, list[float], str, list[float]]:
+            """Benchmark ``forecast_step()`` after 64 vs 512+ fresh steps on a single short-fitted model."""
+
+            total_step_rows = QUADRATIC_PROBE_SHORT_ROWS + QUADRATIC_PROBE_LONG_ROWS + (2 * QUADRATIC_PROBE_STEPS) + 2
+            step_stream = _synthetic_scaled_stream(stream, short_rows, total_step_rows)
+            s_stamps = iso(step_stream.time, step)
+            s_rows = _rows(step_stream.values)
+            s_segs: list[int] | None = (
+                [int(v) for v in _coerce_segment_id(step_stream.stage_segment_id).tolist()]
+                if step_stream.stage_segment_id is not None
+                else None
+            )
+            has_s_fut = bool(step_stream.future_columns and step_stream.stage_future is not None)
+
+            def _step_msg_at(idx: int) -> dict[str, Any]:
+                msg: dict[str, Any] = {"op": "step", "time": s_stamps[idx], "values": s_rows[idx]}
+                if s_segs is not None:
+                    msg["segment_id"] = s_segs[idx]
+                if has_s_fut:
+                    assert step_stream.stage_future is not None
+                    msg["future"] = _rows(step_stream.stage_future[idx])
+                return msg
+
+            def _advance_range(lo: int, hi: int, max_sec: float) -> tuple[str, int]:
+                if hi <= lo:
+                    return "ok", 0
+                adv_msg: dict[str, Any] = {
+                    "op": "step_advance",
+                    "times": s_stamps[lo:hi],
+                    "rows": s_rows[lo:hi],
+                    "max_seconds": max_sec,
+                }
+                if s_segs is not None:
+                    adv_msg["segment_ids"] = s_segs[lo:hi]
+                if has_s_fut:
+                    assert step_stream.stage_future is not None
+                    adv_msg["futures"] = [_rows(step_stream.stage_future[i]) for i in range(lo, hi)]
+                if not session.program.send(adv_msg):
+                    session.status = "crashed"
+                    return "crashed", 0
+                adv_rep = session.await_reply(min(probe_limits.total_seconds, max_sec + 5.0), None)
+                session.stop_if_cancelled()
+                if adv_rep is None:
+                    session.status = "crashed"
+                    return "crashed", 0
+                if adv_rep.get("op") == "timeout":
+                    session.status = "timeout"
+                    return "timeout", 0
+                if adv_rep.get("op") != "advance_ok":
+                    st = "error" if adv_rep.get("op") == "error" else "crashed"
+                    session.status = st
+                    return st, 0
+                return "ok", int(adv_rep.get("steps") or 0)
+
+            def _time_range(lo: int, count: int) -> tuple[str, list[float]]:
+                out_ms: list[float] = []
+                for idx in range(lo, min(len(s_rows), lo + count)):
+                    session.stop_if_cancelled()
+                    tool_before = session.model_tool_seconds
+                    slot_wait_before = session.slot_wait_seconds
+                    step_t0 = time.monotonic()
+                    if not session.program.send(_step_msg_at(idx)):
+                        session.status = "crashed"
+                        return "crashed", out_ms
+                    rep = session.await_reply(probe_limits.forecast_seconds, idx)
+                    step_py_ms = max(
+                        0.0,
+                        (time.monotonic() - step_t0)
+                        - (session.model_tool_seconds - tool_before)
+                        - (session.slot_wait_seconds - slot_wait_before),
+                    ) * 1000.0
+                    if rep is None:
+                        session.status = "crashed"
+                        return "crashed", out_ms
+                    if rep.get("op") == "timeout":
+                        session.status = "timeout"
+                        return "timeout", out_ms
+                    if rep.get("op") == "error":
+                        session.status = "error"
+                        return "error", out_ms
+                    out_ms.append(step_py_ms)
+                return "ok", out_ms
+
+            refit_msg: dict[str, Any] = {
+                "op": "refit_short",
+                "columns": list(step_stream.columns),
+                "time": iso(step_stream.fit_time, step),
+                "rows": _rows(step_stream.fit_values),
+                "stream": int(step_stream.time.size),
+            }
+            if step_stream.future_columns and step_stream.fit_future is not None:
+                refit_msg["fit_future"] = [_rows(slice_2d) for slice_2d in step_stream.fit_future]
+            if step_stream.fit_segment_id is not None:
+                refit_msg["segment_id"] = [int(v) for v in _coerce_segment_id(step_stream.fit_segment_id).tolist()]
+            elif step_stream.stage_segment_id is not None:
+                refit_msg["segment_id"] = [-1] * int(step_stream.fit_time.size)
+            if not session.program.send(refit_msg):
+                session.status = "crashed"
+                return "crashed", [], "crashed", []
+            rf_rep = session.await_reply(probe_limits.fit_seconds, None)
+            session.stop_if_cancelled()
+            if rf_rep is None or rf_rep.get("op") != "refit_ok":
+                st = (
+                    "timeout"
+                    if rf_rep and rf_rep.get("op") == "timeout"
+                    else "error"
+                    if rf_rep and rf_rep.get("op") == "error"
+                    else "crashed"
+                )
+                session.status = st
+                return st, [], st, []
+
+            # Warm up 1 step + advance to depth short_rows (64), then time QUADRATIC_PROBE_STEPS steps.
+            adv_short_st, adv_short_done = _advance_range(0, short_rows, min(10.0, probe_limits.forecast_seconds))
+            if adv_short_st != "ok":
+                return adv_short_st, [], "skipped", []
+            s_st, s_ms = _time_range(adv_short_done, QUADRATIC_PROBE_STEPS)
+            if s_st != "ok":
+                return s_st, s_ms, "skipped", []
+            cur_idx = adv_short_done + len(s_ms)
+            # Advance another long_rows (512) fresh steps so both empty-init and fit-init buffers scale >=5x.
+            target_long_end = min(len(s_rows) - QUADRATIC_PROBE_STEPS, cur_idx + long_rows)
+            adv_long_st, adv_long_done = _advance_range(
+                cur_idx, target_long_end, min(12.0, probe_limits.forecast_seconds)
+            )
+            if adv_long_st != "ok":
+                return s_st, s_ms, adv_long_st, []
+            l_st, l_ms = _time_range(cur_idx + adv_long_done, QUADRATIC_PROBE_STEPS)
+            return s_st, s_ms, l_st, l_ms
+
         short_status = "skipped"
         long_status = "skipped"
         short_ms: list[float] = []
         long_ms: list[float] = []
         fit_seconds: float | None = None
+        probe_mode = "forecast"
         try:
             session.program.send(session.build_start_msg(keep_fit_snapshot=True))
             reply = session.await_reply(probe_limits.fit_seconds, None)
@@ -1733,32 +1932,37 @@ def _probe_quadratic_scaling_in_slot(
                 long_status = fit_status
             else:
                 fit_seconds = float(reply.get("seconds", 0.0))
-                # 1-step warmup on the fitted model so cold-cache / lazy-import overhead does not skew timing.
-                warm_ok = True
-                if stage_rows:
-                    if not session.program.send(_build_step_msg(0)):
-                        session.status = "crashed"
-                        short_status = long_status = "crashed"
-                        warm_ok = False
-                    else:
-                        warm_rep = session.await_reply(probe_limits.forecast_seconds, 0)
-                        session.stop_if_cancelled()
-                        if warm_rep is None:
+                has_step = bool(reply.get("has_step"))
+                if has_step:
+                    probe_mode = "forecast_step"
+                    short_status, short_ms, long_status, long_ms = _run_forecast_step_phases()
+                else:
+                    # 1-step warmup on the fitted model so cold-cache / lazy-import overhead does not skew timing.
+                    warm_ok = True
+                    if stage_rows:
+                        if not session.program.send(_build_step_msg(0)):
                             session.status = "crashed"
                             short_status = long_status = "crashed"
                             warm_ok = False
-                        elif warm_rep.get("op") == "timeout":
-                            session.status = "timeout"
-                            short_status = long_status = "timeout"
-                            warm_ok = False
-                        elif warm_rep.get("op") == "error":
-                            session.status = "error"
-                            short_status = long_status = "error"
-                            warm_ok = False
-                if warm_ok:
-                    short_status, short_ms = _run_phase(short_rows, final_phase=False)
-                    if short_status == "ok":
-                        long_status, long_ms = _run_phase(long_rows, final_phase=True)
+                        else:
+                            warm_rep = session.await_reply(probe_limits.forecast_seconds, 0)
+                            session.stop_if_cancelled()
+                            if warm_rep is None:
+                                session.status = "crashed"
+                                short_status = long_status = "crashed"
+                                warm_ok = False
+                            elif warm_rep.get("op") == "timeout":
+                                session.status = "timeout"
+                                short_status = long_status = "timeout"
+                                warm_ok = False
+                            elif warm_rep.get("op") == "error":
+                                session.status = "error"
+                                short_status = long_status = "error"
+                                warm_ok = False
+                    if warm_ok:
+                        short_status, short_ms = _run_phase(short_rows, final_phase=False)
+                        if short_status == "ok":
+                            long_status, long_ms = _run_phase(long_rows, final_phase=True)
         finally:
             session.close()
         session.finalize_status(fit_seconds)
@@ -1774,6 +1978,7 @@ def _probe_quadratic_scaling_in_slot(
     return {
         "triggered": True,
         "status": "ok",
+        "mode": probe_mode,
         "short_rows": short_rows,
         "long_rows": long_rows,
         "steps": QUADRATIC_PROBE_STEPS,
@@ -1846,6 +2051,7 @@ def _execute_scenarios_on_session(
     session.collect_stage_telemetry = False
     scen_status = "ok"
     scen_errors: list[str] = []
+    scen_err_counts: list[int] = [0 for _ in scenarios]
     stamps = iso(base_stream.time, step)
     base_rows = _rows(base_stream.values)
     base_seg_list: list[int] | None = (
@@ -1919,6 +2125,8 @@ def _execute_scenarios_on_session(
                 return
             if rep.get("op") == "error":
                 scen_errors.append(str(rep.get("message")))
+                if pos in ask_map:
+                    scen_err_counts[g_idx] += 1
                 if len(scen_errors) > max_err:
                     scen_status = "too_many_errors"
                     return
@@ -2026,6 +2234,7 @@ def _execute_scenarios_on_session(
                         break
                     if rep.get("op") == "error":
                         scen_errors.append(str(rep.get("message")))
+                        scen_err_counts[g_idx] += 1
                         if len(scen_errors) > max_err:
                             scen_status = "too_many_errors"
                             break
@@ -2081,6 +2290,7 @@ def _execute_scenarios_on_session(
                             break
                         if rep.get("op") == "error":
                             scen_errors.append(str(rep.get("message")))
+                            scen_err_counts[g_idx] += 1
                             if len(scen_errors) > max_err:
                                 scen_status = "too_many_errors"
                                 break
@@ -2137,6 +2347,7 @@ def _execute_scenarios_on_session(
         session.stop_if_cancelled()
     finally:
         session.collect_stage_telemetry = prev_collect
+    session._last_scenario_error_counts = list(scen_err_counts)  # type: ignore[attr-defined]
     return predicted_list, scen_status, scen_errors
 
 
@@ -2191,7 +2402,14 @@ def run_predictor(
             if (
                 run_diags
                 and run.status == "ok"
-                and run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
+                and (
+                    run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
+                    or (
+                        run.stage_steps >= 64
+                        and run.step_scaling_ratio >= 3.0
+                        and run.median_ms_per_origin >= 1.0
+                    )
+                )
             ):
                 run.quadratic_probe = _probe_quadratic_scaling_in_slot(
                     program_dir,
@@ -2269,6 +2487,7 @@ def _run_in(
     inline_probe_preds: list[np.ndarray] | None = None
     inline_probe_status = "ok"
     inline_probe_errors: list[str] = []
+    inline_probe_err_counts: list[int] = []
     probe_total_seconds: float | None = None
     probe_python_seconds: float | None = None
     probe_model_tool_seconds: float | None = None
@@ -2405,6 +2624,7 @@ def _run_in(
                             release_snapshot_on_last=not run_joint_future,
                         )
                     finally:
+                        inline_probe_err_counts = list(getattr(session, "_last_scenario_error_counts", ()))
                         probe_model_tool_devices_used = sorted(session.model_tool_devices_used)
                         session.model_tool_devices_used = saved_main_devs | session.model_tool_devices_used
                     probe_total_seconds = max(
@@ -2570,11 +2790,31 @@ def _run_in(
                     last_model_tool_error=p_last_err,
                     model_tool_device_used=p_dev,
                     model_tool_devices_used=list(p_devs),
+                    probe_error_count=(
+                        int(inline_probe_err_counts[idx]) if idx < len(inline_probe_err_counts) else 0
+                    ),
+                    probe_asked_count=int(user_scenarios[idx].ask.size) if idx < len(user_scenarios) else 0,
+                    probe_error_rate=round(
+                        (
+                            float(inline_probe_err_counts[idx])
+                            / float(max(1, int(user_scenarios[idx].ask.size)))
+                        )
+                        if (idx < len(inline_probe_err_counts) and idx < len(user_scenarios))
+                        else 0.0,
+                        4,
+                    ),
                 )
-                for pred_arr in inline_probe_preds
+                for idx, pred_arr in enumerate(inline_probe_preds)
             ]
 
     median_ms = float(np.median(step_ms)) if step_ms else 0.0
+    step_scaling_ratio = 1.0
+    if len(step_ms) >= 32:
+        q_len = max(4, len(step_ms) // 4)
+        early_med = float(np.median(step_ms[:q_len]))
+        late_med = float(np.median(step_ms[-q_len:]))
+        if math.isfinite(early_med) and math.isfinite(late_med):
+            step_scaling_ratio = late_med / max(early_med, 0.05)
     return Run(
         predicted,
         session.status,
@@ -2602,6 +2842,7 @@ def _run_in(
         last_stage_step_pos=last_stage_step_pos,
         future_sensitivity=future_sensitivity,
         probe_runs=built_probe_runs,
+        step_scaling_ratio=round(step_scaling_ratio, 3),
     )
 
 
@@ -2743,6 +2984,7 @@ def _run_scenarios_in(
     total_seconds, python_seconds, stderr_tail = session.finalize_status(fit_seconds)
     scen_devs = sorted(session.model_tool_devices_used)
     scen_dev = _primary_model_device(scen_devs)
+    scen_err_counts = list(getattr(session, "_last_scenario_error_counts", ()))
     return [
         Run(
             pred_arr,
@@ -2761,8 +3003,16 @@ def _run_scenarios_in(
             last_model_tool_error=session.last_model_tool_error,
             model_tool_device_used=scen_dev,
             model_tool_devices_used=list(scen_devs),
+            probe_error_count=int(scen_err_counts[idx]) if idx < len(scen_err_counts) else 0,
+            probe_asked_count=int(scenarios[idx].ask.size) if idx < len(scenarios) else 0,
+            probe_error_rate=round(
+                (float(scen_err_counts[idx]) / float(max(1, int(scenarios[idx].ask.size))))
+                if (idx < len(scen_err_counts) and idx < len(scenarios))
+                else 0.0,
+                4,
+            ),
         )
-        for pred_arr in predicted_list
+        for idx, pred_arr in enumerate(predicted_list)
     ]
 
 
@@ -2903,6 +3153,9 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         out["quadratic_probe"] = dict(run.quadratic_probe)
     if run is not None and run.future_sensitivity is not None:
         out["future_sensitivity"] = dict(run.future_sensitivity)
+    if run is not None and run.probe_error_count > 0:
+        out["probe_error_count"] = int(run.probe_error_count)
+        out["probe_error_rate"] = float(run.probe_error_rate)
     return out
 
 
@@ -2958,8 +3211,8 @@ def judge_program(
     return report, evaluation
 
 
-# results the machine's load can cause: a program slowed past the wall-clock limits, or killed (``judge_steady``)
-HOST_SENSITIVE = ("timeout", "fit_timeout", "crashed")
+# results the machine's load or transient worker crashes can cause (``judge_steady``)
+HOST_SENSITIVE = ("timeout", "fit_timeout", "crashed", "fit_failed")
 
 
 def score_usable(status: str | None, rejudged: Any = None) -> bool:
@@ -2978,10 +3231,12 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
                  judge: Any = None,
                  model_context: Any | None = None,
                  check_runtime_diagnostics: bool | None = None) -> tuple[dict[str, Any], Evaluation]:
-    """``judge_program``, run once more when its result is one the machine's load can cause (``HOST_SENSITIVE``).
+    """``judge_program``, run once more when its result is one the machine's load or a transient worker failure
+    can cause (``HOST_SENSITIVE``).
 
-    The second result stands, the first kept under ``rejudged``; still not ``ok``, the program is too slow or breaks
-    by itself, and its score counts as the program's. A program's forecasts do not depend on the load, its time does:
+    The second result stands when it improves or matches coverage (keeping the better run if both fail), the
+    replaced attempt recorded under ``rejudged``; still not ``ok``, the program is too slow or breaks by itself,
+    and its score counts as the program's. A program's forecasts do not depend on the load, its time does:
     in evo:173a8ea6a062, 9 of 31 unchanged start templates timed out while 32 programs were judged at once on 12
     CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
 
@@ -2995,9 +3250,15 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
     if report["status"] not in HOST_SENSITIVE:
         return report, evaluation
     first = {key: report.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
-    report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
-    report["rejudged"] = first
-    return report, evaluation
+    report2, evaluation2 = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
+    cov1 = float(report.get("coverage") or 0.0)
+    cov2 = float(report2.get("coverage") or 0.0)
+    if report2["status"] in HOST_SENSITIVE and cov1 > cov2:
+        second = {key: report2.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
+        report["rejudged"] = second
+        return report, evaluation
+    report2["rejudged"] = first
+    return report2, evaluation2
 
 
 def judge(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limits: Limits | None = None,

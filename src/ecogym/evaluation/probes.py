@@ -1034,6 +1034,14 @@ def run_counterfactual_probe(
                 "skipped": 0,
                 "all_passed": True,
                 "failed_probes": [],
+                "active_control_total": 0,
+                "active_control_passed": 0,
+                "active_control_failed": 0,
+                "active_control_pass_rate": None,
+                "invariance_total": 0,
+                "invariance_passed": 0,
+                "invariance_failed": 0,
+                "invariance_pass_rate": None,
             },
         }
 
@@ -1276,6 +1284,12 @@ def run_counterfactual_probe(
     passed_count = 0
     failed_count = 0
     skipped_count = 0
+    active_control_total = 0
+    active_control_passed = 0
+    active_control_failed = 0
+    invariance_total = 0
+    invariance_passed = 0
+    invariance_failed = 0
     failed_names: list[str] = []
 
     for plan in planned:
@@ -1393,6 +1407,19 @@ def run_counterfactual_probe(
             status = "failed"
             reason = ("failed_horizons:" + ",".join(bad_h)) if bad_h else "below_min_compliance"
 
+        if expected_sign != 0:
+            active_control_total += 1
+            if probe_passed:
+                active_control_passed += 1
+            else:
+                active_control_failed += 1
+        else:
+            invariance_total += 1
+            if probe_passed:
+                invariance_passed += 1
+            else:
+                invariance_failed += 1
+
         results.append({
             **base_entry,
             **overall_stats,
@@ -1403,6 +1430,16 @@ def run_counterfactual_probe(
             "horizons": horizon_reports,
         })
 
+    active_control_pass_rate = (
+        None
+        if active_control_total == 0
+        else round(float(active_control_passed) / float(active_control_total), 4)
+    )
+    invariance_pass_rate = (
+        None
+        if invariance_total == 0
+        else round(float(invariance_passed) / float(invariance_total), 4)
+    )
     return {
         "probes": results,
         "summary": {
@@ -1412,6 +1449,14 @@ def run_counterfactual_probe(
             "skipped": skipped_count,
             "all_passed": failed_count == 0,
             "failed_probes": failed_names,
+            "active_control_total": active_control_total,
+            "active_control_passed": active_control_passed,
+            "active_control_failed": active_control_failed,
+            "active_control_pass_rate": active_control_pass_rate,
+            "invariance_total": invariance_total,
+            "invariance_passed": invariance_passed,
+            "invariance_failed": invariance_failed,
+            "invariance_pass_rate": invariance_pass_rate,
         },
     }
 

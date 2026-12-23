@@ -457,6 +457,7 @@ class ArtifactStore:
     def __init__(self, root: Path | str | None = None) -> None:
         self.root = Path(root).expanduser() if root is not None else artifact_store_root()
         self._verify_lock = threading.Lock()
+        self._metrics_lock = threading.Lock()
         self._verify_cache: collections.OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = (
             collections.OrderedDict()
         )
@@ -741,24 +742,25 @@ class ArtifactStore:
         preserves the artifact's content address and integrity checks.
         """
 
-        info = self.verify(digest, require_prefix_stage=False)
-        target = Path(info["weights_path"]).parent
-        manifest = dict(info["manifest"])
-        merged_metrics = jsonable(dict(manifest.get("metrics") or {}))
-        merged_metrics.update(jsonable(dict(metrics)))
-        manifest["metrics"] = merged_metrics
-        manifest_path = target / "manifest.json"
-        tmp = target / f".manifest.{os.getpid()}-{threading.get_ident()}.tmp"
-        try:
-            tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(tmp, manifest_path)
-            with self._verify_lock:
-                self._verify_cache.pop(target.name, None)
-        finally:
-            if tmp.exists():
-                with contextlib.suppress(OSError):
-                    tmp.unlink()
-        return self._read_manifest(target)
+        with self._metrics_lock:
+            info = self.verify(digest, require_prefix_stage=False)
+            target = Path(info["weights_path"]).parent
+            manifest = dict(info["manifest"])
+            merged_metrics = jsonable(dict(manifest.get("metrics") or {}))
+            merged_metrics.update(jsonable(dict(metrics)))
+            manifest["metrics"] = merged_metrics
+            manifest_path = target / "manifest.json"
+            tmp = target / f".manifest.{os.getpid()}-{threading.get_ident()}.tmp"
+            try:
+                tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp, manifest_path)
+                with self._verify_lock:
+                    self._verify_cache.pop(target.name, None)
+            finally:
+                if tmp.exists():
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
+            return self._read_manifest(target)
 
     @staticmethod
     def _file_stamp(path: Path) -> tuple[int, int, int, int] | None:
@@ -1514,6 +1516,8 @@ def validate_model_tools_manifest(
     forbidden_tasks: Iterable[str] | None = None,
     require_prefix_stage: bool = True,
     store: ArtifactStore | None = None,
+    model_context: Any | None = None,
+    allow_acquired_pretrained: bool = False,
 ) -> list[str]:
     """Validate a ``template/model_tools.json`` object; returns a list of problem descriptions."""
 
@@ -1532,6 +1536,15 @@ def validate_model_tools_manifest(
         problems.append(f"model_tools.json has unknown top-level keys: {', '.join(unknown)}")
 
     allowed_set = {str(m) for m in allowed_models} if allowed_models is not None else None
+    acquired_pretrained_ids: set[str] | None = None
+    if allow_acquired_pretrained:
+        acquired_pretrained_ids = set()
+        with contextlib.suppress(Exception):
+            from .acquire import acquired_repo_ids
+            from .catalog import catalog_ids_for_repo
+
+            for rid in acquired_repo_ids():
+                acquired_pretrained_ids.update(catalog_ids_for_repo(rid))
     seen_aliases: set[str] = set()
 
     def check_alias(entry: dict[str, Any], section: str) -> None:
@@ -1562,7 +1575,14 @@ def validate_model_tools_manifest(
             elif not MODEL_CATALOG[mid].supported:
                 problems.append(f"pretrained: model_id {mid!r} is experimental and not supported")
             elif allowed_set is not None and mid not in allowed_set:
-                problems.append(f"pretrained: model_id {mid!r} is not enabled in allowed_models")
+                ctx_ok = (
+                    model_context is not None
+                    and callable(getattr(model_context, "is_model_allowed", None))
+                    and bool(model_context.is_model_allowed(mid, category="pretrained"))
+                )
+                acq_ok = acquired_pretrained_ids is not None and mid in acquired_pretrained_ids
+                if not (ctx_ok or acq_ok):
+                    problems.append(f"pretrained: model_id {mid!r} is not enabled in allowed_models")
             if "params" in item and not isinstance(item["params"], dict):
                 problems.append(f"pretrained {mid!r}: params must be an object")
 

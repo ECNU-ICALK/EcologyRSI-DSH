@@ -154,6 +154,144 @@ def _autocorr(series: np.ndarray, lag: int) -> float | None:
     return float(np.corrcoef(x, y)[0, 1])
 
 
+def _extract_failed_probe_items(probes: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(probes, Mapping):
+        return []
+    raw_failed = probes.get("failed_probes")
+    if isinstance(raw_failed, (list, tuple)) and raw_failed:
+        return [dict(item) for item in raw_failed if isinstance(item, Mapping)]
+    raw_all = probes.get("probes")
+    if isinstance(raw_all, (list, tuple)):
+        out: list[dict[str, Any]] = []
+        for item in raw_all:
+            if not isinstance(item, Mapping) or item.get("status") != "failed":
+                continue
+            col = str(item.get("column") or "")
+            tgt = str(item.get("target") or "")
+            out.append({
+                "name": str(item.get("name") or f"{col}->{tgt}"),
+                "relation": f"{col} -> {tgt}" if (col or tgt) else str(item.get("name") or ""),
+                "expected_sign": item.get("expected_sign"),
+                "observed_sign": item.get("observed_sign"),
+                "compliance_rate": item.get("compliance_rate"),
+                "median_delta": item.get("median_delta"),
+                "reason": item.get("reason"),
+            })
+        return out
+    return []
+
+
+def _json_sanitize(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None so ``allow_nan=False`` never fails."""
+
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, Mapping):
+        return {str(k): _json_sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_sanitize(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_sanitize(value.tolist())
+    return value
+
+
+def _resolve_profile_probe_bar(
+    target_probe_bar: float | None = None,
+    min_probe_pass_rate: float | None = None,
+) -> float | None:
+    min_val = finite_float(min_probe_pass_rate)
+    tgt_val = finite_float(target_probe_bar)
+    eff_min = min(1.0, min_val) if (min_val is not None and min_val > 0.0) else None
+    eff_tgt = min(1.0, tgt_val) if (tgt_val is not None and tgt_val > 0.0) else None
+    if eff_tgt is not None and eff_min is not None:
+        return max(eff_tgt, eff_min)
+    return eff_tgt if eff_tgt is not None else eff_min
+
+
+def _render_start_probes_section(
+    probes: Mapping[str, Any] | None,
+    *,
+    target_probe_bar: float | None = None,
+    min_probe_pass_rate: float | None = None,
+) -> list[str]:
+    if not isinstance(probes, Mapping):
+        return []
+    summary = probes.get("summary") if isinstance(probes.get("summary"), Mapping) else probes
+    pr = finite_float(summary.get("pass_rate"))
+    passed = summary.get("passed")
+    evaluated = summary.get("evaluated")
+    if evaluated is None and isinstance(passed, int) and isinstance(summary.get("failed"), int):
+        evaluated = int(passed) + int(summary["failed"])
+    failed_items = _extract_failed_probe_items(probes)
+    if pr is None and not failed_items and not evaluated:
+        return []
+    status = str(probes.get("status") or summary.get("status") or "").strip()
+    pr_txt = f"{pr:.1%}" if pr is not None else "–"
+    count_txt = (
+        f"{int(passed)}/{int(evaluated)} ({pr_txt})"
+        if (isinstance(passed, (int, float)) and isinstance(evaluated, (int, float)) and int(evaluated) > 0)
+        else pr_txt
+    )
+    status_suffix = f"，状态 `{status}`" if status else ""
+    lines = [
+        "",
+        f"## 起始模板反事实探针诊断（通过率 {count_txt}{status_suffix}）",
+        "",
+    ]
+    eff_bar = _resolve_profile_probe_bar(target_probe_bar, min_probe_pass_rate)
+    if eff_bar is not None and pr is not None:
+        if pr + 1e-9 < eff_bar:
+            gap = eff_bar - pr
+            lines.append(
+                f"- **目标门槛缺口**：当前起始模板探针通过率 `{pr:.1%}` 低于目标门槛 `{eff_bar:.1%}`"
+                f"（缺口 `-{gap:.1%}`）；优先修复以下失败探针以达标。"
+            )
+        else:
+            lines.append(
+                f"- **目标门槛状态**：当前起始模板探针通过率 `{pr:.1%}` 已达目标门槛 `{eff_bar:.1%}`；"
+                "迭代时请保持因果控制方向不退步。"
+            )
+    if failed_items:
+        lines.append(
+            f"- **未通过探针（共 {len(failed_items)} 项，修改代码前请优先排查这些因果方向/响应缺陷）**："
+        )
+        for item in failed_items:
+            name = str(item.get("name") or item.get("relation") or "").strip()
+            rel = str(item.get("relation") or "").strip()
+            exp_s = item.get("expected_sign")
+            obs_s = item.get("observed_sign")
+            exp_txt = f"{int(exp_s):+d}" if isinstance(exp_s, int) and not isinstance(exp_s, bool) else "?"
+            obs_txt = f"{int(obs_s):+d}" if isinstance(obs_s, int) and not isinstance(obs_s, bool) else "NaN"
+            extras: list[str] = []
+            comp = finite_float(item.get("compliance_rate"))
+            if comp is not None:
+                extras.append(f"合规率 {comp:.0%}")
+            med = finite_float(item.get("median_delta"))
+            if med is not None:
+                extras.append(f"中位Δ={med:+.4g}")
+            fh = item.get("failed_horizons")
+            if isinstance(fh, list) and fh:
+                extras.append("失败步 h=" + ",".join(str(x) for x in fh[:6]))
+            reason = str(item.get("reason") or "").strip()
+            if reason and reason != "ok":
+                extras.append(reason)
+            rel_txt = f"（{rel}）" if (rel and rel != name) else ""
+            extra_txt = ("；" + " / ".join(extras)) if extras else ""
+            lines.append(f"  - `{name}`{rel_txt}：期望符号 `{exp_txt}`，实测 `{obs_txt}`{extra_txt}")
+    else:
+        lines.append("- 当前起始模板在本地反事实探针上未检出失败项；迭代时请保持物理控制方向不退步。")
+    return lines
+
+
 def data_profile(
     bench: Bench,
     bounds: dict[str, Any],
@@ -161,6 +299,9 @@ def data_profile(
     values: list[np.ndarray],
     *,
     start_report: dict[str, Any] | None = None,
+    start_probes: Mapping[str, Any] | None = None,
+    target_probe_bar: float | None = None,
+    min_probe_pass_rate: float | None = None,
 ) -> str:
     """Precomputed visible-data statistics and starting-template local diagnostics (zero hidden data)."""
 
@@ -248,11 +389,30 @@ def data_profile(
                     f"{rmse_s} | {base_s} | "
                     f"{cell.get('n', '–')} |"
                 )
+    eff_probes = (
+        start_probes
+        if isinstance(start_probes, Mapping)
+        else (
+            start_report.get("probes")
+            if isinstance(start_report, Mapping) and isinstance(start_report.get("probes"), Mapping)
+            else None
+        )
+    )
+    lines.extend(
+        _render_start_probes_section(
+            eff_probes,
+            target_probe_bar=target_probe_bar,
+            min_probe_pass_rate=min_probe_pass_rate,
+        )
+    )
     return "\n".join(lines) + "\n"
 
 
 def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
                    start_report: dict[str, Any] | None = None,
+                   start_probes: Mapping[str, Any] | None = None,
+                   target_probe_bar: float | None = None,
+                   min_probe_pass_rate: float | None = None,
                    model_context: Any | None = None) -> dict[str, Any]:
     """Write the visible data, its documentation, precomputed profile, and (if any) expert guidance."""
 
@@ -272,6 +432,12 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
         for index, stamp in enumerate(stamps):
             cells = (f"{column[index]:.6g}" if np.isfinite(column[index]) else "" for column in values)
             writer.writerow([stamp, *cells])
+    has_segment_id = False
+    raw_seg = getattr(bench.frame, "segment_id", None)
+    if raw_seg is not None:
+        vis_seg = np.asarray(raw_seg[rows][keep], dtype=np.int64)
+        np.save(data_dir / "segment_id.npy", vis_seg)
+        has_segment_id = True
     task = bench.task
     with (data_dir / "columns.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
@@ -309,9 +475,35 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
         background.append(task.knowledge.strip())
     (data_dir / "background.md").write_text("\n\n".join(background) + "\n", encoding="utf-8")
     coverage = {name: round(float(np.isfinite(column).mean()), 3) for name, column in zip(columns, values, strict=True)}
-    readme = _data_readme(bench, bounds, int(keep.sum()), coverage, expert=bool(expert.strip()), future_cols=fcols)
+    readme = _data_readme(
+        bench,
+        bounds,
+        int(keep.sum()),
+        coverage,
+        expert=bool(expert.strip()),
+        future_cols=fcols,
+        has_segment_id=has_segment_id,
+    )
     (data_dir / "README.md").write_text(readme, encoding="utf-8")
-    profile_text = data_profile(bench, bounds, list(columns), values, start_report=start_report)
+    eff_start_probes = (
+        start_probes
+        if isinstance(start_probes, Mapping)
+        else (
+            start_report.get("probes")
+            if isinstance(start_report, Mapping) and isinstance(start_report.get("probes"), Mapping)
+            else None
+        )
+    )
+    profile_text = data_profile(
+        bench,
+        bounds,
+        list(columns),
+        values,
+        start_report=start_report,
+        start_probes=eff_start_probes,
+        target_probe_bar=target_probe_bar,
+        min_probe_pass_rate=min_probe_pass_rate,
+    )
     (data_dir / "profile.md").write_text(profile_text, encoding="utf-8")
     if start_report is not None:
         cells_map = {
@@ -335,6 +527,7 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
             "fit_seconds": finite_float(start_report.get("fit_seconds"), 3),
             "seconds": finite_float(start_report.get("seconds"), 3),
             "cells": cells_map,
+            **({"probes": _json_sanitize(eff_start_probes)} if isinstance(eff_start_probes, Mapping) else {}),
         }
         (data_dir / "start_eval.json").write_text(
             json.dumps(start_eval, ensure_ascii=False, indent=2, allow_nan=False),
@@ -348,11 +541,14 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
     }
     if fcols:
         summary["future_columns"] = list(fcols)
+    if has_segment_id:
+        summary["has_segment_id"] = True
     return summary
 
 
 def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict[str, float], *,
-                 expert: bool = False, future_cols: tuple[str, ...] = ()) -> str:
+                 expert: bool = False, future_cols: tuple[str, ...] = (),
+                 has_segment_id: bool = False) -> str:
     frame = bench.frame
     future_line = (
         [
@@ -363,12 +559,21 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
         if future_cols
         else []
     )
+    segment_line = (
+        [
+            f"- `segment_id.npy`：与 `history.csv` 行一一对齐的一维 `int64` 分段标识数组（长度 {rows}，"
+            "`< 0` 表示分段隔离边界；`ecotk.backtest` 自动读取该文件防止跨分段泄漏）。"
+        ]
+        if has_segment_id
+        else []
+    )
     lines = [
         "# 可见数据",
         "",
         f"- `history.csv`：{rows} 行，时间步长 {frame.step}，"
         f"从 {bounds['visible'][0]} 到 {bounds['visible'][1]}（不含）。"
         "每个时间步一行，缺失值为空。",
+        *segment_line,
         *future_line,
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
         "- `spec.json`：包含裁判传给 `Predictor(spec)` 的全部字段，另附 3 个仅限工作区参考的元信息键"

@@ -67,8 +67,14 @@ import numpy as np
 from ..kernel.canonical import digest
 from ..task.suite import SuiteGates
 from .bootstrap import iid_counts, percentile
+from .gates import (
+    CALIBRATED_PROBE_FLOOR,
+    CALIBRATED_PROBE_RATCHET_CAP,
+    GatePolicy,
+    evaluate_candidate_gates,
+)
 from .harness import Evaluation
-from .scoring import objective
+from .scoring import BlockSums, block_sums, objective
 
 MIN_TAIL_DRAWS = 10  # bootstrap draws beyond the quantile that bounds an interval
 VETO_REPLICATES = 2  # replicates each version needs on a task before its regression can block adoption
@@ -80,8 +86,6 @@ PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (`
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
 PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0] > 0 confirms suite-wide gain
-CALIBRATED_PROBE_FLOOR = 0.50  # minimum pass-rate floor when incumbent is below threshold or unavailable
-CALIBRATED_PROBE_RATCHET_CAP = 0.90  # ceiling on calibrated non-regression ratchet so >90% anchors don't lock out wins
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +101,8 @@ class TaskPair:
     probe_status: str | None = None  # "passed" | "failed" | "skipped_inactive" | "not_declared" | "missing" | "error"
     diagnostic_status: str | None = None  # "ok" | "not_declared" | "missing" | "error"
     incumbent_probe_pass_rate: float | None = None
+    active_control_pass_rate: float | None = None
+    active_control_total: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +136,11 @@ class ProbeGateVerdict:
     required_pass_rate: float | None = None
     probe_errors: dict[str, list[str]] = field(default_factory=dict)
     probe_failures: dict[str, list[str]] = field(default_factory=dict)
+    active_control_pass_rate: float | None = None
+    min_group_probe_pass_rate: float | None = None
+    required_group_probe_pass_rate: float | None = None
+    required_group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
+    group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -156,6 +167,8 @@ class SuiteDecision:
     probe_pass_rate: float | None = None
     incumbent_probe_pass_rate: float | None = None
     required_probe_pass_rate: float | None = None
+    active_control_pass_rate: float | None = None
+    min_group_probe_pass_rate: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -177,7 +190,7 @@ def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
     skipped = int(summary.get("skipped") or 0)
     evaluated = passed + failed
     failed_names = [str(name) for name in (summary.get("failed_probes") or ()) if str(name)]
-    return {
+    out: dict[str, Any] = {
         "total": total,
         "evaluated": evaluated,
         "passed_count": passed,
@@ -188,6 +201,61 @@ def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "probe_status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
         "failed_probes": failed_names,
     }
+    ac_total = summary.get("active_control_total")
+    ac_passed = summary.get("active_control_passed")
+    ac_rate = summary.get("active_control_pass_rate")
+    inv_total = summary.get("invariance_total")
+    inv_passed = summary.get("invariance_passed")
+    inv_rate = summary.get("invariance_pass_rate")
+    if ac_total is None and isinstance(report.get("probes"), Sequence) and not isinstance(
+        report.get("probes"), (str, bytes)
+    ):
+        ac_t = ac_p = inv_t = inv_p = 0
+        saw_sign = False
+        for item in report["probes"]:
+            if not isinstance(item, Mapping) or item.get("passed") is None:
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st.startswith("skipped"):
+                continue
+            if "expected_sign" not in item:
+                continue
+            saw_sign = True
+            sign = int(item["expected_sign"])
+            if sign != 0:
+                ac_t += 1
+                if bool(item["passed"]):
+                    ac_p += 1
+            else:
+                inv_t += 1
+                if bool(item["passed"]):
+                    inv_p += 1
+        if saw_sign:
+            ac_total, ac_passed = ac_t, ac_p
+            ac_rate = None if ac_t == 0 else round(float(ac_p) / float(ac_t), 4)
+            inv_total, inv_passed = inv_t, inv_p
+            inv_rate = None if inv_t == 0 else round(float(inv_p) / float(inv_t), 4)
+    if ac_total is not None:
+        ac_t_int = int(ac_total)
+        ac_p_int = int(ac_passed or 0)
+        out["active_control_total"] = ac_t_int
+        out["active_control_passed"] = ac_p_int
+        out["active_control_pass_rate"] = (
+            _finite_rate(ac_rate)
+            if ac_rate is not None
+            else (None if ac_t_int <= 0 else round(float(ac_p_int) / float(ac_t_int), 4))
+        )
+    if inv_total is not None:
+        inv_t_int = int(inv_total)
+        inv_p_int = int(inv_passed or 0)
+        out["invariance_total"] = inv_t_int
+        out["invariance_passed"] = inv_p_int
+        out["invariance_pass_rate"] = (
+            _finite_rate(inv_rate)
+            if inv_rate is not None
+            else (None if inv_t_int <= 0 else round(float(inv_p_int) / float(inv_t_int), 4))
+        )
+    return out
 
 
 def _finite_rate(value: Any) -> float | None:
@@ -196,255 +264,47 @@ def _finite_rate(value: Any) -> float | None:
     return None
 
 
-def _extract_incumbent_rate(entry: Any) -> float | None:
-    if entry is None:
-        return None
-    direct = _finite_rate(entry)
-    if direct is not None:
-        return direct
-    if isinstance(entry, Mapping):
-        status = str(entry.get("probe_status") or "").strip().lower()
-        if status in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
-            return None
-        rate = _finite_rate(entry.get("probe_pass_rate"))
-        if rate is not None:
-            return rate
-        evaluated = entry.get("evaluated")
-        passed_cnt = entry.get("passed_count")
-        if (
-            isinstance(evaluated, (int, float))
-            and not isinstance(evaluated, bool)
-            and isinstance(passed_cnt, (int, float))
-            and not isinstance(passed_cnt, bool)
-            and float(evaluated) > 0.0
-        ):
-            return max(0.0, min(1.0, float(passed_cnt) / float(evaluated)))
-    return None
-
-
 def evaluate_probe_gate(
     task_probes: Mapping[str, Mapping[str, Any] | None] | Sequence[TaskPair],
-    gates: SuiteGates,
+    gates: SuiteGates | GatePolicy,
     *,
     incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
     incumbent_pass_rate: float | None = None,
     min_required_rate: float | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    min_group_probe_rate: float | None = None,
 ) -> ProbeGateVerdict:
-    """Evaluate counterfactual probe gate semantics for both suite adoption and candidate screening.
+    """Evaluate counterfactual probe gate semantics via ``evaluation.gates.evaluate_candidate_gates``.
 
-    Semantics when ``gates.require_probes`` is True:
-    - Always fail-closed if any task probe errored, crashed, or went missing (``probe_errors``).
-    - When ``gates.min_probe_pass_rate is None``: preserve strict legacy ``failed == 0`` behavior.
-    - When ``gates.min_probe_pass_rate is not None``: require aggregate candidate probe pass rate
-      to meet the calibrated threshold:
-      * if ``incumbent_pass_rate >= min_probe_pass_rate``:
-        ``required = min(1.0, max(min_probe_pass_rate, min(incumbent_pass_rate - tol, ratchet_cap)))``
-        where ``ratchet_cap = max(min_probe_pass_rate, CALIBRATED_PROBE_RATCHET_CAP)`` (strict non-regression
-        up to 90 %, capped so an ultra-high anchor > 90 % cannot permanently ratchet the gate past 90 %);
-      * otherwise (incumbent below threshold or unavailable):
-        ``required = min(min_probe_pass_rate, max(0.50, (incumbent_pass_rate - tol) if available else 0.0))``.
+    Delegates directly to the single-source-of-truth ``GatePolicy`` / ``evaluate_candidate_gates`` engine,
+    exposing additive ``active_control_pass_rate`` and per-group pass-rate enforcement when ``task_groups``
+    or ``min_group_probe_rate`` is provided.
     """
 
-    req_probes = bool(getattr(gates, "require_probes", False))
-    raw_min_rate = getattr(gates, "min_probe_pass_rate", None)
-    min_rate = _finite_rate(raw_min_rate)
-    raw_tol = getattr(gates, "probe_regression_tol", 0.02)
-    tol = _finite_rate(raw_tol) if raw_tol is not None else 0.02
-    if tol is None:
-        tol = 0.02
-
-    rows: list[tuple[str, bool | None, float | None, str | None, list[str], float | None]] = []
-    if isinstance(task_probes, Mapping):
-        for tid, raw in task_probes.items():
-            task_id = str(tid)
-            inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id)) if incumbent_probes else None
-            if not isinstance(raw, Mapping):
-                rows.append((task_id, None, None, None, [], inc_r))
-                continue
-            p_passed = raw.get("probe_passed")
-            if p_passed is not None:
-                p_passed = bool(p_passed)
-            p_rate = _finite_rate(raw.get("probe_pass_rate"))
-            if p_rate is None:
-                ev_n = raw.get("evaluated")
-                pass_n = raw.get("passed_count")
-                if (
-                    isinstance(ev_n, (int, float))
-                    and not isinstance(ev_n, bool)
-                    and isinstance(pass_n, (int, float))
-                    and not isinstance(pass_n, bool)
-                    and float(ev_n) > 0.0
-                ):
-                    p_rate = max(0.0, min(1.0, float(pass_n) / float(ev_n)))
-            p_status_raw = raw.get("probe_status")
-            p_status = str(p_status_raw).strip().lower() if p_status_raw else None
-            failed_names = [str(name) for name in (raw.get("failed_probes") or ()) if str(name)]
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r))
-    else:
-        for pair in task_probes:
-            task_id = str(pair.task)
-            p_passed = pair.probe_passed
-            p_rate = _finite_rate(pair.probe_pass_rate)
-            p_status = str(pair.probe_status).strip().lower() if pair.probe_status else None
-            failed_names = [str(name) for name in (pair.failed_probes or ()) if str(name)]
-            inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
-            if inc_r is None and incumbent_probes:
-                inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id))
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r))
-
-    probe_errors: dict[str, list[str]] = {}
-    strict_failures: dict[str, list[str]] = {}
-    active_rates: dict[str, float] = {}
-    active_failed_names: dict[str, list[str]] = {}
-    inc_rates_for_active: list[float] = []
-    early_exit_tasks: list[str] = []
-
-    for task_id, p_passed, p_rate, p_status, failed_names, inc_r in rows:
-        if p_status in ("skipped_inactive", "not_declared"):
-            continue
-        if p_status == "skipped_early_exit":
-            early_exit_tasks.append(task_id)
-            continue
-        if p_status in ("missing", "error"):
-            probe_errors[task_id] = failed_names or [f"probe_{p_status}"]
-            continue
-        if p_passed is None and p_rate is None:
-            if req_probes:
-                probe_errors[task_id] = failed_names or ["probe_missing"]
-            continue
-        eff_rate = p_rate
-        if eff_rate is None:
-            eff_rate = 1.0 if p_passed is True else 0.0
-        active_rates[task_id] = eff_rate
-        if failed_names:
-            active_failed_names[task_id] = failed_names
-        if inc_r is not None:
-            inc_rates_for_active.append(inc_r)
-        if p_passed is False or p_status == "failed" or eff_rate < 1.0 - 1e-9 or bool(failed_names):
-            strict_failures[task_id] = failed_names or [
-                f"probe_pass_rate={eff_rate:.2f}<1.00" if eff_rate < 1.0 - 1e-9 else "probe_failed"
-            ]
-
-    # Guard against spoofed/stray skipped_early_exit when no guaranteeing failure exists
-    # (in calibrated mode only probe_errors guarantee failure; in strict mode either probe_errors or strict_failures).
-    if early_exit_tasks and req_probes and not probe_errors and (min_rate is not None or not strict_failures):
-        for task_id in early_exit_tasks:
-            probe_errors[task_id] = ["probe_missing"]
-
-    cand_agg = round(sum(active_rates.values()) / len(active_rates), 4) if active_rates else None
-    explicit_inc = _finite_rate(incumbent_pass_rate)
-    if explicit_inc is not None:
-        inc_agg: float | None = round(explicit_inc, 4)
-    elif inc_rates_for_active:
-        inc_agg = round(sum(inc_rates_for_active) / len(inc_rates_for_active), 4)
-    else:
-        inc_agg = None
-
-    if not req_probes:
-        info_failures = {**strict_failures, **probe_errors}
-        return ProbeGateVerdict(
-            passed=True,
-            reason="not_required",
-            mode="disabled",
-            candidate_pass_rate=cand_agg,
-            incumbent_pass_rate=inc_agg,
-            required_pass_rate=None,
-            probe_errors=probe_errors,
-            probe_failures=info_failures,
-        )
-
-    if min_rate is None:
-        all_failures = {**strict_failures, **probe_errors}
-        if all_failures:
-            return ProbeGateVerdict(
-                passed=False,
-                reason="probe_gate_failed:" + ",".join(sorted(all_failures)),
-                mode="strict",
-                candidate_pass_rate=cand_agg,
-                incumbent_pass_rate=inc_agg,
-                required_pass_rate=1.0,
-                probe_errors=probe_errors,
-                probe_failures=all_failures,
-            )
-        return ProbeGateVerdict(
-            passed=True,
-            reason="ok" if active_rates else "skipped_all",
-            mode="strict",
-            candidate_pass_rate=cand_agg,
-            incumbent_pass_rate=inc_agg,
-            required_pass_rate=1.0,
-            probe_errors={},
-            probe_failures={},
-        )
-
-    # Calibrated mode (min_probe_pass_rate is not None)
-    if inc_agg is not None and inc_agg >= min_rate:
-        ratchet_cap = max(min_rate, CALIBRATED_PROBE_RATCHET_CAP)
-        required_rate = round(min(1.0, max(min_rate, min(inc_agg - tol, ratchet_cap))), 4)
-    else:
-        inc_floor = (inc_agg - tol) if inc_agg is not None else 0.0
-        required_rate = round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)
-    explicit_req_floor = _finite_rate(min_required_rate)
-    if explicit_req_floor is not None:
-        required_rate = round(min(1.0, max(required_rate, explicit_req_floor)), 4)
-
-    if probe_errors:
-        combined = {**strict_failures, **probe_errors}
-        return ProbeGateVerdict(
-            passed=False,
-            reason="probe_gate_failed:" + ",".join(sorted(probe_errors)),
-            mode="calibrated",
-            candidate_pass_rate=cand_agg,
-            incumbent_pass_rate=inc_agg,
-            required_pass_rate=required_rate,
-            probe_errors=probe_errors,
-            probe_failures=combined,
-        )
-
-    if cand_agg is None:
-        return ProbeGateVerdict(
-            passed=True,
-            reason="skipped_all",
-            mode="calibrated",
-            candidate_pass_rate=None,
-            incumbent_pass_rate=inc_agg,
-            required_pass_rate=required_rate,
-            probe_errors={},
-            probe_failures={},
-        )
-
-    if cand_agg + 1e-9 >= required_rate:
-        return ProbeGateVerdict(
-            passed=True,
-            reason="ok",
-            mode="calibrated",
-            candidate_pass_rate=cand_agg,
-            incumbent_pass_rate=inc_agg,
-            required_pass_rate=required_rate,
-            probe_errors={},
-            probe_failures={},
-        )
-
-    below_failures: dict[str, list[str]] = {}
-    for task_id, rate in active_rates.items():
-        if rate + 1e-9 < required_rate:
-            below_failures[task_id] = active_failed_names.get(task_id) or [
-                f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"
-            ]
-    if not below_failures:
-        below_failures = dict(strict_failures) or {
-            task_id: [f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"]
-            for task_id, rate in active_rates.items()
-        }
+    policy = GatePolicy.from_suite_gates(gates, min_group_probe_rate=min_group_probe_rate)
+    verdict = evaluate_candidate_gates(
+        task_probes,
+        None,
+        policy,
+        task_groups=task_groups,
+        incumbent_probes=incumbent_probes,
+        incumbent_pass_rate=incumbent_pass_rate,
+        min_required_probe_rate=min_required_rate,
+    )
     return ProbeGateVerdict(
-        passed=False,
-        reason="probe_gate_failed:" + ",".join(sorted(below_failures)),
-        mode="calibrated",
-        candidate_pass_rate=cand_agg,
-        incumbent_pass_rate=inc_agg,
-        required_pass_rate=required_rate,
-        probe_errors={},
-        probe_failures=below_failures,
+        passed=verdict.probe_passed,
+        reason=verdict.probe_reason,
+        mode=verdict.probe_mode,
+        candidate_pass_rate=verdict.probe_pass_rate,
+        incumbent_pass_rate=verdict.incumbent_probe_pass_rate,
+        required_pass_rate=verdict.required_probe_pass_rate,
+        probe_errors=dict(verdict.probe_errors),
+        probe_failures=dict(verdict.probe_failures),
+        active_control_pass_rate=verdict.active_control_pass_rate,
+        min_group_probe_pass_rate=verdict.min_group_probe_pass_rate,
+        required_group_probe_pass_rate=verdict.required_group_probe_pass_rate,
+        required_group_probe_pass_rates=dict(verdict.required_group_probe_pass_rates),
+        group_probe_pass_rates=dict(verdict.group_probe_pass_rates),
     )
 
 
@@ -845,10 +705,115 @@ def _check(pair: TaskPair) -> None:
             raise ValueError(f"{pair.task}: evaluations are not on the same scored origins")
 
 
-def _objectives(evaluations: Sequence[Evaluation], counts: np.ndarray) -> np.ndarray:
+def _stage_bootstrap_blocks(stage: Any) -> tuple[np.ndarray, bool]:
+    """Resolve physical segment/unit bootstrap clusters when ``segment_id`` metadata spans ``>= 2`` segments.
+
+    Falls back cleanly to ``stage.blocks`` when segment metadata is absent or covers fewer than two distinct
+    valid physical segments, preserving exact legacy calendar-block resampling on non-segmented benchmarks.
+    """
+
+    base_blocks = stage.blocks
+    size = int(getattr(stage, "size", base_blocks.size))
+    if size <= 0:
+        return base_blocks, False
+
+    seg: np.ndarray | None = None
+    origins = getattr(stage, "origins", None)
+    if origins is not None:
+        frame = getattr(origins, "_frame", None)
+        frame_seg = getattr(frame, "segment_id", None) if frame is not None else None
+        rows = getattr(origins, "_rows", None)
+        if (
+            isinstance(frame_seg, np.ndarray)
+            and frame_seg.ndim == 1
+            and isinstance(rows, np.ndarray)
+            and rows.ndim == 1
+            and rows.size == size
+            and (size == 0 or (int(np.min(rows)) >= 0 and int(np.max(rows)) < frame_seg.size))
+        ):
+            seg = np.asarray(frame_seg[rows], dtype=np.int64)
+        else:
+            raw_orig_seg = getattr(origins, "segment_id", None)
+            if isinstance(raw_orig_seg, np.ndarray) and raw_orig_seg.ndim == 1 and raw_orig_seg.size == size:
+                seg = np.asarray(raw_orig_seg, dtype=np.int64)
+    if seg is None:
+        raw_stage_seg = getattr(stage, "segment_id", None)
+        if isinstance(raw_stage_seg, np.ndarray) and raw_stage_seg.ndim == 1 and raw_stage_seg.size == size:
+            seg = np.asarray(raw_stage_seg, dtype=np.int64)
+    if seg is None:
+        return base_blocks, False
+
+    valid = seg >= 0
+    if not np.any(valid):
+        return base_blocks, False
+    uniq_valid = np.unique(seg[valid])
+    if uniq_valid.size < 2:
+        return base_blocks, False
+    if bool(np.all(valid)):
+        return seg, True
+    fallback_neg = -(np.abs(np.asarray(base_blocks, dtype=np.int64)) + 1)
+    return np.where(valid, seg, fallback_neg), True
+
+
+def _pair_block_sums(evaluation: Evaluation, cluster_ids: np.ndarray | None = None) -> BlockSums:
+    if cluster_ids is None:
+        return evaluation.sums()
+    stage = evaluation.stage
+    if cluster_ids.size != stage.blocks.size:
+        return evaluation.sums()
+    return block_sums(
+        evaluation.errors,
+        stage.baseline - stage.observed,
+        cluster_ids,
+        stage.scales,
+    )
+
+
+def _objectives(
+    evaluations: Sequence[Evaluation],
+    counts: np.ndarray,
+    cluster_ids: np.ndarray | None = None,
+) -> np.ndarray:
     """(replicates, resamples) objective of each replicate under each block resample."""
 
-    return np.stack([objective(item.sums().total(counts), item.stage.weights) for item in evaluations])
+    return np.stack([
+        objective(_pair_block_sums(item, cluster_ids).total(counts), item.stage.weights)
+        for item in evaluations
+    ])
+
+
+def _holm_significant_positive_tasks(
+    verdicts: Sequence[TaskVerdict],
+    ordered_draws: Sequence[np.ndarray],
+    *,
+    alpha: float,
+    total_tests: int,
+) -> set[int]:
+    """Holm-Bonferroni step-down selection of tasks with FWER-controlled positive block-bootstrap CI.
+
+    Controls one-sided family-wise error across ``max(1, total_tests)`` hypotheses (``n_candidates * n_tasks``)
+    so deterministic micro-step ``pareto_improvement`` cannot exploit unadjusted per-task tails.
+    """
+
+    m_total = max(1, int(total_tests))
+    ranked: list[tuple[float, float, int]] = []
+    for idx, (verdict, ordered) in enumerate(zip(verdicts, ordered_draws, strict=True)):
+        if not (math.isfinite(verdict.delta) and verdict.delta > 0.0) or ordered.size == 0:
+            continue
+        n_nonpos = int(np.searchsorted(ordered, 0.0, side="right"))
+        emp_p = float(n_nonpos) / float(ordered.size)
+        ranked.append((emp_p, -verdict.delta, idx))
+    ranked.sort()
+    significant: set[int] = set()
+    for step_r, (_emp_p, _neg_d, idx) in enumerate(ranked):
+        step_tail = alpha / float(max(1, m_total - step_r))
+        ordered = ordered_draws[idx]
+        low_adj = percentile(ordered, step_tail)
+        if math.isfinite(low_adj) and low_adj > 0.0:
+            significant.add(idx)
+        else:
+            break
+    return significant
 
 
 def report_horizon_scores(report: Mapping[str, Any]) -> dict[int, float]:
@@ -880,10 +845,12 @@ def _pair_step_unit(pair: TaskPair) -> str:
 
 
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
-                  confidence: float | None = None, deterministic: bool = False) -> SuiteDecision:
+                  confidence: float | None = None, deterministic: bool = False,
+                  n_candidates: int | None = None) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
-    its mean gain alone (``pareto_improvement``): a fix that changes only a few tasks and leaves the others
+    its mean gain alone (``pareto_improvement``) when its per-task gain clears Holm-Bonferroni FWER adjustment
+    across ``max(1, n_candidates * n_tasks)``: a fix that changes only a few tasks and leaves the others
     bit-identical can never be adopted by a test over the signs of the task gains (evo:7fa21a9920cd generation 2
     rejected a 19-line numeric fix that left its healthy tasks bit-identical and took one task from −0.957 up by
     +0.394; evo:f66f49531b52 generation 1 a similar one). The per-task veto applies with one judgment per side:
@@ -899,6 +866,13 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     tail = 1.0 - level
     task_tail = (1.0 - gates.confidence) / 2.0
     n_tasks = len(pairs)
+    if n_candidates is not None:
+        cand_mult = max(1, int(n_candidates))
+    else:
+        base_alpha = max(1e-12, 1.0 - gates.confidence)
+        cand_mult = max(1, round(base_alpha / max(1e-12, tail))) if tail < base_alpha - 1e-12 else 1
+    pareto_tests = max(1, cand_mult * n_tasks)
+    pareto_tail_min = task_tail / float(pareto_tests)
     has_replicated_pairs = all(
         len(pair.candidate) >= VETO_REPLICATES and len(pair.incumbent) >= VETO_REPLICATES
         for pair in pairs
@@ -911,14 +885,18 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         basis = "stratified_bootstrap"
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
+    pair_clusters: list[np.ndarray | None] = []
+    for p in pairs:
+        c_ids, is_seg = _stage_bootstrap_blocks(p.candidate[0].stage)
+        pair_clusters.append(c_ids if is_seg else None)
     df_rep = sum(max(0, len(pair.candidate) - 1) + max(0, len(pair.incumbent) - 1) for pair in pairs)
     z_crit = _norm_ppf(1.0 - tail)
     t_ratio = (t_quantile(1.0 - tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
     if basis == "stratified_bootstrap":
         group_block_sizes: dict[str, int] = {}
-        for p in pairs:
+        for p, c_ids in zip(pairs, pair_clusters, strict=True):
             grp_key = p.group or p.task
-            b_size = int(p.candidate[0].sums().blocks.size)
+            b_size = int(_pair_block_sums(p.candidate[0], c_ids).blocks.size)
             prev_b = group_block_sizes.get(grp_key)
             group_block_sizes[grp_key] = b_size if prev_b is None else min(prev_b, b_size)
         rep_ratios = [
@@ -931,16 +909,25 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         max_t_ratio = max(t_ratio, t_blk_worst)
         min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * max_t_ratio))
         smallest = min(tail, task_tail, min_tail_eff)
+        if deterministic:
+            smallest = min(smallest, max(5e-4, pareto_tail_min))
         resamples = max(
             gates.resamples,
             min(STRATIFIED_MAX_RESAMPLES, math.ceil(MIN_TAIL_DRAWS / smallest) + 1),
         )
     else:
         smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
-        resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
+        if deterministic:
+            smallest = min(smallest, max(5e-4, pareto_tail_min))
+            resamples = max(
+                gates.resamples,
+                min(STRATIFIED_MAX_RESAMPLES, math.ceil(MIN_TAIL_DRAWS / smallest) + 1),
+            )
+        else:
+            resamples = max(gates.resamples, math.ceil(MIN_TAIL_DRAWS / smallest) + 1)
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))
     columns = np.arange(resamples)[:, None]
-    draws, verdicts = [], []
+    draws, task_ordered_draws, verdicts = [], [], []
     group_draws: dict[str, list[np.ndarray]] = {}
     group_block_draws: dict[str, list[np.ndarray]] = {}
     group_block_counts: dict[str, int] = {}
@@ -953,11 +940,12 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     step_units: set[str] = set()
     diagnostic_violations: dict[str, float] = {}
     diagnostic_errors: dict[str, str] = {}
-    for pair in pairs:
-        blocks = pair.candidate[0].sums().blocks
+    for pair, c_ids in zip(pairs, pair_clusters, strict=True):
+        blocks = _pair_block_sums(pair.candidate[0], c_ids).blocks
         counts = iid_counts(blocks.size, resamples, {"suite": seed, "group": pair.group or pair.task,
                                                      "blocks": blocks})
-        candidate, incumbent = _objectives(pair.candidate, counts), _objectives(pair.incumbent, counts)
+        candidate = _objectives(pair.candidate, counts, c_ids)
+        incumbent = _objectives(pair.incumbent, counts, c_ids)
         picks_c = rng.integers(0, candidate.shape[0], size=(resamples, candidate.shape[0]))
         picks_i = rng.integers(0, incumbent.shape[0], size=(resamples, incumbent.shape[0]))
         gain = candidate[picks_c, columns].mean(axis=1) - incumbent[picks_i, columns].mean(axis=1)
@@ -969,6 +957,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         prev_b = group_block_counts.get(grp_key)
         group_block_counts[grp_key] = int(blocks.size) if prev_b is None else min(prev_b, int(blocks.size))
         ordered = np.sort(gain)
+        task_ordered_draws.append(ordered)
         low, high = percentile(ordered, task_tail), percentile(ordered, 1.0 - task_tail)
         cand_scores = [item.score() for item in pair.candidate]
         inc_scores = [item.score() for item in pair.incumbent]
@@ -1108,6 +1097,18 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
     probe_blocked = not probe_verdict.passed
     diag_blocked = bool(max_diag_vr is not None and (diagnostic_violations or diagnostic_errors))
+    holm_sig = (
+        _holm_significant_positive_tasks(
+            verdicts, task_ordered_draws, alpha=task_tail, total_tests=pareto_tests
+        )
+        if deterministic
+        else set()
+    )
+    has_credible_task_gain = bool(holm_sig)
+    has_substantial_task_gain = any(
+        idx in holm_sig and math.isfinite(verdicts[idx].delta) and verdicts[idx].delta >= gates.min_delta
+        for idx in range(len(verdicts))
+    )
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         adopted, reason = False, "nonfinite_score"
     elif probe_blocked:
@@ -1120,20 +1121,6 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
     elif delta <= gates.min_delta:
         pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
-        has_credible_task_gain = any(
-            math.isfinite(verdict.delta)
-            and verdict.delta > 0.0
-            and math.isfinite(verdict.interval[0])
-            and verdict.interval[0] > 0.0
-            for verdict in verdicts
-        )
-        has_substantial_task_gain = any(
-            math.isfinite(verdict.delta)
-            and verdict.delta >= gates.min_delta
-            and math.isfinite(verdict.interval[0])
-            and verdict.interval[0] > 0.0
-            for verdict in verdicts
-        )
         suite_wide_plateau = (
             interval[0] > 0.0
             and all(
@@ -1158,13 +1145,6 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         else:
             adopted, reason = False, "below_practical_delta"
     elif interval[0] <= 0.0:
-        has_credible_task_gain = any(
-            math.isfinite(verdict.delta)
-            and verdict.delta > 0.0
-            and math.isfinite(verdict.interval[0])
-            and verdict.interval[0] > 0.0
-            for verdict in verdicts
-        )
         if (deterministic and not failed and not degraded and has_credible_task_gain
                 and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)):
             adopted, reason = True, "pareto_improvement"
@@ -1202,13 +1182,6 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         elif regressed_groups:
             adopted, reason = False, "group_regression:" + ",".join(regressed_groups)
         elif better_count < req_better:
-            has_credible_task_gain = any(
-                math.isfinite(verdict.delta)
-                and verdict.delta > 0.0
-                and math.isfinite(verdict.interval[0])
-                and verdict.interval[0] > 0.0
-                for verdict in verdicts
-            )
             if (
                 deterministic
                 and has_credible_task_gain
@@ -1233,6 +1206,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         probe_pass_rate=probe_verdict.candidate_pass_rate,
         incumbent_probe_pass_rate=probe_verdict.incumbent_pass_rate,
         required_probe_pass_rate=probe_verdict.required_pass_rate,
+        active_control_pass_rate=probe_verdict.active_control_pass_rate,
+        min_group_probe_pass_rate=probe_verdict.min_group_probe_pass_rate,
     )
 
 

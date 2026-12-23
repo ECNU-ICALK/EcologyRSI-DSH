@@ -94,7 +94,10 @@ UQ_CATASTROPHIC_HORIZON_MULT = 2.0  # single-fold catastrophic uq horizon guard 
 PRE_HORIZON_CATASTROPHIC_CAP = 0.10  # bounded single-horizon collapse cap on pre_fold when pre_start >= 0
 PROBE_FIX_MIN_GAIN = 0.10  # minimum probe pass-rate gain (+10pp) to unblock strong-start probe-fix submissions
 PROBE_REPAIR_MIN_GAIN = 0.15  # minimum probe jump (+15pp) when repairing a probe-failing strong start
-PROBE_REPAIR_SKILL_TOL = 0.015  # bounded local skill tolerance (-0.015) when repairing a probe-failing strong start
+PROBE_REPAIR_SKILL_TOL = 0.015  # bounded local skill tolerance (-0.015) when repairing a start below hard floor
+CALIBRATED_PROBE_TARGET_BAR = 0.85  # calibrated target probe bar for inner-loop probe repair & Ladder guard
+PROBE_BAR_REPAIR_UQ_TOL = 0.002  # non-regressing UQ skill tol (-0.002) when repairing up to target_probe_bar
+PROBE_BAR_REPAIR_WF_TOL = 0.005  # non-regressing WF skill tol (-0.005) when repairing up to target_probe_bar
 PROBE_COMPLIANCE_PREFERENCE_FLOOR = 0.70  # calibrated probe floor preferred in final() within PROBE_REPAIR_SKILL_TOL
 KEEP_START_ZERO_EVAL_FLOOR = 0.10  # minimum start score (raised to max_ref_local) to permit 0-eval keep_start()
 SUBMISSION_TIE_TOL = 1e-4  # score tie tolerance within which higher probe_pass_rate wins before earliest -n
@@ -380,6 +383,9 @@ def run_local_counterfactual_probes(
     targets = bench.task.target_names
     horizons = bench.task.horizons
     run_failures: list[str] = []
+    probe_exc_count = 0
+    probe_exc_asked = 0
+    probe_exc_samples: list[str] = []
 
     base_predicted_by_pos: dict[int, np.ndarray] | None = None
     if (
@@ -445,8 +451,19 @@ def run_local_counterfactual_probes(
                         base_predicted=base_predicted_by_pos,
                     )
                 for (orig_idx, _sc), run in zip(pending, runs, strict=True):
+                    nonlocal probe_exc_count, probe_exc_asked
                     if run.status != "ok":
                         run_failures.append(f"probe_run_{run.status}")
+                    r_err_cnt = int(getattr(run, "probe_error_count", 0) or 0)
+                    r_ask_cnt = int(getattr(run, "probe_asked_count", 0) or int(_sc.ask.size))
+                    if r_err_cnt > 0:
+                        probe_exc_count += r_err_cnt
+                        probe_exc_asked += max(1, r_ask_cnt)
+                        for msg in (getattr(run, "errors", None) or ())[:3]:
+                            if msg and msg not in probe_exc_samples and len(probe_exc_samples) < 5:
+                                probe_exc_samples.append(str(msg)[:200])
+                    elif r_ask_cnt > 0:
+                        probe_exc_asked += r_ask_cnt
                     out: dict[str, np.ndarray] = {}
                     for ti, tgt in enumerate(targets):
                         for hi, h in enumerate(horizons):
@@ -464,6 +481,13 @@ def run_local_counterfactual_probes(
         sample_size=sample_size,
     )
     compact = summarize_local_probes(raw_report, sample_size=sample_size)
+    exc_meta: dict[str, Any] = {}
+    if probe_exc_count > 0:
+        exc_meta = {
+            "probe_exception_count": int(probe_exc_count),
+            "probe_exception_rate": round(float(probe_exc_count) / float(max(1, probe_exc_asked)), 4),
+            **({"probe_exception_samples": list(probe_exc_samples)} if probe_exc_samples else {}),
+        }
     if run_failures:
         err_tag = ",".join(sorted(set(run_failures)))
         if compact is None:
@@ -480,8 +504,11 @@ def run_local_counterfactual_probes(
                 "error": err_tag,
                 "sample_size": int(sample_size),
                 "failed_probes": [],
+                **exc_meta,
             }
-        return {**compact, "status": "error", "error": err_tag, "all_passed": False}
+        return {**compact, **exc_meta, "status": "error", "error": err_tag, "all_passed": False}
+    if compact is not None and exc_meta:
+        return {**compact, **exc_meta}
     return compact
 
 
@@ -975,6 +1002,22 @@ def apply_probe_non_regression_guard(
             eff_required = local_cap
             if not verdict.probe_errors and cand_pr + 1e-9 >= eff_required:
                 eff_passed = True
+    # Avoid floor inversion: when start_pr itself is below eff_required and the candidate strictly improves
+    # probes with zero probe errors (e.g. 0.20 -> 0.40), relax the effective floor to start_pr so a strict
+    # double improvement is NEVER rejected and reverted to a worse start.
+    has_cand_error = bool(
+        verdict.probe_errors
+        or cand_status == "error"
+        or (isinstance(candidate_probes, Mapping) and candidate_probes.get("error"))
+    )
+    if (
+        eff_required is not None
+        and start_pr + 1e-9 < eff_required
+        and cand_pr > start_pr + 1e-9
+        and not has_cand_error
+    ):
+        eff_required = round(start_pr, 4)
+        eff_passed = True
     updated = {
         **selection,
         "probe_pass_rate": round(cand_pr, 4),
@@ -1022,6 +1065,25 @@ def apply_probe_non_regression_guard(
     return updated, None
 
 
+def _calibrated_target_probe_bar(
+    min_probe_pass_rate: float | None,
+    target_probe_bar: float | None = None,
+) -> float:
+    """Resolve the calibrated target probe bar (default ``0.85``, or ``target_probe_bar`` when explicitly
+    calibrated, never below ``min_probe_pass_rate``)."""
+
+    min_floor = 0.0
+    if isinstance(min_probe_pass_rate, (int, float)) and not isinstance(min_probe_pass_rate, bool):
+        val = float(min_probe_pass_rate)
+        if math.isfinite(val) and val > 0.0:
+            min_floor = min(1.0, val)
+    if isinstance(target_probe_bar, (int, float)) and not isinstance(target_probe_bar, bool):
+        val = float(target_probe_bar)
+        if math.isfinite(val) and val > 0.0:
+            return max(min(1.0, val), min_floor)
+    return max(CALIBRATED_PROBE_TARGET_BAR, min_floor)
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -1037,6 +1099,7 @@ def walk_forward_selection(
     require_probes: bool = False,
     probe_drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
     min_probe_pass_rate: float | None = None,
+    target_probe_bar: float | None = None,
     _two_fold_prelim: bool = False,
 ) -> dict[str, Any]:
     """Two-fold causal walk-forward selection gated by paired moving-block bootstrap ``SE_paired``."""
@@ -1154,15 +1217,22 @@ def walk_forward_selection(
         if (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
         else CALIBRATED_PROBE_FLOOR
     )
+    eff_target_bar = _calibrated_target_probe_bar(min_probe_pass_rate, target_probe_bar)
+    # NEVER bypass Ladder penalty when start_pr already meets or exceeds the calibrated target_probe_bar!
+    start_below_target_bar = bool(
+        start_pr_for_pre is not None and start_pr_for_pre + 1e-9 < eff_target_bar
+    )
     strong_start_probe_fix = bool(
         math.isfinite(start_score)
         and start_score > STRONG_START_FLOOR
+        and start_below_target_bar
         and probe_gain is not None
         and probe_gain + 1e-9 >= PROBE_FIX_MIN_GAIN
         and cand_pr_for_pre is not None
         and cand_pr_for_pre + 1e-9 >= min_req_for_pre
     )
-    strong_start_probe_repair = bool(
+    # Tier 1: hard-floor repair (start_pr < min_probe_pass_rate/0.50 -> tolerates -PROBE_REPAIR_SKILL_TOL)
+    strong_start_probe_floor_repair = bool(
         strong_start_probe_fix
         and start_pr_for_pre is not None
         and start_pr_for_pre + 1e-9 < probe_repair_floor
@@ -1170,6 +1240,29 @@ def walk_forward_selection(
         and cand_pr_for_pre + 1e-9 >= probe_repair_floor
         and probe_gain is not None
         and probe_gain + 1e-9 >= PROBE_REPAIR_MIN_GAIN
+    )
+    # Tier 2: calibrated-bar repair (e.g. start 0.80 -> cand 1.00 when min_probe_pass_rate=0.70 / target_bar=0.85,
+    # non-regressing skill band: score_delta >= -0.002 and wf_delta >= -0.005).
+    calibrated_bar_active = bool(
+        (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
+        or (target_probe_bar is not None and float(target_probe_bar) > 0.0)
+    )
+    strong_start_probe_bar_repair = bool(
+        calibrated_bar_active
+        and strong_start_probe_fix
+        and start_pr_for_pre is not None
+        and start_pr_for_pre + 1e-9 < eff_target_bar
+        and cand_pr_for_pre is not None
+        and cand_pr_for_pre + 1e-9 >= eff_target_bar
+        and probe_gain is not None
+        and probe_gain + 1e-9 >= PROBE_REPAIR_MIN_GAIN
+    )
+    strong_start_probe_repair = bool(strong_start_probe_floor_repair or strong_start_probe_bar_repair)
+    repair_uq_tol = (
+        PROBE_REPAIR_SKILL_TOL if strong_start_probe_floor_repair else PROBE_BAR_REPAIR_UQ_TOL
+    )
+    repair_wf_tol = (
+        PROBE_REPAIR_SKILL_TOL if strong_start_probe_floor_repair else PROBE_BAR_REPAIR_WF_TOL
     )
 
     uq_h_se: dict[int, float] = dict(uq_se_stats["horizons"])
@@ -1215,7 +1308,7 @@ def walk_forward_selection(
         return {**base, "reason": "nonfinite_score"}
     uq_probe_fix_bypass = False
     if uq_delta + SCORE_TOLERANCE < eff_margin:
-        if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL) or (
+        if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol) or (
             strong_start_probe_fix
             and (
                 (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
@@ -1406,12 +1499,12 @@ def walk_forward_selection(
     if (
         strong_start_probe_repair
         and math.isfinite(uq_delta)
-        and uq_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+        and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
         and math.isfinite(wf_delta)
-        and wf_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
-        and pre_floor > -PROBE_REPAIR_SKILL_TOL
+        and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
+        and pre_floor > -repair_wf_tol
     ):
-        pre_floor = round(-PROBE_REPAIR_SKILL_TOL, 6)
+        pre_floor = round(-repair_wf_tol, 6)
         probe_repair_pre_relaxed = True
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
@@ -1510,9 +1603,9 @@ def walk_forward_selection(
         if (
             strong_start_probe_repair
             and math.isfinite(wf_delta)
-            and wf_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+            and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
             and math.isfinite(uq_delta)
-            and uq_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+            and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
         ) or (
             strong_start_probe_fix
             and math.isfinite(wf_delta)
@@ -2859,6 +2952,7 @@ class EpisodeTools:
                  grace_seconds: float = 0.0,
                  require_probes: bool = False,
                  min_probe_pass_rate: float | None = None,
+                 target_probe_bar: float | None = None,
                  max_ref_local: float | None = None,
                  model_context: Any | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
@@ -2885,6 +2979,14 @@ class EpisodeTools:
             if isinstance(min_probe_pass_rate, (int, float))
             and not isinstance(min_probe_pass_rate, bool)
             and math.isfinite(float(min_probe_pass_rate))
+            else None
+        )
+        self.target_probe_bar = (
+            float(target_probe_bar)
+            if isinstance(target_probe_bar, (int, float))
+            and not isinstance(target_probe_bar, bool)
+            and math.isfinite(float(target_probe_bar))
+            and float(target_probe_bar) > 0.0
             else None
         )
         self._max_ref_local_override: float | None = (
@@ -2917,6 +3019,7 @@ class EpisodeTools:
         self._unique_eval_digests: dict[str, int] = {}
         self._unique_eval_scores: list[tuple[str, float]] = []
         self._unique_eval_deltas: list[tuple[str, float]] = []
+        self._passing_evals: list[dict[str, Any]] = []
         self._best_passing_eval: dict[str, Any] | None = None
         self._model_tool_devices_used: set[str] = set()
         self.last_se_uq_paired: float | None = None
@@ -3113,10 +3216,15 @@ class EpisodeTools:
                         "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
                         "failed_probes": [],
                     }
-                if probe_res is not None and not _is_transient_local_probe(probe_res):
+                if probe_res is not None:
                     with self._lock:
+                        # Always record the just-computed inline result (including status="error") in
+                        # _inline_probe_results so evaluate_local()/submit() consumes it immediately instead
+                        # of launching a duplicate 210s standalone sandbox re-fit. Only non-transient results
+                        # populate the long-lived _local_probe_cache.
                         self._inline_probe_results[digest] = copy.deepcopy(probe_res)
-                        self._local_probe_cache[digest] = copy.deepcopy(probe_res)
+                        if not _is_transient_local_probe(probe_res):
+                            self._local_probe_cache[digest] = copy.deepcopy(probe_res)
         return report, evaluation, False
 
     def _start_pre_evaluation(self, *, cancel: threading.Event | None = None,
@@ -3368,10 +3476,14 @@ class EpisodeTools:
         ignore_deadline: bool = False,
         grace_seconds: float = 0.0,
     ) -> tuple[dict[str, Any], str | None]:
-        """Apply ``walk_forward/1`` probe non-regression check/warning against starting template probes."""
+        """Apply local probe non-regression check/warning against starting template probes.
+
+        Enforced across ALL selection policies whenever ``require_probes=True`` (and advisory under
+        ``walk_forward/1`` when starting template probes are available).
+        """
 
         if (
-            self.selection_policy != WALK_FORWARD_SELECTION
+            (not self.require_probes and self.selection_policy != WALK_FORWARD_SELECTION)
             or probes is None
             or not (self.require_probes or (self.start is not None and isinstance(self.start.get("probes"), Mapping)))
         ):
@@ -3419,8 +3531,10 @@ class EpisodeTools:
         with self._lock:
             inline_hit = self._inline_probe_results.pop(digest, None)
             cached = self._local_probe_cache.get(digest)
-        if inline_hit is not None and not _is_transient_local_probe(inline_hit):
-            return copy.deepcopy(inline_hit)
+        if inline_hit is not None:
+            inline_st = str(inline_hit.get("status") or "").strip().lower()
+            if not _is_transient_local_probe(inline_hit) or inline_st == "error":
+                return copy.deepcopy(inline_hit)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
         # Standalone fallback (only reached when inline single-fit probes did not run, e.g. start template
@@ -3729,6 +3843,11 @@ class EpisodeTools:
                 if (self.min_probe_pass_rate is not None and float(self.min_probe_pass_rate) > 0.0)
                 else CALIBRATED_PROBE_FLOOR
             )
+            eff_target_bar = _calibrated_target_probe_bar(self.min_probe_pass_rate, self.target_probe_bar)
+            calibrated_bar_active = bool(
+                (self.min_probe_pass_rate is not None and float(self.min_probe_pass_rate) > 0.0)
+                or (self.target_probe_bar is not None and float(self.target_probe_bar) > 0.0)
+            )
 
             def _maybe_fetch_repair_probes(sel_result: Mapping[str, Any]) -> dict[str, Any] | None:
                 if (
@@ -3747,18 +3866,26 @@ class EpisodeTools:
                     and math.isfinite(c_uq_v)
                     and s_uq_v > STRONG_START_FLOOR
                     and sp_r is not None
-                    and sp_r + 1e-9 < probe_repair_floor
-                    and (c_uq_v - s_uq_v) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
                 ):
-                    return self._run_local_probes(
-                        program,
-                        digest,
-                        evaluation,
-                        summary,
-                        cancel=cancel,
-                        check_open=check_open,
-                        ignore_deadline=not check_open,
+                    in_floor_band = (
+                        sp_r + 1e-9 < probe_repair_floor
+                        and (c_uq_v - s_uq_v) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
                     )
+                    in_bar_band = (
+                        calibrated_bar_active
+                        and sp_r + 1e-9 < eff_target_bar
+                        and (c_uq_v - s_uq_v) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
+                    )
+                    if in_floor_band or in_bar_band:
+                        return self._run_local_probes(
+                            program,
+                            digest,
+                            evaluation,
+                            summary,
+                            cancel=cancel,
+                            check_open=check_open,
+                            ignore_deadline=not check_open,
+                        )
                 return None
 
             pre_stage = calibration_pre_stage(self.bench)
@@ -3771,6 +3898,7 @@ class EpisodeTools:
                     candidate_probes=cand_probes,
                     start_probes=start_probes,
                     min_probe_pass_rate=self.min_probe_pass_rate,
+                    target_probe_bar=self.target_probe_bar,
                 )
                 if not res["passed"]:
                     fetched_p = _maybe_fetch_repair_probes(res)
@@ -3784,6 +3912,7 @@ class EpisodeTools:
                             candidate_probes=cand_probes,
                             start_probes=start_probes,
                             min_probe_pass_rate=self.min_probe_pass_rate,
+                            target_probe_bar=self.target_probe_bar,
                         )
                 self._record_paired_se(res)
                 return True, res
@@ -3795,6 +3924,7 @@ class EpisodeTools:
                 candidate_probes=cand_probes,
                 start_probes=start_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
+                target_probe_bar=self.target_probe_bar,
                 _two_fold_prelim=True,
             )
             if not prelim["passed"]:
@@ -3809,6 +3939,7 @@ class EpisodeTools:
                         candidate_probes=cand_probes,
                         start_probes=start_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
+                        target_probe_bar=self.target_probe_bar,
                         _two_fold_prelim=True,
                     )
             self._record_paired_se(prelim)
@@ -3869,6 +4000,7 @@ class EpisodeTools:
                         candidate_probes=cand_probes,
                         start_probes=start_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
+                        target_probe_bar=self.target_probe_bar,
                     )
                     res = {
                         **res,
@@ -3933,11 +4065,21 @@ class EpisodeTools:
                             s_uq_val > STRONG_START_FLOOR
                             and sp_rate is not None
                             and (
-                                (sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9 and wf_val > 0.0)
+                                (
+                                    sp_rate + 1e-9 < eff_target_bar
+                                    and sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
+                                    and wf_val > 0.0
+                                )
                                 or (
                                     sp_rate + 1e-9 < probe_repair_floor
                                     and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
                                     and wf_val + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+                                )
+                                or (
+                                    calibrated_bar_active
+                                    and sp_rate + 1e-9 < eff_target_bar
+                                    and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
+                                    and wf_val + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
                                 )
                             )
                         )
@@ -3964,6 +4106,7 @@ class EpisodeTools:
                 candidate_probes=cand_probes,
                 start_probes=start_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
+                target_probe_bar=self.target_probe_bar,
             )
             self._record_paired_se(res)
             return True, res
@@ -3982,10 +4125,18 @@ class EpisodeTools:
         return max(accepted, key=lambda item: item["local"]["score"], default=None)
 
     def best_passing_eval(self) -> dict[str, Any] | None:
-        """Best passing ``evaluate_local`` snapshot saved as an auto-ratchet safety net on timeout."""
+        """Best passing ``evaluate_local`` snapshot saved as an auto-ratchet safety net on timeout.
+
+        Selected transitively across all passing evaluations (order-independent) rather than pairwise.
+        """
 
         with self._lock:
-            return dict(self._best_passing_eval) if self._best_passing_eval is not None else None
+            passing = list(getattr(self, "_passing_evals", ()))
+            fallback = self._best_passing_eval
+        if passing:
+            picked = self._select_best_passing(passing, prefer_last_single_window=False)
+            return dict(picked) if picked is not None else None
+        return dict(fallback) if fallback is not None else None
 
     def _has_nontrivial_start(self) -> bool:
         """Whether start is healthy AND strictly above naive persistence (> NON_TRIVIAL_START_SCORE)."""
@@ -4198,15 +4349,11 @@ class EpisodeTools:
                     "local_selection": selection,
                     **({"probes": local_probes} if local_probes is not None else {}),
                 }
-                if self._best_passing_eval is None:
-                    self._best_passing_eval = cand
-                else:
-                    picked = self._select_best_passing(
-                        [self._best_passing_eval, cand],
-                        prefer_last_single_window=False,
-                    )
-                    if picked is cand:
-                        self._best_passing_eval = cand
+                self._passing_evals.append(cand)
+                self._best_passing_eval = self._select_best_passing(
+                    self._passing_evals,
+                    prefer_last_single_window=False,
+                )
             unique_evals = len(self._unique_eval_digests)
         audit_warnings, hook_error = self._audit_submission(program, digest, summary, selection)
         if probe_guard_warn:
@@ -4269,9 +4416,10 @@ class EpisodeTools:
         number, digest, program, summary, accepted, selection = self._run_local("submissions")
         with self._lock:
             inline_hit = self._inline_probe_results.pop(digest, None)
+            inline_st = str((inline_hit or {}).get("status") or "").strip().lower()
             cached_probes = (
                 copy.deepcopy(inline_hit)
-                if (inline_hit is not None and not _is_transient_local_probe(inline_hit))
+                if (inline_hit is not None and (not _is_transient_local_probe(inline_hit) or inline_st == "error"))
                 else copy.deepcopy(self._local_probe_cache.get(digest))
             )
             cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
@@ -4279,7 +4427,6 @@ class EpisodeTools:
         if (
             cached_probes is None
             and self.require_probes
-            and self.selection_policy == WALK_FORWARD_SELECTION
             and accepted
             and selection.get("passed")
         ):
@@ -4487,7 +4634,11 @@ class EpisodeTools:
                 pool = min_compliant
 
         overall_best = self._pick_by_score(pool)
-        target_floor = max(PROBE_COMPLIANCE_PREFERENCE_FLOOR, float(self.min_probe_pass_rate or 0.0))
+        target_floor = max(
+            PROBE_COMPLIANCE_PREFERENCE_FLOOR,
+            float(self.min_probe_pass_rate or 0.0),
+            float(self.target_probe_bar or 0.0),
+        )
 
         def _is_calibrated(item: Mapping[str, Any]) -> bool:
             pr, has_err, passed_flag = self._item_probe_compliance(item)
@@ -4580,6 +4731,43 @@ class EpisodeTools:
                     "请先实现改进或干净重写模型并至少运行一次 evaluate_local 对比后再决定。"
                 ),
             }
+        probe_warning: str | None = None
+        if self.evaluations == 0:
+            start_probes = self._cached_start_probes()
+            start_pr = _probe_pass_rate(start_probes)
+            probe_bar = _calibrated_target_probe_bar(
+                getattr(self, "min_probe_pass_rate", None),
+                getattr(self, "target_probe_bar", None),
+            )
+            if start_pr is not None and start_pr + 1e-9 < probe_bar:
+                failed_names = [
+                    str(item.get("name") or item.get("relation") or "").strip()
+                    for item in ((start_probes or {}).get("failed_probes") or ())
+                    if isinstance(item, Mapping) and (item.get("name") or item.get("relation"))
+                ]
+                failed_txt = (
+                    f"（失败探针：{', '.join(failed_names[:5])}）" if failed_names else ""
+                )
+                probe_warning = (
+                    f"起始模板本地反事实探针通过率 {start_pr:.1%} 低于目标门槛 {probe_bar:.1%}"
+                    f"{failed_txt}，且尚未调用 evaluate_local 排查/修复控制方向缺陷；"
+                    "请先检查 data/profile.md 中的失败探针并至少完成一次修复尝试与 evaluate_local 验证。"
+                )
+                if getattr(self, "require_probes", False):
+                    return {
+                        "recorded": False,
+                        "kept_start": False,
+                        "refused_reason": "zero_eval_start_probes_below_bar",
+                        "start_score": start_score,
+                        "start_probe_pass_rate": round(start_pr, 4),
+                        "target_probe_pass_rate": round(probe_bar, 4),
+                        "failed_probes": failed_names,
+                        "evaluations": self.evaluations,
+                        "scored_now": "start",
+                        "minutes_left": self._minutes_left(),
+                        "warning": probe_warning,
+                        "message": f"拒绝 0-eval keep_start：{probe_warning}",
+                    }
         record = {
             "reason": cleaned[:4000],
             "at": time.time(),
@@ -4606,6 +4794,7 @@ class EpisodeTools:
             "reason": record["reason"],
             "scored_now": "start",
             "minutes_left": self._minutes_left(),
+            **({"warning": probe_warning} if probe_warning else {}),
         }
 
     def note(self, kind: str, text: str, sources: list[str] | None = None) -> dict[str, Any]:
@@ -4627,13 +4816,14 @@ class EpisodeTools:
                 "message": "已转给专家；不会立即回答，请继续工作。"}
 
 
-__all__ = ["BEST_LOCAL_SELECTION", "DEFAULT_LOCAL_SELECTION", "HEADROOM_MARGIN_SCALE",
-           "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
+__all__ = ["BEST_LOCAL_SELECTION", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
+           "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
            "MIN_REPLACE_MARGIN", "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_STRONG_WF_SCORE",
            "NEGATIVE_START_PRE_SOFT_FLOOR", "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
            "PRE_ASYMMETRY_MIN_GAP", "PRE_ASYMMETRY_SOFT_FLOOR", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
-           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
+           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",
+           "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
            "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",

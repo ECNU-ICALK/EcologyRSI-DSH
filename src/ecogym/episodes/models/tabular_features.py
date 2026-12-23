@@ -547,30 +547,18 @@ def _extract_history_matrix_and_cols(
             req = [str(c) for c in history_columns if str(c) != "segment_id"]
             keep = [c for c in req if c in allowed_set]
             if keep:
-                arr = np.asarray(
-                    history[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
-                    dtype=np.float64,
-                )
-                return arr, keep, seg_from_hist
+                return _df_to_float64(history[[col_map[c] for c in keep]]), keep, seg_from_hist
             if (
                 numeric_cols
                 and len(req) == len(numeric_cols)
                 and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
             ):
-                arr = np.asarray(
-                    history[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
-                    dtype=np.float64,
-                )
-                return arr, req, seg_from_hist
+                return _df_to_float64(history[[col_map[c] for c in numeric_cols]]), req, seg_from_hist
         cols = [c for c in raw_cols if c in allowed_set]
         if not cols:
             n_rows = len(history) if hasattr(history, "__len__") else 0
             return np.zeros((n_rows, 0), dtype=np.float64), [], seg_from_hist
-        arr = np.asarray(
-            history[[col_map[c] for c in cols]].to_numpy(dtype=np.float64, copy=False),
-            dtype=np.float64,
-        )
-        return arr, cols, seg_from_hist
+        return _df_to_float64(history[[col_map[c] for c in cols]]), cols, seg_from_hist
 
     if isinstance(history, Mapping):
         seg_from_hist = extract_segment_id(history)
@@ -600,6 +588,15 @@ def _extract_history_matrix_and_cols(
         if si < arr.shape[1]:
             seg_from_hist = _coerce_segment_id(arr[:, si], expected_len=arr.shape[0])
     return arr, cols, seg_from_hist
+
+
+def _df_to_float64(obj: Any) -> np.ndarray:
+    """Convert a DataFrame/Series slice to float64, mapping nullable pandas NA values to NaN."""
+
+    try:
+        return np.asarray(obj.to_numpy(dtype=np.float64, na_value=np.nan, copy=False), dtype=np.float64)
+    except TypeError:
+        return np.asarray(obj.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
 
 
 def _infer_spec_columns(spec: Mapping[str, Any] | None, n_cols: int) -> list[str]:
@@ -634,27 +631,18 @@ def _extract_future_matrix_and_cols(
             req = [str(c) for c in future_columns if str(c) != "segment_id"]
             keep = [c for c in req if c in numeric_set]
             if keep:
-                arr = np.asarray(
-                    future[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
-                    dtype=np.float64,
-                )
+                arr = _df_to_float64(future[[col_map[c] for c in keep]])
                 return (arr if arr.size > 0 else None), (keep if arr.size > 0 else [])
             if (
                 numeric_cols
                 and len(req) == len(numeric_cols)
                 and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
             ):
-                arr = np.asarray(
-                    future[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
-                    dtype=np.float64,
-                )
+                arr = _df_to_float64(future[[col_map[c] for c in numeric_cols]])
                 return (arr if arr.size > 0 else None), (req if arr.size > 0 else [])
         if not numeric_cols:
             return None, []
-        arr = np.asarray(
-            future[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
-            dtype=np.float64,
-        )
+        arr = _df_to_float64(future[[col_map[c] for c in numeric_cols]])
         return (arr if arr.size > 0 else None), (numeric_cols if arr.size > 0 else [])
     if isinstance(future, Mapping):
         key_map = {str(k): k for k in future if str(k) != "segment_id"}
@@ -837,10 +825,14 @@ def channel_lag_features(
     use_seasonal_anchor: bool = False,
     include_seasonal_slots: bool = False,
     segment_id: np.ndarray | Sequence[int] | None = None,
+    origin_gap: int = 0,
 ) -> tuple[np.ndarray, float, float] | None:
     """Build affine-invariant causal lag features strictly up to ``idx``.
 
     Returns ``(feat_1d, anchor, scale)`` or ``None`` if ``series[idx]`` is non-finite.
+    When trailing NaNs place the latest finite sample ``origin_gap > 0`` steps before the
+    true origin, seasonal anchor lookup and elapsed-horizon features are aligned to the
+    true origin ``idx + origin_gap`` without phase drift.
     """
 
     arr = np.asarray(series, dtype=np.float64).reshape(-1)
@@ -849,6 +841,8 @@ def channel_lag_features(
     last = float(arr[idx])
     if not math.isfinite(last):
         return None
+    gap = max(0, int(origin_gap))
+    eff_h = int(horizon) + gap
     s_steps = int(season_steps) if int(season_steps) > 1 else 0
     eff_max_h = max(1, int(max_horizon), int(horizon))
     lags = dynamic_lag_offsets(s_steps, eff_max_h)
@@ -890,12 +884,12 @@ def channel_lag_features(
         (last - p_l3) / scale,
         (p_l0 - p_l1) / scale,
         float(run_len) / float(run_cap),
-        math.log1p(float(horizon)),
-        float(horizon) / h_scale,
+        math.log1p(float(eff_h)),
+        float(eff_h) / h_scale,
     ]
     anchor = last
     if s_steps > 1:
-        s_anc = _val(s_steps - horizon) if 0 < horizon <= s_steps else last
+        s_anc = _val(s_steps - eff_h) if 0 < eff_h <= s_steps else last
         s_prev = _val(s_steps)
         if use_seasonal_anchor:
             anchor = s_anc
@@ -1787,11 +1781,16 @@ def _build_serve_exog_and_future_buckets(
         pairings = dict((spec or {}).get("future_pairings") or {}) if isinstance(spec, Mapping) else {}
         hist_col_idx = {c: i for i, c in enumerate(hist_cols)}
         for fci, fcol in enumerate(fut_cols):
-            bucket = canonical_role_bucket(fut_roles.get(fcol, ""))
+            raw_role = fut_roles.get(fcol, "")
+            bucket = canonical_role_bucket(raw_role)
             if bucket not in fut_buckets:
                 bucket = role_buckets[-1]
-            if control_blind and bucket == "action":
-                continue
+            if control_blind:
+                # Fail closed: mask declared action columns AND any undeclared future column whose role is unknown.
+                if bucket == "action":
+                    continue
+                if not raw_role and canonical_role_bucket(fcol) not in ("environment", "calendar", "forecast"):
+                    continue
             past_name = pairings.get(fcol, fcol)
             past_ci_opt = hist_col_idx.get(past_name)
 
@@ -1813,19 +1812,23 @@ def _build_serve_exog_and_future_buckets(
                 fut_buckets[bucket].append((fci, fcol, p_stat[0], p_stat[1], p_stat[2]))
                 continue
 
-            # 3. Unseen-domain fallback: stats from provided future window
-            if fut_2d is not None and fut_2d.ndim == 2 and fci < fut_2d.shape[1]:
-                sl = fut_2d[:, fci]
-                fin = sl[np.isfinite(sl)]
-                if fin.size > 0:
-                    mv = float(np.median(fin))
-                    sv = float(np.std(fin))
-                    if math.isfinite(sv) and sv > 1e-8:
-                        fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv, sv))
-                        continue
+            # 3. Unseen-domain causal fallback: NEVER leak horizon-H stats into h=1 and NEVER zero
+            #    out constant counterfactual step actions when past action was constant.
+            if p_stat is not None:
+                med_p = float(p_stat[1]) if math.isfinite(float(p_stat[1])) else 0.0
+                sv_p = max(abs(med_p), 1.0)
+                fut_buckets[bucket].append((fci, fcol, p_stat[0], med_p, sv_p))
+                continue
             if is_v2 or bucket == "action":
-                med_p = p_stat[1] if p_stat is not None else 0.0
-                fut_buckets[bucket].append((fci, fcol, past_ci_opt, med_p, 0.0))
+                if bucket == "action":
+                    fut_buckets[bucket].append((fci, fcol, past_ci_opt, 0.0, 1.0))
+                    continue
+                if fut_2d is not None and fut_2d.ndim == 2 and fut_2d.shape[0] > 0 and fci < fut_2d.shape[1]:
+                    v0 = float(fut_2d[0, fci])
+                    if math.isfinite(v0):
+                        fut_buckets[bucket].append((fci, fcol, past_ci_opt, v0, max(abs(v0), 1.0)))
+                        continue
+                fut_buckets[bucket].append((fci, fcol, past_ci_opt, 0.0, 1.0))
 
     return ex_buckets, fut_buckets
 
@@ -1839,6 +1842,7 @@ def featurize_tabular_inference(
     history_columns: Sequence[str] | None = None,
     future_columns: Sequence[str] | None = None,
     segment_id: np.ndarray | Sequence[int] | None = None,
+    origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
     horizons: Sequence[int] | None = None,
     targets: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]:
@@ -1876,9 +1880,21 @@ def featurize_tabular_inference(
     if not eff_horizons:
         eff_horizons = [1]
 
+    v_lens = (
+        np.asarray(origin_valid_lengths, dtype=np.int64).reshape(-1)
+        if origin_valid_lengths is not None
+        else None
+    )
     if hist_arr.ndim == 3:
         n_origins = int(hist_arr.shape[0])
-        hist_list = [hist_arr[oi] for oi in range(n_origins)]
+        hist_list: list[np.ndarray] = []
+        for oi in range(n_origins):
+            h_oi = hist_arr[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < h_oi.shape[0]:
+                    h_oi = h_oi[-k_len:]
+            hist_list.append(h_oi)
     else:
         n_origins = 1
         hist_list = [hist_arr]
@@ -1886,12 +1902,18 @@ def featurize_tabular_inference(
     eff_seg_raw = segment_id if segment_id is not None else hist_seg
     seg_list: list[np.ndarray | None] = []
     for oi in range(n_origins):
+        n_r = hist_list[oi].shape[0]
         if eff_seg_raw is None:
             seg_list.append(None)
         elif isinstance(eff_seg_raw, np.ndarray) and eff_seg_raw.ndim == 2 and oi < eff_seg_raw.shape[0]:
-            seg_list.append(_coerce_segment_id(eff_seg_raw[oi], expected_len=hist_list[oi].shape[0]))
+            s_oi = eff_seg_raw[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < s_oi.shape[0]:
+                    s_oi = s_oi[-k_len:]
+            seg_list.append(_coerce_segment_id(s_oi, expected_len=n_r))
         else:
-            seg_list.append(_coerce_segment_id(eff_seg_raw, expected_len=hist_list[oi].shape[0]))
+            seg_list.append(_coerce_segment_id(eff_seg_raw, expected_len=n_r))
 
     fut_list: list[np.ndarray | None] = []
     for oi in range(n_origins):
@@ -1975,7 +1997,9 @@ def featurize_tabular_inference(
         ex_tail: np.ndarray | None = None
         if use_role_exog:
             if n_rows > 0:
-                _, seg_ex = segment_ids_or_runs(np.zeros(n_rows, dtype=np.float64), seg_raw)
+                any_fin = np.any(np.isfinite(hist_2d), axis=1) if hist_2d.shape[1] > 0 else np.ones(n_rows, dtype=bool)
+                ex_marker = np.where(any_fin, 0.0, np.nan)
+                _, seg_ex = segment_ids_or_runs(ex_marker, seg_raw)
                 ex_tail = _role_exog_vector(
                     hist_2d, n_rows - 1, ex_buckets, role_buckets=role_buckets, segment_id=seg_ex
                 )
@@ -2048,6 +2072,7 @@ def featurize_tabular_inference(
                 is_cz = False
             t_scale = float(target_scales.get(t_name, global_target_scale))
             s_floor = 0.20 * t_scale if t_scale > 0.0 else 0.0
+            origin_gap = max(0, (n_rows - 1) - latest_idx) if latest_idx >= 0 else 0
 
             for hi, h in enumerate(eff_horizons):
                 use_s_anchor = task_s > 1 and h in task_sh_set
@@ -2062,6 +2087,7 @@ def featurize_tabular_inference(
                         use_seasonal_anchor=use_s_anchor,
                         include_seasonal_slots=has_seasonal,
                         segment_id=seg_ids_t,
+                        origin_gap=origin_gap,
                     )
                     if latest_idx >= 0
                     else None

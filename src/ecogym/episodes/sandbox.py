@@ -577,16 +577,16 @@ def _is_under_tmp(path: Path) -> bool:
     return any(resolved == root or root in resolved.parents for root in tmp_roots)
 
 
-@lru_cache(maxsize=4)
-def _bwrap_usable(bwrap: str) -> bool:
-    """Verify ``bwrap`` can create namespaces (restricted containers like Google Colab block them)."""
-
+def _probe_bwrap_cmd(bwrap: str, *, unshare_net: bool) -> bool:
     probe_bin = shutil.which("true")
     probe_cmd = [probe_bin] if probe_bin else [sys.executable, "-c", "pass"]
+    cmd = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc"]
+    if unshare_net:
+        cmd.append("--unshare-net")
+    cmd += ["--ro-bind", "/", "/", "--", *probe_cmd]
     try:
         done = subprocess.run(
-            [bwrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
-             "--unshare-net", "--ro-bind", "/", "/", "--", *probe_cmd],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -597,8 +597,43 @@ def _bwrap_usable(bwrap: str) -> bool:
         return False
 
 
+@lru_cache(maxsize=4)
+def _bwrap_capabilities(bwrap: str) -> tuple[bool, bool]:
+    """Probe ``bwrap`` namespace support: returns ``(usable, unshare_net_supported)``.
+
+    First tries full confinement including ``--unshare-net``. When ``CLONE_NEWNET`` is blocked
+    (e.g. restricted containers lacking ``CAP_SYS_ADMIN``), falls back to probing mount/PID/IPC
+    confinement without ``--unshare-net`` so programs retain filesystem and PID isolation instead
+    of failing outright.
+    """
+
+    if _probe_bwrap_cmd(bwrap, unshare_net=True):
+        return True, True
+    if _probe_bwrap_cmd(bwrap, unshare_net=False):
+        return True, False
+    return False, False
+
+
+@lru_cache(maxsize=4)
+def _bwrap_usable(bwrap: str) -> bool:
+    """Verify ``bwrap`` can create namespaces (restricted containers like Google Colab block them)."""
+
+    return _bwrap_capabilities(bwrap)[0]
+
+
+_orig_bwrap_usable_cache_clear = _bwrap_usable.cache_clear
+
+
+def _clear_bwrap_caches() -> None:
+    _bwrap_capabilities.cache_clear()
+    _orig_bwrap_usable_cache_clear()
+
+
+_bwrap_usable.cache_clear = _clear_bwrap_caches  # type: ignore[method-assign]
+
+
 class BubblewrapBackend:
-    """Linux ``bwrap`` namespace confinement (mount/PID/IPC isolation; unshared network for programs)."""
+    """Linux ``bwrap`` namespace confinement (mount/PID/IPC isolation; unshared network when permitted)."""
 
     name = "bubblewrap"
 
@@ -607,6 +642,13 @@ class BubblewrapBackend:
             return False
         bwrap = shutil.which("bwrap")
         return bwrap is not None and _bwrap_usable(bwrap)
+
+    @staticmethod
+    def _supports_unshare_net() -> bool:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            return True
+        return _bwrap_capabilities(bwrap)[1]
 
     @staticmethod
     def _base_args(
@@ -743,7 +785,12 @@ class BubblewrapBackend:
         if not self.available():
             raise SandboxUnavailable("bubblewrap (bwrap) is not available on this Linux host")
         links = tuple(dict.fromkeys([*getattr(runtime, "links", ()), *self._argv_links(argv)]))
-        cmd = [*self._base_args(list(runtime.python_roots), [program_dir], unshare_net=True, links=links), "--", *argv]
+        use_unshare_net = self._supports_unshare_net()
+        cmd = [
+            *self._base_args(list(runtime.python_roots), [program_dir], unshare_net=use_unshare_net, links=links),
+            "--",
+            *argv,
+        ]
         profile_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
         return cmd
 
@@ -790,7 +837,8 @@ class BubblewrapBackend:
         if acq_dir is not None:
             extra_links = (*extra_links, *symlinks(acq_dir))
         links = tuple(dict.fromkeys([*getattr(runtime, "links", ()), *extra_links, *self._argv_links(argv)]))
-        base = self._base_args(reads, [work_dir], unshare_net=True, links=links)
+        use_unshare_net = self._supports_unshare_net()
+        base = self._base_args(reads, [work_dir], unshare_net=use_unshare_net, links=links)
         gpu_ok = bool(allow_gpu and nvidia_devices_accessible())
         if gpu_ok:
             for node in _nvidia_device_nodes():

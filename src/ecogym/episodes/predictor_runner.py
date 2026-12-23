@@ -171,9 +171,15 @@ class History:
         self.size = len(times)
         self.last_time = times[-1] if times else None
         self.last_values = None
+        self.last_segment_id = (
+            int(self.segment_ids[self.size - 1])
+            if (self.segment_ids is not None and self.size > 0)
+            else None
+        )
         self._fit_size = self.size
         self._fit_last_time = self.last_time
         self._fit_has_segment_ids = self.segment_ids is not None
+        self._fit_last_segment_id = self.last_segment_id
 
     def _ensure_capacity(self, needed):
         if needed <= self.values.shape[0]:
@@ -198,7 +204,9 @@ class History:
         self.values[self.size] = row
         self.times[self.size] = _to_ns(when)
         if self.segment_ids is not None:
-            self.segment_ids[self.size] = _coerce_seg_id(segment_id)
+            seg_coerced = _coerce_seg_id(segment_id)
+            self.segment_ids[self.size] = seg_coerced
+            self.last_segment_id = int(seg_coerced)
         self.size += 1
         self.last_time = when
         self.last_values = row
@@ -228,6 +236,7 @@ class History:
                     self.segment_ids[self.size + n_seg : end] = -1
             else:
                 self.segment_ids[self.size : end] = -1
+            self.last_segment_id = int(self.segment_ids[end - 1])
         self.size = end
         self.last_time = times_list[-1]
         self.last_values = block[-1].tolist()
@@ -238,6 +247,9 @@ class History:
         self.last_values = None
         if not self._fit_has_segment_ids:
             self.segment_ids = None
+            self.last_segment_id = None
+        else:
+            self.last_segment_id = self._fit_last_segment_id
 
     def frame(self):
         # Contiguous datetime64[ns] avoids O(N) Python Timestamp conversion on every streaming step.
@@ -367,6 +379,11 @@ def _forecast_items(raw):
     return []
 
 
+def _set_current_segment_id(predictor, segment_id):
+    with contextlib.suppress(AttributeError, TypeError):
+        predictor.current_segment_id = segment_id
+
+
 def _run_forecast(
     predictor,
     history,
@@ -377,10 +394,13 @@ def _run_forecast(
     future_frame=None,
     step_time=None,
     step_row=None,
+    step_segment_id=None,
     started=None,
 ):
     started = time.monotonic() if started is None else started
     try:
+        cur_seg = step_segment_id if step_segment_id is not None else history.last_segment_id
+        _set_current_segment_id(predictor, cur_seg)
         if use_step and (step_row is not None or history.last_values is not None):
             row_map = (
                 step_row
@@ -452,7 +472,9 @@ def main():
                     else _future_dispatch_mode(predictor.forecast, 1)
                 )
                 fit_started = time.monotonic()
+                _set_current_segment_id(predictor, history.last_segment_id)
                 _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future)
+                _set_current_segment_id(predictor, history.last_segment_id)
                 fit_seconds = round(time.monotonic() - fit_started, 3)
                 snapshot_seconds = 0.0
                 if message.get("keep_fit_snapshot"):
@@ -507,7 +529,9 @@ def main():
                         predictor = copy.deepcopy(fitted_snapshot)
                 else:
                     predictor = module.Predictor(spec)
+                    _set_current_segment_id(predictor, history.last_segment_id)
                     _invoke_with_future(predictor.fit, fit_mode, (history.frame(),), fit_future_cache)
+                _set_current_segment_id(predictor, history.last_segment_id)
                 send({"op": "reset_ok", "seconds": round(time.monotonic() - started, 4)})
             except Exception as error:
                 send(failure(error))
@@ -525,6 +549,11 @@ def main():
             saved_py_rng = random.getstate()
             saved_np_rng = np.random.get_state()
             try:
+                probe_seg = (
+                    _coerce_seg_id(message.get("segment_id"))
+                    if message.get("segment_id") is not None
+                    else history.last_segment_id
+                )
                 if has_step:
                     row_vals = [np.nan if item is None else float(item) for item in message["values"]]
                     row_map = dict(zip(history.columns, row_vals, strict=True))
@@ -537,6 +566,7 @@ def main():
                         future_frame=fut_frame,
                         step_time=message["time"],
                         step_row=row_map,
+                        step_segment_id=probe_seg,
                         started=started,
                     )
                 else:
@@ -544,6 +574,7 @@ def main():
                     saved_time = history.last_time
                     saved_vals = history.last_values
                     saved_had_seg = history.segment_ids is not None
+                    saved_last_seg = history.last_segment_id
                     history.append(message["time"], message["values"], segment_id=message.get("segment_id"))
                     try:
                         _run_forecast(
@@ -553,12 +584,14 @@ def main():
                             use_step=False,
                             forecast_mode=forecast_mode,
                             future_frame=fut_frame,
+                            step_segment_id=probe_seg,
                             started=started,
                         )
                     finally:
                         history.size = saved_size
                         history.last_time = saved_time
                         history.last_values = saved_vals
+                        history.last_segment_id = saved_last_seg
                         if not saved_had_seg:
                             history.segment_ids = None
             finally:
