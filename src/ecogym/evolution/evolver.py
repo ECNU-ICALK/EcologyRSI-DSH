@@ -15858,8 +15858,18 @@ class EvolverTools:
                                     stage_last_zero: Mapping[str, np.ndarray],
                                 ) -> Evaluation:
                                     base_bl = convex_blend_evaluation(inc_ev, art_ev, weight_val)
-                                    inc_p = np.asarray(inc_ev.predicted, dtype=np.float64)
-                                    art_p = np.asarray(art_ev.predicted, dtype=np.float64)
+                                    inc_raw = (
+                                        inc_ev.raw_predicted
+                                        if getattr(inc_ev, "raw_predicted", None) is not None
+                                        else inc_ev.predicted
+                                    )
+                                    art_raw = (
+                                        art_ev.raw_predicted
+                                        if getattr(art_ev, "raw_predicted", None) is not None
+                                        else art_ev.predicted
+                                    )
+                                    inc_p = np.asarray(inc_raw, dtype=np.float64)
+                                    art_p = np.asarray(art_raw, dtype=np.float64)
                                     out_p = np.empty_like(inc_p, dtype=np.float64)
                                     for ci, cell in enumerate(base_bl.stage.cells):
                                         t_name = str(cell.target)

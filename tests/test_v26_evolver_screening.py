@@ -1464,6 +1464,59 @@ class TestV26Pillar4ModeBAlignment(unittest.TestCase):
             self.assertEqual(res.get("blend_probe_pass_rate"), 0.0, res)
             self.assertFalse(res.get("blend_probe_safe"), res)
 
+            # Out-of-bounds dead constant pair: inc = -5.0 (< lo=0), art = 10.0, w = 0.5.
+            # _blend_eval_symmetric MUST read raw_predicted (unclipped -5.0) matching run_predictor_scenarios!
+            inc_oob = _make_harness(
+                root / "inc_oob",
+                name="dead_inc_oob",
+                predictor_code=(
+                    "class Predictor:\n"
+                    "    def __init__(self, spec): self.spec = spec\n"
+                    "    def fit(self, history, future=None): return None\n"
+                    "    def forecast(self, history, future=None):\n"
+                    "        return {'y_main': [-5.0 for _ in self.spec['horizons']]}\n"
+                ),
+            )
+            art_oob = root / "art_oob_tpl"
+            art_oob.mkdir()
+            (art_oob / "predictor.py").write_text(
+                "class Predictor:\n"
+                "    def __init__(self, spec): self.spec = spec\n"
+                "    def fit(self, history, future=None): return None\n"
+                "    def forecast(self, history, future=None):\n"
+                "        return {'y_main': [10.0 for _ in self.spec['horizons']]}\n",
+                encoding="utf-8",
+            )
+            tools_oob = _make_tools(
+                root / "evo_oob",
+                benches=[bench],
+                incumbent=inc_oob,
+                suite_gates=SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02),
+                names=("a",),
+            )
+            tools_oob.runtime = rt
+            with patch.object(
+                tools_oob,
+                "_compute_causal_blend",
+                return_value={
+                    "blend_w": 0.5,
+                    "blend_pre_gain": 0.05,
+                    "blend_uq_gain": 0.05,
+                    "blend_uq_score": 0.10,
+                    "blend_wf_gain": 0.05,
+                    "err_corr": 0.0,
+                },
+            ):
+                res_oob = tools_oob._evaluate_probe_template(
+                    art_oob,
+                    label="dead_art_oob",
+                    scope="full",
+                    run_probes=True,
+                    evaluate_blend_gates=True,
+                )
+            self.assertEqual(res_oob.get("blend_probe_pass_rate"), 0.0, res_oob)
+            self.assertFalse(res_oob.get("blend_probe_safe"), res_oob)
+
     def test_15_honest_device_status_tabfm_seg_isolation_and_neural_tabular_guidance(self) -> None:
         bench = _make_action_bench(task_id="hon@1", dataset="g_hon", days=35, with_probes=False)
         with tempfile.TemporaryDirectory() as tmp:
