@@ -4634,7 +4634,11 @@ class EpisodeTools:
                 pool = min_compliant
 
         overall_best = self._pick_by_score(pool)
-        target_floor = max(PROBE_COMPLIANCE_PREFERENCE_FLOOR, float(self.min_probe_pass_rate or 0.0))
+        target_floor = max(
+            PROBE_COMPLIANCE_PREFERENCE_FLOOR,
+            float(self.min_probe_pass_rate or 0.0),
+            float(self.target_probe_bar or 0.0),
+        )
 
         def _is_calibrated(item: Mapping[str, Any]) -> bool:
             pr, has_err, passed_flag = self._item_probe_compliance(item)

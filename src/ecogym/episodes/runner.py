@@ -595,21 +595,21 @@ def _is_substantive_workspace_edit(start_dir: Path | None, ws_dir: Path) -> bool
 
     start_files = _rel_files(start_dir)
     ws_files = _rel_files(ws_dir)
-    if set(start_files.keys()) != set(ws_files.keys()):
-        added_or_removed = set(start_files.keys()) ^ set(ws_files.keys())
-        for rel in added_or_removed:
-            target_p = ws_files.get(rel) or start_files.get(rel)
-            if target_p is not None:
-                try:
-                    raw_txt = target_p.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                if len("".join(raw_txt.split())) >= _SUBSTANTIVE_EDIT_MIN_CHARS:
-                    return True
-        return False
-
     total_norm_delta = 0
-    for rel, ws_path in ws_files.items():
+    for rel in sorted(set(start_files.keys()) ^ set(ws_files.keys())):
+        target_p = ws_files.get(rel) or start_files.get(rel)
+        if target_p is not None:
+            try:
+                raw_txt = target_p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            norm_txt = _strip_python_comments_and_ws(raw_txt) if rel.endswith(".py") else "".join(raw_txt.split())
+            total_norm_delta += len(norm_txt)
+            if total_norm_delta >= _SUBSTANTIVE_EDIT_MIN_CHARS:
+                return True
+
+    for rel in sorted(set(start_files.keys()) & set(ws_files.keys())):
+        ws_path = ws_files[rel]
         st_path = start_files[rel]
         try:
             ws_bytes = ws_path.read_bytes()

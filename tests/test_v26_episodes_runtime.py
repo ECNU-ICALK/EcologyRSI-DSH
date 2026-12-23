@@ -1506,5 +1506,131 @@ class TestV26SegmentIdScalingProbeRetryGovernorSandbox(unittest.TestCase):
         sandbox_mod._bwrap_usable.cache_clear()
 
 
+class TestV26AuditEdgeCaseRegressions(unittest.TestCase):
+    def test_substantive_edit_not_masked_by_added_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start_dir, ws_dir = root / "start", root / "ws"
+            start_dir.mkdir()
+            ws_dir.mkdir()
+            base_code = "class Predictor:\n    def fit(self, h):\n        pass\n"
+            (start_dir / "predictor.py").write_text(base_code, encoding="utf-8")
+            (ws_dir / "predictor.py").write_text(
+                base_code
+                + "    def forecast(self, h):\n"
+                + "        mean_val = float(h['y'].tail(24).mean())\n"
+                + "        return {'y': [mean_val, mean_val]}\n",
+                encoding="utf-8",
+            )
+            # Adding an empty __init__.py alongside a substantive predictor.py rewrite must still return True!
+            (ws_dir / "ecotk").mkdir()
+            (ws_dir / "ecotk" / "__init__.py").write_text("", encoding="utf-8")
+            self.assertTrue(_is_substantive_workspace_edit(start_dir, ws_dir))
+
+    def test_export_visible_sanitizes_nan_inf_in_raw_start_probes(self) -> None:
+        bench = synthetic_bench(frame=synthetic_frame(days=30))
+        start_report = {
+            "status": "ok",
+            "score": 0.22,
+            "interval": [0.18, 0.26],
+            "coverage": 1.0,
+            "fit_seconds": 0.1,
+            "seconds": 0.2,
+            "cells": [],
+        }
+        raw_probes = {
+            "status": "failed",
+            "summary": {"pass_rate": 0.5, "passed": 1, "evaluated": 2},
+            "probes": [
+                {
+                    "name": "p_nan_probe",
+                    "relation": "u -> y",
+                    "passed": False,
+                    "expected_sign": 1,
+                    "observed_sign": 0,
+                    "mean_delta": float("nan"),
+                    "median_delta": float("inf"),
+                    "compliance_rate": float("nan"),
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            export_visible(bench, data_dir, start_report=start_report, start_probes=raw_probes)
+            loaded = json.loads((data_dir / "start_eval.json").read_text(encoding="utf-8"))
+            self.assertIsNone(loaded["probes"]["probes"][0]["mean_delta"])
+            self.assertIsNone(loaded["probes"]["probes"][0]["median_delta"])
+            self.assertIsNone(loaded["probes"]["probes"][0]["compliance_rate"])
+
+    def test_select_best_passing_honors_target_probe_bar(self) -> None:
+        bench = synthetic_bench(frame=synthetic_frame(days=30))
+        c1 = {
+            "n": 1, "digest": "c1", "program": "/c1", "accepted": True,
+            "local": {"score": 0.750, "status": "ok"},
+            "local_selection": {
+                "passed": True, "candidate_score": 0.750, "walk_forward_score": 0.750, "probe_pass_rate": 0.80,
+            },
+        }
+        c2 = {
+            "n": 2, "digest": "c2", "program": "/c2", "accepted": True,
+            "local": {"score": 0.749, "status": "ok"},
+            "local_selection": {
+                "passed": True, "candidate_score": 0.749, "walk_forward_score": 0.749, "probe_pass_rate": 1.00,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            t_bar = EpisodeTools(
+                bench=bench, root=Path(tmp), runtime=None, limits=Limits(), deadline=clock.now() + 600,
+                usage=dict, event=lambda *_: None, start=None,
+                selection_policy=WALK_FORWARD_SELECTION, require_probes=True,
+                min_probe_pass_rate=0.70, target_probe_bar=0.85,
+            )
+            picked_bar = t_bar._select_best_passing([c1, c2])
+            assert picked_bar is not None
+            self.assertEqual(picked_bar["digest"], "c2")
+
+            # Without target_probe_bar, legacy max(0.70, min_probe_pass_rate) still picks higher-scoring c1 (0.80>=0.70)
+            t_legacy = EpisodeTools(
+                bench=bench, root=Path(tmp), runtime=None, limits=Limits(), deadline=clock.now() + 600,
+                usage=dict, event=lambda *_: None, start=None,
+                selection_policy=WALK_FORWARD_SELECTION, require_probes=True,
+                min_probe_pass_rate=0.70,
+            )
+            picked_legacy = t_legacy._select_best_passing([c1, c2])
+            assert picked_legacy is not None
+            self.assertEqual(picked_legacy["digest"], "c1")
+
+    def test_gateway_wait_seconds_clamps_closed_failure_intervals_to_until(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = Gateway(key=None, token="tok", log_path=Path(tmp) / "gw_clamp.jsonl", deadline=100.0)
+            try:
+                gw.record({"status": 502, "seconds": 10.0, "error": "err"}, started=0.0, ended=10.0)
+                gw.record(
+                    {"status": 200, "seconds": 10.0, "reply": {"message": {"content": "ok"}}},
+                    started=15.0,
+                    ended=25.0,
+                )
+                # Closed failure interval [0, 15] must clamp to until=12.0 (NOT 15.0!) and until=8.0
+                self.assertAlmostEqual(gw.stalled_seconds(until=12.0), 12.0, places=3)
+                self.assertAlmostEqual(gw.stalled_seconds(until=8.0), 8.0, places=3)
+                self.assertAlmostEqual(gw.stalled_seconds(until=30.0), 15.0, places=3)
+            finally:
+                gw.close()
+
+            gw2 = Gateway(key=None, token="tok", log_path=Path(tmp) / "gw_clamp2.jsonl", deadline=100.0)
+            try:
+                gw2.record(
+                    {"status": 200, "seconds": 5.0, "reply": {"message": {"content": "ok"}}},
+                    started=0.0,
+                    ended=5.0,
+                )
+                gw2.record({"status": 502, "seconds": 5.0, "error": "late err"}, started=15.0, ended=20.0)
+                # Failure starting after until=12.0 must contribute 0.0s
+                self.assertAlmostEqual(gw2.stalled_seconds(until=12.0), 0.0, places=3)
+                self.assertAlmostEqual(gw2.stalled_seconds(until=25.0), 10.0, places=3)
+            finally:
+                gw2.close()
+
+
 if __name__ == "__main__":
     unittest.main()

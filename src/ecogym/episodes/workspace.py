@@ -181,6 +181,29 @@ def _extract_failed_probe_items(probes: Mapping[str, Any] | None) -> list[dict[s
     return []
 
 
+def _json_sanitize(value: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None so ``allow_nan=False`` never fails."""
+
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, Mapping):
+        return {str(k): _json_sanitize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_sanitize(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_sanitize(value.tolist())
+    return value
+
+
 def _resolve_profile_probe_bar(
     target_probe_bar: float | None = None,
     min_probe_pass_rate: float | None = None,
@@ -504,7 +527,7 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
             "fit_seconds": finite_float(start_report.get("fit_seconds"), 3),
             "seconds": finite_float(start_report.get("seconds"), 3),
             "cells": cells_map,
-            **({"probes": dict(eff_start_probes)} if isinstance(eff_start_probes, Mapping) else {}),
+            **({"probes": _json_sanitize(eff_start_probes)} if isinstance(eff_start_probes, Mapping) else {}),
         }
         (data_dir / "start_eval.json").write_text(
             json.dumps(start_eval, ensure_ascii=False, indent=2, allow_nan=False),

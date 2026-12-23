@@ -2206,9 +2206,18 @@ class Gateway:
                 ordered_ev = sorted(events, key=lambda item: (item[1], item[0], 1 if item[2] else 0))
                 failing_since: float | None = None
                 for began, finished, ok in ordered_ev:
+                    if until is not None and began >= end:
+                        if ok and failing_since is not None:
+                            stop_at = min(max(began, failing_since), end)
+                            if stop_at > failing_since:
+                                intervals.append((failing_since, stop_at))
+                            failing_since = None
+                        continue
                     if ok:
                         if failing_since is not None:
                             stop_at = max(began, failing_since)
+                            if until is not None:
+                                stop_at = min(stop_at, end)
                             if stop_at > failing_since:
                                 intervals.append((failing_since, stop_at))
                             failing_since = None
@@ -2229,10 +2238,18 @@ class Gateway:
             else:
                 failing_since_legacy: float | None = None
                 for began, ok in ordered:
+                    if until is not None and began >= end:
+                        if ok and failing_since_legacy is not None:
+                            stop_at = min(began, end)
+                            if stop_at > failing_since_legacy:
+                                intervals.append((failing_since_legacy, stop_at))
+                            failing_since_legacy = None
+                        continue
                     if ok:
                         if failing_since_legacy is not None:
-                            if began > failing_since_legacy:
-                                intervals.append((failing_since_legacy, began))
+                            stop_at = min(began, end) if until is not None else began
+                            if stop_at > failing_since_legacy:
+                                intervals.append((failing_since_legacy, stop_at))
                             failing_since_legacy = None
                     elif failing_since_legacy is None:
                         failing_since_legacy = began
