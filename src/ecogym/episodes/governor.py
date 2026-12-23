@@ -8,8 +8,10 @@ subprocesses across the whole process so low-load settings actually hold.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -92,14 +94,37 @@ class ComputeGovernor:
             return self._capacity
 
     @contextmanager
-    def slot(self, cancel: threading.Event | None = None) -> Iterator[None]:
+    def slot(
+        self,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+    ) -> Iterator[None]:
+        deadline: float | None = None
+        timeout_val = 0.0
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ValueError(f"timeout must be a non-negative finite number of seconds, got {timeout!r}")
+            timeout_val = float(timeout)
+            if not math.isfinite(timeout_val) or timeout_val < 0.0:
+                raise ValueError(f"timeout must be a non-negative finite number of seconds, got {timeout!r}")
+            deadline = time.monotonic() + timeout_val
         tid = threading.get_ident()
         token = [True]
         with self._cond:
             while self._in_use >= self._capacity:
                 if cancel is not None and cancel.is_set():
                     raise SlotCancelled("cancelled while waiting for a judge slot")
-                self._cond.wait(timeout=0.2)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            f"timed out after {timeout_val:.2f}s waiting for a compute slot "
+                            f"(in_use={self._in_use}, capacity={self._capacity})"
+                        )
+                    wait_s = min(0.2, remaining)
+                else:
+                    wait_s = 0.2
+                self._cond.wait(timeout=wait_s)
             if cancel is not None and cancel.is_set():
                 raise SlotCancelled("cancelled while acquiring a judge slot")
             self._in_use += 1
@@ -124,7 +149,11 @@ class ComputeGovernor:
                     self._cond.notify()
 
     @contextmanager
-    def yield_slot(self, cancel: threading.Event | None = None) -> Iterator[None]:
+    def yield_slot(
+        self,
+        cancel: threading.Event | None = None,
+        timeout: float | None = None,
+    ) -> Iterator[None]:
         """Temporarily release a slot held by the current thread and re-acquire it on exit.
 
         Used by a judge waiting on an external GPU/model broker call so sleeping predictor
@@ -132,6 +161,13 @@ class ComputeGovernor:
         not currently hold a slot (e.g. direct test invocations).
         """
 
+        timeout_val: float | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise ValueError(f"timeout must be a non-negative finite number of seconds, got {timeout!r}")
+            timeout_val = float(timeout)
+            if not math.isfinite(timeout_val) or timeout_val < 0.0:
+                raise ValueError(f"timeout must be a non-negative finite number of seconds, got {timeout!r}")
         tid = threading.get_ident()
         token: list[bool] | None = None
         with self._cond:
@@ -155,6 +191,7 @@ class ComputeGovernor:
             body_exc = True
             raise
         finally:
+            reacquire_deadline = (time.monotonic() + timeout_val) if timeout_val is not None else None
             with self._cond:
                 if cancel is not None and cancel.is_set():
                     if not body_exc:
@@ -167,7 +204,20 @@ class ComputeGovernor:
                             if not body_exc:
                                 raise SlotCancelled("cancelled while reacquiring a judge slot")
                             break
-                        self._cond.wait(timeout=0.2)
+                        if reacquire_deadline is not None:
+                            remaining = reacquire_deadline - time.monotonic()
+                            if remaining <= 0.0:
+                                reacquire = False
+                                if not body_exc:
+                                    raise TimeoutError(
+                                        f"timed out after {timeout_val:.2f}s reacquiring a compute slot "
+                                        f"(in_use={self._in_use}, capacity={self._capacity})"
+                                    )
+                                break
+                            wait_s = min(0.2, remaining)
+                        else:
+                            wait_s = 0.2
+                        self._cond.wait(timeout=wait_s)
                     if reacquire and cancel is not None and cancel.is_set():
                         reacquire = False
                         if not body_exc:

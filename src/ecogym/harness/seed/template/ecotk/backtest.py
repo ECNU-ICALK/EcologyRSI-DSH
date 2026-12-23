@@ -16,6 +16,7 @@ like the judge counts it (coverage q: objective = q * skill - (1 - q)).
     print(backtest.rolling(Predictor, spec, history, count=3))
 """
 
+import contextlib
 import inspect
 import json
 import math
@@ -81,8 +82,15 @@ def _finite_number(value) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
+def _same_segment(seg_arr: np.ndarray | None, pos_a: int, pos_b: int) -> bool:
+    if seg_arr is None:
+        return True
+    sa = int(seg_arr[pos_a])
+    return sa >= 0 and int(seg_arr[pos_b]) == sa
+
+
 def _baseline(values, position, spec, target, horizon, *, ts=None, ts_to_pos=None, step=None, start=None,
-              history_scope="partition"):
+              history_scope="partition", segment_id: np.ndarray | None = None):
     now = values[position]
     season = spec.get("season_steps", 1)
     baselines = spec.get("baselines") or {}
@@ -92,11 +100,11 @@ def _baseline(values, position, spec, target, horizon, *, ts=None, ts_to_pos=Non
             back_ts = ts - step * offset
             if history_scope != "partition" or start is None or back_ts >= start:
                 back = ts_to_pos.get(back_ts)
-                if back is not None and np.isfinite(values[back]):
+                if back is not None and _same_segment(segment_id, position, back) and np.isfinite(values[back]):
                     return values[back]
         else:
             back = position - offset
-            if back >= 0 and np.isfinite(values[back]):
+            if back >= 0 and _same_segment(segment_id, position, back) and np.isfinite(values[back]):
                 return values[back]
     return now
 
@@ -200,7 +208,41 @@ def _forecast_items(raw) -> list:
     return []
 
 
-def _prepare_history(history: pd.DataFrame) -> pd.DataFrame:
+def load_segment_id(path=None) -> np.ndarray | None:
+    """Load optional ``segment_id.npy`` (1D int64 segment ids aligned to ``history.csv``)."""
+
+    candidates = [Path(path)] if path is not None else [Path("data/segment_id.npy"), Path("../data/segment_id.npy")]
+    for candidate in candidates:
+        if candidate.is_file():
+            arr = np.asarray(np.load(candidate, allow_pickle=False), dtype=np.int64)
+            if arr.ndim == 1:
+                return arr
+    return None
+
+
+def _resolve_segment_id(history: pd.DataFrame, segment_id=None) -> np.ndarray | None:
+    arr: np.ndarray | None = None
+    if isinstance(segment_id, (str, Path)):
+        arr = load_segment_id(segment_id)
+    elif segment_id is not None:
+        raw = np.asarray(segment_id, dtype=np.int64)
+        if raw.ndim == 1:
+            arr = raw.copy()
+    elif isinstance(getattr(history, "attrs", None), dict) and history.attrs.get("segment_id") is not None:
+        raw = np.asarray(history.attrs["segment_id"], dtype=np.int64)
+        if raw.ndim == 1:
+            arr = raw.copy()
+    else:
+        arr = load_segment_id(None)
+    if arr is None or arr.shape[0] != len(history):
+        return None
+    return arr
+
+
+def _prepare_history(
+    history: pd.DataFrame,
+    segment_id: np.ndarray | None = None,
+) -> tuple[pd.DataFrame, np.ndarray | None]:
     if history.index.isna().any():
         na_count = int(history.index.isna().sum())
         raise ValueError(
@@ -212,8 +254,11 @@ def _prepare_history(history: pd.DataFrame) -> pd.DataFrame:
             f"history index contains {dup_count} duplicate timestamp(s); deduplicate before backtesting"
         )
     if not history.index.is_monotonic_increasing:
-        history = history.sort_index()
-    return history
+        order = np.argsort(history.index.to_numpy(), kind="mergesort")
+        history = history.iloc[order]
+        if segment_id is not None:
+            segment_id = segment_id[order]
+    return history, segment_id
 
 
 def _future_dispatch_mode(fn, base_positional: int) -> str:
@@ -293,6 +338,7 @@ def _align_future_tensor(
     step,
     use_ts_lookup: bool,
     ts_to_pos: dict | None,
+    segment_id: np.ndarray | None = None,
 ) -> tuple[list[str], int, np.ndarray | None]:
     if isinstance(future, (str, Path)):
         future = load_future(future)
@@ -345,7 +391,7 @@ def _align_future_tensor(
                 tgt_pos = ts_to_pos.get(ts + step * h)
             else:
                 tgt_pos = pos + h if pos + h < n else None
-            if tgt_pos is None:
+            if tgt_pos is None or not _same_segment(segment_id, pos, tgt_pos):
                 continue
             for c_idx, col in enumerate(spec_fcols):
                 arr = col_arrays.get(col)
@@ -364,16 +410,21 @@ def run(
     future=None,
     stale_future: bool = False,
     stale_roles: tuple[str, ...] = ("action",),
+    segment_id=None,
 ) -> dict:
     """Score one causal window [start, end) of ``history`` using the streaming protocol.
 
     When ``spec`` declares ``known_future_columns`` (or ``future`` is supplied as a path/dict from
     ``data/future_known.npz``), known-future arrays are strictly masked at ``fit_cutoff`` (during ``fit``)
-    and at ``end`` (during streaming). Set ``stale_future=True`` to replace ``stale_roles`` future columns
-    with yesterday's causal schedule ``x(t + h - season_steps)`` during streaming.
+    and at ``end`` (during streaming). When ``segment_id`` is supplied, attached on
+    ``history.attrs["segment_id"]``, or present in ``data/segment_id.npy``, segment boundaries are strictly
+    enforced (eliminating cross-segment feature, baseline, future, and label leakage). Set ``stale_future=True``
+    to replace ``stale_roles`` future columns with yesterday's causal schedule ``x(t + h - season_steps)``
+    during streaming.
     """
 
-    history = _prepare_history(history)
+    seg_arr = _resolve_segment_id(history, segment_id)
+    history, seg_arr = _prepare_history(history, seg_arr)
     start = _align_timestamp(start, history.index)
     end = _align_timestamp(end, history.index)
     if pd.isna(start) or pd.isna(end):
@@ -383,7 +434,10 @@ def run(
     use_ts_lookup = pd.notna(step) and step > pd.Timedelta(0)
     fit_cutoff = start - step * embargo_steps if embargo_steps and use_ts_lookup else start
     fit_mask = history.index < fit_cutoff
-    fit_part = history[fit_mask]
+    fit_indices = np.flatnonzero(fit_mask)
+    fit_part = history[fit_mask].copy()
+    if seg_arr is not None:
+        fit_part.attrs["segment_id"] = seg_arr[fit_indices].copy()
     embargo_mask = (
         (history.index >= fit_cutoff) & (history.index < start) if (embargo_steps and use_ts_lookup) else None
     )
@@ -393,10 +447,11 @@ def run(
     )
     window = np.flatnonzero((history.index >= start) & (history.index < end))
     ts_to_pos = {ts: idx for idx, ts in enumerate(history.index)} if use_ts_lookup else None
-    fcols, max_h, future_aligned = _align_future_tensor(spec, history, future, step, use_ts_lookup, ts_to_pos)
+    fcols, max_h, future_aligned = _align_future_tensor(
+        spec, history, future, step, use_ts_lookup, ts_to_pos, segment_id=seg_arr
+    )
     fit_future_dict: dict[str, np.ndarray] | None = None
     if future_aligned is not None and fcols:
-        fit_indices = np.flatnonzero(fit_mask)
         fit_tensor = future_aligned[fit_indices].copy()
         fit_end_pos = int(fit_indices[-1]) + 1 if fit_indices.size else 0
         if use_ts_lookup:
@@ -410,11 +465,25 @@ def run(
                 over = (fit_indices + h) >= fit_end_pos
                 if np.any(over):
                     fit_tensor[over, h - 1, :] = np.nan
+        if seg_arr is not None and fit_indices.size:
+            for fi_idx, pos in enumerate(fit_indices):
+                pos_int = int(pos)
+                ts_f = history.index[pos_int]
+                for h in range(1, max_h + 1):
+                    if use_ts_lookup and ts_to_pos is not None:
+                        tgt_pos = ts_to_pos.get(ts_f + step * h)
+                    else:
+                        tgt_pos = pos_int + h if pos_int + h < len(history) else None
+                    if tgt_pos is not None and not _same_segment(seg_arr, pos_int, tgt_pos):
+                        fit_tensor[fi_idx, h - 1, :] = np.nan
         fit_future_dict = {col: fit_tensor[:, :, idx].copy() for idx, col in enumerate(fcols)}
 
     predictor = predictor_class(spec)
     fit_mode = _future_dispatch_mode(predictor.fit, 1)
-    _invoke_with_future(predictor.fit, fit_mode, (fit_part.copy(),), fit_future_dict)
+    if seg_arr is not None and fit_indices.size:
+        with contextlib.suppress(AttributeError, TypeError):
+            predictor.current_segment_id = int(seg_arr[int(fit_indices[-1])])
+    _invoke_with_future(predictor.fit, fit_mode, (fit_part,), fit_future_dict)
     horizons, targets = spec["horizons"], spec["targets"]
     bounds = spec.get("bounds") or {}
     target_weights = spec.get("target_weights") or {}
@@ -454,6 +523,15 @@ def run(
                 if (use_ts_lookup and ts + step * h >= end) or (not use_ts_lookup and position + h > last):
                     step_vals[h - 1, :] = np.nan
                     continue
+                if seg_arr is not None:
+                    tgt_pos = (
+                        ts_to_pos.get(ts + step * h)
+                        if (use_ts_lookup and ts_to_pos is not None)
+                        else (position + h if position + h <= last else None)
+                    )
+                    if tgt_pos is not None and not _same_segment(seg_arr, int(position), int(tgt_pos)):
+                        step_vals[h - 1, :] = np.nan
+                        continue
                 if stale_col_arrays:
                     for c_idx, col in enumerate(fcols):
                         col_arr = stale_col_arrays.get(col)
@@ -469,21 +547,37 @@ def run(
                                 step_vals[h - 1, c_idx] = np.nan
                             else:
                                 prev_pos = ts_to_pos.get(prev_ts)
-                                step_vals[h - 1, c_idx] = col_arr[prev_pos] if prev_pos is not None else np.nan
+                                step_vals[h - 1, c_idx] = (
+                                    col_arr[prev_pos]
+                                    if (prev_pos is not None and _same_segment(seg_arr, int(position), prev_pos))
+                                    else np.nan
+                                )
                         else:
                             min_p = first if history_scope == "partition" else 0
                             prev_pos = position - lag
-                            step_vals[h - 1, c_idx] = col_arr[prev_pos] if prev_pos >= min_p else np.nan
+                            step_vals[h - 1, c_idx] = (
+                                col_arr[prev_pos]
+                                if (prev_pos >= min_p and _same_segment(seg_arr, int(position), prev_pos))
+                                else np.nan
+                            )
             fut_index = pd.DatetimeIndex([ts + step_for_idx * h for h in range(1, max_h + 1)], name="time")
             fut_df = pd.DataFrame(step_vals, index=fut_index, columns=fcols)
+        if seg_arr is not None:
+            with contextlib.suppress(AttributeError, TypeError):
+                predictor.current_segment_id = int(seg_arr[int(position)])
         if has_step:
             forecast = _invoke_with_future(
                 predictor.forecast_step, forecast_mode, (ts, stream_history.iloc[position].to_dict()), fut_df
             )
         else:
+            prefix = stream_history.iloc[: position + 1].copy()
+            if seg_arr is not None:
+                prefix.attrs["segment_id"] = seg_arr[: position + 1].copy()
             forecast = _invoke_with_future(
-                predictor.forecast, forecast_mode, (stream_history.iloc[: position + 1].copy(),), fut_df
+                predictor.forecast, forecast_mode, (prefix,), fut_df
             )
+        if seg_arr is not None and int(seg_arr[int(position)]) < 0:
+            continue
         if use_ts_lookup and ts_to_pos is not None:
             hist_positions = []
             hist_ok = True
@@ -493,7 +587,7 @@ def run(
                     hist_ok = False
                     break
                 prev_pos = ts_to_pos.get(prev_ts)
-                if prev_pos is None:
+                if prev_pos is None or not _same_segment(seg_arr, int(position), prev_pos):
                     hist_ok = False
                     break
                 hist_positions.append(prev_pos)
@@ -509,7 +603,7 @@ def run(
                     labels_ok = False
                     break
                 fut_pos = ts_to_pos.get(fut_ts)
-                if fut_pos is None:
+                if fut_pos is None or not _same_segment(seg_arr, int(position), fut_pos):
                     labels_ok = False
                     break
                 label_positions[h] = fut_pos
@@ -521,6 +615,17 @@ def run(
             min_pos = first if history_scope == "partition" else 0
             if position + max(horizons) > last or position - history_steps + 1 < min_pos:
                 continue
+            if seg_arr is not None:
+                if any(
+                    not _same_segment(seg_arr, int(position), int(position) - k)
+                    for k in range(history_steps)
+                ):
+                    continue
+                if any(
+                    not _same_segment(seg_arr, int(position), int(position) + int(h))
+                    for h in horizons
+                ):
+                    continue
             if not all(np.all(np.isfinite(columns[t][position - history_steps + 1 : position + 1])) for t in targets):
                 continue
             if not all(np.isfinite(columns[t][position + h]) for t in targets for h in horizons):
@@ -541,7 +646,7 @@ def run(
                         _baseline(
                             columns[t], position, spec, t, h,
                             ts=ts, ts_to_pos=ts_to_pos, step=step if use_ts_lookup else None,
-                            start=start, history_scope=history_scope,
+                            start=start, history_scope=history_scope, segment_id=seg_arr,
                         )
                         - truth
                     )
@@ -620,7 +725,7 @@ def windows(
         return []
     if days is not None and float(days) <= 0:
         return []
-    history = _prepare_history(history)
+    history, _ = _prepare_history(history)
     step_val = step if step is not None else (spec.get("step") if isinstance(spec, dict) else None)
     one = _parse_step(step_val, history.index)
     if pd.isna(one) or one <= pd.Timedelta(0):
@@ -669,6 +774,7 @@ def rolling(
     future=None,
     stale_future: bool = False,
     stale_roles: tuple[str, ...] = ("action",),
+    segment_id=None,
 ) -> dict:
     spans = windows(history, count, days, spec.get("step"), before=before, fit_only=fit_only, spec=spec)
     results = [
@@ -681,6 +787,7 @@ def rolling(
             future=future,
             stale_future=stale_future,
             stale_roles=stale_roles,
+            segment_id=segment_id,
         )
         for start, end in spans
     ]

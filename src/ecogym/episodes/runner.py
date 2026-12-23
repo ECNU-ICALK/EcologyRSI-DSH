@@ -38,6 +38,7 @@ episode's id (``episode``).
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import math
 import os
@@ -60,7 +61,15 @@ from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
 from ..task.spec import task_spec
 from . import expert
-from .agent import AgentSpec, Cancelled, Session, make_gateway, run_agent
+from .agent import (
+    SESSION_TELEMETRY_KEYS,
+    AgentSpec,
+    Cancelled,
+    Session,
+    make_gateway,
+    run_agent,
+    session_telemetry_dict,
+)
 from .gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
 from .judge import (
     Limits,
@@ -549,6 +558,101 @@ def _provider_starved(
     return None
 
 
+_SUBSTANTIVE_EDIT_MIN_CHARS = 16
+
+
+def _strip_python_comments_and_ws(source: str) -> str:
+    """Normalize a Python file by removing comments and whitespace for trivial-edit detection."""
+
+    lines: list[str] = []
+    for raw_line in source.splitlines():
+        code, _, _comment = raw_line.partition("#")
+        stripped = "".join(code.split())
+        if stripped:
+            lines.append(stripped)
+    return "".join(lines)
+
+
+def _is_substantive_workspace_edit(start_dir: Path | None, ws_dir: Path) -> bool:
+    """Return True only when ``ws_dir`` differs substantively from ``start_dir`` (ignoring 1-byte/whitespace/
+    comment-only touches so a 1-byte edit cannot defeat slow-stream ``infra_failed`` classification)."""
+
+    if start_dir is None or not start_dir.is_dir():
+        return True
+    if not ws_dir.is_dir():
+        return False
+
+    def _rel_files(root_dir: Path) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        for path in root_dir.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(root_dir).as_posix()
+            if any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root_dir).parts):
+                continue
+            out[rel] = path
+        return out
+
+    start_files = _rel_files(start_dir)
+    ws_files = _rel_files(ws_dir)
+    if set(start_files.keys()) != set(ws_files.keys()):
+        added_or_removed = set(start_files.keys()) ^ set(ws_files.keys())
+        for rel in added_or_removed:
+            target_p = ws_files.get(rel) or start_files.get(rel)
+            if target_p is not None:
+                try:
+                    raw_txt = target_p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if len("".join(raw_txt.split())) >= _SUBSTANTIVE_EDIT_MIN_CHARS:
+                    return True
+        return False
+
+    total_norm_delta = 0
+    for rel, ws_path in ws_files.items():
+        st_path = start_files[rel]
+        try:
+            ws_bytes = ws_path.read_bytes()
+            st_bytes = st_path.read_bytes()
+        except OSError:
+            continue
+        if ws_bytes == st_bytes:
+            continue
+        if rel.endswith(".py"):
+            ws_txt = ws_bytes.decode("utf-8", errors="replace")
+            st_txt = st_bytes.decode("utf-8", errors="replace")
+            try:
+                if ast.dump(ast.parse(ws_txt), include_attributes=False) == ast.dump(
+                    ast.parse(st_txt), include_attributes=False
+                ):
+                    continue
+            except SyntaxError:
+                pass
+            ws_norm = _strip_python_comments_and_ws(ws_txt)
+            st_norm = _strip_python_comments_and_ws(st_txt)
+            if ws_norm == st_norm:
+                continue
+            # Count symmetric non-whitespace change characters (prefix/suffix trimmed)
+            lo = 0
+            max_lo = min(len(ws_norm), len(st_norm))
+            while lo < max_lo and ws_norm[lo] == st_norm[lo]:
+                lo += 1
+            hi_ws, hi_st = len(ws_norm), len(st_norm)
+            while hi_ws > lo and hi_st > lo and ws_norm[hi_ws - 1] == st_norm[hi_st - 1]:
+                hi_ws -= 1
+                hi_st -= 1
+            total_norm_delta += max(hi_ws - lo, hi_st - lo)
+        else:
+            ws_norm = "".join(ws_bytes.decode("utf-8", errors="replace").split())
+            st_norm = "".join(st_bytes.decode("utf-8", errors="replace").split())
+            if ws_norm == st_norm:
+                continue
+            total_norm_delta += max(abs(len(ws_norm) - len(st_norm)), 1 if ws_norm != st_norm else 0)
+        if total_norm_delta >= _SUBSTANTIVE_EDIT_MIN_CHARS:
+            return True
+    return False
+
+
 def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                deadline_fn: Callable[[], float | None] | None = None,
                provider_stalled_fn: Callable[[], bool] | None = None,
@@ -880,6 +984,7 @@ class EpisodeConfig:
     local_selection: str = DEFAULT_LOCAL_SELECTION
     require_probes: bool = False
     min_probe_pass_rate: float | None = None
+    target_probe_bar: float | None = None
     model_tools_enabled: bool = False
     model_acquire_enabled: bool = True
     model_pretrained_enabled: bool = False
@@ -935,13 +1040,13 @@ class Events:
 def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
                    allow_ratchet: bool = False) -> dict[str, Any] | None:
     """The submission selected by the local policy, else an auto-ratcheted passing local eval (when
-    ``allow_ratchet`` is set), else the starting program; with no starting program, a snapshot of the current
-    submission/ directory."""
+    ``allow_ratchet`` is set and the agent did not explicitly call ``keep_start()``), else the starting
+    program; with no starting program, a snapshot of the current submission/ directory."""
 
     final = tools.final()
     if final is not None:
         return final
-    if allow_ratchet:
+    if allow_ratchet and not getattr(tools, "kept_start", None):
         ratchet = tools.best_passing_eval()
         if ratchet is not None:
             return ratchet
@@ -1097,6 +1202,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         visible = export_visible(
             bench, root / "work" / "data", expert=expert.render(advice) if advice else "",
             start_report=start["report"] if start else None,
+            start_probes=start.get("probes") if isinstance(start, Mapping) else None,
+            target_probe_bar=config.target_probe_bar,
+            min_probe_pass_rate=config.min_probe_pass_rate,
             **model_extra,
         )
         deadline = clock.now() + base_budget  # the clock starts after starting program & visible data export finish
@@ -1121,6 +1229,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              grace_seconds=timeouts.wrap_up_grace,
                              require_probes=config.require_probes,
                              min_probe_pass_rate=config.min_probe_pass_rate,
+                             target_probe_bar=config.target_probe_bar,
                              max_ref_local=max_ref_local,
                              **model_extra)
         gateway.budget_hint_callback = _make_budget_hint_callback(
@@ -1171,11 +1280,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 with contextlib.suppress(Exception):
                     ep_model_ctx.release_http_session()
             tools.close()
-            # Select (including the Auto-Ratchet safety net for any ended session with no accepted submission:
-            # 5 finished sessions in 0.4-0.5 passed locally by +0.03 to +0.24 from the naive template and were
-            # otherwise scored as 0.000) and, for an automatic fallback, snapshot before the archive is written.
+            # Defer auto-ratchet until ``session.status`` / ``termination_reason`` is known so we never
+            # override explicit ``keep_start()`` or clean finishes; snapshot no-start fallback and pending
+            # workspace before the archive is written.
             try:
-                final = _final_program(tools, root, programs, allow_ratchet=True)
+                final = _final_program(tools, root, programs, allow_ratchet=False)
                 if tools.final() is None:
                     ws_dir = programs / "timeout-workspace" / "program"
                     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -1185,7 +1294,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                         ws_digest = ""
                     if ws_digest:
                         start_dig = (tools.start or {}).get("digest") if isinstance(tools.start, dict) else None
-                        if start_dig is None or ws_digest != start_dig:
+                        start_prog_raw = (tools.start or {}).get("program") if isinstance(tools.start, dict) else None
+                        start_prog_dir = Path(start_prog_raw) if start_prog_raw else None
+                        if start_dig is None or (
+                            ws_digest != start_dig and _is_substantive_workspace_edit(start_prog_dir, ws_dir)
+                        ):
                             workspace_submission_edited = True
                     if ws_digest and not tools.has_evaluated_digest(ws_digest):
                         pending_workspace = (ws_digest, ws_dir)
@@ -1266,9 +1379,19 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
                 }
+                infra_term = (
+                    "infra_starved"
+                    if stalled_note is not None
+                    else (session.termination_reason or "infra_starved")
+                )
                 # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
                 finished = {
-                    **session.to_dict(), **gw_telem, "status": status, "local_evaluations": tools.evaluations,
+                    **session.to_dict(),
+                    **session_telemetry_dict(session),
+                    **gw_telem,
+                    "status": status,
+                    "termination_reason": infra_term,
+                    "local_evaluations": tools.evaluations,
                     "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                     "score": None, "local_check": LOCAL_STAGE,
                     "rescue_triggered": tools.rescue_triggered, "hook_fired": tools.hook_fired,
@@ -1282,11 +1405,23 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 events("episode_finished", finished)
                 finished_logged = True
                 return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
-            if (
-                (status == "timeout" or session.exit_code not in (0, None))
+            # Invoke auto-ratchet ONLY on actual wall_timeout (never on crashed, tool_loop_aborted,
+            # token_budget_exhausted, or clean finish / explicit keep_start()).
+            term_reason = str(getattr(session, "termination_reason", "") or "").strip().lower()
+            is_wall_timeout = (
+                status == "timeout"
+                and not bool(getattr(session, "tool_loop_aborted", False))
+                and not bool(getattr(session, "token_budget_refused", False))
+                and term_reason in ("", "wall_timeout")
+            )
+            allow_auto_ratchet = bool(
+                is_wall_timeout
                 and tools.final() is None
-                and pending_workspace is not None
-            ):
+                and getattr(tools, "kept_start", None) is None
+            )
+            if allow_auto_ratchet:
+                final = _final_program(tools, root, programs, allow_ratchet=True)
+            if allow_auto_ratchet and pending_workspace is not None:
                 ws_digest, ws_dir = pending_workspace
                 try:
                     ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
@@ -1361,7 +1496,11 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             stats_payload["model_tool_device_used"] = ep_dev_used
             stats_payload["model_tool_devices_used"] = ep_devs_used
             finished = {
-                **session.to_dict(), **gw_telem, "status": session.status, "local_evaluations": tools.evaluations,
+                **session.to_dict(),
+                **session_telemetry_dict(session),
+                **gw_telem,
+                "status": session.status,
+                "local_evaluations": tools.evaluations,
                 "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
                 "score": scored["score"], "local_check": LOCAL_STAGE,
                 "kept_start": bool(tools.kept_start is not None and scored.get("start")),
@@ -1378,17 +1517,25 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             if logged and not finished_logged:
                 status = "interrupted" if isinstance(error, (Cancelled, KeyboardInterrupt)) else "error"
                 err_telem = _gateway_telemetry(session, gateway)
-                record = {"status": status, "error": f"{type(error).__name__}: {error}"[:2000],
-                          "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
-                          "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
-                          "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
-                          **err_telem,
-                          "provider_starved": False,
-                          "stats": {"provider_starved": False, **err_telem},
-                          "trajectory": {"dir": str(trajectory)}}
                 err_session = getattr(error, "session", None)  # ``Cancelled`` and ``AgentCrashed`` carry the record
                 if not isinstance(err_session, Session):
                     err_session = session
+                base_telem = session_telemetry_dict(err_session) if isinstance(err_session, Session) else {
+                    "tool_loop_aborted": bool(getattr(gateway, "tool_loop_aborted", False)),
+                    "tool_loop_reason": str(getattr(gateway, "tool_loop_reason", "") or ""),
+                }
+                record = {
+                    **base_telem,
+                    "status": status,
+                    "error": f"{type(error).__name__}: {error}"[:2000],
+                    "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
+                    "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
+                    "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
+                    **err_telem,
+                    "provider_starved": False,
+                    "stats": {"provider_starved": False, **err_telem},
+                    "trajectory": {"dir": str(trajectory)},
+                }
                 if isinstance(err_session, Session):
                     record.update({"exit_code": err_session.exit_code, "trajectory": err_session.trajectory})
                 events("episode_finished", record)
@@ -1404,7 +1551,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
 
 
 __all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
-           "PREDICTIONS", "PROMPT", "SLOW_STARVE_BUDGET_SHARE", "SLOW_STARVE_LOW_PROGRESS_MIN_CALLS",
-           "SLOW_STARVE_LOW_PROGRESS_SECONDS", "SLOW_STARVE_MIN_CALLS", "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
+           "PREDICTIONS", "PROMPT", "SESSION_TELEMETRY_KEYS", "SLOW_STARVE_BUDGET_SHARE",
+           "SLOW_STARVE_LOW_PROGRESS_MIN_CALLS", "SLOW_STARVE_LOW_PROGRESS_SECONDS", "SLOW_STARVE_MIN_CALLS",
+           "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",
            "EpisodeConfig", "Events", "_gateway_telemetry", "_is_slow_stream_provider_starved", "_provider_starved",
            "run_episode"]

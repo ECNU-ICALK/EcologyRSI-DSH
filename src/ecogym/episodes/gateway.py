@@ -86,6 +86,7 @@ MIN_STREAM_BYTES_PER_SEC = 16.0
 SLOW_CALL_THRESHOLD_SECONDS = 90.0  # answered non-search LLM HTTP call wait classified as slow
 SLOW_TTFB_THRESHOLD_SECONDS = 60.0  # first-byte wait classified as slow even if body finishes quickly
 SLOW_CALL_BASELINE_SECONDS = 60.0  # normal reasoning call baseline subtracted for excess slow-wait accounting
+SLOW_WAIT_COMPENSATION_WEIGHT = 0.75  # bounded share of answered excess slow-wait returned to deadline (within cap)
 STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
@@ -537,9 +538,11 @@ _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _WS_RUN_RE = re.compile(r"\s+")
 _SHELL_TOOL_NAMES = frozenset({"bash", "shell", "sh", "exec", "run_command", "run_shell"})
 _READ_ONLY_TOOL_NAMES = frozenset({"read", "read_file", "view_file", "cat", "list_dir", "ls", "glob", "grep"})
-_WRITE_OR_PROGRESS_TOOLS = frozenset({
+_EDIT_TOOLS = frozenset({
     "write", "edit", "write_file", "edit_file", "create_file", "patch", "apply_patch",
-    "submit", "evaluate_local", "note", "ask_expert",
+})
+_WRITE_OR_PROGRESS_TOOLS = _EDIT_TOOLS | frozenset({
+    "submit", "evaluate_local", "note", "ask_expert", "keep_start",
 })
 _TOOL_ERROR_PREFIX_RE = re.compile(
     r"^\s*(?:tool\s+result\s*\([^)]*\)\s*:?\s*)?"
@@ -742,6 +745,40 @@ def _extract_trailing_tool_outcomes(request: Any) -> list[tuple[str, str, bool, 
     return outcomes
 
 
+def _extract_trailing_tool_output_hash(request: Any) -> str | None:
+    """Return a normalized content hash of the trailing tool result(s) in ``request``, or None if absent."""
+
+    if not isinstance(request, dict):
+        return None
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    pieces: list[str] = []
+    idx = len(messages) - 1
+    while idx >= 0 and isinstance(messages[idx], dict):
+        msg = messages[idx]
+        role = msg.get("role")
+        if role == "tool":
+            pieces.append(_content_to_text(msg.get("content")))
+            idx -= 1
+            continue
+        if role == "user" and isinstance(msg.get("content"), list):
+            found_tr = False
+            for item in msg["content"]:
+                if isinstance(item, dict) and item.get("type") == "tool_result":
+                    found_tr = True
+                    pieces.append(_content_to_text(item.get("content")))
+            if found_tr:
+                idx -= 1
+                continue
+        break
+    if not pieces:
+        return None
+    pieces.reverse()
+    joined = _WS_RUN_RE.sub(" ", "\n".join(pieces)).strip()
+    return hashlib.sha256(joined.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 def _extract_request_tool_names(request: Any) -> list[str]:
     """Extract declared tool names from an OpenAI or Anthropic/Responses chat request payload."""
 
@@ -928,21 +965,36 @@ class _ToolLoopBreaker:
         repeat_threshold: int = 10,
         noop_threshold: int = 3,
         poll_wall_seconds: float = 180.0,
+        poll_turn_threshold: int = 8,
         error_repeat_threshold: int = 3,
+        edit_oscillation_cycles: int = 3,
     ) -> None:
         self.repeat_threshold = max(3, int(repeat_threshold))
         self.noop_threshold = max(2, int(noop_threshold))
         self.poll_wall_seconds = max(1.0, float(poll_wall_seconds))
+        self.poll_turn_threshold = max(3, int(poll_turn_threshold))
         self.error_repeat_threshold = max(2, int(error_repeat_threshold))
-        self._history: collections.deque[tuple[str, bool]] = collections.deque(
-            maxlen=max(self.repeat_threshold, 16)
+        self.edit_oscillation_cycles = max(2, int(edit_oscillation_cycles))
+        self._history: collections.deque[tuple[str, bool, bool]] = collections.deque(
+            maxlen=max(self.repeat_threshold, self.poll_turn_threshold, 16)
+        )
+        self._edit_history: collections.deque[str] = collections.deque(
+            maxlen=max(2 * self.edit_oscillation_cycles + 4, 16)
         )
         self._poll_streak_start: float | None = None
         self._poll_streak_count: int = 0
+        self._last_poll_output_hash: str | None = None
         self._error_streak_sig: tuple[str, str] | None = None
         self._error_streak_count: int = 0
         self._pending_hint: str | None = None
         self._hint_emitted_for_streak: bool = False
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._edit_history.clear()
+        self._reset_poll()
+        self._reset_error()
+        self._reset_noop_hint()
 
     @property
     def pending_hint(self) -> str | None:
@@ -1012,22 +1064,42 @@ class _ToolLoopBreaker:
         wd = cls._extract_workdir(raw_args)
         is_shell = short_name in _SHELL_TOOL_NAMES
         is_poll = is_shell and _is_polling_bash(stripped)
-        is_noop = is_poll or (is_shell and bool(_NOOP_BASH_RE.match(stripped)))
-        if not is_noop and (not is_shell or "\n" in stripped or len(stripped) > 160):
-            # Preserve exact normalized arguments for non-shell tools (e.g. paginated `read` with
-            # advancing offset/limit or distinct file paths) and multi-line / long shell scripts
-            # (e.g. Python EDA heredocs sharing identical import headers).
+        # Pure no-ops (echo/printf/true/pwd/date/whoami/id/: and bare ``sleep N`` with no inspection
+        # pipeline) stay decoupled from compound polling commands (``sleep N && tail/ps/ls/...``).
+        is_noop = is_shell and bool(_NOOP_BASH_RE.match(stripped))
+        if not is_noop and not is_poll:
+            # Preserve exact normalized arguments (including digits!) for all non-noop/non-poll calls
+            # so numbered scripts (exp1.py..exp10.py), paginated reads, and sed line ranges stay distinct.
             scoped = f"[wd={wd}] {stripped}" if (is_shell and wd) else stripped
             norm_full = _WS_RUN_RE.sub(" ", scoped)
             body_hash = hashlib.sha256(norm_full.encode("utf-8", "replace")).hexdigest()[:12]
             return f"{short_name}:{norm_full[:120]}#{body_hash}", False, False, is_progress
-        skeleton_src = f"[wd={wd}] {stripped}" if (is_shell and wd and not is_noop) else stripped
+        skeleton_src = f"[wd={wd}] {stripped}" if (is_shell and wd and not is_noop and not is_poll) else stripped
         skeleton = _WS_RUN_RE.sub(" ", _DIGIT_RUN_RE.sub("#", skeleton_src))[:160]
         return f"{short_name}:{skeleton}", is_noop, is_poll, is_progress
 
     def _reset_poll(self) -> None:
         self._poll_streak_start = None
         self._poll_streak_count = 0
+        self._last_poll_output_hash = None
+
+    def _detect_edit_oscillation(self) -> str | None:
+        span = 2 * self.edit_oscillation_cycles
+        if len(self._edit_history) < span:
+            return None
+        recent = list(self._edit_history)[-span:]
+        a, b = recent[0], recent[1]
+        if all(recent[idx] == (a if idx % 2 == 0 else b) for idx in range(span)):
+            if a == b:
+                return (
+                    f"degenerate repeated edit oscillation loop ({a[:80]!r} repeated "
+                    f"{span} consecutive edit turns)"
+                )
+            return (
+                f"degenerate edit oscillation tool-call loop (A<->B edit cycle repeated "
+                f"{self.edit_oscillation_cycles} consecutive times)"
+            )
+        return None
 
     def _reset_error(self) -> None:
         self._error_streak_sig = None
@@ -1074,6 +1146,7 @@ class _ToolLoopBreaker:
         calls = _extract_reply_tool_calls(reply)
         if not calls:
             self._history.clear()
+            self._edit_history.clear()
             self._reset_poll()
             self._reset_error()
             self._reset_noop_hint()
@@ -1087,50 +1160,91 @@ class _ToolLoopBreaker:
         if err_hit is not None:
             return err_hit
 
+        edit_sigs: list[str] = []
+        has_milestone = False
         sigs: list[str] = []
         all_noop = True
         all_poll = True
         any_progress = False
         for name, raw_args in calls:
+            short_name = name.lower().split("__")[-1].split(":")[-1]
+            if short_name in _EDIT_TOOLS:
+                edit_sigs.append(self._exact_action_sig(name, raw_args))
+            if "submit" in short_name or short_name == "keep_start":
+                has_milestone = True
             sig, is_noop, is_poll, is_progress = self._normalize_call(name, raw_args)
             sigs.append(sig)
             all_noop = all_noop and is_noop
             all_poll = all_poll and is_poll
             any_progress = any_progress or is_progress
+
+        if has_milestone:
+            self._edit_history.clear()
+        elif edit_sigs:
+            self._edit_history.append("|".join(edit_sigs))
+            osc_hit = self._detect_edit_oscillation()
+            if osc_hit is not None:
+                return osc_hit
+
         if any_progress:
             self._history.clear()
             self._reset_poll()
             self._reset_noop_hint()
             return None
 
-        # Rule 0b: cumulative consecutive polling bash wall-clock abort (>= poll_wall_seconds, default 180s).
+        # Rule 0b: cumulative consecutive polling bash wall-clock (>= poll_wall_seconds, default 180s)
+        # + independent poll_turn_threshold (default 8), resetting whenever trailing tool output changes!
+        elapsed_poll = 0.0
         if all_poll:
             ts = clock.now() if now is None else float(now)
-            if self._poll_streak_start is None:
+            out_hash = _extract_trailing_tool_output_hash(request)
+            output_changed = bool(
+                self._poll_streak_start is not None
+                and out_hash is not None
+                and self._last_poll_output_hash is not None
+                and out_hash != self._last_poll_output_hash
+            )
+            if self._poll_streak_start is None or output_changed:
+                if output_changed:
+                    self._history.clear()
+                    self._reset_noop_hint()
                 self._poll_streak_start = ts
                 self._poll_streak_count = 1
+                if out_hash is not None:
+                    self._last_poll_output_hash = out_hash
             else:
                 self._poll_streak_count += 1
+                if out_hash is not None:
+                    self._last_poll_output_hash = out_hash
                 elapsed_poll = ts - self._poll_streak_start
                 if elapsed_poll >= self.poll_wall_seconds:
                     return (
                         f"degenerate polling tool-call loop ({elapsed_poll:.0f}s >= "
                         f"{self.poll_wall_seconds:.0f}s across {self._poll_streak_count} consecutive polling turns)"
                     )
+                if self._poll_streak_count >= self.poll_turn_threshold:
+                    return (
+                        f"degenerate polling tool-call loop ({self._poll_streak_count} consecutive stagnant "
+                        f"polling turns >= {self.poll_turn_threshold})"
+                    )
         else:
             self._reset_poll()
 
         turn_sig = "|".join(sigs)
-        self._history.append((turn_sig, all_noop))
+        self._history.append((turn_sig, all_noop, all_poll))
 
-        # Rule 1: consecutive identical structural tool-call turns (stricter for pure no-op / polling shell commands).
+        # Rule 1: consecutive identical structural tool-call turns (stricter for pure no-ops; independent for polls).
         streak = 0
-        for sig, _noop in reversed(self._history):
+        for sig, _noop, _poll in reversed(self._history):
             if sig == turn_sig:
                 streak += 1
             else:
                 break
-        limit = self.noop_threshold if all_noop else self.repeat_threshold
+        limit = (
+            self.noop_threshold
+            if all_noop
+            else (self.poll_turn_threshold if all_poll else self.repeat_threshold)
+        )
         if streak >= limit:
             kind = (
                 "polling tool-call loop"
@@ -1139,16 +1253,16 @@ class _ToolLoopBreaker:
             )
             return f"degenerate {kind} ({turn_sig[:80]!r} repeated {streak} consecutive turns)"
 
-        # Rule 2: pure no-op / polling streak even if commands vary (e.g., echo/pwd/sleep cycling).
+        # Rule 2: pure no-op streak even if commands vary (e.g. echo/pwd/true/:; decoupled from compound polls).
         noop_streak = 0
-        for _sig, is_noop in reversed(self._history):
-            if is_noop:
+        for _sig, is_noop_turn, _is_poll_turn in reversed(self._history):
+            if is_noop_turn:
                 noop_streak += 1
             else:
                 break
         if noop_streak >= self.noop_threshold:
             kind = "polling tool-call loop" if all_poll else "no-op tool-call loop"
-            return f"degenerate {kind} ({noop_streak} consecutive no-op/polling shell turns)"
+            return f"degenerate {kind} ({noop_streak} consecutive no-op shell turns)"
 
         if all_noop:
             if (
@@ -1159,9 +1273,9 @@ class _ToolLoopBreaker:
                 self._hint_emitted_for_streak = True
                 if all_poll:
                     self._pending_hint = (
-                        "[ecogym notice] You issued 2 consecutive sleep/polling shell calls. "
-                        "Stop polling and run substantive work or invoke the intended MCP tool directly; "
-                        "a 3rd consecutive polling/no-op turn will abort the session."
+                        "[ecogym notice] You issued 2 consecutive bare sleep calls. "
+                        "Stop sleeping without substantive work or invoke the intended MCP tool directly; "
+                        "a 3rd consecutive bare sleep/no-op turn will abort the session."
                     )
                 else:
                     self._pending_hint = (
@@ -1169,13 +1283,25 @@ class _ToolLoopBreaker:
                         "Do not repeat no-op bash calls — invoke the intended MCP tool (mcp__ecogym__*) "
                         "or run substantive work directly; a 3rd consecutive no-op turn will abort the session."
                     )
+        elif all_poll:
+            near_poll_cap = (
+                self._poll_streak_count >= self.poll_turn_threshold - 1
+                or (self._poll_streak_count >= 3 and elapsed_poll >= 0.5 * self.poll_wall_seconds)
+            )
+            if near_poll_cap and not self._hint_emitted_for_streak:
+                self._hint_emitted_for_streak = True
+                self._pending_hint = (
+                    f"[ecogym notice] You issued {self._poll_streak_count} consecutive stagnant polling calls "
+                    f"({elapsed_poll:.0f}s without output change). Wait foreground or run substantive work "
+                    "directly; continued stagnant polling will abort the session."
+                )
         else:
             self._reset_noop_hint()
 
         # Rule 3: tight 2-command cycle without progress across >= max(repeat_threshold + 2, 12) turns.
         cycle_win = max(self.repeat_threshold + 2, 12)
         if len(self._history) >= cycle_win:
-            recent = [sig for sig, _ in list(self._history)[-cycle_win:]]
+            recent = [sig for sig, _n, _p in list(self._history)[-cycle_win:]]
             distinct = set(recent)
             if len(distinct) <= 2:
                 return f"degenerate cyclic tool-call loop ({len(distinct)} repeating signatures over {cycle_win} turns)"
@@ -1789,7 +1915,8 @@ class Gateway:
                  stream_call_timeout: float = STREAM_CALL_TIMEOUT,
                  stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
                  tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
-                 poll_loop_wall_seconds: float = 180.0, error_loop_threshold: int = 3,
+                 poll_loop_wall_seconds: float = 180.0, poll_loop_turn_threshold: int = 8,
+                 error_loop_threshold: int = 3,
                  search_mode: str | None = None,
                  free_search_backends: dict[str, Any] | None = None,
                  require_mcp_tools: bool | None = None,
@@ -1839,15 +1966,21 @@ class Gateway:
         self.budget_hints_emitted = 0
         self.slow_call_count = 0
         self.excess_slow_wait_seconds = 0.0
+        # Excess slow-stream wait accumulated ONLY on completed valid_reply calls AFTER subtracting
+        # queued_seconds — strictly isolated from aborted_by_close teardown waits and _queued_spans.
+        self._compensated_slow_wait_seconds = 0.0
+        self._compensated_slow_wait_events: list[tuple[float, float]] = []  # (completed_at, net_excess_seconds)
         self.llm_wait_seconds = 0.0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
             poll_wall_seconds=poll_loop_wall_seconds,
+            poll_turn_threshold=poll_loop_turn_threshold,
             error_repeat_threshold=error_loop_threshold,
         )
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
-        self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for chronological stall accounting
+        self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for legacy/diagnostic inspection
+        self._outcome_events: list[tuple[float, float, bool]] = []  # (awake start, awake end, answered)
         # bounded awake intervals [start, end] spent stalled (recoverable/compensable)
         self._stalled_spans: list[tuple[float, float]] = []
         # bounded awake intervals [start, end] cut off at session teardown/deadline (counted as lost, never compensated)
@@ -2012,6 +2145,8 @@ class Gateway:
                 "failed_calls": int(self.failed),
                 "refused_calls": int(self.refused),
                 "degenerate_aborts": int(self.degenerate_aborts),
+                "tool_loop_aborted": bool(self.tool_loop_aborted),
+                "tool_loop_reason": str(self.tool_loop_reason or ""),
                 "budget_hints_emitted": int(self.budget_hints_emitted),
                 "noop_hints_emitted": int(self.noop_hints_emitted),
                 "slow_call_count": int(self.slow_call_count),
@@ -2029,9 +2164,14 @@ class Gateway:
 
     @property
     def failing(self) -> bool:
-        """Whether the latest model calls failed (a run of failed calls has not ended)."""
+        """Whether the latest completed model call failed (completion-ordered so overlapping subagent failures
+        that finished before an answered main-agent call never trigger phantom failure extrapolation)."""
 
         with self._lock:
+            outcome_events = getattr(self, "_outcome_events", ())
+            if len(outcome_events) == len(self._outcomes) and outcome_events:
+                latest = max(outcome_events, key=lambda item: (item[1], item[0], 1 if item[2] else 0))
+                return not latest[2]
             return bool(self._outcomes) and not max(self._outcomes)[1]
 
     def _wait_seconds(
@@ -2048,7 +2188,10 @@ class Gateway:
         """Merged awake seconds across requested failing-streak, stalled-span, cutoff-span, and queue intervals."""
 
         with self._lock:
-            ordered = sorted(self._outcomes) if include_outcomes else []
+            outcome_events = getattr(self, "_outcome_events", ())
+            use_events = len(outcome_events) == len(self._outcomes) and bool(outcome_events)
+            events = list(outcome_events) if (include_outcomes and use_events) else []
+            ordered = sorted(self._outcomes) if (include_outcomes and not use_events) else []
             spans = list(self._stalled_spans) if include_stalled else []
             cutoff_spans = list(getattr(self, "_cutoff_stalled_spans", ())) if include_cutoff else []
             queued = list(self._queued_spans) if include_queued else []
@@ -2056,22 +2199,50 @@ class Gateway:
         end = clock.now() if until is None else until
         intervals: list[tuple[float, float]] = []
         if include_outcomes:
-            failing_since: float | None = None
-            for began, ok in ordered:
-                if ok:
-                    if failing_since is not None:
-                        if began > failing_since:
-                            intervals.append((failing_since, began))
-                        failing_since = None
-                elif failing_since is None:
-                    failing_since = began
-            if (
-                include_ongoing
-                and (not require_answered or answered > 0)
-                and failing_since is not None
-                and end > failing_since
-            ):
-                intervals.append((failing_since, end))
+            if events:
+                # Completion-ordered accounting: an overlapping subagent call that starts after a main call
+                # begins and fails before the main call answers only counts its bounded [began, finished] span
+                # and never opens a phantom ongoing failure streak past the answered call.
+                ordered_ev = sorted(events, key=lambda item: (item[1], item[0], 1 if item[2] else 0))
+                failing_since: float | None = None
+                for began, finished, ok in ordered_ev:
+                    if ok:
+                        if failing_since is not None:
+                            stop_at = max(began, failing_since)
+                            if stop_at > failing_since:
+                                intervals.append((failing_since, stop_at))
+                            failing_since = None
+                    else:
+                        if finished > began:
+                            clamped = min(finished, end) if until is not None else finished
+                            if clamped > began:
+                                intervals.append((began, clamped))
+                        if failing_since is None:
+                            failing_since = began
+                if (
+                    include_ongoing
+                    and (not require_answered or answered > 0)
+                    and failing_since is not None
+                    and end > failing_since
+                ):
+                    intervals.append((failing_since, end))
+            else:
+                failing_since_legacy: float | None = None
+                for began, ok in ordered:
+                    if ok:
+                        if failing_since_legacy is not None:
+                            if began > failing_since_legacy:
+                                intervals.append((failing_since_legacy, began))
+                            failing_since_legacy = None
+                    elif failing_since_legacy is None:
+                        failing_since_legacy = began
+                if (
+                    include_ongoing
+                    and (not require_answered or answered > 0)
+                    and failing_since_legacy is not None
+                    and end > failing_since_legacy
+                ):
+                    intervals.append((failing_since_legacy, end))
         for start, stop in (*spans, *cutoff_spans, *queued):
             clamped = min(stop, end) if until is not None else stop
             if clamped > start:
@@ -2101,14 +2272,28 @@ class Gateway:
             include_queued=True,
         )
 
+    def _compensated_slow_wait(self, until: float | None) -> float:
+        with self._lock:
+            if self.answered <= 0:
+                return 0.0
+            recorded_total = float(getattr(self, "_compensated_slow_wait_seconds", 0.0) or 0.0)
+            events = list(getattr(self, "_compensated_slow_wait_events", ()))
+        if until is not None and events:
+            return max(0.0, sum(excess for completed_at, excess in events if completed_at <= until))
+        return max(0.0, recorded_total)
+
     def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
-        """Bounded awake seconds returned to the session deadline for upstream stalls and limiter queue waits.
+        """Bounded awake seconds returned to the session deadline for upstream stalls, limiter queueing,
+        and answered HTTP-200 excess slow-stream wait.
 
         When ``include_ongoing`` is True (live session), an active failing streak is compensated only after the
         session has received at least one answer (so dead providers fail fast while transient mid/late-session
-        502 bursts do not kill an otherwise healthy retry). Teardown-cutoff waits (``_cutoff_stalled_spans``)
-        are excluded because the session died without usable deadline extension—preventing fatal hangs cut off
-        at close/deadline from retroactively inflating ``extended_seconds`` and masking ``_provider_starved``."""
+        502 bursts do not kill an otherwise healthy retry). Completed ``valid_reply`` slow-stream wait (net of
+        ``queued_seconds``, tracked separately in ``_compensated_slow_wait_seconds``) is compensated at
+        ``SLOW_WAIT_COMPENSATION_WEIGHT`` (0.75) strictly inside ``stall_compensation_cap``. Teardown-cutoff
+        waits (``_cutoff_stalled_spans`` and ``aborted_by_close`` slow waits) are excluded because the session
+        died without usable deadline extension—preventing fatal hangs cut off at close/deadline from
+        retroactively inflating ``extended_seconds`` and masking ``_provider_starved``."""
 
         if self.stall_compensation_cap <= 0.0:
             return 0.0
@@ -2121,6 +2306,9 @@ class Gateway:
             include_ongoing=include_ongoing,
             require_answered=True,
         )
+        answered_slow = self._compensated_slow_wait(until)
+        if answered_slow > 0.0:
+            total += SLOW_WAIT_COMPENSATION_WEIGHT * answered_slow
         return min(self.stall_compensation_cap, total)
 
     def effective_deadline(self, now: float | None = None) -> float | None:
@@ -2221,17 +2409,26 @@ class Gateway:
                 # whose only "answers" were empty/keepalive/HTML/garbage would otherwise count as having run
                 raw_up = entry.get("upstream_seconds")
                 raw_sec = entry.get("seconds")
-                queued_raw = float(entry.get("queued_seconds") or 0.0)
-                if isinstance(raw_up, (int, float)) and not isinstance(raw_up, bool) and math.isfinite(float(raw_up)):
-                    call_wait = max(0.0, float(raw_up))
-                elif (
+                queued_raw = max(0.0, float(entry.get("queued_seconds") or 0.0))
+                has_up = (
+                    isinstance(raw_up, (int, float))
+                    and not isinstance(raw_up, bool)
+                    and math.isfinite(float(raw_up))
+                )
+                has_sec = (
                     isinstance(raw_sec, (int, float))
                     and not isinstance(raw_sec, bool)
                     and math.isfinite(float(raw_sec))
-                ):
-                    call_wait = max(0.0, float(raw_sec) - max(0.0, queued_raw))
+                )
+                if has_up and has_sec:
+                    # Guard against double-counting queued_seconds even if a caller passes raw wall time in raw_up.
+                    call_wait = min(max(0.0, float(raw_up)), max(0.0, float(raw_sec) - queued_raw))
+                elif has_up:
+                    call_wait = max(0.0, float(raw_up))
+                elif has_sec:
+                    call_wait = max(0.0, float(raw_sec) - queued_raw)
                 elif ended is not None and ended > began:
-                    call_wait = max(0.0, float(ended - began) - max(0.0, queued_raw))
+                    call_wait = max(0.0, float(ended - began) - queued_raw)
                 else:
                     call_wait = 0.0
                 raw_ttfb = entry.get("first_byte_seconds")
@@ -2244,16 +2441,23 @@ class Gateway:
                 )
                 if valid_reply:
                     self.answered += 1
+                    finished_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, True))
+                    self._outcome_events.append((began, finished_at, True))
                     self.llm_wait_seconds += call_wait
                     if (
                         call_wait >= SLOW_CALL_THRESHOLD_SECONDS
                         or (ttfb is not None and ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
                     ):
                         self.slow_call_count += 1
-                        self.excess_slow_wait_seconds += max(
-                            0.0, max(call_wait, ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
+                        net_ttfb = min(ttfb, call_wait) if (ttfb is not None and queued_raw > 0.0) else ttfb
+                        excess_delta = max(
+                            0.0, max(call_wait, net_ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
                         )
+                        self.excess_slow_wait_seconds += excess_delta
+                        self._compensated_slow_wait_seconds += excess_delta
+                        if excess_delta > 0.0:
+                            self._compensated_slow_wait_events.append((finished_at, excess_delta))
                         entry["slow_call"] = True
                     loop_hit = self._tool_loop_breaker.observe(
                         entry.get("reply"),
@@ -2319,13 +2523,16 @@ class Gateway:
                             or (ttfb is not None and ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
                         ):
                             self.slow_call_count += 1
-                            self.excess_slow_wait_seconds += max(
+                            cutoff_excess = max(
                                 0.0, max(active_wait, ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
                             )
+                            self.excess_slow_wait_seconds += cutoff_excess
                             entry["slow_call"] = True
                 else:
                     self.failed += 1
+                    failed_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, False))
+                    self._outcome_events.append((began, failed_at, False))
                     if entry.get("status") == 200 and "error" not in entry:
                         snippet = str(entry.get("response") or "").strip()[:200]
                         detail = f"empty/invalid 200 reply ({snippet})" if snippet else "empty/invalid 200 reply"
@@ -3107,6 +3314,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
+           "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",
