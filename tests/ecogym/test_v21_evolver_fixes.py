@@ -374,6 +374,17 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
                 "probes": {"probe_status": "failed", "probe_pass_rate": 0.34, "probe_passed": False, "sample_size": 32},
             }
         }
+        cand_rep_weak = {
+            bench.task.id: {
+                "status": "ok", "score": 0.10, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
+                "errors": [], "stderr": "", "cells": [{"cell": "y_main@1", "skill": 0.10}],
+                "forecast_digest": "fd_cand_weak",
+                "probes": {
+                    "probe_status": "ok", "probe_pass_rate": 0.76, "probe_passed": False,
+                    "failed_probes": ["act_lowers_y"], "sample_size": 24,
+                },
+            }
+        }
         cand_rep = {
             bench.task.id: {
                 "status": "ok", "score": 0.24, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
@@ -387,7 +398,7 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Non-fast-track: 76% >= 70% PASSES with advisory warning about 79.7% episode bar!
+            # Weak cold-start non-fast-track (< 0.15): 76% >= 70% PASSES with advisory warning about 79.7% episode bar!
             tools_pre = _make_tools(
                 root / "pre",
                 benches=[bench],
@@ -398,11 +409,31 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
             _patch_cand(tools_pre.work / "candidates" / "a", "bare cross-domain tpl", "x_pre = 1")
             with (
                 patch.object(tools_pre, "incumbent_smoke", return_value=inc_rep),
-                patch.object(tools_pre, "_judge_template", return_value=cand_rep),
+                patch.object(tools_pre, "_judge_template", return_value=cand_rep_weak),
             ):
                 res_pre = tools_pre.check_candidate("a")
             self.assertTrue(res_pre["ok"], res_pre.get("problems"))
             self.assertTrue(any("反事实探针回合参考提醒" in w for w in res_pre["warnings"]), res_pre["warnings"])
+
+            # Strong candidate (>= 0.15) on naive seed aligns to calibrated outer bar (79.73%), blocking 76% early!
+            tools_strong = _make_tools(
+                root / "strong",
+                benches=[bench],
+                suite_gates=gates,
+                incumbent_episode_probe_rate=0.8173,
+                fast_track_active=False,
+            )
+            _patch_cand(tools_strong.work / "candidates" / "a", "strong tpl", "x_strong = 1")
+            with (
+                patch.object(tools_strong, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools_strong, "_judge_template", return_value=cand_rep),
+            ):
+                res_strong = tools_strong.check_candidate("a")
+            self.assertFalse(res_strong["ok"])
+            self.assertTrue(
+                any("反事实物理单调性探针门控未通过" in p for p in res_strong["problems"]),
+                res_strong["problems"],
+            )
 
             # Fast-track: same 76% < 79.73% IS hard-blocked!
             tools_ft = _make_tools(

@@ -685,6 +685,16 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                 },
             }
         }
+        cand_rep_weak = {
+            bench.task.id: {
+                "status": "ok", "score": 0.10, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
+                "errors": [], "stderr": "", "cells": [{"cell": "y_main@1", "skill": 0.10}],
+                "probes": {
+                    "probe_status": "failed", "probe_pass_rate": 0.55, "probe_passed": False,
+                    "failed_probes": ["act_monotone"], "sample_size": 32,
+                },
+            }
+        }
         cand_rep = {
             bench.task.id: {
                 "status": "ok", "score": 0.22, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
@@ -697,7 +707,7 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Case A: non-fast-track capped floor 70.0%, actual incumbent 0.0% tpl / 91.9% episode
+            # Case A1: weak cold-start candidate (< 0.15) keeps soft floor 70.0%, distinguishing 0.0% tpl / 91.9% ep
             tools = _make_tools(
                 root / "cap",
                 benches=[bench],
@@ -709,7 +719,7 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
             pred_p.write_text(pred_p.read_text(encoding="utf-8") + "\n# cand_a\n", encoding="utf-8")
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),
-                patch.object(tools, "_judge_template", return_value=cand_rep),
+                patch.object(tools, "_judge_template", return_value=cand_rep_weak),
             ):
                 chk = tools.check_candidate("a")
             self.assertFalse(chk["ok"])
@@ -723,6 +733,28 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
             self.assertIsNone(pg["incumbent_pass_rate"])
             self.assertAlmostEqual(pg["actual_incumbent_template_pass_rate"], 0.0, places=4)
             self.assertAlmostEqual(pg["actual_incumbent_episode_pass_rate"], 0.919, places=4)
+
+            # Case A2: strong candidate (>= 0.15) on naive seed aligns to calibrated outer bar minus jitter tol (87.9%)
+            tools_s = _make_tools(
+                root / "cap_strong",
+                benches=[bench],
+                suite_gates=gates,
+                incumbent_episode_probe_rate=0.919,
+                fast_track_active=False,
+            )
+            pred_s = tools_s.work / "candidates" / "a" / "template" / "predictor.py"
+            pred_s.write_text(pred_s.read_text(encoding="utf-8") + "\n# cand_s\n", encoding="utf-8")
+            with (
+                patch.object(tools_s, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools_s, "_judge_template", return_value=cand_rep),
+            ):
+                chk_s = tools_s.check_candidate("a")
+            self.assertFalse(chk_s["ok"])
+            probe_prob_s = next(p for p in chk_s["problems"] if "反事实物理单调性探针门控未通过" in p)
+            self.assertIn("门槛下限 87.9%", probe_prob_s)
+            self.assertIn("0.0%", probe_prob_s)
+            self.assertIn("91.9%", probe_prob_s)
+            self.assertAlmostEqual(chk_s["smoke"]["probe_gate"]["required_pass_rate"], 0.879, places=4)
 
             # Case B: bootstrap floor 60.0%, actual incumbent 0.0% tpl / 91.9% episode
             tools_boot = _make_tools(
