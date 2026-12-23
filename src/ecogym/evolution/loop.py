@@ -85,7 +85,7 @@ import numpy as np
 
 from .. import __version__
 from ..episodes import expert, providers
-from ..episodes.agent import AgentCrashed, Cancelled
+from ..episodes.agent import AgentCrashed, Cancelled, session_telemetry_dict
 from ..episodes.gateway import GatewayTimeouts
 from ..episodes.governor import configure_judge_limit, judge_governor
 from ..episodes.history import fold_episode
@@ -128,6 +128,7 @@ from ..episodes.tools import (
 from ..episodes.tools import snapshot as snapshot_program
 from ..episodes.trajectory import extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
+from ..evaluation.gates import GatePolicy
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
     PARETO_DELTA_SHARE,
@@ -148,14 +149,16 @@ from ..evaluation.suite import (
 from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, resolve
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
-from ..kernel.ledger import Ledger
+from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
 from ..task.spec import TaskSpec
 from ..task.suite import signed_rank_reachable, suite_spec
-from .ancestry import ancestry
+from .ancestry import provenance_runs
 from .beam import (
+    COLD_START_NAIVE_LOCAL_SCORE,
     MAX_BEAM_WIDTH,
     allocate_beam_slots,
     extract_frontier,
+    is_seed_only_frontier,
     render_beam_brief,
     select_top_k_frontier,
 )
@@ -177,7 +180,17 @@ from .evolver import (
     template_digest,
 )
 from .experience import curate_round_deltas
-from .fold import EVENT_KINDS, SCORED_STATUSES, fold, round_discovery, round_research
+from .fold import (
+    EVAL_SCALE_EPISODE,
+    EVAL_SCALE_TEMPLATE,
+    EVENT_KINDS,
+    SCORED_STATUSES,
+    finished_rounds,
+    fold,
+    round_discovery,
+    round_eval_scale,
+    round_research,
+)
 from .lifecycle import (
     OUTAGE_RERUNS,
     SERVICE_RERUNS,
@@ -251,8 +264,22 @@ AUTO_FAST_TRACK_DEFAULT_MIN_DELTA = 0.005
 AUTO_FAST_TRACK_DEFAULT_TASK_CAP = 0.03
 AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR = 0.15  # positive template floor for mean_over <= 0 VOI fast-track
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
+VOI_REPROBE_INTERVAL = 4  # periodic agent VOI re-probe after N finished fast-track rounds since last agent VOI
+VOI_REPROBE_CUMULATIVE_GAIN = 0.025  # periodic agent VOI re-probe once fast-track adoptions gain >= +0.025
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
+BOOTSTRAP_STEP_MAX_MINUTES = 40.0  # default bootstrap step evolver wall-clock cap
+BOOTSTRAP_COLD_START_MULTI_DOMAIN_MAX_MINUTES = 55.0  # relaxed cold-start bootstrap cap on multi-domain suites
+BOOTSTRAP_COLD_START_MULTI_DOMAIN_MIN_TASKS = 6  # task count threshold defining a multi-domain suite for bootstrap cap
+_EVOLVER_SIDE_EVENT_KINDS = frozenset({
+    "evolver_note",
+    "expert_question",
+    "evolver_screen",
+    "evolver_model_trained",
+    "evolver_model_train_failed",
+    "evolver_resource_acquired",
+})
+_MAX_SCORED_PROBE_CACHE = 1024
 BOOTSTRAP_NO_PROGRESS_MIN_GAIN = 0.010  # 2 consecutive steps below this gain exit cold-start bootstrap
 BOOTSTRAP_PLATEAU_MIN_GAIN = 0.005  # step>=2 gain below this after strong lift exits bootstrap early
 BOOTSTRAP_PLATEAU_MIN_SCORE_OVER_SEED = 0.15  # required score lift above seed template for plateau early-exit
@@ -455,6 +482,7 @@ EPISODE_STAGGER_MAX_SECONDS = 30.0
 LATEST = "latest"  # ``EvolveConfig.harness``: opt-in to start from the newest version evolved on this suite's tasks
 SEED = "seed"  # ``EvolveConfig.harness``: default independent start from the built-in original harness
 INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused template-kept incumbent episodes after this many generations
+INCUMBENT_POOL_MAX_AGE_GENS = 4  # prefer incumbent pool replicates within this generation age window to limit drift
 STOCHASTIC_INCUMBENT_REUSE_MAX_AGE = 2  # shorter refresh horizon for agent-edited (non-template-kept) incumbents
 STOCHASTIC_INCUMBENT_MIN_POOL_REPS = 4  # top up stochastic incumbents (1 rep/task) until n_pool >= 4/task
 
@@ -888,6 +916,61 @@ def _has_healthy_positive_crash_peer(
     return False
 
 
+def _tla_workspace_ratchet_recovered(
+    entry: Mapping[str, Any],
+    *,
+    status: Any,
+    score_val: float | None,
+    auto_ws_ratchet_flag: bool,
+    check_crash_outlier: bool = True,
+    peers: Sequence[Mapping[str, Any]] | None = None,
+    ledger: Ledger | None = None,
+) -> bool:
+    """True when a ``tool_loop_aborted`` episode recovered a valid local-passing, probe-passing, non-outlier
+    prediction via ``auto_workspace_ratchet=True`` (closing Dead Zone 1 and matching ``relay.py``)."""
+
+    if not auto_ws_ratchet_flag:
+        return False
+    if status is not None and status not in SCORED_STATUSES:
+        return False
+    score_status = entry.get("score_status")
+    if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
+        return False
+    if entry.get("local_passed") is False:
+        return False
+    scored_sub = entry.get("scored")
+    if isinstance(scored_sub, Mapping) and scored_sub.get("local_passed") is False:
+        return False
+    if score_val is None or score_val <= WEAK_START_THRESHOLD:
+        return False
+    probes_raw = entry.get("probes")
+    if isinstance(probes_raw, Mapping):
+        p_status = str(probes_raw.get("probe_status") or "").strip().lower()
+        if p_status in ("error", "missing"):
+            return False
+        probe_rate = _entry_probe_pass_rate(entry)
+        if probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD:
+            return False
+        if probe_rate is None and probes_raw.get("probe_passed") is False:
+            return False
+    diag_raw = entry.get("diagnostics")
+    if isinstance(diag_raw, Mapping):
+        d_status = str(diag_raw.get("diagnostic_status") or "").strip().lower()
+        if d_status in ("error", "missing") or diag_raw.get("passed") is False:
+            return False
+    return not (
+        check_crash_outlier
+        and peers
+        and _has_healthy_positive_crash_peer(
+            entry,
+            score_val,
+            peers,
+            ledger=ledger,
+            min_spread=REUSE_RATCHET_PEER_DROP_THRESHOLD,
+        )
+    )
+
+
 def _episode_healthy_for_reuse(
     entry: Mapping[str, Any],
     *,
@@ -895,13 +978,16 @@ def _episode_healthy_for_reuse(
     check_crash_outlier: bool = True,
     peers: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Return False when an episode entry shows crash/zero-progress, ``tool_loop_aborted``, a 0-eval/0-sub
-    ``auto_ratchet`` crash outlier, naive-start zero-score timeout fallback, >25% uncompensated outage/stall loss,
-    or (when ``check_crash_outlier=True``) a catastrophic probe-failing or peer-divergent crash outlier.
+    """Return False when an episode entry shows crash/zero-progress, unrecovered ``tool_loop_aborted``,
+    a 0-eval/0-sub ``auto_ratchet`` crash outlier, naive-start zero-score timeout fallback, >25% uncompensated
+    outage/stall loss, or (when ``check_crash_outlier=True``) a catastrophic probe-failing or peer-divergent
+    crash outlier.
 
-    Backwards-compatible with legacy ledgers lacking compact health fields: when ``ledger`` is supplied and
-    ``entry["episode"]`` exists, inspects its ``episode_started``/``episode_scored``/``episode_finished`` events;
-    otherwise degrades safely without rejecting healthy legacy entries.
+    A ``tool_loop_aborted=True`` episode whose ``auto_workspace_ratchet=True`` recovered a valid
+    local-passing, probe-passing, non-outlier prediction remains usable (matching ``relay.py`` and closing
+    Dead Zone 1). Backwards-compatible with legacy ledgers lacking compact health fields: when ``ledger`` is
+    supplied and ``entry["episode"]`` exists, inspects its ``episode_started``/``episode_scored``/
+    ``episode_finished`` events; otherwise degrades safely without rejecting healthy legacy entries.
     """
 
     status = entry.get("status")
@@ -984,7 +1070,15 @@ def _episode_healthy_for_reuse(
     kept_start_flag = bool(kept_start)
     auto_ratchet_flag = bool(auto_ratchet)
     auto_ws_ratchet_flag = bool(auto_ws_ratchet)
-    if bool(tool_loop_aborted):
+    if bool(tool_loop_aborted) and not _tla_workspace_ratchet_recovered(
+        entry,
+        status=status,
+        score_val=score_val,
+        auto_ws_ratchet_flag=auto_ws_ratchet_flag,
+        check_crash_outlier=check_crash_outlier,
+        peers=peers,
+        ledger=ledger,
+    ):
         return False
     if exit_code not in (0, None) and local_evals == 0 and submissions == 0:
         if not auto_ratchet_flag and not auto_ws_ratchet_flag:
@@ -1566,16 +1660,24 @@ def _filter_degenerate_arm_entries(
     arm_entries: Sequence[dict[str, Any]],
     *,
     ledger: Ledger | None = None,
+    check_crash_outlier: bool = True,
+    peers: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Symmetrically drop degenerate zero-progress / naive-start zero-score timeout / uncompensated-loss
-    replicates from an arm when at least one healthy replicate remains; never drops productive timeouts."""
+    """Symmetrically drop degenerate / crash-outlier replicates from either arm (candidate or incumbent)
+    when at least one healthy replicate remains; never drops productive timeouts or empties a 1-rep arm."""
 
     entries_list = list(arm_entries)
     if len(entries_list) <= 1:
         return entries_list
+    eff_peers = peers if peers is not None else entries_list
     healthy = [
         entry for entry in entries_list
-        if _episode_healthy_for_reuse(entry, ledger=ledger, check_crash_outlier=False)
+        if _episode_healthy_for_reuse(
+            entry,
+            ledger=ledger,
+            check_crash_outlier=check_crash_outlier,
+            peers=eff_peers if check_crash_outlier else None,
+        )
     ]
     return healthy if healthy else entries_list
 
@@ -1751,8 +1853,62 @@ def _should_retry_degenerate_episode(
             or (resolved_start_local is None and elapsed_s >= 0.80 * budget_s)
         )
     )
+    is_tool_loop_aborted = bool(
+        finished.get("tool_loop_aborted")
+        or str(finished.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+    )
+    # Closed Retry vs Reuse partition (Dead Zone 2): ANY tool_loop_aborted episode that
+    # _episode_healthy_for_reuse marks unusable (including evals >= 1, subs == 0, elapsed >= 0.5*budget,
+    # start_local > 0) MUST be eligible for retry while retry slots remain; conversely, a valid
+    # auto_workspace_ratchet recovery that _episode_healthy_for_reuse keeps does NOT waste a retry.
+    if is_tool_loop_aborted:
+        tla_probe_entry: dict[str, Any] = {
+            "status": finished.get("status"),
+            "exit_code": finished.get("exit_code"),
+            "local_evaluations": finished.get("local_evaluations"),
+            "submissions": finished.get("submissions"),
+            "kept_start": bool(finished.get("kept_start")),
+            "auto_ratchet": bool(
+                scored.get("auto_ratchet") if "auto_ratchet" in scored else finished.get("auto_ratchet")
+            ),
+            "auto_workspace_ratchet": bool(
+                scored.get("auto_workspace_ratchet")
+                if "auto_workspace_ratchet" in scored
+                else finished.get("auto_workspace_ratchet")
+            ),
+            "tool_loop_aborted": True,
+            "scored_start": bool(scored.get("start")) if "start" in scored else bool(finished.get("scored_start")),
+            "start_local_score": resolved_start_local,
+            "score": score,
+            "score_status": scored.get("status") if "status" in scored else finished.get("score_status"),
+            "score_rejudged": (
+                scored.get("rejudged") if "rejudged" in scored else finished.get("score_rejudged")
+            ),
+            "budget_seconds": budget_s,
+            **(
+                {"probes": finished["probes"]}
+                if isinstance(finished.get("probes"), Mapping)
+                else ({"probes": scored["probes"]} if isinstance(scored.get("probes"), Mapping) else {})
+            ),
+            **(
+                {"diagnostics": finished["diagnostics"]}
+                if isinstance(finished.get("diagnostics"), Mapping)
+                else (
+                    {"diagnostics": scored["diagnostics"]}
+                    if isinstance(scored.get("diagnostics"), Mapping)
+                    else {}
+                )
+            ),
+            **(
+                {"local_passed": finished["local_passed"]}
+                if "local_passed" in finished
+                else ({"local_passed": scored["local_passed"]} if "local_passed" in scored else {})
+            ),
+        }
+        if not _episode_healthy_for_reuse(tla_probe_entry, check_crash_outlier=False):
+            return True
     early_tool_loop_no_sub = (
-        bool(finished.get("tool_loop_aborted"))
+        is_tool_loop_aborted
         and no_submissions
         and no_ratchet
         and not_kept_start
@@ -1761,7 +1917,7 @@ def _should_retry_degenerate_episode(
     zero_progress_abort = (
         (
             (
-                bool(finished.get("tool_loop_aborted"))
+                is_tool_loop_aborted
                 or bool(finished.get("token_budget_refused"))
                 or zero_eval_timeout
             )
@@ -1774,7 +1930,7 @@ def _should_retry_degenerate_episode(
     )
     degenerate_zero = (
         (
-            bool(finished.get("tool_loop_aborted"))
+            is_tool_loop_aborted
             or bool(finished.get("token_budget_refused"))
             or zero_eval_timeout
         )
@@ -2244,6 +2400,196 @@ def _round_completed_discovery(
     return best
 
 
+def _run_completed_discovery(
+    view: Mapping[str, Any] | None,
+    *,
+    require_records: bool = False,
+) -> dict[str, Any] | None:
+    """Return the strongest completed discovery recorded anywhere in this run (bootstrap or prior rounds)."""
+
+    if not isinstance(view, Mapping):
+        return None
+    sessions: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(ev: Any) -> None:
+        if isinstance(ev, Mapping) and id(ev) not in seen_ids:
+            seen_ids.add(id(ev))
+            sessions.append(ev)
+
+    for st in view.get("bootstrap_steps") or ():
+        if isinstance(st, Mapping):
+            for earlier in st.get("earlier_evolvers") or ():
+                _add(earlier)
+            _add(st.get("evolver"))
+    for ev in view.get("bootstrap_evolvers") or ():
+        _add(ev)
+    for rnd in view.get("rounds") or ():
+        if not isinstance(rnd, Mapping):
+            continue
+        for earlier in rnd.get("earlier_evolvers") or ():
+            _add(earlier)
+        for bev in rnd.get("beam_evolvers") or ():
+            _add(bev)
+        _add(rnd.get("evolver"))
+        for rev in rnd.get("relay_evolvers") or ():
+            _add(rev)
+        for st in rnd.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            for earlier in st.get("earlier_evolvers") or ():
+                _add(earlier)
+            for bev in st.get("beam_evolvers") or ():
+                _add(bev)
+            _add(st.get("evolver"))
+
+    best: dict[str, Any] | None = None
+    best_rank = (-1, -1, -1)
+    for sess in sessions:
+        disc = _extract_reusable_discovery(sess, require_records=require_records)
+        if disc is None:
+            continue
+        status = str(disc.get("status") or "").strip().lower()
+        rank = (
+            2 if status == "complete" else (1 if status == "partial" else 0),
+            len(disc.get("records") or ()),
+            len(disc.get("search_leads") or ()),
+        )
+        if rank >= best_rank:
+            best = disc
+            best_rank = rank
+    return best
+
+
+def _select_cold_start_draft(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    target_probe_bar: float | None = None,
+    max_diagnostic_violation_rate: float | None = None,
+) -> dict[str, Any] | None:
+    """Pick the best non-crashing full-coverage cold-start draft for quarantine persistence.
+
+    Prefers already-gate-passing relay/bootstrap candidates, then highest positive local/det score
+    with minimal probe/diagnostic deficit. Returned drafts are strictly quarantined and non-adoptable.
+    """
+
+    best_item: dict[str, Any] | None = None
+    best_rank: tuple[Any, ...] | None = None
+    req_probe = finite_float(target_probe_bar)
+    diag_cap = finite_float(max_diagnostic_violation_rate)
+
+    for raw in candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        if raw.get("crashed") or str(raw.get("status") or "").strip().lower() in (
+            "error",
+            "crashed",
+            "timeout",
+            "fit_timeout",
+            "fit_failed",
+            "unchanged",
+            "duplicate",
+        ):
+            continue
+        if not (raw.get("digest") or raw.get("template_dir") or raw.get("draft_dir")):
+            continue
+        missing = raw.get("missing")
+        if isinstance(missing, Sequence) and not isinstance(missing, (str, bytes)) and len(missing) > 0:
+            continue
+        if raw.get("coverage_complete") is False:
+            continue
+        score = finite_float(raw.get("local_score"))
+        if score is None:
+            score = finite_float(raw.get("det_score"))
+        if score is None:
+            score = finite_float(raw.get("mean_score"))
+        if score is None:
+            score = finite_float(raw.get("score"))
+        if score is None:
+            smoke = raw.get("smoke")
+            if isinstance(smoke, Mapping):
+                tasks_map = smoke.get("tasks")
+                if isinstance(tasks_map, Mapping) and tasks_map:
+                    vals = [
+                        float(v)
+                        for item in tasks_map.values()
+                        if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None
+                    ]
+                    if len(vals) == len(tasks_map):
+                        score = sum(vals) / len(vals)
+                if score is None:
+                    score = finite_float(smoke.get("score"))
+        if score is None or score <= REUSE_CRASH_SCORE_THRESHOLD:
+            continue
+
+        pr = finite_float(raw.get("probe_pass_rate"))
+        d_vr = finite_float(raw.get("max_diagnostic_violation_rate"))
+        if d_vr is None and isinstance(raw.get("diagnostic_violations"), Mapping) and raw["diagnostic_violations"]:
+            d_vals = [v for val in raw["diagnostic_violations"].values() if (v := finite_float(val)) is not None]
+            if d_vals:
+                d_vr = max(d_vals)
+        diag_ok = (
+            raw.get("diag_passed") is True
+            or raw.get("diag_feasible") is True
+            or (
+                d_vr is not None
+                and (diag_cap is None or d_vr <= diag_cap + 1e-9)
+                and not raw.get("diagnostic_errors")
+            )
+            or (
+                d_vr is None
+                and raw.get("diag_passed") is not False
+                and raw.get("diag_feasible") is not False
+                and not raw.get("diagnostic_violations")
+                and not raw.get("diagnostic_errors")
+            )
+        )
+        probe_ok = (
+            raw.get("probe_feasible") is True
+            or raw.get("probe_passed") is True
+            or (req_probe is not None and pr is not None and pr + 1e-9 >= req_probe)
+        )
+        gate_passed = bool(
+            raw.get("gate_passed_relay")
+            or raw.get("feasible") is True
+            or raw.get("hard_gates_passed") is True
+            or (probe_ok and diag_ok)
+        )
+        if req_probe is not None and pr is not None:
+            probe_def = max(0.0, req_probe - pr)
+        elif pr is not None:
+            probe_def = max(0.0, 1.0 - pr)
+        else:
+            probe_def = 0.0 if probe_ok else 1.0
+        if diag_cap is not None and d_vr is not None:
+            diag_exc = max(0.0, d_vr - diag_cap)
+        elif d_vr is not None:
+            diag_exc = max(0.0, d_vr)
+        else:
+            diag_exc = 0.0 if diag_ok else 1.0
+
+        rank_key = (
+            1 if gate_passed else 0,
+            1 if score > 0.0 else 0,
+            1 if diag_ok else 0,
+            round(-probe_def, 4),
+            round(-diag_exc, 4),
+            round(score, 6),
+        )
+        if best_rank is None or rank_key > best_rank:
+            best_rank = rank_key
+            best_item = {
+                **dict(raw),
+                "local_score": round(float(score), 6),
+                "probe_pass_rate": round(float(pr), 4) if pr is not None else None,
+                "max_diagnostic_violation_rate": round(float(d_vr), 6) if d_vr is not None else None,
+                "gate_passed_relay": gate_passed,
+                "quarantined": True,
+                "adoptable": False,
+            }
+    return best_item
+
+
 def _forecast_fingerprint(evaluation: Evaluation) -> str:
     predicted = np.array(evaluation.predicted, dtype="<f8", copy=True, order="C")
     predicted[np.isnan(predicted)] = np.nan
@@ -2365,9 +2711,9 @@ def latest_version(ledger: Ledger, train: Sequence[str], *, method_research: str
     for run_id, other in allowed.items():  # newest first
         if not other["adoptions"]:
             continue
-        chain = ancestry(ledger, other["incumbent"], limit=None)
-        if not chain or any(step["run_id"] not in allowed for step in chain):
-            continue  # every run in its history must qualify
+        prov = provenance_runs(ledger, other["incumbent"], limit=None)
+        if not prov or any(prov_run not in allowed for prov_run in prov):
+            continue  # every run in its full provenance DAG must qualify
         with contextlib.suppress(HarnessError):
             resolved = resolve(other["incumbent"])
             resolved_root = getattr(resolved, "root", None)
@@ -2424,8 +2770,15 @@ class Evolution:
         )
         self._template_smoke_cache: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
         self._template_eval_cache: dict[tuple[Any, ...], dict[str, Evaluation]] = {}
+        self._scored_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._diversity_cache: dict[tuple[str, int, str], dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
         self._notify_lock = threading.Lock()
+        self._lease_lock = threading.RLock()
+        self._writer_lease: RunWriterLease | None = None
+        self._evolver_side_writers: int = 0
+        self._active_target_probe_bar: float | None = None
+        self._last_session_drafts: list[dict[str, Any]] = []
         self._gates: dict[str, ServiceGate] = {}  # model -> its gate, for the models the run was started with
         self._run_model_context: ModelToolsContext | None = None
         self._active_run_id: str = ""
@@ -2446,12 +2799,414 @@ class Evolution:
             with self._notify_lock, contextlib.suppress(Exception):  # progress display must never break a run
                 self.on_event(kind, body)
 
+    def _sync_writer_lease(self, run_id: str) -> None:
+        """Advance the active run writer lease tip after authorized in-process child appends."""
+
+        lock = getattr(self, "_lease_lock", None)
+        if lock is None:
+            return
+        with lock:
+            lease = getattr(self, "_writer_lease", None)
+            if lease is not None and lease.active and lease.run_id == run_id:
+                lease.sync_tip()
+
     def _log(self, run_id: str, kind: str, body: dict[str, Any]) -> None:
         if kind not in EVENT_KINDS:
             raise ValueError(f"unknown event kind {kind}")
-        with Ledger(self.ledger_path) as ledger:
-            ledger.append(run_id, kind, body)
+        lock = getattr(self, "_lease_lock", None)
+        lease = getattr(self, "_writer_lease", None)
+        if lock is not None and lease is not None and lease.active and lease.run_id == run_id:
+            with lock:
+                lease = getattr(self, "_writer_lease", None)
+                if lease is not None and lease.active and lease.run_id == run_id:
+                    try:
+                        lease.append(kind, body)
+                    except LedgerConflict:
+                        # While our own child run_evolver session(s) are active, tolerate strictly
+                        # authorized side-events appended by those child sessions; any structural
+                        # out-of-band event from an external writer still fails closed!
+                        if getattr(self, "_evolver_side_writers", 0) <= 0:
+                            raise
+                        with Ledger(self.ledger_path) as check_db:
+                            newer = [
+                                ev for ev in check_db.events(run_id) if ev.seq > lease.last_seq
+                            ]
+                        if not newer or not all(ev.kind in _EVOLVER_SIDE_EVENT_KINDS for ev in newer):
+                            raise
+                        lease.sync_tip()
+                        lease.append(kind, body)
+                else:
+                    with Ledger(self.ledger_path) as ledger:
+                        ledger.append(run_id, kind, body)
+        else:
+            with Ledger(self.ledger_path) as ledger:
+                ledger.append(run_id, kind, body)
         self._notify(kind, body)
+
+    def _gate_policy(self) -> GatePolicy:
+        """Single-source-of-truth validity and probe gate policy derived from ``self.suite.gates``."""
+
+        return GatePolicy.from_suite_gates(getattr(getattr(self, "suite", None), "gates", None))
+
+    def _task_groups_map(self, tasks: Sequence[TaskSpec] | None = None) -> dict[str, str]:
+        """Map task IDs to their dataset/domain group label for per-group probe enforcement."""
+
+        chosen = self.tasks if tasks is None else tasks
+        groups: dict[str, str] = {}
+        for task in chosen:
+            grp = str(getattr(task, "dataset", "") or str(task.id).partition(":")[0]).strip()
+            if grp:
+                groups[str(task.id)] = grp
+        return groups
+
+    def _incumbent_probe_summary(
+        self,
+        view: Mapping[str, Any] | None,
+        incumbent_digest: str | None = None,
+        *,
+        extra_entries: Sequence[Mapping[str, Any]] = (),
+    ) -> tuple[dict[str, dict[str, Any]], float | None]:
+        """Collect per-task empirical probe pass rates and aggregate rate for ``incumbent_digest``."""
+
+        target_digest = str(incumbent_digest or "").strip()
+        if not target_digest and isinstance(view, Mapping):
+            target_digest = str(view.get("incumbent") or "").strip()
+            if not target_digest and isinstance(view.get("seed"), Mapping):
+                target_digest = str(view["seed"].get("digest") or "").strip()
+
+        by_task_agent: dict[str, list[float]] = {}
+        by_task_any: dict[str, list[float]] = {}
+        seen_eps: set[str] = set()
+
+        def _consume(entry: Mapping[str, Any]) -> None:
+            if not isinstance(entry, Mapping):
+                return
+            if entry.get("reused") or not usable(entry):
+                return
+            if target_digest and entry.get("harness") != target_digest:
+                return
+            if not target_digest and entry.get("role") != "incumbent":
+                return
+            ep_id = str(entry.get("episode") or "")
+            if ep_id:
+                if ep_id in seen_eps:
+                    return
+                seen_eps.add(ep_id)
+            tid = str(entry.get("task") or "")
+            rate = _entry_probe_pass_rate(entry)
+            if not tid or rate is None:
+                return
+            by_task_any.setdefault(tid, []).append(rate)
+            if not entry.get("fast_track"):
+                by_task_agent.setdefault(tid, []).append(rate)
+
+        for entry in extra_entries:
+            if isinstance(entry, Mapping) and entry.get("role") == "incumbent":
+                _consume(entry)
+        if isinstance(view, Mapping):
+            for round_ in reversed(view.get("rounds") or ()):
+                if not isinstance(round_, Mapping):
+                    continue
+                if round_.get("finished"):
+                    for ep in round_.get("episodes") or ():
+                        _consume(ep)
+                for st in reversed(round_.get("relay_stages") or ()):
+                    if isinstance(st, Mapping) and (round_.get("finished") or st.get("finished")):
+                        for ep in st.get("episodes") or ():
+                            if isinstance(ep, Mapping) and ep.get("role") == "incumbent":
+                                _consume(ep)
+
+        chosen = by_task_agent if by_task_agent else by_task_any
+        if not chosen:
+            return {}, None
+        by_task: dict[str, dict[str, Any]] = {}
+        for tid, vals in chosen.items():
+            mean_r = round(sum(vals) / len(vals), 4)
+            by_task[tid] = {
+                "probe_pass_rate": mean_r,
+                "probe_passed": mean_r >= 1.0 - 1e-9,
+                "probe_status": "passed" if mean_r >= 1.0 - 1e-9 else "failed",
+            }
+        agg = round(sum(v["probe_pass_rate"] for v in by_task.values()) / len(by_task), 4)
+        return by_task, agg
+
+    def _calibrated_target_probe_bar(
+        self,
+        view: Mapping[str, Any] | None = None,
+        incumbent_digest: str | None = None,
+        *,
+        incumbent_probe_rate: float | None = None,
+        extra_entries: Sequence[Mapping[str, Any]] = (),
+        mode: str = "outer",
+        incumbent_is_naive_template: bool = False,
+        candidate_local_score: float | None = None,
+        bootstrap_floor: float | None = None,
+        allow_unrequired: bool = False,
+    ) -> float | None:
+        """Compute unified calibrated ``target_probe_bar`` via ``GatePolicy.effective_probe_target``."""
+
+        policy = self._gate_policy()
+        if not policy.require_probes:
+            if not allow_unrequired:
+                return None
+            policy = replace(policy, require_probes=True)
+        inc_rate = finite_float(incumbent_probe_rate)
+        if inc_rate is None and (isinstance(view, Mapping) or extra_entries):
+            _, inc_rate = self._incumbent_probe_summary(
+                view, incumbent_digest, extra_entries=extra_entries
+            )
+        if inc_rate is None and mode == "outer" and policy.min_probe_pass_rate is not None:
+            return round(float(policy.min_probe_pass_rate), 4)
+        return policy.effective_probe_target(
+            incumbent_pass_rate=inc_rate,
+            incumbent_episode_pass_rate=inc_rate,
+            incumbent_is_naive_template=incumbent_is_naive_template,
+            candidate_local_score=candidate_local_score,
+            mode=mode,
+            bootstrap_floor=bootstrap_floor,
+        )
+
+    def _measured_incumbent_template_score(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+    ) -> float | None:
+        """Measured template-direct score of ``incumbent`` from attribution, bootstrap, smoke, or episodes.
+
+        Returns ``None`` when no template score has been observed (preventing synthetic mock runs without
+        template measurements from being misclassified as cold-start naive templates).
+        """
+
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "")
+        if seed_dig and incumbent.digest == seed_dig:
+            baseline = self._gen0_bootstrap_baseline(view)
+            if baseline is not None and (tpl_sc := finite_float(baseline.get("inc_tpl_score"))) is not None:
+                return tpl_sc
+            for st in reversed(view.get("bootstrap_steps") or ()):
+                if isinstance(st, Mapping) and (tpl_sc := finite_float(st.get("inc_tpl_score"))) is not None:
+                    return tpl_sc
+        for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping) or not round_.get("finished"):
+                continue
+            tattr = round_.get("template_attribution")
+            arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+            if isinstance(arms, Mapping):
+                for adata in arms.values():
+                    if not isinstance(adata, Mapping) or adata.get("harness") != incumbent.digest:
+                        continue
+                    tmap = adata.get("tasks")
+                    if isinstance(tmap, Mapping):
+                        t_vals = [
+                            sc
+                            for tdata in tmap.values()
+                            if isinstance(tdata, Mapping)
+                            and isinstance(tdata.get("template"), Mapping)
+                            and tdata["template"].get("status") in ("ok", "drift")
+                            and (sc := finite_float(tdata["template"].get("score"))) is not None
+                        ]
+                        if t_vals:
+                            return sum(t_vals) / len(t_vals)
+            ft_vals = [
+                sc
+                for ep in (round_.get("episodes") or ())
+                if isinstance(ep, Mapping)
+                and ep.get("harness") == incumbent.digest
+                and ep.get("fast_track")
+                and usable(ep)
+                and (sc := finite_float(ep.get("score"))) is not None
+            ]
+            if ft_vals:
+                return sum(ft_vals) / len(ft_vals)
+            for cand in round_.get("candidates") or ():
+                if not isinstance(cand, Mapping) or cand.get("digest") != incumbent.digest:
+                    continue
+                smoke = cand.get("smoke")
+                if isinstance(smoke, Mapping):
+                    tasks_map = smoke.get("tasks")
+                    if isinstance(tasks_map, Mapping):
+                        s_vals = [
+                            sc
+                            for item in tasks_map.values()
+                            if isinstance(item, Mapping) and (sc := finite_float(item.get("score"))) is not None
+                        ]
+                        if s_vals:
+                            return sum(s_vals) / len(s_vals)
+                    if (sc := finite_float(smoke.get("score"))) is not None:
+                        return sc
+        return None
+
+    def _drafts_dir(self) -> Path:
+        """Quarantined cold-start drafts directory colocated with the run ledger (compatible with evolver.py)."""
+
+        return self.ledger_path.parent / "drafts"
+
+    def _collect_cold_start_drafts(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+    ) -> list[dict[str, Any]]:
+        """Read quarantined non-adoptable ``cold_start_draft`` records for ``incumbent`` from ledger notes & disk."""
+
+        by_id: dict[str, dict[str, Any]] = {}
+        for note in view.get("notes") or ():
+            if not isinstance(note, Mapping) or note.get("kind") != "cold_start_draft":
+                continue
+            payload = note.get("cold_start_draft")
+            if not isinstance(payload, Mapping):
+                continue
+            inc_dig = str(payload.get("incumbent_digest") or "")
+            if inc_dig and inc_dig != incumbent.digest:
+                continue
+            draft_id = str(payload.get("draft_id") or "").strip()
+            if not draft_id:
+                continue
+            by_id[draft_id] = {**dict(payload), "quarantined": True, "adoptable": False}
+        drafts_root = self._drafts_dir()
+        if drafts_root.is_dir():
+            for meta_path in sorted(drafts_root.glob("*/draft.json")):
+                try:
+                    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(raw, Mapping):
+                    continue
+                inc_dig = str(raw.get("incumbent_digest") or "")
+                if inc_dig and inc_dig != incumbent.digest:
+                    continue
+                draft_id = str(raw.get("draft_id") or meta_path.parent.name).strip()
+                if draft_id and draft_id not in by_id:
+                    by_id[draft_id] = {**dict(raw), "quarantined": True, "adoptable": False}
+        return list(by_id.values())
+
+    def _persist_cold_start_draft(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        draft: Mapping[str, Any],
+        *,
+        source: str,
+        bootstrap_step: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist one quarantined non-adoptable ``cold_start_draft`` on disk and via additive ``evolver_note``."""
+
+        raw_label = str(draft.get("draft_id") or draft.get("label") or draft.get("name") or f"g{generation}").strip()
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_label).strip("_") or f"g{generation}_draft"
+        if not safe_id.startswith(("b", "g", "d")):
+            prefix = f"b{bootstrap_step}_" if bootstrap_step is not None else f"g{generation}_"
+            safe_id = f"{prefix}{safe_id}"
+        draft_dir = self._drafts_dir() / safe_id
+        template_dir = draft_dir / "template"
+        existing_tpl_dir = str(draft.get("template_dir") or "").strip()
+        harness_obj = draft.get("harness")
+        if harness_obj is None and draft.get("digest"):
+            with contextlib.suppress(HarnessError):
+                harness_obj = resolve(str(draft["digest"]))
+        src_tpl: Path | None = None
+        if existing_tpl_dir and Path(existing_tpl_dir).is_dir():
+            src_tpl = Path(existing_tpl_dir)
+        elif harness_obj is not None:
+            h_root = getattr(harness_obj, "root", None)
+            if isinstance(h_root, Path) and (h_root / "template").is_dir():
+                src_tpl = h_root / "template"
+        if src_tpl is not None:
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            if src_tpl.resolve() != template_dir.resolve():
+                if template_dir.exists():
+                    shutil.rmtree(template_dir, ignore_errors=True)
+                shutil.copytree(src_tpl, template_dir)
+        elif existing_tpl_dir:
+            template_dir = Path(existing_tpl_dir)
+        else:
+            draft_dir.mkdir(parents=True, exist_ok=True)
+
+        blockers = [str(b) for b in (draft.get("blockers") or ()) if str(b)]
+        if not blockers:
+            if draft.get("probe_passed") is False or draft.get("probe_feasible") is False:
+                blockers.append("probe_gate_below_target")
+            if draft.get("diag_passed") is False or draft.get("diag_feasible") is False:
+                blockers.append("diagnostic_violation_above_cap")
+            for p in draft.get("problems") or ():
+                if str(p):
+                    blockers.append(str(p))
+
+        task_diags: dict[str, Any] = {}
+        if isinstance(draft.get("task_diagnostics"), Mapping):
+            task_diags = dict(draft["task_diagnostics"])
+        elif isinstance(draft.get("task_scores"), Mapping):
+            for tid, sc in draft["task_scores"].items():
+                task_diags[str(tid)] = {"score": sc}
+
+        tpl_dig = str(draft.get("template_digest") or _safe_template_digest(harness_obj) or "")
+        record: dict[str, Any] = {
+            "draft_id": safe_id,
+            "label": f"draft:{safe_id}",
+            "base_ref": f"draft:{safe_id}",
+            "generation": int(generation),
+            "candidate_name": str(draft.get("candidate_name") or draft.get("name") or safe_id),
+            "incumbent_digest": incumbent.digest,
+            "template_digest": tpl_dig,
+            "digest": str(draft.get("digest") or ""),
+            "draft_dir": str(draft_dir),
+            "template_dir": str(template_dir),
+            "local_score": finite_float(draft.get("local_score")),
+            "probe_pass_rate": finite_float(draft.get("probe_pass_rate")),
+            "max_diagnostic_violation_rate": finite_float(draft.get("max_diagnostic_violation_rate")),
+            "blockers": blockers,
+            "task_diagnostics": task_diags,
+            "gate_passed_relay": bool(draft.get("gate_passed_relay")),
+            "source": source,
+            "quarantined": True,
+            "adoptable": False,
+            "created_at": time.time(),
+            **({"bootstrap_step": int(bootstrap_step)} if bootstrap_step is not None else {}),
+        }
+        with contextlib.suppress(OSError):
+            draft_dir.mkdir(parents=True, exist_ok=True)
+            (draft_dir / "draft.json").write_text(
+                json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        sc_txt = f"{record['local_score']:+.4f}" if record["local_score"] is not None else "n/a"
+        pr_txt = f"{record['probe_pass_rate']:.1%}" if record["probe_pass_rate"] is not None else "n/a"
+        blk_txt = "; ".join(blockers[:4]) if blockers else "not_promoted"
+        summary_text = (
+            f"Quarantined cold-start draft {record['base_ref']} (source={source}, "
+            f"score={sc_txt}, probe={pr_txt}, blockers={blk_txt}; non-adoptable until repaired via "
+            f"reset_candidate(base='{record['base_ref']}'))"
+        )
+        self._log(run_id, "evolver_note", {
+            "generation": int(generation),
+            "kind": "cold_start_draft",
+            "text": summary_text,
+            "quarantined": True,
+            "adoptable": False,
+            "cold_start_draft": record,
+        })
+        return record
+
+    @staticmethod
+    def _render_cold_start_draft_note(drafts: Sequence[Mapping[str, Any]]) -> str:
+        """Concise markdown brief pointing the evolver at quarantined cold-start drafts via ``draft:<id>``."""
+
+        if not drafts:
+            return ""
+        lines = [
+            "## 隔离冷启动草稿（Quarantined Cold-Start Drafts，不可直接采纳）",
+            "- 以下草稿来自前序无采纳轮次（严格隔离、未进入正式对照门禁），可用 "
+            "`reset_candidate(name, base=\"draft:<id>\", scope=\"template\")` 接续修复阻塞项，"
+            "避免从零重造基础模板：",
+        ]
+        for item in drafts[-3:]:
+            base_ref = str(item.get("base_ref") or f"draft:{item.get('draft_id', '')}")
+            sc = finite_float(item.get("local_score"))
+            pr = finite_float(item.get("probe_pass_rate"))
+            sc_txt = f"{sc:+.4f}" if sc is not None else "n/a"
+            pr_txt = f"{pr:.1%}" if pr is not None else "n/a"
+            blks = ", ".join(str(b) for b in (item.get("blockers") or ())[:3]) or "待修复门禁/复核"
+            tag = "（接力门禁已通过）" if item.get("gate_passed_relay") else ""
+            lines.append(f"  - `{base_ref}`{tag}: score={sc_txt}, probe={pr_txt}, blockers={blks}")
+        return "\n".join(lines) + "\n"
 
     def view(self, run_id: str) -> dict[str, Any]:
         with Ledger(self.ledger_path) as ledger:
@@ -2594,47 +3349,56 @@ class Evolution:
         if self.config.concurrency >= 8:
             for thread_var in _HIGH_CONCURRENCY_THREAD_VARS:
                 os.environ.setdefault(thread_var, "1")
-        self._active_run_id = run_id
-        tracked_model_run = False
-        if self._model_tools_enabled():
-            with _MODEL_BROKER_REF_LOCK:
-                _ACTIVE_MODEL_RUNS += 1
-                tracked_model_run = True
-            self._ensure_model_context(run_id, generation=0)
-        try:
-            try:
-                with clock.awake():  # judging and the gaps between sessions too, not only the agents
-                    result = self._rounds(run_id, stop)
-                if result is not None:
-                    return result
-            except (RunStopped, Cancelled, KeyboardInterrupt) as error:  # asked to stop (Ctrl-C included): resumable
-                self.cancel.set()
-                self._log(run_id, "evolve_failed", {"error": str(error) or "interrupted (Ctrl-C)", "stopped": True,
-                                                    "reason": self.stop_reason or "user"})
-                raise
-            except ServiceDown as error:  # the model service stayed down: resumable, by the service once it answers
-                self.cancel.set()
-                self._log(run_id, "evolve_failed", {"error": f"ServiceDown: {error}"[:2000],
-                                                    "reason": "service_down" if error.outage else None})
-                raise
-            except BaseException as error:
-                self.cancel.set()
-                self._log(run_id, "evolve_failed", {"error": f"{type(error).__name__}: {error}"[:2000]})
-                raise
-            with Ledger(self.ledger_path) as ledger:
-                events = ledger.events(run_id)
-                view = fold(events)
-                spent = spent_by(ledger, view)
-            durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
-            result = {**result_of(view, spent), **durations}
-            self._log(run_id, "evolve_finished", result)
-            return result
-        finally:
-            if tracked_model_run:
+        with writer_lease(self.ledger_path, run_id) as lease:
+            lease_lock = getattr(self, "_lease_lock", None)
+            with lease_lock if lease_lock is not None else contextlib.nullcontext():
+                self._writer_lease = lease
+            self._active_run_id = run_id
+            tracked_model_run = False
+            if self._model_tools_enabled():
                 with _MODEL_BROKER_REF_LOCK:
-                    _ACTIVE_MODEL_RUNS = max(0, _ACTIVE_MODEL_RUNS - 1)
-                    is_last = _ACTIVE_MODEL_RUNS == 0
-                self._release_model_context(last_active_run=is_last)
+                    _ACTIVE_MODEL_RUNS += 1
+                    tracked_model_run = True
+                self._ensure_model_context(run_id, generation=0)
+            try:
+                try:
+                    with clock.awake():  # judging and the gaps between sessions too, not only the agents
+                        result = self._rounds(run_id, stop)
+                    if result is not None:
+                        return result
+                except (RunStopped, Cancelled, KeyboardInterrupt) as error:
+                    # asked to stop (Ctrl-C included): resumable
+                    self.cancel.set()
+                    self._log(run_id, "evolve_failed", {"error": str(error) or "interrupted (Ctrl-C)", "stopped": True,
+                                                        "reason": self.stop_reason or "user"})
+                    raise
+                except ServiceDown as error:  # the model service stayed down: resumable, by the service once it answers
+                    self.cancel.set()
+                    self._log(run_id, "evolve_failed", {"error": f"ServiceDown: {error}"[:2000],
+                                                        "reason": "service_down" if error.outage else None})
+                    raise
+                except BaseException as error:
+                    self.cancel.set()
+                    self._log(run_id, "evolve_failed", {"error": f"{type(error).__name__}: {error}"[:2000]})
+                    raise
+                with Ledger(self.ledger_path) as ledger:
+                    events = ledger.events(run_id)
+                    view = fold(events)
+                    spent = spent_by(ledger, view)
+                durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
+                result = {**result_of(view, spent), **durations}
+                self._log(run_id, "evolve_finished", result)
+                return result
+            finally:
+                lease_lock = getattr(self, "_lease_lock", None)
+                with lease_lock if lease_lock is not None else contextlib.nullcontext():
+                    if getattr(self, "_writer_lease", None) is lease:
+                        self._writer_lease = None
+                if tracked_model_run:
+                    with _MODEL_BROKER_REF_LOCK:
+                        _ACTIVE_MODEL_RUNS = max(0, _ACTIVE_MODEL_RUNS - 1)
+                        is_last = _ACTIVE_MODEL_RUNS == 0
+                    self._release_model_context(last_active_run=is_last)
 
     def _rounds(self, run_id: str, stop: Callable[[], bool] | None) -> dict[str, Any] | None:
         """Every remaining round; the recorded result when the run had already finished, else None."""
@@ -3042,10 +3806,12 @@ class Evolution:
         generation: int,
         *,
         include_current_relay: bool = True,
+        max_pool_age: int | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Collect verified unbiased healthy ``role=="incumbent"`` replicates per task for ``incumbent``,
-        pooling newest-first across all same-measurement / same-guidance rounds (including unbiased relay
-        refresh episodes) up to ``_max_incumbent_pool_reps()`` without dropping Gen 0 at Gen 5 or Gen 7."""
+        pooling newest-first across same-measurement / same-guidance rounds (including unbiased relay
+        refresh episodes) up to ``_max_incumbent_pool_reps()``, bounding cross-generation drift via
+        ``INCUMBENT_POOL_MAX_AGE_GENS`` once recent generations supply >= ``STOCHASTIC_INCUMBENT_MIN_POOL_REPS``."""
 
         max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
@@ -3056,6 +3822,8 @@ class Evolution:
             if not isinstance(round_, Mapping):
                 continue
             src_gen = int(round_.get("generation", -1))
+            if max_pool_age is not None and src_gen >= 0 and (generation - src_gen) > max_pool_age:
+                continue
             if round_.get("finished") and 0 <= src_gen < generation:
                 plan_ok = self._plan_measurement_matches(
                     round_.get("plan"),
@@ -3090,6 +3858,7 @@ class Evolution:
         if not candidate_hist:
             return {}
         by_task: dict[str, list[dict[str, Any]]] = {}
+        recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
         peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
         with self._reuse_ledger(candidate_hist) as ledger:
@@ -3097,6 +3866,10 @@ class Evolution:
                 if not isinstance(round_, Mapping):
                     continue
                 src_gen = int(round_.get("generation", -1))
+                age = (generation - src_gen) if src_gen >= 0 else 0
+                if max_pool_age is not None and age > max_pool_age:
+                    continue
+                is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
                 round_candidates: list[Mapping[str, Any]] = []
                 if round_.get("finished") and 0 <= src_gen < generation:
                     if self._plan_measurement_matches(
@@ -3148,6 +3921,8 @@ class Evolution:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                         continue
+                    if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                        continue
                     if len(by_task.get(tid, ())) >= max_pool_reps:
                         continue
                     ep_id = str(entry.get("episode") or "")
@@ -3159,6 +3934,8 @@ class Evolution:
                         continue
                     seen_eps.add(ep_id)
                     by_task.setdefault(tid, []).append(dict(entry))
+                    if not is_stale_pool_round:
+                        recent_counts[tid] = recent_counts.get(tid, 0) + 1
         return by_task
 
     def _unbiased_incumbent_pool_counts(
@@ -3883,6 +4660,41 @@ class Evolution:
                 temp_dir_obj.cleanup()
         return dsum, psum
 
+    @staticmethod
+    def _entry_program_digest(entry: Mapping[str, Any], harness: Harness | None = None) -> str:
+        """Resolve program digest for probe deduplication, including ``scored_start``/``kept_start`` templates."""
+
+        prog_dig = str(entry.get("program_digest") or "").strip()
+        if prog_dig:
+            return prog_dig
+        if (entry.get("scored_start") or entry.get("kept_start")) and harness is not None:
+            h_root = getattr(harness, "root", None)
+            if isinstance(h_root, Path) and (h_root / "template" / "predictor.py").is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    return str(submission_digest_of(h_root / "template") or "")
+        return ""
+
+    def _cache_scored_probe(self, task_id: str, prog_dig: str, psum: Mapping[str, Any] | None) -> None:
+        """Store a valid ``SCORED_STAGE`` probe summary in ``self._scored_probe_cache``."""
+
+        if not task_id or not prog_dig or not isinstance(psum, Mapping):
+            return
+        status = str(psum.get("probe_status") or "").strip().lower()
+        if status in ("error", "missing", "skipped_early_exit"):
+            return
+        lock = getattr(self, "_cache_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            cache = getattr(self, "_scored_probe_cache", None)
+            if cache is None:
+                cache = {}
+                self._scored_probe_cache = cache
+            key = (task_id, prog_dig)
+            if key in cache:
+                cache.pop(key, None)
+            elif len(cache) >= _MAX_SCORED_PROBE_CACHE:
+                cache.pop(next(iter(cache)), None)
+            cache[key] = dict(psum)
+
     def _prefetch_round_v2_metadata(
         self,
         run_id: str,
@@ -3893,9 +4705,10 @@ class Evolution:
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """Run missing post-round counterfactual probes & clipped diagnostics concurrently across all candidates.
 
-        Deduplicates probe executions by ``(task_id, program_digest)`` across candidates and replicates,
-        caps worker concurrency via ``min(concurrency, judge_governor().capacity)``, and early-exits
-        remaining probe jobs for any candidate already guaranteed to fail (strict failure or probe error).
+        Deduplicates probe executions by ``(task_id, program_digest)`` across candidates, replicates, and prior
+        ``SCORED_STAGE`` template/relay probe evaluations via ``self._scored_probe_cache``; caps worker
+        concurrency via ``min(concurrency, judge_governor().capacity)``; and early-exits remaining probe jobs
+        for any candidate already guaranteed to fail (strict failure or probe error).
         """
 
         suite_obj = getattr(self, "suite", None)
@@ -3908,7 +4721,12 @@ class Evolution:
             if gates_obj is not None
             else False
         )
-        shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        cache_lock = getattr(self, "_cache_lock", None)
+        with cache_lock if cache_lock is not None else contextlib.nullcontext():
+            scored_cache = getattr(self, "_scored_probe_cache", None) or {}
+            shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {
+                k: dict(v) for k, v in scored_cache.items()
+            }
         tasks_by_id = {t.id: t for t in self.tasks}
         cand_by_name = {c["name"]: c for c in candidates}
         pruned_cands = {
@@ -3923,9 +4741,16 @@ class Evolution:
             tid = str(entry.get("task") or "")
             psum = entry.get("probes")
             if isinstance(psum, Mapping):
-                prog_dig = str(entry.get("program_digest") or "")
+                e_role = entry.get("role")
+                e_harness = (
+                    cand_by_name[str(entry.get("candidate") or "")].get("harness")
+                    if e_role == "candidate" and str(entry.get("candidate") or "") in cand_by_name
+                    else (incumbent_harness if e_role == "incumbent" else None)
+                )
+                prog_dig = self._entry_program_digest(entry, e_harness)
                 if tid and prog_dig:
                     shared_probe_cache.setdefault((tid, prog_dig), dict(psum))
+                    self._cache_scored_probe(tid, prog_dig, psum)
                 if (
                     entry.get("role") == "candidate"
                     and entry.get("candidate")
@@ -3961,7 +4786,7 @@ class Evolution:
             has_diags = bool(getattr(task, "diagnostics", None))
             if not has_probes and not has_diags:
                 continue
-            prog_dig = str(entry.get("program_digest") or "")
+            prog_dig = self._entry_program_digest(entry, harness)
             need_diag = bool(has_diags and not isinstance(entry.get("diagnostics"), Mapping))
             need_probe = bool(
                 has_probes
@@ -3981,6 +4806,15 @@ class Evolution:
                 ):
                     entry["probes"] = dict(shared_probe_cache[(tid, prog_dig)])
                 continue
+            if (
+                has_probes
+                and require_probes
+                and (role == "candidate" or min_probe_rate is not None)
+                and prog_dig
+                and (tid, prog_dig) in shared_probe_cache
+                and not isinstance(entry.get("probes"), Mapping)
+            ):
+                entry["probes"] = dict(shared_probe_cache[(tid, prog_dig)])
             try:
                 ev = self._evaluation(entry)
             except (OSError, ValueError, KeyError, TypeError):
@@ -4083,6 +4917,7 @@ class Evolution:
                 if psum is not None:
                     if job["key"] is not None and psum.get("probe_status") != "skipped_early_exit":
                         shared_probe_cache[job["key"]] = dict(psum)
+                        self._cache_scored_probe(job["key"][0], job["key"][1], psum)
                     for target_entry in job["entries"]:
                         target_entry["probes"] = dict(psum)
                     if job["has_candidate"] and self._probe_triggers_early_exit(psum, strict_mode=strict_mode):
@@ -4731,6 +5566,7 @@ class Evolution:
                 seen_fps.update(_candidate_fp_keys(c, template_only=True, fast_track_mode=True))
 
         start_step = int(done_steps[-1]["step"]) + 1 if done_steps else 1
+        gate_policy = self._gate_policy()
         gates_obj = getattr(getattr(self, "suite", None), "gates", None)
         raw_min_probe = getattr(gates_obj, "min_probe_pass_rate", None)
         min_probe_rate = (
@@ -4740,11 +5576,25 @@ class Evolution:
         )
         boot_probe_floor = round(max(0.55, min_probe_rate - 0.10), 4) if min_probe_rate is not None else None
 
-        probe_target_rate: float | None = None
-        if inc_agent_probe_rate is not None:
-            probe_target_rate = min(0.90, max(min_probe_rate or 0.0, inc_agent_probe_rate - 0.02))
-        elif min_probe_rate is not None:
+        probe_target_rate = self._calibrated_target_probe_bar(
+            view,
+            incumbent.digest,
+            incumbent_probe_rate=inc_agent_probe_rate,
+            mode="outer",
+            incumbent_is_naive_template=(inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE),
+            allow_unrequired=(min_probe_rate is not None or inc_agent_probe_rate is not None),
+        )
+        if probe_target_rate is None and min_probe_rate is not None:
             probe_target_rate = float(min_probe_rate)
+        step_minute_cap = (
+            BOOTSTRAP_COLD_START_MULTI_DOMAIN_MAX_MINUTES
+            if (
+                inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE
+                and len(self.tasks) >= BOOTSTRAP_COLD_START_MULTI_DOMAIN_MIN_TASKS
+            )
+            else BOOTSTRAP_STEP_MAX_MINUTES
+        )
+        bootstrap_draft_pool: list[dict[str, Any]] = []
 
         def _frontier_rank(item: Mapping[str, Any]) -> tuple[int, int, float, float]:
             det_s = finite_float(item.get("det_score"))
@@ -4827,12 +5677,12 @@ class Evolution:
                 group_inc_agent=group_inc_agent,
                 frontier=frontier,
                 boot_probe_floor=boot_probe_floor,
-                min_probe_pass_rate=min_probe_rate,
+                min_probe_pass_rate=probe_target_rate if probe_target_rate is not None else min_probe_rate,
             )
             chosen_model = self._evolver_model_for(1, relay_stage=step, view=live_view)
             boot_cands = max(1, min(2, int(self.config.candidates)))
             settings = EvolverSettings(
-                minutes=min(float(self.config.evolver_minutes), 40.0),
+                minutes=min(float(self.config.evolver_minutes), step_minute_cap),
                 tokens=self.config.evolver_tokens,
                 model=chosen_model,
                 candidates=boot_cands,
@@ -4861,6 +5711,11 @@ class Evolution:
                 fast_track_note_override=bootstrap_note,
             )
             self._log_evolver_finished(run_id, 1, outcome, bootstrap_step=step, model=chosen_model)
+            if isinstance(outcome.get("cold_start_draft"), Mapping):
+                bootstrap_draft_pool.append(dict(outcome["cold_start_draft"]))
+            for raw_d in outcome.get("drafts") or ():
+                if isinstance(raw_d, Mapping):
+                    bootstrap_draft_pool.append(dict(raw_d))
 
             valid_cands: list[dict[str, Any]] = []
             rejected_records: list[dict[str, Any]] = []
@@ -5274,6 +6129,16 @@ class Evolution:
                     except HarnessError:
                         return None
                     return {**graduated_cand, "harness": grad_harness}
+                if inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE:
+                    best_boot_draft = _select_cold_start_draft(
+                        [*frontier, *evaluated_records, *bootstrap_draft_pool],
+                        target_probe_bar=probe_target_rate,
+                        max_diagnostic_violation_rate=gate_policy.max_diagnostic_violation_rate,
+                    )
+                    if best_boot_draft is not None:
+                        self._persist_cold_start_draft(
+                            run_id, 1, incumbent, best_boot_draft, source="bootstrap", bootstrap_step=step
+                        )
                 return None
         return None
 
@@ -5286,10 +6151,37 @@ class Evolution:
         graduated_candidate: dict[str, Any] | None = None,
         stop: Callable[[], bool] | None = None,
     ) -> None:
+        incumbent = resolve(state.incumbent)
+        prev_target_bar = getattr(self, "_active_target_probe_bar", None)
+        self._active_target_probe_bar = self._calibrated_target_probe_bar(
+            view, incumbent.digest, mode="outer"
+        )
+        self._last_session_drafts = []
+        try:
+            self._round_impl(
+                run_id,
+                view,
+                state,
+                incumbent=incumbent,
+                graduated_candidate=graduated_candidate,
+                stop=stop,
+            )
+        finally:
+            self._active_target_probe_bar = prev_target_bar
+
+    def _round_impl(
+        self,
+        run_id: str,
+        view: dict[str, Any],
+        state: State,
+        *,
+        incumbent: Harness,
+        graduated_candidate: dict[str, Any] | None = None,
+        stop: Callable[[], bool] | None = None,
+    ) -> None:
         generation = state.generation
         self._active_run_id = run_id
         self._ensure_model_context(run_id, generation=generation)
-        incumbent = resolve(state.incumbent)
         last = view["rounds"][-1] if view["rounds"] else {}
         unfinished_same = last if last.get("generation") == generation and not last["finished"] else {}
         plan = unfinished_same.get("plan")
@@ -5340,13 +6232,19 @@ class Evolution:
             if (generation == 0 and plan)
             else (self._gen0_repeats() if generation == 0 else self.config.repeats)
         )
+        voi_reprobe_due, _ = _voi_reprobe_due(view, max_episode_seconds=self.config.minutes * 60.0)
         stall_reset_probe = (
             generation > 0
             and not is_graduation
             and self.config.auto_fast_track
             and not self.config.template_fast_track
-            and _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
-            and not _fast_track_stall_reset_blocked(view, max_episode_seconds=self.config.minutes * 60.0)[0]
+            and (
+                (
+                    _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+                    and not _fast_track_stall_reset_blocked(view, max_episode_seconds=self.config.minutes * 60.0)[0]
+                )
+                or voi_reprobe_due
+            )
         )
 
         def _plan_incumbent_strategy(
@@ -5652,6 +6550,62 @@ class Evolution:
                         beam_width=self.config.beam_width,
                         seed_digest=str(view["seed"].get("digest") or ""),
                     )
+            inc_tpl_now = self._measured_incumbent_template_score(view, incumbent)
+            if inc_tpl_now is None:
+                inc_tpl_now = self._incumbent_local_score(view, incumbent)
+            if inc_tpl_now is not None and inc_tpl_now <= COLD_START_NAIVE_LOCAL_SCORE:
+                draft_candidates: list[dict[str, Any]] = []
+                for st in relay_stages:
+                    if not isinstance(st, Mapping):
+                        continue
+                    st_tasks = list(st.get("tasks") or ())
+                    by_name = {
+                        str(c.get("name") or ""): c
+                        for c in (st.get("candidates") or ())
+                        if isinstance(c, Mapping) and c.get("name")
+                    }
+                    for row in st.get("ranking") or ():
+                        if not isinstance(row, Mapping):
+                            continue
+                        cname = str(row.get("name") or "")
+                        cmeta = by_name.get(cname, {})
+                        merged_d: dict[str, Any] = {**dict(cmeta), **dict(row)}
+                        merged_d["name"] = cname or str(cmeta.get("name") or "")
+                        merged_d.setdefault("digest", cmeta.get("digest"))
+                        td_list = row.get("task_deltas") or ()
+                        if st_tasks:
+                            merged_d["coverage_complete"] = len(td_list) >= len(st_tasks)
+                        if merged_d.get("local_score") is None:
+                            cand_vals = [
+                                sc
+                                for td in td_list
+                                if isinstance(td, Mapping) and (sc := finite_float(td.get("candidate"))) is not None
+                            ]
+                            if cand_vals:
+                                merged_d["local_score"] = sum(cand_vals) / len(cand_vals)
+                        if row.get("feasible") is True or (
+                            row.get("probe_feasible") is True and row.get("diag_feasible") is True
+                        ):
+                            merged_d["gate_passed_relay"] = True
+                        draft_candidates.append(merged_d)
+                for rc in cur_round.get("candidates") or ():
+                    if isinstance(rc, Mapping) and rc.get("digest"):
+                        draft_candidates.append(dict(rc))
+                draft_candidates.extend(getattr(self, "_last_session_drafts", ()))
+                policy = self._gate_policy()
+                best_draft = _select_cold_start_draft(
+                    draft_candidates,
+                    target_probe_bar=getattr(self, "_active_target_probe_bar", None),
+                    max_diagnostic_violation_rate=policy.max_diagnostic_violation_rate,
+                )
+                if best_draft is not None:
+                    self._persist_cold_start_draft(
+                        run_id,
+                        generation,
+                        incumbent,
+                        best_draft,
+                        source="relay" if is_relay_empty else "propose",
+                    )
             self._log(run_id, "round_finished", {
                 "generation": generation, "incumbent": incumbent.digest,
                 "adopted": None, "outcome": outcome,
@@ -5694,7 +6648,9 @@ class Evolution:
                 )
                 with self._reuse_ledger([e for vals in raw_pool.values() for e in vals]) as p_ledger:
                     return {
-                        tid: _filter_degenerate_arm_entries(vals, ledger=p_ledger)
+                        tid: _filter_degenerate_arm_entries(
+                            vals, ledger=p_ledger, check_crash_outlier=True, peers=vals
+                        )
                         for tid, vals in raw_pool.items()
                     }
 
@@ -5820,159 +6776,177 @@ class Evolution:
         )
         with self._reuse_ledger([e for vals in pool.values() for e in vals]) as pool_ledger:
             filtered_pool: dict[str, list[dict[str, Any]]] = {
-                tid: _filter_degenerate_arm_entries(vals, ledger=pool_ledger) for tid, vals in pool.items()
+                tid: _filter_degenerate_arm_entries(
+                    vals, ledger=pool_ledger, check_crash_outlier=True, peers=vals
+                )
+                for tid, vals in pool.items()
             }
         round_inc_by_task: dict[str, list[dict[str, Any]]] = {}
-        for task in self.tasks:
-            cur_inc = [
-                entry for entry in entries
-                if entry.get("role") == "incumbent" and entry.get("task") == task.id and usable(entry)
-            ]
-            if cur_inc:
-                round_inc_by_task[task.id] = _filter_degenerate_arm_entries(cur_inc)
+        round_inc_all = [
+            entry for entry in entries if entry.get("role") == "incumbent" and usable(entry)
+        ]
+        with self._reuse_ledger(round_inc_all) as inc_ledger:
+            for task in self.tasks:
+                cur_inc = [entry for entry in round_inc_all if entry.get("task") == task.id]
+                if cur_inc:
+                    round_inc_by_task[task.id] = _filter_degenerate_arm_entries(
+                        cur_inc, ledger=inc_ledger, check_crash_outlier=True, peers=cur_inc
+                    )
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         required_replicates = 1 if fast_tracked else self.config.repeats
         max_under_replicated = max(1, len(self.tasks) // 4) if required_replicates >= 2 else 0
         passing = []
         compared_records: list[dict[str, Any]] = []
-        for candidate in candidates:
-            pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
-                         for entry in entries)
-            pairs, missing, under_replicated = [], [], []
-            clean_pairs: list[TaskPair] = []
-            timeout_only_under_rep_incumbent: list[str] = []
-            compared_entries: list[dict[str, Any]] = []
-            within_round_task_deltas: list[float] = []
-            within_round_complete = True
-            inc_pool_count = 0
-            inc_round_count = 0
-            for task in self.tasks:
-                own_raw = [entry for entry in entries if entry["role"] == "candidate" and entry["task"] == task.id
-                           and entry["candidate"] == candidate["name"] and usable(entry)]
-                own = _filter_degenerate_arm_entries(own_raw)
-                theirs = filtered_pool.get(task.id, [])
-                have = min(len(own), len(theirs))
-                needed = 1 if pruned else required_replicates
-                if have < 1:
-                    missing.append(task.id)
-                    continue
-                if have < needed:
-                    under_replicated.append(task.id)
-                inc_timeout_only = (
-                    not pruned
-                    and _is_timeout_only_incumbent_arm(theirs, required_replicates=required_replicates)
-                )
-                if inc_timeout_only:
-                    timeout_only_under_rep_incumbent.append(task.id)
-                compared_entries.extend(own)
-                compared_entries.extend(theirs)
-                inc_pool_count += len(theirs)
-                cur_inc_entries = round_inc_by_task.get(task.id, [])
-                inc_round_count += len(cur_inc_entries)
-                own_scores = [s for e in own if (s := finite_float(e.get("score"))) is not None]
-                cur_inc_scores = [s for e in cur_inc_entries if (s := finite_float(e.get("score"))) is not None]
-                if own_scores and cur_inc_scores:
-                    within_round_task_deltas.append(
-                        (sum(own_scores) / len(own_scores)) - (sum(cur_inc_scores) / len(cur_inc_scores))
+        all_cand_usable = [
+            entry for entry in entries if entry.get("role") == "candidate" and usable(entry)
+        ]
+        with self._reuse_ledger(all_cand_usable) as cand_ledger:
+            for candidate in candidates:
+                pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
+                             for entry in entries)
+                pairs, missing, under_replicated = [], [], []
+                clean_pairs: list[TaskPair] = []
+                timeout_only_under_rep_incumbent: list[str] = []
+                compared_entries: list[dict[str, Any]] = []
+                within_round_task_deltas: list[float] = []
+                within_round_complete = True
+                inc_pool_count = 0
+                inc_round_count = 0
+                for task in self.tasks:
+                    own_raw = [entry for entry in entries if entry["role"] == "candidate" and entry["task"] == task.id
+                               and entry["candidate"] == candidate["name"] and usable(entry)]
+                    own = _filter_degenerate_arm_entries(
+                        own_raw, ledger=cand_ledger, check_crash_outlier=True, peers=own_raw
                     )
-                else:
-                    within_round_complete = False
-                own_evals = tuple(self._evaluation(entry) for entry in own)
-                v2_meta = self._task_pair_v2_metadata(
-                    task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
-                    incumbent_entries=theirs, shared_probe_cache=shared_probe_cache,
-                )
-                pair = TaskPair(
-                    task.id,
-                    own_evals,
-                    tuple(self._evaluation(entry) for entry in theirs),
-                    group=task.dataset,
-                    probe_passed=v2_meta["probe_passed"],
-                    probe_pass_rate=v2_meta["probe_pass_rate"],
-                    diagnostic_violation_rate=v2_meta["diagnostic_violation_rate"],
-                    failed_probes=v2_meta["failed_probes"],
-                    probe_status=v2_meta["probe_status"],
-                    diagnostic_status=v2_meta["diagnostic_status"],
-                    incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
-                )
-                pairs.append(pair)
-                if not inc_timeout_only:
-                    clean_pairs.append(pair)
-            too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
-            blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
-            body: dict[str, Any] = {"generation": generation, "name": candidate["name"], "digest": candidate["digest"],
-                                    "missing": blocking_missing}
-            if under_replicated and not too_few_replicates:
-                body["under_replicated"] = under_replicated
-            if timeout_only_under_rep_incumbent:
-                body["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
-            if fast_tracked:
-                body["fast_track"] = True
-            if pairs:
-                # template programs judged once each (or agent rounds where every compared episode on both sides
-                # — including any pooled incumbent replicates — scored on its fixed start template) are deterministic:
-                # a Pareto gain may pass (compare_suite)
-                pair_det = fast_tracked or _all_scored_on_fixed_start(compared_entries, candidate["name"], self.tasks)
-                decision = compare_suite(pairs, self.suite.gates, {"run": run_id, "generation": generation,
-                                                                   "candidate": candidate["name"]},
-                                         confidence=confidence,
-                                         **({"deterministic": True} if pair_det else {})).to_dict()
-                decision["pooled_delta"] = decision.get("delta")
-                decision["within_round_delta"] = (
-                    round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
-                    if (within_round_complete and within_round_task_deltas)
-                    else None
-                )
-                decision["incumbent_pool_count"] = inc_pool_count
-                decision["incumbent_round_count"] = inc_round_count
+                    theirs = filtered_pool.get(task.id, [])
+                    have = min(len(own), len(theirs))
+                    needed = 1 if pruned else required_replicates
+                    if have < 1:
+                        missing.append(task.id)
+                        continue
+                    if have < needed:
+                        under_replicated.append(task.id)
+                    inc_timeout_only = (
+                        not pruned
+                        and _is_timeout_only_incumbent_arm(theirs, required_replicates=required_replicates)
+                    )
+                    if inc_timeout_only:
+                        timeout_only_under_rep_incumbent.append(task.id)
+                    compared_entries.extend(own)
+                    compared_entries.extend(theirs)
+                    inc_pool_count += len(theirs)
+                    cur_inc_entries = round_inc_by_task.get(task.id, [])
+                    inc_round_count += len(cur_inc_entries)
+                    own_scores = [s for e in own if (s := finite_float(e.get("score"))) is not None]
+                    cur_inc_scores = [s for e in cur_inc_entries if (s := finite_float(e.get("score"))) is not None]
+                    if own_scores and cur_inc_scores:
+                        within_round_task_deltas.append(
+                            (sum(own_scores) / len(own_scores)) - (sum(cur_inc_scores) / len(cur_inc_scores))
+                        )
+                    else:
+                        within_round_complete = False
+                    own_evals = tuple(self._evaluation(entry) for entry in own)
+                    v2_meta = self._task_pair_v2_metadata(
+                        task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
+                        incumbent_entries=theirs, shared_probe_cache=shared_probe_cache,
+                    )
+                    pair = TaskPair(
+                        task.id,
+                        own_evals,
+                        tuple(self._evaluation(entry) for entry in theirs),
+                        group=task.dataset,
+                        probe_passed=v2_meta["probe_passed"],
+                        probe_pass_rate=v2_meta["probe_pass_rate"],
+                        diagnostic_violation_rate=v2_meta["diagnostic_violation_rate"],
+                        failed_probes=v2_meta["failed_probes"],
+                        probe_status=v2_meta["probe_status"],
+                        diagnostic_status=v2_meta["diagnostic_status"],
+                        incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
+                    )
+                    pairs.append(pair)
+                    if not inc_timeout_only:
+                        clean_pairs.append(pair)
+                too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
+                blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
+                body: dict[str, Any] = {
+                    "generation": generation,
+                    "name": candidate["name"],
+                    "digest": candidate["digest"],
+                    "missing": blocking_missing,
+                }
                 if under_replicated and not too_few_replicates:
-                    decision["under_replicated"] = under_replicated
+                    body["under_replicated"] = under_replicated
                 if timeout_only_under_rep_incumbent:
-                    decision["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
-                if pruned:
-                    decision["adopted"], decision["reason"] = False, "pruned_after_replicate_0"
-                    decision["scope"] = "replicate_0_pruned"
-                elif blocking_missing:
-                    decision["adopted"], decision["reason"] = False, "missing_tasks:" + ",".join(blocking_missing)
-                    decision["scope"] = "partial_task_suite"
-                elif decision.get("adopted") and timeout_only_under_rep_incumbent:
-                    sens_ok, sens_report = _check_timeout_incumbent_sensitivity(
-                        decision,
-                        pairs,
-                        clean_pairs,
-                        timeout_only_under_rep_incumbent,
-                        self.suite.gates,
-                        {
-                            "run": run_id,
-                            "generation": generation,
-                            "candidate": candidate["name"],
-                            "sensitivity": "clean_incumbent",
-                        },
-                        confidence=confidence,
-                        deterministic=pair_det,
-                        max_under_replicated=max_under_replicated,
+                    body["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
+                if fast_tracked:
+                    body["fast_track"] = True
+                if pairs:
+                    # template programs judged once each (or agent rounds where every compared episode on both sides —
+                    # including any pooled incumbent replicates — scored on its fixed start template) are deterministic:
+                    # a Pareto gain may pass (compare_suite)
+                    pair_det = fast_tracked or _all_scored_on_fixed_start(
+                        compared_entries, candidate["name"], self.tasks
                     )
-                    decision["timeout_incumbent_sensitivity"] = sens_report
-                    if not sens_ok:
-                        decision["adopted"] = False
-                        decision["reason"] = "under_replicated_timeout_incumbent"
-            else:
-                reason = "pruned_after_replicate_0" if pruned else "missing_tasks:" + ",".join(blocking_missing)
-                decision = {"adopted": False, "reason": reason, "delta": None,
-                            "interval": [None, None], "confidence": confidence, "tasks": [], "cells": {}}
-            body["decision"] = decision
-            self._log(run_id, "candidate_compared", body)
-            rec_item: dict[str, Any] = {
-                **body,
-                "behavior": _safe_behavior(candidate["harness"], candidate["digest"]),
-                "status": "passed" if decision["adopted"] else "not_adopted",
-            }
-            for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
-                if candidate.get(meta_key) is not None:
-                    rec_item[meta_key] = candidate[meta_key]
-            compared_records.append(rec_item)
-            if decision["adopted"]:
-                passing.append((decision, candidate))
+                    decision = compare_suite(pairs, self.suite.gates, {"run": run_id, "generation": generation,
+                                                                       "candidate": candidate["name"]},
+                                             confidence=confidence,
+                                             **({"deterministic": True} if pair_det else {})).to_dict()
+                    decision["pooled_delta"] = decision.get("delta")
+                    decision["within_round_delta"] = (
+                        round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
+                        if (within_round_complete and within_round_task_deltas)
+                        else None
+                    )
+                    decision["incumbent_pool_count"] = inc_pool_count
+                    decision["incumbent_round_count"] = inc_round_count
+                    if under_replicated and not too_few_replicates:
+                        decision["under_replicated"] = under_replicated
+                    if timeout_only_under_rep_incumbent:
+                        decision["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
+                    if pruned:
+                        decision["adopted"], decision["reason"] = False, "pruned_after_replicate_0"
+                        decision["scope"] = "replicate_0_pruned"
+                    elif blocking_missing:
+                        decision["adopted"], decision["reason"] = False, "missing_tasks:" + ",".join(blocking_missing)
+                        decision["scope"] = "partial_task_suite"
+                    elif decision.get("adopted") and timeout_only_under_rep_incumbent:
+                        sens_ok, sens_report = _check_timeout_incumbent_sensitivity(
+                            decision,
+                            pairs,
+                            clean_pairs,
+                            timeout_only_under_rep_incumbent,
+                            self.suite.gates,
+                            {
+                                "run": run_id,
+                                "generation": generation,
+                                "candidate": candidate["name"],
+                                "sensitivity": "clean_incumbent",
+                            },
+                            confidence=confidence,
+                            deterministic=pair_det,
+                            max_under_replicated=max_under_replicated,
+                        )
+                        decision["timeout_incumbent_sensitivity"] = sens_report
+                        if not sens_ok:
+                            decision["adopted"] = False
+                            decision["reason"] = "under_replicated_timeout_incumbent"
+                else:
+                    reason = "pruned_after_replicate_0" if pruned else "missing_tasks:" + ",".join(blocking_missing)
+                    decision = {"adopted": False, "reason": reason, "delta": None,
+                                "interval": [None, None], "confidence": confidence, "tasks": [], "cells": {}}
+                body["decision"] = decision
+                self._log(run_id, "candidate_compared", body)
+                rec_item: dict[str, Any] = {
+                    **body,
+                    "behavior": _safe_behavior(candidate["harness"], candidate["digest"]),
+                    "status": "passed" if decision["adopted"] else "not_adopted",
+                }
+                for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
+                    if candidate.get(meta_key) is not None:
+                        rec_item[meta_key] = candidate[meta_key]
+                compared_records.append(rec_item)
+                if decision["adopted"]:
+                    passing.append((decision, candidate))
         adopted = None
         if passing:
             decision, adopted = max(passing, key=lambda item: item[0]["delta"])
@@ -6047,7 +7021,13 @@ class Evolution:
         if adopted:
             self._check_adoptions(run_id, [generation])
 
-    def _record_round_playbook(self, run_id: str, generation: int) -> None:
+    def _record_round_playbook(
+        self,
+        run_id: str,
+        generation: int,
+        *,
+        diversity: Mapping[str, Any] | None = None,
+    ) -> None:
         """Deterministically append a host-verified ``playbook_updated`` delta event after round commit."""
 
         try:
@@ -6056,20 +7036,55 @@ class Evolution:
                 task.id: str(getattr(task, "dataset", "") or task.id.partition(":")[0])
                 for task in self.tasks
             }
-            diversity = None
-            if self.benches:
-                try:
-                    diversity = version_diversity(
-                        latest_view,
-                        self.benches.__getitem__,
-                        incumbent=latest_view["incumbent"],
-                    )
-                except Cancelled:
-                    raise
-                except Exception:
-                    diversity = None
+            eff_diversity: dict[str, Any] | None = dict(diversity) if isinstance(diversity, Mapping) else None
+            if eff_diversity is None and self.benches:
+                cache_key = (
+                    run_id,
+                    int(latest_view.get("last_seq") or 0),
+                    str(latest_view.get("incumbent") or ""),
+                )
+                div_cache = getattr(self, "_diversity_cache", None)
+                cached_div = div_cache.get(cache_key) if isinstance(div_cache, dict) else None
+                if cached_div is not None:
+                    eff_diversity = cached_div
+                else:
+                    try:
+                        eval_cache: dict[str, Evaluation | None] = {}
+                        evals_map = getattr(self, "_evaluations", None) or {}
+                        if evals_map:
+                            for rd in latest_view.get("rounds") or ():
+                                if not isinstance(rd, Mapping):
+                                    continue
+                                for ep in rd.get("episodes") or ():
+                                    if isinstance(ep, Mapping):
+                                        eid = str(ep.get("episode") or "")
+                                        pp = str(ep.get("predictions") or "")
+                                        if eid and pp and eid in evals_map:
+                                            eval_cache[pp] = evals_map[eid]
+                        extra_div_kw = (
+                            _filter_optional_kwargs(version_diversity, {"cache": eval_cache})
+                            if eval_cache
+                            else {}
+                        )
+                        eff_diversity = version_diversity(
+                            latest_view,
+                            self.benches.__getitem__,
+                            incumbent=latest_view["incumbent"],
+                            **extra_div_kw,
+                        )
+                        if isinstance(eff_diversity, Mapping):
+                            if not isinstance(div_cache, dict):
+                                div_cache = {}
+                                self._diversity_cache = div_cache
+                            if len(div_cache) >= 16:
+                                div_cache.pop(next(iter(div_cache)), None)
+                            div_cache[cache_key] = dict(eff_diversity)
+                    except Cancelled:
+                        raise
+                    except Exception:
+                        eff_diversity = None
             delta_body = curate_round_deltas(
-                latest_view, generation, task_groups=task_groups, diversity=diversity
+                latest_view, generation, task_groups=task_groups, diversity=eff_diversity
             )
             if delta_body:
                 self._log(run_id, "playbook_updated", delta_body)
@@ -6129,7 +7144,9 @@ class Evolution:
                 if key_pair[0] != "incumbent":
                     usable_vals = [e for e in vals if usable(e)]
                     if usable_vals:
-                        groups[key_pair] = _filter_degenerate_arm_entries(usable_vals)
+                        groups[key_pair] = _filter_degenerate_arm_entries(
+                            usable_vals, check_crash_outlier=True, peers=usable_vals
+                        )
         prior: dict[str, tuple[int, dict[str, Any]]] = {}
         for round_ in rounds:
             for arm in (round_.get("template_attribution") or {}).get("arms", {}).values():
@@ -6423,9 +7440,12 @@ class Evolution:
             except (Cancelled, KeyboardInterrupt):
                 raise
             except Exception as error:
+                self._sync_writer_lease(run_id)
                 self._log(run_id, "adoption_checked", {"generation": generation, "stage": ADOPTION_STAGE,
                                                        "error": f"{type(error).__name__}: {error}"[:1000]})
                 continue
+            finally:
+                self._sync_writer_lease(run_id)
             for body in bodies:
                 self._notify("adoption_checked", body)
 
@@ -6437,17 +7457,19 @@ class Evolution:
         *,
         generation: int | None = None,
         measurement: str | None = None,
+        max_pool_age: int | None = None,
     ) -> dict[str, float]:
         """Per-task pooled mean score of ``incumbent`` across recent unbiased finished rounds under the same guidance.
 
         Used strictly for cheap intra-generation relay screening (pooling fresh replicates across recent rounds to
         reduce screening variance while avoiding redundant incumbent episodes); the final adoption gate always runs
-        fresh or strictly freshness-checked paired episodes. Enforces the same stochastic age expiry
-        (``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE``), Winner's Curse guard, episode health gate, and measurement /
-        limits / judge-protocol consistency checks as ``_reusable_incumbent_episodes``.
+        fresh or strictly freshness-checked paired episodes. Enforces stochastic age expiry
+        (``STOCHASTIC_INCUMBENT_REUSE_MAX_AGE``), bounded pool age (``INCUMBENT_POOL_MAX_AGE_GENS``), Winner's Curse
+        guard, episode health gate, and measurement / limits / judge-protocol consistency checks.
         """
 
         pooled: dict[str, list[float]] = {}
+        recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
         max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
@@ -6456,6 +7478,14 @@ class Evolution:
         matching_peer_eps: list[Mapping[str, Any]] = []
         for round_ in rounds:
             if not isinstance(round_, Mapping) or not round_.get("finished"):
+                continue
+            src_gen_pre = int(round_.get("generation", -1))
+            if (
+                generation is not None
+                and max_pool_age is not None
+                and src_gen_pre >= 0
+                and (generation - src_gen_pre) > max_pool_age
+            ):
                 continue
             plan_obj = round_.get("plan")
             plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
@@ -6526,6 +7556,11 @@ class Evolution:
                 src_gen = int(round_.get("generation", -1))
                 if generation is not None and (src_gen < 0 or src_gen >= generation):
                     continue
+                if generation is not None and max_pool_age is not None and (generation - src_gen) > max_pool_age:
+                    continue
+                is_stale_pool_round = (
+                    generation is not None and (generation - src_gen) > INCUMBENT_POOL_MAX_AGE_GENS
+                )
                 matched_entries: list[dict[str, Any]] = []
                 round_seen: set[str] = set()
                 plan_obj = round_.get("plan")
@@ -6562,10 +7597,8 @@ class Evolution:
                 if is_stochastic and all(e.get("role") == "candidate" for e in matched_entries):
                     continue
                 if generation is not None:
-                    # Decouple freshness gating (requiring >= 1 fresh round within the freshness horizon to confirm
-                    # measurement/environment stability) from unbiased historical pooling (once a task has a fresh
-                    # round, pool all same-measurement/same-guidance role=="incumbent" rounds newest-first up to
-                    # max_pool_reps without dropping Gen 0's replicates at Gen 5 or Gen 7).
+                    # Decouple freshness gating from bounded historical pooling (evict stale rounds older than
+                    # INCUMBENT_POOL_MAX_AGE_GENS once recent generations already hold >= 4 healthy replicates).
                     freshness_limit = (
                         STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
                     )
@@ -6582,12 +7615,16 @@ class Evolution:
                         else:
                             if entry.get("role") != "incumbent" or tid not in fresh_tasks:
                                 continue
+                        if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                            continue
                         bucket = pooled.setdefault(tid, [])
                         if len(bucket) < max_pool_reps:
                             ep_id = str(entry.get("episode") or "")
                             if ep_id:
                                 seen_eps.add(ep_id)
                             bucket.append(score)
+                            if not is_stale_pool_round:
+                                recent_counts[tid] = recent_counts.get(tid, 0) + 1
                 else:
                     for entry in matched_entries:
                         tid = str(entry.get("task") or "")
@@ -6615,13 +7652,14 @@ class Evolution:
         current_entries: Sequence[dict[str, Any]],
         *,
         allow_pool: bool = True,
+        max_pool_age: int | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Build per-task incumbent replicate pool for full-gate comparison.
 
         When ``allow_pool=True`` (``reuse_incumbent`` on non-fast-track rounds), pools the round's incumbent
         replicates with verified unbiased ``role=="incumbent"`` replicates (including same-generation and prior
         relay refresh episodes) of the same ``incumbent.digest`` (same measurement & guidance) newest-first up to
-        ``_max_incumbent_pool_reps()``, without hard-dropping Gen 0's replicates at Gen 5 or Gen 7.
+        ``_max_incumbent_pool_reps()``, bounding cross-generation drift via ``INCUMBENT_POOL_MAX_AGE_GENS``.
         """
 
         raw_current: dict[str, list[dict[str, Any]]] = {}
@@ -6651,6 +7689,8 @@ class Evolution:
             if not isinstance(round_, Mapping):
                 continue
             src_gen = int(round_.get("generation", -1))
+            if max_pool_age is not None and src_gen >= 0 and (generation - src_gen) > max_pool_age:
+                continue
             if round_.get("finished") and 0 <= src_gen < generation:
                 plan_ok = self._plan_measurement_matches(
                     round_.get("plan"),
@@ -6687,6 +7727,7 @@ class Evolution:
             harness=incumbent.digest,
         )
         pool: dict[str, list[dict[str, Any]]] = {tid: [] for tid in raw_current}
+        recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
         with self._reuse_ledger([*current_inc_list, *candidate_hist]) as ledger:
             # Apply identical health/outlier filtering to current_entries and prior rounds' incumbent entries
@@ -6698,11 +7739,23 @@ class Evolution:
                         if ep_id:
                             seen_eps.add(ep_id)
                         pool[tid].append(entry)
+                        reused_gen = entry.get("reused_from_generation")
+                        cur_age = (
+                            generation - int(reused_gen)
+                            if isinstance(reused_gen, int) and not isinstance(reused_gen, bool)
+                            else 0
+                        )
+                        if cur_age <= INCUMBENT_POOL_MAX_AGE_GENS:
+                            recent_counts[tid] = recent_counts.get(tid, 0) + 1
             if candidate_hist:
                 for round_ in reversed(rounds):
                     if not isinstance(round_, Mapping):
                         continue
                     src_gen = int(round_.get("generation", -1))
+                    age = (generation - src_gen) if src_gen >= 0 else 0
+                    if max_pool_age is not None and age > max_pool_age:
+                        continue
+                    is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
                     round_candidates: list[Mapping[str, Any]] = []
                     if round_.get("finished") and 0 <= src_gen < generation:
                         if self._plan_measurement_matches(
@@ -6752,6 +7805,8 @@ class Evolution:
                             continue
                         if tid not in pool or len(pool[tid]) >= max_pool_reps:
                             continue
+                        if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                            continue
                         if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                             continue
                         ep_id = str(entry.get("episode") or "")
@@ -6763,6 +7818,8 @@ class Evolution:
                             continue
                         seen_eps.add(ep_id)
                         pool[tid].append(dict(entry))
+                        if not is_stale_pool_round:
+                            recent_counts[tid] = recent_counts.get(tid, 0) + 1
             # Safe fallback: never empty a task's pool if every replicate failed health filtering
             for tid, cur_vals in raw_current.items():
                 if not pool[tid]:
@@ -6777,9 +7834,10 @@ class Evolution:
         *,
         generation: int,
         measurement: str | None = None,
+        max_pool_age: int | None = None,
     ) -> dict[str, list[float]]:
         """Collect unbiased prior ``role=="incumbent"`` scores (both full-round and relay refresh episodes)
-        newest-first up to ``_max_incumbent_pool_reps()`` without dropping Gen 0 at Gen 5 or Gen 7."""
+        newest-first up to ``_max_incumbent_pool_reps()``, bounding drift via ``INCUMBENT_POOL_MAX_AGE_GENS``."""
 
         max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
@@ -6791,6 +7849,8 @@ class Evolution:
                 continue
             src_gen = int(round_.get("generation", -1))
             if src_gen < 0 or src_gen >= generation:
+                continue
+            if max_pool_age is not None and (generation - src_gen) > max_pool_age:
                 continue
             plan_obj = round_.get("plan")
             plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
@@ -6821,6 +7881,7 @@ class Evolution:
         if not candidate_hist:
             return {}
         out: dict[str, list[float]] = {}
+        recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
         peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
         with self._reuse_ledger(candidate_hist) as ledger:
@@ -6830,6 +7891,10 @@ class Evolution:
                 src_gen = int(round_.get("generation", -1))
                 if src_gen < 0 or src_gen >= generation:
                     continue
+                age = generation - src_gen
+                if max_pool_age is not None and age > max_pool_age:
+                    continue
+                is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
                 round_candidates: list[Mapping[str, Any]] = []
                 plan_obj = round_.get("plan")
                 plan_meas = (plan_obj or {}).get("measurement") if isinstance(plan_obj, Mapping) else None
@@ -6873,6 +7938,8 @@ class Evolution:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                         continue
+                    if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                        continue
                     if len(out.get(tid, ())) >= max_pool_reps:
                         continue
                     ep_id = str(entry.get("episode") or "")
@@ -6881,6 +7948,8 @@ class Evolution:
                             continue
                         seen_eps.add(ep_id)
                     out.setdefault(tid, []).append(score)
+                    if not is_stale_pool_round:
+                        recent_counts[tid] = recent_counts.get(tid, 0) + 1
         return out
 
     def _gen0_balance_scores(
@@ -7194,6 +8263,7 @@ class Evolution:
         bootstrap_probe_floor: float | None = None,
         bootstrap_step: int | None = None,
         fast_track_note_override: str | None = None,
+        suppress_discovery: bool = False,
     ) -> dict[str, Any]:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
@@ -7207,8 +8277,22 @@ class Evolution:
             else:
                 session_judged = self._template_smoke_cache
                 session_evals = self._template_eval_cache
+        inc_tpl_meas = self._measured_incumbent_template_score(view, incumbent)
+        if inc_tpl_meas is None:
+            inc_tpl_meas = self._incumbent_local_score(view, incumbent)
+        cold_drafts = (
+            self._collect_cold_start_drafts(view, incumbent)
+            if (bootstrap_mode or (inc_tpl_meas is not None and inc_tpl_meas <= COLD_START_NAIVE_LOCAL_SCORE))
+            else []
+        )
+        draft_note = self._render_cold_start_draft_note(cold_drafts)
+        effective_relay_note = (
+            f"{relay_note.strip()}\n\n{draft_note.strip()}\n"
+            if (relay_note.strip() and draft_note.strip())
+            else (draft_note if draft_note.strip() else relay_note)
+        )
         active_settings = settings
-        active_allow_discovery = allow_discovery
+        active_allow_discovery = False if suppress_discovery else allow_discovery
         active_inherited_discovery = inherited_discovery
         retry_inherited_from_self = False
         gate, reruns, crashes = self._gate(active_settings.model), 0, 0
@@ -7225,6 +8309,9 @@ class Evolution:
                     else {}
                 ),
             }
+            lease_lock = getattr(self, "_lease_lock", None)
+            with lease_lock if lease_lock is not None else contextlib.nullcontext():
+                self._evolver_side_writers = getattr(self, "_evolver_side_writers", 0) + 1
             try:
                 model_context = (
                     branch_model_context
@@ -7277,18 +8364,19 @@ class Evolution:
                             arch_map[f_label] = f_harness
                             seen_arch_digests.add(f_harness.digest)
                     effective_extra_archived = arch_map or None
-                ev_extra.update(
-                    _filter_optional_kwargs(
-                        run_evolver,
-                        {
-                            "agent_local_baseline": agent_local_baseline or None,
-                            "bootstrap_mode": bool(bootstrap_mode),
-                            "bootstrap_frontier": effective_bf,
-                            "force_template_only": eff_force_template_only,
-                            "bootstrap_probe_floor": bootstrap_probe_floor,
-                        },
-                    )
-                )
+                ev_opt_payload: dict[str, Any] = {
+                    "agent_local_baseline": agent_local_baseline or None,
+                    "bootstrap_mode": bool(bootstrap_mode),
+                    "bootstrap_frontier": effective_bf,
+                    "force_template_only": eff_force_template_only,
+                    "bootstrap_probe_floor": bootstrap_probe_floor,
+                    "drafts_dir": self._drafts_dir(),
+                }
+                if cold_drafts:
+                    ev_opt_payload["cold_start_drafts"] = cold_drafts
+                if suppress_discovery:
+                    ev_opt_payload["suppress_discovery"] = True
+                ev_extra.update(_filter_optional_kwargs(run_evolver, ev_opt_payload))
                 ft_note = (
                     fast_track_note_override
                     if fast_track_note_override is not None
@@ -7304,7 +8392,7 @@ class Evolution:
                     method_research=config.method_research,
                     method_registry=self.method_registry, local_selection=config.local_selection,
                     starting=starting, starting_label=starting_label, extra_archived=effective_extra_archived,
-                    extra_known=extra_known, relay_note=relay_note, allow_discovery=active_allow_discovery,
+                    extra_known=extra_known, relay_note=effective_relay_note, allow_discovery=active_allow_discovery,
                     stage_tag=stage_tag, inherited_discovery=active_inherited_discovery,
                     fast_track_note=ft_note,
                     shared_judged=session_judged,
@@ -7315,36 +8403,47 @@ class Evolution:
                     **ev_extra,
                 )
             except (Cancelled, KeyboardInterrupt) as error:
+                self._sync_writer_lease(run_id)
                 stopped = getattr(error, "session", None)
                 if stopped is not None:  # what the stopped session spent stays on the record (fold.spending)
                     body = stopped.to_dict()
                     self._log(run_id, "evolver_finished", {
-                        "generation": generation, **session_meta, "status": "interrupted", "candidates": [],
-                        **{key: body.get(key) for key in ("seconds", "tokens", "metered_tokens", "llm_calls",
-                                                          "answered_calls", "failed_calls", "trajectory",
-                                                          "upstream_error", "unsettled")}})
+                        "generation": generation, **session_meta,
+                        **session_telemetry_dict(stopped),
+                        "status": "interrupted", "candidates": [],
+                        "unsettled": body.get("unsettled"),
+                    })
                 raise
             except AgentCrashed as error:
+                self._sync_writer_lease(run_id)
                 # no call reached the gateway: this machine failed the session. Once may be chance (counted as a
                 # service failure, it was reviewed again); a second time the run stops, since waiting changes
                 # nothing
                 body = error.session.to_dict()
                 self._log(run_id, "evolver_finished", {
-                    "generation": generation, **session_meta, "status": "error", "candidates": [],
+                    "generation": generation, **session_meta,
+                    **session_telemetry_dict(error.session),
+                    "status": "error", "candidates": [],
                     "error": f"{type(error).__name__}: {error}"[:2000], **({"rerun": True} if not crashes else {}),
-                    **{key: body.get(key) for key in ("seconds", "tokens", "metered_tokens", "llm_calls",
-                                                      "answered_calls", "failed_calls", "exit_code", "trajectory")}})
+                    "exit_code": body.get("exit_code"),
+                })
                 crashes += 1
                 if crashes > 1:
                     raise HostFailure(f"the evolver session failed on this machine twice: {error}") from error
                 continue
             except Exception as error:
+                self._sync_writer_lease(run_id)
                 self._log(run_id, "evolver_finished", {"generation": generation, **session_meta, "status": "error",
                                                        "error": f"{type(error).__name__}: {error}"[:2000]})
                 raise
             finally:
+                lease_lock = getattr(self, "_lease_lock", None)
+                with lease_lock if lease_lock is not None else contextlib.nullcontext():
+                    self._evolver_side_writers = max(0, getattr(self, "_evolver_side_writers", 0) - 1)
+                self._sync_writer_lease(run_id)
                 if isolated_caches:
-                    with self._cache_lock:
+                    c_lock = getattr(self, "_cache_lock", None)
+                    with c_lock if c_lock is not None else contextlib.nullcontext():
                         for k, v in session_judged.items():
                             self._template_smoke_cache[k] = v
                             while len(self._template_smoke_cache) > MAX_SHARED_JUDGED:
@@ -7353,6 +8452,17 @@ class Evolution:
                             self._template_eval_cache[k] = v
                             while len(self._template_eval_cache) > MAX_SHARED_EVALS:
                                 self._template_eval_cache.pop(next(iter(self._template_eval_cache)), None)
+            c_lock = getattr(self, "_cache_lock", None)
+            with c_lock if c_lock is not None else contextlib.nullcontext():
+                drafts_buf = getattr(self, "_last_session_drafts", None)
+                if drafts_buf is None:
+                    drafts_buf = []
+                    self._last_session_drafts = drafts_buf
+                if isinstance(outcome.get("cold_start_draft"), Mapping):
+                    drafts_buf.append(dict(outcome["cold_start_draft"]))
+                for raw_d in outcome.get("drafts") or ():
+                    if isinstance(raw_d, Mapping):
+                        drafts_buf.append(dict(raw_d))
             session = outcome["session"]
             budget = active_settings.minutes * 60
             stalled = _builder_stalled(outcome)
@@ -7399,11 +8509,14 @@ class Evolution:
                     ):
                         mr["discovery"] = dict(mr["inherited_discovery"])
                 return outcome
-            body = {"generation": generation, **session_meta, **{key: session.get(key) for key in (
-                "status", "seconds", "tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls",
-                "trajectory", "activity", "upstream_error", "stalled_seconds", "queued_seconds", "lost_seconds",
-                "extended_seconds")}, "final_text": str(session.get("final_text") or "")[-4000:], "candidates": [],
-                **({"method_research": outcome["method_research"]} if "method_research" in outcome else {})}
+            body = {
+                "generation": generation,
+                **session_meta,
+                **session_telemetry_dict(session),
+                "final_text": str(session.get("final_text") or "")[-4000:],
+                "candidates": [],
+                **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
+            }
             if early_abort and session["status"] != "infra_failed" and not crippled:
                 body["early_abort"] = (
                     f"evolver ended early ({session.get('seconds', 0):.1f}s) with 0 candidates after upstream error; "
@@ -7572,12 +8685,9 @@ class Evolution:
             **({"beam_parent": beam_parent} if beam_parent else {}),
             **({"model": model} if model else {}),
             **({"reasoning_effort": session["reasoning_effort"]} if session.get("reasoning_effort") else {}),
-            **{key: session.get(key) for key in ("status", "seconds", "tokens", "metered_tokens", "llm_calls",
-                                                 "answered_calls", "failed_calls", "trajectory", "activity",
-                                                 "upstream_error", "continuations", "stalled_seconds",
-                                                 "queued_seconds", "lost_seconds", "extended_seconds")},
+            **session_telemetry_dict(session),
             **ev_tel,
-            "final_text": session["final_text"][-4000:],
+            "final_text": str(session.get("final_text") or "")[-4000:],
             "candidates": [{"name": item["name"], "status": item["status"]} for item in outcome["candidates"]],
             **({"method_research": outcome["method_research"]} if "method_research" in outcome else {}),
         })
@@ -7629,6 +8739,7 @@ class Evolution:
         stage_tag: str = "",
         inherited_discovery: dict[str, Any] | None = None,
         force_template_only: bool | None = None,
+        suppress_discovery: bool = False,
     ) -> list[tuple[int, dict[str, Any], Harness, dict[str, Any]]]:
         """Run independent parallel per-parent evolver branches with strict total quota == ``total_candidates``."""
 
@@ -7712,7 +8823,7 @@ class Evolution:
                 extra_archived=branch_archived or None,
                 extra_known=branch_known or None,
                 relay_note=combined_note,
-                allow_discovery=(allow_discovery and idx == 0),
+                allow_discovery=(allow_discovery and idx == 0 and not suppress_discovery),
                 stage_tag=f"{stage_tag}-b{idx + 1}",
                 inherited_discovery=inherited_discovery,
                 beam_branch=idx + 1,
@@ -7720,6 +8831,7 @@ class Evolution:
                 isolated_caches=parallel,
                 workers=branch_workers,
                 branch_model_context=branch_mctxs[idx],
+                **({"suppress_discovery": True} if suppress_discovery else {}),
                 **(
                     {"force_template_only": force_template_only}
                     if force_template_only is not None
@@ -8002,7 +9114,22 @@ class Evolution:
         boot_disc = _round_completed_discovery(view, generation, require_records=False)
         if boot_disc is None and generation == 1:
             boot_disc = _bootstrap_completed_discovery(view, require_records=True)
-        propose_allow_disc = boot_disc is None
+        seed_dig = str(((view.get("seed") or {}) if isinstance(view.get("seed"), Mapping) else {}).get("digest") or "")
+        seed_only_cold = is_seed_only_frontier(state.frontier, seed_dig) and incumbent.digest == seed_dig
+        propose_suppress_disc = False
+        if boot_disc is None and seed_only_cold:
+            prior_run_disc = _run_completed_discovery(view, require_records=False)
+            if prior_run_disc is not None:
+                boot_disc = prior_run_disc
+                propose_suppress_disc = True
+        propose_allow_disc = boot_disc is None and not propose_suppress_disc
+        propose_disc_note = (
+            "## 冷启动复用说明\n"
+            "- 当前前沿仍停留在种子版本，且本运行已完成前序方法调研；请直接复用已继承文献与方法卡，"
+            "跳过重复的全面调研，立即编码并验证核心基础模板。\n"
+            if propose_suppress_disc
+            else ""
+        )
         if config.beam_width > 1 and config.candidates >= 2:
             resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
             if len(resolved_parents) >= 2:
@@ -8013,8 +9140,10 @@ class Evolution:
                     total_minutes=config.evolver_minutes,
                     total_tokens=config.evolver_tokens,
                     chosen_model=chosen_model,
+                    relay_note=propose_disc_note,
                     allow_discovery=propose_allow_disc,
                     inherited_discovery=boot_disc,
+                    suppress_discovery=propose_suppress_disc,
                 )
                 found, _ = self._collect_beam_candidates(
                     run_id, generation, incumbent, branch_results, seen,
@@ -8031,8 +9160,10 @@ class Evolution:
         sticky_force_tpl = self._auto_fast_track_force_template_only(generation, view)
         outcome = self._run_evolver_session(
             run_id, generation, incumbent, view, snapshot, settings=settings,
+            relay_note=propose_disc_note,
             allow_discovery=propose_allow_disc,
             inherited_discovery=boot_disc,
+            **({"suppress_discovery": True} if propose_suppress_disc else {}),
             **({"force_template_only": True} if sticky_force_tpl else {}),
         )
         found: list[dict[str, Any]] = []
@@ -8178,11 +9309,21 @@ class Evolution:
                 if beh and beh not in extra_known:
                     extra_known[beh] = f"本代前序接力阶段候选 {cand.get('label') or cand.get('name')}"
         chosen_model = self._evolver_model_for(generation, relay_stage=stage, view=live_view)
+        seed_dig = str(
+            ((live_view.get("seed") or {}) if isinstance(live_view.get("seed"), Mapping) else {}).get("digest") or ""
+        )
+        seed_only_cold = is_seed_only_frontier(state.frontier, seed_dig) and incumbent.digest == seed_dig
+        stage_suppress_discovery = False
         if stage == 1:
             inherited = _round_completed_discovery(live_view, generation, relay_stage=1, require_records=False)
             if inherited is None and generation == 1:
                 inherited = _bootstrap_completed_discovery(live_view, require_records=True)
-            stage_allow_discovery = inherited is None
+            if inherited is None and seed_only_cold:
+                prior_run_disc = _run_completed_discovery(live_view, require_records=False)
+                if prior_run_disc is not None:
+                    inherited = prior_run_disc
+                    stage_suppress_discovery = True
+            stage_allow_discovery = inherited is None and not stage_suppress_discovery
         else:
             stage_allow_discovery = False
             inherited = round_discovery(live_view["rounds"][-1]) if live_view["rounds"] else None
@@ -8190,6 +9331,18 @@ class Evolution:
                 inherited = _round_completed_discovery(live_view, generation, require_records=False)
             if inherited is None and generation == 1:
                 inherited = _bootstrap_completed_discovery(live_view, require_records=True)
+            if inherited is None and seed_only_cold:
+                prior_run_disc = _run_completed_discovery(live_view, require_records=False)
+                if prior_run_disc is not None:
+                    inherited = prior_run_disc
+                    stage_suppress_discovery = True
+        if stage_suppress_discovery:
+            relay_note = (
+                f"{relay_note.strip()}\n\n"
+                "## 冷启动复用说明\n"
+                "- 当前前沿仍停留在种子版本且本运行前序轮次已完成调研；请直接复用已继承文献与草稿，"
+                "跳过重复全面调研，集中构建 1–2 个稳健的高通过率基础模板。\n"
+            )
         stage_found: list[dict[str, Any]] = []
         stage_rejected: list[dict[str, Any]] = []
         seen = state.tried | {behavior_digest(incumbent)} | stage_seen
@@ -8240,6 +9393,7 @@ class Evolution:
                 allow_discovery=stage_allow_discovery,
                 stage_tag=f"-r{stage}",
                 inherited_discovery=inherited,
+                suppress_discovery=stage_suppress_discovery,
             )
             stage_found, stage_rejected = self._collect_beam_candidates(
                 run_id, generation, incumbent, branch_results, seen,
@@ -8260,6 +9414,7 @@ class Evolution:
                 extra_archived=extra_archived, extra_known=extra_known,
                 relay_note=relay_note, allow_discovery=stage_allow_discovery, stage_tag=f"-r{stage}",
                 inherited_discovery=inherited,
+                **({"suppress_discovery": True} if stage_suppress_discovery else {}),
                 **({"force_template_only": True} if sticky_force_tpl else {}),
             )
             for candidate in outcome["candidates"]:
@@ -8369,15 +9524,49 @@ class Evolution:
         generation: int,
         incumbent: Harness,
         completed_stages: Sequence[dict[str, Any]],
+        *,
+        view: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Promote top cross-stage relay finalists as official round candidates (or early-exit if all worse)."""
 
         gates = getattr(getattr(self, "suite", None), "gates", None)
+        policy = self._gate_policy()
+        live_view = view if isinstance(view, Mapping) else self.view(run_id)
+        all_stage_eps = [
+            ep
+            for st in completed_stages
+            if isinstance(st, Mapping)
+            for ep in (st.get("episodes") or ())
+            if isinstance(ep, Mapping)
+        ]
+        fin_inc_probes, fin_inc_probe_rate = self._incumbent_probe_summary(
+            live_view, incumbent.digest, extra_entries=all_stage_eps
+        )
+        fin_has_probes = any(getattr(t, "probes", None) for t in self.tasks) or any(
+            isinstance(ep.get("probes"), Mapping) for ep in all_stage_eps
+        )
+        fin_req_probe = (
+            self._calibrated_target_probe_bar(
+                live_view,
+                incumbent.digest,
+                incumbent_probe_rate=fin_inc_probe_rate,
+                extra_entries=all_stage_eps,
+                mode="outer",
+            )
+            if fin_has_probes
+            else None
+        )
+        fin_task_groups = self._task_groups_map()
         finalists = select_finalists(
             completed_stages,
             limit=self._relay_finalist_limit(),
             min_delta=getattr(gates, "min_delta", None),
             task_cap=getattr(gates, "task_cap", None),
+            required_probe_pass_rate=fin_req_probe,
+            max_diagnostic_violation_rate=policy.max_diagnostic_violation_rate,
+            task_groups=fin_task_groups or None,
+            min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
+            incumbent_probes=fin_inc_probes or None,
         )
         promoted: list[dict[str, Any]] = []
         for idx, item in enumerate(finalists):
@@ -8496,6 +9685,15 @@ class Evolution:
         stage_seen: set[str] = set()
         stage_seen_fps: set[tuple[Any, ...]] = set()
         stage_ft_mode = config.template_fast_track or bool(self._fast_track_note(generation, view))
+        seed_dig = str(((view.get("seed") or {}) if isinstance(view.get("seed"), Mapping) else {}).get("digest") or "")
+        inc_tpl_score = self._measured_incumbent_template_score(view, incumbent)
+        cold_start_naive_relay = bool(
+            is_seed_only_frontier(state.frontier, seed_dig)
+            and seed_dig
+            and incumbent.digest == seed_dig
+            and inc_tpl_score is not None
+            and inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE
+        )
         completed_stages: list[dict[str, Any]] = []
 
         for stage in range(1, total_stages + 1):
@@ -8540,21 +9738,33 @@ class Evolution:
                 stage_minutes = effective_stage_minutes(
                     config.evolver_minutes, total_stages, stage, front_load=front_load_s1
                 )
+                eff_stage_cands = (
+                    min(stage_cands, max(1, min(int(config.candidates), 2)))
+                    if (cold_start_naive_relay and starting.digest == incumbent.digest and len(stage_elites) <= 1)
+                    else stage_cands
+                )
                 stage_plan_id, stage_tasks, stage_found = self._plan_relay_stage(
                     run_id, generation, stage, total_stages, incumbent, starting, starting_label,
                     state, snapshot, measurement, completed_stages, extra_archived, stage_seen,
-                    stage_cands=stage_cands, stage_minutes=stage_minutes, stage_tokens=stage_tokens,
+                    stage_cands=eff_stage_cands, stage_minutes=stage_minutes, stage_tokens=stage_tokens,
                     task_difficulty=difficulty, balance_scores=balance_scores, stage_elites=stage_elites,
                     incumbent_baseline=baseline, stage_seen_fps=stage_seen_fps,
                 )
 
+            stage_live_view = self.view(run_id)
             stage_fast, judge_inc_fast = self._relay_stage_fast_track(
-                generation, stage_found, completed_stages, self.view(run_id),
+                generation, stage_found, completed_stages, stage_live_view,
                 stage_tasks=stage_tasks, incumbent_baseline=baseline,
             )
             stage_gates = getattr(getattr(self, "suite", None), "gates", None)
+            stage_policy = self._gate_policy()
             stage_min_delta = getattr(stage_gates, "min_delta", None)
             stage_task_cap = getattr(stage_gates, "task_cap", None)
+            stage_task_groups = self._task_groups_map(stage_tasks)
+            stage_req_probe: float | None = None
+            stage_max_diag = stage_policy.max_diagnostic_violation_rate
+            stage_min_group_probe: float | None = None
+            stage_inc_probes: dict[str, dict[str, Any]] = {}
             if not stage_found:
                 stage_entries: list[dict[str, Any]] = []
                 ranked: list[dict[str, Any]] = []
@@ -8567,11 +9777,43 @@ class Evolution:
                     tasks=stage_tasks, relay_stage=stage,
                 )
                 _require_replies(stage_entries)
+                usable_stage_entries = [e for e in stage_entries if usable(e)]
+                if usable_stage_entries and any(
+                    getattr(t, "probes", None) or getattr(t, "diagnostics", None) for t in stage_tasks
+                ):
+                    self._prefetch_round_v2_metadata(
+                        run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
+                    )
+                stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
+                    stage_live_view, incumbent.digest, extra_entries=stage_entries
+                )
+                stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
+                    isinstance(e.get("probes"), Mapping) for e in stage_entries
+                )
+                stage_req_probe = (
+                    self._calibrated_target_probe_bar(
+                        stage_live_view,
+                        incumbent.digest,
+                        incumbent_probe_rate=stage_inc_probe_rate,
+                        extra_entries=stage_entries,
+                        mode="outer",
+                    )
+                    if stage_has_probes
+                    else None
+                )
+                stage_min_group_probe = (
+                    stage_policy.min_group_probe_rate if stage_req_probe is not None else None
+                )
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
+                    required_probe_pass_rate=stage_req_probe,
+                    max_diagnostic_violation_rate=stage_max_diag,
+                    task_groups=stage_task_groups or None,
+                    min_group_probe_rate=stage_min_group_probe,
+                    incumbent_probes=stage_inc_probes or None,
                 )
             else:
                 need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
@@ -8580,19 +9822,42 @@ class Evolution:
                     stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
                 )
                 _require_replies(stage_entries)
-                inc_relay_entries = [
-                    e for e in stage_entries if e.get("role") == "incumbent" and usable(e)
-                ]
-                if inc_relay_entries:
+                usable_stage_entries = [e for e in stage_entries if usable(e)]
+                if usable_stage_entries:
                     self._prefetch_round_v2_metadata(
-                        run_id, generation, [], inc_relay_entries, incumbent_harness=incumbent,
+                        run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
                     )
+                stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
+                    stage_live_view, incumbent.digest, extra_entries=stage_entries
+                )
+                stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
+                    isinstance(e.get("probes"), Mapping) for e in stage_entries
+                )
+                stage_req_probe = (
+                    self._calibrated_target_probe_bar(
+                        stage_live_view,
+                        incumbent.digest,
+                        incumbent_probe_rate=stage_inc_probe_rate,
+                        extra_entries=stage_entries,
+                        mode="outer",
+                    )
+                    if stage_has_probes
+                    else None
+                )
+                stage_min_group_probe = (
+                    stage_policy.min_group_probe_rate if stage_req_probe is not None else None
+                )
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
+                    required_probe_pass_rate=stage_req_probe,
+                    max_diagnostic_violation_rate=stage_max_diag,
+                    task_groups=stage_task_groups or None,
+                    min_group_probe_rate=stage_min_group_probe,
+                    incumbent_probes=stage_inc_probes or None,
                 )
 
             allow_ss = stage < total_stages
@@ -8603,15 +9868,26 @@ class Evolution:
                 allow_stepping_stone=allow_ss,
                 min_delta=stage_min_delta,
                 task_cap=stage_task_cap,
+                required_probe_pass_rate=stage_req_probe,
+                max_diagnostic_violation_rate=stage_max_diag,
+                task_groups=stage_task_groups or None,
+                min_group_probe_rate=stage_min_group_probe,
+                incumbent_probes=stage_inc_probes or None,
             )
             if config.beam_width > 1:
                 stage_elites = pick_stage_elites(
                     ranked,
                     k=config.beam_width,
+                    beam_width=config.beam_width,
                     fallback_elites=stage_elites,
                     allow_stepping_stone=allow_ss,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
+                    required_probe_pass_rate=stage_req_probe,
+                    max_diagnostic_violation_rate=stage_max_diag,
+                    task_groups=stage_task_groups or None,
+                    min_group_probe_rate=stage_min_group_probe,
+                    incumbent_probes=stage_inc_probes or None,
                 )
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,
@@ -8640,7 +9916,13 @@ class Evolution:
                 starting = resolve(leader["digest"])
                 starting_label = str(leader.get("label") or leader.get("name") or starting.name)
 
-        return self._promote_relay_finalists(run_id, generation, incumbent, completed_stages)
+        return self._promote_relay_finalists(
+            run_id,
+            generation,
+            incumbent,
+            completed_stages,
+            **_filter_optional_kwargs(self._promote_relay_finalists, {"view": self.view(run_id)}),
+        )
 
     def _run_episode_pool(
         self,
@@ -8654,6 +9936,7 @@ class Evolution:
         *,
         relay_stage: int | None = None,
         prefix: str = "episode",
+        target_probe_bar: float | None = None,
     ) -> list[dict[str, Any]]:
         """Run a batch of episode specs concurrently, reusing verified recovered slots and cancelling on error."""
 
@@ -8667,9 +9950,14 @@ class Evolution:
                          slot_attempts: int) -> dict[str, Any]:
             if delay > 0.0 and self.cancel.wait(delay):
                 raise Cancelled("the run was cancelled")
+            ep_opt: dict[str, Any] = {}
+            if relay_stage is not None:
+                ep_opt["relay_stage"] = relay_stage
+            if target_probe_bar is not None:
+                ep_opt["target_probe_bar"] = target_probe_bar
             return self._episode(
                 run_id, generation, *spec_item, snapshot, plan_id, slot_attempts,
-                **({"relay_stage": relay_stage} if relay_stage is not None else {}),
+                **_filter_optional_kwargs(self._episode, ep_opt),
             )
 
         with ThreadPoolExecutor(max_workers=self.config.concurrency, thread_name_prefix=prefix) as pool:
@@ -8898,7 +10186,12 @@ class Evolution:
         work_items = [(harness, role, name, task) for task in chosen_tasks for harness, role, name in jobs]
         model_context = self._ensure_model_context(run_id, generation=generation)
         expected_protocol = self._judge_protocol()
-        ft_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        ft_cache_lock = getattr(self, "_cache_lock", None)
+        with ft_cache_lock if ft_cache_lock is not None else contextlib.nullcontext():
+            scored_cache = getattr(self, "_scored_probe_cache", None) or {}
+            ft_probe_cache: dict[tuple[str, str], dict[str, Any]] = {
+                k: dict(v) for k, v in scored_cache.items()
+            }
         ft_probe_lock = threading.Lock()
 
         def run_one(item: tuple[Harness, str, str | None, TaskSpec]) -> dict[str, Any]:
@@ -8985,6 +10278,7 @@ class Evolution:
                                 if probe_sum is not None:
                                     with ft_probe_lock:
                                         ft_probe_cache[cache_key] = dict(probe_sum)
+                                    self._cache_scored_probe(task.id, prog_digest, probe_sum)
                     elif role == "candidate":
                         if req_probes and getattr(bench.task, "probes", None):
                             probe_sum = probe_failure_summary(bench, f"probe_score_{report.get('status')}")
@@ -9201,7 +10495,9 @@ class Evolution:
         )
         with self._reuse_ledger([e for vals in pre_pool.values() for e in vals]) as pre_ledger:
             pre_filtered = {
-                tid: _filter_degenerate_arm_entries(vals, ledger=pre_ledger)
+                tid: _filter_degenerate_arm_entries(
+                    vals, ledger=pre_ledger, check_crash_outlier=True, peers=vals
+                )
                 for tid, vals in pre_pool.items()
             }
         affected: list[TaskSpec] = []
@@ -9237,7 +10533,8 @@ class Evolution:
 
     def _episode(self, run_id: str, generation: int, harness: Harness, role: str, name: str | None,
                  task: TaskSpec, replicate: int, snapshot: Snapshot, plan_id: str,
-                 first_attempt: int, *, relay_stage: int | None = None) -> dict[str, Any]:
+                 first_attempt: int, *, relay_stage: int | None = None,
+                 target_probe_bar: float | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {"task": task.id, "harness": harness.digest, "role": role, "candidate": name,
                                  "replicate": replicate, "guidance": snapshot.guidance[task.id],
                                  **({"relay_stage": relay_stage} if relay_stage is not None else {})}
@@ -9246,6 +10543,20 @@ class Evolution:
         # that no outage explains; bounded single rerun when a degenerate loop/budget abort left zero submission
         failures = outages = unstable = degenerate_reruns = 0
         active_effort: str | None = self.config.episode_reasoning_effort
+        req_probes = bool(getattr(getattr(self.suite, "gates", None), "require_probes", False))
+        eff_target_probe_bar = finite_float(target_probe_bar)
+        if eff_target_probe_bar is None:
+            eff_target_probe_bar = finite_float(getattr(self, "_active_target_probe_bar", None))
+        if eff_target_probe_bar is None and req_probes:
+            live_v: Mapping[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                if isinstance(self.ledger_path, Path) and self.ledger_path.is_file():
+                    live_v = self.view(run_id)
+            eff_target_probe_bar = self._calibrated_target_probe_bar(
+                live_v,
+                (harness.digest if role == "incumbent" else None),
+                mode="outer",
+            )
         while True:
             if self.cancel.is_set():
                 raise Cancelled("the run was cancelled")
@@ -9255,13 +10566,13 @@ class Evolution:
             stage_text = f"接力{relay_stage}" if relay_stage is not None else ""
             who = "在任" if role == "incumbent" else f"候选{name}"
             label = f"{run_id} 第{generation}代{stage_text} {who} {task.id}"
-            req_probes = bool(getattr(getattr(self.suite, "gates", None), "require_probes", False))
             config = EpisodeConfig(
                 task=task.id, harness=harness.digest, minutes=self.config.minutes, tokens=self.config.tokens,
                 model=self.config.model, reasoning_effort=active_effort, label=label, limits=self.config.limits,
                 timeouts=self.config.timeouts, expert_until=snapshot.until, local_selection=self.config.local_selection,
                 require_probes=req_probes,
                 min_probe_pass_rate=getattr(getattr(self.suite, "gates", None), "min_probe_pass_rate", None),
+                target_probe_bar=eff_target_probe_bar,
                 model_tools_enabled=self._model_tools_enabled(),
                 model_acquire_enabled=bool(getattr(self.config, "model_acquire_enabled", True)),
                 model_pretrained_enabled=bool(getattr(self.config, "model_pretrained_enabled", False)),
@@ -9352,12 +10663,13 @@ class Evolution:
                 ):
                     degenerate_reruns += 1
                     entry["degenerate_reruns"] = degenerate_reruns
-                    cur_effort = active_effort or str(
-                        getattr(getattr(harness, "agent", None), "reasoning_effort", "") or ""
-                    )
-                    stepped = _step_down_reasoning_effort(cur_effort) if cur_effort else ""
-                    if stepped and stepped != cur_effort:
-                        active_effort = stepped
+                    if not is_provider_starved:
+                        cur_effort = active_effort or str(
+                            getattr(getattr(harness, "agent", None), "reasoning_effort", "") or ""
+                        )
+                        stepped = _step_down_reasoning_effort(cur_effort) if cur_effort else ""
+                        if stepped and stepped != cur_effort:
+                            active_effort = stepped
                     continue
                 break
             entry["upstream_error"] = (result.get("upstream_error") or "")[:500]
@@ -9683,6 +10995,98 @@ def _extract_agent_local_baseline(
     return baseline
 
 
+def _fast_track_drift_since_last_agent_voi(
+    view: Mapping[str, Any],
+) -> tuple[int, float, int | None, bool]:
+    """Count finished fast-track rounds and cumulative adopted fast-track gain since the last agent-episode round.
+
+    Returns ``(ft_rounds, cumulative_ft_gain, last_agent_gen, last_agent_has_tattr)``.
+    """
+
+    ft_rounds = 0
+    cumulative_gain = 0.0
+    last_agent_gen: int | None = None
+    last_agent_has_tattr = False
+    for round_ in reversed(finished_rounds(view)):
+        gen = int(round_.get("generation") or 0)
+        scale = round_eval_scale(round_)
+        plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
+        eps = [e for e in (round_.get("episodes") or ()) if usable(e)]
+        is_ft = (
+            gen > 0
+            and (
+                scale == EVAL_SCALE_TEMPLATE
+                or plan_ft
+                or (bool(eps) and all(bool(e.get("fast_track")) for e in eps))
+            )
+        )
+        if is_ft:
+            ft_rounds += 1
+            adopted_name = round_.get("adopted")
+            if adopted_name:
+                round_delta: float | None = None
+                for cand in round_.get("candidates") or ():
+                    if isinstance(cand, Mapping) and cand.get("name") == adopted_name:
+                        dec = cand.get("decision")
+                        if isinstance(dec, Mapping):
+                            round_delta = finite_float(dec.get("delta"))
+                        break
+                if round_delta is None:
+                    round_delta = finite_float(round_.get("adoption_delta") or round_.get("delta"))
+                if round_delta is None and eps:
+                    c_scores = [
+                        sc for e in eps
+                        if e.get("role") == "candidate"
+                        and e.get("candidate") == adopted_name
+                        and (sc := finite_float(e.get("score"))) is not None
+                    ]
+                    i_scores = [
+                        sc for e in eps
+                        if e.get("role") == "incumbent"
+                        and (sc := finite_float(e.get("score"))) is not None
+                    ]
+                    if c_scores and i_scores:
+                        round_delta = (sum(c_scores) / len(c_scores)) - (sum(i_scores) / len(i_scores))
+                if round_delta is not None and round_delta > 0.0:
+                    cumulative_gain += round_delta
+            continue
+        agent_eps = [e for e in _round_agent_episodes(round_) if usable(e)]
+        if scale == EVAL_SCALE_EPISODE or agent_eps:
+            last_agent_gen = gen
+            last_agent_has_tattr = bool(round_.get("template_attribution"))
+            break
+    return ft_rounds, round(cumulative_gain, 6), last_agent_gen, last_agent_has_tattr
+
+
+def _voi_reprobe_due(
+    view: Mapping[str, Any],
+    *,
+    max_episode_seconds: float | None = None,
+    has_voi: bool | None = None,
+) -> tuple[bool, str]:
+    """Bounded periodic VOI re-probe trigger preventing indefinite Gen-1 fast-track lock-in.
+
+    Triggers an agent-episode VOI check round when finished fast-track rounds since the last agent VOI
+    measurement reach ``VOI_REPROBE_INTERVAL`` (or cumulative fast-track adopted gain reaches
+    ``VOI_REPROBE_CUMULATIVE_GAIN``), while still respecting ``_fast_track_stall_reset_blocked``.
+    """
+
+    ft_rounds, ft_gain, _last_gen, last_has_tattr = _fast_track_drift_since_last_agent_voi(view)
+    use_voi_interval = bool(has_voi) if has_voi is not None else last_has_tattr
+    interval = VOI_REPROBE_INTERVAL if use_voi_interval else (VOI_REPROBE_INTERVAL + 1)
+    reason = ""
+    if ft_rounds >= interval:
+        reason = f"fast_track_rounds={ft_rounds}>={interval}"
+    elif ft_rounds >= 2 and ft_gain >= VOI_REPROBE_CUMULATIVE_GAIN:
+        reason = f"fast_track_gain={ft_gain:+.4f}>={VOI_REPROBE_CUMULATIVE_GAIN:+.4f}"
+    if not reason:
+        return False, ""
+    blocked, _med_s = _fast_track_stall_reset_blocked(view, max_episode_seconds=max_episode_seconds)
+    if blocked:
+        return False, ""
+    return True, reason
+
+
 def _recent_template_attribution_voi(
     view: Mapping[str, Any], *, min_tasks: int = 2, min_episodes: int = 1
 ) -> dict[str, Any] | None:
@@ -9789,6 +11193,9 @@ def _recent_template_attribution_voi(
             keep_rate = sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)
         else:
             keep_rate = None
+        ft_rounds, ft_gain, _last_agent_gen, _last_tattr = _fast_track_drift_since_last_agent_voi(view)
+        src_gen = int(round_.get("generation") or 0)
+        matches_inc = bool(incumbent and matched_harness == incumbent)
         return {
             "n": n,
             "n_episodes": effective_n_episodes,
@@ -9799,6 +11206,14 @@ def _recent_template_attribution_voi(
             "ucb_pos": ucb_pos,
             "max_over": max_over,
             "keep_rate": keep_rate,
+            "source_generation": src_gen,
+            "matches_current_incumbent": matches_inc,
+            "stale_fast_track_rounds": ft_rounds,
+            "stale_fast_track_gain": ft_gain,
+            "stale_reprobe_due": bool(
+                ft_rounds >= VOI_REPROBE_INTERVAL
+                or (ft_rounds >= 2 and ft_gain >= VOI_REPROBE_CUMULATIVE_GAIN)
+            ),
         }
     return None
 
@@ -9918,6 +11333,11 @@ def _auto_fast_track_status(
     )
     keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
     voi = _recent_template_attribution_voi(view, min_tasks=2, min_episodes=min_episodes)
+    reprobe_due, _reprobe_reason = _voi_reprobe_due(
+        view, max_episode_seconds=max_episode_seconds, has_voi=(voi is not None)
+    )
+    if reprobe_due:
+        return False, ""
     if voi is not None:
         if int(voi.get("n_episodes") or 0) < max(1, int(min_episodes)):
             return False, ""

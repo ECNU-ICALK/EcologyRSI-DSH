@@ -705,10 +705,27 @@ def render_beam_brief(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def is_seed_only_frontier(
+    frontier: Sequence[Mapping[str, Any]],
+    seed_digest: str | None,
+) -> bool:
+    """True when the active frontier contains only the initial ``seed_digest`` (cold-start state)."""
+
+    seed_dig = str(seed_digest or "").strip()
+    if not seed_dig:
+        return False
+    members = [item for item in frontier if isinstance(item, Mapping) and item.get("digest")]
+    if not members:
+        return True
+    return len(members) == 1 and str(members[0].get("digest") or "") == seed_dig
+
+
 __all__ = [
+    "COLD_START_NAIVE_LOCAL_SCORE",
     "MAX_BEAM_WIDTH",
     "allocate_beam_slots",
     "extract_frontier",
+    "is_seed_only_frontier",
     "render_beam_brief",
     "select_top_k_frontier",
 ]

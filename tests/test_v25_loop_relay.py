@@ -991,9 +991,13 @@ class TestTask5RelayRefreshAndEdgeCases(unittest.TestCase):
                 view_before = evo.view(run_id)
                 evo._round(run_id, view_before, evo.state(view_before))
 
-            # Hidden probes & diagnostics WERE recorded on all 4 Gen 3 relay incumbent refresh episodes!
-            self.assertEqual(len(probe_calls), 4)
-            self.assertEqual(len(diag_calls), 4)
+            # Hidden probes & diagnostics WERE recorded on all 4 incumbent + 4 candidate Gen 3 relay episodes (8 total)!
+            self.assertEqual(len(probe_calls), 8)
+            self.assertEqual(len(diag_calls), 8)
+            self.assertEqual(sum(1 for ep in probe_calls if ":inc:" in ep), 4)
+            self.assertEqual(sum(1 for ep in probe_calls if ":inc:" not in ep), 4)
+            self.assertEqual(sum(1 for ep in diag_calls if ":inc:" in ep), 4)
+            self.assertEqual(sum(1 for ep in diag_calls if ":inc:" not in ep), 4)
             # Final ran ZERO duplicate incumbent episodes!
             self.assertEqual(seen_final_inc_jobs, [])
 
