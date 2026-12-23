@@ -1156,24 +1156,48 @@ def _resolve_control_blind_indices(
     future_columns: Sequence[str] | None = None,
     future_specs: Sequence[Mapping[str, Any]] | None = None,
 ) -> list[int]:
-    """Return future column indices to structurally zero/blind when ``control_blind=True``."""
+    """Fail-closed selection of future column indices to structurally zero/blind when ``control_blind=True``.
+
+    Evaluates every column ``0..n_fut-1`` individually: keeps ONLY columns explicitly declared (or
+    canonically named when undeclared) in ``{"environment", "calendar", "forecast"}`` and not marked
+    in ``action_fut_indices``. All declared action and unknown/undeclared columns are blinded.
+    """
 
     if not control_blind or n_fut <= 0:
         return []
-    valid_act = sorted({int(i) for i in action_fut_indices if 0 <= int(i) < n_fut})
-    if valid_act:
-        return valid_act
-    # If explicit future_specs declared roles and none are action, keep those non-action columns intact.
+    safe_roles = frozenset({"environment", "calendar", "forecast"})
+    act_set = {int(i) for i in action_fut_indices if 0 <= int(i) < n_fut}
+    cols = [str(c) for c in (future_columns or ())]
+    role_by_name: dict[str, str] = {}
+    role_by_idx: dict[int, str] = {}
     if future_specs:
-        return []
-    cols = [str(c) for c in (future_columns or ())][:n_fut]
-    if cols:
-        keep_roles = frozenset({"environment", "calendar", "forecast"})
-        non_action = [idx for idx, col in enumerate(cols) if _canonical_role(col) in keep_roles]
-        if non_action:
-            non_action_set = set(non_action)
-            return [idx for idx in range(n_fut) if idx not in non_action_set]
-    return list(range(n_fut))
+        for idx, item in enumerate(future_specs):
+            if isinstance(item, Mapping):
+                raw_r = str(item.get("role") or "").strip()
+                if raw_r:
+                    norm_r = _canonical_role(raw_r)
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        role_by_name[name] = norm_r
+                    if idx < n_fut:
+                        role_by_idx[idx] = norm_r
+    blind: list[int] = []
+    for idx in range(n_fut):
+        if idx in act_set:
+            blind.append(idx)
+            continue
+        col_name = cols[idx] if idx < len(cols) else ""
+        declared_role = role_by_name.get(col_name, "") if col_name else ""
+        if not declared_role:
+            declared_role = role_by_idx.get(idx, "")
+        if declared_role:
+            if declared_role not in safe_roles:
+                blind.append(idx)
+        elif col_name and _canonical_role(col_name) in safe_roles:
+            continue
+        else:
+            blind.append(idx)
+    return blind
 
 
 class BuiltinSequenceModel:
@@ -1644,6 +1668,7 @@ def _load_tirex2(device: str) -> tuple[Any, Any]:
                 actual_dev = _normalize_device_label(dev) or "cpu"
                 actual_key = f"tirex2::{actual_dev}"
                 _MODEL_CACHE[actual_key] = res
+                _MODEL_CACHE[req_key] = res
                 _MODEL_DEVICE_USED[actual_key] = actual_dev
                 _MODEL_DEVICE_USED[req_key] = actual_dev
                 return res
@@ -5768,6 +5793,7 @@ def _save_standalone_artifact(
                         all_tensors[f"{pfx}fut_mean"] = p_entry["fut_mean"].astype(np.float64)
                         all_tensors[f"{pfx}fut_std"] = p_entry["fut_std"].astype(np.float64)
                     p_arch = p_entry.get("arch_cfg") or {}
+                    p_mono = p_arch.get("action_monotonicity")
                     parts_meta.append({
                         "index": p_idx,
                         "key": _pkey,
@@ -5783,6 +5809,7 @@ def _save_standalone_artifact(
                         "local_scale_floor": bool(p_arch.get("local_scale_floor", False)),
                         "context_conditioned_control": bool(p_arch.get("context_conditioned_control", False)),
                         **({"n_exog_ctx": int(p_arch["n_exog_ctx"])} if p_arch.get("n_exog_ctx") else {}),
+                        "action_monotonicity": p_mono,
                         "lookback": int(p_entry["lookback"]),
                         "n_targets": int(p_entry["n_targets"]),
                         "n_exog": int(p_entry["n_exog"]),
@@ -5886,6 +5913,7 @@ def _save_standalone_artifact(
                 tensors["fut_std"] = entry["fut_std"].astype(np.float64)
             _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "torch_seq"})
             s_arch = entry.get("arch_cfg") or {}
+            s_mono = s_arch.get("action_monotonicity")
             saved_cfg = {
                 **config, "lookback": entry["lookback"], "n_targets": entry["n_targets"], "n_exog": entry["n_exog"],
                 "n_fut": int(entry.get("n_fut", 0)),
@@ -5903,6 +5931,10 @@ def _save_standalone_artifact(
                 "season_steps": int(entry.get("season_steps", 1)),
                 "use_seasonal": entry.get("use_seasonal"),
             }
+            if s_mono is not None:
+                saved_cfg["action_monotonicity"] = s_mono
+            else:
+                saved_cfg.pop("action_monotonicity", None)
         actual_dev = str(entry.get("device") or ("cpu" if entry["kind"] == "builtin_seq" else device))
         saved_metrics = {
             k: v
@@ -7009,6 +7041,8 @@ def _run_builtin_sequence_artifact(
     spec: Mapping[str, Any] | None,
     history_columns: Sequence[str] | None,
     future_columns: Sequence[str] | None,
+    has_segments_override: bool | None = None,
+    origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Run built-in sequence inference with shared featurization, multi-target batching, and post-processing."""
 
@@ -7019,9 +7053,18 @@ def _run_builtin_sequence_artifact(
 
     # For partitioned artifacts, match by (step, horizons) first when featurizing raw histories so
     # raw column width never biases partition selection.
-    req_has_seg: bool | None = None
-    if seg_arr is not None:
-        seg_flat = np.asarray(seg_arr).reshape(-1)
+    req_has_seg: bool | None = has_segments_override
+    if req_has_seg is None and seg_arr is not None:
+        seg_np = np.asarray(seg_arr)
+        if origin_valid_lengths is not None and seg_np.ndim == 2:
+            v_lens = np.asarray(origin_valid_lengths, dtype=np.int64).reshape(-1)
+            unpadded = [
+                seg_np[oi, -max(1, int(v_lens[oi])) :]
+                for oi in range(min(int(seg_np.shape[0]), int(v_lens.size)))
+            ]
+            seg_flat = np.concatenate(unpadded) if unpadded else np.zeros(0, dtype=np.int64)
+        else:
+            seg_flat = seg_np.reshape(-1)
         if seg_flat.size > 0:
             req_has_seg = bool(np.any(seg_flat < 0)) or int(np.unique(seg_flat).size) > 1
     unit = _resolve_builtin_sequence_target_unit(
@@ -7112,6 +7155,7 @@ def _run_builtin_sequence_artifact(
         history_columns=history_columns,
         future_columns=future_columns,
         segment_id=seg_arr,
+        origin_valid_lengths=origin_valid_lengths,
         trained_targets=unit["trained_targets"],
         trained_horizons=unit["trained_horizons"],
         trained_future_columns=unit["trained_future_columns"],
@@ -7262,6 +7306,8 @@ def _predict_from_artifact(
     spec: Mapping[str, Any] | None = None,
     history_columns: Sequence[str] | None = None,
     future_columns: Sequence[str] | None = None,
+    has_segments_override: bool | None = None,
+    origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     loaded = _load_artifact_model_cached(weights_path, manifest, device)
     kind = loaded["kind"]
@@ -7293,6 +7339,7 @@ def _predict_from_artifact(
                 history_columns=history_columns,
                 future_columns=eff_fut_cols,
                 segment_id=arrays.get("segment_id"),
+                origin_valid_lengths=origin_valid_lengths,
             )
             raw_pred = (
                 _run_builtin_tabular_prediction(loaded, x_feat)
@@ -7355,6 +7402,8 @@ def _predict_from_artifact(
             spec=spec,
             history_columns=history_columns,
             future_columns=eff_fut_cols,
+            has_segments_override=has_segments_override,
+            origin_valid_lengths=origin_valid_lengths,
         )
 
     if kind == "onnx":
@@ -7422,11 +7471,11 @@ def _predict_from_artifact(
                 if hkey in arrays:
                     hist_for_post = np.asarray(arrays[hkey], dtype=np.float64)
                     break
-            if hist_for_post is not None and isinstance(spec, Mapping):
+            if isinstance(spec, Mapping) and (hist_for_post is not None or bool(spec.get("bounds"))):
                 fc = np.asarray(
                     _tabular_features.apply_physical_postprocess(
                         fc,
-                        hist_for_post,
+                        hist_for_post if hist_for_post is not None else np.zeros((0, 0), dtype=np.float64),
                         spec=spec,
                         history_columns=history_columns,
                         segment_id=arrays.get("segment_id"),
@@ -7450,11 +7499,11 @@ def _predict_from_artifact(
                 if hkey in arrays:
                     hist_for_post = np.asarray(arrays[hkey], dtype=np.float64)
                     break
-            if hist_for_post is not None:
+            if hist_for_post is not None or bool(spec.get("bounds")):
                 pred = np.asarray(
                     _tabular_features.apply_physical_postprocess(
                         pred,
-                        hist_for_post,
+                        hist_for_post if hist_for_post is not None else np.zeros((0, 0), dtype=np.float64),
                         spec=spec,
                         history_columns=history_columns,
                         segment_id=arrays.get("segment_id"),
@@ -7803,14 +7852,21 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                 if full_seg is not None
                 else None
             )
+            valid_lens = np.empty(n_orig, dtype=np.int64)
             for oi, o_pos in enumerate(origin_idx.tolist()):
                 end = int(o_pos) + 1
                 start = max(0, end - tail_len)
                 seg_slice = full_hist[start:end]
                 k_len = seg_slice.shape[0]
+                valid_lens[oi] = k_len
                 hist_3d[oi, tail_len - k_len :] = seg_slice
                 if seg_2d is not None and full_seg is not None:
                     seg_2d[oi, tail_len - k_len :] = np.asarray(full_seg[start:end], dtype=np.int64)
+            unpadded_has_seg: bool | None = None
+            if full_seg is not None:
+                fseg_flat = np.asarray(full_seg, dtype=np.int64).reshape(-1)
+                if fseg_flat.size > 0:
+                    unpadded_has_seg = bool(np.any(fseg_flat < 0)) or int(np.unique(fseg_flat).size) > 1
             if lkind in _BUILTIN_TABULAR_ARTIFACT_KINDS:
                 sub_arrs: dict[str, np.ndarray] = {"history_tail": hist_3d}
                 if fut_3d is not None:
@@ -7818,8 +7874,15 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                 if seg_2d is not None:
                     sub_arrs["segment_id"] = seg_2d
                 out_a, out_m = _predict_from_artifact(
-                    wpath, manifest, sub_arrs, device=req_dev, spec=spec_b,
-                    history_columns=h_cols, future_columns=f_cols,
+                    wpath,
+                    manifest,
+                    sub_arrs,
+                    device=req_dev,
+                    spec=spec_b,
+                    history_columns=h_cols,
+                    future_columns=f_cols,
+                    has_segments_override=unpadded_has_seg,
+                    origin_valid_lengths=valid_lens,
                 )
                 if "predictions" in out_a:
                     # (N, H, T) -> (N, T, H)
@@ -7843,8 +7906,15 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                 if seg_2d is not None:
                     sub_arrs["segment_id"] = seg_2d
                 out_a, out_m = _predict_from_artifact(
-                    wpath, manifest, sub_arrs, device=req_dev, spec=spec_b,
-                    history_columns=h_cols, future_columns=f_cols,
+                    wpath,
+                    manifest,
+                    sub_arrs,
+                    device=req_dev,
+                    spec=spec_b,
+                    history_columns=h_cols,
+                    future_columns=f_cols,
+                    has_segments_override=unpadded_has_seg,
+                    origin_valid_lengths=valid_lens,
                 )
                 if "predictions" in out_a:
                     fc_batch = np.transpose(np.asarray(out_a["predictions"], dtype=np.float64), (0, 2, 1)).copy()

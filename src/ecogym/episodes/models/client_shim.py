@@ -1433,7 +1433,27 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
     state = _fetch_acquired_state()
     acq_dir_str = str(state.get("acquired_models_dir") or os.environ.get(ACQUIRED_MODELS_DIR_ENV, "")).strip()
     acq_root = Path(acq_dir_str).expanduser().resolve() if acq_dir_str else None
+    def _canonical_slug_dir(rev_val: str) -> str:
+        if acq_root is None:
+            return ""
+        owner, repo = clean_repo.split("/", 1)
+        base_name = f"{{owner}}__{{repo}}"
+        if rev_val:
+            safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", rev_val)
+            if safe_rev != rev_val or len(rev_val) > 16:
+                rev_sha = hashlib.sha256(rev_val.encode("utf-8")).hexdigest()[:10]
+                rev_part = f"{{safe_rev[:16]}}_{{rev_sha}}"
+            else:
+                rev_part = safe_rev
+            cand = acq_root / f"{{base_name}}@{{rev_part}}"
+        else:
+            cand = acq_root / base_name
+        if cand.is_dir() and not cand.is_symlink() and cand.resolve().is_relative_to(acq_root):
+            return str(cand.resolve())
+        return ""
+
     fallback_path = ""
+    saw_escaping_local = False
     for entry in state.get("models") or []:
         if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
             continue
@@ -1455,9 +1475,21 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
             if local_path:
                 if acq_root is not None:
                     resolved_lp = Path(local_path).expanduser().resolve()
-                    if not resolved_lp.is_relative_to(acq_root):
-                        raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
-                resolved_candidate = local_path
+                    if resolved_lp.is_relative_to(acq_root):
+                        resolved_candidate = local_path
+                    else:
+                        # Legacy pre-V26 registry.json after root relocation: check verified in-root slug
+                        # child before failing on a stale pre-relocation absolute local_path.
+                        req_rev = str(entry.get("requested_revision") or clean_rev or "").strip()
+                        slug_hit = _canonical_slug_dir(req_rev)
+                        if not slug_hit and not req_rev:
+                            slug_hit = _canonical_slug_dir("")
+                        if slug_hit:
+                            resolved_candidate = slug_hit
+                        else:
+                            saw_escaping_local = True
+                else:
+                    resolved_candidate = local_path
         if resolved_candidate:
             if clean_rev or not entry.get("requested_revision"):
                 return resolved_candidate
@@ -1465,21 +1497,12 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
                 fallback_path = resolved_candidate
     if fallback_path:
         return fallback_path
+    if saw_escaping_local:
+        raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
     if acq_root is not None and not _is_judge_mode():
-        owner, repo = clean_repo.split("/", 1)
-        base_name = f"{{owner}}__{{repo}}"
-        if clean_rev:
-            safe_rev = re.sub(r"[^A-Za-z0-9._-]", "_", clean_rev)
-            if safe_rev != clean_rev or len(clean_rev) > 16:
-                rev_sha = hashlib.sha256(clean_rev.encode("utf-8")).hexdigest()[:10]
-                rev_part = f"{{safe_rev[:16]}}_{{rev_sha}}"
-            else:
-                rev_part = safe_rev
-            cand = acq_root / f"{{base_name}}@{{rev_part}}"
-        else:
-            cand = acq_root / base_name
-        if cand.is_dir() and not cand.is_symlink() and cand.resolve().is_relative_to(acq_root):
-            return str(cand.resolve())
+        slug_hit = _canonical_slug_dir(clean_rev)
+        if slug_hit:
+            return slug_hit
     raise ModelToolError(
         f"acquired model {{clean_repo!r}} not found locally; download it on the host via download_model_weights first"
     )

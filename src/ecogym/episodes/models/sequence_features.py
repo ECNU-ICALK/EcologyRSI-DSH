@@ -1243,6 +1243,7 @@ def featurize_sequence_inference(
     history_columns: Sequence[str] | None = None,
     future_columns: Sequence[str] | None = None,
     segment_id: np.ndarray | Sequence[int] | None = None,
+    origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
     trained_targets: Sequence[str] = (),
     trained_horizons: Sequence[int] = (),
     trained_future_columns: Sequence[str] = (),
@@ -1332,9 +1333,21 @@ def featurize_sequence_inference(
         eff_targets = list(model_targets)
 
     # Normalize single-origin 2D vs batched 3D history/future/segment inputs
+    v_lens = (
+        np.asarray(origin_valid_lengths, dtype=np.int64).reshape(-1)
+        if origin_valid_lengths is not None
+        else None
+    )
     if hist_arr.ndim == 3:
         n_origins = int(hist_arr.shape[0])
-        hist_list = [hist_arr[oi] for oi in range(n_origins)]
+        hist_list: list[np.ndarray] = []
+        for oi in range(n_origins):
+            h_oi = hist_arr[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < h_oi.shape[0]:
+                    h_oi = h_oi[-k_len:]
+            hist_list.append(h_oi)
     else:
         n_origins = 1
         hist_list = [hist_arr]
@@ -1346,7 +1359,12 @@ def featurize_sequence_inference(
         if eff_seg_raw is None:
             seg_list.append(None)
         elif isinstance(eff_seg_raw, np.ndarray) and eff_seg_raw.ndim == 2 and oi < eff_seg_raw.shape[0]:
-            seg_list.append(_tf._coerce_segment_id(eff_seg_raw[oi], expected_len=n_r))
+            s_oi = eff_seg_raw[oi]
+            if v_lens is not None and oi < v_lens.size:
+                k_len = int(v_lens[oi])
+                if 0 < k_len < s_oi.shape[0]:
+                    s_oi = s_oi[-k_len:]
+            seg_list.append(_tf._coerce_segment_id(s_oi, expected_len=n_r))
         else:
             seg_list.append(_tf._coerce_segment_id(eff_seg_raw, expected_len=n_r))
 

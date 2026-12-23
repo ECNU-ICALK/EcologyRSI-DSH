@@ -40,19 +40,29 @@ _WORKER_MAIN_PATH = _SRC_ROOT / "ecogym" / "episodes" / "models" / "worker_main.
 def _find_torch_python() -> Path | None:
     """Locate a Python interpreter with real PyTorch installed (if available in this environment)."""
 
-    candidates: list[Path] = [Path(sys.executable)]
-    for raw in (
-        os.environ.get("ECOGYM_MODEL_PYTHON", "").strip(),
-        "/Users/jiezhou/anaconda/envs/py310/bin/python",
-    ):
-        if raw:
-            p = Path(raw).expanduser()
-            if p.is_file() and p not in candidates:
-                candidates.append(p)
+    candidates: list[Path] = []
+    env_py = os.environ.get("ECOGYM_MODEL_PYTHON", "").strip()
+    if env_py:
+        p_env = Path(env_py).expanduser()
+        if p_env.is_file():
+            candidates.append(p_env)
+    resolved_model_py = catalog_mod.resolve_model_python()
+    if resolved_model_py is not None and resolved_model_py.is_file() and resolved_model_py not in candidates:
+        candidates.append(resolved_model_py)
+    cur_py = Path(sys.executable)
+    if cur_py.is_file() and cur_py not in candidates:
+        candidates.append(cur_py)
+    for exe_name in ("python3",):
+        found = shutil.which(exe_name)
+        if found:
+            p_found = Path(found).expanduser()
+            if p_found.is_file() and p_found not in candidates:
+                candidates.append(p_found)
     for py in candidates:
         try:
+            probe = "import sys, numpy, torch; assert sys.version_info >= (3, 10) and hasattr(torch, 'nn')"
             proc = subprocess.run(
-                [str(py), "-c", "import torch; assert hasattr(torch, 'nn')"],
+                [str(py), "-c", probe],
                 capture_output=True,
                 timeout=10,
                 check=False,
@@ -1459,6 +1469,440 @@ def predict(weights, history, spec, future=None):
                     getattr(broker._http_server.RequestHandlerClass, "timeout", None),
                     broker_mod.HTTP_SOCKET_READ_TIMEOUT,
                 )
+            finally:
+                broker.close()
+
+    def test_10_critic_regressions_roundtrip_stage_dense_blind_legacy_reloc_dedup(self) -> None:
+        # 1) auto_action_monotonicity=True save/reload round-trip preserves exact sign & magnitude (real PyTorch).
+        torch_py = _find_torch_python()
+        if torch_py is not None:
+            rt_script = _worker_loader_preamble() + r"""
+import json, tempfile
+from pathlib import Path
+import numpy as np
+
+rng = np.random.default_rng(19)
+n = 160
+u = rng.normal(size=n)
+y = np.zeros(n, dtype=np.float64)
+for i in range(1, n):
+    y[i] = 0.5 * y[i - 1] + 2.0 * u[i] + rng.normal(0.0, 0.1)
+hist = y[:, None]
+fut = u[:, None]
+spec = {
+    "targets": ["y"],
+    "horizons": [1],
+    "step": "1h",
+    "season_steps": 1,
+    "known_future_columns": ["u_act"],
+    "known_future_specs": [{"name": "u_act", "role": "action"}],
+}
+cfg = {"lookback": 10, "epochs": 12, "auto_action_monotonicity": True}
+direct = wm._fit_sequence_estimator(
+    "dlinear_revin", hist, spec, device="cpu", config=cfg, seed=0, future=fut, future_columns=["u_act"]
+)
+p0_d = float(wm._predict_sequence_entry(direct, hist[-16:], future=np.array([[0.0]]), future_columns=["u_act"])[0, 0])
+p1_d = float(wm._predict_sequence_entry(direct, hist[-16:], future=np.array([[3.0]]), future_columns=["u_act"])[0, 0])
+delta_direct = p1_d - p0_d
+
+with tempfile.TemporaryDirectory() as tmp:
+    saved = wm._save_standalone_artifact(
+        "dlinear_revin",
+        "sequence_forecaster",
+        {"history": hist, "future": fut},
+        Path(tmp),
+        device="cpu",
+        config=cfg,
+        seed=0,
+        spec=spec,
+    )
+    assert saved["config"].get("action_monotonicity") == [[1]], saved["config"]
+    manifest = {
+        "digest": "d" * 64,
+        "weights_sha256": "w" * 64,
+        "kind": "sequence_forecaster",
+        "trainer": "dlinear_revin",
+        "config": saved["config"],
+        "feature_schema": {},
+    }
+    wm._ARTIFACT_MODEL_LRU.clear()
+    out0, _ = wm._predict_from_artifact(
+        Path(saved["weights_path"]),
+        manifest,
+        {"history_tail": hist[-16:], "future": np.array([[0.0]])},
+        device="cpu",
+        spec=spec,
+        future_columns=["u_act"],
+    )
+    out1, _ = wm._predict_from_artifact(
+        Path(saved["weights_path"]),
+        manifest,
+        {"history_tail": hist[-16:], "future": np.array([[3.0]])},
+        device="cpu",
+        spec=spec,
+        future_columns=["u_act"],
+    )
+    delta_reloaded = float(out1["forecasts"][0, 0] - out0["forecasts"][0, 0])
+
+    # Also verify partitioned torch_seq auto_action_monotonicity=True save/reload round-trip!
+    spec_h = {
+        "targets": ["y"],
+        "horizons": [1],
+        "step": "1h",
+        "season_steps": 1,
+        "known_future_columns": ["u_act"],
+        "known_future_specs": [{"name": "u_act", "role": "action"}],
+    }
+    spec_d = {
+        "targets": ["y"],
+        "horizons": [1],
+        "step": "1d",
+        "season_steps": 1,
+        "known_future_columns": ["u_act"],
+        "known_future_specs": [{"name": "u_act", "role": "action"}],
+    }
+    u_neg = rng.normal(size=n)
+    y_neg = np.zeros(n, dtype=np.float64)
+    for i in range(1, n):
+        y_neg[i] = 0.5 * y_neg[i - 1] - 2.0 * u_neg[i] + rng.normal(0.0, 0.1)
+    hist_neg = y_neg[:, None]
+    fut_neg = u_neg[:, None]
+    part_dir = Path(tmp) / "part"
+    part_dir.mkdir(parents=True, exist_ok=True)
+    spec_part_p = {
+        **spec_h,
+        "series_partitions": [
+            {"step": "1h", "horizons": [1], "season_steps": 1},
+            {"step": "1d", "horizons": [1], "season_steps": 1},
+        ],
+    }
+    saved_p = wm._save_standalone_artifact(
+        "dlinear_revin",
+        "sequence_forecaster",
+        {"history_0": hist, "history_1": hist_neg, "future_0": fut, "future_1": fut_neg},
+        part_dir,
+        device="cpu",
+        config=cfg,
+        seed=0,
+        spec=spec_part_p,
+    )
+    parts_meta = saved_p["config"].get("partitions") or []
+    assert len(parts_meta) == 2, parts_meta
+    mono_by_step = {p["step"]: p.get("action_monotonicity") for p in parts_meta}
+    assert mono_by_step.get("1h") == [[1]], mono_by_step
+    assert mono_by_step.get("1d") == [[-1]], mono_by_step
+    manifest_p = {
+        "digest": "p" * 64,
+        "weights_sha256": "q" * 64,
+        "kind": "sequence_forecaster",
+        "trainer": "dlinear_revin",
+        "config": saved_p["config"],
+        "feature_schema": {},
+    }
+    wm._ARTIFACT_MODEL_LRU.clear()
+    po0_h, _ = wm._predict_from_artifact(
+        Path(saved_p["weights_path"]), manifest_p, {"history_tail": hist[-16:], "future": np.array([[0.0]])},
+        device="cpu", spec=spec_h, future_columns=["u_act"],
+    )
+    po1_h, _ = wm._predict_from_artifact(
+        Path(saved_p["weights_path"]), manifest_p, {"history_tail": hist[-16:], "future": np.array([[3.0]])},
+        device="cpu", spec=spec_h, future_columns=["u_act"],
+    )
+    po0_d, _ = wm._predict_from_artifact(
+        Path(saved_p["weights_path"]), manifest_p, {"history_tail": hist_neg[-16:], "future": np.array([[0.0]])},
+        device="cpu", spec=spec_d, future_columns=["u_act"],
+    )
+    po1_d, _ = wm._predict_from_artifact(
+        Path(saved_p["weights_path"]), manifest_p, {"history_tail": hist_neg[-16:], "future": np.array([[3.0]])},
+        device="cpu", spec=spec_d, future_columns=["u_act"],
+    )
+    part_delta_pos = float(po1_h["forecasts"][0, 0] - po0_h["forecasts"][0, 0])
+    part_delta_neg = float(po1_d["forecasts"][0, 0] - po0_d["forecasts"][0, 0])
+print(json.dumps({
+    "delta_direct": delta_direct,
+    "delta_reloaded": delta_reloaded,
+    "part_delta_pos": part_delta_pos,
+    "part_delta_neg": part_delta_neg,
+}))
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(_SRC_ROOT)
+            proc = subprocess.run(
+                [str(torch_py), "-c", rt_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            out_rt = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertGreater(out_rt["delta_direct"], 0.1)
+            self.assertAlmostEqual(out_rt["delta_reloaded"], out_rt["delta_direct"], places=4)
+            self.assertGreater(out_rt["part_delta_pos"], 0.1)
+            self.assertLess(out_rt["part_delta_neg"], -0.1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arts = artifacts_mod.ArtifactStore(root / "arts")
+            cache = cache_mod.ModelCache(root / "cache")
+            broker = broker_mod.ModelBroker(
+                device="cpu", cache=cache, artifacts=arts, python_executable=sys.executable
+            )
+            try:
+                # 2a & 2b) stage_dense must NOT misroute all-zero segment partitions OR distort 1-NaN short tails!
+                rng = np.random.default_rng(29)
+                t_g0 = np.arange(80, dtype=np.float64)
+                y_g0 = 300.0 + 10.0 * np.sin(t_g0 / 5.0) + rng.normal(0.0, 0.2, size=t_g0.size)
+                y_g1 = 50.0 + 5.0 * np.cos(t_g0 / 5.0) + rng.normal(0.0, 0.2, size=t_g0.size)
+                seg_g1 = np.concatenate([np.zeros(40, dtype=np.int64), np.ones(40, dtype=np.int64)])
+                spec_part = {"targets": ["y"], "horizons": [1], "step": "1h", "season_steps": 1}
+                seq_items = [
+                    {
+                        "task_id": "t_noseg",
+                        "values": y_g0[:, None],
+                        "columns": ["y"],
+                        "spec": spec_part,
+                    },
+                    {
+                        "task_id": "t_seg",
+                        "values": y_g1[:, None],
+                        "columns": ["y"],
+                        "segment_id": seg_g1,
+                        "spec": spec_part,
+                    },
+                ]
+                seq_payload, _ci, seq_schema = seq_feat.build_sequence_train_payload(seq_items)
+                art_seq = broker.train_standalone(
+                    name="part_seq_stage",
+                    kind="sequence_forecaster",
+                    trainer="builtin_ridge_mlp",
+                    train_data=seq_payload,
+                    feature_schema=seq_schema,
+                    config={"lookback": 20},
+                    train_tasks=["t_noseg", "t_seg"],
+                    seed=0,
+                )
+
+                # 2a: All-zero full_seg with short early origins (end < tail_len) must route to has_segments=False!
+                fit_short = y_g0[:10, None]
+                stg_short = y_g0[10:22, None]
+                fit_seg_z = np.zeros(10, dtype=np.int64)
+                stg_seg_z = np.zeros(12, dtype=np.int64)
+                warmed_2a = broker.warmup_artifact_stage(
+                    art_seq["digest"],
+                    stage="val",
+                    columns=["y"],
+                    fit_values=fit_short,
+                    stage_values=stg_short,
+                    spec=spec_part,
+                    fit_segment_id=fit_seg_z,
+                    stage_segment_id=stg_seg_z,
+                )
+                for pos_check in (0, 5, 8, 11):
+                    h_direct = np.vstack([fit_short, stg_short[: pos_check + 1]])
+                    s_direct = np.concatenate([fit_seg_z, stg_seg_z[: pos_check + 1]])
+                    fc_direct, _ = broker.predict_artifact(
+                        art_seq["digest"],
+                        {"history_tail": h_direct, "segment_id": s_direct},
+                        spec=spec_part,
+                        columns=["y"],
+                    )
+                    np.testing.assert_allclose(
+                        warmed_2a["forecasts"][pos_check, 0, :],
+                        fc_direct["y"],
+                        atol=1e-9,
+                    )
+
+                # 2b: No segment_id with length 19 < tail_len=20 must match direct single-origin bit-for-bit!
+                fit_18 = y_g0[:18, None]
+                stg_5 = y_g0[18:23, None]
+                warmed_2b = broker.warmup_artifact_stage(
+                    art_seq["digest"],
+                    stage="val",
+                    columns=["y"],
+                    fit_values=fit_18,
+                    stage_values=stg_5,
+                    spec=spec_part,
+                )
+                for pos_check in (0, 1, 2):
+                    h_direct = np.vstack([fit_18, stg_5[: pos_check + 1]])
+                    fc_direct, _ = broker.predict_artifact(
+                        art_seq["digest"],
+                        {"history_tail": h_direct},
+                        spec=spec_part,
+                        columns=["y"],
+                    )
+                    np.testing.assert_allclose(
+                        warmed_2b["forecasts"][pos_check, 0, :],
+                        fc_direct["y"],
+                        atol=1e-9,
+                    )
+
+                # 3a) _resolve_control_blind_indices fails CLOSED on partial/unknown future_specs!
+                blind_partial_env = worker_mod._resolve_control_blind_indices(
+                    True,
+                    2,
+                    [],
+                    future_columns=["ambient_temp", "mystery_u"],
+                    future_specs=[
+                        {"name": "ambient_temp", "role": "environment"},
+                        {"name": "mystery_u", "role": ""},
+                    ],
+                )
+                self.assertEqual(blind_partial_env, [1])
+
+                blind_partial_act = worker_mod._resolve_control_blind_indices(
+                    True,
+                    2,
+                    [0],
+                    future_columns=["u_heat", "mystery_u"],
+                    future_specs=[
+                        {"name": "u_heat", "role": "action"},
+                        {"name": "mystery_u", "role": ""},
+                    ],
+                )
+                self.assertEqual(blind_partial_act, [0, 1])
+
+                # 3b) Track-1 ONNX enforces spec['bounds'] even when input key is custom 'x' (no history key)!
+                onnx_path = root / "bounds_only.onnx"
+                onnx_path.write_bytes(b"FAKE_ONNX")
+
+                class _NegOrt:
+                    def run(self, _out: Any, _feeds: Any) -> list[np.ndarray]:
+                        return [np.array([[-50.0]], dtype=np.float32)]
+
+                loaded_neg = {
+                    "kind": "onnx",
+                    "session": _NegOrt(),
+                    "inputs": [("x", "tensor(float)", [1, 3])],
+                    "uses_torch": False,
+                    "output_kind": "array",
+                    "output_layout": "targets_first",
+                    "manifest_kind": "onnx_regressor",
+                    "trained_targets": ["y"],
+                    "trained_horizons": [1],
+                    "device_used": "cpu",
+                }
+                manifest_neg = {
+                    "digest": "e" * 64,
+                    "weights_sha256": "f" * 64,
+                    "kind": "onnx_regressor",
+                    "trainer": "custom_onnx",
+                    "config": {"targets": ["y"]},
+                    "feature_schema": {},
+                }
+                with mock.patch.object(worker_mod, "_load_artifact_model_cached", return_value=loaded_neg):
+                    out_neg, _ = worker_mod._predict_from_artifact(
+                        onnx_path,
+                        manifest_neg,
+                        {"x": np.array([[1.0, 2.0, 3.0]], dtype=np.float64)},
+                        device="cpu",
+                        spec={"targets": ["y"], "horizons": [1], "bounds": {"y": [0.0, 100.0]}},
+                    )
+                self.assertAlmostEqual(float(out_neg["predictions"].reshape(-1)[0]), 0.0, places=6)
+
+                # 4) Legacy pre-V26 relocated registry.json (stale local_path, no rel_path) resolves in ALL modes!
+                reloc_root = root / "legacy_reloc"
+                model_slug = reloc_root / "amazon__chronos-2"
+                model_slug.mkdir(parents=True)
+                (model_slug / "config.json").write_text('{"model_type":"chronos2"}\n', encoding="utf-8")
+                legacy_reg = {
+                    "schema": acquire_mod.ACQUIRED_REGISTRY_SCHEMA,
+                    "models": {
+                        "amazon/chronos-2": {
+                            "repo_id": "amazon/chronos-2",
+                            "local_path": "/old/relocated/root/amazon__chronos-2",
+                            "files_count": 1,
+                        },
+                        "evil/escape": {
+                            "repo_id": "evil/escape",
+                            "local_path": "/etc/passwd",
+                            "files_count": 1,
+                        },
+                    },
+                    "packages": {},
+                }
+                (reloc_root / "registry.json").write_text(json.dumps(legacy_reg), encoding="utf-8")
+                shim_leg = _load_installed_shim(root / "ws_legacy", "_test_v26_shim_legacy_reloc")
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "ECOGYM_ACQUIRED_MODELS_DIR": str(reloc_root),
+                        shim_mod.JUDGE_RPC_ENV: "0",
+                        broker_mod.BROKER_URL_ENV: "",
+                        broker_mod.BROKER_TOKEN_ENV: "",
+                    },
+                    clear=False,
+                ):
+                    # Local mode resolves canonical in-root slug cleanly!
+                    got_local = shim_leg.acquired_model_path("amazon/chronos-2")
+                    self.assertEqual(Path(got_local).resolve(), model_slug.resolve())
+                    # Malicious entry with NO valid in-root dir STILL raises escape error!
+                    with self.assertRaises(shim_leg.ModelToolError) as err_esc:
+                        shim_leg.acquired_model_path("evil/escape")
+                    self.assertIn("escapes", str(err_esc.exception))
+                    # Broker _list_acquired_payload backfills verified rel_path for HTTP & judge modes!
+                    acq_payload = broker._list_acquired_payload()
+                    c2_entry = next(m for m in acq_payload["models"] if m["repo_id"] == "amazon/chronos-2")
+                    self.assertEqual(c2_entry.get("rel_path"), "amazon__chronos-2")
+
+                # 5) train_standalone _gen_train_dedup distinguishes different feature_schema!
+                x_d = rng.normal(size=(30, 2))
+                y_d = x_d[:, 0] + 1.0
+                m_fs1 = broker.train_standalone(
+                    name="dedup_fs",
+                    kind="tabular_regressor",
+                    trainer="builtin_ridge_mlp",
+                    train_data={"X_train": x_d, "y_train": y_d},
+                    feature_schema={"schema_tag": "v1"},
+                    train_tasks=["t1"],
+                    created_by_run="run_fs",
+                    created_by_gen=2,
+                    seed=0,
+                )
+                m_fs2 = broker.train_standalone(
+                    name="dedup_fs",
+                    kind="tabular_regressor",
+                    trainer="builtin_ridge_mlp",
+                    train_data={"X_train": x_d, "y_train": y_d},
+                    feature_schema={"schema_tag": "v2"},
+                    train_tasks=["t1"],
+                    created_by_run="run_fs",
+                    created_by_gen=2,
+                    seed=0,
+                )
+                self.assertEqual(m_fs1["feature_schema"], {"schema_tag": "v1"})
+                self.assertEqual(m_fs2["feature_schema"], {"schema_tag": "v2"})
+                self.assertNotEqual(m_fs1["digest"], m_fs2["digest"])
+
+                # 6a) _load_tirex2 caches CPU fallback under req_key too so 2nd call hits cache without reloading!
+                load_calls = {"n": 0}
+
+                class _FakeLoad2:
+                    def __call__(self, _src: str, device: str = "cpu") -> Any:
+                        load_calls["n"] += 1
+                        if device != "cpu":
+                            raise RuntimeError("no cuda")
+                        return object()
+
+                fake_t2 = mock.MagicMock()
+                fake_t2.load_model = _FakeLoad2()
+                fake_t2.TimeseriesType = object()
+                worker_mod._MODEL_CACHE.clear()
+                worker_mod._MODEL_DEVICE_USED.clear()
+                with (
+                    mock.patch.dict(sys.modules, {"tirex2": fake_t2}),
+                    mock.patch.object(worker_mod, "_resolve_acquired_hf_source", return_value="NX-AI/TiRex-2"),
+                ):
+                    r1 = worker_mod._load_tirex2("cuda")
+                    calls_after_first = load_calls["n"]
+                    r2 = worker_mod._load_tirex2("cuda")
+                    self.assertIs(r1, r2)
+                    self.assertEqual(load_calls["n"], calls_after_first)
+                    self.assertEqual(worker_mod._MODEL_DEVICE_USED.get("tirex2::cuda"), "cpu")
+                worker_mod._MODEL_CACHE.clear()
+                worker_mod._MODEL_DEVICE_USED.clear()
             finally:
                 broker.close()
 

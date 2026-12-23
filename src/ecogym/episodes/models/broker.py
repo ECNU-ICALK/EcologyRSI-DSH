@@ -5078,6 +5078,7 @@ class ModelBroker:
         }
         train_cache_key = eff_cache.make_key("trained", train_cache_meta, in_arrays)
         run_tag = str(created_by_run or "").strip()
+        fschema_digest = canonical_hash("feature_schema", jsonable(dict(feature_schema or {})))
         dedup_key = (
             run_tag,
             int(created_by_gen),
@@ -5085,6 +5086,7 @@ class ModelBroker:
             str(name),
             tuple(sorted(str(t) for t in train_tasks)),
             str(max_stage),
+            fschema_digest,
             train_cache_key,
         )
         if run_tag:
@@ -5220,6 +5222,7 @@ class ModelBroker:
                             str(name),
                             tuple(sorted(str(t) for t in train_tasks)),
                             str(max_stage),
+                            fschema_digest,
                             store_cache_key,
                         )
                         self._gen_train_dedup[alt_dedup_key] = manifest["digest"]
@@ -6169,7 +6172,7 @@ class ModelBroker:
         }
 
     def _list_acquired_payload(self) -> dict[str, Any]:
-        from .acquire import AcquiredResourceRegistry
+        from .acquire import AcquiredResourceRegistry, _resolve_verified_model_dir
 
         safe_root = _sandbox._safe_acquired_models_dir(must_exist=False)
         if safe_root is None:
@@ -6179,9 +6182,19 @@ class ModelBroker:
                 "packages": [],
             }
         reg = AcquiredResourceRegistry(safe_root)
+        resolved_root = safe_root.resolve()
+        models_out: list[dict[str, Any]] = []
+        for raw_entry in reg.list_models():
+            entry = dict(raw_entry)
+            vdir = _resolve_verified_model_dir(safe_root, entry)
+            if vdir is not None:
+                with contextlib.suppress(ValueError):
+                    entry["rel_path"] = vdir.relative_to(resolved_root).as_posix()
+                    entry["local_path"] = str(vdir)
+            models_out.append(entry)
         return {
             "acquired_models_dir": str(safe_root),
-            "models": reg.list_models(),
+            "models": models_out,
             "packages": reg.list_packages(),
         }
 
