@@ -908,6 +908,79 @@ class RelayProbeAwareTests(unittest.TestCase):
             })
         )
 
+    def test_relay_threads_incumbent_probes_for_incumbent_capped_group_floor(self) -> None:
+        """Critic regression: incumbent episode probes (and explicit incumbent_probes) cap per-group floor in relay."""
+        tasks = [
+            _synthetic_task("gh.t1@1", dataset="gh"),
+            _synthetic_task("mc.t1@1", dataset="mc"),
+        ]
+        t_groups = {"gh.t1@1": "gh", "mc.t1@1": "mc"}
+        candidates = [{"name": "cand_better", "digest": "better1"}]
+        # Incumbent scores 0.40 on gh and 1.00 on mc; candidate beats incumbent on BOTH skill & probes (0.45 / 1.00)!
+        entries = [
+            {
+                "role": "incumbent", "task": "gh.t1@1", "status": "finished", "score": 0.20,
+                "probes": {"probe_pass_rate": 0.40, "probe_status": "failed"},
+            },
+            {
+                "role": "incumbent", "task": "mc.t1@1", "status": "finished", "score": 0.20,
+                "probes": {"probe_pass_rate": 1.00, "probe_status": "passed"},
+            },
+            {
+                "role": "candidate", "candidate": "cand_better", "task": "gh.t1@1", "status": "finished", "score": 0.25,
+                "probes": {"probe_pass_rate": 0.45, "probe_status": "failed"},
+            },
+            {
+                "role": "candidate", "candidate": "cand_better", "task": "mc.t1@1", "status": "finished", "score": 0.25,
+                "probes": {"probe_pass_rate": 1.00, "probe_status": "passed"},
+            },
+        ]
+        ranked = relay.rank_stage_candidates(
+            candidates, entries, tasks, required_probe_pass_rate=0.70
+        )
+        self.assertTrue(ranked[0]["probe_feasible"], ranked[0])
+        self.assertTrue(ranked[0]["feasible"], ranked[0])
+        self.assertAlmostEqual(ranked[0]["probe_deficit"], 0.0)
+
+        # pick_stage_elites and select_finalists preserve incumbent-capped group feasibility
+        elites = relay.pick_stage_elites(
+            ranked, k=2, required_probe_pass_rate=0.70, task_groups=t_groups
+        )
+        self.assertEqual([e["name"] for e in elites], ["cand_better"])
+        self.assertTrue(elites[0]["probe_feasible"])
+
+        stage_records = [{"stage": 1, "candidates": candidates, "episodes": entries, "ranking": ranked}]
+        finalists = relay.select_finalists(
+            stage_records, limit=2, required_probe_pass_rate=0.70, task_groups=t_groups
+        )
+        self.assertEqual([f["digest"] for f in finalists], ["better1"])
+        self.assertTrue(finalists[0]["probe_feasible"])
+        self.assertAlmostEqual(finalists[0]["probe_deficit"], 0.0)
+
+        # Explicit incumbent_probes kwarg also caps explicit min_group_probe_rate=0.65 (Run 1 0.60 group)
+        entries_no_inc_probes = [
+            {"role": "incumbent", "task": "gh.t1@1", "status": "finished", "score": 0.20},
+            {"role": "incumbent", "task": "mc.t1@1", "status": "finished", "score": 0.20},
+            {
+                "role": "candidate", "candidate": "cand_better", "task": "gh.t1@1", "status": "finished", "score": 0.25,
+                "probes": {"probe_pass_rate": 0.60, "probe_status": "failed"},
+            },
+            {
+                "role": "candidate", "candidate": "cand_better", "task": "mc.t1@1", "status": "finished", "score": 0.25,
+                "probes": {"probe_pass_rate": 1.00, "probe_status": "passed"},
+            },
+        ]
+        ranked_explicit = relay.rank_stage_candidates(
+            candidates,
+            entries_no_inc_probes,
+            tasks,
+            required_probe_pass_rate=0.75,
+            min_group_probe_rate=0.65,
+            incumbent_probes={"gh.t1@1": 0.60, "mc.t1@1": 0.95},
+        )
+        self.assertTrue(ranked_explicit[0]["probe_feasible"], ranked_explicit[0])
+        self.assertAlmostEqual(ranked_explicit[0]["probe_deficit"], 0.0)
+
 
 class VerifyGuardsTests(unittest.TestCase):
     def test_compare_enforces_probes_and_diagnostics_and_flags_explicit_waiver(self) -> None:
@@ -1134,6 +1207,73 @@ class VerifyGuardsTests(unittest.TestCase):
         self.assertAlmostEqual(found["final"]["t.train@1"]["active_control_pass_rate"], 0.90)
         self.assertEqual(found["final"]["t.train@1"]["active_control_total"], 5)
         self.assertAlmostEqual(found["final"]["t.holdout@1"]["probe_pass_rate"], 0.88)
+
+    def test_recorded_scored_probes_preserves_skipped_inactive_and_error_holdout_statuses(self) -> None:
+        """Critic regression: skipped_inactive passes cleanly without probe_missing; error fails closed."""
+        view = {
+            "rounds": [],
+            "verification": {
+                "holdout": {
+                    "diagnostic_probes": {
+                        "by_version": {
+                            "final": {
+                                "t.inactive@1": {
+                                    "probe_status": "skipped_inactive",
+                                    "probe_pass_rate": None,
+                                    "probe_passed": None,
+                                },
+                                "t.errored@1": {
+                                    "probe_status": "error",
+                                    "probe_pass_rate": None,
+                                    "probe_passed": None,
+                                    "error": "RuntimeError: probe boom",
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        looks = [
+            verify.Look("final", "h-final", "t.inactive@1", ("ep:h1",)),
+            verify.Look("final", "h-final", "t.errored@1", ("ep:h2",)),
+        ]
+        found = verify._recorded_scored_probes(view, looks)
+        self.assertEqual(found["final"]["t.inactive@1"]["probe_status"], "skipped_inactive")
+        self.assertEqual(found["final"]["t.errored@1"]["probe_status"], "error")
+
+        # Verify through real _compare: skipped_inactive is accepted (not probe_missing); error fails closed!
+        frame = _synthetic_frame(240, seed=53)
+        task_inact = _synthetic_task("t.inactive@1", dataset="ds_inact", with_probes=True)
+        task_err = _synthetic_task("t.errored@1", dataset="ds_err", with_probes=True)
+        b_inact = _make_bench(frame, task_inact)
+        b_err = _make_bench(frame, task_err)
+        gates = SuiteGates(min_delta=0.005, resamples=200, require_probes=True, min_probe_pass_rate=0.70)
+
+        ev_i_seed = _make_eval(b_inact, "model_selection", 0.80, name="seed")
+        ev_i_final = _make_eval(b_inact, "model_selection", 0.40, name="final")
+        with patch.object(verify, "task_spec", return_value=task_inact):
+            dec_inact = verify._compare(
+                {"final": {task_inact.id: (ev_i_final,)}, "seed": {task_inact.id: (ev_i_seed,)}},
+                gates,
+                "inact-seed",
+                probes_by_version={"final": {task_inact.id: found["final"]["t.inactive@1"]}},
+            )
+        assert dec_inact is not None
+        self.assertTrue(dec_inact["adopted"], dec_inact)
+
+        ev_e_seed = _make_eval(b_err, "model_selection", 0.80, name="seed")
+        ev_e_final = _make_eval(b_err, "model_selection", 0.40, name="final")
+        with patch.object(verify, "task_spec", return_value=task_err):
+            dec_err = verify._compare(
+                {"final": {task_err.id: (ev_e_final,)}, "seed": {task_err.id: (ev_e_seed,)}},
+                gates,
+                "err-seed",
+                probes_by_version={"final": {task_err.id: found["final"]["t.errored@1"]}},
+            )
+        assert dec_err is not None
+        self.assertFalse(dec_err["adopted"], dec_err)
+        self.assertIn("probe_gate_failed", dec_err["reason"])
 
     def test_verify_holdout_enforces_suite_probe_gate_via_real_compare(self) -> None:
         """verify_holdout passes collected holdout probes & diagnostics into real _compare without disabling gates."""

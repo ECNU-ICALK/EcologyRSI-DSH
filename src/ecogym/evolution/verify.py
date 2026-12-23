@@ -830,13 +830,22 @@ def _recorded_scored_probes(
 
     for look in looks:
         found: dict[str, Any] | None = None
-        # 1) Holdout recorded SCORED_STAGE probes (if present for this label & task).
+        # 1) Holdout recorded SCORED_STAGE probes (preserve all explicit statuses incl. skipped_inactive & errors).
         hp = (holdout_by_ver.get(look.label) or {}).get(look.task)
-        if isinstance(hp, Mapping) and (
-            _finite_float(hp.get("probe_pass_rate")) is not None
-            or str(hp.get("probe_status") or "").strip().lower() in ("ok", "not_declared")
-        ):
-            found = dict(hp)
+        if isinstance(hp, Mapping):
+            hp_status = str(hp.get("probe_status") or "").strip().lower()
+            if _finite_float(hp.get("probe_pass_rate")) is not None or hp_status in (
+                "ok",
+                "passed",
+                "failed",
+                "not_declared",
+                "skipped_inactive",
+                "skipped_early_exit",
+                "skipped_unavailable",
+                "error",
+                "missing",
+            ):
+                found = dict(hp)
 
         # 2) Exact episode matches in finished rounds (newest first).
         if found is None and look.episodes:
