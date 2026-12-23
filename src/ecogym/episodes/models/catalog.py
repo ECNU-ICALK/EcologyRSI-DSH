@@ -84,6 +84,12 @@ def _has_acquired_model_weights(acq_root: Path, repo_id: str) -> bool:
                 return True
     except OSError:
         return False
+    with contextlib.suppress(Exception):
+        from .acquire import acquired_repo_ids
+
+        target_low = repo_id.strip().lower()
+        if any(rid.lower() == target_low for rid in acquired_repo_ids(acq_root)):
+            return True
     return False
 
 
@@ -954,6 +960,8 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         os.environ.get(ACQUIRED_MODELS_DIR_ENV, ""),
         os.environ.get("HF_HUB_CACHE", ""),
         os.environ.get("HF_HOME", ""),
+        "1" if (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")) else "0",
+        os.environ.get("HF_TOKEN_PATH", ""),
     )
     now = time.monotonic()
     if not refresh:
@@ -1303,6 +1311,19 @@ def _run_worker_smoke(py_exe: Path, model_id: str, device: str, spec: ModelToolS
         }
 
 
+def catalog_ids_for_repo(repo_id: str) -> tuple[str, ...]:
+    """Return supported catalog model IDs backed by HuggingFace ``repo_id`` (case-insensitive)."""
+
+    target = str(repo_id or "").strip().lower()
+    if not target:
+        return ()
+    return tuple(
+        mid
+        for mid, spec in ALL_MODEL_TOOLS.items()
+        if spec.supported and spec.repo_id and spec.repo_id.strip().lower() == target
+    )
+
+
 __all__ = [
     "ALL_MODEL_TOOLS",
     "GENERIC_OPERATOR_PACKAGES",
@@ -1313,6 +1334,7 @@ __all__ = [
     "OPTIONAL_PRETRAINED_PACKAGES",
     "TRAINER_CATALOG",
     "ModelToolSpec",
+    "catalog_ids_for_repo",
     "check_model_tool",
     "default_model_python_path",
     "invalidate_capability_cache",

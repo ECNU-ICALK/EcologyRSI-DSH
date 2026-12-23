@@ -128,6 +128,69 @@ _DOWNLOAD_LOCK = threading.Lock()
 _REAL_SUBPROCESS_RUN = subprocess.run
 _HF_JSON_SENTINEL = "__ECOGYM_HF_JSON__:"
 
+_HF_TOKEN_ENV_NAMES: frozenset[str] = frozenset({
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_TOKEN_PATH",
+})
+_SECRET_ENV_TOKENS: frozenset[str] = frozenset({
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "APIKEY",
+    "BEARER",
+})
+_SECRET_ENV_SUBSTRINGS: tuple[str, ...] = (
+    "API_KEY",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+    "SECRET_KEY",
+    "AUTH_KEY",
+    "SIGNING_KEY",
+    "CLIENT_SECRET",
+)
+
+
+def _is_secret_env_name(name: str) -> bool:
+    upper = str(name or "").strip().upper()
+    if not upper:
+        return False
+    if any(sub in upper for sub in _SECRET_ENV_SUBSTRINGS):
+        return True
+    parts = [p for p in re.split(r"[^A-Z0-9]+", upper) if p]
+    return any(part in _SECRET_ENV_TOKENS for part in parts)
+
+
+def sanitize_subprocess_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_hf_token: bool = False,
+) -> dict[str, str]:
+    """Return a copy of ``env`` (default ``os.environ``) with host secret/credential variables stripped.
+
+    Strips any variable whose name indicates an API key, secret, token, password, credential, or
+    private/access key (preserving safe non-secret flags such as ``TOKENIZERS_PARALLELISM``).
+    When ``allow_hf_token=True`` (exclusively for host-side HuggingFace metadata/weight download
+    subprocesses), ``HF_TOKEN``, ``HUGGING_FACE_HUB_TOKEN``, and ``HF_TOKEN_PATH`` are preserved.
+    """
+
+    src = os.environ if env is None else env
+    out: dict[str, str] = {}
+    for k, v in src.items():
+        ks = str(k)
+        upper = ks.upper()
+        if upper in _HF_TOKEN_ENV_NAMES:
+            if allow_hf_token:
+                out[ks] = str(v)
+            continue
+        if _is_secret_env_name(ks):
+            continue
+        out[ks] = str(v)
+    return out
+
 
 def _acquire_lock_bounded(
     lock: threading.Lock,
@@ -691,12 +754,19 @@ class AcquiredResourceRegistry:
         clean_resolved = validate_revision(resolved_revision) if resolved_revision else None
         reg_key = _model_registry_key(clean_repo, clean_rev)
         size_i = max(0, int(size_bytes))
+        resolved_lp = Path(local_path).expanduser().resolve()
+        resolved_root = self.root.expanduser().resolve()
+        try:
+            rel_path = resolved_lp.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_path = _target_dir_name(clean_repo, clean_rev)
         entry: dict[str, Any] = {
             "repo_id": clean_repo,
             "requested_revision": clean_rev or "",
             "revision": clean_rev or clean_resolved or "main",
             "resolved_revision": clean_resolved or clean_rev or "",
-            "local_path": str(Path(local_path).expanduser().resolve()),
+            "local_path": str(resolved_lp),
+            "rel_path": rel_path,
             "size_bytes": size_i,
             "size_mb": round(size_i / (1024 * 1024), 2),
             "files_count": max(0, int(files_count)),
@@ -712,6 +782,82 @@ class AcquiredResourceRegistry:
             state["models"][reg_key] = entry
             self._write_locked(state)
         return copy.deepcopy(entry)
+
+
+def _resolve_verified_model_dir(acq_root: Path, entry: Mapping[str, Any]) -> Path | None:
+    """Resolve and verify an acquired model directory strictly inside ``acq_root``."""
+
+    resolved_root = acq_root.expanduser().resolve()
+    candidates: list[Path] = []
+    rel_raw = str(entry.get("rel_path") or "").strip()
+    if rel_raw and not rel_raw.startswith(("/", "\\")) and "\\" not in rel_raw:
+        rel_p = Path(rel_raw)
+        if ".." not in rel_p.parts:
+            cand = resolved_root / rel_p
+            with contextlib.suppress(OSError, RuntimeError):
+                if cand.resolve().is_relative_to(resolved_root):
+                    candidates.append(cand)
+
+    local_raw = str(entry.get("local_path") or "").strip()
+    if local_raw:
+        cand_lp = Path(local_raw).expanduser()
+        with contextlib.suppress(OSError, RuntimeError):
+            if cand_lp.resolve().is_relative_to(resolved_root):
+                candidates.append(cand_lp)
+
+    repo_raw = str(entry.get("repo_id") or "").strip()
+    if repo_raw:
+        with contextlib.suppress(ValueError):
+            clean_repo = validate_repo_id(repo_raw)
+            req_rev = str(entry.get("requested_revision") or "").strip() or None
+            if req_rev is not None:
+                req_rev = validate_revision(req_rev)
+            cand_slug = resolved_root / _target_dir_name(clean_repo, req_rev)
+            with contextlib.suppress(OSError, RuntimeError):
+                if cand_slug.resolve().is_relative_to(resolved_root):
+                    candidates.append(cand_slug)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if not cand.is_dir() or cand.is_symlink():
+            continue
+        try:
+            _verify_no_escaping_symlinks(cand)
+        except ValueError:
+            continue
+        _size_bytes, files_count = _tree_stats(cand, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
+        if files_count > 0:
+            return cand.resolve()
+    return None
+
+
+def acquired_repo_ids(root: Path | str | None = None) -> frozenset[str]:
+    """Return verified HuggingFace ``owner/repo`` IDs recorded in ``AcquiredResourceRegistry`` on disk.
+
+    Resolves ``rel_path`` relative to ``acquired_models_root()`` first so relocated model stores
+    continue to verify cleanly, and confirms each directory is non-symlink, symlink-safe, and
+    contains at least one regular payload file.
+    """
+
+    reg = AcquiredResourceRegistry(root=root)
+    acq_root = reg.root.expanduser()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return frozenset()
+    verified: set[str] = set()
+    for entry in reg.list_models():
+        raw_repo = str(entry.get("repo_id") or "").strip()
+        if not raw_repo:
+            continue
+        try:
+            clean_repo = validate_repo_id(raw_repo)
+        except ValueError:
+            continue
+        if _resolve_verified_model_dir(acq_root, entry) is not None:
+            verified.add(clean_repo)
+    return frozenset(verified)
 
 
 _PROBE_DIST_VERSIONS_SCRIPT = r"""
@@ -735,6 +881,7 @@ def _probe_dist_versions(model_python: Path, names: Sequence[str]) -> dict[str, 
             capture_output=True,
             text=True,
             timeout=30,
+            env=sanitize_subprocess_env(os.environ, allow_hf_token=False),
         )
         if res.returncode != 0:
             return {str(n): None for n in names}
@@ -753,6 +900,7 @@ def _probe_venv_prefix(model_python: Path) -> Path | None:
             capture_output=True,
             text=True,
             timeout=15,
+            env=sanitize_subprocess_env(os.environ, allow_hf_token=False),
         )
         if res.returncode == 0 and res.stdout.strip():
             prefix = Path(res.stdout.strip()).resolve()
@@ -842,8 +990,8 @@ def smoke_check_installed_packages(
         return {"checked": 0, "status": "passed", "passed": True, "failed": [], "results": []}
     clean_env = {
         k: v
-        for k, v in os.environ.items()
-        if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")
+        for k, v in sanitize_subprocess_env(os.environ, allow_hf_token=False).items()
+        if k not in ("PYTHONPATH", "PYTHONHOME")
     }
     clean_env["HF_HUB_OFFLINE"] = "1"
     clean_env["TRANSFORMERS_OFFLINE"] = "1"
@@ -1040,11 +1188,9 @@ def install_model_package(
         cmd += ["--", *validated_specs]
 
         rem = max(1.0, deadline - time.monotonic())
-        install_env = (
-            {**os.environ, "UV_LINK_MODE": os.environ.get("UV_LINK_MODE") or "copy"}
-            if uv_bin
-            else None
-        )
+        install_env = sanitize_subprocess_env(os.environ, allow_hf_token=False)
+        if uv_bin:
+            install_env["UV_LINK_MODE"] = os.environ.get("UV_LINK_MODE") or "copy"
         try:
             proc, timed_out, was_cancelled = _run_subprocess_bounded(
                 cmd,
@@ -1347,6 +1493,7 @@ def _fetch_hf_model_info(
                 [str(py_exe), "-I", "-c", _HF_MODEL_INFO_SUBPROCESS, payload],
                 timeout=max(5.0, float(timeout)),
                 cancel=cancel,
+                env=sanitize_subprocess_env(os.environ, allow_hf_token=True),
             )
             if cancelled or timed_out or proc is None or proc.returncode != 0:
                 return None
@@ -1437,6 +1584,7 @@ def _download_hf_snapshot(
             [str(py_exe), "-I", "-c", _HF_SNAPSHOT_SUBPROCESS, payload],
             timeout=eff_timeout,
             cancel=cancel,
+            env=sanitize_subprocess_env(os.environ, allow_hf_token=True),
         )
     except OSError as exc:
         return False, f"failed to invoke Python for download: {exc}"
@@ -1502,8 +1650,8 @@ def _check_companion_framework_warning(
 
     clean_env = {
         k: v
-        for k, v in os.environ.items()
-        if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "PYTHONPATH", "PYTHONHOME")
+        for k, v in sanitize_subprocess_env(os.environ, allow_hf_token=False).items()
+        if k not in ("PYTHONPATH", "PYTHONHOME")
     }
     clean_env["HF_HUB_OFFLINE"] = "1"
     clean_env["TRANSFORMERS_OFFLINE"] = "1"
@@ -1680,11 +1828,18 @@ def download_model_weights(
         if target_dir.is_dir() and not target_dir.is_symlink():
             meta = _read_download_meta(target_dir)
             reg_entry = reg.get_model(clean_repo, revision=clean_rev)
-            cached_meta = meta or (
-                reg_entry
-                if (reg_entry and Path(str(reg_entry.get("local_path", ""))).resolve() == target_dir.resolve())
-                else None
-            )
+            reg_matches_target = False
+            if reg_entry is not None:
+                rel_p = str(reg_entry.get("rel_path") or "").strip()
+                if rel_p and not rel_p.startswith(("/", "\\")) and ".." not in Path(rel_p).parts:
+                    with contextlib.suppress(OSError, RuntimeError):
+                        reg_matches_target = (resolved_root / rel_p).resolve() == target_dir.resolve()
+                if not reg_matches_target:
+                    with contextlib.suppress(OSError, RuntimeError):
+                        reg_matches_target = (
+                            Path(str(reg_entry.get("local_path", ""))).resolve() == target_dir.resolve()
+                        )
+            cached_meta = meta or (reg_entry if reg_matches_target else None)
             if cached_meta is not None and cached_meta.get("repo_id") == clean_repo:
                 cached_allow = cached_meta.get("allow_patterns") or None
                 cached_ignore = cached_meta.get("ignore_patterns") or None
@@ -1730,6 +1885,7 @@ def download_model_weights(
                             "revision": recorded["revision"],
                             "resolved_revision": recorded["resolved_revision"],
                             "local_path": recorded["local_path"],
+                            "rel_path": recorded["rel_path"],
                             "size_bytes": size_bytes,
                             "size_mb": recorded["size_mb"],
                             "files_count": files_count,
@@ -1941,6 +2097,7 @@ def download_model_weights(
                 "revision": recorded["revision"],
                 "resolved_revision": recorded["resolved_revision"],
                 "local_path": recorded["local_path"],
+                "rel_path": recorded["rel_path"],
                 "size_bytes": size_bytes,
                 "size_mb": recorded["size_mb"],
                 "files_count": files_count,
@@ -1967,8 +2124,10 @@ __all__ = [
     "PROTECTED_PACKAGES",
     "AcquiredResourceRegistry",
     "acquired_models_root",
+    "acquired_repo_ids",
     "download_model_weights",
     "install_model_package",
+    "sanitize_subprocess_env",
     "smoke_check_installed_packages",
     "validate_glob_patterns",
     "validate_package_spec",

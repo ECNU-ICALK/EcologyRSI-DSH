@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -20,6 +21,27 @@ import numpy as np
 
 CACHE_KINDS: frozenset[str] = frozenset({"infer", "trained"})
 _HEX_RE = re.compile(r"^[0-9a-f]{16,64}$")
+
+
+def _sanitize_cache_meta(obj: Any) -> Any:
+    """Recursively sanitize non-finite floats and NumPy scalars for strict JSON cache metadata."""
+
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        fval = float(obj)
+        return fval if math.isfinite(fval) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _sanitize_cache_meta(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_cache_meta(v) for v in obj]
+    return obj
 
 
 def model_cache_root() -> Path:
@@ -84,11 +106,16 @@ class ModelCache:
         """Load cached arrays and metadata; returns ``None`` on miss or corrupted entry."""
 
         npz_path, meta_path = self._validate(kind, key)
-        if not npz_path.is_file() or not meta_path.is_file():
+        if npz_path.is_symlink() or meta_path.is_symlink() or not npz_path.is_file() or not meta_path.is_file():
             with self._lock:
                 self._misses += 1
             return None
         try:
+            root_resolved = self.root.resolve()
+            if not npz_path.resolve().is_relative_to(root_resolved) or not meta_path.resolve().is_relative_to(
+                root_resolved
+            ):
+                raise PermissionError("cache entry escapes cache root")
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if not isinstance(meta, dict):
                 raise ValueError("cache metadata is not a JSON object")
@@ -131,10 +158,10 @@ class ModelCache:
         try:
             with tmp_npz.open("wb") as handle:
                 np.savez_compressed(handle, **clean_arrays)
-            meta_obj = dict(meta or {})
+            meta_obj = _sanitize_cache_meta(dict(meta or {}))
             meta_obj.setdefault("cache_key", key)
             meta_obj.setdefault("cache_kind", kind)
-            tmp_meta.write_text(json.dumps(meta_obj, sort_keys=True), encoding="utf-8")
+            tmp_meta.write_text(json.dumps(meta_obj, sort_keys=True, allow_nan=False), encoding="utf-8")
             os.replace(tmp_npz, npz_path)
             os.replace(tmp_meta, meta_path)
         finally:

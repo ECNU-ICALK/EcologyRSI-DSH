@@ -19,6 +19,7 @@ import collections
 import contextlib
 import hashlib
 import hmac
+import inspect
 import io
 import json
 import math
@@ -49,6 +50,7 @@ from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
 from . import sequence_features as _sequence_features
 from . import tabular_features as _tabular_features
+from .acquire import sanitize_subprocess_env
 from .artifacts import (
     ALLOWED_WEIGHT_SUFFIXES,
     FORBIDDEN_WEIGHT_SUFFIXES,
@@ -61,7 +63,7 @@ from .artifacts import (
     load_weight_tensors,
 )
 from .cache import ModelCache, canonical_hash
-from .catalog import ALL_MODEL_TOOLS, resolve_model_python
+from .catalog import ALL_MODEL_TOOLS, _host_fallback_hardware, resolve_model_python
 from .config import ModelToolsContext
 
 BROKER_TOKEN_ENV = "ECOGYM_MODEL_BROKER_API_TOKEN"
@@ -70,15 +72,57 @@ BROKER_URL_ENV = "ECOGYM_MODEL_BROKER_URL"
 IPC_DIRNAME = "_ecogym_ipc"
 INLINE_IPC_MAX_BYTES = 65536  # 64 KB: inline small prediction arrays in JSON (no .npz write/chmod)
 MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024  # 64 MB cap for loopback Agent HTTP
+MAX_IPC_NPZ_BYTES = 64 * 1024 * 1024  # 64 MB cap for untrusted judge/sandbox IPC .npz files
+MAX_IPC_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MB uncompressed zip-bomb guard
+MAX_IPC_ZIP_ENTRIES = 256
+MAX_HTTP_CUSTOM_FIT_TIMEOUT = 300.0
+HTTP_SOCKET_READ_TIMEOUT = 30.0
+DEFAULT_HTTP_RPC_TIMEOUT = 300.0
 DEFAULT_MAX_TSFM_COVARIATES = 10
 WARMUP_FAILURE_TTL = 300.0
 WARMUP_TIMEOUT_FAILURE_TTL = 120.0
 _STAGE_LRU_MAX = 64
+_STAGE_ARTIFACT_LRU_MAX = 32
+_STAGE_ARTIFACT_CHUNK_ORIGINS = 512
 _ARTIFACT_PRED_LRU_MAX = 4096
 _SANDBOX_INFER_LRU_MAX = 4
 
 _CPU_ONLY_MODELS: frozenset[str] = frozenset({"builtin_ridge_mlp", "lightgbm", "xgboost", "catboost"})
 _CPU_ARTIFACT_SUFFIXES: frozenset[str] = frozenset({".lgb", ".ubj", ".cbm", ".npz"})
+_TRAINER_CODE_VERSION_CACHE: str | None = None
+_DEFAULT_CACHE_DEVICE_CACHE: str | None = None
+
+
+def _trainer_code_version() -> str:
+    """Return a deterministic short SHA-256 fingerprint of local trainer & featurizer source files."""
+
+    global _TRAINER_CODE_VERSION_CACHE
+    if _TRAINER_CODE_VERSION_CACHE is not None:
+        return _TRAINER_CODE_VERSION_CACHE
+    base = Path(__file__).resolve().parent
+    sha = hashlib.sha256()
+    for fname in ("worker_main.py", "tabular_features.py", "sequence_features.py"):
+        fpath = base / fname
+        sha.update(f"{fname}\n".encode())
+        try:
+            sha.update(fpath.read_bytes())
+        except OSError:
+            sha.update(b"<missing>")
+    _TRAINER_CODE_VERSION_CACHE = sha.hexdigest()[:16]
+    return _TRAINER_CODE_VERSION_CACHE
+
+
+def _detect_default_cache_device() -> str:
+    global _DEFAULT_CACHE_DEVICE_CACHE
+    if _DEFAULT_CACHE_DEVICE_CACHE is not None:
+        return _DEFAULT_CACHE_DEVICE_CACHE
+    try:
+        hw = _host_fallback_hardware("auto")
+        dev = _normalize_device_label(hw.get("effective_device")) or "cpu"
+    except Exception:
+        dev = "cpu"
+    _DEFAULT_CACHE_DEVICE_CACHE = dev
+    return dev
 
 
 class WarmupCircuitBreakerOpen(RuntimeError):
@@ -167,6 +211,7 @@ def _governor_slot(
     governor_attr: str,
     fallback_lock: threading.Lock,
     cancel: threading.Event | None = None,
+    timeout: float | None = None,
 ):
     """Acquire the process-wide compute governor ``governor_attr`` if available, else ``fallback_lock``."""
 
@@ -179,28 +224,73 @@ def _governor_slot(
         gov_fn = None
 
     if callable(gov_fn):
-        with gov_fn().slot(cancel=cancel):
+        gov = gov_fn()
+        slot_kwargs: dict[str, Any] = {"cancel": cancel}
+        if timeout is not None:
+            try:
+                sig = inspect.signature(gov.slot)
+                if "timeout" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    slot_kwargs["timeout"] = max(0.05, float(timeout))
+            except (TypeError, ValueError):
+                pass
+        with gov.slot(**slot_kwargs):
             yield
         return
 
-    if cancel is not None and cancel.is_set():
-        raise RuntimeError("model broker call cancelled")
-    with fallback_lock:
+    deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
+    acquired = False
+    while not acquired:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("model broker call cancelled")
+        wait_slice = 0.1
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise _ComputeSlotWaitTimeoutError(
+                    f"timed out waiting for compute slot lock ({governor_attr})"
+                )
+            wait_slice = min(0.1, rem)
+        acquired = fallback_lock.acquire(timeout=wait_slice)
+    try:
         if cancel is not None and cancel.is_set():
             raise RuntimeError("model broker call cancelled")
         yield
+    finally:
+        fallback_lock.release()
 
 
-def _gpu_slot(cancel: threading.Event | None = None):
+def _gpu_slot(cancel: threading.Event | None = None, *, timeout: float | None = None):
     """Acquire the process-wide ``gpu_governor()`` if available, else a local fallback lock."""
 
-    return _governor_slot("gpu_governor", _FALLBACK_GPU_LOCK, cancel=cancel)
+    return _governor_slot("gpu_governor", _FALLBACK_GPU_LOCK, cancel=cancel, timeout=timeout)
 
 
-def _cpu_model_slot(cancel: threading.Event | None = None):
+def _cpu_model_slot(cancel: threading.Event | None = None, *, timeout: float | None = None):
     """Acquire the process-wide ``cpu_model_governor()`` for lightweight CPU model-tool work."""
 
-    return _governor_slot("cpu_model_governor", _FALLBACK_CPU_MODEL_LOCK, cancel=cancel)
+    return _governor_slot("cpu_model_governor", _FALLBACK_CPU_MODEL_LOCK, cancel=cancel, timeout=timeout)
+
+
+def _enter_slot(
+    slot_fn: Callable[..., Any],
+    *,
+    cancel: threading.Event | None = None,
+    timeout: float | None = None,
+):
+    """Invoke ``slot_fn`` passing ``timeout`` only when its signature accepts it (preserves test mocks)."""
+
+    if timeout is not None:
+        try:
+            sig = inspect.signature(slot_fn)
+            if "timeout" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return slot_fn(cancel=cancel, timeout=timeout)
+        except (TypeError, ValueError):
+            pass
+    return slot_fn(cancel=cancel)
 
 
 def _normalize_device_label(raw: Any) -> str:
@@ -257,7 +347,7 @@ def _classify_worker_lane(op: str, meta: Mapping[str, Any]) -> str:
     if op == "train_standalone":
         trainer = str(meta.get("trainer") or "")
         return "cpu" if trainer in _CPU_ONLY_MODELS else "gpu"
-    if op == "predict_artifact":
+    if op in ("predict_artifact", "predict_artifact_batch"):
         wpath = str(meta.get("weights_path") or "")
         suffix = Path(wpath).suffix.lower() if wpath else ""
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), Mapping) else {}
@@ -327,10 +417,73 @@ def _safe_ipc_file(ipc_dir: Path, filename: str) -> Path:
     if not clean or "/" in clean or "\\" in clean or ".." in clean:
         raise ValueError(f"invalid IPC filename {filename!r}")
     base = ipc_dir.resolve()
-    target = (base / clean).resolve()
+    raw_target = base / clean
+    if raw_target.is_symlink():
+        raise PermissionError(f"IPC file must not be a symlink: {filename!r}")
+    target = raw_target.resolve()
     if target.parent != base:
         raise ValueError(f"IPC path escapes directory: {filename!r}")
     return target
+
+
+def _validate_zip_bytes_safe(
+    raw: bytes,
+    *,
+    max_uncompressed: int | None = None,
+    max_entries: int | None = None,
+) -> None:
+    """Reject compressed zip-bomb or excessive-entry ``.npz`` payloads before calling ``np.load``."""
+
+    eff_max_uncompressed = MAX_IPC_UNCOMPRESSED_BYTES if max_uncompressed is None else int(max_uncompressed)
+    eff_max_entries = MAX_IPC_ZIP_ENTRIES if max_entries is None else int(max_entries)
+    if len(raw) >= 2 and raw[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > eff_max_entries:
+                raise ValueError(f"IPC archive has too many entries ({len(infos)} > {eff_max_entries})")
+            total_uncompressed = 0
+            for info in infos:
+                sz = max(0, int(info.file_size))
+                total_uncompressed += sz
+                if total_uncompressed > eff_max_uncompressed:
+                    raise ValueError(
+                        f"IPC archive uncompressed payload exceeds limit ({eff_max_uncompressed} bytes)"
+                    )
+
+
+def _load_untrusted_ipc_npz(path: Path, *, max_bytes: int | None = None) -> dict[str, np.ndarray]:
+    """Safely open and load an untrusted IPC ``.npz`` using ``O_NOFOLLOW``, ``S_ISREG``, and size/zip bounds."""
+
+    eff_max_bytes = MAX_IPC_NPZ_BYTES if max_bytes is None else int(max_bytes)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), open_flags)
+    except OSError as exc:
+        if path.is_symlink():
+            raise PermissionError(f"IPC path must not be a symlink: {path.name!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"IPC path must be a regular file: {path.name!r}")
+        if st.st_size > eff_max_bytes:
+            raise ValueError(f"IPC file {path.name!r} exceeds size limit ({st.st_size} > {eff_max_bytes} bytes)")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, eff_max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > eff_max_bytes:
+                raise ValueError(f"IPC file {path.name!r} exceeds size limit ({eff_max_bytes} bytes)")
+            chunks.append(chunk)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    raw = b"".join(chunks)
+    _validate_zip_bytes_safe(raw)
+    return _read_npz_source(io.BytesIO(raw))
 
 
 def _read_npz_source(source: Path | io.BytesIO) -> dict[str, np.ndarray]:
@@ -380,7 +533,11 @@ def _encode_npz_b64(arrays: Mapping[str, np.ndarray]) -> str:
 
 
 def _decode_npz_b64(encoded: str) -> dict[str, np.ndarray]:
-    return _read_npz_source(io.BytesIO(base64.b64decode(encoded.encode("ascii"))))
+    raw = base64.b64decode(encoded.encode("ascii"))
+    if len(raw) > MAX_IPC_NPZ_BYTES:
+        raise ValueError(f"decoded IPC payload exceeds size limit ({len(raw)} > {MAX_IPC_NPZ_BYTES} bytes)")
+    _validate_zip_bytes_safe(raw)
+    return _read_npz_source(io.BytesIO(raw))
 
 
 def _decode_inline_arrays(raw_map: Any) -> dict[str, np.ndarray]:
@@ -809,13 +966,32 @@ def _live_future_channel_indices(
     col_map: np.ndarray,
     *,
     min_coverage: float = 0.20,
+    future_columns: Sequence[str] = (),
+    spec: Mapping[str, Any] | None = None,
 ) -> list[int]:
-    """Filter paired future channels using strictly fit-only coverage (>= ``min_coverage``) and variance."""
+    """Filter paired future channels using strictly fit-only coverage (>= ``min_coverage``) and variance.
+
+    Declared ``action`` role channels are exempted from fit-only low-coverage/zero-variance dropping so
+    counterfactual control interventions on constant-baseline actions are never silently stripped.
+    """
 
     n_fit_rows = fit_aligned.shape[0]
     n_past_cols = fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1
+    fut_roles = _tabular_features.task_future_roles(spec) if isinstance(spec, Mapping) else {}
+    col_roles = _tabular_features.task_column_roles(spec) if isinstance(spec, Mapping) else {}
     keep: list[int] = []
     for ci in range(col_map.size):
+        fname = str(future_columns[ci]) if ci < len(future_columns) else ""
+        is_action = bool(
+            fname
+            and (
+                _tabular_features.canonical_role_bucket(fut_roles.get(fname)) == "action"
+                or _tabular_features.canonical_role_bucket(col_roles.get(fname)) == "action"
+            )
+        )
+        if is_action:
+            keep.append(ci)
+            continue
         p_idx = int(col_map[ci])
         if n_fit_rows > 0 and 0 <= p_idx < n_past_cols:
             col_fit = fit_aligned[:, p_idx]
@@ -898,7 +1074,35 @@ def _json_safe_forecasts(fc: Mapping[str, Sequence[float]]) -> dict[str, list[fl
     return out
 
 
-def _fit_tsfm_stats(fit_values: np.ndarray, n_targets: int) -> dict[str, np.ndarray]:
+def _extract_tsfm_cache_spec_fields(spec: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract role/seasonality/coverage spec metadata that alters TSFM conditioning or filtering."""
+
+    if not isinstance(spec, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    if "season_steps" in spec and spec.get("season_steps") is not None:
+        out["season_steps"] = jsonable(spec.get("season_steps"))
+    if "min_coverage" in spec and spec.get("min_coverage") is not None:
+        out["min_coverage"] = jsonable(spec.get("min_coverage"))
+    col_roles = _tabular_features.task_column_roles(spec)
+    if col_roles:
+        out["column_roles"] = [[k, col_roles[k]] for k in sorted(col_roles)]
+    fut_roles = _tabular_features.task_future_roles(spec)
+    if fut_roles:
+        out["future_roles"] = [[k, fut_roles[k]] for k in sorted(fut_roles)]
+    pairings = spec.get("future_pairings")
+    if isinstance(pairings, Mapping) and pairings:
+        out["future_pairings"] = jsonable({str(k): str(v) for k, v in sorted(pairings.items())})
+    return out
+
+
+def _fit_tsfm_stats(
+    fit_values: np.ndarray,
+    n_targets: int,
+    *,
+    columns: Sequence[str] | None = None,
+    spec: Mapping[str, Any] | None = None,
+) -> dict[str, np.ndarray]:
     """Compute strictly fit-only per-column medians, Winsor bounds, and live-exog mask."""
 
     arr = np.asarray(fit_values, dtype=np.float64)
@@ -909,12 +1113,25 @@ def _fit_tsfm_stats(fit_values: np.ndarray, n_targets: int) -> dict[str, np.ndar
     fit_lo = np.full(n_cols, -np.inf, dtype=np.float64)
     fit_hi = np.full(n_cols, np.inf, dtype=np.float64)
     live_mask = np.ones(n_cols, dtype=np.int8)
+
+    aligned_names, _ = _column_alignment(columns, spec or {}, n_cols) if columns else ([], None)
+    col_roles = _tabular_features.task_column_roles(spec) if isinstance(spec, Mapping) else {}
+    fut_roles = _tabular_features.task_future_roles(spec) if isinstance(spec, Mapping) else {}
+    action_indices: set[int] = set()
+    for ci, cname in enumerate(aligned_names):
+        if (
+            _tabular_features.canonical_role_bucket(col_roles.get(cname)) == "action"
+            or _tabular_features.canonical_role_bucket(fut_roles.get(cname)) == "action"
+        ):
+            action_indices.add(ci)
+
     for ci in range(n_cols):
         col = arr[:, ci]
         fin = col[np.isfinite(col)]
+        is_action = ci in action_indices
         if fin.size == 0:
             fit_medians[ci] = 0.0
-            if ci >= n_targets:
+            if ci >= n_targets and not is_action:
                 live_mask[ci] = 0
             continue
         fit_medians[ci] = float(np.median(fin))
@@ -923,7 +1140,7 @@ def _fit_tsfm_stats(fit_values: np.ndarray, n_targets: int) -> dict[str, np.ndar
             if math.isfinite(float(lo)) and math.isfinite(float(hi)) and float(hi) > float(lo):
                 fit_lo[ci] = float(lo)
                 fit_hi[ci] = float(hi)
-        if ci >= n_targets:
+        if ci >= n_targets and not is_action:
             cov = float(fin.size) / float(max(1, n_rows))
             std = float(np.std(fin))
             if cov < 0.05 or not math.isfinite(std) or std <= 1e-8:
@@ -1050,15 +1267,66 @@ def _select_tsfm_covariates(
     return selected
 
 
+def _combine_fit_stage_segments(
+    n_fit: int,
+    n_stage: int,
+    fit_segment_id: np.ndarray | None,
+    stage_segment_id: np.ndarray | None,
+) -> np.ndarray | None:
+    if fit_segment_id is None and stage_segment_id is None:
+        return None
+    fit_s = (
+        _coerce_segment_id_array(fit_segment_id)
+        if fit_segment_id is not None
+        else np.full(n_fit, -1, dtype=np.int64)
+    )
+    stg_s = (
+        _coerce_segment_id_array(stage_segment_id)
+        if stage_segment_id is not None
+        else np.full(n_stage, -1, dtype=np.int64)
+    )
+    if fit_s.shape[0] != n_fit:
+        fit_s = np.full(n_fit, -1, dtype=np.int64)
+    if stg_s.shape[0] != n_stage:
+        stg_s = np.full(n_stage, -1, dtype=np.int64)
+    return np.concatenate([fit_s, stg_s], axis=0) if n_fit > 0 else stg_s
+
+
+def _mask_window_for_segment(chunk: np.ndarray, seg_chunk: np.ndarray) -> np.ndarray:
+    """Mask cross-segment rows inside a causal lookback window to ``np.nan`` (zero cross-segment leakage)."""
+
+    if chunk.shape[0] == 0 or seg_chunk.shape[0] != chunk.shape[0]:
+        return chunk
+    cur_seg = int(seg_chunk[-1])
+    if cur_seg < 0:
+        if seg_chunk.shape[0] >= 2 and int(seg_chunk[-2]) >= 0:
+            cur_seg = int(seg_chunk[-2])
+            keep = (seg_chunk == cur_seg) | (np.arange(seg_chunk.shape[0]) == seg_chunk.shape[0] - 1)
+        else:
+            keep = np.zeros(seg_chunk.shape[0], dtype=bool)
+            keep[-1] = True
+    else:
+        keep = seg_chunk == cur_seg
+    if bool(np.all(keep)):
+        return chunk
+    masked = chunk.copy()
+    masked[~keep, :] = np.nan
+    return masked
+
+
 def _build_dense_causal_windows(
     fit_values: np.ndarray,
     stage_values: np.ndarray,
     context_length: int,
+    *,
+    fit_segment_id: np.ndarray | None = None,
+    stage_segment_id: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build strictly causal ``<= position`` lookback windows for ALL ``0..len(stage_values)-1`` rows.
 
     Intentionally NEVER reads or accepts ``stream.ask``: every dense stage position receives an
-    identical causal window ending at that position.
+    identical causal window ending at that position. When segment IDs are supplied, rows belonging to
+    other segments are masked to ``np.nan`` to prevent cross-segment leakage.
     """
 
     fit_arr = np.asarray(fit_values, dtype=np.float64)
@@ -1067,6 +1335,7 @@ def _build_dense_causal_windows(
     n_stage = stg_arr.shape[0]
     n_cols = stg_arr.shape[1] if stg_arr.ndim == 2 else fit_arr.shape[1]
     full = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
+    full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
     lb = max(2, min(int(context_length), max(2, full.shape[0])))
 
     windows = np.full((n_stage, lb, n_cols), np.nan, dtype=np.float64)
@@ -1074,6 +1343,8 @@ def _build_dense_causal_windows(
         end_idx = n_fit + pos + 1
         start_idx = max(0, end_idx - lb)
         chunk = full[start_idx:end_idx]
+        if full_seg is not None:
+            chunk = _mask_window_for_segment(chunk, full_seg[start_idx:end_idx])
         windows[pos, lb - chunk.shape[0] :, :] = chunk
     return windows
 
@@ -1083,6 +1354,9 @@ def _build_sparse_causal_windows(
     stage_values: np.ndarray,
     positions: Sequence[int] | np.ndarray,
     context_length: int,
+    *,
+    fit_segment_id: np.ndarray | None = None,
+    stage_segment_id: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build strictly causal ``<= pos`` lookback windows ONLY for explicit probe ``positions``."""
 
@@ -1090,8 +1364,10 @@ def _build_sparse_causal_windows(
     stg_arr = np.asarray(stage_values, dtype=np.float64)
     pos_arr = np.asarray(positions, dtype=np.int64).reshape(-1)
     n_fit = fit_arr.shape[0]
+    n_stage = stg_arr.shape[0]
     n_cols = stg_arr.shape[1] if stg_arr.ndim == 2 else fit_arr.shape[1]
     full = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
+    full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
     lb = max(2, min(int(context_length), max(2, full.shape[0])))
 
     windows = np.full((pos_arr.size, lb, n_cols), np.nan, dtype=np.float64)
@@ -1099,6 +1375,8 @@ def _build_sparse_causal_windows(
         end_idx = n_fit + int(pos) + 1
         start_idx = max(0, end_idx - lb)
         chunk = full[start_idx:end_idx]
+        if full_seg is not None:
+            chunk = _mask_window_for_segment(chunk, full_seg[start_idx:end_idx])
         windows[out_i, lb - chunk.shape[0] :, :] = chunk
     return windows
 
@@ -1227,16 +1505,28 @@ def drain_stream_bounded(stream: Any, sink: list[bytes], limit_bytes: int = 100_
             stream.close()
 
 
-def kill_process_tree(proc: subprocess.Popen[Any], *, timeout: float = 3.0) -> None:
-    """Force-terminate a subprocess started in its own session and wait up to ``timeout`` seconds."""
+def kill_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout: float = 3.0,
+    graceful: bool = False,
+    grace_seconds: float = 0.2,
+) -> None:
+    """Terminate a subprocess started in its own session (optional ``SIGINT`` grace before ``SIGKILL``)."""
 
     if proc.poll() is None:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=timeout)
+        if graceful and grace_seconds > 0.0:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGINT)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=max(0.05, float(grace_seconds)))
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=timeout)
 
 
 class _SubprocessWorkerMixin:
@@ -1270,7 +1560,7 @@ class _SubprocessWorkerMixin:
             text = "\n".join(self._stderr_tail)
         return text[-max_chars:] if text else ""
 
-    def _kill_locked(self, *, force: bool = False) -> None:
+    def _kill_locked(self, *, force: bool = False, graceful: bool = False) -> None:
         proc = self._proc
         self._proc = None
         self._stdout_buf.clear()
@@ -1286,7 +1576,7 @@ class _SubprocessWorkerMixin:
                     proc.stdin.flush()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=wait_s)
-            kill_process_tree(proc, timeout=wait_s)
+            kill_process_tree(proc, timeout=wait_s, graceful=graceful)
         finally:
             for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
@@ -1341,7 +1631,7 @@ class _ResidentWorker(_SubprocessWorkerMixin):
             self._stdout_buf,
             timeout=timeout,
             cancel=cancel,
-            on_cancel=lambda: self._kill_locked(force=True),
+            on_cancel=lambda: self._kill_locked(force=True, graceful=True),
             cancel_msg="model broker call cancelled",
             poll_interval=0.2,
         )
@@ -1360,7 +1650,7 @@ class _ResidentWorker(_SubprocessWorkerMixin):
         self._stdout_buf.clear()
         with self._stderr_lock:
             self._stderr_tail.clear()
-        env = dict(os.environ)
+        env = sanitize_subprocess_env(os.environ, allow_hf_token=False)
         env.setdefault("PYTHONUNBUFFERED", "1")
         self._proc = subprocess.Popen(
             [str(self.python_exe), str(self._worker_script), "--device", self.device],
@@ -1435,6 +1725,9 @@ class _ResidentWorker(_SubprocessWorkerMixin):
                     self._kill_locked()
                     return {"closed": 0}
                 resp = json.loads(raw.decode("utf-8"))
+                if resp.get("id") != req_id:
+                    self._kill_locked(force=True)
+                    return {"closed": 0}
                 if not resp.get("ok"):
                     return {"closed": 0}
                 return dict(resp.get("result") or {})
@@ -1529,6 +1822,12 @@ class _ResidentWorker(_SubprocessWorkerMixin):
                         suffix = f": {stderr_tail}" if stderr_tail else ""
                         raise RuntimeError(f"model worker crashed during op {payload.get('op')!r}{suffix}")
                     resp = json.loads(raw.decode("utf-8"))
+                    if resp.get("id") != req_id:
+                        self._kill_locked(force=True)
+                        raise RuntimeError(
+                            f"model worker protocol desync during op {payload.get('op')!r}: "
+                            f"expected id {req_id!r}, got {resp.get('id')!r}"
+                        )
                     if not resp.get("ok"):
                         raise RuntimeError(str(resp.get("error") or "model worker returned error"))
                     return dict(resp.get("result") or {})
@@ -1939,7 +2238,14 @@ def _detect_device() -> str:
     return "cpu"
 
 
-def _call_fit(fn: Any, history: np.ndarray, spec: dict[str, Any], future: Any, config: dict[str, Any]) -> Any:
+def _call_fit(
+    fn: Any,
+    history: np.ndarray,
+    spec: dict[str, Any],
+    future: Any,
+    config: dict[str, Any],
+    segment_id: Any = None,
+) -> Any:
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
     has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
@@ -1948,24 +2254,27 @@ def _call_fit(fn: Any, history: np.ndarray, spec: dict[str, Any], future: Any, c
     pos_count = sum(
         1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     )
+    seg_kw: dict[str, Any] = (
+        {"segment_id": segment_id} if (segment_id is not None and "segment_id" in param_names) else {}
+    )
     if has_var_pos or pos_count >= 4:
-        return fn(history, spec, future, config)
-    kwargs: dict[str, Any] = {}
+        return fn(history, spec, future, config, **seg_kw)
+    kwargs: dict[str, Any] = dict(seg_kw)
     if pos_count == 3:
         if "config" in param_names or has_var_kw:
             kwargs["config"] = config
         if "future" in param_names:
             return fn(history, spec, future=future, **kwargs)
         if "config" in param_names:
-            return fn(history, spec, config)
-        return fn(history, spec, future)
+            return fn(history, spec, config, **seg_kw)
+        return fn(history, spec, future, **seg_kw)
     if pos_count == 2:
         if "future" in param_names or has_var_kw:
             kwargs["future"] = future
         if "config" in param_names or has_var_kw:
             kwargs["config"] = config
         return fn(history, spec, **kwargs)
-    return fn(history, spec, future, config)
+    return fn(history, spec, future, config, **seg_kw)
 
 
 def main() -> int:
@@ -2006,8 +2315,9 @@ def main() -> int:
     config.setdefault("device", device_used)
     history = arrays["history"]
     future = arrays.get("future")
+    segment_id = arrays.get("segment_id")
 
-    res = _call_fit(fit_fn, history, spec, future, config)
+    res = _call_fit(fit_fn, history, spec, future, config, segment_id=segment_id)
     extra_meta: dict[str, Any] = {}
     weights_obj = res
     if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], Mapping):
@@ -2094,7 +2404,15 @@ def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
     return tensors
 
 
-def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, future: Any, meta: dict[str, Any]) -> Any:
+def _call_predict(
+    fn: Any,
+    weights_arg: Any,
+    history: np.ndarray,
+    spec: Any,
+    future: Any,
+    meta: dict[str, Any],
+    segment_id: Any = None,
+) -> Any:
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())
     pos_params = [
@@ -2111,6 +2429,8 @@ def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, fut
             kw["future"] = future
         if "meta" in kwonly_names:
             kw["meta"] = meta
+        if segment_id is not None and "segment_id" in kwonly_names:
+            kw["segment_id"] = segment_id
         return fn(weights_arg, history, spec, future, meta, **kw)
 
     default_slots = (weights_arg, history, spec, future, meta)
@@ -2118,6 +2438,7 @@ def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, fut
         "spec": spec,
         "future": future,
         "meta": meta,
+        "segment_id": segment_id,
     }
     pos_args: list[Any] = []
     bound_keys: set[str] = set()
@@ -2141,6 +2462,8 @@ def _call_predict(fn: Any, weights_arg: Any, history: np.ndarray, spec: Any, fut
         kwargs["future"] = future
     if ("meta" in kwonly_names or has_var_kw) and "meta" not in pos_names and "meta" not in bound_keys:
         kwargs["meta"] = meta
+    if segment_id is not None and "segment_id" in kwonly_names and "segment_id" not in bound_keys:
+        kwargs["segment_id"] = segment_id
 
     if len(pos_params) >= 2:
         return fn(*pos_args, **kwargs)
@@ -2189,6 +2512,7 @@ def main() -> int:
             msg.get("spec") or {},
             arrays.get("future"),
             meta,
+            segment_id=arrays.get("segment_id"),
         ),
         array_error_label="custom predict",
     )
@@ -2237,7 +2561,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
             self._stdout_buf,
             timeout=timeout,
             cancel=cancel,
-            on_cancel=lambda: self._kill_locked(force=True),
+            on_cancel=lambda: self._kill_locked(force=True, graceful=True),
             cancel_msg="sandboxed inference call cancelled",
             poll_interval=0.1,
         )
@@ -2350,6 +2674,11 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
                     self._kill_locked()
                     raise RuntimeError(f"sandboxed inference worker crashed{f': {err}' if err else ''}")
                 parsed = json.loads(raw.decode("utf-8"))
+                if parsed.get("id") != call_id:
+                    self._kill_locked(force=True)
+                    raise RuntimeError(
+                        f"sandboxed inference protocol desync: expected id {call_id!r}, got {parsed.get('id')!r}"
+                    )
                 if not parsed.get("ok"):
                     raise RuntimeError(str(parsed.get("error") or "sandboxed inference failed"))
                 res = dict(parsed.get("result") or {})
@@ -2357,7 +2686,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
                 if res.get("output_kind") == "array" and resp_path.exists():
                     if resp_path.is_symlink() or not resp_path.is_file():
                         raise PermissionError("sandboxed inference produced non-regular or symlink resp_ipc")
-                    out_arrays = _load_npz_safe(resp_path)
+                    out_arrays = _load_untrusted_ipc_npz(resp_path)
                 return res, out_arrays
             finally:
                 for p in (req_path, resp_path):
@@ -2403,6 +2732,7 @@ class ModelBroker:
         self._worker_lock = threading.Lock()
         self._worker: _ResidentWorker | None = None
         self._gpu_worker: _ResidentWorker | None = None
+        self._resolved_gpu_device: str = ""
         self._handles_lock = threading.Lock()
         self._session_handles: dict[str, dict[str, dict[str, Any]]] = {}
         self._pending_close_sessions: dict[str, set[str]] = {"cpu": set(), "gpu": set()}
@@ -2415,6 +2745,14 @@ class ModelBroker:
         self._warmup_failures: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._warmup_inflight_lock = threading.Lock()
         self._warmup_inflight: dict[tuple[str, str], list[Any]] = {}
+
+        self._artifact_stage_warmup_lock = threading.Lock()
+        self._artifact_stage_warmup_lru: collections.OrderedDict[
+            tuple[str, str], dict[str, Any]
+        ] = collections.OrderedDict()
+        self._gen_train_dedup_lock = threading.Lock()
+        self._gen_train_dedup: dict[tuple[Any, ...], str] = {}
+        self._gen_train_dedup_hits = 0
 
         self._sandbox_infer_lock = threading.Lock()
         self._sandbox_infer_lru: collections.OrderedDict[
@@ -2643,7 +2981,12 @@ class ModelBroker:
             if expect_out_arrays:
                 payload["resp_ipc"] = str(resp_path)
 
-            slot_cm = _gpu_slot(cancel=cancel) if eff_lane == "gpu" else _cpu_model_slot(cancel=cancel)
+            slot_rem = max(0.1, call_deadline - time.monotonic())
+            slot_cm = _enter_slot(
+                _gpu_slot if eff_lane == "gpu" else _cpu_model_slot,
+                cancel=cancel,
+                timeout=slot_rem,
+            )
             with slot_cm:
                 if cancel is None or not cancel.is_set():
                     flush_rem = call_deadline - time.monotonic()
@@ -2966,6 +3309,10 @@ class ModelBroker:
             self._stage_warmup_lru.clear()
             self._stage_warmup_device.clear()
             self._warmup_failures.clear()
+        with self._artifact_stage_warmup_lock:
+            self._artifact_stage_warmup_lru.clear()
+        with self._gen_train_dedup_lock:
+            self._gen_train_dedup.clear()
         with self._artifact_pred_lock:
             self._artifact_pred_lru.clear()
         with self._handle_pred_lock:
@@ -3044,6 +3391,7 @@ class ModelBroker:
             "targets": list(spec.get("targets") or []),
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
+            **_extract_tsfm_cache_spec_fields(spec),
             **(dict(cache_meta or {})),
         }
         cache_key = eff_cache.make_key("infer", key_meta, in_arrays)
@@ -3137,6 +3485,8 @@ class ModelBroker:
         params: Mapping[str, Any] | None,
         eff_device: str,
         eff_cache: ModelCache,
+        fit_segment_id: np.ndarray | None = None,
+        stage_segment_id: np.ndarray | None = None,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -3177,7 +3527,7 @@ class ModelBroker:
 
         dense_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
-            "tsfm_prep_version": 4 if stage_fut_arr is not None else 3,
+            "tsfm_prep_version": 5 if stage_fut_arr is not None else 4,
             "model_id": model_id,
             "device": eff_device,
             "stage": str(stage),
@@ -3186,6 +3536,7 @@ class ModelBroker:
             "targets": list(spec.get("targets") or []),
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
+            **_extract_tsfm_cache_spec_fields(spec),
         }
         dense_arrays: dict[str, np.ndarray] = {
             "fit_time": np.asarray(fit_time),
@@ -3193,6 +3544,10 @@ class ModelBroker:
             "stage_time": np.asarray(stage_time),
             "stage_values": stage_aligned,
         }
+        if fit_segment_id is not None:
+            dense_arrays["fit_segment_id"] = _coerce_segment_id_array(fit_segment_id)
+        if stage_segment_id is not None:
+            dense_arrays["stage_segment_id"] = _coerce_segment_id_array(stage_segment_id)
         if stage_fut_arr is not None and col_map_arr is not None:
             dense_meta["future_columns"] = [str(c) for c in future_columns]
             dense_meta["future_to_past_col_map"] = col_map_arr.tolist()
@@ -3222,9 +3577,12 @@ class ModelBroker:
         eff_max_cov: int,
         stage_fut_slice: np.ndarray | None,
         col_map_arr: np.ndarray | None,
+        future_columns: Sequence[str] = (),
     ) -> dict[str, np.ndarray]:
         n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
-        fit_stats = _fit_tsfm_stats(fit_aligned, n_targets) if fit_aligned.shape[0] > 0 else {}
+        fit_stats = (
+            _fit_tsfm_stats(fit_aligned, n_targets, columns=columns, spec=spec) if fit_aligned.shape[0] > 0 else {}
+        )
         if uses_cov and eff_max_cov > 0 and fit_aligned.shape[0] > 0 and "live_exog_mask" in fit_stats:
             sel_cov = _select_tsfm_covariates(
                 fit_aligned,
@@ -3243,9 +3601,15 @@ class ModelBroker:
         }
         if stage_fut_slice is not None and col_map_arr is not None:
             # Strictly fit-only live filter for paired future channels (>= min_coverage, default 0.20)
-            # so sparse/regime-shifting columns are dropped rather than emitted as all-NaN fext_*.
+            # with explicit exemption for declared action channels.
             min_fut_cov = float(spec.get("min_coverage", 0.20))
-            keep_ch = _live_future_channel_indices(fit_aligned, col_map_arr, min_coverage=min_fut_cov)
+            keep_ch = _live_future_channel_indices(
+                fit_aligned,
+                col_map_arr,
+                min_coverage=min_fut_cov,
+                future_columns=future_columns,
+                spec=spec,
+            )
             if keep_ch:
                 in_arrays["future_covariates"] = np.ascontiguousarray(
                     stage_fut_slice[:, :, keep_ch], dtype=np.float64
@@ -3268,6 +3632,8 @@ class ModelBroker:
         stage_future: np.ndarray | None = None,
         future_columns: Sequence[str] = (),
         future_to_past_col_map: Sequence[int] | None = None,
+        fit_segment_id: np.ndarray | None = None,
+        stage_segment_id: np.ndarray | None = None,
         context_length: int = 512,
         params: Mapping[str, Any] | None = None,
         device: str | None = None,
@@ -3307,6 +3673,8 @@ class ModelBroker:
             params=params,
             eff_device=eff_device,
             eff_cache=eff_cache,
+            fit_segment_id=fit_segment_id,
+            stage_segment_id=stage_segment_id,
         )
         lru_key = (str(eff_cache.root.resolve()), stage_key)
         eff_timeout = max(1.0, float(timeout))
@@ -3380,7 +3748,13 @@ class ModelBroker:
                     **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                 }
 
-            windows = _build_dense_causal_windows(fit_aligned, stage_aligned, int(context_length))
+            windows = _build_dense_causal_windows(
+                fit_aligned,
+                stage_aligned,
+                int(context_length),
+                fit_segment_id=fit_segment_id,
+                stage_segment_id=stage_segment_id,
+            )
             in_arrays = self._build_tsfm_warmup_arrays(
                 windows=windows,
                 origin_steps=np.asarray(stage_time, dtype=np.int64),
@@ -3391,6 +3765,7 @@ class ModelBroker:
                 eff_max_cov=eff_max_cov,
                 stage_fut_slice=stage_fut_arr,
                 col_map_arr=col_map_arr,
+                future_columns=future_columns,
             )
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
@@ -3473,12 +3848,15 @@ class ModelBroker:
         stage_future: np.ndarray | None = None,
         future_columns: Sequence[str] = (),
         future_to_past_col_map: Sequence[int] | None = None,
+        fit_segment_id: np.ndarray | None = None,
+        stage_segment_id: np.ndarray | None = None,
         context_length: int = 512,
         params: Mapping[str, Any] | None = None,
         device: str | None = None,
         cache: ModelCache | None = None,
         timeout: float = 600.0,
         cancel: threading.Event | None = None,
+        bypass_circuit_breaker: bool = False,
     ) -> dict[str, Any]:
         """Sparse causal TSFM inference ONLY on explicit non-sealed probe ``probe_positions``.
 
@@ -3529,6 +3907,8 @@ class ModelBroker:
             params=params,
             eff_device=eff_device,
             eff_cache=eff_cache,
+            fit_segment_id=fit_segment_id,
+            stage_segment_id=stage_segment_id,
         )
         n_stage = int(stage_aligned.shape[0])
         if int(pos_arr[0]) < 0 or int(pos_arr[-1]) >= n_stage:
@@ -3566,12 +3946,48 @@ class ModelBroker:
             "stage_time": np.asarray(stage_time)[pos_arr],
             "stage_values": stage_aligned,
         }
+        if fit_segment_id is not None:
+            probe_arrays["fit_segment_id"] = _coerce_segment_id_array(fit_segment_id)
+        if stage_segment_id is not None:
+            probe_arrays["stage_segment_id"] = _coerce_segment_id_array(stage_segment_id)
         if stage_fut_arr is not None and col_map_arr is not None:
             probe_arrays["stage_future_probe"] = np.ascontiguousarray(stage_fut_arr[pos_arr])
         probe_key = eff_cache.make_key("infer", probe_meta, probe_arrays)
         lru_key = (str(eff_cache.root.resolve()), probe_key)
         eff_timeout = max(1.0, float(timeout))
         warmup_deadline = time.monotonic() + eff_timeout
+
+        def _check_probe_circuit_locked() -> None:
+            if bypass_circuit_breaker:
+                return
+            for cb_key in (lru_key, dense_lru_key):
+                fail_rec = self._warmup_failures.get(cb_key)
+                if fail_rec is None:
+                    continue
+                expires_at = float(fail_rec[0])
+                err_msg = str(fail_rec[1])
+                failed_timeout = fail_rec[2]
+                rec_mid = str(fail_rec[3]) if len(fail_rec) > 3 else model_id
+                rec_stage = str(fail_rec[4]) if len(fail_rec) > 4 else str(stage)
+                rec_skey = str(fail_rec[5]) if len(fail_rec) > 5 else probe_key
+                rec_is_timeout = bool(fail_rec[6]) if len(fail_rec) > 6 else (failed_timeout is not None)
+                now_t = time.monotonic()
+                if now_t >= expires_at:
+                    self._warmup_failures.pop(cb_key, None)
+                    continue
+                if failed_timeout is None or eff_timeout <= float(failed_timeout) + 1e-6:
+                    rem_s = max(0.0, expires_at - now_t)
+                    raise WarmupCircuitBreakerOpen(
+                        f"warmup_probe_tsfm circuit breaker open (model={rec_mid}, stage={rec_stage}, "
+                        f"retry_after={rem_s:.0f}s, prior failure): {err_msg}",
+                        model_id=rec_mid,
+                        stage=rec_stage,
+                        stage_key=rec_skey,
+                        retry_after_seconds=rem_s,
+                        original_error=err_msg,
+                        failed_timeout=failed_timeout,
+                        is_timeout=rec_is_timeout,
+                    )
 
         with self._warmup_lock:
             if lru_key in self._stage_warmup_lru:
@@ -3584,6 +4000,7 @@ class ModelBroker:
                     "stage_key": probe_key,
                     **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                 }
+            _check_probe_circuit_locked()
 
         with self._warmup_key_lock(lru_key, cancel=cancel, deadline=warmup_deadline):
             with self._warmup_lock:
@@ -3597,8 +4014,16 @@ class ModelBroker:
                         "stage_key": probe_key,
                         **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                     }
+                _check_probe_circuit_locked()
 
-            windows = _build_sparse_causal_windows(fit_aligned, stage_aligned, pos_arr, int(context_length))
+            windows = _build_sparse_causal_windows(
+                fit_aligned,
+                stage_aligned,
+                pos_arr,
+                int(context_length),
+                fit_segment_id=fit_segment_id,
+                stage_segment_id=stage_segment_id,
+            )
             in_arrays = self._build_tsfm_warmup_arrays(
                 windows=windows,
                 origin_steps=np.asarray(stage_time, dtype=np.int64)[pos_arr],
@@ -3609,21 +4034,54 @@ class ModelBroker:
                 eff_max_cov=eff_max_cov,
                 stage_fut_slice=stage_fut_arr[pos_arr] if stage_fut_arr is not None else None,
                 col_map_arr=col_map_arr,
+                future_columns=future_columns,
             )
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_probe_tsfm timed out after {eff_timeout:.1f}s")
-            res, out_arrays = self._worker_call_with_arrays(
-                "forecast_tsfm",
-                {"model_id": model_id, "spec": dict(spec), "params": eff_params},
-                in_arrays,
-                expect_out_arrays=True,
-                device=eff_device,
-                timeout=call_rem,
-                cancel=cancel,
-            )
+            try:
+                res, out_arrays = self._worker_call_with_arrays(
+                    "forecast_tsfm",
+                    {"model_id": model_id, "spec": dict(spec), "params": eff_params},
+                    in_arrays,
+                    expect_out_arrays=True,
+                    device=eff_device,
+                    timeout=call_rem,
+                    cancel=cancel,
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                is_lock_wait_timeout = isinstance(exc, _ComputeSlotWaitTimeoutError) or (
+                    isinstance(exc, TimeoutError)
+                    and "waiting for" in str(exc).lower()
+                    and "lock" in str(exc).lower()
+                )
+                if (cancel is None or not cancel.is_set()) and not is_lock_wait_timeout:
+                    is_timeout_err = isinstance(exc, TimeoutError)
+                    recorded_timeout: float | None = eff_timeout if is_timeout_err else None
+                    ttl = WARMUP_TIMEOUT_FAILURE_TTL if is_timeout_err else WARMUP_FAILURE_TTL
+                    with self._warmup_lock:
+                        prev = self._warmup_failures.get(lru_key)
+                        if (
+                            prev is not None
+                            and time.monotonic() < float(prev[0])
+                            and prev[2] is not None
+                            and recorded_timeout is not None
+                        ):
+                            recorded_timeout = max(float(prev[2]), recorded_timeout)
+                        self._warmup_failures[lru_key] = (
+                            time.monotonic() + ttl,
+                            f"{type(exc).__name__}: {exc}"[:400],
+                            recorded_timeout,
+                            model_id,
+                            str(stage),
+                            probe_key,
+                            is_timeout_err,
+                        )
+                raise
             sparse_fc = out_arrays["forecasts"]
             dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+            with self._warmup_lock:
+                self._warmup_failures.pop(lru_key, None)
             self._remember_stage_warmup(lru_key, sparse_fc, device_used=dev_used)
             return {
                 "forecasts": sparse_fc,
@@ -3734,6 +4192,8 @@ class ModelBroker:
                 "op": "fit_tabular",
                 "model_id": model_id,
                 "device": eff_device,
+                "resolved_device": dev_used,
+                "trainer_code_version": _trainer_code_version(),
                 "config": cfg_dict,
                 "seed": int(seed),
             },
@@ -3995,6 +4455,8 @@ class ModelBroker:
                 "op": "fit_sequence",
                 "trainer_id": trainer_id,
                 "device": eff_device,
+                "resolved_device": dev_used,
+                "trainer_code_version": _trainer_code_version(),
                 "spec": spec_dict,
                 "config": cfg_dict,
                 "seed": int(seed),
@@ -4126,6 +4588,7 @@ class ModelBroker:
         future: np.ndarray | None = None,
         columns: Sequence[str] | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
         session_id: str = "default",
         config: Mapping[str, Any] | None = None,
         device: str | None = None,
@@ -4165,6 +4628,8 @@ class ModelBroker:
         in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
+        if segment_id is not None:
+            in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
 
         eff_timeout = max(1.0, float(timeout))
         scratch_parent = _sandbox.scratch_root()
@@ -4208,7 +4673,11 @@ class ModelBroker:
             cmd = _sandbox.confine_model_inference(
                 work_dir, ro_dir, rt, profile_path, argv, allow_gpu=allow_gpu
             )
-            slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
+            slot_cm = _enter_slot(
+                _gpu_slot if allow_gpu else _cpu_model_slot,
+                cancel=cancel,
+                timeout=eff_timeout,
+            )
             with slot_cm:
                 proc = subprocess.Popen(
                     cmd,
@@ -4236,7 +4705,7 @@ class ModelBroker:
                 while proc.poll() is None:
                     if cancel is not None and cancel.is_set():
                         cancelled = True
-                        kill_process_tree(proc, timeout=3.0)
+                        kill_process_tree(proc, timeout=3.0, graceful=True)
                         break
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
@@ -4294,6 +4763,7 @@ class ModelBroker:
                 meta_out_path.exists() and not meta_out_path.resolve().is_relative_to(resolved_out)
             ):
                 raise ValueError("fit_custom_model produced forbidden symlink meta.json")
+            weights_sha256 = hashlib.sha256(wpath.read_bytes()).hexdigest()
             meta_bytes = meta_out_path.read_bytes() if meta_out_path.is_file() else b"{}\n"
             handle = f"cust_{uuid.uuid4().hex[:16]}"
             handle_dir = Path(tempfile.mkdtemp(prefix=f"ecogym-{handle}-", dir=scratch_parent))
@@ -4310,6 +4780,7 @@ class ModelBroker:
                 {
                     "op": "fit_custom_model",
                     "script_sha256": hashlib.sha256(script_bytes).hexdigest(),
+                    "weights_sha256": weights_sha256,
                     "device": eff_device,
                     "spec": spec_dict,
                     "config": cfg_dict,
@@ -4324,6 +4795,7 @@ class ModelBroker:
                     "kind": "custom",
                     "lane": "sandbox",
                     "fp": fit_fp,
+                    "weights_sha256": weights_sha256,
                     "handle_dir": str(handle_dir),
                     "ro_dir": str(ro_handle_dir),
                     "weights_file": wf,
@@ -4348,6 +4820,7 @@ class ModelBroker:
         future: np.ndarray | None = None,
         columns: Sequence[str] | None = None,
         future_columns: Sequence[str] | None = None,
+        segment_id: np.ndarray | None = None,
         session_id: str = "default",
         cache: ModelCache | None = None,
         timeout: float = 120.0,
@@ -4364,6 +4837,7 @@ class ModelBroker:
             if live_rec is None or live_rec.get("kind") != "custom":
                 raise KeyError(f"unknown or expired custom model handle {handle!r}")
             fit_fp = str(live_rec["fp"])
+            weights_sha256 = str(live_rec.get("weights_sha256") or "")
             weights_file = str(live_rec["weights_file"])
             allow_gpu = bool(live_rec.get("allow_gpu", False))
             rec_dev_used = _normalize_device_label(live_rec.get("device_used"))
@@ -4382,12 +4856,16 @@ class ModelBroker:
         in_arrays: dict[str, np.ndarray] = {"history": hist_arr}
         if future is not None:
             in_arrays["future"] = np.asarray(future, dtype=np.float64)
+        if segment_id is not None:
+            in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
 
         mem_key = eff_cache.make_key(
             "infer",
             {
                 "op": "predict_custom_model",
                 "cache_root": str(eff_cache.root.resolve()),
+                "handle": hid,
+                "weights_sha256": weights_sha256,
                 "fit_fp": fit_fp,
                 "spec": spec_dict,
             },
@@ -4426,7 +4904,11 @@ class ModelBroker:
                 prefix=f"ecogym-sbox-cust-{hid[-8:]}-",
             )
 
-        slot_cm = _gpu_slot(cancel=cancel) if allow_gpu else _cpu_model_slot(cancel=cancel)
+        slot_cm = _enter_slot(
+            _gpu_slot if allow_gpu else _cpu_model_slot,
+            cancel=cancel,
+            timeout=timeout,
+        )
         with self._borrow_sandbox_worker(worker_key, _make_custom_worker) as worker, slot_cm:
             res, out_arrays = worker.predict(in_arrays, spec=spec_dict, timeout=timeout, cancel=cancel)
             dev_used = (
@@ -4469,6 +4951,21 @@ class ModelBroker:
             while len(self._handle_pred_lru) > _ARTIFACT_PRED_LRU_MAX:
                 self._handle_pred_lru.popitem(last=False)
         return pred, False
+
+    def _resolve_cache_device_for_trainer(self, trainer: str, eff_device: str) -> str:
+        if str(trainer) in _CPU_ONLY_MODELS:
+            return "cpu"
+        explicit = _normalize_device_label(eff_device)
+        if explicit:
+            return explicit
+        with self._worker_lock:
+            gpu_w = self._gpu_worker
+            w_dev = _normalize_device_label(getattr(gpu_w, "resolved_device", "")) if gpu_w is not None else ""
+        if w_dev:
+            return w_dev
+        if self._resolved_gpu_device:
+            return self._resolved_gpu_device
+        return _detect_default_cache_device()
 
     def train_standalone(
         self,
@@ -4565,23 +5062,58 @@ class ModelBroker:
         if not in_arrays:
             raise ValueError("train_data must provide numeric training arrays (X_train/y_train or history/tasks)")
 
+        code_ver = _trainer_code_version()
+        resolved_cache_dev = self._resolve_cache_device_for_trainer(trainer, eff_device)
         train_cache_meta = {
             "op": "train_standalone",
             "trainer": trainer,
             "kind": kind,
             "device": eff_device,
+            "resolved_device": resolved_cache_dev,
+            "trainer_code_version": code_ver,
             "config": eff_config,
             "seed": int(seed),
             "spec": dict(spec) if isinstance(spec, Mapping) else None,
             **({"series_slices": json_series_slices} if json_series_slices else {}),
         }
         train_cache_key = eff_cache.make_key("trained", train_cache_meta, in_arrays)
+        run_tag = str(created_by_run or "").strip()
+        dedup_key = (
+            run_tag,
+            int(created_by_gen),
+            str(eff_artifacts.root.resolve()),
+            str(name),
+            tuple(sorted(str(t) for t in train_tasks)),
+            str(max_stage),
+            train_cache_key,
+        )
+        if run_tag:
+            with self._gen_train_dedup_lock:
+                dedup_digest = self._gen_train_dedup.get(dedup_key)
+            if dedup_digest:
+                try:
+                    verified_info = eff_artifacts.verify(
+                        dedup_digest, require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE)
+                    )
+                    with self._gen_train_dedup_lock:
+                        self._gen_train_dedup_hits += 1
+                    # Keep ModelCache hit stats truthful when the deduped entry is also backed by disk cache.
+                    with contextlib.suppress(Exception):
+                        npz_p, meta_p = eff_cache._validate("trained", train_cache_key)
+                        if npz_p.is_file() and meta_p.is_file() and not npz_p.is_symlink():
+                            with eff_cache._lock:
+                                eff_cache._hits += 1
+                    return dict(verified_info["manifest"])
+                except ArtifactError:
+                    with self._gen_train_dedup_lock:
+                        self._gen_train_dedup.pop(dedup_key, None)
+
         cached_train = eff_cache.get("trained", train_cache_key)
         if cached_train is not None:
             c_arrays, c_meta = cached_train
             weights_bytes = c_arrays["weights_bytes"].tobytes()
             wf = str(c_meta.get("weights_filename") or "weights.safetensors")
-            cached_dev = _extract_device_used(c_meta)
+            cached_dev = _extract_device_used(c_meta) or resolved_cache_dev
             cached_metrics = dict(c_meta.get("metrics") or {})
             if cached_dev:
                 cached_metrics["device_used"] = cached_dev
@@ -4595,7 +5127,7 @@ class ModelBroker:
                 train_tasks=list(train_tasks),
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
-                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config}),
+                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config, "code_ver": code_ver}),
                 metrics=cached_metrics,
                 device_used=cached_dev,
                 parent_artifact_digest=parent_artifact_digest,
@@ -4604,6 +5136,9 @@ class ModelBroker:
                 created_by_gen=created_by_gen,
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
+            if run_tag:
+                with self._gen_train_dedup_lock:
+                    self._gen_train_dedup[dedup_key] = manifest["digest"]
             return manifest
 
         out_dir = Path(tempfile.mkdtemp(prefix="ecogym-train-", dir=self._ipc_root))
@@ -4629,19 +5164,29 @@ class ModelBroker:
             wf = res.get("weights_filename") or weights_path.name
             saved_cfg = res.get("config") or eff_config
             saved_metrics = dict(res.get("metrics") or {})
-            resolved_dev = _extract_device_used(res)
+            resolved_dev = _extract_device_used(res) or resolved_cache_dev
             if resolved_dev:
                 saved_metrics["device_used"] = resolved_dev
+                if str(trainer) not in _CPU_ONLY_MODELS and eff_device == "auto":
+                    self._resolved_gpu_device = resolved_dev
             raw_bytes = weights_path.read_bytes()
+            store_cache_key = train_cache_key
+            if resolved_dev and resolved_dev != resolved_cache_dev:
+                store_cache_key = eff_cache.make_key(
+                    "trained",
+                    {**train_cache_meta, "resolved_device": resolved_dev},
+                    in_arrays,
+                )
             eff_cache.put(
                 "trained",
-                train_cache_key,
+                store_cache_key,
                 {"weights_bytes": np.frombuffer(raw_bytes, dtype=np.uint8).copy()},
                 meta={
                     "weights_filename": wf,
                     "config": saved_cfg,
                     "metrics": saved_metrics,
                     "backend": str(res.get("backend") or ""),
+                    "trainer_code_version": code_ver,
                     **({"device_used": resolved_dev} if resolved_dev else {}),
                 },
             )
@@ -4655,7 +5200,7 @@ class ModelBroker:
                 train_tasks=list(train_tasks),
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
-                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config}),
+                code_digest=canonical_hash("trainer", {"trainer": trainer, "config": eff_config, "code_ver": code_ver}),
                 metrics=saved_metrics,
                 device_used=resolved_dev,
                 parent_artifact_digest=parent_artifact_digest,
@@ -4664,6 +5209,20 @@ class ModelBroker:
                 created_by_gen=created_by_gen,
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
+            if run_tag:
+                with self._gen_train_dedup_lock:
+                    self._gen_train_dedup[dedup_key] = manifest["digest"]
+                    if store_cache_key != train_cache_key:
+                        alt_dedup_key = (
+                            run_tag,
+                            int(created_by_gen),
+                            str(eff_artifacts.root.resolve()),
+                            str(name),
+                            tuple(sorted(str(t) for t in train_tasks)),
+                            str(max_stage),
+                            store_cache_key,
+                        )
+                        self._gen_train_dedup[alt_dedup_key] = manifest["digest"]
             return manifest
         finally:
             _safe_rmtree_child(out_dir, self._ipc_root)
@@ -4972,24 +5531,40 @@ class ModelBroker:
                             for e in (spec.get("known_future_specs") or ())
                             if isinstance(e, Mapping) and e.get("name")
                         ]
-                act_idx_cb = [
-                    ci
-                    for ci, fc in enumerate(fcols_cb)
-                    if _tabular_features.canonical_role_bucket(froles.get(fc)) == "action"
-                ]
-                if act_idx_cb:
-                    for fk in ("future", "future_covariates"):
-                        if fk in in_arrays:
-                            farr_cb = np.array(in_arrays[fk], dtype=np.float64, copy=True)
-                            if farr_cb.ndim >= 2:
-                                for ci in act_idx_cb:
-                                    if ci < farr_cb.shape[-1]:
-                                        farr_cb[..., ci] = np.where(
-                                            np.isfinite(farr_cb[..., ci]), 0.0, farr_cb[..., ci]
-                                        )
-                                in_arrays[fk] = farr_cb
-                            elif farr_cb.ndim == 1 and 0 in act_idx_cb:
-                                in_arrays[fk] = np.where(np.isfinite(farr_cb), 0.0, farr_cb)
+                safe_cb_buckets = frozenset({"environment", "calendar", "forecast"})
+                for fk in ("future", "future_covariates"):
+                    if fk not in in_arrays:
+                        continue
+                    farr_cb = np.array(in_arrays[fk], dtype=np.float64, copy=True)
+                    if farr_cb.ndim >= 2:
+                        n_fc = int(farr_cb.shape[-1])
+                        for ci in range(n_fc):
+                            if ci < len(fcols_cb):
+                                fc_name = fcols_cb[ci]
+                                raw_role = froles.get(fc_name, "")
+                                bucket = _tabular_features.canonical_role_bucket(raw_role)
+                                mask_col = bucket == "action" or (
+                                    not raw_role
+                                    and _tabular_features.canonical_role_bucket(fc_name) not in safe_cb_buckets
+                                )
+                            else:
+                                # Fail closed when column names/roles are missing or undeclared.
+                                mask_col = True
+                            if mask_col:
+                                farr_cb[..., ci] = np.where(np.isfinite(farr_cb[..., ci]), 0.0, farr_cb[..., ci])
+                        in_arrays[fk] = farr_cb
+                    elif farr_cb.ndim == 1:
+                        if fcols_cb:
+                            fc0 = fcols_cb[0]
+                            raw_r0 = froles.get(fc0, "")
+                            b0 = _tabular_features.canonical_role_bucket(raw_r0)
+                            mask0 = b0 == "action" or (
+                                not raw_r0 and _tabular_features.canonical_role_bucket(fc0) not in safe_cb_buckets
+                            )
+                        else:
+                            mask0 = True
+                        if mask0:
+                            in_arrays[fk] = np.where(np.isfinite(farr_cb), 0.0, farr_cb)
         elif is_tabular_featurized or is_sequence_featurized:
             # Built-in tabular & sequence artifacts look up columns by exact name in
             # tabular_features / sequence_features; preserve caller column ordering
@@ -5073,7 +5648,11 @@ class ModelBroker:
             if eff_fut_cols:
                 sb_spec.setdefault("_future_columns", eff_fut_cols)
                 sb_spec.setdefault("known_future_columns", eff_fut_cols)
-            slot_cm = _gpu_slot(cancel=cancel) if eff_device != "cpu" else _cpu_model_slot(cancel=cancel)
+            slot_cm = _enter_slot(
+                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
+                cancel=cancel,
+                timeout=timeout,
+            )
             with (
                 self._borrow_sandbox_model_def_worker(
                     digest=info["digest"],
@@ -5101,6 +5680,21 @@ class ModelBroker:
                     str(k): [float("nan") if v is None else float(v) for v in vals]
                     for k, vals in (res.get("forecasts") or {}).items()
                 }
+                if isinstance(spec, Mapping) and restored:
+                    hist_for_post = in_arrays.get("history_tail")
+                    if hist_for_post is None:
+                        hist_for_post = in_arrays.get("values")
+                    if hist_for_post is None:
+                        hist_for_post = np.zeros((0, 0), dtype=np.float64)
+                    post_fc = _tabular_features.apply_physical_postprocess(
+                        restored,
+                        hist_for_post,
+                        spec=spec,
+                        history_columns=(aligned_hist_cols or None),
+                        segment_id=in_arrays.get("segment_id"),
+                    )
+                    if isinstance(post_fc, Mapping):
+                        restored = {str(k): [float(x) for x in v] for k, v in post_fc.items()}
                 with self._artifact_pred_lock:
                     self._artifact_pred_lru[mem_key] = (
                         {},
@@ -5173,6 +5767,359 @@ class ModelBroker:
             )
         return out_arrays["predictions"], False
 
+    def predict_artifact_batch(
+        self,
+        digest: str,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        spec: Mapping[str, Any] | None = None,
+        history_columns: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        artifacts: ArtifactStore | None = None,
+        require_prefix_stage: bool = False,
+        allowed_tasks: Sequence[str] | None = None,
+        forbidden_tasks: Sequence[str] | None = None,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
+    ) -> tuple[list[Any], bool]:
+        """Run batched inference against an immutable verified artifact in O(1) worker RPCs."""
+
+        item_list = list(items)
+        if not item_list:
+            return [], True
+        if len(item_list) == 1:
+            it0 = item_list[0]
+            out0, hit0 = self.predict_artifact(
+                digest,
+                it0.get("arrays", it0),
+                spec=it0.get("spec") if it0.get("spec") is not None else spec,
+                columns=it0.get("history_columns") or history_columns,
+                future_columns=it0.get("future_columns") or future_columns,
+                device=device,
+                cache=cache,
+                artifacts=artifacts,
+                require_prefix_stage=require_prefix_stage,
+                allowed_tasks=allowed_tasks,
+                forbidden_tasks=forbidden_tasks,
+                timeout=timeout,
+                cancel=cancel,
+                meta_out=meta_out,
+            )
+            return [out0], hit0
+
+        eff_artifacts = artifacts if artifacts is not None else self.artifacts
+        eff_device = str(device or self.device).strip().lower()
+        info = eff_artifacts.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=require_prefix_stage,
+        )
+        manifest = info["manifest"]
+        weights_path = info["weights_path"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
+        if is_sandbox_py:
+            outs_sb: list[Any] = []
+            all_hit = True
+            for it in item_list:
+                o_i, h_i = self.predict_artifact(
+                    digest,
+                    it.get("arrays", it),
+                    spec=it.get("spec") if it.get("spec") is not None else spec,
+                    columns=it.get("history_columns") or history_columns,
+                    future_columns=it.get("future_columns") or future_columns,
+                    device=device,
+                    cache=cache,
+                    artifacts=artifacts,
+                    require_prefix_stage=require_prefix_stage,
+                    allowed_tasks=allowed_tasks,
+                    forbidden_tasks=forbidden_tasks,
+                    timeout=timeout,
+                    cancel=cancel,
+                    meta_out=meta_out,
+                )
+                outs_sb.append(o_i)
+                all_hit = all_hit and h_i
+            return outs_sb, all_hit
+
+        batch_arrays: dict[str, np.ndarray] = {}
+        items_meta: list[dict[str, Any]] = []
+        item_specs: list[Mapping[str, Any] | None] = []
+        for idx, it in enumerate(item_list):
+            sub_arrs_raw = it.get("arrays") if isinstance(it, Mapping) and "arrays" in it else it
+            sub_arrs: dict[str, np.ndarray] = {}
+            if isinstance(sub_arrs_raw, Mapping):
+                for sk, sv in sub_arrs_raw.items():
+                    s_name = str(sk)
+                    if _is_segment_id_key(s_name):
+                        sub_arrs[s_name] = _coerce_segment_id_array(sv)
+                    else:
+                        sub_arrs[s_name] = _coerce_artifact_array(s_name, sv, preserve_int=False)
+            else:
+                sub_arrs["payload"] = np.asarray(sub_arrs_raw, dtype=np.float64)
+            keys_i: list[str] = []
+            for sk, arr in sub_arrs.items():
+                batch_arrays[f"b{idx}__{sk}"] = arr
+                keys_i.append(sk)
+            sub_spec = it.get("spec") if isinstance(it, Mapping) and it.get("spec") is not None else spec
+            item_specs.append(sub_spec)
+            h_cols = (
+                [str(c) for c in (it.get("history_columns") or ())]
+                if isinstance(it, Mapping) and it.get("history_columns")
+                else ([str(c) for c in history_columns] if history_columns else [])
+            )
+            f_cols = (
+                [str(c) for c in (it.get("future_columns") or ())]
+                if isinstance(it, Mapping) and it.get("future_columns")
+                else ([str(c) for c in future_columns] if future_columns else [])
+            )
+            im: dict[str, Any] = {"keys": keys_i}
+            if sub_spec is not None:
+                im["spec"] = jsonable(dict(sub_spec))
+            if h_cols:
+                im["history_columns"] = h_cols
+            if f_cols:
+                im["future_columns"] = f_cols
+            items_meta.append(im)
+
+        res, out_arrays = self._worker_call_with_arrays(
+            "predict_artifact_batch",
+            {
+                "mode": "items",
+                "weights_path": weights_path,
+                "manifest": jsonable(manifest),
+                "spec": jsonable(dict(spec)) if spec else None,
+                "items": items_meta,
+            },
+            batch_arrays,
+            expect_out_arrays=True,
+            device=eff_device,
+            timeout=timeout,
+            cancel=cancel,
+        )
+        dev_used = (
+            _extract_device_used(res)
+            or _extract_device_used(manifest)
+            or _normalize_device_label(eff_device)
+        )
+        _record_meta_device(meta_out, dev_used)
+        is_fc = res.get("output_kind") == "forecasts"
+        tr_targets = res.get("targets")
+        tr_horizons = res.get("horizons")
+        outputs: list[Any] = []
+        for idx in range(len(item_list)):
+            arr_i = out_arrays[f"pred_{idx}"]
+            if is_fc:
+                outputs.append(
+                    _forecasts_matrix_to_dict(
+                        arr_i,
+                        item_specs[idx] or res,
+                        trained_targets=tr_targets,
+                        trained_horizons=tr_horizons,
+                    )
+                )
+            else:
+                outputs.append(arr_i)
+        return outputs, False
+
+    @staticmethod
+    def _artifact_stage_max_tail(
+        manifest: Mapping[str, Any],
+        spec: Mapping[str, Any] | None,
+        total_rows: int,
+    ) -> int:
+        m_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        s_steps = int((spec or {}).get("season_steps") or 1)
+        h_list = [int(h) for h in ((spec or {}).get("horizons") or (1,))]
+        lb_hint = int(m_cfg.get("lookback") or m_fs.get("lookback") or 24)
+        min_tail = max(lb_hint + 32, s_steps * 3 + (max(h_list) if h_list else 1) + 16, 128)
+        if total_rows <= 512:
+            return max(2, int(total_rows))
+        return min(int(total_rows), max(min_tail, 256))
+
+    def warmup_artifact_stage(
+        self,
+        digest: str,
+        *,
+        stage: str,
+        columns: Sequence[str],
+        fit_values: np.ndarray,
+        stage_values: np.ndarray,
+        spec: Mapping[str, Any],
+        stage_future: np.ndarray | None = None,
+        future_columns: Sequence[str] = (),
+        fit_segment_id: np.ndarray | None = None,
+        stage_segment_id: np.ndarray | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        artifacts: ArtifactStore | None = None,
+        require_prefix_stage: bool = False,
+        allowed_tasks: Sequence[str] | None = None,
+        forbidden_tasks: Sequence[str] | None = None,
+        timeout: float = 300.0,
+        cancel: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Strictly causal dense stage warmup for built-in featurized tabular/sequence artifacts.
+
+        Computes ALL ``0..len(stage_values)-1`` origins in O(1) batched worker RPCs (never inspecting
+        ``stream.ask``) and caches the resulting ``(N_stage, T, H)`` tensor in a bounded LRU.
+        """
+
+        eff_cache = cache if cache is not None else self.cache
+        eff_artifacts = artifacts if artifacts is not None else self.artifacts
+        eff_device = str(device or self.device).strip().lower()
+        info = eff_artifacts.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=require_prefix_stage,
+        )
+        manifest = info["manifest"]
+        weights_path = info["weights_path"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
+        if is_sandbox_py:
+            raise ValueError("warmup_artifact_stage does not support sandbox_py artifacts")
+
+        fit_arr = np.asarray(fit_values, dtype=np.float64)
+        stg_arr = np.asarray(stage_values, dtype=np.float64)
+        if fit_arr.ndim == 1:
+            fit_arr = fit_arr[:, None]
+        if stg_arr.ndim == 1:
+            stg_arr = stg_arr[:, None]
+        n_fit = int(fit_arr.shape[0])
+        n_stage = int(stg_arr.shape[0])
+        col_list = [str(c) for c in columns]
+        fut_cols = [str(c) for c in future_columns]
+        full_hist = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
+        full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
+        max_tail = self._artifact_stage_max_tail(manifest, spec, int(full_hist.shape[0]))
+
+        stage_fut_arr: np.ndarray | None = None
+        if stage_future is not None:
+            raw_fut = np.asarray(stage_future, dtype=np.float64)
+            if raw_fut.ndim == 2:
+                raw_fut = raw_fut[:, :, None]
+            if raw_fut.ndim == 3 and raw_fut.shape[0] == n_stage and raw_fut.shape[1] > 0 and raw_fut.shape[2] > 0:
+                stage_fut_arr = raw_fut
+
+        spec_canonical = _normalize_spec_for_cache(spec)
+        key_meta: dict[str, Any] = {
+            "op": "warmup_artifact_stage",
+            "digest": info["digest"],
+            "weights_sha256": manifest["weights_sha256"],
+            "device": eff_device,
+            "stage": str(stage),
+            "columns": col_list,
+            "future_columns": fut_cols,
+            "spec_digest": canonical_hash("spec", spec_canonical) if spec_canonical is not None else "",
+            "max_tail": max_tail,
+        }
+        key_arrays: dict[str, np.ndarray] = {"fit_values": fit_arr, "stage_values": stg_arr}
+        if stage_fut_arr is not None:
+            key_arrays["stage_future"] = stage_fut_arr
+        if full_seg is not None:
+            key_arrays["segment_id"] = full_seg
+        stage_key = eff_cache.make_key("infer", key_meta, key_arrays)
+        lru_key = (str(eff_cache.root.resolve()), stage_key)
+
+        with self._artifact_stage_warmup_lock:
+            cached_entry = self._artifact_stage_warmup_lru.get(lru_key)
+            if cached_entry is not None:
+                self._artifact_stage_warmup_lru.move_to_end(lru_key)
+                return {**cached_entry, "cache_hit": True, "stage_key": stage_key}
+
+        eff_timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        with self._warmup_key_lock(("artifact_stage", stage_key), cancel=cancel, deadline=deadline):
+            with self._artifact_stage_warmup_lock:
+                cached_entry = self._artifact_stage_warmup_lru.get(lru_key)
+                if cached_entry is not None:
+                    self._artifact_stage_warmup_lru.move_to_end(lru_key)
+                    return {**cached_entry, "cache_hit": True, "stage_key": stage_key}
+
+            origin_indices = np.arange(n_fit, n_fit + n_stage, dtype=np.int64)
+            chunks: list[np.ndarray] = []
+            out_targets: list[str] = list(spec.get("targets") or ())
+            out_horizons: list[int] = [int(h) for h in (spec.get("horizons") or (1,))]
+            dev_used = ""
+            chunk_size = _STAGE_ARTIFACT_CHUNK_ORIGINS
+            for start in range(0, n_stage, chunk_size):
+                end = min(n_stage, start + chunk_size)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"warmup_artifact_stage timed out after {eff_timeout:.1f}s")
+                sub_origins = origin_indices[start:end]
+                # Slice only the causal prefix needed for this chunk (minimizes IPC .npz bytes).
+                lo_hist = max(0, int(sub_origins[0]) + 1 - max_tail)
+                hi_hist = int(sub_origins[-1]) + 1
+                hist_slice = np.ascontiguousarray(full_hist[lo_hist:hi_hist], dtype=np.float64)
+                rel_origins = (sub_origins - lo_hist).astype(np.int64)
+                in_arrays: dict[str, np.ndarray] = {
+                    "history": hist_slice,
+                    "origin_indices": rel_origins,
+                }
+                if full_seg is not None:
+                    in_arrays["segment_id"] = np.ascontiguousarray(full_seg[lo_hist:hi_hist], dtype=np.int64)
+                if stage_fut_arr is not None:
+                    in_arrays["future"] = np.ascontiguousarray(stage_fut_arr[start:end], dtype=np.float64)
+                res, out_arrays = self._worker_call_with_arrays(
+                    "predict_artifact_batch",
+                    {
+                        "mode": "stage_dense",
+                        "weights_path": weights_path,
+                        "manifest": jsonable(manifest),
+                        "spec": jsonable(dict(spec)),
+                        "history_columns": col_list,
+                        **({"future_columns": fut_cols} if fut_cols else {}),
+                        "max_tail": max_tail,
+                    },
+                    in_arrays,
+                    expect_out_arrays=True,
+                    device=eff_device,
+                    timeout=rem,
+                    cancel=cancel,
+                )
+                chunks.append(np.asarray(out_arrays["forecasts"], dtype=np.float64))
+                if res.get("targets"):
+                    out_targets = [str(t) for t in res["targets"]]
+                if res.get("horizons"):
+                    out_horizons = [int(h) for h in res["horizons"]]
+                dev_used = (
+                    _extract_device_used(res)
+                    or _extract_device_used(manifest)
+                    or _normalize_device_label(eff_device)
+                    or dev_used
+                )
+
+            dense_fc = (
+                np.concatenate(chunks, axis=0)
+                if chunks
+                else np.zeros((0, len(out_targets), len(out_horizons)), dtype=np.float64)
+            )
+            entry: dict[str, Any] = {
+                "forecasts": dense_fc,
+                "targets": out_targets,
+                "horizons": out_horizons,
+                "max_tail": max_tail,
+                **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
+            }
+            with self._artifact_stage_warmup_lock:
+                self._artifact_stage_warmup_lru[lru_key] = entry
+                self._artifact_stage_warmup_lru.move_to_end(lru_key)
+                while len(self._artifact_stage_warmup_lru) > _STAGE_ARTIFACT_LRU_MAX:
+                    self._artifact_stage_warmup_lru.popitem(last=False)
+            return {**entry, "cache_hit": False, "stage_key": stage_key}
+
     def load_artifact_tensors(
         self,
         digest: str,
@@ -5197,8 +6144,15 @@ class ModelBroker:
         context: ModelToolsContext | None,
         art_store: ArtifactStore,
     ) -> dict[str, Any]:
-        raw_allowed = list(context.allowed_models) if context is not None else sorted(ALL_MODEL_TOOLS)
-        allowed = [m for m in raw_allowed if m not in ALL_MODEL_TOOLS or ALL_MODEL_TOOLS[m].supported]
+        if context is not None:
+            raw_allowed = list(context.allowed_models)
+            allowed = [
+                m
+                for m in raw_allowed
+                if (m not in ALL_MODEL_TOOLS or ALL_MODEL_TOOLS[m].supported) and context.is_model_allowed(m)
+            ]
+        else:
+            allowed = [m for m in sorted(ALL_MODEL_TOOLS) if ALL_MODEL_TOOLS[m].supported]
         trainers = [
             m for m in allowed if m in ALL_MODEL_TOOLS and ALL_MODEL_TOOLS[m].category == "trainer"
         ]
@@ -5260,6 +6214,7 @@ class ModelBroker:
         cancel: threading.Event | None,
         check_allowed: Callable[[str, str | None], None],
         meta_out: dict[str, Any] | None = None,
+        enforce_train_budget: bool = False,
     ) -> tuple[str, Any, bool | None] | None:
         """Execute RPC methods shared identically between judge reverse-RPC and agent HTTP RPC.
 
@@ -5371,22 +6326,44 @@ class ModelBroker:
             if context is not None and (not context.enabled or not context.config.model_training_enabled):
                 raise PermissionError("custom model training is disabled in this run configuration")
             req_timeout = float(payload.get("timeout", 180.0))
+            if not math.isfinite(req_timeout) or req_timeout <= 0.0:
+                req_timeout = 180.0
             eff_custom_to = min(req_timeout, float(timeout)) if timeout is not None else req_timeout
-            handle, hit = self.fit_custom_model(
-                str(payload["script_source"]),
-                arrays["history"],
-                eff_spec or {},
-                future=arrays.get("future"),
-                columns=payload.get("history_columns"),
-                future_columns=payload.get("future_columns"),
-                session_id=session_id,
-                config=payload.get("config") or {},
-                device=eff_device,
-                cache=eff_cache,
-                timeout=max(1.0, eff_custom_to),
-                cancel=cancel,
-                **meta_kw,
-            )
+            if enforce_train_budget:
+                eff_custom_to = min(eff_custom_to, MAX_HTTP_CUSTOM_FIT_TIMEOUT)
+            if context is not None:
+                cfg_cap = float(getattr(context.config, "model_train_seconds", MAX_HTTP_CUSTOM_FIT_TIMEOUT))
+                if math.isfinite(cfg_cap) and cfg_cap > 0.0:
+                    eff_custom_to = min(eff_custom_to, cfg_cap)
+            budget_consumed = False
+            if enforce_train_budget and context is not None:
+                try:
+                    context.consume_train_budget(1)
+                    budget_consumed = True
+                except ValueError as exc:
+                    raise PermissionError(str(exc)) from None
+            try:
+                handle, hit = self.fit_custom_model(
+                    str(payload["script_source"]),
+                    arrays["history"],
+                    eff_spec or {},
+                    future=arrays.get("future"),
+                    columns=payload.get("history_columns"),
+                    future_columns=payload.get("future_columns"),
+                    segment_id=arrays.get("segment_id"),
+                    session_id=session_id,
+                    config=payload.get("config") or {},
+                    device=eff_device,
+                    cache=eff_cache,
+                    timeout=max(1.0, eff_custom_to),
+                    cancel=cancel,
+                    **meta_kw,
+                )
+            except BaseException:
+                if budget_consumed and context is not None:
+                    with contextlib.suppress(Exception):
+                        context.refund_train_budget(1)
+                raise
             return "json", {"handle": handle}, hit
 
         if method == "predict_custom_model":
@@ -5397,6 +6374,7 @@ class ModelBroker:
                 future=arrays.get("future"),
                 columns=payload.get("history_columns"),
                 future_columns=payload.get("future_columns"),
+                segment_id=arrays.get("segment_id"),
                 session_id=session_id,
                 cache=eff_cache,
                 cancel=cancel,
@@ -5425,6 +6403,43 @@ class ModelBroker:
             )
             return "artifact_out", out, hit
 
+        if method == "predict_artifact_batch":
+            req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+            raw_items = payload.get("items")
+            if not isinstance(raw_items, list):
+                raise ValueError("predict_artifact_batch payload requires an 'items' list")
+            parsed_items: list[dict[str, Any]] = []
+            for idx, im in enumerate(raw_items):
+                if not isinstance(im, Mapping):
+                    raise ValueError(f"predict_artifact_batch item {idx} must be a mapping")
+                pfx = f"b{idx}__"
+                sub_arrs: dict[str, np.ndarray] = {}
+                for sk in (im.get("keys") or ()):
+                    full_k = f"{pfx}{sk}"
+                    if full_k in arrays:
+                        sub_arrs[str(sk)] = arrays[full_k]
+                parsed_items.append({
+                    "arrays": sub_arrs,
+                    "spec": im.get("spec") if im.get("spec") is not None else eff_spec,
+                    "history_columns": im.get("history_columns"),
+                    "future_columns": im.get("future_columns"),
+                })
+            outs, hit = self.predict_artifact_batch(
+                str(payload["digest"]),
+                parsed_items,
+                spec=eff_spec,
+                device=eff_device,
+                cache=eff_cache,
+                artifacts=eff_artifacts,
+                require_prefix_stage=req_prefix,
+                allowed_tasks=allowed_tasks,
+                forbidden_tasks=forbidden_tasks,
+                cancel=cancel,
+                **to_kw,
+                **meta_kw,
+            )
+            return "artifact_batch", outs, hit
+
         if method == "load_artifact_tensors":
             req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
             tensors = self.load_artifact_tensors(
@@ -5438,6 +6453,175 @@ class ModelBroker:
             return "tensors", tensors, True
 
         return None
+
+    def _try_stage_batched_judge_artifact(
+        self,
+        payload: Mapping[str, Any],
+        req_arrays: Mapping[str, np.ndarray],
+        *,
+        stage: str,
+        columns: Sequence[str],
+        fit_values: np.ndarray,
+        stage_values: np.ndarray,
+        spec: Mapping[str, Any],
+        position: int,
+        stage_future: np.ndarray | None,
+        future_columns: Sequence[str],
+        fit_segment_id: np.ndarray | None,
+        stage_segment_id: np.ndarray | None,
+        context: ModelToolsContext | None,
+        timeout: float,
+        cancel: threading.Event | None,
+    ) -> tuple[dict[str, list[float]], bool, str] | None:
+        """Serve unperturbed streaming ``predict_artifact`` calls from O(1) stage-batched warmup."""
+
+        if not req_arrays or "X_test" in req_arrays:
+            return None
+        sub_hist = None
+        for hk in ("history_tail", "history", "values", "payload"):
+            if hk in req_arrays:
+                sub_hist = req_arrays[hk]
+                break
+        if sub_hist is None or sub_hist.ndim != 2:
+            return None
+
+        eff_device, eff_cache, eff_artifacts, art_store = self._resolve_rpc_context(context)
+        req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+        digest = str(payload.get("digest") or "")
+        if not digest:
+            return None
+        info = art_store.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=req_prefix,
+        )
+        manifest = info["manifest"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
+        if is_sandbox_py:
+            return None
+        m_kind = str(manifest.get("kind") or "").strip().lower()
+        m_trainer = str(manifest.get("trainer") or "").strip().lower()
+        m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        is_seq_kind = m_kind.startswith("sequence") or (m_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS)
+        is_featurized = (
+            _sequence_features.has_sequence_feature_schema(m_fs)
+            if is_seq_kind
+            else _tabular_features.has_tabular_feature_schema(m_fs)
+        )
+        if not is_featurized:
+            return None
+
+        fit_arr = np.asarray(fit_values, dtype=np.float64)
+        stg_arr = np.asarray(stage_values, dtype=np.float64)
+        if fit_arr.ndim == 1:
+            fit_arr = fit_arr[:, None]
+        if stg_arr.ndim == 1:
+            stg_arr = stg_arr[:, None]
+        n_fit = int(fit_arr.shape[0])
+        n_stage = int(stg_arr.shape[0])
+        pos = int(position)
+        if pos < 0 or pos >= n_stage or stg_arr.shape[1] != sub_hist.shape[1]:
+            return None
+
+        req_hcols = [str(c) for c in (payload.get("history_columns") or ())]
+        col_list = [str(c) for c in columns]
+        if req_hcols and col_list and req_hcols != col_list:
+            return None
+
+        avail_len = n_fit + pos + 1
+        sub_len = int(sub_hist.shape[0])
+        if sub_len <= 0 or sub_len > avail_len:
+            return None
+        req_spec = payload.get("spec") if isinstance(payload.get("spec"), Mapping) and payload.get("spec") else spec
+        max_tail = self._artifact_stage_max_tail(manifest, req_spec, n_fit + n_stage)
+        # Only batch-accelerate when the caller passed at least the full causal window used by stage_dense.
+        if sub_len < min(avail_len, max_tail):
+            return None
+
+        # Verify submitted history tail matches the exact raw causal stage slice (protects counterfactuals).
+        start_idx = avail_len - sub_len
+        if start_idx >= n_fit:
+            expected_hist = stg_arr[start_idx - n_fit : pos + 1]
+        elif n_fit == 0:
+            expected_hist = stg_arr[start_idx : pos + 1]
+        else:
+            expected_hist = np.vstack([fit_arr[start_idx:], stg_arr[: pos + 1]])
+        if expected_hist.shape != sub_hist.shape or not np.array_equal(expected_hist, sub_hist, equal_nan=True):
+            return None
+
+        use_stage_fut: np.ndarray | None = None
+        use_fut_cols: Sequence[str] = ()
+        sub_fut = req_arrays.get("future")
+        if sub_fut is None:
+            sub_fut = req_arrays.get("future_covariates")
+        if sub_fut is not None:
+            if stage_future is None:
+                return None
+            sf_arr = np.asarray(stage_future, dtype=np.float64)
+            if sf_arr.ndim == 2:
+                sf_arr = sf_arr[:, :, None]
+            if sf_arr.ndim != 3 or pos >= sf_arr.shape[0]:
+                return None
+            exp_f = sf_arr[pos]
+            sub_f_2d = np.asarray(sub_fut, dtype=np.float64)
+            if sub_f_2d.ndim == 1:
+                sub_f_2d = sub_f_2d[:, None]
+            if sub_f_2d.shape != exp_f.shape or not np.array_equal(exp_f, sub_f_2d, equal_nan=True):
+                return None
+            req_fcols = [str(c) for c in (payload.get("future_columns") or ())]
+            fcol_list = [str(c) for c in future_columns]
+            if req_fcols and fcol_list and req_fcols != fcol_list:
+                return None
+            use_stage_fut = sf_arr
+            use_fut_cols = req_fcols or fcol_list
+
+        sub_seg = req_arrays.get("segment_id")
+        full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
+        if sub_seg is not None:
+            if full_seg is None:
+                return None
+            exp_seg = full_seg[start_idx:avail_len]
+            if not np.array_equal(exp_seg, _coerce_segment_id_array(sub_seg)):
+                return None
+        elif full_seg is not None:
+            # Caller omitted segment_id; warm up without segments only if caller didn't supply them.
+            fit_segment_id = None
+            stage_segment_id = None
+
+        warmed = self.warmup_artifact_stage(
+            digest,
+            stage=stage,
+            columns=(req_hcols or col_list),
+            fit_values=fit_arr,
+            stage_values=stg_arr,
+            spec=req_spec,
+            stage_future=use_stage_fut,
+            future_columns=use_fut_cols,
+            fit_segment_id=fit_segment_id,
+            stage_segment_id=stage_segment_id,
+            device=eff_device,
+            cache=eff_cache,
+            artifacts=eff_artifacts,
+            require_prefix_stage=req_prefix,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            timeout=timeout,
+            cancel=cancel,
+        )
+        dense_fc = warmed["forecasts"]
+        if pos >= dense_fc.shape[0]:
+            return None
+        fc = _forecasts_matrix_to_dict(
+            dense_fc[pos],
+            req_spec,
+            trained_targets=warmed.get("targets"),
+            trained_horizons=warmed.get("horizons"),
+        )
+        return fc, bool(warmed["cache_hit"]), _extract_device_used(warmed)
 
     def handle_judge_call(
         self,
@@ -5459,6 +6643,8 @@ class ModelBroker:
         stage_future: np.ndarray | None = None,
         future_columns: Sequence[str] = (),
         future_to_past_col_map: Sequence[int] | None = None,
+        fit_segment_id: np.ndarray | None = None,
+        stage_segment_id: np.ndarray | None = None,
         probe_positions: Sequence[int] | np.ndarray | None = None,
         context: ModelToolsContext | None = None,
         timeout: float = 300.0,
@@ -5479,11 +6665,39 @@ class ModelBroker:
             if req_ipc_file:
                 ipc_path.mkdir(parents=True, exist_ok=True)
                 src = _safe_ipc_file(ipc_path, str(req_ipc_file))
-                req_arrays = _load_npz_safe(src)
+                req_arrays = _load_untrusted_ipc_npz(src)
                 with contextlib.suppress(OSError):
                     src.unlink()
             elif "arrays_inline" in payload and payload.get("arrays_inline") is not None:
                 req_arrays = _decode_inline_arrays(payload["arrays_inline"])
+
+            if method == "predict_artifact" and position is not None and position >= 0 and probe_positions is None:
+                batched_hit = self._try_stage_batched_judge_artifact(
+                    payload,
+                    req_arrays,
+                    stage=stage,
+                    columns=columns,
+                    fit_values=fit_values,
+                    stage_values=stage_values,
+                    spec=spec,
+                    position=int(position),
+                    stage_future=stage_future,
+                    future_columns=future_columns,
+                    fit_segment_id=fit_segment_id,
+                    stage_segment_id=stage_segment_id,
+                    context=context,
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                if batched_hit is not None:
+                    fc_b, hit_b, dev_b = batched_hit
+                    return {
+                        "ok": True,
+                        "result": {"forecasts": _json_safe_forecasts(fc_b), "output_kind": "forecasts"},
+                        "error": None,
+                        "cache_hit": hit_b,
+                        **({"device": dev_b, "device_used": dev_b} if dev_b else {}),
+                    }
 
             if method == "forecast_tsfm":
                 model_id = str(payload["model_id"])
@@ -5519,6 +6733,10 @@ class ModelBroker:
                     )
                     if position is None or position < 0:
                         fit_aligned = _align_target_columns(fit_values, columns, req_spec)
+                        if fit_segment_id is not None and fit_aligned.shape[0] > 0:
+                            f_seg = _coerce_segment_id_array(fit_segment_id)
+                            if f_seg.shape[0] == fit_aligned.shape[0]:
+                                fit_aligned = _mask_window_for_segment(fit_aligned, f_seg)
                         fit_fut_last: np.ndarray | None = None
                         fit_f2p: np.ndarray | None = None
                         if use_known_future and fit_future is not None:
@@ -5533,7 +6751,11 @@ class ModelBroker:
                                     spec=req_spec,
                                 )
                                 keep_ch = _live_future_channel_indices(
-                                    fit_aligned, raw_f2p, min_coverage=float(req_spec.get("min_coverage", 0.20))
+                                    fit_aligned,
+                                    raw_f2p,
+                                    min_coverage=float(req_spec.get("min_coverage", 0.20)),
+                                    future_columns=future_columns,
+                                    spec=req_spec,
                                 )
                                 if keep_ch:
                                     fit_fut_last = np.ascontiguousarray(ff_arr[-1][:, keep_ch], dtype=np.float64)
@@ -5588,6 +6810,8 @@ class ModelBroker:
                                 stage_future=(stage_future if use_known_future else None),
                                 future_columns=(future_columns if use_known_future else ()),
                                 future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
+                                fit_segment_id=fit_segment_id,
+                                stage_segment_id=stage_segment_id,
                                 context_length=context_length,
                                 params=params,
                                 device=eff_device,
@@ -5618,6 +6842,8 @@ class ModelBroker:
                                 stage_future=(stage_future if use_known_future else None),
                                 future_columns=(future_columns if use_known_future else ()),
                                 future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
+                                fit_segment_id=fit_segment_id,
+                                stage_segment_id=stage_segment_id,
                                 context_length=context_length,
                                 params=params,
                                 device=eff_device,
@@ -5716,6 +6942,30 @@ class ModelBroker:
                     "cache_hit": hit,
                     **dev_extra,
                 }
+            if rkind == "artifact_batch":
+                val_list = list(val)
+                if val_list and all(isinstance(v, dict) for v in val_list):
+                    return {
+                        "ok": True,
+                        "result": {
+                            "output_kind": "forecasts",
+                            "count": len(val_list),
+                            "forecasts_batch": [_json_safe_forecasts(v) for v in val_list],
+                        },
+                        "error": None,
+                        "cache_hit": hit,
+                        **dev_extra,
+                    }
+                return {
+                    "ok": True,
+                    "result": {
+                        "output_kind": "array",
+                        **_serialize_judge_prediction_batch([np.asarray(v) for v in val_list], ipc_path),
+                    },
+                    "error": None,
+                    "cache_hit": hit,
+                    **dev_extra,
+                }
             # rkind == "tensors"
             resp_name = f"resp_{uuid.uuid4().hex[:12]}.npz"
             _save_npz_safe(ipc_path / resp_name, val)
@@ -5739,6 +6989,12 @@ class ModelBroker:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = HTTP_SOCKET_READ_TIMEOUT
+
+            def setup(self) -> None:
+                super().setup()
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(HTTP_SOCKET_READ_TIMEOUT)
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -5809,7 +7065,11 @@ class ModelBroker:
                         413, {"ok": False, "error": f"request body exceeds limit ({MAX_HTTP_BODY_BYTES} bytes)"}
                     )
                     return
-                raw = self.rfile.read(length)
+                try:
+                    raw = self.rfile.read(length)
+                except TimeoutError:
+                    self._send_json(408, {"ok": False, "error": "request body read timed out"})
+                    return
                 try:
                     req = json.loads(raw.decode("utf-8"))
                 except ValueError as exc:
@@ -5912,6 +7172,11 @@ class ModelBroker:
                 }
 
             http_meta: dict[str, Any] = {}
+            eff_http_timeout = DEFAULT_HTTP_RPC_TIMEOUT
+            if ctx is not None:
+                raw_ctx_to = getattr(ctx, "tool_call_seconds", DEFAULT_HTTP_RPC_TIMEOUT)
+                if isinstance(raw_ctx_to, (int, float)) and math.isfinite(float(raw_ctx_to)) and float(raw_ctx_to) > 0:
+                    eff_http_timeout = min(DEFAULT_HTTP_RPC_TIMEOUT, float(raw_ctx_to))
             shared = self._dispatch_shared_rpc_method(
                 method,
                 payload,
@@ -5919,10 +7184,11 @@ class ModelBroker:
                 session_id=sess.session_id,
                 context=ctx,
                 default_spec=None,
-                timeout=None,
+                timeout=eff_http_timeout,
                 cancel=cancel,
                 check_allowed=_check_allowed,
                 meta_out=http_meta,
+                enforce_train_budget=True,
             )
             if shared is None:
                 return 400, {"ok": False, "error": f"unsupported RPC method {method!r}"}
@@ -5962,6 +7228,30 @@ class ModelBroker:
                     "cache_hit": hit,
                     **http_dev_extra,
                 }
+            if rkind == "artifact_batch":
+                val_list = list(val)
+                if val_list and all(isinstance(v, dict) for v in val_list):
+                    return 200, {
+                        "ok": True,
+                        "result": {
+                            "output_kind": "forecasts",
+                            "count": len(val_list),
+                            "forecasts_batch": [_json_safe_forecasts(v) for v in val_list],
+                        },
+                        "cache_hit": hit,
+                        **http_dev_extra,
+                    }
+                body_ab: dict[str, Any] = {
+                    "ok": True,
+                    "result": {"output_kind": "array", "count": len(val_list)},
+                    "cache_hit": hit,
+                    **http_dev_extra,
+                }
+                if val_list:
+                    body_ab["arrays_npz_b64"] = _encode_npz_b64(
+                        {f"pred_{i}": np.asarray(p) for i, p in enumerate(val_list)}
+                    )
+                return 200, body_ab
             # rkind == "tensors"
             return 200, {
                 "ok": True,
@@ -6039,10 +7329,16 @@ __all__ = [
     "BROKER_AUTH_FILE_ENV",
     "BROKER_TOKEN_ENV",
     "BROKER_URL_ENV",
+    "DEFAULT_HTTP_RPC_TIMEOUT",
     "DEFAULT_MAX_TSFM_COVARIATES",
+    "HTTP_SOCKET_READ_TIMEOUT",
     "INLINE_IPC_MAX_BYTES",
     "IPC_DIRNAME",
     "MAX_HTTP_BODY_BYTES",
+    "MAX_HTTP_CUSTOM_FIT_TIMEOUT",
+    "MAX_IPC_NPZ_BYTES",
+    "MAX_IPC_UNCOMPRESSED_BYTES",
+    "MAX_IPC_ZIP_ENTRIES",
     "WARMUP_FAILURE_TTL",
     "WARMUP_TIMEOUT_FAILURE_TTL",
     "ModelBroker",

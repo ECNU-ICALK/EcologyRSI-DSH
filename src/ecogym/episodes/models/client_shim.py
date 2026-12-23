@@ -51,9 +51,13 @@ BROKER_TOKEN_ENV = {BROKER_TOKEN_ENV!r}
 BROKER_AUTH_FILE_ENV = {BROKER_AUTH_FILE_ENV!r}
 ACQUIRED_MODELS_DIR_ENV = "ECOGYM_ACQUIRED_MODELS_DIR"
 IPC_DIRNAME = {IPC_DIRNAME!r}
-_INLINE_REQ_MAX_BYTES = 1024  # cap raw nbytes and total wire JSON so control pipe stays < 2 KB
-_INLINE_REQ_MAX_JSON_BYTES = 1600
-_INLINE_REQ_MAX_WIRE_BYTES = 1900
+_INLINE_REQ_MAX_BYTES = 65536  # 64 KB raw nbytes cap for fast inline inference RPCs (zero .npz I/O)
+_INLINE_REQ_MAX_JSON_BYTES = 262144
+_INLINE_REQ_MAX_WIRE_BYTES = 327680
+_COMPACT_WIRE_METHODS = frozenset({{"fit_tabular", "fit_sequence", "fit_custom_model", "predict_tabular"}})
+_COMPACT_INLINE_REQ_MAX_BYTES = 1024  # keep fit_* / single predict_tabular control frames < 2 KB
+_COMPACT_INLINE_REQ_MAX_JSON_BYTES = 1600
+_COMPACT_INLINE_REQ_MAX_WIRE_BYTES = 1900
 
 
 class ModelToolError(RuntimeError):
@@ -233,6 +237,15 @@ def _records_to_matrix_and_cols(
     return np.column_stack(col_arrays), numeric_cols, seg_arr
 
 
+def _df_to_float64(obj: Any) -> np.ndarray:
+    """Convert a DataFrame/Series slice to float64, mapping nullable pandas NA values to NaN."""
+
+    try:
+        return np.asarray(obj.to_numpy(dtype=np.float64, na_value=np.nan, copy=False), dtype=np.float64)
+    except TypeError:
+        return np.asarray(obj.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+
+
 def _to_numeric_matrix_with_cols(
     obj: Any,
     spec: dict[str, Any] | None = None,
@@ -287,25 +300,13 @@ def _to_numeric_matrix_with_cols(
             req = [str(c) for c in requested_columns if str(c) != "segment_id"]
             keep = [c for c in req if c in allowed_set]
             if keep:
-                return (
-                    np.asarray(
-                        obj[[col_map[c] for c in keep]].to_numpy(dtype=np.float64, copy=False),
-                        dtype=np.float64,
-                    ),
-                    keep,
-                )
+                return _df_to_float64(obj[[col_map[c] for c in keep]]), keep
             if (
                 numeric_cols
                 and len(req) == len(numeric_cols)
                 and all(isinstance(col_map[c], (int, np.integer)) for c in numeric_cols)
             ):
-                return (
-                    np.asarray(
-                        obj[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
-                        dtype=np.float64,
-                    ),
-                    req,
-                )
+                return _df_to_float64(obj[[col_map[c] for c in numeric_cols]]), req
         if spec and isinstance(spec.get("targets"), (list, tuple)):
             if align_targets:
                 targets = [str(t) for t in spec["targets"] if str(t) in allowed_set]
@@ -314,34 +315,16 @@ def _to_numeric_matrix_with_cols(
                 if not ordered:
                     n_rows = len(obj) if hasattr(obj, "__len__") else 0
                     return np.zeros((n_rows, 0), dtype=np.float64), []
-                return (
-                    np.asarray(
-                        obj[[col_map[c] for c in ordered]].to_numpy(dtype=np.float64, copy=False),
-                        dtype=np.float64,
-                    ),
-                    ordered,
-                )
+                return _df_to_float64(obj[[col_map[c] for c in ordered]]), ordered
             preserved = [c for c in raw_cols if c in allowed_set]
             if not preserved:
                 n_rows = len(obj) if hasattr(obj, "__len__") else 0
                 return np.zeros((n_rows, 0), dtype=np.float64), []
-            return (
-                np.asarray(
-                    obj[[col_map[c] for c in preserved]].to_numpy(dtype=np.float64, copy=False),
-                    dtype=np.float64,
-                ),
-                preserved,
-            )
+            return _df_to_float64(obj[[col_map[c] for c in preserved]]), preserved
         if not numeric_cols:
             n_rows = len(obj) if hasattr(obj, "__len__") else 0
             return np.zeros((n_rows, 0), dtype=np.float64), []
-        return (
-            np.asarray(
-                obj[[col_map[c] for c in numeric_cols]].to_numpy(dtype=np.float64, copy=False),
-                dtype=np.float64,
-            ),
-            numeric_cols,
-        )
+        return _df_to_float64(obj[[col_map[c] for c in numeric_cols]]), numeric_cols
     if isinstance(obj, Mapping):
         key_map = {{str(k): k for k in obj.keys() if str(k) != "segment_id"}}
         if requested_columns:
@@ -377,7 +360,7 @@ def _to_array(obj: Any) -> np.ndarray:
     if isinstance(obj, np.ndarray):
         return obj.astype(np.float64, copy=False)
     if hasattr(obj, "to_numpy"):
-        return np.asarray(obj.to_numpy(dtype=np.float64, copy=False), dtype=np.float64)
+        return _df_to_float64(obj)
     return np.asarray(obj, dtype=np.float64)
 
 
@@ -574,9 +557,16 @@ def _decode_inline_array(raw: Any, shape: Any = None, dtype: Any = None) -> np.n
     return arr
 
 
-def _try_encode_inline_arrays(arrays: dict[str, np.ndarray]) -> dict[str, dict[str, Any]] | None:
+def _try_encode_inline_arrays(
+    arrays: dict[str, np.ndarray],
+    *,
+    max_bytes: int | None = None,
+    max_json_bytes: int | None = None,
+) -> dict[str, dict[str, Any]] | None:
     """Encode small numeric arrays directly into RFC JSON (NaN -> None) to avoid per-call .npz disk I/O."""
 
+    byte_cap = _INLINE_REQ_MAX_BYTES if max_bytes is None else int(max_bytes)
+    json_cap = _INLINE_REQ_MAX_JSON_BYTES if max_json_bytes is None else int(max_json_bytes)
     total_bytes = 0
     encoded: dict[str, dict[str, Any]] = {{}}
     for k, v in arrays.items():
@@ -584,7 +574,7 @@ def _try_encode_inline_arrays(arrays: dict[str, np.ndarray]) -> dict[str, dict[s
         if arr.dtype == object:
             raise ModelToolError(f"object dtype array {{k!r}} is forbidden")
         total_bytes += int(arr.nbytes)
-        if total_bytes >= _INLINE_REQ_MAX_BYTES or np.issubdtype(arr.dtype, np.complexfloating):
+        if total_bytes >= byte_cap or np.issubdtype(arr.dtype, np.complexfloating):
             return None
         if np.issubdtype(arr.dtype, np.floating):
             if np.isinf(arr).any():
@@ -605,7 +595,7 @@ def _try_encode_inline_arrays(arrays: dict[str, np.ndarray]) -> dict[str, dict[s
         else:
             return None
         encoded[str(k)] = {{"data": data, "shape": list(arr.shape), "dtype": str(arr.dtype)}}
-    if len(json.dumps(encoded, allow_nan=False).encode("utf-8")) > _INLINE_REQ_MAX_JSON_BYTES:
+    if len(json.dumps(encoded, allow_nan=False).encode("utf-8")) > json_cap:
         return None
     return encoded
 
@@ -631,11 +621,15 @@ def _call_judge_rpc(
     wire_payload = dict(payload)
     try:
         if arrays:
-            inline_req = _try_encode_inline_arrays(arrays)
+            compact_wire = str(method) in _COMPACT_WIRE_METHODS
+            max_b = _COMPACT_INLINE_REQ_MAX_BYTES if compact_wire else _INLINE_REQ_MAX_BYTES
+            max_jb = _COMPACT_INLINE_REQ_MAX_JSON_BYTES if compact_wire else _INLINE_REQ_MAX_JSON_BYTES
+            max_wb = _COMPACT_INLINE_REQ_MAX_WIRE_BYTES if compact_wire else _INLINE_REQ_MAX_WIRE_BYTES
+            inline_req = _try_encode_inline_arrays(arrays, max_bytes=max_b, max_json_bytes=max_jb)
             use_inline = False
             if inline_req is not None:
                 wire_payload["arrays_inline"] = inline_req
-                if len(json.dumps(wire_payload, allow_nan=False).encode("utf-8")) <= _INLINE_REQ_MAX_WIRE_BYTES:
+                if len(json.dumps(wire_payload, allow_nan=False).encode("utf-8")) <= max_wb:
                     use_inline = True
                 else:
                     wire_payload.pop("arrays_inline", None)
@@ -957,6 +951,10 @@ def fit_sequence(
         payload["future_columns"] = [str(c) for c in future_columns]
     if segment_id is not None:
         arrays["segment_id"] = _to_segment_id_array(segment_id)
+    else:
+        inferred_seg = _extract_embedded_segment_id(history, expected_len=int(hist_mat.shape[0]))
+        if inferred_seg is not None:
+            arrays["segment_id"] = inferred_seg
     result, _ = _dispatch("fit_sequence", payload, arrays)
     return str(result["handle"])
 
@@ -988,6 +986,10 @@ def predict_sequence(
         payload["future_columns"] = [str(c) for c in future_columns]
     if segment_id is not None:
         arrays["segment_id"] = _to_segment_id_array(segment_id)
+    else:
+        inferred_seg = _extract_embedded_segment_id(history_tail, expected_len=int(hist_mat.shape[0]))
+        if inferred_seg is not None:
+            arrays["segment_id"] = inferred_seg
     result, _ = _dispatch("predict_sequence", payload, arrays)
     return _restore_forecasts(result["forecasts"])
 
@@ -998,6 +1000,7 @@ def fit_custom_model(
     spec: dict[str, Any],
     *,
     future: Any = None,
+    segment_id: Any = None,
     config: dict[str, Any] | None = None,
     timeout: float = 180.0,
 ) -> str:
@@ -1018,6 +1021,12 @@ def fit_custom_model(
         arrays["future"] = fut_arr
         if fut_cols:
             payload["future_columns"] = fut_cols
+    if segment_id is not None:
+        arrays["segment_id"] = _to_segment_id_array(segment_id)
+    else:
+        inferred_seg = _extract_embedded_segment_id(history, expected_len=int(hist_mat.shape[0]))
+        if inferred_seg is not None:
+            arrays["segment_id"] = inferred_seg
     result, _ = _dispatch("fit_custom_model", payload, arrays)
     return str(result["handle"])
 
@@ -1028,6 +1037,7 @@ def predict_custom_model(
     spec: dict[str, Any],
     *,
     future: Any = None,
+    segment_id: Any = None,
 ) -> dict[str, list[float]] | np.ndarray:
     """Run sandboxed inference against a handle produced by ``fit_custom_model``."""
 
@@ -1041,6 +1051,12 @@ def predict_custom_model(
         arrays["future"] = fut_arr
         if fut_cols:
             payload["future_columns"] = fut_cols
+    if segment_id is not None:
+        arrays["segment_id"] = _to_segment_id_array(segment_id)
+    else:
+        inferred_seg = _extract_embedded_segment_id(history, expected_len=int(hist_mat.shape[0]))
+        if inferred_seg is not None:
+            arrays["segment_id"] = inferred_seg
     result, out = _dispatch("predict_custom_model", payload, arrays)
     if result.get("output_kind") == "forecasts" or "forecasts" in result:
         return _restore_forecasts(result["forecasts"])
@@ -1197,6 +1213,134 @@ def predict_artifact(
     return out["predictions"]
 
 
+def predict_artifact_batch(
+    digest: str,
+    items: Sequence[Any],
+    *,
+    history_columns: list[str] | tuple[str, ...] | None = None,
+    future_columns: list[str] | tuple[str, ...] | None = None,
+    spec: dict[str, Any] | None = None,
+) -> list[np.ndarray | dict[str, list[float]]]:
+    """Run batched inference against an immutable verified standalone model artifact in one RPC."""
+
+    item_list = list(items)
+    if not item_list:
+        return []
+    if len(item_list) == 1:
+        it0 = item_list[0]
+        if isinstance(it0, Mapping) and ("payload" in it0 or "history_tail" in it0):
+            return [
+                predict_artifact(
+                    digest,
+                    it0.get("payload", it0),
+                    future=it0.get("future"),
+                    history_columns=it0.get("history_columns") or history_columns,
+                    future_columns=it0.get("future_columns") or future_columns,
+                    segment_id=it0.get("segment_id"),
+                    spec=it0.get("spec") or spec,
+                )
+            ]
+        return [
+            predict_artifact(
+                digest,
+                it0,
+                history_columns=history_columns,
+                future_columns=future_columns,
+                spec=spec,
+            )
+        ]
+
+    arrays: dict[str, np.ndarray] = {{}}
+    item_meta: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(item_list):
+        sub_spec = dict(spec) if isinstance(spec, Mapping) else None
+        sub_hist_cols = history_columns
+        sub_fut_cols = future_columns
+        sub_fut = None
+        sub_seg = None
+        payload_obj = raw_item
+        if isinstance(raw_item, Mapping) and "payload" in raw_item:
+            payload_obj = raw_item["payload"]
+            sub_fut = raw_item.get("future")
+            sub_seg = raw_item.get("segment_id")
+            if raw_item.get("spec") is not None:
+                sub_spec = dict(raw_item["spec"])
+            if raw_item.get("history_columns") is not None:
+                sub_hist_cols = raw_item["history_columns"]
+            if raw_item.get("future_columns") is not None:
+                sub_fut_cols = raw_item["future_columns"]
+        if isinstance(payload_obj, Mapping) and any(
+            k in payload_obj for k in ("history_tail", "history", "X_test", "values", "payload")
+        ):
+            sub_arrs: dict[str, np.ndarray] = {{}}
+            h_cols: list[str] = []
+            f_cols: list[str] = []
+            for k, v in payload_obj.items():
+                sk = str(k)
+                if sk in ("history_tail", "history", "values", "payload") and (
+                    (hasattr(v, "columns") and hasattr(v, "to_numpy"))
+                    or _is_records_sequence(v)
+                    or isinstance(v, Mapping)
+                ):
+                    mat, cols = _to_numeric_matrix_with_cols(
+                        v, sub_spec, align_targets=False, requested_columns=sub_hist_cols
+                    )
+                    sub_arrs[sk] = mat
+                    if cols and not h_cols:
+                        h_cols = cols
+                    if sub_seg is None:
+                        sub_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
+                elif sk in ("future", "future_covariates") and v is not None:
+                    fa, fc = _to_future_array_with_cols(v, requested_columns=sub_fut_cols)
+                    sub_arrs[sk] = fa
+                    if fc and not f_cols:
+                        f_cols = fc
+                elif _is_segment_id_key(sk) and v is not None:
+                    sub_arrs[sk] = _to_segment_id_array(v)
+                elif v is not None:
+                    sub_arrs[sk] = _to_artifact_array(sk, v)
+        else:
+            mat, h_cols = _to_numeric_matrix_with_cols(
+                payload_obj, sub_spec, align_targets=False, requested_columns=sub_hist_cols
+            )
+            sub_arrs = {{"history_tail": mat}} if sub_spec is not None else {{"payload": mat}}
+            if sub_seg is None:
+                sub_seg = _extract_embedded_segment_id(payload_obj, expected_len=int(mat.shape[0]))
+            f_cols = []
+        if sub_fut is not None and "future" not in sub_arrs:
+            fa, fc = _to_future_array_with_cols(sub_fut, requested_columns=sub_fut_cols)
+            sub_arrs["future"] = fa
+            if fc and not f_cols:
+                f_cols = fc
+        if sub_seg is not None and "segment_id" not in sub_arrs:
+            sub_arrs["segment_id"] = _to_segment_id_array(sub_seg)
+        if sub_hist_cols and not h_cols:
+            h_cols = [str(c) for c in sub_hist_cols]
+        if sub_fut_cols and not f_cols:
+            f_cols = [str(c) for c in sub_fut_cols]
+        keys_map: list[str] = []
+        for sk, arr in sub_arrs.items():
+            arrays[f"b{{idx}}__{{sk}}"] = arr
+            keys_map.append(sk)
+        meta: dict[str, Any] = {{"keys": keys_map}}
+        if sub_spec is not None:
+            meta["spec"] = sub_spec
+        if h_cols:
+            meta["history_columns"] = h_cols
+        if f_cols:
+            meta["future_columns"] = f_cols
+        item_meta.append(meta)
+
+    wire: dict[str, Any] = {{"digest": str(digest), "items": item_meta}}
+    if spec is not None:
+        wire["spec"] = dict(spec)
+    res, out = _dispatch("predict_artifact_batch", wire, arrays)
+    if res.get("output_kind") == "forecasts" or isinstance(res.get("forecasts_batch"), list):
+        return [_restore_forecasts(fc) for fc in (res.get("forecasts_batch") or [])]
+    count = int(res.get("count", len(item_list)))
+    return [out[f"pred_{{i}}"] for i in range(count)]
+
+
 def load_artifact_tensors(digest: str, *, filename: str | None = None) -> dict[str, np.ndarray]:
     """Load verified pickle-free weight tensors from a standalone model artifact."""
 
@@ -1295,16 +1439,30 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
             continue
         if clean_rev and entry.get("revision") != clean_rev and entry.get("resolved_revision") != clean_rev:
             continue
-        local_path = str(entry.get("local_path") or "").strip()
-        if local_path:
-            if acq_root is not None:
-                resolved_lp = Path(local_path).expanduser().resolve()
-                if not resolved_lp.is_relative_to(acq_root):
-                    raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
+        resolved_candidate = ""
+        rel_path = str(entry.get("rel_path") or "").strip()
+        if rel_path and acq_root is not None:
+            if rel_path.startswith(("/", "\\\\")) or "\\\\" in rel_path or ".." in Path(rel_path).parts:
+                raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
+            cand_rel = acq_root / rel_path
+            resolved_rel = cand_rel.resolve()
+            if not resolved_rel.is_relative_to(acq_root):
+                raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
+            if cand_rel.is_dir() and not cand_rel.is_symlink():
+                resolved_candidate = str(resolved_rel)
+        if not resolved_candidate:
+            local_path = str(entry.get("local_path") or "").strip()
+            if local_path:
+                if acq_root is not None:
+                    resolved_lp = Path(local_path).expanduser().resolve()
+                    if not resolved_lp.is_relative_to(acq_root):
+                        raise ModelToolError(f"acquired model path for {{clean_repo!r}} escapes acquired_models_dir")
+                resolved_candidate = local_path
+        if resolved_candidate:
             if clean_rev or not entry.get("requested_revision"):
-                return local_path
+                return resolved_candidate
             if not fallback_path:
-                fallback_path = local_path
+                fallback_path = resolved_candidate
     if fallback_path:
         return fallback_path
     if acq_root is not None and not _is_judge_mode():
@@ -1339,6 +1497,7 @@ __all__ = [
     "list_available",
     "load_artifact_tensors",
     "predict_artifact",
+    "predict_artifact_batch",
     "predict_custom_model",
     "predict_sequence",
     "predict_tabular",

@@ -331,6 +331,20 @@ def _parse_task_tuple(value: Any) -> tuple[str, ...]:
     raise ValueError(f"expected sequence of task ids, got {type(value).__name__}")
 
 
+def _default_allowed_for_config(cfg: ModelToolsConfig) -> tuple[str, ...]:
+    from .catalog import ALL_MODEL_TOOLS
+
+    return tuple(
+        mid
+        for mid, spec in ALL_MODEL_TOOLS.items()
+        if spec.supported
+        and (
+            (spec.category == "pretrained" and cfg.model_pretrained_enabled)
+            or (spec.category == "trainer" and cfg.model_training_enabled)
+        )
+    )
+
+
 @dataclass
 class ModelToolsContext:
     """Runtime execution context shared across judge, episode tools, evolver, and verifier."""
@@ -351,12 +365,25 @@ class ModelToolsContext:
     http_port: int | None = None
     http_token: str | None = None
     _train_budget_cap: int | None = field(default=None, repr=False, compare=False)
+    _explicit_allowed: bool | None = field(default=None, repr=False, compare=False)
+    _base_allowed_models: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.config, ModelToolsConfig):
             self.config = ModelToolsConfig.from_obj(self.config)
-        self.allowed_models = parse_id_tuple(self.allowed_models)
+        parsed_allowed = parse_id_tuple(self._base_allowed_models)
+        self._base_allowed_models = parsed_allowed
+        if self._explicit_allowed is None:
+            if self.config.enabled_models:
+                self._explicit_allowed = True
+            elif not parsed_allowed:
+                self._explicit_allowed = False
+            else:
+                default_set = set(_default_allowed_for_config(self.config))
+                # If caller cloned an auto-derived context (e.g. runner.py copying base_context.allowed_models),
+                # recognize default-plus-acquired sets as non-restrictive so mid-episode downloads unlock dynamically.
+                self._explicit_allowed = not default_set.issubset(set(parsed_allowed))
         self.allowed_train_tasks = _parse_task_tuple(self.allowed_train_tasks)
         self.forbidden_tasks = _parse_task_tuple(self.forbidden_tasks)
         if self.train_budget_remaining is None:
@@ -365,6 +392,49 @@ class ModelToolsContext:
             )
         else:
             self.train_budget_remaining = max(0, int(self.train_budget_remaining))
+
+    def _dynamic_acquired_catalog_ids(self) -> tuple[str, ...]:
+        if not self.acquire_enabled:
+            return ()
+        from .acquire import acquired_repo_ids
+        from .catalog import ALL_MODEL_TOOLS, catalog_ids_for_repo
+
+        acquired = acquired_repo_ids()
+        if not acquired:
+            return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for repo_id in sorted(acquired):
+            for mid in catalog_ids_for_repo(repo_id):
+                spec = ALL_MODEL_TOOLS.get(mid)
+                if spec is not None and spec.supported and spec.category == "pretrained" and mid not in seen:
+                    seen.add(mid)
+                    out.append(mid)
+        return tuple(out)
+
+    @property
+    def allowed_models(self) -> tuple[str, ...]:  # noqa: F811
+        base = self._base_allowed_models
+        if (
+            self.enabled
+            and not self._explicit_allowed
+            and not self.config.enabled_models
+            and self.acquire_enabled
+        ):
+            dyn = self._dynamic_acquired_catalog_ids()
+            if dyn:
+                base_set = set(base)
+                extra = tuple(mid for mid in dyn if mid not in base_set)
+                if extra:
+                    return base + extra
+        return base
+
+    @allowed_models.setter
+    def allowed_models(self, value: Any) -> None:
+        if isinstance(value, property):
+            self._base_allowed_models = ()
+        else:
+            self._base_allowed_models = parse_id_tuple(value)
 
     @property
     def enabled(self) -> bool:
@@ -400,8 +470,24 @@ class ModelToolsContext:
             return self.http_token
         return getattr(self.broker, "http_token", None)
 
+    def is_acquired_model(self, model_id: str) -> bool:
+        """Return True when ``model_id`` is a supported pretrained catalog model backed by verified acquired weights."""
+
+        if not self.acquire_enabled:
+            return False
+        from .acquire import acquired_repo_ids
+        from .catalog import ALL_MODEL_TOOLS, catalog_ids_for_repo
+
+        spec = ALL_MODEL_TOOLS.get(model_id)
+        if spec is None or not spec.supported or spec.category != "pretrained" or not spec.repo_id:
+            return False
+        acquired = acquired_repo_ids()
+        if not acquired:
+            return False
+        return any(model_id in catalog_ids_for_repo(repo_id) for repo_id in acquired)
+
     def is_model_allowed(self, model_id: str, *, category: str | None = None) -> bool:
-        """Check whether ``model_id`` is enabled under this context's sub-toggles and allowlist."""
+        """Check whether ``model_id`` is enabled under this context's sub-toggles, acquisitions, and allowlist."""
 
         if not self.enabled:
             return False
@@ -411,8 +497,11 @@ class ModelToolsContext:
         if spec is not None and not spec.supported:
             return False
         effective_category = category or (spec.category if spec is not None else "trainer")
-        if effective_category == "pretrained" and not self.config.model_pretrained_enabled:
-            return False
+        acquired_pretrained = False
+        if effective_category == "pretrained":
+            acquired_pretrained = self.is_acquired_model(model_id)
+            if not (self.config.model_pretrained_enabled or acquired_pretrained):
+                return False
         if effective_category == "trainer" and not self.config.model_training_enabled:
             return False
         if spec is None:
@@ -421,10 +510,12 @@ class ModelToolsContext:
             if self.config.enabled_models:
                 return model_id in self.config.enabled_models
             return bool(self.config.model_training_enabled)
-        if self.allowed_models:
-            return model_id in self.allowed_models
         if self.config.enabled_models:
             return model_id in self.config.enabled_models
+        if self.allowed_models:
+            if model_id in self.allowed_models:
+                return True
+            return bool(acquired_pretrained and not self._explicit_allowed)
         return True
 
     def consume_train_budget(self, count: int = 1) -> int:
@@ -467,7 +558,7 @@ class ModelToolsContext:
         cap = max(0, int(branch_budget))
         return ModelToolsContext(
             config=self.config,
-            allowed_models=self.allowed_models,
+            allowed_models=self._base_allowed_models,
             broker=self.broker,
             cache=self.cache,
             artifacts=self.artifacts,
@@ -479,6 +570,7 @@ class ModelToolsContext:
             allowed_train_tasks=self.allowed_train_tasks,
             forbidden_tasks=self.forbidden_tasks,
             _train_budget_cap=cap,
+            _explicit_allowed=self._explicit_allowed,
         )
 
     def reset_generation(self, generation: int) -> None:
@@ -571,12 +663,14 @@ class ModelToolsContext:
         resolved_artifacts = artifacts if artifacts is not None else ArtifactStore()
 
         if allowed_models is not None:
+            explicit_allowed = True
             resolved_allowed = tuple(
                 mid
                 for mid in parse_id_tuple(list(allowed_models))
                 if mid not in ALL_MODEL_TOOLS or ALL_MODEL_TOOLS[mid].supported
             )
         elif cfg.enabled_models:
+            explicit_allowed = True
             resolved_allowed = tuple(
                 mid
                 for mid in cfg.enabled_models
@@ -591,6 +685,7 @@ class ModelToolsContext:
                 )
             )
         else:
+            explicit_allowed = False
             resolved_allowed = tuple(
                 mid
                 for mid, spec in ALL_MODEL_TOOLS.items()
@@ -615,6 +710,7 @@ class ModelToolsContext:
             ),
             allowed_train_tasks=_parse_task_tuple(list(allowed_train_tasks)),
             forbidden_tasks=_parse_task_tuple(list(forbidden_tasks)),
+            _explicit_allowed=explicit_allowed,
         )
         if start_broker or start_http:
             ctx.ensure_broker(start_http=start_http, cancel=cancel, python_executable=python_executable)
