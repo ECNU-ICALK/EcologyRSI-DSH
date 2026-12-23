@@ -66,6 +66,9 @@ from ecogym.evolution.evidence import (
     triage,
     write_evidence,
 )
+from ecogym.evolution.evidence import (
+    _completed_rounds as evidence_completed_rounds,
+)
 from ecogym.evolution.experience import (
     VERDICT_CONFIRMED_MICRO_STEP,
     VERDICT_CONFIRMED_REGRESSION,
@@ -88,6 +91,9 @@ from ecogym.evolution.pareto import (
     operator_schedule_section,
     render_pareto_section,
     select_stepping_stone_parent,
+)
+from ecogym.evolution.pareto import (
+    _completed_rounds as pareto_completed_rounds,
 )
 from ecogym.evolution.playbook import (
     SCHEMA_PLAYBOOK,
@@ -396,7 +402,7 @@ class TestV26ExperienceCeterisParibusAndAST(unittest.TestCase):
                 changes=[{"path": "instructions.md", "patch": "+keep concise\n"}],
             )
             prof_base = extract_change_profile(
-                changes=[{"path": "template/predictor.py", "patch": "+pass\n"}],
+                changes=(),
                 template_dir=base_dir,
             )
             all_dims = dims | set(prof_prose["dimensions"]) | set(prof_base["dimensions"])
@@ -411,6 +417,24 @@ class TestV26ExperienceCeterisParibusAndAST(unittest.TestCase):
                     "cross_target",
                     "harness_workflow",
                 },
+            )
+
+            # Audit #73 defect 2: passing template_dir WITHOUT base_template_dir on a 1-line scalar edit
+            # MUST NOT dump untouched incumbent core mechanisms into mechanism_tags/model_families,
+            # while still populating full template_mechanisms for ancestor protection.
+            prof_1line = extract_change_profile(
+                changes=[{
+                    "path": "template/predictor.py",
+                    "patch": "-    self.lr = 0.05\n+    self.lr = 0.06\n",
+                }],
+                template_dir=cand_dir,
+                base_template_dir=None,
+            )
+            self.assertEqual(prof_1line["mechanism_tags"], ["template_code_edit"])
+            self.assertEqual(prof_1line["model_families"], [])
+            self.assertTrue(
+                {"gbdt", "linear_ridge", "ast_exog_features", "ast_anchor_baseline", "ast_oof_stacking"}
+                <= set(prof_1line["template_mechanisms"])
             )
 
     def test_summarize_screen_batch_persists_pred_rms_dist_and_unmaterialized_badge(self) -> None:
@@ -791,6 +815,115 @@ class TestV26ParetoCladeBasinAndDualScale(unittest.TestCase):
         self.assertIsNotNone(picked)
         assert picked is not None
         self.assertEqual(picked["label"], "g9c")
+
+    def test_manual_copy_base_none_with_mlp_shift_exhausts_entire_plateau_run3_replay(self) -> None:
+        # Audit #73 defect 3: Run 3 G7-G9 where g8a manually copied g7a (base=None) + added an MLP
+        # shifting task t2 by 0.007 (> BEHAVIORAL_BASIN_MAX_TASK_DIFF=0.0015), splitting basins into
+        # {g7a, g8b} and {g8a, g9b}. Manual-copy diff containment links g8a -> g7a and g9a -> g8a,
+        # exhausting g7a and propagating downward across g8a, g8b, g9a, g9b.
+        inc_t = {"t1": 0.260, "t2": 0.260, "t3": 0.260, "t4": 0.260}
+        g7a_t = {"t1": 0.275, "t2": 0.270, "t3": 0.268, "t4": 0.253}  # mean 0.2665 (+0.0065)
+        g8a_t = {"t1": 0.270, "t2": 0.277, "t3": 0.266, "t4": 0.2534}  # t2 shifted +0.007, mean 0.2666
+        g8b_t = {"t1": 0.2751, "t2": 0.2701, "t3": 0.2681, "t4": 0.2531}  # mean 0.2666
+        g9a_t = {"t1": 0.2701, "t2": 0.2771, "t3": 0.2661, "t4": 0.2531}  # mean 0.2666
+        g9b_t = {"t1": 0.2702, "t2": 0.2770, "t3": 0.2660, "t4": 0.2532}  # mean 0.2666
+        shared_g7a_lines = "\n".join(f"+feat_g7a_{i} = x_{i} * {i}" for i in range(18)) + "\n"
+        g8a_extra = "\n".join(f"+mlp_layer_{i} = w_{i} + {i}" for i in range(4)) + "\n"
+        view = {
+            "seed": {"digest": "s0", "name": "seed"},
+            "incumbent": "s0",
+            "rounds": [
+                {
+                    "generation": 7,
+                    "incumbent": "s0",
+                    "finished": True,
+                    "candidates": [{
+                        "name": "a", "digest": "d_g7a", "parent": "s0", "status": "not_adopted",
+                        "changes": [{"path": "template/predictor.py", "patch": shared_g7a_lines}],
+                        "decision": _decision(inc_t, g7a_t),
+                    }],
+                    "episodes": [],
+                },
+                {
+                    "generation": 8,
+                    "incumbent": "s0",
+                    "finished": True,
+                    "candidates": [
+                        {
+                            # Manual copy of g7a with base=None + MLP shift!
+                            "name": "a", "digest": "d_g8a", "parent": "s0", "status": "not_adopted",
+                            "changes": [{"path": "template/predictor.py", "patch": shared_g7a_lines + g8a_extra}],
+                            "decision": _decision(inc_t, g8a_t),
+                        },
+                        {
+                            "name": "b", "digest": "d_g8b", "parent": "s0",
+                            "base": {"label": "g7a", "digest": "d_g7a"},
+                            "status": "not_adopted",
+                            "decision": _decision(inc_t, g8b_t),
+                        },
+                    ],
+                    "episodes": [],
+                },
+                {
+                    "generation": 9,
+                    "incumbent": "s0",
+                    "finished": True,
+                    "candidates": [
+                        {
+                            # Manual copy of g8a with base=None!
+                            "name": "a", "digest": "d_g9a", "parent": "s0", "status": "not_adopted",
+                            "changes": [{
+                                "path": "template/predictor.py",
+                                "patch": shared_g7a_lines + g8a_extra + "+clip_lo = 0.0\n",
+                            }],
+                            "decision": _decision(inc_t, g9a_t),
+                        },
+                        {
+                            "name": "b", "digest": "d_g9b", "parent": "s0",
+                            "base": {"label": "g8a", "digest": "d_g8a"},
+                            "status": "not_adopted",
+                            "decision": _decision(inc_t, g9b_t),
+                        },
+                    ],
+                    "episodes": [],
+                },
+            ],
+        }
+        abs_m = extract_absolute_scores(view)
+        cp = clade_progress(view, abs_by_digest=abs_m)
+        self.assertGreaterEqual(cp["d_g7a"]["children"], 2)
+        self.assertTrue(cp["d_g7a"]["stagnant"])
+        self.assertTrue(cp["d_g7a"]["exhausted"])
+        for dig in ("d_g8a", "d_g8b", "d_g9a", "d_g9b"):
+            self.assertTrue(cp[dig]["stagnant"], msg=f"{dig} must inherit stagnant=True")
+            self.assertTrue(cp[dig]["exhausted"], msg=f"{dig} must inherit exhausted=True")
+
+        pts = [
+            ArchivePoint(
+                label=lbl, digest=dig, generation=gen, parent="s0", base=base_d,
+                delta=sum(tmap[t] - inc_t[t] for t in inc_t) / 4.0,
+                effective_delta=sum(tmap[t] - inc_t[t] for t in inc_t) / 4.0,
+                win_share=0.75, abs_score=sum(tmap.values()) / 4.0,
+                horizons={}, groups={}, status="not_adopted",
+                tasks={t: tmap[t] - inc_t[t] for t in inc_t},
+            )
+            for lbl, dig, gen, base_d, tmap in (
+                ("g7a", "d_g7a", 7, "", g7a_t),
+                ("g8a", "d_g8a", 8, "", g8a_t),
+                ("g8b", "d_g8b", 8, "d_g7a", g8b_t),
+                ("g9a", "d_g9a", 9, "", g9a_t),
+                ("g9b", "d_g9b", 9, "d_g8a", g9b_t),
+            )
+        ]
+        self.assertIsNone(select_stepping_stone_parent(pts, {"d_g7a": 1, "d_g8a": 1}, clade_stats=cp))
+
+    def test_completed_rounds_parity_when_gen0_omits_finished(self) -> None:
+        # Audit #73 defect 4: Gen 0 omitting 'finished' while Gen 1 has finished=True MUST NOT drop Gen 0!
+        view_mixed_flag = {"rounds": [{"generation": 0}, {"generation": 1, "finished": True}]}
+        p_gens = [r["generation"] for r in pareto_completed_rounds(view_mixed_flag)]
+        e_gens = [r["generation"] for r in evidence_completed_rounds(view_mixed_flag)]
+        self.assertEqual(p_gens, [0, 1])
+        self.assertEqual(p_gens, e_gens)
 
     def test_dual_scale_purity_pred_rms_dist_and_crossover_filtering(self) -> None:
         # Mixed run: Gen 1 ran agent_episode (0.85), Gen 2 ran template_direct fast-track (0.72).
@@ -1248,6 +1381,89 @@ class TestV26EvidenceAntiLeakageAndSinglePass(unittest.TestCase):
                 rel_ids = {r["run_id"] for r in related_runs(ledger, cur_view)}
 
                 self.assertEqual(rel_ids, {"evo:clean1", "evo:clean2"})
+
+    def test_mixed_scale_intel_resolves_incumbent_latest_scale_run4_replay(self) -> None:
+        # Audit #73 defect 1 (Run 4 replay): Gen 1 ran agent_episode (adopted d1), Gens 2..9 ran
+        # template_direct fast-track (Gen 9 adopted d9). intel["eval_scale"] MUST match pareto's
+        # incumbent latest scale ("template_direct"), keeping d9 in intel["inc_row"] and archive.md!
+        view_r4 = {
+            "run_id": "evo:run4-mixed-scale",
+            "seed": {"digest": "s0", "name": "seed"},
+            "incumbent": "d9",
+            "adoptions": [
+                {"generation": 1, "name": "a", "digest": "d1", "delta": 0.05},
+                {"generation": 9, "name": "a", "digest": "d9", "delta": 0.03},
+            ],
+            "rounds": [
+                {
+                    "generation": 1,
+                    "incumbent": "s0",
+                    "incumbent_after": "d1",
+                    "adopted": "a",
+                    "outcome": "adopted",
+                    "finished": True,
+                    "episodes": [
+                        {"episode": "ep1_s0", "harness": "s0", "task": "t1", "status": "finished",
+                         "score": 0.70, "fast_track": False},
+                        {"episode": "ep1_d1", "harness": "d1", "task": "t1", "status": "finished",
+                         "score": 0.75, "fast_track": False},
+                    ],
+                    "candidates": [{
+                        "name": "a", "digest": "d1", "parent": "s0", "status": "adopted",
+                        "decision": _decision({"t1": 0.70}, {"t1": 0.75}, adopted=True, reason="adopted"),
+                    }],
+                },
+                {
+                    "generation": 2,
+                    "incumbent": "d1",
+                    "finished": True,
+                    "fast_track": True,
+                    "episodes": [
+                        {"episode": "ft2_d1", "harness": "d1", "task": "t1", "status": "finished",
+                         "score": 0.65, "fast_track": True},
+                        {"episode": "ft2_d2", "harness": "d2", "task": "t1", "status": "finished",
+                         "score": 0.66, "fast_track": True},
+                    ],
+                    "candidates": [{
+                        "name": "a", "digest": "d2", "parent": "d1", "status": "not_adopted", "fast_track": True,
+                        "decision": _decision({"t1": 0.65}, {"t1": 0.66}),
+                    }],
+                },
+                {
+                    "generation": 9,
+                    "incumbent": "d1",
+                    "incumbent_after": "d9",
+                    "adopted": "a",
+                    "outcome": "adopted",
+                    "finished": True,
+                    "fast_track": True,
+                    "episodes": [
+                        {"episode": "ft9_d1", "harness": "d1", "task": "t1", "status": "finished",
+                         "score": 0.65, "fast_track": True},
+                        {"episode": "ft9_d9", "harness": "d9", "task": "t1", "status": "finished",
+                         "score": 0.68, "fast_track": True},
+                    ],
+                    "candidates": [{
+                        "name": "a", "digest": "d9", "parent": "d1", "status": "adopted", "fast_track": True,
+                        "decision": _decision({"t1": 0.65}, {"t1": 0.68}, adopted=True, reason="adopted"),
+                    }],
+                },
+            ],
+        }
+        pareto_abs = extract_absolute_scores(view_r4)
+        intel = _collect_archive_task_cell_intel(view_r4, {})
+        self.assertEqual(pareto_abs["d9"]["eval_scale"], EVAL_SCALE_TEMPLATE)
+        self.assertEqual(intel["eval_scale"], EVAL_SCALE_TEMPLATE)
+        self.assertIsNotNone(intel["inc_row"])
+        assert intel["inc_row"] is not None
+        self.assertEqual(intel["inc_row"]["digest"], "d9")
+        self.assertAlmostEqual(intel["inc_row"]["tasks"]["t1"], 0.68, places=6)
+        row_digs = {r["digest"] for r in intel["version_rows"]}
+        self.assertIn("d2", row_digs)
+        self.assertIn("d9", row_digs)
+        arch_md = archive(view_r4, records={}, intel=intel)
+        self.assertIn("在任 (`g9a`)", arch_md)
+        self.assertIn("`g2a`", arch_md)
 
     def test_unfinished_rounds_excluded_and_scale_pure_intel_triage_and_diurnal_step(self) -> None:
         # Gen 1 ran agent_episode (score 0.85); Gen 2 ran template_direct fast-track (0.78 vs 0.77 = +0.01).

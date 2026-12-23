@@ -105,7 +105,6 @@ MECHANISM_LABELS: dict[str, str] = {
     "ast_exog_features": "外生协变量与已知未来特征管线（AST 结构）",
     "ast_anchor_baseline": "周期/同相位基线锚点结构（AST 结构）",
     "ast_oof_stacking": "样本外 OOF 折交叉融合/堆叠（AST 结构）",
-    "ast_cross_target": "多目标联合/跨目标耦合建模（AST 结构）",
     # Backward-compatible labels for historical ledger replay
     "online_ema_bias": "在线偏差漂移修正",
     "tail_bias_calibration": "因果尾部均值偏差校准",
@@ -152,7 +151,6 @@ MECHANISM_TO_DIM: dict[str, str] = {
     "ast_exog_features": "input_exog",
     "ast_anchor_baseline": "anchor_baseline",
     "ast_oof_stacking": "oof_stacking",
-    "ast_cross_target": "cross_target",
     # Backward-compatible dimensions for historical ledger replay
     "online_ema_bias": "residual_dynamics",
     "tail_bias_calibration": "residual_dynamics",
@@ -1660,24 +1658,72 @@ def extract_change_profile(
 
     has_template_dir = template_dir is not None and template_dir.is_dir()
     has_base_template_dir = base_template_dir is not None and base_template_dir.is_dir()
+    template_py_changes = [
+        ch
+        for ch in (changes or ())
+        if isinstance(ch, Mapping)
+        and str(ch.get("path") or "").startswith("template/")
+        and str(ch.get("patch") or "").strip()
+    ]
+    has_template_patch = bool(template_py_changes)
+
+    # When template_dir is supplied WITHOUT base_template_dir alongside real template diff hunks,
+    # keep template_mechanisms from the full template_dir while computing delta mechanism_tags /
+    # model_families from the diff (+ minus -) intersected with live template_dir (pruning dead
+    # branches like CONFIG['use_tsfm']=False without dumping untouched incumbent core mechanisms).
+    # Only fall back to full-template inspection when changes have no template patches, or when a
+    # synthetic caller supplies a purely additive non-matching stub patch against a live ecotk/ template.
+    use_patch_delta_with_tpl = False
+    if has_template_dir and not has_base_template_dir and has_template_patch:
+        assert template_dir is not None
+        any_removed_line = False
+        any_added_matches_disk = False
+        for ch in template_py_changes:
+            rel_p = str(ch.get("path") or "").removeprefix("template/")
+            disk_txt = ""
+            disk_file = template_dir / rel_p
+            if disk_file.is_file():
+                try:
+                    disk_txt = disk_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    disk_txt = ""
+            for raw_ln in str(ch.get("patch") or "").splitlines():
+                if raw_ln.startswith("-") and not raw_ln.startswith("---"):
+                    if raw_ln[1:].strip():
+                        any_removed_line = True
+                elif raw_ln.startswith("+") and not raw_ln.startswith("+++"):
+                    s_ln = raw_ln[1:].strip()
+                    if s_ln and disk_txt and s_ln in disk_txt:
+                        any_added_matches_disk = True
+        has_ecotk_helpers = any(
+            py_p != (template_dir / "predictor.py")
+            for py_p, _ in collect_live_template_py_files(template_dir)
+        )
+        use_patch_delta_with_tpl = bool(any_removed_line or any_added_matches_disk or not has_ecotk_helpers)
+
+    tpl_parsed_py_sources: list[tuple[str, ast.Module]] = []
     if has_template_dir:
+        assert template_dir is not None
         for py_path, py_tree in collect_live_template_py_files(template_dir):
             try:
                 src_txt = py_path.read_text(encoding="utf-8", errors="replace")[:300_000]
             except OSError:
                 continue
-            parsed_py_sources.append((src_txt, py_tree))
+            tpl_parsed_py_sources.append((src_txt, py_tree))
+        if not use_patch_delta_with_tpl:
+            parsed_py_sources.extend(tpl_parsed_py_sources)
 
+    parse_diff_py = (not has_template_dir) or use_patch_delta_with_tpl
     if added_lines is not None:
         raw_py_added: list[str] = []
         for line in added_lines:
             prefix, sep, rest = line.partition(":")
             if not sep:
-                if not has_template_dir:
+                if parse_diff_py:
                     raw_py_added.append(line)
             elif prefix.startswith("template/"):
                 if prefix.endswith(".py"):
-                    if not has_template_dir:
+                    if parse_diff_py:
                         raw_py_added.append(rest)
                 else:
                     s_rest = rest.strip()
@@ -1700,7 +1746,7 @@ def extract_change_profile(
             continue
         patch_text = str(ch.get("patch") or "")
         if path.endswith(".py"):
-            if not has_template_dir:
+            if parse_diff_py:
                 parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path, sign="+")
                 parsed_py_sources.extend(parsed_hunks)
                 if unparsed_lines:
@@ -1726,7 +1772,7 @@ def extract_change_profile(
     if parsed_py_sources:
         ast_live_lines, ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(
             parsed_py_sources,
-            from_diff=(not has_template_dir),
+            from_diff=parse_diff_py,
         )
         code_parts.extend(ast_live_lines)
 
@@ -1756,12 +1802,12 @@ def extract_change_profile(
             parsed_py_sources,
             code_blob,
             unparsed_code_blob=unparsed_code_blob,
-            template_dir=template_dir,
+            template_dir=None if use_patch_delta_with_tpl else template_dir,
             runtime_reports=runtime_reports,
             artifact_family_map=artifact_family_map,
         )
         unparsed_mode_b_tags: set[str] = set()
-        if not has_template_dir and unparsed_code_blob:
+        if parse_diff_py and unparsed_code_blob:
             _, unparsed_mode_b_tags = _extract_unparsed_code_signals(
                 unparsed_code_blob,
                 artifact_family_map=artifact_family_map,
@@ -1772,12 +1818,24 @@ def extract_change_profile(
             mode_b_candidates = set()
         struct_tags = _extract_ast_structural_tags(
             parsed_py_sources,
-            unparsed_blob=unparsed_code_blob if not has_template_dir else "",
-            from_diff=(not has_template_dir),
+            unparsed_blob=unparsed_code_blob if parse_diff_py else "",
+            from_diff=parse_diff_py,
         )
         cand_fam_set = set(cand_fams_list)
         cand_all_mechs = cand_fam_set | mode_b_candidates | struct_tags
-        template_mechanisms = sorted(cand_all_mechs)
+
+        tpl_fams: set[str] = set()
+        tpl_mode_b: set[str] = set()
+        tpl_struct: set[str] = set()
+        if use_patch_delta_with_tpl and template_dir is not None:
+            tpl_fams, tpl_mode_b, tpl_struct = _extract_template_dir_mechanisms(
+                template_dir,
+                artifact_family_map=artifact_family_map,
+                runtime_reports=runtime_reports,
+            )
+            template_mechanisms = sorted(tpl_fams | tpl_mode_b | tpl_struct)
+        else:
+            template_mechanisms = sorted(cand_all_mechs)
 
         if has_template_dir and has_base_template_dir:
             assert base_template_dir is not None
@@ -1793,9 +1851,10 @@ def extract_change_profile(
             model_families = sorted(added_fams)
             eff_mode_b = added_mode_b
             eff_struct = added_struct
-        elif not has_template_dir and (removed_py_sources or rem_code_blob or rem_unparsed_blob):
-            # Patch-only refactor guard: mechanisms symmetrically appearing on both '-' and '+' lines
-            # of the same candidate's diff are refactored base code, NOT newly introduced mechanisms.
+        elif parse_diff_py and (removed_py_sources or rem_code_blob or rem_unparsed_blob or use_patch_delta_with_tpl):
+            # Patch-only / template_dir-without-base refactor guard:
+            # mechanisms symmetrically appearing on both '-' and '+' lines are refactored base code,
+            # and when template_dir is available, intersect with live template_dir to prune dead branches.
             rem_fams = set(
                 _extract_code_model_families(
                     removed_py_sources,
@@ -1819,10 +1878,19 @@ def extract_change_profile(
                 from_diff=True,
             )
             rem_all = rem_fams | rem_mode_b | rem_struct
-            removed_mechanisms = sorted(rem_all - cand_all_mechs)
-            model_families = sorted(cand_fam_set - rem_fams)
-            eff_mode_b = mode_b_candidates - rem_mode_b
-            eff_struct = struct_tags - rem_struct
+            live_pool = (tpl_fams | tpl_mode_b | tpl_struct) if use_patch_delta_with_tpl else cand_all_mechs
+            removed_mechanisms = sorted(rem_all - live_pool)
+            delta_fams = cand_fam_set - rem_fams
+            delta_mode_b = mode_b_candidates - rem_mode_b
+            delta_struct = struct_tags - rem_struct
+            if use_patch_delta_with_tpl:
+                # Prune dead-branch tags not live in template_dir (e.g. CONFIG['use_tsfm']=False)
+                delta_fams &= tpl_fams
+                delta_mode_b &= tpl_mode_b
+                delta_struct &= tpl_struct
+            model_families = sorted(delta_fams)
+            eff_mode_b = delta_mode_b
+            eff_struct = delta_struct
         else:
             model_families = cand_fams_list
             eff_mode_b = mode_b_candidates

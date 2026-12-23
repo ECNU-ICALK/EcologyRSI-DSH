@@ -1428,11 +1428,32 @@ def _collect_archive_task_cell_intel(
                 "is_incumbent": best["is_incumbent"],
             }
 
-    active_scale = (
-        EVAL_SCALE_EPISODE
-        if version_rows_by_scale[EVAL_SCALE_EPISODE]
-        else (EVAL_SCALE_TEMPLATE if version_rows_by_scale[EVAL_SCALE_TEMPLATE] else EVAL_SCALE_EPISODE)
-    )
+    # Resolve active_scale identically to pareto.extract_absolute_scores:
+    # incumbent's latest completed round scale -> latest completed round scale -> non-empty scale.
+    preferred_scale: str | None = None
+    if incumbent:
+        for rnd in reversed(ordered_rounds):
+            rnd_scale = round_eval_scale(rnd)
+            if (
+                str(rnd.get("incumbent") or "") == incumbent
+                or str(rnd.get("incumbent_after") or "") == incumbent
+            ):
+                preferred_scale = rnd_scale
+                break
+            if any(
+                isinstance(ep, Mapping) and str(ep.get("harness") or "") == incumbent
+                for ep in round_episodes(rnd)
+            ):
+                preferred_scale = rnd_scale
+                break
+    if preferred_scale is None and ordered_rounds:
+        preferred_scale = round_eval_scale(ordered_rounds[-1])
+    if preferred_scale is None:
+        preferred_scale = EVAL_SCALE_EPISODE
+    other_scale = EVAL_SCALE_TEMPLATE if preferred_scale == EVAL_SCALE_EPISODE else EVAL_SCALE_EPISODE
+    pref_has_rows = bool(version_rows_by_scale[preferred_scale] or inc_row_by_scale[preferred_scale])
+    other_has_rows = bool(version_rows_by_scale[other_scale] or inc_row_by_scale[other_scale])
+    active_scale = preferred_scale if (pref_has_rows or not other_has_rows) else other_scale
     version_rows = version_rows_by_scale[active_scale]
     inc_row = inc_row_by_scale[active_scale]
     all_tasks = all_tasks_by_scale[active_scale]

@@ -46,9 +46,8 @@ def _completed_rounds(view: Mapping[str, Any], *, include_gen0: bool = True) -> 
     raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
     if not raw:
         return []
-    if any("finished" in r for r in raw):
-        return finished_rounds(view, include_gen0=include_gen0)
-    return finished_rounds({"rounds": [{**r, "finished": True} for r in raw]}, include_gen0=include_gen0)
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=include_gen0)
 
 
 def _parse_horizon_key(raw: Any) -> HorizonKey | None:
@@ -2384,11 +2383,31 @@ def extract_absolute_scores(
     return out
 
 
+def _template_added_lines_pareto(changes: Sequence[Mapping[str, Any]] | None) -> set[str]:
+    """Extract normalized added ``template/`` code lines for manual-copy lineage inference in ``clade_progress``."""
+
+    lines: set[str] = set()
+    for item in changes or ():
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path") or "")
+        if not path.startswith("template/"):
+            continue
+        patch = str(item.get("patch") or "")
+        for raw in patch.splitlines():
+            if raw.startswith("+") and not raw.startswith("+++"):
+                stripped = raw[1:].strip()
+                if stripped and not stripped.startswith("#"):
+                    lines.add(f"{path}:{stripped}")
+    return lines
+
+
 def clade_progress(
     view: Mapping[str, Any],
     prior: Sequence[Mapping[str, Any]] = (),
     *,
     abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
+    inferred_parents: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute clade-level descendant count and best descendant gain for CMP-style stagnant-clade decay.
 
@@ -2455,6 +2474,7 @@ def clade_progress(
     view_inc = str(view.get("incumbent") or "")
     adopted_digests: set[str] = {view_inc} if view_inc else set()
     trunk_digests: set[str] = {view_inc} if view_inc else set()
+    adopted_gen_by_digest: dict[str, int] = {}
     for other in (*prior, view):
         seed_info = other.get("seed") if isinstance(other.get("seed"), Mapping) else {}
         s_dig = str(seed_info.get("digest") or "")
@@ -2464,6 +2484,7 @@ def clade_progress(
         if o_inc:
             trunk_digests.add(o_inc)
         for round_ in _completed_rounds(other):
+            r_gen = int(round_.get("generation") or 0)
             r_inc = str(round_.get("incumbent") or "")
             if r_inc:
                 trunk_digests.add(r_inc)
@@ -2471,6 +2492,7 @@ def clade_progress(
                 inc_after = str(round_["incumbent_after"])
                 adopted_digests.add(inc_after)
                 trunk_digests.add(inc_after)
+                adopted_gen_by_digest.setdefault(inc_after, r_gen)
             adopted_name = round_.get("adopted")
             for cand in round_.get("candidates") or ():
                 if not isinstance(cand, Mapping):
@@ -2484,6 +2506,7 @@ def clade_progress(
                 ):
                     adopted_digests.add(c_dig)
                     trunk_digests.add(c_dig)
+                    adopted_gen_by_digest.setdefault(c_dig, r_gen)
 
     parent_of: dict[str, str] = {}
     edge_gain_by_pair: dict[tuple[str, str], float] = {}
@@ -2533,17 +2556,72 @@ def clade_progress(
             edge_gain_by_pair[(origin, child)] = gain
         records.append((origin, child, gain, beats_inc, is_adopted, child_score))
 
-    def _resolve_origin(cand: Mapping[str, Any], round_inc: str) -> str:
-        return resolve_candidate_origin(cand, round_incumbent=round_inc)[0]
+    # (gen, digest, template_added_lines) of earlier unadopted candidates for base=None manual-copy inference
+    prior_unadopted_lines: list[tuple[int, str, set[str]]] = []
+    seen_prior_digests: set[str] = set()
+    ext_inferred = {
+        str(k): str(v) for k, v in (inferred_parents or {}).items() if str(k).strip() and str(v).strip()
+    }
+
+    def _infer_manual_copy_parent(
+        *,
+        child: str,
+        gen: int,
+        round_inc: str,
+        cand_lines: set[str],
+    ) -> str:
+        if len(cand_lines) < 15:
+            return ""
+        inc_adopted_gen = adopted_gen_by_digest.get(round_inc, 0)
+        best_match: tuple[tuple[float, float, int], str] | None = None
+        for prev_gen, prev_dig, prev_lines in prior_unadopted_lines:
+            if prev_gen >= gen or not prev_dig or prev_dig in (child, round_inc):
+                continue
+            if inc_adopted_gen > 0 and prev_gen <= inc_adopted_gen:
+                continue
+            if len(prev_lines) < 15:
+                continue
+            shared = len(cand_lines & prev_lines)
+            if shared < 12:
+                continue
+            containment = shared / len(prev_lines)
+            union = len(cand_lines | prev_lines)
+            jaccard = (shared / union) if union > 0 else 0.0
+            if containment >= 0.65 and (jaccard >= 0.40 or containment >= 0.75):
+                rank = (containment, jaccard, prev_gen)
+                if best_match is None or rank > best_match[0]:
+                    best_match = (rank, prev_dig)
+        return best_match[1] if best_match is not None else ""
+
+    def _resolve_origin(cand: Mapping[str, Any], round_inc: str, *, gen: int) -> tuple[str, set[str]]:
+        origin, origin_src = resolve_candidate_origin(cand, round_incumbent=round_inc)
+        child = str(cand.get("digest") or "")
+        cand_lines = _template_added_lines_pareto(cand.get("changes"))
+        if origin_src in ("parent", "incumbent") and origin in trunk_digests and child and child not in trunk_digests:
+            ext_p = ext_inferred.get(child, "")
+            if ext_p and ext_p != child and ext_p not in trunk_digests:
+                origin = ext_p
+            else:
+                inferred_p = _infer_manual_copy_parent(
+                    child=child,
+                    gen=gen,
+                    round_inc=round_inc,
+                    cand_lines=cand_lines,
+                )
+                if inferred_p:
+                    origin = inferred_p
+        return origin, cand_lines
 
     for other in (*prior, view):
         cur_inc = str(other.get("incumbent") or "")
         for round_ in _completed_rounds(other):
+            r_gen = int(round_.get("generation") or 0)
             round_inc = str(round_.get("incumbent") or "")
             adopted_name = round_.get("adopted")
             # Prefer authoritative final round decisions over intermediate relay stage records
+            round_new_unadopted: list[tuple[int, str, set[str]]] = []
             for cand in round_.get("candidates") or ():
-                origin = _resolve_origin(cand, round_inc)
+                origin, cand_lines = _resolve_origin(cand, round_inc, gen=r_gen)
                 child = str(cand.get("digest") or "")
                 if child and origin and child != origin:
                     parent_of.setdefault(child, origin)
@@ -2557,12 +2635,20 @@ def clade_progress(
                         or (adopted_name and cand.get("name") == adopted_name)
                     )
                     _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, c_adopted)
+                if (
+                    child
+                    and child not in trunk_digests
+                    and child not in seen_prior_digests
+                    and len(cand_lines) >= 15
+                ):
+                    round_new_unadopted.append((r_gen, child, cand_lines))
+                    seen_prior_digests.add(child)
             for stage in round_.get("relay_stages") or ():
                 rankings = {str(r.get("name") or ""): r for r in (stage.get("ranking") or ()) if isinstance(r, Mapping)}
                 for cand in stage.get("candidates") or ():
                     if cand.get("carried_leader"):
                         continue
-                    origin = _resolve_origin(cand, round_inc)
+                    origin, cand_lines = _resolve_origin(cand, round_inc, gen=r_gen)
                     child = str(cand.get("digest") or "")
                     if child and origin and child != origin:
                         parent_of.setdefault(child, origin)
@@ -2571,6 +2657,15 @@ def clade_progress(
                     if origin and delta is not None:
                         cand_parent = str(cand.get("parent") or round_inc)
                         _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, False)
+                    if (
+                        child
+                        and child not in trunk_digests
+                        and child not in seen_prior_digests
+                        and len(cand_lines) >= 15
+                    ):
+                        round_new_unadopted.append((r_gen, child, cand_lines))
+                        seen_prior_digests.add(child)
+            prior_unadopted_lines.extend(round_new_unadopted)
 
     buckets: dict[str, list[float]] = {}
     beats_buckets: dict[str, list[bool]] = {}
