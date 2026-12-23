@@ -15,11 +15,12 @@ import numpy as np
 
 from ecogym.data.frame import Frame
 from ecogym.data.spec import ColumnSpec
-from ecogym.episodes.judge import Limits
+from ecogym.episodes import sandbox as sbx
+from ecogym.episodes.judge import Limits, judge_program
 from ecogym.episodes.mcp import ToolError
 from ecogym.episodes.models import ArtifactStore, ModelToolsConfig, ModelToolsContext
 from ecogym.episodes.sandbox import Runtime
-from ecogym.episodes.workspace import SCORED_STAGE
+from ecogym.episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ecogym.evaluation.harness import Bench
 from ecogym.evolution import discovery, evolver
 from ecogym.evolution.evolver import (
@@ -38,6 +39,7 @@ from ecogym.evolution.evolver import (
     EvolverTools,
     _build_convex_blend_probe_template,
     _collect_reviewed_contrast_pairs,
+    _load_drafts_from_inputs,
     _project_hidden_runtime,
     _resolve_probe_gate_incumbent,
     _target_stem_hardcoding_problems_in_template,
@@ -487,6 +489,11 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             # CRITICAL: store() was ONLY called for the 1 surviving candidate (zero orphaned harnesses for b!)
             self.assertEqual(len(stored_names), 1)
             self.assertIn("g1", stored_names[0])
+            # Defect #4 regression: higher-scoring duplicate twin b (0.32) must NEVER enter drafts/ or overwrite a!
+            self.assertNotIn("quarantined_draft", by_name["b"])
+            self.assertTrue(all(d.get("candidate_name") != "b" for d in tools.drafts.values()))
+            if tools.best_draft() is not None:
+                self.assertEqual(tools.best_draft()["candidate_name"], "a")
 
     def test_04_reconcile_base_pure_on_failure_and_cache_cleanup_on_post_inspect_reject(self) -> None:
         bench = _make_action_bench(task_id="pure@1", dataset="g_p", with_probes=False)
@@ -825,6 +832,20 @@ class TestV26Pillar3DraftsRuntimeComplexityAndClamping(unittest.TestCase):
             )
             self.assertEqual(tools_other.drafts, {})
 
+            # Defect #3 regression: WS-2 structured evolver_note {"kind": "cold_start_draft", "cold_start_draft": rec}
+            ws2_note_view = {
+                "notes": [
+                    {
+                        "kind": "cold_start_draft",
+                        "text": "Quarantined near-miss draft summary",
+                        "cold_start_draft": draft,
+                    }
+                ]
+            }
+            loaded_from_ws2 = _load_drafts_from_inputs(view=ws2_note_view, run_id="evo:run_A")
+            self.assertIn(draft["label"], loaded_from_ws2)
+            self.assertEqual(_load_drafts_from_inputs(view=ws2_note_view, run_id="evo:run_B"), {})
+
             # Same-run next session loads the quarantined draft and supports reset_candidate(..., base="draft:<id>")
             tools2 = _make_tools(
                 root / "s2",
@@ -944,6 +965,18 @@ class TestV26Pillar3DraftsRuntimeComplexityAndClamping(unittest.TestCase):
             )
             blk3, _ = _template_monolith_check(t_hard)
             self.assertIsNotNone(blk3)
+
+            # Defect #5 regression: when ref_template_dir has the SAME 870-line predictor.py and only ecotk/ changed,
+            # calling _template_monolith_check(tpl_dir, ref_template_dir=ref_dir) WITHOUT ref_predictor_text
+            # returns (None, None) cleanly (100% parity between screen_templates and _inspect)!
+            t_hard_child = root / "t_hard_child"
+            (t_hard_child / "ecotk").mkdir(parents=True)
+            (t_hard_child / "ecotk" / "helper.py").write_text("def f(): return 2\n", encoding="utf-8")
+            (t_hard_child / "predictor.py").write_text(
+                (t_hard / "predictor.py").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(_template_monolith_check(t_hard_child, ref_template_dir=t_hard), (None, None))
 
             # 4) Total template LOC > 2200 across ecotk/*.py -> hard block!
             t_tot = root / "t_tot"
@@ -1282,54 +1315,154 @@ class TestV26Pillar4ModeBAlignment(unittest.TestCase):
             self.assertEqual(picked[0], "g5_parent")
 
     def test_14_convex_blend_probe_template_forecast_step_isolation_and_bounds_clip(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        bench = _make_action_bench(task_id="bl14@1", dataset="g_bl14", days=35, with_probes=False)
+        tmp_base = sbx.scratch_root() if sbx.available() else None
+        with tempfile.TemporaryDirectory(dir=tmp_base) as tmp:
             root = Path(tmp)
-            inc_tpl = root / "inc_tpl"
-            art_tpl = root / "art_tpl"
-            blend_tpl = root / "blend_tpl"
-            (inc_tpl / "ecotk").mkdir(parents=True)
-            (art_tpl / "ecotk").mkdir(parents=True)
-            # BOTH templates define ecotk/shared_mod.py with different constants!
-            (inc_tpl / "ecotk" / "shared_mod.py").write_text("VAL = 10.0\n", encoding="utf-8")
-            (art_tpl / "ecotk" / "shared_mod.py").write_text("VAL = 100.0\n", encoding="utf-8")
-            (inc_tpl / "predictor.py").write_text(
+
+            # (A) Both forecast_step(time, row, future): isolation, bounds clip, last_zero & _current_segment_id
+            inc_step = root / "inc_step"
+            art_step = root / "art_step"
+            bl_step = root / "bl_step"
+            (inc_step / "ecotk").mkdir(parents=True)
+            (art_step / "ecotk").mkdir(parents=True)
+            (inc_step / "ecotk" / "shared_mod.py").write_text("VAL = 10.0\n", encoding="utf-8")
+            (art_step / "ecotk" / "shared_mod.py").write_text("VAL = 100.0\n", encoding="utf-8")
+            step_pred_code = (
                 "from ecotk.shared_mod import VAL\n"
                 "class Predictor:\n"
-                "    def __init__(self, spec): self.spec = spec\n"
+                "    def __init__(self, spec): self.spec = spec; self.seen_seg = None\n"
                 "    def fit(self, history, future=None): return None\n"
-                "    def forecast_step(self, step_index, history, future=None):\n"
-                "        return {'y_main': [VAL for _ in self.spec['horizons']]}\n"
-                "    def forecast(self, history, future=None):\n"
-                "        return self.forecast_step(0, history, future=future)\n",
-                encoding="utf-8",
+                "    def forecast_step(self, time, row, future=None):\n"
+                "        self.seen_seg = getattr(self, '_current_segment_id', None)\n"
+                "        base = 0.0 if abs(float(row.get('y_main', 1.0))) <= 1e-12 and VAL < 50.0 else VAL\n"
+                "        return {'y_main': [base for _ in self.spec['horizons']]}\n"
             )
-            (art_tpl / "predictor.py").write_text(
-                "from ecotk.shared_mod import VAL\n"
-                "class Predictor:\n"
-                "    def __init__(self, spec): self.spec = spec\n"
-                "    def fit(self, history, future=None): return None\n"
-                "    def forecast_step(self, step_index, history, future=None):\n"
-                "        return {'y_main': [VAL for _ in self.spec['horizons']]}\n"
-                "    def forecast(self, history, future=None):\n"
-                "        return self.forecast_step(0, history, future=future)\n",
-                encoding="utf-8",
-            )
-            _build_convex_blend_probe_template(blend_tpl, inc_tpl, art_tpl, weight_artifact=0.5)
-            # Load generated blend predictor dynamically and test forecast_step + sys.modules isolation + bounds clip!
-            blend_pred_path = blend_tpl / "predictor.py"
+            (inc_step / "predictor.py").write_text(step_pred_code, encoding="utf-8")
+            (art_step / "predictor.py").write_text(step_pred_code, encoding="utf-8")
+            _build_convex_blend_probe_template(bl_step, inc_step, art_step, weight_artifact=0.5)
+
+            blend_pred_path = bl_step / "predictor.py"
             ns: dict = {"__file__": str(blend_pred_path)}
             exec(compile(blend_pred_path.read_text(encoding="utf-8"), str(blend_pred_path), "exec"), ns)
             spec = {"targets": ["y_main"], "horizons": [1, 6], "bounds": {"y_main": [0.0, 50.0]}}
             pred = ns["Predictor"](spec)
-            df = {"y_main": [1.0, 2.0]}
-            pred.fit(df)
+            pred._current_segment_id = 7
+            pred.fit(None)
             # 0.5 * 10.0 + 0.5 * 100.0 = 55.0 -> clipped to upper bound 50.0!
-            out = pred.forecast_step(0, df)
+            out = pred.forecast_step("2025-01-01T00:00Z", {"y_main": 12.0})
             self.assertEqual(out["y_main"], [50.0, 50.0])
+            self.assertEqual(pred._inc.seen_seg, 7)
+            self.assertEqual(pred._art.seen_seg, 7)
+            # last_zero guard on real row_dict: row['y_main'] == 0.0 and inc == 0.0 -> [0.0, 0.0] (not [50.0, 50.0]!)
+            out_zero = pred.forecast_step("2025-01-01T01:00Z", {"y_main": 0.0})
+            self.assertEqual(out_zero["y_main"], [0.0, 0.0])
             # Without bounds clip, unclipped blend verifies 55.0 (proving ecotk.shared_mod did NOT collide!)
             pred2 = ns["Predictor"]({"targets": ["y_main"], "horizons": [1]})
-            pred2.fit(df)
-            self.assertAlmostEqual(pred2.forecast_step(0, df)["y_main"][0], 55.0, places=5)
+            pred2.fit(None)
+            self.assertAlmostEqual(
+                pred2.forecast_step("2025-01-01T00:00Z", {"y_main": 12.0})["y_main"][0], 55.0, places=5
+            )
+
+            # (B) Both forecast()-only: generated Predictor MUST NOT define forecast_step!
+            inc_fc = root / "inc_fc"
+            art_fc = root / "art_fc"
+            bl_fc = root / "bl_fc"
+            inc_fc.mkdir()
+            art_fc.mkdir()
+            fc_code = (
+                "class Predictor:\n"
+                "    def __init__(self, spec): self.spec = spec\n"
+                "    def fit(self, history, future=None): return None\n"
+                "    def forecast(self, history, future=None):\n"
+                "        v = float(history['y_main'].dropna().iloc[-1])\n"
+                "        return {'y_main': [v for _ in self.spec['horizons']]}\n"
+            )
+            (inc_fc / "predictor.py").write_text(fc_code, encoding="utf-8")
+            (art_fc / "predictor.py").write_text(fc_code, encoding="utf-8")
+            _build_convex_blend_probe_template(bl_fc, inc_fc, art_fc, weight_artifact=0.4)
+            ns_fc: dict = {"__file__": str(bl_fc / "predictor.py")}
+            bl_fc_src = (bl_fc / "predictor.py").read_text(encoding="utf-8")
+            exec(compile(bl_fc_src, str(bl_fc / "predictor.py"), "exec"), ns_fc)
+            self.assertFalse(callable(getattr(ns_fc["Predictor"], "forecast_step", None)))
+
+            # (C) Live sandbox judge_program across all 3 modes: forecast-only, both-step, and mixed (step + forecast)!
+            if sbx.available():
+                rt = sbx.discover_runtime()
+                rep_fc, _ = judge_program(bench, bl_fc, LOCAL_STAGE, rt, limits=Limits())
+                self.assertEqual(rep_fc["status"], "ok", rep_fc)
+                self.assertAlmostEqual(rep_fc["coverage"], 1.0, places=4)
+
+                rep_st, _ = judge_program(bench, bl_step, LOCAL_STAGE, rt, limits=Limits())
+                self.assertEqual(rep_st["status"], "ok", rep_st)
+                self.assertAlmostEqual(rep_st["coverage"], 1.0, places=4)
+
+                bl_mixed = root / "bl_mixed"
+                _build_convex_blend_probe_template(bl_mixed, inc_step, art_fc, weight_artifact=0.3)
+                rep_mix, _ = judge_program(bench, bl_mixed, LOCAL_STAGE, rt, limits=Limits())
+                self.assertEqual(rep_mix["status"], "ok", rep_mix)
+                self.assertAlmostEqual(rep_mix["coverage"], 1.0, places=4)
+
+    def test_16_cached_blend_probes_symmetric_no_fabricated_delta_on_dead_predictors(self) -> None:
+        if not sbx.available():
+            self.skipTest("no sandbox backend available")
+        bench = _make_action_bench(task_id="sym@1", dataset="g_sym", days=60, with_probes=True)
+        rt = sbx.discover_runtime()
+        with tempfile.TemporaryDirectory(dir=sbx.scratch_root()) as tmp:
+            root = Path(tmp)
+            # Two dead constant predictors: inc = 0.0, art = 5.0 (zero action response -> true probe_pass_rate=0.0!)
+            inc = _make_harness(
+                root / "inc",
+                name="dead_inc",
+                predictor_code=(
+                    "class Predictor:\n"
+                    "    def __init__(self, spec): self.spec = spec\n"
+                    "    def fit(self, history, future=None): return None\n"
+                    "    def forecast(self, history, future=None):\n"
+                    "        return {'y_main': [0.0 for _ in self.spec['horizons']]}\n"
+                ),
+            )
+            art_dir = root / "art_tpl"
+            art_dir.mkdir()
+            (art_dir / "predictor.py").write_text(
+                "class Predictor:\n"
+                "    def __init__(self, spec): self.spec = spec\n"
+                "    def fit(self, history, future=None): return None\n"
+                "    def forecast(self, history, future=None):\n"
+                "        return {'y_main': [5.0 for _ in self.spec['horizons']]}\n",
+                encoding="utf-8",
+            )
+            tools = _make_tools(
+                root / "evo",
+                benches=[bench],
+                incumbent=inc,
+                suite_gates=SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02),
+                names=("a",),
+            )
+            tools.runtime = rt
+            # Force blend_w = 0.30 so cached-member probe path evaluates blend at w=0.30 (inc=0.0, art=5.0 -> 1.5!)
+            with patch.object(
+                tools,
+                "_compute_causal_blend",
+                return_value={
+                    "blend_w": 0.3,
+                    "blend_pre_gain": 0.05,
+                    "blend_uq_gain": 0.05,
+                    "blend_uq_score": 0.10,
+                    "blend_wf_gain": 0.05,
+                    "err_corr": 0.0,
+                },
+            ):
+                res = tools._evaluate_probe_template(
+                    art_dir,
+                    label="dead_art",
+                    scope="full",
+                    run_probes=True,
+                    evaluate_blend_gates=True,
+                )
+            # Symmetric transform MUST yield 0.0 delta -> blend_probe_pass_rate == 0.0 (NEVER fabricated 1.0!)
+            self.assertEqual(res.get("blend_probe_pass_rate"), 0.0, res)
+            self.assertFalse(res.get("blend_probe_safe"), res)
 
     def test_15_honest_device_status_tabfm_seg_isolation_and_neural_tabular_guidance(self) -> None:
         bench = _make_action_bench(task_id="hon@1", dataset="g_hon", days=35, with_probes=False)

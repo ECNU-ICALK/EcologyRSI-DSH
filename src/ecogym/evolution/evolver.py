@@ -1976,6 +1976,10 @@ def _template_monolith_check(
     pred_path = tpl_dir / "predictor.py"
     if not pred_path.is_file() or pred_path.is_symlink():
         return None, None
+    if ref_predictor_text is None and ref_template_dir is not None:
+        ref_pred_path = ref_template_dir / "predictor.py"
+        if ref_pred_path.is_file() and not ref_pred_path.is_symlink():
+            ref_predictor_text = _read_text(ref_pred_path, 400_000)
     pred_text = _read_text(pred_path, 400_000)
     pred_unchanged = ref_predictor_text is not None and pred_text == ref_predictor_text
     pred_line_count = len(pred_text.splitlines())
@@ -5009,6 +5013,10 @@ def _load_drafts_from_inputs(
                 continue
             if str(note.get("kind") or "").strip() != "cold_start_draft":
                 continue
+            nested = note.get("cold_start_draft")
+            if isinstance(nested, Mapping):
+                _add_raw(nested)
+                continue
             raw_txt = str(note.get("text") or note.get("note") or "").strip()
             if not raw_txt or not raw_txt.startswith("{"):
                 continue
@@ -5807,12 +5815,20 @@ def _build_convex_blend_probe_template(
         "        for k, v in saved.items():\n"
         "            sys.modules[k] = v\n\n"
         "_INC_CLS, _INC_ROOT, _INC_MODS = _load_predictor_cls('_inc_tpl', '_ecogym_blend_inc_predictor')\n"
-        "_ART_CLS, _ART_ROOT, _ART_MODS = _load_predictor_cls('_art_tpl', '_ecogym_blend_art_predictor')\n\n"
-        "class Predictor:\n"
+        "_ART_CLS, _ART_ROOT, _ART_MODS = _load_predictor_cls('_art_tpl', '_ecogym_blend_art_predictor')\n"
+        "_INC_HAS_STEP = callable(getattr(_INC_CLS, 'forecast_step', None))\n"
+        "_ART_HAS_STEP = callable(getattr(_ART_CLS, 'forecast_step', None))\n"
+        "_NEEDS_STEP_BUFFER = _INC_HAS_STEP != _ART_HAS_STEP\n\n"
+        "class _BasePredictor:\n"
         "    def __init__(self, spec):\n"
         "        self.spec = spec\n"
         "        self._inc = _call_in_namespace(_INC_ROOT, _INC_MODS, _INC_CLS, spec)\n"
         "        self._art = _call_in_namespace(_ART_ROOT, _ART_MODS, _ART_CLS, spec)\n"
+        "        self._hist_cols = None\n"
+        "        self._hist_tz = None\n"
+        "        self._hist_times = []\n"
+        "        self._hist_rows = []\n"
+        "        self._hist_segs = None\n"
         "        self._bounds = {}\n"
         "        raw_bounds = spec.get('bounds') or {}\n"
         "        if isinstance(raw_bounds, dict):\n"
@@ -5826,7 +5842,52 @@ def _build_convex_blend_probe_template(
         "                    lo = float(lo_r) if lo_r is not None and math.isfinite(float(lo_r)) else None\n"
         "                    hi = float(hi_r) if hi_r is not None and math.isfinite(float(hi_r)) else None\n"
         "                    self._bounds[str(k)] = (lo, hi)\n\n"
+        "    def _sync_seg(self, member):\n"
+        "        seg = getattr(self, '_current_segment_id', None)\n"
+        "        try:\n"
+        "            setattr(member, '_current_segment_id', seg)\n"
+        "        except Exception:\n"
+        "            pass\n\n"
+        "    def _init_step_buffer(self, history):\n"
+        "        if not _NEEDS_STEP_BUFFER or history is None or not hasattr(history, 'columns'):\n"
+        "            return\n"
+        "        self._hist_cols = list(history.columns)\n"
+        "        self._hist_tz = getattr(getattr(history, 'index', None), 'tz', None)\n"
+        "        self._hist_times = list(history.index)\n"
+        "        try:\n"
+        "            import numpy as _np\n"
+        "            self._hist_rows = history.to_numpy(dtype=_np.float64, copy=True).tolist()\n"
+        "        except Exception:\n"
+        "            self._hist_rows = [list(r) for r in history.values]\n"
+        "        attrs = getattr(history, 'attrs', None)\n"
+        "        raw_seg = attrs.get('segment_id') if (attrs is not None and hasattr(attrs, 'get')) else None\n"
+        "        self._hist_segs = [int(x) for x in raw_seg] if raw_seg is not None else None\n\n"
+        "    def _append_step_history(self, step_time, row):\n"
+        "        import numpy as _np\n"
+        "        import pandas as _pd\n"
+        "        ts = step_time\n"
+        "        if self._hist_tz is not None and isinstance(ts, _pd.Timestamp):\n"
+        "            ts = ts.tz_localize(self._hist_tz) if ts.tzinfo is None else ts.tz_convert(self._hist_tz)\n"
+        "        if self._hist_cols is None:\n"
+        "            self._hist_cols = list(row.keys()) if isinstance(row, dict) else []\n"
+        "            self._hist_times = []\n"
+        "            self._hist_rows = []\n"
+        "            self._hist_segs = None\n"
+        "        self._hist_times.append(ts)\n"
+        "        if isinstance(row, dict):\n"
+        "            self._hist_rows.append([float(row.get(c, float('nan'))) for c in self._hist_cols])\n"
+        "        else:\n"
+        "            self._hist_rows.append([float('nan') for _ in self._hist_cols])\n"
+        "        if self._hist_segs is not None:\n"
+        "            cur_seg = getattr(self, '_current_segment_id', None)\n"
+        "            self._hist_segs.append(int(cur_seg) if cur_seg is not None else -1)\n"
+        "        arr = _np.asarray(self._hist_rows, dtype=_np.float64)\n"
+        "        df = _pd.DataFrame(arr, index=_pd.Index(self._hist_times), columns=self._hist_cols)\n"
+        "        if self._hist_segs is not None:\n"
+        "            df.attrs['segment_id'] = _np.asarray(self._hist_segs, dtype=_np.int64)\n"
+        "        return df\n\n"
         "    def _call_fit(self, member, root_str, mods, history, future=None):\n"
+        "        self._sync_seg(member)\n"
         "        def _do():\n"
         "            try:\n"
         "                return member.fit(history, future=future)\n"
@@ -5834,29 +5895,27 @@ def _build_convex_blend_probe_template(
         "                return member.fit(history)\n"
         "        return _call_in_namespace(root_str, mods, _do)\n\n"
         "    def _call_forecast(self, member, root_str, mods, history, future=None):\n"
+        "        self._sync_seg(member)\n"
         "        def _do():\n"
         "            try:\n"
         "                return member.forecast(history, future=future)\n"
         "            except TypeError:\n"
         "                return member.forecast(history)\n"
         "        return _call_in_namespace(root_str, mods, _do)\n\n"
-        "    def _call_forecast_step(self, member, root_str, mods, step_row, history, future=None):\n"
+        "    def _call_member_step(self, member, has_step, root_str, mods, step_time, row, hist_df, future=None):\n"
+        "        self._sync_seg(member)\n"
         "        def _do():\n"
-        "            fstep = getattr(member, 'forecast_step', None)\n"
-        "            if callable(fstep):\n"
+        "            if has_step:\n"
         "                try:\n"
-        "                    return fstep(step_row, history, future=future)\n"
+        "                    return member.forecast_step(step_time, row, future=future)\n"
         "                except TypeError:\n"
-        "                    try:\n"
-        "                        return fstep(step_row, history)\n"
-        "                    except TypeError:\n"
-        "                        pass\n"
+        "                    return member.forecast_step(step_time, row)\n"
         "            try:\n"
-        "                return member.forecast(history, future=future)\n"
+        "                return member.forecast(hist_df, future=future)\n"
         "            except TypeError:\n"
-        "                return member.forecast(history)\n"
+        "                return member.forecast(hist_df)\n"
         "        return _call_in_namespace(root_str, mods, _do)\n\n"
-        "    def _blend_outputs(self, inc_out, art_out, history=None):\n"
+        "    def _blend_outputs(self, inc_out, art_out, history=None, row=None):\n"
         "        targets = list(self.spec.get('targets') or [])\n"
         "        n_h = len(self.spec.get('horizons') or [])\n"
         "        out = {}\n"
@@ -5865,13 +5924,21 @@ def _build_convex_blend_probe_template(
         "            art_seq = list((art_out or {}).get(t) or [])\n"
         "            lo, hi = self._bounds.get(t, (None, None))\n"
         "            last_zero = False\n"
-        "            if lo is not None and lo >= -1e-12 and history is not None:\n"
-        "                try:\n"
-        "                    if hasattr(history, 'columns') and t in history.columns and len(history) > 0:\n"
-        "                        lv = float(history[t].iloc[-1])\n"
-        "                        last_zero = math.isfinite(lv) and abs(lv) <= 1e-12\n"
-        "                except Exception:\n"
-        "                    last_zero = False\n"
+        "            if lo is not None and lo >= -1e-12:\n"
+        "                lv = None\n"
+        "                if isinstance(row, dict) and t in row:\n"
+        "                    try:\n"
+        "                        lv = float(row[t])\n"
+        "                    except Exception:\n"
+        "                        lv = None\n"
+        "                elif history is not None:\n"
+        "                    try:\n"
+        "                        if hasattr(history, 'columns') and t in history.columns and len(history) > 0:\n"
+        "                            lv = float(history[t].iloc[-1])\n"
+        "                    except Exception:\n"
+        "                        lv = None\n"
+        "                if lv is not None and math.isfinite(lv) and abs(lv) <= 1e-12:\n"
+        "                    last_zero = True\n"
         "            vals = []\n"
         "            for hi_i in range(n_h):\n"
         "                iv = float(inc_seq[hi_i]) if hi_i < len(inc_seq) else float('nan')\n"
@@ -5895,20 +5962,27 @@ def _build_convex_blend_probe_template(
         "            out[t] = vals\n"
         "        return out\n\n"
         "    def fit(self, history, future=None):\n"
+        "        self._init_step_buffer(history)\n"
         "        self._call_fit(self._inc, _INC_ROOT, _INC_MODS, history, future=future)\n"
         "        self._call_fit(self._art, _ART_ROOT, _ART_MODS, history, future=future)\n\n"
         "    def forecast(self, history, future=None):\n"
         "        inc_out = self._call_forecast(self._inc, _INC_ROOT, _INC_MODS, history, future=future)\n"
         "        art_out = self._call_forecast(self._art, _ART_ROOT, _ART_MODS, history, future=future)\n"
         "        return self._blend_outputs(inc_out, art_out, history=history)\n\n"
-        "    def forecast_step(self, step_row, history, future=None):\n"
-        "        inc_out = self._call_forecast_step(\n"
-        "            self._inc, _INC_ROOT, _INC_MODS, step_row, history, future=future\n"
-        "        )\n"
-        "        art_out = self._call_forecast_step(\n"
-        "            self._art, _ART_ROOT, _ART_MODS, step_row, history, future=future\n"
-        "        )\n"
-        "        return self._blend_outputs(inc_out, art_out, history=history)\n"
+        "if _INC_HAS_STEP or _ART_HAS_STEP:\n"
+        "    class Predictor(_BasePredictor):\n"
+        "        def forecast_step(self, time, row, future=None):\n"
+        "            hist_df = self._append_step_history(time, row) if _NEEDS_STEP_BUFFER else None\n"
+        "            inc_out = self._call_member_step(\n"
+        "                self._inc, _INC_HAS_STEP, _INC_ROOT, _INC_MODS, time, row, hist_df, future=future\n"
+        "            )\n"
+        "            art_out = self._call_member_step(\n"
+        "                self._art, _ART_HAS_STEP, _ART_ROOT, _ART_MODS, time, row, hist_df, future=future\n"
+        "            )\n"
+        "            return self._blend_outputs(inc_out, art_out, history=hist_df, row=row)\n"
+        "else:\n"
+        "    class Predictor(_BasePredictor):\n"
+        "        pass\n"
     )
     (blend_dir / "predictor.py").write_text(code, encoding="utf-8")
 
@@ -7608,6 +7682,8 @@ class EvolverTools:
         """
 
         if result.get("ok") or staging is None:
+            return None
+        if str(result.get("status") or "").strip().lower() in ("duplicate", "unchanged"):
             return None
         src_tpl = staging / "template"
         if src_tpl.is_symlink() or not (src_tpl / "predictor.py").is_file():
@@ -15722,38 +15798,86 @@ class EvolverTools:
                                     and (blend_ref_tpl_dir / "predictor.py").is_file()
                                 )
 
+                                def _blend_array_symmetric(
+                                    inc_f: np.ndarray,
+                                    art_f: np.ndarray,
+                                    weight_val: float,
+                                    *,
+                                    last_zero: np.ndarray | None,
+                                    lo_t: float | None,
+                                    hi_t: float | None,
+                                ) -> np.ndarray:
+                                    fin_i = np.isfinite(inc_f)
+                                    fin_a = np.isfinite(art_f)
+                                    out = np.where(
+                                        fin_i & fin_a,
+                                        (1.0 - weight_val) * inc_f + weight_val * art_f,
+                                        np.where(fin_i, inc_f, np.where(fin_a, art_f, np.nan)),
+                                    )
+                                    if last_zero is not None and lo_t is not None and lo_t >= -1e-12:
+                                        zero_m = last_zero & fin_i & (np.abs(inc_f) <= 1e-12)
+                                        out = np.where(zero_m, 0.0, out)
+                                    if lo_t is not None:
+                                        out = np.where(np.isfinite(out), np.maximum(out, lo_t), out)
+                                    if hi_t is not None:
+                                        out = np.where(np.isfinite(out), np.minimum(out, hi_t), out)
+                                    return out
+
                                 def _blend_3d_predictions(
                                     inc_arr: np.ndarray,
                                     art_arr: np.ndarray,
                                     weight_val: float,
                                     bounds_map: Mapping[str, tuple[float | None, float | None]],
                                     targets_seq: Sequence[str],
+                                    last_zero_by_target: Mapping[str, np.ndarray],
                                 ) -> np.ndarray:
                                     inc_f = np.asarray(inc_arr, dtype=np.float64)
                                     art_f = np.asarray(art_arr, dtype=np.float64)
-                                    fin_i = np.isfinite(inc_f)
-                                    fin_a = np.isfinite(art_f)
-                                    out_arr = np.where(
-                                        fin_i & fin_a,
-                                        (1.0 - weight_val) * inc_f + weight_val * art_f,
-                                        np.where(fin_i, inc_f, np.where(fin_a, art_f, 0.0)),
-                                    )
+                                    out_arr = np.empty_like(inc_f, dtype=np.float64)
                                     for ti, t_name in enumerate(targets_seq):
                                         if ti >= out_arr.shape[0]:
                                             break
                                         lo_t, hi_t = bounds_map.get(t_name, (None, None))
-                                        if lo_t is not None and lo_t >= -1e-12:
-                                            zero_m = fin_i[ti] & (np.abs(inc_f[ti]) <= 1e-12)
-                                            out_arr[ti] = np.where(zero_m, 0.0, out_arr[ti])
-                                        if lo_t is not None:
-                                            out_arr[ti] = np.where(
-                                                np.isfinite(out_arr[ti]), np.maximum(out_arr[ti], lo_t), out_arr[ti]
-                                            )
-                                        if hi_t is not None:
-                                            out_arr[ti] = np.where(
-                                                np.isfinite(out_arr[ti]), np.minimum(out_arr[ti], hi_t), out_arr[ti]
-                                            )
+                                        lz_1d = last_zero_by_target.get(t_name)
+                                        lz_2d = lz_1d[None, :] if lz_1d is not None else None
+                                        out_arr[ti] = _blend_array_symmetric(
+                                            inc_f[ti],
+                                            art_f[ti],
+                                            weight_val,
+                                            last_zero=lz_2d,
+                                            lo_t=lo_t,
+                                            hi_t=hi_t,
+                                        )
                                     return out_arr
+
+                                def _blend_eval_symmetric(
+                                    inc_ev: Evaluation,
+                                    art_ev: Evaluation,
+                                    weight_val: float,
+                                    bounds_map: Mapping[str, tuple[float | None, float | None]],
+                                    stage_last_zero: Mapping[str, np.ndarray],
+                                ) -> Evaluation:
+                                    base_bl = convex_blend_evaluation(inc_ev, art_ev, weight_val)
+                                    inc_p = np.asarray(inc_ev.predicted, dtype=np.float64)
+                                    art_p = np.asarray(art_ev.predicted, dtype=np.float64)
+                                    out_p = np.empty_like(inc_p, dtype=np.float64)
+                                    for ci, cell in enumerate(base_bl.stage.cells):
+                                        t_name = str(cell.target)
+                                        lo_t, hi_t = bounds_map.get(t_name, (None, None))
+                                        out_p[ci] = _blend_array_symmetric(
+                                            inc_p[ci],
+                                            art_p[ci],
+                                            weight_val,
+                                            last_zero=stage_last_zero.get(t_name),
+                                            lo_t=lo_t,
+                                            hi_t=hi_t,
+                                        )
+                                    return Evaluation(
+                                        base_bl.genome,
+                                        base_bl.stage,
+                                        out_p,
+                                        np.zeros(len(base_bl.stage.cells), dtype=np.int64),
+                                    )
 
                                 def _ensure_member_probe_cache(b_item: Bench) -> Any:
                                     tid_c = b_item.task.id
@@ -15813,13 +15937,51 @@ class EvolverTools:
                                             )
                                             for t in (getattr(b_item.task, "targets", ()) or ())
                                         }
+                                        col_to_i = {str(c): ci for ci, c in enumerate(base_stream_c.columns)}
+                                        inc_ev_obj = blend_ref_uq_evals[tid_c]
+                                        st_time = np.asarray(inc_ev_obj.stage.time)
+                                        bs_time = np.asarray(base_stream_c.time)
+                                        st_pos = np.searchsorted(bs_time, st_time)
+                                        valid_pos = (st_pos < bs_time.size) & (
+                                            bs_time[np.minimum(st_pos, max(0, bs_time.size - 1))] == st_time
+                                        )
+                                        safe_pos = np.where(valid_pos, st_pos, 0)
+                                        stage_lz: dict[str, np.ndarray] = {}
+                                        for t_name in b_item.task.target_names:
+                                            ci_t = col_to_i.get(str(t_name))
+                                            if ci_t is None or bs_time.size == 0:
+                                                continue
+                                            t_vals = np.asarray(base_stream_c.values[:, ci_t], dtype=np.float64)
+                                            stage_lz[str(t_name)] = (
+                                                valid_pos
+                                                & np.isfinite(t_vals[safe_pos])
+                                                & (np.abs(t_vals[safe_pos]) <= 1e-12)
+                                            )
+                                        sc_lzs: list[dict[str, np.ndarray]] = []
+                                        for sc_item in scenarios_c:
+                                            sc_vals = (
+                                                sc_item.stage_values
+                                                if sc_item.stage_values is not None
+                                                else base_stream_c.values
+                                            )
+                                            ask_idx = np.asarray(sc_item.ask, dtype=np.int64)
+                                            lz_map: dict[str, np.ndarray] = {}
+                                            for t_name in b_item.task.target_names:
+                                                ci_t = col_to_i.get(str(t_name))
+                                                if ci_t is None or sc_vals.shape[0] == 0:
+                                                    continue
+                                                v_ask = np.asarray(sc_vals[ask_idx, ci_t], dtype=np.float64)
+                                                lz_map[str(t_name)] = np.isfinite(v_ask) & (np.abs(v_ask) <= 1e-12)
+                                            sc_lzs.append(lz_map)
                                         entry_c = (
                                             list(inc_runs_c),
                                             list(art_runs_c),
-                                            blend_ref_uq_evals[tid_c],
+                                            inc_ev_obj,
                                             cand_uq_evals_b[tid_c],
                                             b_bounds,
                                             tuple(str(t) for t in b_item.task.target_names),
+                                            stage_lz,
+                                            sc_lzs,
                                         )
                                         cached_member_runs[tid_c] = entry_c
                                         return entry_c
@@ -15858,9 +16020,20 @@ class EvolverTools:
                                             if c_entry is None:
                                                 all_cached_ok = False
                                                 break
-                                            inc_rs, art_rs, inc_ev_c, art_ev_c, b_bounds, b_targets = c_entry
+                                            (
+                                                inc_rs,
+                                                art_rs,
+                                                inc_ev_c,
+                                                art_ev_c,
+                                                b_bounds,
+                                                b_targets,
+                                                stage_lz,
+                                                sc_lzs,
+                                            ) = c_entry
                                             try:
-                                                bl_ev = convex_blend_evaluation(inc_ev_c, art_ev_c, weight_val)
+                                                bl_ev = _blend_eval_symmetric(
+                                                    inc_ev_c, art_ev_c, weight_val, b_bounds, stage_lz
+                                                )
                                                 bl_runs = [
                                                     SimpleNamespace(
                                                         status=(r_i.status if r_i.status != "ok" else r_a.status),
@@ -15870,9 +16043,10 @@ class EvolverTools:
                                                             weight_val,
                                                             b_bounds,
                                                             b_targets,
+                                                            sc_lz_i,
                                                         ),
                                                     )
-                                                    for r_i, r_a in zip(inc_rs, art_rs, strict=True)
+                                                    for r_i, r_a, sc_lz_i in zip(inc_rs, art_rs, sc_lzs, strict=True)
                                                 ]
                                                 psum_c = run_program_counterfactual_probes(
                                                     b,
