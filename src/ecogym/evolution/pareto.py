@@ -27,9 +27,27 @@ from ..data.spec import parse_step_seconds
 from ..episodes.judge import score_usable
 from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
-from .fold import SCORED_STATUSES, round_episodes
+from .ancestry import resolve_candidate_origin
+from .fold import (
+    EVAL_SCALE_EPISODE,
+    EVAL_SCALE_TEMPLATE,
+    SCORED_STATUSES,
+    finished_rounds,
+    round_episodes,
+    round_eval_scale,
+)
 
 HorizonKey = int | str
+
+
+def _completed_rounds(view: Mapping[str, Any], *, include_gen0: bool = True) -> list[dict[str, Any]]:
+    """Canonical finished rounds via ``fold.finished_rounds`` (tolerating legacy fixtures omitting ``finished``)."""
+
+    raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    if not raw:
+        return []
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=include_gen0)
 
 
 def _parse_horizon_key(raw: Any) -> HorizonKey | None:
@@ -91,6 +109,8 @@ BEHAVIOR_DIST_MIN = 0.015
 CLADE_STAGNANT_CHILDREN = 2
 CLADE_EVICT_CHILDREN = 3
 CLADE_STAGNANT_MIN_GAIN = 0.001
+BEHAVIORAL_BASIN_MAX_TASK_DIFF = 0.0015
+BEHAVIORAL_BASIN_REGRESS_FLOOR = -0.005
 MAX_VERSION_TASK_ROWS = 12
 TEMPLATE_TASK_CRASH_THRESHOLD = -0.03  # severe per-task template-direct drop vs incumbent or prior best
 
@@ -1662,9 +1682,7 @@ def extract_template_direct_scores(
                 if sc is not None:
                     found.setdefault(h_dig, {})[str(tid)] = sc
 
-    for round_ in view.get("rounds") or ():
-        if not isinstance(round_, Mapping) or round_.get("finished") is False:
-            continue
+    for round_ in _completed_rounds(view):
         _collect_attr(round_.get("template_attribution"))
         for st in round_.get("relay_stages") or ():
             if not isinstance(st, Mapping):
@@ -1755,10 +1773,7 @@ def detect_template_task_crashes(
                 running_best[str(tid)] = fv
 
     crashes: dict[str, dict[str, float]] = {}
-    ordered_rounds = sorted(
-        (r for r in (view.get("rounds") or ()) if isinstance(r, Mapping) and r.get("finished") is not False),
-        key=lambda r: int(r.get("generation") or 0),
-    )
+    ordered_rounds = _completed_rounds(view)
     for round_ in ordered_rounds:
         gen = int(round_.get("generation") or 0)
         r_inc = str(round_.get("incumbent") or seed_digest or "")
@@ -1929,21 +1944,27 @@ def extract_absolute_scores(
     *,
     task_groups: Mapping[str, str] | None = None,
     task_steps: Mapping[str, str] | None = None,
+    scale: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Extract comparable per-version absolute task, horizon, and group scores from a folded run view.
+    """Extract scale-pure per-version absolute task, horizon, and group scores from a folded run view.
 
-    Reads ``decision["tasks"]`` (``candidate``/``incumbent`` scores), usable deduplicated episodes
-    (including ``fast_track`` entries with their ``horizons`` / ``cells``), and ``template_attribution`` arms,
-    avoiding double-counting between episodes and suite decisions or between ``horizons`` and ``cells``,
-    and reconstructing missing horizon absolutes from parent absolutes + horizon deltas to fixed point.
-    Preserves unit-prefixed horizon keys (e.g. ``"1h:24"``, ``"1d:7"``) whenever tasks span multiple
-    distinct step units so horizons of different physical units are never conflated.
+    Strictly partitions ``template_direct`` (fast-track / fixed-template replay) and ``agent_episode``
+    (full inner-loop agent episodes) scores, horizons, and fixed-point delta reconstructions into
+    ``by_scale`` so cross-scale arithmetic never dilutes or fabricates gains. Top-level ``score``,
+    ``tasks``, ``horizons``, and ``groups`` are populated strictly from ``scale`` (defaulting to the
+    incumbent's latest completed round scale when ``scale=None``).
     """
 
-    task_vals: dict[str, dict[str, list[float]]] = {}
-    horizon_task_vals: dict[str, dict[str, dict[HorizonKey, list[float]]]] = {}
-    tpl_fallback_horizons: dict[str, dict[str, dict[HorizonKey, list[float]]]] = {}
+    scales = (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+    task_vals_by_scale: dict[str, dict[str, dict[str, list[float]]]] = {sc: {} for sc in scales}
+    horizon_task_vals_by_scale: dict[str, dict[str, dict[str, dict[HorizonKey, list[float]]]]] = {
+        sc: {} for sc in scales
+    }
+    horizon_deltas_by_scale: dict[str, list[tuple[str, str, dict[HorizonKey, float]]]] = {
+        sc: [] for sc in scales
+    }
 
+    completed = _completed_rounds(view)
     step_by_task: dict[str, str] = {}
     suite_meta = view.get("suite")
     if isinstance(suite_meta, Mapping) and isinstance(suite_meta.get("task_steps"), Mapping):
@@ -1958,9 +1979,7 @@ def extract_absolute_scores(
                 step_by_task[str(tid)] = st
 
     has_prefixed_keys = False
-    for round_ in view.get("rounds") or ():
-        if round_.get("finished") is False:
-            continue
+    for round_ in completed:
         for cand in round_.get("candidates") or ():
             dec = cand.get("decision") or {}
             if isinstance(dec, Mapping):
@@ -1998,10 +2017,10 @@ def extract_absolute_scores(
     distinct_steps = {st for st in step_by_task.values() if st}
     multi_unit = len(distinct_steps) > 1 or has_prefixed_keys
 
-    def _add_task(h_dig: str, tid: str, val: Any) -> None:
+    def _add_task(sc_name: str, h_dig: str, tid: str, val: Any) -> None:
         fv = finite_float(val)
         if h_dig and tid and fv is not None:
-            task_vals.setdefault(h_dig, {}).setdefault(tid, []).append(fv)
+            task_vals_by_scale[sc_name].setdefault(h_dig, {}).setdefault(tid, []).append(fv)
 
     def _resolve_h_key(h_key: Any, *, task_id: str = "", step_hint: str = "") -> HorizonKey | None:
         pk = _parse_horizon_key(h_key)
@@ -2036,21 +2055,18 @@ def extract_absolute_scores(
             return True
         return False
 
-    # Track parent->child horizon deltas for fallback reconstruction
-    horizon_deltas: list[tuple[str, str, dict[HorizonKey, float]]] = []
     # Cross-round deduplication by episode ID so replayed/reused episodes never inflate counts or skew means
     seen_ep_ids: set[str] = set()
 
-    for round_ in view.get("rounds") or ():
-        if round_.get("finished") is False:
-            continue
+    for round_ in completed:
         inc_dig = str(round_.get("incumbent") or "")
         round_reused_inc = bool(round_.get("incumbent_reused"))
+        r_scale = round_eval_scale(round_)
         all_round_eps = round_episodes(round_)
 
-        # Classify (harness, task) pairs whose episodes in this round are strictly reused/already-seen duplicates
-        reused_ep_pairs: set[tuple[str, str]] = set()
-        fresh_ep_pairs: set[tuple[str, str]] = set()
+        # Classify (scale, harness, task) pairs whose episodes in this round are strictly reused duplicates
+        reused_ep_pairs: set[tuple[str, str, str]] = set()
+        fresh_ep_pairs: set[tuple[str, str, str]] = set()
         for ep in all_round_eps:
             if ep.get("status") not in SCORED_STATUSES:
                 continue
@@ -2060,22 +2076,27 @@ def extract_absolute_scores(
             tid = str(ep.get("task") or "")
             if not h_dig or not tid:
                 continue
+            ep_sc = EVAL_SCALE_TEMPLATE if bool(ep.get("fast_track")) else EVAL_SCALE_EPISODE
             ep_id = str(ep.get("episode") or "").strip()
             if ep.get("reused") or (ep_id and ep_id in seen_ep_ids):
-                reused_ep_pairs.add((h_dig, tid))
+                reused_ep_pairs.add((ep_sc, h_dig, tid))
             else:
-                fresh_ep_pairs.add((h_dig, tid))
+                fresh_ep_pairs.add((ep_sc, h_dig, tid))
         only_reused_pairs = reused_ep_pairs - fresh_ep_pairs
 
-        # 1) Authoritative paired task means from suite decisions (deduplicated per (harness, task) within round,
-        #    and skipping reused-incumbent/duplicate-episode observations already captured in an earlier round)
-        round_dec_tasks: dict[tuple[str, str], list[float]] = {}
-        round_inc_pooled: set[tuple[str, str]] = set()
+        # 1) Authoritative paired task means from suite decisions (strictly partitioned by eval_scale)
+        round_dec_tasks: dict[tuple[str, str, str], list[float]] = {}
+        round_inc_pooled: set[tuple[str, str, str]] = set()
         for cand in round_.get("candidates") or ():
             c_dig = str(cand.get("digest") or "")
             dec = cand.get("decision") or {}
             if not isinstance(dec, Mapping):
                 continue
+            c_scale = (
+                EVAL_SCALE_TEMPLATE
+                if (r_scale == EVAL_SCALE_TEMPLATE or bool(cand.get("fast_track")))
+                else EVAL_SCALE_EPISODE
+            )
             c_parent = str(cand.get("parent") or inc_dig)
             raw_pool_n = dec.get("incumbent_pool_count")
             raw_round_n = dec.get("incumbent_round_count")
@@ -2094,19 +2115,24 @@ def extract_absolute_scores(
                     "candidate" in item
                     and c_dig
                     and (cv := finite_float(item.get("candidate"))) is not None
-                    and not ((c_dig, tid) in only_reused_pairs and tid in task_vals.get(c_dig, {}))
+                    and not (
+                        (c_scale, c_dig, tid) in only_reused_pairs
+                        and tid in task_vals_by_scale[c_scale].get(c_dig, {})
+                    )
                 ):
-                    round_dec_tasks.setdefault((c_dig, tid), []).append(cv)
+                    round_dec_tasks.setdefault((c_scale, c_dig, tid), []).append(cv)
                 if "incumbent" in item and c_parent and (iv := finite_float(item.get("incumbent"))) is not None:
-                    inc_already_seen = tid in task_vals.get(c_parent, {})
-                    inc_is_reused = (c_parent, tid) in only_reused_pairs or (
-                        round_reused_inc and c_parent == inc_dig and (c_parent, tid) not in fresh_ep_pairs
+                    inc_already_seen = tid in task_vals_by_scale[c_scale].get(c_parent, {})
+                    inc_is_reused = (c_scale, c_parent, tid) in only_reused_pairs or (
+                        round_reused_inc
+                        and c_parent == inc_dig
+                        and (c_scale, c_parent, tid) not in fresh_ep_pairs
                     )
                     if is_cumulative_pool:
-                        round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
-                        round_inc_pooled.add((c_parent, tid))
+                        round_dec_tasks.setdefault((c_scale, c_parent, tid), []).append(iv)
+                        round_inc_pooled.add((c_scale, c_parent, tid))
                     elif not (inc_already_seen and inc_is_reused):
-                        round_dec_tasks.setdefault((c_parent, tid), []).append(iv)
+                        round_dec_tasks.setdefault((c_scale, c_parent, tid), []).append(iv)
             h_map = dec.get("horizons") or {}
             if c_dig and c_parent and isinstance(h_map, Mapping):
                 parsed = {
@@ -2115,17 +2141,17 @@ def extract_absolute_scores(
                     if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
                 }
                 if parsed:
-                    horizon_deltas.append((c_parent, c_dig, parsed))
-        for (h_dig, tid), vals in round_dec_tasks.items():
+                    horizon_deltas_by_scale[c_scale].append((c_parent, c_dig, parsed))
+        for (sc_name, h_dig, tid), vals in round_dec_tasks.items():
             round_mean = float(sum(vals) / len(vals))
-            if (h_dig, tid) in round_inc_pooled:
-                task_vals.setdefault(h_dig, {})[tid] = [round_mean]
+            if (sc_name, h_dig, tid) in round_inc_pooled:
+                task_vals_by_scale[sc_name].setdefault(h_dig, {})[tid] = [round_mean]
             else:
-                _add_task(h_dig, tid, round_mean)
+                _add_task(sc_name, h_dig, tid, round_mean)
 
-        # 2) Deduplicated usable episodes (including fast_track!), filling tasks not already covered by decisions
-        round_ep_tasks: dict[tuple[str, str], list[float]] = {}
-        round_ep_horizon_pairs: set[tuple[str, str]] = set()
+        # 2) Deduplicated usable episodes, routed strictly to their own eval_scale bucket
+        round_ep_tasks: dict[tuple[str, str, str], list[float]] = {}
+        round_ep_horizon_pairs: set[tuple[str, str, str]] = set()
         for ep in all_round_eps:
             if ep.get("reused"):
                 continue
@@ -2138,16 +2164,18 @@ def extract_absolute_scores(
                 if ep_id in seen_ep_ids:
                     continue
                 seen_ep_ids.add(ep_id)
+            ep_sc = EVAL_SCALE_TEMPLATE if bool(ep.get("fast_track")) else EVAL_SCALE_EPISODE
             h_dig = str(ep.get("harness") or "")
             tid = str(ep.get("task") or "")
             if h_dig and tid and (sv := finite_float(ep.get("score"))) is not None:
-                round_ep_tasks.setdefault((h_dig, tid), []).append(sv)
+                round_ep_tasks.setdefault((ep_sc, h_dig, tid), []).append(sv)
             ep_step = str(ep.get("step") or "").strip()
             ep_h_map = ep.get("horizons") or {}
             ep_added_h = False
+            h_dest = horizon_task_vals_by_scale[ep_sc]
             if isinstance(ep_h_map, Mapping) and ep_h_map:
                 for h_key, hv in ep_h_map.items():
-                    if _add_horizon(horizon_task_vals, h_dig, h_key, hv, task_id=tid, step_hint=ep_step):
+                    if _add_horizon(h_dest, h_dig, h_key, hv, task_id=tid, step_hint=ep_step):
                         ep_added_h = True
             else:
                 per_ep_h: dict[HorizonKey, list[float]] = {}
@@ -2161,41 +2189,45 @@ def extract_absolute_scores(
                                 per_ep_h.setdefault(hk, []).append(cv)
                 for hk, h_list in per_ep_h.items():
                     if _add_horizon(
-                        horizon_task_vals, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
+                        h_dest, h_dig, hk, float(sum(h_list) / len(h_list)), task_id=tid, step_hint=ep_step
                     ):
                         ep_added_h = True
             if ep_added_h and h_dig and tid:
-                round_ep_horizon_pairs.add((h_dig, tid))
-        for (h_dig, tid), vals in round_ep_tasks.items():
-            if (h_dig, tid) not in round_dec_tasks:
-                _add_task(h_dig, tid, float(sum(vals) / len(vals)))
+                round_ep_horizon_pairs.add((ep_sc, h_dig, tid))
+        for (sc_name, h_dig, tid), vals in round_ep_tasks.items():
+            if (sc_name, h_dig, tid) not in round_dec_tasks:
+                _add_task(sc_name, h_dig, tid, float(sum(vals) / len(vals)))
 
-        # 3) Template attribution arms (provides episode_horizons on non-fast-track rounds)
+        # 3) Template attribution arms: episode_mean/episode_horizons -> agent_episode; template -> template_direct
         attr = round_.get("template_attribution") or {}
         for arm in (attr.get("arms") or {}).values():
             if not isinstance(arm, Mapping):
                 continue
             a_dig = str(arm.get("harness") or "")
+            if not a_dig:
+                continue
             for tid, row in (arm.get("tasks") or {}).items():
                 if not isinstance(row, Mapping):
                     continue
                 tid_s = str(tid)
                 row_step = str(row.get("step") or "").strip()
-                arm_reused = (a_dig, tid_s) in only_reused_pairs or (
-                    round_reused_inc and a_dig == inc_dig and (a_dig, tid_s) not in fresh_ep_pairs
+                arm_reused = (EVAL_SCALE_EPISODE, a_dig, tid_s) in only_reused_pairs or (
+                    round_reused_inc
+                    and a_dig == inc_dig
+                    and (EVAL_SCALE_EPISODE, a_dig, tid_s) not in fresh_ep_pairs
                 )
-                arm_pooled = (a_dig, tid_s) in round_inc_pooled
-                if a_dig and tid_s not in task_vals.get(a_dig, {}):
-                    _add_task(a_dig, tid_s, row.get("episode_mean"))
-                if not arm_pooled and arm_reused and horizon_task_vals.get(a_dig, {}).get(tid_s):
-                    continue
-                if not arm_pooled and (a_dig, tid_s) in round_ep_horizon_pairs:
-                    continue
-                ep_h = row.get("episode_horizons") or {}
-                if ep_h:
+                arm_pooled = (EVAL_SCALE_EPISODE, a_dig, tid_s) in round_inc_pooled
+                if tid_s not in task_vals_by_scale[EVAL_SCALE_EPISODE].get(a_dig, {}):
+                    _add_task(EVAL_SCALE_EPISODE, a_dig, tid_s, row.get("episode_mean"))
+                if not (
+                    not arm_pooled
+                    and arm_reused
+                    and horizon_task_vals_by_scale[EVAL_SCALE_EPISODE].get(a_dig, {}).get(tid_s)
+                ) and not (not arm_pooled and (EVAL_SCALE_EPISODE, a_dig, tid_s) in round_ep_horizon_pairs):
+                    ep_h = row.get("episode_horizons") or {}
                     for h_k, hv in ep_h.items():
                         _add_horizon(
-                            horizon_task_vals,
+                            horizon_task_vals_by_scale[EVAL_SCALE_EPISODE],
                             a_dig,
                             h_k,
                             hv,
@@ -2203,12 +2235,27 @@ def extract_absolute_scores(
                             step_hint=row_step,
                             replace=arm_pooled,
                         )
-                else:
-                    tpl_h = (row.get("template") or {}).get("horizons") or {}
-                    for h_k, hv in tpl_h.items():
-                        _add_horizon(
-                            tpl_fallback_horizons, a_dig, h_k, hv, task_id=tid_s, step_hint=row_step
-                        )
+                tpl_obj = row.get("template") if isinstance(row.get("template"), Mapping) else {}
+                tpl_existing = task_vals_by_scale[EVAL_SCALE_TEMPLATE].get(a_dig, {})
+                if tpl_obj.get("status") == "ok" and tid_s not in tpl_existing:
+                    _add_task(EVAL_SCALE_TEMPLATE, a_dig, tid_s, tpl_obj.get("score"))
+                tpl_h = tpl_obj.get("horizons") or {}
+                for h_k, hv in tpl_h.items():
+                    _add_horizon(
+                        horizon_task_vals_by_scale[EVAL_SCALE_TEMPLATE],
+                        a_dig,
+                        h_k,
+                        hv,
+                        task_id=tid_s,
+                        step_hint=row_step,
+                    )
+
+    tpl_scores_by_digest = extract_template_direct_scores(view)
+    tpl_crashes_by_digest = detect_template_task_crashes(view, tpl_scores=tpl_scores_by_digest)
+    for h_dig, tmap in tpl_scores_by_digest.items():
+        for tid_s, tsc in tmap.items():
+            if tid_s not in task_vals_by_scale[EVAL_SCALE_TEMPLATE].get(h_dig, {}):
+                _add_task(EVAL_SCALE_TEMPLATE, h_dig, tid_s, tsc)
 
     def _collapse_horizon_map(
         src: Mapping[str, Mapping[str, Mapping[HorizonKey, Sequence[float]]]],
@@ -2228,38 +2275,30 @@ def extract_absolute_scores(
                 }
         return out_h
 
-    # Resolve per-version horizon absolutes (direct episode horizons first, template fallback only when absent)
-    resolved_h = _collapse_horizon_map(horizon_task_vals)
-    fallback_h = _collapse_horizon_map(tpl_fallback_horizons)
-    for dig, hmap in fallback_h.items():
-        if not resolved_h.get(dig):
-            resolved_h[dig] = hmap
+    resolved_h_by_scale: dict[str, dict[str, dict[HorizonKey, float]]] = {}
+    for sc_name in scales:
+        resolved_h = _collapse_horizon_map(horizon_task_vals_by_scale[sc_name])
+        deltas_sc = horizon_deltas_by_scale[sc_name]
+        max_passes = max(3, len(deltas_sc) + 1)
+        for _pass in range(max_passes):
+            changed = False
+            for parent_dig, child_dig, d_map in deltas_sc:
+                p_h = resolved_h.get(parent_dig)
+                if not p_h:
+                    continue
+                c_h = resolved_h.setdefault(child_dig, {})
+                for h, delta_v in d_map.items():
+                    if h not in c_h and h in p_h:
+                        c_h[h] = p_h[h] + delta_v
+                        changed = True
+            if not changed:
+                break
+        resolved_h_by_scale[sc_name] = resolved_h
 
-    # Reconstruct candidate horizon absolutes to fixed point across arbitrarily many adoption generations
-    max_passes = max(3, len(horizon_deltas) + 1)
-    for _pass in range(max_passes):
-        changed = False
-        for parent_dig, child_dig, d_map in horizon_deltas:
-            p_h = resolved_h.get(parent_dig)
-            if not p_h:
-                continue
-            c_h = resolved_h.setdefault(child_dig, {})
-            for h, delta_v in d_map.items():
-                if h not in c_h and h in p_h:
-                    c_h[h] = p_h[h] + delta_v
-                    changed = True
-        if not changed:
-            break
-
-    tpl_scores_by_digest = extract_template_direct_scores(view)
-    tpl_crashes_by_digest = detect_template_task_crashes(view, tpl_scores=tpl_scores_by_digest)
-
-    out: dict[str, dict[str, Any]] = {}
-    all_digs = set(task_vals) | set(resolved_h) | set(tpl_scores_by_digest)
-    for dig in all_digs:
+    def _build_scale_entry(sc_name: str, dig: str) -> dict[str, Any]:
         t_means = {
             tid: float(sum(vals) / len(vals))
-            for tid, vals in sorted(task_vals.get(dig, {}).items())
+            for tid, vals in sorted(task_vals_by_scale[sc_name].get(dig, {}).items())
             if vals
         }
         g_vals: dict[str, list[float]] = {}
@@ -2270,18 +2309,97 @@ def extract_absolute_scores(
                     g_vals.setdefault(grp, []).append(val)
         g_means = {g: float(sum(vs) / len(vs)) for g, vs in sorted(g_vals.items()) if vs}
         mean_score = float(sum(t_means.values()) / len(t_means)) if t_means else None
+        return {
+            "score": mean_score,
+            "tasks": t_means,
+            "horizons": dict(resolved_h_by_scale[sc_name].get(dig, {})),
+            "groups": g_means,
+        }
+
+    # Resolve the active scale for top-level projection (explicit scale, or incumbent's latest scale).
+    if scale in scales:
+        active_scale = str(scale)
+    else:
+        view_inc = str(view.get("incumbent") or "")
+        preferred_scale: str | None = None
+        for round_ in reversed(completed):
+            r_sc = round_eval_scale(round_)
+            if not view_inc:
+                preferred_scale = r_sc
+                break
+            r_digs = {
+                str(round_.get("incumbent") or ""),
+                str(round_.get("incumbent_after") or ""),
+                *(str(c.get("digest") or "") for c in (round_.get("candidates") or ()) if isinstance(c, Mapping)),
+                *(str(e.get("harness") or "") for e in round_episodes(round_) if isinstance(e, Mapping)),
+            }
+            if view_inc in r_digs:
+                preferred_scale = r_sc
+                break
+        if preferred_scale is None and completed:
+            preferred_scale = round_eval_scale(completed[-1])
+        if preferred_scale is None:
+            preferred_scale = EVAL_SCALE_EPISODE
+        other_scale = EVAL_SCALE_TEMPLATE if preferred_scale == EVAL_SCALE_EPISODE else EVAL_SCALE_EPISODE
+        if view_inc:
+            inc_has_pref = bool(
+                task_vals_by_scale[preferred_scale].get(view_inc)
+                or resolved_h_by_scale[preferred_scale].get(view_inc)
+            )
+            inc_has_other = bool(
+                task_vals_by_scale[other_scale].get(view_inc)
+                or resolved_h_by_scale[other_scale].get(view_inc)
+            )
+            active_scale = preferred_scale if (inc_has_pref or not inc_has_other) else other_scale
+        else:
+            has_pref = bool(task_vals_by_scale[preferred_scale] or resolved_h_by_scale[preferred_scale])
+            has_other = bool(task_vals_by_scale[other_scale] or resolved_h_by_scale[other_scale])
+            active_scale = preferred_scale if (has_pref or not has_other) else other_scale
+
+    out: dict[str, dict[str, Any]] = {}
+    all_digs = (
+        set(task_vals_by_scale[EVAL_SCALE_TEMPLATE])
+        | set(task_vals_by_scale[EVAL_SCALE_EPISODE])
+        | set(resolved_h_by_scale[EVAL_SCALE_TEMPLATE])
+        | set(resolved_h_by_scale[EVAL_SCALE_EPISODE])
+        | set(tpl_scores_by_digest)
+    )
+    for dig in all_digs:
+        by_scale = {sc_name: _build_scale_entry(sc_name, dig) for sc_name in scales}
+        primary = by_scale[active_scale]
         tpl_t = dict(sorted(tpl_scores_by_digest.get(dig, {}).items()))
         tpl_mean = float(sum(tpl_t.values()) / len(tpl_t)) if tpl_t else None
         tpl_cr = dict(sorted(tpl_crashes_by_digest.get(dig, {}).items()))
         out[dig] = {
-            "score": mean_score,
-            "tasks": t_means,
-            "horizons": dict(resolved_h.get(dig, {})),
-            "groups": g_means,
+            "score": primary["score"],
+            "tasks": dict(primary["tasks"]),
+            "horizons": dict(primary["horizons"]),
+            "groups": dict(primary["groups"]),
+            "eval_scale": active_scale,
+            "by_scale": by_scale,
             **({"template_score": tpl_mean, "template_tasks": tpl_t} if tpl_t else {}),
             **({"template_crashes": tpl_cr} if tpl_cr else {}),
         }
     return out
+
+
+def _template_added_lines_pareto(changes: Sequence[Mapping[str, Any]] | None) -> set[str]:
+    """Extract normalized added ``template/`` code lines for manual-copy lineage inference in ``clade_progress``."""
+
+    lines: set[str] = set()
+    for item in changes or ():
+        if not isinstance(item, Mapping):
+            continue
+        path = str(item.get("path") or "")
+        if not path.startswith("template/"):
+            continue
+        patch = str(item.get("patch") or "")
+        for raw in patch.splitlines():
+            if raw.startswith("+") and not raw.startswith("+++"):
+                stripped = raw[1:].strip()
+                if stripped and not stripped.startswith("#"):
+                    lines.add(f"{path}:{stripped}")
+    return lines
 
 
 def clade_progress(
@@ -2289,6 +2407,7 @@ def clade_progress(
     prior: Sequence[Mapping[str, Any]] = (),
     *,
     abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
+    inferred_parents: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Compute clade-level descendant count and best descendant gain for CMP-style stagnant-clade decay.
 
@@ -2309,15 +2428,40 @@ def clade_progress(
     def _abs_shared_diff(cand_dig: str, ref_dig: str) -> float | None:
         if not cand_dig or not ref_dig or cand_dig not in abs_map or ref_dig not in abs_map:
             return None
-        r_tasks = abs_map[ref_dig].get("tasks") or {}
-        c_tasks = abs_map[cand_dig].get("tasks") or {}
+        c_entry = abs_map[cand_dig]
+        r_entry = abs_map[ref_dig]
+        c_by_sc = c_entry.get("by_scale") if isinstance(c_entry.get("by_scale"), Mapping) else None
+        r_by_sc = r_entry.get("by_scale") if isinstance(r_entry.get("by_scale"), Mapping) else None
+        if c_by_sc is not None and r_by_sc is not None:
+            pref = str(c_entry.get("eval_scale") or "")
+            scale_order = [
+                sc for sc in (pref, EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+                if sc in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+            ]
+            for sc_name in dict.fromkeys(scale_order):
+                c_sc = c_by_sc.get(sc_name) if isinstance(c_by_sc.get(sc_name), Mapping) else {}
+                r_sc = r_by_sc.get(sc_name) if isinstance(r_by_sc.get(sc_name), Mapping) else {}
+                c_tasks = c_sc.get("tasks") or {}
+                r_tasks = r_sc.get("tasks") or {}
+                shared = sorted(set(r_tasks) & set(c_tasks))
+                if shared:
+                    return float(sum(c_tasks[t] - r_tasks[t] for t in shared) / len(shared))
+                if r_tasks and c_tasks:
+                    continue
+                r_score = finite_float(r_sc.get("score"))
+                c_score = finite_float(c_sc.get("score"))
+                if r_score is not None and c_score is not None:
+                    return float(c_score - r_score)
+            return None
+        r_tasks = r_entry.get("tasks") or {}
+        c_tasks = c_entry.get("tasks") or {}
         shared = sorted(set(r_tasks) & set(c_tasks))
         if shared:
             return float(sum(c_tasks[t] - r_tasks[t] for t in shared) / len(shared))
         if r_tasks and c_tasks:
             return None
-        r_score = finite_float(abs_map[ref_dig].get("score"))
-        c_score = finite_float(abs_map[cand_dig].get("score"))
+        r_score = finite_float(r_entry.get("score"))
+        c_score = finite_float(c_entry.get("score"))
         if r_score is not None and c_score is not None:
             return float(c_score - r_score)
         return None
@@ -2329,12 +2473,26 @@ def clade_progress(
 
     view_inc = str(view.get("incumbent") or "")
     adopted_digests: set[str] = {view_inc} if view_inc else set()
+    trunk_digests: set[str] = {view_inc} if view_inc else set()
+    adopted_gen_by_digest: dict[str, int] = {}
     for other in (*prior, view):
-        for round_ in other.get("rounds") or ():
-            if round_.get("finished") is False:
-                continue
+        seed_info = other.get("seed") if isinstance(other.get("seed"), Mapping) else {}
+        s_dig = str(seed_info.get("digest") or "")
+        if s_dig:
+            trunk_digests.add(s_dig)
+        o_inc = str(other.get("incumbent") or "")
+        if o_inc:
+            trunk_digests.add(o_inc)
+        for round_ in _completed_rounds(other):
+            r_gen = int(round_.get("generation") or 0)
+            r_inc = str(round_.get("incumbent") or "")
+            if r_inc:
+                trunk_digests.add(r_inc)
             if round_.get("outcome") == "adopted" and round_.get("incumbent_after"):
-                adopted_digests.add(str(round_["incumbent_after"]))
+                inc_after = str(round_["incumbent_after"])
+                adopted_digests.add(inc_after)
+                trunk_digests.add(inc_after)
+                adopted_gen_by_digest.setdefault(inc_after, r_gen)
             adopted_name = round_.get("adopted")
             for cand in round_.get("candidates") or ():
                 if not isinstance(cand, Mapping):
@@ -2347,8 +2505,11 @@ def clade_progress(
                     or (adopted_name and cand.get("name") == adopted_name)
                 ):
                     adopted_digests.add(c_dig)
+                    trunk_digests.add(c_dig)
+                    adopted_gen_by_digest.setdefault(c_dig, r_gen)
 
     parent_of: dict[str, str] = {}
+    edge_gain_by_pair: dict[tuple[str, str], float] = {}
     # (origin_digest, child_digest, gain, beats_inc, is_adopted, child_abs_score)
     records: list[tuple[str, str, float, bool, bool, float | None]] = []
     seen_edges: set[tuple[str, str]] = set()
@@ -2391,28 +2552,76 @@ def clade_progress(
             else:
                 beats_inc = False
         child_score = finite_float((abs_map.get(child) or {}).get("score")) if child else None
+        if child and origin:
+            edge_gain_by_pair[(origin, child)] = gain
         records.append((origin, child, gain, beats_inc, is_adopted, child_score))
 
-    def _resolve_origin(cand: Mapping[str, Any], round_inc: str) -> str:
-        base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
-        base_dig = str(base_obj.get("digest") or "")
-        if base_dig:
-            return base_dig
-        beam_parent = str(cand.get("beam_parent") or "")
-        if beam_parent and beam_parent != round_inc:
-            return beam_parent
-        return str(cand.get("parent") or round_inc or "")
+    # (gen, digest, template_added_lines) of earlier unadopted candidates for base=None manual-copy inference
+    prior_unadopted_lines: list[tuple[int, str, set[str]]] = []
+    seen_prior_digests: set[str] = set()
+    ext_inferred = {
+        str(k): str(v) for k, v in (inferred_parents or {}).items() if str(k).strip() and str(v).strip()
+    }
+
+    def _infer_manual_copy_parent(
+        *,
+        child: str,
+        gen: int,
+        round_inc: str,
+        cand_lines: set[str],
+    ) -> str:
+        if len(cand_lines) < 15:
+            return ""
+        inc_adopted_gen = adopted_gen_by_digest.get(round_inc, 0)
+        best_match: tuple[tuple[float, float, int], str] | None = None
+        for prev_gen, prev_dig, prev_lines in prior_unadopted_lines:
+            if prev_gen >= gen or not prev_dig or prev_dig in (child, round_inc):
+                continue
+            if inc_adopted_gen > 0 and prev_gen <= inc_adopted_gen:
+                continue
+            if len(prev_lines) < 15:
+                continue
+            shared = len(cand_lines & prev_lines)
+            if shared < 12:
+                continue
+            containment = shared / len(prev_lines)
+            union = len(cand_lines | prev_lines)
+            jaccard = (shared / union) if union > 0 else 0.0
+            if containment >= 0.65 and (jaccard >= 0.40 or containment >= 0.75):
+                rank = (containment, jaccard, prev_gen)
+                if best_match is None or rank > best_match[0]:
+                    best_match = (rank, prev_dig)
+        return best_match[1] if best_match is not None else ""
+
+    def _resolve_origin(cand: Mapping[str, Any], round_inc: str, *, gen: int) -> tuple[str, set[str]]:
+        origin, origin_src = resolve_candidate_origin(cand, round_incumbent=round_inc)
+        child = str(cand.get("digest") or "")
+        cand_lines = _template_added_lines_pareto(cand.get("changes"))
+        if origin_src in ("parent", "incumbent") and origin in trunk_digests and child and child not in trunk_digests:
+            ext_p = ext_inferred.get(child, "")
+            if ext_p and ext_p != child and ext_p not in trunk_digests:
+                origin = ext_p
+            else:
+                inferred_p = _infer_manual_copy_parent(
+                    child=child,
+                    gen=gen,
+                    round_inc=round_inc,
+                    cand_lines=cand_lines,
+                )
+                if inferred_p:
+                    origin = inferred_p
+        return origin, cand_lines
 
     for other in (*prior, view):
         cur_inc = str(other.get("incumbent") or "")
-        for round_ in other.get("rounds") or ():
-            if round_.get("finished") is False:
-                continue
+        for round_ in _completed_rounds(other):
+            r_gen = int(round_.get("generation") or 0)
             round_inc = str(round_.get("incumbent") or "")
             adopted_name = round_.get("adopted")
             # Prefer authoritative final round decisions over intermediate relay stage records
+            round_new_unadopted: list[tuple[int, str, set[str]]] = []
             for cand in round_.get("candidates") or ():
-                origin = _resolve_origin(cand, round_inc)
+                origin, cand_lines = _resolve_origin(cand, round_inc, gen=r_gen)
                 child = str(cand.get("digest") or "")
                 if child and origin and child != origin:
                     parent_of.setdefault(child, origin)
@@ -2426,12 +2635,20 @@ def clade_progress(
                         or (adopted_name and cand.get("name") == adopted_name)
                     )
                     _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, c_adopted)
+                if (
+                    child
+                    and child not in trunk_digests
+                    and child not in seen_prior_digests
+                    and len(cand_lines) >= 15
+                ):
+                    round_new_unadopted.append((r_gen, child, cand_lines))
+                    seen_prior_digests.add(child)
             for stage in round_.get("relay_stages") or ():
                 rankings = {str(r.get("name") or ""): r for r in (stage.get("ranking") or ()) if isinstance(r, Mapping)}
                 for cand in stage.get("candidates") or ():
                     if cand.get("carried_leader"):
                         continue
-                    origin = _resolve_origin(cand, round_inc)
+                    origin, cand_lines = _resolve_origin(cand, round_inc, gen=r_gen)
                     child = str(cand.get("digest") or "")
                     if child and origin and child != origin:
                         parent_of.setdefault(child, origin)
@@ -2440,6 +2657,15 @@ def clade_progress(
                     if origin and delta is not None:
                         cand_parent = str(cand.get("parent") or round_inc)
                         _record_edge(origin, child, delta, cand_parent, cur_inc, round_inc, False)
+                    if (
+                        child
+                        and child not in trunk_digests
+                        and child not in seen_prior_digests
+                        and len(cand_lines) >= 15
+                    ):
+                        round_new_unadopted.append((r_gen, child, cand_lines))
+                        seen_prior_digests.add(child)
+            prior_unadopted_lines.extend(round_new_unadopted)
 
     buckets: dict[str, list[float]] = {}
     beats_buckets: dict[str, list[bool]] = {}
@@ -2452,7 +2678,10 @@ def clade_progress(
         depth = 0
         while cur and cur not in seen and depth < 12:
             seen.add(cur)
-            buckets.setdefault(cur, []).append(delta)
+            anc_gain = delta if depth == 0 else (_incremental_gain(cur, child, delta) if child else delta)
+            if anc_gain is None:
+                anc_gain = delta
+            buckets.setdefault(cur, []).append(anc_gain)
             beats_buckets.setdefault(cur, []).append(beats_inc)
             adopted_buckets.setdefault(cur, []).append(is_adopted)
             score_buckets.setdefault(cur, []).append(child_score)
@@ -2499,7 +2728,123 @@ def clade_progress(
             "latest_failed_to_improve": latest_failed,
             "descendants": sorted(desc_buckets.get(dig) or ()),
             "stagnant": stagnant,
+            "exhausted": stagnant,
         }
+
+    # Part 1: Downward propagation of clade exhaustion across unadopted subtrees so leaf nodes
+    # inside a stagnant unadopted plateau (e.g. g7a -> g8b -> g9b) cannot escape with children=0.
+    unadopted_children_of: dict[str, list[str]] = {}
+    for child_dig, par_dig in parent_of.items():
+        if child_dig and par_dig and child_dig != par_dig and child_dig not in trunk_digests:
+            unadopted_children_of.setdefault(par_dig, []).append(child_dig)
+
+    stagnant_unadopted_roots = [
+        dig for dig, st in stats.items()
+        if st.get("stagnant") and dig not in trunk_digests
+    ]
+    for root_dig in stagnant_unadopted_roots:
+        root_st = stats[root_dig]
+        root_max_gain = finite_float(root_st.get("max_gain"))
+        root_base_stagnant = bool(
+            int(root_st.get("children") or 0) >= CLADE_STAGNANT_CHILDREN
+            and (root_max_gain is None or root_max_gain < CLADE_STAGNANT_MIN_GAIN)
+        )
+        queue = list(unadopted_children_of.get(root_dig, ()))
+        visited_down: set[str] = {root_dig}
+        while queue:
+            cur_d = queue.pop(0)
+            if not cur_d or cur_d in visited_down or cur_d in trunk_digests:
+                continue
+            visited_down.add(cur_d)
+            cur_st = stats.get(cur_d)
+            # If the root was only hole-stagnant (some descendant actually gained >= CLADE_STAGNANT_MIN_GAIN
+            # over the root), preserve a child that genuinely beat the root by >= CLADE_STAGNANT_MIN_GAIN
+            # and has not itself failed to make progress on its own children.
+            if not root_base_stagnant:
+                gain_vs_root = _abs_shared_diff(cur_d, root_dig)
+                if gain_vs_root is None:
+                    gain_vs_root = edge_gain_by_pair.get((root_dig, cur_d))
+                cur_own_children = int((cur_st or {}).get("children") or 0)
+                cur_own_max = finite_float((cur_st or {}).get("max_gain"))
+                cur_own_stalled = cur_own_children >= 1 and (
+                    cur_own_max is None or cur_own_max < CLADE_STAGNANT_MIN_GAIN
+                )
+                if gain_vs_root is not None and gain_vs_root >= CLADE_STAGNANT_MIN_GAIN and not cur_own_stalled:
+                    continue
+            if cur_st is None:
+                stats[cur_d] = {
+                    "children": 0,
+                    "max_gain": None,
+                    "positive": 0,
+                    "negative": 0,
+                    "incumbent_beating": 0,
+                    "adopted_descendants": 0,
+                    "sub_incumbent": bool(
+                        (dv := (_abs_shared_diff(cur_d, view_inc) if view_inc else None)) is not None and dv < 0.0
+                    ),
+                    "latest_failed_to_improve": False,
+                    "descendants": [],
+                    "stagnant": True,
+                    "exhausted": True,
+                    "stagnant_ancestor": root_dig,
+                }
+            else:
+                cur_st["stagnant"] = True
+                cur_st["exhausted"] = True
+                cur_st.setdefault("stagnant_ancestor", root_dig)
+            queue.extend(unadopted_children_of.get(cur_d, ()))
+
+    # Part 2: Zero-marginal-gain child exclusion: an unadopted child of an unadopted parent whose
+    # marginal gain vs its direct parent is < CLADE_STAGNANT_MIN_GAIN (0.001) cannot reset children=0
+    # and replace its parent as a fresh stepping-stone (unless it already produced an incumbent-beating
+    # or adopted descendant).
+    for child_dig, par_dig in parent_of.items():
+        if (
+            not child_dig
+            or not par_dig
+            or child_dig == par_dig
+            or child_dig in trunk_digests
+            or par_dig in trunk_digests
+        ):
+            continue
+        marginal = _abs_shared_diff(child_dig, par_dig)
+        if marginal is not None and marginal < CLADE_STAGNANT_MIN_GAIN:
+            cur_st = stats.get(child_dig)
+            if cur_st is None:
+                stats[child_dig] = {
+                    "children": 0,
+                    "max_gain": None,
+                    "positive": 0,
+                    "negative": 0,
+                    "incumbent_beating": 0,
+                    "adopted_descendants": 0,
+                    "sub_incumbent": bool(
+                        (dv := (_abs_shared_diff(child_dig, view_inc) if view_inc else None)) is not None and dv < 0.0
+                    ),
+                    "latest_failed_to_improve": False,
+                    "descendants": [],
+                    "stagnant": False,
+                    "exhausted": True,
+                    "zero_marginal_gain_child": True,
+                    "parent_digest": par_dig,
+                    "marginal_gain_vs_parent": round(marginal, 6),
+                }
+            else:
+                cur_max_g = finite_float(cur_st.get("max_gain"))
+                broke_through = bool(
+                    cur_st.get("adopted_descendants", 0) > 0
+                    or (
+                        cur_st.get("incumbent_beating", 0) > 0
+                        and cur_max_g is not None
+                        and cur_max_g >= CLADE_STAGNANT_MIN_GAIN
+                    )
+                )
+                if not broke_through:
+                    cur_st["exhausted"] = True
+                    cur_st["zero_marginal_gain_child"] = True
+                    cur_st["parent_digest"] = par_dig
+                    cur_st["marginal_gain_vs_parent"] = round(marginal, 6)
+
     return stats
 
 
@@ -2579,11 +2924,34 @@ def extract_points(
         if raw_delta is None:
             continue
 
-        # Collect absolute scores from abs_by_digest and/or decision["tasks"] candidate fields
+        # Collect absolute scores from abs_by_digest (scale-pure when eval_scale/by_scale exist)
+        # and/or decision["tasks"] candidate fields.
         cand_abs_entry = (abs_by_digest or {}).get(digest_id) or {}
+        inc_scale = str((incumbent_abs or {}).get("eval_scale") or "")
+        cand_by_scale = (
+            cand_abs_entry.get("by_scale")
+            if isinstance(cand_abs_entry.get("by_scale"), Mapping)
+            else None
+        )
+        scale_mismatch_only = False
+        if inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE) and cand_by_scale is not None:
+            sc_view = cand_by_scale.get(inc_scale) if isinstance(cand_by_scale.get(inc_scale), Mapping) else {}
+            other_sc = EVAL_SCALE_TEMPLATE if inc_scale == EVAL_SCALE_EPISODE else EVAL_SCALE_EPISODE
+            other_view = cand_by_scale.get(other_sc) if isinstance(cand_by_scale.get(other_sc), Mapping) else {}
+            if not (sc_view.get("tasks") or sc_view.get("score") is not None) and (
+                other_view.get("tasks") or other_view.get("score") is not None
+            ):
+                scale_mismatch_only = True
+            active_abs_view: Mapping[str, Any] = sc_view
+        else:
+            active_abs_view = cand_abs_entry
+
+        if scale_mismatch_only:
+            continue
+        same_parent = parent is None or cand_parent == parent
         abs_tasks: dict[str, float] = {
             str(k): v
-            for k, raw in (cand_abs_entry.get("tasks") or {}).items()
+            for k, raw in (active_abs_view.get("tasks") or {}).items()
             if (v := finite_float(raw)) is not None
         }
         tasks_list = decision.get("tasks") or []
@@ -2594,12 +2962,12 @@ def extract_points(
                     abs_tasks[tid] = cv
         abs_horizons: dict[HorizonKey, float] = {
             hk: v
-            for k, raw in (cand_abs_entry.get("horizons") or {}).items()
+            for k, raw in (active_abs_view.get("horizons") or {}).items()
             if (hk := _parse_horizon_key(k)) is not None and (v := finite_float(raw)) is not None
         }
         abs_groups: dict[str, float] = {
             str(k): v
-            for k, raw in (cand_abs_entry.get("groups") or {}).items()
+            for k, raw in (active_abs_view.get("groups") or {}).items()
             if (v := finite_float(raw)) is not None
         }
         if not abs_groups and abs_tasks and task_groups:
@@ -2609,13 +2977,12 @@ def extract_points(
                 if grp:
                     g_tmp.setdefault(grp, []).append(val)
             abs_groups = {g: float(sum(vs) / len(vs)) for g, vs in sorted(g_tmp.items()) if vs}
-        abs_score = finite_float(cand_abs_entry.get("score"))
+        abs_score = finite_float(active_abs_view.get("score"))
         if abs_score is None and abs_tasks:
             abs_score = float(sum(abs_tasks.values()) / len(abs_tasks))
 
-        same_parent = parent is None or cand_parent == parent
         if not same_parent:
-            if not cross_generation:
+            if not cross_generation or scale_mismatch_only:
                 continue
             shared_tasks = sorted(set(abs_tasks) & set(inc_abs_tasks))
             if shared_tasks:
@@ -2676,6 +3043,10 @@ def extract_points(
         fams = (families_by_digest or {}).get(digest_id, frozenset())
         ec = (err_corr_by_digest or {}).get(digest_id)
         rms_d = (pred_rms_dist_by_digest or {}).get(digest_id)
+        if rms_d is None and isinstance(candidate.get("smoke"), Mapping):
+            rms_d = finite_float(candidate["smoke"].get("pred_rms_dist"))
+        if rms_d is None:
+            rms_d = finite_float(candidate.get("pred_rms_dist"))
         tpl_tasks: dict[str, float] = {
             str(k): v
             for k, raw in (cand_abs_entry.get("template_tasks") or {}).items()
@@ -3024,7 +3395,7 @@ def dgm_parent_weights(
             st = clade_stats[pt.digest]
             clade_n = max(children, int(st.get("children") or 0))
             max_g = finite_float(st.get("max_gain"))
-            if st.get("stagnant"):
+            if st.get("stagnant") or st.get("exhausted") or st.get("zero_marginal_gain_child"):
                 stagnant_clade = True
                 cmp_mult = 0.25 / (1.0 + max(0, clade_n - CLADE_STAGNANT_CHILDREN))
             elif max_g is not None and max_g >= CLADE_STAGNANT_MIN_GAIN:
@@ -3090,9 +3461,12 @@ def _clade_exhaustion(
         and clade_children >= CLADE_STAGNANT_CHILDREN
         and (zero_inc_beating or latest_failed)
     )
+    zero_marginal_child = bool(st.get("zero_marginal_gain_child"))
     productive_clade = bool(
         st
         and not st.get("stagnant")
+        and not st.get("exhausted")
+        and not zero_marginal_child
         and not hole_climbing_exhausted
         and (
             clade_positive > 0
@@ -3109,8 +3483,110 @@ def _clade_exhaustion(
             and (clade_max_gain is None or clade_max_gain < CLADE_STAGNANT_MIN_GAIN)
         )
     )
-    exhausted = bool(stagnant_clade or (children >= 2 and not productive_clade))
+    exhausted = bool(
+        stagnant_clade
+        or zero_marginal_child
+        or bool(st.get("exhausted"))
+        or (children >= 2 and not productive_clade)
+    )
     return children, stagnant_clade, exhausted
+
+
+def _behavioral_basin_stats(
+    points: Sequence[ArchivePoint],
+    counts: Mapping[str, int],
+    clade_stats: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Cluster unadopted points whose per-task delta vectors agree within
+    ``BEHAVIORAL_BASIN_MAX_TASK_DIFF`` (0.0015) and share a regressing task
+    (``< BEHAVIORAL_BASIN_REGRESS_FLOOR`` = -0.005) into a shared attempt count.
+
+    Closes the ``base=None`` manual-copy lineage-laundering loophole (e.g. Run 3 ``g8a``):
+    manual copies landing in the exact same regressing task-delta basin share one attempt pool
+    and inherit exhaustion once the basin has ``>= CLADE_STAGNANT_CHILDREN`` non-improving attempts
+    or contains an already-stagnant/exhausted member.
+    """
+
+    candidates = [
+        pt for pt in points
+        if pt.status != "adopted"
+        and pt.digest
+        and len(pt.tasks) >= 2
+        and all(math.isfinite(v) for v in pt.tasks.values())
+    ]
+    n = len(candidates)
+    if n < 2:
+        return {}
+
+    uf = list(range(n))
+
+    def _find(x: int) -> int:
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    def _union(x: int, y: int) -> None:
+        rx, ry = _find(x), _find(y)
+        if rx != ry:
+            uf[ry] = rx
+
+    for i in range(n):
+        ti = candidates[i].tasks
+        for j in range(i + 1, n):
+            tj = candidates[j].tasks
+            shared = [t for t in ti if t in tj]
+            if len(shared) < 2:
+                continue
+            if not any(
+                ti[t] < BEHAVIORAL_BASIN_REGRESS_FLOOR and tj[t] < BEHAVIORAL_BASIN_REGRESS_FLOOR
+                for t in shared
+            ):
+                continue
+            if max(abs(ti[t] - tj[t]) for t in shared) < BEHAVIORAL_BASIN_MAX_TASK_DIFF:
+                _union(i, j)
+
+    clusters: dict[int, list[ArchivePoint]] = {}
+    for idx, pt in enumerate(candidates):
+        clusters.setdefault(_find(idx), []).append(pt)
+
+    out: dict[str, dict[str, Any]] = {}
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        ordered = sorted(members, key=lambda p: (p.generation, p.label, p.digest))
+        earliest = ordered[0]
+        earliest_d = _effective_delta(earliest)
+        later_gains = [
+            _effective_delta(p) - earliest_d
+            for p in ordered[1:]
+            if math.isfinite(_effective_delta(p)) and math.isfinite(earliest_d)
+        ]
+        max_gain = max(later_gains) if later_gains else 0.0
+        sum_counts = sum(max(0, int(counts.get(p.digest, 0))) for p in ordered)
+        max_clade_ch = max(
+            (int(((clade_stats or {}).get(p.digest) or {}).get("children") or 0) for p in ordered),
+            default=0,
+        )
+        shared_attempts = max(len(ordered) - 1, sum_counts, max_clade_ch)
+        any_stagnant = any(
+            bool(((clade_stats or {}).get(p.digest) or {}).get("stagnant"))
+            for p in ordered
+        )
+        basin_exhausted = bool(
+            any_stagnant
+            or (shared_attempts >= CLADE_STAGNANT_CHILDREN and max_gain < CLADE_STAGNANT_MIN_GAIN)
+        )
+        info = {
+            "members": [p.digest for p in ordered],
+            "size": len(ordered),
+            "attempts": shared_attempts,
+            "max_gain": round(max_gain, 6),
+            "exhausted": basin_exhausted,
+        }
+        for p in ordered:
+            out[p.digest] = dict(info)
+    return out
 
 
 def select_stepping_stone_parent(
@@ -3125,6 +3601,10 @@ def select_stepping_stone_parent(
     """Pick the highest-priority non-stagnant, non-crashed stepping-stone parent for exploration slot initialization."""
 
     counts = children_counts or {}
+    basin_stats = _behavioral_basin_stats(points, counts, clade_stats)
+    eff_counts: dict[str, int] = dict(counts)
+    for dig, b_info in basin_stats.items():
+        eff_counts[dig] = max(int(eff_counts.get(dig, 0)), int(b_info.get("attempts") or 0))
     inc_tpl_tasks: dict[str, float] = {
         str(k): v
         for k, raw in ((incumbent_abs or {}).get("template_tasks") or {}).items()
@@ -3144,13 +3624,19 @@ def select_stepping_stone_parent(
             prior_best_tpl=prior_tpl_by_gen.get(int(pt.generation or 0)),
         ):
             continue
-        children, stagnant_clade, _ = _clade_exhaustion(pt.digest, counts, clade_stats, eff_delta=eff_d)
+        b_info = basin_stats.get(pt.digest)
+        if b_info and b_info.get("exhausted"):
+            continue
+        st = (clade_stats or {}).get(pt.digest) or {}
+        if st.get("zero_marginal_gain_child"):
+            continue
+        children, stagnant_clade, _ = _clade_exhaustion(pt.digest, eff_counts, clade_stats, eff_delta=eff_d)
         if stagnant_clade:
             continue
         if (
             children >= CLADE_EVICT_CHILDREN
             and clade_stats
-            and int((clade_stats.get(pt.digest) or {}).get("positive") or 0) == 0
+            and int(st.get("positive") or 0) == 0
         ):
             continue
         eligible.append(pt)
@@ -3158,11 +3644,11 @@ def select_stepping_stone_parent(
         return None
     unexhausted = [
         pt for pt in eligible
-        if not _clade_exhaustion(pt.digest, counts, clade_stats, eff_delta=_effective_delta(pt))[2]
+        if not _clade_exhaustion(pt.digest, eff_counts, clade_stats, eff_delta=_effective_delta(pt))[2]
     ]
     pool = unexhausted or eligible
     positive = [pt for pt in pool if _effective_delta(pt) > 0.0]
-    ranked = dgm_parent_weights(positive or pool, counts, clade_stats=clade_stats)
+    ranked = dgm_parent_weights(positive or pool, eff_counts, clade_stats=clade_stats)
     return ranked[0] if ranked else None
 
 
@@ -3191,6 +3677,10 @@ def build_island_table(
     counts = children_counts or {}
     inc_fams = frozenset(incumbent_families)
     pool = [pt for pt in points if pt.digest != incumbent_digest and math.isfinite(_effective_delta(pt))]
+    basin_stats = _behavioral_basin_stats(pool, counts, clade_stats)
+    eff_counts: dict[str, int] = dict(counts)
+    for dig, b_info in basin_stats.items():
+        eff_counts[dig] = max(int(eff_counts.get(dig, 0)), int(b_info.get("attempts") or 0))
     inc_score = finite_float((incumbent_abs or {}).get("score"))
     inc_tpl_tasks: dict[str, float] = {
         str(k): v
@@ -3262,6 +3752,9 @@ def build_island_table(
             desc = pool_by_digest.get(desc_dig)
             if desc is None or desc.digest in crashed_by_digest:
                 continue
+            desc_st = (clade_stats or {}).get(desc.digest) or {}
+            if desc_st.get("zero_marginal_gain_child"):
+                continue
             if desc.abs_score is not None and pt.abs_score is not None:
                 if desc.abs_score > pt.abs_score + 1e-9:
                     dominated_parents.add(pt.digest)
@@ -3270,7 +3763,7 @@ def build_island_table(
                 dominated_parents.add(pt.digest)
                 break
 
-    # Island 0: CMP-weighted stepping stones (evict stagnant clades and severe template crashes from leader)
+    # Island 0: CMP-weighted stepping stones (evict stagnant clades, exhausted basins, and severe template crashes)
     i0_floor = max(eff_specialist_floor, -0.005)
     i0_eligible = [
         pt
@@ -3278,15 +3771,17 @@ def build_island_table(
         if _effective_delta(pt) >= i0_floor
         and pt.digest not in crashed_by_digest
         and pt.digest not in dominated_parents
+        and not (basin_stats.get(pt.digest) or {}).get("exhausted")
+        and not ((clade_stats or {}).get(pt.digest) or {}).get("zero_marginal_gain_child")
     ]
-    i0_ranked = dgm_parent_weights(i0_eligible, counts, clade_stats=clade_stats)
+    i0_ranked = dgm_parent_weights(i0_eligible, eff_counts, clade_stats=clade_stats)
     i0_leader = next(
         (
             item
             for item in i0_ranked
             if not _clade_exhaustion(
                 str(item["digest"]),
-                counts,
+                eff_counts,
                 clade_stats,
                 eff_delta=finite_float(item.get("delta")),
             )[1]
@@ -3318,9 +3813,9 @@ def build_island_table(
             i1_evicted.append(pt.label)
             continue
         children, stagnant_clade, exhausted = _clade_exhaustion(
-            pt.digest, counts, clade_stats, eff_delta=eff_d
+            pt.digest, eff_counts, clade_stats, eff_delta=eff_d
         )
-        if exhausted:
+        if exhausted or (basin_stats.get(pt.digest) or {}).get("exhausted"):
             i1_evicted.append(pt.label)
             continue
         # Prioritize genuine behavioral distance while penalizing score drops (prevents noisy degraded
@@ -3388,8 +3883,10 @@ def build_island_table(
         if not math.isfinite(eff_d) or eff_d < eff_specialist_floor:
             continue
         children, stagnant_clade, exhausted = _clade_exhaustion(
-            pt.digest, counts, clade_stats, eff_delta=eff_d
+            pt.digest, eff_counts, clade_stats, eff_delta=eff_d
         )
+        if (basin_stats.get(pt.digest) or {}).get("exhausted"):
+            exhausted = True
         best_gain = -math.inf
         niche_desc = ""
         is_fallback = 0
@@ -3621,6 +4118,7 @@ def operator_schedule_section(
     stagnant_rounds: int = 0,
     unused_acquired: Sequence[str] | None = None,
     untouched_gpu_families: Sequence[str] | None = None,
+    playbook_dead_ends: Iterable[str] = (),
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
@@ -3632,7 +4130,7 @@ def operator_schedule_section(
     mode_b_enabled = bool(mode_b or eff_mode_b_training or eff_mode_b_pretrained)
     sat_fams = sorted({
         str(f)
-        for f in saturated_families
+        for f in (*saturated_families, *playbook_dead_ends)
         if f and str(f) not in _NON_BLACKLISTABLE_TRANSPORT_TAGS
     })
     if eff_mode_b_pretrained:
@@ -4295,9 +4793,12 @@ def render_pareto_section(
     abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
     families_by_digest: Mapping[str, frozenset[str]] | None = None,
     err_corr_by_digest: Mapping[str, float] | None = None,
+    pred_rms_dist_by_digest: Mapping[str, float] | None = None,
     task_groups: Mapping[str, str] | None = None,
     clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
     islands: Mapping[str, Any] | None = None,
+    ancestor_digests: Collection[str] | None = None,
+    tried_pairs: Collection[tuple[str, str]] | None = None,
 ) -> str:
     """Markdown section for Version x Task leaderboard, multi-objective Pareto frontier, 3-niche islands,
     stepping stones, and crossover pairs."""
@@ -4311,6 +4812,7 @@ def render_pareto_section(
         abs_by_digest=abs_by_digest,
         families_by_digest=families_by_digest,
         err_corr_by_digest=err_corr_by_digest,
+        pred_rms_dist_by_digest=pred_rms_dist_by_digest,
         task_groups=task_groups,
     )
     matrix_md = render_version_task_matrix(
@@ -4322,9 +4824,32 @@ def render_pareto_section(
     )
     if len(points) < 2:
         return matrix_md
+    eff_ancestors: set[str] = {str(a).strip() for a in (ancestor_digests or ()) if a and str(a).strip()}
+    if ancestor_digests is None and parent:
+        parent_by_dig: dict[str, str] = {}
+        for lbl, dig in digests.items():
+            cand = by_label.get(lbl)
+            if isinstance(cand, Mapping):
+                p_dig = str(cand.get("parent") or "").strip()
+                if dig and p_dig and p_dig != dig:
+                    parent_by_dig.setdefault(dig, p_dig)
+                if p_dig and p_dig != parent:
+                    eff_ancestors.add(p_dig)
+        cur_anc = parent_by_dig.get(parent, "")
+        seen_anc: set[str] = {parent}
+        while cur_anc and cur_anc not in seen_anc:
+            seen_anc.add(cur_anc)
+            eff_ancestors.add(cur_anc)
+            cur_anc = parent_by_dig.get(cur_anc, "")
     front = pareto_front(points)
     leaders = niche_leaders(points)
-    pairs = crossover_pairs(points, incumbent_abs=incumbent_abs)
+    pairs = crossover_pairs(
+        points,
+        incumbent_abs=incumbent_abs,
+        incumbent_digest=parent or None,
+        ancestor_digests=eff_ancestors or None,
+        tried_pairs=tried_pairs,
+    )
     dgm = dgm_parent_weights(points, children_counts, clade_stats=clade_stats)
     lines = ["", "## 多目标帕累托前沿与三岛屿生态位（MAP-Elites / DGM-CMP / Crossover）", ""]
     front_bits = []
@@ -4334,6 +4859,8 @@ def render_pareto_section(
             extra_bits.append(f"绝对均分 {pt.abs_score:+.4f}")
         if pt.err_corr is not None:
             extra_bits.append(f"err_corr={pt.err_corr:.3f}")
+        if pt.pred_rms_dist is not None:
+            extra_bits.append(f"rms_dist={pt.pred_rms_dist:.3f}")
         if pt.families:
             extra_bits.append(format_families(pt.families))
         tail = f"，{'，'.join(extra_bits)}" if extra_bits else ""
@@ -4351,6 +4878,8 @@ def render_pareto_section(
         i0 = (islands.get("island_0") or {}).get("leader")
         i1 = (islands.get("island_1") or {}).get("leader")
         i2 = (islands.get("island_2") or {}).get("leader")
+        i1_floor = finite_float((islands.get("island_1") or {}).get("drop_floor"))
+        i1_floor_val = i1_floor if i1_floor is not None else HETERO_DROP_FLOOR
         if any((i0, i1, i2)):
             lines.append("- **运行内三岛屿领跑者（Stateless 3-Niche Islands）**：")
             if i0:
@@ -4359,7 +4888,7 @@ def render_pareto_section(
                 )
             if i1:
                 lines.append(
-                    f"  - Island 1（异构正交范式，容忍 Δ≥-0.03）："
+                    f"  - Island 1（异构正交范式，容忍 Δ≥{i1_floor_val:+.4f}）："
                     f"`{i1['label']}`（Δ {i1['delta']:+.4f}，{i1['reason']}）"
                 )
             if i2:
@@ -4394,6 +4923,8 @@ def render_pareto_section(
 
 
 __all__ = [
+    "BEHAVIORAL_BASIN_MAX_TASK_DIFF",
+    "BEHAVIORAL_BASIN_REGRESS_FLOOR",
     "BEHAVIOR_DIST_MIN",
     "CLADE_EVICT_CHILDREN",
     "CLADE_STAGNANT_CHILDREN",

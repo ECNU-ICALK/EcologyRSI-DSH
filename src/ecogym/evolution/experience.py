@@ -37,6 +37,8 @@ from typing import Any
 
 from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
+from .ancestry import resolve_candidate_origin
+from .fold import finished_rounds
 from .pareto import (
     _ECOGYM_ARTIFACT_CALLS,
     _ECOGYM_CUSTOM_MODEL_CALLS,
@@ -99,6 +101,10 @@ MECHANISM_LABELS: dict[str, str] = {
     "standalone_model_artifact": "独立训练模型制品工具（predict_artifact/load_artifact_tensors）",
     "template_code_edit": "模板预测代码结构改动",
     "harness_workflow_prose": "内循环说明、技能、经验或钩子流程调整",
+    # Objective AST structural mechanism tags covering all 7 MetaShare exploration dimensions
+    "ast_exog_features": "外生协变量与已知未来特征管线（AST 结构）",
+    "ast_anchor_baseline": "周期/同相位基线锚点结构（AST 结构）",
+    "ast_oof_stacking": "样本外 OOF 折交叉融合/堆叠（AST 结构）",
     # Backward-compatible labels for historical ledger replay
     "online_ema_bias": "在线偏差漂移修正",
     "tail_bias_calibration": "因果尾部均值偏差校准",
@@ -142,6 +148,9 @@ MECHANISM_TO_DIM: dict[str, str] = {
     "standalone_model_artifact": "nonlinear_model",
     "template_code_edit": "residual_dynamics",
     "harness_workflow_prose": "harness_workflow",
+    "ast_exog_features": "input_exog",
+    "ast_anchor_baseline": "anchor_baseline",
+    "ast_oof_stacking": "oof_stacking",
     # Backward-compatible dimensions for historical ledger replay
     "online_ema_bias": "residual_dynamics",
     "tail_bias_calibration": "residual_dynamics",
@@ -749,18 +758,132 @@ def _try_parse_py_lines(lines: Sequence[str], filename: str) -> tuple[str, ast.M
     return None
 
 
-def _parse_py_patch_hunks(patch: str, filename: str) -> tuple[list[tuple[str, ast.Module]], list[str]]:
-    """Parse added lines of a unified ``.py`` diff (whole patch -> dedent -> per-hunk dedent -> stripped fallback)."""
+def _completed_rounds(view: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return completed rounds via ``fold.finished_rounds`` (tolerating synthetic fixtures omitting ``finished``)."""
 
+    raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    if not raw:
+        return []
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=True)
+
+
+_AST_STRUCTURAL_TOKEN_MAP: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "ast_exog_features",
+        frozenset({
+            "known_future_columns",
+            "future_pairings",
+            "exog_columns",
+            "exog_cols",
+            "exog_features",
+            "exogenous_cols",
+            "exogenous_features",
+            "future_exog",
+            "select_exog",
+            "rank_exog",
+        }),
+    ),
+    (
+        "ast_anchor_baseline",
+        frozenset({
+            "season_steps",
+            "seasonal_anchor",
+            "seasonal_profile",
+            "phase_anchor",
+            "phase_profile",
+            "periodic_anchor",
+            "cycle_anchor",
+            "baseline_anchor",
+            "anchor_profile",
+            "phase_baseline",
+        }),
+    ),
+    (
+        "ast_oof_stacking",
+        frozenset({
+            "nnls",
+            "StackingRegressor",
+            "VotingRegressor",
+            "TimeSeriesSplit",
+            "oof_preds",
+            "oof_predictions",
+            "oof_stack",
+            "oof_weights",
+            "stacking_weights",
+            "convex_blend",
+            "blend_weights",
+        }),
+    ),
+    (
+        "cross_target_coupling",
+        frozenset({
+            "MultiOutputRegressor",
+            "RegressorChain",
+            "cross_target",
+            "cross_target_lags",
+            "cross_target_features",
+            "other_targets",
+            "coupled_targets",
+        }),
+    ),
+)
+
+
+def _extract_ast_structural_tags(
+    parsed_py_sources: Sequence[tuple[str, ast.Module]],
+    *,
+    unparsed_blob: str = "",
+    from_diff: bool = False,
+) -> set[str]:
+    """Extract objective AST structural mechanism tags covering input_exog, anchor_baseline, oof_stacking,
+    and cross_target (zero prose keyword regexes; live AST branches only)."""
+
+    tokens: set[str] = set()
+    if parsed_py_sources:
+        trees = _normalize_diff_trees(parsed_py_sources) if from_diff else [tree for _src, tree in parsed_py_sources]
+        for _tree, _const_env, live_nodes in collect_live_ast_modules(trees):
+            for node in live_nodes:
+                if isinstance(node, ast.Name):
+                    tokens.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    tokens.add(node.attr)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        tokens.add(alias.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    tokens.add(node.name)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    s = node.value.strip()
+                    if s and len(s) <= 48 and s.isidentifier():
+                        tokens.add(s)
+    if unparsed_blob:
+        tokens |= set(_IDENT_TOKEN_RE.findall(unparsed_blob))
+    tags: set[str] = set()
+    for tag_name, tag_tokens in _AST_STRUCTURAL_TOKEN_MAP:
+        if tokens & tag_tokens:
+            tags.add(tag_name)
+    return tags
+
+
+def _parse_py_patch_hunks(
+    patch: str,
+    filename: str,
+    *,
+    sign: str = "+",
+) -> tuple[list[tuple[str, ast.Module]], list[str]]:
+    """Parse added (``sign='+'``) or removed (``sign='-'``) lines of a unified ``.py`` diff."""
+
+    header = "+++" if sign == "+" else "---"
     patch_lines = patch.splitlines()
-    raw_added = [
+    raw_lines = [
         line[1:]
         for line in patch_lines
-        if line.startswith("+") and not line.startswith("+++")
+        if line.startswith(sign) and not line.startswith(header)
     ]
-    if not raw_added:
+    if not raw_lines:
         return [], []
-    whole = _try_parse_py_lines(raw_added, filename)
+    whole = _try_parse_py_lines(raw_lines, filename)
     if whole is not None:
         return [whole], []
 
@@ -771,7 +894,7 @@ def _parse_py_patch_hunks(patch: str, filename: str) -> tuple[list[tuple[str, as
             if cur:
                 hunks.append(cur)
                 cur = []
-        elif line.startswith("+") and not line.startswith("+++"):
+        elif line.startswith(sign) and not line.startswith(header):
             cur.append(line[1:])
     if cur:
         hunks.append(cur)
@@ -1377,23 +1500,25 @@ def _extract_model_tools_tags(
     *,
     blob: str = "",
     model_artifacts: Sequence[Mapping[str, Any]] = (),
+    sign: str = "+",
 ) -> list[str]:
     """Detect Mode B model-tool mechanisms from ``template/model_tools.json`` diffs and trained artifact digests."""
 
+    header = "+++" if sign == "+" else "---"
     tags: list[str] = []
     for ch in changes or ():
         if not isinstance(ch, Mapping) or str(ch.get("path") or "") != "template/model_tools.json":
             continue
         patch = str(ch.get("patch") or "")
-        added_lines = [
+        diff_lines = [
             line[1:].strip()
             for line in patch.splitlines()
-            if line.startswith("+") and not line.startswith("+++") and line[1:].strip()
+            if line.startswith(sign) and not line.startswith(header) and line[1:].strip()
         ]
-        if not added_lines:
+        if not diff_lines:
             continue
         section = ""
-        for raw_line in added_lines:
+        for raw_line in diff_lines:
             if '"pretrained"' in raw_line:
                 section = "pretrained"
             elif '"trainers"' in raw_line:
@@ -1414,7 +1539,7 @@ def _extract_model_tools_tags(
             ) and "standalone_model_artifact" not in tags:
                 tags.append("standalone_model_artifact")
 
-    if blob and model_artifacts and "standalone_model_artifact" not in tags:
+    if sign == "+" and blob and model_artifacts and "standalone_model_artifact" not in tags:
         for art in model_artifacts:
             if not isinstance(art, Mapping):
                 continue
@@ -1423,6 +1548,39 @@ def _extract_model_tools_tags(
                 tags.append("standalone_model_artifact")
                 break
     return tags
+
+
+def _extract_template_dir_mechanisms(
+    tpl_dir: Path,
+    *,
+    artifact_family_map: Mapping[str, str] | None = None,
+    runtime_reports: Mapping[str, Any] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Extract live ``(model_families, mode_b_tags, structural_tags)`` from a full template directory."""
+
+    parsed_sources: list[tuple[str, ast.Module]] = []
+    for py_path, py_tree in collect_live_template_py_files(tpl_dir):
+        try:
+            src_txt = py_path.read_text(encoding="utf-8", errors="replace")[:300_000]
+        except OSError:
+            continue
+        parsed_sources.append((src_txt, py_tree))
+    fams = set(
+        _extract_code_model_families(
+            parsed_sources,
+            "",
+            template_dir=tpl_dir,
+            runtime_reports=runtime_reports,
+            artifact_family_map=artifact_family_map,
+        )
+    )
+    mode_b: set[str] = set()
+    if parsed_sources:
+        _, mode_b = _active_ast_lines_and_mode_b_tags(parsed_sources, from_diff=False)
+    if runtime_reports and _has_zero_model_tool_telemetry(runtime_reports):
+        mode_b = set()
+    struct = _extract_ast_structural_tags(parsed_sources, from_diff=False)
+    return fams, mode_b, struct
 
 
 def extract_change_profile(
@@ -1435,9 +1593,17 @@ def extract_change_profile(
     screened_variants: Iterable[str] | None = None,
     model_artifacts: Sequence[Mapping[str, Any]] = (),
     template_dir: Path | None = None,
+    base_template_dir: Path | None = None,
     runtime_reports: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Classify a candidate or screened variant into canonical mechanism tags, symbols, and 7 dimensions."""
+    """Classify a candidate or screened variant into canonical mechanism tags, symbols, and 7 dimensions.
+
+    When both ``template_dir`` and ``base_template_dir`` are provided, computes exact full-template
+    AST/import deltas (``mechanisms(cand) - mechanisms(base)``) so untouched incumbent core engine code
+    inside refactored diff hunks is never falsely attributed or refuted. In patch-only mode, mechanisms
+    present symmetrically on both ``-`` and ``+`` lines of the same candidate's diff are similarly
+    excluded as refactored base code.
+    """
 
     if isinstance(hypothesis, Mapping):
         spec = HypothesisSpec(
@@ -1486,26 +1652,78 @@ def extract_change_profile(
     code_parts: list[str] = []
     unparsed_code_parts: list[str] = []
     parsed_py_sources: list[tuple[str, ast.Module]] = []
+    removed_code_parts: list[str] = []
+    removed_unparsed_parts: list[str] = []
+    removed_py_sources: list[tuple[str, ast.Module]] = []
 
     has_template_dir = template_dir is not None and template_dir.is_dir()
+    has_base_template_dir = base_template_dir is not None and base_template_dir.is_dir()
+    template_py_changes = [
+        ch
+        for ch in (changes or ())
+        if isinstance(ch, Mapping)
+        and str(ch.get("path") or "").startswith("template/")
+        and str(ch.get("patch") or "").strip()
+    ]
+    has_template_patch = bool(template_py_changes)
+
+    # When template_dir is supplied WITHOUT base_template_dir alongside real template diff hunks,
+    # keep template_mechanisms from the full template_dir while computing delta mechanism_tags /
+    # model_families from the diff (+ minus -) intersected with live template_dir (pruning dead
+    # branches like CONFIG['use_tsfm']=False without dumping untouched incumbent core mechanisms).
+    # Only fall back to full-template inspection when changes have no template patches, or when a
+    # synthetic caller supplies a purely additive non-matching stub patch against a live ecotk/ template.
+    use_patch_delta_with_tpl = False
+    if has_template_dir and not has_base_template_dir and has_template_patch:
+        assert template_dir is not None
+        any_removed_line = False
+        any_added_matches_disk = False
+        for ch in template_py_changes:
+            rel_p = str(ch.get("path") or "").removeprefix("template/")
+            disk_txt = ""
+            disk_file = template_dir / rel_p
+            if disk_file.is_file():
+                try:
+                    disk_txt = disk_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    disk_txt = ""
+            for raw_ln in str(ch.get("patch") or "").splitlines():
+                if raw_ln.startswith("-") and not raw_ln.startswith("---"):
+                    if raw_ln[1:].strip():
+                        any_removed_line = True
+                elif raw_ln.startswith("+") and not raw_ln.startswith("+++"):
+                    s_ln = raw_ln[1:].strip()
+                    if s_ln and disk_txt and s_ln in disk_txt:
+                        any_added_matches_disk = True
+        has_ecotk_helpers = any(
+            py_p != (template_dir / "predictor.py")
+            for py_p, _ in collect_live_template_py_files(template_dir)
+        )
+        use_patch_delta_with_tpl = bool(any_removed_line or any_added_matches_disk or not has_ecotk_helpers)
+
+    tpl_parsed_py_sources: list[tuple[str, ast.Module]] = []
     if has_template_dir:
+        assert template_dir is not None
         for py_path, py_tree in collect_live_template_py_files(template_dir):
             try:
                 src_txt = py_path.read_text(encoding="utf-8", errors="replace")[:300_000]
             except OSError:
                 continue
-            parsed_py_sources.append((src_txt, py_tree))
+            tpl_parsed_py_sources.append((src_txt, py_tree))
+        if not use_patch_delta_with_tpl:
+            parsed_py_sources.extend(tpl_parsed_py_sources)
 
+    parse_diff_py = (not has_template_dir) or use_patch_delta_with_tpl
     if added_lines is not None:
         raw_py_added: list[str] = []
         for line in added_lines:
             prefix, sep, rest = line.partition(":")
             if not sep:
-                if not has_template_dir:
+                if parse_diff_py:
                     raw_py_added.append(line)
             elif prefix.startswith("template/"):
                 if prefix.endswith(".py"):
-                    if not has_template_dir:
+                    if parse_diff_py:
                         raw_py_added.append(rest)
                 else:
                     s_rest = rest.strip()
@@ -1528,47 +1746,68 @@ def extract_change_profile(
             continue
         patch_text = str(ch.get("patch") or "")
         if path.endswith(".py"):
-            if not has_template_dir:
-                parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path)
+            if parse_diff_py:
+                parsed_hunks, unparsed_lines = _parse_py_patch_hunks(patch_text, path, sign="+")
                 parsed_py_sources.extend(parsed_hunks)
                 if unparsed_lines:
                     unparsed_code_parts.extend(unparsed_lines)
                     code_parts.extend(unparsed_lines)
+                rem_hunks, rem_unparsed = _parse_py_patch_hunks(patch_text, path, sign="-")
+                removed_py_sources.extend(rem_hunks)
+                if rem_unparsed:
+                    removed_unparsed_parts.extend(rem_unparsed)
+                    removed_code_parts.extend(rem_unparsed)
         else:
             for line in patch_text.splitlines():
                 if line.startswith("+") and not line.startswith("+++"):
                     s_item = line[1:].strip()
                     if s_item:
                         code_parts.append(s_item)
+                elif line.startswith("-") and not line.startswith("---"):
+                    s_item = line[1:].strip()
+                    if s_item:
+                        removed_code_parts.append(s_item)
 
     ast_mode_b_tags: set[str] = set()
     if parsed_py_sources:
         ast_live_lines, ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(
             parsed_py_sources,
-            from_diff=(template_dir is None),
+            from_diff=parse_diff_py,
         )
         code_parts.extend(ast_live_lines)
+
+    rem_ast_mode_b_tags: set[str] = set()
+    if removed_py_sources:
+        rem_live_lines, rem_ast_mode_b_tags = _active_ast_lines_and_mode_b_tags(
+            removed_py_sources,
+            from_diff=True,
+        )
+        removed_code_parts.extend(rem_live_lines)
 
     clean_summary = _strip_unchanged_clauses(summary)
     code_blob = "\n".join(code_parts[:400])
     unparsed_code_blob = "\n".join(unparsed_code_parts[:400])
+    rem_code_blob = "\n".join(removed_code_parts[:400])
+    rem_unparsed_blob = "\n".join(removed_unparsed_parts[:400])
     zero_runtime_mt = _has_zero_model_tool_telemetry(runtime_reports)
 
     inferred: list[str] = []
     model_families: list[str] = []
+    template_mechanisms: list[str] = []
+    removed_mechanisms: list[str] = []
     if not is_prose_only:
         artifact_family_map = _build_artifact_family_map(model_artifacts)
-        mt_tags = set(_extract_model_tools_tags(changes, blob=code_blob, model_artifacts=model_artifacts))
-        model_families = _extract_code_model_families(
+        mt_tags = set(_extract_model_tools_tags(changes, blob=code_blob, model_artifacts=model_artifacts, sign="+"))
+        cand_fams_list = _extract_code_model_families(
             parsed_py_sources,
             code_blob,
             unparsed_code_blob=unparsed_code_blob,
-            template_dir=template_dir,
+            template_dir=None if use_patch_delta_with_tpl else template_dir,
             runtime_reports=runtime_reports,
             artifact_family_map=artifact_family_map,
         )
         unparsed_mode_b_tags: set[str] = set()
-        if template_dir is None and unparsed_code_blob:
+        if parse_diff_py and unparsed_code_blob:
             _, unparsed_mode_b_tags = _extract_unparsed_code_signals(
                 unparsed_code_blob,
                 artifact_family_map=artifact_family_map,
@@ -1577,12 +1816,95 @@ def extract_change_profile(
         mode_b_candidates = mt_tags | ast_mode_b_tags | unparsed_mode_b_tags
         if zero_runtime_mt:
             mode_b_candidates = set()
+        struct_tags = _extract_ast_structural_tags(
+            parsed_py_sources,
+            unparsed_blob=unparsed_code_blob if parse_diff_py else "",
+            from_diff=parse_diff_py,
+        )
+        cand_fam_set = set(cand_fams_list)
+        cand_all_mechs = cand_fam_set | mode_b_candidates | struct_tags
+
+        tpl_fams: set[str] = set()
+        tpl_mode_b: set[str] = set()
+        tpl_struct: set[str] = set()
+        if use_patch_delta_with_tpl and template_dir is not None:
+            tpl_fams, tpl_mode_b, tpl_struct = _extract_template_dir_mechanisms(
+                template_dir,
+                artifact_family_map=artifact_family_map,
+                runtime_reports=runtime_reports,
+            )
+            template_mechanisms = sorted(tpl_fams | tpl_mode_b | tpl_struct)
+        else:
+            template_mechanisms = sorted(cand_all_mechs)
+
+        if has_template_dir and has_base_template_dir:
+            assert base_template_dir is not None
+            base_fams, base_mode_b, base_struct = _extract_template_dir_mechanisms(
+                base_template_dir,
+                artifact_family_map=artifact_family_map,
+            )
+            base_all = base_fams | base_mode_b | base_struct
+            added_fams = cand_fam_set - base_fams
+            added_mode_b = mode_b_candidates - base_mode_b
+            added_struct = struct_tags - base_struct
+            removed_mechanisms = sorted(base_all - cand_all_mechs)
+            model_families = sorted(added_fams)
+            eff_mode_b = added_mode_b
+            eff_struct = added_struct
+        elif parse_diff_py and (removed_py_sources or rem_code_blob or rem_unparsed_blob or use_patch_delta_with_tpl):
+            # Patch-only / template_dir-without-base refactor guard:
+            # mechanisms symmetrically appearing on both '-' and '+' lines are refactored base code,
+            # and when template_dir is available, intersect with live template_dir to prune dead branches.
+            rem_fams = set(
+                _extract_code_model_families(
+                    removed_py_sources,
+                    rem_code_blob,
+                    unparsed_code_blob=rem_unparsed_blob,
+                    artifact_family_map=artifact_family_map,
+                )
+            )
+            rem_mt_tags = set(_extract_model_tools_tags(changes, model_artifacts=model_artifacts, sign="-"))
+            rem_unparsed_mb: set[str] = set()
+            if rem_unparsed_blob:
+                _, rem_unparsed_mb = _extract_unparsed_code_signals(
+                    rem_unparsed_blob,
+                    artifact_family_map=artifact_family_map,
+                    fallback_blob=rem_code_blob,
+                )
+            rem_mode_b = rem_mt_tags | rem_ast_mode_b_tags | rem_unparsed_mb
+            rem_struct = _extract_ast_structural_tags(
+                removed_py_sources,
+                unparsed_blob=rem_unparsed_blob,
+                from_diff=True,
+            )
+            rem_all = rem_fams | rem_mode_b | rem_struct
+            live_pool = (tpl_fams | tpl_mode_b | tpl_struct) if use_patch_delta_with_tpl else cand_all_mechs
+            removed_mechanisms = sorted(rem_all - live_pool)
+            delta_fams = cand_fam_set - rem_fams
+            delta_mode_b = mode_b_candidates - rem_mode_b
+            delta_struct = struct_tags - rem_struct
+            if use_patch_delta_with_tpl:
+                # Prune dead-branch tags not live in template_dir (e.g. CONFIG['use_tsfm']=False)
+                delta_fams &= tpl_fams
+                delta_mode_b &= tpl_mode_b
+                delta_struct &= tpl_struct
+            model_families = sorted(delta_fams)
+            eff_mode_b = delta_mode_b
+            eff_struct = delta_struct
+        else:
+            model_families = cand_fams_list
+            eff_mode_b = mode_b_candidates
+            eff_struct = struct_tags
+
         for fam in model_families:
             if fam not in inferred:
                 inferred.append(fam)
-        for mt_tag in sorted(mode_b_candidates):
+        for mt_tag in sorted(eff_mode_b):
             if mt_tag not in inferred:
                 inferred.append(mt_tag)
+        for st_tag in sorted(eff_struct):
+            if st_tag not in inferred:
+                inferred.append(st_tag)
         if not inferred and not spec.mechanism_tags and has_template_edit:
             inferred.append("template_code_edit")
 
@@ -1633,6 +1955,8 @@ def extract_change_profile(
         "mechanism_tags": tags,
         "changed_files": changed_files,
         "model_families": model_families,
+        "template_mechanisms": template_mechanisms,
+        "removed_mechanisms": removed_mechanisms,
         "edit_scopes": scopes,
         "changed_symbols": symbols,
         "dimensions": dims,
@@ -1944,6 +2268,9 @@ def _classify_verdict(
     base_template_delta: float | None = None,
     base_groups: Mapping[str, float] | None = None,
     base_label: str = "",
+    base_win_share: float | None = None,
+    base_task_deltas: Sequence[float] | None = None,
+    base_err_corr: float | None = None,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -1969,8 +2296,9 @@ def _classify_verdict(
 
     # Ceteris paribus attribution for non-incumbent bases:
     # When a candidate was built on an archived non-incumbent base (base_digest != round_incumbent),
-    # attribute mechanism reversal/regression against its actual base (`base_hidden_delta`) rather than
-    # blaming a pre-existing base-vs-incumbent deficit (`base_hidden_mean < inc_hidden_mean`) on the edit.
+    # attribute mechanism reversal/regression/noop/micro-step strictly against its actual base
+    # (`base_hidden_delta`, `base_template_delta`, `base_win_share`, `base_task_deltas`, `base_err_corr`)
+    # rather than inheriting stale gains or deficits from the rejected parent against an older incumbent.
     eff_base_deficit = base_deficit
     if eff_base_deficit is None and base_hidden_delta is not None:
         eff_base_deficit = hidden_delta - base_hidden_delta
@@ -1980,30 +2308,39 @@ def _classify_verdict(
             base_hidden_delta > 0.0
             or (
                 base_hidden_delta >= -0.0005
-                and (
-                    (eff_base_deficit is not None and eff_base_deficit < -0.0005)
-                    or hidden_delta > 0.0
-                )
+                and eff_base_deficit is not None
+                and eff_base_deficit < -0.0005
             )
         )
     )
     attr_delta = base_hidden_delta if base_hidden_delta is not None else hidden_delta
     eff_template_gain = base_template_delta if base_template_delta is not None else template_gain
-
-    # Scissors divergence protection: when fixed-template direct hidden evaluation genuinely improved
-    # (template_gain >= +0.005, or transferred >=50% of positive local gain above +0.002), a negative
-    # noisy episode delta reflects inner-loop episode noise / anchoring rather than a local-to-hidden illusion.
-    tpl_scissors = (
-        (template_gain is not None and round(template_gain, 6) >= 0.005)
-        or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
+    eff_win_share = (
+        base_win_share
+        if (base_hidden_delta is not None and base_win_share is not None)
+        else win_share
     )
+    eff_task_deltas = (
+        list(base_task_deltas)
+        if (base_hidden_delta is not None and base_task_deltas)
+        else list(task_deltas)
+    )
+    eff_err_corr = (
+        base_err_corr
+        if (base_hidden_delta is not None and base_err_corr is not None)
+        else err_corr
+    )
+
+    # Site 1 (ceteris-paribus scissors divergence protection): use eff_template_gain (base-relative when
+    # base_template_delta is available) so a zero-gain clone of a rejected parent cannot inherit stale
+    # parent-vs-incumbent template_gain and skip LOCAL_TO_HIDDEN_ILLUSION.
+    tpl_scissors = eff_template_gain is not None and round(eff_template_gain, 6) >= 0.005
     tpl_transferred_local = bool(
         local_uq_delta is not None
         and local_uq_delta > 0.0
-        and any(
-            tg is not None and tg > 0.002 and tg >= 0.5 * local_uq_delta
-            for tg in (template_gain, base_template_delta)
-        )
+        and eff_template_gain is not None
+        and eff_template_gain > 0.002
+        and eff_template_gain >= 0.5 * local_uq_delta
     )
     tpl_not_positive = eff_template_gain is None or eff_template_gain <= 0.0
 
@@ -2013,14 +2350,9 @@ def _classify_verdict(
     # (vs ~0.14 agent baseline) are on incompatible baselines; only flag illusion if the candidate's own
     # absolute score genuinely collapsed from local to hidden.
     if tpl_scissors or tpl_transferred_local:
-        shown_tpl = (
-            base_template_delta
-            if (base_template_delta is not None and (template_gain is None or base_template_delta > template_gain))
-            else template_gain
-        )
-        if hidden_delta <= 0.0 and shown_tpl is not None:
+        if attr_delta <= 0.0 and eff_template_gain is not None:
             flags.append(
-                f"模板直评正向 ({shown_tpl:+.4f}) 与噪声回合 ({hidden_delta:+.4f}) 出现剪刀差"
+                f"模板直评正向 ({eff_template_gain:+.4f}) 与噪声回合 ({attr_delta:+.4f}) 出现剪刀差"
                 "（不判本地→隐藏期假象，不证伪机制）"
             )
     elif non_inc_base_protected:
@@ -2042,6 +2374,8 @@ def _classify_verdict(
             )
         ):
             flags.append(f"本地模板绝对分 {local_cand_mean:+.4f} → 隐藏绝对分 {hidden_cand_mean:+.4f} 明显坍塌")
+            if ci_crosses_zero is True:
+                flags.append("95% 置信区间跨零（单次样本不直接永久锁定过拟合陷阱，需显著或≥2次一致复现）")
             return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
     elif local_uq_delta is not None and (
         (local_uq_delta >= 0.005 and attr_delta <= 0.0)
@@ -2055,11 +2389,13 @@ def _classify_verdict(
             )
         else:
             flags.append(f"本地 {local_uq_delta:+.4f} → 隐藏 {hidden_delta:+.4f} 明显反转/缩水")
+        if ci_crosses_zero is True:
+            flags.append("95% 置信区间跨零（单次样本不直接永久锁定过拟合陷阱，需显著或≥2次一致复现）")
         return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
 
     # Confirmed regression vs high-gain / mixed-signal trade-off veto
     eff_groups = base_groups if (base_hidden_delta is not None and base_groups) else groups
-    max_group_gain = max(eff_groups.values()) if eff_groups else (max(task_deltas) if task_deltas else 0.0)
+    max_group_gain = max(eff_groups.values()) if eff_groups else (max(eff_task_deltas) if eff_task_deltas else 0.0)
     non_neg_or_ci_zero = hidden_delta >= 0.0 or (
         hidden_delta > -0.002 and (ci_crosses_zero is True or ci_crosses_zero is None)
     )
@@ -2074,46 +2410,57 @@ def _classify_verdict(
         )
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
-    # Never classify as CONFIRMED_REGRESSION when:
-    # (1) fixed-template hidden gain is genuinely positive (scissors divergence), OR
-    # (2) non-incumbent-base candidate improved over (or stayed within noise of) its own base, OR
-    # (3) |attr_delta| < 0.005 (sub-practical noise magnitude against own base/incumbent), OR
-    # (4) 95% CI crosses zero unless backed by a genuine credible-regression veto AND eff_template_gain <= 0.
+    # Confirmed regression (tautology removed): fire on either practical magnitude (|attr_delta| >= 0.005)
+    # OR unanimous statistically significant per-task regression (0/K wins, CI < 0, attr_delta <= -0.003,
+    # eff_template_gain <= 0) so consistent -0.004 regressions are not dropped while noisy single-task dips stay safe.
     has_practical_regression_mag = abs(attr_delta) >= 0.005
+    has_consistent_ci_regression = bool(
+        ci_crosses_zero is False
+        and attr_delta <= -0.003
+        and eff_win_share == 0.0
+        and len(eff_task_deltas) >= 2
+        and all(d < 0.0 for d in eff_task_deltas)
+        and tpl_not_positive
+    )
     ci_blocks_regression = (ci_crosses_zero is True) and not (credible_veto and tpl_not_positive)
     if (
         not tpl_scissors
         and not non_inc_base_protected
-        and has_practical_regression_mag
-        and hidden_delta < 0.0
+        and (has_practical_regression_mag or has_consistent_ci_regression)
+        and (hidden_delta < 0.0 or base_hidden_delta is not None)
         and attr_delta < 0.0
         and not ci_blocks_regression
-        and (
-            credible_veto
-            or attr_delta <= -0.002
-            or (attr_delta <= -0.0015 and win_share < 0.5)
-            or (attr_delta < -0.0005 and win_share <= 0.25)
-        )
     ):
         if credible_veto:
             flags.append("触发单任务可信退化否决")
+        elif has_consistent_ci_regression and not has_practical_regression_mag:
+            flags.append(
+                f"全任务一致退化（0/{len(eff_task_deltas)} 胜且 95% CI < 0，Δ={attr_delta:+.4f}）"
+            )
         return VERDICT_CONFIRMED_REGRESSION, flags
-    if not tpl_scissors and not non_inc_base_protected and hidden_delta < 0.0 and (
-        ci_blocks_regression or not has_practical_regression_mag
+    if not tpl_scissors and not non_inc_base_protected and attr_delta < 0.0 and (
+        ci_blocks_regression or not (has_practical_regression_mag or has_consistent_ci_regression)
     ):
         if ci_crosses_zero is True:
             flags.append("95% 置信区间跨零（未触发有效模板退化否决，不判确认退化）")
         elif not has_practical_regression_mag:
             flags.append(f"隐藏期幅度 |Δ|={abs(attr_delta):.4f} < 0.005（噪声量级，不判确认退化）")
 
-    # Ineffective no-op (HGM-Dual ineffective edit): genuinely near-identical outputs, not canceling swings
-    max_abs_task = max((abs(d) for d in task_deltas), default=abs(hidden_delta))
-    if abs(hidden_delta) < 0.001 and abs(attr_delta) < 0.001 and (
-        (err_corr is not None and err_corr >= 0.998)
+    # Site 2 (ceteris-paribus INEFFECTIVE_NOOP): when base_hidden_delta is available (base != incumbent),
+    # trigger on abs(attr_delta) < 0.001 against actual base rather than requiring abs(hidden_delta) < 0.001
+    # against an old incumbent.
+    max_abs_task = max((abs(d) for d in eff_task_deltas), default=abs(attr_delta))
+    noop_delta_ok = (
+        abs(attr_delta) < 0.001
+        if base_hidden_delta is not None
+        else (abs(hidden_delta) < 0.001 and abs(attr_delta) < 0.001)
+    )
+    if noop_delta_ok and (
+        (eff_err_corr is not None and eff_err_corr >= 0.998)
         or max_abs_task < 0.0005
     ):
-        if err_corr is not None and err_corr >= 0.998:
-            flags.append(f"err_corr={err_corr:.4f} 近似恒等输出")
+        if eff_err_corr is not None and eff_err_corr >= 0.998:
+            flags.append(f"err_corr={eff_err_corr:.4f} 近似恒等输出")
         return VERDICT_INEFFECTIVE_NOOP, flags
 
     # Trade-off specialist across horizons, task groups, or severe/inconsistent single-task regressions.
@@ -2156,9 +2503,17 @@ def _classify_verdict(
             flags.append(f"任务分化：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
-    # Confirmed stackable micro-step (never promote probe/diagnostic/nonfinite hard-gate rejects)
+    # Site 3 (ceteris-paribus CONFIRMED_MICRO_STEP): strictly require attr_delta > 0.0005 AND
+    # base_win_share >= 0.625 (when base_hidden_delta is available) so zero-marginal-gain clones of
+    # rejected parents never trigger CONFIRMED_MICRO_STEP or self-reinforcing Playbook SUPPORT ops.
     local_ok = local_uq_delta is None or local_uq_delta >= -0.0005
-    if hidden_delta > 0.0005 and win_share >= 0.625 and local_ok:
+    if (
+        hidden_delta > 0.0005
+        and attr_delta > 0.0005
+        and win_share >= 0.625
+        and eff_win_share >= 0.625
+        and local_ok
+    ):
         if hard_gate_rejected:
             flags.append(f"触发硬门控拒绝 ({decision_reason})，不可作为可叠加微步踏脚石")
             return VERDICT_INCONCLUSIVE_NOISE, flags
@@ -2269,17 +2624,14 @@ def _check_expectations(
                 else:
                     surprises.append(f"预期组 {hit}:{exp_dir}，实测 {groups[hit]:+.4f}")
 
-    tpl_scissors = (
-        (template_gain is not None and round(template_gain, 6) >= 0.005)
-        or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
-    )
+    eff_template_gain = base_template_delta if base_template_delta is not None else template_gain
+    tpl_scissors = eff_template_gain is not None and round(eff_template_gain, 6) >= 0.005
     tpl_transferred_local = bool(
         local_uq_delta is not None
         and local_uq_delta > 0.0
-        and any(
-            tg is not None and tg > 0.002 and tg >= 0.5 * local_uq_delta
-            for tg in (template_gain, base_template_delta)
-        )
+        and eff_template_gain is not None
+        and eff_template_gain > 0.002
+        and eff_template_gain >= 0.5 * local_uq_delta
     )
     suppress_reversal = (
         tpl_scissors
@@ -2305,33 +2657,46 @@ def _match_screen_for_candidate(
     candidate_symbols: Sequence[str],
     candidate_mechs: Sequence[str],
     template_digest: str = "",
+    relay_stage: int | None = None,
 ) -> Mapping[str, Any] | None:
     """Best-effort link from a round's candidate to its matching ``evolver_screen`` local pre/wf record."""
 
-    gen_variants: list[Mapping[str, Any]] = []
+    gen_variants: list[tuple[int | None, Mapping[str, Any]]] = []
     for batch in screens:
         if int(batch.get("generation") or 0) != generation:
             continue
+        b_stage_raw = batch.get("relay_stage")
+        b_stage = (
+            int(b_stage_raw)
+            if isinstance(b_stage_raw, int) and not isinstance(b_stage_raw, bool)
+            else None
+        )
         for var in batch.get("variants") or ():
             if isinstance(var, Mapping) and var.get("status") == "ok":
-                gen_variants.append(var)
+                gen_variants.append((b_stage, var))
     if not gen_variants:
         return None
     cand_td = str(template_digest or "").strip()[:16]
     if cand_td:
         exact_matches = [
-            (idx, var)
-            for idx, var in enumerate(gen_variants)
+            (idx, b_stage, var)
+            for idx, (b_stage, var) in enumerate(gen_variants)
             if str(var.get("template_digest") or "").strip()[:16] == cand_td
         ]
         if exact_matches:
-            # Prefer full scope over fast scope, and latest record within the same scope
-            exact_matches.sort(key=lambda iv: (1 if iv[1].get("scope") == "full" else 0, iv[0]))
-            return exact_matches[-1][1]
+            # Prefer matching relay_stage, then full scope over fast scope, then latest record
+            exact_matches.sort(
+                key=lambda item: (
+                    1 if (relay_stage is not None and item[1] == relay_stage) else 0,
+                    1 if item[2].get("scope") == "full" else 0,
+                    item[0],
+                )
+            )
+            return exact_matches[-1][2]
     sym_set = set(candidate_symbols)
     mech_set = set(candidate_mechs)
     best: tuple[float, Mapping[str, Any]] | None = None
-    for var in gen_variants:
+    for b_stage, var in gen_variants:
         var_td = str(var.get("template_digest") or "").strip()[:16]
         if cand_td and var_td and var_td != cand_td:
             # Provably different templates: never fall back to name/symbol heuristic cross-matching
@@ -2351,6 +2716,8 @@ def _match_screen_for_candidate(
             score += 1.5 * (len(mech_set & v_mechs) / max(1, len(mech_set | v_mechs)))
         if var.get("scope") == "full":
             score += 0.5
+        if relay_stage is not None and b_stage == relay_stage:
+            score += 0.4
         if score >= 1.5 and (best is None or score > best[0]):
             best = (score, var)
     return best[1] if best is not None else None
@@ -2743,11 +3110,19 @@ def _resolve_base_hidden_comparison(
         if len(g_buckets) >= 1
         else {}
     )
+    base_task_deltas = [round(v, 6) for v in task_diffs.values()]
+    base_win_share = (
+        round(sum(1 for v in task_diffs.values() if v > 0.0) / len(task_diffs), 4)
+        if task_diffs
+        else None
+    )
     out: dict[str, Any] = {
         "base_hidden_mean": base_mean,
         "base_hidden_delta": base_delta,
         "base_hidden_scale": scale,
         "base_groups": base_groups,
+        "base_task_deltas": base_task_deltas,
+        **({"base_win_share": base_win_share} if base_win_share is not None else {}),
     }
     if base_deficit is not None:
         out["base_deficit"] = base_deficit
@@ -2756,11 +3131,27 @@ def _resolve_base_hidden_comparison(
     return out
 
 
+def _hidden_episodes_used_mode_b(round_: Mapping[str, Any], cand_name: str, digest_id: str) -> bool:
+    """True when hidden-stage episodes for this candidate recorded live Mode B tool execution."""
+
+    for ep in round_.get("episodes") or ():
+        if not isinstance(ep, Mapping):
+            continue
+        if (cand_name and ep.get("candidate") == cand_name) or (digest_id and ep.get("harness") == digest_id):
+            sec = finite_float(ep.get("model_tool_seconds")) or 0.0
+            hits = int(ep.get("model_cache_hits") or 0)
+            misses = int(ep.get("model_cache_misses") or 0)
+            if sec > 0.0 or hits > 0 or misses > 0:
+                return True
+    return False
+
+
 def build_attribution_records(
     view: Mapping[str, Any],
     *,
     task_groups: Mapping[str, str] | None = None,
     diversity: Mapping[str, Any] | None = None,
+    harness_templates: Mapping[str, Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Build deterministic 4D attribution records for every compared candidate in a folded run view."""
 
@@ -2774,6 +3165,13 @@ def build_attribution_records(
         cv = finite_float(pair.get("err_corr"))
         if da and db and cv is not None:
             pairwise_corr[(min(da, db), max(da, db))] = cv
+    # Ingest preserved historical pairwise err_corr for superseded incumbents & non-incumbent bases
+    for raw_k, raw_v in ((diversity or {}).get("historical_err_corr") or {}).items():
+        if isinstance(raw_k, str) and "|" in raw_k:
+            pa, _, pb = raw_k.partition("|")
+            cv = finite_float(raw_v)
+            if pa and pb and cv is not None:
+                pairwise_corr.setdefault((min(pa, pb), max(pa, pb)), cv)
     seed_dig = str((view.get("seed") or {}).get("digest") or "")
     view_inc = str(view.get("incumbent") or "")
     screens = view.get("screens") or ()
@@ -2787,10 +3185,8 @@ def build_attribution_records(
     llm_ep_tasks_by_digest: dict[str, dict[str, float]] = {}
     dec_tasks_by_digest: dict[str, dict[str, float]] = {}
 
-    for round_ in view.get("rounds") or ():
+    for round_ in _completed_rounds(view):
         gen = int(round_.get("generation") or 0)
-        if round_.get("finished") is False:
-            continue
         if gen <= 0:
             _ingest_container_hidden_scores(
                 round_,
@@ -2847,16 +3243,21 @@ def build_attribution_records(
             base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
             beam_parent_dig = str(cand.get("beam_parent") or "")
             beam_parent_lbl = str(cand.get("beam_parent_label") or "")
-            if base_obj.get("digest"):
-                base_label = str(base_obj.get("label") or "incumbent")
-                base_digest = str(base_obj.get("digest"))
-            elif beam_parent_dig and beam_parent_dig != round_inc:
-                base_label = beam_parent_lbl or beam_parent_dig[:12]
-                base_digest = beam_parent_dig
+            resolved_origin_dig, origin_src = resolve_candidate_origin(
+                cand, round_incumbent=round_inc
+            )
+            parent_digest = str(cand.get("parent") or round_inc)
+            if resolved_origin_dig and resolved_origin_dig != parent_digest:
+                base_digest = resolved_origin_dig
+                if origin_src == "base":
+                    base_label = str(base_obj.get("label") or resolved_origin_dig[:12])
+                elif origin_src == "beam_parent":
+                    base_label = beam_parent_lbl or resolved_origin_dig[:12]
+                else:
+                    base_label = str(base_obj.get("label") or resolved_origin_dig[:12])
             else:
                 base_label = str(base_obj.get("label") or "incumbent")
-                base_digest = str(cand.get("parent") or round_inc)
-            parent_digest = str(cand.get("parent") or round_inc)
+                base_digest = parent_digest
             parent_is_adopted = bool(
                 parent_digest and parent_digest != seed_dig and parent_digest in adopted_gen_by_digest
             )
@@ -2907,6 +3308,20 @@ def build_attribution_records(
             round_artifacts = tuple(
                 item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
             )
+            cand_smoke_rep = cand.get("smoke") if isinstance(cand.get("smoke"), Mapping) else None
+            if (
+                cand_smoke_rep is not None
+                and _has_zero_model_tool_telemetry(cand_smoke_rep)
+                and _hidden_episodes_used_mode_b(round_, name, digest_id)
+            ):
+                # Do not let an errored/zero local smoke strip Mode B tags when hidden episodes ran Mode B.
+                cand_smoke_rep = None
+            cand_tpl_dir = (harness_templates or {}).get(digest_id) if digest_id else None
+            base_tpl_dir = (
+                (harness_templates or {}).get(base_digest)
+                if (base_digest and base_digest != digest_id)
+                else ((harness_templates or {}).get(parent_digest) if parent_digest else None)
+            )
             profile = extract_change_profile(
                 changes,
                 summary=summary,
@@ -2914,7 +3329,9 @@ def build_attribution_records(
                 hypothesis=spec,
                 screened_variants=gen_screened_variants,
                 model_artifacts=(*all_model_artifacts, *round_artifacts),
-                runtime_reports=cand.get("smoke") if isinstance(cand.get("smoke"), Mapping) else None,
+                template_dir=cand_tpl_dir,
+                base_template_dir=base_tpl_dir,
+                runtime_reports=cand_smoke_rep,
             )
 
             tasks_list = decision.get("tasks") or ()
@@ -2934,6 +3351,12 @@ def build_attribution_records(
             groups = _extract_groups_from_decision(decision, task_groups=task_groups)
             smoke_m = _extract_local_smoke_metrics(cand.get("smoke"))
             cand_tpl_digest = str(cand.get("template_digest") or smoke_m.get("template_digest") or "").strip()[:16]
+            cand_rstage_raw = cand.get("relay_stage")
+            cand_rstage = (
+                int(cand_rstage_raw)
+                if isinstance(cand_rstage_raw, int) and not isinstance(cand_rstage_raw, bool)
+                else None
+            )
             matched_screen = (
                 _match_screen_for_candidate(
                     screens,
@@ -2942,6 +3365,7 @@ def build_attribution_records(
                     candidate_symbols=profile["changed_symbols"],
                     candidate_mechs=profile["mechanism_tags"],
                     template_digest=cand_tpl_digest,
+                    relay_stage=cand_rstage,
                 )
                 if profile["is_template_change"] and not profile["is_prose_only"]
                 else None
@@ -2953,7 +3377,14 @@ def build_attribution_records(
             )
             local_uq = finite_float(smoke_m.get("local_uq_delta"))
             if local_uq is None and matched_screen is not None:
-                local_uq = finite_float(matched_screen.get("gain"))
+                ms_tids = matched_screen.get("task_ids")
+                fast_strict_subset = bool(
+                    str(matched_screen.get("scope") or "") == "fast"
+                    and isinstance(ms_tids, (list, tuple))
+                    and 0 < len(ms_tids) < total_tasks
+                )
+                if not fast_strict_subset:
+                    local_uq = finite_float(matched_screen.get("gain"))
             local_cand_mean = finite_float(smoke_m.get("local_cand_mean"))
             local_inc_mean = finite_float(smoke_m.get("local_incumbent_mean"))
             if (local_cand_mean is None or local_inc_mean is None) and matched_screen is not None:
@@ -3036,6 +3467,17 @@ def build_attribution_records(
             base_hidden_scale = str(base_cmp.get("base_hidden_scale") or "")
             base_template_delta = finite_float(base_cmp.get("base_template_delta"))
             base_groups = base_cmp.get("base_groups") if isinstance(base_cmp.get("base_groups"), Mapping) else {}
+            base_win_share = finite_float(base_cmp.get("base_win_share"))
+            base_task_deltas = (
+                [v for raw in (base_cmp.get("base_task_deltas") or ()) if (v := finite_float(raw)) is not None]
+                if base_cmp
+                else []
+            )
+            base_err_corr: float | None = None
+            if base_digest and digest_id and base_digest != digest_id and base_digest != round_inc:
+                base_err_corr = pairwise_corr.get((min(base_digest, digest_id), max(base_digest, digest_id)))
+                if base_err_corr is None and view_inc and base_digest == view_inc:
+                    base_err_corr = finite_float(err_vs_inc.get(digest_id))
             eff_base_deficit_rec = (
                 base_deficit
                 if base_deficit is not None
@@ -3047,10 +3489,8 @@ def build_attribution_records(
                     base_hidden_delta > 0.0
                     or (
                         base_hidden_delta >= -0.0005
-                        and (
-                            (eff_base_deficit_rec is not None and eff_base_deficit_rec < -0.0005)
-                            or hidden_delta > 0.0
-                        )
+                        and eff_base_deficit_rec is not None
+                        and eff_base_deficit_rec < -0.0005
                     )
                 )
             )
@@ -3088,6 +3528,9 @@ def build_attribution_records(
                     base_template_delta=base_template_delta,
                     base_groups=base_groups,
                     base_label=base_label,
+                    base_win_share=base_win_share,
+                    base_task_deltas=base_task_deltas or None,
+                    base_err_corr=base_err_corr,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -3129,17 +3572,14 @@ def build_attribution_records(
             local_ref = (
                 local_wf if (local_wf is not None and (not screen_unmatched or local_uq is None)) else local_uq
             )
-            tpl_scissors_rec = (
-                (template_gain is not None and round(template_gain, 6) >= 0.005)
-                or (base_template_delta is not None and round(base_template_delta, 6) >= 0.005)
-            )
+            eff_tpl_gain_rec = base_template_delta if base_template_delta is not None else template_gain
+            tpl_scissors_rec = eff_tpl_gain_rec is not None and round(eff_tpl_gain_rec, 6) >= 0.005
             tpl_transferred_rec = bool(
                 local_ref is not None
                 and local_ref > 0.0
-                and any(
-                    tg is not None and tg > 0.002 and tg >= 0.5 * local_ref
-                    for tg in (template_gain, base_template_delta)
-                )
+                and eff_tpl_gain_rec is not None
+                and eff_tpl_gain_rec > 0.002
+                and eff_tpl_gain_rec >= 0.5 * local_ref
             )
             attr_delta_rec = base_hidden_delta if base_hidden_delta is not None else hidden_delta
             if local_ref is None:
@@ -3181,6 +3621,8 @@ def build_attribution_records(
                 **({"base_deficit": round(base_deficit, 6)} if base_deficit is not None else {}),
                 **({"base_template_delta": round(base_template_delta, 6)} if base_template_delta is not None else {}),
                 **({"base_groups": dict(base_groups)} if base_groups else {}),
+                **({"base_win_share": round(base_win_share, 4)} if base_win_share is not None else {}),
+                **({"base_err_corr": round(base_err_corr, 4)} if base_err_corr is not None else {}),
                 **({"beam_branch": int(cand["beam_branch"])} if cand.get("beam_branch") is not None else {}),
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
@@ -3190,6 +3632,16 @@ def build_attribution_records(
                 "evidence_refs": list(spec.evidence_refs),
                 "changed_files": list(profile.get("changed_files") or ()),
                 "model_families": cand_families,
+                **(
+                    {"template_mechanisms": list(profile.get("template_mechanisms") or ())}
+                    if profile.get("template_mechanisms")
+                    else {}
+                ),
+                **(
+                    {"removed_mechanisms": list(profile.get("removed_mechanisms") or ())}
+                    if profile.get("removed_mechanisms")
+                    else {}
+                ),
                 "mechanism_tags": profile["mechanism_tags"],
                 "edit_scopes": profile["edit_scopes"],
                 "changed_symbols": profile["changed_symbols"],
@@ -3212,6 +3664,7 @@ def build_attribution_records(
                 **({"probe_status": probe_status} if probe_status is not None else {}),
                 "hidden_delta": round(hidden_delta, 6),
                 "interval": list(interval) if isinstance(interval, (list, tuple)) else [None, None],
+                **({"ci_crosses_zero": ci_crosses_zero} if ci_crosses_zero is not None else {}),
                 "reason": reason,
                 "better": better,
                 "tasks": total_tasks,
@@ -3754,7 +4207,7 @@ def summarize_screen_batch(
             **({"task_ids": var_task_ids} if var_task_ids else {}),
         }
         for key in (
-            "mean", "gain", "pre_gain", "walk_forward_gain", "err_corr",
+            "mean", "gain", "pre_gain", "walk_forward_gain", "err_corr", "pred_rms_dist",
             "blend_w", "blend_pre_gain", "blend_uq_gain", "blend_wf_gain",
             "better", "worse", "worst", "group_split", "blend_group_split",
         ):
@@ -4272,6 +4725,7 @@ def episode_note_veracity_badge(
     *,
     template_score: float | None = None,
     transcript_text: str = "",
+    transcript_materialized: bool = True,
 ) -> str:
     """Deterministic objective veracity badge for one inner-loop episode note in ``evidence/lessons.md``."""
 
@@ -4296,7 +4750,9 @@ def episode_note_veracity_badge(
             else:
                 badges.append(f"自写评分 · 隐藏期 {hid:+.3f}")
 
-    # Detect unverified multi-window / walk-forward claims (2026-12-01 review: ~20% overstated validation)
+    # Detect unverified multi-window / walk-forward claims (2026-12-01 review: ~20% overstated validation).
+    # For episodes beyond MAX_MATERIALIZED_EPISODES whose transcripts were not materialized to disk,
+    # label neutrally as ``unmaterialized`` instead of emitting a false unverified-claim warning.
     if _MULTI_WINDOW_CLAIM_RE.search(note_text or ""):
         has_host_multi = False
         for bucket_key in ("evaluations", "submissions"):
@@ -4312,10 +4768,14 @@ def episode_note_veracity_badge(
                     break
             if has_host_multi:
                 break
-        exec_tx = _extract_exec_transcript_text(transcript_text)
-        has_cmd_multi = bool(exec_tx and _VERIFY_CMD_RE.search(exec_tx))
-        if not (has_host_multi or has_cmd_multi):
-            badges.append("⚠ 声称多窗/前滚验证但未检出对应记录")
+        if not has_host_multi:
+            if not transcript_materialized and not transcript_text:
+                badges.append("unmaterialized")
+            else:
+                exec_tx = _extract_exec_transcript_text(transcript_text)
+                has_cmd_multi = bool(exec_tx and _VERIFY_CMD_RE.search(exec_tx))
+                if not has_cmd_multi:
+                    badges.append("⚠ 声称多窗/前滚验证但未检出对应记录")
     return f"[{' | '.join(badges)}]" if badges else ""
 
 
@@ -4325,16 +4785,23 @@ def build_experience_artifacts(
     prior: Sequence[Mapping[str, Any]] = (),
     task_groups: Mapping[str, str] | None = None,
     diversity: Mapping[str, Any] | None = None,
+    harness_templates: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """One-shot deterministic assembly of all VEEL evidence artifacts and structured Playbook state."""
 
-    records = build_attribution_records(view, task_groups=task_groups, diversity=diversity)
+    records = build_attribution_records(
+        view,
+        task_groups=task_groups,
+        diversity=diversity,
+        harness_templates=harness_templates,
+    )
     playbook = build_experience_playbook(
         view,
         prior=prior,
         task_groups=task_groups,
         diversity=diversity,
         attribution_records=records,
+        harness_templates=harness_templates,
     )
     has_rounds = any(int(r.get("generation") or 0) > 0 for r in (view.get("rounds") or ()))
     has_screens = bool(view.get("screens"))

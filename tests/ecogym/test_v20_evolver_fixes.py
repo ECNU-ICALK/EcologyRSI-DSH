@@ -1041,7 +1041,8 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
             t4 = _make_tools(root / "t4", benches=b_4)
             self.assertEqual([b.task.id for b in t4._fast_benches()], [b.task.id for b in b_4])
 
-            # 2) 8-task cross-domain-style suite (4 groups x [base, OOD]) -> never drops OOD tasks!
+            # 2) 8-task cross-domain-style suite (4 groups x [base, OOD]) -> 1 representative per group
+            #    (4 tasks, prioritizing OOD/deficit tasks so 1 parallel wave fits under branch_workers=4)
             b_8 = [
                 _b("g1@1", "g1"), _b("g1@1:OOD_A", "g1"),
                 _b("g2@1", "g2"), _b("g2@1:OOD_A", "g2"),
@@ -1050,12 +1051,11 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
             ]
             t8 = _make_tools(root / "t8", benches=b_8)
             fast8 = [b.task.id for b in t8._fast_benches()]
-            self.assertEqual(len(fast8), 8)
+            self.assertEqual(len(fast8), 4)
             for grp in ("g1", "g2", "g3", "g4"):
-                self.assertIn(f"{grp}@1", fast8)
                 self.assertIn(f"{grp}@1:OOD_A", fast8)
 
-            # 3) Large 12-task suite (3 groups x [base, OOD_A, OOD_B, OOD_C]) -> picks base + worst-gap OOD per group
+            # 3) Large 12-task suite (3 groups x [base, OOD_A, OOD_B, OOD_C]) -> picks worst-gap/OOD rep per group
             b_12 = [
                 _b(f"grp{g}@1{suf}", f"grp{g}")
                 for g in (1, 2, 3)
@@ -1073,8 +1073,7 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
                 "grp1@1:OOD_C": {"status": "ok", "score": 0.10},  # largest deficit (-0.25)
             }
             fast12 = [b.task.id for b in t12._fast_benches()]
-            self.assertEqual(len(fast12), 6)
-            self.assertIn("grp1@1", fast12)
+            self.assertEqual(len(fast12), 3)
             self.assertIn("grp1@1:OOD_C", fast12)
 
             # 4) Plain non-OOD synthetic suite with no baseline gap -> still 1 per group

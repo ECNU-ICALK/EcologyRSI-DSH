@@ -676,6 +676,12 @@ def _mode_b_training_profile(model_context: Any | None) -> dict[str, Any] | None
             "(ecogym_models.predict_tabular / predict_tabular_batch / predict_sequence / predict_artifact); "
             "never issue per-step or per-target scalar IPC loops."
         ),
+        "neural_tabular_pooling": (
+            "For GPU neural tabular trainers (realmlp / tabm), NEVER call fit_tabular() separately per "
+            "(target, horizon) pair inside fit(); instead pool standardized (target_id, horizon, features) "
+            "samples into a single fit_tabular() handle + predict_tabular_batch(), OR train once across "
+            "tasks via train_standalone_model and infer via predict_artifact()."
+        ),
         "causal_residual_decomposition": (
             "y_hat = y_anchor + r_action_sign_constrained(u_fut) + g_control_blind(hist, env_fut): "
             "keep counterfactual probe monotonicity inside a fast sign-constrained action head while "

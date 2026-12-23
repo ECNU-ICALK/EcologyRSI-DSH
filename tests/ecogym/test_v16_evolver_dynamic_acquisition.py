@@ -228,8 +228,17 @@ def _make_fake_acquire_module(base_dir: Path) -> tuple[types.ModuleType, dict[st
             "reason": reason,
         }
 
+    def acquired_repo_ids(root=None) -> frozenset[str]:
+        del root
+        return frozenset(
+            str(m["repo_id"]).strip()
+            for m in state["models"]
+            if isinstance(m, dict) and str(m.get("repo_id") or "").strip()
+        )
+
     mod.ACQUIRED_MODELS_DIR_ENV = "ECOGYM_ACQUIRED_MODELS_DIR"  # type: ignore[attr-defined]
     mod.acquired_models_root = lambda: base_dir  # type: ignore[attr-defined]
+    mod.acquired_repo_ids = acquired_repo_ids  # type: ignore[attr-defined]
     mod.AcquiredResourceRegistry = FakeRegistry  # type: ignore[attr-defined]
     mod.install_model_package = install_model_package  # type: ignore[attr-defined]
     mod.download_model_weights = download_model_weights  # type: ignore[attr-defined]

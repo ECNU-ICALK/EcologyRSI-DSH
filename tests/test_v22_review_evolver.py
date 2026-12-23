@@ -522,9 +522,10 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
             self.assertIn("probe_run_timeout", rep_to[bench.task.id]["probes"]["failed_probes"])
 
     def test_04b_fast_full_coverage_uses_dual_track_pre_and_full_probe_cache_reuse(self) -> None:
-        # 4-group x [base, OOD] = 8-task suite (cross_domain@1 layout where _fast_benches returns 8/8)
+        # 2-group x [base, OOD] = 4-task suite where _fast_benches covers 4/4 (dual-track pre-screen),
+        # while scope="fast" ALWAYS uses FAST_SCREEN_PROBE_SAMPLE_SIZE (16) and scope="full" upgrades to 32.
         benches = []
-        for gi in range(1, 5):
+        for gi in range(1, 3):
             benches.append(_make_action_bench(task_id=f"g{gi}@1", dataset=f"g{gi}", seed_val=10 + gi))
             benches.append(_make_action_bench(task_id=f"g{gi}@1:OOD", dataset=f"g{gi}", seed_val=20 + gi))
 
@@ -542,7 +543,7 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
                 ),
                 shared_judged=shared_judged,
             )
-            self.assertEqual(len(tools._fast_benches()), 8)
+            self.assertEqual(len(tools._fast_benches()), 4)
 
             vnames = ("v1", "v2", "v3", "v4", "v_neg_corr", "v_orth")
             for vn in vnames:
@@ -609,13 +610,14 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
                 self.assertNotIn("pre_gain", by_name["v4"])
                 self.assertNotIn("pre_gain", by_name["v_neg_corr"])
 
-                # Full-coverage multi-task fast screen cached FULL_PROBE_SAMPLE_SIZE (32),
-                # so calling scope="full" on v1 hits cache with ZERO extra judge_program or probe calls!
-                calls_before_full = len(judge_calls)
-                res_full = tools.screen_templates(["v1"], scope="full")
-                self.assertEqual(len(judge_calls), calls_before_full)
-                self.assertEqual(res_full["variants"][0]["name"], "v1")
-                self.assertTrue(res_full["variants"][0]["cached"])
+                # scope="fast" always keeps FAST_SCREEN_PROBE_SAMPLE_SIZE (16) even on full-coverage suites;
+                # calling scope="full" upgrades to FULL_PROBE_SAMPLE_SIZE (32), then a second scope="full" hits cache.
+                res_full_1 = tools.screen_templates(["v1"], scope="full")
+                self.assertEqual(res_full_1["variants"][0]["name"], "v1")
+                calls_after_full_1 = len(judge_calls)
+                res_full_2 = tools.screen_templates(["v1"], scope="full")
+                self.assertEqual(len(judge_calls), calls_after_full_1)
+                self.assertTrue(res_full_2["variants"][0]["cached"])
 
     # ------------------------------------------------------------------
     # 5. #214 P1 #10: _resolve_variant_template unwraps variants/<name>/template/
