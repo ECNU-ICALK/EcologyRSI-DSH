@@ -1764,6 +1764,16 @@ print(json.dumps({
                 )
                 self.assertEqual(blind_partial_act, [0, 1])
 
+                # Named spec at index 0 must NEVER apply positionally to a differently named column!
+                blind_reordered = worker_mod._resolve_control_blind_indices(
+                    True,
+                    2,
+                    [],
+                    future_columns=["mystery_u", "ambient_temp"],
+                    future_specs=[{"name": "ambient_temp", "role": "environment"}],
+                )
+                self.assertEqual(blind_reordered, [0])
+
                 # 3b) Track-1 ONNX enforces spec['bounds'] even when input key is custom 'x' (no history key)!
                 onnx_path = root / "bounds_only.onnx"
                 onnx_path.write_bytes(b"FAKE_ONNX")

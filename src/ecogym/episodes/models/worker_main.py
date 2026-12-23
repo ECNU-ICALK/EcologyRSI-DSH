@@ -1170,6 +1170,7 @@ def _resolve_control_blind_indices(
     cols = [str(c) for c in (future_columns or ())]
     role_by_name: dict[str, str] = {}
     role_by_idx: dict[int, str] = {}
+    unnamed_role_by_idx: dict[int, str] = {}
     if future_specs:
         for idx, item in enumerate(future_specs):
             if isinstance(item, Mapping):
@@ -1179,6 +1180,8 @@ def _resolve_control_blind_indices(
                     name = str(item.get("name") or "").strip()
                     if name:
                         role_by_name[name] = norm_r
+                    elif idx < n_fut:
+                        unnamed_role_by_idx[idx] = norm_r
                     if idx < n_fut:
                         role_by_idx[idx] = norm_r
     blind: list[int] = []
@@ -1187,8 +1190,9 @@ def _resolve_control_blind_indices(
             blind.append(idx)
             continue
         col_name = cols[idx] if idx < len(cols) else ""
-        declared_role = role_by_name.get(col_name, "") if col_name else ""
-        if not declared_role:
+        if col_name:
+            declared_role = role_by_name.get(col_name, "") or unnamed_role_by_idx.get(idx, "")
+        else:
             declared_role = role_by_idx.get(idx, "")
         if declared_role:
             if declared_role not in safe_roles:
