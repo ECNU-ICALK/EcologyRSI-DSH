@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 
 from ..data.spec import parse_step_seconds, steps_per_day
-from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, episode_of, future_columns, visible_columns
+from ..episodes.judge import PRE_LOCAL_STAGE, calibration_pre_stage, future_columns, visible_columns
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
 from ..protocol.views import LeakageError
@@ -32,6 +32,7 @@ from ..task.spec import base_id
 ATLAS_MAX_LINES = 90
 ATLAS_MAX_LINES_CAP = 240
 MAX_UQ_QUERIES = 24
+MAX_UQ_QUERIES_PER_RUN = 48
 MAX_CONFIRMED_SIGNALS = 8
 MAX_SIGNALS_PER_CELL = 2
 MIN_PROBE_SAMPLES = 20
@@ -64,6 +65,8 @@ class DataAtlas:
     audit_findings: tuple[str, ...]
     residual_stats: dict[str, Any]
     groups: dict[str, tuple[str, ...]]
+    uq_queries_used: int = 0
+    uq_queries_budget: int = MAX_UQ_QUERIES_PER_RUN
 
 
 def discovery_forbidden_terms(tasks: Sequence[Any]) -> list[str]:
@@ -168,23 +171,40 @@ def _pearson(x: np.ndarray, y: np.ndarray, *, min_n: int = MIN_PROBE_SAMPLES) ->
 CAUSAL_ACF_DRIFT_THRESHOLD = 0.25  # causal lag-h error autocorrelation corr(e_{t|t-h}, e_{t+h|t}) drift floor
 
 
-def _causal_lag_acf(values: np.ndarray, times: np.ndarray, lag: int) -> float | None:
+def _causal_lag_acf(
+    values: np.ndarray,
+    times: np.ndarray,
+    lag: int,
+    *,
+    episodes: Sequence[Any] | np.ndarray | None = None,
+) -> float | None:
     """Causal non-overlapping lag-h error autocorrelation ``corr(e_{t|t-h}, e_{t+h|t})``.
 
-    Avoids the artificial MA(h-1) overlap correlation ``(h-1)/h`` that inflates naive lag-1 ACF on h > 1.
+    Avoids the artificial MA(h-1) overlap correlation ``(h-1)/h`` that inflates naive lag-1 ACF on h > 1,
+    and keys timestamps by ``(episode, time)`` on multi-episode stages so separate episodes never collide.
     """
 
     lag_i = max(1, int(lag))
     if values.size < MIN_ACF_PAIRS + 1 or times.size != values.size:
         return None
-    t_to_idx = {int(t): idx for idx, t in enumerate(times)}
+    use_ep = episodes is not None and len(episodes) == values.size
     a_vals: list[float] = []
     b_vals: list[float] = []
-    for idx, t in enumerate(times):
-        nxt = t_to_idx.get(int(t) + lag_i)
-        if nxt is not None:
-            a_vals.append(float(values[idx]))
-            b_vals.append(float(values[nxt]))
+    if use_ep:
+        assert episodes is not None
+        et_to_idx = {(str(episodes[idx]), int(t)): idx for idx, t in enumerate(times)}
+        for idx, t in enumerate(times):
+            nxt = et_to_idx.get((str(episodes[idx]), int(t) + lag_i))
+            if nxt is not None:
+                a_vals.append(float(values[idx]))
+                b_vals.append(float(values[nxt]))
+    else:
+        t_to_idx = {int(t): idx for idx, t in enumerate(times)}
+        for idx, t in enumerate(times):
+            nxt = t_to_idx.get(int(t) + lag_i)
+            if nxt is not None:
+                a_vals.append(float(values[idx]))
+                b_vals.append(float(values[nxt]))
     if len(a_vals) < MIN_ACF_PAIRS:
         return None
     return _pearson(np.asarray(a_vals, dtype=float), np.asarray(b_vals, dtype=float), min_n=MIN_ACF_PAIRS)
@@ -243,13 +263,20 @@ def _fmt_gap(steps: int, step_str: str) -> str:
 def _is_diurnal_cycle(step_str: str, season_steps: int) -> bool:
     """True when ``season_steps`` equals one 24-hour diurnal cycle at sub-daily resolution (``>= 4`` steps/day)."""
 
-    if season_steps < 4:
+    if season_steps < 4 or not str(step_str or "").strip():
         return False
+    norm_step = str(step_str).strip()
     try:
-        spd = steps_per_day(step_str)
+        spd = steps_per_day(norm_step)
     except ValueError:
-        return False
+        try:
+            spd = steps_per_day(norm_step.lower())
+        except ValueError:
+            return False
     return spd >= 4.0 and abs(float(season_steps) - spd) < 1e-6
+
+
+is_diurnal_cycle = _is_diurnal_cycle
 
 
 def _build_probe_map(
@@ -496,6 +523,7 @@ def _aggregate_fold_residuals(
         obs = np.asarray(stage.observed, dtype=float)
         base = np.asarray(stage.baseline, dtype=float)
         times = np.asarray(stage.time, dtype=np.int64)
+        ep_arr = getattr(stage, "episode", None)
         resid_mat = obs - pred  # y - y_hat
         err_mat = pred - obs
         b_err_mat = base - obs
@@ -514,7 +542,7 @@ def _aggregate_fold_residuals(
                 denom = max(rmse, b_rmse)
                 sk = (b_rmse - rmse) / denom if denom > 1e-12 else 0.0
                 h_skills.setdefault(h, []).append(sk)
-            acf = _causal_lag_acf(r, times, h)
+            acf = _causal_lag_acf(r, times, h, episodes=ep_arr)
             if acf is not None:
                 h_acf.setdefault(h, []).append(acf)
             tot_sq = float(np.sum(err[fin] ** 2)) if fin.any() else 0.0
@@ -550,11 +578,16 @@ def _thresholdout_signal_screen(
     pre_evals: Mapping[str, Evaluation],
     uq_evals: Mapping[str, Evaluation],
     cumulative_cols: set[str],
-) -> tuple[list[dict[str, Any]], int]:
-    """Thresholdout-style screening: propose & rank exclusively on ``calibration_pre``; 1-bit sign gate on ``uq``."""
+    *,
+    max_uq_queries: int = MAX_UQ_QUERIES,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Thresholdout-style screening: propose & rank exclusively on ``calibration_pre``; 1-bit sign gate on ``uq``.
+
+    Returns ``(confirmed_signals, pre_proposal_count, uq_queries_spent)``. Strictly deterministic (zero random noise).
+    """
 
     if not pre_evals:
-        return [], 0
+        return [], 0, 0
 
     # Step 1: Collect correlation statistics strictly on calibration_pre
     pre_stats: dict[tuple[str, str], list[tuple[str, str, float]]] = {}
@@ -649,10 +682,12 @@ def _thresholdout_signal_screen(
             continue
         seen_cell_col.add(dedup_key)
         by_horizon.setdefault(int(prop["horizon"]), []).append(prop)
+    query_cap = max(0, min(int(max_uq_queries), MAX_UQ_QUERIES))
     proposals: list[dict[str, Any]] = []
     horizons_order = sorted(by_horizon)
     idx_by_h = {h: 0 for h in horizons_order}
-    while len(proposals) < MAX_UQ_QUERIES:
+    proposal_cap = query_cap if (uq_evals and query_cap > 0) else (MAX_UQ_QUERIES if not uq_evals else 0)
+    while len(proposals) < proposal_cap:
         added_round = False
         for h in horizons_order:
             bucket = by_horizon[h]
@@ -661,17 +696,17 @@ def _thresholdout_signal_screen(
                 proposals.append(bucket[pos])
                 idx_by_h[h] = pos + 1
                 added_round = True
-                if len(proposals) >= MAX_UQ_QUERIES:
+                if len(proposals) >= proposal_cap:
                     break
         if not added_round:
             break
 
     if not proposals:
-        return [], 0
+        return [], 0, 0
 
     if not uq_evals:
         out = [{**p, "uq_confirmed": None} for p in proposals[:5]]
-        return out, len(proposals)
+        return out, len(proposals), 0
 
     # Step 2: Bounded 1-bit sign confirmation on calibration_uq (NEVER emit uq magnitudes!)
     uq_probe_cache: dict[str, tuple[dict[tuple[str, str], np.ndarray], dict[str, np.ndarray]]] = {}
@@ -689,9 +724,11 @@ def _thresholdout_signal_screen(
     total_uq_groups = len({task_group[tid] for tid in uq_probe_cache if tid in task_group})
     confirmed: list[dict[str, Any]] = []
     per_cell_count: dict[str, int] = {}
+    uq_queries_spent = 0
     for prop in proposals:
         if per_cell_count.get(prop["cell"], 0) >= MAX_SIGNALS_PER_CELL:
             continue
+        uq_queries_spent += 1
         key = (prop["cell"], prop["probe"])
         sign_pre = prop["sign"]
         uq_rows: list[tuple[str, float]] = []
@@ -746,7 +783,7 @@ def _thresholdout_signal_screen(
             break
 
     confirmed.sort(key=lambda item: (item["horizon"], -abs(item["pre_med_r"]), item["cell"]))
-    return confirmed, len(proposals)
+    return confirmed, len(proposals), uq_queries_spent
 
 
 def build_data_atlas(
@@ -756,15 +793,34 @@ def build_data_atlas(
     incumbent_template: Path | None = None,
     pre_evals: Mapping[str, Any] | None = None,
     local_evals: Mapping[str, Any] | None = None,
+    uq_query_budget: int | None = None,
+    prior_uq_queries_used: int = 0,
+    budget_state: dict[str, int] | None = None,
 ) -> DataAtlas:
-    """Build a compact (<=90 lines), zero-LLM grouped visible-data atlas and Thresholdout residual screen."""
+    """Build a compact, strictly deterministic, zero-LLM grouped visible-data atlas and Thresholdout screen.
+
+    Supports both single-episode and multi-episode tasks, enforces a cumulative per-run ``calibration_uq``
+    query budget (via ``uq_query_budget`` / ``prior_uq_queries_used`` / shared ``budget_state``), and
+    never prints raw uncontracted ``uq`` float values in ``atlas.markdown``.
+    """
+
+    total_budget = max(
+        0,
+        int(
+            uq_query_budget
+            if uq_query_budget is not None
+            else ((budget_state or {}).get("budget", MAX_UQ_QUERIES_PER_RUN))
+        ),
+    )
+    already_used = max(0, int(prior_uq_queries_used), int((budget_state or {}).get("used", 0)))
+    remaining_budget = max(0, total_budget - already_used)
 
     valid_tasks = [
         t for t in tasks
-        if isinstance((b := benches.get(getattr(t, "id", None))), Bench) and len(b.task.episodes) == 1
+        if isinstance((b := benches.get(getattr(t, "id", None))), Bench) and len(b.task.episodes) >= 1
     ]
     if not valid_tasks:
-        return DataAtlas("", (), (), (), {}, {})
+        return DataAtlas("", (), (), (), {}, {}, uq_queries_used=already_used, uq_queries_budget=total_budget)
 
     bench_map: dict[str, Bench] = {t.id: benches[t.id] for t in valid_tasks}
     groups_mut: dict[str, list[str]] = {}
@@ -777,12 +833,11 @@ def build_data_atlas(
         season_by_task[task.id] = int(getattr(task, "season_steps", 24) or 24)
     groups = {g: tuple(tids) for g, tids in groups_mut.items()}
 
-    # 1) Grouped visible-data profiling (strictly times < SCORED_STAGE start)
+    # 1) Grouped visible-data profiling (strictly times < SCORED_STAGE start; supports multi-episode tasks)
     task_vis_rows: dict[str, int] = {}
     task_pre_origins: dict[str, int] = {}
     task_uq_origins: dict[str, int] = {}
     task_step: dict[str, str] = {}
-    # group -> col -> list of (task_id, cov_vis, cov_fit, sd_fit, max_gap, is_cum, cohen_d, role, is_target)
     col_stats_by_group: dict[str, dict[str, list[dict[str, Any]]]] = {}
     task_fit_cols: dict[str, dict[str, tuple[float, float]]] = {}
     all_cumulative_cols: set[str] = set()
@@ -790,38 +845,78 @@ def build_data_atlas(
 
     for task in valid_tasks:
         bench = bench_map[task.id]
-        ep = episode_of(bench)
         gid = task_group[task.id]
         task_step[task.id] = bench.frame.step
-        rows = bench.frame.episode_rows(ep)
-        times = bench.frame.time[rows]
         intervals = bench.partitions.intervals
-        visible_end = intervals[SCORED_STAGE][ep][0]
-        fit_start, fit_end = intervals["calibration_fit"][ep]
-        uq_start, uq_end = intervals[LOCAL_STAGE][ep]
+        ep_slices: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        total_vis = 0
+        for ep in bench.task.episodes:
+            rows = bench.frame.episode_rows(ep)
+            times = bench.frame.time[rows]
+            scored_iv = intervals.get(SCORED_STAGE, {}).get(ep)
+            fit_iv = intervals.get("calibration_fit", {}).get(ep)
+            uq_iv = intervals.get(LOCAL_STAGE, {}).get(ep)
+            if scored_iv is not None:
+                visible_end = scored_iv[0]
+                keep_vis = times < visible_end
+            elif uq_iv is not None:
+                keep_vis = times < uq_iv[1]
+            elif fit_iv is not None:
+                keep_vis = times < fit_iv[1]
+            else:
+                keep_vis = np.zeros(times.shape, dtype=bool)
+            fit_mask = (
+                (times >= fit_iv[0]) & (times < fit_iv[1]) & keep_vis
+                if fit_iv is not None
+                else np.zeros(times.shape, dtype=bool)
+            )
+            uq_mask = (
+                (times >= uq_iv[0]) & (times < uq_iv[1]) & keep_vis
+                if uq_iv is not None
+                else np.zeros(times.shape, dtype=bool)
+            )
+            total_vis += int(keep_vis.sum())
+            ep_slices.append((rows, keep_vis, fit_mask, uq_mask))
 
-        keep_vis = times < visible_end
-        fit_mask = (times >= fit_start) & (times < fit_end) & keep_vis
-        uq_mask = (times >= uq_start) & (times < uq_end) & keep_vis
-        task_vis_rows[task.id] = int(keep_vis.sum())
-        pre_stage = calibration_pre_stage(bench)
+        task_vis_rows[task.id] = total_vis
+        try:
+            pre_stage = calibration_pre_stage(bench)
+        except ValueError:
+            pre_stage = None
         task_pre_origins[task.id] = int(pre_stage[1].size) if pre_stage is not None else 0
         task_uq_origins[task.id] = int(bench.stage(LOCAL_STAGE).size)
 
         tset = set(task.target_names)
         fit_map: dict[str, tuple[float, float]] = {}
         for col in visible_columns(bench):
-            full_col = bench.frame.columns[col][rows]
-            arr_vis = full_col[keep_vis]
-            arr_fit = full_col[fit_mask]
-            arr_uq = full_col[uq_mask]
+            col_arr = bench.frame.columns[col]
+            vis_parts: list[np.ndarray] = []
+            fit_parts: list[np.ndarray] = []
+            uq_parts: list[np.ndarray] = []
+            gap = 0
+            is_cum = False
+            for rows, keep_vis, fit_mask, uq_mask in ep_slices:
+                full_col = col_arr[rows]
+                ep_vis = full_col[keep_vis]
+                ep_fit = full_col[fit_mask]
+                ep_uq = full_col[uq_mask]
+                if ep_vis.size:
+                    vis_parts.append(ep_vis)
+                    gap = max(gap, _max_nan_gap(ep_vis))
+                    if (col not in tset) and _is_monotone_cumulative(col, ep_vis):
+                        is_cum = True
+                if ep_fit.size:
+                    fit_parts.append(ep_fit)
+                if ep_uq.size:
+                    uq_parts.append(ep_uq)
+            arr_vis = np.concatenate(vis_parts) if vis_parts else np.empty(0, dtype=float)
+            arr_fit = np.concatenate(fit_parts) if fit_parts else np.empty(0, dtype=float)
+            arr_uq = np.concatenate(uq_parts) if uq_parts else np.empty(0, dtype=float)
             cov_vis = float(np.isfinite(arr_vis).mean()) if arr_vis.size else 0.0
             cov_fit = float(np.isfinite(arr_fit).mean()) if arr_fit.size else 0.0
             fin_fit = arr_fit[np.isfinite(arr_fit)]
             sd_fit = float(np.std(fin_fit)) if fin_fit.size else 0.0
             fit_map[col] = (cov_fit, sd_fit)
-            gap = _max_nan_gap(arr_vis)
-            is_cum = (col not in tset) and _is_monotone_cumulative(col, arr_vis)
             if is_cum:
                 all_cumulative_cols.add(col)
             d_val = _cohen_d(arr_fit, arr_uq)
@@ -857,7 +952,13 @@ def build_data_atlas(
                 for row in col_stats_by_group.get(gid, {}).get(cum_col, ())
                 if row["task"] in high_cov and row["cohen_d"] is not None
             ]
-            d_txt = f"，fit→uq 漂移 d={float(np.median(ds_vals)):+.2f}" if ds_vals else ""
+            d_txt = ""
+            if ds_vals:
+                med_d = float(np.median(ds_vals))
+                if abs(med_d) >= 0.80:
+                    d_txt = "，fit→uq 存在强分布漂移"
+                elif abs(med_d) >= COHEN_D_DRIFT_WARN:
+                    d_txt = "，fit→uq 存在显著分布漂移"
             audit_findings.append(
                 f"⚠ **单调累计外生列漂移风险**：`{cum_col}` 在 {len(high_cov)}/{len(valid_tasks)} 任务"
                 f"覆盖率 ≥85%{d_txt}（直接作为原始特征存在跨期漂移风险，建议过滤或改步间差分）。"
@@ -900,10 +1001,20 @@ def build_data_atlas(
     if kf_target_corrs:
         residual_stats["known_future"] = kf_target_corrs
 
-    # 4) Thresholdout dual-fold signal screening (pre proposal + uq 1-bit sign gate)
-    confirmed_signals, pre_proposal_count = _thresholdout_signal_screen(
-        bench_map, task_group, valid_pre, valid_uq, all_cumulative_cols
+    # 4) Thresholdout dual-fold signal screening (pre proposal + uq 1-bit sign gate, per-run budget cap)
+    call_query_cap = min(MAX_UQ_QUERIES, remaining_budget)
+    confirmed_signals, pre_proposal_count, uq_queries_spent = _thresholdout_signal_screen(
+        bench_map,
+        task_group,
+        valid_pre,
+        valid_uq,
+        all_cumulative_cols,
+        max_uq_queries=call_query_cap,
     )
+    cumulative_uq_used = already_used + uq_queries_spent
+    if budget_state is not None:
+        budget_state["used"] = cumulative_uq_used
+        budget_state["budget"] = total_budget
 
     # 5) Render compact Markdown (strictly <= dynamic atlas_max_lines(n_groups))
     n_tasks = len(valid_tasks)
@@ -939,7 +1050,13 @@ def build_data_atlas(
                 if abs(md) >= COHEN_D_DRIFT_WARN:
                     drifters.append((abs(md), col, md))
         drifters.sort(reverse=True)
-        drift_txt = "、".join(f"`{c}` ({d:+.2f})" for _, c, d in drifters[:3]) or "无显著漂移"
+        drift_txt = (
+            "、".join(
+                f"`{c}` ({'↑强漂移' if d >= 0.80 else '↓强漂移' if d <= -0.80 else '↑漂移' if d > 0 else '↓漂移'})"
+                for _, c, d in drifters[:3]
+            )
+            or "无显著漂移"
+        )
         lines.append(
             f"| `{_short_group_label(gid, g_idx)}` ({len(tids)}) | "
             f"{min(v_rows)}/{int(np.median(v_rows))}/{max(v_rows)} | "
@@ -1050,8 +1167,8 @@ def build_data_atlas(
         horizons_all = sorted(set(pre_agg.get("h_skill_med", {})) | set(uq_agg.get("h_skill_med", {})))
         if horizons_all:
             lines += [
-                "| 时距 | pre 中位技能 | uq 中位技能 | pre 因果残差 ACF(h) | uq 因果残差 ACF(h) |",
-                "|---|---:|---:|---:|---:|",
+                "| 时距 | pre 中位技能 | pre 因果残差 ACF(h) | uq 门控核验（1-bit 状态，不暴露原始数值） |",
+                "|---|---:|---:|---|",
             ]
             pre_acf_map = pre_agg.get("h_acf_med") or pre_agg.get("h_acf1_med") or {}
             uq_acf_map = uq_agg.get("h_acf_med") or uq_agg.get("h_acf1_med") or {}
@@ -1061,7 +1178,18 @@ def build_data_atlas(
                 pa = pre_acf_map.get(h)
                 ua = uq_acf_map.get(h)
                 fmt = lambda v: f"{v:+.3f}" if v is not None else "–"  # noqa: E731
-                lines.append(f"| `h={h}` | {fmt(ps)} | {fmt(us)} | {fmt(pa)} | {fmt(ua)} |")
+                uq_bits: list[str] = []
+                if us is not None:
+                    if ps is not None:
+                        uq_bits.append("技能✓一致" if (us >= ps - 0.03 and (us >= 0.0 or ps < 0.0)) else "技能⚠弱化")
+                    else:
+                        uq_bits.append("技能>0" if us > 0.0 else "技能≤0")
+                if ua is not None:
+                    uq_bits.append(
+                        "ACF⚠持续漂移" if ua > CAUSAL_ACF_DRIFT_THRESHOLD else "ACF✓平稳"
+                    )
+                uq_status = " / ".join(uq_bits) if uq_bits else "–"
+                lines.append(f"| `h={h}` | {fmt(ps)} | {fmt(pa)} | {uq_status} |")
         p_phase = pre_agg.get("phase_mse_share", {})
         u_phase = uq_agg.get("phase_mse_share", {})
         if p_phase or u_phase:
@@ -1072,20 +1200,28 @@ def build_data_atlas(
             )
             dom_src = u_phase if u_phase else p_phase
             dom_q = max(dom_src, key=lambda k: dom_src[k])
+            dom_u = max(u_phase, key=lambda k: u_phase[k]) if u_phase else None
+            dom_p = max(p_phase, key=lambda k: p_phase[k]) if p_phase else None
             bits = []
             for q in range(4):
-                ps_q = f"{p_phase[q]:.0%}" if q in p_phase else "–"
-                us_q = f"{u_phase[q]:.0%}" if q in u_phase else "–"
                 star = "★" if q == dom_q else ""
-                bits.append(f"{q_names[q]}{star} pre {ps_q}/uq {us_q}")
-            lines.append(f"- **相位归一化 MSE 占比**（★ 主误差源）：{'；'.join(bits)}。")
+                if q in p_phase:
+                    bits.append(f"{q_names[q]}{star} pre {p_phase[q]:.0%}")
+                elif q in u_phase:
+                    bits.append(f"{q_names[q]}{star}")
+            uq_peak_note = (
+                "（uq 同峰确认）"
+                if (dom_u is not None and dom_p is not None and dom_u == dom_p)
+                else ("（uq 主峰定性确认）" if dom_u is not None else "")
+            )
+            lines.append(f"- **相位归一化 MSE 占比**（★ 主误差源{uq_peak_note}）：{'；'.join(bits)}。")
         p_cc = pre_agg.get("cross_corr_med", {})
         u_cc = uq_agg.get("cross_corr_med", {})
         coupled: list[str] = []
         for pair in sorted(set(p_cc) | set(u_cc)):
             pv, uv = p_cc.get(pair), u_cc.get(pair)
             if pv is not None and uv is not None and pv * uv > 0 and min(abs(pv), abs(uv)) >= 0.15:
-                coupled.append(f"`{pair[0]}↔{pair[1]}` (pre {pv:+.2f}, uq {uv:+.2f})")
+                coupled.append(f"`{pair[0]}↔{pair[1]}` (pre {pv:+.2f}，uq 同号确认)")
             elif pv is not None and uv is None and abs(pv) >= 0.20:
                 coupled.append(f"`{pair[0]}↔{pair[1]}` (pre {pv:+.2f})")
         if coupled:
@@ -1096,14 +1232,21 @@ def build_data_atlas(
     lines += ["", "## 4. 双折门控未捕获信号（Thresholdout：pre 提议 + uq 1-bit 同号门控）", ""]
     if not valid_pre:
         lines.append("- （`calibration_pre` 不可用，跳过特征挖掘；严禁单用 `calibration_uq` 扫描原始残差。）")
+    elif valid_uq and remaining_budget <= 0:
+        lines.append(
+            f"- 本次运行 `uq` 门控查询预算已耗尽（{cumulative_uq_used}/{total_budget}），"
+            "已停止自适应查询 `calibration_uq`（防止跨代过拟合验证折）。"
+        )
     elif not confirmed_signals:
         lines.append(
-            f"- `pre` 初筛提议 {pre_proposal_count} 条，经 `uq` 1-bit 同号门控后确认 0 条跨组稳健信号"
+            f"- `pre` 初筛提议 {pre_proposal_count} 条，经 `uq` 1-bit 同号门控"
+            f"（运行预算 {cumulative_uq_used}/{total_budget}）后确认 0 条跨组稳健信号"
             "（已过滤短期窗口伪信号，未暴露 `uq` 原始数值）。"
         )
     else:
         mode_note = (
-            f"`pre` 初筛 {pre_proposal_count} 条 → `uq` 1-bit 同号门控确认 **{len(confirmed_signals)}** 条"
+            f"`pre` 初筛 {pre_proposal_count} 条 → `uq` 1-bit 同号门控"
+            f"（运行预算 {cumulative_uq_used}/{total_budget}）确认 **{len(confirmed_signals)}** 条"
             "（仅输出 `pre` 统计与 1-bit 门控状态，物理零暴露 `uq` 原始残差/幅值）："
             if valid_uq
             else f"`pre` 初筛 {pre_proposal_count} 条（无 `uq` 复折，仅作初步线索）："
@@ -1146,25 +1289,26 @@ def build_data_atlas(
                 if is_diurnal_cycle
                 else f"周期第 {dom_q + 1} 相位象限（Q{dom_q + 1}）"
             )
+            phase_pct_txt = (
+                f"（pre 归一化 MSE 占比达 {p_phase[dom_q]:.0%}）" if dom_q in p_phase else "（显著能量集中）"
+            )
             disc_bullets.append(
-                f"误差能量高度集中在{phase_desc}（归一化 MSE 占比达 {dom_phase_src[dom_q]:.0%}）："
+                f"误差能量高度集中在{phase_desc}{phase_pct_txt}："
                 "优先检索条件异方差/分时段状态门控（regime-switching / phase gating）或非线性驱动耦合残差方法。"
             )
     # Persistent multi-step causal lag-h residual ACF(h) = corr(e_{t|t-h}, e_{t+h|t})
-    acf_src = (
-        uq_agg.get("h_acf_med")
-        or uq_agg.get("h_acf1_med")
-        or pre_agg.get("h_acf_med")
-        or pre_agg.get("h_acf1_med")
-        or {}
-    )
-    long_acfs = [
-        v for h, v in acf_src.items()
-        if h > 1 and v > CAUSAL_ACF_DRIFT_THRESHOLD
-    ]
-    if long_acfs:
+    pre_acf_src = pre_agg.get("h_acf_med") or pre_agg.get("h_acf1_med") or {}
+    uq_acf_src = uq_agg.get("h_acf_med") or uq_agg.get("h_acf1_med") or {}
+    pre_long_acfs = [v for h, v in pre_acf_src.items() if h > 1 and v > CAUSAL_ACF_DRIFT_THRESHOLD]
+    uq_long_acfs = [v for h, v in uq_acf_src.items() if h > 1 and v > CAUSAL_ACF_DRIFT_THRESHOLD]
+    if pre_long_acfs or uq_long_acfs:
+        acf_txt = (
+            f"（pre 中位数最高约 {max(pre_long_acfs):+.2f} > 0.25）"
+            if pre_long_acfs
+            else "（> 0.25 漂移阈值）"
+        )
         disc_bullets.append(
-            f"中长预报时距（h > 1）存在显著因果非重叠误差自相关 ACF(h)（中位数最高约 {max(long_acfs):+.2f} > 0.25）："
+            f"中长预报时距（h > 1）存在显著因果非重叠误差自相关 ACF(h){acf_txt}："
             "优先检索直接多步（direct multi-horizon）状态空间、ARIMAX/误差校正（error-correction）或在线漂移适应方法。"
         )
     # Cross-target residual coupling
@@ -1230,15 +1374,20 @@ def build_data_atlas(
         audit_findings=tuple(audit_findings),
         residual_stats=residual_stats,
         groups=groups,
+        uq_queries_used=cumulative_uq_used,
+        uq_queries_budget=total_budget,
     )
 
 
 __all__ = [
     "ATLAS_MAX_LINES",
     "ATLAS_MAX_LINES_CAP",
+    "MAX_UQ_QUERIES",
+    "MAX_UQ_QUERIES_PER_RUN",
     "DataAtlas",
     "atlas_max_lines",
     "build_data_atlas",
     "discovery_forbidden_terms",
+    "is_diurnal_cycle",
     "sanitize_discovery_text",
 ]

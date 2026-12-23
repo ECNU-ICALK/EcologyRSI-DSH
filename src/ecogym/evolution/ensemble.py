@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import zipfile
 from collections.abc import Callable, Collection, Mapping
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +23,48 @@ import numpy as np
 from ..episodes.judge import SUBMISSION, average, load_predictions, score_usable
 from ..evaluation.harness import Bench, Evaluation
 from ..solvers.base import Genome
-from .fold import SCORED_STATUSES, round_episodes
-from .pareto import detect_template_task_crashes, extract_template_direct_scores
+from .fold import (
+    EVAL_SCALE_EPISODE,
+    EVAL_SCALE_TEMPLATE,
+    SCORED_STATUSES,
+    finished_rounds,
+    round_episodes,
+)
+from .pareto import (
+    detect_template_task_crashes,
+    extract_template_direct_scores,
+    prediction_rms_distance,
+)
 
 EVERY = "all"  # the key of every version's episodes together
 MAX_PAIRWISE_VERSIONS = 16  # cap O(V^2) pairwise blend comparisons to O(1) across long runs
+MAX_REPLICATE_PAIR_SAMPLE = 6  # cap O(R^2) matched-replicate pair sampling per (version, task)
+
+
+def _completed_rounds(view: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return completed rounds via ``fold.finished_rounds`` (tolerating synthetic fixtures omitting ``finished``)."""
+
+    raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    if not raw:
+        return []
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=True)
+
+
+def _pair_key(a: str, b: str) -> str:
+    return f"{a}|{b}" if a <= b else f"{b}|{a}"
+
+
+def multi_task_prediction_rms_distance(
+    evals_a: Mapping[str, Evaluation] | None,
+    evals_b: Mapping[str, Evaluation] | None,
+) -> float | None:
+    """Mean normalized ``prediction_rms_distance`` across shared tasks in two task->Evaluation maps."""
+
+    if not evals_a or not evals_b:
+        return None
+    val = prediction_rms_distance(evals_a, evals_b)
+    return float(val) if (val is not None and math.isfinite(val)) else None
 
 
 def error_correlation(eval_a: Evaluation, eval_b: Evaluation) -> float | None:
@@ -182,6 +220,7 @@ def ensemble_scores(
     failures: list[str] | None = None,
     include_fast_track: bool = False,
     cache: dict[str, Evaluation | None] | None = None,
+    scale: str | None = None,
 ) -> dict[str, dict[str, dict[str, Any]]]:
     """``{harness digest or "all": {task: {"n", "score", "mean", "left_out"}}}`` for a folded evolution run.
 
@@ -190,19 +229,18 @@ def ensemble_scores(
     complete members, and "all" only where a task has episodes of several versions. Members whose stored
     forecasts cannot be read (moved, changed, judged on other data) are skipped and named in ``failures``.
 
-    When ``include_fast_track`` is True, deterministic fast-track template evaluations also participate in
-    cross-version ``"all"`` ensembles (deduplicated to one latest entry per ``(harness, task)`` so identical
-    fast-track replays of the same template are never averaged with themselves). Pass a shared ``cache`` dict
-    (keyed by prediction file path) to reuse loaded evaluations across ``version_diversity`` and
-    ``ensemble_scores`` without reading the same ``.npz`` files from disk twice.
+    Deterministic ``template_direct`` (``fast_track``) evaluations and stochastic ``agent_episode`` evaluations
+    are NEVER averaged together in ``"all"``: they are strictly partitioned by ``eval_scale`` (and surfaced in
+    ``by_scale`` when both exist). Pass ``scale="template_direct"`` or ``scale="agent_episode"`` to restrict
+    ``"all"`` to one evaluation scale. Pass a shared ``cache`` dict (keyed by prediction file path) to reuse
+    loaded evaluations across ``version_diversity`` and ``ensemble_scores``.
     """
 
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    ep_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    ep_every: dict[str, list[dict[str, Any]]] = {}
     fast_latest: dict[tuple[str, str], dict[str, Any]] = {}
     seen_eps: set[str] = set()
-    for round_ in view["rounds"]:
-        if round_.get("finished") is False:
-            continue
+    for round_ in _completed_rounds(view):
         entries: list[dict[str, Any]] = []
         if include_fast_track:
             for stage in round_.get("relay_stages") or ():
@@ -219,20 +257,23 @@ def ensemble_scores(
                 continue
             if entry.get("fast_track"):
                 if include_fast_track and entry.get("harness") and entry.get("task"):
-                    fast_latest[(entry["harness"], entry["task"])] = entry
+                    fast_latest[(str(entry["harness"]), str(entry["task"]))] = entry
                 continue
             ep_id = str(entry.get("episode") or "")
             if ep_id and ep_id in seen_eps:
                 continue
             if ep_id:
                 seen_eps.add(ep_id)
-            for key in (entry["harness"], EVERY):
-                groups.setdefault((key, entry["task"]), []).append(entry)
+            h_dig = str(entry["harness"])
+            tid = str(entry["task"])
+            ep_groups.setdefault((h_dig, tid), []).append(entry)
+            ep_every.setdefault(tid, []).append(entry)
+
+    tpl_every: dict[str, list[dict[str, Any]]] = {}
     if include_fast_track:
-        for (harness, task), entry in fast_latest.items():
-            # Only add to cross-version EVERY if that harness has no regular episodes on this task already
-            if (harness, task) not in groups:
-                groups.setdefault((EVERY, task), []).append(entry)
+        for (_harness, tid), entry in sorted(fast_latest.items()):
+            tpl_every.setdefault(tid, []).append(entry)
+
     loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
     reported_failures: set[str] = set()
 
@@ -241,10 +282,14 @@ def ensemble_scores(
             entry, bench, loaded, failures=failures, reported_failures=reported_failures
         )
 
-    found: dict[str, dict[str, dict[str, Any]]] = {}
-    for (key, task), entries in groups.items():
-        if key == EVERY and len({entry["harness"] for entry in entries}) < 2:
-            continue
+    def _score_group(
+        entries: list[dict[str, Any]],
+        *,
+        require_multi_harness: bool,
+        eval_scale: str,
+    ) -> dict[str, Any] | None:
+        if require_multi_harness and len({str(e["harness"]) for e in entries}) < 2:
+            return None
         loaded_pairs: list[tuple[str, Evaluation]] = []
         for entry in entries:
             ev = member(entry)
@@ -252,13 +297,78 @@ def ensemble_scores(
                 loaded_pairs.append((str(entry["harness"]), ev))
         complete_pairs = [(h, ev) for h, ev in loaded_pairs if np.isfinite(ev.predicted).all()]
         if len(complete_pairs) < 2:
-            continue
-        if key == EVERY and len({h for h, _ in complete_pairs}) < 2:
-            continue
+            return None
+        if require_multi_harness and len({h for h, _ in complete_pairs}) < 2:
+            return None
         complete = [ev for _, ev in complete_pairs]
-        found.setdefault(key, {})[task] = {"n": len(complete), "score": average(complete).score(),
-                                           "mean": float(np.mean([item.score() for item in complete])),
-                                           "left_out": len(loaded_pairs) - len(complete)}
+        return {
+            "n": len(complete),
+            "score": average(complete).score(),
+            "mean": float(np.mean([item.score() for item in complete])),
+            "left_out": len(loaded_pairs) - len(complete),
+            "eval_scale": eval_scale,
+            "versions": len({h for h, _ in complete_pairs}),
+        }
+
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    if scale != EVAL_SCALE_TEMPLATE:
+        for (h_dig, tid), entries in ep_groups.items():
+            res = _score_group(entries, require_multi_harness=False, eval_scale=EVAL_SCALE_EPISODE)
+            if res is not None:
+                found.setdefault(h_dig, {})[tid] = {
+                    "n": res["n"],
+                    "score": res["score"],
+                    "mean": res["mean"],
+                    "left_out": res["left_out"],
+                    "eval_scale": EVAL_SCALE_EPISODE,
+                }
+
+    all_every_tasks = sorted(set(ep_every) | set(tpl_every))
+    for tid in all_every_tasks:
+        ep_res = (
+            _score_group(ep_every[tid], require_multi_harness=True, eval_scale=EVAL_SCALE_EPISODE)
+            if tid in ep_every and scale != EVAL_SCALE_TEMPLATE
+            else None
+        )
+        tpl_res = (
+            _score_group(tpl_every[tid], require_multi_harness=True, eval_scale=EVAL_SCALE_TEMPLATE)
+            if include_fast_track and tid in tpl_every and scale != EVAL_SCALE_EPISODE
+            else None
+        )
+        if ep_res is None and tpl_res is None:
+            continue
+        by_sc: dict[str, dict[str, Any]] = {}
+        if ep_res is not None:
+            by_sc[EVAL_SCALE_EPISODE] = {
+                "n": ep_res["n"],
+                "score": ep_res["score"],
+                "mean": ep_res["mean"],
+                "left_out": ep_res["left_out"],
+            }
+        if tpl_res is not None:
+            by_sc[EVAL_SCALE_TEMPLATE] = {
+                "n": tpl_res["n"],
+                "score": tpl_res["score"],
+                "mean": tpl_res["mean"],
+                "left_out": tpl_res["left_out"],
+            }
+        if scale == EVAL_SCALE_TEMPLATE:
+            chosen = tpl_res
+        elif scale == EVAL_SCALE_EPISODE:
+            chosen = ep_res
+        elif ep_res is not None and tpl_res is not None:
+            chosen = tpl_res if int(tpl_res["versions"]) > int(ep_res["versions"]) else ep_res
+        else:
+            chosen = ep_res if ep_res is not None else tpl_res
+        assert chosen is not None
+        found.setdefault(EVERY, {})[tid] = {
+            "n": chosen["n"],
+            "score": chosen["score"],
+            "mean": chosen["mean"],
+            "left_out": chosen["left_out"],
+            "eval_scale": chosen["eval_scale"],
+            "by_scale": by_sc,
+        }
     return found
 
 
@@ -317,20 +427,17 @@ def version_diversity(
         if inc_digest:
             wanted.add(inc_digest)
 
-    # Collect usable entries per (harness, task), keeping the latest finished generation's entries
-    # (deduplicated by episode id across relay_stages and round episodes) so replicates from one round
-    # average cleanly while stale pre-upgrade or unfinished-round replicates don't mix.
-    # Also separately track template-direct hidden prediction entries (fast_track, scored_start, or
-    # template_attribution stored predictions) so 50/50 blend analysis prefers template-direct truth.
+    # Collect usable entries per (harness, task), strictly partitioned by evaluation scale:
+    # - ``agent_by_ht_gen`` holds stochastic agent-episode evaluations (``EVAL_SCALE_EPISODE``).
+    # - ``tpl_by_ht_gen`` holds deterministic template-direct evaluations (``EVAL_SCALE_TEMPLATE``).
+    # The two scales are NEVER overlaid or averaged together.
     agent_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
-    fallback_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
     tpl_by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = {}
     candidate_digests: set[str] = set()
+    historical_pairs: set[tuple[str, str]] = set()
     has_role_meta = False
     round_records: list[tuple[int, int, str, set[str], set[str], set[str], set[str]]] = []
-    for round_idx, round_ in enumerate(view.get("rounds") or ()):
-        if round_.get("finished") is False:
-            continue
+    for round_idx, round_ in enumerate(_completed_rounds(view)):
         gen = int(round_.get("generation") or 0)
         r_inc = str(round_.get("incumbent") or "")
         if r_inc:
@@ -344,13 +451,21 @@ def version_diversity(
         for cand in round_.get("candidates") or ():
             if isinstance(cand, Mapping):
                 has_role_meta = True
-                if cand.get("parent"):
-                    cand_parents.add(str(cand["parent"]))
+                c_par = str(cand.get("parent") or "")
+                if c_par:
+                    cand_parents.add(c_par)
                 if cand.get("digest"):
                     c_dig = str(cand["digest"])
                     candidate_digests.add(c_dig)
                     r_final_cands.add(c_dig)
                     r_cands.add(c_dig)
+                    ref_inc = c_par or r_inc
+                    if ref_inc and ref_inc != c_dig:
+                        historical_pairs.add((min(ref_inc, c_dig), max(ref_inc, c_dig)))
+                    base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+                    base_dig = str(base_obj.get("digest") or "")
+                    if base_dig and base_dig != c_dig:
+                        historical_pairs.add((min(base_dig, c_dig), max(base_dig, c_dig)))
                     if cand.get("status") == "adopted" or (
                         bool(round_.get("finished"))
                         and bool(cand.get("name"))
@@ -372,9 +487,15 @@ def version_diversity(
                         c_dig = str(cand["digest"])
                         candidate_digests.add(c_dig)
                         r_cands.add(c_dig)
+                        ref_inc = str(cand.get("parent") or r_inc)
+                        if ref_inc and ref_inc != c_dig:
+                            historical_pairs.add((min(ref_inc, c_dig), max(ref_inc, c_dig)))
+                        base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+                        base_dig = str(base_obj.get("digest") or "")
+                        if base_dig and base_dig != c_dig:
+                            historical_pairs.add((min(base_dig, c_dig), max(base_dig, c_dig)))
         all_entries = round_episodes(round_)
         per_ht_agent: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        per_ht_fallback: dict[tuple[str, str], list[dict[str, Any]]] = {}
         per_ht_tpl: dict[tuple[str, str], list[dict[str, Any]]] = {}
         r_ep_digs: set[str] = set()
         for entry in all_entries:
@@ -397,7 +518,6 @@ def version_diversity(
             ):
                 r_ep_digs.add(h_dig)
                 if entry.get("fast_track"):
-                    per_ht_fallback.setdefault((h_dig, task_id), []).append(entry)
                     per_ht_tpl.setdefault((h_dig, task_id), []).append(entry)
                 else:
                     per_ht_agent.setdefault((h_dig, task_id), []).append(entry)
@@ -434,23 +554,19 @@ def version_diversity(
                             "score_status": "ok",
                         }
                         per_ht_tpl.setdefault((h_dig, str(tid)), []).append(syn_entry)
-                        per_ht_fallback.setdefault((h_dig, str(tid)), []).append(syn_entry)
         for key, items in per_ht_agent.items():
             prev = agent_by_ht_gen.get(key)
             if prev is None or gen >= prev[0]:
                 agent_by_ht_gen[key] = (gen, items)
-        for key, items in per_ht_fallback.items():
-            prev = fallback_by_ht_gen.get(key)
-            if prev is None or gen >= prev[0]:
-                fallback_by_ht_gen[key] = (gen, items)
         for key, items in per_ht_tpl.items():
             prev = tpl_by_ht_gen.get(key)
             if prev is None or gen >= prev[0]:
                 tpl_by_ht_gen[key] = (gen, items)
+        if r_inc:
+            for d_ep in r_ep_digs:
+                if d_ep != r_inc:
+                    historical_pairs.add((min(r_inc, d_ep), max(r_inc, d_ep)))
         round_records.append((gen, round_idx, r_inc, r_adopted, r_final_cands, r_cands, r_ep_digs))
-
-    by_ht_gen: dict[tuple[str, str], tuple[int, list[dict[str, Any]]]] = dict(fallback_by_ht_gen)
-    by_ht_gen.update(agent_by_ht_gen)
 
     loaded: dict[str, Evaluation | None] = cache if cache is not None else {}
     reported_failures: set[str] = set()
@@ -460,18 +576,13 @@ def version_diversity(
             entry, bench, loaded, failures=failures, reported_failures=reported_failures
         )
 
-    rep_evals: dict[str, dict[str, Evaluation]] = {}
-    for (h_dig, task_id), (_gen, entries) in by_ht_gen.items():
-        evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
-        if not evs:
-            continue
-        rep_evals.setdefault(h_dig, {})[task_id] = evs[0] if len(evs) == 1 else average(evs, label=h_dig[:12])
-
+    agent_ep_evals: dict[str, dict[str, list[Evaluation]]] = {}
     agent_rep_evals: dict[str, dict[str, Evaluation]] = {}
     for (h_dig, task_id), (_gen, entries) in agent_by_ht_gen.items():
         evs = [ev for ev in (_load(e) for e in entries) if ev is not None and np.isfinite(ev.predicted).all()]
         if not evs:
             continue
+        agent_ep_evals.setdefault(h_dig, {})[task_id] = evs
         agent_rep_evals.setdefault(h_dig, {})[task_id] = (
             evs[0] if len(evs) == 1 else average(evs, label=f"{h_dig[:12]}:ep")
         )
@@ -497,33 +608,74 @@ def version_diversity(
                     dest[tid] = float(sc)
     tpl_crashed = detect_template_task_crashes(view, tpl_scores=tpl_score_map)
 
+    # Scale-pure error correlation & normalized prediction RMS distance vs incumbent
+    # (never compare template-direct predictions against agent-episode predictions).
     err_corr_vs_inc: dict[str, float] = {}
-    inc_map = rep_evals.get(inc_digest) or {}
+    pred_rms_dist_vs_inc: dict[str, float] = {}
+    err_corr_by_scale: dict[str, dict[str, float]] = {
+        EVAL_SCALE_TEMPLATE: {},
+        EVAL_SCALE_EPISODE: {},
+    }
+    rms_dist_by_scale: dict[str, dict[str, float]] = {
+        EVAL_SCALE_TEMPLATE: {},
+        EVAL_SCALE_EPISODE: {},
+    }
+    inc_agent_map = agent_rep_evals.get(inc_digest) or {}
     inc_tpl_map = tpl_rep_evals.get(inc_digest) or {}
-    if inc_map or inc_tpl_map:
-        for h_dig in set(rep_evals) | set(tpl_rep_evals):
+    if inc_agent_map or inc_tpl_map:
+        for h_dig in set(agent_rep_evals) | set(tpl_rep_evals):
             if h_dig == inc_digest:
                 continue
-            ep_tmap = rep_evals.get(h_dig) or {}
+            ep_tmap = agent_rep_evals.get(h_dig) or {}
             tpl_tmap = tpl_rep_evals.get(h_dig) or {}
-            ep_shared = set(ep_tmap) & set(inc_map)
+            ep_shared = set(ep_tmap) & set(inc_agent_map)
             tpl_shared = set(tpl_tmap) & set(inc_tpl_map)
+            tpl_corr = multi_task_error_correlation(tpl_tmap, inc_tpl_map) if tpl_shared else None
+            ep_corr = multi_task_error_correlation(ep_tmap, inc_agent_map) if ep_shared else None
+            tpl_rms = multi_task_prediction_rms_distance(tpl_tmap, inc_tpl_map) if tpl_shared else None
+            ep_rms = multi_task_prediction_rms_distance(ep_tmap, inc_agent_map) if ep_shared else None
+            if tpl_corr is not None and math.isfinite(tpl_corr):
+                err_corr_by_scale[EVAL_SCALE_TEMPLATE][h_dig] = round(tpl_corr, 4)
+            if ep_corr is not None and math.isfinite(ep_corr):
+                err_corr_by_scale[EVAL_SCALE_EPISODE][h_dig] = round(ep_corr, 4)
+            if tpl_rms is not None and math.isfinite(tpl_rms):
+                rms_dist_by_scale[EVAL_SCALE_TEMPLATE][h_dig] = round(tpl_rms, 4)
+            if ep_rms is not None and math.isfinite(ep_rms):
+                rms_dist_by_scale[EVAL_SCALE_EPISODE][h_dig] = round(ep_rms, 4)
             use_tpl = bool(tpl_shared) and len(tpl_shared) >= len(ep_shared)
-            corr = (
-                multi_task_error_correlation(tpl_tmap, inc_tpl_map)
-                if use_tpl
-                else multi_task_error_correlation(ep_tmap, inc_map)
-            )
+            corr = tpl_corr if use_tpl else ep_corr
+            rms = tpl_rms if use_tpl else ep_rms
             if corr is not None and math.isfinite(corr):
                 err_corr_vs_inc[h_dig] = round(corr, 4)
+            if rms is not None and math.isfinite(rms):
+                pred_rms_dist_vs_inc[h_dig] = round(rms, 4)
+
+    # Preserve same-scale historical pairwise error correlations for superseded incumbents & non-incumbent
+    # base parents so historical INEFFECTIVE_NOOP verdicts never retroactively flip to INCONCLUSIVE_NOISE.
+    historical_err_corr: dict[str, float] = {}
+    for da, db in sorted(historical_pairs):
+        tpl_a, tpl_b = tpl_rep_evals.get(da) or {}, tpl_rep_evals.get(db) or {}
+        ep_a, ep_b = agent_rep_evals.get(da) or {}, agent_rep_evals.get(db) or {}
+        tpl_sh = set(tpl_a) & set(tpl_b)
+        ep_sh = set(ep_a) & set(ep_b)
+        if not tpl_sh and not ep_sh:
+            continue
+        use_tpl_h = bool(tpl_sh) and len(tpl_sh) >= len(ep_sh)
+        h_corr = (
+            multi_task_error_correlation(tpl_a, tpl_b)
+            if use_tpl_h
+            else multi_task_error_correlation(ep_a, ep_b)
+        )
+        if h_corr is not None and math.isfinite(h_corr):
+            historical_err_corr[_pair_key(da, db)] = round(h_corr, 4)
 
     # Pairwise error correlation & equal-weight 50/50 blend score across bounded non-superseded versions.
     # Exclude seed and every superseded prior incumbent (all past incumbents except current inc_digest)
     # so stale ancestor pairings never crowd out current-generation crossover candidates, while keeping
-    # err_corr_vs_incumbent intact for diversity/collapse tracking.
+    # err_corr_vs_incumbent and historical_err_corr intact for diversity/collapse/attribution tracking.
     superseded_ancestors: set[str] = {d for d in past_incumbents if d and d != inc_digest}
     all_version_ids = sorted(
-        d for d in (set(rep_evals) | set(tpl_rep_evals))
+        d for d in (set(agent_rep_evals) | set(tpl_rep_evals))
         if d not in superseded_ancestors
     )
     if len(all_version_ids) <= MAX_PAIRWISE_VERSIONS:
@@ -551,7 +703,7 @@ def version_diversity(
         for dig in all_version_ids:
             if dig in seen_p:
                 continue
-            eval_map = tpl_rep_evals.get(dig) or rep_evals.get(dig) or {}
+            eval_map = tpl_rep_evals.get(dig) or agent_rep_evals.get(dig) or {}
             vals = [s for ev in eval_map.values() if math.isfinite(s := ev.score())]
             mean_s = (sum(vals) / len(vals)) if vals else float("-inf")
             scored_rest.append((mean_s, dig))
@@ -565,6 +717,9 @@ def version_diversity(
     def _pair_blend_stats(
         ma: Mapping[str, Evaluation],
         mb: Mapping[str, Evaluation],
+        *,
+        reps_a: Mapping[str, list[Evaluation]] | None = None,
+        reps_b: Mapping[str, list[Evaluation]] | None = None,
     ) -> tuple[dict[str, Any], list[str]] | None:
         shared = sorted(set(ma) & set(mb))
         if not shared:
@@ -574,16 +729,58 @@ def version_diversity(
         sb_list: list[float] = []
         blend_list: list[float] = []
         used_tasks: list[str] = []
+        matched_k = 1
         for tid in shared:
             eva, evb = ma[tid], mb[tid]
             c_val = error_correlation(eva, evb)
             if c_val is not None and math.isfinite(c_val):
                 corrs.append(c_val)
-            try:
-                blended = average([eva, evb], label="pair")
-            except ValueError:
-                continue
-            sa, sb, s_bl = eva.score(), evb.score(), blended.score()
+            ra_list = (reps_a.get(tid) if reps_a else None) or [eva]
+            rb_list = (reps_b.get(tid) if reps_b else None) or [evb]
+            # Matched-replicate Jensen-free comparison: whenever stochastic agent episodes have
+            # multi-replicate lists (len >= 2), evaluate all 2-episode cross-version blends (1 of A + 1 of B)
+            # against 2-episode within-version replicate means (2 of A, 2 of B) instead of blending 2R
+            # episodes and comparing against R-episode or 1-episode baselines.
+            if reps_a is not None and reps_b is not None and (len(ra_list) >= 2 or len(rb_list) >= 2):
+                matched_k = 2
+                ra_sub = ra_list[:MAX_REPLICATE_PAIR_SAMPLE]
+                rb_sub = rb_list[:MAX_REPLICATE_PAIR_SAMPLE]
+                cross_scores: list[float] = []
+                for e_a in ra_sub:
+                    for e_b in rb_sub:
+                        try:
+                            sc_bl = average([e_a, e_b], label="pair").score()
+                        except ValueError:
+                            continue
+                        if math.isfinite(sc_bl):
+                            cross_scores.append(float(sc_bl))
+                if not cross_scores:
+                    continue
+                if len(ra_sub) >= 2:
+                    sa_vals = [
+                        float(s)
+                        for p_a, q_a in combinations(ra_sub, 2)
+                        if math.isfinite(s := average([p_a, q_a], label="self_a").score())
+                    ]
+                    sa = float(sum(sa_vals) / len(sa_vals)) if sa_vals else float("nan")
+                else:
+                    sa = float(ra_sub[0].score())
+                if len(rb_sub) >= 2:
+                    sb_vals = [
+                        float(s)
+                        for p_b, q_b in combinations(rb_sub, 2)
+                        if math.isfinite(s := average([p_b, q_b], label="self_b").score())
+                    ]
+                    sb = float(sum(sb_vals) / len(sb_vals)) if sb_vals else float("nan")
+                else:
+                    sb = float(rb_sub[0].score())
+                s_bl = float(sum(cross_scores) / len(cross_scores))
+            else:
+                try:
+                    blended = average([eva, evb], label="pair")
+                except ValueError:
+                    continue
+                sa, sb, s_bl = float(eva.score()), float(evb.score()), float(blended.score())
             if all(math.isfinite(v) for v in (sa, sb, s_bl)):
                 sa_list.append(sa)
                 sb_list.append(sb)
@@ -595,42 +792,51 @@ def version_diversity(
         mean_b = float(sum(sb_list) / len(sb_list))
         mean_blend = float(sum(blend_list) / len(blend_list))
         mean_corr = float(sum(corrs) / len(corrs)) if corrs else None
-        return (
-            {
-                "tasks": len(blend_list),
-                "err_corr": round(mean_corr, 4) if mean_corr is not None else None,
-                "score_a": round(mean_a, 4),
-                "score_b": round(mean_b, 4),
-                "blend_score": round(mean_blend, 4),
-                "blend_gain": round(mean_blend - max(mean_a, mean_b), 4),
-                "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
-            },
-            used_tasks,
-        )
+        out_stats: dict[str, Any] = {
+            "tasks": len(blend_list),
+            "err_corr": round(mean_corr, 4) if mean_corr is not None else None,
+            "score_a": round(mean_a, 4),
+            "score_b": round(mean_b, 4),
+            "blend_score": round(mean_blend, 4),
+            "blend_gain": round(mean_blend - max(mean_a, mean_b), 4),
+            "mean_gain": round(mean_blend - 0.5 * (mean_a + mean_b), 4),
+        }
+        if matched_k > 1:
+            out_stats["matched_replicates"] = matched_k
+        return out_stats, used_tasks
 
     # Maintain separate same-scale incumbent baselines:
-    # - agent/episode scale (``eff_inc_score`` / ``inc_agent_task_scores``) for ``eval_basis == "episode"``
+    # - agent/episode scale (``eff_inc_score`` / ``inc_agent_task_scores`` / ``inc_agent_pair_scores``)
+    #   for ``eval_basis == "episode"`` (comparing R-replicate ensembles strictly against same-R incumbent means)
     # - template-direct scale (``eff_inc_tpl_score`` / ``inc_tpl_task_scores``) for ``eval_basis == "template_direct"``
-    # so template-direct pairs are never penalized by subtracting an inflated multi-agent episode score.
+    # so template-direct pairs are never penalized by subtracting an inflated multi-agent episode score, and
+    # multi-replicate episode blends are never inflated by subtracting a 1-replicate incumbent mean.
     explicit_inc_score: float | None = (
         float(incumbent_score) if (incumbent_score is not None and math.isfinite(incumbent_score)) else None
     )
-    inc_agent_map = agent_rep_evals.get(inc_digest) or {}
     inc_agent_task_scores: dict[str, float] = {}
+    inc_agent_pair_scores: dict[str, float] = {}
+    inc_agent_raw = agent_ep_evals.get(inc_digest) or {}
     for tid, ev in inc_agent_map.items():
         sc = ev.score()
         if math.isfinite(sc):
             inc_agent_task_scores[tid] = float(sc)
+        raw_evs = inc_agent_raw.get(tid) or []
+        if len(raw_evs) >= 2:
+            sub = raw_evs[:MAX_REPLICATE_PAIR_SAMPLE]
+            p_vals = [
+                float(s)
+                for p_i, q_i in combinations(sub, 2)
+                if math.isfinite(s := average([p_i, q_i], label="inc_pair").score())
+            ]
+            if p_vals:
+                inc_agent_pair_scores[tid] = float(sum(p_vals) / len(p_vals))
 
     eff_inc_score: float | None = None
     if explicit_inc_score is not None:
         eff_inc_score = explicit_inc_score
     elif inc_agent_task_scores:
         eff_inc_score = float(sum(inc_agent_task_scores.values()) / len(inc_agent_task_scores))
-    else:
-        inc_vals = [s for ev in inc_map.values() if math.isfinite(s := ev.score())]
-        if inc_vals:
-            eff_inc_score = float(sum(inc_vals) / len(inc_vals))
 
     explicit_inc_tpl: float | None = (
         float(incumbent_template_score)
@@ -663,7 +869,11 @@ def version_diversity(
             return float(sum(common) / len(common))
         return explicit_inc_tpl
 
-    def _inc_ep_baseline(tasks_used: list[str]) -> float | None:
+    def _inc_ep_baseline(tasks_used: list[str], *, matched_k: int = 1) -> float | None:
+        if matched_k >= 2 and tasks_used:
+            common_pair = [inc_agent_pair_scores[t] for t in tasks_used if t in inc_agent_pair_scores]
+            if len(common_pair) == len(tasks_used):
+                return float(sum(common_pair) / len(common_pair))
         common = [inc_agent_task_scores[t] for t in tasks_used if t in inc_agent_task_scores]
         has_full_match = bool(tasks_used) and len(common) == len(tasks_used)
         if explicit_inc_score is None:
@@ -676,6 +886,7 @@ def version_diversity(
 
     pairwise: list[dict[str, Any]] = []
     template_direct_pairwise: list[dict[str, Any]] = []
+    episode_pairwise: list[dict[str, Any]] = []
     disqualified_pairwise: list[dict[str, Any]] = []
     for i in range(len(version_ids)):
         for j in range(i + 1, len(version_ids)):
@@ -686,7 +897,12 @@ def version_diversity(
             # or pure agent-episode x agent-episode, never mixing fixed template replay of A with multi-agent
             # rewritten episodes of B when one version is missing a template prediction on a task.
             tpl_res = _pair_blend_stats(tpl_rep_evals.get(da, {}), tpl_rep_evals.get(db, {}))
-            ep_res = _pair_blend_stats(agent_rep_evals.get(da, {}), agent_rep_evals.get(db, {}))
+            ep_res = _pair_blend_stats(
+                agent_rep_evals.get(da, {}),
+                agent_rep_evals.get(db, {}),
+                reps_a=agent_ep_evals.get(da, {}),
+                reps_b=agent_ep_evals.get(db, {}),
+            )
             if tpl_res is None and ep_res is None:
                 continue
             tpl_stats, tpl_tasks = tpl_res if tpl_res is not None else (None, [])
@@ -702,17 +918,21 @@ def version_diversity(
                     "b_digest": db,
                     **tpl_stats,
                     "eval_basis": "template_direct",
+                    "eval_scale": EVAL_SCALE_TEMPLATE,
                 }
                 if ep_stats is not None:
                     row["episode_blend"] = ep_stats
             else:
                 assert ep_stats is not None
-                pair_ref = _inc_ep_baseline(ep_tasks)
+                pair_ref = _inc_ep_baseline(
+                    ep_tasks, matched_k=int(ep_stats.get("matched_replicates") or 1)
+                )
                 row = {
                     "a_digest": da,
                     "b_digest": db,
                     **ep_stats,
                     "eval_basis": "episode",
+                    "eval_scale": EVAL_SCALE_EPISODE,
                 }
                 if tpl_stats is not None:
                     row["template_blend"] = tpl_stats
@@ -736,11 +956,27 @@ def version_diversity(
                     "b_digest": db,
                     **tpl_stats,
                     "eval_basis": "template_direct",
+                    "eval_scale": EVAL_SCALE_TEMPLATE,
                 }
                 if tpl_ref is not None:
                     tpl_row["incumbent_ref_score"] = round(tpl_ref, 6)
                     tpl_row["excess_over_incumbent"] = round(float(tpl_stats["blend_score"]) - tpl_ref, 4)
                 template_direct_pairwise.append(tpl_row)
+            if ep_stats is not None:
+                ep_ref = _inc_ep_baseline(
+                    ep_tasks, matched_k=int(ep_stats.get("matched_replicates") or 1)
+                )
+                ep_row = {
+                    "a_digest": da,
+                    "b_digest": db,
+                    **ep_stats,
+                    "eval_basis": "episode",
+                    "eval_scale": EVAL_SCALE_EPISODE,
+                }
+                if ep_ref is not None:
+                    ep_row["incumbent_ref_score"] = round(ep_ref, 6)
+                    ep_row["excess_over_incumbent"] = round(float(ep_stats["blend_score"]) - ep_ref, 4)
+                episode_pairwise.append(ep_row)
 
     has_any_inc_ref = (eff_inc_score is not None) or (eff_inc_tpl_score is not None)
 
@@ -770,6 +1006,7 @@ def version_diversity(
 
     pairwise.sort(key=_pair_sort_key)
     template_direct_pairwise.sort(key=_pair_sort_key)
+    episode_pairwise.sort(key=_pair_sort_key)
     disqualified_pairwise.sort(key=_pair_sort_key)
 
     # Collapse metrics must exclude ``seed`` and ancestor incumbents so Round-0 naive baseline
@@ -816,10 +1053,25 @@ def version_diversity(
 
     return {
         "err_corr_vs_incumbent": err_corr_vs_inc,
+        "pred_rms_dist_vs_incumbent": pred_rms_dist_vs_inc,
+        "historical_err_corr": historical_err_corr,
         "pairwise": pairwise,
         "template_direct_pairwise": template_direct_pairwise,
+        "episode_pairwise": episode_pairwise,
         "disqualified_pairwise": disqualified_pairwise,
         "template_crashed_digests": tpl_crashed,
+        "by_scale": {
+            EVAL_SCALE_TEMPLATE: {
+                "err_corr_vs_incumbent": err_corr_by_scale[EVAL_SCALE_TEMPLATE],
+                "pred_rms_dist_vs_incumbent": rms_dist_by_scale[EVAL_SCALE_TEMPLATE],
+                "pairwise": template_direct_pairwise,
+            },
+            EVAL_SCALE_EPISODE: {
+                "err_corr_vs_incumbent": err_corr_by_scale[EVAL_SCALE_EPISODE],
+                "pred_rms_dist_vs_incumbent": rms_dist_by_scale[EVAL_SCALE_EPISODE],
+                "pairwise": episode_pairwise,
+            },
+        },
         "compared_count": compared_count,
         "min_err_corr": min_corr,
         "max_err_corr": max_corr,
@@ -838,5 +1090,6 @@ __all__ = [
     "ensemble_scores",
     "error_correlation",
     "multi_task_error_correlation",
+    "multi_task_prediction_rms_distance",
     "version_diversity",
 ]

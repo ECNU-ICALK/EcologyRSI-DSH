@@ -65,9 +65,19 @@ from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
 from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
+from .ancestry import provenance_runs
+from .atlas import is_diurnal_cycle
 from .ensemble import EVERY
 from .experience import build_experience_artifacts, episode_note_veracity_badge
-from .fold import SCORED_STATUSES, fold, round_episodes
+from .fold import (
+    EVAL_SCALE_EPISODE,
+    EVAL_SCALE_TEMPLATE,
+    SCORED_STATUSES,
+    finished_rounds,
+    fold,
+    round_episodes,
+    round_eval_scale,
+)
 from .pareto import (
     TEMPLATE_TASK_CRASH_THRESHOLD,
     HorizonKey,
@@ -102,6 +112,41 @@ PER_TASK_WORST_CELLS = 4  # worst (task, cell) deltas reported per regressing or
 RUN_STATUS = {"running": "运行中或已中断", "finished": "已完成", "failed": "失败", "stopped": "已停止"}
 MAX_MATERIALIZED_ROUNDS = 2  # recent finished generations whose raw tarballs & transcripts are extracted to disk
 MAX_MATERIALIZED_EPISODES = 64  # hard O(1) cap on per-evolver-session tarball/transcript disk materialization
+MAX_ARCHIVE_ROUNDS = 12
+MAX_ARCHIVE_BYTES = 120_000
+MAX_LESSONS_PER_KIND = 40
+MAX_LESSONS_BYTES = 80_000
+MAX_OVERVIEW_VERSIONS = 32
+MAX_OVERVIEW_BYTES = 80_000
+MAX_TRIAGE_ROWS = 24
+MAX_TRIAGE_BYTES = 80_000
+MAX_MODEL_ARTIFACTS_ROWS = 40
+MAX_MODEL_ARTIFACTS_BYTES = 80_000
+
+
+def _completed_rounds(view: Mapping[str, Any], *, include_gen0: bool = True) -> list[dict[str, Any]]:
+    """Canonical finalized rounds via ``fold.finished_rounds`` (tolerating legacy fixtures omitting ``finished``)."""
+
+    raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    if not raw:
+        return []
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=include_gen0)
+
+
+def _bound_utf8_markdown(text: str, max_bytes: int, *, notice: str = "\n\n…（超出体积上限，较早明细已截断）\n") -> str:
+    """Enforce a hard UTF-8 byte ceiling on rendered markdown artifacts without splitting multibyte chars."""
+
+    raw = text.encode("utf-8")
+    if max_bytes <= 0 or len(raw) <= max_bytes:
+        return text
+    notice_b = notice.encode("utf-8")
+    keep_bytes = max(0, max_bytes - len(notice_b))
+    clipped = raw[:keep_bytes].decode("utf-8", errors="ignore")
+    last_nl = clipped.rfind("\n")
+    if last_nl > len(clipped) // 2:
+        clipped = clipped[:last_nl]
+    return clipped.rstrip() + notice
 
 
 def _signed(value: Any, digits: int = 3) -> str:
@@ -181,7 +226,7 @@ def _is_degenerate_contrast_episode(item: Mapping[str, Any], record: Mapping[str
     return bool(no_submissions or zero_or_neg_score or crashed)
 
 
-def episode_summary(record: dict[str, Any], *, role: str) -> str:
+def episode_summary(record: dict[str, Any], *, role: str, materialized: bool = True) -> str:
     scored, finished = record.get("scored") or {}, record.get("finished") or {}
     harness = record.get("harness") or {}
     lines = [f"# 回合 {record['episode']}", "",
@@ -200,7 +245,13 @@ def episode_summary(record: dict[str, Any], *, role: str) -> str:
                 if isinstance(start_local := ((record.get("start") or {}).get("local") or {}).get("score"), float)
                 else "")
              + ("；触发预算救援" if finished.get("rescue_triggered") else "")
-             + ("；触发审计钩子" if finished.get("hook_fired") else ""), ""]
+             + ("；触发审计钩子" if finished.get("hook_fired") else "")]
+    if not materialized:
+        lines.append(
+            f"- 物化状态：`unmaterialized`（超出单次会话物化上限 {MAX_MATERIALIZED_EPISODES}，"
+            "仅保留结构化摘要，未解压提交代码与会话记录）"
+        )
+    lines.append("")
     if scored:
         low, high = scored.get("interval") or [None, None]
         references = "、".join(f"{name} {_signed(value)}" for name, value in (scored.get("references") or {}).items())
@@ -529,7 +580,8 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     templates: dict[str, dict[str, float]] = {}  # harness -> task -> its template judged on the fast track
     unconfirmed_judge = 0
     seen_eps: set[str] = set()
-    for round_ in view["rounds"]:
+    done_rounds = _completed_rounds(view)
+    for round_ in done_rounds:
         for item in round_episodes(round_):
             if item.get("reused"):
                 continue
@@ -583,7 +635,19 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
              + frontier_note, "",
              "| 版本 | " + " | ".join(f"`{task}`" for task in tasks) + " | 平均 |",
              "|---|" + "---|" * (len(tasks) + 1)]
-    for harness, by_task in scores.items():
+    def _bound_version_keys(keys: list[str]) -> tuple[list[str], int]:
+        if len(keys) <= MAX_OVERVIEW_VERSIONS:
+            return keys, 0
+        kept_keys = [k for k in keys if k == incumbent]
+        others = [k for k in keys if k != incumbent]
+        tail_n = max(0, MAX_OVERVIEW_VERSIONS - len(kept_keys))
+        selected_set = set(kept_keys) | set(others[-tail_n:] if tail_n > 0 else ())
+        ordered = [k for k in keys if k in selected_set]
+        return ordered, len(keys) - len(ordered)
+
+    score_keys, omitted_scores = _bound_version_keys(list(scores.keys()))
+    for harness in score_keys:
+        by_task = scores[harness]
         row, means = [], []
         for task in tasks:
             values = by_task.get(task, [])
@@ -596,6 +660,8 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
         mark = "（在任）" if harness == incumbent else ""
         lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                      + f" | {_signed(_mean(means))} |")
+    if omitted_scores > 0:
+        lines += ["", f"注：已保留在任与近期 {len(score_keys)} 个版本（另有 {omitted_scores} 个较早版本略去）。"]
     if unconfirmed_judge:
         lines += [
             "",
@@ -607,17 +673,30 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                   "这一代或这一接力阶段走快速通道）。分数是模板本身的成绩，不算进上表的回合。", "",
                   "| 版本 | " + " | ".join(f"`{task}`" for task in tasks) + " | 平均 |",
                   "|---|" + "---|" * (len(tasks) + 1)]
-        for harness, by_task in templates.items():
+        tpl_keys, omitted_tpls = _bound_version_keys(list(templates.keys()))
+        for harness in tpl_keys:
+            by_task = templates[harness]
             row = [_signed(by_task[task]) if task in by_task else "–" for task in tasks]
             mark = "（在任）" if harness == incumbent else ""
             lines.append(f"| {names.get(harness, '')} `{harness[:12]}`{mark} | " + " | ".join(row)
                          + f" | {_signed(_mean([by_task[task] for task in tasks if task in by_task]))} |")
+        if omitted_tpls > 0:
+            lines += [
+                "",
+                f"注：模板直评表已保留在任与近期 {len(tpl_keys)} 个版本（另有 {omitted_tpls} 个较早版本略去）。",
+            ]
     if kept:
         policy = (view.get("config") or {}).get("local_selection") or DEFAULT_LOCAL_SELECTION
-        lines += ["", f"回合评分用哪个程序（`{policy}`）：{selection_rule_text(policy)}"
-                      "按模板评分的回合：" + "；".join(f"{names.get(harness, '')} `{harness[:12]}` {done}/{total}"
-                                                for harness, (done, total) in kept.items()) + "。"]
-    measured = [round_ for round_ in view["rounds"] if round_["finished"] and round_.get("template_attribution")]
+        kept_keys, _ = _bound_version_keys(list(kept.keys()))
+        kept_txt = "；".join(
+            f"{names.get(harness, '')} `{harness[:12]}` {kept[harness][0]}/{kept[harness][1]}"
+            for harness in kept_keys
+        )
+        lines += [
+            "",
+            f"回合评分用哪个程序（`{policy}`）：{selection_rule_text(policy)}按模板评分的回合：{kept_txt}。",
+        ]
+    measured = [round_ for round_ in done_rounds if round_.get("template_attribution")]
     usable_measured = [
         round_ for round_ in measured
         if (round_.get("template_attribution") or {}).get("status") in ("complete", "partial")
@@ -749,7 +828,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                    if (item := ensembles[harness].get(task)) else "–" for task in tasks]
             label_cell = "全部版本" if harness == EVERY else f"{names.get(harness, '')} `{harness[:12]}`"
             lines.append(f"| {label_cell} | " + " | ".join(row) + " |")
-    finished = [round_ for round_ in view["rounds"] if round_["finished"] and round_["generation"] > 0]
+    finished = [round_ for round_ in done_rounds if int(round_.get("generation") or 0) > 0]
     if finished:
         last = finished[-1]
         reused_src = next(
@@ -794,7 +873,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     boot_note_lines = _render_bootstrap_notes_lines(view)
     if boot_note_lines:
         lines += ["", *boot_note_lines]
-    return "\n".join(lines) + "\n"
+    return _bound_utf8_markdown("\n".join(lines) + "\n", MAX_OVERVIEW_BYTES)
 
 
 def lineage(view: dict[str, Any], prior: Sequence[dict[str, Any]] = ()) -> str:
@@ -808,7 +887,7 @@ def lineage(view: dict[str, Any], prior: Sequence[dict[str, Any]] = ()) -> str:
     adopted: dict[str, dict[str, Any]] = {}  # digest -> how it was adopted
     for other in (*prior, view):
         last = {}
-        for round_ in other["rounds"]:
+        for round_ in _completed_rounds(other):
             last[round_["generation"]] = round_  # the attempt that counted
         for adoption in other.get("adoptions") or []:
             round_ = last.get(adoption["generation"]) or {}
@@ -892,18 +971,10 @@ def _collect_archive_task_cell_intel(
     if seed_digest:
         names_by_digest[seed_digest] = str(seed_info.get("name") or "seed")
 
-    # Skip superseded unfinished rounds (an aborted unfinished round at gen g when a later round exists at >= g)
-    raw_rounds = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
-    active_rounds: list[Mapping[str, Any]] = []
-    for r_idx, rnd in enumerate(raw_rounds):
-        r_gen = int(rnd.get("generation") or 0)
-        if rnd.get("finished") is False and any(
-            int(later.get("generation") or 0) >= r_gen for later in raw_rounds[r_idx + 1:]
-        ):
-            continue
-        active_rounds.append(rnd)
+    # Use canonical finished rounds so unfinished/aborted rounds never pollute task records or regressions.
+    active_rounds: list[dict[str, Any]] = _completed_rounds(view)
 
-    # 1) Collect per-harness per-task agent episode scores/cells separately from deduplicated fast-track replays
+    # 1) Collect per-harness per-task agent episode scores/cells strictly separate from fast-track replays
     agent_task_scores: dict[str, dict[str, list[float]]] = {}
     agent_cell_scores: dict[str, dict[str, dict[str, list[float]]]] = {}
     fast_task_scores: dict[str, dict[str, float]] = {}
@@ -991,24 +1062,37 @@ def _collect_archive_task_cell_intel(
         }
         for h_dig, by_task in agent_cell_scores.items()
     }
-    task_scores: dict[str, dict[str, float]] = {
-        h_dig: dict(by_task) for h_dig, by_task in fast_task_scores.items()
+    # Strictly scale-pure per-version task score maps (ZERO cross-scale merging or arithmetic!)
+    task_scores_by_scale: dict[str, dict[str, dict[str, float]]] = {
+        EVAL_SCALE_EPISODE: {h_dig: dict(by_task) for h_dig, by_task in agent_task_means.items()},
+        EVAL_SCALE_TEMPLATE: {h_dig: dict(by_task) for h_dig, by_task in fast_task_scores.items()},
     }
-    for h_dig, by_task in agent_task_means.items():
-        task_scores.setdefault(h_dig, {}).update(by_task)
 
-    # 2) Fold candidate decision task absolutes, track version rows and chronological prior records
-    version_rows: dict[str, dict[str, Any]] = {}
-    decision_inc_tasks: dict[str, dict[str, float]] = {}
-    agent_dec_inc_tasks: dict[str, dict[str, float]] = {}
-    # Chronological best task score strictly before generation g: prior_best_by_gen[g][tid]
-    prior_best_by_gen: dict[int, dict[str, dict[str, Any]]] = {}
-    running_best: dict[str, dict[str, Any]] = {}
+    # 2) Fold candidate decision task absolutes, version rows and chronological prior records strictly per scale
+    version_rows_by_scale: dict[str, dict[str, dict[str, Any]]] = {
+        EVAL_SCALE_EPISODE: {},
+        EVAL_SCALE_TEMPLATE: {},
+    }
+    decision_inc_tasks_by_scale: dict[str, dict[str, dict[str, float]]] = {
+        EVAL_SCALE_EPISODE: {},
+        EVAL_SCALE_TEMPLATE: {},
+    }
+    prior_best_by_gen_scale: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
+    running_best_by_scale: dict[str, dict[str, dict[str, Any]]] = {
+        EVAL_SCALE_EPISODE: {},
+        EVAL_SCALE_TEMPLATE: {},
+    }
 
-    if seed_digest and seed_digest in task_scores and task_scores[seed_digest]:
-        seed_lbl = names_by_digest.get(seed_digest) or seed_digest[:12]
-        for tid, sc in task_scores[seed_digest].items():
-            running_best[tid] = {"label": seed_lbl, "digest": seed_digest, "score": sc, "generation": 0}
+    for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+        if seed_digest and seed_digest in task_scores_by_scale[sc_key] and task_scores_by_scale[sc_key][seed_digest]:
+            seed_lbl = names_by_digest.get(seed_digest) or seed_digest[:12]
+            for tid, sc in task_scores_by_scale[sc_key][seed_digest].items():
+                running_best_by_scale[sc_key][tid] = {
+                    "label": seed_lbl,
+                    "digest": seed_digest,
+                    "score": sc,
+                    "generation": 0,
+                }
 
     ordered_rounds = sorted(
         active_rounds,
@@ -1017,34 +1101,47 @@ def _collect_archive_task_cell_intel(
     for round_ in ordered_rounds:
         gen = int(round_.get("generation") or 0)
         r_inc = str(round_.get("incumbent") or seed_digest or incumbent or "")
-        r_eps = round_episodes(round_)
-        round_is_pure_fast = bool(r_eps) and all(bool(e.get("fast_track")) for e in r_eps)
+        r_scale = round_eval_scale(round_)
         if gen == 0:
-            if r_inc and r_inc in task_scores:
-                inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
-                for tid, sc in task_scores[r_inc].items():
-                    prev = running_best.get(tid)
-                    if prev is None or sc > prev["score"]:
-                        running_best[tid] = {"label": inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
+            for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+                if r_inc and r_inc in task_scores_by_scale[sc_key]:
+                    inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
+                    rb = running_best_by_scale[sc_key]
+                    for tid, sc in task_scores_by_scale[sc_key][r_inc].items():
+                        prev = rb.get(tid)
+                        if prev is None or sc > prev["score"]:
+                            rb[tid] = {"label": inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
             continue
-        # Snapshot strictly-earlier best task scores before evaluating generation `gen`
-        prior_snap: dict[str, dict[str, Any]] = {tid: dict(info) for tid, info in running_best.items()}
-        if r_inc and r_inc in task_scores:
-            r_inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
-            for tid, sc in task_scores[r_inc].items():
-                prev = prior_snap.get(tid)
-                if prev is None or sc > prev["score"]:
-                    prior_snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
-                prev_rb = running_best.get(tid)
-                if prev_rb is None or sc > prev_rb["score"]:
-                    running_best[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
+
+        # Snapshot strictly-earlier best task scores per scale before evaluating generation `gen`
+        prior_snaps: dict[str, dict[str, dict[str, Any]]] = {}
+        for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+            snap = {tid: dict(info) for tid, info in running_best_by_scale[sc_key].items()}
+            if r_inc and r_inc in task_scores_by_scale[sc_key]:
+                r_inc_lbl = names_by_digest.get(r_inc) or r_inc[:12]
+                rb = running_best_by_scale[sc_key]
+                for tid, sc in task_scores_by_scale[sc_key][r_inc].items():
+                    prev = snap.get(tid)
+                    if prev is None or sc > prev["score"]:
+                        snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
+                    prev_rb = rb.get(tid)
+                    if prev_rb is None or sc > prev_rb["score"]:
+                        rb[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": sc, "generation": 0}
+            prior_snaps[sc_key] = snap
+
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
             if not dec:
                 continue
-            cand_is_ft = bool(cand.get("fast_track")) or round_is_pure_fast
+            cand_scale = (
+                EVAL_SCALE_TEMPLATE
+                if (bool(cand.get("fast_track")) or r_scale == EVAL_SCALE_TEMPLATE)
+                else EVAL_SCALE_EPISODE
+            )
+            snap = prior_snaps[cand_scale]
+            rb = running_best_by_scale[cand_scale]
             r_inc_lbl = names_by_digest.get(r_inc) or (r_inc[:12] if r_inc else "在任")
             for t_item in dec.get("tasks") or ():
                 if not isinstance(t_item, Mapping) or not t_item.get("task"):
@@ -1053,16 +1150,15 @@ def _collect_archive_task_cell_intel(
                 inc_sc = finite_float(t_item.get("incumbent"))
                 if inc_sc is not None:
                     if r_inc:
-                        decision_inc_tasks.setdefault(r_inc, {})[tid] = inc_sc
-                        if not cand_is_ft:
-                            agent_dec_inc_tasks.setdefault(r_inc, {})[tid] = inc_sc
-                    prev = prior_snap.get(tid)
+                        decision_inc_tasks_by_scale[cand_scale].setdefault(r_inc, {})[tid] = inc_sc
+                    prev = snap.get(tid)
                     if prev is None or inc_sc > prev["score"]:
-                        prior_snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
-                    prev_rb = running_best.get(tid)
+                        snap[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
+                    prev_rb = rb.get(tid)
                     if prev_rb is None or inc_sc > prev_rb["score"]:
-                        running_best[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
-        prior_best_by_gen[gen] = prior_snap
+                        rb[tid] = {"label": r_inc_lbl, "digest": r_inc, "score": inc_sc, "generation": 0}
+        for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+            prior_best_by_gen_scale[(gen, sc_key)] = prior_snaps[sc_key]
 
         promoted_in_round: set[str] = set()
         for cand in round_.get("candidates") or ():
@@ -1074,8 +1170,15 @@ def _collect_archive_task_cell_intel(
                 promoted_in_round.add(c_dig)
             label = f"g{gen}{cname}" if cname else f"g{gen}"
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
-            cand_is_ft = bool(cand.get("fast_track")) or round_is_pure_fast
-            c_tasks: dict[str, float] = dict(task_scores.get(c_dig, {})) if c_dig else {}
+            cand_scale = (
+                EVAL_SCALE_TEMPLATE
+                if (bool(cand.get("fast_track")) or r_scale == EVAL_SCALE_TEMPLATE)
+                else EVAL_SCALE_EPISODE
+            )
+            scale_scores = task_scores_by_scale[cand_scale]
+            scale_rows = version_rows_by_scale[cand_scale]
+            rb = running_best_by_scale[cand_scale]
+            c_tasks: dict[str, float] = dict(scale_scores.get(c_dig, {})) if c_dig else {}
             if dec:
                 for t_item in dec.get("tasks") or ():
                     if not isinstance(t_item, Mapping) or not t_item.get("task"):
@@ -1084,35 +1187,43 @@ def _collect_archive_task_cell_intel(
                     cand_sc = finite_float(t_item.get("candidate"))
                     if cand_sc is not None:
                         c_tasks[tid] = cand_sc
-                        if c_dig and not cand_is_ft:
+                        if c_dig and cand_scale == EVAL_SCALE_EPISODE:
                             agent_task_means.setdefault(c_dig, {}).setdefault(tid, cand_sc)
             if c_dig and c_tasks:
-                task_scores.setdefault(c_dig, {}).update(c_tasks)
+                scale_scores.setdefault(c_dig, {}).update(c_tasks)
             row_key = c_dig or f"label:{label}"
             if c_tasks:
-                prev_row = version_rows.get(row_key)
+                prev_row = scale_rows.get(row_key)
                 if prev_row is None or (gen, label) < (prev_row["generation"], prev_row["label"]):
-                    version_rows[row_key] = {
+                    scale_rows[row_key] = {
                         "label": label,
                         "digest": c_dig,
                         "generation": gen,
                         "is_incumbent": bool(c_dig and c_dig == incumbent),
                         "is_relay": False,
+                        "eval_scale": cand_scale,
                         "tasks": dict(c_tasks),
                     }
                 else:
                     prev_row["tasks"].update(c_tasks)
                 for tid, sc in c_tasks.items():
-                    prev = running_best.get(tid)
+                    prev = rb.get(tid)
                     if prev is None or sc > prev["score"]:
-                        running_best[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
+                        rb[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
 
-        # Also include non-promoted relay_stages candidates in Version x Task!
+        # Also include non-promoted relay_stages candidates strictly under their own eval_scale
         for st in round_.get("relay_stages") or ():
             if not isinstance(st, Mapping):
                 continue
             st_num = st.get("stage", "")
-            st_is_ft = bool(st.get("fast_track")) or round_is_pure_fast
+            st_eps = [e for e in (st.get("episodes") or ()) if isinstance(e, Mapping)]
+            st_is_ft = bool(st.get("fast_track")) or (
+                bool(st_eps) and all(bool(e.get("fast_track")) for e in st_eps)
+            ) or r_scale == EVAL_SCALE_TEMPLATE
+            st_scale = EVAL_SCALE_TEMPLATE if st_is_ft else EVAL_SCALE_EPISODE
+            scale_scores = task_scores_by_scale[st_scale]
+            scale_rows = version_rows_by_scale[st_scale]
+            rb = running_best_by_scale[st_scale]
             rankings = {
                 str(r.get("name") or ""): r
                 for r in (st.get("ranking") or ())
@@ -1126,7 +1237,7 @@ def _collect_archive_task_cell_intel(
                     continue
                 cname = str(cand.get("name") or "")
                 label = str(cand.get("label") or f"g{gen}r{st_num}{cname}")
-                c_tasks = dict(task_scores.get(c_dig, {})) if c_dig else {}
+                c_tasks = dict(scale_scores.get(c_dig, {})) if c_dig else {}
                 dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
                 if dec:
                     for t_item in dec.get("tasks") or ():
@@ -1149,28 +1260,29 @@ def _collect_archive_task_cell_intel(
                                 if sc_v is not None:
                                     c_tasks.setdefault(tid, sc_v)
                 if c_dig and c_tasks:
-                    task_scores.setdefault(c_dig, {}).update(c_tasks)
-                    if not st_is_ft:
+                    scale_scores.setdefault(c_dig, {}).update(c_tasks)
+                    if st_scale == EVAL_SCALE_EPISODE:
                         for tid, sc_v in c_tasks.items():
                             agent_task_means.setdefault(c_dig, {}).setdefault(tid, sc_v)
                 row_key = c_dig or f"label:{label}"
                 if c_tasks:
-                    prev_row = version_rows.get(row_key)
+                    prev_row = scale_rows.get(row_key)
                     if prev_row is None:
-                        version_rows[row_key] = {
+                        scale_rows[row_key] = {
                             "label": label,
                             "digest": c_dig,
                             "generation": gen,
                             "is_incumbent": bool(c_dig and c_dig == incumbent),
                             "is_relay": True,
+                            "eval_scale": st_scale,
                             "tasks": dict(c_tasks),
                         }
                     else:
                         prev_row["tasks"].update(c_tasks)
                     for tid, sc in c_tasks.items():
-                        prev = running_best.get(tid)
+                        prev = rb.get(tid)
                         if prev is None or sc > prev["score"]:
-                            running_best[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
+                            rb[tid] = {"label": label, "digest": c_dig, "score": sc, "generation": gen}
 
     # 2b) Collect all-generation Template-Direct hidden scores & severe per-task template crashes (< -0.03)
     tpl_task_scores = extract_template_direct_scores(view, records=rec_map)
@@ -1229,31 +1341,33 @@ def _collect_archive_task_cell_intel(
                         "tpl_crashes": dict(tpl_crashes_by_digest.get(c_dig, {})),
                     }
 
-    # Ensure incumbent task scores & row are populated from agent episodes (falling back to fast-track/decisions)
-    inc_agent_tasks: dict[str, float] = dict(agent_task_means.get(incumbent, {})) if incumbent else {}
-    if incumbent and incumbent in agent_dec_inc_tasks:
-        for tid, sc in agent_dec_inc_tasks[incumbent].items():
-            inc_agent_tasks.setdefault(tid, sc)
-    inc_tasks: dict[str, float] = dict(inc_agent_tasks) if inc_agent_tasks else (
-        dict(task_scores.get(incumbent, {})) if incumbent else {}
-    )
-    if incumbent and incumbent in decision_inc_tasks:
-        for tid, sc in decision_inc_tasks[incumbent].items():
-            inc_tasks.setdefault(tid, sc)
-    if incumbent and inc_tasks:
-        task_scores.setdefault(incumbent, {}).update(inc_tasks)
-        inc_lbl = names_by_digest.get(incumbent) or incumbent[:12]
-        inc_row = {
-            "label": inc_lbl,
-            "digest": incumbent,
-            "generation": 0,
-            "is_incumbent": True,
-            "tasks": dict(inc_tasks),
-            "tpl_crashes": {},
-        }
-    else:
-        inc_row = None
+    # Build strictly scale-pure incumbent rows and per-scale task records
+    inc_tasks_by_scale: dict[str, dict[str, float]] = {}
+    inc_row_by_scale: dict[str, dict[str, Any] | None] = {}
+    for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+        inc_sc_tasks: dict[str, float] = (
+            dict(task_scores_by_scale[sc_key].get(incumbent, {})) if incumbent else {}
+        )
+        if incumbent and incumbent in decision_inc_tasks_by_scale[sc_key]:
+            for tid, sc in decision_inc_tasks_by_scale[sc_key][incumbent].items():
+                inc_sc_tasks.setdefault(tid, sc)
+        if incumbent and inc_sc_tasks:
+            task_scores_by_scale[sc_key].setdefault(incumbent, {}).update(inc_sc_tasks)
+            inc_lbl = names_by_digest.get(incumbent) or incumbent[:12]
+            inc_row_by_scale[sc_key] = {
+                "label": inc_lbl,
+                "digest": incumbent,
+                "generation": 0,
+                "is_incumbent": True,
+                "eval_scale": sc_key,
+                "tasks": dict(inc_sc_tasks),
+                "tpl_crashes": {},
+            }
+        else:
+            inc_row_by_scale[sc_key] = None
+        inc_tasks_by_scale[sc_key] = inc_sc_tasks
 
+    inc_agent_tasks: dict[str, float] = dict(inc_tasks_by_scale[EVAL_SCALE_EPISODE])
     inc_tpl_tasks: dict[str, float] = dict(tpl_task_scores.get(incumbent, {})) if incumbent else {}
     tpl_inc_row: dict[str, Any] | None = (
         {
@@ -1269,45 +1383,60 @@ def _collect_archive_task_cell_intel(
         else None
     )
 
-    # Attach template crashes to episode version_rows so crashed candidates are disqualified from ★
-    for row in version_rows.values():
-        rdig = str(row.get("digest") or "")
-        row["tpl_crashes"] = dict(tpl_crashes_by_digest.get(rdig, {})) if (rdig and not row["is_incumbent"]) else {}
+    # Attach template crashes to version_rows on each scale so crashed candidates are disqualified from ★
+    for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+        for row in version_rows_by_scale[sc_key].values():
+            rdig = str(row.get("digest") or "")
+            row["tpl_crashes"] = dict(tpl_crashes_by_digest.get(rdig, {})) if (rdig and not row["is_incumbent"]) else {}
 
-    # 3) Compute global per-task record-holders across incumbent + all compared candidates.
-    # Disqualify candidates with severe per-task template crashes (< -0.03) from holding ★ when healthy rows exist.
-    all_rows_for_records: list[dict[str, Any]] = []
-    if inc_row is not None:
-        all_rows_for_records.append(inc_row)
-    for row in version_rows.values():
-        if incumbent and row["digest"] == incumbent:
-            continue
-        all_rows_for_records.append(row)
+    # 3) Compute global per-task record-holders strictly per eval_scale (zero cross-scale contamination)
+    task_records_by_scale: dict[str, dict[str, dict[str, Any]]] = {
+        EVAL_SCALE_EPISODE: {},
+        EVAL_SCALE_TEMPLATE: {},
+    }
+    all_tasks_by_scale: dict[str, list[str]] = {EVAL_SCALE_EPISODE: [], EVAL_SCALE_TEMPLATE: []}
+    for sc_key in (EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE):
+        rows_for_rec: list[dict[str, Any]] = []
+        if inc_row_by_scale[sc_key] is not None:
+            rows_for_rec.append(inc_row_by_scale[sc_key])  # type: ignore[arg-type]
+        for row in version_rows_by_scale[sc_key].values():
+            if incumbent and row["digest"] == incumbent:
+                continue
+            rows_for_rec.append(row)
+        sc_tasks = sorted({tid for row in rows_for_rec for tid in row["tasks"]})
+        all_tasks_by_scale[sc_key] = sc_tasks
+        for tid in sc_tasks:
+            contenders = [row for row in rows_for_rec if tid in row["tasks"]]
+            if not contenders:
+                continue
+            healthy = [r for r in contenders if r["is_incumbent"] or not r.get("tpl_crashes")]
+            pool_c = healthy or contenders
+            best = max(
+                pool_c,
+                key=lambda r: (
+                    round(r["tasks"][tid], 6),
+                    not r["is_incumbent"],
+                    float(np.mean(list(r["tasks"].values()))) if r["tasks"] else -1e9,
+                    -r["generation"],
+                ),
+            )
+            task_records_by_scale[sc_key][tid] = {
+                "label": best["label"],
+                "digest": best["digest"],
+                "score": best["tasks"][tid],
+                "generation": best["generation"],
+                "is_incumbent": best["is_incumbent"],
+            }
 
-    all_tasks = sorted({tid for row in all_rows_for_records for tid in row["tasks"]})
-    task_records: dict[str, dict[str, Any]] = {}
-    for tid in all_tasks:
-        contenders = [row for row in all_rows_for_records if tid in row["tasks"]]
-        if not contenders:
-            continue
-        healthy = [r for r in contenders if r["is_incumbent"] or not r.get("tpl_crashes")]
-        pool_c = healthy or contenders
-        best = max(
-            pool_c,
-            key=lambda r: (
-                round(r["tasks"][tid], 6),
-                not r["is_incumbent"],
-                float(np.mean(list(r["tasks"].values()))) if r["tasks"] else -1e9,
-                -r["generation"],
-            ),
-        )
-        task_records[tid] = {
-            "label": best["label"],
-            "digest": best["digest"],
-            "score": best["tasks"][tid],
-            "generation": best["generation"],
-            "is_incumbent": best["is_incumbent"],
-        }
+    active_scale = (
+        EVAL_SCALE_EPISODE
+        if version_rows_by_scale[EVAL_SCALE_EPISODE]
+        else (EVAL_SCALE_TEMPLATE if version_rows_by_scale[EVAL_SCALE_TEMPLATE] else EVAL_SCALE_EPISODE)
+    )
+    version_rows = version_rows_by_scale[active_scale]
+    inc_row = inc_row_by_scale[active_scale]
+    all_tasks = all_tasks_by_scale[active_scale]
+    task_records = task_records_by_scale[active_scale]
 
     all_tpl_rows_for_records: list[dict[str, Any]] = []
     if tpl_inc_row is not None:
@@ -1363,7 +1492,7 @@ def _collect_archive_task_cell_intel(
                     "tpl_crash_delta": crash_d,
                 })
 
-    # 4) Compute per-candidate task regressions (for note flagging) and per-task cell diagnostics
+    # 4) Compute per-candidate task regressions and per-task cell diagnostics strictly within candidate's eval_scale
     cand_regressions_by_key: dict[tuple[int, str], list[dict[str, Any]]] = {}
     cand_regressions_by_digest: dict[str, list[dict[str, Any]]] = {}
     cand_cell_diags_by_key: dict[tuple[int, str], list[dict[str, Any]]] = {}
@@ -1373,7 +1502,7 @@ def _collect_archive_task_cell_intel(
         if gen == 0:
             continue
         r_inc = str(round_.get("incumbent") or incumbent or "")
-        prior_snap = prior_best_by_gen.get(gen) or {}
+        r_scale = round_eval_scale(round_)
         for cand in round_.get("candidates") or ():
             if not isinstance(cand, Mapping):
                 continue
@@ -1382,6 +1511,14 @@ def _collect_archive_task_cell_intel(
             dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else None
             if not dec:
                 continue
+            cand_scale = (
+                EVAL_SCALE_TEMPLATE
+                if (bool(cand.get("fast_track")) or r_scale == EVAL_SCALE_TEMPLATE)
+                else EVAL_SCALE_EPISODE
+            )
+            scale_scores = task_scores_by_scale[cand_scale]
+            prior_snap = prior_best_by_gen_scale.get((gen, cand_scale)) or {}
+            scale_task_records = task_records_by_scale[cand_scale]
             inline_task_cells_top = dec.get("task_cells") if isinstance(dec.get("task_cells"), Mapping) else {}
             reg_items: list[dict[str, Any]] = []
             diag_items: list[dict[str, Any]] = []
@@ -1393,10 +1530,10 @@ def _collect_archive_task_cell_intel(
                 d_inc = finite_float(t_item.get("delta"))
                 cand_sc = finite_float(t_item.get("candidate"))
                 if cand_sc is None and c_dig:
-                    cand_sc = task_scores.get(c_dig, {}).get(tid)
+                    cand_sc = scale_scores.get(c_dig, {}).get(tid)
                 inc_sc = finite_float(t_item.get("incumbent"))
                 if inc_sc is None and r_inc:
-                    inc_sc = task_scores.get(r_inc, {}).get(tid)
+                    inc_sc = scale_scores.get(r_inc, {}).get(tid)
                 if d_inc is None and cand_sc is not None and inc_sc is not None:
                     d_inc = cand_sc - inc_sc
 
@@ -1410,7 +1547,7 @@ def _collect_archive_task_cell_intel(
                     )
                     else None
                 )
-                glob_rec = task_records.get(tid)
+                glob_rec = scale_task_records.get(tid)
                 d_glob = (
                     (cand_sc - glob_rec["score"])
                     if (
@@ -1421,7 +1558,7 @@ def _collect_archive_task_cell_intel(
                     else None
                 )
 
-                # Flagging condition (< -0.02 vs incumbent OR strictly-earlier prior record)
+                # Flagging condition (< -0.02 vs incumbent OR strictly-earlier same-scale prior record)
                 if (d_inc is not None and d_inc < -TASK_REGRESSION_NOTE_THRESHOLD) or (
                     d_prior is not None and d_prior < -TASK_REGRESSION_NOTE_THRESHOLD
                 ):
@@ -1436,29 +1573,18 @@ def _collect_archive_task_cell_intel(
                         ),
                     })
 
-                # Per-task per-cell diagnostic trigger (> 0.01 loss vs incumbent OR vs run-wide task record)
+                # Per-task per-cell diagnostic trigger (> 0.01 loss vs incumbent OR vs same-scale task record)
                 if (d_inc is not None and d_inc < -PER_TASK_CELL_DIAG_THRESHOLD) or (
                     d_glob is not None and d_glob < -PER_TASK_CELL_DIAG_THRESHOLD
                 ):
-                    r_eps_step4 = round_episodes(round_)
-                    cand_is_ft_s4 = bool(cand.get("fast_track")) or (
-                        bool(r_eps_step4) and all(bool(e.get("fast_track")) for e in r_eps_step4)
-                    ) or (bool(c_dig) and c_dig in fast_cell_means and c_dig not in agent_cell_means)
-
                     def _pick_cells(
-                        dig: str, *, prefer_fast: bool = cand_is_ft_s4, _tid: str = tid
+                        dig: str, *, _scale: str = cand_scale, _tid: str = tid
                     ) -> dict[str, float]:
                         if not dig:
                             return {}
-                        if prefer_fast:
-                            return (
-                                fast_cell_means.get(dig, {}).get(_tid, {})
-                                or agent_cell_means.get(dig, {}).get(_tid, {})
-                            )
-                        return (
-                            agent_cell_means.get(dig, {}).get(_tid, {})
-                            or fast_cell_means.get(dig, {}).get(_tid, {})
-                        )
+                        if _scale == EVAL_SCALE_TEMPLATE:
+                            return fast_cell_means.get(dig, {}).get(_tid, {})
+                        return agent_cell_means.get(dig, {}).get(_tid, {})
 
                     cand_cells = _pick_cells(c_dig)
                     inc_cells = _pick_cells(r_inc)
@@ -1525,10 +1651,13 @@ def _collect_archive_task_cell_intel(
 
     return {
         "incumbent": incumbent,
+        "eval_scale": active_scale,
         "inc_row": inc_row,
         "version_rows": list(version_rows.values()),
+        "version_rows_by_scale": {k: list(v.values()) for k, v in version_rows_by_scale.items()},
         "all_tasks": all_tasks,
         "task_records": task_records,
+        "task_records_by_scale": task_records_by_scale,
         "tpl_inc_row": tpl_inc_row,
         "tpl_version_rows": list(tpl_version_rows.values()),
         "all_tpl_tasks": all_tpl_tasks,
@@ -1851,24 +1980,31 @@ def archive(
     archived: Mapping[str, Any] | None = None,
     *,
     records: Mapping[str, Mapping[str, Any]] | None = None,
+    intel: Mapping[str, Any] | None = None,
 ) -> str:
     """Every earlier candidate of the run; ``archived`` maps the labels (``g1b``) whose full copy is in the
     evolver's ``archive/`` to their harnesses or digests."""
 
     archived = _archived(archived)
-    intel = _collect_archive_task_cell_intel(view, records)
-    cand_cell_diags = intel["cand_cell_diags_by_key"]
-    cand_regressions = intel["cand_regressions_by_key"]
+    resolved_intel = intel if intel is not None else _collect_archive_task_cell_intel(view, records)
+    cand_cell_diags = resolved_intel["cand_cell_diags_by_key"]
+    cand_regressions = resolved_intel["cand_regressions_by_key"]
     lines = ["# 以往候选与教训", "",
              "每一代的候选、改动、结果和原因。没有被采纳的候选同样是证据：不要重复已证明无效的方向，"
              "但可以吸收其中在部分任务或格上有效的部分。", ""]
-    lines += _render_archive_version_task_matrix(intel)
+    lines += _render_archive_version_task_matrix(resolved_intel)
     boot_note_lines = _render_bootstrap_notes_lines(view)
     if boot_note_lines:
         lines += [*boot_note_lines, ""]
-    for round_ in view["rounds"]:
-        if round_["generation"] == 0:
-            continue
+    done_pos_rounds = _completed_rounds(view, include_gen0=False)
+    omitted_rounds = max(0, len(done_pos_rounds) - MAX_ARCHIVE_ROUNDS)
+    if omitted_rounds > 0:
+        lines += [
+            f"> 注：以下仅展开最近 {MAX_ARCHIVE_ROUNDS} 个已完成代数明细"
+            f"（较早 {omitted_rounds} 代已汇总于上方成绩榜与经验账本）。",
+            "",
+        ]
+    for round_ in done_pos_rounds[-MAX_ARCHIVE_ROUNDS:]:
         gen = int(round_["generation"])
         evolver = round_.get("evolver") or {}
         lines += [f"## 第 {gen} 代（在任 `{round_['incumbent'][:12]}`）", ""]
@@ -1998,7 +2134,7 @@ def archive(
                 )
                 note_lines.append(f"- {warn_prefix}[{note.get('kind')}] {_clip(raw_text, NOTE_LIMIT)}")
             lines += ["评审员的笔记：", *note_lines, ""]
-    return "\n".join(lines) + "\n"
+    return _bound_utf8_markdown("\n".join(lines) + "\n", MAX_ARCHIVE_BYTES)
 
 
 def _template_score_map(
@@ -2007,7 +2143,7 @@ def _template_score_map(
     """Collect known hidden-stage template scores keyed by ``(harness_digest, task_id)`` with zero extra judging."""
 
     found: dict[tuple[str, str], float] = {}
-    for round_ in view.get("rounds") or ():
+    for round_ in _completed_rounds(view):
         attr_pools = [round_.get("template_attribution")] + [
             st.get("template_attribution")
             for st in (round_.get("relay_stages") or ())
@@ -2059,6 +2195,7 @@ def lessons(
     template_scores: Mapping[tuple[str, str], float] | None = None,
     view: Mapping[str, Any] | None = None,
     candidate_regressions: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    materialized: Iterable[str] | None = None,
 ) -> str:
     rec_list = list(records)
     reg_by_digest: Mapping[str, Sequence[Mapping[str, Any]]]
@@ -2074,12 +2211,14 @@ def lessons(
     seen: set[str] = set()
     tx_map = transcripts_by_ep or {}
     tpl_map = template_scores or {}
+    mat_set = set(materialized) if materialized is not None else None
     for record in rec_list:
         harness = (record.get("harness") or {}).get("digest", "")
         tid = str(record.get("task_id") or "")
         ep_id = str(record.get("episode") or "")
         tpl_score = tpl_map.get((harness, tid))
         tx_text = tx_map.get(ep_id, "")
+        is_materialized = (mat_set is None) or (ep_id in mat_set)
         reg_items = reg_by_digest.get(harness) or ()
         reg_badge = (
             f"[⚠ 所属版本含任务退化（未核实）: {_format_regression_summary(reg_items)}]"
@@ -2092,7 +2231,11 @@ def lessons(
                 continue
             seen.add(text)
             badge = episode_note_veracity_badge(
-                record, text, template_score=tpl_score, transcript_text=tx_text
+                record,
+                text,
+                template_score=tpl_score,
+                transcript_text=tx_text,
+                transcript_materialized=is_materialized,
             )
             prefix_bits = [b for b in (badge, reg_badge) if b]
             prefix = f"{' '.join(prefix_bits)} " if prefix_bits else ""
@@ -2106,8 +2249,20 @@ def lessons(
              "切勿直接写入 `memory/lessons.md`），吸收前请先对照 `overview.md` 与 `archive.md` 核实。", ""]
     for kind, items in groups.items():
         if items:
-            lines += [f"## {titles.get(kind, kind)}", "", *items, ""]
-    return "\n".join(lines)
+            if len(items) > MAX_LESSONS_PER_KIND:
+                omitted = len(items) - MAX_LESSONS_PER_KIND
+                shown = items[-MAX_LESSONS_PER_KIND:]
+                lines += [
+                    f"## {titles.get(kind, kind)}",
+                    "",
+                    f"> 注：保留最近 {MAX_LESSONS_PER_KIND} 条（另有较早 {omitted} 条已省略）。",
+                    "",
+                    *shown,
+                    "",
+                ]
+            else:
+                lines += [f"## {titles.get(kind, kind)}", "", *items, ""]
+    return _bound_utf8_markdown("\n".join(lines), MAX_LESSONS_BYTES)
 
 
 def _block(text: str) -> list[str]:
@@ -2208,7 +2363,7 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     seen_eps: set[str] = set()
-    for round_ in view["rounds"]:
+    for round_ in _completed_rounds(view):
         for item in round_episodes(round_):
             ep_id = item.get("episode") or ""
             if item.get("reused") or item.get("fast_track") or (ep_id and ep_id in seen_eps):
@@ -2251,10 +2406,11 @@ def contrasts(
     programs: dict[str, dict[str, bytes]],
     *,
     materialized: Iterable[str] | None = None,
+    pairs: Sequence[tuple[float, str, str, list[dict[str, Any]]]] | None = None,
 ) -> str:
     """The best and the worst episode of one version on one task, for every such pair far enough apart."""
 
-    pairs = contrast_pairs(view, records)
+    resolved_pairs = list(pairs) if pairs is not None else contrast_pairs(view, records)
     mat_set = set(materialized) if materialized is not None else None
     lines = ["# 同一版本、同一任务的回合对照", "",
              "同一版 Harness 在同一个任务上的几个回合，提示完全相同，成绩却常常相差很大："
@@ -2264,9 +2420,9 @@ def contrasts(
              "可以对照两份会话记录，找出好回合做对了什么、差回合在哪一步走偏，"
              "再判断能否用说明、技能或模板让好的做法成为常态。",
              ""]
-    if not pairs:
+    if not resolved_pairs:
         lines.append(f"（目前没有相差 {CONTRAST_GAP} 以上的回合。）")
-    for gap, harness, task, ordered in pairs[:CONTRAST_PAIRS]:
+    for gap, harness, task, ordered in resolved_pairs[:CONTRAST_PAIRS]:
         best, worst = ordered[-1], ordered[0]
         lines += [f"## `{task}` · {names.get(harness, '')} `{harness[:12]}`：相差 {_signed(gap)}", "",
                   f"这个版本在这个任务上共 {len(ordered)} 个回合，隐藏期 "
@@ -2297,35 +2453,182 @@ def contrasts(
     return "\n".join(lines) + "\n"
 
 
-def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every other evolution run whose training tasks are all among this run's (the same set, or part of it),
-    folded, newest first.
+def _run_header_allowed(
+    body: Mapping[str, Any],
+    *,
+    train: set[str],
+    model_tools_enabled: bool,
+    mode: str,
+    method_registry_digest: Any,
+) -> bool:
+    """Return True iff one evolution run's header satisfies task-subset, Mode A/B, and research-mode isolation."""
 
-    Such a run's evolvers saw the hidden periods of those tasks only, all of them training tasks here, so its
-    candidates and notes say nothing about this run's holdout tasks. A run with any other training task is left
-    out: that task may be one of this run's holdout tasks."""
+    cfg = body.get("config") if isinstance(body.get("config"), Mapping) else {}
+    other_model_tools = bool(cfg.get("model_tools_enabled", False))
+    if not model_tools_enabled and other_model_tools:
+        return False  # one-way isolation: Mode A never reads or inherits from Mode B runs
+    other_mode = cfg.get("method_research", "internal")
+    if other_mode != "internal" and (
+        mode != other_mode or method_registry_digest != body.get("method_registry_digest")
+    ):
+        return False  # a supplied source must not leak into a run set up for blind discovery
+    theirs = set((body.get("suite") or {}).get("train") or [])
+    return bool(theirs and theirs <= train)
+
+
+def _collect_run_provenance_digests(other: Mapping[str, Any]) -> list[str]:
+    """Collect unique harness digests inside ``other`` whose upstream provenance could carry cross-run leakage."""
+
+    digests: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        s = str(raw or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            digests.append(s)
+
+    seed = other.get("seed") if isinstance(other.get("seed"), Mapping) else {}
+    _add(seed.get("digest"))
+    _add(other.get("incumbent"))
+    for step in other.get("bootstrap_steps") or ():
+        if not isinstance(step, Mapping):
+            continue
+        for key in ("candidates", "frontier"):
+            for cand in step.get(key) or ():
+                if isinstance(cand, Mapping):
+                    _add(cand.get("digest"))
+                    raw_base = cand.get("base")
+                    if isinstance(raw_base, Mapping):
+                        _add(raw_base.get("digest"))
+                    _add(cand.get("base_digest"))
+                    _add(cand.get("beam_parent"))
+                    _add(cand.get("parent"))
+    for rnd in other.get("rounds") or ():
+        if not isinstance(rnd, Mapping):
+            continue
+        _add(rnd.get("incumbent"))
+        cand_pools: list[Any] = list(rnd.get("candidates") or ())
+        for st in rnd.get("relay_stages") or ():
+            if isinstance(st, Mapping):
+                cand_pools.extend(st.get("candidates") or ())
+        for cand in cand_pools:
+            if not isinstance(cand, Mapping):
+                continue
+            _add(cand.get("digest"))
+            raw_base = cand.get("base")
+            if isinstance(raw_base, Mapping):
+                _add(raw_base.get("digest"))
+            _add(cand.get("base_digest"))
+            _add(cand.get("beam_parent"))
+            _add(cand.get("parent"))
+    return digests
+
+
+def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every other evolution run whose training tasks and full transitive provenance DAG are all among this run's
+    allowed training tasks and isolation boundaries, folded, newest first.
+
+    Blocks both direct and multi-hop transitive holdout, Mode B -> Mode A, and external ``method_research``
+    leakage by verifying every ancestor run discovered via ``ancestry.provenance_runs()`` and ``seed.from_run``.
+    """
 
     train = set((view.get("suite") or {}).get("train") or [])
+    if not train:
+        return []
     mode = (view.get("config") or {}).get("method_research", "internal")
     model_tools_enabled = bool((view.get("config") or {}).get("model_tools_enabled", False))
+    registry_digest = view.get("method_registry_digest")
+    current_run_id = str(view.get("run_id") or "")
+
+    header_cache: dict[str, Mapping[str, Any] | None] = {}
+    allowed_cache: dict[str, bool] = {}
+    prov_cache: dict[tuple[str, str], set[str]] = {}
+
+    def _run_start_body(rid: str) -> Mapping[str, Any] | None:
+        if rid not in header_cache:
+            ev = ledger.first(rid)
+            header_cache[rid] = ev.body if (ev is not None and ev.kind == "evolve_started") else None
+        return header_cache[rid]
+
+    def _is_run_allowed(rid: str) -> bool:
+        if rid == current_run_id:
+            return True
+        if rid not in allowed_cache:
+            body = _run_start_body(rid)
+            if body is None:
+                allowed_cache[rid] = False  # fail-closed: unverifiable external provenance run
+            else:
+                allowed_cache[rid] = _run_header_allowed(
+                    body,
+                    train=train,
+                    model_tools_enabled=model_tools_enabled,
+                    mode=mode,
+                    method_registry_digest=registry_digest,
+                )
+        return allowed_cache[rid]
+
+    def _provenance_clean(other: Mapping[str, Any], run_id: str) -> bool:
+        checked_runs: set[str] = {run_id, current_run_id}
+        pending_runs: list[str] = []
+        digests_to_check = _collect_run_provenance_digests(other)
+        checked_digests: set[str] = set()
+
+        seed_from = str((other.get("seed") or {}).get("from_run") or "").strip()
+        if seed_from and seed_from not in checked_runs:
+            pending_runs.append(seed_from)
+
+        while pending_runs or digests_to_check:
+            while pending_runs:
+                anc_run = pending_runs.pop()
+                if anc_run in checked_runs:
+                    continue
+                checked_runs.add(anc_run)
+                if not _is_run_allowed(anc_run):
+                    return False
+                anc_body = _run_start_body(anc_run)
+                if anc_body is not None:
+                    anc_seed = anc_body.get("seed") if isinstance(anc_body.get("seed"), Mapping) else {}
+                    next_from = str(anc_seed.get("from_run") or "").strip()
+                    if next_from and next_from not in checked_runs:
+                        pending_runs.append(next_from)
+                    next_dig = str(anc_seed.get("digest") or "").strip()
+                    if next_dig and next_dig not in checked_digests:
+                        digests_to_check.append(next_dig)
+            while digests_to_check:
+                dig = digests_to_check.pop()
+                if dig in checked_digests:
+                    continue
+                checked_digests.add(dig)
+                cache_key = (dig, run_id)
+                if cache_key not in prov_cache:
+                    prov_cache[cache_key] = provenance_runs(ledger, dig, exclude=run_id)
+                for anc_run in prov_cache[cache_key]:
+                    if anc_run not in checked_runs:
+                        pending_runs.append(anc_run)
+        return True
+
     found = []
     for run_id in reversed(ledger.runs(first="evolve_started")):
-        if not train or run_id == view["run_id"]:
+        if run_id == current_run_id:
+            continue
+        if not _is_run_allowed(run_id):
             continue
         try:
             other = fold(ledger.events(run_id))
         except (ValueError, KeyError):
             continue
-        other_model_tools = bool((other.get("config") or {}).get("model_tools_enabled", False))
-        if not model_tools_enabled and other_model_tools:
-            continue  # one-way isolation: Mode A never reads or inherits from Mode B runs
-        other_mode = (other.get("config") or {}).get("method_research", "internal")
-        if other_mode != "internal" and (mode != other_mode or
-                                         view.get("method_registry_digest") != other.get("method_registry_digest")):
-            continue  # a supplied source must not leak into a run set up for blind discovery
-        theirs = set((other.get("suite") or {}).get("train") or [])
-        if theirs and theirs <= train:
-            found.append(other)
+        if not _run_header_allowed(
+            other,
+            train=train,
+            model_tools_enabled=model_tools_enabled,
+            mode=mode,
+            method_registry_digest=registry_digest,
+        ):
+            continue
+        if not _provenance_clean(other, run_id):
+            continue
+        found.append(other)
     return found
 
 
@@ -2634,7 +2937,7 @@ def render_local_residual_profile(
     distinct_steps = {st for st in step_by_task.values() if st}
     multi_unit = len(distinct_steps) > 1
 
-    seen_seasons: set[int] = set()
+    seen_phase_specs: list[tuple[str, int]] = []
     phase_vals: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     phase_mse_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
     phase_base_shares: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
@@ -2662,7 +2965,7 @@ def render_local_residual_profile(
         if pred is None or obs is None or base is None or times is None or not cells:
             continue
         season = int((season_by_task or {}).get(task_id) or 24)
-        seen_seasons.add(season)
+        seen_phase_specs.append((step_by_task.get(str(task_id), ""), season))
         pred_arr = np.asarray(pred, dtype=float)
         obs_arr = np.asarray(obs, dtype=float)
         base_arr = np.asarray(base, dtype=float)
@@ -2777,8 +3080,12 @@ def render_local_residual_profile(
     if not has_phase and not jump_by_h and not high_rad_by_h and not event_on_by_h:
         return []
 
+    all_diurnal = bool(seen_phase_specs) and all(
+        is_diurnal_cycle(st, seas) if st else (seas == 24)
+        for st, seas in seen_phase_specs
+    )
     if has_phase:
-        phase_desc = "日内相位" if (not seen_seasons or seen_seasons == {24}) else "周期相位"
+        phase_desc = "日内相位" if all_diurnal else "周期相位"
         intro = f"按目标时刻{phase_desc}的**归一化 MSE 占比**（定位主误差能量来源）及**因果可观测物理工况**拆解："
     else:
         intro = "按**因果可观测物理工况**（剧烈跃迁段与计划干预/事件段）拆解本地残差与误差能量占比："
@@ -2790,7 +3097,7 @@ def render_local_residual_profile(
         intro,
         "",
     ]
-    phase_labels = diurnal_phase_labels if (not seen_seasons or seen_seasons == {24}) else generic_phase_labels
+    phase_labels = diurnal_phase_labels if all_diurnal else generic_phase_labels
     if any(phase_vals.values()):
         out += [
             "| 目标时刻相位段 | 归一化 MSE 占比 | 基线方差占比 | 本地相对技能 | 诊断提示 |",
@@ -2914,11 +3221,7 @@ def _split_demoted_static_warnings(
 
     if not warnings:
         return [], []
-    recent_rounds = [
-        round_
-        for round_ in (view.get("rounds") or ())
-        if round_.get("finished") and int(round_.get("generation") or 0) > 0
-    ][-2:]
+    recent_rounds = _completed_rounds(view, include_gen0=False)[-2:]
     if len(recent_rounds) < 2:
         return list(warnings), []
 
@@ -3197,9 +3500,11 @@ def triage(
     template_scores: Mapping[tuple[str, str], float] | None = None,
     innovation_entries: Sequence[Mapping[str, Any]] | None = None,
     generation: int | None = None,
+    intel: Mapping[str, Any] | None = None,
 ) -> str:
     """Zero-LLM failure triage, ACT skill/hook activation attribution, and HDA cost-efficiency metrics."""
 
+    done_rounds = _completed_rounds(view)
     seen_eps: set[str] = set()
     scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
     fast_horizon_skills: dict[HorizonKey, list[float]] = {}
@@ -3222,7 +3527,7 @@ def triage(
             if tid and st:
                 step_by_task[str(tid)] = st
     has_prefixed_keys = False
-    for round_ in view.get("rounds") or ():
+    for round_ in done_rounds:
         for cand in round_.get("candidates") or ():
             dec = cand.get("decision") or {}
             if isinstance(dec, Mapping):
@@ -3266,7 +3571,7 @@ def triage(
         return pk
 
     fast_latest: dict[tuple[str, str], Mapping[str, Any]] = {}
-    for round_ in view.get("rounds") or ():
+    for round_ in done_rounds:
         for item in round_episodes(round_):
             if item.get("fast_track"):
                 if (
@@ -3438,11 +3743,8 @@ def triage(
             "优先将单步预测改为尾部切片 `O(1)` 特征提取或降低在线重拟合频率。"
         )
     def _latest_weak_cell_diag_lines() -> list[str]:
-        triage_intel = _collect_archive_task_cell_intel(view, records)
-        finished_pos_rounds = [
-            r for r in (view.get("rounds") or ())
-            if isinstance(r, Mapping) and r.get("finished") and int(r.get("generation") or 0) > 0
-        ]
+        triage_intel = intel if intel is not None else _collect_archive_task_cell_intel(view, records)
+        finished_pos_rounds = [r for r in done_rounds if int(r.get("generation") or 0) > 0]
         if not finished_pos_rounds:
             return []
         latest_r = finished_pos_rounds[-1]
@@ -3468,8 +3770,8 @@ def triage(
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
         if fast_horizon_skills:
-            lines += ["", "### 分时距隐藏期瓶颈（由弱到强，含快速通道模板直评）", "",
-                      "| 预报时距 | 在任版本均分 | 全部评测均分 | 样本数 |", "|---|---|---|---|"]
+            lines += ["", "### 分时距隐藏期瓶颈（模板直评，由弱到强）", "",
+                      "| 预报时距 | 在任版本均分 | 全部模板直评均分 | 样本数 |", "|---|---|---|---|"]
             ordered_h = sorted(
                 fast_horizon_skills,
                 key=lambda h: (
@@ -3486,13 +3788,14 @@ def triage(
             lines.append("")
         lines += _latest_weak_cell_diag_lines()
         lines += render_local_residual_profile(local_evals, season_by_task, task_steps=step_by_task)
-        return "\n".join(lines) + "\n"
+        return _bound_utf8_markdown("\n".join(lines) + "\n", MAX_TRIAGE_BYTES)
 
     # (missed_gain, kind_tag, item, record, start_local, max_eval)
     sub_loss: list[tuple[float, str, dict[str, Any], dict[str, Any], float | None, float | None]] = []
     overfits: list[tuple[float, dict[str, Any], dict[str, Any], float, float]] = []
-    horizon_skills: dict[HorizonKey, list[float]] = {h: list(vals) for h, vals in fast_horizon_skills.items()}
-    inc_horizon_skills: dict[HorizonKey, list[float]] = {h: list(vals) for h, vals in fast_inc_horizon_skills.items()}
+    # Keep agent-episode horizon skills strictly separated from template-direct fast-track skills (zero scale mixing)
+    horizon_skills: dict[HorizonKey, list[float]] = {}
+    inc_horizon_skills: dict[HorizonKey, list[float]] = {}
     rescued = 0
     hooked = 0
     aborts = 0
@@ -3629,6 +3932,21 @@ def triage(
             all_v = _mean(horizon_skills[h])
             lines.append(f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(horizon_skills[h])} |")
         lines.append("")
+    if fast_horizon_skills:
+        lines += ["", "### 分时距隐藏期瓶颈（模板直评，由弱到强）", "",
+                  "| 预报时距 | 在任版本模板均分 | 全部模板直评均分 | 样本数 |", "|---|---|---|---|"]
+        ordered_fh = sorted(
+            fast_horizon_skills,
+            key=lambda h: (
+                float(np.mean(fast_inc_horizon_skills.get(h) or fast_horizon_skills[h])),
+                _horizon_sort_key(h),
+            ),
+        )
+        for h in ordered_fh:
+            inc_v = _mean(fast_inc_horizon_skills.get(h, []))
+            all_v = _mean(fast_horizon_skills[h])
+            lines.append(f"| `h={h}` | {_signed(inc_v, 4)} | {_signed(all_v, 4)} | {len(fast_horizon_skills[h])} |")
+        lines.append("")
     lines += _latest_weak_cell_diag_lines()
     lines += render_local_residual_profile(local_evals, season_by_task, task_steps=step_by_task)
 
@@ -3690,11 +4008,12 @@ def triage(
                     f"{_signed(_mean(acted), 4)} | {_signed(_mean(not_acted), 4)} |"
                 )
         if skill_rows:
+            shown_skill_rows = skill_rows[-MAX_TRIAGE_ROWS:]
             lines += [
                 "",
                 "| 版本 | 技能目录 | 激活率 | 激活回合均分 | 未激活回合均分 |",
                 "|---|---|---|---|---|",
-                *skill_rows,
+                *shown_skill_rows,
             ]
         dead_skills = [f"`{name}`（0/{tot} 回合）" for name, (hit, tot) in sorted(skill_totals.items())
                        if hit == 0 and tot > 0]
@@ -3753,9 +4072,11 @@ def triage(
             bucket["seconds"].append(float(sec))
 
     decision_delta: dict[str, float] = {}
-    for round_ in view.get("rounds") or ():
+    for round_ in done_rounds:
+        if round_eval_scale(round_) != EVAL_SCALE_EPISODE:
+            continue
         for cand in round_.get("candidates") or ():
-            if cand.get("missing"):
+            if cand.get("missing") or cand.get("fast_track"):
                 continue
             cand_parent = str(cand.get("parent") or round_.get("incumbent") or "")
             if not incumbent or cand_parent != incumbent:
@@ -3778,7 +4099,17 @@ def triage(
         "| 版本 | 回合数 | 隐藏均分 | 相对在任 Δ | 均值 Token (K) | 均耗 (秒) | 成本倍率 | Δ / MToken | 效率诊断 |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
-    for h_id, bucket in by_harness.items():
+    h_keys = list(by_harness.keys())
+    omitted_hda = 0
+    if len(h_keys) > MAX_TRIAGE_ROWS:
+        kept_h = [k for k in h_keys if k == incumbent]
+        other_h = [k for k in h_keys if k != incumbent]
+        tail_h = max(0, MAX_TRIAGE_ROWS - len(kept_h))
+        sel_h = set(kept_h) | set(other_h[-tail_h:] if tail_h > 0 else ())
+        h_keys = [k for k in h_keys if k in sel_h]
+        omitted_hda = len(by_harness) - len(h_keys)
+    for h_id in h_keys:
+        bucket = by_harness[h_id]
         m_score = _mean(bucket["scores"])
         m_tok = _mean(bucket["tokens"])
         m_sec = _mean(bucket["seconds"])
@@ -3819,7 +4150,9 @@ def triage(
             f"| {names.get(h_id, '')} `{h_id[:8]}`{mark} | {len(bucket['scores'])} | {_signed(m_score, 4)} | "
             f"{_signed(delta, 4)} | {tok_str} | {sec_str} | {ratio_str} | {_signed(mtok_gain, 3)} | {diag} |"
         )
-    return "\n".join(lines) + "\n"
+    if omitted_hda > 0:
+        lines += ["", f"注：HDA 效率表已保留在任与近期 {len(h_keys)} 个版本（另有 {omitted_hda} 个较早版本略去）。"]
+    return _bound_utf8_markdown("\n".join(lines) + "\n", MAX_TRIAGE_BYTES)
 
 
 INNOVATION_DIFF_LIMIT = 4000
@@ -4335,9 +4668,7 @@ def _artifact_downstream_usage(
                 break
 
     per_art: dict[str, list[dict[str, Any]]] = {d: [] for d in known_digests}
-    for round_ in view.get("rounds") or ():
-        if not isinstance(round_, Mapping):
-            continue
+    for round_ in _completed_rounds(view):
         gen = int(round_.get("generation") or 0)
         seen_cands: set[str] = set()
         for cand in round_.get("candidates") or ():
@@ -4429,13 +4760,18 @@ def model_artifacts_summary(
     *,
     harnesses: Mapping[str, Any] | None = None,
     trainer_paths: Mapping[str, str] | None = None,
+    usage_map: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
     """Summarize Mode B standalone model artifacts, lineage, diagnostics, failures, and downstream adoption."""
 
     artifacts = [item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)]
     failures = [item for item in (view.get("model_train_failures") or ()) if isinstance(item, Mapping)]
     t_paths = {str(k).strip().lower(): str(v) for k, v in (trainer_paths or {}).items()}
-    usage_map = _artifact_downstream_usage(view, artifacts, harnesses=harnesses)
+    resolved_usage = (
+        dict(usage_map)
+        if usage_map is not None
+        else _artifact_downstream_usage(view, artifacts, harnesses=harnesses)
+    )
     name_by_digest: dict[str, str] = {}
     for art in artifacts:
         dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
@@ -4467,7 +4803,24 @@ def model_artifacts_summary(
             "状态 | 下游状态 | 最佳配对 Δ | 耗时(s) |",
             "|---:|---|---|---|---|---|---:|---:|---:|---|---|---:|---:|",
         ]
-        for art in artifacts:
+        omitted_arts = 0
+        if len(artifacts) > MAX_MODEL_ARTIFACTS_ROWS:
+            inc_indices = {
+                idx
+                for idx, art_item in enumerate(artifacts)
+                if (
+                    (d_key := str(art_item.get("artifact_digest") or art_item.get("digest") or "").strip().lower())
+                    and (resolved_usage.get(d_key) or {}).get("in_incumbent") is True
+                )
+            }
+            tail_budget = max(0, MAX_MODEL_ARTIFACTS_ROWS - len(inc_indices))
+            non_inc = [idx for idx in range(len(artifacts)) if idx not in inc_indices]
+            keep_indices = sorted(inc_indices | set(non_inc[-tail_budget:] if tail_budget > 0 else ()))
+            shown_artifacts = [artifacts[idx] for idx in keep_indices]
+            omitted_arts = len(artifacts) - len(shown_artifacts)
+        else:
+            shown_artifacts = artifacts
+        for art in shown_artifacts:
             dig = str(art.get("artifact_digest") or art.get("digest") or "")
             dig_l = dig.strip().lower()
             metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
@@ -4478,7 +4831,7 @@ def model_artifacts_summary(
             train_tasks = art.get("train_tasks") or ()
             wf = str(art.get("weights_file") or "–")
             status_s = str(metrics.get("status") or art.get("status") or "ready")
-            usage = usage_map.get(dig_l) or {"status": "unused", "best_delta": None}
+            usage = resolved_usage.get(dig_l) or {"status": "unused", "best_delta": None}
             downstream_s = str(usage["status"])
             best_d_s = _signed(usage.get("best_delta"), 4)
             lines.append(
@@ -4486,6 +4839,11 @@ def model_artifacts_summary(
                 f"`{art.get('trainer', '')}` | `{dig[:16]}` | `{wf}` | "
                 f"{len(train_tasks)} | {pre_s} | {uq_s} | `{status_s}` | `{downstream_s}` | {best_d_s} | {sec_s} |"
             )
+        if omitted_arts > 0:
+            lines += [
+                "",
+                f"注：已保留在任使用中与最近 {len(shown_artifacts)} 个制品（另有较早 {omitted_arts} 个制品略去）。",
+            ]
         lines.append("")
         recent_start = max(0, len(artifacts) - 12)
         detail_indices = sorted(
@@ -4495,7 +4853,7 @@ def model_artifacts_summary(
                 for idx, art_item in enumerate(artifacts)
                 if (
                     (d_key := str(art_item.get("artifact_digest") or art_item.get("digest") or "").strip().lower())
-                    and (usage_map.get(d_key) or {}).get("in_incumbent") is True
+                    and (resolved_usage.get(d_key) or {}).get("in_incumbent") is True
                 )
             }
         )
@@ -4526,11 +4884,11 @@ def model_artifacts_summary(
                 detail_bits.append(f"优化说明 = {_clip(opt_note, 200)}")
             if dig_l in t_paths:
                 detail_bits.append(f"训练脚本 = `{t_paths[dig_l]}`")
-            usage = usage_map.get(dig_l)
-            if usage is not None:
-                u_status = str(usage["status"])
-                cands = usage.get("candidates") or ()
-                in_inc = usage.get("in_incumbent")
+            detail_usage = resolved_usage.get(dig_l)
+            if detail_usage is not None:
+                u_status = str(detail_usage["status"])
+                cands = detail_usage.get("candidates") or ()
+                in_inc = detail_usage.get("in_incumbent")
                 if cands:
                     cand_bits = []
                     for c in cands[:6]:
@@ -4623,7 +4981,7 @@ def model_artifacts_summary(
                 f"`{fail.get('trainer', '')}` | {p_cell} | {opt_cell} | {sec_s} | {err_txt} |"
             )
 
-    return "\n".join(lines).rstrip() + "\n"
+    return _bound_utf8_markdown("\n".join(lines).rstrip() + "\n", MAX_MODEL_ARTIFACTS_BYTES)
 
 
 def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks: Sequence[str],
@@ -4657,7 +5015,8 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     roles: dict[str, str] = {}
     ep_generations: dict[str, int] = {}
     ep_harnesses: dict[str, str] = {}
-    for round_ in view["rounds"]:
+    done_rounds = _completed_rounds(view)
+    for round_ in done_rounds:
         gen = int(round_.get("generation") or 0)
         for stage in round_.get("relay_stages") or ():
             for item in stage.get("episodes") or ():
@@ -4683,10 +5042,13 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     recorded = ledger.events_by_runs(list(roles))
     records = {episode: fold_episode(events) for episode, events in recorded.items()
                if events and events[0].kind == "episode_started"}
+    # Single-pass shared computations reused across materialization, archive, triage, lessons, and contrasts.
+    shared_contrast_pairs = contrast_pairs(view, records)
+    shared_intel = _collect_archive_task_cell_intel(view, records)
     # Bound expensive tarball/gzip materialization to O(1) across long multi-generation runs:
     # always materialize all episodes when <= MAX_MATERIALIZED_EPISODES, otherwise prioritize the
     # active + latest MAX_MATERIALIZED_ROUNDS generations and current incumbent/frontier harnesses.
-    finished_gens = sorted({int(r.get("generation") or 0) for r in view["rounds"] if r.get("finished")})
+    finished_gens = sorted({int(r.get("generation") or 0) for r in done_rounds})
     recent_gens = set(finished_gens[-MAX_MATERIALIZED_ROUNDS:]) | {
         int(r.get("generation") or 0) for r in view["rounds"] if not r.get("finished")
     }
@@ -4713,7 +5075,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         materialize_set = set(ordered_eps[:MAX_MATERIALIZED_EPISODES])
         pre_scored_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
         pre_seen: set[str] = set()
-        for round_ in view.get("rounds") or ():
+        for round_ in done_rounds:
             round_eps = list(round_.get("episodes") or ())
             for st in round_.get("relay_stages") or ():
                 round_eps.extend(st.get("episodes") or ())
@@ -4743,7 +5105,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         ):
             if disc["episode"] in records:
                 materialize_set.add(disc["episode"])
-        for _gap, _h, _t, ordered in contrast_pairs(view, records)[:CONTRAST_PAIRS]:
+        for _gap, _h, _t, ordered in shared_contrast_pairs[:CONTRAST_PAIRS]:
             for ep_rec in (ordered[-1], ordered[0]):
                 ep_id = ep_rec.get("episode")
                 if ep_id in records:
@@ -4758,8 +5120,12 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         ep_slug = episode.replace(":", "-")
         folder = episodes_dir / ep_slug
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "summary.md").write_text(episode_summary(record, role=roles[episode]), encoding="utf-8")
-        if episode not in materialize_set:
+        is_mat = episode in materialize_set
+        (folder / "summary.md").write_text(
+            episode_summary(record, role=roles[episode], materialized=is_mat),
+            encoding="utf-8",
+        )
+        if not is_mat:
             programs[episode] = {}
             continue
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
@@ -4899,42 +5265,70 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             )
         )
     record = lineage(view, prior_list)
-    (target / "overview.md").write_text(overview(view, records, tasks, names, ensembles)
-                                        + (f"\n{record}" if record else ""), encoding="utf-8")
+    overview_md = _bound_utf8_markdown(
+        overview(view, records, tasks, names, ensembles) + (f"\n{record}" if record else ""),
+        MAX_OVERVIEW_BYTES,
+    )
+    (target / "overview.md").write_text(overview_md, encoding="utf-8")
     triage_md = triage(
         view, records, names, harnesses=harness_map, transcripts_by_ep=transcripts_by_ep,
         target_count=target_count, local_evals=local_evals, season_by_task=season_by_task,
         task_steps=task_steps, template_scores=tpl_scores, innovation_entries=innovation_entries,
+        intel=shared_intel,
     )
     if innovation_entries:
-        triage_md += (
-            f"\n## 4. 内循环踏脚石代码池（{len(innovation_entries)} 处待跨任务验证改动）\n\n"
+        triage_md = _bound_utf8_markdown(
+            triage_md
+            + f"\n## 4. 内循环踏脚石代码池（{len(innovation_entries)} 处待跨任务验证改动）\n\n"
             "已自动提取未跨过单回合替换门槛但本地多窗口一致为正的内循环代码 Diff，汇总于 `evidence/innovations.md`。"
-            "请务必在修改模板前先查看该文件，避免重复空调旧标量权重。\n"
+            "请务必在修改模板前先查看该文件，避免重复空调旧标量权重。\n",
+            MAX_TRIAGE_BYTES,
         )
     (target / "triage.md").write_text(triage_md, encoding="utf-8")
     if data_atlas_md.strip():
         (target / "data_atlas.md").write_text(data_atlas_md, encoding="utf-8")
     (target / "innovations.md").write_text(innovations(innovation_entries), encoding="utf-8")
-    (target / "archive.md").write_text(archive(view, archived, records=records), encoding="utf-8")
+    (target / "archive.md").write_text(
+        archive(view, archived, records=records, intel=shared_intel),
+        encoding="utf-8",
+    )
     (target / "lessons.md").write_text(
         lessons(
             records.values(),
             names,
             transcripts_by_ep=transcripts_by_ep,
             template_scores=tpl_scores,
-            view=view,
+            candidate_regressions=shared_intel["cand_regressions_by_digest"],
+            materialized=materialize_set,
         ),
         encoding="utf-8",
     )
     (target / "contrasts.md").write_text(
-        contrasts(view, records, names, programs, materialized=transcripts_by_ep),
+        contrasts(
+            view,
+            records,
+            names,
+            programs,
+            materialized=transcripts_by_ep,
+            pairs=shared_contrast_pairs,
+        ),
         encoding="utf-8",
     )
+    harness_templates = {
+        dig: Path(h.root) / "template"
+        for dig, h in harness_map.items()
+        if getattr(h, "root", None) is not None and (Path(h.root) / "template").is_dir()
+    }
     exp = (
         dict(experience_artifacts)
         if experience_artifacts is not None
-        else build_experience_artifacts(view, prior=prior_list, task_groups=task_groups, diversity=diversity)
+        else build_experience_artifacts(
+            view,
+            prior=prior_list,
+            task_groups=task_groups,
+            diversity=diversity,
+            harness_templates=harness_templates or None,
+        )
     )
     if exp.get("attribution_md"):
         (target / "attribution_ledger.md").write_text(str(exp["attribution_md"]), encoding="utf-8")
@@ -4966,13 +5360,18 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             priority_digests=inc_priority,
         )
         (target / "model_artifacts.md").write_text(
-            model_artifacts_summary(view, harnesses=harness_map, trainer_paths=trainer_paths),
+            model_artifacts_summary(
+                view,
+                harnesses=harness_map,
+                trainer_paths=trainer_paths,
+                usage_map=inc_usage,
+            ),
             encoding="utf-8",
         )
     widest = None  # the widest contrast whose two sessions are both on file (best first): a follow-up reads them
     inc_dig_w, seed_dig_w, _ = _extract_incumbent_seed_tpl_context(view, tpl_scores)
     inc_active_w = bool(inc_dig_w and seed_dig_w and inc_dig_w != seed_dig_w)
-    for _, h_dig, _, ordered in contrast_pairs(view, records):
+    for _, h_dig, _, ordered in shared_contrast_pairs:
         if inc_active_w and h_dig == seed_dig_w:
             continue
         files = [f"episodes/{record['episode'].replace(':', '-')}/transcript.md"

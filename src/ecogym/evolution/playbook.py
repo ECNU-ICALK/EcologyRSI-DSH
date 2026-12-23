@@ -7,10 +7,12 @@ Verified Evolutionary Experience Loop (VEEL).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from ..kernel.canonical import finite_float
+from .fold import finished_rounds
 
 SCHEMA_PLAYBOOK = "ecogym.experience-playbook/1"
 MAX_PLAYBOOK_ENTRIES = 36
@@ -141,14 +143,44 @@ def _template_mech_tags(tags: Sequence[Any]) -> list[str]:
     ]
 
 
+def _completed_rounds(view: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    raw = [r for r in (view.get("rounds") or ()) if isinstance(r, Mapping)]
+    if not raw:
+        return []
+    normalized = [{**r, "finished": bool(r.get("finished", True))} for r in raw]
+    return finished_rounds({"rounds": normalized}, include_gen0=True)
+
+
 def _has_positive_template_scissors(rec: Mapping[str, Any] | None) -> bool:
     """Whether fixed-template direct hidden gain is genuinely positive (>= +0.005), making negative
-    noisy episode outcomes a template-vs-episode scissors divergence rather than a mechanism failure."""
+    noisy episode outcomes a template-vs-episode scissors divergence rather than a mechanism failure.
+
+    Uses ``base_template_delta`` (ceteris-paribus) when present so zero-gain clones of a rejected
+    non-incumbent base never inherit stale parent-vs-incumbent template gain.
+    """
 
     if not isinstance(rec, Mapping):
         return False
-    tg = finite_float(rec.get("template_gain"))
+    btd = finite_float(rec.get("base_template_delta"))
+    tg = btd if btd is not None else finite_float(rec.get("template_gain"))
     return tg is not None and round(tg, 6) >= 0.005
+
+
+def _record_ci_crosses_zero(rec: Mapping[str, Any] | None) -> bool:
+    """True when the record's 95% hidden-stage confidence interval crosses zero."""
+
+    if not isinstance(rec, Mapping):
+        return False
+    if rec.get("ci_crosses_zero") is True:
+        return True
+    if rec.get("ci_crosses_zero") is False:
+        return False
+    interval = rec.get("interval")
+    if isinstance(interval, (list, tuple)) and len(interval) >= 2:
+        lo, hi = finite_float(interval[0]), finite_float(interval[1])
+        if lo is not None and hi is not None:
+            return bool(lo <= 0.0 <= hi)
+    return False
 
 
 def _has_non_incumbent_base_protection(rec: Mapping[str, Any] | None) -> bool:
@@ -217,7 +249,7 @@ def _ref_stats(
 ) -> dict[str, Any]:
     """Single canonical evidence-reference counter shared by ADD, MERGE, and REFUTE transitions."""
 
-    pos = neg = illusions = noops = noise = tradeoffs = 0
+    pos = neg = illusions = sig_illusions = noops = noise = tradeoffs = 0
     pos_gens: set[int] = set()
     severe_reg = False
     for r in refs:
@@ -236,6 +268,8 @@ def _ref_stats(
             non_refutable = _is_non_refutable_single_candidate(rec, verdict=verdict)
             if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION and not non_refutable:
                 illusions += 1
+                if not _record_ci_crosses_zero(rec):
+                    sig_illusions += 1
             if float(r.get("delta") or 0.0) <= -0.005 and (
                 rec is None or (not rec.get("confounded") and not non_refutable)
             ):
@@ -266,6 +300,7 @@ def _ref_stats(
         "pos_gens": len(pos_gens),
         "neg": neg,
         "illusions": illusions,
+        "sig_illusions": sig_illusions,
         "noops": noops,
         "noise": noise,
         "tradeoffs": tradeoffs,
@@ -277,23 +312,53 @@ def _ref_stats(
 def _parent_mechanisms_by_digest(
     attribution_records: Sequence[Mapping[str, Any]],
     view: Mapping[str, Any] | None = None,
+    *,
+    harness_templates: Mapping[str, Path] | None = None,
 ) -> dict[str, set[str]]:
-    """Map known candidate digests (full-gate records, round candidates, and relay stages) to mechanism tags."""
+    """Map known candidate digests to their cumulative live mechanism sets (full-template AST when
+    available, or ancestor-propagated additions minus removals) so refactored incumbent core engine
+    code in a child's diff hunk is never falsely attributed or refuted."""
 
-    out: dict[str, set[str]] = {}
+    own: dict[str, set[str]] = {}
+    removed_by_dig: dict[str, set[str]] = {}
+    parent_link: dict[str, str] = {}
+    full_ast_digests: set[str] = set()
+
+    if harness_templates:
+        from .experience import _extract_template_dir_mechanisms
+
+        for dig, tpl_dir in harness_templates.items():
+            if dig and isinstance(tpl_dir, Path) and tpl_dir.is_dir():
+                fams, mode_b, struct = _extract_template_dir_mechanisms(tpl_dir)
+                own[str(dig)] = fams | mode_b | struct
+                full_ast_digests.add(str(dig))
+
     for rec in attribution_records:
         dig = str(rec.get("digest") or "")
-        if dig:
-            out.setdefault(dig, set()).update(str(t) for t in (rec.get("mechanism_tags") or ()) if str(t))
+        if not dig:
+            continue
+        if dig not in full_ast_digests:
+            tpl_mechs = {str(t) for t in (rec.get("template_mechanisms") or ()) if str(t)}
+            tags = {str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)}
+            fams = {str(f) for f in (rec.get("model_families") or ()) if str(f)}
+            own.setdefault(dig, set()).update(tpl_mechs | tags | fams)
+            rem = {str(t) for t in (rec.get("removed_mechanisms") or ()) if str(t)}
+            if rem:
+                removed_by_dig.setdefault(dig, set()).update(rem)
+        b_dig = str(rec.get("base_digest") or "")
+        p_dig = str(rec.get("parent") or "")
+        origin = b_dig if (b_dig and b_dig != dig) else (p_dig if (p_dig and p_dig != dig) else "")
+        if origin:
+            parent_link.setdefault(dig, origin)
+
     if isinstance(view, Mapping):
         from .experience import extract_change_profile
 
         view_artifacts = tuple(
             item for item in (view.get("model_artifacts") or ()) if isinstance(item, Mapping)
         )
-        for round_ in view.get("rounds") or ():
-            if not isinstance(round_, Mapping):
-                continue
+        for round_ in _completed_rounds(view):
+            round_inc = str(round_.get("incumbent") or "")
             round_artifacts = tuple(
                 item for item in (round_.get("model_artifacts") or ()) if isinstance(item, Mapping)
             )
@@ -306,7 +371,15 @@ def _parent_mechanisms_by_digest(
                     if not isinstance(cand, Mapping):
                         continue
                     dig = str(cand.get("digest") or "")
-                    if not dig or dig in out:
+                    if not dig:
+                        continue
+                    base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
+                    b_dig = str(base_obj.get("digest") or "")
+                    p_dig = str(cand.get("parent") or round_inc)
+                    origin = b_dig if (b_dig and b_dig != dig) else (p_dig if (p_dig and p_dig != dig) else "")
+                    if origin:
+                        parent_link.setdefault(dig, origin)
+                    if dig in own:
                         continue
                     hyp_raw = cand.get("hypothesis")
                     prof = extract_change_profile(
@@ -316,10 +389,38 @@ def _parent_mechanisms_by_digest(
                         hypothesis=hyp_raw if isinstance(hyp_raw, Mapping) else None,
                         model_artifacts=(*view_artifacts, *round_artifacts),
                     )
+                    tpl_m = {str(t) for t in (prof.get("template_mechanisms") or ()) if str(t)}
                     tags = {str(t) for t in (prof.get("mechanism_tags") or ()) if str(t)}
-                    if tags:
-                        out[dig] = tags
-    return out
+                    if tpl_m or tags:
+                        own[dig] = tpl_m | tags
+                    rem = {str(t) for t in (prof.get("removed_mechanisms") or ()) if str(t)}
+                    if rem:
+                        removed_by_dig.setdefault(dig, set()).update(rem)
+
+    # Propagate cumulative ancestor mechanisms along parent/base chains so every node reflects the
+    # full set of mechanisms inherited from earlier adopted ancestors (minus explicit removals).
+    out: dict[str, set[str]] = {}
+    resolving: set[str] = set()
+
+    def _resolve_cum(dig: str, depth: int = 0) -> set[str]:
+        if dig in out:
+            return out[dig]
+        if not dig or dig in resolving or depth > 32:
+            return set(own.get(dig) or ())
+        if dig in full_ast_digests:
+            out[dig] = set(own.get(dig) or ())
+            return out[dig]
+        resolving.add(dig)
+        anc = parent_link.get(dig, "")
+        inherited_m = _resolve_cum(anc, depth + 1) if (anc and anc != dig) else set()
+        cum = (inherited_m - removed_by_dig.get(dig, set())) | set(own.get(dig) or ())
+        resolving.discard(dig)
+        out[dig] = cum
+        return cum
+
+    for dig in list(own) + list(parent_link):
+        _resolve_cum(dig)
+    return {k: v for k, v in out.items() if v}
 
 
 def _inferred_parents_by_digest(
@@ -483,6 +584,7 @@ def _synthesize_deterministic_entries(
     entries: list[dict[str, Any]] = []
     for mech_id, recs in sorted(buckets.items()):
         helpful = harmful = neutral = l2h_hits = l2h_total = illusions = refutable_illusions = 0
+        sig_refutable_illusions = 0
         noops = tradeoffs = pos_tradeoffs = non_mismatch_harmful = 0
         severe_unconfounded = False
         adopted_on_trunk = False
@@ -533,6 +635,8 @@ def _synthesize_deterministic_entries(
                         illusions += 1
                         if not non_refutable:
                             refutable_illusions += 1
+                            if not _record_ci_crosses_zero(rec):
+                                sig_refutable_illusions += 1
                     if cmp_hd <= -0.005 and not rec.get("confounded") and not non_refutable:
                         severe_unconfounded = True
             elif verdict == VERDICT_INEFFECTIVE_NOOP:
@@ -578,9 +682,12 @@ def _synthesize_deterministic_entries(
             })
 
         last_adopted_gen = max(adopted_gens) if adopted_gens else -1
+        # Use >= (not >) so same-round adoption + regression on the same mechanism (e.g. Run 4 G6:
+        # g6a adopted while g6b regressed) resolves to contested/regime_boundary rather than absorbed.
         post_adopt_failures = sum(
             1 for r in recs
-            if int(r.get("generation") or 0) > last_adopted_gen
+            if int(r.get("generation") or 0) >= last_adopted_gen
+            and not r.get("adopted")
             and r.get("verdict") in _NEGATIVE_VERDICTS
             and not _has_positive_template_scissors(r)
             and not _has_non_incumbent_base_protection(r)
@@ -600,11 +707,11 @@ def _synthesize_deterministic_entries(
         neg_g = [f"{k}({v:+.3f})" for k, v in g_avg.items() if v <= -0.0015]
         has_dim_split = bool((pos_h and neg_h) or (pos_g and neg_g))
 
-        # Only classify as overfit_trap when local->hidden agreement is no better than coin-flip (<=50%)
-        # and refutable illusions strictly outnumber positive hidden-gain trade-off specialists (prevents
-        # a single buggy/slow/scissors/multi-tag bundle from poisoning a core family like Ridge right after Gen 1).
+        # Permanent overfit_trap lockout requires statistical significance (not ci_crosses_zero)
+        # OR >= 2 consistent refutable illusion trials, plus local->hidden agreement <= 50% and
+        # refutable illusions outnumbering positive hidden-gain trade-off specialists.
         genuine_overfit_trap = (
-            refutable_illusions >= 1
+            (sig_refutable_illusions >= 1 or refutable_illusions >= 2)
             and helpful == 0
             and illusions > pos_tradeoffs
             and (l2h_total == 0 or (l2h_hits / l2h_total) <= 0.5)
@@ -926,7 +1033,7 @@ def apply_playbook_deltas(
                 and (
                     rs["neg"] >= 2
                     or rs["noops"] >= 2
-                    or (cat == "overfit_trap" and rs["illusions"] >= 1)
+                    or (cat == "overfit_trap" and (rs["sig_illusions"] >= 1 or rs["illusions"] >= 2))
                     or (rs["neg"] >= 1 and rs["severe_reg"])
                 )
             ):
@@ -1058,7 +1165,8 @@ def apply_playbook_deltas(
                     m_illusion = (
                         tgt.get("category") == "overfit_trap"
                         or entry.get("category") == "overfit_trap"
-                        or ms["illusions"] > 0
+                        or ms["sig_illusions"] >= 1
+                        or ms["illusions"] >= 2
                     )
                     m_tradeoff = (
                         tgt.get("status") == "contested"
@@ -1142,7 +1250,7 @@ def apply_playbook_deltas(
             elif kind == "REFUTE":
                 if new_refs:
                     _record_non_positive()
-                    if new_rs["illusions"]:
+                    if new_rs["sig_illusions"] >= 1 or all_rs["illusions"] >= 2:
                         entry["category"] = "overfit_trap"
                 harm_cnt = int(entry.get("harmful_count") or 0)
                 neu_cnt = int(entry.get("neutral_count") or 0)
@@ -1150,9 +1258,12 @@ def apply_playbook_deltas(
                 enough_noops = all_rs["noops"] >= 2 or (
                     all_rs["noise"] == 0 and neu_cnt >= 2 and (all_rs["noops"] >= 1 or new_rs["noops"] >= 1)
                 )
+                sig_overfit = entry.get("category") == "overfit_trap" and (
+                    all_rs["sig_illusions"] >= 1 or all_rs["illusions"] >= 2
+                )
                 if help_cnt == 0 and (
                     harm_cnt >= 2
-                    or (entry.get("category") == "overfit_trap" and harm_cnt >= 1)
+                    or (sig_overfit and harm_cnt >= 1)
                     or (harm_cnt >= 1 and all_rs["severe_reg"])
                     or enough_noops
                 ):
@@ -1167,6 +1278,10 @@ def apply_playbook_deltas(
                     elif all_rs["trailing_two_bad"] and entry.get("status") != "absorbed_in_incumbent":
                         entry["status"], entry["category"] = "deprecated", "dead_end"
             elif kind == "REFINE_CONDITION":
+                if new_refs:
+                    if new_rs["pos"]:
+                        entry["helpful_count"] = int(entry.get("helpful_count") or 0) + new_rs["pos"]
+                    _record_non_positive()
                 if op.get("condition"):
                     new_cond = _clip(str(op["condition"]), 240)
                     old_cond = str(entry.get("condition") or "").strip()
@@ -1178,7 +1293,11 @@ def apply_playbook_deltas(
                         entry["condition"] = _clip(f"{old_cond}；{new_cond}", 240)
                 if op.get("guidance"):
                     entry["guidance"] = _clip(str(op["guidance"]), 300)
-                if new_rs["tradeoffs"] and not (
+                mixed_pos_neg = (
+                    (int(entry.get("helpful_count") or 0) >= 1 and int(entry.get("harmful_count") or 0) >= 1)
+                    or (all_rs["pos"] >= 1 and (all_rs["neg"] >= 1 or all_rs["noops"] >= 1))
+                )
+                if (new_rs["tradeoffs"] or mixed_pos_neg or op.get("status") == "contested") and not (
                     entry.get("category") == "overfit_trap" and int(entry.get("helpful_count") or 0) == 0
                 ):
                     entry["status"], entry["category"] = "contested", "regime_boundary"
@@ -1226,24 +1345,127 @@ def apply_playbook_deltas(
     return ordered[:MAX_PLAYBOOK_ENTRIES], rejected_total
 
 
+def _collapse_same_round_ops(raw_ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse same-round conflicting/duplicate Playbook ops per entry ID so a single round NEVER
+    emits opposing ops (e.g. MARK_ABSORBED+REFUTE or SUPPORT+REFUTE) on the same entry ID."""
+
+    pos_kinds = frozenset({"MARK_ABSORBED", "SUPPORT"})
+    neg_kinds = frozenset({"REFUTE", "DEPRECATE"})
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    order: list[str] = []
+    for op in raw_ops:
+        eid = str(op.get("id") or "").strip()
+        if not eid:
+            continue
+        if eid not in grouped:
+            grouped[eid] = []
+            order.append(eid)
+        grouped[eid].append(op)
+
+    collapsed: list[dict[str, Any]] = []
+    for eid in order:
+        group = grouped[eid]
+        if len(group) == 1:
+            collapsed.append(dict(group[0]))
+            continue
+        kinds = {str(o.get("op") or "").upper() for o in group}
+        has_pos = bool(kinds & pos_kinds)
+        has_neg = bool(kinds & neg_kinds)
+        has_cond = "REFINE_CONDITION" in kinds
+        combined_refs = _dedup_refs([
+            r for o in group for r in (o.get("evidence_refs") or ()) if isinstance(r, Mapping)
+        ])
+        tags = list(dict.fromkeys(
+            str(t) for o in group for t in (o.get("mechanism_tags") or ()) if str(t)
+        ))
+        title = str(group[0].get("title") or eid)
+
+        if (has_pos and has_neg) or (has_cond and (has_pos or has_neg)):
+            pos_cands = [str(r["cand"]) for r in combined_refs if r.get("verdict") in _POSITIVE_VERDICTS]
+            neg_cands = [str(r["cand"]) for r in combined_refs if r.get("verdict") in _BAD_TRAILING_VERDICTS]
+            had_absorbed = "MARK_ABSORBED" in kinds
+            cond_parts: list[str] = []
+            if had_absorbed and pos_cands:
+                cond_parts.append(f"同代采纳 {', '.join(pos_cands)}")
+            elif pos_cands:
+                cond_parts.append(f"同代正向 {', '.join(pos_cands)}")
+            if neg_cands:
+                cond_parts.append(f"同代负向/反转 {', '.join(neg_cands)}")
+            extra_conds: list[str] = []
+            for o in group:
+                c = str(o.get("condition") or "").strip()
+                if c and c not in extra_conds:
+                    extra_conds.append(c)
+            conflict_desc = " vs ".join(cond_parts) if cond_parts else "正负结果并存"
+            if extra_conds:
+                conflict_desc = f"{conflict_desc}（{'；'.join(extra_conds[:2])}）"
+            collapsed.append({
+                "op": "REFINE_CONDITION",
+                "id": eid,
+                "category": "regime_boundary",
+                "status": "contested",
+                "title": title,
+                "mechanism_tags": tags,
+                "condition": _clip(f"同代结果冲突：{conflict_desc}；须按工况/时距条件隔离", 240),
+                "guidance": "切忌全局无条件替换；对比同代正负样本差异，仅在正向条件边界内保留。",
+                "evidence_refs": combined_refs,
+            })
+            continue
+
+        # Same-polarity or purely conditional group: merge duplicates per op kind (preserving verified refs).
+        by_kind: dict[str, list[Mapping[str, Any]]] = {}
+        kind_order: list[str] = []
+        for o in group:
+            k = str(o.get("op") or "").upper()
+            if k not in by_kind:
+                by_kind[k] = []
+                kind_order.append(k)
+            by_kind[k].append(o)
+        for k in kind_order:
+            sub = by_kind[k]
+            merged_op = dict(sub[0])
+            merged_op["evidence_refs"] = _dedup_refs([
+                r for o in sub for r in (o.get("evidence_refs") or ()) if isinstance(r, Mapping)
+            ])
+            merged_op["mechanism_tags"] = tags
+            if k == "REFUTE" and any(o.get("category") == "overfit_trap" for o in sub):
+                merged_op["category"] = "overfit_trap"
+            elif k == "REFINE_CONDITION":
+                conds = list(dict.fromkeys(
+                    str(o.get("condition") or "").strip() for o in sub if str(o.get("condition") or "").strip()
+                ))
+                if conds:
+                    merged_op["condition"] = _clip("；".join(conds), 240)
+            collapsed.append(merged_op)
+    return collapsed
+
+
 def curate_round_deltas(
     view: Mapping[str, Any],
     generation: int,
     *,
     task_groups: Mapping[str, str] | None = None,
     diversity: Mapping[str, Any] | None = None,
+    harness_templates: Mapping[str, Path] | None = None,
 ) -> dict[str, Any] | None:
     """Deterministically generate a host-verified ``playbook_updated`` delta event for one finished round."""
 
     from .experience import MECHANISM_LABELS, build_attribution_records, build_lineage_chain
 
-    all_records = build_attribution_records(view, task_groups=task_groups, diversity=diversity)
+    all_records = build_attribution_records(
+        view,
+        task_groups=task_groups,
+        diversity=diversity,
+        harness_templates=harness_templates,
+    )
     round_records = [r for r in all_records if int(r.get("generation") or 0) == int(generation)]
     if not round_records:
         return None
     chain = build_lineage_chain(view, all_records)
     trunk = chain["trunk_digests"]
-    parent_mechs_by_digest = _parent_mechanisms_by_digest(all_records, view=view)
+    parent_mechs_by_digest = _parent_mechanisms_by_digest(
+        all_records, view=view, harness_templates=harness_templates
+    )
     inferred_parents = _inferred_parents_by_digest(all_records, view=view)
 
     ops: list[dict[str, Any]] = []
@@ -1303,7 +1525,8 @@ def curate_round_deltas(
                 })
     if not ops:
         return None
-    verified_ops, _ = verify_playbook_delta(ops, all_records)
+    collapsed_ops = _collapse_same_round_ops(ops)
+    verified_ops, _ = verify_playbook_delta(collapsed_ops, all_records)
     if not verified_ops:
         return None
     return {
@@ -1391,6 +1614,7 @@ def build_experience_playbook(
     task_groups: Mapping[str, str] | None = None,
     diversity: Mapping[str, Any] | None = None,
     attribution_records: Sequence[Mapping[str, Any]] | None = None,
+    harness_templates: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Fold current run (and strictly allowed ``prior`` runs, downgraded to ``inherited_provisional``)
     into the canonical Verified Experience Playbook + 7-dimension coverage audit."""
@@ -1400,14 +1624,21 @@ def build_experience_playbook(
     own_records = (
         list(attribution_records)
         if attribution_records is not None
-        else build_attribution_records(view, task_groups=task_groups, diversity=diversity)
+        else build_attribution_records(
+            view,
+            task_groups=task_groups,
+            diversity=diversity,
+            harness_templates=harness_templates,
+        )
     )
     chain = build_lineage_chain(view, own_records)
     own_entries = _synthesize_deterministic_entries(
         own_records,
         trunk_digests=chain["trunk_digests"],
         inherited=False,
-        parent_mechs_by_digest=_parent_mechanisms_by_digest(own_records, view=view),
+        parent_mechs_by_digest=_parent_mechanisms_by_digest(
+            own_records, view=view, harness_templates=harness_templates
+        ),
         inferred_parents_by_digest=_inferred_parents_by_digest(own_records, view=view),
     )
 
@@ -1415,12 +1646,23 @@ def build_experience_playbook(
     merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}
     prior_all_records: list[dict[str, Any]] = []
     prior_all_trunks: set[str] = set()
+    prior_parent_mechs: dict[str, set[str]] = {}
+    prior_inferred_parents: dict[str, str] = {}
     prior_curated_by_id: dict[str, dict[str, Any]] = {}
     for other in reversed(prior or ()):
-        p_records = build_attribution_records(other, task_groups=task_groups)
+        p_records = build_attribution_records(
+            other, task_groups=task_groups, harness_templates=harness_templates
+        )
         if not p_records:
             continue
         p_chain = build_lineage_chain(other, p_records)
+        p_pmechs = _parent_mechanisms_by_digest(
+            p_records, view=other, harness_templates=harness_templates
+        )
+        p_inferred = _inferred_parents_by_digest(p_records, view=other)
+        for d_k, m_set in p_pmechs.items():
+            prior_parent_mechs.setdefault(d_k, set()).update(m_set)
+        prior_inferred_parents.update(p_inferred)
         prior_all_records.extend(p_records)
         prior_all_trunks |= set(p_chain["trunk_digests"])
         p_curated = [
@@ -1432,8 +1674,8 @@ def build_experience_playbook(
                 p_records,
                 trunk_digests=p_chain["trunk_digests"],
                 inherited=True,
-                parent_mechs_by_digest=_parent_mechanisms_by_digest(p_records, view=other),
-                inferred_parents_by_digest=_inferred_parents_by_digest(p_records, view=other),
+                parent_mechs_by_digest=p_pmechs,
+                inferred_parents_by_digest=p_inferred,
             )
             p_base_by_id = {e["id"]: e for e in p_base}
             p_applied, _ = apply_playbook_deltas(p_base, p_curated, p_records)
@@ -1447,7 +1689,11 @@ def build_experience_playbook(
                 prior_curated_by_id[eid] = pe
     if prior_all_records:
         for pe in _synthesize_deterministic_entries(
-            prior_all_records, trunk_digests=prior_all_trunks, inherited=True
+            prior_all_records,
+            trunk_digests=prior_all_trunks,
+            inherited=True,
+            parent_mechs_by_digest=prior_parent_mechs,
+            inferred_parents_by_digest=prior_inferred_parents,
         ):
             if pe["id"] not in own_ids:
                 merged[pe["id"]] = pe
@@ -1472,7 +1718,12 @@ def build_experience_playbook(
 
 
 def playbook_dead_ends(playbook: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Extract active refuted dead-ends and local→hidden overfit traps for dynamic ``dead_end_warnings``."""
+    """Extract active refuted dead-ends and local→hidden overfit traps for dynamic ``dead_end_warnings``.
+
+    Unified lockout invariant: a single provisional, non-significant trial (``status == "provisional"``
+    with ``harmful_count < 2``) never locks out a mechanism; permanent lockout requires ``refuted`` /
+    ``deprecated`` status (backed by statistical significance or >= 2 consistent trials).
+    """
 
     found: list[dict[str, Any]] = []
     for entry in playbook.get("entries") or ():
@@ -1483,13 +1734,13 @@ def playbook_dead_ends(playbook: Mapping[str, Any]) -> list[dict[str, Any]]:
         harmful = int(entry.get("harmful_count") or 0)
         is_inherited = status == "inherited_provisional" or entry.get("source") == "inherited"
         if is_inherited:
-            if not (category == "overfit_trap" or (category == "dead_end" and harmful >= 2)):
+            if not (
+                (category == "overfit_trap" and entry.get("inherited_from_status") != "provisional")
+                or (category == "dead_end" and harmful >= 2)
+            ):
                 continue
         elif status in ("refuted", "deprecated") or category in ("dead_end", "overfit_trap"):
-            if status == "provisional" and (
-                (category == "overfit_trap" and harmful < 1)
-                or (category != "overfit_trap" and harmful < 2)
-            ):
+            if status == "provisional" and harmful < 2:
                 continue
         else:
             continue
@@ -1507,6 +1758,28 @@ def playbook_dead_ends(playbook: Mapping[str, Any]) -> list[dict[str, Any]]:
             "evidence_refs": list(entry.get("evidence_refs") or ()),
         })
     return found
+
+
+def unified_dead_end_mechanisms(
+    playbook: Mapping[str, Any] | None,
+    *,
+    saturated_families: Iterable[str] = (),
+) -> list[str]:
+    """Return the unified locked dead-end mechanism/family set across ``playbook.py`` and ``pareto.py``."""
+
+    locked: set[str] = {str(f).strip() for f in saturated_families if str(f).strip()}
+    if isinstance(playbook, Mapping):
+        for item in playbook_dead_ends(playbook):
+            if item.get("inherited"):
+                continue
+            if item.get("status") in ("refuted", "deprecated"):
+                mid = str(item.get("mechanism_id") or "").strip()
+                if mid:
+                    locked.add(mid)
+                for tag in item.get("mechanism_tags") or ():
+                    if str(tag).strip():
+                        locked.add(str(tag).strip())
+    return sorted(locked)
 
 
 def render_experience_bank(playbook: Mapping[str, Any]) -> str:
@@ -1701,5 +1974,6 @@ __all__ = [
     "playbook_dead_ends",
     "render_evolve_experience_summary",
     "render_experience_bank",
+    "unified_dead_end_mechanisms",
     "verify_playbook_delta",
 ]
