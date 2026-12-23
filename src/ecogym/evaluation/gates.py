@@ -20,15 +20,23 @@ can never trade away a cell the incumbent had already won.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as np
 
 from ..task.spec import GateSpec
+from ..task.suite import SuiteGates
 from .bootstrap import iid_counts, legal_starts, moving_counts, percentile
 from .harness import Evaluation
 from .scoring import objective
+
+CALIBRATED_PROBE_FLOOR = 0.50  # minimum pass-rate floor when incumbent is below threshold or unavailable
+CALIBRATED_PROBE_RATCHET_CAP = 0.90  # ceiling on calibrated non-regression ratchet so >90% anchors don't lock out wins
+AUTO_MIN_GROUP_PROBE_FLOOR = 0.50  # automatic per-group floor on multi-group suites to prevent domain collapse
+AUTO_MIN_GROUP_PROBE_SLACK = 0.20  # max slack below required overall pass rate for per-group floor
+_RATE_EPS = 1e-9
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,4 +171,736 @@ def compare(
     )
 
 
-__all__ = ["CellVerdict", "Decision", "compare", "objective_interval"]
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def _finite_rate(value: Any) -> float | None:
+    val = _finite_float(value)
+    if val is None:
+        return None
+    return max(0.0, min(1.0, val))
+
+
+def _finite_int(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return int(value)
+    return None
+
+
+def _extract_incumbent_rate(entry: Any) -> float | None:
+    if entry is None:
+        return None
+    direct = _finite_rate(entry)
+    if direct is not None:
+        return direct
+    if isinstance(entry, Mapping):
+        status = str(entry.get("probe_status") or entry.get("status") or "").strip().lower()
+        if status in (
+            "error",
+            "missing",
+            "skipped_inactive",
+            "not_declared",
+            "skipped_early_exit",
+            "skipped_unavailable",
+        ):
+            return None
+        rate = _finite_rate(entry.get("probe_pass_rate"))
+        if rate is None:
+            rate = _finite_rate(entry.get("pass_rate"))
+        if rate is not None:
+            return rate
+        evaluated = _finite_float(entry.get("evaluated"))
+        passed_cnt = _finite_float(entry.get("passed_count"))
+        if passed_cnt is None:
+            passed_cnt = _finite_float(entry.get("passed"))
+        if evaluated is not None and passed_cnt is not None and evaluated > 0.0:
+            return max(0.0, min(1.0, passed_cnt / evaluated))
+        total_n = _finite_float(entry.get("total"))
+        if total_n is not None and passed_cnt is not None and total_n > 0.0:
+            return max(0.0, min(1.0, passed_cnt / total_n))
+    return None
+
+
+def _extract_active_control_info(raw: Any) -> tuple[int | None, int | None, float | None]:
+    """Extract ``(active_control_passed, active_control_total, active_control_pass_rate)`` if available."""
+
+    if raw is None:
+        return None, None, None
+    if isinstance(raw, Mapping):
+        src: Mapping[str, Any] = raw
+        if isinstance(raw.get("summary"), Mapping) and "active_control_total" not in raw:
+            src = raw["summary"]
+        ac_total = _finite_int(src.get("active_control_total"))
+        ac_passed = _finite_int(src.get("active_control_passed"))
+        ac_rate = _finite_rate(src.get("active_control_pass_rate"))
+        if ac_total is not None:
+            if ac_total <= 0:
+                return 0, 0, None
+            if ac_rate is None and ac_passed is not None:
+                ac_rate = round(max(0.0, min(1.0, float(ac_passed) / float(ac_total))), 4)
+            return ac_passed, ac_total, ac_rate
+        if ac_rate is not None:
+            return ac_passed, None, ac_rate
+        probes_seq = raw.get("probes")
+        if isinstance(probes_seq, Sequence) and not isinstance(probes_seq, (str, bytes)):
+            tot = 0
+            ok = 0
+            for item in probes_seq:
+                if not isinstance(item, Mapping):
+                    continue
+                st = str(item.get("status") or "").strip().lower()
+                if st.startswith("skipped") or item.get("passed") is None:
+                    continue
+                sign = _finite_int(item.get("expected_sign"))
+                if sign is not None and sign != 0:
+                    tot += 1
+                    if bool(item.get("passed")):
+                        ok += 1
+            if tot > 0:
+                return ok, tot, round(float(ok) / float(tot), 4)
+            if any(isinstance(item, Mapping) and item.get("passed") is not None for item in probes_seq):
+                return 0, 0, None
+        return None, None, None
+    ac_total = _finite_int(getattr(raw, "active_control_total", None))
+    ac_rate = _finite_rate(getattr(raw, "active_control_pass_rate", None))
+    if ac_total is not None and ac_total <= 0:
+        return 0, 0, None
+    return None, ac_total, ac_rate
+
+
+def _extract_diag_info(raw: Any) -> tuple[float | None, str | None]:
+    """Extract ``(violation_rate, diagnostic_status)`` from a mapping, scalar, or pair-like object."""
+
+    if raw is None:
+        return None, None
+    direct = _finite_float(raw)
+    if direct is not None:
+        return direct, "ok"
+    if isinstance(raw, Mapping):
+        raw_status = raw.get("diagnostic_status")
+        if raw_status is None:
+            raw_status = raw.get("status")
+        d_status = str(raw_status).strip().lower() if raw_status else None
+        d_rate = _finite_float(raw.get("violation_rate"))
+        if d_rate is None:
+            d_rate = _finite_float(raw.get("max_violation_rate"))
+        if d_rate is None:
+            d_rate = _finite_float(raw.get("diagnostic_violation_rate"))
+        return d_rate, d_status
+    d_rate = _finite_float(getattr(raw, "diagnostic_violation_rate", None))
+    raw_status = getattr(raw, "diagnostic_status", None)
+    d_status = str(raw_status).strip().lower() if raw_status else None
+    return d_rate, d_status
+
+
+@dataclass(frozen=True, slots=True)
+class GatePolicy:
+    """Single-source-of-truth validity and adoption gate policy shared across screen, relay, and outer gates."""
+
+    min_delta: float = 0.005
+    confidence: float = 0.95
+    task_cap: float = 0.03
+    require_probes: bool = False
+    min_probe_pass_rate: float | None = None
+    min_group_probe_rate: float | None = None
+    probe_regression_tol: float = 0.02
+    probe_ratchet_cap: float = CALIBRATED_PROBE_RATCHET_CAP
+    max_diagnostic_violation_rate: float | None = None
+    allow_preexisting_diag_exemption: bool = False
+
+    @classmethod
+    def from_suite_gates(
+        cls,
+        gates: SuiteGates | Any | None,
+        *,
+        min_group_probe_rate: float | None = None,
+        allow_preexisting_diag_exemption: bool = False,
+    ) -> GatePolicy:
+        """Build an immutable ``GatePolicy`` from a ``SuiteGates`` (or duck-typed gates object)."""
+
+        if isinstance(gates, cls):
+            eff_group = (
+                _finite_rate(min_group_probe_rate)
+                if min_group_probe_rate is not None
+                else gates.min_group_probe_rate
+            )
+            eff_pre = bool(allow_preexisting_diag_exemption or gates.allow_preexisting_diag_exemption)
+            if eff_group == gates.min_group_probe_rate and eff_pre == gates.allow_preexisting_diag_exemption:
+                return gates
+            return cls(
+                min_delta=gates.min_delta,
+                confidence=gates.confidence,
+                task_cap=gates.task_cap,
+                require_probes=gates.require_probes,
+                min_probe_pass_rate=gates.min_probe_pass_rate,
+                min_group_probe_rate=eff_group,
+                probe_regression_tol=gates.probe_regression_tol,
+                probe_ratchet_cap=gates.probe_ratchet_cap,
+                max_diagnostic_violation_rate=gates.max_diagnostic_violation_rate,
+                allow_preexisting_diag_exemption=eff_pre,
+            )
+        if gates is None:
+            return cls(
+                min_group_probe_rate=_finite_rate(min_group_probe_rate),
+                allow_preexisting_diag_exemption=bool(allow_preexisting_diag_exemption),
+            )
+        min_delta = _finite_float(getattr(gates, "min_delta", 0.005))
+        confidence = _finite_float(getattr(gates, "confidence", 0.95))
+        task_cap = _finite_float(getattr(gates, "task_cap", 0.03))
+        req_probes = bool(getattr(gates, "require_probes", False))
+        min_probe = _finite_rate(getattr(gates, "min_probe_pass_rate", None))
+        grp_rate = (
+            _finite_rate(min_group_probe_rate)
+            if min_group_probe_rate is not None
+            else _finite_rate(getattr(gates, "min_group_probe_rate", None))
+        )
+        tol = _finite_rate(getattr(gates, "probe_regression_tol", 0.02))
+        ratchet = _finite_rate(getattr(gates, "probe_ratchet_cap", CALIBRATED_PROBE_RATCHET_CAP))
+        max_diag = _finite_rate(getattr(gates, "max_diagnostic_violation_rate", None))
+        return cls(
+            min_delta=0.005 if min_delta is None else max(0.0, min_delta),
+            confidence=0.95 if confidence is None else max(0.5, min(0.9999, confidence)),
+            task_cap=0.03 if task_cap is None else max(0.0, task_cap),
+            require_probes=req_probes,
+            min_probe_pass_rate=min_probe,
+            min_group_probe_rate=grp_rate,
+            probe_regression_tol=0.02 if tol is None else tol,
+            probe_ratchet_cap=CALIBRATED_PROBE_RATCHET_CAP if ratchet is None else ratchet,
+            max_diagnostic_violation_rate=max_diag,
+            allow_preexisting_diag_exemption=bool(allow_preexisting_diag_exemption),
+        )
+
+    def _calibrated_target(self, ref_rate: float | None) -> float:
+        min_rate = _finite_rate(self.min_probe_pass_rate)
+        if min_rate is None:
+            return 1.0
+        tol = _finite_rate(self.probe_regression_tol)
+        eff_tol = 0.02 if tol is None else tol
+        ratchet_base = _finite_rate(self.probe_ratchet_cap)
+        eff_ratchet = CALIBRATED_PROBE_RATCHET_CAP if ratchet_base is None else ratchet_base
+        if ref_rate is not None and ref_rate >= min_rate:
+            ratchet_cap = max(min_rate, eff_ratchet)
+            return round(min(1.0, max(min_rate, min(ref_rate - eff_tol, ratchet_cap))), 4)
+        inc_floor = (ref_rate - eff_tol) if ref_rate is not None else 0.0
+        return round(max(0.0, min(min_rate, max(CALIBRATED_PROBE_FLOOR, inc_floor))), 4)
+
+    def effective_probe_target(
+        self,
+        *,
+        incumbent_pass_rate: float | None = None,
+        incumbent_episode_pass_rate: float | None = None,
+        incumbent_is_naive_template: bool = False,
+        candidate_local_score: float | None = None,
+        anchor_score_floor: float = 0.15,
+        mode: str = "outer",
+        bootstrap_floor: float | None = None,
+        screen_jitter_tol: float = 0.0,
+    ) -> float | None:
+        """Compute the required probe pass rate across ``outer``, ``screen``, ``relay``, and ``bootstrap`` modes.
+
+        - ``mode="outer"``: calibrated non-regression target ``min(inc_agg - tol, max(min_rate, ratchet_cap))``
+          (or ``1.0`` in strict mode when ``min_probe_pass_rate is None``).
+        - ``mode in ("screen", "relay")``: when ``incumbent_is_naive_template`` and
+          ``incumbent_episode_pass_rate > min_rate`` AND ``candidate_local_score >= anchor_score_floor``
+          (a strong template that will anchor inner-loop episodes and trigger ``kept_start``), aligns the
+          required pass rate to the exact calibrated outer target derived from ``incumbent_episode_pass_rate``
+          (optionally minus an explicit ``screen_jitter_tol``); preserves ``min_rate`` (or ``bootstrap_floor``)
+          only for weak cold-start candidates (``candidate_local_score < anchor_score_floor``).
+        - ``mode="bootstrap"``: uses ``bootstrap_floor`` when provided, else ``min_probe_pass_rate``.
+        """
+
+        if not self.require_probes:
+            return None
+        min_rate = _finite_rate(self.min_probe_pass_rate)
+        boot_r = _finite_rate(bootstrap_floor)
+        eff_mode = str(mode or "outer").strip().lower()
+        if min_rate is None:
+            if eff_mode == "bootstrap" and boot_r is not None:
+                return round(boot_r, 4)
+            return 1.0
+
+        inc_r = _finite_rate(incumbent_pass_rate)
+        ep_r = _finite_rate(incumbent_episode_pass_rate)
+        cand_score = _finite_float(candidate_local_score)
+        j_tol = max(0.0, _finite_float(screen_jitter_tol) or 0.0)
+
+        if eff_mode == "bootstrap":
+            return round(boot_r, 4) if boot_r is not None else round(min_rate, 4)
+
+        if eff_mode in ("screen", "relay"):
+            if incumbent_is_naive_template:
+                if ep_r is not None and ep_r > min_rate + _RATE_EPS:
+                    if cand_score is not None and cand_score >= float(anchor_score_floor):
+                        outer_target = self._calibrated_target(ep_r)
+                        if j_tol > 0.0:
+                            return round(max(min_rate, outer_target - j_tol), 4)
+                        return outer_target
+                    return round(boot_r, 4) if boot_r is not None else round(min_rate, 4)
+                if boot_r is not None:
+                    return round(boot_r, 4)
+                return self._calibrated_target(ep_r if ep_r is not None else inc_r)
+            ref = inc_r if inc_r is not None else ep_r
+            outer_target = self._calibrated_target(ref)
+            if j_tol > 0.0 and outer_target > min_rate:
+                return round(max(min_rate, outer_target - j_tol), 4)
+            return outer_target
+
+        ref = inc_r if inc_r is not None else ep_r
+        return self._calibrated_target(ref)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateValidityVerdict:
+    """Unified verdict returned by ``evaluate_candidate_gates`` across screening, relay, and outer gates."""
+
+    ok: bool
+    probe_passed: bool
+    probe_pass_rate: float | None
+    active_control_pass_rate: float | None = None
+    required_probe_pass_rate: float | None = None
+    min_group_probe_pass_rate: float | None = None
+    required_group_probe_pass_rate: float | None = None
+    required_group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
+    group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
+    probe_deficit: float = 0.0
+    probe_mode: str = "disabled"
+    probe_reason: str = "not_required"
+    probe_errors: dict[str, list[str]] = field(default_factory=dict)
+    probe_failures: dict[str, list[str]] = field(default_factory=dict)
+    incumbent_probe_pass_rate: float | None = None
+    diag_passed: bool = True
+    max_diagnostic_violation_rate: float | None = None
+    diagnostic_violations: dict[str, float] = field(default_factory=dict)
+    diagnostic_errors: dict[str, str] = field(default_factory=dict)
+    local_degraded: bool = False
+    blockers: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def evaluate_candidate_gates(
+    task_probes: Mapping[str, Mapping[str, Any] | None] | Sequence[Any] | None,
+    task_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | Sequence[Any] | None,
+    policy: GatePolicy,
+    *,
+    task_groups: Mapping[str, str] | None = None,
+    incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    incumbent_pass_rate: float | None = None,
+    incumbent_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    required_probe_override: float | None = None,
+    min_required_probe_rate: float | None = None,
+    local_degraded: bool = False,
+) -> CandidateValidityVerdict:
+    """Pure single-source-of-truth candidate validity gate engine (probes + diagnostics + local health).
+
+    Enforces:
+    - Fail-closed probe error/missing checks and strict vs calibrated pass-rate targets;
+    - Separate active-control directional pass rate (``expected_sign != 0``) reporting;
+    - Per-group probe floor when ``policy.min_group_probe_rate`` is set OR when ``task_groups`` has
+      ``>= 2`` distinct groups and ``policy.require_probes`` is enabled (floor ``max(0.50, required - 0.20)``,
+      capped at ``required``), plus rejecting any single task with active directional probes at ``0.0%``;
+    - Strict diagnostic violation cap without silent ``preexisting_diag`` bypass unless explicitly enabled via
+      ``policy.allow_preexisting_diag_exemption``.
+    """
+
+    req_probes = bool(policy.require_probes)
+    min_rate = _finite_rate(policy.min_probe_pass_rate)
+    explicit_override = _finite_rate(required_probe_override)
+    explicit_floor = _finite_rate(min_required_probe_rate)
+    explicit_group_floor = _finite_rate(policy.min_group_probe_rate)
+
+    rows: list[
+        tuple[
+            str,
+            bool | None,
+            float | None,
+            str | None,
+            list[str],
+            float | None,
+            int | None,
+            float | None,
+            str,
+        ]
+    ] = []
+    if isinstance(task_probes, Mapping):
+        for tid, raw in task_probes.items():
+            task_id = str(tid)
+            inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id)) if incumbent_probes else None
+            grp = str((task_groups or {}).get(task_id) or "").strip()
+            if not isinstance(raw, Mapping):
+                rows.append((task_id, None, None, None, [], inc_r, None, None, grp))
+                continue
+            p_passed = raw.get("probe_passed")
+            if p_passed is not None:
+                p_passed = bool(p_passed)
+            p_rate = _finite_rate(raw.get("probe_pass_rate"))
+            if p_rate is None:
+                p_rate = _finite_rate(raw.get("pass_rate"))
+            if p_rate is None:
+                ev_n = _finite_float(raw.get("evaluated"))
+                pass_n = _finite_float(raw.get("passed_count"))
+                if pass_n is None:
+                    pass_n = _finite_float(raw.get("passed"))
+                if ev_n is not None and pass_n is not None and ev_n > 0.0:
+                    p_rate = max(0.0, min(1.0, pass_n / ev_n))
+            p_status_raw = raw.get("probe_status")
+            if p_status_raw is None:
+                p_status_raw = raw.get("status")
+            p_status = str(p_status_raw).strip().lower() if p_status_raw else None
+            failed_names = [
+                str(name.get("name") if isinstance(name, Mapping) else name)
+                for name in (raw.get("failed_probes") or ())
+                if name
+            ]
+            _ac_passed, ac_total, ac_rate = _extract_active_control_info(raw)
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp))
+    elif task_probes is not None:
+        for pair in task_probes:
+            task_id = str(pair.task)
+            p_passed = getattr(pair, "probe_passed", None)
+            p_rate = _finite_rate(getattr(pair, "probe_pass_rate", None))
+            raw_st = getattr(pair, "probe_status", None)
+            p_status = str(raw_st).strip().lower() if raw_st else None
+            failed_names = [str(name) for name in (getattr(pair, "failed_probes", ()) or ()) if str(name)]
+            inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
+            if inc_r is None and incumbent_probes:
+                inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id))
+            _ac_passed, ac_total, ac_rate = _extract_active_control_info(pair)
+            grp = (
+                str(task_groups[task_id]).strip()
+                if (task_groups is not None and task_id in task_groups)
+                else str(getattr(pair, "group", "") or "").strip()
+            )
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp))
+
+    probe_errors: dict[str, list[str]] = {}
+    strict_failures: dict[str, list[str]] = {}
+    active_rates: dict[str, float] = {}
+    active_failed_names: dict[str, list[str]] = {}
+    active_ctrl_rates: dict[str, float] = {}
+    active_ctrl_totals: dict[str, int] = {}
+    active_groups: dict[str, str] = {}
+    inc_rates_for_active: list[float] = []
+    inc_rates_by_task: dict[str, float] = {}
+    early_exit_tasks: list[str] = []
+
+    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp in rows:
+        if p_status in ("skipped_inactive", "not_declared"):
+            continue
+        if p_status == "skipped_early_exit":
+            early_exit_tasks.append(task_id)
+            continue
+        if p_status in ("missing", "error", "skipped_unavailable"):
+            probe_errors[task_id] = failed_names or [f"probe_{p_status}"]
+            continue
+        if p_passed is None and p_rate is None:
+            if req_probes:
+                probe_errors[task_id] = failed_names or ["probe_missing"]
+            continue
+        eff_rate = p_rate if p_rate is not None else (1.0 if p_passed is True else 0.0)
+        active_rates[task_id] = eff_rate
+        if grp:
+            active_groups[task_id] = grp
+        if ac_total is not None:
+            active_ctrl_totals[task_id] = ac_total
+        if ac_rate is not None:
+            active_ctrl_rates[task_id] = ac_rate
+        if failed_names:
+            active_failed_names[task_id] = failed_names
+        if inc_r is not None:
+            inc_rates_for_active.append(inc_r)
+            inc_rates_by_task[task_id] = inc_r
+        if p_passed is False or p_status == "failed" or eff_rate < 1.0 - _RATE_EPS or bool(failed_names):
+            strict_failures[task_id] = failed_names or [
+                f"probe_pass_rate={eff_rate:.2f}<1.00" if eff_rate < 1.0 - _RATE_EPS else "probe_failed"
+            ]
+
+    is_calibrated = min_rate is not None or explicit_override is not None
+    # Guard against spoofed/stray skipped_early_exit when no guaranteeing failure exists
+    if early_exit_tasks and req_probes and not probe_errors and (is_calibrated or not strict_failures):
+        for task_id in early_exit_tasks:
+            probe_errors[task_id] = ["probe_missing"]
+
+    cand_agg = round(sum(active_rates.values()) / len(active_rates), 4) if active_rates else None
+    active_ctrl_agg = (
+        round(sum(active_ctrl_rates.values()) / len(active_ctrl_rates), 4) if active_ctrl_rates else None
+    )
+    explicit_inc = _finite_rate(incumbent_pass_rate)
+    if explicit_inc is not None:
+        inc_agg: float | None = round(explicit_inc, 4)
+    elif inc_rates_for_active:
+        inc_agg = round(sum(inc_rates_for_active) / len(inc_rates_for_active), 4)
+    else:
+        inc_agg = None
+
+    # Compute per-group candidate and incumbent probe pass rates (when groups or explicit floor exist)
+    group_lists: dict[str, list[float]] = {}
+    group_task_ids: dict[str, list[str]] = {}
+    inc_group_lists: dict[str, list[float]] = {}
+    for task_id, rate in active_rates.items():
+        gname = active_groups.get(task_id, "")
+        if not gname and explicit_group_floor is not None:
+            gname = task_id
+        if gname:
+            group_lists.setdefault(gname, []).append(rate)
+            group_task_ids.setdefault(gname, []).append(task_id)
+            if task_id in inc_rates_by_task:
+                inc_group_lists.setdefault(gname, []).append(inc_rates_by_task[task_id])
+    group_rates = {g: round(sum(vals) / len(vals), 4) for g, vals in sorted(group_lists.items()) if vals}
+    inc_group_rates = {g: round(sum(vals) / len(vals), 4) for g, vals in sorted(inc_group_lists.items()) if vals}
+    min_group_rate = round(min(group_rates.values()), 4) if group_rates else None
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    probe_passed: bool
+    probe_mode: str
+    probe_reason: str
+    required_rate: float | None = None
+    req_group_rate: float | None = None
+    req_group_rates: dict[str, float] = {}
+    probe_failures_out: dict[str, list[str]] = {}
+    probe_deficit = 0.0
+
+    if not req_probes:
+        probe_passed = True
+        probe_mode = "disabled"
+        probe_reason = "not_required"
+        probe_failures_out = {**strict_failures, **probe_errors}
+    elif not is_calibrated:
+        probe_mode = "strict"
+        required_rate = 1.0
+        all_failures = {**strict_failures, **probe_errors}
+        if all_failures:
+            probe_passed = False
+            probe_reason = "probe_gate_failed:" + ",".join(sorted(all_failures))
+            probe_failures_out = all_failures
+            probe_deficit = round(max(0.0, 1.0 - (cand_agg if cand_agg is not None else 0.0)), 4)
+            blockers.append(probe_reason)
+        else:
+            probe_passed = True
+            probe_reason = "ok" if active_rates else "skipped_all"
+            probe_failures_out = {}
+    else:
+        probe_mode = "calibrated"
+        if explicit_override is not None:
+            required_rate = round(explicit_override, 4)
+        else:
+            target = policy.effective_probe_target(incumbent_pass_rate=inc_agg, mode="outer")
+            required_rate = 0.0 if target is None else target
+        if explicit_floor is not None:
+            required_rate = round(min(1.0, max(required_rate, explicit_floor)), 4)
+
+        tol_val = _finite_rate(policy.probe_regression_tol)
+        eff_tol = 0.02 if tol_val is None else tol_val
+        base_auto_floor = round(
+            min(required_rate, max(AUTO_MIN_GROUP_PROBE_FLOOR, required_rate - AUTO_MIN_GROUP_PROBE_SLACK)),
+            4,
+        )
+        unknown_auto_floor = round(min(required_rate, AUTO_MIN_GROUP_PROBE_FLOOR), 4)
+        if explicit_group_floor is not None:
+            base_exp = round(explicit_group_floor, 4)
+            for gname in group_rates:
+                inc_g = inc_group_rates.get(gname)
+                req_group_rates[gname] = (
+                    round(max(0.0, min(base_exp, inc_g - eff_tol)), 4)
+                    if inc_g is not None
+                    else base_exp
+                )
+            req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else base_exp
+        elif len(group_rates) >= 2:
+            for gname in group_rates:
+                inc_g = inc_group_rates.get(gname)
+                req_group_rates[gname] = (
+                    round(max(0.0, min(inc_g - eff_tol, base_auto_floor)), 4)
+                    if inc_g is not None
+                    else unknown_auto_floor
+                )
+            req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else unknown_auto_floor
+
+        if probe_errors:
+            probe_passed = False
+            probe_reason = "probe_gate_failed:" + ",".join(sorted(probe_errors))
+            probe_failures_out = {**strict_failures, **probe_errors}
+            probe_deficit = round(
+                max(0.0, required_rate - (cand_agg if cand_agg is not None else 0.0)), 4
+            )
+            blockers.append(probe_reason)
+        elif cand_agg is None:
+            probe_passed = True
+            probe_reason = "skipped_all"
+            probe_failures_out = {}
+        else:
+            overall_ok = (cand_agg + _RATE_EPS) >= required_rate
+            failing_groups: dict[str, tuple[float, float]] = {}
+            for gname, g_rate in group_rates.items():
+                g_req = req_group_rates.get(gname)
+                if g_req is not None and g_rate + _RATE_EPS < g_req:
+                    failing_groups[gname] = (g_rate, g_req)
+
+            zero_collapse_tasks: dict[str, float] = {}
+            for tid, rate in active_rates.items():
+                ac_tot = active_ctrl_totals.get(tid)
+                if ac_tot is not None:
+                    if ac_tot > 0 and active_ctrl_rates.get(tid, rate) <= _RATE_EPS:
+                        zero_collapse_tasks[tid] = active_ctrl_rates.get(tid, 0.0)
+                elif req_group_rate is not None and rate <= _RATE_EPS:
+                    zero_collapse_tasks[tid] = rate
+
+            if overall_ok and not failing_groups and not zero_collapse_tasks:
+                probe_passed = True
+                probe_reason = "ok"
+                probe_failures_out = {}
+                probe_deficit = 0.0
+            else:
+                probe_passed = False
+                below_failures: dict[str, list[str]] = {}
+                if not overall_ok:
+                    for task_id, rate in active_rates.items():
+                        if rate + _RATE_EPS < required_rate:
+                            below_failures[task_id] = active_failed_names.get(task_id) or [
+                                f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"
+                            ]
+                if failing_groups:
+                    for gname, (g_rate, g_req) in sorted(failing_groups.items()):
+                        blockers.append(f"probe_group_floor_failed:{gname}={g_rate:.2f}<{g_req:.2f}")
+                        g_tids = group_task_ids.get(gname, [])
+                        bad_in_g = [t for t in g_tids if active_rates[t] + _RATE_EPS < g_req] or g_tids
+                        for tid in bad_in_g:
+                            below_failures.setdefault(
+                                tid,
+                                active_failed_names.get(tid)
+                                or [f"group_probe_pass_rate={g_rate:.2f}<{g_req:.2f}"],
+                            )
+                if zero_collapse_tasks:
+                    for tid, z_rate in sorted(zero_collapse_tasks.items()):
+                        blockers.append(f"probe_zero_task_collapse:{tid}")
+                        below_failures.setdefault(
+                            tid,
+                            active_failed_names.get(tid) or [f"active_control_pass_rate={z_rate:.2f}==0.00"],
+                        )
+                if not below_failures:
+                    below_failures = dict(strict_failures) or {
+                        task_id: [f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"]
+                        for task_id, rate in active_rates.items()
+                    }
+                probe_failures_out = below_failures
+                probe_reason = "probe_gate_failed:" + ",".join(sorted(below_failures))
+                blockers.insert(0, probe_reason)
+                overall_def = max(0.0, required_rate - cand_agg)
+                group_def = max(
+                    (max(0.0, g_req - g_rate) for g_rate, g_req in failing_groups.values()),
+                    default=0.0,
+                )
+                zero_def = (
+                    max(
+                        (max(0.0, (req_group_rate if req_group_rate is not None else required_rate) - r)
+                         for r in zero_collapse_tasks.values()),
+                        default=0.0,
+                    )
+                    if zero_collapse_tasks
+                    else 0.0
+                )
+                probe_deficit = round(max(overall_def, group_def, zero_def), 4)
+
+    # Diagnostic violation cap enforcement
+    cap_vr = _finite_rate(policy.max_diagnostic_violation_rate)
+    diag_rows: list[tuple[str, float | None, str | None]] = []
+    if isinstance(task_diagnostics, Mapping):
+        for tid, raw_d in task_diagnostics.items():
+            d_rate, d_status = _extract_diag_info(raw_d)
+            diag_rows.append((str(tid), d_rate, d_status))
+    elif task_diagnostics is not None:
+        for item in task_diagnostics:
+            tid = str(getattr(item, "task", ""))
+            if not tid:
+                continue
+            d_rate, d_status = _extract_diag_info(item)
+            diag_rows.append((tid, d_rate, d_status))
+
+    diagnostic_violations: dict[str, float] = {}
+    diagnostic_errors: dict[str, str] = {}
+    observed_diag_rates: list[float] = []
+    for tid, d_rate, d_status in diag_rows:
+        if d_status == "not_declared":
+            continue
+        if d_rate is not None:
+            observed_diag_rates.append(d_rate)
+        if cap_vr is None:
+            continue
+        if d_status in ("missing", "error"):
+            diagnostic_errors[tid] = d_status
+        elif d_rate is None:
+            diagnostic_errors[tid] = "missing"
+        elif d_rate > cap_vr + _RATE_EPS:
+            exempted = False
+            if policy.allow_preexisting_diag_exemption and incumbent_diagnostics is not None:
+                ref_rate, ref_status = _extract_diag_info(incumbent_diagnostics.get(tid))
+                if (
+                    ref_rate is not None
+                    and ref_status not in ("error", "missing")
+                    and ref_rate > cap_vr + _RATE_EPS
+                    and d_rate <= ref_rate + _RATE_EPS
+                ):
+                    exempted = True
+                    warnings.append(f"preexisting_diagnostic_violation:{tid}={d_rate:.4f}<={ref_rate:.4f}")
+            if not exempted:
+                diagnostic_violations[tid] = d_rate
+
+    max_diag_vr = round(max(observed_diag_rates), 6) if observed_diag_rates else None
+    diag_passed = not bool(diagnostic_violations or diagnostic_errors)
+    if not diag_passed:
+        if diagnostic_violations:
+            bad_diag = sorted(set(diagnostic_violations) | set(diagnostic_errors))
+            blockers.append("diagnostic_violation_above_cap:" + ",".join(bad_diag))
+        else:
+            blockers.append("diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors)))
+
+    if local_degraded:
+        blockers.append("local_smoke_degraded")
+
+    ok = bool(probe_passed and diag_passed and not local_degraded)
+    return CandidateValidityVerdict(
+        ok=ok,
+        probe_passed=probe_passed,
+        probe_pass_rate=cand_agg,
+        active_control_pass_rate=active_ctrl_agg,
+        required_probe_pass_rate=required_rate,
+        min_group_probe_pass_rate=min_group_rate,
+        required_group_probe_pass_rate=req_group_rate,
+        required_group_probe_pass_rates=req_group_rates,
+        group_probe_pass_rates=group_rates,
+        probe_deficit=probe_deficit,
+        probe_mode=probe_mode,
+        probe_reason=probe_reason,
+        probe_errors=probe_errors,
+        probe_failures=probe_failures_out,
+        incumbent_probe_pass_rate=inc_agg,
+        diag_passed=diag_passed,
+        max_diagnostic_violation_rate=max_diag_vr,
+        diagnostic_violations=diagnostic_violations,
+        diagnostic_errors=diagnostic_errors,
+        local_degraded=bool(local_degraded),
+        blockers=tuple(blockers),
+        warnings=tuple(warnings),
+    )
+
+
+__all__ = [
+    "AUTO_MIN_GROUP_PROBE_FLOOR",
+    "AUTO_MIN_GROUP_PROBE_SLACK",
+    "CALIBRATED_PROBE_FLOOR",
+    "CALIBRATED_PROBE_RATCHET_CAP",
+    "CandidateValidityVerdict",
+    "CellVerdict",
+    "Decision",
+    "GatePolicy",
+    "compare",
+    "evaluate_candidate_gates",
+    "objective_interval",
+]

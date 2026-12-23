@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..episodes.judge import score_usable
+from ..evaluation.gates import GatePolicy, evaluate_candidate_gates
 from ..evaluation.suite import signed_rank_critical
 from ..kernel.canonical import finite_float, is_finite
 from ..task.spec import TaskSpec
@@ -451,12 +452,41 @@ def _relay_beats_incumbent(
     return True
 
 
-def _entry_kept_start(entry: Mapping[str, Any]) -> bool:
-    """True when a clean finished episode scored on its start template (excluding timeouts/crashes)."""
+def _tla_ratchet_recovered(entry: Mapping[str, Any]) -> bool:
+    """True when a ``tool_loop_aborted`` episode recovered a valid workspace-ratcheted submission.
 
-    if entry.get("status") != "finished":
+    Aligns with ``loop.py`` reuse rules so a recovered non-outlier workspace-ratchet episode is not
+    unconditionally dropped from relay pairing/anchoring.
+    """
+
+    if not bool(entry.get("auto_workspace_ratchet")):
         return False
-    if entry.get("exit_code") not in (0, None) or bool(entry.get("tool_loop_aborted")):
+    if entry.get("status") not in SCORED_STATUSES:
+        return False
+    score_status = entry.get("score_status")
+    if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
+        return False
+    score_val = finite_float(entry.get("score"))
+    if score_val is None or score_val <= 0.0:
+        return False
+    probe = _extract_entry_probe(entry)
+    if probe is not None:
+        st = str(probe.get("probe_status") or "").strip().lower()
+        if st in ("error", "missing"):
+            return False
+        rate = _finite_unit_rate(probe.get("probe_pass_rate"))
+        if probe.get("probe_passed") is False and (rate is None or rate <= 0.0):
+            return False
+    return True
+
+
+def _entry_kept_start(entry: Mapping[str, Any]) -> bool:
+    """True when a clean finished (or workspace-ratchet recovered) episode scored on its start template."""
+
+    tla_recovered = bool(entry.get("tool_loop_aborted")) and _tla_ratchet_recovered(entry)
+    if entry.get("status") != "finished" and not tla_recovered:
+        return False
+    if not tla_recovered and (entry.get("exit_code") not in (0, None) or bool(entry.get("tool_loop_aborted"))):
         return False
     score_status = entry.get("score_status")
     if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
@@ -464,6 +494,347 @@ def _entry_kept_start(entry: Mapping[str, Any]) -> bool:
     if "scored_start" in entry:
         return bool(entry.get("scored_start"))
     return bool(entry.get("kept_start"))
+
+
+def _finite_unit_rate(value: Any) -> float | None:
+    parsed = finite_float(value)
+    if parsed is None:
+        return None
+    return max(0.0, min(1.0, parsed))
+
+
+def _extract_probe_dict(raw: Any) -> dict[str, Any] | None:
+    """Normalize a probe summary dict from episode, smoke, or candidate metadata."""
+
+    if not isinstance(raw, Mapping):
+        direct = _finite_unit_rate(raw)
+        if direct is None:
+            return None
+        return {
+            "probe_pass_rate": round(direct, 4),
+            "probe_passed": direct >= 1.0 - 1e-9,
+            "probe_status": "passed" if direct >= 1.0 - 1e-9 else "failed",
+        }
+    src: Mapping[str, Any] = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else raw
+    raw_st = src.get("probe_status") if src.get("probe_status") is not None else src.get("status")
+    status = str(raw_st).strip().lower() if raw_st else None
+    rate = _finite_unit_rate(src.get("probe_pass_rate"))
+    if rate is None:
+        rate = _finite_unit_rate(src.get("pass_rate"))
+    if rate is None:
+        ev = finite_float(src.get("evaluated"))
+        ps = finite_float(src.get("passed_count"))
+        if ps is None:
+            ps = finite_float(src.get("passed"))
+        if ev is not None and ps is not None and ev > 0.0:
+            rate = max(0.0, min(1.0, ps / ev))
+    p_passed = src.get("probe_passed")
+    if p_passed is None and "all_passed" in src:
+        p_passed = src.get("all_passed")
+    if p_passed is not None:
+        p_passed = bool(p_passed)
+    ac_total_raw = src.get("active_control_total")
+    ac_total = (
+        int(ac_total_raw)
+        if isinstance(ac_total_raw, (int, float)) and not isinstance(ac_total_raw, bool)
+        else None
+    )
+    ac_rate = _finite_unit_rate(src.get("active_control_pass_rate"))
+    if status is None and rate is None and p_passed is None and ac_rate is None and ac_total is None:
+        return None
+    out: dict[str, Any] = {}
+    if rate is not None:
+        out["probe_pass_rate"] = round(rate, 4)
+    if p_passed is not None:
+        out["probe_passed"] = p_passed
+    if status is not None:
+        out["probe_status"] = status
+    elif rate is not None:
+        out["probe_status"] = "passed" if (p_passed is True or rate >= 1.0 - 1e-9) else "failed"
+    if ac_total is not None:
+        out["active_control_total"] = ac_total
+    if ac_rate is not None:
+        out["active_control_pass_rate"] = round(ac_rate, 4)
+    failed_raw = src.get("failed_probes")
+    if isinstance(failed_raw, Sequence) and not isinstance(failed_raw, (str, bytes)):
+        names = [
+            str(item.get("name") if isinstance(item, Mapping) else item)
+            for item in failed_raw
+            if item
+        ]
+        if names:
+            out["failed_probes"] = names
+    return out
+
+
+def _extract_entry_probe(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    if isinstance(entry.get("probes"), Mapping):
+        parsed = _extract_probe_dict(entry["probes"])
+        if parsed is not None:
+            return parsed
+    flat = {
+        k: entry[k]
+        for k in (
+            "probe_pass_rate",
+            "probe_passed",
+            "probe_status",
+            "failed_probes",
+            "active_control_pass_rate",
+            "active_control_total",
+        )
+        if k in entry
+    }
+    return _extract_probe_dict(flat) if flat else None
+
+
+def _extract_diag_dict(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    direct = finite_float(raw)
+    if direct is not None:
+        return {"violation_rate": round(max(0.0, direct), 6), "diagnostic_status": "ok"}
+    if not isinstance(raw, Mapping):
+        return None
+    raw_st = raw.get("diagnostic_status")
+    if raw_st is None:
+        raw_st = raw.get("status")
+    status = str(raw_st).strip().lower() if raw_st else None
+    rate = finite_float(raw.get("violation_rate"))
+    if rate is None:
+        rate = finite_float(raw.get("max_violation_rate"))
+    if rate is None:
+        rate = finite_float(raw.get("diagnostic_violation_rate"))
+    if raw.get("error_tasks") and status not in ("error", "missing"):
+        status = "error"
+    if status is None and rate is None:
+        return None
+    out: dict[str, Any] = {}
+    if rate is not None:
+        out["violation_rate"] = round(max(0.0, rate), 6)
+    if status is not None:
+        out["diagnostic_status"] = status
+    elif rate is not None:
+        out["diagnostic_status"] = "ok"
+    return out
+
+
+def _extract_entry_diag(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    if isinstance(entry.get("diagnostics"), Mapping):
+        parsed = _extract_diag_dict(entry["diagnostics"])
+        if parsed is not None:
+            return parsed
+    flat = {
+        k: entry[k]
+        for k in ("diagnostic_violation_rate", "max_diagnostic_violation_rate", "diagnostic_status")
+        if k in entry
+    }
+    return _extract_diag_dict(flat) if flat else None
+
+
+def _merge_task_probe_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not records:
+        return None
+    rates: list[float] = []
+    ac_rates: list[float] = []
+    ac_totals: list[int] = []
+    failed_names: list[str] = []
+    saw_failed = False
+    saw_passed = False
+    statuses: list[str] = []
+    for rec in records:
+        st = str(rec.get("probe_status") or "").strip().lower()
+        if st:
+            statuses.append(st)
+        if st in ("error", "missing"):
+            return {"probe_status": st, "probe_pass_rate": None, "probe_passed": False}
+        if st in ("skipped_inactive", "not_declared"):
+            continue
+        r = _finite_unit_rate(rec.get("probe_pass_rate"))
+        if r is not None:
+            rates.append(r)
+        ac_r = _finite_unit_rate(rec.get("active_control_pass_rate"))
+        if ac_r is not None:
+            ac_rates.append(ac_r)
+        ac_t = rec.get("active_control_total")
+        if isinstance(ac_t, int) and not isinstance(ac_t, bool):
+            ac_totals.append(ac_t)
+        if rec.get("probe_passed") is False or st == "failed":
+            saw_failed = True
+        elif rec.get("probe_passed") is True or st in ("passed", "ok"):
+            saw_passed = True
+        for name in rec.get("failed_probes") or ():
+            sname = str(name)
+            if sname and sname not in failed_names:
+                failed_names.append(sname)
+    if not rates and not saw_failed and not saw_passed:
+        if any(st == "skipped_inactive" for st in statuses):
+            return {"probe_status": "skipped_inactive", "probe_pass_rate": None, "probe_passed": None}
+        if any(st == "not_declared" for st in statuses):
+            return {"probe_status": "not_declared", "probe_pass_rate": None, "probe_passed": None}
+        return None
+    mean_r = round(sum(rates) / len(rates), 4) if rates else (0.0 if saw_failed else 1.0)
+    all_ok = (not saw_failed) and (mean_r >= 1.0 - 1e-9) and (not failed_names)
+    out: dict[str, Any] = {
+        "probe_pass_rate": mean_r,
+        "probe_passed": all_ok,
+        "probe_status": "passed" if all_ok else "failed",
+    }
+    if failed_names:
+        out["failed_probes"] = failed_names
+    if ac_totals:
+        out["active_control_total"] = max(ac_totals)
+    if ac_rates:
+        out["active_control_pass_rate"] = round(sum(ac_rates) / len(ac_rates), 4)
+    return out
+
+
+def _merge_task_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not records:
+        return None
+    rates: list[float] = []
+    statuses: list[str] = []
+    for rec in records:
+        st = str(rec.get("diagnostic_status") or "").strip().lower()
+        if st:
+            statuses.append(st)
+        if st in ("error", "missing"):
+            return {"diagnostic_status": st, "violation_rate": None}
+        if st == "not_declared":
+            continue
+        r = finite_float(rec.get("violation_rate"))
+        if r is not None:
+            rates.append(max(0.0, r))
+    if not rates:
+        if any(st == "not_declared" for st in statuses):
+            return {"diagnostic_status": "not_declared", "violation_rate": None}
+        return None
+    return {"violation_rate": round(max(rates), 6), "diagnostic_status": "ok"}
+
+
+def _extract_candidate_fallback_meta(
+    candidate: Mapping[str, Any],
+    task_ids: Sequence[str] = (),
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Extract per-task and aggregate fallback probe & diagnostic metadata from candidate/smoke dicts."""
+
+    task_probes: dict[str, dict[str, Any]] = {}
+    task_diags: dict[str, dict[str, Any]] = {}
+    agg_probe: dict[str, Any] | None = None
+    agg_diag: dict[str, Any] | None = None
+    wanted = set(task_ids) if task_ids else None
+
+    raw_tp = candidate.get("task_probes")
+    if isinstance(raw_tp, Mapping):
+        for tid, val in raw_tp.items():
+            if wanted is not None and str(tid) not in wanted:
+                continue
+            parsed = _extract_probe_dict(val)
+            if parsed is not None:
+                task_probes[str(tid)] = parsed
+    raw_td = candidate.get("task_diagnostics")
+    if isinstance(raw_td, Mapping):
+        for tid, val in raw_td.items():
+            if wanted is not None and str(tid) not in wanted:
+                continue
+            parsed = _extract_diag_dict(val)
+            if parsed is not None:
+                task_diags[str(tid)] = parsed
+
+    smoke = candidate.get("smoke")
+    if isinstance(smoke, Mapping):
+        smoke_tasks = smoke.get("tasks")
+        if isinstance(smoke_tasks, Mapping):
+            for tid, t_body in smoke_tasks.items():
+                if not isinstance(t_body, Mapping):
+                    continue
+                if wanted is not None and str(tid) not in wanted:
+                    continue
+                if str(tid) not in task_probes:
+                    parsed_p = _extract_entry_probe(t_body)
+                    if parsed_p is not None:
+                        task_probes[str(tid)] = parsed_p
+                if str(tid) not in task_diags:
+                    parsed_d = _extract_entry_diag(t_body)
+                    if parsed_d is not None:
+                        task_diags[str(tid)] = parsed_d
+        agg_probe = _extract_probe_dict(smoke.get("probes"))
+        agg_diag = _extract_diag_dict(smoke.get("diagnostics"))
+
+    if agg_probe is None:
+        agg_probe = _extract_entry_probe(candidate)
+    if agg_probe is None and candidate.get("smoke_probe_pass_rate") is not None:
+        agg_probe = _extract_probe_dict(candidate.get("smoke_probe_pass_rate"))
+    if agg_diag is None:
+        agg_diag = _extract_entry_diag(candidate)
+    return task_probes, agg_probe, task_diags, agg_diag
+
+
+def _evaluate_relay_constraints(
+    *,
+    task_probes: Mapping[str, Mapping[str, Any]],
+    agg_probe: Mapping[str, Any] | None,
+    task_diags: Mapping[str, Mapping[str, Any]],
+    agg_diag: Mapping[str, Any] | None,
+    required_probe_pass_rate: float | None,
+    max_diagnostic_violation_rate: float | None,
+    task_groups: Mapping[str, str] | None,
+    min_group_probe_rate: float | None,
+) -> dict[str, Any]:
+    """Evaluate relay candidate probe & diagnostic feasibility via ``evaluation.gates``."""
+
+    req_probe = _finite_unit_rate(required_probe_pass_rate)
+    max_diag = _finite_unit_rate(max_diagnostic_violation_rate)
+    req_group = _finite_unit_rate(min_group_probe_rate)
+    probe_active = req_probe is not None or req_group is not None
+
+    eff_probes: dict[str, Mapping[str, Any]] = {}
+    eff_groups: Mapping[str, str] | None = None
+    if task_probes:
+        eff_probes = dict(task_probes)
+        eff_groups = task_groups
+    elif agg_probe is not None:
+        eff_probes = {"__aggregate__": agg_probe}
+
+    eff_diags: dict[str, Mapping[str, Any]] | None = None
+    if task_diags:
+        eff_diags = dict(task_diags)
+    elif agg_diag is not None:
+        eff_diags = {"__aggregate__": agg_diag}
+
+    policy = GatePolicy(
+        require_probes=probe_active,
+        min_probe_pass_rate=req_probe if req_probe is not None else (req_group if req_group is not None else None),
+        min_group_probe_rate=req_group,
+        max_diagnostic_violation_rate=max_diag,
+    )
+    verdict = evaluate_candidate_gates(
+        eff_probes if eff_probes else None,
+        eff_diags,
+        policy,
+        task_groups=eff_groups,
+        required_probe_override=req_probe,
+    )
+
+    if probe_active and not eff_probes:
+        # Missing probe evidence while probe constraint is actively enforced fails closed.
+        probe_feasible = False
+        probe_deficit = round(req_probe if req_probe is not None else (req_group or 0.0), 4)
+    else:
+        probe_feasible = bool(verdict.probe_passed)
+        probe_deficit = float(verdict.probe_deficit)
+
+    diag_feasible = bool(verdict.diag_passed)
+    feasible = bool(probe_feasible and diag_feasible)
+    return {
+        "probe_pass_rate": verdict.probe_pass_rate,
+        "active_control_pass_rate": verdict.active_control_pass_rate,
+        "min_group_probe_pass_rate": verdict.min_group_probe_pass_rate,
+        "probe_feasible": probe_feasible,
+        "probe_deficit": round(max(0.0, probe_deficit), 4),
+        "diagnostic_violation_rate": verdict.max_diagnostic_violation_rate,
+        "diag_feasible": diag_feasible,
+        "feasible": feasible,
+    }
 
 
 def rank_stage_candidates(
@@ -475,15 +846,48 @@ def rank_stage_candidates(
     incumbent_prior_scores: Mapping[str, Sequence[float]] | None = None,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    required_probe_pass_rate: float | None = None,
+    max_diagnostic_violation_rate: float | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    min_group_probe_rate: float | None = None,
+    probe_target: float | None = None,
+    diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``."""
+    """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``.
+
+    When ``required_probe_pass_rate`` (alias ``probe_target``), ``max_diagnostic_violation_rate``
+    (alias ``diag_cap``), or ``min_group_probe_rate`` is provided, evaluates probe and diagnostic
+    feasibility via ``evaluation.gates.evaluate_candidate_gates`` and ranks constraint-first
+    (``feasible`` strictly ahead of infeasible).
+    """
 
     practical_delta = _coalesce_min_delta(min_delta)
     eff_cap = _coalesce_task_cap(task_cap)
+    eff_req_probe = _finite_unit_rate(
+        required_probe_pass_rate if required_probe_pass_rate is not None else probe_target
+    )
+    eff_diag_cap = _finite_unit_rate(
+        max_diagnostic_violation_rate if max_diagnostic_violation_rate is not None else diag_cap
+    )
+    eff_group_floor = _finite_unit_rate(min_group_probe_rate)
+    constraints_active = any(v is not None for v in (eff_req_probe, eff_diag_cap, eff_group_floor))
+
     task_ids = [task.id for task in tasks]
+    eff_task_groups: dict[str, str] = (
+        {str(k): str(v).strip() for k, v in task_groups.items() if str(v).strip()}
+        if task_groups is not None
+        else {
+            str(task.id): str(getattr(task, "dataset", "") or "").strip()
+            for task in tasks
+            if str(getattr(task, "dataset", "") or "").strip()
+        }
+    )
+
     inc_scores: dict[str, list[float]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
     cand_kept_start: dict[tuple[str, str], list[bool]] = {}
+    cand_ep_probes: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    cand_ep_diags: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for entry in entries:
         if (entry.get("status") not in SCORED_STATUSES
                 or not score_usable(entry.get("score_status"), entry.get("score_rejudged"))
@@ -499,6 +903,12 @@ def rank_stage_candidates(
             cname = str(entry["candidate"])
             cand_scores.setdefault((cname, task_id), []).append(score)
             cand_kept_start.setdefault((cname, task_id), []).append(_entry_kept_start(entry))
+            ep_p = _extract_entry_probe(entry)
+            if ep_p is not None:
+                cand_ep_probes.setdefault((cname, task_id), []).append(ep_p)
+            ep_d = _extract_entry_diag(entry)
+            if ep_d is not None:
+                cand_ep_diags.setdefault((cname, task_id), []).append(ep_d)
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
@@ -534,7 +944,22 @@ def rank_stage_candidates(
         cand_rep_counts: list[int] = []
         worst_task_id: str | None = None
         worst_task_delta: float | None = None
+        fb_task_probes, fb_agg_probe, fb_task_diags, fb_agg_diag = _extract_candidate_fallback_meta(
+            candidate, task_ids
+        )
+        resolved_task_probes: dict[str, dict[str, Any]] = {}
+        resolved_task_diags: dict[str, dict[str, Any]] = {}
         for task_id in task_ids:
+            ep_p_merged = _merge_task_probe_records(cand_ep_probes.get((name, task_id), ()))
+            if ep_p_merged is not None:
+                resolved_task_probes[task_id] = ep_p_merged
+            elif task_id in fb_task_probes:
+                resolved_task_probes[task_id] = dict(fb_task_probes[task_id])
+            ep_d_merged = _merge_task_diag_records(cand_ep_diags.get((name, task_id), ()))
+            if ep_d_merged is not None:
+                resolved_task_diags[task_id] = ep_d_merged
+            elif task_id in fb_task_diags:
+                resolved_task_diags[task_id] = dict(fb_task_diags[task_id])
             values = cand_scores.get((name, task_id))
             if not values:
                 continue
@@ -564,6 +989,10 @@ def rank_stage_candidates(
                     td_item["incumbent_sd"] = round(task_sd, 6)
                 if ks_flags and all(ks_flags):
                     td_item["kept_start"] = True
+                if task_id in resolved_task_probes and resolved_task_probes[task_id].get("probe_pass_rate") is not None:
+                    td_item["probe_pass_rate"] = resolved_task_probes[task_id]["probe_pass_rate"]
+                if task_id in resolved_task_diags and resolved_task_diags[task_id].get("violation_rate") is not None:
+                    td_item["diagnostic_violation_rate"] = resolved_task_diags[task_id]["violation_rate"]
                 task_deltas.append(td_item)
             else:
                 task_deltas.append({
@@ -602,6 +1031,16 @@ def rank_stage_candidates(
             candidate_replicates=worst_task_reps,
             worst_task_kept_start=worst_task_ks,
         )
+        c_meta = _evaluate_relay_constraints(
+            task_probes=resolved_task_probes,
+            agg_probe=fb_agg_probe,
+            task_diags=resolved_task_diags,
+            agg_diag=fb_agg_diag,
+            required_probe_pass_rate=eff_req_probe,
+            max_diagnostic_violation_rate=eff_diag_cap,
+            task_groups=eff_task_groups or None,
+            min_group_probe_rate=eff_group_floor,
+        )
         row_out: dict[str, Any] = {
             "name": name,
             "label": str(candidate.get("label") or name),
@@ -620,8 +1059,23 @@ def rank_stage_candidates(
             "min_delta": round(min_task_delta, 6) if min_task_delta is not None else None,
             "win_rate": round(win_rate, 4),
             "beats_incumbent": beats,
+            "probe_pass_rate": c_meta["probe_pass_rate"],
+            "probe_feasible": c_meta["probe_feasible"],
+            "probe_deficit": c_meta["probe_deficit"],
+            "diag_feasible": c_meta["diag_feasible"],
+            "feasible": c_meta["feasible"],
             "task_deltas": task_deltas,
         }
+        if c_meta["active_control_pass_rate"] is not None:
+            row_out["active_control_pass_rate"] = c_meta["active_control_pass_rate"]
+        if c_meta["min_group_probe_pass_rate"] is not None:
+            row_out["min_group_probe_pass_rate"] = c_meta["min_group_probe_pass_rate"]
+        if c_meta["diagnostic_violation_rate"] is not None:
+            row_out["diagnostic_violation_rate"] = c_meta["diagnostic_violation_rate"]
+        if resolved_task_probes:
+            row_out["task_probes"] = resolved_task_probes
+        if resolved_task_diags:
+            row_out["task_diagnostics"] = resolved_task_diags
         if min_delta_task_sd is not None:
             row_out["min_delta_task_sd"] = round(min_delta_task_sd, 6)
         if cand_rep_counts:
@@ -633,6 +1087,23 @@ def rank_stage_candidates(
         total = int(row["total_tasks"])
         has_min = paired >= _min_paired_tasks(total) if total > 0 else paired > 0
         full_cov = total > 0 and paired >= total
+        if constraints_active:
+            is_feas = bool(row.get("feasible", True))
+            feas_healthy = is_feas and _is_feasible_non_tail_vetoed(row, task_cap=eff_cap)
+            return (
+                paired > 0,
+                feas_healthy,
+                is_feas,
+                bool(row["beats_incumbent"]),
+                has_min,
+                full_cov,
+                -float(row.get("probe_deficit") or 0.0),
+                row["robust_delta"] if row["robust_delta"] is not None else -math.inf,
+                row["mean_delta"] if row["mean_delta"] is not None else -math.inf,
+                row["win_rate"],
+                row["min_delta"] if row["min_delta"] is not None else -math.inf,
+                row["mean_score"] if row["mean_score"] is not None else -math.inf,
+            )
         return (
             paired > 0,
             bool(row["beats_incumbent"]),
@@ -747,44 +1218,241 @@ def _relay_stepping_stone(
     return not (min_d is not None and min_d < -max_loss)
 
 
+def _fallback_item_feasible(
+    item: Mapping[str, Any],
+    *,
+    required_probe_pass_rate: float | None,
+    max_diagnostic_violation_rate: float | None,
+    task_groups: Mapping[str, str] | None,
+    min_group_probe_rate: float | None,
+) -> bool:
+    if item.get("feasible") is False or item.get("probe_feasible") is False or item.get("diag_feasible") is False:
+        return False
+    if (
+        required_probe_pass_rate is None
+        and max_diagnostic_violation_rate is None
+        and min_group_probe_rate is None
+    ):
+        return True
+    fb_tp, fb_ap, fb_td, fb_ad = _extract_candidate_fallback_meta(item)
+    if not fb_tp and fb_ap is None and not fb_td and fb_ad is None:
+        return bool(item.get("feasible", True))
+    meta = _evaluate_relay_constraints(
+        task_probes=fb_tp,
+        agg_probe=fb_ap,
+        task_diags=fb_td,
+        agg_diag=fb_ad,
+        required_probe_pass_rate=required_probe_pass_rate,
+        max_diagnostic_violation_rate=max_diagnostic_violation_rate,
+        task_groups=task_groups,
+        min_group_probe_rate=min_group_probe_rate,
+    )
+    return bool(meta["feasible"])
+
+
+def _row_constraint_summary(
+    row: Mapping[str, Any],
+    *,
+    required_probe_pass_rate: float | None,
+    max_diagnostic_violation_rate: float | None,
+    task_groups: Mapping[str, str] | None,
+    min_group_probe_rate: float | None,
+) -> dict[str, Any]:
+    explicit = any(
+        v is not None for v in (required_probe_pass_rate, max_diagnostic_violation_rate, min_group_probe_rate)
+    )
+    if explicit:
+        fb_tp, fb_ap, fb_td, fb_ad = _extract_candidate_fallback_meta(row)
+        return _evaluate_relay_constraints(
+            task_probes=fb_tp,
+            agg_probe=fb_ap,
+            task_diags=fb_td,
+            agg_diag=fb_ad,
+            required_probe_pass_rate=required_probe_pass_rate,
+            max_diagnostic_violation_rate=max_diagnostic_violation_rate,
+            task_groups=task_groups,
+            min_group_probe_rate=min_group_probe_rate,
+        )
+    p_feas = bool(row.get("probe_feasible", True))
+    d_feas = bool(row.get("diag_feasible", True))
+    feas = bool(row.get("feasible", p_feas and d_feas))
+    return {
+        "probe_pass_rate": _finite_unit_rate(row.get("probe_pass_rate")),
+        "active_control_pass_rate": _finite_unit_rate(row.get("active_control_pass_rate")),
+        "min_group_probe_pass_rate": _finite_unit_rate(row.get("min_group_probe_pass_rate")),
+        "probe_feasible": p_feas,
+        "probe_deficit": round(max(0.0, finite_float(row.get("probe_deficit")) or 0.0), 4),
+        "diagnostic_violation_rate": finite_float(row.get("diagnostic_violation_rate")),
+        "diag_feasible": d_feas,
+        "feasible": feas,
+    }
+
+
+def _attach_constraint_fields(
+    entry: dict[str, Any],
+    c_meta: Mapping[str, Any],
+    *,
+    include_flags: bool,
+) -> None:
+    if c_meta.get("probe_pass_rate") is not None:
+        entry["probe_pass_rate"] = c_meta["probe_pass_rate"]
+    if c_meta.get("active_control_pass_rate") is not None:
+        entry["active_control_pass_rate"] = c_meta["active_control_pass_rate"]
+    if c_meta.get("min_group_probe_pass_rate") is not None:
+        entry["min_group_probe_pass_rate"] = c_meta["min_group_probe_pass_rate"]
+    if c_meta.get("diagnostic_violation_rate") is not None:
+        entry["diagnostic_violation_rate"] = c_meta["diagnostic_violation_rate"]
+    if include_flags:
+        entry["probe_feasible"] = bool(c_meta.get("probe_feasible", True))
+        entry["probe_deficit"] = round(max(0.0, finite_float(c_meta.get("probe_deficit")) or 0.0), 4)
+        entry["diag_feasible"] = bool(c_meta.get("diag_feasible", True))
+        entry["feasible"] = bool(c_meta.get("feasible", True))
+
+
+def _is_feasible_non_tail_vetoed(
+    row: Mapping[str, Any],
+    *,
+    task_cap: float | None = DEFAULT_TASK_CAP,
+    incumbent_task_sd: Mapping[str, float] | float | None = None,
+) -> bool:
+    """True when a candidate has sufficient pairing and is neither tail-vetoed nor suite-collapsed.
+
+    Unlike strict ``beats_incumbent``, does NOT require ``mean_delta > 0``: a probe-compliant
+    candidate with a small non-collapsed dip (e.g. ``-0.0032``) remains eligible for beam-width
+    feasible-slot preservation so probe-infeasible candidates never wipe out all compliant lineages.
+    """
+
+    if not row.get("digest"):
+        return False
+    paired = int(row.get("paired") or 0)
+    total_tasks = int(row.get("total_tasks") or 0)
+    min_paired = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
+    if paired < min_paired:
+        return False
+    eff_cap = _coalesce_task_cap(task_cap)
+    mean_d = finite_float(row.get("mean_delta"))
+    if mean_d is None or mean_d < -eff_cap:
+        return False
+    min_d = finite_float(row.get("min_delta"))
+    if min_d is not None:
+        worst_loss = max(0.0, -min_d)
+        hl_d = finite_float(row.get("hl_delta"))
+        better = int(row.get("better") or 0)
+        worst_sd = _stepping_stone_worst_task_sd(row, incumbent_task_sd)
+        raw_reps = row.get("candidate_replicates")
+        cand_reps = int(raw_reps) if isinstance(raw_reps, int) and not isinstance(raw_reps, bool) else None
+        if _relay_tail_loss_rejected(
+            worst_loss=worst_loss,
+            hl_delta=hl_d,
+            task_cap=eff_cap,
+            worst_task_sd=worst_sd,
+            candidate_replicates=cand_reps,
+            better=better,
+            paired=paired,
+        ):
+            return False
+    return True
+
+
+def _is_positive_feasible_candidate(
+    row: Mapping[str, Any],
+    *,
+    practical_delta: float | None,
+    task_cap: float | None,
+    incumbent_task_sd: Mapping[str, float] | float | None,
+) -> bool:
+    if not row.get("digest"):
+        return False
+    if row.get("beats_incumbent"):
+        return True
+    if _relay_stepping_stone(
+        row,
+        practical_delta=practical_delta,
+        task_cap=task_cap,
+        incumbent_task_sd=incumbent_task_sd,
+    ):
+        return True
+    paired = int(row.get("paired") or 0)
+    total_tasks = int(row.get("total_tasks") or 0)
+    better = int(row.get("better") or 0)
+    mean_d = finite_float(row.get("mean_delta"))
+    hl_d = finite_float(row.get("hl_delta"))
+    min_paired = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
+    return bool(
+        paired >= min_paired
+        and better >= paired / 2.0
+        and mean_d is not None
+        and mean_d > 0.0
+        and (hl_d is None or hl_d > 0.0)
+    )
+
+
 def pick_stage_elites(
     ranked: Sequence[Mapping[str, Any]],
     *,
     k: int = 1,
+    beam_width: int | None = None,
     fallback_elites: Sequence[Mapping[str, Any]] = (),
     allow_stepping_stone: bool = False,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
     incumbent_task_sd: Mapping[str, float] | float | None = None,
+    required_probe_pass_rate: float | None = None,
+    max_diagnostic_violation_rate: float | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    min_group_probe_rate: float | None = None,
+    probe_target: float | None = None,
+    diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
     """Choose up to ``k`` distinct advancing stage elites (``beats_incumbent``) for the next relay stage.
 
     Strictly bounded to ``<= max(1, k)`` entries and deduplicated by ``behavior`` (fallback ``digest``).
-    When ``allow_stepping_stone=True`` and zero candidates strictly beat the incumbent, advances at most one
-    positive stepping stone (positive ``hl_delta``, ``better >= paired/2``, bounded tail loss relative to
-    ``task_cap``) so the next stage refines a working template instead of restarting from a naive seed while
-    keeping ``fallback_elites`` for any remaining beam slots.
+    When constraint thresholds are active (either explicitly passed or carried on ``ranked`` rows),
+    ranks constraint-first (feasible winners strictly ahead of infeasible winners) and, for ``k > 1``
+    (or ``beam_width > 1``), reserves at least one probe- & diagnostic-feasible non-tail-vetoed elite
+    slot when available (preferring positive candidates, and preserving non-collapsed feasible candidates
+    even with slightly negative delta so infeasible candidates never evict all compliant lineages).
     """
 
-    limit = max(1, int(k))
+    limit = max(1, int(beam_width if beam_width is not None else k))
+    eff_cap = _coalesce_task_cap(task_cap)
+    eff_req_probe = _finite_unit_rate(
+        required_probe_pass_rate if required_probe_pass_rate is not None else probe_target
+    )
+    eff_diag_cap = _finite_unit_rate(
+        max_diagnostic_violation_rate if max_diagnostic_violation_rate is not None else diag_cap
+    )
+    eff_group_floor = _finite_unit_rate(min_group_probe_rate)
+    explicit_constraints = any(v is not None for v in (eff_req_probe, eff_diag_cap, eff_group_floor))
+
+    row_metas = [
+        _row_constraint_summary(
+            row,
+            required_probe_pass_rate=eff_req_probe,
+            max_diagnostic_violation_rate=eff_diag_cap,
+            task_groups=task_groups,
+            min_group_probe_rate=eff_group_floor,
+        )
+        for row in ranked
+    ]
+    constraints_active = explicit_constraints or any(not meta["feasible"] for meta in row_metas)
+    has_constraint_fields = explicit_constraints or any(
+        "feasible" in row or "probe_pass_rate" in row for row in ranked
+    )
+
     chosen: list[dict[str, Any]] = []
     seen: set[str] = set()
-    ranked_by_key: dict[str, Mapping[str, Any]] = {}
-    for row in ranked:
+    ranked_by_key: dict[str, tuple[Mapping[str, Any], dict[str, Any]]] = {}
+    for row, meta in zip(ranked, row_metas, strict=True):
         dig = str(row.get("digest") or "")
         if dig:
-            ranked_by_key.setdefault(str(row.get("behavior") or dig), row)
-            ranked_by_key.setdefault(dig, row)
-    for row in ranked:
-        if not (row.get("beats_incumbent") and row.get("digest")):
-            continue
-        key = str(row.get("behavior") or row["digest"])
-        if key in seen:
-            continue
-        seen.add(key)
-        winner_entry: dict[str, Any] = {
+            ranked_by_key.setdefault(str(row.get("behavior") or dig), (row, meta))
+            ranked_by_key.setdefault(dig, (row, meta))
+
+    def _build_winner_entry(row: Mapping[str, Any], meta: Mapping[str, Any], *, role: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {
             "advanced": True,
-            "role": "stage_winner",
+            "role": role,
             "name": row["name"],
             "label": row.get("label") or row["name"],
             "digest": row["digest"],
@@ -794,14 +1462,123 @@ def pick_stage_elites(
             "paired": row.get("paired", 0),
             "total_tasks": row.get("total_tasks", 0),
         }
+        if role == "stepping_stone":
+            entry["stepping_stone"] = True
         if isinstance(row.get("horizon_deltas"), Mapping) and row["horizon_deltas"]:
-            winner_entry["horizon_deltas"] = dict(row["horizon_deltas"])
-        chosen.append(winner_entry)
+            entry["horizon_deltas"] = dict(row["horizon_deltas"])
+        _attach_constraint_fields(entry, meta, include_flags=has_constraint_fields)
+        return entry
+
+    feasible_winners: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    infeasible_winners: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    for row, meta in zip(ranked, row_metas, strict=True):
+        if not (row.get("beats_incumbent") and row.get("digest")):
+            continue
+        if constraints_active and not meta["feasible"]:
+            infeasible_winners.append((row, meta))
+        else:
+            feasible_winners.append((row, meta))
+
+    for row, meta in feasible_winners:
+        key = str(row.get("behavior") or row["digest"])
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(_build_winner_entry(row, meta, role="stage_winner"))
         if len(chosen) >= limit:
+            return chosen
+
+    # When beam_width > 1 and constraints are active with zero feasible strict winners,
+    # reserve at least 1 slot for a probe- & diagnostic-feasible non-tail-vetoed candidate
+    # (preferring positive candidates, and preserving non-collapsed feasible candidates even if delta <= 0).
+    has_feasible_chosen = bool(chosen)
+    reserve_fallback_slot = False
+    if constraints_active and limit > 1 and not has_feasible_chosen:
+        feasible_pool = [
+            (row, meta)
+            for row, meta in zip(ranked, row_metas, strict=True)
+            if meta["feasible"]
+            and row.get("digest")
+            and str(row.get("behavior") or row["digest"]) not in seen
+            and (
+                _is_positive_feasible_candidate(
+                    row,
+                    practical_delta=min_delta,
+                    task_cap=task_cap,
+                    incumbent_task_sd=incumbent_task_sd,
+                )
+                or _is_feasible_non_tail_vetoed(
+                    row,
+                    task_cap=eff_cap,
+                    incumbent_task_sd=incumbent_task_sd,
+                )
+            )
+        ]
+        if feasible_pool:
+            best_fp, best_fp_meta = max(
+                feasible_pool,
+                key=lambda pair: (
+                    _is_positive_feasible_candidate(
+                        pair[0],
+                        practical_delta=min_delta,
+                        task_cap=task_cap,
+                        incumbent_task_sd=incumbent_task_sd,
+                    ),
+                    _relay_stepping_stone(
+                        pair[0],
+                        practical_delta=min_delta,
+                        task_cap=task_cap,
+                        incumbent_task_sd=incumbent_task_sd,
+                    ),
+                    _finite_or_ninf(pair[0].get("hl_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("robust_delta")),
+                    float(pair[0].get("win_rate") or 0.0),
+                ),
+            )
+            key = str(best_fp.get("behavior") or best_fp["digest"])
+            seen.add(key)
+            chosen_fp = _build_winner_entry(best_fp, best_fp_meta, role="stepping_stone")
+            chosen_fp["feasible_preserved"] = True
+            chosen.append(chosen_fp)
+            has_feasible_chosen = True
+        else:
+            # Check if fallback_elites has a feasible non-collapsed elite to protect from eviction.
+            for fb in fallback_elites:
+                dig = str(fb.get("digest") or "")
+                if not dig or str(fb.get("behavior") or dig) in seen:
+                    continue
+                prior_role = str(fb.get("role") or "")
+                if prior_role == "incumbent":
+                    continue
+                fb_delta = finite_float(fb.get("mean_delta", fb.get("delta")))
+                if (
+                    (fb_delta is None or fb_delta >= -eff_cap)
+                    and _fallback_item_feasible(
+                        fb,
+                        required_probe_pass_rate=eff_req_probe,
+                        max_diagnostic_violation_rate=eff_diag_cap,
+                        task_groups=task_groups,
+                        min_group_probe_rate=eff_group_floor,
+                    )
+                ):
+                    reserve_fallback_slot = True
+                    break
+
+    infeas_cap = (limit - 1) if (reserve_fallback_slot and limit > 1) else limit
+    for row, meta in infeasible_winners:
+        if len(chosen) >= infeas_cap:
             break
+        key = str(row.get("behavior") or row["digest"])
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(_build_winner_entry(row, meta, role="stage_winner"))
+
     if not chosen and allow_stepping_stone:
         stepping = [
-            row for row in ranked
+            (row, meta)
+            for row, meta in zip(ranked, row_metas, strict=True)
             if _relay_stepping_stone(
                 row,
                 practical_delta=min_delta,
@@ -810,39 +1587,26 @@ def pick_stage_elites(
             )
         ]
         if stepping:
-            best_ss = max(
+            best_ss, best_ss_meta = max(
                 stepping,
-                key=lambda row: (
-                    _finite_or_ninf(row.get("hl_delta")),
-                    _finite_or_ninf(row.get("mean_delta")),
-                    _finite_or_ninf(row.get("robust_delta")),
-                    float(row.get("win_rate") or 0.0),
+                key=lambda pair: (
+                    bool(pair[1]["feasible"]) if constraints_active else True,
+                    -float(pair[1]["probe_deficit"]) if constraints_active else 0.0,
+                    _finite_or_ninf(pair[0].get("hl_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("robust_delta")),
+                    float(pair[0].get("win_rate") or 0.0),
                 ),
             )
             key = str(best_ss.get("behavior") or best_ss["digest"])
             seen.add(key)
-            ss_entry: dict[str, Any] = {
-                "advanced": True,
-                "stepping_stone": True,
-                "role": "stepping_stone",
-                "name": best_ss["name"],
-                "label": best_ss.get("label") or best_ss["name"],
-                "digest": best_ss["digest"],
-                "behavior": best_ss.get("behavior"),
-                "mean_delta": best_ss.get("mean_delta"),
-                "better": best_ss.get("better", 0),
-                "paired": best_ss.get("paired", 0),
-                "total_tasks": best_ss.get("total_tasks", 0),
-            }
-            if isinstance(best_ss.get("horizon_deltas"), Mapping) and best_ss["horizon_deltas"]:
-                ss_entry["horizon_deltas"] = dict(best_ss["horizon_deltas"])
-            chosen.append(ss_entry)
+            chosen.append(_build_winner_entry(best_ss, best_ss_meta, role="stepping_stone"))
     if len(chosen) >= limit:
         return chosen
     top = ranked[0] if (ranked and not chosen) else None
     ordered_fallbacks: Sequence[Mapping[str, Any]] = fallback_elites
-    if chosen and len(fallback_elites) > 1:
-        def _fallback_sort_key(indexed: tuple[int, Mapping[str, Any]]) -> tuple[int, float, int]:
+    if (chosen or reserve_fallback_slot) and len(fallback_elites) > 1:
+        def _fallback_sort_key(indexed: tuple[int, Mapping[str, Any]]) -> tuple[int, int, float, int]:
             idx, item = indexed
             dig = str(item.get("digest") or "")
             key = str(item.get("behavior") or dig)
@@ -852,7 +1616,9 @@ def pick_stage_elites(
                 or prior_role in ("elite", "stage_winner", "stepping_stone")
                 or (item.get("advanced") and item.get("name"))
             )
-            own_row = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+            own_pair = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+            own_row = own_pair[0] if own_pair is not None else None
+            own_meta = own_pair[1] if own_pair is not None else None
             own_delta = (
                 0.0
                 if (prior_role == "incumbent" and item.get("mean_delta") is None and item.get("delta") is None)
@@ -860,11 +1626,30 @@ def pick_stage_elites(
             )
             eff_delta = finite_float(own_row.get("mean_delta")) if own_row is not None else finite_float(own_delta)
             is_inc = prior_role == "incumbent" or (not is_prior_non_inc and not prior_role)
+            if constraints_active:
+                is_feas = (
+                    bool(own_meta["feasible"])
+                    if own_meta is not None
+                    else (
+                        True
+                        if is_inc
+                        else _fallback_item_feasible(
+                            item,
+                            required_probe_pass_rate=eff_req_probe,
+                            max_diagnostic_violation_rate=eff_diag_cap,
+                            task_groups=task_groups,
+                            min_group_probe_rate=eff_group_floor,
+                        )
+                    )
+                )
+            else:
+                is_feas = True
+            feas_rank = 1 if is_feas else 0
             if not is_inc and eff_delta is not None and eff_delta > 0.0:
-                return (2, eff_delta, -idx)
+                return (feas_rank, 2, eff_delta, -idx)
             if is_inc:
-                return (1, eff_delta if eff_delta is not None else 0.0, -idx)
-            return (0, eff_delta if eff_delta is not None else -math.inf, -idx)
+                return (feas_rank, 1, eff_delta if eff_delta is not None else 0.0, -idx)
+            return (feas_rank, 0, eff_delta if eff_delta is not None else -math.inf, -idx)
 
         ordered_fallbacks = [
             item for _, item in sorted(enumerate(fallback_elites), key=_fallback_sort_key, reverse=True)
@@ -883,7 +1668,8 @@ def pick_stage_elites(
             or prior_role in ("elite", "stage_winner", "stepping_stone")
             or (item.get("advanced") and item.get("name"))
         )
-        own_row = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+        own_pair = (ranked_by_key.get(key) or ranked_by_key.get(dig)) if is_prior_non_inc else None
+        own_row = own_pair[0] if own_pair is not None else None
         use_top = top is not None and not chosen and not is_prior_non_inc
         own_delta = (
             0.0
@@ -920,6 +1706,10 @@ def pick_stage_elites(
             entry["score"] = round(float(item["score"]), 6)
         if finite_float(item.get("parent_gain")) is not None:
             entry["parent_gain"] = round(float(item["parent_gain"]), 6)
+        if own_pair is not None:
+            _attach_constraint_fields(entry, own_pair[1], include_flags=has_constraint_fields)
+        elif has_constraint_fields and "probe_pass_rate" in item:
+            entry["probe_pass_rate"] = item["probe_pass_rate"]
         src_h = (
             own_row.get("horizon_deltas")
             if isinstance(own_row, Mapping)
@@ -945,6 +1735,12 @@ def pick_stage_leader(
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
     incumbent_task_sd: Mapping[str, float] | float | None = None,
+    required_probe_pass_rate: float | None = None,
+    max_diagnostic_violation_rate: float | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    min_group_probe_rate: float | None = None,
+    probe_target: float | None = None,
+    diag_cap: float | None = None,
 ) -> dict[str, Any]:
     """Choose the next relay stage's starting harness: advance on ``beats_incumbent`` (or stepping stone if allowed)."""
 
@@ -956,6 +1752,12 @@ def pick_stage_leader(
         min_delta=min_delta,
         task_cap=task_cap,
         incumbent_task_sd=incumbent_task_sd,
+        required_probe_pass_rate=required_probe_pass_rate,
+        max_diagnostic_violation_rate=max_diagnostic_violation_rate,
+        task_groups=task_groups,
+        min_group_probe_rate=min_group_probe_rate,
+        probe_target=probe_target,
+        diag_cap=diag_cap,
     )
     return elites[0]
 
@@ -993,6 +1795,12 @@ def select_finalists(
     limit: int,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    required_probe_pass_rate: float | None = None,
+    max_diagnostic_violation_rate: float | None = None,
+    task_groups: Mapping[str, str] | None = None,
+    min_group_probe_rate: float | None = None,
+    probe_target: float | None = None,
+    diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
@@ -1002,6 +1810,11 @@ def select_finalists(
     bias without penalizing final-stage runners-up that beat the carried leader head-to-head, cross-stage carried
     leaders serve as calibration anchors aligning every stage's outlier-robust headroom-normalized gain onto the
     final stage's common difficulty scale.
+
+    When ``required_probe_pass_rate`` (alias ``probe_target``), ``max_diagnostic_violation_rate``
+    (alias ``diag_cap``), or ``min_group_probe_rate`` is active (or carried from constraint-aware stage
+    rankings), ranks constraint-first so probe- & diagnostic-feasible candidates strictly outrank infeasible
+    ones and infeasible candidates never evict feasible positive finalists.
 
     A candidate whose merged screening gain is zero or less never goes on: a finalist costs every training task
     ``repeats`` episodes, and one no better than the incumbent on its own screening tasks is not expected to pass
@@ -1014,6 +1827,14 @@ def select_finalists(
         return []
     eff_min = _coalesce_min_delta(min_delta)
     eff_cap = _coalesce_task_cap(task_cap)
+    eff_req_probe = _finite_unit_rate(
+        required_probe_pass_rate if required_probe_pass_rate is not None else probe_target
+    )
+    eff_diag_cap = _finite_unit_rate(
+        max_diagnostic_violation_rate if max_diagnostic_violation_rate is not None else diag_cap
+    )
+    eff_group_floor = _finite_unit_rate(min_group_probe_rate)
+    explicit_constraints = any(v is not None for v in (eff_req_probe, eff_diag_cap, eff_group_floor))
     neg_offset_cap = -SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT * eff_cap
     merged: dict[str, dict[str, Any]] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
@@ -1039,6 +1860,7 @@ def select_finalists(
     stage_carried_keys: set[tuple[int, str]] = set()
     parent_by_digest: dict[str, str] = {}
     timeout_digests: set[str] = set()
+    saw_ranking_infeasible = False
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
         rec_tasks = [str(t) for t in (stage_rec.get("tasks") or ()) if t]
@@ -1051,6 +1873,8 @@ def select_finalists(
             if dig and base_dig and base_dig != dig:
                 parent_by_digest.setdefault(dig, base_dig)
         stage_ep_kept_start: dict[tuple[str, str], list[bool]] = {}
+        stage_ep_probes: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        stage_ep_diags: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for ep in stage_rec.get("episodes") or ():
             if not isinstance(ep, Mapping) or ep.get("role") != "candidate":
                 continue
@@ -1065,11 +1889,19 @@ def select_finalists(
             if ep_tid and ep_cand is not None:
                 ep_key = str(ep_cand.get("behavior") or ep_cand["digest"])
                 stage_ep_kept_start.setdefault((ep_key, ep_tid), []).append(_entry_kept_start(ep))
+                ep_p = _extract_entry_probe(ep)
+                if ep_p is not None:
+                    stage_ep_probes.setdefault((ep_key, ep_tid), []).append(ep_p)
+                ep_d = _extract_entry_diag(ep)
+                if ep_d is not None:
+                    stage_ep_diags.setdefault((ep_key, ep_tid), []).append(ep_d)
         for row in stage_rec.get("ranking") or []:
             cand = by_name.get(str(row.get("name") or ""))
             if not cand or not cand.get("digest"):
                 continue
             key = str(cand.get("behavior") or cand["digest"])
+            if row.get("feasible") is False:
+                saw_ranking_infeasible = True
             if cand.get("carried_leader"):
                 stage_carried_keys.add((stage_num, key))
             bucket = merged.get(key)
@@ -1084,6 +1916,11 @@ def select_finalists(
                     "task_inc_sd": {},  # task_id -> list[float]
                     "task_reps": {},  # task_id -> list[int]
                     "task_kept_start": {},  # task_id -> list[bool]
+                    "task_probes": {},  # task_id -> list[dict]
+                    "task_diags": {},  # task_id -> list[dict]
+                    "agg_probes": [],  # list[dict]
+                    "agg_diags": [],  # list[dict]
+                    "row_constraints": [],  # list[dict]
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
                     "fallback_row": row,
@@ -1097,6 +1934,53 @@ def select_finalists(
                     bucket["name"] = str(cand["name"])
             if stage_num not in bucket["stages_seen"]:
                 bucket["stages_seen"].append(stage_num)
+            if "feasible" in row or "probe_feasible" in row or "diag_feasible" in row:
+                bucket["row_constraints"].append({
+                    "probe_feasible": bool(row.get("probe_feasible", True)),
+                    "diag_feasible": bool(row.get("diag_feasible", True)),
+                    "feasible": bool(row.get("feasible", True)),
+                    "probe_deficit": finite_float(row.get("probe_deficit")) or 0.0,
+                    "probe_pass_rate": _finite_unit_rate(row.get("probe_pass_rate")),
+                })
+            # Merge probe & diagnostic metadata from episodes, ranking row, and candidate/smoke metadata.
+            row_tp, row_ap, row_td, row_ad = _extract_candidate_fallback_meta(row)
+            cand_tp, cand_ap, cand_td, cand_ad = _extract_candidate_fallback_meta(cand)
+            stage_tids = set(rec_tasks) | set(row_tp) | set(row_td) | {
+                tid for (ek, tid) in stage_ep_probes if ek == key
+            } | {
+                tid for (ek, tid) in stage_ep_diags if ek == key
+            } | {
+                str(td.get("task") or "") for td in (row.get("task_deltas") or ()) if td.get("task")
+            }
+            for tid in stage_tids:
+                ep_ps = stage_ep_probes.get((key, tid))
+                if ep_ps:
+                    bucket["task_probes"].setdefault(tid, []).extend(ep_ps)
+                elif tid in row_tp:
+                    bucket["task_probes"].setdefault(tid, []).append(row_tp[tid])
+                elif tid in cand_tp:
+                    bucket["task_probes"].setdefault(tid, []).append(cand_tp[tid])
+                ep_ds = stage_ep_diags.get((key, tid))
+                if ep_ds:
+                    bucket["task_diags"].setdefault(tid, []).extend(ep_ds)
+                elif tid in row_td:
+                    bucket["task_diags"].setdefault(tid, []).append(row_td[tid])
+                elif tid in cand_td:
+                    bucket["task_diags"].setdefault(tid, []).append(cand_td[tid])
+            for tid, p_val in cand_tp.items():
+                if tid not in bucket["task_probes"]:
+                    bucket["task_probes"].setdefault(tid, []).append(p_val)
+            for tid, d_val in cand_td.items():
+                if tid not in bucket["task_diags"]:
+                    bucket["task_diags"].setdefault(tid, []).append(d_val)
+            if row_ap is not None:
+                bucket["agg_probes"].append(row_ap)
+            if cand_ap is not None:
+                bucket["agg_probes"].append(cand_ap)
+            if row_ad is not None:
+                bucket["agg_diags"].append(row_ad)
+            if cand_ad is not None:
+                bucket["agg_diags"].append(cand_ad)
             st_td = stage_task_deltas.setdefault((key, stage_num), {})
             st_norm = stage_task_norm_deltas.setdefault((key, stage_num), {})
             st_sd = stage_task_inc_sd.setdefault((key, stage_num), {})
@@ -1114,6 +1998,14 @@ def select_finalists(
                 if not tid:
                     continue
                 stage_inferred_tasks.setdefault(stage_num, set()).add(tid)
+                if td.get("probe_pass_rate") is not None and tid not in bucket["task_probes"]:
+                    td_p = _extract_probe_dict(td.get("probe_pass_rate"))
+                    if td_p is not None:
+                        bucket["task_probes"].setdefault(tid, []).append(td_p)
+                if td.get("diagnostic_violation_rate") is not None and tid not in bucket["task_diags"]:
+                    td_d = _extract_diag_dict(td.get("diagnostic_violation_rate"))
+                    if td_d is not None:
+                        bucket["task_diags"].setdefault(tid, []).append(td_d)
                 if is_finite(td.get("delta")):
                     row_has_tasks = True
                     d_val = float(td["delta"])
@@ -1511,6 +2403,7 @@ def select_finalists(
                 if f_paired > 0 and (not f_beats or f_mean is None or f_mean <= 0.0):
                     parents_with_failed_final_child.add(parent_dig)
 
+    constraints_active = explicit_constraints or saw_ranking_infeasible
     scored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for key, bucket in merged.items():
         fb = bucket["fallback_row"]
@@ -1566,6 +2459,8 @@ def select_finalists(
             win_rate = float(fb.get("win_rate") or 0.0)
             fb_min = finite_float(fb.get("min_delta"))
             fb_hl = finite_float(fb.get("hl_delta"))
+            hl_merged = fb_hl
+            min_merged = fb_min
             fb_sd, fb_reps, fb_b, fb_p = _fallback_sd_and_reps(fb)
             fb_tail_bad = fb_min is not None and _relay_tail_loss_rejected(
                 worst_loss=max(0.0, -fb_min),
@@ -1579,6 +2474,48 @@ def select_finalists(
             beats = bool(fb.get("beats_incumbent")) and not fb_tail_bad
             raw_robust_merged = robust_norm_delta
             total_tasks = int(fb.get("total_tasks") or 0)
+        merged_tp = {
+            tid: merged_p
+            for tid, recs in bucket["task_probes"].items()
+            if (merged_p := _merge_task_probe_records(recs)) is not None
+        }
+        merged_ap = _merge_task_probe_records(bucket["agg_probes"])
+        merged_td = {
+            tid: merged_d
+            for tid, recs in bucket["task_diags"].items()
+            if (merged_d := _merge_task_diag_records(recs)) is not None
+        }
+        merged_ad = _merge_task_diag_records(bucket["agg_diags"])
+        if explicit_constraints:
+            c_meta = _evaluate_relay_constraints(
+                task_probes=merged_tp,
+                agg_probe=merged_ap,
+                task_diags=merged_td,
+                agg_diag=merged_ad,
+                required_probe_pass_rate=eff_req_probe,
+                max_diagnostic_violation_rate=eff_diag_cap,
+                task_groups=task_groups,
+                min_group_probe_rate=eff_group_floor,
+            )
+        else:
+            c_meta = _evaluate_relay_constraints(
+                task_probes=merged_tp,
+                agg_probe=merged_ap,
+                task_diags=merged_td,
+                agg_diag=merged_ad,
+                required_probe_pass_rate=None,
+                max_diagnostic_violation_rate=None,
+                task_groups=task_groups,
+                min_group_probe_rate=None,
+            )
+            if bucket["row_constraints"]:
+                rc_list = bucket["row_constraints"]
+                c_meta["probe_feasible"] = all(rc["probe_feasible"] for rc in rc_list)
+                c_meta["diag_feasible"] = all(rc["diag_feasible"] for rc in rc_list)
+                c_meta["feasible"] = all(rc["feasible"] for rc in rc_list)
+                c_meta["probe_deficit"] = round(max(rc["probe_deficit"] for rc in rc_list), 4)
+        is_feasible = bool(c_meta["feasible"])
+        probe_deficit = float(c_meta["probe_deficit"])
         if bucket["raw_scores"]:
             raw_means = [sum(vals) / len(vals) for vals in bucket["raw_scores"].values()]
             mean_score: float | None = sum(raw_means) / len(raw_means)
@@ -1609,54 +2546,111 @@ def select_finalists(
             and (calibrated_robust is None or float(calibrated_robust) > 0.0)
         )
         full_coverage = total_tasks <= 0 or paired >= total_tasks
-        score_key = (
-            beats,
-            paired > 0,
-            full_coverage,
-            is_h2h_champ,
-            verified_tier,
-            positive_robust,
-            calibrated_robust if calibrated_robust is not None else -math.inf,
-            calibrated_delta if calibrated_delta is not None else -math.inf,
-            robust_norm_delta if robust_norm_delta is not None else -math.inf,
-            norm_mean_delta if norm_mean_delta is not None else -math.inf,
-            mean_delta if mean_delta is not None else -math.inf,
-            len(bucket["stages_seen"]),
-            bucket["stage"],
-            win_rate,
-            mean_score if mean_score is not None else -math.inf,
-        )
+        if constraints_active:
+            score_key: tuple[Any, ...] = (
+                beats,
+                paired > 0,
+                is_feasible,
+                full_coverage,
+                is_h2h_champ,
+                verified_tier,
+                positive_robust,
+                -probe_deficit,
+                calibrated_robust if calibrated_robust is not None else -math.inf,
+                calibrated_delta if calibrated_delta is not None else -math.inf,
+                robust_norm_delta if robust_norm_delta is not None else -math.inf,
+                norm_mean_delta if norm_mean_delta is not None else -math.inf,
+                mean_delta if mean_delta is not None else -math.inf,
+                len(bucket["stages_seen"]),
+                bucket["stage"],
+                win_rate,
+                mean_score if mean_score is not None else -math.inf,
+            )
+        else:
+            score_key = (
+                beats,
+                paired > 0,
+                full_coverage,
+                is_h2h_champ,
+                verified_tier,
+                positive_robust,
+                calibrated_robust if calibrated_robust is not None else -math.inf,
+                calibrated_delta if calibrated_delta is not None else -math.inf,
+                robust_norm_delta if robust_norm_delta is not None else -math.inf,
+                norm_mean_delta if norm_mean_delta is not None else -math.inf,
+                mean_delta if mean_delta is not None else -math.inf,
+                len(bucket["stages_seen"]),
+                bucket["stage"],
+                win_rate,
+                mean_score if mean_score is not None else -math.inf,
+            )
+        relay_origin_dict: dict[str, Any] = {
+            "stage": bucket["stage"],
+            "stages_tested": list(bucket["stages_seen"]),
+            "name": bucket["name"],
+            "label": bucket["label"],
+            "mean_delta": mean_delta,
+            "hl_delta": round(float(hl_merged), 6) if hl_merged is not None else None,
+            "min_delta": round(float(min_merged), 6) if min_merged is not None else None,
+            "norm_mean_delta": norm_mean_delta,
+            "robust_norm_delta": robust_norm_delta,
+            "raw_robust_delta": round(float(raw_robust_merged), 6) if raw_robust_merged is not None else None,
+            "calibrated_delta": calibrated_delta,
+            "calibrated_robust": calibrated_robust,
+            "h2h_champion": is_h2h_champ,
+            "better": better,
+            "paired": paired,
+            "total_tasks": total_tasks,
+            "beats_incumbent": beats,
+            "probe_pass_rate": c_meta["probe_pass_rate"],
+            "probe_feasible": c_meta["probe_feasible"],
+            "probe_deficit": c_meta["probe_deficit"],
+            "diag_feasible": c_meta["diag_feasible"],
+            "feasible": c_meta["feasible"],
+        }
+        if c_meta["active_control_pass_rate"] is not None:
+            relay_origin_dict["active_control_pass_rate"] = c_meta["active_control_pass_rate"]
+        if c_meta["min_group_probe_pass_rate"] is not None:
+            relay_origin_dict["min_group_probe_pass_rate"] = c_meta["min_group_probe_pass_rate"]
+        if c_meta["diagnostic_violation_rate"] is not None:
+            relay_origin_dict["diagnostic_violation_rate"] = c_meta["diagnostic_violation_rate"]
         item = {
             **bucket["cand"],
-            "relay_origin": {
-                "stage": bucket["stage"],
-                "stages_tested": list(bucket["stages_seen"]),
-                "name": bucket["name"],
-                "label": bucket["label"],
-                "mean_delta": mean_delta,
-                "norm_mean_delta": norm_mean_delta,
-                "robust_norm_delta": robust_norm_delta,
-                "raw_robust_delta": round(float(raw_robust_merged), 6) if raw_robust_merged is not None else None,
-                "calibrated_delta": calibrated_delta,
-                "calibrated_robust": calibrated_robust,
-                "h2h_champion": is_h2h_champ,
-                "better": better,
-                "paired": paired,
-                "total_tasks": total_tasks,
-                "beats_incumbent": beats,
-            },
+            "probe_pass_rate": c_meta["probe_pass_rate"],
+            "probe_feasible": c_meta["probe_feasible"],
+            "probe_deficit": c_meta["probe_deficit"],
+            "diag_feasible": c_meta["diag_feasible"],
+            "feasible": c_meta["feasible"],
+            "relay_origin": relay_origin_dict,
         }
         scored.append((score_key, item))
 
     has_final_stage_winner = any(b for b, _ in final_stage_deltas.values())
     ordered = sorted(scored, key=lambda pair: pair[0], reverse=True)
     viable: list[dict[str, Any]] = []
+    feasible_stepping_candidates: list[dict[str, Any]] = []
     for _, item in ordered:
         ro = item["relay_origin"]
         if ro["paired"] <= 0:
             viable.append(item)
             continue
         if not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
+            if constraints_active and limit > 1 and bool(ro.get("feasible")):
+                cand_row_view = {
+                    "digest": item.get("digest"),
+                    "paired": ro.get("paired"),
+                    "total_tasks": ro.get("total_tasks"),
+                    "better": ro.get("better"),
+                    "mean_delta": ro.get("mean_delta"),
+                    "hl_delta": ro.get("hl_delta"),
+                    "min_delta": ro.get("min_delta"),
+                }
+                if (
+                    ro["mean_delta"] is not None
+                    and float(ro["mean_delta"]) > 0.0
+                    and _relay_stepping_stone(cand_row_view, practical_delta=eff_min, task_cap=eff_cap)
+                ) or _is_feasible_non_tail_vetoed(cand_row_view, task_cap=eff_cap):
+                    feasible_stepping_candidates.append(item)
             continue
         # Reject an unverified earlier-stage candidate when cross-stage anchor calibration turns <= 0:
         # escaping Stage-2 cross-checking must never let an unverified Stage-1 runner-up with non-positive
@@ -1704,6 +2698,17 @@ def select_finalists(
         ):
             continue
         viable.append(item)
+
+    if constraints_active and limit > 1 and feasible_stepping_candidates:
+        has_viable_feasible = any(
+            bool((v.get("relay_origin") or {}).get("feasible"))
+            and int((v.get("relay_origin") or {}).get("paired") or 0) > 0
+            for v in viable
+        )
+        if not has_viable_feasible:
+            best_fs = feasible_stepping_candidates[0]
+            viable = [best_fs, *viable]
+
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]
 
@@ -1755,12 +2760,14 @@ def select_finalists(
     chosen_has_fast = False
     chosen_has_positive_robust = False
     chosen_has_final_stage_winner = False
+    chosen_has_feasible = False
     for item in viable:
         if len(chosen) >= limit:
             break
         dig = str(item.get("digest") or "")
         slow = _is_slow_runtime(item)
         ro = item["relay_origin"]
+        is_feasible = bool(ro.get("feasible", True))
         rob = ro.get("robust_norm_delta")
         raw_rob = ro.get("raw_robust_delta")
         cal = ro.get("calibrated_delta")
@@ -1782,6 +2789,10 @@ def select_finalists(
             and (cal_rob is None or float(cal_rob) > 0.0)
         )
         if chosen:
+            # When constraints are active and a probe- & diagnostic-feasible finalist is already chosen,
+            # never waste final-gate budget or Bonferroni power on an infeasible runner-up.
+            if constraints_active and chosen_has_feasible and not is_feasible:
+                continue
             # Skip a lower-ranked ancestor already superseded by a better descendant in chosen
             if dig and dig in chosen_ancestors:
                 continue
@@ -1820,6 +2831,8 @@ def select_finalists(
             chosen_has_positive_robust = True
         if is_final_stage_winner:
             chosen_has_final_stage_winner = True
+        if is_feasible:
+            chosen_has_feasible = True
     return chosen
 
 

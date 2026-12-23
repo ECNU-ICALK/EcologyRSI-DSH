@@ -97,7 +97,8 @@ from ..episodes.tools import ToolError, snapshot
 from ..episodes.trajectory import ProgramMismatch, extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.harness import Bench, Evaluation
-from ..evaluation.suite import TaskPair, compare_suite
+from ..evaluation.probes import evaluate_diagnostics as _evaluate_raw_diagnostics
+from ..evaluation.suite import TaskPair, compare_suite, summarize_diagnostics
 from ..harness import HarnessError
 from ..harness import resolve as resolve_harness
 from ..kernel.canonical import digest
@@ -502,10 +503,405 @@ def _holdout_record(ledger: Ledger, episode: str | None, harness: str, task: str
     return None
 
 
-def _compare(evaluations: dict[str, dict[str, tuple[Evaluation, ...]]], gates: Any, seed: Any,
-             labels: tuple[str, str] = ("final", "seed")) -> dict[str, Any] | None:
+def _acquired_catalog_model_ids(config: EvolveConfig) -> tuple[str, ...]:
+    """Return supported pretrained catalog model IDs backed by verified locally acquired weights.
+
+    Respects ``config.enabled_models`` when explicitly pinned, and returns ``()`` whenever Mode B
+    acquisition is disabled or no locally acquired weights exist in ``AcquiredResourceRegistry``.
+    """
+
+    if not getattr(config, "model_tools_enabled", False) or not getattr(config, "model_acquire_enabled", False):
+        return ()
+    from ..episodes.models import acquire as _acq
+    from ..episodes.models import catalog as _cat
+
+    repos: set[str] = set()
+    repo_ids_fn = getattr(_acq, "acquired_repo_ids", None)
+    if callable(repo_ids_fn):
+        with contextlib.suppress(Exception):
+            repos.update(str(r) for r in repo_ids_fn() if r)
+    else:
+        try:
+            reg = _acq.AcquiredResourceRegistry()
+            for entry in reg.list_models():
+                repo = str(entry.get("repo_id") or "").strip()
+                if not repo:
+                    continue
+                rel = str(entry.get("rel_path") or "").strip()
+                loc = str(entry.get("local_path") or "").strip()
+                resolved_dir: Path | None = None
+                if rel and (reg.root / rel).is_dir():
+                    resolved_dir = reg.root / rel
+                elif loc and Path(loc).is_dir():
+                    resolved_dir = Path(loc)
+                if resolved_dir is not None or _cat._has_acquired_model_weights(reg.root, repo):
+                    repos.add(repo)
+        except Exception:
+            return ()
+    if not repos:
+        return ()
+
+    catalog_ids_fn = getattr(_cat, "catalog_ids_for_repo", None)
+    found: list[str] = []
+    seen: set[str] = set()
+    if callable(catalog_ids_fn):
+        for repo in sorted(repos):
+            with contextlib.suppress(Exception):
+                for mid in catalog_ids_fn(repo):
+                    if mid not in seen:
+                        seen.add(mid)
+                        found.append(str(mid))
+    else:
+        for mid, spec in _cat.MODEL_CATALOG.items():
+            if spec.supported and spec.category == "pretrained" and spec.repo_id in repos and mid not in seen:
+                seen.add(mid)
+                found.append(mid)
+
+    enabled = tuple(getattr(config, "enabled_models", ()) or ())
+    if enabled:
+        enabled_set = set(enabled)
+        found = [mid for mid in found if mid in enabled_set]
+    return tuple(found)
+
+
+def _build_verify_model_context(
+    config: EvolveConfig,
+    *,
+    run_id: str,
+    allowed_train_tasks: Sequence[str],
+    forbidden_tasks: Sequence[str],
+) -> ModelToolsContext | None:
+    """Build a ``ModelToolsContext`` for holdout/sealed replay that permits verified agent-acquired models.
+
+    When ``model_pretrained_enabled=False`` and ``model_acquire_enabled=True``, verified locally acquired
+    catalog models are allowed without unlocking any unacquired pretrained models.
+    """
+
+    if not getattr(config, "model_tools_enabled", False):
+        return None
+    ctx = ModelToolsContext.from_config(
+        config,
+        run_id=run_id,
+        allowed_train_tasks=tuple(allowed_train_tasks),
+        forbidden_tasks=tuple(forbidden_tasks),
+    )
+    if ctx is None:
+        return None
+    if getattr(config, "model_acquire_enabled", False) and not getattr(config, "model_pretrained_enabled", False):
+        acquired_mids = _acquired_catalog_model_ids(config)
+        is_allowed_fn = getattr(ctx, "is_model_allowed", None)
+        ctx_cfg = getattr(ctx, "config", None)
+        if acquired_mids and callable(is_allowed_fn) and is_dataclass(ctx_cfg):
+            blocked = [mid for mid in acquired_mids if not is_allowed_fn(mid)]
+            if blocked:
+                existing_allowed = tuple(getattr(ctx, "allowed_models", ()) or ())
+                merged_allowed = tuple(dict.fromkeys([*existing_allowed, *acquired_mids]))
+                replay_cfg = replace(ctx_cfg, model_pretrained_enabled=True)
+                ctx = ModelToolsContext.from_config(
+                    replay_cfg,
+                    run_id=run_id,
+                    allowed_models=merged_allowed,
+                    allowed_train_tasks=tuple(allowed_train_tasks),
+                    forbidden_tasks=tuple(forbidden_tasks),
+                )
+    return ctx
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if np.isfinite(val) else None
+
+
+def _evaluate_bench_diagnostics(bench: Any, evaluation: Any, task_id: str) -> dict[str, Any] | None:
+    """Compute compact diagnostic summary for a single ``Evaluation``, preserving pre-clip clip counts."""
+
+    if not isinstance(evaluation, Evaluation):
+        return None
+    task = getattr(bench, "task", None) if bench is not None else None
+    specs = getattr(task, "diagnostics", None) if task is not None else None
+    if not specs:
+        return None
+    try:
+        eval_fn = getattr(bench, "evaluate_diagnostics", None)
+        report = eval_fn(evaluation) if callable(eval_fn) else _evaluate_raw_diagnostics(evaluation, specs)
+        summary = summarize_diagnostics(report, task_id=task_id)
+    except Exception as exc:
+        return {
+            "task_id": task_id,
+            "diagnostic_status": "error",
+            "violation_rate": None,
+            "diagnostic_violation_rate": None,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    if not isinstance(summary, dict):
+        return {
+            "task_id": task_id,
+            "diagnostic_status": "not_declared",
+            "violation_rate": None,
+            "diagnostic_violation_rate": None,
+        }
+    rate = _finite_float(summary.get("diagnostic_violation_rate"))
+    if rate is None:
+        rate = _finite_float(summary.get("violation_rate"))
+    if evaluation.raw_predicted is None and evaluation.clipped is not None:
+        clipped_total = int(np.sum(np.asarray(evaluation.clipped, dtype=np.int64)))
+        if clipped_total > 0:
+            finite_total = int(np.sum(np.isfinite(evaluation.predicted)))
+            if finite_total > 0:
+                clip_rate = float(clipped_total) / float(finite_total)
+                rate = max(rate, clip_rate) if rate is not None else clip_rate
+    out = dict(summary)
+    out["diagnostic_status"] = "ok" if rate is not None else str(summary.get("diagnostic_status") or "error")
+    out["violation_rate"] = rate
+    out["diagnostic_violation_rate"] = rate
+    return out
+
+
+def _aggregate_diag_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not summaries:
+        return None
+    rates: list[float] = []
+    saw_not_declared = False
+    for item in summaries:
+        status = str(item.get("diagnostic_status") or "").strip().lower()
+        if status == "not_declared":
+            saw_not_declared = True
+            continue
+        if status in ("error", "missing", "unavailable"):
+            return {"diagnostic_status": status, "diagnostic_violation_rate": None}
+        rate = _finite_float(item.get("diagnostic_violation_rate"))
+        if rate is None:
+            rate = _finite_float(item.get("violation_rate"))
+        if rate is None:
+            return {"diagnostic_status": "error", "diagnostic_violation_rate": None}
+        rates.append(rate)
+    if rates:
+        return {"diagnostic_status": "ok", "diagnostic_violation_rate": max(rates)}
+    if saw_not_declared:
+        return {"diagnostic_status": "not_declared", "diagnostic_violation_rate": None}
+    return None
+
+
+def _collect_stage_diagnostics(
+    evaluations: Mapping[str, Mapping[str, tuple[Evaluation, ...]]],
+    benches: Mapping[str, Any] | None = None,
+    *,
+    results: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    eval_from_spec: bool = False,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Gather or compute per-(version, task) diagnostic violation rates across ``evaluations``."""
+
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for label, by_task in evaluations.items():
+        per_task: dict[str, dict[str, Any]] = {}
+        for tid, evals in by_task.items():
+            # 1) Reuse diagnostics recorded alongside sealed/holdout results when complete.
+            res = ((results or {}).get(label) or {}).get(tid)
+            if isinstance(res, Mapping):
+                prog_items = res.get("programs") if isinstance(res.get("programs"), Sequence) else None
+                diag_items: list[Mapping[str, Any]] = []
+                if prog_items:
+                    if all(isinstance(p, Mapping) and isinstance(p.get("diagnostics"), Mapping) for p in prog_items):
+                        diag_items = [p["diagnostics"] for p in prog_items]
+                elif isinstance(res.get("diagnostics"), Mapping):
+                    diag_items = [res["diagnostics"]]
+                if diag_items:
+                    agg = _aggregate_diag_summaries(diag_items)
+                    if agg is not None:
+                        per_task[tid] = agg
+                        continue
+
+            # 2) Compute from open Bench when available.
+            bench = (benches or {}).get(tid)
+            bench_task = getattr(bench, "task", None) if bench is not None else None
+            if bench_task is not None:
+                if not getattr(bench_task, "diagnostics", None):
+                    per_task[tid] = {"diagnostic_status": "not_declared", "diagnostic_violation_rate": None}
+                    continue
+                if callable(getattr(bench, "evaluate_diagnostics", None)):
+                    dsums = [
+                        dsum
+                        for ev in evals
+                        if (dsum := _evaluate_bench_diagnostics(bench, ev, tid)) is not None
+                    ]
+                    agg = _aggregate_diag_summaries(dsums)
+                    if agg is not None:
+                        per_task[tid] = agg
+                    continue
+
+            # 3) Fallback to declared task spec (never crashes on synthetic unit-test task IDs).
+            spec = None
+            with contextlib.suppress(KeyError, ValueError, OSError):
+                spec = task_spec(tid)
+            if spec is not None:
+                specs = getattr(spec, "diagnostics", None)
+                if not specs:
+                    per_task[tid] = {"diagnostic_status": "not_declared", "diagnostic_violation_rate": None}
+                    continue
+                if eval_from_spec:
+                    fake_bench = type("_SpecDiagBench", (), {"task": spec})()
+                    dsums = [
+                        dsum
+                        for ev in evals
+                        if (dsum := _evaluate_bench_diagnostics(fake_bench, ev, tid)) is not None
+                    ]
+                    agg = _aggregate_diag_summaries(dsums)
+                    if agg is not None:
+                        per_task[tid] = agg
+        if per_task:
+            out[label] = per_task
+    return out
+
+
+def _aggregate_probe_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    if not summaries:
+        return None
+    ok_items: list[Mapping[str, Any]] = []
+    saw_not_declared = False
+    first_non_ok: str | None = None
+    for item in summaries:
+        status = str(item.get("probe_status") or "").strip().lower()
+        if status == "not_declared":
+            saw_not_declared = True
+            continue
+        if status in ("error", "missing", "skipped_unavailable"):
+            return {"probe_status": status, "probe_pass_rate": None, "probe_passed": False}
+        rate = _finite_float(item.get("probe_pass_rate"))
+        if status in ("skipped_inactive", "skipped_early_exit") or rate is None:
+            if first_non_ok is None and status:
+                first_non_ok = status
+            continue
+        ok_items.append(item)
+    if ok_items:
+        rates = [_finite_float(it.get("probe_pass_rate")) for it in ok_items]
+        clean_rates = [r for r in rates if r is not None]
+        act_rates = [
+            r for it in ok_items if (r := _finite_float(it.get("active_control_pass_rate"))) is not None
+        ]
+        act_totals = [
+            int(it["active_control_total"])
+            for it in ok_items
+            if isinstance(it.get("active_control_total"), int)
+            and not isinstance(it.get("active_control_total"), bool)
+        ]
+        failed: list[str] = []
+        seen_failed: set[str] = set()
+        for it in ok_items:
+            for name in it.get("failed_probes") or ():
+                s = str(name)
+                if s not in seen_failed:
+                    seen_failed.add(s)
+                    failed.append(s)
+        return {
+            "probe_status": "ok",
+            "probe_pass_rate": float(np.mean(clean_rates)),
+            "probe_passed": all(bool(it.get("probe_passed", True)) for it in ok_items),
+            "failed_probes": failed,
+            "active_control_pass_rate": float(np.mean(act_rates)) if act_rates else None,
+            "active_control_total": max(act_totals) if act_totals else None,
+        }
+    if first_non_ok is not None:
+        return {"probe_status": first_non_ok, "probe_pass_rate": None, "probe_passed": None}
+    if saw_not_declared:
+        return {"probe_status": "not_declared", "probe_pass_rate": None, "probe_passed": None}
+    return None
+
+
+def _recorded_scored_probes(
+    view: Mapping[str, Any],
+    looks: Sequence[Look],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Extract previously recorded ``SCORED_STAGE`` probe summaries for ``looks``.
+
+    Strictly reads recorded ledger evidence (holdout diagnostic probes and finished-round
+    ``SCORED_STAGE`` probes) and NEVER runs counterfactual probes on ``SEALED_STAGES``.
+    """
+
+    by_version: dict[str, dict[str, dict[str, Any]]] = {}
+    holdout_by_ver = (
+        ((view.get("verification") or {}).get("holdout") or {}).get("diagnostic_probes") or {}
+    ).get("by_version") or {}
+    finished_rounds = [
+        rnd for rnd in (view.get("rounds") or ())
+        if isinstance(rnd, Mapping) and rnd.get("finished")
+    ]
+
+    for look in looks:
+        found: dict[str, Any] | None = None
+        # 1) Holdout recorded SCORED_STAGE probes (if present for this label & task).
+        hp = (holdout_by_ver.get(look.label) or {}).get(look.task)
+        if isinstance(hp, Mapping) and (
+            _finite_float(hp.get("probe_pass_rate")) is not None
+            or str(hp.get("probe_status") or "").strip().lower() in ("ok", "not_declared")
+        ):
+            found = dict(hp)
+
+        # 2) Exact episode matches in finished rounds (newest first).
+        if found is None and look.episodes:
+            ep_set = set(look.episodes)
+            for rnd in reversed(finished_rounds):
+                matched = [
+                    entry["probes"]
+                    for entry in (rnd.get("episodes") or ())
+                    if isinstance(entry, Mapping)
+                    and entry.get("task") == look.task
+                    and entry.get("episode") in ep_set
+                    and isinstance(entry.get("probes"), Mapping)
+                ]
+                if matched:
+                    found = _aggregate_probe_summaries(matched)
+                    if found is not None:
+                        break
+
+        # 3) Harness-level fallback in finished rounds (e.g., template_direct or carried programs).
+        if found is None:
+            for rnd in reversed(finished_rounds):
+                matched = [
+                    entry["probes"]
+                    for entry in (rnd.get("episodes") or ())
+                    if isinstance(entry, Mapping)
+                    and entry.get("task") == look.task
+                    and entry.get("harness") == look.harness
+                    and isinstance(entry.get("probes"), Mapping)
+                ]
+                if matched:
+                    found = _aggregate_probe_summaries(matched)
+                    if found is not None:
+                        break
+
+        if found is not None:
+            by_version.setdefault(look.label, {})[look.task] = found
+    return by_version
+
+
+def _compare(
+    evaluations: dict[str, dict[str, tuple[Evaluation, ...]]],
+    gates: Any,
+    seed: Any,
+    labels: tuple[str, str] = ("final", "seed"),
+    *,
+    probes_by_version: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    diagnostics_by_version: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    benches: Mapping[str, Any] | None = None,
+    allow_unverified_gates: bool = False,
+    scope: str | None = None,
+    allow_mixed_scope: bool = False,
+) -> dict[str, Any] | None:
     """``labels[0]`` against ``labels[1]`` on the tasks both have, by the suite's gates; each task's programs are
-    the replicates of its version."""
+    the replicates of its version.
+
+    Enforces ``gates.require_probes`` and ``gates.max_diagnostic_violation_rate`` directly (no silent gate
+    disabling) unless ``allow_unverified_gates=True`` is explicitly passed (in which case waived gates are
+    recorded under ``gates_waived``). Refuses ``scope="mixed"`` unless ``allow_mixed_scope=True``.
+    """
+
+    if scope == "mixed" and not allow_mixed_scope:
+        raise ValueError(
+            "refusing mixed verification scope (template_direct vs episodes); "
+            "pass allow_mixed_scope=True to explicitly allow cross-scale comparison"
+        )
 
     after, before = labels
     if set(evaluations) != {after, before}:
@@ -513,16 +909,96 @@ def _compare(evaluations: dict[str, dict[str, tuple[Evaluation, ...]]], gates: A
     tasks = sorted(set(evaluations[before]) & set(evaluations[after]))
     if not tasks:
         return None
-    pairs = [TaskPair(task, tuple(evaluations[after][task]), tuple(evaluations[before][task]),
-                      group=task_spec(task).dataset) for task in tasks]
-    # Sealed and holdout verifications compare stored score evaluations only (counterfactual probes are
-    # strictly forbidden on sealed stages and stored .npz files hold post-clip predictions).
-    eff_gates = (
-        replace(gates, require_probes=False, max_diagnostic_violation_rate=None)
-        if is_dataclass(gates) and hasattr(gates, "require_probes")
-        else gates
+
+    diag_map: Mapping[str, Mapping[str, Mapping[str, Any]]] = (
+        diagnostics_by_version
+        if diagnostics_by_version is not None
+        else (_collect_stage_diagnostics(evaluations, benches) if benches is not None else {})
     )
-    return compare_suite(pairs, eff_gates, seed).to_dict()
+    cand_probes = (probes_by_version or {}).get(after) or {}
+    inc_probes = (probes_by_version or {}).get(before) or {}
+    cand_diags = diag_map.get(after) or {}
+
+    pairs: list[TaskPair] = []
+    for task in tasks:
+        spec = task_spec(task)
+        declares_probes = bool(getattr(spec, "probes", None))
+        declares_diag = bool(getattr(spec, "diagnostics", None))
+
+        cp = cand_probes.get(task)
+        ip = inc_probes.get(task)
+        cd = cand_diags.get(task)
+
+        if isinstance(cp, Mapping):
+            probe_passed = cp.get("probe_passed")
+            probe_pass_rate = _finite_float(cp.get("probe_pass_rate"))
+            probe_status = cp.get("probe_status")
+            if probe_status is None and probe_pass_rate is not None:
+                probe_status = "ok"
+            failed_probes = tuple(str(x) for x in (cp.get("failed_probes") or ()))
+            active_control_pass_rate = _finite_float(cp.get("active_control_pass_rate"))
+            raw_act_total = cp.get("active_control_total")
+            active_control_total = (
+                int(raw_act_total)
+                if isinstance(raw_act_total, int) and not isinstance(raw_act_total, bool)
+                else None
+            )
+        else:
+            probe_passed = None
+            probe_pass_rate = None
+            probe_status = "not_declared" if not declares_probes else None
+            failed_probes = ()
+            active_control_pass_rate = None
+            active_control_total = None
+
+        inc_probe_pass_rate = _finite_float(ip.get("probe_pass_rate")) if isinstance(ip, Mapping) else None
+
+        if isinstance(cd, Mapping):
+            diag_rate = _finite_float(cd.get("diagnostic_violation_rate"))
+            if diag_rate is None:
+                diag_rate = _finite_float(cd.get("violation_rate"))
+            diag_status = cd.get("diagnostic_status")
+            if diag_status is None and diag_rate is not None:
+                diag_status = "ok"
+        else:
+            diag_rate = None
+            diag_status = "not_declared" if not declares_diag else None
+
+        pairs.append(
+            TaskPair(
+                task,
+                tuple(evaluations[after][task]),
+                tuple(evaluations[before][task]),
+                group=spec.dataset,
+                probe_passed=probe_passed if isinstance(probe_passed, bool) else None,
+                probe_pass_rate=probe_pass_rate,
+                probe_status=str(probe_status) if probe_status is not None else None,
+                failed_probes=failed_probes,
+                incumbent_probe_pass_rate=inc_probe_pass_rate,
+                active_control_pass_rate=active_control_pass_rate,
+                active_control_total=active_control_total,
+                diagnostic_violation_rate=diag_rate,
+                diagnostic_status=str(diag_status) if diag_status is not None else None,
+            )
+        )
+
+    gates_waived: list[str] = []
+    if allow_unverified_gates and is_dataclass(gates) and hasattr(gates, "require_probes"):
+        if getattr(gates, "require_probes", False):
+            gates_waived.append("require_probes")
+        if getattr(gates, "max_diagnostic_violation_rate", None) is not None:
+            gates_waived.append("max_diagnostic_violation_rate")
+        eff_gates = replace(gates, require_probes=False, max_diagnostic_violation_rate=None)
+    else:
+        eff_gates = gates
+
+    decision = compare_suite(pairs, eff_gates, seed).to_dict()
+    if gates_waived:
+        decision["gates_waived"] = gates_waived
+    if scope == "mixed":
+        decision["scope"] = "mixed"
+        decision["mixed_scope"] = True
+    return decision
 
 
 def _collect_holdout_diagnostic_probes(
@@ -920,7 +1396,8 @@ def _holdout_expert_until(ledger: Ledger, run_id: str, recorded: dict[str, Any])
 
 
 def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = None,
-                   cancel: threading.Event | None = None) -> dict[str, Any]:
+                   cancel: threading.Event | None = None,
+                   allow_unverified_gates: bool = False) -> dict[str, Any]:
     """Setting ``cancel`` stops the running episodes (recorded as interrupted, so they may run again)."""
 
     view = _finished_view(ledger_path, run_id)
@@ -1017,15 +1494,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         with _stage_lock(ecogym_home() / "verifications" / "holdout-exposures" / f"{key}.lock", run_id, HOLDOUT):
             return run_claimed(job)
 
-    model_context = (
-        ModelToolsContext.from_config(
-            config,
-            run_id=run_id,
-            allowed_train_tasks=tuple(t.id for t in suite.tasks("train")),
-            forbidden_tasks=tuple(t.id for t in tasks),
-        )
-        if config.model_tools_enabled
-        else None
+    model_context = _build_verify_model_context(
+        config,
+        run_id=run_id,
+        allowed_train_tasks=[t.id for t in suite.tasks("train")],
+        forbidden_tasks=[t.id for t in tasks],
     )
 
     def run_claimed(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
@@ -1152,12 +1625,24 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         missing.extend({"version": label, "task": task, "reason": "mixed_judge_protocols"}
                        for label, tasks_ in evaluations.items() for task in tasks_
                        if results[label][task].get("judge_protocol") != expected_protocol)
+    holdout_diagnostics = _collect_stage_diagnostics(evaluations, benches)
+    holdout_probes = (
+        diagnostic_probes.get("by_version") if isinstance(diagnostic_probes, Mapping) else None
+    )
     body = {"tasks": [task.id for task in tasks],
             "versions": {label: {"digest": harness, "episodes": results[label]} for label, harness in version_list},
             "judge_protocol": next(iter(protocols)) if len(protocols) == 1 else None,
             "expert_until": expert_until,
             "means": _means(results),
-            "decision": None if missing else _compare(evaluations, suite.gates, {"holdout": run_id}),
+            "decision": None if missing else _compare(
+                evaluations,
+                suite.gates,
+                {"holdout": run_id},
+                probes_by_version=holdout_probes,
+                diagnostics_by_version=holdout_diagnostics,
+                benches=benches,
+                allow_unverified_gates=allow_unverified_gates,
+            ),
             "missing": missing, "complete": not missing,
             "status": verification_status(missing, complete=not missing)}
     if diagnostic_probes is not None:
@@ -1331,7 +1816,9 @@ def gaps(ledger: Ledger, body: dict[str, Any] | None, looks: Sequence[Look], *,
 
 
 def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
-                  cancel: threading.Event | None = None) -> dict[str, Any]:
+                  cancel: threading.Event | None = None,
+                  allow_mixed_scope: bool = False,
+                  allow_unverified_gates: bool = False) -> dict[str, Any]:
     """Setting ``cancel`` stops between tasks or inside a judge; finished tasks stay recorded.
 
     A recorded verification of the stage is returned as it is unless the plan (``sealed_plan``) now holds looks
@@ -1358,15 +1845,11 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
         raise LeakageError(f"sealed verification artifact audit failed: {detail}")
     tag = run_id.partition(":")[2] or run_id
     base = ecogym_home() / "verifications" / tag
-    model_context = (
-        ModelToolsContext.from_config(
-            config,
-            run_id=run_id,
-            allowed_train_tasks=tuple(t.id for t in suite.tasks("train")),
-            forbidden_tasks=tuple(t.id for t in suite.tasks("holdout")),
-        )
-        if config.model_tools_enabled
-        else None
+    model_context = _build_verify_model_context(
+        config,
+        run_id=run_id,
+        allowed_train_tasks=[t.id for t in suite.tasks("train")],
+        forbidden_tasks=[t.id for t in suite.tasks("holdout")],
     )
     try:
         with _stage_lock(base / f"{stage}.lock", run_id, stage):
@@ -1380,6 +1863,13 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         raise PermissionError("complete the full validation plan before final_test "
                                               "(ecogym evolve verify RUN --sealed validation)")
                 looks, missing = sealed_plan(ledger, view, suite, stage)
+                has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
+                has_non_template = any(look.mode != TEMPLATE_DIRECT for look in looks)
+                if has_template_direct and has_non_template and not allow_mixed_scope:
+                    raise ValueError(
+                        "refusing mixed sealed verification scope (template_direct vs episodes); "
+                        "pass allow_mixed_scope=True to explicitly allow cross-scale comparison"
+                    )
                 recorded = view["verification"]["sealed"].get(stage)
                 if (recorded and recorded.get("complete") is not False and not missing
                         and not gaps(ledger, recorded, looks, protocol=expected_protocol)):
@@ -1401,13 +1891,26 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
             has_non_template = any(look.mode != TEMPLATE_DIRECT for look in looks)
             if has_template_direct and has_non_template:
                 scope = "mixed"
-                mode_meta: dict[str, Any] = {"mode": "mixed"}
+                mode_meta: dict[str, Any] = {
+                    "mode": "mixed",
+                    "mixed_scope": True,
+                    "mixed_scope_warning": (
+                        "cross-scale comparison mixes template_direct and agent episode programs; "
+                        "results are not directly comparable on the same evaluation scale"
+                    ),
+                }
             elif has_template_direct:
                 scope = TEMPLATE_DIRECT
                 mode_meta = {"mode": TEMPLATE_DIRECT}
             else:
                 scope = "fixed_programs"
                 mode_meta = {}
+            sealed_diagnostics = _collect_stage_diagnostics(
+                evaluations,
+                results=results,
+                eval_from_spec=getattr(suite.gates, "max_diagnostic_violation_rate", None) is not None,
+            )
+            recorded_probes = _recorded_scored_probes(view, looks)
             with Ledger(ledger_path) as ledger:
                 body = {"stage": stage, "suite": suite.digest,
                         "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
@@ -1417,8 +1920,16 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         "versions": {label: {"digest": harness, "tasks": results[label]}
                                      for label, harness in versions(view)},
                         "means": _means(results),
-                        "decision": None if missing else _compare(evaluations, suite.gates, {"sealed": run_id,
-                                                                                            "stage": stage}),
+                        "decision": None if missing else _compare(
+                            evaluations,
+                            suite.gates,
+                            {"sealed": run_id, "stage": stage},
+                            probes_by_version=recorded_probes,
+                            diagnostics_by_version=sealed_diagnostics,
+                            allow_unverified_gates=allow_unverified_gates,
+                            scope=scope,
+                            allow_mixed_scope=allow_mixed_scope,
+                        ),
                         "missing": missing, "complete": not missing,
                         "status": verification_status(missing, complete=not missing),
                         "methods_exposed_on_stage": len({item["method"] for item in ledger.exposures()
@@ -1609,6 +2120,7 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                             if model_context is not None:
                                 judge_kwargs["model_context"] = model_context
                             report, evaluation = judge_steady(bench, program, stage, runtime, **judge_kwargs)
+                            diag_summary = _evaluate_bench_diagnostics(bench, evaluation, look.task)
                             path = store / key / filename(look, look.episodes.index(episode))
                             path.parent.mkdir(parents=True, exist_ok=True)
                             save_predictions(path, bench, evaluation)
@@ -1617,7 +2129,8 @@ def _seal_locked(ledger_path: Path, run_id: str, stage: str, looks: Sequence[Loo
                                                "interval": report["interval"], "coverage": report["coverage"],
                                                "origins": report["origins"], "cells": report["cells"],
                                                "predictions": str(path), "predictions_digest": file_digest(path),
-                                               **({"rejudged": report["rejudged"]} if "rejudged" in report else {})}
+                                               **({"rejudged": report["rejudged"]} if "rejudged" in report else {}),
+                                               **({"diagnostics": diag_summary} if diag_summary is not None else {})}
                             with Ledger(ledger_path) as ledger:
                                 _record_look(ledger, run_id, stage, look, key, judged, protocol=look_protocol)
                 finally:
@@ -1721,7 +2234,8 @@ def adoption_sources(view: dict[str, Any], generation: int) -> tuple[str, str, d
 
 
 def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | None = None,
-                    cancel: threading.Event | None = None) -> list[dict[str, Any]]:
+                    cancel: threading.Event | None = None,
+                    allow_unverified_gates: bool = False) -> list[dict[str, Any]]:
     """Each adoption of a run (or those of ``generations``) against the incumbent it replaced, on the training
     tasks' sealed ``validation`` period, where no adoption was checked yet; the new ``adoption_checked`` bodies.
 
@@ -1747,15 +2261,11 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
     train = [task.id for task in suite.tasks("train")]
     wanted = [generation for generation in unchecked(view) if generations is None or generation in generations]
     tag = run_id.partition(":")[2] or run_id
-    model_context = (
-        ModelToolsContext.from_config(
-            config,
-            run_id=run_id,
-            allowed_train_tasks=tuple(train),
-            forbidden_tasks=tuple(t.id for t in suite.tasks("holdout")),
-        )
-        if config.model_tools_enabled
-        else None
+    model_context = _build_verify_model_context(
+        config,
+        run_id=run_id,
+        allowed_train_tasks=train,
+        forbidden_tasks=[t.id for t in suite.tasks("holdout")],
     )
     bodies = []
     try:
@@ -1794,6 +2304,12 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
                 missing = [*missing, *unresolved, *unavailable]
                 frozen.update({(look.harness, look.task): list(look.episodes) for look in looks
                                if results.get(look.label, {}).get(look.task)})
+                adoption_diagnostics = _collect_stage_diagnostics(
+                    evaluations,
+                    results=results,
+                    eval_from_spec=getattr(gates, "max_diagnostic_violation_rate", None) is not None,
+                )
+                recorded_probes = _recorded_scored_probes(view, looks)
                 body.update({"plan": [look.plan() for look in looks], "scope": "fixed_programs",
                              "judge_protocol": expected_protocol,
                              "versions": {"parent": {"digest": parent, "tasks": results.get("parent", {})},
@@ -1801,7 +2317,10 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
                              "means": _means(results),
                              "decision": None if missing else _compare(
                                  evaluations, gates, {"adoption": run_id, "generation": generation},
-                                 labels=("adopted", "parent")),
+                                 labels=("adopted", "parent"),
+                                 probes_by_version=recorded_probes,
+                                 diagnostics_by_version=adoption_diagnostics,
+                                 allow_unverified_gates=allow_unverified_gates),
                              "missing": missing, "complete": not missing,
                              "status": verification_status(missing, complete=not missing)})
             except Cancelled:
