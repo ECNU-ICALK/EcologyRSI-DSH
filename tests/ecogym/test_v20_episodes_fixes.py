@@ -492,27 +492,28 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
     def test_horizon_gate_defers_single_fold_uq_to_two_fold_wf_and_reports_exact_tripped_cap(self) -> None:
         """Run #1 ep:0583 replay: uq_h[1] = -0.060 rescued by pre_h[1] = +0.065 -> wf_h[1] = +0.0025 passes!"""
         horizons = (1, 6, 24)
-        # Start skill = 0.20 (err=0.80) across all horizons and blocks
-        s_uq = _make_block_eval([0.80] * 10, stage_name="calibration_uq", horizons=horizons)
-        s_pre = _make_block_eval([0.80] * 10, stage_name="calibration_pre", horizons=horizons)
+        # Moderate start skill = 0.10 (err=0.90 < STRONG_TEMPLATE_SCORE_FLOOR=0.15) across all horizons and blocks;
+        # V28 strong-template tightening (start >= 0.15 -> cap 0.03) is verified explicitly in step 4b below.
+        s_uq = _make_block_eval([0.90] * 10, stage_name="calibration_uq", horizons=horizons)
+        s_pre = _make_block_eval([0.90] * 10, stage_name="calibration_pre", horizons=horizons)
 
         # Candidate on UQ:
-        # - h=1 drops -0.060 uniformly (err=0.86, se_h=0 -> uq cap=0.050; 2x catastrophic cap=0.100)
+        # - h=1 drops -0.060 uniformly (err=0.96, se_h=0 -> uq cap=0.050; 2x catastrophic cap=0.100)
         # - h=6 and h=24 gain strongly with multi-block waves so moving-block SE gives wide caps (> 0.08)!
-        h6_uq = [0.45, 0.45, 0.45, 0.82, 0.82, 0.82, 0.45, 0.45, 0.82, 0.82]
-        h24_uq = [0.40, 0.40, 0.40, 0.84, 0.84, 0.84, 0.40, 0.40, 0.84, 0.84]
+        h6_uq = [0.55, 0.55, 0.55, 0.92, 0.92, 0.92, 0.55, 0.55, 0.92, 0.92]
+        h24_uq = [0.50, 0.50, 0.50, 0.94, 0.94, 0.94, 0.50, 0.50, 0.94, 0.94]
         c_uq = _make_block_eval(
-            [0.80] * 10,
+            [0.90] * 10,
             stage_name="calibration_uq",
             horizons=horizons,
-            horizon_errors={1: [0.86] * 10, 6: h6_uq, 24: h24_uq},
+            horizon_errors={1: [0.96] * 10, 6: h6_uq, 24: h24_uq},
         )
-        # Candidate on PRE: h=1 gains +0.065 (err=0.735) -> wf_h[1] = 0.5*(-0.060 + 0.065) = +0.0025!
+        # Candidate on PRE: h=1 gains +0.065 (err=0.835) -> wf_h[1] = 0.5*(-0.060 + 0.065) = +0.0025!
         c_pre_rescue = _make_block_eval(
-            [0.80] * 10,
+            [0.90] * 10,
             stage_name="calibration_pre",
             horizons=horizons,
-            horizon_errors={1: [0.735] * 10, 6: [0.70] * 10, 24: [0.70] * 10},
+            horizon_errors={1: [0.835] * 10, 6: [0.80] * 10, 24: [0.80] * 10},
         )
         # 1) With pre_available=True: does NOT short-circuit on uq_h[1]=-0.060 -> computes pre_fold & PASSES!
         res_pass = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_rescue, start_pre=s_pre, pre_available=True)
@@ -538,10 +539,10 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
 
         # 3) Catastrophic single-fold uq collapse (h=1 drops -0.14 < -2*0.05 = -0.10): blocked BEFORE pre_fold!
         c_uq_cat = _make_block_eval(
-            [0.80] * 10,
+            [0.90] * 10,
             stage_name="calibration_uq",
             horizons=horizons,
-            horizon_errors={1: [0.94] * 10, 6: [0.55] * 10, 24: [0.55] * 10},
+            horizon_errors={1: [1.04] * 10, 6: [0.65] * 10, 24: [0.65] * 10},
         )
         res_cat = walk_forward_selection(
             c_uq_cat, s_uq, candidate_pre=c_pre_rescue, start_pre=s_pre, pre_available=True
@@ -555,10 +556,10 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         # 4) Genuine two-fold wf_h collapse (uq_h[1]=-0.060 AND pre_h[1]=-0.060 -> wf_h[1]=-0.060 < -0.050):
         #    Blocked at wf_h AND reports h=1's actual cap (0.050), NOT max(wf_h_caps)!
         c_pre_bad_h1 = _make_block_eval(
-            [0.80] * 10,
+            [0.90] * 10,
             stage_name="calibration_pre",
             horizons=horizons,
-            horizon_errors={1: [0.86] * 10, 6: h6_uq, 24: h24_uq},
+            horizon_errors={1: [0.96] * 10, 6: h6_uq, 24: h24_uq},
         )
         res_wf_bad = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_bad_h1, start_pre=s_pre, pre_available=True)
         self.assertFalse(res_wf_bad["passed"], res_wf_bad)
@@ -568,6 +569,25 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertAlmostEqual(res_wf_bad["tripped_horizon_cap"], WALK_FORWARD_HORIZON_CAP, places=4)
         self.assertAlmostEqual(res_wf_bad["effective_horizon_loss_cap"], WALK_FORWARD_HORIZON_CAP, places=4)
         self.assertGreater(max(res_wf_bad["wf_horizon_caps"].values()), res_wf_bad["tripped_horizon_cap"])
+
+        # 4b) V28 strong-template guard (start=0.20 >= 0.15): tightens uq/wf horizon cap to 0.03!
+        s_uq_20 = _make_block_eval([0.80] * 10, stage_name="calibration_uq", horizons=horizons)
+        s_pre_20 = _make_block_eval([0.80] * 10, stage_name="calibration_pre", horizons=horizons)
+        c_uq_20 = _make_block_eval(
+            [0.80] * 10, stage_name="calibration_uq", horizons=horizons,
+            horizon_errors={1: [0.845] * 10, 6: [0.65] * 10, 24: [0.65] * 10},
+        )
+        c_pre_20 = _make_block_eval(
+            [0.80] * 10, stage_name="calibration_pre", horizons=horizons,
+            horizon_errors={1: [0.845] * 10, 6: [0.65] * 10, 24: [0.65] * 10},
+        )
+        res_20 = walk_forward_selection(
+            c_uq_20, s_uq_20, candidate_pre=c_pre_20, start_pre=s_pre_20, pre_available=True
+        )
+        self.assertFalse(res_20["passed"], res_20)
+        self.assertEqual(res_20["reason"], "horizon_loss_above_cap")
+        self.assertAlmostEqual(res_20["uq_horizon_caps"]["1"], 0.03, places=4)
+        self.assertAlmostEqual(res_20["wf_horizon_caps"]["1"], 0.03, places=4)
 
         # 5) End-to-end EpisodeTools.submit() verdict prints actual tripped horizon h=1 and its cap 0.05!
         with tempfile.TemporaryDirectory() as tmp:

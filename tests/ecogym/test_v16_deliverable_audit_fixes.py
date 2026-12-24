@@ -359,23 +359,35 @@ class TestCPUReviewFixes(unittest.TestCase):
     def test_item6_local_probe_secondary_ratchet_cap_on_weak_start(self) -> None:
         sel = {"policy": WALK_FORWARD_SELECTION, "passed": True, "reason": "passed"}
         start_p = {"status": "passed", "evaluated": 16, "passed": 16, "pass_rate": 1.0, "all_passed": True}
-        # Suite min_probe_pass_rate=0.70, n_eval=16 -> local cap = 0.70 - 1/16 = 0.6375
+        # V28: min_probe_pass_rate=0.70 is a cold-start survival floor, NEVER an upper cap clamping a 100%
+        # template's non-regression bar downward! A 100% -> 75% (-25pp) regression is blocked at required=0.85.
         cand_75 = {"status": "failed", "evaluated": 16, "passed": 12, "pass_rate": 0.75, "all_passed": False}
         res_75, warn_75 = apply_probe_non_regression_guard(
             sel, cand_75, start_p, require_probes=True, min_probe_pass_rate=0.70
         )
-        self.assertTrue(res_75["passed"], res_75)
-        self.assertAlmostEqual(res_75["required_probe_pass_rate"], 0.6375, places=4)
-        self.assertIsNotNone(warn_75)  # still emits soft drop warning
+        self.assertFalse(res_75["passed"], res_75)
+        self.assertEqual(res_75["reason"], "probe_regression_above_cap")
+        self.assertAlmostEqual(res_75["required_probe_pass_rate"], 0.85, places=4)
+        self.assertIsNotNone(warn_75)
 
-        cand_625 = {"status": "failed", "evaluated": 16, "passed": 10, "pass_rate": 0.625, "all_passed": False}
-        res_625, _ = apply_probe_non_regression_guard(
-            sel, cand_625, start_p, require_probes=True, min_probe_pass_rate=0.70
+        # Within drop_cap=0.15 (100% -> 87.5%) still passes with soft drop warning
+        cand_875 = {"status": "failed", "evaluated": 16, "passed": 14, "pass_rate": 0.875, "all_passed": False}
+        res_875, warn_875 = apply_probe_non_regression_guard(
+            sel, cand_875, start_p, require_probes=True, min_probe_pass_rate=0.70
         )
-        self.assertFalse(res_625["passed"])
-        self.assertEqual(res_625["reason"], "probe_regression_above_cap")
+        self.assertTrue(res_875["passed"], res_875)
+        self.assertAlmostEqual(res_875["required_probe_pass_rate"], 0.85, places=4)
+        self.assertIsNotNone(warn_875)
 
-        # Without min_probe_pass_rate (None), legacy required_rate = 1.0 - 0.15 = 0.85 stays unchanged
+        # Strict improvement from weak start (20% -> 40% below 70% floor) avoids floor inversion and passes
+        start_weak = {"status": "failed", "evaluated": 5, "passed": 1, "pass_rate": 0.20, "all_passed": False}
+        cand_imp = {"status": "failed", "evaluated": 5, "passed": 2, "pass_rate": 0.40, "all_passed": False}
+        res_imp, _ = apply_probe_non_regression_guard(
+            sel, cand_imp, start_weak, require_probes=True, min_probe_pass_rate=0.70
+        )
+        self.assertTrue(res_imp["passed"], res_imp)
+
+        # Without min_probe_pass_rate (None), required_rate = 1.0 - 0.15 = 0.85 stays unchanged
         res_legacy, _ = apply_probe_non_regression_guard(
             sel, cand_75, start_p, require_probes=True, min_probe_pass_rate=None
         )

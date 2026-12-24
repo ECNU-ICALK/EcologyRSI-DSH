@@ -132,7 +132,9 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "model_tools_enabled": _flag, "model_acquire_enabled": _flag,
                  "model_pretrained_enabled": _flag, "model_training_enabled": _flag,
                  "enabled_models": _id_tuple, "model_device": str, "model_train_seconds": _float,
-                 "model_max_trains_per_gen": _int}
+                 "model_max_trains_per_gen": _int,
+                 "deadline_unix": _float, "holdout_verify_reserve_seconds": _float,
+                 "auto_verify_on_finish": _flag}
 DEFAULT_MODEL_ACQUIRE_ENABLED = True
 DEFAULT_MODEL_PRETRAINED_ENABLED = False
 DEFAULT_MODEL_TRAINING_ENABLED = True
@@ -1336,21 +1338,93 @@ class Service:
         """Continue after the last finished round; the interrupted round starts again."""
 
         concurrency: int | None = None
-        if body.get("concurrency") not in (None, ""):
-            try:
+        model: str | None = None
+        evolver_model: str | None = None
+        deadline_unix: float | None = None
+        holdout_verify_reserve_seconds: float | None = None
+        auto_verify_on_finish: bool | None = None
+        try:
+            if body.get("concurrency") not in (None, ""):
                 concurrency = _int(body["concurrency"])
-            except (TypeError, ValueError) as error:
-                raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
-        self._resume(run_id, force=_flag(body.get("force")), by="user", concurrency=concurrency)
-        return {"run_id": run_id, "resumed": True, **({"concurrency": concurrency} if concurrency is not None else {})}
+            if body.get("model") not in (None, ""):
+                if not isinstance(body["model"], str):
+                    raise TypeError("model must be a string")
+                model = body["model"].strip()
+                if not model:
+                    raise ValueError("model must be a non-empty string")
+            if body.get("evolver_model") not in (None, ""):
+                if not isinstance(body["evolver_model"], str):
+                    raise TypeError("evolver_model must be a string")
+                evolver_model = body["evolver_model"].strip()
+                if not evolver_model:
+                    raise ValueError("evolver_model must be a non-empty string")
+            if body.get("deadline_unix") not in (None, ""):
+                deadline_unix = _float(body["deadline_unix"])
+            if body.get("holdout_verify_reserve_seconds") not in (None, ""):
+                holdout_verify_reserve_seconds = _float(body["holdout_verify_reserve_seconds"])
+            if body.get("auto_verify_on_finish") not in (None, ""):
+                auto_verify_on_finish = _flag(body["auto_verify_on_finish"])
+        except (TypeError, ValueError) as error:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
+        self._resume(
+            run_id,
+            force=_flag(body.get("force")),
+            by="user",
+            concurrency=concurrency,
+            model=model,
+            evolver_model=evolver_model,
+            deadline_unix=deadline_unix,
+            holdout_verify_reserve_seconds=holdout_verify_reserve_seconds,
+            auto_verify_on_finish=auto_verify_on_finish,
+        )
+        applied = {
+            key: value
+            for key, value in (
+                ("concurrency", concurrency),
+                ("model", model),
+                ("evolver_model", evolver_model),
+                ("deadline_unix", deadline_unix),
+                ("holdout_verify_reserve_seconds", holdout_verify_reserve_seconds),
+                ("auto_verify_on_finish", auto_verify_on_finish),
+            )
+            if value is not None
+        }
+        return {"run_id": run_id, "resumed": True, **applied}
 
-    def _resume(self, run_id: str, *, force: bool = False, by: str = "user", why: str | None = None,
-                expect: int | None = None, concurrency: int | None = None) -> None:
+    def _resume(
+        self,
+        run_id: str,
+        *,
+        force: bool = False,
+        by: str = "user",
+        why: str | None = None,
+        expect: int | None = None,
+        concurrency: int | None = None,
+        model: str | None = None,
+        evolver_model: str | None = None,
+        deadline_unix: float | None = None,
+        holdout_verify_reserve_seconds: float | None = None,
+        auto_verify_on_finish: bool | None = None,
+    ) -> None:
         """Launch a stopped run again, recorded first (``loop.claim_resume``) so that no other process continues it
         too. ``expect``: only if the run's newest event is still that one (the automatic resume decided on it)."""
 
         from .evolution import Evolution, EvolveConfig, fold
         from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
+
+        overrides: dict[str, Any] = {}
+        if concurrency is not None:
+            overrides["concurrency"] = concurrency
+        if model is not None:
+            overrides["model"] = model
+        if evolver_model is not None:
+            overrides["evolver_model"] = evolver_model
+        if deadline_unix is not None:
+            overrides["deadline_unix"] = deadline_unix
+        if holdout_verify_reserve_seconds is not None:
+            overrides["holdout_verify_reserve_seconds"] = holdout_verify_reserve_seconds
+        if auto_verify_on_finish is not None:
+            overrides["auto_verify_on_finish"] = auto_verify_on_finish
 
         with self._jobs:
             if self._closing.is_set():  # close() takes its snapshot of the runs under _jobs after setting this
@@ -1363,16 +1437,23 @@ class Service:
                 raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
             try:  # a config this version cannot run fails before anything is recorded
                 cfg_dict = dict(fold(events)["config"])
-                if concurrency is not None:
-                    cfg_dict["concurrency"] = concurrency
+                cfg_dict.update(overrides)
                 evolution = Evolution(EvolveConfig.from_dict(cfg_dict), self.ledger_path)
                 _preflight_model_tools(evolution.config)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
+            extra_claim = {k: v for k, v in overrides.items() if k != "concurrency"}
             try:  # the run reads as running in this process from here on, for every other process too
-                claim_resume(self.ledger_path, run_id, by=by, why=why, force=force,
-                             expect=events[-1].seq if expect is None else expect,
-                             concurrency=concurrency)
+                claim_resume(
+                    self.ledger_path,
+                    run_id,
+                    by=by,
+                    why=why,
+                    force=force,
+                    expect=events[-1].seq if expect is None else expect,
+                    concurrency=concurrency,
+                    **extra_claim,
+                )
             except (ValueError, RunBusy, LedgerConflict) as error:
                 raise ApiError(HTTPStatus.CONFLICT, f"{error}" + ("; resume with force" if isinstance(error, RunBusy)
                                                                   else "")) from None

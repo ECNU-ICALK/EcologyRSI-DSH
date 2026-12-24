@@ -820,14 +820,14 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         return hit ? hit.value : (runnableOptions[fallbackIdx]?.value || "");
       };
       const [first, setFirst] = useState(() => pickDefault(["pjlab/deepseek-v4.1-flash"], 0));
-      const [second, setSecond] = useState(() => pickDefault(["token-plan/Sage-S2.1-Flash", "token-plan/sage-s2.1-flash"], 1));
+      const [second, setSecond] = useState(() => pickDefault(["token-plan/Sage-S2.1-Flash-Data", "token-plan/sage-s2.1-flash-data", "token-plan/Sage-S2.1-Flash", "token-plan/sage-s2.1-flash"], 1));
       const [probes, setProbes] = useState("6");
       const [running, setRunning] = useState(false);
       const [report, setReport] = useState(null);
       const [err, setErr] = useState("");
       useEffect(() => {
         if (!first && runnableOptions.length) setFirst(pickDefault(["pjlab/deepseek-v4.1-flash"], 0));
-        if (!second && runnableOptions.length > 1) setSecond(pickDefault(["token-plan/Sage-S2.1-Flash", "token-plan/sage-s2.1-flash"], 1));
+        if (!second && runnableOptions.length > 1) setSecond(pickDefault(["token-plan/Sage-S2.1-Flash-Data", "token-plan/sage-s2.1-flash-data", "token-plan/Sage-S2.1-Flash", "token-plan/sage-s2.1-flash"], 1));
       }, [runnableOptions]);
       const runBench = async () => {
         const chosen = [...new Set([first, second].filter(Boolean))];

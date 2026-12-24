@@ -437,6 +437,7 @@ def _relay_beats_incumbent(
     ):
         return False
     if paired >= 4:
+        raw_robust = (hl_delta - loss) if hl_delta is not None else robust_delta
         if better <= paired / 2.0:
             if mean_delta < SPLIT_MIN_DELTA_SHARE * eff_min:
                 return False
@@ -453,6 +454,13 @@ def _relay_beats_incumbent(
                     return False
             elif hl_delta is None or hl_delta < MAJORITY_HL_TO_LOSS_RATIO * loss:
                 return False
+        elif (
+            raw_robust is not None
+            and raw_robust <= 0.0
+            and eff_min > 0.0
+            and mean_delta < SPLIT_MIN_DELTA_SHARE * eff_min
+        ):
+            return False
     return True
 
 

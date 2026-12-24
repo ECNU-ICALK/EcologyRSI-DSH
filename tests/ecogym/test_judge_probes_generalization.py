@@ -479,23 +479,39 @@ class PairedSEWalkForwardAndEarlyStopTests(unittest.TestCase):
         )
         self.assertTrue(res_strong["passed"], res_strong)
 
-        # 4) Pre-fold non-regression uses -z_pre * SE_pre_paired cleanly
+        # 4) Pre-fold non-regression uses -z_pre * SE_pre_paired cleanly on moderate starts (< 0.15);
+        #    on strong templates (start=0.30 >= 0.20), V28 enforces strict pre_delta >= 0.0!
+        mod_uq = _make_noisy_block_eval(self.uq_stage, block_gains=np.full(n_uq, 0.10), name="sm_uq")
+        mod_pre = _make_noisy_block_eval(self.pre_stage, block_gains=np.full(n_pre, 0.10), name="sm_pre")
         dip_wave = np.where((np.arange(n_pre) // 2) % 2 == 0, 0.08, -0.08)
         dip_wave = dip_wave - dip_wave.mean()
-        pre_noisy_dip = _make_noisy_block_eval(
-            self.pre_stage, block_gains=0.30 + 0.001 + dip_wave, name="p_dip"
+        pre_noisy_dip_mod = _make_noisy_block_eval(
+            self.pre_stage, block_gains=0.10 + 0.001 + dip_wave, name="p_dip_mod"
         )
-        se_pre_dip = paired_block_se(pre_noisy_dip, strong_pre)
+        se_pre_dip = paired_block_se(pre_noisy_dip_mod, mod_pre)
         assert se_pre_dip is not None
         self.assertGreater(SE_PRE_Z * se_pre_dip, 0.005)
-        cand_big_uq = _make_noisy_block_eval(
-            self.uq_stage, block_gains=0.30 + 0.05 + rng.normal(0.0, 0.01, size=n_uq), name="cb_uq"
+        cand_big_uq_mod = _make_noisy_block_eval(
+            self.uq_stage, block_gains=0.10 + 0.05 + rng.normal(0.0, 0.01, size=n_uq), name="cb_uq_mod"
         )
         res_pre_tol = walk_forward_selection(
-            cand_big_uq, strong_uq, candidate_pre=pre_noisy_dip, start_pre=strong_pre, unique_evals=1
+            cand_big_uq_mod, mod_uq, candidate_pre=pre_noisy_dip_mod, start_pre=mod_pre, unique_evals=1
         )
         self.assertTrue(res_pre_tol["passed"], res_pre_tol)
         self.assertTrue(res_pre_tol.get("pre_noise_tolerated"))
+
+        pre_noisy_dip_strong = _make_noisy_block_eval(
+            self.pre_stage, block_gains=0.30 + 0.001 + dip_wave, name="p_dip"
+        )
+        cand_big_uq = _make_noisy_block_eval(
+            self.uq_stage, block_gains=0.30 + 0.05 + rng.normal(0.0, 0.01, size=n_uq), name="cb_uq"
+        )
+        res_strong_strict = walk_forward_selection(
+            cand_big_uq, strong_uq, candidate_pre=pre_noisy_dip_strong, start_pre=strong_pre, unique_evals=1
+        )
+        self.assertFalse(res_strong_strict["passed"], res_strong_strict)
+        self.assertEqual(res_strong_strict["reason"], "pre_fold_regression")
+        self.assertEqual(res_strong_strict["effective_pre_floor"], 0.0)
 
         # 5) Scalar fallback effective_replace_margin has NO cliff at start=0.15
         m_below = effective_replace_margin(0.149, 6)

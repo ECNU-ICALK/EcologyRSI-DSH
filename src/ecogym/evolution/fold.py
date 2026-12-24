@@ -27,6 +27,7 @@ session; read from the episodes' own events, not from the rounds (on
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -68,6 +69,7 @@ EVENT_KINDS = frozenset({
     "adoption_checked",  # an adopted version against the one it replaced, on the training tasks' validation period
     "method_reference_checked",  # optional public-method reference on development, after round commit
     "template_attribution_checked",  # fixed vs episode-selected programs on development, after round commit
+    "voi_reprobe_checked",  # lightweight incumbent-only VOI probe resetting fast-track drift counters
     "outage_started",  # a model service stopped answering: no session starts until it answers again
     "outage_ended",
     "evolve_resumed",  # who continued a stopped run (a person, or the service by itself) and why it had stopped
@@ -286,15 +288,35 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
             if current is not None:
                 current.setdefault("outages", []).append({"at": event.at, "kind": event.kind, **body})
             continue
+        if event.kind == "voi_reprobe_checked":
+            view.setdefault("voi_reprobes", []).append({"at": event.at, "seq": event.seq, **body})
+            continue
         if event.kind == "evolve_resumed":  # the resuming process owns the run from here, before its first round
             view.setdefault("resumes", []).append({"at": event.at, **body})
             _running(view)
             if body.get("owner"):
                 view["owner"] = body["owner"]
+            cfg_updates: dict[str, Any] = {}
             if (isinstance(body.get("concurrency"), int)
                     and not isinstance(body.get("concurrency"), bool)
                     and body["concurrency"] > 0):
-                view["config"] = {**(view.get("config") or {}), "concurrency": body["concurrency"]}
+                cfg_updates["concurrency"] = body["concurrency"]
+            for str_key in ("model", "evolver_model"):
+                raw_s = body.get(str_key)
+                if isinstance(raw_s, str) and raw_s.strip():
+                    cfg_updates[str_key] = raw_s.strip()
+            raw_dl = body.get("deadline_unix")
+            if (isinstance(raw_dl, (int, float)) and not isinstance(raw_dl, bool)
+                    and math.isfinite(float(raw_dl)) and float(raw_dl) > 0.0):
+                cfg_updates["deadline_unix"] = float(raw_dl)
+            raw_res = body.get("holdout_verify_reserve_seconds")
+            if (isinstance(raw_res, (int, float)) and not isinstance(raw_res, bool)
+                    and math.isfinite(float(raw_res)) and float(raw_res) >= 0.0):
+                cfg_updates["holdout_verify_reserve_seconds"] = float(raw_res)
+            if isinstance(body.get("auto_verify_on_finish"), bool):
+                cfg_updates["auto_verify_on_finish"] = body["auto_verify_on_finish"]
+            if cfg_updates:
+                view["config"] = {**(view.get("config") or {}), **cfg_updates}
             continue
         if event.kind == "bootstrap_step_started":
             waiting_by_model.clear()

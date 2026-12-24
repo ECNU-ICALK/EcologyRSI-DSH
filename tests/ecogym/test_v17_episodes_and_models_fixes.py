@@ -554,12 +554,13 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         res_ok = tools_mod.walk_forward_selection(c_ok, s_lo, candidate_pre=c_ok, start_pre=s_lo, unique_evals=1)
         self.assertTrue(res_ok["passed"], res_ok)
 
-        # 3) Large se_pre -> pre_floor capped at -PRE_MAX_LOSS_CAP (-0.025), rejecting -0.04 pre regression!
-        start_uq = _make_block_eval([0.50] * 12, stage_name="calibration_uq")
-        cand_uq = _make_block_eval([0.40] * 12, stage_name="calibration_uq")  # +0.10 uq gain
-        start_pre = _make_block_eval([0.50] * 12, stage_name="calibration_pre")
+        # 3) On moderate start (< STRONG_TEMPLATE_SCORE_FLOOR=0.15), large se_pre caps pre_floor at
+        #    -PRE_MAX_LOSS_CAP (-0.025), rejecting -0.04 pre regression!
+        start_uq = _make_block_eval([0.90] * 12, stage_name="calibration_uq")
+        cand_uq = _make_block_eval([0.80] * 12, stage_name="calibration_uq")  # +0.10 uq gain
+        start_pre = _make_block_eval([0.90] * 12, stage_name="calibration_pre")
         # Wild pre swings give large se_pre (> 0.05) and mean pre_delta around -0.04 (< -0.025 cap)
-        cand_pre_bad = _make_block_eval([0.30, 0.30, 0.30, 0.72, 0.72, 0.72] * 2, stage_name="calibration_pre")
+        cand_pre_bad = _make_block_eval([0.70, 0.70, 0.70, 1.12, 1.12, 1.12] * 2, stage_name="calibration_pre")
         res_cap = tools_mod.walk_forward_selection(
             cand_uq, start_uq, candidate_pre=cand_pre_bad, start_pre=start_pre, unique_evals=1
         )
@@ -568,6 +569,18 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         self.assertEqual(res_cap["effective_pre_floor"], -tools_mod.PRE_MAX_LOSS_CAP)
         self.assertFalse(res_cap["passed"])
         self.assertEqual(res_cap["reason"], "pre_fold_regression")
+
+        # 3b) V28 strong-template guard (start=0.50 >= 0.20) tightens effective_pre_floor to 0.0
+        strong_uq = _make_block_eval([0.50] * 12, stage_name="calibration_uq")
+        strong_cand_uq = _make_block_eval([0.40] * 12, stage_name="calibration_uq")
+        strong_pre = _make_block_eval([0.50] * 12, stage_name="calibration_pre")
+        strong_pre_bad = _make_block_eval([0.30, 0.30, 0.30, 0.72, 0.72, 0.72] * 2, stage_name="calibration_pre")
+        res_strong_cap = tools_mod.walk_forward_selection(
+            strong_cand_uq, strong_uq, candidate_pre=strong_pre_bad, start_pre=strong_pre, unique_evals=1
+        )
+        self.assertEqual(res_strong_cap["effective_pre_floor"], 0.0)
+        self.assertFalse(res_strong_cap["passed"])
+        self.assertEqual(res_strong_cap["reason"], "pre_fold_regression")
 
     def test_episode_tools_records_stage_matched_unique_eval_deltas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

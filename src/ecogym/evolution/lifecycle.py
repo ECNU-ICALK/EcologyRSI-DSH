@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import math
 import os
 import re
 import socket
@@ -566,8 +567,21 @@ def stale(view: dict[str, Any]) -> bool:
     return quiet > longest * 2 + 1800 + float(config.get("outage_minutes") or 0) * 60
 
 
-def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = None, force: bool = False,
-                 expect: int | None = None, concurrency: int | None = None) -> dict[str, Any]:
+def claim_resume(
+    ledger_path: Path,
+    run_id: str,
+    *,
+    by: str,
+    why: str | None = None,
+    force: bool = False,
+    expect: int | None = None,
+    concurrency: int | None = None,
+    model: str | None = None,
+    evolver_model: str | None = None,
+    deadline_unix: float | None = None,
+    holdout_verify_reserve_seconds: float | None = None,
+    auto_verify_on_finish: bool | None = None,
+) -> dict[str, Any]:
     """Record that this process continues a stopped or failed run (or one whose process is gone), before it starts."""
 
     from ..kernel.ledger import LedgerConflict
@@ -576,6 +590,36 @@ def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = N
         isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1
     ):
         raise ValueError("concurrency must be a positive integer")
+    if model is not None:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty model reference string")
+        model = model.strip()
+        providers.split(model)
+    if evolver_model is not None:
+        if not isinstance(evolver_model, str) or not evolver_model.strip():
+            raise ValueError("evolver_model must be a non-empty model reference string")
+        evolver_model = evolver_model.strip()
+        providers.split(evolver_model)
+    if deadline_unix is not None:
+        if (
+            isinstance(deadline_unix, bool)
+            or not isinstance(deadline_unix, (int, float))
+            or not math.isfinite(float(deadline_unix))
+            or float(deadline_unix) <= 0.0
+        ):
+            raise ValueError("deadline_unix must be a positive finite Unix timestamp")
+        deadline_unix = float(deadline_unix)
+    if holdout_verify_reserve_seconds is not None:
+        if (
+            isinstance(holdout_verify_reserve_seconds, bool)
+            or not isinstance(holdout_verify_reserve_seconds, (int, float))
+            or not math.isfinite(float(holdout_verify_reserve_seconds))
+            or float(holdout_verify_reserve_seconds) < 0.0
+        ):
+            raise ValueError("holdout_verify_reserve_seconds must be a finite number of seconds, 0 or more")
+        holdout_verify_reserve_seconds = float(holdout_verify_reserve_seconds)
+    if auto_verify_on_finish is not None and not isinstance(auto_verify_on_finish, bool):
+        raise ValueError("auto_verify_on_finish must be a boolean")
     with Ledger(ledger_path) as ledger:
         events = ledger.events(run_id)
         if not events or events[0].kind != "evolve_started":
@@ -594,6 +638,16 @@ def claim_resume(ledger_path: Path, run_id: str, *, by: str, why: str | None = N
         }
         if concurrency is not None:
             body["concurrency"] = concurrency
+        if model is not None:
+            body["model"] = model
+        if evolver_model is not None:
+            body["evolver_model"] = evolver_model
+        if deadline_unix is not None:
+            body["deadline_unix"] = deadline_unix
+        if holdout_verify_reserve_seconds is not None:
+            body["holdout_verify_reserve_seconds"] = holdout_verify_reserve_seconds
+        if auto_verify_on_finish is not None:
+            body["auto_verify_on_finish"] = auto_verify_on_finish
         ledger.append(run_id, "evolve_resumed", body, after=events[-1].seq)
     return view
 

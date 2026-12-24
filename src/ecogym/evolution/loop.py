@@ -786,6 +786,20 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
     stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
     if bool(ep.get("provider_starved") or stats.get("provider_starved")):
         return True
+    has_split_telem = any(
+        k in src
+        for src in (ep, stats)
+        for k in ("ttfb_excess_seconds", "stream_pause_seconds", "output_tokens", "streaming_tokens_per_sec")
+    )
+    if has_split_telem:
+        if ep.get("provider_starved") is False or stats.get("provider_starved") is False:
+            return False
+        ttfb_ex = finite_float(ep.get("ttfb_excess_seconds", stats.get("ttfb_excess_seconds"))) or 0.0
+        pause_s = finite_float(ep.get("stream_pause_seconds", stats.get("stream_pause_seconds"))) or 0.0
+        if (ttfb_ex + pause_s) >= 240.0:
+            return True
+        tps = finite_float(ep.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
+        return bool(tps is not None and tps < 12.0)
     excess = _provider_starved_excess_wait(ep)
     return excess is not None and excess >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS
 
@@ -811,6 +825,7 @@ def _episode_health_fields(
     )
     ttfb_excess = finite_float(source.get("ttfb_excess_seconds", stats_map.get("ttfb_excess_seconds")))
     stream_pause = finite_float(source.get("stream_pause_seconds", stats_map.get("stream_pause_seconds")))
+    stream_tps = finite_float(source.get("streaming_tokens_per_sec", stats_map.get("streaming_tokens_per_sec")))
     asleep_s = finite_float(source.get("asleep_seconds"))
     eff_stall_comp = hard_comp if hard_comp is not None else extended
     uncomp = round(max(0.0, max(lost, stalled) - eff_stall_comp), 1)
@@ -820,12 +835,14 @@ def _episode_health_fields(
         source.get("scored") if isinstance(source.get("scored"), Mapping) else {}
     )
     start_local = _extract_start_local_score(source, started=started)
+    explicit_keep_raw = source.get("explicit_keep_start", stats_map.get("explicit_keep_start"))
     out: dict[str, Any] = {
         "exit_code": source.get("exit_code"),
         "local_evaluations": int(raw_evals) if isinstance(raw_evals, int) and not isinstance(raw_evals, bool) else None,
         "submissions": int(raw_subs) if isinstance(raw_subs, int) and not isinstance(raw_subs, bool) else None,
         "uncompensated_lost_seconds": uncomp,
         "kept_start": bool(source.get("kept_start")),
+        **({"explicit_keep_start": bool(explicit_keep_raw)} if isinstance(explicit_keep_raw, bool) else {}),
         "auto_ratchet": bool(
             scored_map.get("auto_ratchet") if "auto_ratchet" in scored_map else source.get("auto_ratchet")
         ),
@@ -850,13 +867,22 @@ def _episode_health_fields(
         out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
     if stream_pause is not None and stream_pause > 0.0:
         out["stream_pause_seconds"] = round(float(stream_pause), 1)
+    if stream_tps is not None and stream_tps >= 0.0:
+        out["streaming_tokens_per_sec"] = round(float(stream_tps), 2)
     if asleep_s is not None and asleep_s > 0.0:
         out["asleep_seconds"] = round(float(asleep_s), 1)
-    if _is_provider_starved(source):
+    starved_flag = _is_provider_starved(source)
+    if starved_flag:
         out["provider_starved"] = True
     excess_wait = _provider_starved_excess_wait(source)
     if excess_wait is not None and excess_wait > 0.0:
         out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
+        if not starved_flag and source.get("status") != "finished" and (
+            source.get("provider_starved") is False or stats_map.get("provider_starved") is False
+        ):
+            out["provider_starved"] = False
+            if ttfb_excess is not None and "ttfb_excess_seconds" not in out:
+                out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
     if budget_seconds is not None and is_finite(budget_seconds):
         out["budget_seconds"] = round(float(budget_seconds), 1)
     return out
@@ -3554,15 +3580,7 @@ class Evolution:
     def view(self, run_id: str) -> dict[str, Any]:
         with Ledger(self.ledger_path) as ledger:
             events = ledger.events(run_id)
-        folded = fold(events)
-        voi_reprobes = [
-            {"at": ev.at, "seq": ev.seq, **ev.body}
-            for ev in events
-            if ev.kind == "voi_reprobe_checked" and isinstance(ev.body, Mapping)
-        ]
-        if voi_reprobes:
-            folded["voi_reprobes"] = voi_reprobes
-        return folded
+        return fold(events)
 
     def _incumbent_template_scores_by_task(
         self,

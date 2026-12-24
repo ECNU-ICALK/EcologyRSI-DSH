@@ -477,6 +477,14 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                 },
             }
 
+            # Also stage a >75% (4/5=80%) severe zero-cell variant to verify V28 retains hard blocker on >75%
+            v_severe = tools.work / "variants" / "v_severe"
+            copy_tree(seed().root / "template", v_severe)
+            (v_severe / "predictor.py").write_text(
+                (v_severe / "predictor.py").read_text(encoding="utf-8") + "\n# severe80\n",
+                encoding="utf-8",
+            )
+
             def _fake_judge(template_dir: Path, *_args, **_kw):
                 txt = (template_dir / "predictor.py").read_text(encoding="utf-8")
                 if "# boot2" in txt:
@@ -484,7 +492,7 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                         b1.task.id: {
                             "status": "ok", "score": 0.08, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
                             "errors": [], "stderr": "",
-                            # 2/4 = 50% zero-skill cells on task 1 (>= 25% threshold!)
+                            # 2/4 = 50% zero-skill cells on improving (+0.08 over naive) task -> V28 advisory warning
                             "cells": [
                                 {"cell": "y_main@1", "skill": 0.16},
                                 {"cell": "y_main@2", "skill": 0.16},
@@ -496,6 +504,31 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                             "status": "ok", "score": 0.17, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
                             "errors": [], "stderr": "",
                             # All horizons active on task 2 so all-task dead_horizons is EMPTY!
+                            "cells": [
+                                {"cell": "y_main@1", "skill": 0.20},
+                                {"cell": "y_main@2", "skill": 0.18},
+                                {"cell": "y_main@4", "skill": 0.16},
+                                {"cell": "y_main@8", "skill": 0.14},
+                            ],
+                        },
+                    }
+                if "# severe80" in txt:
+                    return {
+                        b1.task.id: {
+                            "status": "ok", "score": 0.06, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
+                            "errors": [], "stderr": "",
+                            # 4/5 = 80% (>75%) zero-skill cells -> STILL hard-blocked!
+                            "cells": [
+                                {"cell": "y_main@1", "skill": 0.30},
+                                {"cell": "y_main@2", "skill": 0.0},
+                                {"cell": "y_main@4", "skill": 0.0},
+                                {"cell": "y_main@8", "skill": 0.0},
+                                {"cell": "y_main@16", "skill": 0.0},
+                            ],
+                        },
+                        b2.task.id: {
+                            "status": "ok", "score": 0.17, "coverage": 1.0, "fit_seconds": 0.1, "seconds": 0.2,
+                            "errors": [], "stderr": "",
                             "cells": [
                                 {"cell": "y_main@1", "skill": 0.20},
                                 {"cell": "y_main@2", "skill": 0.18},
@@ -519,23 +552,33 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                 patch.object(tools, "_judge_template", side_effect=_fake_judge),
                 patch.object(tools, "_attach_pre_screen", return_value=None),
             ):
-                out = tools.screen_templates(["v_boot2", "v_clean"], scope="full")
+                out = tools.screen_templates(["v_boot2", "v_severe", "v_clean"], scope="full")
 
             by_v = {v["name"]: v for v in out["variants"]}
             boot2 = by_v["v_boot2"]
             self.assertNotIn("dead_horizons", boot2)  # old check was 100% blind to this!
-            self.assertIn("zero_cell_tasks", boot2)
-            self.assertTrue(any("v24.zc1@1" in t and "50%" in t for t in boot2["zero_cell_tasks"]))
-            self.assertIn("zero_cell_warning", boot2)
+            # V28 P1-2: 50% zero-cell improving task downgrades to advisory warning (no hard blocker)
+            self.assertIn("zero_cell_advisory_tasks", boot2)
+            self.assertTrue(any("v24.zc1@1" in t and "50%" in t for t in boot2["zero_cell_advisory_tasks"]))
+            self.assertIn("zero_cell_advisory", boot2)
+            self.assertNotIn("check_candidate_blockers", boot2)
+            self.assertTrue(any("收缩回持续性基线提醒" in w for w in boot2.get("warnings") or ()), boot2)
+
+            # >75% (80%) collapse STILL surfaces hard blocker in screen_templates & note!
+            severe = by_v["v_severe"]
+            self.assertIn("zero_cell_tasks", severe)
+            self.assertTrue(any("v24.zc1@1" in t and "80%" in t for t in severe["zero_cell_tasks"]))
+            self.assertIn("zero_cell_warning", severe)
             self.assertTrue(
-                any("零技能格塌陷硬拦截" in b for b in boot2.get("check_candidate_blockers") or ()),
-                boot2,
+                any("零技能格塌陷硬拦截" in b for b in severe.get("check_candidate_blockers") or ()),
+                severe,
             )
-            self.assertTrue(any("零技能格塌陷硬拦截" in w for w in boot2.get("warnings") or ()), boot2)
+            self.assertTrue(any("零技能格塌陷硬拦截" in w for w in severe.get("warnings") or ()), severe)
             self.assertIn("零技能格硬拦截预检", out["note"])
 
             clean = by_v["v_clean"]
             self.assertNotIn("zero_cell_warning", clean)
+            self.assertNotIn("zero_cell_advisory", clean)
             self.assertNotIn("check_candidate_blockers", clean)
 
     def test_screen_templates_surfaces_static_modularity_hardcoding_and_scratch_blockers(self) -> None:

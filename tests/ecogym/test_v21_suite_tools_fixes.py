@@ -557,26 +557,28 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertAlmostEqual(WALK_FORWARD_HORIZON_MAX_CAP, 0.06, places=4)
         self.assertAlmostEqual(PRE_HORIZON_CATASTROPHIC_CAP, 0.10, places=4)
         horizons = (1, 6, 24)
-        s_uq = _make_wf_block_eval([0.85] * 12, stage_name="calibration_uq", horizons=horizons)
-        s_pre = _make_wf_block_eval([0.85] * 12, stage_name="calibration_pre", horizons=horizons)
+        # Use moderate start=0.12 (err=0.88 < STRONG_TEMPLATE_SCORE_FLOOR=0.15) to verify the 0.06 max cap;
+        # then verify V28 tightens start >= 0.15 to STRONG_TEMPLATE_HORIZON_CAP=0.03.
+        s_uq = _make_wf_block_eval([0.88] * 12, stage_name="calibration_uq", horizons=horizons)
+        s_pre = _make_wf_block_eval([0.88] * 12, stage_name="calibration_pre", horizons=horizons)
 
         # 1) Run #1 ep:0269fe7f1d07 replay: huge h=24 moving-block SE previously widened wf_horizon_caps["24"]
         #    to ~0.095, letting wf_h[24] = -0.0666 slip past! Now wf_horizon_caps["24"] <= 0.06 -> BLOCKED!
         # Construct block errors for h=24 with strong alternating wave (huge paired block SE) and mean drop:
         # UQ h=24 gain ~ +0.012, PRE h=24 drop ~ -0.1455 -> wf_h[24] ~ -0.0667 < -0.06!
-        h24_uq_wave = [0.68, 0.68, 0.68, 0.96, 0.96, 0.96, 0.68, 0.68, 0.68, 0.96, 0.96, 0.96]
-        h24_pre_wave = [0.76, 0.76, 0.76, 1.18, 1.18, 1.18, 0.76, 0.76, 0.76, 1.18, 1.18, 1.18]
+        h24_uq_wave = [0.71, 0.71, 0.71, 0.99, 0.99, 0.99, 0.71, 0.71, 0.71, 0.99, 0.99, 0.99]
+        h24_pre_wave = [0.79, 0.79, 0.79, 1.21, 1.21, 1.21, 0.79, 0.79, 0.79, 1.21, 1.21, 1.21]
         c_uq = _make_wf_block_eval(
-            [0.85] * 12,
+            [0.88] * 12,
             stage_name="calibration_uq",
             horizons=horizons,
-            horizon_errors={1: [0.70] * 12, 6: [0.70] * 12, 24: h24_uq_wave},
+            horizon_errors={1: [0.73] * 12, 6: [0.73] * 12, 24: h24_uq_wave},
         )
         c_pre = _make_wf_block_eval(
-            [0.85] * 12,
+            [0.88] * 12,
             stage_name="calibration_pre",
             horizons=horizons,
-            horizon_errors={1: [0.72] * 12, 6: [0.72] * 12, 24: h24_pre_wave},
+            horizon_errors={1: [0.75] * 12, 6: [0.75] * 12, 24: h24_pre_wave},
         )
         res_0269 = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre, start_pre=s_pre, pre_available=True)
         self.assertFalse(res_0269["passed"], res_0269)
@@ -586,20 +588,38 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertAlmostEqual(res_0269["wf_horizon_caps"]["24"], WALK_FORWARD_HORIZON_MAX_CAP, places=4)
         self.assertEqual(res_0269["tripped_horizon_scope"], "walk_forward")
 
+        # 1b) V28 strong-template guard (start=0.15 >= STRONG_TEMPLATE_SCORE_FLOOR): tightens cap to 0.03
+        s_uq_strong = _make_wf_block_eval([0.85] * 12, stage_name="calibration_uq", horizons=horizons)
+        s_pre_strong = _make_wf_block_eval([0.85] * 12, stage_name="calibration_pre", horizons=horizons)
+        c_uq_strong = _make_wf_block_eval(
+            [0.85] * 12, stage_name="calibration_uq", horizons=horizons,
+            horizon_errors={1: [0.70] * 12, 6: [0.70] * 12, 24: [0.68, 0.68, 0.68, 0.96, 0.96, 0.96] * 2},
+        )
+        c_pre_strong = _make_wf_block_eval(
+            [0.85] * 12, stage_name="calibration_pre", horizons=horizons,
+            horizon_errors={1: [0.72] * 12, 6: [0.72] * 12, 24: [0.76, 0.76, 0.76, 1.18, 1.18, 1.18] * 2},
+        )
+        res_strong = walk_forward_selection(
+            c_uq_strong, s_uq_strong, candidate_pre=c_pre_strong, start_pre=s_pre_strong, pre_available=True
+        )
+        self.assertFalse(res_strong["passed"], res_strong)
+        self.assertEqual(res_strong["reason"], "horizon_loss_above_cap")
+        self.assertAlmostEqual(res_strong["wf_horizon_caps"]["24"], 0.03, places=4)
+
         # 2) Pre-horizon catastrophic floor (-0.10 when pre_start >= 0):
         #    Even when UQ h=24 surges +0.13 so wf_h[24] = 0.5*(+0.13 - 0.145) = -0.0075 >= -0.06,
         #    pre_horizons["24"] = -0.145 < -0.10 MUST still block as pre_catastrophic!
         c_uq_mask = _make_wf_block_eval(
-            [0.85] * 12,
+            [0.88] * 12,
             stage_name="calibration_uq",
             horizons=horizons,
-            horizon_errors={1: [0.72] * 12, 6: [0.72] * 12, 24: [0.72] * 12},
+            horizon_errors={1: [0.75] * 12, 6: [0.75] * 12, 24: [0.75] * 12},
         )
         c_pre_cat = _make_wf_block_eval(
-            [0.85] * 12,
+            [0.88] * 12,
             stage_name="calibration_pre",
             horizons=horizons,
-            horizon_errors={1: [0.72] * 12, 6: [0.72] * 12, 24: [0.995] * 12},  # pre_h[24] = -0.145
+            horizon_errors={1: [0.75] * 12, 6: [0.75] * 12, 24: [1.025] * 12},  # pre_h[24] = -0.145
         )
         res_pre_cat = walk_forward_selection(
             c_uq_mask, s_uq, candidate_pre=c_pre_cat, start_pre=s_pre, pre_available=True

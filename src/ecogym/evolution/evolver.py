@@ -20806,36 +20806,35 @@ class EvolverTools:
                 eval_metrics["probe_evaluated_tasks"] = int(probes_agg["evaluated_tasks"])
         probe_status = str(eval_result.get("status") or "")
         compact_task_diag, eval_error_summary = _summarize_eval_diagnostics(eval_result)
-        if probe_status == "ok":
+        tasks_map = eval_result.get("tasks") if isinstance(eval_result.get("tasks"), Mapping) else {}
+        all_zero_eligible = bool(
+            tasks_map
+            and mt_err_count == 0
+            and all(
+                isinstance(t_v, Mapping)
+                and t_v.get("status") in ("ok", "skipped_empty")
+                and (bool(t_v.get("zero_eligible_origins")) or bool(t_v.get("skipped_empty")))
+                and not t_v.get("error")
+                for t_v in tasks_map.values()
+            )
+        )
+        dry_ok = not has_model_def or (
+            isinstance(train_out.get("contract_dry_run"), Mapping)
+            and bool(train_out["contract_dry_run"].get("ok"))
+        )
+        if not is_builtin_trainer and all_zero_eligible and dry_ok:
+            eval_metrics["status"] = "ready"
+            eval_metrics["probe_status"] = "no_eligible_origins"
+        elif probe_status == "ok":
             eval_metrics["status"] = "ok"
         elif probe_status == "custom_artifact_ready":
             eval_metrics["status"] = "ready"
             eval_metrics["probe_status"] = "custom_artifact_ready"
         elif not is_builtin_trainer:
-            tasks_map = eval_result.get("tasks") if isinstance(eval_result.get("tasks"), Mapping) else {}
-            all_zero_eligible = bool(
-                tasks_map
-                and mt_err_count == 0
-                and all(
-                    isinstance(t_v, Mapping)
-                    and t_v.get("status") == "ok"
-                    and bool(t_v.get("zero_eligible_origins"))
-                    and not t_v.get("error")
-                    for t_v in tasks_map.values()
-                )
-            )
-            dry_ok = not has_model_def or (
-                isinstance(train_out.get("contract_dry_run"), Mapping)
-                and bool(train_out["contract_dry_run"].get("ok"))
-            )
-            if all_zero_eligible and dry_ok:
-                eval_metrics["status"] = "ready"
-                eval_metrics["probe_status"] = "no_eligible_origins"
-            else:
-                # Preserve honest failure status on failed Track-1/Track-2 custom auto-evals instead of
-                # rewriting them to status="ready" (which misleads downstream artifact tables).
-                eval_metrics["status"] = probe_status or "eval_unavailable"
-                eval_metrics["probe_status"] = "eval_unavailable"
+            # Preserve honest failure status on failed Track-1/Track-2 custom auto-evals instead of
+            # rewriting them to status="ready" (which misleads downstream artifact tables).
+            eval_metrics["status"] = probe_status or "eval_unavailable"
+            eval_metrics["probe_status"] = "eval_unavailable"
         elif probe_status:
             eval_metrics["status"] = probe_status
         if compact_task_diag:
@@ -20981,11 +20980,11 @@ class EvolverTools:
                 art_md = ev_dir / "model_artifacts.md"
                 if art_md.is_file():
                     existing = art_md.read_text(encoding="utf-8")
-                    if "## 当前契约制品（本代新训）" not in existing:
-                        existing = existing.rstrip() + "\n\n## 当前契约制品（本代新训）\n\n"
+                    if "## 本代新增独立模型制品" not in existing:
+                        existing = existing.rstrip() + "\n\n## 本代新增独立模型制品（当前契约）\n\n"
                     content = existing + note_line
                 else:
-                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 当前契约制品（本代新训）\n\n" + note_line
+                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品（当前契约）\n\n" + note_line
                 fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
                 tmp_path = Path(tmp_name)
                 try:

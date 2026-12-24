@@ -185,15 +185,15 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
             self.assertIn("无有效起始模板保底", msg_missing)
 
     def test_pre_fold_block_count_calibration_rescues_small_n_and_protects_well_powered(self) -> None:
-        # Compare n=7 (small greenhouse fold) vs n=36 (well-powered fold) with non-trivial start=0.20,
-        # similar se_pre (~0.014) and pre_delta (~ -0.018):
+        # Compare n=7 (small greenhouse fold) vs n=36 (well-powered fold) with non-trivial moderate start=0.10
+        # (< STRONG_TEMPLATE_SCORE_FLOOR=0.15), similar se_pre (~0.014) and pre_delta (~ -0.018):
         # - On n=7: scale = min(2.0, sqrt(30/7)) = 2.0 -> eff_pre_z = 1.80 -> pre_floor = -0.025 -> PASSES!
         # - On n=36: scale = 1.0 -> eff_pre_z = 0.90 -> pre_floor ~= -0.0126 -> BLOCKED!
-        start_score = 0.20
-        base_err = 1.0 - start_score  # 0.80 -> skill = 0.20
+        start_score = 0.10
+        base_err = 1.0 - start_score  # 0.90 -> skill = 0.10
 
         # Build 7-block pre-fold with autocorrelated block regimes giving pre_delta ~= -0.018 and se_pre ~= 0.015
-        pre_errs_7 = [0.77, 0.77, 0.86, 0.86, 0.785, 0.85, 0.825]
+        pre_errs_7 = [0.87, 0.87, 0.96, 0.96, 0.885, 0.95, 0.925]
         s_uq_7 = _make_block_eval([base_err] * 7, stage_name="calibration_uq")
         c_uq_7 = _make_block_eval([base_err - 0.12] * 7, stage_name="calibration_uq")
         s_pre_7 = _make_block_eval([base_err] * 7, stage_name="calibration_pre")
@@ -211,11 +211,19 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         self.assertAlmostEqual(res_7["pre_block_scale"], PRE_SMALL_BLOCK_MAX_SCALE, places=4)
         self.assertGreaterEqual(res_7["effective_pre_floor"], -PRE_MAX_LOSS_CAP - 1e-9)
 
+        # V28 strong-template guard: at start=0.20 (>= STRONG_TEMPLATE_STRICT_PRE_FLOOR), same -0.018 dip is BLOCKED
+        s_uq_s = _make_block_eval([0.80] * 7, stage_name="calibration_uq")
+        c_uq_s = _make_block_eval([0.68] * 7, stage_name="calibration_uq")
+        s_pre_s = _make_block_eval([0.80] * 7, stage_name="calibration_pre")
+        c_pre_s = _make_block_eval([0.77, 0.77, 0.86, 0.86, 0.785, 0.85, 0.825], stage_name="calibration_pre")
+        res_strong = walk_forward_selection(c_uq_s, s_uq_s, candidate_pre=c_pre_s, start_pre=s_pre_s, unique_evals=1)
+        self.assertFalse(res_strong["passed"], res_strong)
+        self.assertEqual(res_strong["reason"], "pre_fold_regression")
+        self.assertEqual(res_strong["effective_pre_floor"], 0.0)
+
         # Now build well-powered n=36 with similar pre_delta (~ -0.018) and se_pre (~0.014):
         # Block-level waves of length 3 give moving-block SE ~= 0.014 while n=36 >= PRE_BLOCK_REF=30.
-        pattern_36 = ([0.72] * 3 + [0.90] * 3) * 6  # RMS ~ 0.8150 -> skill ~ 0.185 -> pre_delta ~ -0.015
-        # Tune slightly so pre_delta ~ -0.018 and -0.90 * se_pre > pre_delta
-        pattern_36 = ([0.73] * 3 + [0.90] * 3) * 6
+        pattern_36 = ([0.83] * 3 + [1.00] * 3) * 6
         s_uq_36 = _make_block_eval([base_err] * 36, stage_name="calibration_uq")
         c_uq_36 = _make_block_eval([base_err - 0.12] * 36, stage_name="calibration_uq")
         s_pre_36 = _make_block_eval([base_err] * 36, stage_name="calibration_pre")

@@ -142,6 +142,8 @@ class TestV24SessionAndStarvationPipeline(unittest.TestCase):
             try:
                 gw.slow_call_count = 6
                 gw.excess_slow_wait_seconds = 660.0
+                gw.ttfb_excess_seconds = 420.0
+                gw.stream_pause_seconds = 240.0
                 gw.llm_wait_seconds = 1020.0
                 gw.budget_hints_emitted = 2
                 gw.noop_hints_emitted = 1
@@ -185,10 +187,14 @@ class TestV24SessionAndStarvationPipeline(unittest.TestCase):
                     "provider_starved": starved,
                     "slow_call_count": telem["slow_call_count"],
                     "excess_slow_wait_seconds": telem["excess_slow_wait_seconds"],
+                    "ttfb_excess_seconds": telem["ttfb_excess_seconds"],
+                    "stream_pause_seconds": telem["stream_pause_seconds"],
                     "stats": {
                         "provider_starved": starved,
                         "slow_call_count": telem["slow_call_count"],
                         "excess_slow_wait_seconds": telem["excess_slow_wait_seconds"],
+                        "ttfb_excess_seconds": telem["ttfb_excess_seconds"],
+                        "stream_pause_seconds": telem["stream_pause_seconds"],
                     },
                 }
                 self.assertTrue(_is_provider_starved(finished_payload))
@@ -201,6 +207,29 @@ class TestV24SessionAndStarvationPipeline(unittest.TestCase):
                         finished_payload, {}, budget_seconds=1800.0, score=0.22
                     )
                 )
+
+                # V28 healthy thinking-stream contract: high excess_slow_wait with 0 stall and healthy tok/s
+                # MUST NOT be flagged provider_starved in runner OR loop!
+                gw.ttfb_excess_seconds = 0.0
+                gw.stream_pause_seconds = 0.0
+                gw.output_tokens = 40_000
+                think_starved, think_telem = _is_slow_stream_provider_starved(
+                    sess, tools, budget=1800.0, gateway=gw
+                )
+                self.assertFalse(think_starved)
+                think_payload = {
+                    "status": "timeout",
+                    "seconds": 1800.0,
+                    "submissions": 0,
+                    "local_evaluations": 0,
+                    "provider_starved": think_starved,
+                    **think_telem,
+                    "stats": {"provider_starved": think_starved, **think_telem},
+                }
+                self.assertFalse(_is_provider_starved(think_payload))
+                think_health = _episode_health_fields(think_payload, budget_seconds=1800.0)
+                self.assertFalse(think_health.get("provider_starved"))
+                self.assertFalse(_is_provider_starved(think_health))
             finally:
                 gw.close()
 

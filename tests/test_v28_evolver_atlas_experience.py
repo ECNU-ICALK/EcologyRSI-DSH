@@ -24,12 +24,12 @@ import math
 import os
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import pytest
 
 from ecogym.data.frame import Frame
 from ecogym.data.spec import ColumnSpec
@@ -162,7 +162,7 @@ def _make_report(
 # =============================================================================
 
 
-class TestEmptyStageDiagnosticsAndScorePollution:
+class TestEmptyStageDiagnosticsAndScorePollution(unittest.TestCase):
     def test_evaluate_program_diagnostics_empty_stage_stamps_skipped_empty(self) -> None:
         fake_task = SimpleNamespace(id="aquatics.neon.lakes@1:NEON_BLWA", diagnostics={"water_physics": {}})
         called = False
@@ -441,7 +441,7 @@ class TestEmptyStageDiagnosticsAndScorePollution:
 # =============================================================================
 
 
-class TestZeroSkillCellCollapseGate:
+class TestZeroSkillCellCollapseGate(unittest.TestCase):
     def test_zero_skill_cell_warning_vs_hard_blocker(self) -> None:
         inc_naive = {"t1": _make_report(score=0.0, coverage=1.0, cell_skills=[0.0] * 9)}
 
@@ -512,7 +512,7 @@ class TestZeroSkillCellCollapseGate:
 # =============================================================================
 
 
-class TestModeBBlueprintsSiblingScreensAndShrinkage:
+class TestModeBBlueprintsSiblingScreensAndShrinkage(unittest.TestCase):
     def test_mode_b_legacy_vs_current_artifact_separation_and_untested_blueprints(self) -> None:
         # Replay gh1_mode_b legacy artifacts (pre-action_policy) + Gen 7 Discovery blueprints (#1138)
         legacy_dlinear = {
@@ -585,7 +585,7 @@ class TestModeBBlueprintsSiblingScreensAndShrinkage:
             assert "**[UNTESTED]** `Grey-box energy/mass-balance OU ODE`" in md_after
 
     def test_est_holdout_gain_formula_and_screen_templates_output(self) -> None:
-        assert _estimate_shrinkage_discounted_holdout_gain(0.0108, 0.75) == pytest.approx(0.0027, abs=1e-6)
+        self.assertAlmostEqual(_estimate_shrinkage_discounted_holdout_gain(0.0108, 0.75), 0.0027, delta=1e-6)
         assert _estimate_shrinkage_discounted_holdout_gain(0.0108, 1.25) == 0.0
         assert _estimate_shrinkage_discounted_holdout_gain(None, 0.75) is None
         assert _estimate_shrinkage_discounted_holdout_gain(0.0108, None) is None
@@ -610,10 +610,10 @@ class TestModeBBlueprintsSiblingScreensAndShrinkage:
             ):
                 out = tools.screen_templates(["v_tune"], scope="full")
 
-            assert out["trailing_shrinkage"] == pytest.approx(0.75, abs=1e-4)
+            self.assertAlmostEqual(out["trailing_shrinkage"], 0.75, delta=1e-4)
             v_item = out["variants"][0]
-            assert v_item["gain"] == pytest.approx(0.012, abs=1e-6)
-            assert v_item["est_holdout_gain"] == pytest.approx(0.003, abs=1e-6)
+            self.assertAlmostEqual(v_item["gain"], 0.012, delta=1e-6)
+            self.assertAlmostEqual(v_item["est_holdout_gain"], 0.003, delta=1e-6)
             assert "est_holdout_gain" in out["note"]
 
     def test_parallel_beam_sibling_screens_path_cross_branch_visibility_and_dedup(self) -> None:
@@ -669,7 +669,7 @@ class TestModeBBlueprintsSiblingScreensAndShrinkage:
             assert len(rows_after_1) == 1
             assert rows_after_1[0]["branch_id"] == "beam-b1"
             assert rows_after_1[0]["variant"] == "v_np6"
-            assert rows_after_1[0]["local_score"] == pytest.approx(0.2208, abs=1e-4)
+            self.assertAlmostEqual(rows_after_1[0]["local_score"], 0.2208, delta=1e-4)
 
             # Branch 2 screens bit-for-bit identical v_ys -> sees Branch 1 & gets duplicate warning
             with (
@@ -909,7 +909,7 @@ class TestModeBBlueprintsSiblingScreensAndShrinkage:
 # =============================================================================
 
 
-class TestExperienceDeterministicTradeoffAttribution:
+class TestExperienceDeterministicTradeoffAttribution(unittest.TestCase):
     def test_gh1_mode_b_deepgreens_stochastic_crash_replay(self) -> None:
         """Offline replay of gh1_mode_b Gen 7 (#1703/#1705/#1706): DeepGreens inc_eot=-0.0573."""
 
@@ -1066,7 +1066,7 @@ class TestExperienceDeterministicTradeoffAttribution:
 # =============================================================================
 
 
-class TestAtlasPeriodicBasisNotMonotoneCumulative:
+class TestAtlasPeriodicBasisNotMonotoneCumulative(unittest.TestCase):
     def test_periodic_trig_and_calendar_columns_excluded(self) -> None:
         # 180-day window where cos(2*pi*doy/365.25) is strictly increasing from -1 to +1
         doy = np.arange(183, 363, dtype=float)

@@ -733,14 +733,36 @@ class TestV20CheckCandidateGates(unittest.TestCase):
             _patch_cand(tools.work / "candidates" / "a", "zero cell test", "zc = 1")
 
             inc_naive = {b1.task.id: _rep(0.0, [0.0, 0.0, 0.0, 0.0])}
-            # 1) Non-naive candidate with 1/4 (25%) zero cells vs naive seed -> BLOCKED
+            # 1a) V28 P1-2: 1/4 (25%) zero cells on a strongly improving task (+0.20 >= +0.01 over naive, cov=1.0,
+            #     0 errors) downgrades to diagnostic advisory warning instead of hard-blocking!
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_naive),
                 patch.object(tools, "_judge_template", return_value={b1.task.id: _rep(0.20, [0.25, 0.28, 0.27, 0.0])}),
             ):
+                r_adv = tools.check_candidate("a")
+            self.assertTrue(r_adv["ok"], r_adv.get("problems"))
+            self.assertTrue(any("收缩回持续性基线提醒" in w for w in r_adv.get("warnings") or ()), r_adv)
+
+            # 1b) Severe >75% (4/5 = 80%) zero-cell collapse OR non-improving (+0.005 < +0.01) STILL hard-blocks!
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_naive),
+                patch.object(
+                    tools,
+                    "_judge_template",
+                    return_value={b1.task.id: _rep(0.20, [0.99, 0.0, 0.0, 0.0, 0.0])},
+                ),
+            ):
                 r_blk = tools.check_candidate("a")
             self.assertFalse(r_blk["ok"])
             self.assertTrue(any("零技能格塌陷" in p for p in r_blk["problems"]), r_blk["problems"])
+
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_naive),
+                patch.object(tools, "_judge_template", return_value={b1.task.id: _rep(0.005, [0.02, 0.02, 0.0, 0.0])}),
+            ):
+                r_noimp = tools.check_candidate("a")
+            self.assertFalse(r_noimp["ok"])
+            self.assertTrue(any("零技能格塌陷" in p for p in r_noimp["problems"]), r_noimp["problems"])
 
             # 2) Non-naive candidate with 1/5 (20% < 25%) zero cells -> PASSES
             with (

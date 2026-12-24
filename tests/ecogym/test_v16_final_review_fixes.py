@@ -389,8 +389,13 @@ class DynamicAcquisitionHardeningTests(unittest.TestCase):
             self.assertEqual(res["protected_torch"], "2.4.1")
             self.assertEqual(len(captured_constraints), 1)
             ctext = captured_constraints[0]
+            # V28: strict ABI exact pins for torch/numpy/onnxruntime; semver range guards for scipy/sklearn/safetensors
+            for pkg in ("torch", "numpy", "onnxruntime"):
+                self.assertIn(f"{pkg}=={probed[pkg]}", ctext)
+            self.assertIn("scipy>=1.10,<2.0", ctext)
+            self.assertIn("scikit-learn>=1.5,<2.0", ctext)
+            self.assertIn("safetensors>=0.4,<1.0", ctext)
             for pkg, ver in probed.items():
-                self.assertIn(f"{pkg}=={ver}", ctext)
                 self.assertEqual(res["protected_packages"][pkg], ver)
             self.assertEqual(set(probed.keys()), set(_CORE_PROTECTED_PACKAGES))
             mock_recycle.assert_called_once()

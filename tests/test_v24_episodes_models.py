@@ -456,12 +456,18 @@ class TestV24Task1SlowStreamStarvationAndGatewayTelemetry(unittest.TestCase):
                 excess_wait: float,
                 edit_workspace: bool,
                 session_status: str = "timeout",
+                ttfb_excess: float = 0.0,
+                stream_pause: float = 0.0,
+                output_tokens: int = 0,
             ) -> dict[str, Any]:
                 fake_gw = Gateway(key="sk-test", token="tok", log_path=tmp_path / "gw.jsonl")
                 fake_gw.budget_hints_emitted = 2
                 fake_gw.noop_hints_emitted = 1
                 fake_gw.slow_call_count = slow_calls
                 fake_gw.excess_slow_wait_seconds = excess_wait
+                fake_gw.ttfb_excess_seconds = ttfb_excess
+                fake_gw.stream_pause_seconds = stream_pause
+                fake_gw.output_tokens = output_tokens
                 fake_gw.llm_wait_seconds = excess_wait + slow_calls * 60.0
 
                 def _fake_run_agent(*, root: Path, on_start: Any, on_close: Any, **_kw: Any) -> Session:
@@ -538,8 +544,10 @@ class TestV24Task1SlowStreamStarvationAndGatewayTelemetry(unittest.TestCase):
                     (tmp_path / "scored.npz").write_bytes(b"npz")
                     return run_episode(EpisodeConfig(task="synthetic", minutes=30.0), ledger_path, bench=bench)
 
-            # Case A: Zero-progress slow-stream starved timeout -> infra_failed + provider_starved=True
-            res_zero = _run_with_scenario(slow_calls=10, excess_wait=1200.0, edit_workspace=False)
+            # Case A: Zero-progress true provider-stall timeout -> infra_failed + provider_starved=True
+            res_zero = _run_with_scenario(
+                slow_calls=10, excess_wait=1200.0, ttfb_excess=600.0, stream_pause=300.0, edit_workspace=False
+            )
             self.assertEqual(res_zero["status"], "infra_failed")
             self.assertTrue(res_zero["provider_starved"])
             self.assertTrue(res_zero["stats"]["provider_starved"])
@@ -551,14 +559,25 @@ class TestV24Task1SlowStreamStarvationAndGatewayTelemetry(unittest.TestCase):
             self.assertEqual(res_zero["noop_hints_emitted"], 1)
             self.assertIn("slow-stream starvation", res_zero.get("stalled", ""))
 
-            # Case B: Slow-stream starved timeout WITH workspace edits -> preserves timeout + provider_starved=True
-            res_edited = _run_with_scenario(slow_calls=8, excess_wait=720.0, edit_workspace=True)
+            # Case B: Provider-stalled timeout WITH workspace edits -> preserves timeout + provider_starved=True
+            res_edited = _run_with_scenario(
+                slow_calls=8, excess_wait=720.0, ttfb_excess=300.0, stream_pause=200.0, edit_workspace=True
+            )
             self.assertEqual(res_edited["status"], "timeout")
             self.assertTrue(res_edited["provider_starved"])
             self.assertTrue(res_edited["stats"]["provider_starved"])
             self.assertEqual(res_edited["slow_call_count"], 8)
             self.assertEqual(res_edited["stats"]["excess_slow_wait_seconds"], 720.0)
             self.assertEqual(res_edited["budget_hints_emitted"], 2)
+
+            # Case B2 (V28): Healthy long thinking stream (high excess_slow_wait, 0 stall, >=12 tok/s) -> NOT starved!
+            res_thinking = _run_with_scenario(
+                slow_calls=8, excess_wait=720.0, ttfb_excess=0.0, stream_pause=0.0,
+                output_tokens=45_000, edit_workspace=False,
+            )
+            self.assertEqual(res_thinking["status"], "timeout")
+            self.assertFalse(res_thinking["provider_starved"])
+            self.assertFalse(res_thinking["stats"]["provider_starved"])
 
             # Case C: Compute-heavy timeout with 0 slow calls -> timeout + provider_starved=False
             res_compute = _run_with_scenario(slow_calls=0, excess_wait=0.0, edit_workspace=True)
