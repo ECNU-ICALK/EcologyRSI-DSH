@@ -1497,18 +1497,159 @@ def predict_artifact(
 
 def predict_artifact_batch(
     digest: str,
-    items: Sequence[Any],
+    items: Any,
     *,
+    origins: Sequence[int] | np.ndarray | None = None,
+    origin_indices: Sequence[int] | np.ndarray | None = None,
+    future: Any = None,
     history_columns: list[str] | tuple[str, ...] | None = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
+    segment_id: Any = None,
     spec: dict[str, Any] | None = None,
     mask_future_columns: list[str] | tuple[str, ...] | None = None,
     control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> list[np.ndarray | dict[str, list[float]]]:
-    """Run batched inference against an immutable verified standalone model artifact in one RPC."""
+    """Run cached batched inference against an immutable verified standalone model artifact in ONE RPC.
+
+    Supports two calling conventions:
+    1. Prefix-OOF mode (``origins=[o0, o1, ...]`` or ``origin_indices=...``): pass the full ``fit``
+       history once as ``items`` plus 0-based origin row indices and optional ``future`` (``(T, H, F)``
+       or ``(N, H, F)`` or per-origin list). Origin ``o`` strictly sees only ``history[:o + 1]``!
+    2. Explicit items mode (``origins=None``): pass a sequence of per-origin histories or payload dicts.
+    """
 
     top_mask_fcols = _canonical_mask_future_columns(mask_future_columns)
     top_ctrl_mask = _canonical_control_mask(control_mask)
+
+    raw_origins = origins if origins is not None else origin_indices
+    if raw_origins is not None:
+        origins_arr = np.asarray(raw_origins, dtype=np.int64).reshape(-1)
+        if origins_arr.size == 0:
+            return []
+        hist_cols_p: list[str] = [str(c) for c in (history_columns or ())]
+        fut_cols_p: list[str] = [str(c) for c in (future_columns or ())]
+        inferred_seg_p: np.ndarray | None = None
+        inferred_time_p: np.ndarray | None = None
+        if hasattr(items, "columns") and hasattr(items, "to_numpy"):
+            hist_2d, cols_p = _to_numeric_matrix_with_cols(
+                items, spec, align_targets=False, requested_columns=history_columns
+            )
+            if cols_p and not hist_cols_p:
+                hist_cols_p = cols_p
+            inferred_seg_p = _extract_embedded_segment_id(items, expected_len=int(hist_2d.shape[0]))
+            t_df_p = _extract_dataframe_time_coords(items, spec)
+            if t_df_p is not None and t_df_p.shape[0] == int(hist_2d.shape[0]):
+                inferred_time_p = t_df_p
+        elif _is_records_sequence(items):
+            hist_2d, cols_p, inferred_seg_p = _records_to_matrix_and_cols(
+                items, requested_columns=history_columns, extract_seg=True
+            )
+            if cols_p and not hist_cols_p:
+                hist_cols_p = cols_p
+        elif isinstance(items, Mapping):
+            hist_2d, cols_p = _to_numeric_matrix_with_cols(
+                items, spec, align_targets=False, requested_columns=history_columns
+            )
+            if cols_p and not hist_cols_p:
+                hist_cols_p = cols_p
+            inferred_seg_p = _extract_embedded_segment_id(items, expected_len=int(hist_2d.shape[0]))
+        else:
+            hist_2d = np.asarray(items, dtype=np.float64)
+            if hist_2d.ndim == 1:
+                hist_2d = hist_2d[:, None]
+        if hist_2d.ndim != 2 or hist_2d.shape[0] <= 0:
+            raise ModelToolError(
+                f"predict_artifact_batch prefix_oof requires non-empty 2D history, got {{hist_2d.shape}}"
+            )
+        n_rows_p = int(hist_2d.shape[0])
+        if int(np.min(origins_arr)) < 0 or int(np.max(origins_arr)) >= n_rows_p:
+            raise IndexError(
+                f"origin indices out of bounds for history length {{n_rows_p}}: "
+                f"min={{int(np.min(origins_arr))}}, max={{int(np.max(origins_arr))}}"
+            )
+        max_o = int(np.max(origins_arr))
+        causal_len = max_o + 1
+        arrays_p: dict[str, np.ndarray] = {{
+            "history": np.ascontiguousarray(hist_2d[:causal_len], dtype=np.float64),
+            "origin_indices": origins_arr,
+        }}
+        eff_seg_p = _to_segment_id_array(segment_id) if segment_id is not None else inferred_seg_p
+        if eff_seg_p is not None:
+            if eff_seg_p.shape[0] != n_rows_p:
+                raise ModelToolError(
+                    f"segment_id length ({{eff_seg_p.shape[0]}}) must match history rows ({{n_rows_p}})"
+                )
+            arrays_p["segment_id"] = np.ascontiguousarray(eff_seg_p[:causal_len], dtype=np.int64)
+        if inferred_time_p is not None:
+            arrays_p["_ecogym_inferred_time"] = np.ascontiguousarray(inferred_time_p[:causal_len], dtype=np.int64)
+        if future is not None:
+            n_orig_p = int(origins_arr.size)
+            if isinstance(future, Mapping):
+                f_names_p = list(fut_cols_p) if fut_cols_p else [str(c) for c in future.keys()]
+                mats_fp: list[np.ndarray] = []
+                used_fnames: list[str] = []
+                for fn in f_names_p:
+                    if fn not in future:
+                        continue
+                    fa_c = np.asarray(future[fn], dtype=np.float64)
+                    if fa_c.ndim == 1:
+                        fa_c = fa_c[:, None]
+                    mats_fp.append(fa_c)
+                    used_fnames.append(fn)
+                if mats_fp:
+                    if not fut_cols_p:
+                        fut_cols_p = used_fnames
+                    raw_f3p = np.stack(mats_fp, axis=-1)
+                else:
+                    raw_f3p = np.zeros((0, 0, 0), dtype=np.float64)
+            elif (
+                isinstance(future, (list, tuple))
+                and len(future) == n_orig_p
+                and n_orig_p > 0
+                and not isinstance(future[0], (int, float, np.number))
+            ):
+                per_o_fp: list[np.ndarray] = []
+                for f_it in future:
+                    fa_i, fc_i = _to_future_array_with_cols(f_it, requested_columns=future_columns)
+                    if fc_i and not fut_cols_p:
+                        fut_cols_p = fc_i
+                    per_o_fp.append(np.asarray(fa_i, dtype=np.float64))
+                raw_f3p = np.stack(per_o_fp, axis=0)
+            else:
+                raw_f3p = np.asarray(future, dtype=np.float64)
+                if raw_f3p.ndim == 2:
+                    raw_f3p = raw_f3p[:, :, None]
+            if raw_f3p.ndim == 3 and raw_f3p.shape[0] > 0 and raw_f3p.shape[1] > 0 and raw_f3p.shape[2] > 0:
+                if raw_f3p.shape[0] == n_rows_p and (
+                    n_orig_p != n_rows_p or not np.array_equal(origins_arr, np.arange(n_rows_p))
+                ):
+                    arrays_p["future"] = np.ascontiguousarray(raw_f3p[origins_arr], dtype=np.float64)
+                elif raw_f3p.shape[0] == n_orig_p:
+                    arrays_p["future"] = np.ascontiguousarray(raw_f3p, dtype=np.float64)
+                elif raw_f3p.shape[0] >= causal_len:
+                    arrays_p["future"] = np.ascontiguousarray(raw_f3p[origins_arr], dtype=np.float64)
+                else:
+                    raise ModelToolError(
+                        f"future leading dimension ({{raw_f3p.shape[0]}}) must match len(origins) ({{n_orig_p}}) "
+                        f"or history rows ({{n_rows_p}})"
+                    )
+        wire_p: dict[str, Any] = {{"digest": str(digest), "mode": "prefix_oof"}}
+        if spec is not None:
+            wire_p["spec"] = dict(spec)
+        if hist_cols_p:
+            wire_p["history_columns"] = hist_cols_p
+        if fut_cols_p:
+            wire_p["future_columns"] = fut_cols_p
+        if top_mask_fcols:
+            wire_p["mask_future_columns"] = top_mask_fcols
+        if top_ctrl_mask:
+            wire_p["control_mask"] = top_ctrl_mask
+        res_p, out_p = _dispatch("predict_artifact_batch", wire_p, arrays_p)
+        if res_p.get("output_kind") == "forecasts" or isinstance(res_p.get("forecasts_batch"), list):
+            return [_restore_forecasts(fc) for fc in (res_p.get("forecasts_batch") or [])]
+        count_p = int(res_p.get("count", int(origins_arr.size)))
+        return [out_p[f"pred_{{i}}"] for i in range(count_p)]
+
     item_list = list(items)
     if not item_list:
         return []
@@ -1556,6 +1697,7 @@ def predict_artifact_batch(
         sub_fut_cols = future_columns
         sub_fut = None
         sub_seg = None
+        sub_time: np.ndarray | None = None
         payload_obj = raw_item
         if isinstance(raw_item, Mapping) and "payload" in raw_item:
             payload_obj = raw_item["payload"]
@@ -1588,6 +1730,10 @@ def predict_artifact_batch(
                         h_cols = cols
                     if sub_seg is None:
                         sub_seg = _extract_embedded_segment_id(v, expected_len=int(mat.shape[0]))
+                    if sub_time is None:
+                        t_df_s = _extract_dataframe_time_coords(v, sub_spec)
+                        if t_df_s is not None and t_df_s.shape[0] == int(mat.shape[0]):
+                            sub_time = t_df_s
                 elif sk in ("future", "future_covariates") and v is not None:
                     fa, fc = _to_future_array_with_cols(v, requested_columns=sub_fut_cols)
                     sub_arrs[sk] = fa
@@ -1604,6 +1750,9 @@ def predict_artifact_batch(
             sub_arrs = {{"history_tail": mat}} if sub_spec is not None else {{"payload": mat}}
             if sub_seg is None:
                 sub_seg = _extract_embedded_segment_id(payload_obj, expected_len=int(mat.shape[0]))
+            t_df_p2 = _extract_dataframe_time_coords(payload_obj, sub_spec)
+            if t_df_p2 is not None and t_df_p2.shape[0] == int(mat.shape[0]):
+                sub_time = t_df_p2
             f_cols = []
         if sub_fut is not None and "future" not in sub_arrs:
             fa, fc = _to_future_array_with_cols(sub_fut, requested_columns=sub_fut_cols)
@@ -1612,6 +1761,8 @@ def predict_artifact_batch(
                 f_cols = fc
         if sub_seg is not None and "segment_id" not in sub_arrs:
             sub_arrs["segment_id"] = _to_segment_id_array(sub_seg)
+        if sub_time is not None and "time" not in sub_arrs and "_ecogym_inferred_time" not in sub_arrs:
+            sub_arrs["_ecogym_inferred_time"] = sub_time
         if sub_hist_cols and not h_cols:
             h_cols = [str(c) for c in sub_hist_cols]
         if sub_fut_cols and not f_cols:

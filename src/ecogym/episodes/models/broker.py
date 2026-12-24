@@ -85,6 +85,7 @@ _STAGE_LRU_MAX = 64
 _STAGE_ARTIFACT_LRU_MAX = 32
 _STAGE_ARTIFACT_CHUNK_ORIGINS = 512
 _ARTIFACT_PRED_LRU_MAX = 4096
+_ARTIFACT_BATCH_LRU_MAX = 128
 _SANDBOX_INFER_LRU_MAX = 4
 
 _CPU_ONLY_MODELS: frozenset[str] = frozenset({"builtin_ridge_mlp", "lightgbm", "xgboost", "catboost"})
@@ -2138,6 +2139,7 @@ def _run_predict_rpc_loop(
     *,
     array_error_label: str,
     stage_dense_handler: Any = None,
+    items_batch_handler: Any = None,
 ) -> int:
     device_used = _detect_device()
     send({"op": "ready", "pid": os.getpid(), "device": device_used, "device_used": device_used})
@@ -2169,6 +2171,26 @@ def _run_predict_rpc_loop(
                         "output_kind": "forecasts_batch",
                         "shape": list(arr.shape),
                         **dict(meta or {}),
+                        "device": device_used,
+                        "device_used": device_used,
+                    },
+                })
+                continue
+            if op == "predict_items_batch":
+                if not callable(items_batch_handler):
+                    raise ValueError("predict_items_batch is not supported by this sandbox worker")
+                arrays = _load_npz(Path(msg["req_ipc"]))
+                batch_res, out_arrs = items_batch_handler(arrays, msg)
+                if out_arrs:
+                    for k_a, v_a in out_arrs.items():
+                        if np.asarray(v_a).dtype == object:
+                            raise ValueError(f"{array_error_label} items_batch[{k_a}] returned forbidden object array")
+                    _save_npz(Path(msg["resp_ipc"]), out_arrs)
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {
+                        **dict(batch_res or {}),
                         "device": device_used,
                         "device_used": device_used,
                     },
@@ -2540,6 +2562,108 @@ def _run_stage_dense(
     )
 
 
+def _run_items_batch(
+    predict_fn: Any,
+    predict_batch_fn: Any,
+    weights_path: str,
+    manifest: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+    msg: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    items_meta = list(msg.get("items") or ())
+    top_spec = msg.get("spec") if isinstance(msg.get("spec"), Mapping) else {}
+    n_items = len(items_meta)
+    if n_items == 0:
+        return {"output_kind": "forecasts", "count": 0, "forecasts_batch": []}, {}
+    item_arrs_list: list[dict[str, np.ndarray]] = []
+    item_specs_list: list[dict[str, Any]] = []
+    for idx, imeta in enumerate(items_meta):
+        pfx = f"b{idx}__"
+        sub_arrs: dict[str, np.ndarray] = {}
+        for sk in (imeta.get("keys") or ()):
+            kfull = f"{pfx}{sk}"
+            if kfull in arrays:
+                sub_arrs[str(sk)] = arrays[kfull]
+        item_arrs_list.append(sub_arrs)
+        sub_sp = imeta.get("spec") if isinstance(imeta.get("spec"), Mapping) else top_spec
+        item_specs_list.append(dict(sub_sp) if isinstance(sub_sp, Mapping) else {})
+
+    # Fast path: invoke model_def.predict_batch in ONE call when available & specs are uniform.
+    if callable(predict_batch_fn) and all(sp == item_specs_list[0] for sp in item_specs_list):
+        sp0 = item_specs_list[0]
+        histories: list[np.ndarray] = []
+        has_all_hist = True
+        for sub_a in item_arrs_list:
+            h_ref = sub_a.get("history_tail")
+            if h_ref is None:
+                h_ref = sub_a.get("values")
+            if h_ref is None:
+                h_ref = sub_a.get("history")
+            if h_ref is None or np.asarray(h_ref).ndim != 2:
+                has_all_hist = False
+                break
+            histories.append(np.asarray(h_ref, dtype=np.float64))
+        if has_all_hist:
+            has_any_fut = any(("future" in sub_a or "future_covariates" in sub_a) for sub_a in item_arrs_list)
+            futs: list[np.ndarray] | None = None
+            if has_any_fut and all(("future" in sub_a or "future_covariates" in sub_a) for sub_a in item_arrs_list):
+                futs = [
+                    np.asarray(sub_a.get("future", sub_a.get("future_covariates")), dtype=np.float64)
+                    for sub_a in item_arrs_list
+                ]
+            targets0 = [str(t) for t in (sp0.get("targets") or ())]
+            horizons0 = [int(h) for h in (sp0.get("horizons") or (1,))]
+            raw_b = _call_predict_batch(
+                predict_batch_fn, weights_path, item_arrs_list, histories, futs, manifest, sp0
+            )
+            fc_b, eff_t, eff_h = _coerce_batch_output(raw_b, n_items, targets0, horizons0)
+            fc_list = [
+                _json_safe_forecasts({
+                    eff_t[ti]: [float(x) for x in fc_b[oi, ti].tolist()]
+                    for ti in range(len(eff_t))
+                })
+                for oi in range(n_items)
+            ]
+            return {
+                "output_kind": "forecasts",
+                "count": n_items,
+                "targets": eff_t,
+                "horizons": eff_h,
+                "forecasts_batch": fc_list,
+                "used_predict_batch": True,
+            }, {}
+
+    # Worker-side causal loop inside ONE RPC (zero per-origin host IPC overhead).
+    fc_batch_out: list[dict[str, list[float | None]]] = []
+    arr_batch_out: dict[str, np.ndarray] = {}
+    all_fc = True
+    for idx, (sub_a, sub_sp) in enumerate(zip(item_arrs_list, item_specs_list, strict=True)):
+        out_i = _call_predict(predict_fn, weights_path, sub_a, manifest, sub_sp if sub_sp else None)
+        if isinstance(out_i, Mapping):
+            fc_batch_out.append(_json_safe_forecasts(out_i))
+        else:
+            all_fc = False
+            arr_i = np.asarray(out_i)
+            if arr_i.dtype == object:
+                raise ValueError(f"model_def.predict item {idx} returned forbidden object array")
+            arr_batch_out[f"pred_{idx}"] = arr_i
+    if all_fc:
+        return {
+            "output_kind": "forecasts",
+            "count": n_items,
+            "forecasts_batch": fc_batch_out,
+            "used_predict_batch": False,
+        }, {}
+    # Mixed outputs: convert any dict items to array or save all arrays cleanly.
+    if fc_batch_out and arr_batch_out:
+        raise ValueError("predict_items_batch received mixed dict and ndarray outputs across items")
+    return {
+        "output_kind": "array",
+        "count": n_items,
+        "used_predict_batch": False,
+    }, arr_batch_out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifact-dir", required=True)
@@ -2568,6 +2692,9 @@ def main() -> int:
         lambda arrays, msg: _call_predict(predict_fn, weights_path, arrays, manifest, msg.get("spec")),
         array_error_label="model_def.predict",
         stage_dense_handler=lambda arrays, msg: _run_stage_dense(
+            predict_fn, predict_batch_fn, weights_path, manifest, arrays, msg
+        ),
+        items_batch_handler=lambda arrays, msg: _run_items_batch(
             predict_fn, predict_batch_fn, weights_path, manifest, arrays, msg
         ),
     )
@@ -3198,6 +3325,76 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
                         with contextlib.suppress(OSError):
                             p.unlink()
 
+    def predict_items_batch(
+        self,
+        arrays: Mapping[str, np.ndarray],
+        *,
+        items: Sequence[Mapping[str, Any]],
+        spec: Mapping[str, Any] | None = None,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Execute a multi-item batch inside ONE confined sandbox worker RPC."""
+
+        eff_timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("sandboxed inference worker is closed")
+            call_id = uuid.uuid4().hex[:12]
+            req_path = self._work_dir / f"req_ib_{call_id}.npz"
+            resp_path = self._work_dir / f"resp_ib_{call_id}.npz"
+            try:
+                _save_npz_safe(req_path, arrays)
+                _sandbox.prepare_workspace_tree(req_path)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"sandboxed items_batch inference timed out after {eff_timeout:.1f}s")
+                self._start_locked(timeout=rem, cancel=cancel)
+                assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                envelope = {
+                    "id": call_id,
+                    "op": "predict_items_batch",
+                    "req_ipc": str(req_path),
+                    "resp_ipc": str(resp_path),
+                    "items": [jsonable(dict(im)) for im in items],
+                    "spec": jsonable(dict(spec)) if spec else None,
+                }
+                self._proc.stdin.write((json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+                read_rem = deadline - time.monotonic()
+                if read_rem <= 0.0:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed items_batch inference timed out after {eff_timeout:.1f}s")
+                done, raw = self._read_line_bounded(self._proc.stdout, timeout=max(0.5, read_rem), cancel=cancel)
+                if not done:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed items_batch inference timed out after {eff_timeout:.1f}s")
+                if not raw or isinstance(raw, Exception):
+                    err = self._recent_stderr(600)
+                    self._kill_locked()
+                    raise RuntimeError(f"sandboxed items_batch worker crashed{f': {err}' if err else ''}")
+                parsed = json.loads(raw.decode("utf-8"))
+                if parsed.get("id") != call_id:
+                    self._kill_locked(force=True)
+                    raise RuntimeError(
+                        f"sandboxed inference protocol desync: expected id {call_id!r}, got {parsed.get('id')!r}"
+                    )
+                if not parsed.get("ok"):
+                    raise RuntimeError(str(parsed.get("error") or "sandboxed items_batch inference failed"))
+                res = dict(parsed.get("result") or {})
+                out_arrays: dict[str, np.ndarray] = {}
+                if resp_path.exists():
+                    if resp_path.is_symlink() or not resp_path.is_file():
+                        raise PermissionError("sandboxed items_batch produced non-regular or symlink resp_ipc")
+                    out_arrays = _load_untrusted_ipc_npz(resp_path)
+                return res, out_arrays
+            finally:
+                for p in (req_path, resp_path):
+                    if p.exists():
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+
     def stop(self) -> None:
         with self._lock:
             self._closed = True
@@ -3272,6 +3469,10 @@ class ModelBroker:
         self._artifact_pred_lock = threading.Lock()
         self._artifact_pred_lru: collections.OrderedDict[
             str, tuple[dict[str, np.ndarray], dict[str, Any]]
+        ] = collections.OrderedDict()
+        self._artifact_batch_lock = threading.Lock()
+        self._artifact_batch_lru: collections.OrderedDict[
+            str, tuple[list[Any], dict[str, Any]]
         ] = collections.OrderedDict()
         self._handle_pred_lock = threading.Lock()
         self._handle_pred_lru: collections.OrderedDict[
@@ -5569,6 +5770,10 @@ class ModelBroker:
             "target_onehot_names",
             "target_onehot_indices",
             "shared_targets",
+            "trained_targets",
+            "slot_future_names",
+            "sequence_action_monotonicity",
+            "sequence_action_policy_compilable",
             "per_target_masked_indices",
             "per_target_monotone_signs",
         ):
@@ -5685,7 +5890,15 @@ class ModelBroker:
                         if npz_p.is_file() and meta_p.is_file() and not npz_p.is_symlink():
                             with eff_cache._lock:
                                 eff_cache._hits += 1
-                    return dict(verified_info["manifest"])
+                    dedup_man = dict(verified_info["manifest"])
+                    dedup_enf = bool(
+                        (dedup_man.get("metrics") or {}).get(
+                            "action_policy_enforced",
+                            (dedup_man.get("config") or {}).get("action_policy_enforced", False),
+                        )
+                    )
+                    dedup_man["action_policy_enforced"] = dedup_enf
+                    return dedup_man
                 except ArtifactError:
                     with self._gen_train_dedup_lock:
                         self._gen_train_dedup.pop(dedup_key, None)
@@ -5696,16 +5909,28 @@ class ModelBroker:
             weights_bytes = c_arrays["weights_bytes"].tobytes()
             wf = str(c_meta.get("weights_filename") or "weights.safetensors")
             cached_dev = _extract_device_used(c_meta) or resolved_cache_dev
+            cached_cfg = dict(c_meta.get("config") or eff_config)
             cached_metrics = dict(c_meta.get("metrics") or {})
             if cached_dev:
                 cached_metrics["device_used"] = cached_dev
+            cached_enf = bool(
+                c_meta.get(
+                    "action_policy_enforced",
+                    cached_cfg.get(
+                        "action_policy_enforced",
+                        cached_metrics.get("action_policy_enforced", False),
+                    ),
+                )
+            )
+            cached_cfg["action_policy_enforced"] = cached_enf
+            cached_metrics["action_policy_enforced"] = cached_enf
             manifest = eff_artifacts.save(
                 name=name,
                 kind=kind,
                 trainer=trainer,
                 weights=weights_bytes,
                 weights_filename=wf,
-                config=c_meta.get("config") or eff_config,
+                config=cached_cfg,
                 train_tasks=list(train_tasks),
                 max_stage=max_stage,
                 feature_schema=feature_schema or {},
@@ -5718,6 +5943,7 @@ class ModelBroker:
                 created_by_gen=created_by_gen,
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
+            manifest["action_policy_enforced"] = cached_enf
             if run_tag:
                 with self._gen_train_dedup_lock:
                     self._gen_train_dedup[dedup_key] = manifest["digest"]
@@ -5744,8 +5970,19 @@ class ModelBroker:
             )
             weights_path = Path(res["weights_path"])
             wf = res.get("weights_filename") or weights_path.name
-            saved_cfg = res.get("config") or eff_config
+            saved_cfg = dict(res.get("config") or eff_config)
             saved_metrics = dict(res.get("metrics") or {})
+            policy_enforced = bool(
+                res.get(
+                    "action_policy_enforced",
+                    saved_cfg.get(
+                        "action_policy_enforced",
+                        saved_metrics.get("action_policy_enforced", False),
+                    ),
+                )
+            )
+            saved_cfg["action_policy_enforced"] = policy_enforced
+            saved_metrics["action_policy_enforced"] = policy_enforced
             resolved_dev = _extract_device_used(res) or resolved_cache_dev
             if resolved_dev:
                 saved_metrics["device_used"] = resolved_dev
@@ -5767,6 +6004,7 @@ class ModelBroker:
                     "weights_filename": wf,
                     "config": saved_cfg,
                     "metrics": saved_metrics,
+                    "action_policy_enforced": policy_enforced,
                     "backend": str(res.get("backend") or ""),
                     "trainer_code_version": code_ver,
                     **({"device_used": resolved_dev} if resolved_dev else {}),
@@ -5791,6 +6029,7 @@ class ModelBroker:
                 created_by_gen=created_by_gen,
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
+            manifest["action_policy_enforced"] = policy_enforced
             if run_tag:
                 with self._gen_train_dedup_lock:
                     self._gen_train_dedup[dedup_key] = manifest["digest"]
@@ -6367,6 +6606,482 @@ class ModelBroker:
             )
         return out_arrays["predictions"], False
 
+    @staticmethod
+    def _clone_batch_outputs(items: Sequence[Any]) -> list[Any]:
+        out: list[Any] = []
+        for it in items:
+            if isinstance(it, dict):
+                out.append({str(k): list(v) if isinstance(v, list) else v for k, v in it.items()})
+            elif isinstance(it, np.ndarray):
+                out.append(it.copy())
+            else:
+                out.append(it)
+        return out
+
+    @staticmethod
+    def _mask_sandbox_future_array(
+        fut_arr: np.ndarray,
+        *,
+        fut_cols: Sequence[str],
+        spec: Mapping[str, Any] | None,
+        is_control_blind: bool,
+        mask_future_columns: Sequence[str],
+    ) -> np.ndarray:
+        if not is_control_blind and not mask_future_columns:
+            return fut_arr
+        froles = _tabular_features.task_future_roles(spec)
+        fcols_cb = list(fut_cols)
+        if not fcols_cb and isinstance(spec, Mapping):
+            fcols_cb = [str(c) for c in (spec.get("known_future_columns") or ())]
+            if not fcols_cb:
+                fcols_cb = [
+                    str(e["name"])
+                    for e in (spec.get("known_future_specs") or ())
+                    if isinstance(e, Mapping) and e.get("name")
+                ]
+        safe_cb_buckets = frozenset({"environment", "calendar", "forecast"})
+        explicit_mask_set = set(mask_future_columns)
+        masked = np.array(fut_arr, dtype=np.float64, copy=True)
+        if masked.ndim >= 2:
+            n_fc = int(masked.shape[-1])
+            for ci in range(n_fc):
+                mask_col = False
+                if ci < len(fcols_cb):
+                    fc_name = fcols_cb[ci]
+                    if fc_name in explicit_mask_set:
+                        mask_col = True
+                    elif is_control_blind:
+                        raw_role = froles.get(fc_name, "")
+                        bucket = _tabular_features.canonical_role_bucket(raw_role)
+                        mask_col = bucket == "action" or (
+                            not raw_role
+                            and _tabular_features.canonical_role_bucket(fc_name) not in safe_cb_buckets
+                        )
+                elif is_control_blind:
+                    mask_col = True
+                if mask_col:
+                    masked[..., ci] = np.where(np.isfinite(masked[..., ci]), 0.0, masked[..., ci])
+            return masked
+        if masked.ndim == 1:
+            mask0 = False
+            if fcols_cb:
+                fc0 = fcols_cb[0]
+                if fc0 in explicit_mask_set:
+                    mask0 = True
+                elif is_control_blind:
+                    raw_r0 = froles.get(fc0, "")
+                    b0 = _tabular_features.canonical_role_bucket(raw_r0)
+                    mask0 = b0 == "action" or (
+                        not raw_r0 and _tabular_features.canonical_role_bucket(fc0) not in safe_cb_buckets
+                    )
+            elif is_control_blind:
+                mask0 = True
+            if mask0:
+                return np.where(np.isfinite(masked), 0.0, masked)
+        return masked
+
+    def predict_artifact_prefix_oof(
+        self,
+        digest: str,
+        history: Any,
+        origins: Sequence[int] | np.ndarray,
+        *,
+        future: Any = None,
+        segment_id: Any = None,
+        time_coords: Sequence[int] | np.ndarray | None = None,
+        spec: Mapping[str, Any] | None = None,
+        columns: Sequence[str] | None = None,
+        future_columns: Sequence[str] | None = None,
+        mask_future_columns: Sequence[str] | None = None,
+        control_mask: Mapping[str, Sequence[str]] | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        artifacts: ArtifactStore | None = None,
+        require_prefix_stage: bool = False,
+        allowed_tasks: Sequence[str] | None = None,
+        forbidden_tasks: Sequence[str] | None = None,
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+        meta_out: dict[str, Any] | None = None,
+    ) -> tuple[list[Any], bool]:
+        """Execute cached, strictly causal prefix-OOF batched inference over ``origins`` in ONE RPC.
+
+        Each origin ``o`` sees strictly ``history[:o + 1]`` (zero future leakage: rows ``> max(origins)``
+        are discarded prior to hashing, caching, and worker execution). Cached in-memory by
+        ``(artifact_id, fit_prefix_digest, origins_sig, mask_sig)`` with exact numerical parity
+        against single-origin ``predict_artifact`` for both built-in and ``sandbox_py`` artifacts.
+        """
+
+        origins_arr = np.asarray(origins, dtype=np.int64).reshape(-1)
+        if origins_arr.size == 0:
+            return [], True
+
+        eff_mask_fcols = list(_canonical_mask_future_columns(mask_future_columns))
+        eff_ctrl_mask = _canonical_control_mask(control_mask)
+        eff_cache = cache if cache is not None else self.cache
+        eff_artifacts = artifacts if artifacts is not None else self.artifacts
+        eff_device = str(device or self.device).strip().lower()
+        info = eff_artifacts.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=require_prefix_stage,
+        )
+        manifest = info["manifest"]
+        weights_path = info["weights_path"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
+        if is_sandbox_py and (not manifest.get("model_def_file") or not info.get("model_def_path")):
+            raise ArtifactError(
+                f"artifact {info['digest']}: sandbox_py prefix_oof inference requires verified model_def.py"
+            )
+
+        eff_hist_cols = [str(c) for c in (columns or ())]
+        eff_fut_cols = [str(c) for c in (future_columns or ())]
+        hist_2d, cols_h, inferred_seg = _sequence_features.extract_history_matrix_and_cols(
+            history, history_columns=(eff_hist_cols or None), spec=spec
+        )
+        if hist_2d.ndim == 1:
+            hist_2d = hist_2d[:, None]
+        if hist_2d.ndim != 2 or hist_2d.shape[0] <= 0:
+            raise ValueError(f"predict_artifact_prefix_oof requires a non-empty 2D history, got {hist_2d.shape}")
+        if cols_h and not eff_hist_cols:
+            eff_hist_cols = cols_h
+        n_rows = int(hist_2d.shape[0])
+        if int(np.min(origins_arr)) < 0 or int(np.max(origins_arr)) >= n_rows:
+            raise IndexError(
+                f"origin indices out of bounds for history length {n_rows}: "
+                f"min={int(np.min(origins_arr))}, max={int(np.max(origins_arr))}"
+            )
+
+        inferred_time: np.ndarray | None = None
+        if time_coords is not None:
+            t_in = np.asarray(time_coords, dtype=np.int64).reshape(-1)
+            if t_in.shape[0] == n_rows:
+                inferred_time = t_in
+        else:
+            t_df = _extract_dataframe_time_coords(history, spec)
+            if t_df is not None and t_df.shape[0] == n_rows:
+                inferred_time = t_df
+
+        eff_seg: np.ndarray | None = None
+        if segment_id is not None:
+            eff_seg = _coerce_segment_id_array(segment_id)
+        elif inferred_seg is not None:
+            eff_seg = _coerce_segment_id_array(inferred_seg)
+        if eff_seg is not None and eff_seg.shape[0] != n_rows:
+            raise ValueError(f"segment_id length ({eff_seg.shape[0]}) must match history rows ({n_rows})")
+
+        # Strictly discard rows > max(origins) before hashing/caching/worker dispatch (zero leakage!).
+        max_origin = int(np.max(origins_arr))
+        causal_len = max_origin + 1
+        hist_causal = np.ascontiguousarray(hist_2d[:causal_len], dtype=np.float64)
+        seg_causal = (
+            np.ascontiguousarray(eff_seg[:causal_len], dtype=np.int64) if eff_seg is not None else None
+        )
+        time_causal = (
+            np.ascontiguousarray(inferred_time[:causal_len], dtype=np.int64) if inferred_time is not None else None
+        )
+
+        # Normalize future into (N_origins, H, F) strictly aligned to origins_arr.
+        n_orig = int(origins_arr.size)
+        fut_origins_3d: np.ndarray | None = None
+        if future is not None:
+            if isinstance(future, Mapping):
+                # Dict of {col_name: 2D (T, H) or (N, H) array}
+                f_names_d = [str(c) for c in eff_fut_cols] if eff_fut_cols else [str(c) for c in future]
+                mats_d: list[np.ndarray] = []
+                for fn in f_names_d:
+                    if fn not in future:
+                        continue
+                    fa_c = np.asarray(future[fn], dtype=np.float64)
+                    if fa_c.ndim == 1:
+                        fa_c = fa_c[:, None]
+                    mats_d.append(fa_c)
+                if mats_d:
+                    if not eff_fut_cols:
+                        eff_fut_cols = [fn for fn in f_names_d if fn in future]
+                    raw_f3 = np.stack(mats_d, axis=-1)
+                else:
+                    raw_f3 = np.zeros((0, 0, 0), dtype=np.float64)
+            elif (
+                isinstance(future, (list, tuple))
+                and len(future) == n_orig
+                and n_orig > 0
+                and not isinstance(future[0], (int, float, np.number))
+            ):
+                per_o_f: list[np.ndarray] = []
+                for f_item in future:
+                    fm_i, fc_i = _sequence_features.extract_future_matrix_and_cols(
+                        f_item, future_columns=(eff_fut_cols or None), spec=spec
+                    )
+                    if fm_i is None:
+                        raise ValueError("predict_artifact_prefix_oof received None/empty future item in list")
+                    if fc_i and not eff_fut_cols:
+                        eff_fut_cols = fc_i
+                    per_o_f.append(np.asarray(fm_i, dtype=np.float64))
+                raw_f3 = np.stack(per_o_f, axis=0)
+            else:
+                raw_f3 = np.asarray(future, dtype=np.float64)
+                if raw_f3.ndim == 2:
+                    raw_f3 = raw_f3[:, :, None]
+            if raw_f3.ndim == 3 and raw_f3.shape[0] > 0 and raw_f3.shape[1] > 0 and raw_f3.shape[2] > 0:
+                if raw_f3.shape[0] == n_rows and (
+                    n_orig != n_rows or not np.array_equal(origins_arr, np.arange(n_rows))
+                ):
+                    fut_origins_3d = np.ascontiguousarray(raw_f3[origins_arr], dtype=np.float64)
+                elif raw_f3.shape[0] == n_orig:
+                    fut_origins_3d = np.ascontiguousarray(raw_f3, dtype=np.float64)
+                elif raw_f3.shape[0] >= causal_len:
+                    fut_origins_3d = np.ascontiguousarray(raw_f3[origins_arr], dtype=np.float64)
+                else:
+                    raise ValueError(
+                        f"future leading dimension ({raw_f3.shape[0]}) must match len(origins) ({n_orig}) "
+                        f"or history rows ({n_rows})"
+                    )
+
+        if not eff_fut_cols and isinstance(spec, Mapping):
+            eff_fut_cols = [str(c) for c in (spec.get("known_future_columns") or ())]
+            if not eff_fut_cols:
+                eff_fut_cols = [
+                    str(e["name"])
+                    for e in (spec.get("known_future_specs") or ())
+                    if isinstance(e, Mapping) and e.get("name")
+                ]
+
+        eff_spec = dict(spec) if isinstance(spec, Mapping) else {}
+        spec_canonical = _normalize_spec_for_cache(eff_spec) if eff_spec else None
+        spec_digest = canonical_hash("spec", spec_canonical) if spec_canonical is not None else ""
+
+        manifest_fschema = (
+            manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        )
+        manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        is_sb_control_blind = bool(
+            is_sandbox_py
+            and (
+                manifest_fschema.get("control_blind")
+                or manifest_cfg.get("control_blind")
+                or manifest.get("control_blind")
+            )
+        )
+
+        # Align sandbox_py column order to spec["columns"] matching single-origin predict_artifact().
+        work_hist = hist_causal
+        aligned_col_list = list(eff_hist_cols)
+        if is_sandbox_py:
+            spec_col_names = _extract_spec_column_names(eff_spec)
+            if (
+                eff_hist_cols
+                and spec_col_names
+                and len(eff_hist_cols) == len(spec_col_names)
+                and len(set(eff_hist_cols)) == len(eff_hist_cols)
+                and set(eff_hist_cols) == set(spec_col_names)
+            ):
+                if eff_hist_cols != spec_col_names and work_hist.shape[1] == len(eff_hist_cols):
+                    work_hist = _align_columns_to_order(work_hist, eff_hist_cols, spec_col_names)
+                aligned_col_list = list(spec_col_names)
+
+        # In-memory cache key: (artifact_id, fit_prefix_digest, origins_sig, mask_sig)
+        key_arrays: dict[str, np.ndarray] = {
+            "history": work_hist,
+            "origin_indices": origins_arr,
+        }
+        if fut_origins_3d is not None:
+            key_arrays["future"] = fut_origins_3d
+        if seg_causal is not None:
+            key_arrays["segment_id"] = seg_causal
+        if is_sandbox_py and time_causal is not None:
+            key_arrays["time"] = time_causal
+        batch_key = eff_cache.make_key(
+            "infer",
+            {
+                "op": "predict_artifact_prefix_oof",
+                "cache_root": str(eff_cache.root.resolve()),
+                "digest": info["digest"],
+                "weights_sha256": manifest["weights_sha256"],
+                "model_def_sha256": manifest.get("model_def_sha256") or "",
+                "device": eff_device,
+                "spec_digest": spec_digest,
+                "history_columns": aligned_col_list,
+                "future_columns": eff_fut_cols,
+                **({"control_blind": True} if is_sb_control_blind else {}),
+                **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
+                **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
+            },
+            key_arrays,
+        )
+        with self._artifact_batch_lock:
+            cached_b = self._artifact_batch_lru.get(batch_key)
+            if cached_b is not None:
+                self._artifact_batch_lru.move_to_end(batch_key)
+        if cached_b is not None:
+            c_outs, c_meta = cached_b
+            c_dev = (
+                _extract_device_used(c_meta)
+                or _extract_device_used(manifest)
+                or _normalize_device_label(eff_device)
+            )
+            _record_meta_device(meta_out, c_dev)
+            return self._clone_batch_outputs(c_outs), True
+
+        # Exact parity with single-origin predict_artifact(digest, history[:o+1]):
+        # keep full prefix tail when sandbox_py or tail-length-sensitive normalization applies.
+        if is_sandbox_py or self._artifact_needs_exact_tail_len(manifest) or causal_len <= 1024:
+            max_tail = max(2, causal_len)
+        else:
+            max_tail = self._artifact_stage_max_tail(manifest, eff_spec, causal_len)
+
+        out_targets: list[str] = [str(t) for t in (eff_spec.get("targets") or ())]
+        out_horizons: list[int] = [int(h) for h in (eff_spec.get("horizons") or (1,))]
+        dev_used = ""
+
+        if is_sandbox_py:
+            sb_fut = (
+                self._mask_sandbox_future_array(
+                    fut_origins_3d,
+                    fut_cols=eff_fut_cols,
+                    spec=eff_spec,
+                    is_control_blind=is_sb_control_blind,
+                    mask_future_columns=eff_mask_fcols,
+                )
+                if fut_origins_3d is not None
+                else None
+            )
+            sb_spec = dict(eff_spec)
+            if aligned_col_list:
+                sb_spec.setdefault("_history_columns", aligned_col_list)
+            if eff_fut_cols:
+                sb_spec.setdefault("_future_columns", eff_fut_cols)
+                sb_spec.setdefault("known_future_columns", eff_fut_cols)
+            in_arrays_sb: dict[str, np.ndarray] = {
+                "history": work_hist,
+                "origin_indices": origins_arr,
+            }
+            if seg_causal is not None:
+                in_arrays_sb["segment_id"] = seg_causal
+            if time_causal is not None:
+                in_arrays_sb["time"] = time_causal
+            if sb_fut is not None:
+                in_arrays_sb["future"] = sb_fut
+            slot_cm = _enter_slot(
+                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
+                cancel=cancel,
+                timeout=timeout,
+            )
+            with (
+                self._borrow_sandbox_model_def_worker(
+                    digest=info["digest"],
+                    weights_path=Path(weights_path),
+                    manifest=manifest,
+                    device=eff_device,
+                ) as sb_worker,
+                slot_cm,
+            ):
+                res, out_arrays = sb_worker.predict_stage_dense(
+                    in_arrays_sb,
+                    spec=sb_spec,
+                    max_tail=max_tail,
+                    base_offset=0,
+                    history_key="history_tail",
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                dev_used = (
+                    _extract_device_used(res)
+                    or _normalize_device_label(getattr(sb_worker, "resolved_device", ""))
+                    or _extract_device_used(manifest)
+                    or _normalize_device_label(eff_device)
+                )
+            fc_tensor = np.asarray(out_arrays["forecasts"], dtype=np.float64).copy()
+            if res.get("targets"):
+                out_targets = [str(t) for t in res["targets"]]
+            if res.get("horizons"):
+                out_horizons = [int(h) for h in res["horizons"]]
+            if eff_spec and fc_tensor.size > 0 and out_targets:
+                for oi, orig_i in enumerate(origins_arr.tolist()):
+                    o_end = int(orig_i) + 1
+                    o_start = max(0, o_end - max_tail)
+                    raw_fc = {
+                        out_targets[ti]: [float(x) for x in fc_tensor[oi, ti].tolist()]
+                        for ti in range(min(len(out_targets), fc_tensor.shape[1]))
+                    }
+                    post_fc = _tabular_features.apply_physical_postprocess(
+                        raw_fc,
+                        work_hist[o_start:o_end],
+                        spec=eff_spec,
+                        history_columns=(aligned_col_list or None),
+                        segment_id=(seg_causal[o_start:o_end] if seg_causal is not None else None),
+                    )
+                    if isinstance(post_fc, Mapping):
+                        for ti, tname in enumerate(out_targets[: fc_tensor.shape[1]]):
+                            vals_t = post_fc.get(tname)
+                            if vals_t is not None:
+                                arr_t = np.asarray(vals_t, dtype=np.float64).reshape(-1)
+                                take = min(arr_t.size, fc_tensor.shape[2])
+                                if take > 0:
+                                    fc_tensor[oi, ti, :take] = arr_t[:take]
+        else:
+            in_arrays_bi: dict[str, np.ndarray] = {
+                "history": work_hist,
+                "origin_indices": origins_arr,
+            }
+            if seg_causal is not None:
+                in_arrays_bi["segment_id"] = seg_causal
+            if fut_origins_3d is not None:
+                in_arrays_bi["future"] = fut_origins_3d
+            res, out_arrays = self._worker_call_with_arrays(
+                "predict_artifact_batch",
+                {
+                    "mode": "stage_dense",
+                    "weights_path": weights_path,
+                    "manifest": jsonable(manifest),
+                    "spec": jsonable(eff_spec) if eff_spec else None,
+                    "history_columns": aligned_col_list,
+                    **({"future_columns": eff_fut_cols} if eff_fut_cols else {}),
+                    **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
+                    **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
+                    "max_tail": max_tail,
+                },
+                in_arrays_bi,
+                expect_out_arrays=True,
+                device=eff_device,
+                timeout=timeout,
+                cancel=cancel,
+            )
+            fc_tensor = np.asarray(out_arrays["forecasts"], dtype=np.float64)
+            if res.get("targets"):
+                out_targets = [str(t) for t in res["targets"]]
+            if res.get("horizons"):
+                out_horizons = [int(h) for h in res["horizons"]]
+            dev_used = (
+                _extract_device_used(res)
+                or _extract_device_used(manifest)
+                or _normalize_device_label(eff_device)
+            )
+
+        _record_meta_device(meta_out, dev_used)
+        outputs: list[Any] = [
+            _forecasts_matrix_to_dict(
+                fc_tensor[oi],
+                eff_spec or {"targets": out_targets, "horizons": out_horizons},
+                trained_targets=out_targets,
+                trained_horizons=out_horizons,
+            )
+            for oi in range(n_orig)
+        ]
+        with self._artifact_batch_lock:
+            self._artifact_batch_lru[batch_key] = (
+                self._clone_batch_outputs(outputs),
+                {"device": dev_used, "device_used": dev_used} if dev_used else {},
+            )
+            self._artifact_batch_lru.move_to_end(batch_key)
+            while len(self._artifact_batch_lru) > _ARTIFACT_BATCH_LRU_MAX:
+                self._artifact_batch_lru.popitem(last=False)
+        return outputs, False
+
     def predict_artifact_batch(
         self,
         digest: str,
@@ -6387,7 +7102,7 @@ class ModelBroker:
         cancel: threading.Event | None = None,
         meta_out: dict[str, Any] | None = None,
     ) -> tuple[list[Any], bool]:
-        """Run batched inference against an immutable verified artifact in O(1) worker RPCs."""
+        """Run cached batched inference against an immutable verified artifact in O(1) worker RPCs."""
 
         top_mask_fcols = list(_canonical_mask_future_columns(mask_future_columns))
         top_ctrl_mask = _canonical_control_mask(control_mask)
@@ -6424,6 +7139,7 @@ class ModelBroker:
             )
             return [out0], hit0
 
+        eff_cache = cache if cache is not None else self.cache
         eff_artifacts = artifacts if artifacts is not None else self.artifacts
         eff_device = str(device or self.device).strip().lower()
         info = eff_artifacts.verify(
@@ -6438,43 +7154,31 @@ class ModelBroker:
             manifest.get("model_def_file")
             or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
         )
-        if is_sandbox_py:
-            outs_sb: list[Any] = []
-            all_hit = True
-            for it in item_list:
-                o_i, h_i = self.predict_artifact(
-                    digest,
-                    it.get("arrays", it),
-                    spec=it.get("spec") if it.get("spec") is not None else spec,
-                    columns=it.get("history_columns") or history_columns,
-                    future_columns=it.get("future_columns") or future_columns,
-                    mask_future_columns=(
-                        it.get("mask_future_columns")
-                        if it.get("mask_future_columns") is not None
-                        else (top_mask_fcols or None)
-                    ),
-                    control_mask=(
-                        it.get("control_mask")
-                        if it.get("control_mask") is not None
-                        else (top_ctrl_mask or None)
-                    ),
-                    device=device,
-                    cache=cache,
-                    artifacts=artifacts,
-                    require_prefix_stage=require_prefix_stage,
-                    allowed_tasks=allowed_tasks,
-                    forbidden_tasks=forbidden_tasks,
-                    timeout=timeout,
-                    cancel=cancel,
-                    meta_out=meta_out,
-                )
-                outs_sb.append(o_i)
-                all_hit = all_hit and h_i
-            return outs_sb, all_hit
+        manifest_kind = str(manifest.get("kind") or "").strip().lower()
+        manifest_trainer = str(manifest.get("trainer") or "").strip().lower()
+        manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        manifest_fschema = (
+            manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        )
+        is_seq_kind = manifest_kind.startswith("sequence") or (
+            manifest_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS
+        )
+        is_featurized_builtin = not is_sandbox_py and (
+            _sequence_features.has_sequence_feature_schema(manifest_fschema)
+            if is_seq_kind
+            else _tabular_features.has_tabular_feature_schema(manifest_fschema)
+        )
 
+        # Normalize all items first so cache key + batched dispatch share exact arrays & metadata.
         batch_arrays: dict[str, np.ndarray] = {}
         items_meta: list[dict[str, Any]] = []
         item_specs: list[Mapping[str, Any] | None] = []
+        item_sub_arrs_list: list[dict[str, np.ndarray]] = []
+        item_hcols_list: list[list[str]] = []
+        item_fcols_list: list[list[str]] = []
+        item_mfcols_list: list[list[str]] = []
+        item_cmask_list: list[dict[str, list[str]]] = []
+
         for idx, it in enumerate(item_list):
             sub_arrs_raw = it.get("arrays") if isinstance(it, Mapping) and "arrays" in it else it
             sub_arrs: dict[str, np.ndarray] = {}
@@ -6484,15 +7188,10 @@ class ModelBroker:
                     if _is_segment_id_key(s_name):
                         sub_arrs[s_name] = _coerce_segment_id_array(sv)
                     else:
-                        sub_arrs[s_name] = _coerce_artifact_array(s_name, sv, preserve_int=False)
+                        sub_arrs[s_name] = _coerce_artifact_array(s_name, sv, preserve_int=is_sandbox_py)
             else:
                 sub_arrs["payload"] = np.asarray(sub_arrs_raw, dtype=np.float64)
-            keys_i: list[str] = []
-            for sk, arr in sub_arrs.items():
-                batch_arrays[f"b{idx}__{sk}"] = arr
-                keys_i.append(sk)
             sub_spec = it.get("spec") if isinstance(it, Mapping) and it.get("spec") is not None else spec
-            item_specs.append(sub_spec)
             h_cols = (
                 [str(c) for c in (it.get("history_columns") or ())]
                 if isinstance(it, Mapping) and it.get("history_columns")
@@ -6503,42 +7202,343 @@ class ModelBroker:
                 if isinstance(it, Mapping) and it.get("future_columns")
                 else ([str(c) for c in future_columns] if future_columns else [])
             )
+            it_mask_fcols = (
+                list(_canonical_mask_future_columns(it.get("mask_future_columns")))
+                if isinstance(it, Mapping) and it.get("mask_future_columns") is not None
+                else list(top_mask_fcols)
+            )
+            it_ctrl_mask = (
+                _canonical_control_mask(it.get("control_mask"))
+                if isinstance(it, Mapping) and it.get("control_mask") is not None
+                else dict(top_ctrl_mask)
+            )
+            if is_sandbox_py:
+                shim_t = sub_arrs.pop("_ecogym_inferred_time", None)
+                spec_col_names = _extract_spec_column_names(sub_spec)
+                aligned_hcols = list(h_cols)
+                if (
+                    h_cols
+                    and spec_col_names
+                    and len(h_cols) == len(spec_col_names)
+                    and len(set(h_cols)) == len(h_cols)
+                    and set(h_cols) == set(spec_col_names)
+                ):
+                    if h_cols != spec_col_names:
+                        for k in ("history_tail", "history", "values", "payload", "X_test"):
+                            if k in sub_arrs and sub_arrs[k].ndim == 2 and sub_arrs[k].shape[1] == len(h_cols):
+                                sub_arrs[k] = _align_columns_to_order(sub_arrs[k], h_cols, spec_col_names)
+                    aligned_hcols = list(spec_col_names)
+                h_cols = aligned_hcols
+                if "history_tail" in sub_arrs and "values" not in sub_arrs:
+                    sub_arrs["values"] = sub_arrs["history_tail"]
+                elif "values" in sub_arrs and "history_tail" not in sub_arrs:
+                    sub_arrs["history_tail"] = sub_arrs["values"]
+                elif (
+                    "payload" in sub_arrs
+                    and "history_tail" not in sub_arrs
+                    and "values" not in sub_arrs
+                    and sub_arrs["payload"].ndim == 2
+                ):
+                    sub_arrs["history_tail"] = sub_arrs["payload"]
+                    sub_arrs["values"] = sub_arrs["payload"]
+                elif (
+                    "X_test" in sub_arrs
+                    and "history_tail" not in sub_arrs
+                    and "values" not in sub_arrs
+                    and sub_arrs["X_test"].ndim == 2
+                ):
+                    sub_arrs["history_tail"] = sub_arrs["X_test"]
+                    sub_arrs["values"] = sub_arrs["X_test"]
+                h_ref = sub_arrs.get("history_tail")
+                if h_ref is None:
+                    h_ref = sub_arrs.get("values")
+                orig_len = int(h_ref.shape[0]) if (h_ref is not None and h_ref.ndim >= 1) else 0
+                if h_ref is not None:
+                    if "history_len" not in sub_arrs:
+                        sub_arrs["history_len"] = np.array([orig_len], dtype=np.int64)
+                    if "time" not in sub_arrs:
+                        if shim_t is not None and np.asarray(shim_t).reshape(-1).shape[0] == orig_len:
+                            sub_arrs["time"] = _coerce_int_meta_array(shim_t).reshape(-1)
+                        else:
+                            hl_arr = np.asarray(sub_arrs["history_len"]).reshape(-1)
+                            total_len = int(hl_arr[0]) if hl_arr.size > 0 else orig_len
+                            start_t = max(0, total_len - orig_len)
+                            sub_arrs["time"] = np.arange(start_t, start_t + orig_len, dtype=np.int64)
+                raw_ctx = manifest_fschema.get("context_length", manifest_cfg.get("context_length"))
+                ctx_len = (
+                    int(raw_ctx)
+                    if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0
+                    else 0
+                )
+                if ctx_len > 0 and orig_len > ctx_len:
+                    for tk in ("history_tail", "values", "history", "payload", "X_test", "time", "segment_id"):
+                        if tk in sub_arrs and sub_arrs[tk].ndim >= 1 and sub_arrs[tk].shape[0] == orig_len:
+                            sub_arrs[tk] = sub_arrs[tk][-ctx_len:]
+                is_sb_cb = bool(
+                    manifest_fschema.get("control_blind")
+                    or manifest_cfg.get("control_blind")
+                    or manifest.get("control_blind")
+                )
+                if is_sb_cb or it_mask_fcols:
+                    for fk in ("future", "future_covariates"):
+                        if fk in sub_arrs:
+                            sub_arrs[fk] = self._mask_sandbox_future_array(
+                                sub_arrs[fk],
+                                fut_cols=f_cols,
+                                spec=sub_spec,
+                                is_control_blind=is_sb_cb,
+                                mask_future_columns=it_mask_fcols,
+                            )
+            else:
+                sub_arrs.pop("_ecogym_inferred_time", None)
+
+            keys_i: list[str] = []
+            for sk, arr in sub_arrs.items():
+                batch_arrays[f"b{idx}__{sk}"] = arr
+                keys_i.append(sk)
+            item_specs.append(sub_spec)
+            item_sub_arrs_list.append(sub_arrs)
+            item_hcols_list.append(h_cols)
+            item_fcols_list.append(f_cols)
+            item_mfcols_list.append(it_mask_fcols)
+            item_cmask_list.append(it_ctrl_mask)
+
+            sb_spec_i: dict[str, Any] | None = None
+            if is_sandbox_py:
+                sb_spec_i = dict(sub_spec) if isinstance(sub_spec, Mapping) else {}
+                if h_cols:
+                    sb_spec_i.setdefault("_history_columns", h_cols)
+                if f_cols:
+                    sb_spec_i.setdefault("_future_columns", f_cols)
+                    sb_spec_i.setdefault("known_future_columns", f_cols)
             im: dict[str, Any] = {"keys": keys_i}
-            if sub_spec is not None:
+            if is_sandbox_py:
+                if sb_spec_i:
+                    im["spec"] = jsonable(sb_spec_i)
+            elif sub_spec is not None:
                 im["spec"] = jsonable(dict(sub_spec))
             if h_cols:
                 im["history_columns"] = h_cols
             if f_cols:
                 im["future_columns"] = f_cols
-            it_mask_fcols = (
-                list(_canonical_mask_future_columns(it.get("mask_future_columns")))
-                if isinstance(it, Mapping)
-                else []
-            )
-            it_ctrl_mask = _canonical_control_mask(it.get("control_mask")) if isinstance(it, Mapping) else {}
             if it_mask_fcols:
                 im["mask_future_columns"] = it_mask_fcols
             if it_ctrl_mask:
                 im["control_mask"] = it_ctrl_mask
             items_meta.append(im)
 
-        res, out_arrays = self._worker_call_with_arrays(
-            "predict_artifact_batch",
+        # In-memory LRU batch cache lookup (0 worker RPCs on repeat!).
+        batch_key = eff_cache.make_key(
+            "infer",
             {
-                "mode": "items",
-                "weights_path": weights_path,
-                "manifest": jsonable(manifest),
-                "spec": jsonable(dict(spec)) if spec else None,
-                "items": items_meta,
+                "op": "predict_artifact_batch",
+                "cache_root": str(eff_cache.root.resolve()),
+                "digest": info["digest"],
+                "weights_sha256": manifest["weights_sha256"],
+                "model_def_sha256": manifest.get("model_def_sha256") or "",
+                "device": eff_device,
+                "spec": jsonable(_normalize_spec_for_cache(spec)) if spec else None,
+                "items_meta": items_meta,
                 **({"mask_future_columns": top_mask_fcols} if top_mask_fcols else {}),
                 **({"control_mask": top_ctrl_mask} if top_ctrl_mask else {}),
             },
             batch_arrays,
-            expect_out_arrays=True,
-            device=eff_device,
-            timeout=timeout,
-            cancel=cancel,
         )
+        with self._artifact_batch_lock:
+            cached_b = self._artifact_batch_lru.get(batch_key)
+            if cached_b is not None:
+                self._artifact_batch_lru.move_to_end(batch_key)
+        if cached_b is not None:
+            c_outs, c_meta = cached_b
+            c_dev = (
+                _extract_device_used(c_meta)
+                or _extract_device_used(manifest)
+                or _normalize_device_label(eff_device)
+            )
+            _record_meta_device(meta_out, c_dev)
+            return self._clone_batch_outputs(c_outs), True
+
+        if is_sandbox_py:
+            if not manifest.get("model_def_file") or not info.get("model_def_path"):
+                raise ArtifactError(
+                    f"artifact {info['digest']}: sandbox_py batch inference requires verified model_def.py"
+                )
+            slot_cm = _enter_slot(
+                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
+                cancel=cancel,
+                timeout=timeout,
+            )
+            with (
+                self._borrow_sandbox_model_def_worker(
+                    digest=info["digest"],
+                    weights_path=Path(weights_path),
+                    manifest=manifest,
+                    device=eff_device,
+                ) as sb_worker,
+                slot_cm,
+            ):
+                res, out_arrays = sb_worker.predict_items_batch(
+                    batch_arrays,
+                    items=items_meta,
+                    spec=(dict(spec) if spec else None),
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                dev_used = (
+                    _extract_device_used(res)
+                    or _normalize_device_label(getattr(sb_worker, "resolved_device", ""))
+                    or _extract_device_used(manifest)
+                    or _normalize_device_label(eff_device)
+                )
+            _record_meta_device(meta_out, dev_used)
+            outputs_sb: list[Any] = []
+            if res.get("output_kind") == "forecasts" and isinstance(res.get("forecasts_batch"), list):
+                for idx, raw_fc_d in enumerate(res["forecasts_batch"]):
+                    restored = {
+                        str(k): [float("nan") if v is None else float(v) for v in vals]
+                        for k, vals in (raw_fc_d or {}).items()
+                    }
+                    sub_sp = item_specs[idx]
+                    sub_a = item_sub_arrs_list[idx]
+                    if isinstance(sub_sp, Mapping) and restored:
+                        h_post = sub_a.get("history_tail")
+                        if h_post is None:
+                            h_post = sub_a.get("values")
+                        if h_post is None:
+                            h_post = np.zeros((0, 0), dtype=np.float64)
+                        post_fc = _tabular_features.apply_physical_postprocess(
+                            restored,
+                            h_post,
+                            spec=sub_sp,
+                            history_columns=(item_hcols_list[idx] or None),
+                            segment_id=sub_a.get("segment_id"),
+                        )
+                        if isinstance(post_fc, Mapping):
+                            restored = {str(k): [float(x) for x in v] for k, v in post_fc.items()}
+                    outputs_sb.append(restored)
+            else:
+                for idx in range(len(item_list)):
+                    outputs_sb.append(out_arrays[f"pred_{idx}"])
+            with self._artifact_batch_lock:
+                self._artifact_batch_lru[batch_key] = (
+                    self._clone_batch_outputs(outputs_sb),
+                    {"device": dev_used, "device_used": dev_used} if dev_used else {},
+                )
+                self._artifact_batch_lru.move_to_end(batch_key)
+                while len(self._artifact_batch_lru) > _ARTIFACT_BATCH_LRU_MAX:
+                    self._artifact_batch_lru.popitem(last=False)
+            return outputs_sb, False
+
+        # Fast dense batched GPU/worker forward pass for homogeneous featurized built-in items.
+        can_pack_dense = False
+        dense_arrays: dict[str, np.ndarray] = {}
+        if is_featurized_builtin and len(item_list) >= 2:
+            sp0 = item_specs[0]
+            hc0 = item_hcols_list[0]
+            fc0 = item_fcols_list[0]
+            mf0 = item_mfcols_list[0]
+            cm0 = item_cmask_list[0]
+            uniform_meta = (
+                all(sp == sp0 for sp in item_specs[1:])
+                and all(hc == hc0 for hc in item_hcols_list[1:])
+                and all(fc == fc0 for fc in item_fcols_list[1:])
+                and all(mf == mf0 for mf in item_mfcols_list[1:])
+                and all(cm == cm0 for cm in item_cmask_list[1:])
+            )
+            if uniform_meta:
+                raw_h_list: list[np.ndarray] = []
+                raw_f_list: list[np.ndarray | None] = []
+                raw_s_list: list[np.ndarray | None] = []
+                ok_pack = True
+                for sub_a in item_sub_arrs_list:
+                    if "X_test" in sub_a:
+                        ok_pack = False
+                        break
+                    h_cand = None
+                    for hk in ("history_tail", "history", "values", "payload"):
+                        if hk in sub_a:
+                            h_cand = sub_a[hk]
+                            break
+                    if h_cand is None or h_cand.ndim != 2 or h_cand.shape[0] <= 0:
+                        ok_pack = False
+                        break
+                    raw_h_list.append(np.asarray(h_cand, dtype=np.float64))
+                    f_cand = sub_a.get("future", sub_a.get("future_covariates"))
+                    raw_f_list.append(np.asarray(f_cand, dtype=np.float64) if f_cand is not None else None)
+                    s_cand = sub_a.get("segment_id")
+                    raw_s_list.append(np.asarray(s_cand, dtype=np.int64).reshape(-1) if s_cand is not None else None)
+                if ok_pack and raw_h_list:
+                    width0 = int(raw_h_list[0].shape[1])
+                    all_same_w = all(h.shape[1] == width0 for h in raw_h_list)
+                    has_f_any = any(f is not None for f in raw_f_list)
+                    all_f_same = (not has_f_any) or (
+                        all(f is not None and f.ndim == 2 and f.shape == raw_f_list[0].shape for f in raw_f_list)  # type: ignore[union-attr]
+                    )
+                    has_s_any = any(s is not None for s in raw_s_list)
+                    all_s_ok = (not has_s_any) or all(
+                        s is not None and s.shape[0] == h.shape[0]
+                        for s, h in zip(raw_s_list, raw_h_list, strict=True)
+                    )
+                    if all_same_w and all_f_same and all_s_ok:
+                        max_l = max(int(h.shape[0]) for h in raw_h_list)
+                        n_b = len(raw_h_list)
+                        h3d = np.full((n_b, max_l, width0), np.nan, dtype=np.float64)
+                        vlens = np.empty(n_b, dtype=np.int64)
+                        for bi, h_b in enumerate(raw_h_list):
+                            kl = int(h_b.shape[0])
+                            vlens[bi] = kl
+                            h3d[bi, max_l - kl :] = h_b
+                        dense_arrays = {"history_tail": h3d, "origin_valid_lengths": vlens}
+                        if has_f_any:
+                            dense_arrays["future"] = np.ascontiguousarray(
+                                np.stack([f for f in raw_f_list if f is not None], axis=0), dtype=np.float64
+                            )
+                        if has_s_any:
+                            s2d = np.full((n_b, max_l), -1, dtype=np.int64)
+                            for bi, s_b in enumerate(raw_s_list):
+                                assert s_b is not None
+                                kl = int(s_b.shape[0])
+                                s2d[bi, max_l - kl :] = s_b
+                            dense_arrays["segment_id"] = s2d
+                        can_pack_dense = True
+
+        if can_pack_dense:
+            res, out_arrays = self._worker_call_with_arrays(
+                "predict_artifact_batch",
+                {
+                    "mode": "items_dense",
+                    "weights_path": weights_path,
+                    "manifest": jsonable(manifest),
+                    "spec": jsonable(dict(item_specs[0])) if item_specs[0] else None,
+                    **({"history_columns": item_hcols_list[0]} if item_hcols_list[0] else {}),
+                    **({"future_columns": item_fcols_list[0]} if item_fcols_list[0] else {}),
+                    **({"mask_future_columns": item_mfcols_list[0]} if item_mfcols_list[0] else {}),
+                    **({"control_mask": item_cmask_list[0]} if item_cmask_list[0] else {}),
+                },
+                dense_arrays,
+                expect_out_arrays=True,
+                device=eff_device,
+                timeout=timeout,
+                cancel=cancel,
+            )
+        else:
+            res, out_arrays = self._worker_call_with_arrays(
+                "predict_artifact_batch",
+                {
+                    "mode": "items",
+                    "weights_path": weights_path,
+                    "manifest": jsonable(manifest),
+                    "spec": jsonable(dict(spec)) if spec else None,
+                    "items": items_meta,
+                    **({"mask_future_columns": top_mask_fcols} if top_mask_fcols else {}),
+                    **({"control_mask": top_ctrl_mask} if top_ctrl_mask else {}),
+                },
+                batch_arrays,
+                expect_out_arrays=True,
+                device=eff_device,
+                timeout=timeout,
+                cancel=cancel,
+            )
         dev_used = (
             _extract_device_used(res)
             or _extract_device_used(manifest)
@@ -6548,7 +7548,7 @@ class ModelBroker:
         is_fc = res.get("output_kind") == "forecasts"
         tr_targets = res.get("targets")
         tr_horizons = res.get("horizons")
-        outputs: list[Any] = []
+        outputs = []
         for idx in range(len(item_list)):
             arr_i = out_arrays[f"pred_{idx}"]
             if is_fc:
@@ -6562,6 +7562,14 @@ class ModelBroker:
                 )
             else:
                 outputs.append(arr_i)
+        with self._artifact_batch_lock:
+            self._artifact_batch_lru[batch_key] = (
+                self._clone_batch_outputs(outputs),
+                {"device": dev_used, "device_used": dev_used} if dev_used else {},
+            )
+            self._artifact_batch_lru.move_to_end(batch_key)
+            while len(self._artifact_batch_lru) > _ARTIFACT_BATCH_LRU_MAX:
+                self._artifact_batch_lru.popitem(last=False)
         return outputs, False
 
     @staticmethod
@@ -7405,6 +8413,36 @@ class ModelBroker:
 
         if method == "predict_artifact_batch":
             req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+            batch_mode = str(payload.get("mode") or "items").strip().lower()
+            if batch_mode == "prefix_oof":
+                if "history" not in arrays or "origin_indices" not in arrays:
+                    raise ValueError("predict_artifact_batch mode='prefix_oof' requires 'history' and 'origin_indices'")
+                t_coords = arrays.get("time")
+                if t_coords is None:
+                    t_coords = arrays.get("_ecogym_inferred_time")
+                outs, hit = self.predict_artifact_prefix_oof(
+                    str(payload["digest"]),
+                    arrays["history"],
+                    arrays["origin_indices"],
+                    future=arrays.get("future", arrays.get("future_covariates")),
+                    segment_id=arrays.get("segment_id"),
+                    time_coords=t_coords,
+                    spec=eff_spec,
+                    columns=payload.get("history_columns"),
+                    future_columns=payload.get("future_columns"),
+                    mask_future_columns=payload.get("mask_future_columns"),
+                    control_mask=payload.get("control_mask"),
+                    device=eff_device,
+                    cache=eff_cache,
+                    artifacts=eff_artifacts,
+                    require_prefix_stage=req_prefix,
+                    allowed_tasks=allowed_tasks,
+                    forbidden_tasks=forbidden_tasks,
+                    cancel=cancel,
+                    **to_kw,
+                    **meta_kw,
+                )
+                return "artifact_batch", outs, hit
             raw_items = payload.get("items")
             if not isinstance(raw_items, list):
                 raise ValueError("predict_artifact_batch payload requires an 'items' list")
@@ -7870,6 +8908,258 @@ class ModelBroker:
             None,
         )
 
+    def _try_fit_prefix_batched_judge_artifact(
+        self,
+        payload: Mapping[str, Any],
+        req_arrays: Mapping[str, np.ndarray],
+        *,
+        columns: Sequence[str],
+        fit_values: np.ndarray,
+        spec: Mapping[str, Any],
+        fit_future: np.ndarray | None,
+        future_columns: Sequence[str],
+        fit_segment_id: np.ndarray | None,
+        fit_time: np.ndarray | None,
+        ipc_path: Path,
+        context: ModelToolsContext | None,
+        timeout: float,
+        cancel: threading.Event | None,
+    ) -> dict[str, Any] | None:
+        """Accelerate ``fit()``-time OOF calibration loops (``position is None``) via cached prefix ``stage_dense``.
+
+        Triggers ONLY on verified unmodified interior causal prefixes of ``fit_values``
+        (``0 < len(sub_hist) < len(fit_values)``), returning a compact ``stage_dense_cache`` bundle
+        so subsequent calibration origins execute with O(1) zero-IPC cache hits in ``client_shim``.
+        """
+
+        if not req_arrays or "X_test" in req_arrays:
+            return None
+        allowed_req_keys = frozenset({
+            "history_tail",
+            "history",
+            "values",
+            "payload",
+            "future",
+            "future_covariates",
+            "segment_id",
+            "time",
+            "_ecogym_inferred_time",
+        })
+        if any(str(k) not in allowed_req_keys for k in req_arrays):
+            return None
+        sub_hist = None
+        hist_key = "history_tail"
+        for hk in ("history_tail", "history", "values", "payload"):
+            if hk in req_arrays:
+                sub_hist = req_arrays[hk]
+                hist_key = hk
+                break
+        if sub_hist is None or sub_hist.ndim != 2:
+            return None
+
+        fit_arr = np.asarray(fit_values, dtype=np.float64)
+        if fit_arr.ndim == 1:
+            fit_arr = fit_arr[:, None]
+        n_fit = int(fit_arr.shape[0])
+        sub_len = int(sub_hist.shape[0])
+        # Trigger strictly on interior OOF calibration origins (0 < sub_len < n_fit).
+        if n_fit < 2 or sub_len <= 0 or sub_len >= n_fit or fit_arr.shape[1] != sub_hist.shape[1]:
+            return None
+        pos_fit = sub_len - 1
+
+        req_hcols = [str(c) for c in (payload.get("history_columns") or ())]
+        col_list = [str(c) for c in columns]
+        if req_hcols and col_list and req_hcols != col_list:
+            return None
+
+        eff_device, eff_cache, eff_artifacts, art_store = self._resolve_rpc_context(context)
+        req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+        digest = str(payload.get("digest") or "")
+        if not digest:
+            return None
+        info = art_store.verify(
+            digest,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            require_prefix_stage=req_prefix,
+        )
+        manifest = info["manifest"]
+        is_sandbox_py = bool(
+            manifest.get("model_def_file")
+            or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
+        )
+        if is_sandbox_py:
+            if not manifest.get("model_def_file") or not info.get("model_def_path"):
+                return None
+            if (n_fit - pos_fit) > 512:
+                return None
+            is_seq_kind = True
+        else:
+            m_kind = str(manifest.get("kind") or "").strip().lower()
+            m_trainer = str(manifest.get("trainer") or "").strip().lower()
+            m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+            is_seq_kind = m_kind.startswith("sequence") or (m_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS)
+            is_featurized = (
+                _sequence_features.has_sequence_feature_schema(m_fs)
+                if is_seq_kind
+                else _tabular_features.has_tabular_feature_schema(m_fs)
+            )
+            if not is_featurized:
+                return None
+
+        # Verify submitted history is an exact unmodified causal prefix fit_arr[:sub_len].
+        if not np.array_equal(fit_arr[:sub_len], sub_hist, equal_nan=True):
+            return None
+
+        use_fit_fut: np.ndarray | None = None
+        use_fut_cols: list[str] = []
+        sub_fut = req_arrays.get("future")
+        if sub_fut is None:
+            sub_fut = req_arrays.get("future_covariates")
+        if sub_fut is not None:
+            if fit_future is None:
+                return None
+            ff_arr = np.asarray(fit_future, dtype=np.float64)
+            if ff_arr.ndim == 2:
+                ff_arr = ff_arr[:, :, None]
+            if ff_arr.ndim != 3 or pos_fit >= ff_arr.shape[0]:
+                return None
+            exp_f = ff_arr[pos_fit]
+            sub_f_2d = np.asarray(sub_fut, dtype=np.float64)
+            if sub_f_2d.ndim == 1:
+                sub_f_2d = sub_f_2d[:, None]
+            if sub_f_2d.shape != exp_f.shape or not np.array_equal(exp_f, sub_f_2d, equal_nan=True):
+                return None
+            req_fcols = [str(c) for c in (payload.get("future_columns") or ())]
+            fcol_list = [str(c) for c in future_columns]
+            if req_fcols and fcol_list and req_fcols != fcol_list:
+                return None
+            use_fit_fut = ff_arr
+            use_fut_cols = list(req_fcols or fcol_list)
+
+        sub_seg = req_arrays.get("segment_id")
+        eff_fit_seg: np.ndarray | None = None
+        if sub_seg is not None:
+            if fit_segment_id is None:
+                return None
+            fseg = _coerce_segment_id_array(fit_segment_id)
+            if fseg.shape[0] != n_fit or not np.array_equal(fseg[:sub_len], _coerce_segment_id_array(sub_seg)):
+                return None
+            eff_fit_seg = fseg
+
+        sub_time = req_arrays.get("time")
+        if sub_time is None:
+            sub_time = req_arrays.get("_ecogym_inferred_time")
+        eff_fit_time: np.ndarray | None = None
+        if sub_time is not None:
+            if fit_time is None:
+                return None
+            ft_arr = np.asarray(fit_time, dtype=np.int64).reshape(-1)
+            if ft_arr.shape[0] != n_fit or not np.array_equal(
+                ft_arr[:sub_len], np.asarray(sub_time, dtype=np.int64).reshape(-1)
+            ):
+                return None
+            eff_fit_time = ft_arr
+
+        req_spec = payload.get("spec") if isinstance(payload.get("spec"), Mapping) and payload.get("spec") else spec
+        eff_mask_fcols = list(_canonical_mask_future_columns(payload.get("mask_future_columns")))
+        eff_ctrl_mask = _canonical_control_mask(payload.get("control_mask"))
+        needs_exact_tail = True if is_sandbox_py else self._artifact_needs_exact_tail_len(manifest)
+
+        if is_sandbox_py:
+            fit_pos_arr: np.ndarray | None = np.arange(pos_fit, n_fit, dtype=np.int64)
+        elif n_fit <= 1024:
+            fit_pos_arr = None
+        elif pos_fit >= n_fit - 1024:
+            fit_pos_arr = np.arange(n_fit - 1024, n_fit, dtype=np.int64)
+        else:
+            fit_pos_arr = np.arange(pos_fit, min(n_fit, pos_fit + 1024), dtype=np.int64)
+
+        empty_fit = np.zeros((0, fit_arr.shape[1]), dtype=np.float64)
+        warmed = self.warmup_artifact_stage(
+            digest,
+            stage="fit_prefix_oof",
+            columns=(req_hcols or col_list),
+            fit_values=empty_fit,
+            stage_values=fit_arr,
+            spec=req_spec,
+            stage_future=use_fit_fut,
+            future_columns=use_fut_cols,
+            fit_segment_id=None,
+            stage_segment_id=eff_fit_seg,
+            fit_time=None,
+            stage_time=eff_fit_time,
+            mask_future_columns=(eff_mask_fcols or None),
+            control_mask=(eff_ctrl_mask or None),
+            probe_positions=fit_pos_arr,
+            max_tail_override=(n_fit if (needs_exact_tail or n_fit <= 1024) else None),
+            history_key=hist_key,
+            device=eff_device,
+            cache=eff_cache,
+            artifacts=eff_artifacts,
+            require_prefix_stage=req_prefix,
+            allowed_tasks=allowed_tasks,
+            forbidden_tasks=forbidden_tasks,
+            timeout=timeout,
+            cancel=cancel,
+        )
+        dense_fc = warmed["forecasts"]
+        warmed_positions = warmed.get("positions")
+        if fit_pos_arr is not None and warmed_positions is not None:
+            wpos_arr = np.asarray(warmed_positions, dtype=np.int64).reshape(-1)
+            pick_idx = int(np.searchsorted(wpos_arr, pos_fit))
+            if pick_idx >= wpos_arr.size or int(wpos_arr[pick_idx]) != pos_fit or pick_idx >= dense_fc.shape[0]:
+                return None
+            row_fc = dense_fc[pick_idx]
+        else:
+            if pos_fit >= dense_fc.shape[0]:
+                return None
+            row_fc = dense_fc[pos_fit]
+            wpos_arr = np.arange(dense_fc.shape[0], dtype=np.int64)
+
+        fc = _forecasts_matrix_to_dict(
+            row_fc,
+            req_spec,
+            trained_targets=warmed.get("targets"),
+            trained_horizons=warmed.get("horizons"),
+        )
+        stage_cache_bundle: dict[str, Any] | None = None
+        if bool(payload.get("accept_stage_cache")) and wpos_arr.size > 1:
+            known_keys = {str(k) for k in (payload.get("known_stage_cache_keys") or ())}
+            skey = str(warmed.get("stage_key") or "")
+            if not skey or skey not in known_keys:
+                fp_len = (
+                    int(warmed.get("max_tail") or n_fit)
+                    if (needs_exact_tail or n_fit <= 1024)
+                    else self._artifact_stage_max_tail(manifest, req_spec, n_fit)
+                )
+                stage_cache_bundle = self._build_stage_dense_cache_bundle(
+                    warmed=warmed,
+                    stage_positions=wpos_arr,
+                    n_fit=0,
+                    full_hist=fit_arr,
+                    use_stage_fut=use_fit_fut,
+                    full_seg=eff_fit_seg,
+                    req_spec=req_spec,
+                    fp_len=fp_len,
+                    history_columns=(req_hcols or col_list),
+                    future_columns=use_fut_cols,
+                    mask_future_columns=eff_mask_fcols,
+                    control_mask=eff_ctrl_mask,
+                    ipc_path=ipc_path,
+                )
+
+        with self._stage_dense_stats_lock:
+            self._stage_dense_hits += 1
+
+        return {
+            "forecasts": fc,
+            "cache_hit": bool(warmed["cache_hit"]),
+            "device_used": _extract_device_used(warmed),
+            "mode": "fit_prefix_oof",
+            "stage_dense_cache": stage_cache_bundle,
+        }
+
     def handle_judge_call(
         self,
         method: str,
@@ -7919,6 +9209,44 @@ class ModelBroker:
                 req_arrays = _decode_inline_arrays(payload["arrays_inline"])
 
             stage_dense_miss_reason: str | None = None
+            if method == "predict_artifact" and (position is None or position < 0):
+                fit_hit = self._try_fit_prefix_batched_judge_artifact(
+                    payload,
+                    req_arrays,
+                    columns=columns,
+                    fit_values=fit_values,
+                    spec=spec,
+                    fit_future=fit_future,
+                    future_columns=future_columns,
+                    fit_segment_id=fit_segment_id,
+                    fit_time=fit_time,
+                    ipc_path=ipc_path,
+                    context=context,
+                    timeout=timeout,
+                    cancel=cancel,
+                )
+                if fit_hit is not None:
+                    fc_f = fit_hit["forecasts"]
+                    hit_f = bool(fit_hit["cache_hit"])
+                    dev_f = str(fit_hit.get("device_used") or "")
+                    mode_f = str(fit_hit.get("mode") or "fit_prefix_oof")
+                    res_payload_f: dict[str, Any] = {
+                        "forecasts": _json_safe_forecasts(fc_f),
+                        "output_kind": "forecasts",
+                        "stage_dense_hit": True,
+                        "stage_dense_mode": mode_f,
+                    }
+                    if fit_hit.get("stage_dense_cache") is not None:
+                        res_payload_f["stage_dense_cache"] = fit_hit["stage_dense_cache"]
+                    return {
+                        "ok": True,
+                        "result": res_payload_f,
+                        "error": None,
+                        "cache_hit": hit_f,
+                        "stage_dense_hit": True,
+                        "stage_dense_mode": mode_f,
+                        **({"device": dev_f, "device_used": dev_f} if dev_f else {}),
+                    }
             if method == "predict_artifact" and position is not None and position >= 0:
                 batched_hit, miss_reason = self._try_stage_batched_judge_artifact(
                     payload,

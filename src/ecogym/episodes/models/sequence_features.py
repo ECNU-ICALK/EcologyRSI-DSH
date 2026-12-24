@@ -22,9 +22,10 @@ try:
 except ImportError:  # standalone isolated model-python worker
     import tabular_features as _tf  # type: ignore[import-not-found,no-redef]
 
-SEQUENCE_FEATURE_VERSION = 1
+SEQUENCE_FEATURE_VERSION = 2
 DEFAULT_MAX_EXOG = _tf.DEFAULT_MAX_EXOG
 MAX_ACTION_FUTURE_SLOTS = 6
+MAX_ENV_FUTURE_SLOTS = 8
 ROLE_BUCKETS: tuple[str, ...] = _tf.ROLE_BUCKETS
 
 BUILTIN_SEQUENCE_TRAINERS: frozenset[str] = frozenset({
@@ -45,7 +46,15 @@ _SEQUENCE_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset({
     "role_semantic_future",
     "future_tensor_mode",
     "action_future_slots",
+    "env_future_slots",
+    "role_future_slots",
     "shared_future_columns",
+    "shared_future_columns_by_role",
+    "strip_action_from_exog",
+    "slot_future_names",
+    "action_policy",
+    "control_mask",
+    "sequence_action_monotonicity",
     "role_buckets",
 })
 
@@ -230,8 +239,9 @@ def fit_task_future_stats(
 ) -> dict[str, list[tuple[int, str, int | None, float, float]]]:
     """Per-task causal fit statistics for known-future columns grouped by canonical role bucket.
 
-    Action columns preserve declaration order via zero-std placeholders when constant/inactive on
-    the fit prefix so dedicated action slot indices never shift between training and serving.
+    Preserves declaration order across all role buckets via zero-std placeholders when constant or
+    inactive on a prefix so dedicated action and environment slot indices never shift between
+    training tasks or between training and serving.
     """
 
     return _tf._fit_task_future_stats(
@@ -240,7 +250,7 @@ def fit_task_future_stats(
         future_roles,
         pairings,
         past_col_stats,
-        preserve_all_placeholders=False,
+        preserve_all_placeholders=True,
     )
 
 
@@ -283,41 +293,111 @@ def role_exog_series(
     return out
 
 
+def _entry_future_name(entry: tuple[Any, ...]) -> str:
+    return str(entry[1]) if len(entry) == 5 else ""
+
+
+def _pack_role_slot_entries(
+    raw_entries: Sequence[tuple[Any, ...]],
+    n_slots: int,
+    shared_names: Sequence[str] | None = None,
+) -> list[Sequence[tuple[Any, ...]]]:
+    """Pack per-role future entries into ``n_slots`` dedicated columns with overflow pooled into the last slot."""
+
+    if n_slots <= 0:
+        return []
+    entries = list(raw_entries)
+    if shared_names and entries:
+        by_name = {_entry_future_name(e): e for e in entries if _entry_future_name(e)}
+        if any(name in by_name for name in shared_names):
+            ordered: list[tuple[Any, ...]] = []
+            used: set[str] = set()
+            for name in shared_names:
+                if name in by_name:
+                    ordered.append(by_name[name])
+                    used.add(name)
+                else:
+                    ordered.append((-1, name, None, 0.0, 0.0))
+            for entry in entries:
+                ename = _entry_future_name(entry)
+                if not ename or ename not in used:
+                    ordered.append(entry)
+            entries = ordered
+    if n_slots == 1:
+        return [tuple(entries)]
+    if len(entries) <= n_slots:
+        groups: list[Sequence[tuple[Any, ...]]] = [(e,) for e in entries]
+        while len(groups) < n_slots:
+            groups.append(())
+        return groups
+    groups = [(e,) for e in entries[: n_slots - 1]]
+    groups.append(tuple(entries[n_slots - 1 :]))
+    return groups
+
+
 def role_future_slot_groups(
     future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
     *,
     action_slots: int | None = None,
+    env_slots: int | None = None,
     role_buckets: Sequence[str] = ROLE_BUCKETS,
+    shared_future_columns: Mapping[str, Sequence[str]] | None = None,
+    include_action_slots: bool = True,
 ) -> tuple[int, list[Sequence[tuple[Any, ...]]]]:
-    """Build sequence known-future role slot groups matching training and serve-time layouts."""
+    """Build sequence known-future role slot groups matching training and serve-time layouts.
+
+    Both ``action`` and ``environment`` (weather/forcing) buckets receive dedicated per-column
+    slots (bounded by ``MAX_ACTION_FUTURE_SLOTS`` and ``MAX_ENV_FUTURE_SLOTS``) so distinct
+    physical drivers never collapse into one scalar channel.
+    """
 
     action_entries = list(future_buckets.get("action") or ())
-    if action_slots is None:
+    if not include_action_slots:
+        eff_action_slots = 0
+    elif action_slots is None:
         eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, len(action_entries)))
     else:
-        eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+        eff_action_slots = max(0, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
 
-    if eff_action_slots == 1:
-        groups: list[Sequence[tuple[Any, ...]]] = [action_entries]
-    elif len(action_entries) <= eff_action_slots:
-        groups = [(e,) for e in action_entries]
-        while len(groups) < eff_action_slots:
-            groups.append(())
-    else:
-        groups = [(e,) for e in action_entries[: eff_action_slots - 1]]
-        groups.append(tuple(action_entries[eff_action_slots - 1 :]))
+    groups: list[Sequence[tuple[Any, ...]]] = []
+    if eff_action_slots > 0:
+        groups.extend(
+            _pack_role_slot_entries(
+                action_entries,
+                eff_action_slots,
+                (shared_future_columns or {}).get("action"),
+            )
+        )
     for b in role_buckets[1:]:
-        groups.append(future_buckets.get(b) or ())
+        b_name = str(b)
+        b_entries = list(future_buckets.get(b_name) or ())
+        if b_name == "environment":
+            if env_slots is None:
+                eff_env_slots = max(1, min(MAX_ENV_FUTURE_SLOTS, len(b_entries)))
+            else:
+                eff_env_slots = max(1, min(MAX_ENV_FUTURE_SLOTS, int(env_slots)))
+            groups.extend(
+                _pack_role_slot_entries(
+                    b_entries,
+                    eff_env_slots,
+                    (shared_future_columns or {}).get("environment"),
+                )
+            )
+        else:
+            groups.append(tuple(b_entries))
     return eff_action_slots, groups
 
 
 def role_future_tensor_specs(
     action_slots: int = 1,
     role_buckets: Sequence[str] = ROLE_BUCKETS,
+    *,
+    env_slots: int = 1,
 ) -> tuple[list[str], list[dict[str, str]]]:
     """Build domain-agnostic column names and role specs for 3D horizon-indexed sequence futures."""
 
-    eff_action_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    eff_action_slots = max(0, min(MAX_ACTION_FUTURE_SLOTS, int(action_slots)))
+    eff_env_slots = max(1, min(MAX_ENV_FUTURE_SLOTS, int(env_slots)))
     cols: list[str] = []
     specs: list[dict[str, str]] = []
     for si in range(eff_action_slots):
@@ -327,11 +407,195 @@ def role_future_tensor_specs(
             specs.append({"name": cname, "role": "action"})
     for b in role_buckets[1:]:
         b_role = str(b)
-        for suffix in ("step_dz", "path_dz"):
-            cname = f"role_{b_role}_{suffix}"
-            cols.append(cname)
-            specs.append({"name": cname, "role": b_role})
+        if b_role == "environment" and eff_env_slots > 1:
+            for ei in range(eff_env_slots):
+                for suffix in ("step_dz", "path_dz"):
+                    cname = f"role_environment_{ei}_{suffix}"
+                    cols.append(cname)
+                    specs.append({"name": cname, "role": "environment"})
+        else:
+            for suffix in ("step_dz", "path_dz"):
+                cname = f"role_{b_role}_{suffix}"
+                cols.append(cname)
+                specs.append({"name": cname, "role": b_role})
     return cols, specs
+
+
+def compile_sequence_action_policy(
+    targets: Sequence[str],
+    future_columns: Sequence[str],
+    *,
+    future_specs: Sequence[Mapping[str, Any]] | None = None,
+    action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
+    control_blind: bool = False,
+    slot_column_names: Sequence[Sequence[str]] | None = None,
+    trained_targets: Sequence[str] | None = None,
+) -> tuple[list[list[int | None]] | None, bool]:
+    """Compile per-target ``action_policy`` / ``control_mask`` into ``(action_monotonicity, enforced)``.
+
+    Returns ``(matrix, enforced)`` where:
+    - ``matrix`` has shape ``(len(future_columns), len(targets))`` with cells in ``{-1, 0, +1, None}``:
+      ``+1`` (``positive``), ``-1`` (``negative``), ``0`` (``masked`` / exact zero sensitivity),
+      ``None`` (``free`` / unconstrained).
+    - ``enforced`` is ``True`` ONLY when every applicable policy constraint for the suite's targets
+      and future columns was compiled without cross-target contradiction or ``control_blind`` override.
+    """
+
+    norm_pol, norm_mask = _tf.normalize_action_policy(action_policy, control_mask)
+    if not norm_pol and not norm_mask:
+        return None, False
+
+    t_list = [str(t) for t in targets]
+    f_list = [str(c) for c in future_columns]
+    n_targets = len(t_list)
+    n_fut = len(f_list)
+    if n_targets <= 0 or n_fut <= 0:
+        return None, False
+
+    role_by_name: dict[str, str] = {}
+    if future_specs:
+        for item in future_specs:
+            if isinstance(item, Mapping) and item.get("name"):
+                role_by_name[str(item["name"])] = str(item.get("role") or "")
+
+    # Map each future channel index j to the physical column name(s) it carries.
+    channel_phys_names: list[list[str]] = []
+    if slot_column_names and len(slot_column_names) * 2 == n_fut:
+        for slot_cols in slot_column_names:
+            clean_sc = [str(c) for c in slot_cols if str(c).strip()]
+            channel_phys_names.append(clean_sc)
+            channel_phys_names.append(clean_sc)
+    else:
+        for fc in f_list:
+            channel_phys_names.append([fc])
+
+    # Determine which policy targets must be checked against each head target index.
+    # For channel-independent single-head models (targets == ["y"]), check consistency across all
+    # real suite targets so target-varying policies are NEVER falsely claimed as enforced.
+    is_ci_single_head = n_targets == 1 and t_list == ["y"]
+    if is_ci_single_head:
+        real_targets = [str(t) for t in (trained_targets or ()) if str(t) != "y"]
+        if not real_targets:
+            real_targets = sorted(
+                t for t in (set(norm_pol.keys()) | set(norm_mask.keys())) if t != "*"
+            )
+        head_target_groups: list[list[str]] = [real_targets if real_targets else ["y"]]
+    else:
+        head_target_groups = [[t] for t in t_list]
+
+    def _mode_to_cell(mode: str) -> int | None:
+        if mode == "positive":
+            return 1
+        if mode == "negative":
+            return -1
+        if mode == "masked":
+            return 0
+        return None
+
+    matrix: list[list[int | None]] = [[None for _ in range(n_targets)] for _ in range(n_fut)]
+    contradiction = False
+    control_blind_override = False
+    any_constrained = False
+    any_explicit_policy_match = False
+
+    def _has_explicit_rule(t_name: str, col_name: str, is_act: bool) -> bool:
+        for tk in (t_name, "*"):
+            t_map = norm_pol.get(tk)
+            if isinstance(t_map, Mapping) and (col_name in t_map or "*" in t_map):
+                return True
+        return bool(is_act and (t_name in norm_mask or "*" in norm_mask))
+
+    for j in range(n_fut):
+        phys_names = channel_phys_names[j]
+        if not phys_names:
+            continue
+        fallback_role = role_by_name.get(f_list[j], "")
+        for k, t_group in enumerate(head_target_groups):
+            resolved_cells: set[int | None] = set()
+            for t_name in t_group:
+                for cname in phys_names:
+                    raw_role = role_by_name.get(cname, fallback_role)
+                    is_act = _tf.canonical_role_bucket(raw_role) == "action"
+                    if _has_explicit_rule(t_name, cname, is_act):
+                        any_explicit_policy_match = True
+                    # Resolve without control_blind first so we detect if control_blind overrides +/-1.
+                    raw_mode = _tf.resolve_action_mode(
+                        t_name,
+                        cname,
+                        action_policy=norm_pol,
+                        control_mask=norm_mask,
+                        control_blind=False,
+                        is_action_col=is_act,
+                    )
+                    if control_blind and is_act and raw_mode in ("positive", "negative"):
+                        control_blind_override = True
+                    eff_mode = _tf.resolve_action_mode(
+                        t_name,
+                        cname,
+                        action_policy=norm_pol,
+                        control_mask=norm_mask,
+                        control_blind=control_blind,
+                        is_action_col=is_act,
+                    )
+                    resolved_cells.add(_mode_to_cell(eff_mode))
+            if len(resolved_cells) == 1:
+                cell = next(iter(resolved_cells))
+                matrix[j][k] = cell
+                if cell is not None:
+                    any_constrained = True
+            elif len(resolved_cells) > 1:
+                contradiction = True
+
+    if contradiction:
+        return None, False
+    enforced = bool(any_explicit_policy_match and any_constrained and not control_blind_override)
+    return (matrix if any_constrained else None), enforced
+
+
+def _policy_constrained_future_names(
+    action_policy: Mapping[str, Mapping[str, str]] | None,
+    control_mask: Mapping[str, Sequence[str]] | None,
+) -> set[str]:
+    """Return all explicit future column names governed by ``action_policy`` or ``control_mask``."""
+
+    names: set[str] = set()
+    if isinstance(action_policy, Mapping):
+        for t_map in action_policy.values():
+            if isinstance(t_map, Mapping):
+                for cname in t_map:
+                    sc = str(cname).strip()
+                    if sc and sc != "*":
+                        names.add(sc)
+    if isinstance(control_mask, Mapping):
+        for allowed in control_mask.values():
+            for cname in allowed or ():
+                sc = str(cname).strip()
+                if sc and sc != "*":
+                    names.add(sc)
+    return names
+
+
+def _strip_exog_future_buckets(
+    future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    *,
+    strip_action: bool,
+    strip_names: set[str] | frozenset[str] = frozenset(),
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> dict[str, list[tuple[Any, ...]]]:
+    """Return a copy of ``future_buckets`` with action / policy-governed columns removed for ``exog``."""
+
+    out: dict[str, list[tuple[Any, ...]]] = {}
+    for b in role_buckets:
+        b_name = str(b)
+        if strip_action and b_name == "action":
+            out[b_name] = []
+            continue
+        entries = list(future_buckets.get(b_name) or ())
+        if strip_names:
+            entries = [e for e in entries if _entry_future_name(e) not in strip_names]
+        out[b_name] = entries
+    return out
 
 
 def _unpack_future_entry(entry: tuple[Any, ...]) -> tuple[int, int | None, float, float]:
@@ -348,8 +612,10 @@ def role_future_tensor_3d(
     future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
     *,
     action_slots: int = 1,
+    env_slots: int | None = None,
     min_horizons: int = 1,
     role_buckets: Sequence[str] = ROLE_BUCKETS,
+    shared_future_columns: Mapping[str, Sequence[str]] | None = None,
 ) -> np.ndarray | None:
     """Build 3D horizon-indexed known-future tensor ``(T, H_fut, F)`` for sequence conditioners."""
 
@@ -369,7 +635,11 @@ def role_future_tensor_3d(
         return None
 
     _eff_action_slots, groups = role_future_slot_groups(
-        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+        future_buckets,
+        action_slots=action_slots,
+        env_slots=env_slots,
+        role_buckets=role_buckets,
+        shared_future_columns=shared_future_columns,
     )
     h_raw = int(fit_future.shape[1])
     h_out = max(h_raw, max(1, int(min_horizons)))
@@ -423,13 +693,21 @@ def role_future_series(
     future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
     *,
     action_slots: int | None = None,
+    env_slots: int | None = None,
     role_buckets: Sequence[str] = ROLE_BUCKETS,
+    shared_future_columns: Mapping[str, Sequence[str]] | None = None,
+    include_action_slots: bool = True,
 ) -> np.ndarray:
     """Fixed-width multi-horizon known-future delta series: ``[h1_dz, path_mean_dz, far_dz]`` per slot."""
 
     t_len = vals.shape[0]
     _eff_action_slots, groups = role_future_slot_groups(
-        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+        future_buckets,
+        action_slots=action_slots,
+        env_slots=env_slots,
+        role_buckets=role_buckets,
+        shared_future_columns=shared_future_columns,
+        include_action_slots=include_action_slots,
     )
     out = np.zeros((t_len, len(groups) * 3), dtype=np.float64)
     if (
@@ -503,14 +781,20 @@ def step_role_future_matrix(
     future_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
     *,
     action_slots: int = 1,
+    env_slots: int | None = None,
     max_horizon: int = 1,
     role_buckets: Sequence[str] = ROLE_BUCKETS,
+    shared_future_columns: Mapping[str, Sequence[str]] | None = None,
 ) -> np.ndarray:
     """Build single-origin ``(H_out, total_slots * 2)`` horizon-indexed role-future tensor."""
 
     h_out = max(1, int(max_horizon))
     _eff_action_slots, groups = role_future_slot_groups(
-        future_buckets, action_slots=action_slots, role_buckets=role_buckets
+        future_buckets,
+        action_slots=action_slots,
+        env_slots=env_slots,
+        role_buckets=role_buckets,
+        shared_future_columns=shared_future_columns,
     )
     mat = np.zeros((h_out, len(groups) * 2), dtype=np.float64)
     if fut_2d is None or fut_2d.ndim != 2 or fut_2d.shape[0] < 1:
@@ -567,6 +851,8 @@ def build_sequence_train_payload(
     prefix_items: Sequence[Mapping[str, Any]],
     feature_schema: Mapping[str, Any] | None = None,
     *,
+    action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
     max_exog: int = DEFAULT_MAX_EXOG,
     stage: str = "calibration_fit_prefix",
 ) -> tuple[dict[str, Any], bool, dict[str, Any]]:
@@ -576,6 +862,16 @@ def build_sequence_train_payload(
     featurization (``worker_main.py``). Records causal prefix column statistics in
     ``resolved_schema`` so short-tail serve-time inference matches training standardization with
     zero skew.
+
+    V29 upgrades:
+    - Preserves per-column ``environment`` future forcing slots (no collapse of weather vars).
+    - Auto-selects multivariate ``channel_independent=False`` on homogeneous/shared-target suites
+      whenever ``action_policy``/``control_mask`` is supplied OR multiple shared targets have
+      known-future forcings (while strictly respecting explicit ``channel_independent`` overrides).
+    - Strips known-future action / policy-governed columns from unconstrained ``exog`` whenever
+      ``action_policy``/``control_mask`` or ``control_blind=True`` is active.
+    - Compiles ``action_policy`` / ``control_mask`` into ``sequence_action_monotonicity`` for
+      ``_FutureConditionedSeqNet``.
     """
 
     fschema = dict(feature_schema or {})
@@ -584,6 +880,29 @@ def build_sequence_train_payload(
     control_blind = bool(fschema.get("control_blind", False))
     if control_blind:
         resolved_schema["control_blind"] = True
+
+    spec_inferred_pol, spec_inferred_mask = _tf.infer_action_policy_from_specs(
+        [it.get("spec") if isinstance(it.get("spec"), Mapping) else None for it in prefix_items]
+    )
+    eff_action_policy, eff_control_mask = _tf._merge_action_policies(
+        spec_inferred_pol,
+        spec_inferred_mask,
+        fschema.get("action_policy"),
+        fschema.get("control_mask"),
+    )
+    if action_policy is not None or control_mask is not None:
+        eff_action_policy, eff_control_mask = _tf._merge_action_policies(
+            eff_action_policy,
+            eff_control_mask,
+            action_policy,
+            control_mask,
+        )
+    has_action_policy = bool(eff_action_policy or eff_control_mask)
+    if eff_action_policy:
+        resolved_schema["action_policy"] = {t: dict(m) for t, m in eff_action_policy.items()}
+    if eff_control_mask:
+        resolved_schema["control_mask"] = {t: list(v) for t, v in eff_control_mask.items()}
+
     univariate_only = fschema.get("univariate_only") is True
     explicit_empty_exog = (
         isinstance(fschema.get("exog_columns"), (list, tuple)) and len(fschema["exog_columns"]) == 0
@@ -605,7 +924,15 @@ def build_sequence_train_payload(
         it.get("fit_future") is not None and bool(it.get("future_columns")) for it in prefix_items
     )
 
-    force_multi = fschema.get("channel_independent") is False
+    raw_ci = fschema.get("channel_independent")
+    explicit_ci: bool | None = bool(raw_ci) if isinstance(raw_ci, bool) else None
+    auto_multi = (
+        explicit_ci is None
+        and bool(shared_targets)
+        and (has_action_policy or (len(shared_targets) > 1 and use_role_future))
+    )
+    force_multi = (explicit_ci is False) or auto_multi
+
     horizons_union: set[int] = set()
     trained_targets_order: list[str] = []
     for it in prefix_items:
@@ -618,16 +945,78 @@ def build_sequence_train_payload(
                 trained_targets_order.append(ts)
     horizons_sorted = sorted(horizons_union) or [1]
 
-    if force_multi and shared_targets and not use_role_exog:
+    if force_multi and shared_targets:
         tasks_map: dict[str, dict[str, Any]] = {}
         kept_items: dict[str, Mapping[str, Any]] = {}
-        shared_cols = [*shared_targets, *shared_exog]
         max_h_multi = max(horizons_sorted) if horizons_sorted else 1
         primary_spec: dict[str, Any] = {
             **dict(prefix_items[0].get("spec") or {}),
             "targets": list(shared_targets),
             "horizons": horizons_sorted,
         }
+        if eff_action_policy:
+            primary_spec["action_policy"] = {t: dict(m) for t, m in eff_action_policy.items()}
+        if eff_control_mask:
+            primary_spec["control_mask"] = {t: list(v) for t, v in eff_control_mask.items()}
+
+        multi_exog_stats_by_task: dict[str, dict[str, list[float]]] = {}
+        multi_pooled_exog_chunks: dict[str, list[np.ndarray]] = {}
+        multi_role_ex_buckets: dict[str, dict[str, list[tuple[int, str, float, float]]]] = {}
+        multi_past_stats: dict[str, dict[str, tuple[int, float, float]]] = {}
+
+        if use_role_exog:
+            # First pass: collect per-task and pooled causal past exog stats for role_exog_series.
+            for it in prefix_items:
+                cols = [str(c) for c in (it.get("columns") or ())]
+                vals = np.asarray(it["values"], dtype=np.float64)
+                if vals.ndim != 2 or vals.shape[0] < 6:
+                    continue
+                col_idx = {c: i for i, c in enumerate(cols)}
+                if any(t not in col_idx for t in shared_targets):
+                    continue
+                tid_s = str(it["task_id"])
+                spec_i = dict(it.get("spec") or {})
+                t_set = {str(t) for t in (spec_i.get("targets") or shared_targets)}
+                b_i, p_stats_i = fit_task_exog_stats(cols, vals, t_set, _tf.task_column_roles(spec_i))
+                multi_role_ex_buckets[tid_s] = b_i
+                multi_past_stats[tid_s] = p_stats_i
+                t_ex_st: dict[str, list[float]] = {}
+                for cname, (ci_p, mv, sv) in p_stats_i.items():
+                    if math.isfinite(sv) and sv > 1e-8:
+                        t_ex_st[cname] = [mv, sv]
+                    if ci_p < vals.shape[1]:
+                        fin_p = vals[:, ci_p]
+                        fin_p = fin_p[np.isfinite(fin_p)]
+                        if fin_p.size:
+                            multi_pooled_exog_chunks.setdefault(cname, []).append(fin_p)
+                if tid_s and t_ex_st:
+                    multi_exog_stats_by_task[tid_s] = t_ex_st
+
+            multi_exog_stats_pooled: dict[str, list[float]] = {}
+            for cname, chunks in multi_pooled_exog_chunks.items():
+                cat_c = np.concatenate(chunks)
+                mv, sv = float(np.median(cat_c)), float(np.std(cat_c))
+                if math.isfinite(sv) and sv > 1e-8:
+                    multi_exog_stats_pooled[cname] = [mv, sv]
+            if multi_exog_stats_pooled:
+                for tid_s, b_i in multi_role_ex_buckets.items():
+                    for b in ROLE_BUCKETS:
+                        entries_b = b_i.get(b)
+                        if not entries_b:
+                            continue
+                        upd_b: list[tuple[int, str, float, float]] = []
+                        for ci_b, cname_b, mv_b, sv_b in entries_b:
+                            if not (math.isfinite(sv_b) and sv_b > 1e-8) and cname_b in multi_exog_stats_pooled:
+                                pmv, psv = multi_exog_stats_pooled[cname_b]
+                                upd_b.append((ci_b, cname_b, float(pmv), float(psv)))
+                                multi_exog_stats_by_task.setdefault(tid_s, {})[cname_b] = [float(pmv), float(psv)]
+                            else:
+                                upd_b.append((ci_b, cname_b, mv_b, sv_b))
+                        b_i[b] = upd_b
+        else:
+            multi_exog_stats_pooled = {}
+
+        shared_cols = list(shared_targets) if use_role_exog else [*shared_targets, *shared_exog]
         for it in prefix_items:
             cols = [str(c) for c in (it.get("columns") or ())]
             vals = np.asarray(it["values"], dtype=np.float64)
@@ -638,8 +1027,14 @@ def build_sequence_train_payload(
             if len(order) != len(shared_cols):
                 continue
             tid_s = str(it["task_id"])
+            val_mat = vals[:, order].copy()
+            if use_role_exog and tid_s in multi_role_ex_buckets:
+                val_mat = np.concatenate(
+                    [val_mat, role_exog_series(vals, multi_role_ex_buckets[tid_s], role_buckets=ROLE_BUCKETS)],
+                    axis=1,
+                )
             task_entry: dict[str, Any] = {
-                "values": vals[:, order].copy(),
+                "values": val_mat,
                 "spec": primary_spec,
                 "stage": stage,
             }
@@ -648,9 +1043,11 @@ def build_sequence_train_payload(
                 task_entry["segment_id"] = seg_arr
             tasks_map[tid_s] = task_entry
             kept_items[tid_s] = it
+
         if tasks_map:
             shared_fcols: list[str] = []
             shared_fspecs: list[dict[str, str]] = []
+            multi_slot_future_names: list[list[str]] | None = None
             if use_role_future:
                 fcol_lists = [
                     [str(c) for c in (kept_items[tid_s].get("future_columns") or ())]
@@ -709,6 +1106,149 @@ def build_sequence_train_payload(
                         resolved_schema["shared_future_columns"] = list(shared_fcols)
                         resolved_schema["future_specs"] = list(shared_fspecs)
                         resolved_schema["trained_max_horizon"] = max_h_multi
+                else:
+                    # Shared targets but heterogeneous future column names: build per-column role 3D futures
+                    # (never collapsing environment columns and never leaking actions into exog).
+                    mfut_buckets: dict[str, dict[str, list[tuple[int, str, int | None, float, float]]]] = {}
+                    mfut_stats_by_task: dict[str, dict[str, list[float]]] = {}
+                    mfut_pooled_chunks: dict[str, list[np.ndarray]] = {}
+                    max_act_m = 1
+                    max_env_m = 1
+                    for tid_s in sorted(tasks_map):
+                        t_it = kept_items[tid_s]
+                        t_cols = [str(c) for c in (t_it.get("columns") or ())]
+                        t_vals = np.asarray(t_it["values"], dtype=np.float64)
+                        t_sp = dict(t_it.get("spec") or {})
+                        p_st = multi_past_stats.get(tid_s)
+                        if p_st is None:
+                            t_set = {str(t) for t in (t_sp.get("targets") or shared_targets)}
+                            _, p_st = fit_task_exog_stats(t_cols, t_vals, t_set, _tf.task_column_roles(t_sp))
+                        fcols_t = [str(c) for c in (t_it.get("future_columns") or ())]
+                        ff_t = (
+                            np.asarray(t_it["fit_future"], dtype=np.float64)
+                            if t_it.get("fit_future") is not None
+                            else None
+                        )
+                        fb_t = fit_task_future_stats(
+                            fcols_t,
+                            ff_t,
+                            _tf.task_future_roles(t_sp),
+                            dict(t_sp.get("future_pairings") or {}),
+                            p_st,
+                        )
+                        if control_blind:
+                            fb_t["action"] = []
+                        max_act_m = max(max_act_m, len(fb_t.get("action") or ()))
+                        max_env_m = max(max_env_m, len(fb_t.get("environment") or ()))
+                        mfut_buckets[tid_s] = fb_t
+                        t_fst: dict[str, list[float]] = {}
+                        for b in ROLE_BUCKETS:
+                            for fci, fname, _pci, mv, sv in fb_t.get(b) or ():
+                                if math.isfinite(sv) and sv > 1e-8:
+                                    t_fst[fname] = [mv, sv]
+                                if ff_t is not None and ff_t.ndim == 3 and fci < ff_t.shape[2]:
+                                    sl = ff_t[:, :, fci]
+                                    fin_f = sl[np.isfinite(sl)]
+                                    if fin_f.size:
+                                        mfut_pooled_chunks.setdefault(fname, []).append(fin_f)
+                        if tid_s and t_fst:
+                            mfut_stats_by_task[tid_s] = t_fst
+                    mfut_pooled: dict[str, list[float]] = {}
+                    for fname, chunks in mfut_pooled_chunks.items():
+                        cat_f = np.concatenate(chunks)
+                        mv, sv = float(np.median(cat_f)), float(np.std(cat_f))
+                        if math.isfinite(sv) and sv > 1e-8:
+                            mfut_pooled[fname] = [mv, sv]
+                    for t_map in mfut_stats_by_task.values():
+                        for fname, pair_ms in t_map.items():
+                            mfut_pooled.setdefault(fname, list(pair_ms))
+                    if mfut_pooled:
+                        for tid_s, fb_t in mfut_buckets.items():
+                            for b in ROLE_BUCKETS:
+                                upd_fb = []
+                                for fci_b, fname_b, pci_b, mv_b, sv_b in fb_t.get(b) or ():
+                                    if not (math.isfinite(sv_b) and sv_b > 1e-8) and fname_b in mfut_pooled:
+                                        pmv, psv = mfut_pooled[fname_b]
+                                        upd_fb.append((fci_b, fname_b, pci_b, float(pmv), float(psv)))
+                                        mfut_stats_by_task.setdefault(tid_s, {})[fname_b] = [float(pmv), float(psv)]
+                                    else:
+                                        upd_fb.append((fci_b, fname_b, pci_b, mv_b, sv_b))
+                                fb_t[b] = upd_fb
+                    act_slots_m = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_act_m))
+                    env_slots_m = max(1, min(MAX_ENV_FUTURE_SLOTS, max_env_m))
+                    any_m_fut = False
+                    slot_name_acc_m: list[list[str]] = []
+                    for tid_s in sorted(tasks_map):
+                        t_it = kept_items[tid_s]
+                        t_vals = np.asarray(t_it["values"], dtype=np.float64)
+                        ff_t = (
+                            np.asarray(t_it["fit_future"], dtype=np.float64)
+                            if t_it.get("fit_future") is not None
+                            else None
+                        )
+                        ft_3d = role_future_tensor_3d(
+                            t_vals,
+                            ff_t,
+                            mfut_buckets[tid_s],
+                            action_slots=act_slots_m,
+                            env_slots=env_slots_m,
+                            min_horizons=max_h_multi,
+                            role_buckets=ROLE_BUCKETS,
+                        )
+                        if ft_3d is not None:
+                            tasks_map[tid_s]["fit_future"] = ft_3d
+                            any_m_fut = True
+                            _, grps_m = role_future_slot_groups(
+                                mfut_buckets[tid_s],
+                                action_slots=act_slots_m,
+                                env_slots=env_slots_m,
+                                role_buckets=ROLE_BUCKETS,
+                            )
+                            if not slot_name_acc_m:
+                                slot_name_acc_m = [[] for _ in grps_m]
+                            for si_m, grp_m in enumerate(grps_m):
+                                for e_m in grp_m:
+                                    en = _entry_future_name(e_m)
+                                    if en and en not in slot_name_acc_m[si_m]:
+                                        slot_name_acc_m[si_m].append(en)
+                    if any_m_fut:
+                        fcols_m, fspecs_m = role_future_tensor_specs(
+                            action_slots=act_slots_m, env_slots=env_slots_m, role_buckets=ROLE_BUCKETS
+                        )
+                        shared_fcols = list(fcols_m)
+                        shared_fspecs = list(fspecs_m)
+                        multi_slot_future_names = slot_name_acc_m
+                        primary_spec["known_future_columns"] = list(fcols_m)
+                        primary_spec["known_future_specs"] = list(fspecs_m)
+                        resolved_schema["role_semantic_future"] = True
+                        resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
+                        resolved_schema["action_future_slots"] = act_slots_m
+                        resolved_schema["env_future_slots"] = env_slots_m
+                        resolved_schema["future_tensor_mode"] = "horizon_3d"
+                        resolved_schema["future_columns"] = list(fcols_m)
+                        resolved_schema["future_specs"] = list(fspecs_m)
+                        resolved_schema["slot_future_names"] = slot_name_acc_m
+                        resolved_schema["trained_max_horizon"] = max_h_multi
+                        if mfut_pooled:
+                            resolved_schema["future_col_stats"] = mfut_pooled
+                        if mfut_stats_by_task:
+                            resolved_schema["future_col_stats_by_task"] = mfut_stats_by_task
+
+            if has_action_policy and shared_fcols:
+                comp_mono, comp_ok = compile_sequence_action_policy(
+                    shared_targets,
+                    shared_fcols,
+                    future_specs=shared_fspecs,
+                    action_policy=eff_action_policy,
+                    control_mask=eff_control_mask,
+                    control_blind=control_blind,
+                    slot_column_names=multi_slot_future_names,
+                    trained_targets=shared_targets,
+                )
+                resolved_schema["sequence_action_policy_compilable"] = bool(comp_ok)
+                if comp_mono is not None:
+                    resolved_schema["sequence_action_monotonicity"] = comp_mono
+
             series_parts_multi: list[dict[str, Any]] = []
             for tid_m in sorted(tasks_map):
                 t_it = kept_items[tid_m]
@@ -722,10 +1262,18 @@ def build_sequence_train_payload(
             resolved_schema["sequence_feature_version"] = SEQUENCE_FEATURE_VERSION
             resolved_schema["channel_independent"] = False
             resolved_schema["shared_targets"] = list(shared_targets)
-            resolved_schema["shared_exog"] = list(shared_exog)
+            resolved_schema["shared_exog"] = [] if use_role_exog else list(shared_exog)
             resolved_schema["trained_targets"] = list(shared_targets)
             resolved_schema["trained_horizons"] = list(horizons_sorted)
-            resolved_schema["expected_input_cols"] = len(shared_targets) + len(shared_exog)
+            first_mat_m = tasks_map[sorted(tasks_map)[0]]["values"]
+            resolved_schema["expected_input_cols"] = int(first_mat_m.shape[1])
+            if use_role_exog:
+                resolved_schema["role_semantic_exog"] = True
+                resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
+                if multi_exog_stats_pooled:
+                    resolved_schema["exog_col_stats"] = multi_exog_stats_pooled
+                if multi_exog_stats_by_task:
+                    resolved_schema["exog_col_stats_by_task"] = multi_exog_stats_by_task
             return (
                 {"tasks": tasks_map, "spec": primary_spec, "stage": stage},
                 False,
@@ -753,10 +1301,12 @@ def build_sequence_train_payload(
         ]
     ] = []
     max_action_cols = 1
+    max_env_cols = 1
     exog_col_stats_by_task: dict[str, dict[str, list[float]]] = {}
     future_col_stats_by_task: dict[str, dict[str, list[float]]] = {}
     pooled_exog_chunks: dict[str, list[np.ndarray]] = {}
     pooled_fut_chunks: dict[str, list[np.ndarray]] = {}
+    per_task_fut_names_by_role: dict[str, list[list[str]]] = {b: [] for b in ROLE_BUCKETS}
 
     for it in prefix_items:
         tid = str(it.get("task_id") or "")
@@ -803,9 +1353,12 @@ def build_sequence_train_payload(
                 if control_blind:
                     fut_buckets_i["action"] = []
                 max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
+                max_env_cols = max(max_env_cols, len(fut_buckets_i.get("environment") or ()))
                 t_fut_stats: dict[str, list[float]] = {}
                 for b in ROLE_BUCKETS:
-                    for fci, fname, _pci, mv, sv in fut_buckets_i.get(b) or ():
+                    b_entries = fut_buckets_i.get(b) or []
+                    per_task_fut_names_by_role[b].append([e[1] for e in b_entries])
+                    for fci, fname, _pci, mv, sv in b_entries:
                         if math.isfinite(sv) and sv > 1e-8:
                             t_fut_stats[fname] = [mv, sv]
                         if fit_fut_i is not None and fit_fut_i.ndim == 3 and fci < fit_fut_i.shape[2]:
@@ -836,7 +1389,7 @@ def build_sequence_train_payload(
             future_col_stats_pooled.setdefault(fname, list(pair_ms))
 
     # Backfill zero-std entries in per-task buckets from pooled stats BEFORE building role tensors
-    # so constant-action tasks inherit healthy cross-task normalization scale instead of collapsing to 0.
+    # so constant-action/constant-weather tasks inherit healthy cross-task normalization scale.
     for tid_p, _spec_p, _vals_p, _cidx_p, _exo_p, buckets_p, _ffut_p, fut_buckets_p, _seg_p in seq_prepared:
         if buckets_p is not None and exog_col_stats_pooled:
             for b in ROLE_BUCKETS:
@@ -870,21 +1423,73 @@ def build_sequence_train_payload(
                 fut_buckets_p[b] = updated_fb
 
     action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, max_action_cols)) if use_role_future else 1
+    env_future_slots = max(1, min(MAX_ENV_FUTURE_SLOTS, max_env_cols)) if use_role_future else 1
+    shared_fut_by_role: dict[str, list[str]] = {}
+    if use_role_future:
+        for b in ("action", "environment"):
+            name_lists = [nl for nl in per_task_fut_names_by_role.get(b, ()) if nl]
+            if name_lists:
+                common_set = set(name_lists[0])
+                for nl in name_lists[1:]:
+                    common_set &= set(nl)
+                if common_set and all(len(nl) == len(common_set) for nl in name_lists):
+                    shared_fut_by_role[b] = [c for c in name_lists[0] if c in common_set]
+
+    # Strip known-future action (and policy-governed) columns from unconstrained exog (role_future_series)
+    # whenever action_policy/control_mask or control_blind=True is active so they NEVER leak around
+    # _FutureConditionedSeqNet into unconstrained exog_proj.
+    strip_action_from_exog = bool(control_blind or has_action_policy)
+    strip_policy_names = (
+        _policy_constrained_future_names(eff_action_policy, eff_control_mask) if has_action_policy else set()
+    )
+
     histories: list[np.ndarray] = []
     futures_seq: list[np.ndarray | None] = []
     series_partitions: list[dict[str, Any]] = []
     segment_ids_seq: list[np.ndarray | None] = []
+    slot_future_names_acc: list[list[str]] = []
     max_h_all = max(horizons_sorted) if horizons_sorted else 1
     for _tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
         extra_blocks: list[np.ndarray] = []
         if use_role_exog and buckets_i is not None:
             extra_blocks.append(role_exog_series(vals, buckets_i, role_buckets=ROLE_BUCKETS))
         if use_role_future and fut_buckets_i is not None:
+            exog_fut_b = (
+                _strip_exog_future_buckets(
+                    fut_buckets_i,
+                    strip_action=True,
+                    strip_names=strip_policy_names,
+                    role_buckets=ROLE_BUCKETS,
+                )
+                if strip_action_from_exog
+                else fut_buckets_i
+            )
             extra_blocks.append(
                 role_future_series(
-                    vals, fit_fut_i, fut_buckets_i, action_slots=action_future_slots, role_buckets=ROLE_BUCKETS
+                    vals,
+                    fit_fut_i,
+                    exog_fut_b,
+                    action_slots=action_future_slots,
+                    env_slots=env_future_slots,
+                    role_buckets=ROLE_BUCKETS,
+                    shared_future_columns=shared_fut_by_role or None,
+                    include_action_slots=(not strip_action_from_exog),
                 )
             )
+            _, slot_grps_i = role_future_slot_groups(
+                fut_buckets_i,
+                action_slots=action_future_slots,
+                env_slots=env_future_slots,
+                role_buckets=ROLE_BUCKETS,
+                shared_future_columns=shared_fut_by_role or None,
+            )
+            if not slot_future_names_acc:
+                slot_future_names_acc = [[] for _ in slot_grps_i]
+            for si_c, grp_c in enumerate(slot_grps_i):
+                for e_c in grp_c:
+                    en = _entry_future_name(e_c)
+                    if en and en not in slot_future_names_acc[si_c]:
+                        slot_future_names_acc[si_c].append(en)
         task_horizons = sorted({int(h) for h in (spec.get("horizons") or horizons_sorted)})
         fut_tensor_i = (
             role_future_tensor_3d(
@@ -892,8 +1497,10 @@ def build_sequence_train_payload(
                 fit_fut_i,
                 fut_buckets_i,
                 action_slots=action_future_slots,
+                env_slots=env_future_slots,
                 min_horizons=max(max(task_horizons) if task_horizons else 1, max_h_all),
                 role_buckets=ROLE_BUCKETS,
+                shared_future_columns=shared_fut_by_role or None,
             )
             if (use_role_future and fut_buckets_i is not None)
             else None
@@ -923,7 +1530,9 @@ def build_sequence_train_payload(
 
     has_horizon_3d_futures = bool(use_role_future and any(f is not None for f in futures_seq))
     fut_cols, fut_specs = (
-        role_future_tensor_specs(action_slots=action_future_slots, role_buckets=ROLE_BUCKETS)
+        role_future_tensor_specs(
+            action_slots=action_future_slots, env_slots=env_future_slots, role_buckets=ROLE_BUCKETS
+        )
         if has_horizon_3d_futures
         else ([], [])
     )
@@ -946,7 +1555,13 @@ def build_sequence_train_payload(
         resolved_schema["role_semantic_future"] = True
         resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
         resolved_schema["action_future_slots"] = action_future_slots
+        resolved_schema["env_future_slots"] = env_future_slots
+        resolved_schema["strip_action_from_exog"] = strip_action_from_exog
         resolved_schema["column_agnostic"] = True
+        if shared_fut_by_role:
+            resolved_schema["shared_future_columns_by_role"] = shared_fut_by_role
+        if slot_future_names_acc:
+            resolved_schema["slot_future_names"] = slot_future_names_acc
         if future_col_stats_pooled:
             resolved_schema["future_col_stats"] = future_col_stats_pooled
         if future_col_stats_by_task:
@@ -956,12 +1571,30 @@ def build_sequence_train_payload(
         resolved_schema["future_columns"] = fut_cols
         resolved_schema["future_specs"] = fut_specs
         resolved_schema["trained_max_horizon"] = max_h_all
+        if has_action_policy:
+            comp_mono_ci, comp_ok_ci = compile_sequence_action_policy(
+                ["y"],
+                fut_cols,
+                future_specs=fut_specs,
+                action_policy=eff_action_policy,
+                control_mask=eff_control_mask,
+                control_blind=control_blind,
+                slot_column_names=slot_future_names_acc or None,
+                trained_targets=trained_targets_order or None,
+            )
+            resolved_schema["sequence_action_policy_compilable"] = bool(comp_ok_ci)
+            if comp_mono_ci is not None:
+                resolved_schema["sequence_action_monotonicity"] = comp_mono_ci
 
     ci_spec: dict[str, Any] = {
         "targets": ["y"],
         "horizons": horizons_sorted,
         "series_partitions": series_partitions,
     }
+    if eff_action_policy:
+        ci_spec["action_policy"] = {t: dict(m) for t, m in eff_action_policy.items()}
+    if eff_control_mask:
+        ci_spec["control_mask"] = {t: list(v) for t, v in eff_control_mask.items()}
     if has_horizon_3d_futures:
         ci_spec["known_future_columns"] = fut_cols
         ci_spec["known_future_specs"] = fut_specs
@@ -1094,6 +1727,8 @@ def _build_serve_exog_and_future_buckets(
                     sv0 = max(abs(mv0), 1.0)
                     fut_buckets[bucket].append((fci, fcol, past_ci_opt, mv0, sv0))
                     continue
+            if bucket == "environment":
+                fut_buckets[bucket].append((fci, fcol, past_ci_opt, 0.0, 0.0))
 
     return ex_buckets, fut_buckets
 
@@ -1211,6 +1846,8 @@ def is_prebuilt_sequence_payload(
             if hcols != expected_order:
                 return False
     else:
+        if role_exog:
+            return False
         shared_targets = [str(c) for c in (fs.get("shared_targets") or tr_targets)]
         shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
         expected_order = [*shared_targets, *shared_exog]
@@ -1289,6 +1926,22 @@ def featurize_sequence_inference(
     control_blind = bool(fs.get("control_blind", False))
     role_buckets = tuple(str(b) for b in (fs.get("role_buckets") or ROLE_BUCKETS))
     action_future_slots = max(1, min(MAX_ACTION_FUTURE_SLOTS, int(fs.get("action_future_slots", 1) or 1)))
+    env_future_slots = max(1, min(MAX_ENV_FUTURE_SLOTS, int(fs.get("env_future_slots", 1) or 1)))
+    strip_action_from_exog = bool(fs.get("strip_action_from_exog", False))
+    shared_fut_by_role_raw = fs.get("shared_future_columns_by_role")
+    shared_fut_by_role: dict[str, list[str]] | None = (
+        {str(k): [str(c) for c in v] for k, v in shared_fut_by_role_raw.items() if isinstance(v, (list, tuple))}
+        if isinstance(shared_fut_by_role_raw, Mapping)
+        else None
+    )
+    eff_action_policy, eff_control_mask = _tf.normalize_action_policy(
+        fs.get("action_policy"), fs.get("control_mask")
+    )
+    strip_policy_names = (
+        _policy_constrained_future_names(eff_action_policy, eff_control_mask)
+        if strip_action_from_exog and (eff_action_policy or eff_control_mask)
+        else set()
+    )
     future_tensor_mode = str(fs.get("future_tensor_mode") or "")
     shared_future_columns = [str(c) for c in (fs.get("shared_future_columns") or ())]
     schema_future_columns = [str(c) for c in (fs.get("future_columns") or ())]
@@ -1401,7 +2054,9 @@ def featurize_sequence_inference(
             model_fut_cols = (
                 list(trained_future_columns)
                 or list(schema_future_columns)
-                or role_future_tensor_specs(action_slots=action_future_slots, role_buckets=role_buckets)[0]
+                or role_future_tensor_specs(
+                    action_slots=action_future_slots, env_slots=env_future_slots, role_buckets=role_buckets
+                )[0]
             )
         else:
             model_fut_cols = list(trained_future_columns)
@@ -1456,13 +2111,26 @@ def featurize_sequence_inference(
             if role_semantic_exog:
                 extra_blocks.append(role_exog_series(hist_tail, ex_buckets, role_buckets=role_buckets))
             if role_semantic_future:
+                exog_fut_b = (
+                    _strip_exog_future_buckets(
+                        fut_buckets,
+                        strip_action=True,
+                        strip_names=strip_policy_names,
+                        role_buckets=role_buckets,
+                    )
+                    if strip_action_from_exog
+                    else fut_buckets
+                )
                 if fut_tail_3d is not None:
                     fmat_series = role_future_series(
                         hist_tail,
                         fut_tail_3d,
-                        fut_buckets,
+                        exog_fut_b,
                         action_slots=action_future_slots,
+                        env_slots=env_future_slots,
                         role_buckets=role_buckets,
+                        shared_future_columns=shared_fut_by_role,
+                        include_action_slots=(not strip_action_from_exog),
                     )
                 else:
                     fut_h = (
@@ -1486,9 +2154,12 @@ def featurize_sequence_inference(
                     fmat_series = role_future_series(
                         hist_tail,
                         pseudo_3d,
-                        fut_buckets,
+                        exog_fut_b,
                         action_slots=action_future_slots,
+                        env_slots=env_future_slots,
                         role_buckets=role_buckets,
+                        shared_future_columns=shared_fut_by_role,
+                        include_action_slots=(not strip_action_from_exog),
                     )
                 extra_blocks.append(fmat_series)
 
@@ -1525,8 +2196,10 @@ def featurize_sequence_inference(
                     fut_step_2d,
                     fut_buckets,
                     action_slots=action_future_slots,
+                    env_slots=env_future_slots,
                     max_horizon=max(max_h_req, trained_max_h),
                     role_buckets=role_buckets,
+                    shared_future_columns=shared_fut_by_role,
                 )
                 model_futures_ci.append(fmat_3d_step)
             elif expected_n_fut is not None and int(expected_n_fut) > 0:
@@ -1557,8 +2230,26 @@ def featurize_sequence_inference(
         }
 
     # Multivariate (channel_independent=False)
-    model_cols = [*eff_targets, *shared_exog]
-    eff_shared_fcols = shared_future_columns or list(trained_future_columns)
+    model_cols = list(eff_targets) if role_semantic_exog else [*eff_targets, *shared_exog]
+    use_multi_role_3d_fut = bool(
+        role_semantic_future
+        and not shared_future_columns
+        and (
+            future_tensor_mode == "horizon_3d"
+            or (expected_n_fut is not None and int(expected_n_fut) > 0)
+        )
+    )
+    if use_multi_role_3d_fut:
+        eff_shared_fcols = (
+            list(trained_future_columns)
+            or list(schema_future_columns)
+            or role_future_tensor_specs(
+                action_slots=action_future_slots, env_slots=env_future_slots, role_buckets=role_buckets
+            )[0]
+        )
+    else:
+        eff_shared_fcols = shared_future_columns or list(trained_future_columns)
+    target_set_m = set(eff_targets)
     model_histories_multi: list[np.ndarray] = []
     model_segments_multi: list[np.ndarray | None] = []
     model_futures_multi: list[np.ndarray | None] = []
@@ -1568,6 +2259,22 @@ def featurize_sequence_inference(
         fut_o = fut_list[oi]
         seg_o = seg_list[oi]
         n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+        ex_buckets_m: dict[str, list[tuple[int, str, float, float]]] = {}
+        fut_buckets_m: dict[str, list[tuple[int, str, int | None, float, float]]] = {}
+        if role_semantic_exog or use_multi_role_3d_fut:
+            ex_buckets_m, fut_buckets_m = _build_serve_exog_and_future_buckets(
+                hist_2d,
+                hist_cols,
+                fut_o,
+                fut_cols,
+                spec,
+                fs,
+                role_buckets=role_buckets,
+                target_set=target_set_m,
+                use_role_exog=role_semantic_exog,
+                use_role_future=use_multi_role_3d_fut,
+                control_blind=control_blind,
+            )
         if n_rows > tail_cap:
             hist_tail = hist_2d[-tail_cap:]
             seg_tail = seg_o[-tail_cap:] if seg_o is not None else None
@@ -1583,16 +2290,36 @@ def featurize_sequence_inference(
             for c in model_cols
         ]
         mat = np.column_stack(cols_out) if cols_out else np.zeros((t_tail, 0), dtype=np.float64)
+        if role_semantic_exog:
+            mat = np.concatenate([mat, role_exog_series(hist_tail, ex_buckets_m, role_buckets=role_buckets)], axis=1)
         if expected_input_cols is not None and expected_input_cols > 0 and mat.shape[1] != expected_input_cols:
             raise ValueError(
                 f"sequence_features multivariate width mismatch: built {mat.shape[1]} columns "
-                f"(targets={len(eff_targets)}, shared_exog={len(shared_exog)}) "
+                f"(targets={len(eff_targets)}, shared_exog={len(shared_exog)}, role_exog={role_semantic_exog}) "
                 f"but artifact expects {expected_input_cols}"
             )
         model_histories_multi.append(mat)
         model_segments_multi.append(seg_tail)
 
-        if eff_shared_fcols or (expected_n_fut is not None and int(expected_n_fut) > 0):
+        if use_multi_role_3d_fut:
+            fut_step_2d = (
+                fut_o[-1]
+                if (fut_is_per_step_3d and fut_o is not None and fut_o.ndim == 3 and fut_o.shape[0] > 0)
+                else (fut_o if (fut_o is not None and fut_o.ndim == 2) else None)
+            )
+            model_futures_multi.append(
+                step_role_future_matrix(
+                    hist_tail,
+                    fut_step_2d,
+                    fut_buckets_m,
+                    action_slots=action_future_slots,
+                    env_slots=env_future_slots,
+                    max_horizon=max(max_h_req, trained_max_h),
+                    role_buckets=role_buckets,
+                    shared_future_columns=shared_fut_by_role,
+                )
+            )
+        elif eff_shared_fcols or (expected_n_fut is not None and int(expected_n_fut) > 0):
             fut_step_2d = (
                 fut_o[-1]
                 if (fut_is_per_step_3d and fut_o is not None and fut_o.ndim == 3 and fut_o.shape[0] > 0)
@@ -1671,9 +2398,11 @@ __all__ = [
     "BUILTIN_SEQUENCE_TRAINERS",
     "DEFAULT_MAX_EXOG",
     "MAX_ACTION_FUTURE_SLOTS",
+    "MAX_ENV_FUTURE_SLOTS",
     "ROLE_BUCKETS",
     "SEQUENCE_FEATURE_VERSION",
     "build_sequence_train_payload",
+    "compile_sequence_action_policy",
     "extract_future_matrix_and_cols",
     "extract_history_matrix_and_cols",
     "featurize_sequence_inference",

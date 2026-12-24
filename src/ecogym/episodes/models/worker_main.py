@@ -1221,6 +1221,8 @@ class BuiltinSequenceModel:
         self.fut_mean: np.ndarray = np.zeros(0, dtype=np.float64)
         self.fut_std: np.ndarray = np.ones(0, dtype=np.float64)
         self.inner = BuiltinRidgeMLPModel(seed=seed)
+        self.per_target_inners: list[BuiltinRidgeMLPModel] = []
+        self.per_target_kept_cols: list[list[int]] = []
 
     def fit(
         self,
@@ -1232,6 +1234,7 @@ class BuiltinSequenceModel:
         future_columns: Sequence[str] | None = None,
         future_specs: Sequence[Mapping[str, Any]] | None = None,
         control_blind: bool = False,
+        action_monotonicity: Sequence[Any] | None = None,
         segment_id: np.ndarray | None = None,
         extra_segment_ids: Sequence[np.ndarray | None] | None = None,
     ) -> dict[str, float]:
@@ -1300,6 +1303,7 @@ class BuiltinSequenceModel:
             raise ValueError("insufficient causal sequence history to train sequence model")
         x_mat = np.vstack(all_x)
         y_mat = np.vstack(all_y)
+        past_dim = int(x_mat.shape[1])
         if all_fws and len(all_fws) == x_mat.shape[0]:
             f_med, f_mean, f_std = _fit_future_scaler(all_fws)
             self.n_fut = int(all_fws[0].shape[-1])
@@ -1334,6 +1338,46 @@ class BuiltinSequenceModel:
             self.fut_med = np.zeros(0, dtype=np.float64)
             self.fut_mean = np.zeros(0, dtype=np.float64)
             self.fut_std = np.ones(0, dtype=np.float64)
+
+        mono_parsed = (
+            _parse_action_monotonicity(action_monotonicity, self.n_fut, n_targets)
+            if (action_monotonicity is not None and self.n_fut > 0)
+            else None
+        )
+        self.per_target_inners = []
+        self.per_target_kept_cols = []
+        if mono_parsed is not None:
+            sign_np, cons_np = mono_parsed
+            n_h = len(self.horizons)
+            rmses: list[float] = []
+            for k in range(n_targets):
+                kept_k: list[int] = list(range(past_dim))
+                mono_k: list[int] = [0] * past_dim
+                for hi in range(n_h):
+                    for j in range(self.n_fut):
+                        if bool(cons_np[j, k]) and float(sign_np[j, k]) == 0.0:
+                            continue
+                        kept_k.append(past_dim + hi * self.n_fut + j)
+                        mono_k.append(round(float(sign_np[j, k])) if bool(cons_np[j, k]) else 0)
+                yk = y_mat[:, [hi * n_targets + k for hi in range(n_h)]]
+                mdl_k = BuiltinRidgeMLPModel(seed=self.seed + k)
+                m_k = mdl_k.fit(
+                    x_mat[:, kept_k],
+                    yk,
+                    monotone_signs=mono_k if any(v != 0 for v in mono_k) else None,
+                )
+                if "train_rmse" in m_k and math.isfinite(float(m_k["train_rmse"])):
+                    rmses.append(float(m_k["train_rmse"]))
+                self.per_target_inners.append(mdl_k)
+                self.per_target_kept_cols.append(kept_k)
+            fit_metrics: dict[str, float] = {
+                "n_windows": float(x_mat.shape[0]),
+                "action_monotonicity_applied": 1.0,
+            }
+            if rmses:
+                fit_metrics["train_rmse"] = float(sum(rmses) / len(rmses))
+            return fit_metrics
+
         fit_metrics = self.inner.fit(x_mat, y_mat)
         return {**fit_metrics, "n_windows": float(x_mat.shape[0])}
 
@@ -1367,11 +1411,29 @@ class BuiltinSequenceModel:
                 fut_norm = fut_norm.copy()
                 fut_norm[:, self.blinded_future_indices] = 0.0
             feats = np.concatenate([feats, fut_norm.reshape(-1)], axis=0)
+        if self.per_target_inners:
+            rows_t = [
+                np.asarray(
+                    mdl_k.predict(feats[kept_k][None, :]), dtype=np.float64
+                ).reshape(-1)[: len(self.horizons)]
+                for mdl_k, kept_k in zip(self.per_target_inners, self.per_target_kept_cols, strict=True)
+            ]
+            return np.vstack(rows_t)
         pred_flat = self.inner.predict(feats[None, :]).reshape(len(self.horizons), len(self.targets))
         return pred_flat.T
 
     def to_tensors(self) -> dict[str, np.ndarray]:
-        out = dict(self.inner.tensors)
+        out: dict[str, np.ndarray] = {}
+        if self.per_target_inners:
+            out["seq_per_target_mode"] = np.array([1], dtype=np.int64)
+            for k, (mdl_k, kept_k) in enumerate(
+                zip(self.per_target_inners, self.per_target_kept_cols, strict=True)
+            ):
+                out[f"seq_kept_cols_{k}"] = np.asarray(kept_k, dtype=np.int64)
+                for tk, tv in mdl_k.tensors.items():
+                    out[f"tgt.{k}.{tk}"] = tv
+        else:
+            out.update(self.inner.tensors)
         out["seq_col_med"] = self.col_med.astype(np.float64)
         out["seq_lag_offsets"] = np.asarray(self.lag_offsets, dtype=np.int64)
         out["seq_meta"] = np.asarray([self.lookback, len(self.targets), len(self.horizons)], dtype=np.int64)
@@ -1408,8 +1470,17 @@ class BuiltinSequenceModel:
                 obj.blinded_future_indices = [
                     int(v) for v in tensors["seq_blinded_fut_idx"].tolist() if 0 <= int(v) < obj.n_fut
                 ]
-        inner_tensors = {k: v for k, v in tensors.items() if not k.startswith("seq_")}
-        obj.inner = BuiltinRidgeMLPModel.from_tensors(inner_tensors)
+        if "seq_per_target_mode" in tensors and int(tensors["seq_per_target_mode"][0]) == 1:
+            obj.per_target_inners = []
+            obj.per_target_kept_cols = []
+            for k in range(n_targets):
+                pfx = f"tgt.{k}."
+                ktensors = {tk[len(pfx) :]: tv for tk, tv in tensors.items() if tk.startswith(pfx)}
+                obj.per_target_inners.append(BuiltinRidgeMLPModel.from_tensors(ktensors))
+                obj.per_target_kept_cols.append([int(v) for v in tensors[f"seq_kept_cols_{k}"].tolist()])
+        else:
+            inner_tensors = {k: v for k, v in tensors.items() if not k.startswith("seq_")}
+            obj.inner = BuiltinRidgeMLPModel.from_tensors(inner_tensors)
         return obj
 
 
@@ -4634,6 +4705,9 @@ def _wrap_torch_future_net(
                 self.register_buffer("_mono_sign", torch.tensor(sign_2, dtype=torch.float32), persistent=False)
                 self.register_buffer("_mono_constrained", torch.tensor(cons_2, dtype=torch.bool), persistent=False)
                 self.register_buffer(
+                    "_mono_zero", torch.tensor(cons_2 & (sign_2 == 0.0), dtype=torch.bool), persistent=False
+                )
+                self.register_buffer(
                     "_fut_head_col_mask", torch.tensor(head_mask_2, dtype=torch.float32), persistent=False
                 )
                 with torch.no_grad():
@@ -4667,10 +4741,15 @@ def _wrap_torch_future_net(
             if not self._has_monotonicity:
                 return raw_w
             pos_w = torch.nn.functional.softplus(raw_w)
-            return torch.where(
+            signed_w = torch.where(
                 self._mono_constrained.to(device=raw_w.device),
                 self._mono_sign.to(device=raw_w.device, dtype=raw_w.dtype) * pos_w,
                 raw_w,
+            )
+            return torch.where(
+                self._mono_zero.to(device=raw_w.device),
+                torch.zeros_like(raw_w),
+                signed_w,
             )
 
         def future_delta(self, y_h: Any, fut_w: Any, ex_h: Any = None) -> Any:
@@ -5391,6 +5470,28 @@ def _fit_sequence_estimator(
             ] or None
     fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
 
+    # Resolve & compile per-target action_policy / control_mask into sequence head constraints.
+    sp_pol_seq, sp_mask_seq = _tabular_features.infer_action_policy_from_specs([spec])
+    eff_seq_policy, eff_seq_cmask = _tabular_features._merge_action_policies(
+        sp_pol_seq,
+        sp_mask_seq,
+        config.get("action_policy"),
+        config.get("control_mask"),
+    )
+    has_seq_policy = bool(eff_seq_policy or eff_seq_cmask)
+    raw_slot_names = config.get("slot_future_names")
+    slot_names_seq = (
+        [[str(c) for c in grp] for grp in raw_slot_names if isinstance(grp, Sequence)]
+        if isinstance(raw_slot_names, Sequence) and not isinstance(raw_slot_names, (str, bytes))
+        else None
+    )
+    trained_targets_hint = (
+        [str(t) for t in config.get("trained_targets")]
+        if isinstance(config.get("trained_targets"), Sequence)
+        and not isinstance(config.get("trained_targets"), (str, bytes))
+        else None
+    )
+
     if trainer_id == "chronos_lora":
         raise NotImplementedError("chronos_lora is experimental and not yet implemented in this version")
 
@@ -5403,24 +5504,47 @@ def _fit_sequence_estimator(
 
     if trainer_id == "builtin_ridge_mlp":
         tgt_list = targets or [f"t{i}" for i in range(n_targets)]
+        b_fut_cols = [str(c) for c in (future_columns or ())]
+        if not b_fut_cols and isinstance(spec.get("known_future_columns"), Sequence):
+            b_fut_cols = [str(c) for c in spec["known_future_columns"]]
+        b_policy_enforced = False
+        b_mono = raw_mono
+        if has_seq_policy and b_fut_cols:
+            comp_b_mono, comp_b_ok = _sequence_features.compile_sequence_action_policy(
+                tgt_list,
+                b_fut_cols,
+                future_specs=fut_specs_in,
+                action_policy=eff_seq_policy,
+                control_mask=eff_seq_cmask,
+                control_blind=eff_control_blind,
+                slot_column_names=slot_names_seq,
+                trained_targets=trained_targets_hint,
+            )
+            if b_mono is None and comp_b_mono is not None:
+                b_mono = comp_b_mono
+            b_policy_enforced = bool(comp_b_ok and b_mono is not None)
         model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
         metrics = model.fit(
             history,
             extra_histories=extra_histories,
             future=future,
             extra_futures=extra_futures,
-            future_columns=future_columns,
+            future_columns=b_fut_cols or future_columns,
             future_specs=fut_specs_in,
             control_blind=eff_control_blind,
+            action_monotonicity=b_mono,
             segment_id=segment_id,
             extra_segment_ids=extra_segment_ids,
         )
+        if b_policy_enforced and int(model.n_fut) <= 0:
+            b_policy_enforced = False
         return {
             "kind": "builtin_seq",
             "model": model,
             "device": "cpu",
             "control_blind": eff_control_blind,
-            "metrics": metrics,
+            "action_policy_enforced": bool(b_policy_enforced),
+            "metrics": {**metrics, "action_policy_enforced": bool(b_policy_enforced)},
             "backend": "numpy_seq_ridge_mlp",
         }
 
@@ -5477,6 +5601,30 @@ def _fit_sequence_estimator(
     yb = ds["yb"]
     sw = ds["sw"]
     y_target = (yf - yb) if predict_residuals else yf
+
+    # Compile per-target action_policy / control_mask directly into _FutureConditionedSeqNet monotonicity/masking.
+    seq_policy_compiled_ok = False
+    if has_seq_policy and n_fut > 0:
+        eff_t_names = targets or [f"t{i}" for i in range(n_targets)]
+        eff_f_names = list(eff_fut_cols) if eff_fut_cols else [f"fut_{i}" for i in range(n_fut)]
+        comp_mono, comp_ok = _sequence_features.compile_sequence_action_policy(
+            eff_t_names,
+            eff_f_names,
+            future_specs=fut_specs_in,
+            action_policy=eff_seq_policy,
+            control_mask=eff_seq_cmask,
+            control_blind=eff_control_blind,
+            slot_column_names=slot_names_seq,
+            trained_targets=trained_targets_hint,
+        )
+        seq_policy_compiled_ok = bool(comp_ok)
+        if raw_mono is None and comp_mono is not None:
+            raw_mono = comp_mono
+        elif raw_mono is None and config.get("sequence_action_monotonicity") is not None:
+            cand_m = config.get("sequence_action_monotonicity")
+            with contextlib.suppress(ValueError):
+                _parse_action_monotonicity(cand_m, n_fut, n_targets)
+                raw_mono = cand_m
 
     if raw_mono is None and bool(config.get("auto_action_monotonicity", False)) and n_fut > 0 and not eff_control_blind:
         all_h_est = [np.asarray(history, dtype=np.float64)]
@@ -5540,6 +5688,9 @@ def _fit_sequence_estimator(
         _parse_action_monotonicity(raw_mono, n_fut, n_targets)
         if (raw_mono is not None and n_fut > 0)
         else None
+    )
+    action_policy_enforced = bool(
+        has_seq_policy and seq_policy_compiled_ok and n_fut > 0 and mono_parsed is not None
     )
 
     use_local_scale_floor = bool(config.get("local_scale_floor", per_series_standardized))
@@ -5659,12 +5810,11 @@ def _fit_sequence_estimator(
                 if not bool(mono_cons_np[j, k]):
                     continue
                 sgn = float(mono_sign_np[j, k])
-                diff_jk = norm_diff[:, :, k]
                 if sgn == 0.0:
-                    terms.append(torch.mean(diff_jk * diff_jk))
-                else:
-                    viol = torch.relu(cf_margin - sgn * diff_jk)
-                    terms.append(torch.mean(viol * viol))
+                    continue
+                diff_jk = norm_diff[:, :, k]
+                viol = torch.relu(cf_margin - sgn * diff_jk)
+                terms.append(torch.mean(viol * viol))
         if not terms:
             return y_b.new_tensor(0.0)
         return torch.stack(terms).mean()
@@ -5925,6 +6075,7 @@ def _fit_sequence_estimator(
             "action_future_indices": action_fut_indices,
             "control_blind": eff_control_blind,
             "control_head_active": bool(getattr(net, "control_head_active", True)),
+            "action_policy_enforced": bool(action_policy_enforced and bool(getattr(net, "control_head_active", True))),
             "blinded_future_indices": list(blinded_future_indices),
             "fut_med": eff_fmed, "fut_mean": eff_fmean, "fut_std": eff_fstd,
             "train_target_std": eff_tstd,
@@ -5947,6 +6098,9 @@ def _fit_sequence_estimator(
                     else {}
                 ),
                 **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),
+                "action_policy_enforced": bool(
+                    action_policy_enforced and bool(getattr(net, "control_head_active", True))
+                ),
                 **({"control_blind": 1.0} if eff_control_blind else {}),
             },
             "backend": f"{trainer_id}:{eff_device}",
@@ -6399,6 +6553,7 @@ def _save_standalone_artifact(
                         "lookback": int(bmodel.lookback),
                         "targets": list(bmodel.targets),
                         "future_columns": list(bmodel.future_columns),
+                        "action_policy_enforced": bool(p_entry.get("action_policy_enforced", False)),
                     })
                     actual_dev = "cpu"
                 else:
@@ -6438,6 +6593,7 @@ def _save_standalone_artifact(
                         "action_future_indices": list(p_entry.get("action_future_indices") or ()),
                         "control_blind": bool(p_entry.get("control_blind", False)),
                         "control_head_active": bool(p_entry.get("control_head_active", True)),
+                        "action_policy_enforced": bool(p_entry.get("action_policy_enforced", False)),
                         "blinded_future_indices": list(p_entry.get("blinded_future_indices") or ()),
                         "targets": list(p_entry["targets"]),
                     })
@@ -6460,6 +6616,9 @@ def _save_standalone_artifact(
             )
             union_horizons = sorted({int(h) for pm in parts_meta for h in pm["horizons"]})
             top_fut_cols = next((pm["future_columns"] for pm in parts_meta if pm.get("future_columns")), [])
+            parts_policy_enforced = bool(parts_meta) and all(
+                bool(pm.get("action_policy_enforced", False)) for pm in parts_meta
+            )
             saved_cfg = {
                 **config,
                 "partitioned": True,
@@ -6467,6 +6626,7 @@ def _save_standalone_artifact(
                 "targets": parts_meta[0]["targets"],
                 "horizons": union_horizons,
                 "predict_residuals": bool(config.get("predict_residuals", True)),
+                "action_policy_enforced": parts_policy_enforced,
                 **({"future_columns": list(top_fut_cols)} if top_fut_cols else {}),
             }
             avg_train_mse = (sum(train_losses) / len(train_losses)) if train_losses else None
@@ -6480,6 +6640,7 @@ def _save_standalone_artifact(
                 "n_windows": total_windows,
                 "n_partitions": float(len(parts_meta)),
                 "device_used": actual_dev,
+                "action_policy_enforced": parts_policy_enforced,
                 **(
                     {"val_norm_mse": avg_val_mse}
                     if (avg_val_mse is not None and math.isfinite(avg_val_mse))
@@ -6489,6 +6650,7 @@ def _save_standalone_artifact(
             return {
                 "weights_path": str(wpath), "weights_filename": wpath.name,
                 "config": saved_cfg, "metrics": saved_metrics,
+                "action_policy_enforced": parts_policy_enforced,
                 "backend": f"{trainer}:{actual_dev}", "device_used": actual_dev,
             }
 
@@ -6512,6 +6674,7 @@ def _save_standalone_artifact(
             segment_id=seg_in,
             extra_segment_ids=extra_segs_in,
         )
+        seq_policy_enforced = bool(entry.get("action_policy_enforced", False))
         if entry["kind"] == "builtin_seq":
             _save_safetensors(wpath, entry["model"].to_tensors(), metadata={"trainer": trainer, "kind": "builtin_seq"})
             saved_cfg = {
@@ -6519,6 +6682,7 @@ def _save_standalone_artifact(
                 "lookback": entry["model"].lookback,
                 "targets": entry["model"].targets,
                 "horizons": entry["model"].horizons,
+                "action_policy_enforced": seq_policy_enforced,
                 **({"future_columns": entry["model"].future_columns} if entry["model"].future_columns else {}),
             }
         else:
@@ -6545,6 +6709,7 @@ def _save_standalone_artifact(
                 "action_future_indices": list(entry.get("action_future_indices") or ()),
                 "control_blind": bool(entry.get("control_blind", False)),
                 "control_head_active": bool(entry.get("control_head_active", True)),
+                "action_policy_enforced": seq_policy_enforced,
                 "blinded_future_indices": list(entry.get("blinded_future_indices") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
                 "predict_residuals": bool(entry.get("predict_residuals", True)),
@@ -6562,14 +6727,76 @@ def _save_standalone_artifact(
             if not (isinstance(v, (float, np.floating)) and not math.isfinite(float(v)))
         }
         saved_metrics.setdefault("device_used", actual_dev)
+        saved_metrics["action_policy_enforced"] = seq_policy_enforced
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
             "config": saved_cfg, "metrics": saved_metrics,
+            "action_policy_enforced": seq_policy_enforced,
             "backend": entry.get("backend", trainer), "device_used": actual_dev,
         }
 
     if "X_train" not in arrays or "y_train" not in arrays:
         raise ValueError("tabular standalone training requires 'X_train' and 'y_train' arrays")
+
+    def _compute_tabular_policy_enforced(
+        saved_cfg_in: Mapping[str, Any],
+        saved_metrics_in: Mapping[str, Any],
+        *,
+        entry_obj: Mapping[str, Any] | None = None,
+        is_constant: bool = False,
+    ) -> bool:
+        norm_pol_t, norm_cm_t = _tabular_features.normalize_action_policy(
+            config.get("action_policy"), config.get("control_mask")
+        )
+        if not norm_pol_t and not norm_cm_t:
+            return False
+        has_signed_pol = any(
+            mode in ("positive", "negative")
+            for t_map in norm_pol_t.values()
+            for mode in t_map.values()
+        )
+        has_mono_applied = bool(saved_metrics_in.get("action_monotonicity_applied")) or bool(
+            (entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied")
+        )
+        arch_c = saved_cfg_in.get("arch_cfg")
+        if isinstance(arch_c, Mapping) and (
+            arch_c.get("monotone_signs") is not None or arch_c.get("per_target_monotone_signs") is not None
+        ):
+            has_mono_applied = True
+        col_archs = saved_cfg_in.get("col_arch_cfgs")
+        if isinstance(col_archs, Sequence) and any(
+            isinstance(ac, Mapping)
+            and (ac.get("monotone_signs") is not None or ac.get("per_target_monotone_signs") is not None)
+            for ac in col_archs
+        ):
+            has_mono_applied = True
+        if has_signed_pol:
+            return bool(has_mono_applied)
+        return bool(
+            is_constant
+            or config.get("per_target_masked_indices")
+            or saved_cfg_in.get("kept_cols") is not None
+            or config.get("control_mask")
+            or config.get("action_policy")
+        )
+
+    def _stamp_tabular_result(
+        res_obj: dict[str, Any],
+        *,
+        entry_obj: Mapping[str, Any] | None = None,
+        is_constant: bool = False,
+    ) -> dict[str, Any]:
+        cfg_m = dict(res_obj.get("config") or {})
+        met_m = dict(res_obj.get("metrics") or {})
+        enf = _compute_tabular_policy_enforced(
+            cfg_m, met_m, entry_obj=entry_obj, is_constant=is_constant
+        )
+        cfg_m["action_policy_enforced"] = enf
+        met_m["action_policy_enforced"] = enf
+        res_obj["config"] = cfg_m
+        res_obj["metrics"] = met_m
+        res_obj["action_policy_enforced"] = enf
+        return res_obj
 
     def _save_constant_tabular(
         values: Sequence[float],
@@ -6584,17 +6811,20 @@ def _save_standalone_artifact(
             "was_1d": np.array([1 if was_1d_flag else 0], dtype=np.int64),
         }
         _save_safetensors(wpath_c, tensors_c, metadata={"trainer": trainer, "kind": "constant_tabular"})
-        return {
-            "weights_path": str(wpath_c),
-            "weights_filename": wpath_c.name,
-            "config": {
-                **dict(config),
-                **({"kept_cols": kept_cols_val} if kept_cols_val is not None else {}),
+        return _stamp_tabular_result(
+            {
+                "weights_path": str(wpath_c),
+                "weights_filename": wpath_c.name,
+                "config": {
+                    **dict(config),
+                    **({"kept_cols": kept_cols_val} if kept_cols_val is not None else {}),
+                },
+                "metrics": {"device_used": "cpu"},
+                "backend": backend_name,
+                "device_used": "cpu",
             },
-            "metrics": {"device_used": "cpu"},
-            "backend": backend_name,
-            "device_used": "cpu",
-        }
+            is_constant=True,
+        )
 
     raw_tab_slices = series_slices if series_slices is not None else config.get("series_slices")
     if trainer in ("tabm", "realmlp"):
@@ -6743,14 +6973,17 @@ def _save_standalone_artifact(
         wpath = output_dir / "weights.safetensors"
         _save_safetensors(wpath, entry["model"].tensors, metadata={"trainer": trainer, "kind": "builtin_ridge_mlp"})
         saved_metrics = {**dict(entry.get("metrics") or {}), "device_used": "cpu"}
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": {
-                **dict(config),
-                **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+        return _stamp_tabular_result(
+            {
+                "weights_path": str(wpath), "weights_filename": wpath.name,
+                "config": {
+                    **dict(config),
+                    **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+                },
+                "metrics": saved_metrics, "backend": entry["backend"], "device_used": "cpu",
             },
-            "metrics": saved_metrics, "backend": entry["backend"], "device_used": "cpu",
-        }
+            entry_obj=entry,
+        )
     if trainer == "builtin_ridge_mlp" and ekind == "sk_multi":
         models_rm = list(entry.get("models") or ())
         was_1d_rm = bool(entry.get("was_1d", len(models_rm) == 1))
@@ -6767,16 +7000,19 @@ def _save_standalone_artifact(
             tensors_rm = dict(models_rm[0].tensors)
             tensors_rm["is_1d"] = np.array([1 if was_1d_rm else 0], dtype=np.int64)
             _save_safetensors(wpath, tensors_rm, metadata={"trainer": trainer, "kind": "builtin_ridge_mlp"})
-            return {
-                "weights_path": str(wpath), "weights_filename": wpath.name,
-                "config": {
-                    **dict(config),
-                    **({"kept_cols": kept_cols_rm} if kept_cols_rm is not None else {}),
+            return _stamp_tabular_result(
+                {
+                    "weights_path": str(wpath), "weights_filename": wpath.name,
+                    "config": {
+                        **dict(config),
+                        **({"kept_cols": kept_cols_rm} if kept_cols_rm is not None else {}),
+                    },
+                    "metrics": {**dict(entry.get("metrics") or {}), "device_used": "cpu"},
+                    "backend": str(entry.get("backend") or "numpy_ridge_mlp"),
+                    "device_used": "cpu",
                 },
-                "metrics": {"device_used": "cpu"},
-                "backend": str(entry.get("backend") or "numpy_ridge_mlp"),
-                "device_used": "cpu",
-            }
+                entry_obj=entry,
+            )
         if models_rm and all(isinstance(m, (BuiltinRidgeMLPModel, _ConstantTabularPredictor)) for m in models_rm):
             wpath = output_dir / "weights.safetensors"
             all_tensors_rm: dict[str, np.ndarray] = {
@@ -6791,17 +7027,20 @@ def _save_standalone_artifact(
             _save_safetensors(
                 wpath, all_tensors_rm, metadata={"trainer": trainer, "kind": "builtin_ridge_mlp_multi"}
             )
-            return {
-                "weights_path": str(wpath), "weights_filename": wpath.name,
-                "config": {
-                    **dict(config),
-                    "n_outputs": len(models_rm),
-                    **({"kept_cols": kept_cols_rm} if kept_cols_rm is not None else {}),
+            return _stamp_tabular_result(
+                {
+                    "weights_path": str(wpath), "weights_filename": wpath.name,
+                    "config": {
+                        **dict(config),
+                        "n_outputs": len(models_rm),
+                        **({"kept_cols": kept_cols_rm} if kept_cols_rm is not None else {}),
+                    },
+                    "metrics": {**dict(entry.get("metrics") or {}), "device_used": "cpu"},
+                    "backend": str(entry.get("backend") or "numpy_ridge_mlp"),
+                    "device_used": "cpu",
                 },
-                "metrics": {"device_used": "cpu"},
-                "backend": str(entry.get("backend") or "numpy_ridge_mlp"),
-                "device_used": "cpu",
-            }
+                entry_obj=entry,
+            )
     if ekind == "pytorch_tabm":
         wpath = output_dir / "weights.safetensors"
         tensors = {f"state.{k}": v.detach().cpu().numpy() for k, v in entry["net"].state_dict().items()}
@@ -6814,16 +7053,19 @@ def _save_standalone_artifact(
         _save_safetensors(wpath, tensors, metadata={"trainer": trainer, "kind": "pytorch_tabm"})
         actual_dev = str(entry.get("device") or device)
         saved_metrics = {**dict(entry.get("metrics") or {}), "device_used": actual_dev}
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": {
-                **dict(config),
-                "arch_cfg": entry["arch_cfg"],
-                **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+        return _stamp_tabular_result(
+            {
+                "weights_path": str(wpath), "weights_filename": wpath.name,
+                "config": {
+                    **dict(config),
+                    "arch_cfg": entry["arch_cfg"],
+                    **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+                },
+                "metrics": saved_metrics,
+                "backend": entry["backend"], "device_used": actual_dev,
             },
-            "metrics": saved_metrics,
-            "backend": entry["backend"], "device_used": actual_dev,
-        }
+            entry_obj=entry,
+        )
     if ekind == "pytorch_tabm_multi":
         wpath = output_dir / "weights.safetensors"
         models_pt = list(entry.get("models") or ())
@@ -6849,17 +7091,20 @@ def _save_standalone_artifact(
                 col_arch_cfgs.append(dict(sub["arch_cfg"]))
                 actual_dev = str(sub.get("device") or actual_dev)
         _save_safetensors(wpath, all_tensors_pt, metadata={"trainer": trainer, "kind": "pytorch_tabm_multi"})
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": {
-                **dict(config),
-                "n_outputs": len(models_pt),
-                "col_arch_cfgs": col_arch_cfgs,
-                **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+        return _stamp_tabular_result(
+            {
+                "weights_path": str(wpath), "weights_filename": wpath.name,
+                "config": {
+                    **dict(config),
+                    "n_outputs": len(models_pt),
+                    "col_arch_cfgs": col_arch_cfgs,
+                    **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+                },
+                "metrics": {**dict(entry.get("metrics") or {}), "device_used": actual_dev},
+                "backend": entry["backend"], "device_used": actual_dev,
             },
-            "metrics": {"device_used": actual_dev},
-            "backend": entry["backend"], "device_used": actual_dev,
-        }
+            entry_obj=entry,
+        )
     if ekind in ("lightgbm", "xgboost", "catboost"):
         gbdt_models = list(entry.get("models") or ())
         if gbdt_models and all(isinstance(m, _ConstantTabularPredictor) for m in gbdt_models):
@@ -6879,14 +7124,18 @@ def _save_standalone_artifact(
             mdl.save_model(str(wpath), format="cbm")
         else:
             mdl.save_model(str(wpath))
-        return {
-            "weights_path": str(wpath), "weights_filename": wpath.name,
-            "config": {
-                **dict(config),
-                **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+        return _stamp_tabular_result(
+            {
+                "weights_path": str(wpath), "weights_filename": wpath.name,
+                "config": {
+                    **dict(config),
+                    **({"kept_cols": entry["kept_cols"]} if entry.get("kept_cols") is not None else {}),
+                },
+                "metrics": {**dict(entry.get("metrics") or {}), "device_used": "cpu"},
+                "backend": ekind, "device_used": "cpu",
             },
-            "metrics": {"device_used": "cpu"}, "backend": ekind, "device_used": "cpu",
-        }
+            entry_obj=entry,
+        )
 
     raise ValueError(
         f"trainer {trainer!r} ({ekind}) cannot be saved to a pickle-free standalone format for "
@@ -8053,10 +8302,72 @@ def _predict_from_artifact(
 
     if kind in _BUILTIN_SEQUENCE_ARTIFACT_KINDS:
         masked_seq_fut = _mask_future_array_columns(fut_arr, eff_fut_cols, mask_future_columns)
+        raw_hist_seq = _pick_seq_history()
+        if control_mask and masked_seq_fut is not None and eff_fut_cols:
+            _, norm_cm_seq = _tabular_features.normalize_action_policy(None, control_mask)
+            if norm_cm_seq:
+                froles_seq = _tabular_features.task_future_roles(spec)
+                action_cols_seq = [
+                    str(c)
+                    for c in eff_fut_cols
+                    if _tabular_features.canonical_role_bucket(froles_seq.get(str(c), "")) == "action"
+                ]
+                req_targets_seq = [str(t) for t in ((spec or {}).get("targets") or ())]
+                if action_cols_seq and req_targets_seq:
+                    mask_groups: dict[tuple[str, ...], list[int]] = {}
+                    for ti_s, t_s in enumerate(req_targets_seq):
+                        if t_s in norm_cm_seq:
+                            allowed_s = set(norm_cm_seq[t_s])
+                            disallowed = tuple(sorted(c for c in action_cols_seq if c not in allowed_s))
+                        elif "*" in norm_cm_seq:
+                            allowed_s = set(norm_cm_seq["*"])
+                            disallowed = tuple(sorted(c for c in action_cols_seq if c not in allowed_s))
+                        else:
+                            disallowed = ()
+                        mask_groups.setdefault(disallowed, []).append(ti_s)
+                    if len(mask_groups) == 1:
+                        only_mask = next(iter(mask_groups))
+                        masked_seq_fut = _mask_future_array_columns(masked_seq_fut, eff_fut_cols, only_mask)
+                    else:
+                        comb_arr: np.ndarray | None = None
+                        comb_meta: dict[str, Any] = {}
+                        is_single_fc = False
+                        for dis_cols, t_indices in mask_groups.items():
+                            sub_f = _mask_future_array_columns(masked_seq_fut, eff_fut_cols, dis_cols)
+                            sub_a, sub_m = _run_builtin_sequence_artifact(
+                                loaded,
+                                manifest,
+                                raw_hist_seq,
+                                fut_arr=sub_f,
+                                seg_arr=arrays.get("segment_id"),
+                                spec=spec,
+                                history_columns=history_columns,
+                                future_columns=eff_fut_cols,
+                                has_segments_override=has_segments_override,
+                                origin_valid_lengths=origin_valid_lengths,
+                            )
+                            comb_meta = sub_m
+                            if "forecasts" in sub_a:
+                                is_single_fc = True
+                                arr_g = np.asarray(sub_a["forecasts"], dtype=np.float64)
+                                if comb_arr is None:
+                                    comb_arr = arr_g.copy()
+                                for ti_s in t_indices:
+                                    if ti_s < comb_arr.shape[0] and ti_s < arr_g.shape[0]:
+                                        comb_arr[ti_s] = arr_g[ti_s]
+                            else:
+                                arr_g = np.asarray(sub_a["predictions"], dtype=np.float64)
+                                if comb_arr is None:
+                                    comb_arr = arr_g.copy()
+                                for ti_s in t_indices:
+                                    if ti_s < comb_arr.shape[2] and ti_s < arr_g.shape[2]:
+                                        comb_arr[:, :, ti_s] = arr_g[:, :, ti_s]
+                        assert comb_arr is not None
+                        return ({"forecasts": comb_arr} if is_single_fc else {"predictions": comb_arr}), comb_meta
         return _run_builtin_sequence_artifact(
             loaded,
             manifest,
-            _pick_seq_history(),
+            raw_hist_seq,
             fut_arr=masked_seq_fut,
             seg_arr=arrays.get("segment_id"),
             spec=spec,
@@ -8662,6 +8973,71 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                 "count": n_orig,
                 "device": dev_used_fb,
                 "device_used": dev_used_fb,
+            }
+
+        if mode == "items_dense":
+            # Single batched GPU/worker forward pass over N packed variable-length raw histories.
+            hist_3d_d = np.asarray(arrays["history_tail"], dtype=np.float64)
+            valid_lens_d = np.asarray(arrays["origin_valid_lengths"], dtype=np.int64).reshape(-1)
+            n_items_d = int(hist_3d_d.shape[0])
+            spec_d = msg.get("spec")
+            h_cols_d = msg.get("history_columns")
+            f_cols_d = msg.get("future_columns")
+            if n_items_d == 0:
+                _save_npz(msg["resp_ipc"], {})
+                return {
+                    "output_kind": "forecasts",
+                    "count": 0,
+                    "targets": list((spec_d or {}).get("targets") or ()),
+                    "horizons": [int(h) for h in ((spec_d or {}).get("horizons") or ())],
+                    "device": req_dev,
+                    "device_used": req_dev,
+                }
+            sub_arrs_d: dict[str, np.ndarray] = {"history_tail": hist_3d_d}
+            if "future" in arrays:
+                sub_arrs_d["future"] = np.asarray(arrays["future"], dtype=np.float64)
+            unpadded_has_seg_d: bool | None = None
+            if "segment_id" in arrays:
+                seg_2d_d = np.asarray(arrays["segment_id"], dtype=np.int64)
+                sub_arrs_d["segment_id"] = seg_2d_d
+                unpadded_segs_d = [
+                    seg_2d_d[oi, -max(1, int(valid_lens_d[oi])) :]
+                    for oi in range(min(n_items_d, int(valid_lens_d.size)))
+                ]
+                if unpadded_segs_d:
+                    sflat_d = np.concatenate(unpadded_segs_d)
+                    if sflat_d.size > 0:
+                        unpadded_has_seg_d = bool(np.any(sflat_d < 0)) or int(np.unique(sflat_d).size) > 1
+            out_a_d, out_m_d = _predict_from_artifact(
+                wpath,
+                manifest,
+                sub_arrs_d,
+                device=req_dev,
+                spec=spec_d,
+                history_columns=h_cols_d,
+                future_columns=f_cols_d,
+                has_segments_override=unpadded_has_seg_d,
+                origin_valid_lengths=valid_lens_d,
+                mask_future_columns=top_mask_fcols,
+                control_mask=top_ctrl_mask,
+            )
+            if "predictions" in out_a_d:
+                fc_batch_d = np.transpose(np.asarray(out_a_d["predictions"], dtype=np.float64), (0, 2, 1)).copy()
+            else:
+                fc_one_d = np.asarray(out_a_d["forecasts"], dtype=np.float64)
+                fc_batch_d = fc_one_d[None, :, :]
+            out_arrays_d = {
+                f"pred_{i}": np.ascontiguousarray(fc_batch_d[i], dtype=np.float64) for i in range(n_items_d)
+            }
+            _save_npz(msg["resp_ipc"], out_arrays_d)
+            dev_used_d = str(out_m_d.get("device_used") or req_dev)
+            return {
+                "output_kind": "forecasts",
+                "count": n_items_d,
+                "targets": list(out_m_d.get("targets") or ()),
+                "horizons": [int(h) for h in (out_m_d.get("horizons") or ())],
+                "device": dev_used_d,
+                "device_used": dev_used_d,
             }
 
         items_meta = list(msg.get("items") or ())
