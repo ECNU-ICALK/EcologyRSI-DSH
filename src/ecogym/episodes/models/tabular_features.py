@@ -12,12 +12,40 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
 TABULAR_FEATURE_VERSION = 2
+
+ACTION_POLICY_MODES: frozenset[str] = frozenset({"positive", "negative", "free", "masked"})
+_ACTION_POLICY_ALIASES: dict[str, str] = {
+    "positive": "positive",
+    "pos": "positive",
+    "+": "positive",
+    "+1": "positive",
+    "1": "positive",
+    "increasing": "positive",
+    "negative": "negative",
+    "neg": "negative",
+    "-": "negative",
+    "-1": "negative",
+    "decreasing": "negative",
+    "free": "free",
+    "allow": "free",
+    "allowed": "free",
+    "open": "free",
+    "unconstrained": "free",
+    "masked": "masked",
+    "mask": "masked",
+    "zero": "masked",
+    "0": "masked",
+    "neutral": "masked",
+    "blind": "masked",
+    "none": "masked",
+    "blocked": "masked",
+}
 
 ROLE_BUCKETS: tuple[str, ...] = ("action", "environment", "state", "other")
 MAX_ACTION_FUTURE_SLOTS = 8
@@ -228,6 +256,171 @@ def has_tabular_feature_schema(feature_schema: Mapping[str, Any] | None) -> bool
     if not isinstance(feature_schema, Mapping) or not feature_schema:
         return False
     return any(k in feature_schema for k in _TABULAR_SCHEMA_SENTINEL_KEYS)
+
+
+def _normalize_policy_mode(raw: Any) -> str:
+    if isinstance(raw, bool):
+        return "free" if raw else "masked"
+    if isinstance(raw, (int, np.integer)):
+        iv = int(raw)
+        if iv > 0:
+            return "positive"
+        if iv < 0:
+            return "negative"
+        return "masked"
+    if isinstance(raw, (float, np.floating)) and math.isfinite(float(raw)) and float(raw).is_integer():
+        iv = round(float(raw))
+        if iv > 0:
+            return "positive"
+        if iv < 0:
+            return "negative"
+        return "masked"
+    tok = str(raw if raw is not None else "").strip().lower()
+    canon = _ACTION_POLICY_ALIASES.get(tok)
+    if canon is None:
+        raise ValueError(
+            f"invalid action_policy mode {raw!r}; expected one of {sorted(ACTION_POLICY_MODES)}"
+        )
+    return canon
+
+
+def normalize_action_policy(
+    action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    """Validate and canonicalize optional per-target ``action_policy`` and ``control_mask`` mappings."""
+
+    norm_policy: dict[str, dict[str, str]] = {}
+    if isinstance(action_policy, Mapping):
+        for raw_target, raw_actions in action_policy.items():
+            t_name = str(raw_target or "").strip()
+            if not t_name or not isinstance(raw_actions, Mapping):
+                continue
+            t_map: dict[str, str] = {}
+            for raw_act, raw_mode in raw_actions.items():
+                a_name = str(raw_act or "").strip()
+                if not a_name:
+                    continue
+                t_map[a_name] = _normalize_policy_mode(raw_mode)
+            if t_map:
+                norm_policy[t_name] = t_map
+
+    norm_mask: dict[str, list[str]] = {}
+    if isinstance(control_mask, Mapping):
+        for raw_target, raw_allowed in control_mask.items():
+            t_name = str(raw_target or "").strip()
+            if not t_name:
+                continue
+            if raw_allowed is None:
+                norm_mask[t_name] = []
+            elif isinstance(raw_allowed, str):
+                cleaned = raw_allowed.strip()
+                norm_mask[t_name] = [cleaned] if cleaned else []
+            elif isinstance(raw_allowed, (Sequence, set, frozenset)):
+                seen: set[str] = set()
+                ordered: list[str] = []
+                for item in raw_allowed:
+                    s_item = str(item or "").strip()
+                    if s_item and s_item not in seen:
+                        seen.add(s_item)
+                        ordered.append(s_item)
+                norm_mask[t_name] = ordered
+    return norm_policy, norm_mask
+
+
+def infer_action_policy_from_specs(
+    specs: Sequence[Mapping[str, Any] | None],
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    """Infer neutral/explicit per-target ``action_policy`` and ``control_mask`` from task specs."""
+
+    inferred_policy: dict[str, dict[str, str]] = {}
+    inferred_mask: dict[str, list[str]] = {}
+    for spec in specs:
+        if not isinstance(spec, Mapping):
+            continue
+        sp_pol, sp_mask = normalize_action_policy(spec.get("action_policy"), spec.get("control_mask"))
+        for t_name, a_map in sp_pol.items():
+            inferred_policy.setdefault(t_name, {}).update(a_map)
+        for t_name, allowed in sp_mask.items():
+            if t_name not in inferred_mask:
+                inferred_mask[t_name] = list(allowed)
+            else:
+                merged = list(inferred_mask[t_name])
+                for col in allowed:
+                    if col not in merged:
+                        merged.append(col)
+                inferred_mask[t_name] = merged
+        raw_probes = spec.get("probes")
+        if isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
+            for probe in raw_probes:
+                if not isinstance(probe, Mapping):
+                    continue
+                p_tgt = str(probe.get("target") or "").strip()
+                p_col = str(probe.get("column") or "").strip()
+                if not p_tgt or not p_col:
+                    continue
+                raw_sign = probe.get("expected_sign")
+                if raw_sign is None or isinstance(raw_sign, bool):
+                    continue
+                try:
+                    sgn = float(raw_sign)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(sgn) and sgn == 0.0:
+                    inferred_policy.setdefault(p_tgt, {}).setdefault(p_col, "masked")
+    return inferred_policy, inferred_mask
+
+
+def _merge_action_policies(
+    base_policy: Mapping[str, Mapping[str, str]] | None,
+    base_mask: Mapping[str, Sequence[str]] | None,
+    override_policy: Mapping[str, Mapping[str, Any]] | None,
+    override_mask: Mapping[str, Sequence[str]] | None,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    merged_pol: dict[str, dict[str, str]] = {
+        str(t): dict(m) for t, m in (base_policy or {}).items() if isinstance(m, Mapping)
+    }
+    merged_mask: dict[str, list[str]] = {
+        str(t): list(v) for t, v in (base_mask or {}).items()
+    }
+    ov_pol, ov_mask = normalize_action_policy(override_policy, override_mask)
+    for t_name, a_map in ov_pol.items():
+        merged_pol.setdefault(t_name, {}).update(a_map)
+    for t_name, allowed in ov_mask.items():
+        merged_mask[t_name] = list(allowed)
+    return merged_pol, merged_mask
+
+
+def resolve_action_mode(
+    target_name: str,
+    col_name: str,
+    *,
+    action_policy: Mapping[str, Mapping[str, str]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
+    mask_future_columns: Collection[str] | None = None,
+    control_blind: bool = False,
+    is_action_col: bool = True,
+) -> str:
+    """Resolve effective causal policy mode in ``{'positive', 'negative', 'free', 'masked'}``."""
+
+    if mask_future_columns and col_name in mask_future_columns:
+        return "masked"
+    if control_blind and is_action_col:
+        return "masked"
+    if action_policy:
+        for t_key in (target_name, "*"):
+            t_map = action_policy.get(t_key)
+            if isinstance(t_map, Mapping):
+                if col_name in t_map:
+                    return _normalize_policy_mode(t_map[col_name])
+                if "*" in t_map:
+                    return _normalize_policy_mode(t_map["*"])
+    if is_action_col and control_mask:
+        if target_name in control_mask:
+            return "free" if col_name in control_mask[target_name] else "masked"
+        if "*" in control_mask:
+            return "free" if col_name in control_mask["*"] else "masked"
+    return "free"
 
 
 def dynamic_lag_offsets(season_steps: int, max_horizon: int) -> tuple[int, int, int, int]:
@@ -1126,8 +1319,14 @@ def _future_slot_features_from_2d(
     horizon: int,
     fut_2d: np.ndarray | None,
     slot_groups: Sequence[Sequence[tuple[int, str, int | None, float, float]]],
+    *,
+    masked_columns: Collection[str] | None = None,
 ) -> np.ndarray:
-    """Compute ``[fz, fdz, pdz]`` per slot from a 2D ``(H_fut, F)`` future matrix at origin ``idx``."""
+    """Compute ``[fz, fdz, pdz]`` per slot from a 2D ``(H_fut, F)`` future matrix at origin ``idx``.
+
+    Any future column present in ``masked_columns`` is strictly hard-zeroed before feature computation,
+    guaranteeing exact zero sensitivity (``∂feat / ∂u_masked ≡ 0``).
+    """
 
     out = np.zeros(len(slot_groups) * 3, dtype=np.float64)
     if fut_2d is None or fut_2d.ndim != 2 or horizon < 1 or horizon > fut_2d.shape[0]:
@@ -1138,7 +1337,9 @@ def _future_slot_features_from_2d(
         fzs: list[float] = []
         fdzs: list[float] = []
         pdzs: list[float] = []
-        for fci, _fname, past_ci, med_v, std_v in entries:
+        for fci, fname, past_ci, med_v, std_v in entries:
+            if masked_columns and fname in masked_columns:
+                continue
             if fci < 0 or fci >= fut_2d.shape[1] or not math.isfinite(std_v) or std_v <= 1e-8:
                 continue
             fv = float(fut_2d[horizon - 1, fci])
@@ -1222,14 +1423,18 @@ def build_tabular_train_dataset(
     prefix_items: Sequence[Mapping[str, Any]],
     feature_schema: Mapping[str, Any] | None = None,
     *,
+    action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
     max_exog: int = DEFAULT_MAX_EXOG,
     max_samples_per_series: int = DEFAULT_MAX_SAMPLES_PER_SERIES,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Build strictly causal tabular training ``(X_train, y_train, resolved_schema)`` from prefix items.
 
     Fixes V20's future environment scalar averaging bug by allocating dedicated per-column future
-    slots for every canonical role bucket (up to ``ROLE_FUTURE_SLOT_CAPS``) and recording full
-    causal prefix statistics in ``resolved_schema`` for exact train/serve parity.
+    slots for every canonical role bucket (up to ``ROLE_FUTURE_SLOT_CAPS``), supports per-target
+    causal ``action_policy`` / ``control_mask`` hard-zeroing before feature projection, preserves
+    per-target identity across heterogeneous multi-target suites, and records full causal prefix
+    statistics in ``resolved_schema`` for exact train/serve parity.
     """
 
     fschema = dict(feature_schema or {})
@@ -1238,6 +1443,24 @@ def build_tabular_train_dataset(
     control_blind = bool(fschema.get("control_blind", False))
     if control_blind:
         resolved_schema["control_blind"] = True
+
+    spec_inferred_pol, spec_inferred_mask = infer_action_policy_from_specs(
+        [it.get("spec") if isinstance(it.get("spec"), Mapping) else None for it in prefix_items]
+    )
+    eff_action_policy, eff_control_mask = _merge_action_policies(
+        spec_inferred_pol,
+        spec_inferred_mask,
+        fschema.get("action_policy"),
+        fschema.get("control_mask"),
+    )
+    if action_policy is not None or control_mask is not None:
+        eff_action_policy, eff_control_mask = _merge_action_policies(
+            eff_action_policy,
+            eff_control_mask,
+            action_policy,
+            control_mask,
+        )
+    has_per_target_policy = bool(eff_action_policy or eff_control_mask)
     univariate_only = fschema.get("univariate_only") is True
     explicit_empty_exog = (
         isinstance(fschema.get("exog_columns"), (list, tuple)) and len(fschema["exog_columns"]) == 0
@@ -1319,7 +1542,13 @@ def build_tabular_train_dataset(
         if math.isfinite(std_t) and std_t > 1e-8:
             target_scales[t_name] = std_t
     global_target_scale = float(np.median(list(target_scales.values()))) if target_scales else 0.0
-    target_onehot_names = list(shared_targets) if len(shared_targets) > 1 else []
+    include_target_identity = bool(fschema.get("include_target_identity", False)) or has_per_target_policy
+    if len(shared_targets) > 1:
+        target_onehot_names = list(shared_targets)
+    elif include_target_identity and len(trained_targets_order) > 1:
+        target_onehot_names = list(trained_targets_order)
+    else:
+        target_onehot_names = []
     target_onehot_idx = {t: i for i, t in enumerate(target_onehot_names)}
 
     # 3. Prefix-only per-task & per-regime seasonal anchor detection
@@ -1557,6 +1786,17 @@ def build_tabular_train_dataset(
                     shared_future_columns[b] = [c for c in name_lists[0] if c in common_set]
 
     # 5. Materialize training rows (recording causal per-(task, target, horizon) slice boundaries)
+    base_len_train = 13 if has_any_season else 9
+    oh_offset_train = base_len_train
+    exog_len_train = (
+        len(ROLE_BUCKETS) * 4 if use_role_exog else (len(active_exog) * 2 if active_exog else 0)
+    )
+    fut_offset_train = oh_offset_train + len(target_onehot_names) + exog_len_train
+
+    # Track per-target masked & monotone feature column indices across all tasks containing each target.
+    per_target_slot_mask_sets: dict[str, list[set[int]]] = {}
+    per_target_slot_sign_maps: dict[str, list[dict[int, int]]] = {}
+
     x_rows: list[np.ndarray] = []
     y_rows: list[float] = []
     series_slices: list[list[int]] = []
@@ -1586,13 +1826,47 @@ def build_tabular_train_dataset(
             if use_role_future
             else []
         )
+        fut_roles_t = task_future_roles(spec) if use_role_future else {}
         for t_name in spec.get("targets") or ():
             if t_name not in col_idx:
                 continue
+            t_str = str(t_name)
+            masked_cols_t: set[str] = set()
+            if use_role_future and (has_per_target_policy or control_blind):
+                slot_masked_idx: set[int] = set()
+                slot_sign_map: dict[int, int] = {}
+                for slot_idx, entries in enumerate(slot_groups_t):
+                    if not entries:
+                        continue
+                    slot_modes: list[str] = []
+                    for _fci, fname, _pci, _mv, _sv in entries:
+                        is_act = canonical_role_bucket(fut_roles_t.get(fname, "")) == "action"
+                        mode = resolve_action_mode(
+                            t_str,
+                            fname,
+                            action_policy=eff_action_policy,
+                            control_mask=eff_control_mask,
+                            control_blind=control_blind,
+                            is_action_col=is_act,
+                        )
+                        slot_modes.append(mode)
+                        if mode == "masked":
+                            masked_cols_t.add(fname)
+                    if slot_modes and all(m == "masked" for m in slot_modes):
+                        for k_off in range(3):
+                            slot_masked_idx.add(fut_offset_train + slot_idx * 3 + k_off)
+                    elif slot_modes and all(m == "positive" for m in slot_modes):
+                        for k_off in range(3):
+                            slot_sign_map[fut_offset_train + slot_idx * 3 + k_off] = 1
+                    elif slot_modes and all(m == "negative" for m in slot_modes):
+                        for k_off in range(3):
+                            slot_sign_map[fut_offset_train + slot_idx * 3 + k_off] = -1
+                per_target_slot_mask_sets.setdefault(t_str, []).append(slot_masked_idx)
+                per_target_slot_sign_maps.setdefault(t_str, []).append(slot_sign_map)
             series = vals[:, col_idx[t_name]]
             n = series.shape[0]
             fin, seg_ids = segment_ids_or_runs(series, seg_id_t)
-            t_scale = target_scales.get(str(t_name), global_target_scale)
+            t_scale = target_scales.get(t_str, global_target_scale)
             s_floor = 0.20 * t_scale if t_scale > 0.0 else 0.0
             for h in horizons:
                 if n <= h + 4:
@@ -1621,8 +1895,8 @@ def build_tabular_train_dataset(
                     parts: list[np.ndarray] = [feat]
                     if target_onehot_names:
                         oh = np.zeros(len(target_onehot_names), dtype=np.float64)
-                        if str(t_name) in target_onehot_idx:
-                            oh[target_onehot_idx[str(t_name)]] = 1.0
+                        if t_str in target_onehot_idx:
+                            oh[target_onehot_idx[t_str]] = 1.0
                         parts.append(oh)
                     if use_role_exog:
                         parts.append(
@@ -1648,7 +1922,16 @@ def build_tabular_train_dataset(
                             if (fit_fut_t is not None and fit_fut_t.ndim == 3 and 0 <= idx < fit_fut_t.shape[0])
                             else None
                         )
-                        parts.append(_future_slot_features_from_2d(vals, idx, h, fut_2d, slot_groups_t))
+                        parts.append(
+                            _future_slot_features_from_2d(
+                                vals,
+                                idx,
+                                h,
+                                fut_2d,
+                                slot_groups_t,
+                                masked_columns=(masked_cols_t or None),
+                            )
+                        )
                     x_rows.append(np.concatenate(parts, axis=0))
                     y_rows.append(max(-DEFAULT_RESIDUAL_CLIP, min(DEFAULT_RESIDUAL_CLIP, (y_fut - anchor) / scale)))
                 slice_end = len(y_rows)
@@ -1669,8 +1952,46 @@ def build_tabular_train_dataset(
         resolved_schema["trained_targets"] = trained_targets_order
     if trained_horizons_set:
         resolved_schema["trained_horizons"] = sorted(trained_horizons_set)
+    if len(shared_targets) > 1:
+        resolved_schema["shared_targets"] = list(shared_targets)
     if target_onehot_names:
-        resolved_schema["shared_targets"] = target_onehot_names
+        resolved_schema["target_onehot_names"] = list(target_onehot_names)
+        resolved_schema["target_onehot_indices"] = [
+            oh_offset_train + i for i in range(len(target_onehot_names))
+        ]
+    if eff_action_policy:
+        resolved_schema["action_policy"] = {t: dict(m) for t, m in eff_action_policy.items()}
+    if eff_control_mask:
+        resolved_schema["control_mask"] = {t: list(v) for t, v in eff_control_mask.items()}
+    if per_target_slot_mask_sets:
+        resolved_pt_masked: dict[str, list[int]] = {}
+        for t_str, sets_list in per_target_slot_mask_sets.items():
+            if not sets_list:
+                continue
+            inter = set(sets_list[0])
+            for s_other in sets_list[1:]:
+                inter &= s_other
+            if inter:
+                resolved_pt_masked[t_str] = sorted(inter)
+        if resolved_pt_masked:
+            resolved_schema["per_target_masked_indices"] = resolved_pt_masked
+    if per_target_slot_sign_maps:
+        resolved_pt_signs: dict[str, dict[str, int]] = {}
+        for t_str, maps_list in per_target_slot_sign_maps.items():
+            if not maps_list:
+                continue
+            common_cols = set(maps_list[0].keys())
+            for m_other in maps_list[1:]:
+                common_cols &= set(m_other.keys())
+            agreed: dict[str, int] = {}
+            for c_idx in sorted(common_cols):
+                vals_s = {m[c_idx] for m in maps_list}
+                if len(vals_s) == 1:
+                    agreed[str(c_idx)] = next(iter(vals_s))
+            if agreed:
+                resolved_pt_signs[t_str] = agreed
+        if resolved_pt_signs:
+            resolved_schema["per_target_monotone_signs"] = resolved_pt_signs
     if target_scales:
         resolved_schema["target_scales"] = target_scales
     if global_target_scale > 0.0:
@@ -1726,6 +2047,7 @@ def _build_serve_exog_and_future_buckets(
     use_role_future: bool,
     control_blind: bool,
     is_v2: bool,
+    mask_future_columns: Collection[str] | None = None,
 ) -> tuple[
     dict[str, list[tuple[int, str, float, float]]],
     dict[str, list[tuple[int, str, int | None, float, float]]],
@@ -1793,6 +2115,10 @@ def _build_serve_exog_and_future_buckets(
                     continue
             past_name = pairings.get(fcol, fcol)
             past_ci_opt = hist_col_idx.get(past_name)
+            if mask_future_columns and fcol in mask_future_columns:
+                # Keep placeholder to preserve per-column slot alignment without touching fut_2d values.
+                fut_buckets[bucket].append((fci, fcol, past_ci_opt, 0.0, 0.0))
+                continue
 
             # 1. Exact saved causal prefix stats (ensures 0% skew even on short history tails!)
             saved_fms = None
@@ -1845,6 +2171,9 @@ def featurize_tabular_inference(
     origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
     horizons: Sequence[int] | None = None,
     targets: Sequence[str] | None = None,
+    action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
+    mask_future_columns: Collection[str] | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any]]:
     """Featurize raw ``(history, future, spec)`` using ``feature_schema`` for serve-time inference.
 
@@ -1926,9 +2255,30 @@ def featurize_tabular_inference(
         else:
             fut_list.append(None)
 
-    shared_targets = [str(c) for c in (fs.get("shared_targets") or ())]
-    target_onehot = shared_targets if len(shared_targets) > 1 else []
+    raw_oh_names = fs.get("target_onehot_names")
+    if isinstance(raw_oh_names, (list, tuple)) and len(raw_oh_names) > 1:
+        target_onehot = [str(c) for c in raw_oh_names]
+    else:
+        shared_targets = [str(c) for c in (fs.get("shared_targets") or ())]
+        target_onehot = shared_targets if len(shared_targets) > 1 else []
     target_onehot_idx = {t: i for i, t in enumerate(target_onehot)}
+
+    spec_inferred_pol, spec_inferred_mask = infer_action_policy_from_specs([spec])
+    eff_action_policy, eff_control_mask = _merge_action_policies(
+        spec_inferred_pol,
+        spec_inferred_mask,
+        fs.get("action_policy"),
+        fs.get("control_mask"),
+    )
+    if action_policy is not None or control_mask is not None:
+        eff_action_policy, eff_control_mask = _merge_action_policies(
+            eff_action_policy,
+            eff_control_mask,
+            action_policy,
+            control_mask,
+        )
+    global_mask_fut: set[str] = {str(c).strip() for c in (mask_future_columns or ()) if str(c).strip()}
+    has_any_future_mask = bool(eff_action_policy or eff_control_mask or global_mask_fut)
 
     shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
     exog_med = np.asarray(fs.get("exog_med") or (), dtype=np.float64)
@@ -1991,6 +2341,7 @@ def featurize_tabular_inference(
             use_role_future=use_role_future,
             control_blind=control_blind,
             is_v2=is_v2,
+            mask_future_columns=(global_mask_fut or None),
         )
 
         # Past exogenous tail vector (shared across targets/horizons at this origin)
@@ -2031,7 +2382,7 @@ def featurize_tabular_inference(
             ex_dz = np.clip((cur_a - prev_a) / exog_std, -10.0, 10.0)
             ex_tail = np.concatenate([ex_z, ex_dz], axis=0)
 
-        # Known-future tail vectors indexed by horizon
+        # Known-future tail vectors indexed by horizon (or per-(target, horizon) when per-target policy is active)
         slot_groups = (
             _pack_role_future_slots(
                 fut_buckets,
@@ -2043,16 +2394,56 @@ def featurize_tabular_inference(
             if use_role_future
             else []
         )
+        fut_roles_serve = task_future_roles(spec) if (use_role_future and has_any_future_mask) else {}
         fut_by_h = (
             {
-                h: _future_slot_features_from_2d(hist_2d, max(0, n_rows - 1), h, fut_2d, slot_groups)
+                h: _future_slot_features_from_2d(
+                    hist_2d,
+                    max(0, n_rows - 1),
+                    h,
+                    fut_2d,
+                    slot_groups,
+                    masked_columns=(global_mask_fut or None),
+                )
                 for h in eff_horizons
             }
-            if use_role_future
+            if (use_role_future and not (eff_action_policy or eff_control_mask))
             else {}
         )
 
         for ti, t_name in enumerate(eff_targets):
+            masked_cols_serve_t: set[str] | None = None
+            fut_by_h_t = fut_by_h
+            if use_role_future and (eff_action_policy or eff_control_mask):
+                m_t: set[str] = set(global_mask_fut)
+                for entries in slot_groups:
+                    for _fci, fname, _pci, _mv, _sv in entries:
+                        is_act = canonical_role_bucket(fut_roles_serve.get(fname, "")) == "action"
+                        if (
+                            resolve_action_mode(
+                                t_name,
+                                fname,
+                                action_policy=eff_action_policy,
+                                control_mask=eff_control_mask,
+                                mask_future_columns=global_mask_fut,
+                                control_blind=control_blind,
+                                is_action_col=is_act,
+                            )
+                            == "masked"
+                        ):
+                            m_t.add(fname)
+                masked_cols_serve_t = m_t or None
+                fut_by_h_t = {
+                    h: _future_slot_features_from_2d(
+                        hist_2d,
+                        max(0, n_rows - 1),
+                        h,
+                        fut_2d,
+                        slot_groups,
+                        masked_columns=masked_cols_serve_t,
+                    )
+                    for h in eff_horizons
+                }
             bounds = parse_target_bounds(spec, t_name)
             if t_name in col_idx and n_rows > 0 and col_idx[t_name] < hist_2d.shape[1]:
                 series = hist_2d[:, col_idx[t_name]]
@@ -2107,7 +2498,7 @@ def featurize_tabular_inference(
                 if ex_tail is not None:
                     parts.append(ex_tail)
                 if use_role_future:
-                    parts.append(fut_by_h[h])
+                    parts.append(fut_by_h_t[h])
                 rows.append(np.concatenate(parts, axis=0))
                 row_meta.append({
                     "origin_idx": oi,
@@ -2224,6 +2615,7 @@ def reconstruct_tabular_forecasts(
 
 
 __all__ = [
+    "ACTION_POLICY_MODES",
     "DEFAULT_MAX_EXOG",
     "DEFAULT_MAX_SAMPLES_PER_SERIES",
     "DEFAULT_RESIDUAL_CLIP",
@@ -2243,10 +2635,13 @@ __all__ = [
     "extract_segment_id",
     "featurize_tabular_inference",
     "has_tabular_feature_schema",
+    "infer_action_policy_from_specs",
     "is_constant_zero_target_segment",
+    "normalize_action_policy",
     "parse_target_bounds",
     "reconstruct_tabular_forecast_array",
     "reconstruct_tabular_forecasts",
+    "resolve_action_mode",
     "segment_ids_or_runs",
     "task_column_roles",
     "task_future_roles",

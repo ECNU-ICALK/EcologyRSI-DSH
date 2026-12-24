@@ -58,6 +58,118 @@ _COMPACT_WIRE_METHODS = frozenset({{"fit_tabular", "fit_sequence", "fit_custom_m
 _COMPACT_INLINE_REQ_MAX_BYTES = 1024  # keep fit_* / single predict_tabular control frames < 2 KB
 _COMPACT_INLINE_REQ_MAX_JSON_BYTES = 1600
 _COMPACT_INLINE_REQ_MAX_WIRE_BYTES = 1900
+_STAGE_DENSE_CACHE_MAX = 8
+_STAGE_DENSE_CACHE: dict[str, dict[str, Any]] = {{}}
+_STAGE_DENSE_CACHE_STATS: dict[str, int] = {{"hits": 0, "misses": 0, "tables_loaded": 0}}
+
+
+def _clear_stage_dense_cache() -> None:
+    _STAGE_DENSE_CACHE.clear()
+    _STAGE_DENSE_CACHE_STATS["hits"] = 0
+    _STAGE_DENSE_CACHE_STATS["misses"] = 0
+    _STAGE_DENSE_CACHE_STATS["tables_loaded"] = 0
+
+
+def _stage_dense_cache_stats() -> dict[str, int]:
+    return dict(_STAGE_DENSE_CACHE_STATS)
+
+
+def _canonical_mask_future_columns(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        c = raw.strip()
+        return [c] if c else []
+    if isinstance(raw, (Sequence, set, frozenset)):
+        return sorted({{str(c).strip() for c in raw if str(c).strip()}})
+    return []
+
+
+def _canonical_control_mask(raw: Any) -> dict[str, list[str]]:
+    if not isinstance(raw, Mapping):
+        return {{}}
+    out: dict[str, list[str]] = {{}}
+    for k in sorted(raw, key=str):
+        t_name = str(k or "").strip()
+        if not t_name:
+            continue
+        v = raw[k]
+        if v is None:
+            out[t_name] = []
+        elif isinstance(v, str):
+            c = v.strip()
+            out[t_name] = [c] if c else []
+        elif isinstance(v, (Sequence, set, frozenset)):
+            out[t_name] = sorted({{str(c).strip() for c in v if str(c).strip()}})
+    return out
+
+
+def _origin_fingerprint(
+    hist_tail: np.ndarray,
+    fut_2d: np.ndarray | None,
+    seg_tail: np.ndarray | None,
+) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    arr_h = np.ascontiguousarray(hist_tail, dtype=np.float64)
+    if np.isnan(arr_h).any():
+        arr_h = arr_h.copy()
+        arr_h[np.isnan(arr_h)] = np.nan
+    h.update(b"H")
+    h.update(str(arr_h.shape).encode("ascii"))
+    h.update(arr_h.tobytes())
+    if fut_2d is not None:
+        arr_f = np.ascontiguousarray(fut_2d, dtype=np.float64)
+        if arr_f.ndim == 1:
+            arr_f = arr_f[:, None]
+        if np.isnan(arr_f).any():
+            arr_f = arr_f.copy()
+            arr_f[np.isnan(arr_f)] = np.nan
+        h.update(b"F")
+        h.update(str(arr_f.shape).encode("ascii"))
+        h.update(arr_f.tobytes())
+    else:
+        h.update(b"F0")
+    if seg_tail is not None:
+        arr_s = np.ascontiguousarray(seg_tail, dtype=np.int64).reshape(-1)
+        h.update(b"S")
+        h.update(str(arr_s.shape).encode("ascii"))
+        h.update(arr_s.tobytes())
+    else:
+        h.update(b"S0")
+    return h.digest()
+
+
+def _stage_cache_context_sig(
+    digest: str,
+    spec: Mapping[str, Any] | None,
+    hist_cols: Sequence[str],
+    fut_cols: Sequence[str],
+    mask_fcols: Sequence[str],
+    ctrl_mask: Mapping[str, Sequence[str]],
+    has_future: bool,
+    has_segment: bool,
+) -> str:
+    spec_sig = ""
+    if isinstance(spec, Mapping) and spec:
+        try:
+            spec_sig = json.dumps(dict(spec), sort_keys=True, separators=(",", ":"), default=str)
+        except Exception:
+            spec_sig = repr(sorted(spec.items(), key=lambda kv: str(kv[0])))
+    raw_sig = json.dumps(
+        {{
+            "digest": str(digest),
+            "spec": spec_sig,
+            "hist_cols": [str(c) for c in hist_cols],
+            "fut_cols": [str(c) for c in fut_cols],
+            "mask_fcols": list(mask_fcols),
+            "ctrl_mask": {{str(k): list(v) for k, v in ctrl_mask.items()}},
+            "has_future": bool(has_future),
+            "has_segment": bool(has_segment),
+        }},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
 
 
 class ModelToolError(RuntimeError):
@@ -673,6 +785,18 @@ def _call_judge_rpc(
             finally:
                 with contextlib.suppress(OSError):
                     resp_path.unlink()
+        scache_meta = result.get("stage_dense_cache")
+        if isinstance(scache_meta, Mapping) and scache_meta.get("ipc_file"):
+            if ipc is None:
+                ipc = _ipc_dir()
+            scache_path = ipc / str(scache_meta["ipc_file"])
+            try:
+                with np.load(scache_path, allow_pickle=False) as loaded_sc:
+                    for name in loaded_sc.files:
+                        out_arrays[name] = loaded_sc[name].copy()
+            finally:
+                with contextlib.suppress(OSError):
+                    scache_path.unlink()
         if "predictions_inline" in result and "predictions" not in out_arrays:
             out_arrays["predictions"] = _decode_inline_array(
                 result.pop("predictions_inline"),
@@ -1101,6 +1225,8 @@ def predict_artifact(
     future_columns: list[str] | tuple[str, ...] | None = None,
     segment_id: Any = None,
     spec: dict[str, Any] | None = None,
+    mask_future_columns: list[str] | tuple[str, ...] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> np.ndarray | dict[str, list[float]]:
     """Run inference against an immutable verified standalone model artifact."""
 
@@ -1200,6 +1326,58 @@ def predict_artifact(
         arrays["segment_id"] = inferred_seg
     if inferred_time is not None and "time" not in arrays and "_ecogym_inferred_time" not in arrays:
         arrays["_ecogym_inferred_time"] = inferred_time
+    eff_mask_fcols = _canonical_mask_future_columns(mask_future_columns)
+    eff_ctrl_mask = _canonical_control_mask(control_mask)
+
+    # Sandbox-side O(1) in-process stage dense lookup cache (judge mode only, zero .npz I/O on hit).
+    cache_ctx_sig: str | None = None
+    sub_hist_cache: np.ndarray | None = None
+    sub_fut_cache: np.ndarray | None = None
+    sub_seg_cache: np.ndarray | None = None
+    if _is_judge_mode() and "X_test" not in arrays:
+        for _hk in ("history_tail", "history", "values", "payload"):
+            cand_h = arrays.get(_hk)
+            if isinstance(cand_h, np.ndarray) and cand_h.ndim == 2 and cand_h.shape[0] > 0:
+                sub_hist_cache = cand_h
+                break
+        if sub_hist_cache is not None:
+            sub_fut_cache = arrays.get("future")
+            if sub_fut_cache is None:
+                sub_fut_cache = arrays.get("future_covariates")
+            sub_seg_cache = arrays.get("segment_id")
+            cache_ctx_sig = _stage_cache_context_sig(
+                str(digest),
+                spec,
+                hist_cols,
+                fut_cols,
+                eff_mask_fcols,
+                eff_ctrl_mask,
+                sub_fut_cache is not None,
+                sub_seg_cache is not None,
+            )
+            for c_key in reversed(list(_STAGE_DENSE_CACHE.keys())):
+                entry = _STAGE_DENSE_CACHE.get(c_key)
+                if entry is None or entry.get("ctx_sig") != cache_ctx_sig:
+                    continue
+                use_len = min(int(sub_hist_cache.shape[0]), int(entry["fp_len"]))
+                seg_sl = (
+                    sub_seg_cache[-use_len:]
+                    if (sub_seg_cache is not None and int(sub_seg_cache.shape[0]) >= use_len)
+                    else sub_seg_cache
+                )
+                fp = _origin_fingerprint(sub_hist_cache[-use_len:], sub_fut_cache, seg_sl)
+                row_fc = entry["lookup"].get(fp)
+                if row_fc is not None:
+                    _STAGE_DENSE_CACHE.pop(c_key, None)
+                    _STAGE_DENSE_CACHE[c_key] = entry
+                    _STAGE_DENSE_CACHE_STATS["hits"] += 1
+                    targets_c = entry["targets"]
+                    return {{
+                        str(t): [float("nan") if not math.isfinite(float(v)) else float(v) for v in row_fc[ti].tolist()]
+                        for ti, t in enumerate(targets_c)
+                    }}
+            _STAGE_DENSE_CACHE_STATS["misses"] += 1
+
     wire: dict[str, Any] = {{"digest": str(digest)}}
     if spec is not None:
         wire["spec"] = dict(spec)
@@ -1207,7 +1385,48 @@ def predict_artifact(
         wire["history_columns"] = hist_cols
     if fut_cols:
         wire["future_columns"] = fut_cols
+    if eff_mask_fcols:
+        wire["mask_future_columns"] = eff_mask_fcols
+    if eff_ctrl_mask:
+        wire["control_mask"] = eff_ctrl_mask
+    if cache_ctx_sig is not None:
+        wire["accept_stage_cache"] = True
+        if _STAGE_DENSE_CACHE:
+            wire["known_stage_cache_keys"] = list(_STAGE_DENSE_CACHE.keys())
     result, out = _dispatch("predict_artifact", wire, arrays)
+    scache_meta = result.get("stage_dense_cache")
+    if (
+        cache_ctx_sig is not None
+        and isinstance(scache_meta, Mapping)
+        and "stage_fps" in out
+        and "stage_forecasts" in out
+    ):
+        fps_arr = np.asarray(out["stage_fps"], dtype=np.uint8)
+        fc_arr = np.asarray(out["stage_forecasts"], dtype=np.float64)
+        sc_key = str(scache_meta.get("cache_key") or "")
+        sc_targets = [str(t) for t in (scache_meta.get("targets") or ())]
+        sc_fp_len = max(1, int(scache_meta.get("fp_len") or 1))
+        if (
+            sc_key
+            and sc_targets
+            and fps_arr.ndim == 2
+            and fps_arr.shape[1] == 16
+            and fc_arr.shape[0] == fps_arr.shape[0]
+        ):
+            lookup_map: dict[bytes, np.ndarray] = {{
+                fps_arr[i].tobytes(): fc_arr[i] for i in range(int(fps_arr.shape[0]))
+            }}
+            _STAGE_DENSE_CACHE.pop(sc_key, None)
+            _STAGE_DENSE_CACHE[sc_key] = {{
+                "ctx_sig": cache_ctx_sig,
+                "fp_len": sc_fp_len,
+                "targets": sc_targets,
+                "lookup": lookup_map,
+            }}
+            while len(_STAGE_DENSE_CACHE) > _STAGE_DENSE_CACHE_MAX:
+                oldest_k = next(iter(_STAGE_DENSE_CACHE))
+                _STAGE_DENSE_CACHE.pop(oldest_k, None)
+            _STAGE_DENSE_CACHE_STATS["tables_loaded"] += 1
     if result.get("output_kind") == "forecasts" or "forecasts" in result:
         return _restore_forecasts(result["forecasts"])
     return out["predictions"]
@@ -1220,9 +1439,13 @@ def predict_artifact_batch(
     history_columns: list[str] | tuple[str, ...] | None = None,
     future_columns: list[str] | tuple[str, ...] | None = None,
     spec: dict[str, Any] | None = None,
+    mask_future_columns: list[str] | tuple[str, ...] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> list[np.ndarray | dict[str, list[float]]]:
     """Run batched inference against an immutable verified standalone model artifact in one RPC."""
 
+    top_mask_fcols = _canonical_mask_future_columns(mask_future_columns)
+    top_ctrl_mask = _canonical_control_mask(control_mask)
     item_list = list(items)
     if not item_list:
         return []
@@ -1238,6 +1461,16 @@ def predict_artifact_batch(
                     future_columns=it0.get("future_columns") or future_columns,
                     segment_id=it0.get("segment_id"),
                     spec=it0.get("spec") or spec,
+                    mask_future_columns=(
+                        it0.get("mask_future_columns")
+                        if it0.get("mask_future_columns") is not None
+                        else (top_mask_fcols or None)
+                    ),
+                    control_mask=(
+                        it0.get("control_mask")
+                        if it0.get("control_mask") is not None
+                        else (top_ctrl_mask or None)
+                    ),
                 )
             ]
         return [
@@ -1247,6 +1480,8 @@ def predict_artifact_batch(
                 history_columns=history_columns,
                 future_columns=future_columns,
                 spec=spec,
+                mask_future_columns=(top_mask_fcols or None),
+                control_mask=(top_ctrl_mask or None),
             )
         ]
 
@@ -1329,11 +1564,22 @@ def predict_artifact_batch(
             meta["history_columns"] = h_cols
         if f_cols:
             meta["future_columns"] = f_cols
+        if isinstance(raw_item, Mapping):
+            sub_mf = _canonical_mask_future_columns(raw_item.get("mask_future_columns"))
+            sub_cm = _canonical_control_mask(raw_item.get("control_mask"))
+            if sub_mf:
+                meta["mask_future_columns"] = sub_mf
+            if sub_cm:
+                meta["control_mask"] = sub_cm
         item_meta.append(meta)
 
     wire: dict[str, Any] = {{"digest": str(digest), "items": item_meta}}
     if spec is not None:
         wire["spec"] = dict(spec)
+    if top_mask_fcols:
+        wire["mask_future_columns"] = top_mask_fcols
+    if top_ctrl_mask:
+        wire["control_mask"] = top_ctrl_mask
     res, out = _dispatch("predict_artifact_batch", wire, arrays)
     if res.get("output_kind") == "forecasts" or isinstance(res.get("forecasts_batch"), list):
         return [_restore_forecasts(fc) for fc in (res.get("forecasts_batch") or [])]
@@ -1473,10 +1719,17 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
         if not resolved_candidate:
             local_path = str(entry.get("local_path") or "").strip()
             if local_path:
+                lp_path = Path(local_path).expanduser()
                 if acq_root is not None:
-                    resolved_lp = Path(local_path).expanduser().resolve()
+                    resolved_lp = lp_path.resolve()
                     if resolved_lp.is_relative_to(acq_root):
-                        resolved_candidate = local_path
+                        if (
+                            lp_path.is_dir()
+                            and not lp_path.is_symlink()
+                            and resolved_lp.is_dir()
+                            and not resolved_lp.is_symlink()
+                        ):
+                            resolved_candidate = str(resolved_lp)
                     else:
                         # Legacy pre-V26 registry.json after root relocation: check verified in-root slug
                         # child before failing on a stale pre-relocation absolute local_path.
@@ -1488,8 +1741,8 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
                             resolved_candidate = slug_hit
                         else:
                             saw_escaping_local = True
-                else:
-                    resolved_candidate = local_path
+                elif lp_path.is_dir() and not lp_path.is_symlink():
+                    resolved_candidate = str(lp_path.resolve())
         if resolved_candidate:
             if clean_rev or not entry.get("requested_revision"):
                 return resolved_candidate

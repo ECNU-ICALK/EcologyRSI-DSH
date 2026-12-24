@@ -196,6 +196,57 @@ MODEL_CATALOG: dict[str, ModelToolSpec] = {
         repo_id="amazon/chronos-2",
         default_params=(("context_length", 512), ("use_covariates", False)),
     ),
+    "chronos_bolt": ModelToolSpec(
+        id="chronos_bolt",
+        name="Chronos-Bolt (Small)",
+        category="pretrained",
+        group="tsfm",
+        interface="tsfm",
+        family="tsfm_foundation",
+        description=(
+            "Zero-shot patched T5 Chronos-Bolt Small foundation forecaster with direct quantile head "
+            "(amazon/chronos-bolt-small, fast univariate inference)."
+        ),
+        requires_packages=("torch", "chronos"),
+        repo_id="amazon/chronos-bolt-small",
+        default_params=(("context_length", 512), ("use_covariates", False)),
+    ),
+    "chronos_bolt_base": ModelToolSpec(
+        id="chronos_bolt_base",
+        name="Chronos-Bolt (Base)",
+        category="pretrained",
+        group="tsfm",
+        interface="tsfm",
+        family="tsfm_foundation",
+        description="Zero-shot patched T5 Chronos-Bolt Base foundation forecaster (amazon/chronos-bolt-base).",
+        requires_packages=("torch", "chronos"),
+        repo_id="amazon/chronos-bolt-base",
+        default_params=(("context_length", 512), ("use_covariates", False)),
+    ),
+    "chronos_bolt_mini": ModelToolSpec(
+        id="chronos_bolt_mini",
+        name="Chronos-Bolt (Mini)",
+        category="pretrained",
+        group="tsfm",
+        interface="tsfm",
+        family="tsfm_foundation",
+        description="Zero-shot patched T5 Chronos-Bolt Mini foundation forecaster (amazon/chronos-bolt-mini).",
+        requires_packages=("torch", "chronos"),
+        repo_id="amazon/chronos-bolt-mini",
+        default_params=(("context_length", 512), ("use_covariates", False)),
+    ),
+    "chronos_bolt_tiny": ModelToolSpec(
+        id="chronos_bolt_tiny",
+        name="Chronos-Bolt (Tiny)",
+        category="pretrained",
+        group="tsfm",
+        interface="tsfm",
+        family="tsfm_foundation",
+        description="Zero-shot patched T5 Chronos-Bolt Tiny foundation forecaster (amazon/chronos-bolt-tiny).",
+        requires_packages=("torch", "chronos"),
+        repo_id="amazon/chronos-bolt-tiny",
+        default_params=(("context_length", 512), ("use_covariates", False)),
+    ),
     "timesfm25": ModelToolSpec(
         id="timesfm25",
         name="TimesFM-2.5 (200M)",
@@ -1079,6 +1130,10 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
             status = "missing_dep"
             reason = f"Requires chronos-forecasting>=2.2 (installed {chronos_ver_str})"
             missing = ["chronos-forecasting>=2.2"]
+        elif model_id.startswith("chronos_bolt") and chronos_ver is not None and chronos_ver < (1, 4):
+            status = "missing_dep"
+            reason = f"Requires chronos-forecasting>=1.4 (installed {chronos_ver_str})"
+            missing = ["chronos-forecasting>=1.4"]
         elif spec.gated and not weights_cached and not has_hf_token:
             status = "gated"
             reason = "HuggingFace gated checkpoint requires HF_TOKEN"

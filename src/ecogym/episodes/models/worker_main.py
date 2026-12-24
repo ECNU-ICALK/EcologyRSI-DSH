@@ -1807,6 +1807,186 @@ def _resolve_target_cov_indices(
     return chosen_list
 
 
+_CHRONOS_BOLT_REPOS: dict[str, str] = {
+    "chronos_bolt": "amazon/chronos-bolt-small",
+    "chronos_bolt_small": "amazon/chronos-bolt-small",
+    "chronos_bolt_base": "amazon/chronos-bolt-base",
+    "chronos_bolt_mini": "amazon/chronos-bolt-mini",
+    "chronos_bolt_tiny": "amazon/chronos-bolt-tiny",
+}
+_SUPPORTED_TSFM_MODELS: frozenset[str] = frozenset({
+    "chronos2_univar",
+    "chronos2_cov",
+    "chronos3_univar",
+    "chronos3_cov",
+    "timesfm25",
+    "tirex2",
+    *_CHRONOS_BOLT_REPOS.keys(),
+})
+
+
+def _apply_tsfm_nonneg_zero_guard(
+    out_preds: np.ndarray,
+    windows: np.ndarray,
+    spec: Mapping[str, Any],
+    targets: Sequence[str],
+    *,
+    fit_lo: np.ndarray | None = None,
+) -> None:
+    """Pin identically-zero non-negative target segments to exact ``0.0`` to prevent TSFM drift."""
+
+    n_items, seq_len, n_cols = windows.shape
+    n_targets = min(out_preds.shape[1], n_cols)
+    tail_win = max(2, min(seq_len, 8))
+    for ti in range(n_targets):
+        t_name = str(targets[ti]) if ti < len(targets) else f"target_{ti}"
+        lo_b, _hi_b = _tabular_features.parse_target_bounds(spec, t_name)
+        if lo_b is None and fit_lo is not None and ti < fit_lo.size:
+            fl = float(fit_lo[ti])
+            if math.isfinite(fl) and fl < -1e-12:
+                continue
+        for i in range(n_items):
+            y_row = windows[i, :, ti]
+            fin_cnt = int(np.count_nonzero(np.isfinite(y_row)))
+            if fin_cnt == 0:
+                continue
+            if lo_b is None and fin_cnt < 2:
+                continue
+            if _tabular_features.is_constant_zero_target_segment(
+                y_row,
+                lower_bound=lo_b,
+                tail_window=tail_win,
+            ):
+                out_preds[i, ti, :] = 0.0
+
+
+def _call_chronos_bolt_chunk(
+    pipe: Any,
+    chunk_arrs: Sequence[np.ndarray],
+    max_h: int,
+    bs: int,
+) -> np.ndarray:
+    """Invoke ``ChronosBoltPipeline`` safely across chronos-forecasting 1.x/2.x/3.x signatures."""
+
+    mat = np.stack([np.asarray(a, dtype=np.float32) for a in chunk_arrs], axis=0)
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        ctx_tensor: Any = torch.from_numpy(np.ascontiguousarray(mat, dtype=np.float32))
+        ctx_list: Any = [torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) for a in chunk_arrs]
+    except Exception:
+        ctx_tensor = mat
+        ctx_list = [np.asarray(a, dtype=np.float32) for a in chunk_arrs]
+
+    if hasattr(pipe, "predict_quantiles"):
+        fn = pipe.predict_quantiles
+        extra_kw = _disable_cross_learning_kwargs(pipe, fn)
+        try:
+            sig_params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+        arg_name = "context" if "context" in sig_params else ("inputs" if "inputs" in sig_params else None)
+        has_bs = "batch_size" in sig_params
+        attempts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        for ctx_obj in (ctx_tensor, ctx_list):
+            base_kw: dict[str, Any] = {
+                "prediction_length": max_h,
+                "quantile_levels": [0.5],
+                **extra_kw,
+            }
+            if has_bs:
+                base_kw["batch_size"] = bs
+            if arg_name is not None:
+                attempts.append(((), {arg_name: ctx_obj, **base_kw}))
+            attempts.append(((ctx_obj,), dict(base_kw)))
+            if extra_kw or has_bs:
+                minimal_kw = {"prediction_length": max_h, "quantile_levels": [0.5]}
+                if arg_name is not None:
+                    attempts.append(((), {arg_name: ctx_obj, **minimal_kw}))
+                attempts.append(((ctx_obj,), minimal_kw))
+        last_exc: Exception | None = None
+        for p_args, p_kw in attempts:
+            try:
+                q, m = fn(*p_args, **p_kw)
+                return _extract_chronos_point(q, m, len(chunk_arrs), max_h)
+            except TypeError as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+
+    fn_pred = pipe.predict
+    extra_kw_p = _disable_cross_learning_kwargs(pipe, fn_pred)
+    for ctx_obj in (ctx_tensor, ctx_list):
+        try:
+            fc = fn_pred(ctx_obj, prediction_length=max_h, **extra_kw_p)
+            return _extract_chronos_point(fc, None, len(chunk_arrs), max_h)
+        except TypeError:
+            try:
+                fc = fn_pred(ctx_obj, prediction_length=max_h)
+                return _extract_chronos_point(fc, None, len(chunk_arrs), max_h)
+            except TypeError:
+                continue
+    fc = fn_pred(ctx_tensor, prediction_length=max_h)
+    return _extract_chronos_point(fc, None, len(chunk_arrs), max_h)
+
+
+def _extract_timesfm_point(raw_out: Any, n_items: int, max_h: int) -> np.ndarray:
+    pt = raw_out[0] if isinstance(raw_out, tuple) else raw_out
+    if hasattr(pt, "detach"):
+        arr = pt.detach().float().cpu().numpy()
+    elif isinstance(pt, list):
+        arr = np.vstack([np.asarray(row, dtype=np.float64).reshape(-1)[:max_h] for row in pt])
+    else:
+        arr = np.asarray(pt, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    out = np.full((n_items, max_h), np.nan, dtype=np.float64)
+    out[: min(n_items, arr.shape[0]), : min(max_h, arr.shape[1])] = arr[:n_items, :max_h]
+    return out
+
+
+def _call_timesfm_xreg_chunk(
+    model: Any,
+    chunk_items: Sequence[tuple[np.ndarray, dict[str, np.ndarray]]],
+    max_h: int,
+    *,
+    xreg_mode: str = "xreg + timesfm",
+    ridge: float = 1.0,
+) -> np.ndarray:
+    """Call ``model.forecast_with_covariates(...)`` adapting cleanly to TimesFM 2.x/3.x signatures."""
+
+    fn = model.forecast_with_covariates
+    inputs_list = [np.asarray(arr, dtype=np.float32) for arr, _ in chunk_items]
+    cov_names = sorted(chunk_items[0][1].keys()) if chunk_items else []
+    dyn_num: dict[str, list[np.ndarray]] = {
+        cname: [np.asarray(covs[cname], dtype=np.float32) for _, covs in chunk_items]
+        for cname in cov_names
+    }
+    try:
+        sig_params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    except (TypeError, ValueError):
+        sig_params = {}
+        has_var_kw = True
+
+    kw: dict[str, Any] = {
+        "inputs": inputs_list,
+        "dynamic_numerical_covariates": dyn_num,
+    }
+    optional_kw: dict[str, Any] = {
+        "horizon": max_h,
+        "xreg_mode": str(xreg_mode or "xreg + timesfm"),
+        "ridge": float(ridge),
+        "normalize_xreg_target_per_input": True,
+    }
+    for k, v in optional_kw.items():
+        if has_var_kw or k in sig_params:
+            kw[k] = v
+    raw_out = fn(**kw)
+    return _extract_timesfm_point(raw_out, len(chunk_items), max_h)
+
+
 def _run_tsfm_batch(
     model_id: str,
     windows: np.ndarray,
@@ -1907,9 +2087,36 @@ def _run_tsfm_batch(
                 float(max_diff),
             )
 
-    if model_id not in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov", "timesfm25", "tirex2"):
+    if model_id not in _SUPPORTED_TSFM_MODELS:
         raise ValueError(f"unsupported TSFM model_id {model_id!r}")
     if n_items == 0:
+        return out_preds, guard_info
+
+    if model_id in _CHRONOS_BOLT_REPOS:
+        repo_id = _CHRONOS_BOLT_REPOS[model_id]
+        pipe = _load_chronos(repo_id, device)
+        for ti in range(n_targets):
+            y_win = windows[:, :, ti]
+            fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
+            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+            fallback = np.empty(n_items, dtype=np.float64)
+            for i in range(n_items):
+                med_i = _per_window_causal_fallback(y_win[i], fit_m)
+                imp_i = _causal_impute_1d(y_win[i], med_i)
+                win_imp[i] = imp_i.astype(np.float32)
+                fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
+            items_bolt = [win_imp[i] for i in range(n_items)]
+
+            def _run_chunk_bolt(chunk_arrs: Sequence[np.ndarray], bs: int) -> np.ndarray:
+                return _call_chronos_bolt_chunk(pipe, chunk_arrs, max_h, bs)
+
+            safe_bs, max_diff = _enforce_cross_batch_independence(items_bolt, _run_chunk_bolt, batch_size)
+            _update_guard_info(safe_bs, max_diff, first=(ti == 0))
+            fc_mat = np.vstack(_run_batched_with_oom_backoff(items_bolt, _run_chunk_bolt, safe_bs))
+            for hi, h in enumerate(horizons):
+                col = fc_mat[:, h - 1]
+                out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        _apply_tsfm_nonneg_zero_guard(out_preds, windows, spec, targets, fit_lo=fit_lo)
         return out_preds, guard_info
 
     if model_id in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov"):
@@ -2041,6 +2248,7 @@ def _run_tsfm_batch(
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        _apply_tsfm_nonneg_zero_guard(out_preds, windows, spec, targets, fit_lo=fit_lo)
         return out_preds, guard_info
 
     def _impute_target_windows(ti: int) -> tuple[np.ndarray, np.ndarray]:
@@ -2057,23 +2265,145 @@ def _run_tsfm_batch(
 
     if model_id == "timesfm25":
         model = _load_timesfm(device, max_context=seq_len, max_horizon=max_h)
+        control_blind_tsfm = bool(params.get("control_blind", False))
+        want_xreg = (
+            bool(params.get("use_covariates", True))
+            and not control_blind_tsfm
+            and future_covariates is not None
+            and future_covariates.ndim == 3
+            and future_covariates.shape[2] > 0
+        )
+        raw_fcols_tsfm = params.get("future_columns")
+        if not raw_fcols_tsfm and isinstance(spec, Mapping):
+            raw_fcols_tsfm = spec.get("known_future_columns")
+        fut_col_names_tsfm = [str(c) for c in (raw_fcols_tsfm or ())]
+        fut_roles_tsfm = _tabular_features.task_future_roles(spec)
+        sp_pol_t, sp_mask_t = _tabular_features.infer_action_policy_from_specs([spec])
+        eff_pol_tsfm, eff_mask_tsfm = _tabular_features._merge_action_policies(
+            sp_pol_t,
+            sp_mask_t,
+            params.get("action_policy"),
+            params.get("control_mask"),
+        )
+        raw_mask_fcols = params.get("mask_future_columns")
+        mask_fcols_tsfm: set[str] = {
+            str(c).strip() for c in (raw_mask_fcols or ()) if str(c).strip()
+        }
+        xreg_mode = str(params.get("xreg_mode") or "xreg + timesfm")
+        xreg_ridge = float(params.get("xreg_ridge", 1.0))
+        has_xreg_method = callable(getattr(model, "forecast_with_covariates", None))
+        if want_xreg and not has_xreg_method:
+            guard_info["xreg_fallback_reason"] = "forecast_with_covariates_unavailable"
+
         for ti in range(n_targets):
             win_imp, fallback = _impute_target_windows(ti)
             items_arr = [win_imp[i] for i in range(n_items)]
+            t_name = str(targets[ti]) if ti < len(targets) else f"target_{ti}"
+            fc_mat: np.ndarray | None = None
 
-            def _run_chunk_tfm(chunk_arrs: Sequence[np.ndarray], _bs: int) -> np.ndarray:
-                pt, _ = model.forecast(horizon=max_h, inputs=[np.asarray(a, dtype=np.float32) for a in chunk_arrs])
-                arr = pt.detach().float().cpu().numpy() if hasattr(pt, "detach") else np.asarray(pt, dtype=np.float64)
-                if arr.ndim == 1:
-                    arr = arr[None, :]
-                return arr[:, :max_h].astype(np.float64)
+            if want_xreg and has_xreg_method and future_covariates is not None:
+                n_fut_ch = int(future_covariates.shape[2])
+                n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
+                active_channels: list[tuple[int, str]] = []
+                for ci in range(n_fut_ch):
+                    fname = fut_col_names_tsfm[ci] if ci < len(fut_col_names_tsfm) else f"fut_{ci}"
+                    is_act = _tabular_features.canonical_role_bucket(fut_roles_tsfm.get(fname, "")) == "action"
+                    mode = _tabular_features.resolve_action_mode(
+                        t_name,
+                        fname,
+                        action_policy=eff_pol_tsfm,
+                        control_mask=eff_mask_tsfm,
+                        mask_future_columns=mask_fcols_tsfm,
+                        control_blind=control_blind_tsfm,
+                        is_action_col=is_act,
+                    )
+                    if mode == "masked":
+                        continue
+                    active_channels.append((ci, fname))
 
-            safe_bs, max_diff = _enforce_cross_batch_independence(items_arr, _run_chunk_tfm, batch_size)
-            _update_guard_info(safe_bs, max_diff, first=(ti == 0))
-            fc_mat = np.vstack(_run_batched_with_oom_backoff(items_arr, _run_chunk_tfm, safe_bs))
+                if active_channels:
+                    per_item_covs: list[dict[str, np.ndarray]] = [{} for _ in range(n_items)]
+                    live_cov_names: list[str] = []
+                    for ci, fname in active_channels:
+                        cov_key = f"cov_{ci}_{fname}"
+                        p_idx = f2p_map[ci] if (f2p_map is not None and ci < len(f2p_map)) else -1
+                        seqs_ci: list[np.ndarray] = []
+                        any_var = False
+                        for i in range(n_items):
+                            if 0 <= p_idx < n_cols and p_idx != ti:
+                                c_med = (
+                                    float(fit_medians[p_idx])
+                                    if (fit_medians is not None and p_idx < fit_medians.size)
+                                    else _per_window_causal_fallback(windows[i, :, p_idx], None)
+                                )
+                                cleaned_p = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                                p_ch = _causal_impute_1d(cleaned_p, c_med)
+                            elif covariates is not None and ci < n_past_ext:
+                                p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
+                            else:
+                                f_raw_i = future_covariates[i, :max_h, ci]
+                                fin_f = f_raw_i[np.isfinite(f_raw_i)]
+                                f0 = float(fin_f[0]) if fin_f.size else 0.0
+                                p_ch = np.full(seq_len, f0, dtype=np.float64)
+                            fill_f = float(p_ch[-1]) if p_ch.size else 0.0
+                            f_ch = _causal_impute_1d(future_covariates[i, :max_h, ci], fill_f)
+                            full_cov = np.concatenate([p_ch, f_ch]).astype(np.float32)
+                            if (
+                                full_cov.shape[0] == seq_len + max_h
+                                and np.all(np.isfinite(full_cov))
+                                and float(np.std(full_cov)) > 1e-8
+                            ):
+                                any_var = True
+                            seqs_ci.append(full_cov)
+                        if any_var and len(seqs_ci) == n_items:
+                            live_cov_names.append(cov_key)
+                            for i in range(n_items):
+                                per_item_covs[i][cov_key] = seqs_ci[i]
+
+                    if live_cov_names:
+                        items_xreg = [(win_imp[i], per_item_covs[i]) for i in range(n_items)]
+
+                        def _run_chunk_tfm_xreg(
+                            chunk_pairs: Sequence[tuple[np.ndarray, dict[str, np.ndarray]]], _bs: int
+                        ) -> np.ndarray:
+                            return _call_timesfm_xreg_chunk(
+                                model,
+                                chunk_pairs,
+                                max_h,
+                                xreg_mode=xreg_mode,
+                                ridge=xreg_ridge,
+                            )
+
+                        try:
+                            safe_bs_x, max_diff_x = _enforce_cross_batch_independence(
+                                items_xreg, _run_chunk_tfm_xreg, batch_size
+                            )
+                            _update_guard_info(safe_bs_x, max_diff_x, first=(ti == 0))
+                            fc_mat = np.vstack(
+                                _run_batched_with_oom_backoff(items_xreg, _run_chunk_tfm_xreg, safe_bs_x)
+                            )
+                            guard_info["xreg_used"] = True
+                            guard_info["xreg_covariates"] = max(
+                                int(guard_info.get("xreg_covariates", 0)), len(live_cov_names)
+                            )
+                        except Exception as exc:
+                            guard_info["xreg_fallback_reason"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                            fc_mat = None
+
+            if fc_mat is None:
+                def _run_chunk_tfm(chunk_arrs: Sequence[np.ndarray], _bs: int) -> np.ndarray:
+                    raw_res = model.forecast(
+                        horizon=max_h, inputs=[np.asarray(a, dtype=np.float32) for a in chunk_arrs]
+                    )
+                    return _extract_timesfm_point(raw_res, len(chunk_arrs), max_h)
+
+                safe_bs, max_diff = _enforce_cross_batch_independence(items_arr, _run_chunk_tfm, batch_size)
+                _update_guard_info(safe_bs, max_diff, first=(ti == 0))
+                fc_mat = np.vstack(_run_batched_with_oom_backoff(items_arr, _run_chunk_tfm, safe_bs))
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        _apply_tsfm_nonneg_zero_guard(out_preds, windows, spec, targets, fit_lo=fit_lo)
         return out_preds, guard_info
 
     if model_id == "tirex2":
@@ -2183,9 +2513,116 @@ def _run_tsfm_batch(
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        _apply_tsfm_nonneg_zero_guard(out_preds, windows, spec, targets, fit_lo=fit_lo)
         return out_preds, guard_info
 
     raise ValueError(f"unsupported TSFM model_id {model_id!r}")
+
+
+def _resolve_tabm_policy_spec(
+    in_features: int,
+    config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Parse optional static/per-target causal action masks & monotone signs for TabM."""
+
+    out: dict[str, Any] = {
+        "input_mask": None,
+        "target_onehot_indices": None,
+        "per_target_input_masks": None,
+        "per_target_monotone_signs": None,
+    }
+    raw_imask = config.get("input_mask")
+    if raw_imask is not None:
+        arr_im = np.asarray(raw_imask, dtype=np.float32).reshape(-1)
+        if arr_im.shape[0] == in_features:
+            arr_im = np.where(arr_im > 0.5, 1.0, 0.0).astype(np.float32)
+            if np.any(arr_im == 0.0):
+                out["input_mask"] = arr_im
+
+    raw_oh_idx = config.get("target_onehot_indices")
+    oh_indices: list[int] | None = None
+    if isinstance(raw_oh_idx, (list, tuple)) and len(raw_oh_idx) >= 2:
+        parsed_oh = [int(i) for i in raw_oh_idx if 0 <= int(i) < in_features]
+        if len(parsed_oh) == len(raw_oh_idx):
+            oh_indices = parsed_oh
+
+    raw_pt_masks = config.get("per_target_input_masks")
+    raw_pt_signs = config.get("per_target_monotone_signs")
+    raw_pt_masked_idx = config.get("per_target_masked_indices")
+    raw_oh_names = config.get("target_onehot_names") or config.get("shared_targets")
+    oh_names = [str(t) for t in raw_oh_names] if isinstance(raw_oh_names, (list, tuple)) else []
+
+    if oh_indices is not None:
+        n_t = len(oh_indices)
+        pt_masks: np.ndarray | None = None
+        pt_signs: np.ndarray | None = None
+        if raw_pt_masks is not None:
+            cand_pm = np.asarray(raw_pt_masks, dtype=np.float32)
+            if cand_pm.ndim == 2 and cand_pm.shape == (n_t, in_features):
+                pt_masks = np.where(cand_pm > 0.5, 1.0, 0.0).astype(np.float32)
+        elif isinstance(raw_pt_masked_idx, Mapping) and len(oh_names) == n_t:
+            pm = np.ones((n_t, in_features), dtype=np.float32)
+            any_zero = False
+            for ti, t_name in enumerate(oh_names):
+                for col_j in raw_pt_masked_idx.get(t_name) or ():
+                    cj = int(col_j)
+                    if 0 <= cj < in_features:
+                        pm[ti, cj] = 0.0
+                        any_zero = True
+            if any_zero:
+                pt_masks = pm
+
+        if isinstance(raw_pt_signs, Mapping) and len(oh_names) == n_t:
+            ps = np.zeros((n_t, in_features), dtype=np.float32)
+            any_s = False
+            for ti, t_name in enumerate(oh_names):
+                s_map = raw_pt_signs.get(t_name)
+                if isinstance(s_map, Mapping):
+                    for k_col, v_sgn in s_map.items():
+                        cj = int(k_col)
+                        sv = float(v_sgn)
+                        if 0 <= cj < in_features and sv != 0.0:
+                            ps[ti, cj] = 1.0 if sv > 0.0 else -1.0
+                            any_s = True
+            if any_s:
+                pt_signs = ps
+        elif raw_pt_signs is not None and not isinstance(raw_pt_signs, Mapping):
+            cand_ps = np.asarray(raw_pt_signs, dtype=np.float32)
+            if cand_ps.ndim == 2 and cand_ps.shape == (n_t, in_features) and np.any(cand_ps != 0.0):
+                pt_signs = np.sign(cand_ps).astype(np.float32)
+
+        if pt_masks is not None or pt_signs is not None:
+            out["target_onehot_indices"] = oh_indices
+            out["per_target_input_masks"] = (
+                pt_masks if pt_masks is not None else np.ones((n_t, in_features), dtype=np.float32)
+            )
+            out["per_target_monotone_signs"] = pt_signs
+    else:
+        # Single-target fallback: fold single target's masked indices / monotone signs into static masks.
+        if out["input_mask"] is None and isinstance(raw_pt_masked_idx, Mapping) and len(raw_pt_masked_idx) == 1:
+            only_cols = next(iter(raw_pt_masked_idx.values())) or ()
+            im = np.ones(in_features, dtype=np.float32)
+            any_z = False
+            for col_j in only_cols:
+                cj = int(col_j)
+                if 0 <= cj < in_features:
+                    im[cj] = 0.0
+                    any_z = True
+            if any_z:
+                out["input_mask"] = im
+        if isinstance(raw_pt_signs, Mapping) and len(raw_pt_signs) == 1:
+            only_s = next(iter(raw_pt_signs.values()))
+            if isinstance(only_s, Mapping):
+                sv_arr = np.zeros(in_features, dtype=np.int64)
+                any_s = False
+                for k_col, v_sgn in only_s.items():
+                    cj = int(k_col)
+                    if 0 <= cj < in_features and float(v_sgn) != 0.0:
+                        sv_arr[cj] = 1 if float(v_sgn) > 0.0 else -1
+                        any_s = True
+                if any_s:
+                    out["single_monotone_signs"] = sv_arr
+    return out
 
 
 def _build_pytorch_tabm_net(
@@ -2195,6 +2632,13 @@ def _build_pytorch_tabm_net(
     hidden_dim: int = 96,
     n_blocks: int = 2,
     monotone_signs: Sequence[Any] | np.ndarray | None = None,
+    *,
+    input_mask: Sequence[Any] | np.ndarray | None = None,
+    target_onehot_indices: Sequence[int] | None = None,
+    per_target_input_masks: Sequence[Sequence[float]] | np.ndarray | None = None,
+    per_target_monotone_signs: Sequence[Sequence[float]] | np.ndarray | None = None,
+    oh_mean: Sequence[float] | np.ndarray | None = None,
+    oh_std: Sequence[float] | np.ndarray | None = None,
 ) -> Any:
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
@@ -2210,6 +2654,59 @@ def _build_pytorch_tabm_net(
             mono_mat = raw_m.copy()
         if mono_mat is not None and not np.any(mono_mat != 0.0):
             mono_mat = None
+
+    static_mask: np.ndarray | None = None
+    if input_mask is not None:
+        raw_sm = np.asarray(input_mask, dtype=np.float32).reshape(-1)
+        if raw_sm.shape[0] == in_features:
+            raw_sm = np.where(raw_sm > 0.5, 1.0, 0.0).astype(np.float32)
+            if np.any(raw_sm == 0.0):
+                static_mask = raw_sm
+
+    pt_oh_idx: list[int] | None = None
+    pt_mlp_mask: np.ndarray | None = None
+    pt_mono_sign: np.ndarray | None = None
+    pt_oh_mean_arr: np.ndarray | None = None
+    pt_oh_std_arr: np.ndarray | None = None
+    if target_onehot_indices is not None and len(target_onehot_indices) >= 2:
+        parsed_idx = [int(i) for i in target_onehot_indices if 0 <= int(i) < in_features]
+        if len(parsed_idx) == len(target_onehot_indices):
+            n_t = len(parsed_idx)
+            cand_pm = (
+                np.where(np.asarray(per_target_input_masks, dtype=np.float32) > 0.5, 1.0, 0.0).astype(np.float32)
+                if per_target_input_masks is not None
+                else np.ones((n_t, in_features), dtype=np.float32)
+            )
+            cand_ps = (
+                np.sign(np.asarray(per_target_monotone_signs, dtype=np.float32)).astype(np.float32)
+                if per_target_monotone_signs is not None
+                else np.zeros((n_t, in_features), dtype=np.float32)
+            )
+            if cand_pm.shape == (n_t, in_features) and cand_ps.shape == (n_t, in_features):
+                if static_mask is not None:
+                    cand_pm = cand_pm * static_mask[None, :]
+                    cand_ps = np.where(static_mask[None, :] > 0.5, cand_ps, 0.0).astype(np.float32)
+                has_pt_mask = bool(np.any(cand_pm == 0.0))
+                has_pt_mono = bool(np.any(cand_ps != 0.0))
+                if has_pt_mask or has_pt_mono:
+                    pt_oh_idx = parsed_idx
+                    # Block BOTH masked AND monotone-constrained features from the unconstrained MLP embedding!
+                    pt_mlp_mask = np.where(cand_ps != 0.0, 0.0, cand_pm).astype(np.float32)
+                    pt_mono_sign = cand_ps if has_pt_mono else None
+                    pt_oh_mean_arr = (
+                        np.asarray(oh_mean, dtype=np.float32).reshape(-1)
+                        if oh_mean is not None
+                        else np.zeros(n_t, dtype=np.float32)
+                    )
+                    pt_oh_std_arr = (
+                        np.asarray(oh_std, dtype=np.float32).reshape(-1)
+                        if oh_std is not None
+                        else np.ones(n_t, dtype=np.float32)
+                    )
+                    if pt_oh_mean_arr.shape[0] != n_t:
+                        pt_oh_mean_arr = np.zeros(n_t, dtype=np.float32)
+                    if pt_oh_std_arr.shape[0] != n_t:
+                        pt_oh_std_arr = np.ones(n_t, dtype=np.float32)
 
     class PeriodicEmbedding(nn.Module):
         def __init__(self, d_in: int, n_freq: int = 6) -> None:
@@ -2250,20 +2747,73 @@ def _build_pytorch_tabm_net(
                 ]
             )
             self.head = nn.Linear(hidden_dim, out_dim)
+            self._has_static_mask = static_mask is not None
+            if static_mask is not None:
+                self.register_buffer(
+                    "_static_input_mask",
+                    torch.tensor(static_mask.reshape(1, in_features), dtype=torch.float32),
+                    persistent=False,
+                )
+            self._has_pt_policy = pt_oh_idx is not None and pt_mlp_mask is not None
+            self._has_pt_monotone = self._has_pt_policy and pt_mono_sign is not None
+            if self._has_pt_policy:
+                assert pt_oh_idx is not None and pt_mlp_mask is not None
+                assert pt_oh_mean_arr is not None and pt_oh_std_arr is not None
+                self.register_buffer("_oh_indices", torch.tensor(pt_oh_idx, dtype=torch.long), persistent=False)
+                self.register_buffer("_oh_mean", torch.tensor(pt_oh_mean_arr, dtype=torch.float32), persistent=False)
+                self.register_buffer("_oh_std", torch.tensor(pt_oh_std_arr, dtype=torch.float32), persistent=False)
+                self.register_buffer("_pt_mlp_mask", torch.tensor(pt_mlp_mask, dtype=torch.float32), persistent=False)
+                fallback_mask = np.prod(pt_mlp_mask, axis=0, keepdims=True).astype(np.float32)
+                self.register_buffer(
+                    "_pt_fallback_mask", torch.tensor(fallback_mask, dtype=torch.float32), persistent=False
+                )
+                if pt_mono_sign is not None:
+                    self.register_buffer(
+                        "_pt_mono_sign", torch.tensor(pt_mono_sign, dtype=torch.float32), persistent=False
+                    )
+                    self.register_buffer(
+                        "_pt_mono_mask", torch.tensor(pt_mono_sign != 0.0, dtype=torch.bool), persistent=False
+                    )
+                    init_pt_w = np.where(pt_mono_sign != 0.0, -2.0, 0.0).astype(np.float32)
+                    self.pt_mono_weight = nn.Parameter(torch.tensor(init_pt_w, dtype=torch.float32))
             self._has_monotone = mono_mat is not None
             if mono_mat is not None:
-                cons_col = np.any(mono_mat != 0.0, axis=0)
+                eff_mono = mono_mat
+                if static_mask is not None:
+                    eff_mono = np.where(static_mask[None, :] > 0.5, eff_mono, 0.0).astype(np.float32)
+                cons_col = np.any(eff_mono != 0.0, axis=0)
                 mlp_mask = np.where(cons_col, 0.0, 1.0).astype(np.float32).reshape(1, in_features)
-                self.register_buffer("_mono_sign", torch.tensor(mono_mat, dtype=torch.float32), persistent=False)
-                self.register_buffer("_mono_mask", torch.tensor(mono_mat != 0.0, dtype=torch.bool), persistent=False)
+                self.register_buffer("_mono_sign", torch.tensor(eff_mono, dtype=torch.float32), persistent=False)
+                self.register_buffer("_mono_mask", torch.tensor(eff_mono != 0.0, dtype=torch.bool), persistent=False)
                 self.register_buffer("_mlp_col_mask", torch.tensor(mlp_mask, dtype=torch.float32), persistent=False)
                 self.mono_linear = nn.Linear(in_features, out_dim, bias=False)
                 with torch.no_grad():
-                    init_w = np.where(mono_mat != 0.0, -2.0, 0.0).astype(np.float32)
+                    init_w = np.where(eff_mono != 0.0, -2.0, 0.0).astype(np.float32)
                     self.mono_linear.weight.copy_(torch.tensor(init_w, dtype=torch.float32))
 
+        def _resolve_target_selector(self, x: Any) -> tuple[Any, Any]:
+            idx_t = self._oh_indices.to(device=x.device)
+            oh_vals = x.index_select(1, idx_t)
+            oh_raw = oh_vals * self._oh_std.to(device=x.device, dtype=x.dtype) + self._oh_mean.to(
+                device=x.device, dtype=x.dtype
+            )
+            oh_bin = (oh_raw > 0.5).to(dtype=x.dtype)
+            has_known = oh_bin.sum(dim=1, keepdim=True) > 0.5
+            return oh_bin, has_known
+
         def forward(self, x: Any) -> Any:
-            x_mlp = x * self._mlp_col_mask.to(device=x.device, dtype=x.dtype) if self._has_monotone else x
+            x_eff = x * self._static_input_mask.to(device=x.device, dtype=x.dtype) if self._has_static_mask else x
+            x_mlp = x_eff
+            oh_bin = None
+            has_known = None
+            if self._has_pt_policy:
+                oh_bin, has_known = self._resolve_target_selector(x_eff)
+                pt_mask = torch.matmul(oh_bin, self._pt_mlp_mask.to(device=x.device, dtype=x.dtype))
+                fb_mask = self._pt_fallback_mask.to(device=x.device, dtype=x.dtype).expand_as(pt_mask)
+                row_mask = torch.where(has_known, pt_mask, fb_mask)
+                x_mlp = x_mlp * row_mask
+            if self._has_monotone:
+                x_mlp = x_mlp * self._mlp_col_mask.to(device=x.device, dtype=x.dtype)
             h = self.in_embed(x_mlp).unsqueeze(1).expand(-1, self.k, -1)
             for blk in self.blocks:
                 res = h
@@ -2276,8 +2826,19 @@ def _build_pytorch_tabm_net(
                     * torch.nn.functional.softplus(self.mono_linear.weight),
                     torch.zeros_like(self.mono_linear.weight),
                 )
-                mono_out = torch.nn.functional.linear(x, eff_w).unsqueeze(1)
+                mono_out = torch.nn.functional.linear(x_eff, eff_w).unsqueeze(1)
                 out = out + mono_out
+            if self._has_pt_monotone and oh_bin is not None and has_known is not None:
+                eff_pt_w = torch.where(
+                    self._pt_mono_mask.to(device=x.device),
+                    self._pt_mono_sign.to(device=x.device, dtype=x.dtype)
+                    * torch.nn.functional.softplus(self.pt_mono_weight),
+                    torch.zeros_like(self.pt_mono_weight),
+                )
+                row_w = torch.matmul(oh_bin, eff_pt_w)
+                row_w = torch.where(has_known, row_w, torch.zeros_like(row_w))
+                pt_mono_out = (x_eff * row_w).sum(dim=1, keepdim=True).unsqueeze(1)
+                out = out + pt_mono_out
             return out
 
     return TabMNet()
@@ -2567,6 +3128,17 @@ _PYTABKIT_STRIP_KEYS = frozenset({
     "use_cosine_lr",
     "k_ensemble",
     "hidden_dim",
+    "action_policy",
+    "control_mask",
+    "input_mask",
+    "target_onehot_names",
+    "target_onehot_indices",
+    "shared_targets",
+    "per_target_masked_indices",
+    "per_target_input_masks",
+    "per_target_monotone_signs",
+    "oh_mean",
+    "oh_std",
 })
 
 
@@ -2735,6 +3307,7 @@ def _fit_pytorch_tabm(
         z_va = None
         yn_va = None
 
+    policy_spec = _resolve_tabm_policy_spec(x.shape[1], config)
     mono_signs_cfg = config.get("monotone_signs")
     mono_signs_arr: np.ndarray | None = None
     if mono_signs_cfg is not None:
@@ -2753,6 +3326,24 @@ def _fit_pytorch_tabm(
             cand_m = np.where(_cm, np.sign(_sm), 0).astype(np.int64)
             if np.any(cand_m != 0):
                 mono_signs_arr = cand_m
+    elif policy_spec.get("single_monotone_signs") is not None:
+        mono_signs_arr = policy_spec["single_monotone_signs"]
+
+    def _tabm_net_kwargs(scaler_mean: np.ndarray, scaler_std: np.ndarray) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
+        if mono_signs_arr is not None:
+            kw["monotone_signs"] = mono_signs_arr
+        if policy_spec["input_mask"] is not None:
+            kw["input_mask"] = policy_spec["input_mask"]
+        if policy_spec["target_onehot_indices"] is not None:
+            oh_idx = policy_spec["target_onehot_indices"]
+            kw["target_onehot_indices"] = oh_idx
+            kw["per_target_input_masks"] = policy_spec["per_target_input_masks"]
+            if policy_spec["per_target_monotone_signs"] is not None:
+                kw["per_target_monotone_signs"] = policy_spec["per_target_monotone_signs"]
+            kw["oh_mean"] = scaler_mean[oh_idx].astype(np.float32)
+            kw["oh_std"] = scaler_std[oh_idx].astype(np.float32)
+        return kw
 
     def _run_tabm_on_device(eff_device: str, initial_bs: int | None = None) -> dict[str, Any]:
         dev = torch.device(eff_device)
@@ -2762,7 +3353,7 @@ def _fit_pytorch_tabm(
             k_ens,
             hidden_dim,
             n_blocks,
-            **({"monotone_signs": mono_signs_arr} if mono_signs_arr is not None else {}),
+            **_tabm_net_kwargs(mean, std),
         ).to(dev)
         opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
         loss_fn = nn.SmoothL1Loss(beta=0.5)
@@ -2873,7 +3464,7 @@ def _fit_pytorch_tabm(
                     k_ens,
                     hidden_dim,
                     n_blocks,
-                    **({"monotone_signs": mono_signs_arr} if mono_signs_arr is not None else {}),
+                    **_tabm_net_kwargs(mean_full, std_full),
                 ).to(dev)
                 opt_full = torch.optim.AdamW(net_full.parameters(), lr=lr, weight_decay=weight_decay)
                 xt_full = torch.tensor(z_full, dtype=torch.float32, device=dev)
@@ -2941,6 +3532,22 @@ def _fit_pytorch_tabm(
         }
         if mono_signs_arr is not None:
             arch_out["monotone_signs"] = mono_signs_arr.tolist()
+        if policy_spec["input_mask"] is not None:
+            arch_out["input_mask"] = policy_spec["input_mask"].tolist()
+        if policy_spec["target_onehot_indices"] is not None:
+            oh_idx_final = policy_spec["target_onehot_indices"]
+            arch_out["target_onehot_indices"] = list(oh_idx_final)
+            arch_out["per_target_input_masks"] = policy_spec["per_target_input_masks"].tolist()
+            if policy_spec["per_target_monotone_signs"] is not None:
+                arch_out["per_target_monotone_signs"] = policy_spec["per_target_monotone_signs"].tolist()
+            arch_out["oh_mean"] = eff_mean[oh_idx_final].astype(np.float64).tolist()
+            arch_out["oh_std"] = eff_std[oh_idx_final].astype(np.float64).tolist()
+        has_pt_mask_applied = bool(
+            policy_spec["input_mask"] is not None or policy_spec["target_onehot_indices"] is not None
+        )
+        has_pt_mono_applied = bool(
+            mono_signs_arr is not None or policy_spec["per_target_monotone_signs"] is not None
+        )
         return {
             "kind": "pytorch_tabm", "net": net, "device": eff_device,
             "med": eff_med, "mean": eff_mean, "std": eff_std,
@@ -2957,7 +3564,8 @@ def _fit_pytorch_tabm(
                 "n_train": float(n_tr),
                 "n_train_final": float(n_rows if refit_done else n_tr),
                 "n_val": float(n_val),
-                **({"action_monotonicity_applied": 1.0} if mono_signs_arr is not None else {}),
+                **({"action_monotonicity_applied": 1.0} if has_pt_mono_applied else {}),
+                **({"per_target_action_mask_applied": 1.0} if has_pt_mask_applied else {}),
             },
         }
 
@@ -3412,8 +4020,16 @@ def _fit_tabular_estimator(
     if model_id in ("tabm", "realmlp"):
         pytabkit_err: str | None = None
         try:
-            if has_signed_mono:
-                raise RuntimeError("signed action_monotonicity requires native monotone PyTorch backend")
+            policy_chk = _resolve_tabm_policy_spec(x.shape[1], clean_cfg)
+            has_structural_policy = bool(
+                policy_chk["input_mask"] is not None
+                or policy_chk["target_onehot_indices"] is not None
+                or policy_chk.get("single_monotone_signs") is not None
+            )
+            if has_signed_mono or has_structural_policy:
+                raise RuntimeError(
+                    "signed action_monotonicity or per-target action policy requires native PyTorch backend"
+                )
             import pytabkit  # type: ignore[import-not-found]
 
             cls_name = "TabM_D_Regressor" if model_id == "tabm" else "RealMLP_TD_Regressor"
@@ -6559,6 +7175,12 @@ def _load_artifact_model_cached(
                     int(acfg["in_features"]), int(acfg["out_dim"]),
                     int(acfg["k_ensemble"]), int(acfg["hidden_dim"]), int(acfg["n_blocks"]),
                     monotone_signs=acfg.get("monotone_signs"),
+                    input_mask=acfg.get("input_mask"),
+                    target_onehot_indices=acfg.get("target_onehot_indices"),
+                    per_target_input_masks=acfg.get("per_target_input_masks"),
+                    per_target_monotone_signs=acfg.get("per_target_monotone_signs"),
+                    oh_mean=acfg.get("oh_mean"),
+                    oh_std=acfg.get("oh_std"),
                 ).to(dev),
                 tensors,
             )
@@ -6593,6 +7215,12 @@ def _load_artifact_model_cached(
                             int(acfg_i["in_features"]), int(acfg_i["out_dim"]),
                             int(acfg_i["k_ensemble"]), int(acfg_i["hidden_dim"]), int(acfg_i["n_blocks"]),
                             monotone_signs=acfg_i.get("monotone_signs"),
+                            input_mask=acfg_i.get("input_mask"),
+                            target_onehot_indices=acfg_i.get("target_onehot_indices"),
+                            per_target_input_masks=acfg_i.get("per_target_input_masks"),
+                            per_target_monotone_signs=acfg_i.get("per_target_monotone_signs"),
+                            oh_mean=acfg_i.get("oh_mean"),
+                            oh_std=acfg_i.get("oh_std"),
                         ).to(dev),
                         ctensors,
                     )
@@ -7301,6 +7929,29 @@ def _run_builtin_sequence_artifact(
     }
 
 
+def _mask_future_array_columns(
+    fut_arr: np.ndarray | None,
+    future_columns: Sequence[str] | None,
+    mask_future_columns: Sequence[str] | None,
+) -> np.ndarray | None:
+    if fut_arr is None or not mask_future_columns:
+        return fut_arr
+    mask_set = {str(c).strip() for c in mask_future_columns if str(c).strip()}
+    if not mask_set or not future_columns:
+        return fut_arr
+    col_list = [str(c) for c in future_columns]
+    arr = np.asarray(fut_arr)
+    if arr.ndim < 1 or arr.shape[-1] <= 0:
+        return fut_arr
+    idx_to_zero = [i for i, cname in enumerate(col_list) if cname in mask_set and i < arr.shape[-1]]
+    if not idx_to_zero:
+        return fut_arr
+    masked = np.array(arr, dtype=np.float64, copy=True)
+    for ci in idx_to_zero:
+        masked[..., ci] = np.where(np.isfinite(masked[..., ci]), 0.0, masked[..., ci])
+    return masked
+
+
 def _predict_from_artifact(
     weights_path: Path,
     manifest: Mapping[str, Any],
@@ -7312,6 +7963,8 @@ def _predict_from_artifact(
     future_columns: Sequence[str] | None = None,
     has_segments_override: bool | None = None,
     origin_valid_lengths: Sequence[int] | np.ndarray | None = None,
+    mask_future_columns: Sequence[str] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     loaded = _load_artifact_model_cached(weights_path, manifest, device)
     kind = loaded["kind"]
@@ -7344,6 +7997,8 @@ def _predict_from_artifact(
                 future_columns=eff_fut_cols,
                 segment_id=arrays.get("segment_id"),
                 origin_valid_lengths=origin_valid_lengths,
+                control_mask=control_mask,
+                mask_future_columns=mask_future_columns,
             )
             raw_pred = (
                 _run_builtin_tabular_prediction(loaded, x_feat)
@@ -7397,11 +8052,12 @@ def _predict_from_artifact(
         }
 
     if kind in _BUILTIN_SEQUENCE_ARTIFACT_KINDS:
+        masked_seq_fut = _mask_future_array_columns(fut_arr, eff_fut_cols, mask_future_columns)
         return _run_builtin_sequence_artifact(
             loaded,
             manifest,
             _pick_seq_history(),
-            fut_arr=fut_arr,
+            fut_arr=masked_seq_fut,
             seg_arr=arrays.get("segment_id"),
             spec=spec,
             history_columns=history_columns,
@@ -7418,7 +8074,7 @@ def _predict_from_artifact(
             onnx_fschema.get("control_blind", False)
         )
         onnx_arrays: Mapping[str, np.ndarray] = arrays
-        if onnx_control_blind:
+        if onnx_control_blind or mask_future_columns:
             masked_arrs = dict(arrays)
             raw_fspecs = (spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None
             fspecs_seq = raw_fspecs if isinstance(raw_fspecs, Sequence) else None
@@ -7427,7 +8083,7 @@ def _predict_from_artifact(
                 if fkey not in masked_arrs:
                     continue
                 farr = np.asarray(masked_arrs[fkey]).copy()
-                if farr.ndim >= 1 and farr.shape[-1] > 0:
+                if onnx_control_blind and farr.ndim >= 1 and farr.shape[-1] > 0:
                     nf = int(farr.shape[-1])
                     act_idx = _action_future_col_indices(eff_fut_cols, nf, future_specs=fspecs_seq)
                     blind_idx = _resolve_control_blind_indices(
@@ -7435,6 +8091,10 @@ def _predict_from_artifact(
                     )
                     if blind_idx:
                         farr[..., blind_idx] = 0
+                if mask_future_columns:
+                    masked_f = _mask_future_array_columns(farr, eff_fut_cols, mask_future_columns)
+                    if masked_f is not None:
+                        farr = masked_f
                 masked_arrs[fkey] = farr
             onnx_arrays = masked_arrs
         feed, added_batch = _resolve_onnx_feed(loaded["inputs"], onnx_arrays)
@@ -7562,7 +8222,7 @@ def _run_smoke_probe(model_id: str, requested_device: str) -> dict[str, Any]:
                             "error": f"requires CUDA sm>=8.0, got sm_{int(sm_maj)}{int(sm_min)}",
                         }
 
-        if model_id in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov", "timesfm25", "tirex2"):
+        if model_id in _SUPPORTED_TSFM_MODELS:
             win = rng.normal(size=(2, 32, 2)).astype(np.float64)
             spec = {"targets": ["t0"], "horizons": [1, 2], "season_steps": 24}
             fc, ginfo = _run_tsfm_batch(model_id, win, spec, device=dev, params={"batch_size": 2})
@@ -7811,6 +8471,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             device=req_dev, spec=msg.get("spec"),
             history_columns=msg.get("history_columns"),
             future_columns=msg.get("future_columns"),
+            mask_future_columns=msg.get("mask_future_columns"),
+            control_mask=msg.get("control_mask"),
         )
         _save_npz(msg["resp_ipc"], out_arrays)
         return meta
@@ -7820,6 +8482,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         wpath = Path(msg["weights_path"])
         manifest = msg.get("manifest") or {}
         mode = str(msg.get("mode") or "items")
+        top_mask_fcols = msg.get("mask_future_columns")
+        top_ctrl_mask = msg.get("control_mask")
         if mode == "stage_dense":
             full_hist = np.asarray(arrays["history"], dtype=np.float64)
             origin_idx = np.asarray(arrays["origin_indices"], dtype=np.int64).reshape(-1)
@@ -7887,6 +8551,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                     future_columns=f_cols,
                     has_segments_override=unpadded_has_seg,
                     origin_valid_lengths=valid_lens,
+                    mask_future_columns=top_mask_fcols,
+                    control_mask=top_ctrl_mask,
                 )
                 if "predictions" in out_a:
                     # (N, H, T) -> (N, T, H)
@@ -7919,6 +8585,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                     future_columns=f_cols,
                     has_segments_override=unpadded_has_seg,
                     origin_valid_lengths=valid_lens,
+                    mask_future_columns=top_mask_fcols,
+                    control_mask=top_ctrl_mask,
                 )
                 if "predictions" in out_a:
                     fc_batch = np.transpose(np.asarray(out_a["predictions"], dtype=np.float64), (0, 2, 1)).copy()
@@ -7960,6 +8628,8 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                 spec=imeta.get("spec") if imeta.get("spec") is not None else top_spec,
                 history_columns=imeta.get("history_columns"),
                 future_columns=imeta.get("future_columns"),
+                mask_future_columns=imeta.get("mask_future_columns", top_mask_fcols),
+                control_mask=imeta.get("control_mask", top_ctrl_mask),
             )
             okind = str(om.get("output_kind") or "array")
             out_kinds.append(okind)
