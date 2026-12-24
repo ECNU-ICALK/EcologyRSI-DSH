@@ -51,7 +51,7 @@ import ssl
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -86,9 +86,14 @@ MIN_STREAM_BYTES_PER_SEC = 16.0
 SLOW_CALL_THRESHOLD_SECONDS = 90.0  # answered non-search LLM HTTP call wait classified as slow
 SLOW_TTFB_THRESHOLD_SECONDS = 60.0  # first-byte wait classified as slow even if body finishes quickly
 SLOW_CALL_BASELINE_SECONDS = 60.0  # normal reasoning call baseline subtracted for excess slow-wait accounting
-SLOW_WAIT_COMPENSATION_WEIGHT = 0.75  # bounded share of answered excess slow-wait returned to deadline (within cap)
+STREAM_PAUSE_THRESHOLD_SECONDS = 30.0  # silent gap between consecutive SSE chunks compensated as intra-stream pause
+SLOW_WAIT_COMPENSATION_WEIGHT = 0.75  # bounded share of TTFB excess + stream pauses returned to deadline
+SLOW_WAIT_COMPENSATION_SHARE = 0.20  # tight independent cap share of base budget for non-error slow-wait compensation
+SLOW_WAIT_COMPENSATION_MAX_SECONDS = 240.0  # hard cap (4 min) on non-error slow-wait extension (TTFB + stream pauses)
 STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
+OUTAGE_TRIP_CONSECUTIVE_FAILURES = 3  # consecutive hard transport/5xx chat failures before probing attached outage gate
+OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure reports to shared ModelHealth/ServiceGate
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
 LOCAL_QUEUE_MAX_WAIT = 120.0  # bound local limiter wait so calls return retryable 429 before client 300s disconnects
@@ -144,13 +149,150 @@ class GatewayTimeouts:
                 float(self.stall_compensation_seconds),
                 max(0.0, float(share) * float(base_budget)),
             )
+            gateway.slow_wait_compensation_cap = min(
+                SLOW_WAIT_COMPENSATION_MAX_SECONDS,
+                max(0.0, SLOW_WAIT_COMPENSATION_SHARE * float(base_budget)),
+                gateway.stall_compensation_cap,
+            )
         else:
             gateway.stall_compensation_cap = float(self.stall_compensation_seconds)
+            gateway.slow_wait_compensation_cap = min(
+                SLOW_WAIT_COMPENSATION_MAX_SECONDS,
+                gateway.stall_compensation_cap,
+            )
 OVERLOAD_STATUSES = (429, 500, 502, 503, 504)  # replies that lower the upstream limit (``_UpstreamLimiter``)
 _STALE_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError,
                       ConnectionResetError, ConnectionAbortedError, ssl.SSLEOFError)
 _SSL_LOCK = threading.Lock()
 _SSL_CONTEXT: ssl.SSLContext | None = None
+_HEALTH_REGISTRY_LOCK = threading.Lock()
+_HEALTH_REGISTRY: dict[str, Any] = {}
+
+
+def register_model_health(key: str, health: Any) -> None:
+    """Register a process-wide shared outage health hook (e.g. ``ModelHealth``) for canonical model ``key``."""
+
+    clean = str(key or "").strip()
+    if not clean or health is None:
+        return
+    with _HEALTH_REGISTRY_LOCK:
+        _HEALTH_REGISTRY[clean] = health
+
+
+def unregister_model_health(key: str, health: Any | None = None) -> None:
+    """Remove a registered outage health hook for ``key`` (optionally only if it matches ``health``)."""
+
+    clean = str(key or "").strip()
+    if not clean:
+        return
+    with _HEALTH_REGISTRY_LOCK:
+        if health is None or _HEALTH_REGISTRY.get(clean) is health:
+            _HEALTH_REGISTRY.pop(clean, None)
+
+
+def get_model_health(ref: str | None) -> Any | None:
+    """Look up a registered shared outage health hook by exact or canonical model key."""
+
+    raw = str(ref or "").strip()
+    if not raw:
+        return None
+    with _HEALTH_REGISTRY_LOCK:
+        direct = _HEALTH_REGISTRY.get(raw)
+        if direct is not None:
+            return direct
+    try:
+        from . import providers
+
+        canon = providers.canonical(raw)
+    except Exception:
+        return None
+    with _HEALTH_REGISTRY_LOCK:
+        return _HEALTH_REGISTRY.get(canon)
+
+
+def _health_is_down(hook: Any) -> bool:
+    """Non-blocking check whether a ``ServiceGate`` or ``ModelHealth`` hook is currently open (outage)."""
+
+    if hook is None:
+        return False
+    if hasattr(hook, "is_down"):
+        with contextlib.suppress(Exception):
+            return bool(hook.is_down)
+    if hasattr(hook, "is_up"):
+        with contextlib.suppress(Exception):
+            return not bool(hook.is_up)
+    return False
+
+
+def _is_hard_outage_entry(entry: Mapping[str, Any]) -> bool:
+    """True when a failed chat call reflects a hard upstream/transport/5xx failure rather than client/429 errors."""
+
+    if (
+        entry.get("aborted_by_close")
+        or entry.get("aborted_in_queue")
+        or entry.get("queue_timeout")
+        or entry.get("mcp_tools_missing")
+        or entry.get("degenerate_loop")
+    ):
+        return False
+    status = entry.get("status")
+    if isinstance(status, int) and status in (500, 502, 503, 504, 520, 522, 524):
+        return True
+    if status is None and entry.get("error"):
+        return True
+    err = str(entry.get("error") or "").lower()
+    return bool(
+        err
+        and any(
+            tok in err
+            for tok in (
+                "ssl",
+                "timeout",
+                "timed out",
+                "connectionreset",
+                "connectionaborted",
+                "connectionrefused",
+                "remotedisconnected",
+                "badstatusline",
+                "incompleteread",
+                "brokenpipe",
+                "gaierror",
+                "eof occurred",
+                "upstream stream idle timeout",
+            )
+        )
+    )
+
+
+class _GatewayWaitCancel:
+    """Cancel adapter waking immediately on gateway close or client disconnect during an outage pause."""
+
+    __slots__ = ("_close_event", "_sock")
+
+    def __init__(self, close_event: threading.Event, sock: Any) -> None:
+        self._close_event = close_event
+        self._sock = sock
+
+    def is_set(self) -> bool:
+        return self._close_event.is_set() or _client_disconnected(self._sock)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                if self._close_event.wait(0.2):
+                    return True
+            return True
+        end = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self.is_set():
+                return True
+            left = end - time.monotonic()
+            if left <= 0.0:
+                return False
+            if self._close_event.wait(min(0.2, left)):
+                return True
 
 
 def _parse_retry_after(value: str | None, *, now_unix: float | None = None) -> float | None:
@@ -1914,6 +2056,9 @@ class Gateway:
                  connect_timeout: float = CONNECT_TIMEOUT, call_timeout: float = CALL_TIMEOUT,
                  stream_call_timeout: float = STREAM_CALL_TIMEOUT,
                  stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
+                 slow_wait_compensation_cap: float | None = None,
+                 service_gate: Any | None = None,
+                 model_ref: str | None = None,
                  tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
                  poll_loop_wall_seconds: float = 180.0, poll_loop_turn_threshold: int = 8,
                  error_loop_threshold: int = 3,
@@ -1942,6 +2087,11 @@ class Gateway:
         self.call_timeout = float(call_timeout)
         self.stream_call_timeout = float(stream_call_timeout)
         self.stall_compensation_cap = max(0.0, float(stall_compensation_cap))
+        self._slow_wait_compensation_cap: float | None = (
+            None if slow_wait_compensation_cap is None else max(0.0, float(slow_wait_compensation_cap))
+        )
+        self.service_gate: Any | None = service_gate
+        self.model_ref: str | None = str(model_ref).strip() if model_ref else None
         self.grace_seconds = max(0.0, float(grace_seconds))
         self.sse_keepalive_interval = SSE_KEEPALIVE_INTERVAL
         self.queue_wait_timeout: float | None = None
@@ -1966,11 +2116,18 @@ class Gateway:
         self.budget_hints_emitted = 0
         self.slow_call_count = 0
         self.excess_slow_wait_seconds = 0.0
-        # Excess slow-stream wait accumulated ONLY on completed valid_reply calls AFTER subtracting
-        # queued_seconds — strictly isolated from aborted_by_close teardown waits and _queued_spans.
+        self.ttfb_excess_seconds = 0.0
+        self.stream_pause_seconds = 0.0
+        # Compensable slow-wait accumulated ONLY from pre-first-byte TTFB excess (> SLOW_TTFB_THRESHOLD_SECONDS)
+        # and intra-stream silent pauses (> STREAM_PAUSE_THRESHOLD_SECONDS) on completed valid_reply calls —
+        # NEVER active SSE token generation time, and strictly isolated from aborted_by_close / _queued_spans.
         self._compensated_slow_wait_seconds = 0.0
         self._compensated_slow_wait_events: list[tuple[float, float]] = []  # (completed_at, net_excess_seconds)
         self.llm_wait_seconds = 0.0
+        self._outage_pause_spans: list[tuple[float, float]] = []
+        self._active_outage_pauses: dict[int, float] = {}
+        self._consecutive_hard_failures = 0
+        self._last_outage_report_at = 0.0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
             noop_threshold=noop_loop_threshold,
@@ -2133,9 +2290,69 @@ class Gateway:
         return {"tokens_used": self.metered, "tokens_left": max(0, self.token_budget - self.metered),
                 "tokens_total": self.tokens, "llm_calls": self.calls}
 
-    def to_dict(self) -> dict[str, Any]:
-        """Export gateway call, hint, and LLM HTTP slow-wait telemetry for session/episode records."""
+    @property
+    def slow_wait_compensation_cap(self) -> float:
+        if self._slow_wait_compensation_cap is not None:
+            return max(0.0, self._slow_wait_compensation_cap)
+        return min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, self.stall_compensation_cap)
 
+    @slow_wait_compensation_cap.setter
+    def slow_wait_compensation_cap(self, value: float | None) -> None:
+        self._slow_wait_compensation_cap = None if value is None else max(0.0, float(value))
+
+    def _resolve_health_hook(self) -> Any | None:
+        if self.service_gate is not None:
+            return self.service_gate
+        return get_model_health(self.model_ref) if self.model_ref else None
+
+    def _should_report_outage_failure(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._consecutive_hard_failures < OUTAGE_TRIP_CONSECUTIVE_FAILURES:
+                return False
+            if (now - self._last_outage_report_at) < OUTAGE_REPORT_COOLDOWN_SECONDS:
+                return False
+            self._last_outage_report_at = now
+            return True
+
+    def _report_outage_failure(self, error: str) -> None:
+        hook = self._resolve_health_hook()
+        if hook is None or _health_is_down(hook):
+            return
+        report_fn = getattr(hook, "report_failure", None)
+        if callable(report_fn):
+            with contextlib.suppress(Exception):
+                report_fn(error)
+            return
+        confirm_fn = getattr(hook, "confirm", None)
+        if callable(confirm_fn):
+            with contextlib.suppress(Exception):
+                confirm_fn(error)
+
+    def outage_pause_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Merged awake seconds this gateway spent cleanly paused while an outage gate was open."""
+
+        with self._lock:
+            spans = list(self._outage_pause_spans)
+            active = list(self._active_outage_pauses.values()) if include_ongoing else []
+        end = clock.now() if until is None else until
+        intervals: list[tuple[float, float]] = []
+        for start, stop in spans:
+            clamped = min(stop, end) if until is not None else stop
+            if clamped > start:
+                intervals.append((start, clamped))
+        for start in active:
+            if end > start:
+                intervals.append((start, end))
+        return _merge_interval_seconds(intervals) if intervals else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Export gateway call, hint, compensation split, and LLM HTTP latency telemetry."""
+
+        now = clock.now()
+        hard_comp = self.hard_stall_compensated_seconds(now, include_ongoing=False)
+        slow_comp = self.slow_wait_compensated_seconds(now, include_ongoing=False)
+        outage_paused = self.outage_pause_seconds(now, include_ongoing=False)
         with self._lock:
             return {
                 "tokens": int(self.tokens),
@@ -2152,6 +2369,11 @@ class Gateway:
                 "slow_call_count": int(self.slow_call_count),
                 "excess_slow_wait_seconds": round(float(self.excess_slow_wait_seconds), 1),
                 "llm_wait_seconds": round(float(self.llm_wait_seconds), 1),
+                "hard_stall_compensated_seconds": round(float(hard_comp), 1),
+                "slow_wait_compensated_seconds": round(float(slow_comp), 1),
+                "ttfb_excess_seconds": round(float(self.ttfb_excess_seconds), 1),
+                "stream_pause_seconds": round(float(self.stream_pause_seconds), 1),
+                "outage_pause_seconds": round(float(outage_paused), 1),
             }
 
     @property
@@ -2305,22 +2527,13 @@ class Gateway:
             return max(0.0, sum(excess for completed_at, excess in events if completed_at <= until))
         return max(0.0, recorded_total)
 
-    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
-        """Bounded awake seconds returned to the session deadline for upstream stalls, limiter queueing,
-        and answered HTTP-200 excess slow-stream wait.
-
-        When ``include_ongoing`` is True (live session), an active failing streak is compensated only after the
-        session has received at least one answer (so dead providers fail fast while transient mid/late-session
-        502 bursts do not kill an otherwise healthy retry). Completed ``valid_reply`` slow-stream wait (net of
-        ``queued_seconds``, tracked separately in ``_compensated_slow_wait_seconds``) is compensated at
-        ``SLOW_WAIT_COMPENSATION_WEIGHT`` (0.75) strictly inside ``stall_compensation_cap``. Teardown-cutoff
-        waits (``_cutoff_stalled_spans`` and ``aborted_by_close`` slow waits) are excluded because the session
-        died without usable deadline extension—preventing fatal hangs cut off at close/deadline from
-        retroactively inflating ``extended_seconds`` and masking ``_provider_starved``."""
+    def hard_stall_compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Bounded awake seconds returned to the session deadline strictly for hard upstream stalls/5xx/SSL
+        failures and local limiter queueing (completely independent of non-error slow-wait compensation)."""
 
         if self.stall_compensation_cap <= 0.0:
             return 0.0
-        total = self._wait_seconds(
+        hard_total = self._wait_seconds(
             until,
             include_outcomes=True,
             include_stalled=True,
@@ -2329,17 +2542,45 @@ class Gateway:
             include_ongoing=include_ongoing,
             require_answered=True,
         )
+        return min(self.stall_compensation_cap, hard_total)
+
+    def slow_wait_compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Tightly capped awake seconds returned ONLY for pre-first-byte TTFB excess (>60s) and intra-stream
+        silent pauses (>30s) on answered HTTP-200 calls — NEVER active SSE token generation time."""
+
+        if self.stall_compensation_cap <= 0.0 or self.slow_wait_compensation_cap <= 0.0:
+            return 0.0
         answered_slow = self._compensated_slow_wait(until)
-        if answered_slow > 0.0:
-            total += SLOW_WAIT_COMPENSATION_WEIGHT * answered_slow
-        return min(self.stall_compensation_cap, total)
+        if answered_slow <= 0.0:
+            return 0.0
+        hard_comp = self.hard_stall_compensated_seconds(until, include_ongoing=include_ongoing)
+        remaining_total = max(0.0, self.stall_compensation_cap - hard_comp)
+        slow_cap = min(self.slow_wait_compensation_cap, remaining_total)
+        return min(slow_cap, SLOW_WAIT_COMPENSATION_WEIGHT * answered_slow)
+
+    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Total bounded awake seconds returned to the session deadline: hard-stall/queue compensation plus
+        tightly-capped TTFB-excess / intra-stream-pause compensation.
+
+        Active SSE token generation duration is NOT compensated, keeping wall-clock predictable while
+        preserving full protection against real provider failures (up to ``stall_compensation_cap``) and
+        bounded protection against pre-first-byte queueing / mid-stream freezes (up to
+        ``slow_wait_compensation_cap``). Teardown-cutoff waits are never compensated."""
+
+        hard_comp = self.hard_stall_compensated_seconds(until, include_ongoing=include_ongoing)
+        slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
+        return min(self.stall_compensation_cap, hard_comp + slow_comp)
 
     def effective_deadline(self, now: float | None = None) -> float | None:
-        """Awake-clock deadline including bounded compensation for provider stalls and limiter queueing."""
+        """Awake-clock deadline including bounded stall/pause compensation and clean outage sleep pauses."""
 
         if self.deadline is None:
             return None
-        return self.deadline + self.compensated_seconds(now, include_ongoing=True)
+        return (
+            self.deadline
+            + self.compensated_seconds(now, include_ongoing=True)
+            + self.outage_pause_seconds(now, include_ongoing=True)
+        )
 
     def stream_deadline(self, now: float | None = None) -> float | None:
         """Awake-clock limit for an already-streaming SSE call (``effective_deadline + grace_seconds``)."""
@@ -2462,25 +2703,55 @@ class Gateway:
                     and math.isfinite(float(raw_ttfb))
                     else None
                 )
+                raw_pause = entry.get("stream_pause_seconds")
+                stream_pause = (
+                    max(0.0, float(raw_pause))
+                    if isinstance(raw_pause, (int, float))
+                    and not isinstance(raw_pause, bool)
+                    and math.isfinite(float(raw_pause))
+                    else 0.0
+                )
                 if valid_reply:
                     self.answered += 1
+                    self._consecutive_hard_failures = 0
                     finished_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, True))
                     self._outcome_events.append((began, finished_at, True))
                     self.llm_wait_seconds += call_wait
+                    net_ttfb = (
+                        min(ttfb, call_wait)
+                        if (ttfb is not None and queued_raw > 0.0 and call_wait > 0.0)
+                        else ttfb
+                    )
+                    ttfb_excess = (
+                        max(0.0, net_ttfb - SLOW_TTFB_THRESHOLD_SECONDS)
+                        if net_ttfb is not None
+                        else 0.0
+                    )
+                    if call_wait > 0.0:
+                        max_pause = max(0.0, call_wait - (net_ttfb or 0.0))
+                        net_pause = min(stream_pause, max_pause)
+                    else:
+                        net_pause = stream_pause
+                    if ttfb_excess > 0.0:
+                        self.ttfb_excess_seconds += ttfb_excess
+                    if net_pause > 0.0:
+                        self.stream_pause_seconds += net_pause
+                    comp_slow_delta = ttfb_excess + net_pause
+                    if comp_slow_delta > 0.0:
+                        self._compensated_slow_wait_seconds += comp_slow_delta
+                        self._compensated_slow_wait_events.append((finished_at, comp_slow_delta))
                     if (
                         call_wait >= SLOW_CALL_THRESHOLD_SECONDS
-                        or (ttfb is not None and ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
+                        or (net_ttfb is not None and net_ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
+                        or net_pause > 0.0
                     ):
                         self.slow_call_count += 1
-                        net_ttfb = min(ttfb, call_wait) if (ttfb is not None and queued_raw > 0.0) else ttfb
                         excess_delta = max(
-                            0.0, max(call_wait, net_ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS
+                            comp_slow_delta,
+                            max(0.0, max(call_wait, net_ttfb or 0.0) - SLOW_CALL_BASELINE_SECONDS),
                         )
                         self.excess_slow_wait_seconds += excess_delta
-                        self._compensated_slow_wait_seconds += excess_delta
-                        if excess_delta > 0.0:
-                            self._compensated_slow_wait_events.append((finished_at, excess_delta))
                         entry["slow_call"] = True
                     loop_hit = self._tool_loop_breaker.observe(
                         entry.get("reply"),
@@ -2553,6 +2824,10 @@ class Gateway:
                             entry["slow_call"] = True
                 else:
                     self.failed += 1
+                    if _is_hard_outage_entry(entry):
+                        self._consecutive_hard_failures += 1
+                    else:
+                        self._consecutive_hard_failures = 0
                     failed_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, False))
                     self._outcome_events.append((began, failed_at, False))
@@ -2827,6 +3102,67 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 gateway.budget_hints_emitted += 1
                 if patched_request is not entry["request"]:
                     outbound_body = json.dumps(patched_request, ensure_ascii=False).encode("utf-8")
+            if is_chat_request:
+                health_hook = gateway._resolve_health_hook()
+                if health_hook is not None and _health_is_down(health_hook):
+                    pause_mono = time.monotonic()
+                    pause_awake = clock.now()
+                    cancel_wait = _GatewayWaitCancel(gateway._close_event, self.connection)
+                    with gateway._lock:
+                        gateway._active_outage_pauses[ident] = pause_awake
+                    outage_err: BaseException | None = None
+                    try:
+                        wait_fn = getattr(health_hook, "wait", None)
+                        wait_rec_fn = getattr(health_hook, "wait_for_recovery", None)
+                        if callable(wait_fn):
+                            wait_fn(cancel_wait)
+                        elif callable(wait_rec_fn):
+                            wait_rec_fn(cancel_wait)
+                        else:
+                            while _health_is_down(health_hook) and not cancel_wait.is_set():
+                                cancel_wait.wait(0.1)
+                    except BaseException as exc:
+                        outage_err = exc
+                    finally:
+                        pause_end_awake = clock.now()
+                        with gateway._lock:
+                            gateway._active_outage_pauses.pop(ident, None)
+                            if pause_end_awake > pause_awake:
+                                gateway._outage_pause_spans.append((pause_awake, pause_end_awake))
+                    paused_wall = max(0.0, time.monotonic() - pause_mono)
+                    if outage_err is not None:
+                        err_name = type(outage_err).__name__
+                        if err_name == "Cancelled" or cancel_wait.is_set() or gateway._closed:
+                            if not _client_disconnected(self.connection):
+                                with contextlib.suppress(OSError):
+                                    self._json(
+                                        429,
+                                        "session quota exhausted: the session ended while paused for provider outage",
+                                    )
+                            return
+                        if err_name == "ServiceDown":
+                            is_refused = getattr(outage_err, "outage", True) is False
+                            status_code = 429 if is_refused else 503
+                            msg = str(outage_err)
+                            entry["status"] = status_code
+                            entry["error"] = f"ServiceDown: {msg}"
+                            entry["outage_pause_seconds"] = round(paused_wall, 3)
+                            entry["seconds"] = 0.0
+                            gateway.record(entry, started=clock.now(), ended=clock.now())
+                            with contextlib.suppress(OSError):
+                                self._json(
+                                    status_code,
+                                    f"session quota exhausted: {msg}" if is_refused else msg,
+                                )
+                            return
+                        raise outage_err
+                    if gateway._closed or _client_disconnected(self.connection):
+                        return
+                    if paused_wall > 0.0:
+                        entry["outage_pause_seconds"] = round(paused_wall, 3)
+                    # Reset per-call timing after clean outage sleep so pause time never pollutes
+                    # queued_seconds, first_byte_seconds, or upstream_seconds.
+                    started, awake = time.monotonic(), clock.now()
             captured = bytearray()
             content_type = ""
             pool_key = gateway.pool_key(upstream)
@@ -2909,6 +3245,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             first_chunk_at: float | None = None
             search_auth_counted = False
             last_chunk_at: float | None = None
+            stream_pause_total = 0.0
             writing_downstream = False
             limiter_released = False
             recorded = False
@@ -2943,6 +3280,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     entry["response"] = text[:RAW_LOG_LIMIT]
                 entry["seconds"] = round(time.monotonic() - started, 3)
                 entry["upstream_seconds"] = round(max(0.0, time.monotonic() - upstream_started), 3)
+                if stream_pause_total > 0.0:
+                    entry["stream_pause_seconds"] = round(stream_pause_total, 3)
                 gateway.record(
                     entry,
                     started=awake,
@@ -3171,6 +3510,10 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 with contextlib.suppress(OSError, ValueError):
                                     if active_sock.fileno() >= 0:
                                         active_sock.settimeout(gateway.stream_timeout)
+                        elif is_active_sse and last_chunk_at is not None:
+                            chunk_gap = now_mono - last_chunk_at
+                            if chunk_gap > STREAM_PAUSE_THRESHOLD_SECONDS:
+                                stream_pause_total += chunk_gap - STREAM_PAUSE_THRESHOLD_SECONDS
                         stream_bytes += added_bytes
                         last_chunk_at = now_mono
                         if is_active_sse:
@@ -3279,6 +3622,16 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 # Record before flushing the terminating EOF chunk so callers checking gw.answered/gw.tokens
                 # immediately after resp.read() observe the completed record without racing the handler thread.
                 _finalize_entry()
+                if (
+                    is_chat_request
+                    and not gateway._closed
+                    and not gateway._stopping
+                    and _is_hard_outage_entry(entry)
+                    and gateway._should_report_outage_failure()
+                ):
+                    gateway._report_outage_failure(
+                        str(entry.get("error") or f"HTTP {entry.get('status') or 'error'}")
+                    )
                 writing_downstream = True
                 try:
                     self.wfile.write(b"0\r\n\r\n")
@@ -3320,6 +3673,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     with contextlib.suppress(Exception):
                         connection.close()
                 _finalize_entry()
+                if (
+                    is_chat_request
+                    and not gateway._closed
+                    and not gateway._stopping
+                    and _is_hard_outage_entry(entry)
+                    and gateway._should_report_outage_failure()
+                ):
+                    gateway._report_outage_failure(str(entry.get("error") or type(error).__name__))
                 if "status" not in entry:
                     with contextlib.suppress(OSError):
                         self._json(502, f"upstream failed: {type(error).__name__}")
@@ -3335,10 +3696,12 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
-           "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
+           "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
-           "SLOW_WAIT_COMPENSATION_WEIGHT",
+           "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
-           "STREAM_CALL_TIMEOUT", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT", "UPSTREAM_MIN_INFLIGHT",
-           "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts", "_UpstreamLimiter",
-           "_is_valid_model_reply", "_parse_retry_after", "assemble", "metered_tokens", "tokens_of", "usage_of"]
+           "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT",
+           "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
+           "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after", "assemble", "get_model_health",
+           "metered_tokens", "register_model_health", "tokens_of", "unregister_model_health", "usage_of"]

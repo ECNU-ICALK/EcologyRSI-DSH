@@ -108,6 +108,11 @@ class Session:
     lost_seconds: float = 0.0
     # bounded awake seconds added to the deadline to compensate for recovered provider stalls and limiter queueing
     extended_seconds: float = 0.0
+    # split of extended_seconds: hard transport/5xx/queue compensation vs tightly-capped TTFB/stream-pause compensation
+    hard_stall_compensated_seconds: float = 0.0
+    slow_wait_compensated_seconds: float = 0.0
+    ttfb_excess_seconds: float = 0.0  # pre-first-byte excess (> SLOW_TTFB_THRESHOLD_SECONDS) across answered calls
+    stream_pause_seconds: float = 0.0  # intra-stream silent pauses (> STREAM_PAUSE_THRESHOLD_SECONDS) across SSE calls
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
@@ -145,6 +150,10 @@ SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
     "queued_seconds",
     "lost_seconds",
     "extended_seconds",
+    "hard_stall_compensated_seconds",
+    "slow_wait_compensated_seconds",
+    "ttfb_excess_seconds",
+    "stream_pause_seconds",
     "degenerate_aborts",
     "token_budget_refused",
     "tool_loop_aborted",
@@ -175,6 +184,10 @@ _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
     "queued_seconds": 0.0,
     "lost_seconds": 0.0,
     "extended_seconds": 0.0,
+    "hard_stall_compensated_seconds": 0.0,
+    "slow_wait_compensated_seconds": 0.0,
+    "ttfb_excess_seconds": 0.0,
+    "stream_pause_seconds": 0.0,
     "degenerate_aborts": 0,
     "token_budget_refused": False,
     "tool_loop_aborted": False,
@@ -215,7 +228,8 @@ def session_telemetry_dict(session: Session | Mapping[str, Any] | Any) -> dict[s
 
 def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
                  stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
-                 timeouts: GatewayTimeouts | None = None) -> Gateway:
+                 timeouts: GatewayTimeouts | None = None,
+                 service_gate: Any | None = None) -> Gateway:
     """The session's gateway for ``model`` (``<provider>/<model>`` or a DeepSeek id); fails if it cannot run.
 
     The DeepSeek route also serves web search, so it is kept, when a key exists, for other providers too; the
@@ -223,6 +237,10 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
     """
 
     route, _ = providers.resolve(model)
+    try:
+        model_ref = providers.canonical(model)
+    except ValueError:
+        model_ref = model
     extra = {}
     if route.provider != providers.DEEPSEEK:
         extra[route.provider] = (route.base_url, resolve_secret(route.key_env), route.headers)
@@ -240,6 +258,7 @@ def make_gateway(trajectory: Path, *, tokens: int, deadline: float, model: str,
                       stream_timeout=to.stream_timeout, call_timeout=to.call_timeout,
                       stream_call_timeout=to.stream_call_timeout,
                       stall_compensation_cap=stall_compensation_cap, grace_seconds=grace_seconds,
+                      service_gate=service_gate, model_ref=model_ref,
                       search_mode=search_mode)
     if search_disabled:
         gateway.search_enabled = False
@@ -932,6 +951,20 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
     base_deadline = float(gateway.deadline) if getattr(gateway, "deadline", None) is not None else deadline
     comp_fn = getattr(gateway, "compensated_seconds", None)
     extended_seconds = round(float(comp_fn(ended, include_ongoing=False)), 1) if callable(comp_fn) else 0.0
+    hard_comp_fn = getattr(gateway, "hard_stall_compensated_seconds", None)
+    hard_stall_compensated_seconds = (
+        round(float(hard_comp_fn(ended, include_ongoing=False)), 1)
+        if callable(hard_comp_fn)
+        else extended_seconds
+    )
+    slow_comp_fn = getattr(gateway, "slow_wait_compensated_seconds", None)
+    slow_wait_compensated_seconds = (
+        round(float(slow_comp_fn(ended, include_ongoing=False)), 1)
+        if callable(slow_comp_fn)
+        else 0.0
+    )
+    outage_pause_fn = getattr(gateway, "outage_pause_seconds", None)
+    outage_paused = float(outage_pause_fn(ended, include_ongoing=False)) if callable(outage_pause_fn) else 0.0
     budget_refused = bool(getattr(gateway, "token_budget_refused", False))
     tool_loop_aborted = bool(getattr(gateway, "tool_loop_aborted", False))
     tool_loop_reason = str(getattr(gateway, "tool_loop_reason", "") or "")
@@ -997,13 +1030,17 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       failed_calls=gateway.failed, refused_calls=gateway.refused, final_text=final_text,
                       trajectory={"dir": str(trajectory), "files": stored["files"]}, activity=stored["summary"],
                       upstream_error=gateway.last_failure, continuations=continuations,
-                      asleep_seconds=round(clock.asleep_since(started, awake_started), 1),
+                      asleep_seconds=round(clock.asleep_since(started, awake_started) + outage_paused, 1),
                       # a session that ended while its calls kept failing (DSH gives up after a few minutes of
                       # errors) could not use the rest of its time either
                       stalled_seconds=stalled_seconds,
                       queued_seconds=queued_seconds,
                       lost_seconds=lost_seconds,
                       extended_seconds=extended_seconds,
+                      hard_stall_compensated_seconds=hard_stall_compensated_seconds,
+                      slow_wait_compensated_seconds=slow_wait_compensated_seconds,
+                      ttfb_excess_seconds=round(float(getattr(gateway, "ttfb_excess_seconds", 0.0) or 0.0), 1),
+                      stream_pause_seconds=round(float(getattr(gateway, "stream_pause_seconds", 0.0) or 0.0), 1),
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts,
                       token_budget_refused=budget_refused,

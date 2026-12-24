@@ -70,7 +70,7 @@ from .agent import (
     run_agent,
     session_telemetry_dict,
 )
-from .gateway import STALL_COMPENSATION_SHARE, GatewayTimeouts
+from .gateway import SLOW_WAIT_COMPENSATION_WEIGHT, STALL_COMPENSATION_SHARE, GatewayTimeouts
 from .judge import (
     Limits,
     file_digest,
@@ -120,6 +120,10 @@ STALL_SHARE = 0.5  # an episode whose agent waited on failed model calls for mor
 ZERO_PROGRESS_STALL_SHARE = 0.15  # timeout/non-zero exit with zero evals/subs after stalls is infra_failed
 NO_SUBMISSION_TIMEOUT_STALL_SHARE = 0.25  # timeout with 0 passing subs after >=25% uncompensated & >=45% total lost
 NO_SUBMISSION_TIMEOUT_LOST_SHARE = 0.45
+NO_SUBMISSION_HARD_STALL_SHARE = 0.35  # any status w/ 0 passing subs & >35% uncompensated hard stall is infra_failed
+NO_SUBMISSION_OUTAGE_FAILED_CALLS = 6  # any status w/ 0 passing subs, >=6 failed calls & >50% lost is infra_failed
+NO_SUBMISSION_OUTAGE_LOST_SHARE = 0.50
+CRASHED_TRANSPORT_FAILED_CALLS = 3  # crashed session w/ >=3 failed calls & transport/SSL/5xx error is infra_failed
 SLOW_STARVE_BUDGET_SHARE = 0.25  # excess LLM API slow-wait share of budget marking timeout as provider_starved
 SLOW_STARVE_MIN_CALLS = 3  # minimum slow LLM HTTP calls before marking provider_starved
 SLOW_STARVE_LOW_PROGRESS_SECONDS = 300.0  # absolute excess LLM API slow-wait threshold when progress is low
@@ -448,7 +452,86 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "slow_call_count": _int_metric("slow_call_count"),
         "excess_slow_wait_seconds": _float_metric("excess_slow_wait_seconds"),
         "llm_wait_seconds": _float_metric("llm_wait_seconds"),
+        "hard_stall_compensated_seconds": _float_metric("hard_stall_compensated_seconds"),
+        "slow_wait_compensated_seconds": _float_metric("slow_wait_compensated_seconds"),
+        "ttfb_excess_seconds": _float_metric("ttfb_excess_seconds"),
+        "stream_pause_seconds": _float_metric("stream_pause_seconds"),
     }
+
+
+_TRANSPORT_ERROR_MARKERS = (
+    "ssl",
+    "ssleoferror",
+    "timeouterror",
+    "timed out",
+    "connectionreseterror",
+    "connectionabortederror",
+    "connectionrefusederror",
+    "brokenpipeerror",
+    "remotedisconnected",
+    "badstatusline",
+    "incompleteread",
+    "upstream stream idle timeout",
+    "eof occurred",
+    "handshake",
+    "gaierror",
+    "upstream failed",
+    "servicedown",
+)
+
+
+def _is_transport_or_upstream_error(error: str) -> bool:
+    """True when ``upstream_error`` indicates a transport, SSL/TLS, timeout, or 5xx upstream failure."""
+
+    raw = str(error or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith(("no response:", "500:", "502:", "503:", "504:", "520:", "522:", "524:")):
+        return True
+    return any(marker in raw for marker in _TRANSPORT_ERROR_MARKERS)
+
+
+def _resolved_hard_stall_compensated(
+    session: Any,
+    *,
+    gateway: Any | None = None,
+    extended: float = 0.0,
+) -> float:
+    """Resolve hard-stall compensation strictly isolated from HTTP-200 slow-wait compensation,
+    with clean backward compatibility for legacy V26/pre-V26 telemetry."""
+
+    def _opt_float(obj: Any, attr: str) -> float | None:
+        if obj is None:
+            return None
+        val = getattr(obj, attr, None)
+        if callable(val):
+            with contextlib.suppress(Exception):
+                val = val(include_ongoing=False)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return max(0.0, float(val))
+        return None
+
+    hard_val = _opt_float(gateway, "hard_stall_compensated_seconds")
+    slow_val = _opt_float(gateway, "slow_wait_compensated_seconds")
+    if hard_val is None:
+        hard_val = _opt_float(session, "hard_stall_compensated_seconds")
+    if slow_val is None:
+        slow_val = _opt_float(session, "slow_wait_compensated_seconds")
+    if (hard_val is not None and hard_val > 0.0) or (slow_val is not None and slow_val > 0.0):
+        return min(extended, hard_val or 0.0) if extended > 0.0 else (hard_val or 0.0)
+    # Legacy telemetry where split fields are absent or both 0.0 while extended > 0.0:
+    # if excess_slow_wait_seconds > 0 (V26 mixed ledger), strip its estimated 0.75 share so HTTP-200
+    # slow-wait extension can never mask real transport/SSL outage loss; otherwise treat pure stall
+    # compensation as hard-stall compensation (preserving pre-V26 unit-test compatibility).
+    if extended > 0.0:
+        excess_slow = _opt_float(gateway, "excess_slow_wait_seconds")
+        if excess_slow is None:
+            excess_slow = _opt_float(session, "excess_slow_wait_seconds") or 0.0
+        if excess_slow > 0.0:
+            est_slow_comp = min(extended, SLOW_WAIT_COMPENSATION_WEIGHT * excess_slow)
+            return max(0.0, extended - est_slow_comp)
+        return extended
+    return 0.0
 
 
 def _is_slow_stream_provider_starved(
@@ -500,14 +583,15 @@ def _provider_starved(
     gateway: Any | None = None,
     workspace_edited: bool = False,
 ) -> str | None:
-    """Return a stall diagnostic when uncompensated provider stalls, queueing, or zero-progress
-    HTTP-200 slow-streaming starvation invalidated an episode."""
+    """Return a stall diagnostic when uncompensated hard provider stalls, transport/SSL outage bursts,
+    queueing, or zero-progress HTTP-200 slow-streaming starvation invalidated an episode."""
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
+    hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
     lost = max(session.stalled_seconds, float(getattr(session, "lost_seconds", 0.0) or 0.0))
-    uncompensated = max(0.0, lost - extended)
+    uncompensated = max(0.0, lost - hard_comp)
+    comp_note = f" ({hard_comp:.0f}s hard-stall compensated)" if hard_comp > 0 else ""
     if uncompensated > STALL_SHARE * budget:
-        comp_note = f" ({extended:.0f}s compensated)" if extended > 0 else ""
         if lost > session.stalled_seconds + 0.5:
             queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
             return (f"provider stalls and upstream queueing kept the agent from working for "
@@ -529,10 +613,12 @@ def _provider_starved(
     has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
     best_passing_fn = getattr(tools, "best_passing_eval", None)
     has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+    # Auto-ratchet runs ONLY on wall_timeout; for finished/crashed episodes without a passing submission,
+    # un-submitted local evals are never scored.
+    has_scored_passing = has_passing if session.status == "timeout" else has_passing_sub
     if (session.status == "timeout" and not has_passing
             and uncompensated >= NO_SUBMISSION_TIMEOUT_STALL_SHARE * budget
             and lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
-        comp_note = f" ({extended:.0f}s compensated)" if extended > 0 else ""
         if lost > session.stalled_seconds + 0.5:
             queued = float(getattr(session, "queued_seconds", 0.0) or 0.0)
             return (f"provider stalls and upstream queueing ({lost:.0f} of {budget:.0f} seconds; "
@@ -540,6 +626,34 @@ def _provider_starved(
                     "starved the episode to timeout without a passing submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds{comp_note}) "
                 "starved the episode to timeout without a passing submission")
+    failed_calls = int(getattr(session, "failed_calls", 0) or 0)
+    upstream_error = str(getattr(session, "upstream_error", "") or "")
+    if not has_scored_passing:
+        if uncompensated > NO_SUBMISSION_HARD_STALL_SHARE * budget:
+            return (
+                f"uncompensated hard provider stalls ({uncompensated:.0f}s of {budget:.0f}s budget; "
+                f"lost {lost:.0f}s{comp_note}, status={session.status}) "
+                "crippled the episode without a passing submission"
+            )
+        if failed_calls >= NO_SUBMISSION_OUTAGE_FAILED_CALLS and lost > NO_SUBMISSION_OUTAGE_LOST_SHARE * budget:
+            return (
+                f"severe provider outage burst ({failed_calls} failed calls, {lost:.0f}s lost "
+                f"of {budget:.0f}s budget, status={session.status}) "
+                "crippled the episode without a passing submission"
+            )
+        is_crashed = (
+            session.status == "crashed"
+            or (exit_code not in (0, None) and session.status not in ("finished", "interrupted"))
+        )
+        if (
+            is_crashed
+            and failed_calls >= CRASHED_TRANSPORT_FAILED_CALLS
+            and _is_transport_or_upstream_error(upstream_error)
+        ):
+            return (
+                f"upstream transport/SSL outage crashed the episode ({failed_calls} failed calls, "
+                f"lost {lost:.0f}s, error={upstream_error[:160]}) without a passing submission"
+            )
     slow_starved, telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
     if (
         slow_starved
@@ -1369,6 +1483,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "slow_call_count": gw_telem["slow_call_count"],
                 "excess_slow_wait_seconds": gw_telem["excess_slow_wait_seconds"],
                 "llm_wait_seconds": gw_telem["llm_wait_seconds"],
+                "hard_stall_compensated_seconds": gw_telem["hard_stall_compensated_seconds"],
+                "slow_wait_compensated_seconds": gw_telem["slow_wait_compensated_seconds"],
+                "ttfb_excess_seconds": gw_telem["ttfb_excess_seconds"],
+                "stream_pause_seconds": gw_telem["stream_pause_seconds"],
                 "budget_hints_emitted": gw_telem["budget_hints_emitted"],
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
             }
@@ -1550,7 +1668,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 ep_model_ctx.release_http_session()
 
 
-__all__ = ["EVENT_KINDS", "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
+__all__ = ["CRASHED_TRANSPORT_FAILED_CALLS", "EVENT_KINDS", "NO_SUBMISSION_HARD_STALL_SHARE",
+           "NO_SUBMISSION_OUTAGE_FAILED_CALLS", "NO_SUBMISSION_OUTAGE_LOST_SHARE",
+           "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
            "PREDICTIONS", "PROMPT", "SESSION_TELEMETRY_KEYS", "SLOW_STARVE_BUDGET_SHARE",
            "SLOW_STARVE_LOW_PROGRESS_MIN_CALLS", "SLOW_STARVE_LOW_PROGRESS_SECONDS", "SLOW_STARVE_MIN_CALLS",
            "STALL_SHARE", "ZERO_PROGRESS_STALL_SHARE",

@@ -83,9 +83,12 @@ class V11RunnerProviderStarvedAndDurabilityTests(unittest.TestCase):
         self.assertIn("queueing", diag_q)
         self.assertIn("exit code -9", diag_q)
 
-        # Clean exit_code=0 with status="finished" and <50% stall is NOT classified as provider-starved
-        s_clean = replace(s_crash, exit_code=0)
-        self.assertIsNone(_provider_starved(s_clean, tools_empty, 2700.0))
+        # Clean exit_code=0 with status="finished", 0 submissions, and >35% uncompensated hard stall is NOW
+        # caught as infra_failed in V27, whereas moderate (<35%) stall with exit_code=0 stays valid.
+        s_clean_heavy = replace(s_crash, exit_code=0)
+        self.assertIsNotNone(_provider_starved(s_clean_heavy, tools_empty, 2700.0))
+        s_clean_mod = replace(s_crash, exit_code=0, failed_calls=2, stalled_seconds=700.0, lost_seconds=700.0)
+        self.assertIsNone(_provider_starved(s_clean_mod, tools_empty, 2700.0))
 
         # Mock session lacking exit_code attribute (backwards compatibility) does not raise
         s_legacy = SimpleNamespace(status="finished", stalled_seconds=600.0, extended_seconds=0.0)
@@ -96,9 +99,10 @@ class V11RunnerProviderStarvedAndDurabilityTests(unittest.TestCase):
         s_low_stall = replace(s_crash, stalled_seconds=below, lost_seconds=below)
         self.assertIsNone(_provider_starved(s_low_stall, tools_empty, 2700.0))
 
-        # Non-zero exit that DID make progress (evaluations > 0) stays valid below STALL_SHARE
+        # Non-zero exit that DID make progress (evaluations > 0) stays valid below 35% uncompensated hard stall
         tools_with_eval = SimpleNamespace(evaluations=1, submissions=[])
-        self.assertIsNone(_provider_starved(s_crash, tools_with_eval, 2700.0))
+        s_eval_mod = replace(s_crash, failed_calls=2, stalled_seconds=700.0, lost_seconds=700.0)
+        self.assertIsNone(_provider_starved(s_eval_mod, tools_with_eval, 2700.0))
 
         # Timeout still uses "to timeout" wording
         s_timeout = replace(s_crash, status="timeout", exit_code=0)

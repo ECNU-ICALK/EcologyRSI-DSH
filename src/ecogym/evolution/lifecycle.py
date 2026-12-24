@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..episodes import providers
 from ..episodes.agent import Cancelled
+from ..episodes.gateway import register_model_health
 from ..harness import HarnessError, resolve
 from ..kernel.ledger import Event, Ledger
 from .fold import all_round_episodes, evolver_sessions, fold, spending
@@ -24,7 +26,10 @@ from .fold import all_round_episodes, evolver_sessions, fold, spending
 if TYPE_CHECKING:
     from .loop import EvolveConfig
 
-PROBE_EVERY = 60.0  # seconds between test requests while a model service is down
+PROBE_EVERY = 60.0  # base seconds between test requests while a model service is down
+PROBE_MAX_EVERY = 180.0  # upper bound on exponential probe backoff during prolonged outages
+RECOVERY_REQUIRED_PROBES = 2  # consecutive successful health probes required before lifting the circuit breaker
+RECOVERY_CONFIRM_DELAY = 10.0  # confirmation backoff between consecutive recovery probes (clamped to PROBE_EVERY)
 OUTAGE_RERUNS = 2  # reruns of one episode after confirmed outages, on top of ``retries``
 # reruns of one episode that ended ``infra_failed`` while the service answered a test request (a provider that
 # fails many calls, not all), on top of ``retries``: bounded so one congested slot does not stall a whole round
@@ -70,21 +75,57 @@ class ModelHealth:
     so a short-timeout run can never poison a concurrent long-timeout run or a later run.
     """
 
-    def __init__(self, key: str) -> None:
+    def __init__(self, key: str, *, recovery_required_probes: int = RECOVERY_REQUIRED_PROBES) -> None:
         self.key = key
+        self.recovery_required_probes = max(1, int(recovery_required_probes))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._up = threading.Event()
         self._up.set()
         self._probing = False
-        self._status: str = "ok"  # "ok" | "down" | "refused"
+        self._status: str = "ok"  # "ok" | "down" | "recovering" | "refused"
         self._note: str = ""
         self._outage_id: int = 0
         self._probe_seq: int = 0
         self._epoch: int = 0
+        self._consecutive_ok: int = 0
+        self._consecutive_fail: int = 0
         self._last_probe_at: float = 0.0
         self._next_probe_at: float = 0.0
         self._outage_outcomes: dict[int, tuple[str, str]] = {}
+        self._gates: list[weakref.ref[ServiceGate]] = []
+
+    def attach_gate(self, gate: ServiceGate) -> None:
+        with self._lock:
+            alive: list[weakref.ref[ServiceGate]] = []
+            seen = False
+            for ref in self._gates:
+                obj = ref()
+                if obj is not None:
+                    alive.append(ref)
+                    if obj is gate:
+                        seen = True
+            if not seen:
+                alive.append(weakref.ref(gate))
+            self._gates = alive
+
+    def _active_gate(self) -> ServiceGate | None:
+        with self._lock:
+            alive: list[weakref.ref[ServiceGate]] = []
+            picked: ServiceGate | None = None
+            for ref in self._gates:
+                obj = ref()
+                if obj is not None:
+                    alive.append(ref)
+                    if picked is None and obj.limit > 0 and obj._gave_up is None:
+                        picked = obj
+            self._gates = alive
+            return picked
+
+    @property
+    def consecutive_ok_probes(self) -> int:
+        with self._lock:
+            return self._consecutive_ok
 
     @property
     def is_up(self) -> bool:
@@ -126,6 +167,8 @@ class ModelHealth:
                 self._up.clear()
                 self._outage_id += 1
                 self._probe_seq = 0
+                self._consecutive_ok = 0
+                self._consecutive_fail = 1
                 self._status = "down"
                 self._note = note
                 now = time.monotonic()
@@ -141,6 +184,8 @@ class ModelHealth:
             self._note = note
             self._last_probe_at = time.monotonic()
             if state in ("ok", "refused"):
+                self._consecutive_ok = 0
+                self._consecutive_fail = 0
                 if not self._up.is_set() and self._outage_id > 0:
                     self._outage_outcomes[self._outage_id] = (state, note)
                     if len(self._outage_outcomes) > 32:
@@ -168,19 +213,76 @@ class ModelHealth:
             self._last_probe_at = now
             self._probe_seq += 1
             seq = self._probe_seq
-            self._status = state
             self._note = note
-            if state in ("ok", "refused"):
-                self._outage_outcomes[outage_id] = (state, note)
+            if state == "refused":
+                self._status = "refused"
+                self._consecutive_ok = 0
+                self._consecutive_fail = 0
+                self._outage_outcomes[outage_id] = ("refused", note)
                 if len(self._outage_outcomes) > 32:
                     self._outage_outcomes.pop(min(self._outage_outcomes), None)
                 self._up.set()
+            elif state == "ok":
+                self._consecutive_ok += 1
+                self._consecutive_fail = 0
+                if self._consecutive_ok >= self.recovery_required_probes:
+                    self._status = "ok"
+                    self._consecutive_ok = 0
+                    self._outage_outcomes[outage_id] = ("ok", note)
+                    if len(self._outage_outcomes) > 32:
+                        self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                    self._up.set()
+                else:
+                    # Hysteresis: require consecutive successful probes before lifting the circuit breaker.
+                    self._status = "recovering"
+                    confirm_delay = min(PROBE_EVERY, RECOVERY_CONFIRM_DELAY)
+                    self._next_probe_at = now + confirm_delay
             else:
-                self._next_probe_at = now + PROBE_EVERY
+                self._status = state
+                self._consecutive_ok = 0
+                self._consecutive_fail += 1
+                backoff_cap = min(PROBE_MAX_EVERY, 3.0 * PROBE_EVERY)
+                backoff_delay = min(backoff_cap, PROBE_EVERY * (1.5 ** min(self._consecutive_fail - 1, 4)))
+                self._next_probe_at = now + backoff_delay
             self._probing = False
             self._epoch += 1
             self._cond.notify_all()
             return seq
+
+    def wait_for_recovery(self, cancel: Any) -> None:
+        """Pause caller cleanly while this model health circuit breaker is open.
+
+        If an active ``ServiceGate`` is attached, delegates to ``gate.wait(cancel)`` so single-flight
+        recovery probing runs even when all outer worker threads are inside episodes."""
+
+        if self._up.is_set():
+            return
+        gate = self._active_gate()
+        if gate is not None:
+            gate.wait(cancel)
+            return
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled("the session was cancelled")
+            with self._cond:
+                if self._up.is_set():
+                    if self._status == "refused":
+                        raise ServiceDown(
+                            f"{self.key} refuses requests ({self._note}); fix the key or the model, then resume",
+                            outage=False,
+                        )
+                    return
+                self._cond.wait(timeout=0.1)
+
+    def report_failure(self, error: str) -> bool:
+        """Report consecutive hard upstream transport/5xx failures from an active Gateway."""
+
+        if not self._up.is_set():
+            return True
+        gate = self._active_gate()
+        if gate is None:
+            return False
+        return gate.confirm(error)
 
     def wait_for_change(self, seen_epoch: int, timeout: float) -> None:
         with self._cond:
@@ -201,6 +303,7 @@ def model_health(ref: str) -> ModelHealth:
         if health is None:
             health = ModelHealth(key)
             _MODEL_HEALTH[key] = health
+        register_model_health(key, health)
         return health
 
 
@@ -227,6 +330,8 @@ class ServiceGate:
         self._last_probe_seq = 0
         self._active_outage_id: int | None = None
         self._gave_up: tuple[str, bool] | None = None
+        if self.limit > 0:
+            self._health.attach_gate(self)
 
     @property
     def is_down(self) -> bool:
@@ -362,7 +467,8 @@ class ServiceGate:
                 continue
             probed = False
             try:
-                probe_delay = min(PROBE_EVERY, max(0.0, self._health.next_probe_at - time.monotonic()))
+                max_delay = max(PROBE_EVERY, min(PROBE_MAX_EVERY, 3.0 * PROBE_EVERY))
+                probe_delay = min(max_delay, max(0.0, self._health.next_probe_at - time.monotonic()))
                 with self._lock:
                     remaining = max(0.0, self.limit - (time.monotonic() - self._since))
                 if remaining + 1e-3 < probe_delay:
@@ -378,7 +484,7 @@ class ServiceGate:
                 with self._lock:
                     waited = time.monotonic() - self._since
                     probes = self._probes
-                if state == "ok":
+                if state == "ok" and self._health.is_up:
                     self._finish_local_outage(outage_id, recovered=True, note=probe_note)
                     return
                 if state == "refused":
@@ -597,6 +703,9 @@ def finish_run(ledger_path: Path, run_id: str, *, force: bool = False) -> dict[s
 __all__ = [
     "OUTAGE_RERUNS",
     "PROBE_EVERY",
+    "PROBE_MAX_EVERY",
+    "RECOVERY_CONFIRM_DELAY",
+    "RECOVERY_REQUIRED_PROBES",
     "SERVICE_RERUNS",
     "HostFailure",
     "ModelHealth",

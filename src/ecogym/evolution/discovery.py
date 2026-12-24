@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..episodes.agent import AgentCrashed, AgentSpec, Cancelled, Session
+from ..episodes.gateway import SLOW_WAIT_COMPENSATION_MAX_SECONDS, STALL_COMPENSATION_MAX_SECONDS
 from ..episodes.judge import Limits
 from ..episodes.mcp import Tool, ToolError
 from ..episodes.sandbox import Runtime
@@ -1468,15 +1469,42 @@ def discover_methods(
             **({"error": crashed} if crashed else {})}, session
 
 
-def include_discovery(session: Session, discovery: Session) -> None:
-    """Keep one round-level spending record and both independently archived trajectories."""
+def include_discovery(
+    session: Session,
+    discovery: Session,
+    *,
+    max_extended_seconds: float | None = STALL_COMPENSATION_MAX_SECONDS,
+) -> None:
+    """Keep one round-level spending record and both independently archived trajectories,
+    enforcing a joint hard cap on Discovery + Builder combined ``extended_seconds``."""
 
+    had_split = any(
+        float(getattr(src, f, 0.0) or 0.0) > 0.0
+        for src in (session, discovery)
+        for f in ("hard_stall_compensated_seconds", "slow_wait_compensated_seconds")
+    )
     for field in ("tokens", "metered_tokens", "llm_calls", "answered_calls", "failed_calls", "refused_calls",
                   "unsettled", "budget_hints_emitted", "noop_hints_emitted", "slow_call_count"):
         setattr(session, field, getattr(session, field, 0) + getattr(discovery, field, 0))
     for field in ("seconds", "asleep_seconds", "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds",
+                  "hard_stall_compensated_seconds", "slow_wait_compensated_seconds",
+                  "ttfb_excess_seconds", "stream_pause_seconds",
                   "excess_slow_wait_seconds", "llm_wait_seconds"):
-        setattr(session, field, round(getattr(session, field, 0.0) + getattr(discovery, field, 0.0), 1))
+        if hasattr(session, field):
+            setattr(session, field, round(getattr(session, field, 0.0) + getattr(discovery, field, 0.0), 1))
+    if max_extended_seconds is not None:
+        joint_cap = max(0.0, float(max_extended_seconds))
+        if had_split and hasattr(session, "hard_stall_compensated_seconds") and hasattr(
+            session, "slow_wait_compensated_seconds"
+        ):
+            hard_capped = round(min(joint_cap, max(0.0, float(session.hard_stall_compensated_seconds))), 1)
+            slow_limit = min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, max(0.0, joint_cap - hard_capped))
+            slow_capped = round(min(slow_limit, max(0.0, float(session.slow_wait_compensated_seconds))), 1)
+            session.hard_stall_compensated_seconds = hard_capped
+            session.slow_wait_compensated_seconds = slow_capped
+            session.extended_seconds = round(min(joint_cap, hard_capped + slow_capped), 1)
+        else:
+            session.extended_seconds = round(min(joint_cap, max(0.0, float(session.extended_seconds))), 1)
     session.trajectory["discovery"] = discovery.trajectory
     for key in ("sessions", "subagents"):
         session.activity[key] = session.activity.get(key, 0) + discovery.activity.get(key, 0)

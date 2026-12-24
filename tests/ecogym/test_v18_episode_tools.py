@@ -284,8 +284,9 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         self.assertFalse(res_bad_probe["passed"], res_bad_probe)
         self.assertEqual(res_bad_probe["reason"], "pre_fold_regression")
 
-        # 3) Deep -0.058 pre regression (eval[1]) STILL BLOCKED even on naive 0.0 start with 5/5 probes!
-        res_deep = walk_forward_selection(
+        # 3) Under V27 baseline-aware composite floor, strong +0.135 uq / 5/5 probes with moderate -0.055 pre
+        #    replaces broken 0.0 / 20%-probe naive start, while catastrophic pre collapse (< -0.50) STILL blocks!
+        res_mod = walk_forward_selection(
             c_uq_good,
             s_uq,
             candidate_pre=c_pre_deep,
@@ -295,8 +296,22 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
             require_probes=True,
             min_probe_pass_rate=0.70,
         )
-        self.assertFalse(res_deep["passed"], res_deep)
-        self.assertEqual(res_deep["reason"], "pre_fold_regression")
+        self.assertTrue(res_mod["passed"], res_mod)
+        self.assertTrue(res_mod.get("naive_start_composite_relaxed"), res_mod)
+
+        c_pre_cat = _make_block_eval([1.0 / 0.45] * 7, stage_name="calibration_pre")  # pre_score = -0.55 < -0.50
+        res_cat = walk_forward_selection(
+            c_uq_good,
+            s_uq,
+            candidate_pre=c_pre_cat,
+            start_pre=s_pre,
+            candidate_probes=probes_pass,
+            start_probes=start_probes,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+        )
+        self.assertFalse(res_cat["passed"], res_cat)
+        self.assertEqual(res_cat["reason"], "pre_fold_regression")
 
         # 4) Non-naive pre_start (+0.20) with uq_start=0.0 does NOT trigger naive relaxation!
         s_pre_strong = _make_block_eval([0.80] * 7, stage_name="calibration_pre")

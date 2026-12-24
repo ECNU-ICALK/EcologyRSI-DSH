@@ -82,9 +82,15 @@ class V8TrajectoryAuditFixesTests(unittest.TestCase):
         tools_with_passing_eval = SimpleNamespace(evaluations=2, submissions=[], best_passing_eval=lambda: {"n": 1})
         self.assertIsNone(_provider_starved(s_starved_timeout, tools_with_passing_eval, 2700.0))
 
-        # Finished cleanly (not timeout) with uncompensated < 50% stays valid.
+        # In V27, a "finished" episode crippled by an outage burst (10 failed calls, 64% lost, 0 passing subs)
+        # is caught as infra_failed rather than escaping into scoring; light/moderate stalls stay valid.
         s_finished = replace(s_starved_timeout, status="finished", killed=False)
-        self.assertIsNone(_provider_starved(s_finished, tools_rejected_evals, 2700.0))
+        self.assertIsNotNone(_provider_starved(s_finished, tools_rejected_evals, 2700.0))
+        s_finished_mild = replace(
+            s_starved_timeout, status="finished", killed=False,
+            failed_calls=2, stalled_seconds=600.0, queued_seconds=0.0, lost_seconds=600.0, extended_seconds=300.0,
+        )
+        self.assertIsNone(_provider_starved(s_finished_mild, tools_rejected_evals, 2700.0))
 
         # Light stall (e.g. 17% stalled with 1 eval) stays valid.
         s_light = Session(

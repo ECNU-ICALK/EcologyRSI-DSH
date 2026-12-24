@@ -83,7 +83,12 @@ PRE_MAX_LOSS_CAP = 0.025  # hard drawdown cap on pre-fold noise tolerance (align
 PRE_BLOCK_REF = 30  # well-powered block count reference (n >= 30 uses base SE_PRE_Z; small n scales by 1/sqrt(n))
 PRE_SMALL_BLOCK_MAX_SCALE = 2.0  # upper bound on small-block 1/sqrt(n) scaling of pre-fold tolerance
 NON_TRIVIAL_START_SCORE = 0.01  # minimum start local score to treat start as a non-naive (~0.0) fallback anchor
+NAIVE_START_SCORE_THRESHOLD = 0.05  # start score <= 0.05 treated as naive baseline for baseline-aware pre-fold floor
 NAIVE_START_PRE_SOFT_FLOOR = -PRE_MAX_LOSS_CAP  # bounded pre-fold dip tolerance on naive (~0.0) start when WF is strong
+NAIVE_START_PRE_CATASTROPHIC_FLOOR = -0.50  # catastrophic pre-fold collapse floor when replacing a broken/naive start
+NAIVE_START_COMPOSITE_UQ_WEIGHT = 0.75  # uq weight in baseline-aware composite floor for naive/probe-failing starts
+NAIVE_START_COMPOSITE_PRE_WEIGHT = 0.25  # pre weight in baseline-aware composite floor for naive/probe-failing starts
+NAIVE_START_COMPOSITE_PROBE_BONUS = 0.10  # probe-gain weight in baseline-aware composite floor on broken starts
 NAIVE_START_STRONG_WF_SCORE = 0.03  # minimum positive walk-forward score for naive-start small pre-fold blip relaxation
 NEGATIVE_START_PRE_SOFT_FLOOR = -2.0 * PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance escaping a broken (<0) start
 NEGATIVE_PRE_PROBE_MIN_GAIN = 0.40  # minimum probe jump (+40pp) to relax pre_fold on an already-negative pre_start
@@ -1495,6 +1500,51 @@ def walk_forward_selection(
         pre_floor = round(NEGATIVE_PRE_PROBE_SOFT_FLOOR, 6)
         negative_pre_probe_relaxed = True
 
+    naive_start_composite_relaxed = False
+    naive_start_composite_score: float | None = None
+    start_is_naive_baseline = bool(
+        math.isfinite(start_score)
+        and start_score <= NAIVE_START_SCORE_THRESHOLD
+        and math.isfinite(pre_base)
+        and pre_base <= NAIVE_START_SCORE_THRESHOLD
+    )
+    start_is_probe_failing = bool(
+        start_pr_for_pre is not None
+        and start_pr_for_pre + 1e-9 < probe_repair_floor
+        and math.isfinite(pre_base)
+        and 0.0 <= pre_base <= NON_TRIVIAL_START_SCORE
+    )
+    cand_has_verified_probes = bool(
+        cand_pr_for_pre is not None
+        and cand_probe_status_for_pre not in ("skipped_inactive", "not_declared", "error")
+        and cand_pr_for_pre + 1e-9 >= min_req_for_pre
+        and (start_pr_for_pre is None or cand_pr_for_pre + 1e-9 >= start_pr_for_pre)
+        and (not start_is_probe_failing or (start_pr_for_pre is not None and cand_pr_for_pre > start_pr_for_pre + 1e-9))
+    )
+    if (
+        (start_is_naive_baseline or start_is_probe_failing)
+        and cand_has_verified_probes
+        and math.isfinite(uq_delta)
+        and uq_delta > SCORE_TOLERANCE
+        and math.isfinite(cand_score)
+        and cand_score > SCORE_TOLERANCE
+        and math.isfinite(pre_score)
+        and math.isfinite(pre_delta)
+        and pre_delta + SCORE_TOLERANCE < pre_floor
+        and pre_score + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
+        and pre_delta + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
+    ):
+        probe_bonus = NAIVE_START_COMPOSITE_PROBE_BONUS * max(0.0, float(probe_gain or 0.0))
+        comp_score = (
+            NAIVE_START_COMPOSITE_UQ_WEIGHT * float(uq_delta)
+            + NAIVE_START_COMPOSITE_PRE_WEIGHT * float(pre_delta)
+            + probe_bonus
+        )
+        if math.isfinite(comp_score) and comp_score + SCORE_TOLERANCE >= 0.0:
+            pre_floor = round(NAIVE_START_PRE_CATASTROPHIC_FLOOR, 6)
+            naive_start_composite_relaxed = True
+            naive_start_composite_score = round(comp_score, 4)
+
     probe_repair_pre_relaxed = False
     if (
         strong_start_probe_repair
@@ -1534,6 +1584,7 @@ def walk_forward_selection(
     wf_horizon_exceeded = bool(wf_tripped)
     pre_fold_explicitly_relaxed = bool(
         naive_start_pre_relaxed
+        or naive_start_composite_relaxed
         or negative_start_pre_relaxed
         or pre_asymmetry_relaxed
         or negative_pre_probe_relaxed
@@ -1573,18 +1624,23 @@ def walk_forward_selection(
     if pre_delta + SCORE_TOLERANCE < pre_floor:
         return {**enriched, "reason": "pre_fold_regression"}
     if wf_horizon_exceeded:
-        tripped_h, tripped_delta, tripped_cap = min(
-            wf_tripped, key=lambda item: (item[1] + item[2], item[0])
+        pre_h_catastrophic = any(
+            math.isfinite(v) and v + SCORE_TOLERANCE < NAIVE_START_PRE_CATASTROPHIC_FLOOR
+            for v in pre_h_raw.values()
         )
-        return {
-            **enriched,
-            "reason": "horizon_loss_above_cap",
-            "effective_horizon_loss_cap": tripped_cap,
-            "tripped_horizon": tripped_h,
-            "tripped_horizon_delta": round(tripped_delta, 4),
-            "tripped_horizon_cap": tripped_cap,
-            "tripped_horizon_scope": "walk_forward",
-        }
+        if not (naive_start_composite_relaxed and not uq_horizon_exceeded and not pre_h_catastrophic):
+            tripped_h, tripped_delta, tripped_cap = min(
+                wf_tripped, key=lambda item: (item[1] + item[2], item[0])
+            )
+            return {
+                **enriched,
+                "reason": "horizon_loss_above_cap",
+                "effective_horizon_loss_cap": tripped_cap,
+                "tripped_horizon": tripped_h,
+                "tripped_horizon_delta": round(tripped_delta, 4),
+                "tripped_horizon_cap": tripped_cap,
+                "tripped_horizon_scope": "walk_forward",
+            }
     if pre_catastrophic_tripped:
         tripped_h, tripped_delta, tripped_cap = min(
             pre_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
@@ -1600,7 +1656,9 @@ def walk_forward_selection(
         }
     probe_fix_unblocked = False
     if wf_delta + SCORE_TOLERANCE < eff_wf_margin:
-        if (
+        if naive_start_composite_relaxed:
+            pass
+        elif (
             strong_start_probe_repair
             and math.isfinite(wf_delta)
             and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
@@ -1622,6 +1680,14 @@ def walk_forward_selection(
         "reason": "passed",
         **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
         **({"naive_start_pre_relaxed": True} if (naive_start_pre_relaxed and pre_noise_tolerated) else {}),
+        **(
+            {
+                "naive_start_composite_relaxed": True,
+                "composite_score": naive_start_composite_score,
+            }
+            if naive_start_composite_relaxed
+            else {}
+        ),
         **({"negative_start_pre_relaxed": True} if (negative_start_pre_relaxed and pre_noise_tolerated) else {}),
         **({"pre_asymmetry_relaxed": True} if (pre_asymmetry_relaxed and pre_noise_tolerated) else {}),
         **({"negative_pre_probe_relaxed": True} if (negative_pre_probe_relaxed and pre_noise_tolerated) else {}),
@@ -3814,7 +3880,22 @@ class EpisodeTools:
                             "pre_available": True,
                         }
                     cand_pre_score = cand_pre.score()
-                    if not math.isfinite(cand_pre_score) or cand_pre_score < recovery_floor:
+                    eff_rec_pre_floor = recovery_floor
+                    rec_composite_relaxed = False
+                    if (
+                        math.isfinite(cand_score)
+                        and cand_score >= REPLACE_MARGIN
+                        and math.isfinite(cand_pre_score)
+                        and cand_pre_score < recovery_floor
+                        and cand_pre_score >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
+                        and (
+                            NAIVE_START_COMPOSITE_UQ_WEIGHT * cand_score
+                            + NAIVE_START_COMPOSITE_PRE_WEIGHT * cand_pre_score
+                        ) >= -SCORE_TOLERANCE
+                    ):
+                        eff_rec_pre_floor = NAIVE_START_PRE_CATASTROPHIC_FLOOR
+                        rec_composite_relaxed = True
+                    if not math.isfinite(cand_pre_score) or cand_pre_score < eff_rec_pre_floor:
                         return True, {
                             "policy": policy,
                             "passed": False,
@@ -3822,7 +3903,7 @@ class EpisodeTools:
                             "recovery_reason": reason,
                             "pre_available": True,
                             "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
-                            "pre_floor": recovery_floor,
+                            "pre_floor": eff_rec_pre_floor,
                         }
                     return True, {
                         "policy": policy,
@@ -3831,6 +3912,7 @@ class EpisodeTools:
                         "pre_available": True,
                         "pre_score": round(cand_pre_score, 4),
                         "walk_forward_score": round(0.5 * (cand_score + cand_pre_score), 6),
+                        **({"naive_start_composite_relaxed": True} if rec_composite_relaxed else {}),
                     }
             return True, {"policy": policy, "passed": True, "reason": reason}
         if "evaluation" not in self.start:
@@ -4047,7 +4129,13 @@ class EpisodeTools:
                     and math.isfinite(c_uq_val)
                     and math.isfinite(c_pre_val)
                     and (
-                        (s_uq_val <= NON_TRIVIAL_START_SCORE and s_pre_val <= NON_TRIVIAL_START_SCORE)
+                        (s_uq_val <= NAIVE_START_SCORE_THRESHOLD and s_pre_val <= NAIVE_START_SCORE_THRESHOLD)
+                        or (
+                            sp_rate is not None
+                            and sp_rate + 1e-9 < probe_repair_floor
+                            and s_pre_val <= NAIVE_START_SCORE_THRESHOLD
+                            and c_pre_val < s_pre_val
+                        )
                         or (s_uq_val < 0.0 and c_uq_val > 0.0 and c_pre_val < s_pre_val)
                         or (
                             s_uq_val > NON_TRIVIAL_START_SCORE
@@ -4539,9 +4627,33 @@ class EpisodeTools:
                     if p_err
                     else "：本地反事实探针执行失败，require_probes 门控按 fail-closed 拦截替换"
                 )
-            verdict = f"已接受，未达到本地替换条件{detail}。现在评分用{self.scored_text()}。{caution}"
+            verdict = (
+                f"【提交未通过替换门控 · 不会被用于评分（replaces_start=false）】"
+                f"代码已归档但未达到本地替换条件{detail}。"
+                f"现在评分用{self.scored_text()}。"
+                f"请先根据失败原因修复模型并重新 evaluate_local 确认 local_selection.passed=true 后再 submit！{caution}"
+            )
+        selection_rejected = bool(accepted and not replaces)
+        submission_status = (
+            "invalid_submission"
+            if not accepted
+            else "accepted_replaces_start"
+            if replaces
+            else "rejected_does_not_replace_start"
+        )
+        rejection_reason = selection.get("reason") if selection_rejected else None
+        rejection_warning = (
+            f"WARNING: submit() did NOT pass the replacement gate (replaces_start=False, "
+            f"reason={rejection_reason or 'gate_rejected'}). Scored program remains: {self.scored_text()}. "
+            "Do NOT finish assuming this submission replaced the baseline; fix the issue and resubmit."
+            if selection_rejected
+            else None
+        )
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
-                "replaces_start": replaces, "verdict": verdict, "local_selection": selection, **summary,
+                "replaces_start": replaces, "submission_status": submission_status,
+                "selection_rejected": selection_rejected, "verdict": verdict, "local_selection": selection, **summary,
+                **({"rejection_reason": rejection_reason} if rejection_reason else {}),
+                **({"rejection_warning": rejection_warning} if rejection_warning else {}),
                 **({"probes": cached_probes} if cached_probes is not None else {}),
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {}),
@@ -4819,7 +4931,9 @@ class EpisodeTools:
 __all__ = ["BEST_LOCAL_SELECTION", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
            "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
-           "MIN_REPLACE_MARGIN", "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_STRONG_WF_SCORE",
+           "MIN_REPLACE_MARGIN", "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
+           "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
+           "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
            "NEGATIVE_START_PRE_SOFT_FLOOR", "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
            "PRE_ASYMMETRY_MIN_GAP", "PRE_ASYMMETRY_SOFT_FLOOR", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
            "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",

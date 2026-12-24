@@ -212,6 +212,8 @@ class TestV26SessionTelemetryAndStateMachine(unittest.TestCase):
             "llm_calls", "answered_calls", "failed_calls", "refused_calls",
             "trajectory", "activity", "upstream_error", "continuations",
             "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds",
+            "hard_stall_compensated_seconds", "slow_wait_compensated_seconds",
+            "ttfb_excess_seconds", "stream_pause_seconds",
             "degenerate_aborts", "token_budget_refused", "tool_loop_aborted",
             "tool_loop_reason",
             "mcp_tools_missing", "budget_hints_emitted", "noop_hints_emitted",
@@ -926,26 +928,41 @@ class TestV26ToolLoopBreakerAndSlowWaitCompensation(unittest.TestCase):
                 stall_compensation_cap=400.0,
             )
             try:
-                # Two answered slow calls: 260s each -> 200s excess each = 400s total excess -> 0.75 * 400 = 300s
+                # Active SSE generation with fast TTFB (8s) and 0 pauses gets ZERO deadline extension!
                 gw.record(
                     {
                         "status": 200, "seconds": 260.0, "upstream_seconds": 260.0,
+                        "first_byte_seconds": 8.0,
                         "reply": {"message": {"content": "ok"}},
                     },
                     started=t0,
                     ended=t0 + 260.0,
                 )
+                self.assertEqual(gw.compensated_seconds(t0 + 270.0), 0.0)
+
+                # Two calls with TTFB excess (160s -> 100s excess each = 200s total -> 0.75 * 200 = 150s)
                 gw.record(
                     {
                         "status": 200, "seconds": 260.0, "upstream_seconds": 260.0,
+                        "first_byte_seconds": 160.0,
                         "reply": {"message": {"content": "ok"}},
                     },
                     started=t0 + 300.0,
                     ended=t0 + 560.0,
                 )
-                self.assertAlmostEqual(gw.excess_slow_wait_seconds, 400.0, places=1)
-                self.assertAlmostEqual(gw.compensated_seconds(t0 + 600.0), 300.0, places=1)
-                self.assertAlmostEqual(gw.effective_deadline(t0 + 600.0), t0 + 2100.0, places=1)
+                gw.record(
+                    {
+                        "status": 200, "seconds": 260.0, "upstream_seconds": 260.0,
+                        "first_byte_seconds": 160.0,
+                        "reply": {"message": {"content": "ok"}},
+                    },
+                    started=t0 + 600.0,
+                    ended=t0 + 860.0,
+                )
+                self.assertAlmostEqual(gw.ttfb_excess_seconds, 200.0, places=1)
+                self.assertAlmostEqual(gw.slow_wait_compensated_seconds(t0 + 900.0), 150.0, places=1)
+                self.assertAlmostEqual(gw.compensated_seconds(t0 + 900.0), 150.0, places=1)
+                self.assertAlmostEqual(gw.effective_deadline(t0 + 900.0), t0 + 1950.0, places=1)
 
                 # Teardown cutoff slow call and raw excess_slow_wait_seconds mutation must NOT inflate
                 # compensated_seconds (which reads ONLY _compensated_slow_wait_seconds on valid_reply calls)!
@@ -954,25 +971,27 @@ class TestV26ToolLoopBreakerAndSlowWaitCompensation(unittest.TestCase):
                         "status": 499,
                         "seconds": 260.0,
                         "upstream_seconds": 260.0,
-                        "first_byte_seconds": 5.0,
+                        "first_byte_seconds": 120.0,
                         "aborted_by_close": True,
                     },
-                    started=t0 + 600.0,
-                    ended=t0 + 860.0,
+                    started=t0 + 900.0,
+                    ended=t0 + 1160.0,
                 )
                 gw.excess_slow_wait_seconds += 500.0
-                self.assertAlmostEqual(gw.compensated_seconds(t0 + 900.0), 300.0, places=1)
+                self.assertAlmostEqual(gw.compensated_seconds(t0 + 1200.0), 150.0, places=1)
 
-                # Additional answered slow call is strictly capped at stall_compensation_cap=400.0
+                # Additional TTFB/stream-pause calls are strictly capped at slow_wait_compensation_cap=240.0!
                 gw.record(
                     {
                         "status": 200, "seconds": 360.0, "upstream_seconds": 360.0,
+                        "first_byte_seconds": 260.0, "stream_pause_seconds": 60.0,
                         "reply": {"message": {"content": "ok"}},
                     },
-                    started=t0 + 900.0,
-                    ended=t0 + 1260.0,
+                    started=t0 + 1200.0,
+                    ended=t0 + 1560.0,
                 )
-                self.assertAlmostEqual(gw.compensated_seconds(t0 + 1300.0), 400.0, places=1)
+                self.assertAlmostEqual(gw.slow_wait_compensated_seconds(t0 + 1600.0), 240.0, places=1)
+                self.assertAlmostEqual(gw.compensated_seconds(t0 + 1600.0), 240.0, places=1)
             finally:
                 gw.close()
 
@@ -985,13 +1004,14 @@ class TestV26ToolLoopBreakerAndSlowWaitCompensation(unittest.TestCase):
                 stall_compensation_cap=500.0,
             )
             try:
-                # 300s total = 100s queued + 200s upstream -> queued=100s, excess_slow=(200-60)=140s
-                # compensated = 100 + 0.75 * 140 = 205.0 (NOT 100 + 0.75 * 240 = 280!)
+                # 300s total = 100s queued + 200s upstream (first_byte_seconds=200s -> 140s TTFB excess)
+                # hard_stall_comp = 100s (queued), slow_wait_comp = 0.75 * 140 = 105s -> total = 205.0
                 gw_q.record(
                     {
                         "status": 200,
                         "seconds": 300.0,
                         "upstream_seconds": 300.0,  # even if caller forgot to subtract queued_seconds!
+                        "first_byte_seconds": 260.0,  # clamped to call_wait=200 -> 140s TTFB excess!
                         "queued_seconds": 100.0,
                         "reply": {"message": {"content": "ok"}},
                     },
@@ -999,6 +1019,8 @@ class TestV26ToolLoopBreakerAndSlowWaitCompensation(unittest.TestCase):
                     ended=t0 + 300.0,
                 )
                 self.assertAlmostEqual(gw_q._compensated_slow_wait_seconds, 140.0, places=1)
+                self.assertAlmostEqual(gw_q.hard_stall_compensated_seconds(t0 + 350.0), 100.0, places=1)
+                self.assertAlmostEqual(gw_q.slow_wait_compensated_seconds(t0 + 350.0), 105.0, places=1)
                 self.assertAlmostEqual(gw_q.compensated_seconds(t0 + 350.0), 205.0, places=1)
             finally:
                 gw_q.close()
