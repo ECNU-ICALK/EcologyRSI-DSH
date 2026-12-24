@@ -58,6 +58,11 @@ import subprocess
 import tempfile
 import threading
 import time
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
@@ -540,6 +545,470 @@ def _compute_local_to_holdout_shrinkage(
         "mean_holdout_delta": round(sum_holdout / len(tail), 4),
         "samples": tail,
     }
+
+
+CURRENT_ARTIFACT_CONTRACT_VERSION = "v28_action_policy"
+_SIBLING_SCREENS_LOCK = threading.Lock()
+
+
+def _estimate_shrinkage_discounted_holdout_gain(
+    local_gain: float | None,
+    trailing_shrinkage: float | None,
+) -> float | None:
+    """Compute shrinkage-discounted expected holdout gain: ``local_gain * max(0.0, 1.0 - trailing_shrinkage)``."""
+
+    lg = finite_float(local_gain)
+    ts = finite_float(trailing_shrinkage)
+    if lg is None or ts is None:
+        return None
+    return round(lg * max(0.0, 1.0 - ts), 6)
+
+
+def _classify_artifact_contract(art: Mapping[str, Any]) -> str:
+    """Classify a Mode B artifact record as ``'current'`` (V27+ action_policy / blend_curve) or ``'legacy'``."""
+
+    if not isinstance(art, Mapping):
+        return "legacy"
+    metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+    fs = art.get("feature_schema") if isinstance(art.get("feature_schema"), Mapping) else {}
+    cv = str(art.get("contract_version") or metrics.get("contract_version") or "").strip().lower()
+    if cv.startswith(("v27", "v28", "action_policy")):
+        return "current"
+    if isinstance(art.get("action_policy"), Mapping) and art["action_policy"]:
+        return "current"
+    if isinstance(fs.get("action_policy"), Mapping) and fs["action_policy"]:
+        return "current"
+    if isinstance(fs.get("control_mask"), Mapping) and fs["control_mask"]:
+        return "current"
+    if bool(art.get("has_action_policy")) or bool(metrics.get("has_action_policy")):
+        return "current"
+    if (isinstance(metrics.get("blend_weight_curve"), list) and bool(metrics["blend_weight_curve"])) or (
+        isinstance(art.get("blend_weight_curve"), list) and bool(art["blend_weight_curve"])
+    ):
+        return "current"
+    return "legacy"
+
+
+def _blueprint_match_tokens(bp: Mapping[str, Any]) -> set[str]:
+    """Extract normalized architecture/package tokens from a Discovery blueprint record."""
+
+    raw_blobs: list[str] = []
+    for k in ("method", "family", "hf_repo_id", "source_title"):
+        v = str(bp.get(k) or "").strip()
+        if v:
+            raw_blobs.append(v)
+    for pkg in bp.get("pypi_packages") or ():
+        s = str(pkg or "").strip()
+        if s:
+            raw_blobs.append(re.split(r"[=<>!~\[\s]", s, maxsplit=1)[0])
+    tokens: set[str] = set()
+    stop = {
+        "model", "models", "method", "class", "style", "deep", "based", "multi", "output",
+        "encoder", "decoder", "forecaster", "forecasting", "series", "time", "short", "long",
+        "term", "with", "from", "using", "lightweight", "physics", "constrained", "future",
+        "conditioned", "practical", "competitive", "linear", "neural", "residual", "dense",
+        "pytorch", "google", "github", "arxiv", "openreview", "https", "http", "energy",
+        "mass", "balance", "nonneg", "actuator", "gains", "analytic", "exponential",
+    }
+    for blob in raw_blobs:
+        for tok in re.findall(r"[a-z][a-z0-9_]{2,}", blob.lower()):
+            if tok not in stop:
+                tokens.add(tok)
+    return tokens
+
+
+def _extract_discovery_blueprints(
+    view: Mapping[str, Any] | None,
+    *,
+    discovery: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Collect deduplicated Mode B / architectural Discovery blueprints from current discovery and view rounds."""
+
+    raw_sources: list[tuple[int, Mapping[str, Any]]] = []
+    if isinstance(view, Mapping):
+        for rd in view.get("rounds") or ():
+            if not isinstance(rd, Mapping):
+                continue
+            rgen = int(rd.get("generation") or 0)
+            ev = rd.get("evolver") if isinstance(rd.get("evolver"), Mapping) else {}
+            mr = ev.get("method_research") if isinstance(ev.get("method_research"), Mapping) else {}
+            for dk in ("discovery", "inherited_discovery"):
+                d_obj = mr.get(dk)
+                if isinstance(d_obj, Mapping):
+                    for rec in d_obj.get("records") or ():
+                        if isinstance(rec, Mapping):
+                            raw_sources.append((rgen, rec))
+            for st in rd.get("relay_stages") or ():
+                if not isinstance(st, Mapping):
+                    continue
+                sev = st.get("evolver") if isinstance(st.get("evolver"), Mapping) else {}
+                smr = sev.get("method_research") if isinstance(sev.get("method_research"), Mapping) else {}
+                for dk in ("discovery", "inherited_discovery"):
+                    d_obj = smr.get(dk)
+                    if isinstance(d_obj, Mapping):
+                        for rec in d_obj.get("records") or ():
+                            if isinstance(rec, Mapping):
+                                raw_sources.append((rgen, rec))
+    if isinstance(discovery, Mapping):
+        for rec in discovery.get("records") or ():
+            if isinstance(rec, Mapping):
+                raw_sources.append((int(discovery.get("generation") or 0), rec))
+
+    out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for rgen, rec in raw_sources:
+        method = " ".join(str(rec.get("method") or rec.get("name") or "").split())
+        family = " ".join(str(rec.get("family") or "").split())
+        blueprint = " ".join(str(rec.get("blueprint") or "").split())
+        idea = " ".join(str(rec.get("idea") or "").split())
+        pkgs = [str(p).strip() for p in (rec.get("pypi_packages") or ()) if str(p).strip()]
+        hf_repo = str(rec.get("hf_repo_id") or "").strip()
+        if not (blueprint or pkgs or hf_repo or family):
+            continue
+        dedup_key = (method or family or blueprint[:64]).lower()
+        if not dedup_key or dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        out.append({
+            "generation": rgen,
+            "method": method or family or "unnamed_blueprint",
+            "family": family,
+            "blueprint": blueprint[:260] if blueprint else idea[:220],
+            "pypi_packages": pkgs[:4],
+            "hf_repo_id": hf_repo,
+            "source": str(rec.get("source") or "").strip(),
+            "lane": str(rec.get("lane") or "").strip(),
+        })
+    return out
+
+
+def _collect_all_view_artifacts(
+    view: Mapping[str, Any] | None,
+    *,
+    artifact_store: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Collect deduplicated Mode B artifact records from view and optional ArtifactStore."""
+
+    by_dig: dict[str, dict[str, Any]] = {}
+    raw: list[Mapping[str, Any]] = []
+    if artifact_store is not None and callable(getattr(artifact_store, "list", None)):
+        with contextlib.suppress(Exception):
+            for item in artifact_store.list() or ():
+                if isinstance(item, Mapping):
+                    raw.append(item)
+    if isinstance(view, Mapping):
+        for item in view.get("model_artifacts") or ():
+            if isinstance(item, Mapping):
+                raw.append(item)
+        for rd in view.get("rounds") or ():
+            if isinstance(rd, Mapping):
+                for item in rd.get("model_artifacts") or ():
+                    if isinstance(item, Mapping):
+                        raw.append(item)
+    for item in raw:
+        dig = str(item.get("artifact_digest") or item.get("digest") or "").strip().lower()
+        if not dig:
+            continue
+        prev = by_dig.get(dig)
+        if prev is None:
+            by_dig[dig] = dict(item)
+        else:
+            # Prefer richer record / current-contract metadata if merged from store + view
+            merged = {**prev, **dict(item)}
+            if _classify_artifact_contract(prev) == "current" and _classify_artifact_contract(merged) != "current":
+                merged["contract_version"] = prev.get("contract_version") or CURRENT_ARTIFACT_CONTRACT_VERSION
+            by_dig[dig] = merged
+    return list(by_dig.values())
+
+
+def _partition_blueprints_by_contract_coverage(
+    blueprints: Sequence[Mapping[str, Any]],
+    current_artifacts: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split Discovery blueprints into ``(untested, tested)`` against current-contract artifacts."""
+
+    art_blobs: list[tuple[str, str, set[str]]] = []
+    for art in current_artifacts:
+        dig = str(art.get("artifact_digest") or art.get("digest") or "")[:16]
+        nm = str(art.get("name") or art.get("trainer") or dig)
+        parts = [
+            str(art.get("name") or ""),
+            str(art.get("trainer") or ""),
+            str(art.get("kind") or ""),
+            str(art.get("optimization_note") or ""),
+            " ".join(str(p) for p in (art.get("acquired_packages") or ())),
+            " ".join(str(m) for m in (art.get("acquired_models") or ())),
+        ]
+        toks = set(re.findall(r"[a-z][a-z0-9_]{2,}", " ".join(parts).lower()))
+        art_blobs.append((nm, dig, toks))
+
+    untested: list[dict[str, Any]] = []
+    tested: list[dict[str, Any]] = []
+    for bp in blueprints:
+        bp_toks = _blueprint_match_tokens(bp)
+        matched_art: tuple[str, str] | None = None
+        if bp_toks:
+            for nm, dig, a_toks in art_blobs:
+                overlap = bp_toks & a_toks
+                if overlap:
+                    matched_art = (nm, dig)
+                    break
+        row = dict(bp)
+        if matched_art is not None:
+            row["tested_artifact_name"] = matched_art[0]
+            row["tested_artifact_digest"] = matched_art[1]
+            tested.append(row)
+        else:
+            untested.append(row)
+    return untested, tested
+
+
+def _render_mode_b_contract_and_blueprint_section(
+    view: Mapping[str, Any] | None,
+    *,
+    discovery: Mapping[str, Any] | None = None,
+    artifact_store: Any | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Render separated Current-Contract vs Legacy artifacts and Untested Discovery Blueprints markdown."""
+
+    artifacts = _collect_all_view_artifacts(view, artifact_store=artifact_store)
+    current_arts = [a for a in artifacts if _classify_artifact_contract(a) == "current"]
+    legacy_arts = [a for a in artifacts if _classify_artifact_contract(a) != "current"]
+    blueprints = _extract_discovery_blueprints(view, discovery=discovery)
+    untested_bps, tested_bps = _partition_blueprints_by_contract_coverage(blueprints, current_arts)
+
+    if not artifacts and not blueprints:
+        return "", []
+
+    def _art_line(art: Mapping[str, Any]) -> str:
+        dig = str(art.get("artifact_digest") or art.get("digest") or "")[:16]
+        gen = int(art.get("generation") or 0)
+        name = str(art.get("name") or "unnamed")
+        trainer = str(art.get("trainer") or "custom")
+        metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+        buq = finite_float(metrics.get("blend_uq_gain"))
+        uq_m = finite_float(metrics.get("calibration_uq_mean", art.get("uq_mean")))
+        bits = [f"g{gen}", f"`{name}`", f"trainer=`{trainer}`", f"digest=`{dig}`"]
+        if uq_m is not None:
+            bits.append(f"uq=`{uq_m:+.4f}`")
+        if buq is not None:
+            bits.append(f"blend_uq=`{buq:+.4f}`")
+        return "- " + "，".join(bits)
+
+    lines: list[str] = [
+        "## 契约分组与调研蓝图覆盖追踪（V28）",
+        "",
+        "### 1. 当前契约制品（Current Contract · 含 `action_policy` / L2 校准融合曲线）",
+        "",
+    ]
+    if current_arts:
+        for art in current_arts[-10:]:
+            lines.append(_art_line(art))
+    else:
+        lines.append(
+            "（当前契约下尚无已训练模型制品；**严禁**以旧代 pre-`action_policy` 失败记录作为跳过 Mode B 训练的理由！）"
+        )
+    lines += [
+        "",
+        "### 2. 历史旧契约制品（Legacy · pre-`action_policy` / V26，仅供参考，不代表当前架构失效）",
+        "",
+    ]
+    if legacy_arts:
+        lines.append(
+            "> ⚠ 以下历史制品早于每目标因果 `action_policy` 与 L2 收缩 `blend_weight_curve` 升级，"
+            "其历史负增益仅作参考，不可用于否定对应模型族或跳过待验证调研蓝图。"
+        )
+        lines.append("")
+        for art in legacy_arts[-10:]:
+            lines.append(_art_line(art) + " `[legacy_pre_action_policy]`")
+    else:
+        lines.append("（无历史旧契约制品。）")
+
+    lines += [
+        "",
+        "### 3. 待验证的调研架构蓝图（Untested Discovery Blueprints）",
+        "",
+    ]
+    if untested_bps:
+        for bp in untested_bps[:8]:
+            pkg_txt = f"；包 `{', '.join(bp['pypi_packages'])}`" if bp.get("pypi_packages") else ""
+            hf_txt = f"；权重 `{bp['hf_repo_id']}`" if bp.get("hf_repo_id") else ""
+            fam_txt = f"（族 `{bp['family']}`）" if bp.get("family") else ""
+            exc = f" — {bp['blueprint'][:180]}" if bp.get("blueprint") else ""
+            lines.append(f"- **[UNTESTED]** `{bp['method']}`{fam_txt}{pkg_txt}{hf_txt}{exc}")
+    else:
+        lines.append("（暂无未测试的调研架构蓝图。）")
+
+    if tested_bps:
+        lines += [
+            "",
+            "#### 已在当前契约下测试的调研蓝图",
+            "",
+        ]
+        for bp in tested_bps[:8]:
+            lines.append(
+                f"- **[TESTED]** `{bp['method']}` → 制品 `{bp.get('tested_artifact_name', '')}` "
+                f"(`{bp.get('tested_artifact_digest', '')}`)"
+            )
+    lines.append("")
+    return "\n".join(lines), untested_bps
+
+
+def _augment_model_artifacts_md(
+    ev_dir: Path,
+    view: Mapping[str, Any] | None,
+    *,
+    discovery: Mapping[str, Any] | None = None,
+    artifact_store: Any | None = None,
+    mode_b: bool = False,
+) -> list[dict[str, Any]]:
+    """Augment/write ``evidence/model_artifacts.md`` with Legacy-vs-Current separation & untested blueprints."""
+
+    section_md, untested_bps = _render_mode_b_contract_and_blueprint_section(
+        view, discovery=discovery, artifact_store=artifact_store
+    )
+    if not section_md:
+        return []
+    if not mode_b and not (ev_dir / "model_artifacts.md").is_file():
+        return untested_bps
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    art_md = ev_dir / "model_artifacts.md"
+    existing = art_md.read_text(encoding="utf-8") if art_md.is_file() else "# 独立训练模型制品汇总（Mode B）\n\n"
+    marker = "## 契约分组与调研蓝图覆盖追踪（V28）"
+    if marker in existing:
+        existing = existing.split(marker, 1)[0].rstrip() + "\n\n"
+    content = existing.rstrip() + "\n\n" + section_md.lstrip()
+    fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, art_md)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return untested_bps
+
+
+def _append_sibling_screen_entries(path: Path, entries: Sequence[Mapping[str, Any]]) -> None:
+    """Append concise screened variant summaries atomically as JSONL (thread- and process-safe)."""
+
+    if not entries:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(dict(entry), ensure_ascii=False, separators=(",", ":")) + "\n"
+        for entry in entries
+        if isinstance(entry, Mapping)
+    ]
+    if not lines:
+        return
+    blob = "".join(lines).encode("utf-8")
+    with _SIBLING_SCREENS_LOCK:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            if _fcntl is not None:
+                with contextlib.suppress(OSError):
+                    _fcntl.flock(fd, _fcntl.LOCK_EX)
+            os.write(fd, blob)
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            if _fcntl is not None:
+                with contextlib.suppress(OSError):
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def _read_sibling_screen_entries(
+    path: Path | None,
+    *,
+    exclude_branch_id: str = "",
+    max_entries: int = 24,
+) -> list[dict[str, Any]]:
+    """Read concise screened variant summaries posted by parallel sibling branches."""
+
+    if path is None or not path.is_file():
+        return []
+    raw_lines: list[str] = []
+    with _SIBLING_SCREENS_LOCK, contextlib.suppress(OSError):
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    dedup: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    excl = str(exclude_branch_id or "").strip()
+    for line in raw_lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        bid = str(obj.get("branch_id") or "").strip()
+        if excl and bid == excl:
+            continue
+        vname = str(obj.get("variant") or "").strip()
+        if not vname:
+            continue
+        key = (bid, vname)
+        if key not in dedup:
+            order.append(key)
+        dedup[key] = dict(obj)
+    recent_keys = order[-max(1, int(max_entries)) :]
+    return [dedup[k] for k in recent_keys]
+
+
+def _render_sibling_screens_md(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    own_branch_id: str = "",
+) -> str:
+    """Render parallel-beam sibling screened variants into concise workspace evidence markdown."""
+
+    lines = [
+        "# 并行束兄弟分支快筛摘要（`sibling_screens`）",
+        "",
+        "以下为同一代并行兄弟分支已通过 `screen_templates` 验证过的变体摘要。"
+        "**请避免重复构建相同机制或相同 `template_digest` 的变体**，优先探索正交特征、模型族或机制维度。",
+        "",
+    ]
+    if own_branch_id:
+        lines += [f"- 当前分支标识：`{own_branch_id}`", ""]
+    if not entries:
+        lines.append("（暂无兄弟分支已筛变体记录；后续 `screen_templates` 调用会自动同步最新兄弟摘要。）")
+        lines.append("")
+        return "\n".join(lines)
+    lines += [
+        "| 分支 | 变体 | 范围 | 本地均分 | 增益 | 预期隐藏增益 | 模板摘要 | 机制/改动摘要 | 关键分项差 |",
+        "|---|---|---|---:|---:|---:|---|---|---|",
+    ]
+    for e in entries:
+        bid = str(e.get("branch_id") or "?")
+        vname = str(e.get("variant") or "?")
+        sc_lbl = str(e.get("scope") or "full")
+        lsc = finite_float(e.get("local_score"))
+        gn = finite_float(e.get("gain"))
+        ehg = finite_float(e.get("est_holdout_gain"))
+        tdig = str(e.get("template_digest") or "")[:12]
+        mech = str(e.get("mechanism_summary") or "–").replace("|", "/")[:80]
+        kd = e.get("key_deltas")
+        kd_txt = (
+            ", ".join(f"{k}:{v:+.4f}" for k, v in list(kd.items())[:4] if isinstance(v, (int, float)))
+            if isinstance(kd, Mapping) and kd
+            else "–"
+        )
+        lines.append(
+            f"| `{bid}` | `{vname}` | `{sc_lbl}` | "
+            f"{(f'{lsc:+.4f}' if lsc is not None else '–')} | "
+            f"{(f'{gn:+.4f}' if gn is not None else '–')} | "
+            f"{(f'{ehg:+.4f}' if ehg is not None else '–')} | "
+            f"`{tdig}` | {mech} | {kd_txt} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 _GPU_TRAINER_FAMILIES: tuple[str, ...] = ("deep_tabular", "deep_ts", "sciml_neural")
@@ -1444,6 +1913,8 @@ LOCAL_TASK_COLLAPSE_NEG_DROP = 0.10  # extra drop tolerance when inc_sc < 0: min
 LOCAL_CELL_COLLAPSE_THRESHOLD = -0.50  # check_candidate per-cell catastrophic collapse floor
 ZERO_CELL_SKILL_EPS = 1e-6  # |cell skill| <= this counts as a zero-skill (naive-fallback) cell
 ZERO_CELL_COLLAPSE_SHARE = 0.25  # check_candidate zero-cell collapse share floor on tasks with >= 4 cells
+ZERO_CELL_HARD_COLLAPSE_SHARE = 0.75  # >75% zero-skill cells ALWAYS hard-blocks even when task improves
+ZERO_CELL_IMPROVE_DOWNGRADE_MARGIN = 0.01  # task gain over naive/weak incumbent downgrading 25%-75% to warning
 ZERO_CELL_MIN_CELLS = 4  # minimum cells on a task before zero-cell collapse gate applies
 HORIZON_ALIAS_TOL = 1e-12  # max|y[:, 0] - y[:, -1]| <= this flags identical h_min vs h_max horizon aliasing
 TEMPLATE_MONOLITH_HARD_MAX_LINES = 550  # hard cap on single-file predictor.py when ecotk/ has 0 user helper modules
@@ -2404,17 +2875,95 @@ def _template_monolith_check(
     return None, None
 
 
-def _zero_skill_cell_collapse_tasks(
+def _report_stage_origins(
+    rep: Mapping[str, Any] | None,
+    *,
+    bench: Bench | None = None,
+    stage: str = LOCAL_STAGE,
+) -> int | None:
+    """Resolve eligible stage origin count from a judge report or bench (returns 0 for empty local stages)."""
+
+    has_scored_evidence = False
+    if isinstance(rep, Mapping):
+        for key in ("stage_origins", "origins"):
+            raw = rep.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                return max(0, int(raw))
+        if bool(rep.get("zero_eligible_origins")) or bool(rep.get("empty_stage")) or bool(rep.get("skipped_empty")):
+            return 0
+        cells_raw = rep.get("cells")
+        if isinstance(cells_raw, Sequence) and not isinstance(cells_raw, (str, bytes)) and cells_raw:
+            elig_vals = [
+                int(c["eligible"])
+                for c in cells_raw
+                if isinstance(c, Mapping)
+                and isinstance(c.get("eligible"), int)
+                and not isinstance(c.get("eligible"), bool)
+            ]
+            if elig_vals and len(elig_vals) == len(cells_raw):
+                return max(0, max(elig_vals))
+            if any(
+                isinstance(c, Mapping)
+                and (
+                    (isinstance(c.get("n"), int) and not isinstance(c.get("n"), bool) and int(c["n"]) > 0)
+                    or finite_float(c.get("skill")) is not None
+                )
+                for c in cells_raw
+            ):
+                has_scored_evidence = True
+        cov = finite_float(rep.get("coverage"))
+        if cov is not None and cov > 1e-12:
+            has_scored_evidence = True
+    if not has_scored_evidence and bench is not None and callable(getattr(bench, "stage", None)):
+        with contextlib.suppress(Exception):
+            st_obj = bench.stage(stage)
+            sz = getattr(st_obj, "size", None)
+            if isinstance(sz, int) and not isinstance(sz, bool):
+                return max(0, int(sz))
+    return None
+
+
+def _is_empty_stage_report(
+    rep: Mapping[str, Any] | None,
+    *,
+    bench: Bench | None = None,
+    stage: str = LOCAL_STAGE,
+) -> bool:
+    """True when the task's evaluation stage has zero eligible origins (``n == 0`` / ``stage_origins == 0``)."""
+
+    origins = _report_stage_origins(rep, bench=bench, stage=stage)
+    if origins is not None:
+        return origins == 0
+    if isinstance(rep, Mapping):
+        diag = rep.get("diagnostics")
+        if (
+            isinstance(diag, Mapping)
+            and str(diag.get("diagnostic_status") or "").strip().lower() == "skipped_empty"
+        ):
+            cov = finite_float(rep.get("coverage"))
+            if cov is None or cov <= 1e-12:
+                return True
+    return False
+
+
+def _zero_skill_cell_collapse_split(
     reports: Mapping[str, Mapping[str, Any]],
     reference: Mapping[str, Mapping[str, Any]] | None = None,
-) -> list[str]:
-    """Return task descriptors violating ``check_candidate``'s per-task >=25% zero-skill-cell collapse gate."""
+) -> tuple[list[str], list[str]]:
+    """Split per-task zero-skill-cell collapse findings into ``(blocking_tasks, warning_tasks)``.
+
+    Downgrades ``25%–75%`` zero-skill cells from hard blocker to warning when the task clearly improves
+    over a naive/weak incumbent (``t_sc >= inc_sc + 0.01``, ``coverage == 1.0``, zero runtime/model errors).
+    Keeps hard blocking whenever ``> 75%`` cells collapse, ``coverage < 1.0``, runtime/model errors occurred,
+    or the task does not improve meaningfully over a naive/weak incumbent (or breaks cells on a strong incumbent).
+    """
 
     if not reports:
-        return []
+        return [], []
     cand_is_non_naive = any(
         isinstance(r, Mapping)
         and r.get("status") == "ok"
+        and not _is_empty_stage_report(r)
         and (
             (finite_float(r.get("score")) or 0.0) > 0.01
             or any(
@@ -2426,11 +2975,14 @@ def _zero_skill_cell_collapse_tasks(
         for r in reports.values()
     )
     if not cand_is_non_naive:
-        return []
+        return [], []
     ref_map = reference if isinstance(reference, Mapping) else {}
-    zero_cell_tasks: list[str] = []
+    blocking_tasks: list[str] = []
+    warning_tasks: list[str] = []
     for t_id, t_rep in sorted(reports.items()):
         if not isinstance(t_rep, Mapping) or str(t_rep.get("status") or "") != "ok":
+            continue
+        if _is_empty_stage_report(t_rep):
             continue
         cand_cell_skills: list[float] = []
         for cell in t_rep.get("cells") or ():
@@ -2459,9 +3011,47 @@ def _zero_skill_cell_collapse_tasks(
             (inc_sc is not None and inc_sc > 0.01)
             or (bool(inc_skills) and inc_zero_cnt < len(inc_skills))
         )
-        if not (inc_task_non_naive and inc_zero_cnt >= zero_cnt):
-            zero_cell_tasks.append(f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%})")
-    return zero_cell_tasks
+        if inc_task_non_naive and inc_zero_cnt >= zero_cnt:
+            continue
+        t_sc = finite_float(t_rep.get("score"))
+        inc_base = inc_sc if inc_sc is not None else 0.0
+        cov = finite_float(t_rep.get("coverage"))
+        full_cov = cov is not None and cov >= 1.0 - 1e-9
+        has_errors = (
+            bool(t_rep.get("errors"))
+            or int(t_rep.get("model_tool_error_count") or 0) > 0
+            or bool(t_rep.get("model_tool_errors"))
+        )
+        inc_is_weak_or_naive = (
+            (inc_sc is None)
+            or (inc_sc <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9)
+            or (not inc_task_non_naive)
+        )
+        can_downgrade = (
+            zero_share <= ZERO_CELL_HARD_COLLAPSE_SHARE + 1e-9
+            and inc_is_weak_or_naive
+            and t_sc is not None
+            and t_sc >= inc_base + ZERO_CELL_IMPROVE_DOWNGRADE_MARGIN - 1e-9
+            and full_cov
+            and not has_errors
+        )
+        if can_downgrade:
+            warning_tasks.append(
+                f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%}, score={t_sc:+.4f})"
+            )
+        else:
+            blocking_tasks.append(f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%})")
+    return blocking_tasks, warning_tasks
+
+
+def _zero_skill_cell_collapse_tasks(
+    reports: Mapping[str, Mapping[str, Any]],
+    reference: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """Return task descriptors violating ``check_candidate``'s per-task zero-skill-cell collapse hard gate."""
+
+    blocking, _warnings = _zero_skill_cell_collapse_split(reports, reference)
+    return blocking
 
 
 def _zero_skill_cell_collapse_problem(zero_cell_tasks: Sequence[str]) -> str | None:
@@ -2473,6 +3063,18 @@ def _zero_skill_cell_collapse_problem(zero_cell_tasks: Sequence[str]) -> str | N
         f"模板触发零技能格塌陷硬拦截（{'、'.join(zero_cell_tasks[:4])} 零技能格占比 ≥ "
         f"{ZERO_CELL_COLLAPSE_SHARE:.0%}）：大量目标×时距格静默回退至朴素基线（|skill| ≤ 1e-6），"
         "请排查特征全 NaN、分段边界失配或静默异常捕获后再提交。"
+    )
+
+
+def _zero_skill_cell_collapse_warning(warning_tasks: Sequence[str]) -> str | None:
+    """Format the non-blocking diagnostic warning when 25%–75% cells shrink cleanly on improving tasks."""
+
+    if not warning_tasks:
+        return None
+    return (
+        f"⚠ 部分格收缩回持续性基线提醒（{'、'.join(warning_tasks[:4])} 零技能格占比 25%–75%，"
+        "但覆盖率 100%、无异常且相对弱/朴素在任明显提升 ≥ +0.01，已从硬拦截降级为诊断提醒；"
+        "若属主动 CV 收缩可继续推进，否则建议排查高噪格是否仍有可提取外生信号）。"
     )
 
 
@@ -4780,6 +5382,63 @@ def _role_future_series(
     return out
 
 
+def _raw_diagnostics_n_checked(raw_diag: Any) -> int | None:
+    """Inspect a raw ``evaluate_diagnostics`` payload to determine checked sample count (0 if empty)."""
+
+    if not isinstance(raw_diag, Mapping):
+        return None
+    diags = raw_diag.get("diagnostics")
+    if not isinstance(diags, Mapping) or not diags:
+        return None
+    counts: list[int] = []
+    any_skipped_empty = False
+    for body in diags.values():
+        if not isinstance(body, Mapping):
+            continue
+        st = str(body.get("diagnostic_status") or "").strip().lower()
+        if st == "skipped_empty":
+            any_skipped_empty = True
+            counts.append(0)
+            continue
+        found = False
+        for key in ("n_checked", "n_total", "n", "total"):
+            val = body.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                counts.append(max(0, int(val)))
+                found = True
+                break
+        if found:
+            continue
+        pre_clip = body.get("pre_clip")
+        if isinstance(pre_clip, Mapping):
+            st_p = str(pre_clip.get("diagnostic_status") or "").strip().lower()
+            if st_p == "skipped_empty":
+                any_skipped_empty = True
+                counts.append(0)
+                continue
+            for key in ("n_checked", "n_total", "n", "total"):
+                val = pre_clip.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    counts.append(max(0, int(val)))
+                    found = True
+                    break
+        if not found:
+            checks = body.get("checks")
+            if isinstance(checks, Mapping) and checks:
+                chk_totals = [
+                    int(c["total"])
+                    for c in checks.values()
+                    if isinstance(c, Mapping)
+                    and isinstance(c.get("total"), int)
+                    and not isinstance(c.get("total"), bool)
+                ]
+                if chk_totals:
+                    counts.append(sum(max(0, t) for t in chk_totals))
+    if counts:
+        return sum(counts)
+    return 0 if any_skipped_empty else None
+
+
 def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) -> dict[str, Any] | None:
     """Run declared task diagnostics on ``evaluation`` (zero overhead when ``task.diagnostics`` is empty)."""
 
@@ -4794,6 +5453,22 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
             "diagnostic_status": "missing",
             "error": "diagnostic_missing_evaluation",
         }
+    stage_obj = getattr(evaluation, "stage", None)
+    stage_size_raw = getattr(stage_obj, "size", None)
+    stage_origins: int | None = (
+        max(0, int(stage_size_raw))
+        if isinstance(stage_size_raw, int) and not isinstance(stage_size_raw, bool)
+        else None
+    )
+    if stage_origins == 0:
+        return {
+            "count": len(declared),
+            "passed": True,
+            "violation_rate": None,
+            "diagnostic_status": "skipped_empty",
+            "stage_origins": 0,
+            "n_checked": 0,
+        }
     try:
         raw_diag = bench.evaluate_diagnostics(evaluation)
         try:
@@ -4807,6 +5482,7 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
             "violation_rate": None,
             "diagnostic_status": "error",
             "error": f"diagnostic_error_{type(exc).__name__}",
+            **({"stage_origins": stage_origins} if stage_origins is not None else {}),
         }
     if dsum is None:
         return {
@@ -4815,8 +5491,35 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
             "violation_rate": None,
             "diagnostic_status": "missing",
             "error": "diagnostic_empty_summary",
+            **({"stage_origins": stage_origins} if stage_origins is not None else {}),
         }
-    return {**dsum, "diagnostic_status": "ok"}
+    vr = finite_float(dsum.get("violation_rate"))
+    n_checked = _raw_diagnostics_n_checked(raw_diag)
+    if vr is None:
+        if n_checked == 0 or stage_origins == 0:
+            return {
+                **dsum,
+                "passed": True,
+                "violation_rate": None,
+                "diagnostic_status": "skipped_empty",
+                "n_checked": 0,
+                **({"stage_origins": stage_origins} if stage_origins is not None else {}),
+            }
+        return {
+            **dsum,
+            "passed": False,
+            "violation_rate": None,
+            "diagnostic_status": "missing",
+            "error": "diagnostic_nonfinite_violation_rate",
+            **({"stage_origins": stage_origins} if stage_origins is not None else {}),
+            **({"n_checked": n_checked} if n_checked is not None else {}),
+        }
+    return {
+        **dsum,
+        "diagnostic_status": "ok",
+        **({"stage_origins": stage_origins} if stage_origins is not None else {}),
+        **({"n_checked": n_checked} if n_checked is not None else {}),
+    }
 
 
 _REAL_RUN_PREDICTOR = run_predictor
@@ -4884,6 +5587,8 @@ def _is_transient_diagnostic_summary(dsum: Any) -> bool:
     if not isinstance(dsum, Mapping) or not dsum:
         return True
     status = str(dsum.get("diagnostic_status") or "").strip().lower()
+    if status == "skipped_empty":
+        return False
     if status in ("error", "missing"):
         return True
     return finite_float(dsum.get("violation_rate")) is None and dsum.get("passed") is False
@@ -5720,7 +6425,33 @@ def _compact_artifact_summary_for_llm(
 
 
 def _aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
-    return aggregate_diagnostic_summaries(by_task)
+    if not by_task:
+        return None
+    skipped_empty = sorted(
+        str(tid)
+        for tid, dsum in by_task.items()
+        if isinstance(dsum, Mapping)
+        and str(dsum.get("diagnostic_status") or "").strip().lower() == "skipped_empty"
+    )
+    non_empty = {
+        tid: dsum
+        for tid, dsum in by_task.items()
+        if not (
+            isinstance(dsum, Mapping)
+            and str(dsum.get("diagnostic_status") or "").strip().lower() == "skipped_empty"
+        )
+    }
+    if not non_empty:
+        return {
+            "tasks": len(by_task),
+            "passed": True,
+            "max_violation_rate": None,
+            "skipped_empty_tasks": skipped_empty,
+        }
+    agg = aggregate_diagnostic_summaries(non_empty)
+    if agg is not None and skipped_empty:
+        return {**agg, "skipped_empty_tasks": skipped_empty}
+    return agg
 
 
 def _format_diagnostic_by_check(
@@ -6616,6 +7347,9 @@ class EvolverTools:
                  drafts: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]] | None = None,
                  drafts_dir: Path | None = None,
                  run_id: str = "",
+                 sibling_screens_path: Path | None = None,
+                 branch_id: str = "",
+                 trailing_shrinkage: float | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -6690,6 +7424,15 @@ class EvolverTools:
         self._validated: set[str] = set()
         self._validated_bases: dict[str, tuple[str | None, str | None, bool, str | None]] = {}
         self.run_id = str(run_id or "").strip()
+        self.sibling_screens_path: Path | None = (
+            Path(sibling_screens_path) if sibling_screens_path is not None else None
+        )
+        self._branch_id: str = (
+            str(branch_id or "").strip()
+            or str(stage_prefix or "").strip()
+            or str(root.name)
+        )
+        self.trailing_shrinkage: float | None = finite_float(trailing_shrinkage)
         self._drafts_dir: Path = Path(drafts_dir) if drafts_dir is not None else (self.root / "drafts")
         self.drafts: dict[str, dict[str, Any]] = _load_drafts_from_inputs(
             cold_start_drafts=drafts,
@@ -6800,14 +7543,18 @@ class EvolverTools:
                             and not self._frontier_reports_fail_gates(f_reps, init_benches)
                             and all(b.task.id in f_reps for b in init_benches)
                         ):
+                            non_empty_init_benches = [
+                                b for b in init_benches
+                                if not _is_empty_stage_report(f_reps.get(b.task.id), bench=b)
+                            ]
                             f_scs = [
                                 sc
-                                for b in init_benches
+                                for b in non_empty_init_benches
                                 if isinstance(f_reps.get(b.task.id), Mapping)
                                 and f_reps[b.task.id].get("status") == "ok"
                                 and (sc := finite_float(f_reps[b.task.id].get("score"))) is not None
                             ]
-                            if len(f_scs) == len(init_benches):
+                            if non_empty_init_benches and len(f_scs) == len(non_empty_init_benches):
                                 self.frontier_local_scores[str(f_lbl)] = float(sum(f_scs) / len(f_scs))
         self.web_search = bool(web_search)
         self._acquire_md_lock = threading.Lock()
@@ -8154,6 +8901,8 @@ class EvolverTools:
         if not isinstance(reports, Mapping) or not reports:
             return None
         ok_scores: list[float] = []
+        skipped_empty_draft: list[str] = []
+        bench_by_id_draft = {b.task.id: b for b in self._all_benches()}
         task_diag: dict[str, dict[str, Any]] = {}
         smoke_tasks = (
             result["smoke"].get("tasks")
@@ -8166,12 +8915,16 @@ class EvolverTools:
             st = str(rep.get("status") or "")
             sc = finite_float(rep.get("score"))
             cov = finite_float(rep.get("coverage"))
-            if st == "ok" and sc is not None:
+            is_empty_stage = _is_empty_stage_report(rep, bench=bench_by_id_draft.get(str(tid)))
+            if is_empty_stage:
+                skipped_empty_draft.append(str(tid))
+            elif st == "ok" and sc is not None:
                 ok_scores.append(sc)
             t_entry: dict[str, Any] = {
-                "status": st,
-                "score": round(sc, 6) if sc is not None else None,
+                "status": "skipped_empty" if (is_empty_stage and st == "ok") else st,
+                "score": None if is_empty_stage else (round(sc, 6) if sc is not None else None),
                 "coverage": round(cov, 4) if cov is not None else None,
+                **({"skipped_empty": True, "stage_origins": 0} if is_empty_stage else {}),
             }
             if isinstance(smoke_tasks.get(tid), Mapping):
                 inc_s = finite_float(smoke_tasks[tid].get("incumbent_score"))
@@ -8252,6 +9005,7 @@ class EvolverTools:
             "max_diagnostic_violation_rate": round(max_vr, 6) if max_vr is not None else None,
             "blockers": blockers,
             "task_diagnostics": task_diag,
+            **({"skipped_empty_tasks": skipped_empty_draft} if skipped_empty_draft else {}),
             "quarantined": True,
             "adoptable": False,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -8383,6 +9137,7 @@ class EvolverTools:
                         sc
                         for r in v_reps.values()
                         if isinstance(r, Mapping)
+                        and not _is_empty_stage_report(r)
                         and r.get("status") == "ok"
                         and (sc := finite_float(r.get("score"))) is not None
                     ]
@@ -9720,20 +10475,39 @@ class EvolverTools:
             cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
             reports = self._judge_template(staging / "template", folder)
             executed_reports = reports
+            all_benches_insp = self._all_benches()
+            bench_by_id_insp = {b.task.id: b for b in all_benches_insp}
+            skipped_empty_tasks = sorted(
+                tid
+                for tid, item in reports.items()
+                if isinstance(item, Mapping)
+                and _is_empty_stage_report(item, bench=bench_by_id_insp.get(tid))
+            )
+            skipped_empty_set = set(skipped_empty_tasks)
             report = reports[self.smoke.task.id]
             smoke = {key: report[key] for key in ("status", "score", "coverage", "fit_seconds", "seconds")}
+            if skipped_empty_tasks:
+                smoke["skipped_empty_tasks"] = list(skipped_empty_tasks)
+                warnings.append(
+                    f"⚠ 以下任务本地检验期无可用起点（stage_origins == 0），已标记为 skipped_empty 并排除出本地均分："
+                    f"{'、'.join(skipped_empty_tasks[:6])}"
+                )
             suite_ok_scores = [
-                sc for item in reports.values()
-                if item.get("status") == "ok" and (sc := finite_float(item.get("score"))) is not None
+                sc for tid, item in reports.items()
+                if tid not in skipped_empty_set
+                and item.get("status") == "ok"
+                and (sc := finite_float(item.get("score"))) is not None
             ]
             if suite_ok_scores:
                 smoke["suite_score"] = round(sum(suite_ok_scores) / len(suite_ok_scores), 6)
+            non_empty_reports_cov = [
+                cov if (cov := finite_float(item.get("coverage"))) is not None else 0.0
+                for tid, item in reports.items()
+                if tid not in skipped_empty_set
+            ]
             smoke["min_coverage"] = round(
                 min(
-                    (
-                        cov if (cov := finite_float(item.get("coverage"))) is not None else 0.0
-                        for item in reports.values()
-                    ),
+                    non_empty_reports_cov,
                     default=finite_float(report.get("coverage")) or 0.0,
                 ),
                 4,
@@ -9756,7 +10530,8 @@ class EvolverTools:
             smoke["stderr_tail"] = report["stderr"][-1200:]
             smoke["cells"] = {cell["cell"]: round(cell["skill"], 4) for cell in report["cells"]}
             smoke_cov = finite_float(report.get("coverage"))
-            if report["status"] != "ok" or smoke_cov is None or smoke_cov < 1.0 - 1e-12:
+            smoke_is_empty = self.smoke.task.id in skipped_empty_set
+            if report["status"] != "ok" or (not smoke_is_empty and (smoke_cov is None or smoke_cov < 1.0 - 1e-12)):
                 msg = (f"模板程序没有在本地检验期上正常完成：状态 {report['status']}，"
                        f"覆盖率 {(smoke_cov or 0.0):.2%}，错误 {report['errors'][:1]}")
                 if report["status"] in ("timeout", "fit_timeout"):
@@ -9888,6 +10663,12 @@ class EvolverTools:
                     if t_status == "ok" and t_cov >= 1.0 - 1e-12:
                         continue
                     ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
+                    if (
+                        t_id in skipped_empty_set
+                        and t_status == "ok"
+                        and _is_empty_stage_report(ref_t, bench=bench_by_id_insp.get(t_id))
+                    ):
+                        continue
                     ref_status = str(ref_t.get("status") or "") if ref_t is not None else ""
                     ref_cov_f = finite_float(ref_t.get("coverage")) if ref_t is not None else None
                     # Never treat missing incumbent coverage as 0.0 (fail-closed: assume healthy incumbent = 1.0).
@@ -9937,7 +10718,7 @@ class EvolverTools:
                     collapsed_cells: list[str] = []
                     zero_cell_tasks: list[str] = []
                     for t_id, t_rep in sorted(reports.items()):
-                        if str(t_rep.get("status") or "") != "ok":
+                        if str(t_rep.get("status") or "") != "ok" or t_id in skipped_empty_set:
                             continue
                         t_sc = finite_float(t_rep.get("score"))
                         ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
@@ -9984,7 +10765,7 @@ class EvolverTools:
                             ):
                                 continue
                             collapsed_cells.append(f"`{t_id}` {c_name}={c_val:+.4f}")
-                    zero_cell_tasks = _zero_skill_cell_collapse_tasks(reports, reference)
+                    zero_cell_tasks, zero_cell_warnings = _zero_skill_cell_collapse_split(reports, reference)
                     if collapsed_tasks or collapsed_cells:
                         parts: list[str] = []
                         if collapsed_tasks:
@@ -10003,6 +10784,9 @@ class EvolverTools:
                     zero_cell_msg = _zero_skill_cell_collapse_problem(zero_cell_tasks)
                     if zero_cell_msg:
                         problems.append(zero_cell_msg)
+                    zero_cell_warn_msg = _zero_skill_cell_collapse_warning(zero_cell_warnings)
+                    if zero_cell_warn_msg:
+                        warnings.append(zero_cell_warn_msg)
                     if cand_is_non_naive:
                         all_benches_chk = self._all_benches()
                         cand_evals_chk = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches_chk)
@@ -10069,19 +10853,29 @@ class EvolverTools:
                                         f"（> 上限 {FRONTIER_DROP_BLOCK_THRESHOLD:.2f}）；"
                                         "请先修复退化任务或基于前沿模板叠加正交改进后再提交。"
                                     )
-                smoke["incumbent_score"] = reference[self.smoke.task.id].get("score")
+                smoke["incumbent_score"] = (
+                    None if self.smoke.task.id in skipped_empty_set else reference[self.smoke.task.id].get("score")
+                )
                 inc_ok_scores = [
-                    sc for item in reference.values()
-                    if isinstance(item, Mapping) and (sc := finite_float(item.get("score"))) is not None
+                    sc for tid_i, item in reference.items()
+                    if tid_i not in skipped_empty_set
+                    and isinstance(item, Mapping)
+                    and not _is_empty_stage_report(item, bench=bench_by_id_insp.get(tid_i))
+                    and (sc := finite_float(item.get("score"))) is not None
                 ]
                 if inc_ok_scores:
                     smoke["incumbent_suite_score"] = round(sum(inc_ok_scores) / len(inc_ok_scores), 6)
                 smoke["tasks"] = {
                     task: {
-                        "status": item["status"],
-                        "score": item["score"],
+                        "status": (
+                            "skipped_empty"
+                            if (task in skipped_empty_set and item["status"] == "ok")
+                            else item["status"]
+                        ),
+                        "score": None if task in skipped_empty_set else item["score"],
                         "coverage": item["coverage"],
-                        "incumbent_score": reference[task].get("score"),
+                        "incumbent_score": None if task in skipped_empty_set else reference[task].get("score"),
+                        **({"skipped_empty": True, "stage_origins": 0} if task in skipped_empty_set else {}),
                         **({"probes": item["probes"]} if item.get("probes") else {}),
                         **({"diagnostics": item["diagnostics"]} if item.get("diagnostics") else {}),
                     }
@@ -10243,6 +11037,7 @@ class EvolverTools:
                 )
                 diag_benches = [b for b in all_benches if getattr(b.task, "diagnostics", None)]
                 diag_errors: dict[str, str] = {}
+                diag_skipped_empty: list[str] = []
                 if cap_vr is not None and diag_benches:
                     for b in diag_benches:
                         tid_b = b.task.id
@@ -10250,16 +11045,52 @@ class EvolverTools:
                         if t_rep_b is None or t_rep_b.get("status") != "ok":
                             continue
                         d_rep_b = t_rep_b.get("diagnostics")
+                        ref_b = reference.get(tid_b) if isinstance(reference.get(tid_b), Mapping) else None
+                        cand_origins = _report_stage_origins(t_rep_b, bench=b)
+                        inc_origins = _report_stage_origins(ref_b, bench=b)
+                        cand_is_empty = (
+                            (cand_origins == 0)
+                            if cand_origins is not None
+                            else (
+                                isinstance(d_rep_b, Mapping)
+                                and isinstance(d_rep_b.get("stage_origins"), int)
+                                and not isinstance(d_rep_b.get("stage_origins"), bool)
+                                and int(d_rep_b["stage_origins"]) == 0
+                            )
+                        )
+                        inc_is_empty = (
+                            (inc_origins == 0)
+                            if inc_origins is not None
+                            else (
+                                isinstance(ref_b, Mapping)
+                                and isinstance(ref_b.get("diagnostics"), Mapping)
+                                and str(ref_b["diagnostics"].get("diagnostic_status") or "").strip().lower()
+                                == "skipped_empty"
+                            )
+                        )
                         if not isinstance(d_rep_b, Mapping):
+                            if cand_is_empty and inc_is_empty:
+                                diag_skipped_empty.append(tid_b)
+                                continue
                             diag_errors[tid_b] = "missing"
                             continue
                         d_st = str(d_rep_b.get("diagnostic_status") or "").strip().lower()
                         d_vr = finite_float(d_rep_b.get("violation_rate"))
+                        if d_st == "skipped_empty":
+                            # Contract #1: skip "skipped_empty" ONLY when stage_origins == 0 on both candidate
+                            # and incumbent; stay strictly fail-closed whenever stage_origins > 0!
+                            if cand_is_empty and inc_is_empty:
+                                diag_skipped_empty.append(tid_b)
+                                continue
+                            diag_errors[tid_b] = "skipped_empty_nonzero_stage"
+                            continue
                         if d_st in ("error", "missing") or d_vr is None:
                             diag_errors[tid_b] = d_st or "missing"
                 if diag_agg is not None:
                     if diag_errors:
                         diag_agg = {**diag_agg, "passed": False, "error_tasks": dict(sorted(diag_errors.items()))}
+                    if diag_skipped_empty:
+                        diag_agg = {**diag_agg, "skipped_empty_tasks": sorted(set(diag_skipped_empty))}
                     smoke["diagnostics"] = diag_agg
                 elif diag_errors:
                     smoke["diagnostics"] = {
@@ -10267,6 +11098,7 @@ class EvolverTools:
                         "passed": False,
                         "max_violation_rate": None,
                         "error_tasks": dict(sorted(diag_errors.items())),
+                        **({"skipped_empty_tasks": sorted(set(diag_skipped_empty))} if diag_skipped_empty else {}),
                     }
                 if cap_vr is not None and diag_errors:
                     err_desc = "、".join(f"`{tid}` ({st})" for tid, st in sorted(diag_errors.items())[:4])
@@ -10277,16 +11109,21 @@ class EvolverTools:
                 if diag_agg is not None:
                     max_vr = finite_float(diag_agg.get("max_violation_rate"))
                     if max_vr is not None and cap_vr is not None:
+                        diag_skip_set = set(diag_skipped_empty)
                         cand_task_diags: dict[str, Any] = {
                             tid_d: rep_d.get("diagnostics")
                             for tid_d, rep_d in reports.items()
-                            if isinstance(rep_d, Mapping)
+                            if tid_d not in diag_skip_set
+                            and isinstance(rep_d, Mapping)
                             and rep_d.get("status") == "ok"
                             and isinstance(rep_d.get("diagnostics"), Mapping)
+                            and str(rep_d["diagnostics"].get("diagnostic_status") or "").strip().lower()
+                            != "skipped_empty"
                         }
                         for b in diag_benches:
                             if (
-                                b.task.id not in cand_task_diags
+                                b.task.id not in diag_skip_set
+                                and b.task.id not in cand_task_diags
                                 and isinstance(reports.get(b.task.id), Mapping)
                                 and reports[b.task.id].get("status") == "ok"
                             ):
@@ -10337,7 +11174,7 @@ class EvolverTools:
                     de_group_map = self._task_group_map(all_benches)
                     de_grp_scores: dict[str, list[float]] = {}
                     for tid_d, rep_d in reports.items():
-                        if rep_d.get("status") != "ok":
+                        if tid_d in skipped_empty_set or rep_d.get("status") != "ok":
                             continue
                         sc_d = finite_float(rep_d.get("score"))
                         if sc_d is None:
@@ -11831,7 +12668,13 @@ class EvolverTools:
                 reference = self.incumbent_smoke(inc_benches_arg)
             inc_tpl_dig = self._incumbent_template_digest()
             inc_uq_evals = self._get_cached_evals(LOCAL_STAGE, inc_tpl_dig, active_benches)
-            scores = [item["score"] for item in reference.values() if isinstance(item.get("score"), float)]
+            active_bench_by_id = {b.task.id: b for b in active_benches}
+            scores = [
+                item["score"]
+                for tid, item in reference.items()
+                if isinstance(item.get("score"), float)
+                and not _is_empty_stage_report(item, bench=active_bench_by_id.get(tid))
+            ]
             base = float(sum(scores) / len(scores)) if scores else None
             results = []
             tpl_digests: dict[str, str] = {}
@@ -12407,6 +13250,7 @@ class EvolverTools:
                     _add_blocker(str(item[blk_key]))
             for warn_key in (
                 "dead_horizon_warning",
+                "zero_cell_advisory",
                 "probe_advisory",
                 "novelty_advisory",
                 "anchoring_risk_warning",
@@ -12416,6 +13260,7 @@ class EvolverTools:
                 "local_smoke_degraded_advisory",
                 "projected_hidden_runtime_warning",
                 "ecotk_sync_hint",
+                "sibling_duplicate_warning",
             ):
                 if item.get(warn_key):
                     _add_warn(str(item[warn_key]))
@@ -12467,6 +13312,151 @@ class EvolverTools:
                         inc_tpl_dir,
                         _resolve_variant_template(self.work / "variants" / vname),
                         tpl_digests.get(vname),
+                    )
+        # Attach shrinkage-discounted expected holdout gain when trailing shrinkage is known
+        trailing_shrink = finite_float(getattr(self, "trailing_shrinkage", None))
+        shrink_discount_note = ""
+        if trailing_shrink is not None:
+            discounted_previews: list[str] = []
+            for item in results:
+                if item.get("status") != "ok":
+                    continue
+                est_hg = _estimate_shrinkage_discounted_holdout_gain(item.get("gain"), trailing_shrink)
+                if est_hg is not None:
+                    item["est_holdout_gain"] = est_hg
+                    lg_v = finite_float(item.get("gain"))
+                    if lg_v is not None and len(discounted_previews) < 3:
+                        discounted_previews.append(
+                            f"{item['name']}(local {lg_v:+.4f} → est_holdout {est_hg:+.4f})"
+                        )
+            retention_mult = max(0.0, 1.0 - trailing_shrink)
+            prev_txt = f"（{'、'.join(discounted_previews)}）" if discounted_previews else ""
+            shrink_discount_note = (
+                f"历史缩水折算校准（trailing_shrinkage={trailing_shrink:.0%}，保留系数 {retention_mult:.2f}）："
+                f"各变体已附 `est_holdout_gain = local_gain * max(0, 1 - trailing_shrinkage)`{prev_txt}，"
+                "请结合折算后预期隐藏增益与 `walk_forward_gain`/`err_corr` 判断是否真正具备泛化提升。"
+            )
+        # Parallel beam sibling screens coordination (Contract #3)
+        sibling_entries: list[dict[str, Any]] = []
+        sibling_note = ""
+        sib_path = getattr(self, "sibling_screens_path", None)
+        if sib_path is not None:
+            own_bid = str(getattr(self, "_branch_id", "") or self.root.name)
+            to_publish: list[dict[str, Any]] = []
+            for item in results:
+                if item.get("status") != "ok":
+                    continue
+                vname = str(item.get("name") or "")
+                vdiff = variant_diffs.get(vname) or {}
+                mechs = [str(m) for m in (vdiff.get("mechanisms") or ()) if m]
+                syms = [str(s) for s in (vdiff.get("changed_symbols") or ()) if s]
+                mech_parts: list[str] = []
+                if mechs:
+                    mech_parts.append("mechs=" + ",".join(mechs[:3]))
+                if syms:
+                    mech_parts.append("syms=" + ",".join(syms[:3]))
+                if not mech_parts and (vdiff.get("added") or vdiff.get("removed")):
+                    mech_parts.append(f"+{int(vdiff.get('added') or 0)}/-{int(vdiff.get('removed') or 0)}L")
+                key_deltas: dict[str, float] = {}
+                if isinstance(item.get("horizons"), Mapping):
+                    for hk, hv in list(item["horizons"].items())[:4]:
+                        if (fv := finite_float(hv)) is not None:
+                            key_deltas[f"h={hk}"] = round(fv, 4)
+                if not key_deltas and isinstance(item.get("tasks"), Mapping):
+                    for tk, tv in list(item["tasks"].items())[:3]:
+                        if isinstance(tv, Mapping) and (dv := finite_float(tv.get("delta"))) is not None:
+                            key_deltas[tk.split(":")[-1].split(".")[-1]] = round(dv, 4)
+                to_publish.append({
+                    "ts": round(time.time(), 3),
+                    "generation": int(self.generation),
+                    "branch_id": own_bid,
+                    "variant": vname,
+                    "template_digest": str(tpl_digests.get(vname) or item.get("template_digest") or "")[:16],
+                    "scope": scope_norm,
+                    "status": "ok",
+                    "local_score": (
+                        round(float(item["mean"]), 6)
+                        if finite_float(item.get("mean")) is not None
+                        else None
+                    ),
+                    "gain": (
+                        round(float(item["gain"]), 6)
+                        if finite_float(item.get("gain")) is not None
+                        else None
+                    ),
+                    "est_holdout_gain": finite_float(item.get("est_holdout_gain")),
+                    "walk_forward_gain": (
+                        round(float(item["walk_forward_gain"]), 6)
+                        if finite_float(item.get("walk_forward_gain")) is not None
+                        else None
+                    ),
+                    "err_corr": finite_float(item.get("err_corr")),
+                    "mechanism_summary": "; ".join(mech_parts) if mech_parts else vname,
+                    "key_deltas": key_deltas,
+                })
+            if to_publish:
+                with contextlib.suppress(OSError):
+                    _append_sibling_screen_entries(sib_path, to_publish)
+            sibling_entries = _read_sibling_screen_entries(sib_path, exclude_branch_id=own_bid)
+            ev_dir_sib = self.work / "evidence"
+            if ev_dir_sib.is_dir():
+                with contextlib.suppress(OSError):
+                    fd_s, tmp_s = tempfile.mkstemp(prefix=".sibling_screens.", suffix=".tmp", dir=str(ev_dir_sib))
+                    tmp_sp = Path(tmp_s)
+                    try:
+                        with os.fdopen(fd_s, "w", encoding="utf-8") as fh_s:
+                            fh_s.write(_render_sibling_screens_md(sibling_entries, own_branch_id=own_bid))
+                        os.replace(tmp_sp, ev_dir_sib / "sibling_screens.md")
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            tmp_sp.unlink(missing_ok=True)
+                        raise
+            if sibling_entries:
+                sib_by_dig = {
+                    str(se.get("template_digest") or "")[:12]: se
+                    for se in sibling_entries
+                    if str(se.get("template_digest") or "").strip()
+                }
+                dup_hits: list[str] = []
+                for item in results:
+                    if item.get("status") != "ok":
+                        continue
+                    vdig12 = str(item.get("template_digest") or "")[:12]
+                    matched_sib = sib_by_dig.get(vdig12) if vdig12 else None
+                    if matched_sib is None:
+                        v_sc = finite_float(item.get("mean"))
+                        v_gn = finite_float(item.get("gain"))
+                        for se in sibling_entries:
+                            s_sc = finite_float(se.get("local_score"))
+                            s_gn = finite_float(se.get("gain"))
+                            if (
+                                v_sc is not None and s_sc is not None and abs(v_sc - s_sc) <= 1e-4
+                                and v_gn is not None and s_gn is not None and abs(v_gn - s_gn) <= 1e-4
+                            ):
+                                matched_sib = se
+                                break
+                    if matched_sib is not None:
+                        warn_txt = (
+                            f"⚠ 跨分支重复变体提醒：变体 `{item['name']}` 与并行兄弟分支 "
+                            f"`{matched_sib.get('branch_id')}` 的 `{matched_sib.get('variant')}` "
+                            f"(local={matched_sib.get('local_score')}) 几乎完全重复；"
+                            "请改走正交机制维度以避免双分支撞车。"
+                        )
+                        item["sibling_duplicate_warning"] = warn_txt
+                        cur_w = list(item.get("warnings") or ())
+                        if warn_txt not in cur_w:
+                            cur_w.append(warn_txt)
+                            item["warnings"] = cur_w
+                        dup_hits.append(f"{item['name']}≈{matched_sib.get('branch_id')}:{matched_sib.get('variant')}")
+                if dup_hits:
+                    sibling_note = (
+                        f"并行束跨分支防重提醒：{'、'.join(dup_hits[:4])} 与兄弟分支已筛变体撞车，"
+                        "请查看 `sibling_screens` 或 `evidence/sibling_screens.md` 并切换至正交机制方向。"
+                    )
+                else:
+                    sibling_note = (
+                        f"并行束兄弟进展：已有 {len(sibling_entries)} 条兄弟分支已筛变体摘要"
+                        "（见 `sibling_screens` / `evidence/sibling_screens.md`），请保持正交避免重复。"
                     )
         screen_event = summarize_screen_batch(
             generation=self.generation,
@@ -12699,6 +13689,8 @@ class EvolverTools:
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
                 "seconds": elapsed_screen, **self._clock_hint(with_reminders=True),
+                **({"trailing_shrinkage": round(trailing_shrink, 4)} if trailing_shrink is not None else {}),
+                **({"sibling_screens": sibling_entries} if sibling_entries else {}),
                 **({"agent_local_baseline": active_agent_ref} if active_agent_ref else {}),
                 **({"sort_mode": "group_dro_cold_start"} if cold_start_dro else {}),
                 **({"incumbent_failed": without} if without else {}),
@@ -12709,6 +13701,8 @@ class EvolverTools:
                         + cache_note
                         + ecotk_sync_note
                         + best_screened_note
+                        + shrink_discount_note
+                        + sibling_note
                         + static_blocker_note
                         + zero_cell_note
                         + mt_err_note
@@ -12942,6 +13936,7 @@ class EvolverTools:
             task_groups=task_groups,
             task_steps=task_steps,
             agent_local_baseline=getattr(self, "agent_local_baseline", None) or None,
+            benches_by_id={b.task.id: b for b in active},
         )
         hit_var_timeout = bool(
             (var_deadline is not None and var_deadline.expired)
@@ -13034,8 +14029,10 @@ class EvolverTools:
         task_groups: Mapping[str, str] | None = None,
         task_steps: Mapping[str, str] | None = None,
         agent_local_baseline: Mapping[str, float] | None = None,
+        benches_by_id: Mapping[str, Bench] | None = None,
     ) -> dict[str, Any]:
         tasks, failed, failed_task_summaries = {}, [], []
+        skipped_empty_tasks: list[str] = []
         horizon_deltas: dict[HorizonKey, list[float]] = {}
         group_deltas: dict[str, list[float]] = {}
         task_gaps: list[float] = []
@@ -13055,6 +14052,25 @@ class EvolverTools:
         multi_unit = len({st for st in step_by_task.values() if st}) > 1
         for task, report in reports.items():
             ref_task = reference.get(task) or {}
+            bench_t = (benches_by_id or {}).get(task)
+            is_empty_stage = (
+                report.get("status") == "ok"
+                and _is_empty_stage_report(report, bench=bench_t)
+                and _is_empty_stage_report(ref_task, bench=bench_t)
+            )
+            if is_empty_stage:
+                skipped_empty_tasks.append(task)
+                tasks[task] = {
+                    "status": "skipped_empty",
+                    "skipped_empty": True,
+                    "zero_eligible_origins": True,
+                    "stage_origins": 0,
+                    "score": None,
+                    "incumbent": None,
+                    "delta": None,
+                    **({"diagnostics": report["diagnostics"]} if report.get("diagnostics") else {}),
+                }
+                continue
             incumbent = ref_task.get("score")
             ok = report["status"] == "ok" and report["coverage"] >= 0.999
             score = report["score"] if ok else None
@@ -13160,8 +14176,16 @@ class EvolverTools:
                 if mt_last_err_all:
                     fail_out["last_model_tool_error"] = mt_last_err_all
             return fail_out
-        values = [item["score"] for item in tasks.values()]
-        deltas = [item["delta"] for item in tasks.values() if item["delta"] is not None]
+        values = [
+            item["score"]
+            for item in tasks.values()
+            if not item.get("skipped_empty") and isinstance(item.get("score"), float)
+        ]
+        deltas = [
+            item["delta"]
+            for item in tasks.values()
+            if not item.get("skipped_empty") and item["delta"] is not None
+        ]
         mean_horizons = {
             str(h): round(float(sum(vals) / len(vals)), 4)
             for h, vals in sorted(horizon_deltas.items(), key=lambda kv: _horizon_sort_key(kv[0]))
@@ -13169,12 +14193,13 @@ class EvolverTools:
         out: dict[str, Any] = {
             "name": name,
             "status": "ok",
-            "mean": float(sum(values) / len(values)),
+            "mean": float(sum(values) / len(values)) if values else None,
             "gain": float(sum(deltas) / len(deltas)) if deltas else None,  # over the tasks the incumbent scored
             "better": sum(1 for delta in deltas if delta > SCREEN_TIE),
             "worse": sum(1 for delta in deltas if delta < -SCREEN_TIE),
             "worst": min(deltas) if deltas else None,
             "tasks": tasks,
+            **({"skipped_empty_tasks": sorted(skipped_empty_tasks)} if skipped_empty_tasks else {}),
         }
         if mean_horizons:
             out["horizons"] = mean_horizons
@@ -13187,12 +14212,17 @@ class EvolverTools:
                 f"死时距预警：{h_desc} 在全部评测任务上的本地技能均接近 0（|skill| < 1e-4），"
                 "表明该时距分支未生效或触发了静默回退。"
             )
-        zero_cell_tasks = _zero_skill_cell_collapse_tasks(reports, reference)
+        zero_cell_tasks, zero_cell_advisory_tasks = _zero_skill_cell_collapse_split(reports, reference)
         if zero_cell_tasks:
             out["zero_cell_tasks"] = zero_cell_tasks
             zc_msg = _zero_skill_cell_collapse_problem(zero_cell_tasks)
             if zc_msg:
                 out["zero_cell_warning"] = zc_msg
+        if zero_cell_advisory_tasks:
+            out["zero_cell_advisory_tasks"] = zero_cell_advisory_tasks
+            zc_adv = _zero_skill_cell_collapse_warning(zero_cell_advisory_tasks)
+            if zc_adv:
+                out["zero_cell_advisory"] = zc_adv
         if group_deltas:
             g_means = {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(group_deltas.items()) if vs}
             out["group_gains"] = g_means
@@ -19816,6 +20846,8 @@ class EvolverTools:
             eval_metrics["calibration_uq_mean"] = eval_result["mean"]
         if "pre_mean" in eval_result:
             eval_metrics["calibration_pre_mean"] = eval_result["pre_mean"]
+        eval_metrics["contract_version"] = CURRENT_ARTIFACT_CONTRACT_VERSION
+        eval_metrics["has_action_policy"] = bool(eff_action_policy)
         if eval_metrics:
             with contextlib.suppress(ArtifactError, OSError):
                 manifest = art_store.update_metrics(artifact_digest, eval_metrics)
@@ -19825,6 +20857,8 @@ class EvolverTools:
             "name": clean_name,
             "kind": clean_kind,
             "trainer": trainer_label,
+            "contract_version": CURRENT_ARTIFACT_CONTRACT_VERSION,
+            "has_action_policy": bool(eff_action_policy),
             "artifact_digest": artifact_digest,
             "digest": artifact_digest,
             "weights_file": manifest.get("weights_file"),
@@ -19896,6 +20930,8 @@ class EvolverTools:
             meta_bits = [
                 f"digest=`{artifact_digest[:16]}`",
                 f"trainer=`{trainer_label}`",
+                f"contract=`{CURRENT_ARTIFACT_CONTRACT_VERSION}`",
+                f"action_policy=`{str(bool(eff_action_policy)).lower()}`",
                 f"control_blind=`{str(eff_control_blind).lower()}`",
             ]
             if eff_control_blind:
@@ -19945,11 +20981,11 @@ class EvolverTools:
                 art_md = ev_dir / "model_artifacts.md"
                 if art_md.is_file():
                     existing = art_md.read_text(encoding="utf-8")
-                    if "## 本代新增独立模型制品" not in existing:
-                        existing = existing.rstrip() + "\n\n## 本代新增独立模型制品\n\n"
+                    if "## 当前契约制品（本代新训）" not in existing:
+                        existing = existing.rstrip() + "\n\n## 当前契约制品（本代新训）\n\n"
                     content = existing + note_line
                 else:
-                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品\n\n" + note_line
+                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 当前契约制品（本代新训）\n\n" + note_line
                 fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
                 tmp_path = Path(tmp_name)
                 try:
@@ -22896,7 +23932,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           bootstrap_frontier: Sequence[Mapping[str, Any]] = (),
           force_template_only: bool = False,
           bootstrap_probe_floor: float | None = None,
-          cold_start_drafts: Sequence[Mapping[str, Any]] = ()) -> str:
+          cold_start_drafts: Sequence[Mapping[str, Any]] = (),
+          has_sibling_screens: bool = False) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
@@ -23585,11 +24622,20 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         *(
             [
                 "- `model_artifacts.md`：本运行独立训练模型制品汇总"
-                "（训练器、关键超参、`metrics.json` 诊断、跨代谱系、近期失败/超时避坑记录、"
+                "（清晰区分**当前契约制品**与历史 pre-`action_policy` 旧制品，列出**待验证调研架构蓝图 `[UNTESTED]`**、"
+                "训练器、关键超参、`metrics.json` 诊断、跨代谱系、近期失败/超时避坑记录、"
                 "严格样本外 `pre`/`uq` 参考分及下游候选采纳/拒收/消融状态）"
                 + ("；历史自定义训练脚本已落盘于 `evidence/trainers/` 可直接读取迭代；" if has_model_trainers else "；")
             ]
             if has_model_artifacts
+            else []
+        ),
+        *(
+            [
+                "- `sibling_screens.md`：并行束兄弟分支已筛变体摘要（每次调用 `screen_templates` 自动同步，"
+                "用于跨分支去重，避免重复构建相同变体）；"
+            ]
+            if has_sibling_screens
             else []
         ),
         *(
@@ -23790,6 +24836,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 measurement: str | None = None,
                 base_measurement: str | None = None,
                 service_gate: Any | None = None,
+                sibling_screens_path: Path | None = None,
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -24579,6 +25626,25 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 work / "evidence",
                 [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)],
             )
+    untested_discovery_blueprints = _augment_model_artifacts_md(
+        work / "evidence",
+        view,
+        discovery=discovery,
+        artifact_store=(model_context.artifacts if mode_b and model_context is not None else None),
+        mode_b=mode_b,
+    )
+    eff_branch_id = (
+        stage_tag.lstrip("-")
+        or (str(starting_label or "").strip())
+        or name
+    )
+    if sibling_screens_path is not None:
+        init_siblings = _read_sibling_screen_entries(Path(sibling_screens_path), exclude_branch_id=eff_branch_id)
+        (work / "evidence").mkdir(parents=True, exist_ok=True)
+        (work / "evidence" / "sibling_screens.md").write_text(
+            _render_sibling_screens_md(init_siblings, own_branch_id=eff_branch_id),
+            encoding="utf-8",
+        )
     crossover_md = render_crossover_brief(
         incumbent, archived, pairs, brief_points,
         diversity=diversity, families_by_label=families_by_label,
@@ -24748,22 +25814,63 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     if exp_summary.strip():
         op_guide = (op_guide.rstrip() + "\n\n" + exp_summary.strip()) if op_guide.strip() else exp_summary.strip()
     shrink_info = _compute_local_to_holdout_shrinkage(exp_artifacts.get("records") or ())
+    trailing_shrink_ratio: float | None = (
+        finite_float(shrink_info.get("shrinkage_ratio")) if isinstance(shrink_info, Mapping) else None
+    )
     if isinstance(shrink_info, Mapping) and shrink_info.get("alert"):
         sample_desc = "、".join(
             f"`{s['label']}`(local {s['local_delta']:+.4f} → holdout {s['holdout_delta']:+.4f}, 留存 {s['ratio']:.0%})"
             for s in (shrink_info.get("samples") or ())
         )
-        shrink_block = "\n".join([
+        ret_mult = max(0.0, 1.0 - float(shrink_info["shrinkage_ratio"]))
+        shrink_lines = [
             "### 自适应本地过拟合警报（本地→隐藏期缩水率 > 50%）",
             "",
             f"- 最近 {shrink_info['trailing_count']} 次正向本地候选在隐藏期平均缩水 "
             f"**{shrink_info['shrinkage_ratio']:.0%}**"
             f"（`holdout_delta / local_delta = {shrink_info['retention_ratio']:.2f}`；"
             f"样本：{sample_desc}）。",
+            f"- **预期隐藏期增益折算公式**：`est_holdout_gain = local_gain * max(0.0, 1.0 - trailing_shrinkage)`"
+            f"（当前折算系数 `{ret_mult:.2f}`；例如本地 `+0.0100` 折算预期隐藏期仅约 `+{0.01 * ret_mult:.4f}`），"
+            "`screen_templates` 会自动附带 `est_holdout_gain`。",
             "- **立即停止**在静态本地窗口上继续微调超参/截断阈值（如 `VAL_MAX`、窗口长度、微小正则网格）；"
             "请切换正交模型族、引入新结构特征或激活 Mode B 异构架构以突破本地过拟合天花板。",
-        ])
+        ]
+        if mode_b_any_on:
+            bp_names = [str(bp["method"]) for bp in untested_discovery_blueprints[:4] if bp.get("method")]
+            if bp_names:
+                bp_list_txt = "、".join(f"`{nm}`" for nm in bp_names)
+                mb_directive = (
+                    f"- **Mode B 待验证调研蓝图强制探索指令**：当前 Mode B 模型工具已开启且触发本地过拟合警报，"
+                    f"请务必在本会话（尤其是探索槽位/分支）实测至少 **1 个**未在当前 `action_policy` 契约下验证过的"
+                    f"调研蓝图（待验证：{bp_list_txt}；详见 `evidence/model_artifacts.md` 中的 `[UNTESTED]` 列表），"
+                    "切勿以旧代 pre-`action_policy` 失败记录为由跳过 Mode B 训练或预训练探测！"
+                )
+            else:
+                mb_directive = (
+                    "- **Mode B 异构模型探索指令**：当前 Mode B 模型工具已开启且触发本地过拟合警报，"
+                    "请务必在本会话实测至少 **1 个**未在当前 `action_policy` 契约下验证过的 Mode B 模型族或蓝图"
+                    "（`train_standalone_model` / `probe_pretrained_model` / `fit_custom_model`），"
+                    "切勿以旧代 pre-`action_policy` 失败记录为由跳过 Mode B！"
+                )
+            shrink_lines.append(mb_directive)
+            prompt = (
+                prompt
+                + " ⚠ 本地→隐藏期缩水率 > 50%：请优先查看 evidence/model_artifacts.md 中的当前契约制品与"
+                " [UNTESTED] 待验证调研蓝图，务必实测至少 1 个未测试的 Mode B 蓝图（勿以旧契约失败记录跳过）。"
+            )
+        shrink_block = "\n".join(shrink_lines)
         op_guide = (op_guide.rstrip() + "\n\n" + shrink_block) if op_guide.strip() else shrink_block
+    elif isinstance(shrink_info, Mapping) and trailing_shrink_ratio is not None:
+        ret_mult = max(0.0, 1.0 - trailing_shrink_ratio)
+        cal_block = "\n".join([
+            "### 本地→隐藏期缩水校准参考",
+            "",
+            f"- 最近 {shrink_info['trailing_count']} 次正向本地候选的隐藏期留存率为 "
+            f"`{shrink_info['retention_ratio']:.2f}`（缩水率 `{trailing_shrink_ratio:.0%}`）；"
+            f"`screen_templates` 将附带 `est_holdout_gain = local_gain * {ret_mult:.2f}` 辅助评估真实泛化期望。",
+        ])
+        op_guide = (op_guide.rstrip() + "\n\n" + cal_block) if op_guide.strip() else cal_block
     # Start the builder's full budget right after workspace/evidence preparation finishes so disk & ledger
     # assembly overhead never subtracts from the evolver's allotted minutes.
     deadline = gateway.deadline = clock.now() + base_budget
@@ -24808,7 +25915,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         has_lineage_chain=bool(evidence.get("lineage_chain")),
         has_trial_journal=bool(evidence.get("trial_journal")),
         model_context=model_context if mode_b else None,
-        has_model_artifacts=bool(evidence.get("model_artifacts")),
+        has_model_artifacts=bool(
+            evidence.get("model_artifacts") or (work / "evidence" / "model_artifacts.md").is_file()
+        ),
         has_model_trainers=bool(evidence.get("model_trainers")),
         model_artifact_count=artifact_count,
         has_acquired_resources=has_acquired_resources,
@@ -24822,6 +25931,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         force_template_only=force_template_only,
         bootstrap_probe_floor=eff_boot_probe_floor,
         cold_start_drafts=list(loaded_drafts.values()),
+        has_sibling_screens=bool(sibling_screens_path is not None),
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:
@@ -24859,14 +25969,18 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 sm_obj = cand_rec.get("smoke")
                 sm_tasks = sm_obj.get("tasks") if isinstance(sm_obj, Mapping) else None
                 if isinstance(sm_tasks, Mapping) and all(tid in sm_tasks for tid in req_tids):
+                    non_empty_req_tids = [
+                        tid for tid in req_tids
+                        if not _is_empty_stage_report(sm_tasks.get(tid))
+                    ]
                     sm_scs = [
                         sc
-                        for tid in req_tids
+                        for tid in non_empty_req_tids
                         if isinstance(sm_tasks.get(tid), Mapping)
                         and sm_tasks[tid].get("status") == "ok"
                         and (sc := finite_float(sm_tasks[tid].get("score"))) is not None
                     ]
-                    if len(sm_scs) == len(req_tids):
+                    if non_empty_req_tids and len(sm_scs) == len(non_empty_req_tids):
                         frontier_local_scores[f_lbl] = float(sum(sm_scs) / len(sm_scs))
         f_bench_digs = tuple(b.digest for b in real_benches_for_frontier)
         f_mt_dig = str(getattr(model_context, "digest", "") or "") if mode_b else ""
@@ -24886,14 +26000,18 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                     and not _smoke_reports_have_gate_failure(f_reps)
                     and all(b.task.id in f_reps for b in real_benches_for_frontier)
                 ):
+                    non_empty_f_benches = [
+                        b for b in real_benches_for_frontier
+                        if not _is_empty_stage_report(f_reps.get(b.task.id), bench=b)
+                    ]
                     f_scs = [
                         sc
-                        for b in real_benches_for_frontier
+                        for b in non_empty_f_benches
                         if isinstance(f_reps.get(b.task.id), Mapping)
                         and f_reps[b.task.id].get("status") == "ok"
                         and (sc := finite_float(f_reps[b.task.id].get("score"))) is not None
                     ]
-                    if len(f_scs) == len(real_benches_for_frontier):
+                    if non_empty_f_benches and len(f_scs) == len(non_empty_f_benches):
                         frontier_local_scores[f_lbl] = float(sum(f_scs) / len(f_scs))
     tools = EvolverTools(root=root, incumbent=incumbent, names=names, tag=tag, smoke=benches[tasks[0].id],
                          others=[benches[task.id] for task in tasks[1:]], runtime=runtime, limits=limits,
@@ -24926,7 +26044,10 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          artifact_family_map=artifact_family_map,
                          drafts=loaded_drafts,
                          drafts_dir=eff_drafts_dir,
-                         run_id=run_id)
+                         run_id=run_id,
+                         sibling_screens_path=sibling_screens_path,
+                         branch_id=eff_branch_id,
+                         trailing_shrinkage=trailing_shrink_ratio)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:

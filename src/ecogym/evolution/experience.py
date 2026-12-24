@@ -2241,6 +2241,109 @@ def _extract_candidate_template_gain(
     return None
 
 
+INCUMBENT_STOCHASTIC_CRASH_EOT_THRESHOLD = -0.02
+
+
+def _extract_template_attribution_tradeoff_context(
+    round_: Mapping[str, Any],
+    cand: Mapping[str, Any],
+    *,
+    name: str,
+    digest_id: str,
+    task_groups: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Extract deterministic template task/group deltas and incumbent stochastic crash signals."""
+
+    out: dict[str, Any] = {
+        "template_task_deltas": {},
+        "template_groups": {},
+        "inc_task_eots": {},
+        "incumbent_crash_tasks": [],
+        "incumbent_stochastic_crash": False,
+    }
+    tattr = round_.get("template_attribution")
+    if not isinstance(tattr, Mapping) or not isinstance(tattr.get("arms"), Mapping):
+        return out
+    arms = tattr["arms"]
+    inc_arm = arms.get("incumbent")
+    cand_arm = arms.get(name) if name else None
+    if not isinstance(cand_arm, Mapping) and digest_id:
+        for arm_lbl, arm_val in arms.items():
+            if (
+                arm_lbl != "incumbent"
+                and isinstance(arm_val, Mapping)
+                and str(arm_val.get("harness") or "") == digest_id
+            ):
+                cand_arm = arm_val
+                break
+    if not isinstance(inc_arm, Mapping) or not isinstance(cand_arm, Mapping):
+        return out
+    inc_tasks = inc_arm.get("tasks") if isinstance(inc_arm.get("tasks"), Mapping) else {}
+    cand_tasks = cand_arm.get("tasks") if isinstance(cand_arm.get("tasks"), Mapping) else {}
+
+    dec_inc_by_task: dict[str, float] = {}
+    dec = cand.get("decision")
+    if isinstance(dec, Mapping):
+        for item in dec.get("tasks") or ():
+            if isinstance(item, Mapping):
+                tid_s = str(item.get("task") or "")
+                iv = finite_float(item.get("incumbent"))
+                if tid_s and iv is not None:
+                    dec_inc_by_task[tid_s] = iv
+
+    tpl_deltas: dict[str, float] = {}
+    inc_eots: dict[str, float] = {}
+    crash_tasks: list[str] = []
+    for tid, i_row in inc_tasks.items():
+        if not isinstance(i_row, Mapping):
+            continue
+        i_tpl = i_row.get("template") if isinstance(i_row.get("template"), Mapping) else {}
+        if i_tpl.get("status") != "ok":
+            continue
+        i_sc = finite_float(i_tpl.get("score"))
+        if i_sc is None:
+            continue
+        tid_s = str(tid)
+        i_eot = finite_float(i_row.get("episode_over_template"))
+        if i_eot is None:
+            i_ep = finite_float(i_row.get("episode_mean"))
+            if i_ep is None:
+                i_ep = dec_inc_by_task.get(tid_s)
+            if i_ep is not None:
+                i_eot = i_ep - i_sc
+        if i_eot is not None:
+            inc_eots[tid_s] = float(i_eot)
+            if i_eot < INCUMBENT_STOCHASTIC_CRASH_EOT_THRESHOLD:
+                crash_tasks.append(tid_s)
+
+        c_row = cand_tasks.get(tid)
+        if not isinstance(c_row, Mapping):
+            continue
+        c_tpl = c_row.get("template") if isinstance(c_row.get("template"), Mapping) else {}
+        if c_tpl.get("status") != "ok":
+            continue
+        c_sc = finite_float(c_tpl.get("score"))
+        if c_sc is None:
+            continue
+        tpl_deltas[tid_s] = float(c_sc - i_sc)
+
+    g_buckets: dict[str, list[float]] = {}
+    for tid_s, dv in tpl_deltas.items():
+        grp = _infer_task_group(tid_s, task_groups)
+        g_buckets.setdefault(grp, []).append(dv)
+    tpl_groups = (
+        {g: round(float(sum(vs) / len(vs)), 4) for g, vs in sorted(g_buckets.items()) if vs}
+        if g_buckets
+        else {}
+    )
+    out["template_task_deltas"] = tpl_deltas
+    out["template_groups"] = tpl_groups
+    out["inc_task_eots"] = inc_eots
+    out["incumbent_crash_tasks"] = sorted(crash_tasks)
+    out["incumbent_stochastic_crash"] = bool(crash_tasks)
+    return out
+
+
 def _paired_positive_support(deltas: Sequence[float]) -> bool:
     """Return True when per-task paired deltas show statistical positive support beyond coin-flip noise.
 
@@ -2309,6 +2412,10 @@ def _classify_verdict(
     base_win_share: float | None = None,
     base_task_deltas: Sequence[float] | None = None,
     base_err_corr: float | None = None,
+    template_task_deltas: Sequence[float] | None = None,
+    template_groups: Mapping[str, float] | None = None,
+    template_only: bool = False,
+    incumbent_stochastic_crash: bool = False,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -2512,6 +2619,32 @@ def _classify_verdict(
     # Trade-off specialist across horizons, task groups, or severe/inconsistent single-task regressions.
     # Avoid downgrading broad high-gain candidates (all horizons & groups positive, win_share >= 0.625,
     # no credible task veto, and only mild stochastic noise dips > -0.020) from CONFIRMED_MICRO_STEP.
+    # When deterministic template_task_deltas are available AND (candidate is template_only OR incumbent
+    # suffered a stochastic episode crash inc_eot < -0.02 on an outlier task), evaluate t_tradeoff and
+    # g_tradeoff on deterministic template deltas instead of noisy stochastic episode deltas.
+    clean_det_deltas = [
+        float(d)
+        for d in (template_task_deltas or ())
+        if isinstance(d, (int, float)) and not isinstance(d, bool) and math.isfinite(float(d))
+    ]
+    use_det_tradeoff = bool(
+        len(clean_det_deltas) >= 2 and (template_only or incumbent_stochastic_crash)
+    )
+    if use_det_tradeoff:
+        tradeoff_task_deltas = clean_det_deltas
+        tradeoff_mean_delta = float(sum(clean_det_deltas) / len(clean_det_deltas))
+        tradeoff_win_share = float(sum(1 for d in clean_det_deltas if d > 0.0) / len(clean_det_deltas))
+        tradeoff_groups = (
+            template_groups
+            if (not using_base_groups and template_groups)
+            else eff_groups
+        )
+    else:
+        tradeoff_task_deltas = list(task_deltas)
+        tradeoff_mean_delta = hidden_delta
+        tradeoff_win_share = win_share
+        tradeoff_groups = eff_groups
+
     h_vals = list(horizons.values())
     suppress_inc_horizon_split = bool(
         non_inc_base_protected and eff_base_deficit is not None and eff_base_deficit < -0.001
@@ -2522,18 +2655,18 @@ def _classify_verdict(
         and max(h_vals) >= 0.004
         and min(h_vals) <= -0.002
     )
-    g_vals = list(eff_groups.values())
+    g_vals = list(tradeoff_groups.values())
     g_tradeoff = len(g_vals) >= 2 and (
         (max(g_vals) >= 0.003 and min(g_vals) <= -0.002)
         or (max(g_vals) >= 0.015 and min(g_vals) <= -0.001)
     )
     t_tradeoff = (
-        len(task_deltas) >= 2
-        and hidden_delta >= 0.005
-        and max(task_deltas) >= 0.015
+        len(tradeoff_task_deltas) >= 2
+        and tradeoff_mean_delta >= 0.005
+        and max(tradeoff_task_deltas) >= 0.015
         and (
-            min(task_deltas) <= -0.020
-            or (win_share < 0.625 and min(task_deltas) <= -0.005)
+            min(tradeoff_task_deltas) <= -0.020
+            or (tradeoff_win_share < 0.625 and min(tradeoff_task_deltas) <= -0.005)
         )
     )
     if h_tradeoff or g_tradeoff or t_tradeoff:
@@ -2544,20 +2677,25 @@ def _classify_verdict(
                 f"时距分化（相对在任）：h={best_h} {horizons[best_h]:+.4f} vs h={worst_h} {horizons[worst_h]:+.4f}"
             )
         if g_tradeoff:
-            best_g = max(eff_groups, key=eff_groups.__getitem__)
-            worst_g = min(eff_groups, key=eff_groups.__getitem__)
+            best_g = max(tradeoff_groups, key=tradeoff_groups.__getitem__)
+            worst_g = min(tradeoff_groups, key=tradeoff_groups.__getitem__)
             if using_base_groups:
                 b_lbl = base_label or "非在任起点"
                 scale_lbl = "·模板直评" if base_hidden_scale == "template" else ""
                 ref_prefix = f"相对起点 `{b_lbl}`{scale_lbl}"
+            elif use_det_tradeoff and template_groups:
+                ref_prefix = "相对在任·模板直评"
             else:
                 ref_prefix = "相对在任"
             flags.append(
                 f"数据组分化（{ref_prefix}）："
-                f"{best_g} {eff_groups[best_g]:+.4f} vs {worst_g} {eff_groups[worst_g]:+.4f}"
+                f"{best_g} {tradeoff_groups[best_g]:+.4f} vs {worst_g} {tradeoff_groups[worst_g]:+.4f}"
             )
         if t_tradeoff and not (h_tradeoff or g_tradeoff):
-            flags.append(f"任务分化（相对在任）：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
+            t_ref = "相对在任·模板直评" if use_det_tradeoff else "相对在任"
+            flags.append(
+                f"任务分化（{t_ref}）：最佳 {max(tradeoff_task_deltas):+.4f} vs 最差 {min(tradeoff_task_deltas):+.4f}"
+            )
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
     # Site 3 (ceteris-paribus CONFIRMED_MICRO_STEP, V27 noise-echo shutdown):
@@ -3580,6 +3718,27 @@ def build_attribution_records(
             early_pruned = reason == "pruned_after_replicate_0"
             timeout_contaminated, jto_count, cand_ep_total = candidate_judge_timeout_info(round_, cand)
             template_gain = _extract_candidate_template_gain(round_, cand, name=name, digest_id=digest_id)
+            tattr_tradeoff = _extract_template_attribution_tradeoff_context(
+                round_,
+                cand,
+                name=name,
+                digest_id=digest_id,
+                task_groups=task_groups,
+            )
+            cand_changed_paths = [
+                str(ch.get("path") or "")
+                for ch in changes
+                if isinstance(ch, Mapping) and str(ch.get("path") or "")
+            ]
+            cand_template_only = bool(cand.get("template_only")) or (
+                bool(profile["is_template_change"])
+                and not bool(profile["is_prose_only"])
+                and bool(cand_changed_paths)
+                and all(p.startswith("template/") or p == "harness.toml" for p in cand_changed_paths)
+            )
+            tpl_task_deltas_list = list(tattr_tradeoff["template_task_deltas"].values())
+            tpl_groups_map = tattr_tradeoff["template_groups"]
+            inc_stochastic_crash = bool(tattr_tradeoff["incumbent_stochastic_crash"])
             base_cmp = (
                 _resolve_base_hidden_comparison(
                     round_,
@@ -3675,6 +3834,10 @@ def build_attribution_records(
                     base_win_share=base_win_share,
                     base_task_deltas=base_task_deltas or None,
                     base_err_corr=base_err_corr,
+                    template_task_deltas=tpl_task_deltas_list or None,
+                    template_groups=tpl_groups_map or None,
+                    template_only=cand_template_only,
+                    incumbent_stochastic_crash=inc_stochastic_crash,
                 )
             exp_check = _check_expectations(
                 spec,

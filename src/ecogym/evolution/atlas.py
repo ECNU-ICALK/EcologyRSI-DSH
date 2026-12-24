@@ -120,16 +120,28 @@ def _max_nan_gap(arr: np.ndarray) -> int:
     return int(np.max(ends - starts)) if starts.size else 0
 
 
-def _is_monotone_cumulative(name: str, arr: np.ndarray) -> bool:
+def _is_monotone_cumulative(name: str, arr: np.ndarray, *, role: str = "") -> bool:
+    if str(role or "").strip().lower() == "calendar":
+        return False
     fin = arr[np.isfinite(arr)]
     if fin.size < 12 or (arr.size > 0 and fin.size / arr.size < 0.10):
         return False
     sd = float(np.std(fin))
     if sd <= 1e-9:
         return False
-    low = name.lower()
+    low = name.lower().strip()
     if low.startswith(("cumulative_", "cum_")):
         return True
+    is_periodic_trig = (
+        low in (
+            "doy_cos", "doy_sin", "tod_cos", "tod_sin", "hour_cos", "hour_sin",
+            "dow_cos", "dow_sin", "month_cos", "month_sin", "woy_cos", "woy_sin",
+        )
+        or low.endswith(("_cos", "_sin"))
+        or bool(re.search(r"(?:^|_)(?:cos|sin)(?:_|\d|$)", low))
+    )
+    if is_periodic_trig and float(np.min(fin)) >= -1.01 and float(np.max(fin)) <= 1.01:
+        return False
     if fin.size < 24:
         return False
     diffs = np.diff(fin)
@@ -890,6 +902,7 @@ def build_data_atlas(
         fit_map: dict[str, tuple[float, float]] = {}
         for col in visible_columns(bench):
             col_arr = bench.frame.columns[col]
+            role = bench.frame.specs[col].role
             vis_parts: list[np.ndarray] = []
             fit_parts: list[np.ndarray] = []
             uq_parts: list[np.ndarray] = []
@@ -903,7 +916,7 @@ def build_data_atlas(
                 if ep_vis.size:
                     vis_parts.append(ep_vis)
                     gap = max(gap, _max_nan_gap(ep_vis))
-                    if (col not in tset) and _is_monotone_cumulative(col, ep_vis):
+                    if (col not in tset) and _is_monotone_cumulative(col, ep_vis, role=role):
                         is_cum = True
                 if ep_fit.size:
                     fit_parts.append(ep_fit)
@@ -920,7 +933,6 @@ def build_data_atlas(
             if is_cum:
                 all_cumulative_cols.add(col)
             d_val = _cohen_d(arr_fit, arr_uq)
-            role = bench.frame.specs[col].role
             col_roles[col] = role
             col_stats_by_group.setdefault(gid, {}).setdefault(col, []).append({
                 "task": task.id,
