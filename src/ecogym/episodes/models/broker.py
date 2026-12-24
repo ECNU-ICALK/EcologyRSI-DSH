@@ -7278,6 +7278,7 @@ class ModelBroker:
                         if isinstance(payload.get("spec"), Mapping) and payload.get("spec")
                         else spec
                     )
+                    sub_raw_fcov = req_arrays.get("future_covariates") if use_known_future else None
                     if position is None or position < 0:
                         fit_aligned = _align_target_columns(fit_values, columns, req_spec)
                         if fit_segment_id is not None and fit_aligned.shape[0] > 0:
@@ -7286,7 +7287,26 @@ class ModelBroker:
                                 fit_aligned = _mask_window_for_segment(fit_aligned, f_seg)
                         fit_fut_last: np.ndarray | None = None
                         fit_f2p: np.ndarray | None = None
-                        if use_known_future and fit_future is not None:
+                        if sub_raw_fcov is not None:
+                            sf_2d = np.asarray(sub_raw_fcov, dtype=np.float64)
+                            if sf_2d.ndim == 1:
+                                sf_2d = sf_2d[:, None]
+                            if sf_2d.size > 0:
+                                fit_fut_last = np.ascontiguousarray(sf_2d, dtype=np.float64)
+                                eff_fc_fit = list(params.get("future_columns") or future_columns or ())
+                                fit_f2p = (
+                                    np.asarray(req_arrays["future_to_past_col_map"], dtype=np.int32).reshape(-1)
+                                    if "future_to_past_col_map" in req_arrays
+                                    else _resolve_future_to_past_col_map(
+                                        n_future_cols=fit_fut_last.shape[1],
+                                        n_past_cols=fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1,
+                                        columns=columns,
+                                        future_columns=eff_fc_fit,
+                                        future_to_past_col_map=future_to_past_col_map,
+                                        spec=req_spec,
+                                    )
+                                )
+                        elif use_known_future and fit_future is not None:
                             ff_arr = np.asarray(fit_future, dtype=np.float64)
                             if ff_arr.ndim == 3 and ff_arr.shape[0] > 0 and ff_arr.shape[1] > 0 and ff_arr.shape[2] > 0:
                                 raw_f2p = _resolve_future_to_past_col_map(
@@ -7332,90 +7352,155 @@ class ModelBroker:
                         )
                         tsfm_dev = _extract_device_used(tsfm_meta)
                     else:
-                        spec_targets = list(spec.get("targets") or [])
-                        spec_horizons = [int(h) for h in (spec.get("horizons") or [1])]
-                        req_targets = list(req_spec.get("targets") or [])
-                        req_horizons = [int(h) for h in (req_spec.get("horizons") or [])]
-                        targets_sub = (not req_targets) or (
-                            bool(spec_targets) and set(req_targets).issubset(spec_targets)
-                        )
-                        horizons_sub = (not req_horizons) or set(req_horizons).issubset(spec_horizons)
-                        warmup_spec = spec if (targets_sub and horizons_sub) else req_spec
-                        if probe_positions is not None:
-                            pos_arr = np.unique(np.asarray(probe_positions, dtype=np.int64).reshape(-1))
-                            pos_i = int(position)
-                            loc = int(np.searchsorted(pos_arr, pos_i))
-                            if loc < pos_arr.size and int(pos_arr[loc]) == pos_i:
-                                eff_positions = pos_arr
-                                pick_idx = loc
-                            else:
-                                eff_positions = np.array([pos_i], dtype=np.int64)
-                                pick_idx = 0
-                            warmed = self.warmup_probe_tsfm(
+                        use_modified_raw_future = False
+                        sub_f_2d: np.ndarray | None = None
+                        if sub_raw_fcov is not None:
+                            sub_f_2d = np.asarray(sub_raw_fcov, dtype=np.float64)
+                            if sub_f_2d.ndim == 1:
+                                sub_f_2d = sub_f_2d[:, None]
+                            if sub_f_2d.size > 0:
+                                raw_fut_matches = False
+                                if stage_future is not None:
+                                    sf_chk = np.asarray(stage_future, dtype=np.float64)
+                                    if sf_chk.ndim == 2:
+                                        sf_chk = sf_chk[:, :, None]
+                                    pos_i_chk = int(position)
+                                    if sf_chk.ndim == 3 and 0 <= pos_i_chk < sf_chk.shape[0]:
+                                        exp_f_chk = sf_chk[pos_i_chk]
+                                        raw_fut_matches = bool(
+                                            sub_f_2d.shape == exp_f_chk.shape
+                                            and np.array_equal(sub_f_2d, exp_f_chk, equal_nan=True)
+                                        )
+                                if not raw_fut_matches:
+                                    use_modified_raw_future = True
+                        if use_modified_raw_future and sub_f_2d is not None:
+                            fit_aligned = _align_target_columns(fit_values, columns, req_spec)
+                            stg_aligned = _align_target_columns(stage_values, columns, req_spec)
+                            pos_clamped = min(max(0, int(position)), max(0, stg_aligned.shape[0] - 1))
+                            hist_mod = (
+                                np.vstack([fit_aligned, stg_aligned[: pos_clamped + 1]])
+                                if fit_aligned.shape[0] > 0
+                                else stg_aligned[: pos_clamped + 1]
+                            )
+                            full_seg_mod = _combine_fit_stage_segments(
+                                fit_aligned.shape[0], stg_aligned.shape[0], fit_segment_id, stage_segment_id
+                            )
+                            if full_seg_mod is not None and hist_mod.shape[0] > 0:
+                                hist_mod = _mask_window_for_segment(hist_mod, full_seg_mod[: hist_mod.shape[0]])
+                            eff_fc_mod = list(params.get("future_columns") or future_columns or ())
+                            mod_f2p = (
+                                np.asarray(req_arrays["future_to_past_col_map"], dtype=np.int32).reshape(-1)
+                                if "future_to_past_col_map" in req_arrays
+                                else _resolve_future_to_past_col_map(
+                                    n_future_cols=sub_f_2d.shape[1],
+                                    n_past_cols=hist_mod.shape[1] if hist_mod.ndim == 2 else 1,
+                                    columns=columns,
+                                    future_columns=eff_fc_mod,
+                                    future_to_past_col_map=future_to_past_col_map,
+                                    spec=req_spec,
+                                )
+                            )
+                            tsfm_meta = {}
+                            fc, hit = self.forecast_tsfm(
                                 model_id,
-                                stage=stage,
-                                columns=columns,
-                                fit_time=fit_time,
-                                fit_values=fit_values,
-                                stage_time=stage_time,
-                                stage_values=stage_values,
-                                step=step,
-                                spec=warmup_spec,
-                                probe_positions=eff_positions,
-                                stage_future=(stage_future if use_known_future else None),
-                                future_columns=(future_columns if use_known_future else ()),
-                                future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
-                                fit_segment_id=fit_segment_id,
-                                stage_segment_id=stage_segment_id,
+                                hist_mod,
+                                req_spec,
+                                future_covariates=np.ascontiguousarray(sub_f_2d, dtype=np.float64),
+                                future_to_past_col_map=mod_f2p,
                                 context_length=context_length,
                                 params=params,
                                 device=eff_device,
                                 cache=eff_cache,
-                                timeout=max(1.0, float(timeout)),
+                                timeout=timeout,
                                 cancel=cancel,
+                                meta_out=tsfm_meta,
                             )
-                            sparse = warmed["forecasts"]
-                            fc = _forecasts_matrix_to_dict(
-                                sparse[pick_idx],
-                                req_spec,
-                                trained_targets=list(warmup_spec.get("targets") or []),
-                                trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
-                            )
-                            hit = bool(warmed["cache_hit"])
-                            tsfm_dev = _extract_device_used(warmed)
+                            tsfm_dev = _extract_device_used(tsfm_meta)
                         else:
-                            warmed = self.warmup_stage_tsfm(
-                                model_id,
-                                stage=stage,
-                                columns=columns,
-                                fit_time=fit_time,
-                                fit_values=fit_values,
-                                stage_time=stage_time,
-                                stage_values=stage_values,
-                                step=step,
-                                spec=warmup_spec,
-                                stage_future=(stage_future if use_known_future else None),
-                                future_columns=(future_columns if use_known_future else ()),
-                                future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
-                                fit_segment_id=fit_segment_id,
-                                stage_segment_id=stage_segment_id,
-                                context_length=context_length,
-                                params=params,
-                                device=eff_device,
-                                cache=eff_cache,
-                                timeout=max(1.0, float(timeout)),
-                                cancel=cancel,
+                            spec_targets = list(spec.get("targets") or [])
+                            spec_horizons = [int(h) for h in (spec.get("horizons") or [1])]
+                            req_targets = list(req_spec.get("targets") or [])
+                            req_horizons = [int(h) for h in (req_spec.get("horizons") or [])]
+                            targets_sub = (not req_targets) or (
+                                bool(spec_targets) and set(req_targets).issubset(spec_targets)
                             )
-                            dense = warmed["forecasts"]
-                            idx = min(max(0, int(position)), dense.shape[0] - 1)
-                            fc = _forecasts_matrix_to_dict(
-                                dense[idx],
-                                req_spec,
-                                trained_targets=list(warmup_spec.get("targets") or []),
-                                trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
-                            )
-                            hit = bool(warmed["cache_hit"])
-                            tsfm_dev = _extract_device_used(warmed)
+                            horizons_sub = (not req_horizons) or set(req_horizons).issubset(spec_horizons)
+                            warmup_spec = spec if (targets_sub and horizons_sub) else req_spec
+                            if probe_positions is not None:
+                                pos_arr = np.unique(np.asarray(probe_positions, dtype=np.int64).reshape(-1))
+                                pos_i = int(position)
+                                loc = int(np.searchsorted(pos_arr, pos_i))
+                                if loc < pos_arr.size and int(pos_arr[loc]) == pos_i:
+                                    eff_positions = pos_arr
+                                    pick_idx = loc
+                                else:
+                                    eff_positions = np.array([pos_i], dtype=np.int64)
+                                    pick_idx = 0
+                                warmed = self.warmup_probe_tsfm(
+                                    model_id,
+                                    stage=stage,
+                                    columns=columns,
+                                    fit_time=fit_time,
+                                    fit_values=fit_values,
+                                    stage_time=stage_time,
+                                    stage_values=stage_values,
+                                    step=step,
+                                    spec=warmup_spec,
+                                    probe_positions=eff_positions,
+                                    stage_future=(stage_future if use_known_future else None),
+                                    future_columns=(future_columns if use_known_future else ()),
+                                    future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
+                                    fit_segment_id=fit_segment_id,
+                                    stage_segment_id=stage_segment_id,
+                                    context_length=context_length,
+                                    params=params,
+                                    device=eff_device,
+                                    cache=eff_cache,
+                                    timeout=max(1.0, float(timeout)),
+                                    cancel=cancel,
+                                )
+                                sparse = warmed["forecasts"]
+                                fc = _forecasts_matrix_to_dict(
+                                    sparse[pick_idx],
+                                    req_spec,
+                                    trained_targets=list(warmup_spec.get("targets") or []),
+                                    trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
+                                )
+                                hit = bool(warmed["cache_hit"])
+                                tsfm_dev = _extract_device_used(warmed)
+                            else:
+                                warmed = self.warmup_stage_tsfm(
+                                    model_id,
+                                    stage=stage,
+                                    columns=columns,
+                                    fit_time=fit_time,
+                                    fit_values=fit_values,
+                                    stage_time=stage_time,
+                                    stage_values=stage_values,
+                                    step=step,
+                                    spec=warmup_spec,
+                                    stage_future=(stage_future if use_known_future else None),
+                                    future_columns=(future_columns if use_known_future else ()),
+                                    future_to_past_col_map=(future_to_past_col_map if use_known_future else None),
+                                    fit_segment_id=fit_segment_id,
+                                    stage_segment_id=stage_segment_id,
+                                    context_length=context_length,
+                                    params=params,
+                                    device=eff_device,
+                                    cache=eff_cache,
+                                    timeout=max(1.0, float(timeout)),
+                                    cancel=cancel,
+                                )
+                                dense = warmed["forecasts"]
+                                idx = min(max(0, int(position)), dense.shape[0] - 1)
+                                fc = _forecasts_matrix_to_dict(
+                                    dense[idx],
+                                    req_spec,
+                                    trained_targets=list(warmup_spec.get("targets") or []),
+                                    trained_horizons=[int(h) for h in (warmup_spec.get("horizons") or [1])],
+                                )
+                                hit = bool(warmed["cache_hit"])
+                                tsfm_dev = _extract_device_used(warmed)
                 else:
                     hist = req_arrays["history"]
                     tsfm_meta = {}

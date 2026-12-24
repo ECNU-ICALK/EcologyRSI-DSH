@@ -438,6 +438,43 @@ def _to_numeric_matrix_with_cols(
             return np.zeros((n_rows, 0), dtype=np.float64), []
         return _df_to_float64(obj[[col_map[c] for c in numeric_cols]]), numeric_cols
     if isinstance(obj, Mapping):
+        if "values" in obj and (
+            isinstance(obj.get("columns"), (list, tuple))
+            or (
+                isinstance(obj["values"], np.ndarray)
+                and obj["values"].ndim == 2
+                and (not spec or "values" not in (spec.get("targets") or ()))
+            )
+        ):
+            vals_arr = np.asarray(obj["values"], dtype=np.float64)
+            if vals_arr.ndim == 1:
+                vals_arr = vals_arr[:, None]
+            raw_cols = [str(c) for c in (obj.get("columns") or ())]
+            if not raw_cols and spec and isinstance(spec.get("columns"), (list, tuple)):
+                raw_cols = [
+                    str(c["name"]) if isinstance(c, Mapping) and "name" in c else str(c)
+                    for c in spec["columns"]
+                ]
+            if raw_cols and vals_arr.ndim == 2 and len(raw_cols) == vals_arr.shape[1]:
+                keep_idx = [i for i, c in enumerate(raw_cols) if c != "segment_id"]
+                keep_cols = [raw_cols[i] for i in keep_idx]
+                mat = vals_arr[:, keep_idx]
+                if requested_columns:
+                    req = [str(c) for c in requested_columns if str(c) != "segment_id"]
+                    cidx = {{c: i for i, c in enumerate(keep_cols)}}
+                    picked = [c for c in req if c in cidx]
+                    if picked:
+                        return mat[:, [cidx[c] for c in picked]], picked
+                if align_targets and not requested_columns and spec and isinstance(spec.get("targets"), (list, tuple)):
+                    targets = [str(t) for t in spec["targets"] if str(t) in keep_cols]
+                    rest = [c for c in keep_cols if c not in targets]
+                    ordered = targets + rest
+                    if ordered != keep_cols:
+                        cidx = {{c: i for i, c in enumerate(keep_cols)}}
+                        return mat[:, [cidx[c] for c in ordered]], ordered
+                return mat, keep_cols
+            cols_out = [str(c) for c in requested_columns] if requested_columns else raw_cols
+            return vals_arr, cols_out
         key_map = {{str(k): k for k in obj.keys() if str(k) != "segment_id"}}
         if requested_columns:
             req = [str(c) for c in requested_columns if str(c) != "segment_id" and str(c) in key_map]
@@ -496,6 +533,10 @@ def _to_future_array_with_cols(
             obj, align_targets=False, requested_columns=requested_columns
         )
     if isinstance(obj, Mapping):
+        if "values" in obj and isinstance(obj.get("columns"), (list, tuple)):
+            return _to_numeric_matrix_with_cols(
+                obj, align_targets=False, requested_columns=requested_columns
+            )
         key_map = {{str(k): k for k in obj.keys() if str(k) != "segment_id"}}
         if requested_columns:
             req = [str(c) for c in requested_columns if str(c) != "segment_id" and str(c) in key_map]
@@ -908,6 +949,7 @@ def forecast_tsfm(
     history: Any,
     spec: dict[str, Any],
     *,
+    future: Any = None,
     use_raw_history: bool = True,
     use_known_future: bool | None = None,
     covariates: Any = None,
@@ -919,6 +961,9 @@ def forecast_tsfm(
 ) -> dict[str, list[float]]:
     """Forecast targets using a pretrained Time Series Foundation Model.
 
+    Accepts optional ``future`` as a first-class alias for ``future_covariates`` so templates can
+    call ``forecast_tsfm(model_id, history, spec, future=future)`` seamlessly in both judge mode
+    (preserving fast stage/probe dense warmup when ``future`` is unmodified) and array/HTTP mode.
     When ``use_known_future`` is ``None`` (the default), the broker automatically enables
     known-future covariates on tasks whose spec declares ``known_future_columns``. Pass
     ``use_known_future=False`` explicitly to force a past-only ablation.
@@ -927,6 +972,7 @@ def forecast_tsfm(
     wire_params = dict(params)
     if max_covariates is not None:
         wire_params["max_covariates"] = int(max_covariates)
+    req_fcols = list(spec.get("known_future_columns") or ()) if isinstance(spec, dict) else None
     if _is_judge_mode() and use_raw_history and covariates is None and future_covariates is None:
         raw_payload: dict[str, Any] = {{
             "model_id": str(model_id),
@@ -938,24 +984,41 @@ def forecast_tsfm(
             raw_payload["use_known_future"] = bool(use_known_future)
         if isinstance(spec, dict) and spec:
             raw_payload["spec"] = dict(spec)
-        result, _ = _dispatch("forecast_tsfm", raw_payload, None)
+        raw_arrays: dict[str, np.ndarray] | None = None
+        if future is not None and (use_known_future is None or bool(use_known_future)):
+            fcov_mat, fcov_cols = _to_future_array_with_cols(future, requested_columns=req_fcols)
+            if fcov_mat.size > 0:
+                raw_arrays = {{"future_covariates": fcov_mat}}
+                if fcov_cols and "future_columns" not in wire_params:
+                    wire_params["future_columns"] = fcov_cols
+                if future_to_past_col_map is not None:
+                    raw_arrays["future_to_past_col_map"] = np.asarray(
+                        future_to_past_col_map, dtype=np.int32
+                    ).reshape(-1)
+        result, _ = _dispatch("forecast_tsfm", raw_payload, raw_arrays)
         return _restore_forecasts(result["forecasts"])
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
     arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
     if covariates is not None:
         arrays["covariates"] = _to_numeric_matrix(covariates)
-    if future_covariates is not None:
-        fcov_mat, fcov_cols = _to_numeric_matrix_with_cols(future_covariates)
-        arrays["future_covariates"] = fcov_mat
-        if future_to_past_col_map is not None:
-            arrays["future_to_past_col_map"] = np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
-        elif covariates is None and hist_cols and fcov_cols:
-            pairings = (spec.get("future_pairings") or {{}}) if isinstance(spec, dict) else {{}}
-            h_idx = {{str(c): i for i, c in enumerate(hist_cols)}}
-            inferred = [h_idx.get(str(pairings.get(c, c)), -1) for c in fcov_cols]
-            if any(idx >= 0 for idx in inferred):
-                arrays["future_to_past_col_map"] = np.asarray(inferred, dtype=np.int32)
+    eff_future = future_covariates if future_covariates is not None else future
+    if eff_future is not None and (use_known_future is None or bool(use_known_future)):
+        fcov_mat, fcov_cols = _to_future_array_with_cols(eff_future, requested_columns=req_fcols)
+        if fcov_mat.size > 0:
+            arrays["future_covariates"] = fcov_mat
+            if fcov_cols and "future_columns" not in wire_params:
+                wire_params["future_columns"] = fcov_cols
+            if future_to_past_col_map is not None:
+                arrays["future_to_past_col_map"] = np.asarray(
+                    future_to_past_col_map, dtype=np.int32
+                ).reshape(-1)
+            elif covariates is None and hist_cols and fcov_cols:
+                pairings = (spec.get("future_pairings") or {{}}) if isinstance(spec, dict) else {{}}
+                h_idx = {{str(c): i for i, c in enumerate(hist_cols)}}
+                inferred = [h_idx.get(str(pairings.get(c, c)), -1) for c in fcov_cols]
+                if any(idx >= 0 for idx in inferred):
+                    arrays["future_to_past_col_map"] = np.asarray(inferred, dtype=np.int32)
     result, _ = _dispatch(
         "forecast_tsfm",
         {{

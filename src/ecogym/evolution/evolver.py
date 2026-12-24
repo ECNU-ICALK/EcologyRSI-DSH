@@ -318,6 +318,53 @@ _DEDUP_STRIP_CONFIG_KEYS = frozenset({
 })
 
 
+def _canonical_standalone_feature_schema(
+    feature_schema: Mapping[str, Any] | None,
+    *,
+    control_blind: bool = False,
+) -> dict[str, Any]:
+    """Canonicalize user-controlled ``feature_schema`` fields for exact cross-branch dedup comparison."""
+
+    raw = dict(feature_schema or {})
+    out: dict[str, Any] = {
+        "channel_independent": bool(raw.get("channel_independent", True)),
+        "control_blind": bool(control_blind),
+    }
+    for key in (
+        "univariate_only",
+        "role_semantic_exog",
+        "exog_columns",
+        "shared_targets",
+        "shared_exog",
+        "input_mode",
+        "context_length",
+        "generic_probe",
+        "per_series_standardized",
+    ):
+        if key in raw and raw[key] is not None:
+            out[key] = raw[key]
+    tf_mod = _import_tabular_features_module()
+    raw_ap = raw.get("action_policy")
+    raw_cm = raw.get("control_mask")
+    if tf_mod is not None and callable(getattr(tf_mod, "normalize_action_policy", None)):
+        with contextlib.suppress(ValueError):
+            norm_ap, norm_cm = tf_mod.normalize_action_policy(raw_ap, raw_cm)
+            if norm_ap:
+                out["action_policy"] = norm_ap
+            if norm_cm:
+                out["control_mask"] = {str(k): sorted(str(x) for x in v) for k, v in norm_cm.items()}
+    else:
+        if isinstance(raw_ap, Mapping) and raw_ap:
+            out["action_policy"] = raw_ap
+        if isinstance(raw_cm, Mapping) and raw_cm:
+            out["control_mask"] = {
+                str(k): sorted(str(x) for x in v)
+                for k, v in raw_cm.items()
+                if isinstance(v, (list, tuple, set, frozenset))
+            }
+    return jsonable(out)
+
+
 def _canonical_standalone_train_config(
     trainer_ref: str,
     config: Mapping[str, Any] | None,
@@ -347,8 +394,22 @@ def _canonical_standalone_train_config(
         out["n_epochs"] = int(out["epochs"])
     out["seed"] = int(seed)
     out["control_blind"] = bool(control_blind)
-    ap = out.get("action_policy")
-    out["action_policy"] = jsonable(ap) if isinstance(ap, Mapping) and ap else None
+    raw_ap = out.get("action_policy")
+    raw_cm = out.get("control_mask")
+    tf_mod = _import_tabular_features_module()
+    if tf_mod is not None and callable(getattr(tf_mod, "normalize_action_policy", None)):
+        try:
+            norm_ap, norm_cm = tf_mod.normalize_action_policy(raw_ap, raw_cm)
+            out["action_policy"] = jsonable(norm_ap) if norm_ap else None
+            out["control_mask"] = (
+                jsonable({str(k): sorted(str(x) for x in v) for k, v in norm_cm.items()}) if norm_cm else None
+            )
+        except ValueError:
+            out["action_policy"] = jsonable(raw_ap) if isinstance(raw_ap, Mapping) and raw_ap else None
+            out["control_mask"] = jsonable(raw_cm) if isinstance(raw_cm, Mapping) and raw_cm else None
+    else:
+        out["action_policy"] = jsonable(raw_ap) if isinstance(raw_ap, Mapping) and raw_ap else None
+        out["control_mask"] = jsonable(raw_cm) if isinstance(raw_cm, Mapping) and raw_cm else None
     if "action_monotonicity" not in out:
         out["action_monotonicity"] = None
     return jsonable(out)
@@ -7262,6 +7323,24 @@ class EvolverTools:
                                         "并在模型内隔离 `g` 输入（否则 `dry_run` 触发 `control_blind_conflict` 阻断）。"
                                     ),
                                 },
+                                "action_policy": {
+                                    "type": "object",
+                                    "description": (
+                                        "可选：按目标声明的未来控制因果策略映射 "
+                                        "`{target: {action_col: 'positive'|'negative'|'free'|'masked'}}` "
+                                        "（支持 `'*'` 通配符）。对 `'masked'` 槽位在嵌入层之前硬清零"
+                                        "（保证中性反事实雅可比 `∂ŷ/∂u ≡ 0`），"
+                                        "对 `'positive'`/`'negative'` 施加单调约束。"
+                                    ),
+                                },
+                                "control_mask": {
+                                    "type": "object",
+                                    "description": (
+                                        "可选：按目标声明的允许未来控制列白名单 "
+                                        "`{target: [allowed_action_col, ...]}` "
+                                        "（支持 `'*'` 通配符）；未列出的 action 未来列对对应目标自动结构性硬清零。"
+                                    ),
+                                },
                             },
                         },
                         self.train_standalone_model,
@@ -7377,7 +7456,7 @@ class EvolverTools:
           (1) negative incumbent score,
           (2) probe-hardest / lowest-probe task in the group (when counterfactual probes are active,
               preventing ``scope='fast'`` from picking easy high-probe slices while omitting probe-hard
-              siblings like ``agc2019.tomato@1``!),
+              siblings like ``group_a.hard_task@1``!),
           (3) sliced/OOD tasks (``':' in task.id``), then first member — keeping 1 parallel wave.
         - On smaller suites (``len(all_benches) < 6``), retains base + OOD coverage per group and
           guarantees the probe-hardest task is always included.
@@ -8257,8 +8336,13 @@ class EvolverTools:
             "blockers": blockers,
             "task_diagnostics": task_diag,
         }
-        with self._lock:
-            self._screened_salvage_candidates.append(rec)
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            salvage_list = getattr(self, "_screened_salvage_candidates", None)
+            if salvage_list is None:
+                salvage_list = []
+                self._screened_salvage_candidates = salvage_list
+            salvage_list.append(rec)
 
     def salvage_best_draft(self, *, session_status: str = "") -> dict[str, Any] | None:
         """Salvage the best passing/highest-scoring screened or validated template into a run-scoped draft.
@@ -14521,8 +14605,13 @@ class EvolverTools:
         tf_mod = _import_tabular_features_module()
         if tf_mod is not None and callable(getattr(tf_mod, "build_tabular_train_dataset", None)):
             try:
+                bt_kw: dict[str, Any] = {"feature_schema": dict(resolved_schema)}
+                if resolved_schema.get("action_policy") is not None:
+                    bt_kw["action_policy"] = resolved_schema["action_policy"]
+                if resolved_schema.get("control_mask") is not None:
+                    bt_kw["control_mask"] = resolved_schema["control_mask"]
                 x_tf, y_tf, tf_schema = tf_mod.build_tabular_train_dataset(
-                    prefix_items, feature_schema=dict(resolved_schema)
+                    prefix_items, **bt_kw
                 )
             except ValueError as exc:
                 raise ToolError(str(exc)) from None
@@ -18913,6 +19002,8 @@ class EvolverTools:
         parent_artifact_digest: str = "",
         optimization_note: str = "",
         control_blind: bool | None = None,
+        action_policy: dict[str, Any] | None = None,
+        control_mask: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Train a standalone pickle-free model artifact strictly on ``calibration_fit_prefix``."""
 
@@ -18923,6 +19014,10 @@ class EvolverTools:
             raise ToolError("model_training_enabled is False: standalone model training is disabled")
         if control_blind is not None and not isinstance(control_blind, bool):
             raise ToolError("control_blind must be a boolean")
+        if action_policy is not None and not isinstance(action_policy, dict):
+            raise ToolError("action_policy must be a JSON object")
+        if control_mask is not None and not isinstance(control_mask, dict):
+            raise ToolError("control_mask must be a JSON object")
         clean_name = str(name or "").strip()
         if not clean_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", clean_name):
             raise ToolError("name must be a clean domain-agnostic identifier (letters, digits, _, ., -)")
@@ -18948,6 +19043,42 @@ class EvolverTools:
             raise ToolError("config must be a JSON object")
         f_schema = dict(feature_schema or {})
         cfg_dict = dict(config or {})
+        eff_action_policy: dict[str, dict[str, str]] = {}
+        eff_control_mask: dict[str, list[str]] = {}
+        tf_mod_pol = _import_tabular_features_module()
+        if tf_mod_pol is not None and callable(getattr(tf_mod_pol, "_merge_action_policies", None)):
+            try:
+                eff_action_policy, eff_control_mask = tf_mod_pol._merge_action_policies(
+                    None, None, f_schema.get("action_policy"), f_schema.get("control_mask")
+                )
+                eff_action_policy, eff_control_mask = tf_mod_pol._merge_action_policies(
+                    eff_action_policy, eff_control_mask, cfg_dict.get("action_policy"), cfg_dict.get("control_mask")
+                )
+                if action_policy is not None or control_mask is not None:
+                    eff_action_policy, eff_control_mask = tf_mod_pol._merge_action_policies(
+                        eff_action_policy, eff_control_mask, action_policy, control_mask
+                    )
+            except ValueError as exc:
+                raise ToolError(f"invalid action_policy/control_mask: {exc}") from None
+        else:
+            if isinstance(action_policy, Mapping) and action_policy:
+                eff_action_policy = jsonable(action_policy)
+            elif isinstance(cfg_dict.get("action_policy"), Mapping) and cfg_dict.get("action_policy"):
+                eff_action_policy = jsonable(cfg_dict["action_policy"])
+            elif isinstance(f_schema.get("action_policy"), Mapping) and f_schema.get("action_policy"):
+                eff_action_policy = jsonable(f_schema["action_policy"])
+            if isinstance(control_mask, Mapping) and control_mask:
+                eff_control_mask = jsonable(control_mask)
+            elif isinstance(cfg_dict.get("control_mask"), Mapping) and cfg_dict.get("control_mask"):
+                eff_control_mask = jsonable(cfg_dict["control_mask"])
+            elif isinstance(f_schema.get("control_mask"), Mapping) and f_schema.get("control_mask"):
+                eff_control_mask = jsonable(f_schema["control_mask"])
+        if eff_action_policy:
+            f_schema["action_policy"] = eff_action_policy
+            cfg_dict["action_policy"] = eff_action_policy
+        if eff_control_mask:
+            f_schema["control_mask"] = eff_control_mask
+            cfg_dict["control_mask"] = eff_control_mask
         raw_seed = cfg_dict.get("seed", 0)
         if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
             raise ToolError(f"config.seed must be an integer, got {raw_seed!r}")
@@ -19064,6 +19195,7 @@ class EvolverTools:
             canon_cfg = _canonical_standalone_train_config(
                 trainer_ref, cfg_dict, seed=raw_seed, control_blind=eff_control_blind
             )
+            canon_fs = _canonical_standalone_feature_schema(f_schema, control_blind=eff_control_blind)
             if is_builtin_trainer and "n_epochs" in cfg_dict and "epochs" not in cfg_dict:
                 cfg_dict["epochs"] = canon_cfg.get("epochs", cfg_dict["n_epochs"])
             fit_prefix_dig = _fit_prefix_digest(train_data)
@@ -19125,7 +19257,8 @@ class EvolverTools:
                             a_canon = _canonical_standalone_train_config(
                                 trainer_ref, a_cfg_raw, seed=a_seed_i, control_blind=a_cb
                             )
-                            if a_canon == canon_cfg:
+                            a_canon_fs = _canonical_standalone_feature_schema(a_fs, control_blind=a_cb)
+                            if a_canon == canon_cfg and a_canon_fs == canon_fs:
                                 matched = True
                     if not matched:
                         continue
@@ -19210,26 +19343,42 @@ class EvolverTools:
                         resolved_schema["control_blind"] = eff_control_blind
                         broker = self.model_context.ensure_broker(cancel=self._judge_cancel)
                         try:
-                            train_out = broker.train_standalone(
-                                name=clean_name,
-                                kind=clean_kind,
-                                trainer=trainer_ref,
-                                train_data=broker_train_data,
-                                feature_schema=resolved_schema,
-                                config=cfg_dict,
-                                seed=raw_seed,
-                                train_tasks=train_task_ids,
-                                max_stage=MAX_STAGE_STANDALONE,
-                                created_by_run=str(getattr(self.model_context, "run_id", "")),
-                                created_by_gen=self.generation,
-                                device=self.model_context.config.model_device,
-                                cache=self.model_context.cache,
-                                artifacts=art_store,
-                                timeout=train_timeout,
-                                cancel=self._judge_cancel,
-                                **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
-                                **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
-                            )
+                            train_kw: dict[str, Any] = {
+                                "name": clean_name,
+                                "kind": clean_kind,
+                                "trainer": trainer_ref,
+                                "train_data": broker_train_data,
+                                "feature_schema": resolved_schema,
+                                "config": cfg_dict,
+                                "seed": raw_seed,
+                                "train_tasks": train_task_ids,
+                                "max_stage": MAX_STAGE_STANDALONE,
+                                "created_by_run": str(getattr(self.model_context, "run_id", "")),
+                                "created_by_gen": self.generation,
+                                "device": self.model_context.config.model_device,
+                                "cache": self.model_context.cache,
+                                "artifacts": art_store,
+                                "timeout": train_timeout,
+                                "cancel": self._judge_cancel,
+                            }
+                            if clean_parent:
+                                train_kw["parent_artifact_digest"] = clean_parent
+                            if clean_opt_note:
+                                train_kw["optimization_note"] = clean_opt_note
+                            if eff_action_policy or eff_control_mask:
+                                try:
+                                    b_sig = inspect.signature(broker.train_standalone).parameters
+                                    b_has_kw = any(
+                                        p.kind == inspect.Parameter.VAR_KEYWORD for p in b_sig.values()
+                                    )
+                                except (TypeError, ValueError):
+                                    b_sig = {}
+                                    b_has_kw = False
+                                if eff_action_policy and (b_has_kw or "action_policy" in b_sig):
+                                    train_kw["action_policy"] = eff_action_policy
+                                if eff_control_mask and (b_has_kw or "control_mask" in b_sig):
+                                    train_kw["control_mask"] = eff_control_mask
+                            train_out = broker.train_standalone(**train_kw)
                         except (ArtifactError, ValueError, RuntimeError, TimeoutError) as exc:
                             if (self._judge_cancel is not None and self._judge_cancel.is_set()) or (
                                 self.cancel is not None and self.cancel.is_set()
@@ -22204,7 +22353,8 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                       cancel: threading.Event | None, observe_search: Callable[[dict[str, Any]], None],
                       bottleneck_hint: str = "", model_context: Any | None = None,
                       event: Callable[[str, dict[str, Any]], None] | None = None,
-                      generation: int = 0, model_acquire_enabled: bool | None = None):
+                      generation: int = 0, model_acquire_enabled: bool | None = None,
+                      service_gate: Any | None = None):
     """``discovery.discover_methods`` with this module's gateway and agent (plus structured HF/PyPI lookup
     and verified pre-installation/weight-download tools when Mode B acquisition is enabled)."""
 
@@ -22572,6 +22722,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
         model_context=model_context,
         extra_sources=_get_reg_sources if (attach_registry or eff_acquire) else None,
         extra_queries=_get_reg_queries if attach_registry else None,
+        service_gate=service_gate,
     )
     with reg_lock:
         if acq_records:
@@ -23590,6 +23741,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 bootstrap_probe_floor: float | None = None,
                 cold_start_drafts: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
                 drafts_dir: Path | None = None,
+                measurement: str | None = None,
+                base_measurement: str | None = None,
+                service_gate: Any | None = None,
                 ) -> dict[str, Any]:
     """One evolver session. ``inherited_discovery``: the research an earlier relay stage of this generation
     handed over (``fold.round_discovery``); a session that runs no discovery of its own reads it as its handoff,
@@ -23614,8 +23768,18 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     base_budget = settings.minutes * 60
     timeouts = settings.timeouts
     deadline = started + base_budget  # awake time: a sleeping machine spends none of it
+    gw_opt_kw: dict[str, Any] = {}
+    if service_gate is not None:
+        try:
+            mg_params = inspect.signature(make_gateway).parameters
+            if "service_gate" in mg_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in mg_params.values()
+            ):
+                gw_opt_kw["service_gate"] = service_gate
+        except (TypeError, ValueError):
+            pass
     gateway = make_gateway(trajectory, tokens=settings.tokens, deadline=deadline,
-                           model=settings.model)  # an unusable model fails before anything is created
+                           model=settings.model, **gw_opt_kw)  # an unusable model fails before anything is created
     timeouts.apply(gateway, base_budget=base_budget, share=STALL_COMPENSATION_SHARE)
     gateway.tool_call_timeout_ms = max(
         2_400_000, int(limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)
@@ -23804,6 +23968,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 disc_extra["event"] = events
                 disc_extra["generation"] = generation
                 disc_extra["model_acquire_enabled"] = mode_b_acquire_on
+            if service_gate is not None:
+                disc_extra["service_gate"] = service_gate
             discovery, discovery_session = _discover_methods(
                 root=discovery_root, trajectory=trajectory.with_name(discovery_root.name), runtime=runtime,
                 settings=settings, tasks=tasks, benches=benches, limits=limits, started=clock.now(), cancel=cancel,
@@ -24560,7 +24726,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         len([r for r in (view.get("acquired_resources") or ()) if isinstance(r, Mapping)]),
         len(acq_round_snap.get("packages") or ()) + len(acq_round_snap.get("models") or ()),
     )
-    inc_ep_probe_rate = _observed_incumbent_episode_probe_rate(view, incumbent.digest)
+    inc_ep_probe_rate = _observed_incumbent_episode_probe_rate(
+        view, incumbent.digest, measurement=measurement, base_measurement=base_measurement
+    )
     eff_boot_probe_floor = finite_float(bootstrap_probe_floor)
     if eff_boot_probe_floor is not None:
         eff_boot_probe_floor = max(0.0, min(1.0, eff_boot_probe_floor))

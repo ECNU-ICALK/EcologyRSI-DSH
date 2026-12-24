@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import inspect
 import json
 import re
 import shutil
@@ -991,11 +992,22 @@ def discover_methods(
     model_context: Any | None = None,
     extra_sources: Mapping[str, str] | Callable[[], Mapping[str, str]] | None = None,
     extra_queries: Sequence[str] | Callable[[], Sequence[str]] | None = None,
+    service_gate: Any | None = None,
 ) -> tuple[dict[str, Any], Session]:
     minutes = settings.minutes * DISCOVERY_SHARE
     tokens = max(1, int(settings.tokens * DISCOVERY_SHARE))
     deadline = started + minutes * 60
-    gateway = make_gateway_fn(trajectory, tokens=tokens, deadline=deadline, model=settings.model)
+    gw_kw: dict[str, Any] = {"tokens": tokens, "deadline": deadline, "model": settings.model}
+    if service_gate is not None:
+        try:
+            sig_params = inspect.signature(make_gateway_fn).parameters
+            if "service_gate" in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                gw_kw["service_gate"] = service_gate
+        except (TypeError, ValueError):
+            pass
+    gateway = make_gateway_fn(trajectory, **gw_kw)
     timeouts = getattr(settings, "timeouts", None)
     if timeouts is not None:
         timeouts.apply(gateway, base_budget=minutes * 60, share=0.5)

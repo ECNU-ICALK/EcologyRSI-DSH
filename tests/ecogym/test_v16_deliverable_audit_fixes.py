@@ -1631,13 +1631,15 @@ class TestV16ColabDeliverableFixes(unittest.TestCase):
                 exec(compile(replay_src or "", "mode_b_replay_v16", "exec"), {})
             self.assertEqual(len(dl_calls), 4, dl_calls)
             replayed_map = {item["repo_id"]: item["revision"] for item in dl_calls}
+            # V27 vm-restore preserves requested_revision (None when "") so unpinned entries
+            # never fork duplicate repo@sha keys on VM restore.
             self.assertEqual(
                 replayed_map,
                 {
-                    "org/meta_only": "a" * 40,
-                    "org/unverified": "2" * 40,
-                    "org/cfg_only": "3" * 40,
-                    "org/zero_wt": "4" * 40,
+                    "org/meta_only": None,
+                    "org/unverified": None,
+                    "org/cfg_only": None,
+                    "org/zero_wt": None,
                 },
             )
             self.assertIn("models(replayed=4,skipped=1,failed=0)", buf.getvalue())

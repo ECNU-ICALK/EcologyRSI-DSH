@@ -2292,18 +2292,21 @@ class Gateway:
 
     @property
     def slow_wait_compensation_cap(self) -> float:
-        if self._slow_wait_compensation_cap is not None:
-            return max(0.0, self._slow_wait_compensation_cap)
-        return min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, self.stall_compensation_cap)
+        raw = getattr(self, "_slow_wait_compensation_cap", None)
+        if raw is not None:
+            return max(0.0, float(raw))
+        return min(SLOW_WAIT_COMPENSATION_MAX_SECONDS, float(getattr(self, "stall_compensation_cap", 0.0)))
 
     @slow_wait_compensation_cap.setter
     def slow_wait_compensation_cap(self, value: float | None) -> None:
         self._slow_wait_compensation_cap = None if value is None else max(0.0, float(value))
 
     def _resolve_health_hook(self) -> Any | None:
-        if self.service_gate is not None:
-            return self.service_gate
-        return get_model_health(self.model_ref) if self.model_ref else None
+        gate = getattr(self, "service_gate", None)
+        if gate is not None:
+            return gate
+        ref = getattr(self, "model_ref", None)
+        return get_model_health(ref) if ref else None
 
     def _should_report_outage_failure(self) -> bool:
         now = time.monotonic()
@@ -2333,8 +2336,8 @@ class Gateway:
         """Merged awake seconds this gateway spent cleanly paused while an outage gate was open."""
 
         with self._lock:
-            spans = list(self._outage_pause_spans)
-            active = list(self._active_outage_pauses.values()) if include_ongoing else []
+            spans = list(getattr(self, "_outage_pause_spans", ()))
+            active = list(getattr(self, "_active_outage_pauses", {}).values()) if include_ongoing else []
         end = clock.now() if until is None else until
         intervals: list[tuple[float, float]] = []
         for start, stop in spans:

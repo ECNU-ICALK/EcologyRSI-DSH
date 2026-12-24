@@ -683,7 +683,10 @@ class EvolverAcquisitionToolsTests(unittest.TestCase):
                 _patch_acquire_module(fake_acq, acq_dir=acq_root),
                 patch.object(sandbox_mod, "_safe_acquired_models_dir", fake_safe_acq, create=True),
             ):
-                res4 = tools.train_standalone_model("scratch_v2", "custom_neural", "train_scratch.py")
+                # Distinct seed avoids V27 cross-branch dedup hit against scratch_v1 so the custom script executes
+                res4 = tools.train_standalone_model(
+                    "scratch_v2", "custom_neural", "train_scratch.py", config={"seed": 1}
+                )
             self.assertTrue(res4["ok"])
             self.assertIn(False, seen_must_exist)
 

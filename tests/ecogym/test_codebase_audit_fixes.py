@@ -917,7 +917,8 @@ class DeliverableAuditPassTests(unittest.TestCase):
             "relay_origin": {"label": "r1a", "name": "r1a", "stage": 1},
             "proposal": "# 候选 a\n\n内容\n",
             "warnings": [
-                "候选 a 和 b 重叠度高；另请复核 候选 a 的修改以及 候选 a：稳定性",
+                "候选 a 和 b 重叠度高；另请复核 候选 a 的修改",
+                "另请复核 候选 a 的修改以及 候选 a：稳定性",
                 "候选 a的模板改动较小",
             ],
             "template_only": True,
@@ -931,9 +932,12 @@ class DeliverableAuditPassTests(unittest.TestCase):
             promoted = evo._promote_relay_finalists("run1", 1, SimpleNamespace(digest="inc"), [])
         self.assertEqual(len(promoted), 1)
         warnings = logged[0][1]["warnings"]
+        # V27 P2-6b: stale relay-stage sibling-overlap warning is stripped on single-finalist promotion,
+        # while genuine non-overlap warnings are still cleanly rebound to the promoted finalist label.
+        self.assertEqual(len(warnings), 2)
         self.assertEqual(
             warnings[0],
-            "候选 a（r1a） 和 原同段槽位 b 重叠度高；另请复核 候选 a（r1a） 的修改以及 候选 a（r1a）：稳定性",
+            "另请复核 候选 a（r1a） 的修改以及 候选 a（r1a）：稳定性",
         )
         self.assertEqual(warnings[1], "候选 a（r1a）的模板改动较小")
 

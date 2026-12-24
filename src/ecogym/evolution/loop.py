@@ -772,11 +772,19 @@ def _episode_health_fields(
 ) -> dict[str, Any]:
     """Compact episode health summary persisted onto round episode entries for reuse/baseline gating."""
 
+    stats_map = source.get("stats") if isinstance(source.get("stats"), Mapping) else {}
     lost = finite_float(source.get("lost_seconds")) or 0.0
     stalled = finite_float(source.get("stalled_seconds")) or 0.0
     extended = finite_float(source.get("extended_seconds")) or 0.0
-    hard_comp = finite_float(source.get("hard_stall_compensated_seconds"))
-    slow_comp = finite_float(source.get("slow_wait_compensated_seconds"))
+    hard_comp = finite_float(
+        source.get("hard_stall_compensated_seconds", stats_map.get("hard_stall_compensated_seconds"))
+    )
+    slow_comp = finite_float(
+        source.get("slow_wait_compensated_seconds", stats_map.get("slow_wait_compensated_seconds"))
+    )
+    ttfb_excess = finite_float(source.get("ttfb_excess_seconds", stats_map.get("ttfb_excess_seconds")))
+    stream_pause = finite_float(source.get("stream_pause_seconds", stats_map.get("stream_pause_seconds")))
+    asleep_s = finite_float(source.get("asleep_seconds"))
     eff_stall_comp = hard_comp if hard_comp is not None else extended
     uncomp = round(max(0.0, max(lost, stalled) - eff_stall_comp), 1)
     raw_evals = source.get("local_evaluations")
@@ -807,8 +815,16 @@ def _episode_health_fields(
     }
     if extended > 0.0:
         out["extended_seconds"] = round(float(extended), 1)
-    if slow_comp is not None and slow_comp > 0.0:
+    if hard_comp is not None and hard_comp > 0.0:
+        out["hard_stall_compensated_seconds"] = round(float(hard_comp), 1)
+    if slow_comp is not None and (slow_comp > 0.0 or (hard_comp is not None and hard_comp > 0.0)):
         out["slow_wait_compensated_seconds"] = round(float(slow_comp), 1)
+    if ttfb_excess is not None and ttfb_excess > 0.0:
+        out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
+    if stream_pause is not None and stream_pause > 0.0:
+        out["stream_pause_seconds"] = round(float(stream_pause), 1)
+    if asleep_s is not None and asleep_s > 0.0:
+        out["asleep_seconds"] = round(float(asleep_s), 1)
     if _is_provider_starved(source):
         out["provider_starved"] = True
     excess_wait = _provider_starved_excess_wait(source)
@@ -827,8 +843,14 @@ def _is_high_extension_relay_outlier(entry: Mapping[str, Any]) -> bool:
     if budget_s is None or budget_s <= 0.0:
         return False
     slow_comp = finite_float(entry.get("slow_wait_compensated_seconds"))
+    hard_comp = finite_float(entry.get("hard_stall_compensated_seconds"))
     ext = finite_float(entry.get("extended_seconds"))
-    eff_ext = slow_comp if slow_comp is not None else ext
+    if slow_comp is not None:
+        eff_ext = slow_comp
+    elif hard_comp is not None and ext is not None:
+        eff_ext = max(0.0, ext - hard_comp)
+    else:
+        eff_ext = ext
     if eff_ext is None or eff_ext <= 0.0:
         return False
     uncomp = finite_float(entry.get("uncompensated_lost_seconds")) or 0.0
@@ -8832,6 +8854,12 @@ class Evolution:
                             arch_map[f_label] = f_harness
                             seen_arch_digests.add(f_harness.digest)
                     effective_extra_archived = arch_map or None
+                active_meas: str | None = None
+                active_bmeas: str | None = None
+                with contextlib.suppress(Exception):
+                    active_meas = self._measurement()
+                    if not self._harness_uses_model_tools(incumbent):
+                        active_bmeas = self._base_measurement()
                 ev_opt_payload: dict[str, Any] = {
                     "agent_local_baseline": agent_local_baseline or None,
                     "bootstrap_mode": bool(bootstrap_mode),
@@ -8839,7 +8867,11 @@ class Evolution:
                     "force_template_only": eff_force_template_only,
                     "bootstrap_probe_floor": bootstrap_probe_floor,
                     "drafts_dir": self._drafts_dir(run_id),
+                    "measurement": active_meas,
+                    "base_measurement": active_bmeas,
                 }
+                if gate is not None:
+                    ev_opt_payload["service_gate"] = gate
                 if cold_drafts:
                     ev_opt_payload["cold_start_drafts"] = cold_drafts
                 if suppress_discovery:
@@ -11145,6 +11177,8 @@ class Evolution:
                         }
                         if model_context is not None:
                             ep_kwargs["model_context"] = model_context
+                        if gate is not None:
+                            ep_kwargs.update(_filter_optional_kwargs(run_episode, {"service_gate": gate}))
                         result = run_episode(config, self.ledger_path, **ep_kwargs)
             except (Cancelled, KeyboardInterrupt):
                 raise

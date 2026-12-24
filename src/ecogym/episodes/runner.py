@@ -1193,7 +1193,7 @@ def _rmtree_readonly_safe(root: Path) -> None:
 
 def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None = None,
                 cancel: threading.Event | None = None, start_cache: StartCache | None = None,
-                model_context: Any | None = None) -> dict[str, Any]:
+                model_context: Any | None = None, service_gate: Any | None = None) -> dict[str, Any]:
     episode_id = f"ep:{uuid.uuid4().hex[:12]}"
     scratch = scratch_root()
     root = scratch / episode_id.replace(":", "-")
@@ -1202,7 +1202,7 @@ def run_episode(config: EpisodeConfig, ledger_path: Path, *, bench: Bench | None
         # from this sibling directory, which is outside the sandbox's allowed paths.
         with tempfile.TemporaryDirectory(prefix="episode-programs-", dir=scratch) as saved:
             return _run_episode(config, ledger_path, episode_id, root, Path(saved), bench=bench, cancel=cancel,
-                                start_cache=start_cache, model_context=model_context)
+                                start_cache=start_cache, model_context=model_context, service_gate=service_gate)
     finally:
         if not config.keep:
             _rmtree_readonly_safe(root)
@@ -1261,7 +1261,8 @@ def _prepare_episode_model_context(
 def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root: Path, programs: Path, *,
                  bench: Bench | None, cancel: threading.Event | None,
                  start_cache: StartCache | None = None,
-                 model_context: Any | None = None) -> dict[str, Any]:
+                 model_context: Any | None = None,
+                 service_gate: Any | None = None) -> dict[str, Any]:
     bench = bench or Bench.open(task_spec(config.task))
     runtime = discover_runtime()
     if runtime.dsh is None or runtime.node_root is None:
@@ -1284,8 +1285,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
     base_budget = config.minutes * 60
     timeouts = config.timeouts
     deadline = clock.now() + base_budget  # awake time: a sleeping machine spends none of the budget
-    gateway = make_gateway(trajectory, tokens=config.tokens, deadline=deadline,
-                           model=agent.model)  # fails (unknown route, missing key) before anything is created
+    # fails (unknown route, missing key) before anything is created
+    gateway = make_gateway(
+        trajectory, tokens=config.tokens, deadline=deadline, model=agent.model, service_gate=service_gate
+    )
     timeouts.apply(gateway, base_budget=base_budget, share=STALL_COMPENSATION_SHARE)
     gateway.tool_call_timeout_ms = max(
         2_400_000, int(config.limits.total_seconds * 1500), int(timeouts.stream_call_timeout * 1500)

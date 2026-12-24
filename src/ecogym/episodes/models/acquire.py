@@ -667,32 +667,75 @@ class AcquiredResourceRegistry:
         models = state["models"]
         return [copy.deepcopy(models[k]) for k in sorted(models) if isinstance(models[k], dict)]
 
+    def _entry_dir_exists(self, entry: Mapping[str, Any]) -> bool:
+        """True when ``entry`` resolves to an existing non-symlink directory on disk."""
+
+        rel_raw = str(entry.get("rel_path") or "").strip()
+        if rel_raw and not rel_raw.startswith(("/", "\\")) and "\\" not in rel_raw:
+            rel_p = Path(rel_raw)
+            if ".." not in rel_p.parts:
+                cand = self.root.expanduser() / rel_p
+                if cand.is_dir() and not cand.is_symlink():
+                    return True
+        local_raw = str(entry.get("local_path") or "").strip()
+        if local_raw:
+            cand_lp = Path(local_raw).expanduser()
+            if cand_lp.is_dir() and not cand_lp.is_symlink():
+                return True
+        return False
+
+    def _pick_best_model_entry(self, candidates: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+        """Prefer verified on-disk entries (non-empty inside root), then any existing dir, else first metadata match."""
+
+        if not candidates:
+            return None
+        acq_root = self.root.expanduser()
+        if acq_root.is_dir() and not acq_root.is_symlink():
+            for entry in candidates:
+                if _resolve_verified_model_dir(acq_root, entry) is not None:
+                    return copy.deepcopy(entry)
+        for entry in candidates:
+            if self._entry_dir_exists(entry):
+                return copy.deepcopy(entry)
+        return copy.deepcopy(candidates[0])
+
     def get_model(self, repo_id: str, *, revision: str | None = None) -> dict[str, Any] | None:
         clean_repo = validate_repo_id(repo_id)
         clean_rev = validate_revision(revision)
         with _REGISTRY_LOCK:
             state = self._read_locked()
         models = state["models"]
+        candidates: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
         if clean_rev is not None:
-            exact = models.get(_model_registry_key(clean_repo, clean_rev))
+            exact_key = _model_registry_key(clean_repo, clean_rev)
+            exact = models.get(exact_key)
             if isinstance(exact, dict):
-                return copy.deepcopy(exact)
+                candidates.append(exact)
+                seen_keys.add(exact_key)
             for key in sorted(models):
+                if key in seen_keys:
+                    continue
                 entry = models.get(key)
                 if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
                     continue
                 if entry.get("revision") == clean_rev or entry.get("resolved_revision") == clean_rev:
-                    return copy.deepcopy(entry)
-            return None
+                    candidates.append(entry)
+                    seen_keys.add(key)
+            return self._pick_best_model_entry(candidates)
 
         default_entry = models.get(clean_repo)
         if isinstance(default_entry, dict):
-            return copy.deepcopy(default_entry)
+            candidates.append(default_entry)
+            seen_keys.add(clean_repo)
         for key in sorted(models):
+            if key in seen_keys:
+                continue
             entry = models.get(key)
             if isinstance(entry, dict) and entry.get("repo_id") == clean_repo:
-                return copy.deepcopy(entry)
-        return None
+                candidates.append(entry)
+                seen_keys.add(key)
+        return self._pick_best_model_entry(candidates)
 
     def record_package(
         self,

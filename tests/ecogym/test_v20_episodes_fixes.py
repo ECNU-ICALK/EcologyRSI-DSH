@@ -649,8 +649,17 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_bad_p["passed"], res_bad_p)
         self.assertEqual(res_bad_p["reason"], "pre_fold_regression")
 
-        # 3) Catastrophic pre_fold regression (-0.08 < -0.05) -> STILL BLOCKED!
-        c_pre_cat = _make_block_eval([1.1559] * 10, stage_name="calibration_pre")
+        # 3) On negative/naive starts with passing probes, V27 baseline-aware composite floor allows
+        #    mild pre dip (-0.064) when composite (0.75*uq + 0.25*pre >= 0), while STILL blocking
+        #    negative-composite / catastrophic pre_fold regression (e.g., pre_delta ~ -0.35 -> composite < 0)!
+        c_pre_mild_comp = _make_block_eval([1.1559] * 10, stage_name="calibration_pre")
+        res_mild_comp = walk_forward_selection(
+            c_uq, s_uq, candidate_pre=c_pre_mild_comp, start_pre=s_pre, candidate_probes=probes_ok
+        )
+        self.assertTrue(res_mild_comp["passed"], res_mild_comp)
+        self.assertTrue(res_mild_comp.get("naive_start_composite_relaxed"), res_mild_comp)
+
+        c_pre_cat = _make_block_eval([1.65] * 10, stage_name="calibration_pre")
         res_cat = walk_forward_selection(
             c_uq, s_uq, candidate_pre=c_pre_cat, start_pre=s_pre, candidate_probes=probes_ok
         )

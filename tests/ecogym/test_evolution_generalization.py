@@ -571,7 +571,12 @@ class TestUnifiedProbeGatingAndUnbiasedBlend(unittest.TestCase):
 
             with patch.object(tools, "_get_cached_evals", side_effect=_fake_cached):
                 blend = tools._compute_causal_blend("cand_dig", active_benches=[bench], pre_benches=[bench])
-        self.assertGreater(blend["blend_pre_gain"], 0.1)
+        # V27 starvation guard caps w <= 0.20 when inc_uq - inc_pre >= 0.10 while still surfacing the full curve
+        self.assertTrue(blend.get("blend_pre_starvation_guarded"))
+        self.assertGreater(blend["blend_pre_gain"], 0.04)
+        self.assertTrue(
+            any(row["w"] >= 0.5 and row["pre_gain"] > 0.1 for row in (blend.get("blend_weight_curve") or ()))
+        )
         self.assertLess(blend["blend_uq_gain"], -0.1)
         # blend_wf_gain MUST equal pure OOS blend_uq_gain (no 0.5 * (pre + uq) bias!)
         self.assertEqual(blend["blend_wf_gain"], blend["blend_uq_gain"])

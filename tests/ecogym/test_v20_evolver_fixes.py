@@ -883,8 +883,25 @@ class TestV20CheckCandidateGates(unittest.TestCase):
             self.assertFalse(r_blk["ok"])
             self.assertTrue(any("模板模块化硬拦截" in p for p in r_blk["problems"]), r_blk["problems"])
 
-            # 2) Adding a user helper module under template/ecotk/ -> PASSES
+            # 2a) V27 P2-6a: A 1-line dummy helper CANNOT bypass the 600L strict main-file ceiling!
             (cand_dir / "template" / "ecotk" / "regime_ops.py").write_text("HELPER = 1\n", encoding="utf-8")
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools, "_judge_template", return_value=ok_rep),
+            ):
+                r_dummy = tools.check_candidate("a")
+            self.assertFalse(r_dummy["ok"])
+            self.assertTrue(any("模板模块化硬拦截" in p for p in r_dummy["problems"]), r_dummy["problems"])
+
+            # 2b) Genuine modular extraction into template/ecotk/ bringing predictor.py <= 550L -> PASSES
+            (cand_dir / "template" / "ecotk" / "regime_ops.py").write_text(
+                "\n".join(f"_helper_{i} = {i}" for i in range(250)) + "\n", encoding="utf-8"
+            )
+            seed_pred = (seed().root / "template" / "predictor.py").read_text(encoding="utf-8")
+            (cand_dir / "template" / "predictor.py").write_text(
+                seed_pred + "\n" + "\n".join(f"_core_{i} = {i}" for i in range(300)) + "\n",
+                encoding="utf-8",
+            )
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),
                 patch.object(tools, "_judge_template", return_value=ok_rep),
