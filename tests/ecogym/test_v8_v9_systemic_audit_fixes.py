@@ -377,13 +377,15 @@ class V8V9SystemicAuditFixesTests(unittest.TestCase):
             self.assertEqual(set(bl_merged.keys()), {"t0", "t1", "t2", "t3"})
             self.assertAlmostEqual(bl_merged["t2"], 0.145, places=5)
 
-            # 6) measured_sources includes evolution/experience.py alongside playbook.py
+            # 6) orchestration_sources includes evolution/experience.py alongside playbook.py (outside measurement)
             import ecogym
-            from ecogym.evolution.loop import measured_sources
+            from ecogym.evolution.loop import measured_sources, orchestration_sources
 
             pkg_root = Path(ecogym.__file__).resolve().parent
             measured_names = {str(p.relative_to(pkg_root)) for p in measured_sources(pkg_root)}
-            self.assertIn("evolution/experience.py", measured_names)
+            orch_names = {str(p.relative_to(pkg_root)) for p in orchestration_sources(pkg_root)}
+            self.assertNotIn("evolution/experience.py", measured_names)
+            self.assertIn("evolution/experience.py", orch_names)
 
     def test_dead_horizon_warning_in_template_warnings_and_screen_templates(self) -> None:
         # 1) Direct unit checks on _dead_horizons and template_warnings (replaying de3b g3r2a h=24 == 0 bug)

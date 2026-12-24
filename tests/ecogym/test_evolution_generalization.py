@@ -1131,7 +1131,7 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
         self.assertTrue(ok_low, note_low)
         self.assertIn("UCB", note_low)
 
-        # 2) High-variance / real-upside suite with high keep=87.5% but paired UCB >= min_delta -> stays in agent mode!
+        # 2) High-variance / real-upside suite (mean_over >= min_delta, paired UCB >= min_delta) -> stays in agent mode!
         high_upside_view = {
             "incumbent": "inc_up",
             "rounds": [
@@ -1141,7 +1141,7 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
                     kept=14,
                     total=16,
                     tpl_score=0.45,
-                    per_task_overs=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.015, 0.020],
+                    per_task_overs=[0.0, 0.0, 0.0, 0.0, 0.0, 0.010, 0.015, 0.020],
                 )
             ],
         }

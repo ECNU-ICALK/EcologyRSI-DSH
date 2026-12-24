@@ -138,17 +138,22 @@ class EvolutionResumeTests(unittest.TestCase):
         self.assertEqual(plans, [first["id"], plan["id"]])
 
     def test_the_measurement_covers_what_agents_read_and_the_task_code(self):
-        """A domain pack's task background, knowledge and expert, and the task and ledger code, are part of what a
-        round measured; until 0.4.2 only some layers' *.py files were."""
+        """A domain pack's task background, knowledge and expert, and the task/episode/judge code, are part of what a
+        round measured; pure outer-loop orchestration modules live separately in ``orchestration_sources``."""
 
         import ecogym
+        from ecogym.evolution.loop import orchestration_sources
 
         package = Path(ecogym.__file__).resolve().parent
         names = {str(path.relative_to(package)) for path in measured_sources(package)}
-        for name in ("evolution/loop.py", "evolution/evolver.md", "episodes/predictor_runner.py", "task/spec.py",
+        orch_names = {str(path.relative_to(package)) for path in orchestration_sources(package)}
+        for name in ("episodes/predictor_runner.py", "task/spec.py",
                      "kernel/canonical.py", "domains/greenhouse/knowledge.md", "domains/greenhouse/expert.py",
                      "domains/greenhouse/tasks/cucumber_climate.toml", "harness/seed/instructions.md"):
             self.assertIn(name, names)
+        for orch_name in ("evolution/loop.py", "evolution/evolver.md", "evolution/experience.py"):
+            self.assertNotIn(orch_name, names)
+            self.assertIn(orch_name, orch_names)
         self.assertFalse(any("__pycache__" in name or name.endswith(".pyc") or "/." in f"/{name}" for name in names))
 
     def test_a_run_whose_process_died_before_its_first_round_is_resumable(self):

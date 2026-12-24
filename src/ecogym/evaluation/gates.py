@@ -230,12 +230,48 @@ def _extract_active_control_info(raw: Any) -> tuple[int | None, int | None, floa
     if raw is None:
         return None, None, None
     if isinstance(raw, Mapping):
-        src: Mapping[str, Any] = raw
-        if isinstance(raw.get("summary"), Mapping) and "active_control_total" not in raw:
-            src = raw["summary"]
-        ac_total = _finite_int(src.get("active_control_total"))
-        ac_passed = _finite_int(src.get("active_control_passed"))
-        ac_rate = _finite_rate(src.get("active_control_pass_rate"))
+        summary = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else None
+        ac_total = _finite_int(raw.get("active_control_total"))
+        if ac_total is None and summary is not None:
+            ac_total = _finite_int(summary.get("active_control_total"))
+        ac_passed = _finite_int(raw.get("active_control_passed"))
+        if ac_passed is None and summary is not None:
+            ac_passed = _finite_int(summary.get("active_control_passed"))
+        ac_rate = _finite_rate(raw.get("active_control_pass_rate"))
+        if ac_rate is None and summary is not None:
+            ac_rate = _finite_rate(summary.get("active_control_pass_rate"))
+
+        probes_seq = raw.get("probes")
+        if probes_seq is None and summary is not None:
+            probes_seq = summary.get("probes")
+        if (ac_total is None or (ac_total > 0 and ac_rate is None)) and isinstance(
+            probes_seq, Sequence
+        ) and not isinstance(probes_seq, (str, bytes)):
+            tot = 0
+            ok = 0
+            saw_eval = False
+            for item in probes_seq:
+                if not isinstance(item, Mapping):
+                    continue
+                st = str(item.get("status") or "").strip().lower()
+                if st.startswith("skipped") or item.get("passed") is None:
+                    continue
+                saw_eval = True
+                sign = _finite_int(item.get("expected_sign"))
+                if sign is not None and sign != 0:
+                    tot += 1
+                    if bool(item.get("passed")):
+                        ok += 1
+            if tot > 0:
+                if ac_total is None:
+                    ac_total = tot
+                if ac_passed is None:
+                    ac_passed = ok
+                if ac_rate is None:
+                    ac_rate = round(float(ok) / float(tot), 4)
+            elif saw_eval and ac_total is None and ac_rate is None:
+                return 0, 0, None
+
         if ac_total is not None:
             if ac_total <= 0:
                 return 0, 0, None
@@ -244,31 +280,37 @@ def _extract_active_control_info(raw: Any) -> tuple[int | None, int | None, floa
             return ac_passed, ac_total, ac_rate
         if ac_rate is not None:
             return ac_passed, None, ac_rate
-        probes_seq = raw.get("probes")
-        if isinstance(probes_seq, Sequence) and not isinstance(probes_seq, (str, bytes)):
-            tot = 0
-            ok = 0
-            for item in probes_seq:
-                if not isinstance(item, Mapping):
-                    continue
-                st = str(item.get("status") or "").strip().lower()
-                if st.startswith("skipped") or item.get("passed") is None:
-                    continue
-                sign = _finite_int(item.get("expected_sign"))
-                if sign is not None and sign != 0:
-                    tot += 1
-                    if bool(item.get("passed")):
-                        ok += 1
-            if tot > 0:
-                return ok, tot, round(float(ok) / float(tot), 4)
-            if any(isinstance(item, Mapping) and item.get("passed") is not None for item in probes_seq):
-                return 0, 0, None
         return None, None, None
     ac_total = _finite_int(getattr(raw, "active_control_total", None))
     ac_rate = _finite_rate(getattr(raw, "active_control_pass_rate", None))
     if ac_total is not None and ac_total <= 0:
         return 0, 0, None
     return None, ac_total, ac_rate
+
+
+def _breakdown_has_active_control_probes(raw: Any) -> bool:
+    """True when ``raw`` carries an explicit probe breakdown containing non-skipped active directional probes."""
+
+    if not isinstance(raw, Mapping):
+        return False
+    probes_seq = raw.get("probes")
+    if probes_seq is None and isinstance(raw.get("summary"), Mapping):
+        probes_seq = raw["summary"].get("probes")
+    if not isinstance(probes_seq, Sequence) or isinstance(probes_seq, (str, bytes)):
+        return False
+    for item in probes_seq:
+        if not isinstance(item, Mapping):
+            continue
+        st = str(item.get("status") or "").strip().lower()
+        if st.startswith("skipped") or item.get("passed") is None:
+            continue
+        sign = _finite_int(item.get("expected_sign"))
+        if sign is not None and sign != 0:
+            return True
+    return False
+
+
+extract_active_control_info = _extract_active_control_info
 
 
 def _extract_diag_info(raw: Any) -> tuple[float | None, str | None]:
@@ -525,6 +567,7 @@ def evaluate_candidate_gates(
             int | None,
             float | None,
             str,
+            bool,
         ]
     ] = []
     if isinstance(task_probes, Mapping):
@@ -533,7 +576,7 @@ def evaluate_candidate_gates(
             inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id)) if incumbent_probes else None
             grp = str((task_groups or {}).get(task_id) or "").strip()
             if not isinstance(raw, Mapping):
-                rows.append((task_id, None, None, None, [], inc_r, None, None, grp))
+                rows.append((task_id, None, None, None, [], inc_r, None, None, grp, False))
                 continue
             p_passed = raw.get("probe_passed")
             if p_passed is not None:
@@ -558,7 +601,8 @@ def evaluate_candidate_gates(
                 if name
             ]
             _ac_passed, ac_total, ac_rate = _extract_active_control_info(raw)
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp))
+            has_bd_ac = _breakdown_has_active_control_probes(raw)
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, has_bd_ac))
     elif task_probes is not None:
         for pair in task_probes:
             task_id = str(pair.task)
@@ -576,7 +620,7 @@ def evaluate_candidate_gates(
                 if (task_groups is not None and task_id in task_groups)
                 else str(getattr(pair, "group", "") or "").strip()
             )
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp))
+            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, False))
 
     probe_errors: dict[str, list[str]] = {}
     strict_failures: dict[str, list[str]] = {}
@@ -584,12 +628,13 @@ def evaluate_candidate_gates(
     active_failed_names: dict[str, list[str]] = {}
     active_ctrl_rates: dict[str, float] = {}
     active_ctrl_totals: dict[str, int] = {}
+    breakdown_active_ctrl_tasks: set[str] = set()
     active_groups: dict[str, str] = {}
     inc_rates_for_active: list[float] = []
     inc_rates_by_task: dict[str, float] = {}
     early_exit_tasks: list[str] = []
 
-    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp in rows:
+    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, has_bd_ac in rows:
         if p_status in ("skipped_inactive", "not_declared"):
             continue
         if p_status == "skipped_early_exit":
@@ -610,6 +655,8 @@ def evaluate_candidate_gates(
             active_ctrl_totals[task_id] = ac_total
         if ac_rate is not None:
             active_ctrl_rates[task_id] = ac_rate
+        if has_bd_ac:
+            breakdown_active_ctrl_tasks.add(task_id)
         if failed_names:
             active_failed_names[task_id] = failed_names
         if inc_r is not None:
@@ -667,6 +714,28 @@ def evaluate_candidate_gates(
     probe_failures_out: dict[str, list[str]] = {}
     probe_deficit = 0.0
 
+    # Fail-closed guard when active directional probes exist in a probe breakdown yet active_control
+    # metadata was dropped/corrupted, or when active_control_total > 0 arrived without active_control_pass_rate.
+    active_ctrl_dropped_tasks: dict[str, str] = {}
+    if req_probes and active_rates:
+        for tid in active_rates:
+            ac_tot = active_ctrl_totals.get(tid)
+            if ac_tot is not None and ac_tot > 0 and tid not in active_ctrl_rates:
+                active_ctrl_dropped_tasks[tid] = "active_control_pass_rate_missing"
+            elif tid in breakdown_active_ctrl_tasks and (
+                ac_tot is None or ac_tot <= 0 or tid not in active_ctrl_rates
+            ):
+                active_ctrl_dropped_tasks[tid] = "active_control_metadata_dropped"
+        if breakdown_active_ctrl_tasks and not active_ctrl_totals:
+            for tid in sorted(breakdown_active_ctrl_tasks):
+                active_ctrl_dropped_tasks.setdefault(tid, "active_control_totals_empty")
+        elif not active_ctrl_totals and not active_ctrl_rates:
+            warnings.append("active_control_metadata_missing")
+        else:
+            for tid in sorted(active_ctrl_rates):
+                if tid not in active_ctrl_totals:
+                    warnings.append(f"active_control_total_missing:{tid}")
+
     if not req_probes:
         probe_passed = True
         probe_mode = "disabled"
@@ -675,13 +744,16 @@ def evaluate_candidate_gates(
     elif not is_calibrated:
         probe_mode = "strict"
         required_rate = 1.0
+        for tid, drop_reason in sorted(active_ctrl_dropped_tasks.items()):
+            probe_errors.setdefault(tid, [drop_reason])
+            blockers.append(f"probe_active_control_dropped:{tid}")
         all_failures = {**strict_failures, **probe_errors}
         if all_failures:
             probe_passed = False
             probe_reason = "probe_gate_failed:" + ",".join(sorted(all_failures))
             probe_failures_out = all_failures
             probe_deficit = round(max(0.0, 1.0 - (cand_agg if cand_agg is not None else 0.0)), 4)
-            blockers.append(probe_reason)
+            blockers.insert(0, probe_reason)
         else:
             probe_passed = True
             probe_reason = "ok" if active_rates else "skipped_all"
@@ -747,12 +819,15 @@ def evaluate_candidate_gates(
             for tid, rate in active_rates.items():
                 ac_tot = active_ctrl_totals.get(tid)
                 if ac_tot is not None:
-                    if ac_tot > 0 and active_ctrl_rates.get(tid, rate) <= _RATE_EPS:
-                        zero_collapse_tasks[tid] = active_ctrl_rates.get(tid, 0.0)
+                    if ac_tot > 0 and tid in active_ctrl_rates and active_ctrl_rates[tid] <= _RATE_EPS:
+                        zero_collapse_tasks[tid] = active_ctrl_rates[tid]
+                elif tid in active_ctrl_rates:
+                    if active_ctrl_rates[tid] <= _RATE_EPS:
+                        zero_collapse_tasks[tid] = active_ctrl_rates[tid]
                 elif req_group_rate is not None and rate <= _RATE_EPS:
                     zero_collapse_tasks[tid] = rate
 
-            if overall_ok and not failing_groups and not zero_collapse_tasks:
+            if overall_ok and not failing_groups and not zero_collapse_tasks and not active_ctrl_dropped_tasks:
                 probe_passed = True
                 probe_reason = "ok"
                 probe_failures_out = {}
@@ -784,6 +859,11 @@ def evaluate_candidate_gates(
                             tid,
                             active_failed_names.get(tid) or [f"active_control_pass_rate={z_rate:.2f}==0.00"],
                         )
+                if active_ctrl_dropped_tasks:
+                    for tid, drop_reason in sorted(active_ctrl_dropped_tasks.items()):
+                        blockers.append(f"probe_active_control_dropped:{tid}")
+                        probe_errors.setdefault(tid, [drop_reason])
+                        below_failures.setdefault(tid, [drop_reason])
                 if not below_failures:
                     below_failures = dict(strict_failures) or {
                         task_id: [f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"]
@@ -806,7 +886,8 @@ def evaluate_candidate_gates(
                     if zero_collapse_tasks
                     else 0.0
                 )
-                probe_deficit = round(max(overall_def, group_def, zero_def), 4)
+                drop_def = required_rate if active_ctrl_dropped_tasks else 0.0
+                probe_deficit = round(max(overall_def, group_def, zero_def, drop_def), 4)
 
     # Diagnostic violation cap enforcement
     cap_vr = _finite_rate(policy.max_diagnostic_violation_rate)
@@ -902,5 +983,6 @@ __all__ = [
     "GatePolicy",
     "compare",
     "evaluate_candidate_gates",
+    "extract_active_control_info",
     "objective_interval",
 ]

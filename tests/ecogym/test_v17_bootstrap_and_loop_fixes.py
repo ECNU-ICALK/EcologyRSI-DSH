@@ -150,8 +150,8 @@ class Bug2FastTrackVoiTests(unittest.TestCase):
         enabled, reason = _auto_fast_track_status(v_5c57, min_delta=0.005, task_cap=0.03)
         self.assertTrue(enabled, reason)
 
-        # 2) high_upside_view (test_evolution_generalization.py): keep=87.5%, mean_over=0.004375 >= 0.0025 -> False
-        v_high = _make_voi_view([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.015, 0.020], kept_count=14, total_episodes=16)
+        # 2) Broad real-upside suite (<75% saturated, mean_over=0.0056 >= min_delta) -> stays False
+        v_high = _make_voi_view([0.0, 0.0, 0.0, 0.0, 0.0, 0.010, 0.015, 0.020], kept_count=14, total_episodes=16)
         enabled_high, _ = _auto_fast_track_status(v_high, min_delta=0.005, task_cap=0.03)
         self.assertFalse(enabled_high)
 

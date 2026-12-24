@@ -1629,7 +1629,52 @@ def pick_stage_elites(
                     break
 
     infeas_cap = (limit - 1) if (reserve_fallback_slot and limit > 1) else limit
-    for row, meta in infeasible_winners:
+    if constraints_active and limit == 1 and not chosen and allow_stepping_stone:
+        feas_pos_stepping = [
+            (row, meta)
+            for row, meta in zip(ranked, row_metas, strict=True)
+            if meta["feasible"]
+            and row.get("digest")
+            and str(row.get("behavior") or row["digest"]) not in seen
+            and (finite_float(row.get("mean_delta")) or 0.0) > 0.0
+            and _relay_stepping_stone(
+                row,
+                practical_delta=min_delta,
+                task_cap=task_cap,
+                incumbent_task_sd=incumbent_task_sd,
+            )
+        ]
+        if feas_pos_stepping:
+            best_fps, best_fps_meta = max(
+                feas_pos_stepping,
+                key=lambda pair: (
+                    _finite_or_ninf(pair[0].get("hl_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("robust_delta")),
+                    float(pair[0].get("win_rate") or 0.0),
+                ),
+            )
+            key = str(best_fps.get("behavior") or best_fps["digest"])
+            seen.add(key)
+            chosen.append(_build_winner_entry(best_fps, best_fps_meta, role="stepping_stone"))
+            return chosen
+
+    ordered_infeasible = (
+        sorted(
+            infeasible_winners,
+            key=lambda pair: (
+                bool(pair[1]["diag_feasible"]),
+                -float(pair[1]["probe_deficit"]),
+                _finite_or_ninf(pair[0].get("robust_delta")),
+                _finite_or_ninf(pair[0].get("mean_delta")),
+                float(pair[0].get("win_rate") or 0.0),
+            ),
+            reverse=True,
+        )
+        if constraints_active
+        else infeasible_winners
+    )
+    for row, meta in ordered_infeasible:
         if len(chosen) >= infeas_cap:
             break
         key = str(row.get("behavior") or row["digest"])
@@ -2004,10 +2049,14 @@ def select_finalists(
                     "task_inc_sd": {},  # task_id -> list[float]
                     "task_reps": {},  # task_id -> list[int]
                     "task_kept_start": {},  # task_id -> list[bool]
-                    "task_probes": {},  # task_id -> list[dict]
-                    "task_diags": {},  # task_id -> list[dict]
-                    "agg_probes": [],  # list[dict]
-                    "agg_diags": [],  # list[dict]
+                    "hidden_task_probes": {},  # task_id -> list[dict] (real hidden-stage probes only)
+                    "fallback_task_probes": {},  # task_id -> list[dict] (stage-scoped fallback only)
+                    "hidden_task_diags": {},  # task_id -> list[dict] (real hidden-stage diags only)
+                    "fallback_task_diags": {},  # task_id -> list[dict] (stage-scoped fallback only)
+                    "hidden_agg_probes": [],  # list[dict] (real stage ranking aggregate probes)
+                    "fallback_agg_probes": [],  # list[dict] (candidate/smoke fallback aggregate probes)
+                    "hidden_agg_diags": [],  # list[dict]
+                    "fallback_agg_diags": [],  # list[dict]
                     "row_constraints": [],  # list[dict]
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
@@ -2030,9 +2079,10 @@ def select_finalists(
                     "probe_deficit": finite_float(row.get("probe_deficit")) or 0.0,
                     "probe_pass_rate": _finite_unit_rate(row.get("probe_pass_rate")),
                 })
-            # Merge probe & diagnostic metadata from episodes, ranking row, and candidate/smoke metadata.
+            # Strictly separate real hidden-episode / stage-ranking probes from local calibration_uq smoke
+            # metadata: NEVER backfill untested tasks with local smoke.tasks, and NEVER average local smoke
+            # probes with hidden-episode probes (hidden probes strictly supersede fallback metadata).
             row_tp, row_ap, row_td, row_ad = _extract_candidate_fallback_meta(row)
-            cand_tp, cand_ap, cand_td, cand_ad = _extract_candidate_fallback_meta(cand)
             stage_tids = set(rec_tasks) | set(row_tp) | set(row_td) | {
                 tid for (ek, tid) in stage_ep_probes if ek == key
             } | {
@@ -2040,35 +2090,34 @@ def select_finalists(
             } | {
                 str(td.get("task") or "") for td in (row.get("task_deltas") or ()) if td.get("task")
             }
+            cand_tp, cand_ap, cand_td, cand_ad = (
+                _extract_candidate_fallback_meta(cand, sorted(stage_tids))
+                if stage_tids
+                else ({}, _extract_candidate_fallback_meta(cand)[1], {}, _extract_candidate_fallback_meta(cand)[3])
+            )
             for tid in stage_tids:
                 ep_ps = stage_ep_probes.get((key, tid))
                 if ep_ps:
-                    bucket["task_probes"].setdefault(tid, []).extend(ep_ps)
+                    bucket["hidden_task_probes"].setdefault(tid, []).extend(ep_ps)
                 elif tid in row_tp:
-                    bucket["task_probes"].setdefault(tid, []).append(row_tp[tid])
+                    bucket["hidden_task_probes"].setdefault(tid, []).append(row_tp[tid])
                 elif tid in cand_tp:
-                    bucket["task_probes"].setdefault(tid, []).append(cand_tp[tid])
+                    bucket["fallback_task_probes"].setdefault(tid, []).append(cand_tp[tid])
                 ep_ds = stage_ep_diags.get((key, tid))
                 if ep_ds:
-                    bucket["task_diags"].setdefault(tid, []).extend(ep_ds)
+                    bucket["hidden_task_diags"].setdefault(tid, []).extend(ep_ds)
                 elif tid in row_td:
-                    bucket["task_diags"].setdefault(tid, []).append(row_td[tid])
+                    bucket["hidden_task_diags"].setdefault(tid, []).append(row_td[tid])
                 elif tid in cand_td:
-                    bucket["task_diags"].setdefault(tid, []).append(cand_td[tid])
-            for tid, p_val in cand_tp.items():
-                if tid not in bucket["task_probes"]:
-                    bucket["task_probes"].setdefault(tid, []).append(p_val)
-            for tid, d_val in cand_td.items():
-                if tid not in bucket["task_diags"]:
-                    bucket["task_diags"].setdefault(tid, []).append(d_val)
+                    bucket["fallback_task_diags"].setdefault(tid, []).append(cand_td[tid])
             if row_ap is not None:
-                bucket["agg_probes"].append(row_ap)
+                bucket["hidden_agg_probes"].append(row_ap)
             if cand_ap is not None:
-                bucket["agg_probes"].append(cand_ap)
+                bucket["fallback_agg_probes"].append(cand_ap)
             if row_ad is not None:
-                bucket["agg_diags"].append(row_ad)
+                bucket["hidden_agg_diags"].append(row_ad)
             if cand_ad is not None:
-                bucket["agg_diags"].append(cand_ad)
+                bucket["fallback_agg_diags"].append(cand_ad)
             st_td = stage_task_deltas.setdefault((key, stage_num), {})
             st_norm = stage_task_norm_deltas.setdefault((key, stage_num), {})
             st_sd = stage_task_inc_sd.setdefault((key, stage_num), {})
@@ -2086,14 +2135,14 @@ def select_finalists(
                 if not tid:
                     continue
                 stage_inferred_tasks.setdefault(stage_num, set()).add(tid)
-                if td.get("probe_pass_rate") is not None and tid not in bucket["task_probes"]:
+                if td.get("probe_pass_rate") is not None and tid not in bucket["hidden_task_probes"]:
                     td_p = _extract_probe_dict(td.get("probe_pass_rate"))
                     if td_p is not None:
-                        bucket["task_probes"].setdefault(tid, []).append(td_p)
-                if td.get("diagnostic_violation_rate") is not None and tid not in bucket["task_diags"]:
+                        bucket["hidden_task_probes"].setdefault(tid, []).append(td_p)
+                if td.get("diagnostic_violation_rate") is not None and tid not in bucket["hidden_task_diags"]:
                     td_d = _extract_diag_dict(td.get("diagnostic_violation_rate"))
                     if td_d is not None:
-                        bucket["task_diags"].setdefault(tid, []).append(td_d)
+                        bucket["hidden_task_diags"].setdefault(tid, []).append(td_d)
                 if is_finite(td.get("delta")):
                     row_has_tasks = True
                     d_val = float(td["delta"])
@@ -2562,18 +2611,26 @@ def select_finalists(
             beats = bool(fb.get("beats_incumbent")) and not fb_tail_bad
             raw_robust_merged = robust_norm_delta
             total_tasks = int(fb.get("total_tasks") or 0)
-        merged_tp = {
-            tid: merged_p
-            for tid, recs in bucket["task_probes"].items()
-            if (merged_p := _merge_task_probe_records(recs)) is not None
-        }
-        merged_ap = _merge_task_probe_records(bucket["agg_probes"])
-        merged_td = {
-            tid: merged_d
-            for tid, recs in bucket["task_diags"].items()
-            if (merged_d := _merge_task_diag_records(recs)) is not None
-        }
-        merged_ad = _merge_task_diag_records(bucket["agg_diags"])
+        merged_tp: dict[str, dict[str, Any]] = {}
+        for tid in set(bucket["hidden_task_probes"]) | set(bucket["fallback_task_probes"]):
+            recs = bucket["hidden_task_probes"].get(tid) or bucket["fallback_task_probes"].get(tid) or ()
+            if (merged_p := _merge_task_probe_records(recs)) is not None:
+                merged_tp[tid] = merged_p
+        merged_ap = (
+            _merge_task_probe_records(bucket["hidden_agg_probes"])
+            if bucket["hidden_agg_probes"]
+            else _merge_task_probe_records(bucket["fallback_agg_probes"])
+        )
+        merged_td: dict[str, dict[str, Any]] = {}
+        for tid in set(bucket["hidden_task_diags"]) | set(bucket["fallback_task_diags"]):
+            recs = bucket["hidden_task_diags"].get(tid) or bucket["fallback_task_diags"].get(tid) or ()
+            if (merged_d := _merge_task_diag_records(recs)) is not None:
+                merged_td[tid] = merged_d
+        merged_ad = (
+            _merge_task_diag_records(bucket["hidden_agg_diags"])
+            if bucket["hidden_agg_diags"]
+            else _merge_task_diag_records(bucket["fallback_agg_diags"])
+        )
         resolved_final_inc_probes: dict[str, Any] = dict(row_inc_probes_all)
         for inc_tid, inc_recs in inc_ep_probes_all.items():
             merged_ip = _merge_task_probe_records(inc_recs)
@@ -2649,16 +2706,37 @@ def select_finalists(
             and (calibrated_robust is None or float(calibrated_robust) > 0.0)
         )
         full_coverage = total_tasks <= 0 or paired >= total_tasks
+        cand_row_health = {
+            "digest": bucket["cand"].get("digest"),
+            "paired": paired,
+            "total_tasks": total_tasks,
+            "better": better,
+            "mean_delta": mean_delta,
+            "hl_delta": hl_merged,
+            "min_delta": min_merged,
+        }
+        feas_healthy = is_feasible and (
+            paired <= 0 or _is_feasible_non_tail_vetoed(cand_row_health, task_cap=eff_cap)
+        )
+        stage_means_seen = [
+            stage_outcomes[(key, s)][3]
+            for s in bucket["stages_seen"]
+            if (key, s) in stage_outcomes and stage_outcomes[(key, s)][3] is not None
+        ]
+        all_stages_nonpositive = bool(stage_means_seen) and all(float(m) <= 0.0 for m in stage_means_seen)
         if constraints_active:
             score_key: tuple[Any, ...] = (
+                feas_healthy,
+                is_feasible,
+                bool(is_feasible and beats),
+                -probe_deficit,
+                bool(c_meta["diag_feasible"]),
                 beats,
                 paired > 0,
-                is_feasible,
                 full_coverage,
                 is_h2h_champ,
                 verified_tier,
                 positive_robust,
-                -probe_deficit,
                 calibrated_robust if calibrated_robust is not None else -math.inf,
                 calibrated_delta if calibrated_delta is not None else -math.inf,
                 robust_norm_delta if robust_norm_delta is not None else -math.inf,
@@ -2710,6 +2788,7 @@ def select_finalists(
             "probe_deficit": c_meta["probe_deficit"],
             "diag_feasible": c_meta["diag_feasible"],
             "feasible": c_meta["feasible"],
+            "all_stages_nonpositive": all_stages_nonpositive,
         }
         if c_meta["active_control_pass_rate"] is not None:
             relay_origin_dict["active_control_pass_rate"] = c_meta["active_control_pass_rate"]
@@ -2731,14 +2810,16 @@ def select_finalists(
     has_final_stage_winner = any(b for b, _ in final_stage_deltas.values())
     ordered = sorted(scored, key=lambda pair: pair[0], reverse=True)
     viable: list[dict[str, Any]] = []
+    feasible_positive_stepping: list[dict[str, Any]] = []
     feasible_stepping_candidates: list[dict[str, Any]] = []
     for _, item in ordered:
         ro = item["relay_origin"]
+        all_nonpos = bool(ro.pop("all_stages_nonpositive", False))
         if ro["paired"] <= 0:
             viable.append(item)
             continue
-        if not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
-            if constraints_active and limit > 1 and bool(ro.get("feasible")):
+        if all_nonpos or not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
+            if constraints_active and bool(ro.get("feasible")):
                 cand_row_view = {
                     "digest": item.get("digest"),
                     "paired": ro.get("paired"),
@@ -2748,11 +2829,17 @@ def select_finalists(
                     "hl_delta": ro.get("hl_delta"),
                     "min_delta": ro.get("min_delta"),
                 }
-                if (
-                    ro["mean_delta"] is not None
+                is_pos_ss = bool(
+                    not all_nonpos
+                    and ro["mean_delta"] is not None
                     and float(ro["mean_delta"]) > 0.0
                     and _relay_stepping_stone(cand_row_view, practical_delta=eff_min, task_cap=eff_cap)
-                ) or _is_feasible_non_tail_vetoed(cand_row_view, task_cap=eff_cap):
+                )
+                if is_pos_ss:
+                    feasible_positive_stepping.append(item)
+                    if limit > 1:
+                        feasible_stepping_candidates.append(item)
+                elif limit > 1 and _is_feasible_non_tail_vetoed(cand_row_view, task_cap=eff_cap):
                     feasible_stepping_candidates.append(item)
             continue
         # Reject an unverified earlier-stage candidate when cross-stage anchor calibration turns <= 0:
@@ -2802,15 +2889,20 @@ def select_finalists(
             continue
         viable.append(item)
 
-    if constraints_active and limit > 1 and feasible_stepping_candidates:
+    if constraints_active:
         has_viable_feasible = any(
             bool((v.get("relay_origin") or {}).get("feasible"))
             and int((v.get("relay_origin") or {}).get("paired") or 0) > 0
             for v in viable
         )
-        if not has_viable_feasible:
-            best_fs = feasible_stepping_candidates[0]
-            viable = [best_fs, *viable]
+        if has_viable_feasible:
+            viable = [v for v in viable if bool((v.get("relay_origin") or {}).get("feasible"))]
+        elif feasible_positive_stepping:
+            viable = [feasible_positive_stepping[0], *viable]
+        elif limit > 1 and feasible_stepping_candidates:
+            viable = [feasible_stepping_candidates[0], *viable]
+        elif any(bool((v.get("relay_origin") or {}).get("diag_feasible", True)) for v in viable):
+            viable = [v for v in viable if bool((v.get("relay_origin") or {}).get("diag_feasible", True))]
 
     if limit <= 1 or len(viable) <= 1:
         return viable[:limit]

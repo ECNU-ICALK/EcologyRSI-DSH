@@ -3113,7 +3113,7 @@ class ColabV6ForensicOptimizationTests(unittest.TestCase):
                 "candidates": [
                     {"name": "r1a", "local_name": "a", "label": "g1r1a", "digest": "d_a", "behavior": "beh:d_a",
                      "summary": "s1", "proposal": "# 候选 a\n\n" + "x" * 90,
-                     "warnings": ["候选 a 与 b 共享较多模板骨架代码（行重叠 96%）"]},
+                     "warnings": ["候选 a 与 b 共享较多模板骨架代码（行重叠 96%）", "候选 a 耗时偏高"]},
                     {"name": "r1b", "local_name": "b", "label": "g1r1b", "digest": "d_b", "behavior": "beh:d_b",
                      "summary": "s2", "proposal": "# 候选 b\n\n" + "y" * 90, "warnings": []},
                 ],
@@ -3133,7 +3133,9 @@ class ColabV6ForensicOptimizationTests(unittest.TestCase):
                 evo._promote_relay_finalists(run_id, 1, h_inc, stages)
             view = evo.view(run_id)
             cand_b = next(c for c in view["rounds"][-1]["candidates"] if c["name"] == "b")
-            self.assertIn("候选 b（g1r1a） 与 原同段槽位 b", cand_b["warnings"][0])
+            # V27 [P2-6b]: stale relay-stage sibling-overlap warnings are stripped on promotion (never rewritten
+            # into self-referential or stale "原同段槽位" warnings), while non-sibling warnings rebind cleanly.
+            self.assertEqual(cand_b["warnings"], ["候选 b（g1r1a） 耗时偏高"])
 
 
 if __name__ == "__main__":
