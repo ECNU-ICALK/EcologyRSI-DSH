@@ -289,7 +289,7 @@ class TestV26ExperienceCeterisParibusAndAST(unittest.TestCase):
         support_ops = [op for op in (delta_g8 or {}).get("ops", ()) if op.get("op") == "SUPPORT"]
         self.assertEqual(support_ops, [])
 
-        # Genuine base-relative micro-step (+0.0012 over base, 3/4 base wins) DOES pass
+        # Genuine statistically supported base-relative micro-step (>= 0.002 over base, CI > 0) DOES pass
         v_ok, _ = _classify_verdict(
             adopted=False,
             passed_gate=False,
@@ -302,10 +302,11 @@ class TestV26ExperienceCeterisParibusAndAST(unittest.TestCase):
             groups={},
             local_uq_delta=0.003,
             err_corr=0.970,
-            ci_crosses_zero=True,
-            base_hidden_delta=0.0012,
+            ci_crosses_zero=False,
+            ci_lo=0.0006,
+            base_hidden_delta=0.0032,
             base_win_share=0.75,
-            base_task_deltas=[0.0015, 0.0015, 0.0018, 0.0000],
+            base_task_deltas=[0.0040, 0.0040, 0.0048, 0.0000],
             base_err_corr=0.985,
         )
         self.assertEqual(v_ok, VERDICT_CONFIRMED_MICRO_STEP)

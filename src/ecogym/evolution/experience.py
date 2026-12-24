@@ -2241,6 +2241,40 @@ def _extract_candidate_template_gain(
     return None
 
 
+def _paired_positive_support(deltas: Sequence[float]) -> bool:
+    """Return True when per-task paired deltas show statistical positive support beyond coin-flip noise.
+
+    Checks exact one-sided binomial sign test (p <= 0.05) OR paired one-sample Student-t (one-sided p <= 0.05)
+    with >= 75% task win share so 5/8 coin-flip noise (p = 0.363) can never pass as confirmed micro-step.
+    """
+
+    vals = [float(d) for d in deltas if isinstance(d, (int, float)) and not isinstance(d, bool) and math.isfinite(d)]
+    n = len(vals)
+    if n < 2:
+        return False
+    mean = sum(vals) / n
+    if mean <= 0.0:
+        return False
+    k_pos = sum(1 for v in vals if v > 0.0)
+    if n == 2:
+        return k_pos == 2
+    sign_p = sum(math.comb(n, k) for k in range(k_pos, n + 1)) / float(2 ** n)
+    if sign_p <= 0.05 + 1e-12:
+        return True
+    if (k_pos / float(n)) < 0.75 - 1e-9:
+        return False
+    var = sum((v - mean) ** 2 for v in vals) / float(n - 1)
+    sd = math.sqrt(max(0.0, var))
+    if sd <= 1e-12:
+        return True
+    t_stat = mean / (sd / math.sqrt(float(n)))
+    # Exact one-sided Student-t 95% critical values by df = n - 1
+    df = n - 1
+    t_crit_table = {1: 6.314, 2: 2.920, 3: 2.353, 4: 2.132, 5: 2.015, 6: 1.943, 7: 1.895, 8: 1.860, 9: 1.833}
+    t_crit = t_crit_table.get(df, 1.812 if df < 15 else 1.725)
+    return t_stat >= t_crit
+
+
 def _classify_verdict(
     *,
     adopted: bool,
@@ -2261,12 +2295,16 @@ def _classify_verdict(
     local_cand_mean: float | None = None,
     hidden_cand_mean: float | None = None,
     ci_crosses_zero: bool | None = None,
+    ci_lo: float | None = None,
+    min_delta: float = 0.005,
     template_gain: float | None = None,
     decision_reason: str = "",
     base_hidden_delta: float | None = None,
     base_deficit: float | None = None,
     base_template_delta: float | None = None,
     base_groups: Mapping[str, float] | None = None,
+    base_hidden_scale: str = "",
+    base_groups_reliable: bool = True,
     base_label: str = "",
     base_win_share: float | None = None,
     base_task_deltas: Sequence[float] | None = None,
@@ -2394,7 +2432,15 @@ def _classify_verdict(
         return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
 
     # Confirmed regression vs high-gain / mixed-signal trade-off veto
-    eff_groups = base_groups if (base_hidden_delta is not None and base_groups) else groups
+    using_base_groups = bool(base_hidden_delta is not None and base_groups and base_groups_reliable)
+    suppress_unreliable_base_groups = bool(
+        base_hidden_delta is not None and base_groups and not base_groups_reliable
+    )
+    eff_groups = (
+        base_groups
+        if using_base_groups
+        else ({} if (suppress_unreliable_base_groups and non_inc_base_protected) else groups)
+    )
     max_group_gain = max(eff_groups.values()) if eff_groups else (max(eff_task_deltas) if eff_task_deltas else 0.0)
     non_neg_or_ci_zero = hidden_delta >= 0.0 or (
         hidden_delta > -0.002 and (ci_crosses_zero is True or ci_crosses_zero is None)
@@ -2494,30 +2540,54 @@ def _classify_verdict(
         if h_tradeoff:
             best_h = max(horizons, key=horizons.__getitem__)
             worst_h = min(horizons, key=horizons.__getitem__)
-            flags.append(f"时距分化：h={best_h} {horizons[best_h]:+.4f} vs h={worst_h} {horizons[worst_h]:+.4f}")
+            flags.append(
+                f"时距分化（相对在任）：h={best_h} {horizons[best_h]:+.4f} vs h={worst_h} {horizons[worst_h]:+.4f}"
+            )
         if g_tradeoff:
             best_g = max(eff_groups, key=eff_groups.__getitem__)
             worst_g = min(eff_groups, key=eff_groups.__getitem__)
-            flags.append(f"数据组分化：{best_g} {eff_groups[best_g]:+.4f} vs {worst_g} {eff_groups[worst_g]:+.4f}")
+            if using_base_groups:
+                b_lbl = base_label or "非在任起点"
+                scale_lbl = "·模板直评" if base_hidden_scale == "template" else ""
+                ref_prefix = f"相对起点 `{b_lbl}`{scale_lbl}"
+            else:
+                ref_prefix = "相对在任"
+            flags.append(
+                f"数据组分化（{ref_prefix}）："
+                f"{best_g} {eff_groups[best_g]:+.4f} vs {worst_g} {eff_groups[worst_g]:+.4f}"
+            )
         if t_tradeoff and not (h_tradeoff or g_tradeoff):
-            flags.append(f"任务分化：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
+            flags.append(f"任务分化（相对在任）：最佳 {max(task_deltas):+.4f} vs 最差 {min(task_deltas):+.4f}")
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
-    # Site 3 (ceteris-paribus CONFIRMED_MICRO_STEP): strictly require attr_delta > 0.0005 AND
-    # base_win_share >= 0.625 (when base_hidden_delta is available) so zero-marginal-gain clones of
-    # rejected parents never trigger CONFIRMED_MICRO_STEP or self-reinforcing Playbook SUPPORT ops.
+    # Site 3 (ceteris-paribus CONFIRMED_MICRO_STEP, V27 noise-echo shutdown):
+    # Require practical magnitude >= max(0.002, 0.4 * min_delta) on both hidden_delta and attr_delta,
+    # consistent multi-task win share >= 0.625, AND statistical positive support (lower CI bound > 0, or
+    # paired t/sign evidence beyond coin-flip noise when CI crosses zero due to FWER widening — NEVER
+    # emitting CONFIRMED_MICRO_STEP / SUPPORT on tiny < 0.002 deltas or 5/8 coin-flip noise).
+    eff_min_delta = finite_float(min_delta)
+    micro_floor = max(0.002, 0.4 * (eff_min_delta if (eff_min_delta is not None and eff_min_delta > 0.0) else 0.005))
     local_ok = local_uq_delta is None or local_uq_delta >= -0.0005
+    ci_strictly_pos = bool(
+        (ci_lo is not None and ci_lo > 0.0)
+        or (ci_lo is None and ci_crosses_zero is False and hidden_delta > 0.0)
+    )
+    stat_supported = ci_strictly_pos or (
+        _paired_positive_support(eff_task_deltas)
+        and (base_hidden_delta is None or _paired_positive_support(task_deltas))
+    )
     if (
-        hidden_delta > 0.0005
-        and attr_delta > 0.0005
+        hidden_delta >= micro_floor - 1e-9
+        and attr_delta >= micro_floor - 1e-9
         and win_share >= 0.625
         and eff_win_share >= 0.625
         and local_ok
+        and stat_supported
     ):
         if hard_gate_rejected:
             flags.append(f"触发硬门控拒绝 ({decision_reason})，不可作为可叠加微步踏脚石")
             return VERDICT_INCONCLUSIVE_NOISE, flags
-        flags.append("多任务一致正向，适合作为踏脚石叠加")
+        flags.append("多任务一致正向且具统计支持，适合作为踏脚石叠加")
         return VERDICT_CONFIRMED_MICRO_STEP, flags
 
     return VERDICT_INCONCLUSIVE_NOISE, flags
@@ -2838,8 +2908,9 @@ def _ingest_container_hidden_scores(
     tpl_map: dict[str, dict[str, float]],
     llm_ep_map: dict[str, dict[str, float]],
     dec_map: dict[str, dict[str, float]],
+    llm_rep_map: dict[str, dict[str, int]] | None = None,
 ) -> None:
-    """Ingest per-digest template-direct and episode hidden scores from one round or relay stage."""
+    """Ingest per-digest template-direct and episode hidden scores (+ replicate counts) from one round/stage."""
 
     from ..episodes.judge import score_usable
 
@@ -2864,6 +2935,11 @@ def _ingest_container_hidden_scores(
                 if (esc := finite_float(row.get("episode_mean"))) is not None:
                     llm_ep_map.setdefault(h_dig, {})[tid_s] = esc
                     tattr_ep_set.add((h_dig, tid_s))
+                    if llm_rep_map is not None:
+                        ep_cnt = row.get("episode_count")
+                        if isinstance(ep_cnt, int) and not isinstance(ep_cnt, bool) and ep_cnt > 0:
+                            cur_c = llm_rep_map.setdefault(h_dig, {}).get(tid_s, 0)
+                            llm_rep_map[h_dig][tid_s] = max(cur_c, ep_cnt)
 
     ft_vals: dict[tuple[str, str], list[float]] = {}
     start_vals: dict[tuple[str, str], list[float]] = {}
@@ -2901,6 +2977,9 @@ def _ingest_container_hidden_scores(
     for (h_dig, tid_s), vs in llm_vals.items():
         if (h_dig, tid_s) not in tattr_ep_set:
             llm_ep_map.setdefault(h_dig, {})[tid_s] = float(sum(vs) / len(vs))
+        if llm_rep_map is not None:
+            cur_c = llm_rep_map.setdefault(h_dig, {}).get(tid_s, 0)
+            llm_rep_map[h_dig][tid_s] = max(cur_c, len(vs))
 
     ft_only_digests = ft_digests - llm_digests
     container_inc = str(container.get("incumbent") or "")
@@ -2977,8 +3056,14 @@ def _resolve_base_hidden_comparison(
     dec_map: Mapping[str, Mapping[str, float]],
     local_baseline_mismatch: bool,
     task_groups: Mapping[str, str] | None = None,
+    llm_rep_map: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
-    """Compute scale-matched ceteris paribus hidden comparison against a non-incumbent ``base_digest``."""
+    """Compute scale-matched ceteris paribus hidden comparison against a non-incumbent ``base_digest``.
+
+    V27 P0-2 invariant: when ``base_digest`` only has noisy ``R=1`` relay episodes (``min_reps < 2``)
+    and deterministic zero-variance ``tpl_pair`` exists, ALWAYS prefer ``tpl_pair`` (scale ``"template"``)
+    over ``R=1`` episode noise so relay variance never flips domain trade-off signs in the Playbook.
+    """
 
     cand_dec: dict[str, float] = {}
     inc_dec: dict[str, float] = {}
@@ -2995,6 +3080,7 @@ def _resolve_base_hidden_comparison(
 
     cand_tattr_tpl: dict[str, float] = {}
     cand_tattr_ep: dict[str, float] = {}
+    cand_tattr_reps: dict[str, int] = {}
     inc_tattr_tpl: dict[str, float] = {}
     inc_tattr_ep: dict[str, float] = {}
     tattr = round_.get("template_attribution")
@@ -3011,9 +3097,9 @@ def _resolve_base_hidden_comparison(
                 ):
                     cand_arm = arm_val
                     break
-        for arm_obj, tpl_dst, ep_dst in (
-            (cand_arm, cand_tattr_tpl, cand_tattr_ep),
-            (inc_arm, inc_tattr_tpl, inc_tattr_ep),
+        for is_cand, arm_obj, tpl_dst, ep_dst in (
+            (True, cand_arm, cand_tattr_tpl, cand_tattr_ep),
+            (False, inc_arm, inc_tattr_tpl, inc_tattr_ep),
         ):
             if not isinstance(arm_obj, Mapping):
                 continue
@@ -3026,6 +3112,10 @@ def _resolve_base_hidden_comparison(
                     tpl_dst[tid_s] = tsc
                 if (esc := finite_float(row.get("episode_mean"))) is not None:
                     ep_dst[tid_s] = esc
+                    if is_cand:
+                        ep_cnt = row.get("episode_count")
+                        if isinstance(ep_cnt, int) and not isinstance(ep_cnt, bool) and ep_cnt > 0:
+                            cand_tattr_reps[tid_s] = ep_cnt
 
     cand_eps = [
         ep
@@ -3040,6 +3130,16 @@ def _resolve_base_hidden_comparison(
         or (cand_eps and all(ep.get("fast_track") for ep in cand_eps))
     )
     cand_has_llm = bool(cand_eps and any(not ep.get("fast_track") for ep in cand_eps))
+    cand_ep_reps: dict[str, int] = dict(cand_tattr_reps)
+    ep_task_counts: dict[str, int] = {}
+    for ep in cand_eps:
+        if ep.get("fast_track"):
+            continue
+        tid_e = str(ep.get("task") or "")
+        if tid_e:
+            ep_task_counts[tid_e] = ep_task_counts.get(tid_e, 0) + 1
+    for tid_e, cnt_e in ep_task_counts.items():
+        cand_ep_reps[tid_e] = max(cand_ep_reps.get(tid_e, 0), cnt_e)
 
     inline_tpl: dict[str, float] = {}
     if isinstance(cand.get("template_scores"), Mapping):
@@ -3063,12 +3163,27 @@ def _resolve_base_hidden_comparison(
     base_tpl = tpl_map.get(base_digest) or {}
     base_llm = llm_ep_map.get(base_digest) or {}
     base_dec = dec_map.get(base_digest) or {}
+    base_reps_by_task = (llm_rep_map or {}).get(base_digest) or {}
+
+    def _min_reps_over(tasks: Iterable[str], rep_counts: Mapping[str, int]) -> int | None:
+        counts = [int(rep_counts[t]) for t in tasks if t in rep_counts and int(rep_counts[t]) > 0]
+        return min(counts) if counts else None
 
     tpl_pair = (
         _paired_task_mean_diff(cand_tpl, base_tpl, inc_tpl, expected_tasks=len(cand_tpl))
         if (cand_tpl and base_tpl)
         else None
     )
+    ep_pair = (
+        _paired_task_mean_diff(cand_llm, base_llm, inc_llm, expected_tasks=len(cand_llm))
+        if (cand_llm and base_llm)
+        else None
+    )
+    base_ep_min_reps = (
+        _min_reps_over(ep_pair[3].keys(), base_reps_by_task) if ep_pair is not None else None
+    )
+    base_ep_low_reps = base_ep_min_reps is not None and base_ep_min_reps < 2
+
     chosen: tuple[float, float, float | None, dict[str, float]] | None = None
     scale = ""
     if cand_is_ft:
@@ -3078,9 +3193,12 @@ def _resolve_base_hidden_comparison(
             chosen = _paired_task_mean_diff(cand_dec, base_dec, inc_dec, expected_tasks=len(cand_dec))
             scale = "template" if chosen is not None else ""
     elif cand_llm:
-        if base_llm:
-            chosen = _paired_task_mean_diff(cand_llm, base_llm, inc_llm, expected_tasks=len(cand_llm))
-            scale = "episode" if chosen is not None else ""
+        # P0-2: Never subtract noisy R=1 relay base episodes from final-round episodes when
+        # zero-variance deterministic tpl_pair is available!
+        if base_ep_low_reps and tpl_pair is not None:
+            chosen, scale = tpl_pair, "template"
+        elif ep_pair is not None:
+            chosen, scale = ep_pair, "episode"
         if chosen is None and tpl_pair is not None:
             # Candidate ran LLM episodes with template_attribution while base only ran fast-track templates:
             # compare strictly on the matching template-direct scale.
@@ -3116,11 +3234,24 @@ def _resolve_base_hidden_comparison(
         if task_diffs
         else None
     )
+    if scale == "template":
+        base_groups_reliable = True
+        eff_min_reps: int | None = None
+    else:
+        b_min = _min_reps_over(task_diffs.keys(), base_reps_by_task)
+        c_min = _min_reps_over(task_diffs.keys(), cand_ep_reps)
+        known_mins = [r for r in (b_min, c_min) if r is not None]
+        eff_min_reps = min(known_mins) if known_mins else None
+        base_groups_reliable = not (
+            (b_min is not None and b_min < 2) or (c_min is not None and c_min < 2)
+        )
     out: dict[str, Any] = {
         "base_hidden_mean": base_mean,
         "base_hidden_delta": base_delta,
         "base_hidden_scale": scale,
         "base_groups": base_groups,
+        "base_groups_reliable": base_groups_reliable,
+        **({"base_min_reps": eff_min_reps} if eff_min_reps is not None else {}),
         "base_task_deltas": base_task_deltas,
         **({"base_win_share": base_win_share} if base_win_share is not None else {}),
     }
@@ -3183,7 +3314,10 @@ def build_attribution_records(
     adopted_gen_by_digest: dict[str, int] = {}
     tpl_tasks_by_digest: dict[str, dict[str, float]] = {}
     llm_ep_tasks_by_digest: dict[str, dict[str, float]] = {}
+    llm_rep_counts_by_digest: dict[str, dict[str, int]] = {}
     dec_tasks_by_digest: dict[str, dict[str, float]] = {}
+    view_cfg = view.get("config") if isinstance(view.get("config"), Mapping) else {}
+    view_min_delta = finite_float(view_cfg.get("min_delta")) or 0.005
 
     for round_ in _completed_rounds(view):
         gen = int(round_.get("generation") or 0)
@@ -3193,6 +3327,7 @@ def build_attribution_records(
                 tpl_map=tpl_tasks_by_digest,
                 llm_ep_map=llm_ep_tasks_by_digest,
                 dec_map=dec_tasks_by_digest,
+                llm_rep_map=llm_rep_counts_by_digest,
             )
             continue
         for st in round_.get("relay_stages") or ():
@@ -3202,6 +3337,7 @@ def build_attribution_records(
                     tpl_map=tpl_tasks_by_digest,
                     llm_ep_map=llm_ep_tasks_by_digest,
                     dec_map=dec_tasks_by_digest,
+                    llm_rep_map=llm_rep_counts_by_digest,
                 )
         round_inc = str(round_.get("incumbent") or "")
         if round_inc and round_inc != seed_dig and gen > 1 and round_inc not in adopted_gen_by_digest:
@@ -3457,6 +3593,7 @@ def build_attribution_records(
                     dec_map=dec_tasks_by_digest,
                     local_baseline_mismatch=local_baseline_mismatch,
                     task_groups=task_groups,
+                    llm_rep_map=llm_rep_counts_by_digest,
                 )
                 if (base_digest and base_digest != round_inc and base_digest != digest_id)
                 else {}
@@ -3467,6 +3604,8 @@ def build_attribution_records(
             base_hidden_scale = str(base_cmp.get("base_hidden_scale") or "")
             base_template_delta = finite_float(base_cmp.get("base_template_delta"))
             base_groups = base_cmp.get("base_groups") if isinstance(base_cmp.get("base_groups"), Mapping) else {}
+            base_groups_reliable = bool(base_cmp.get("base_groups_reliable", True))
+            base_min_reps = base_cmp.get("base_min_reps")
             base_win_share = finite_float(base_cmp.get("base_win_share"))
             base_task_deltas = (
                 [v for raw in (base_cmp.get("base_task_deltas") or ()) if (v := finite_float(raw)) is not None]
@@ -3498,6 +3637,7 @@ def build_attribution_records(
             ci_lo = finite_float(interval[0]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
             ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
             ci_crosses_zero = (ci_lo <= 0.0 <= ci_hi) if (ci_lo is not None and ci_hi is not None) else None
+            dec_min_delta = finite_float(decision.get("min_delta")) or view_min_delta
             if early_pruned:
                 verdict = VERDICT_INCONCLUSIVE_NOISE
                 verdict_flags = ["仅跑第 0 重复即早剪枝（不计入机制证伪）"]
@@ -3521,12 +3661,16 @@ def build_attribution_records(
                     local_cand_mean=local_cand_mean,
                     hidden_cand_mean=hidden_cand_mean,
                     ci_crosses_zero=ci_crosses_zero,
+                    ci_lo=ci_lo,
+                    min_delta=dec_min_delta,
                     template_gain=template_gain,
                     decision_reason=reason,
                     base_hidden_delta=base_hidden_delta,
                     base_deficit=base_deficit,
                     base_template_delta=base_template_delta,
                     base_groups=base_groups,
+                    base_hidden_scale=base_hidden_scale,
+                    base_groups_reliable=base_groups_reliable,
                     base_label=base_label,
                     base_win_share=base_win_share,
                     base_task_deltas=base_task_deltas or None,
@@ -3536,7 +3680,11 @@ def build_attribution_records(
                 spec,
                 hidden_delta=hidden_delta,
                 horizons=horizons,
-                groups=base_groups if (base_hidden_delta is not None and base_groups) else groups,
+                groups=(
+                    base_groups
+                    if (base_hidden_delta is not None and base_groups and base_groups_reliable)
+                    else groups
+                ),
                 local_uq_delta=local_uq,
                 template_gain=template_gain,
                 local_baseline_mismatch=local_baseline_mismatch,
@@ -3621,8 +3769,11 @@ def build_attribution_records(
                 **({"base_deficit": round(base_deficit, 6)} if base_deficit is not None else {}),
                 **({"base_template_delta": round(base_template_delta, 6)} if base_template_delta is not None else {}),
                 **({"base_groups": dict(base_groups)} if base_groups else {}),
+                **({"base_groups_reliable": base_groups_reliable} if base_groups else {}),
+                **({"base_min_reps": int(base_min_reps)} if isinstance(base_min_reps, int) else {}),
                 **({"base_win_share": round(base_win_share, 4)} if base_win_share is not None else {}),
                 **({"base_err_corr": round(base_err_corr, 4)} if base_err_corr is not None else {}),
+                "attr_delta": round(attr_delta_rec, 6),
                 **({"beam_branch": int(cand["beam_branch"])} if cand.get("beam_branch") is not None else {}),
                 **({"beam_parent": str(cand["beam_parent"])} if cand.get("beam_parent") else {}),
                 "status": str(cand.get("status") or ""),
@@ -3688,6 +3839,7 @@ def build_attribution_records(
             tpl_map=tpl_tasks_by_digest,
             llm_ep_map=llm_ep_tasks_by_digest,
             dec_map=dec_tasks_by_digest,
+            llm_rep_map=llm_rep_counts_by_digest,
         )
     return records
 

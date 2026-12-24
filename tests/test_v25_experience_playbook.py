@@ -200,16 +200,16 @@ class TestV25NonIncumbentBaseAttribution(unittest.TestCase):
             "microcosm.b2.control@2:B2_OOD_A": 0.3411,
         }
         g10a_tpl = {
-            "microcosm.b1.control@2": 0.2351,
-            "microcosm.b1.control@2:B1_OOD_A": 0.2681,
-            "microcosm.b2.control@2": 0.3151,
-            "microcosm.b2.control@2:B2_OOD_A": 0.3420,
+            "microcosm.b1.control@2": 0.2366,
+            "microcosm.b1.control@2:B1_OOD_A": 0.2699,
+            "microcosm.b2.control@2": 0.3170,
+            "microcosm.b2.control@2:B2_OOD_A": 0.3446,
         }
         g10a_ep = {
-            "microcosm.b1.control@2": 0.2351,
-            "microcosm.b1.control@2:B1_OOD_A": 0.2708,
-            "microcosm.b2.control@2": 0.3151,
-            "microcosm.b2.control@2:B2_OOD_A": 0.3420,
+            "microcosm.b1.control@2": 0.2366,
+            "microcosm.b1.control@2:B1_OOD_A": 0.2719,
+            "microcosm.b2.control@2": 0.3170,
+            "microcosm.b2.control@2:B2_OOD_A": 0.3446,
         }
         g10b_tpl = {
             "microcosm.b1.control@2": 0.2342,
@@ -246,8 +246,8 @@ class TestV25NonIncumbentBaseAttribution(unittest.TestCase):
                 "decision": _decision_from_tasks(
                     g9b_ep,
                     g10a_ep,
-                    interval=[-0.0023, 0.0053],
-                    horizons={1: 0.0020, 2: 0.0008, 3: 0.0008},
+                    interval=[0.0005, 0.0055],
+                    horizons={1: 0.0030, 2: 0.0028, 3: 0.0028},
                 ),
             })
             g10_tattr_cands["a"] = ("d_g10a", g10a_tpl, g10a_ep)
@@ -931,16 +931,16 @@ class TestV25LineageCrossoverPreservation(unittest.TestCase):
             "microcosm.b2.control@2:B2_OOD_A": 0.3411,
         }
         t_g10a_tpl = {
-            "microcosm.b1.control@2": 0.2351,
-            "microcosm.b1.control@2:B1_OOD_A": 0.2681,
-            "microcosm.b2.control@2": 0.3151,
-            "microcosm.b2.control@2:B2_OOD_A": 0.3420,
+            "microcosm.b1.control@2": 0.2366,
+            "microcosm.b1.control@2:B1_OOD_A": 0.2699,
+            "microcosm.b2.control@2": 0.3170,
+            "microcosm.b2.control@2:B2_OOD_A": 0.3446,
         }
         t_g10a_ep = {
-            "microcosm.b1.control@2": 0.2351,
-            "microcosm.b1.control@2:B1_OOD_A": 0.2708,
-            "microcosm.b2.control@2": 0.3151,
-            "microcosm.b2.control@2:B2_OOD_A": 0.3420,
+            "microcosm.b1.control@2": 0.2366,
+            "microcosm.b1.control@2:B1_OOD_A": 0.2719,
+            "microcosm.b2.control@2": 0.3170,
+            "microcosm.b2.control@2:B2_OOD_A": 0.3446,
         }
         t_g10b_tpl = {
             "microcosm.b1.control@2": 0.2342,
@@ -1069,8 +1069,8 @@ class TestV25LineageCrossoverPreservation(unittest.TestCase):
                             "changes": [{"path": "template/predictor.py", "patch": "+event_dispatch = True\n"}],
                             "smoke": {"score": 0.2816, "incumbent_score": 0.2766, "status": "ok"},
                             "decision": _decision_from_tasks(
-                                t_g9b_ep, t_g10a_ep, interval=[-0.0023, 0.0053],
-                                horizons={1: 0.0020, 2: 0.0008, 3: 0.0008},
+                                t_g9b_ep, t_g10a_ep, interval=[0.0005, 0.0055],
+                                horizons={1: 0.0030, 2: 0.0028, 3: 0.0028},
                             ),
                         },
                         {

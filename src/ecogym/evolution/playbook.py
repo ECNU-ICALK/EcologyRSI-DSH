@@ -7,6 +7,7 @@ Verified Evolutionary Experience Loop (VEEL).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -63,7 +64,40 @@ PLAYBOOK_CATEGORIES = frozenset({
     "overfit_trap",
     "dead_end",
     "harness_ops",
+    "engineering_ops",
 })
+
+ENGINEERING_OPS_TAGS = frozenset({
+    "vectorized_feature_cache",
+    "o1_future_tail_slice",
+    "numeric_hygiene_guard",
+    "stage_dense_cache",
+    "batch_ipc_opt",
+    "fast_path_vectorization",
+})
+
+_ENGINEERING_OPS_TAG_RE = re.compile(
+    r"(?:^|_)(?:vectoriz\w*|cache\w*|caching|memoiz\w*|tail_slice|o1_|speedup|runtime_opt|latency_opt|"
+    r"fast_path|precomput\w*|batch_ipc|stage_dense|perf_opt|memory_opt|engineering_ops|compile_opt|jit_)(?:$|_)",
+    re.IGNORECASE,
+)
+
+MECHANISM_UNADOPTED_COOLDOWN_ROUNDS = 2
+
+
+def is_engineering_ops_tag(mech_id: str) -> bool:
+    """True when ``mech_id`` denotes a pure performance/runtime/caching/vectorization speedup tag.
+
+    Such behavior-preserving engineering optimizations are partitioned into ``engineering_ops`` and
+    strictly exempt from ``regime_boundary`` / ``REFUTE`` accuracy blame when bundled with modeling edits.
+    """
+
+    tag = str(mech_id or "").strip().lower()
+    if not tag:
+        return False
+    if tag in ENGINEERING_OPS_TAGS:
+        return True
+    return bool(_ENGINEERING_OPS_TAG_RE.search(tag))
 
 PLAYBOOK_OPS = frozenset({
     "ADD",
@@ -668,18 +702,28 @@ def _synthesize_deterministic_entries(
                     hk: int | str = int(h) if is_int_h else str(h)
                     h_effects.setdefault(hk, []).append(float(hv))
             rec_base_groups = rec.get("base_groups") if isinstance(rec.get("base_groups"), Mapping) else None
-            if shifted_non_inc and rec_base_groups:
+            rec_base_groups_ok = bool(rec.get("base_groups_reliable", True))
+            if shifted_non_inc and rec_base_groups and rec_base_groups_ok:
                 for g, gv in rec_base_groups.items():
                     g_effects.setdefault(str(g), []).append(float(gv))
             elif not shifted_non_inc:
                 for g, gv in (rec.get("groups") or {}).items():
                     g_effects.setdefault(str(g), []).append(float(gv))
-            refs.append({
+            ref_item: dict[str, Any] = {
                 "gen": gen,
                 "cand": str(rec.get("label") or rec.get("name") or ""),
                 "verdict": verdict,
                 "delta": round(hd, 4),
-            })
+                "incumbent_delta": round(hd, 4),
+                "attr_delta": round(cmp_hd, 4),
+            }
+            if bhd is not None:
+                b_lbl_ref = str(rec.get("base_label") or "base")
+                b_sc_ref = str(rec.get("base_hidden_scale") or "")
+                ref_item["ref_baseline"] = f"base:{b_lbl_ref}" + (f"({b_sc_ref})" if b_sc_ref else "")
+            else:
+                ref_item["ref_baseline"] = "incumbent"
+            refs.append(ref_item)
 
         last_adopted_gen = max(adopted_gens) if adopted_gens else -1
         # Use >= (not >) so same-round adoption + regression on the same mechanism (e.g. Run 4 G6:
@@ -719,6 +763,48 @@ def _synthesize_deterministic_entries(
 
         human = mech_labels.get(mech_id, mech_id)
         dim = mech_to_dim.get(mech_id, "residual_dynamics")
+
+        if is_engineering_ops_tag(mech_id):
+            if adopted_on_trunk:
+                status = "absorbed_in_incumbent"
+                category = "engineering_ops"
+                condition = "工程提速/缓存优化已合入当前在任版本主干（与精度归因隔离）"
+                guidance = "纯工程/运行时优化已生效，勿重复实现；不得因捆绑建模实验的精度波动误判为死路或边界冲突。"
+            else:
+                status = "provisional"
+                category = "engineering_ops"
+                condition = "工程提速/缓存/向量化优化标签（按设计免于精度证伪或工况边界归责）"
+                guidance = "仅以运行时耗时与数值等价性评估该工程优化，勿因同批建模改动波动而否决。"
+            inherited_from_status = None
+            if inherited:
+                inherited_from_status = status
+                status = "inherited_provisional"
+                condition = f"[跨运行继承·待本运行复核] {condition}"
+            entry_obj = {
+                "id": f"exp-{mech_id}",
+                "mechanism_id": mech_id,
+                "category": category,
+                "title": human,
+                "condition": condition,
+                "guidance": guidance,
+                "mechanism_tags": [mech_id],
+                "dimensions": [dim],
+                "status": status,
+                "helpful_count": helpful,
+                "harmful_count": 0,
+                "neutral_count": neutral + harmful + tradeoffs,
+                "local_to_hidden_hits": l2h_hits,
+                "local_to_hidden_total": l2h_total,
+                "horizon_effects": {},
+                "group_effects": {},
+                "evidence_refs": refs[-6:],
+                "last_updated_gen": max((int(r["gen"]) for r in refs), default=0),
+                "source": "inherited" if inherited else "deterministic",
+            }
+            if inherited_from_status is not None:
+                entry_obj["inherited_from_status"] = inherited_from_status
+            entries.append(entry_obj)
+            continue
 
         if adopted_on_trunk and post_adopt_failures == 0 and not has_dim_split and post_adopt_micro == 0:
             status = "absorbed_in_incumbent"
@@ -877,6 +963,21 @@ def verify_playbook_delta(
         if op_type in ("SUPPORT", "REFUTE", "MARK_ABSORBED", "DEPRECATE") and not refs:
             rejected.append({"op": dict(raw_op), "reason": "missing_evidence_refs"})
             continue
+        op_tags = [str(t) for t in (raw_op.get("mechanism_tags") or ()) if str(t).strip()]
+        op_mech_ids = op_tags or [eid.removeprefix("exp-")]
+        if (
+            op_mech_ids
+            and all(is_engineering_ops_tag(m) for m in op_mech_ids)
+            and (
+                op_type in ("REFUTE", "DEPRECATE")
+                or (op_type == "REFINE_CONDITION" and str(raw_op.get("category") or "") == "regime_boundary")
+            )
+        ):
+            rejected.append({
+                "op": dict(raw_op),
+                "reason": f"engineering_ops_exempt_from_accuracy_blame:{','.join(op_mech_ids)}",
+            })
+            continue
         bad_reason: str | None = None
         verified_refs: list[dict[str, Any]] = []
         seen_in_op: set[tuple[int, str]] = set()
@@ -945,11 +1046,22 @@ def verify_playbook_delta(
             if ref_key in seen_in_op:
                 continue
             seen_in_op.add(ref_key)
+            matched_bhd = finite_float(matched.get("base_hidden_delta"))
+            matched_attr = matched_bhd if matched_bhd is not None else actual_delta
+            if matched_bhd is not None:
+                m_blbl = str(matched.get("base_label") or "base")
+                m_bsc = str(matched.get("base_hidden_scale") or "")
+                m_ref_base = f"base:{m_blbl}" + (f"({m_bsc})" if m_bsc else "")
+            else:
+                m_ref_base = "incumbent"
             verified_refs.append({
                 "gen": ref_key[0],
                 "cand": ref_key[1],
                 "verdict": actual_verdict,
                 "delta": round(actual_delta, 4),
+                "incumbent_delta": round(actual_delta, 4),
+                "attr_delta": round(matched_attr, 4),
+                "ref_baseline": str(ref.get("ref_baseline") or m_ref_base),
             })
         if bad_reason is not None:
             rejected.append({"op": dict(raw_op), "reason": bad_reason})
@@ -1308,7 +1420,7 @@ def apply_playbook_deltas(
                     entry["status"], entry["category"] = "contested", "regime_boundary"
                 else:
                     entry["status"] = "absorbed_in_incumbent"
-                    if entry.get("category") != "harness_ops":
+                    if entry.get("category") not in ("harness_ops", "engineering_ops"):
                         entry["category"] = "confirmed_mechanism"
             elif kind == "DEPRECATE":
                 if new_refs:
@@ -1322,6 +1434,7 @@ def apply_playbook_deltas(
         "confirmed_mechanism": 2,
         "dead_end": 3,
         "harness_ops": 4,
+        "engineering_ops": 5,
     }
     status_rank = {
         "confirmed": 0,
@@ -1413,6 +1526,8 @@ def _collapse_same_round_ops(raw_ops: Sequence[Mapping[str, Any]]) -> list[dict[
             continue
 
         # Same-polarity or purely conditional group: merge duplicates per op kind (preserving verified refs).
+        # V27 P1-2a: Prioritize MARK_ABSORBED over SUPPORT on the same entry ID within one round
+        # (never emitting both MARK_ABSORBED and SUPPORT simultaneously for the same mechanism!).
         by_kind: dict[str, list[Mapping[str, Any]]] = {}
         kind_order: list[str] = []
         for o in group:
@@ -1421,6 +1536,9 @@ def _collapse_same_round_ops(raw_ops: Sequence[Mapping[str, Any]]) -> list[dict[
                 by_kind[k] = []
                 kind_order.append(k)
             by_kind[k].append(o)
+        if "MARK_ABSORBED" in by_kind and "SUPPORT" in by_kind:
+            by_kind.pop("SUPPORT", None)
+            kind_order = [k for k in kind_order if k != "SUPPORT"]
         for k in kind_order:
             sub = by_kind[k]
             merged_op = dict(sub[0])
@@ -1468,6 +1586,42 @@ def curate_round_deltas(
     )
     inferred_parents = _inferred_parents_by_digest(all_records, view=view)
 
+    # Track mechanisms already absorbed into earlier trunk generations so MARK_ABSORBED is not
+    # spammed generation after generation on inherited trunk tags (e.g. exp-oof_stacking in Gens 2-4).
+    prior_trunk_absorbed: set[str] = set()
+    # Track trailing consecutive unadopted rounds per mechanism for V27 P1-2a mechanism cooldown.
+    mech_round_outcomes: dict[str, list[tuple[int, bool]]] = {}
+    by_prior_gen_mech: dict[tuple[int, str], bool] = {}
+    for prev_rec in all_records:
+        prev_gen = int(prev_rec.get("generation") or 0)
+        if prev_gen >= int(generation):
+            continue
+        if (
+            prev_rec.get("early_pruned")
+            or prev_rec.get("timeout_contaminated")
+            or str(prev_rec.get("reason") or "") == "pruned_after_replicate_0"
+        ):
+            continue
+        prev_adopted = bool(prev_rec.get("adopted"))
+        prev_on_trunk = prev_adopted and str(prev_rec.get("digest") or "") in trunk
+        prev_tags = [str(t) for t in (prev_rec.get("mechanism_tags") or ()) if str(t)]
+        if prev_on_trunk:
+            prior_trunk_absorbed.update(prev_tags)
+            p_dig_t = str(prev_rec.get("digest") or "")
+            if p_dig_t and p_dig_t in parent_mechs_by_digest:
+                prior_trunk_absorbed.update(parent_mechs_by_digest[p_dig_t])
+        for m_tag in prev_tags:
+            key_gm = (prev_gen, m_tag)
+            by_prior_gen_mech[key_gm] = bool(by_prior_gen_mech.get(key_gm, False) or prev_adopted)
+    for (g_prev, m_tag), was_adopted in sorted(by_prior_gen_mech.items()):
+        mech_round_outcomes.setdefault(m_tag, []).append((g_prev, was_adopted))
+
+    def _in_unadopted_cooldown(mech_id: str) -> bool:
+        hist = mech_round_outcomes.get(mech_id) or ()
+        if len(hist) < MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:
+            return False
+        return all(not adopted_flag for _, adopted_flag in hist[-MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:])
+
     ops: list[dict[str, Any]] = []
     for rec in round_records:
         if (
@@ -1477,34 +1631,69 @@ def curate_round_deltas(
         ):
             continue
         verdict = str(rec.get("verdict") or "")
+        hd_val = float(rec["hidden_delta"])
+        bhd_val = finite_float(rec.get("base_hidden_delta"))
+        attr_val = bhd_val if bhd_val is not None else hd_val
+        b_lbl_str = str(rec.get("base_label") or "").strip()
+        b_scale_str = str(rec.get("base_hidden_scale") or "").strip()
+        ref_baseline = (
+            f"base:{b_lbl_str or 'base'}" + (f"({b_scale_str})" if b_scale_str else "")
+            if bhd_val is not None
+            else "incumbent"
+        )
         ref = {
             "gen": int(rec["generation"]),
             "cand": str(rec["label"]),
             "verdict": verdict,
-            "delta": round(float(rec["hidden_delta"]), 4),
+            "delta": round(hd_val, 4),
+            "incumbent_delta": round(hd_val, 4),
+            "attr_delta": round(attr_val, 4),
+            "ref_baseline": ref_baseline,
         }
-        target_mechs = (
-            _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest, inferred_parents)
-            if verdict in _PARENT_DIFF_VERDICTS
-            else list(rec.get("mechanism_tags") or ())
-        )
+        is_trunk_adopted = bool(rec.get("adopted") and str(rec.get("digest") or "") in trunk)
+        if verdict in _PARENT_DIFF_VERDICTS:
+            target_mechs = _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest, inferred_parents)
+        elif is_trunk_adopted:
+            # Diff adopted trunk candidate tags against mechanisms already absorbed in prior trunk generations
+            # so exp-oof_stacking etc. are not re-emitted with MARK_ABSORBED every generation.
+            raw_mechs = [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
+            target_mechs = [m for m in raw_mechs if m not in prior_trunk_absorbed]
+        else:
+            target_mechs = [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
         for mech_id in target_mechs:
             eid = f"exp-{mech_id}"
+            is_eng_tag = is_engineering_ops_tag(mech_id)
             common = {
                 "id": eid,
                 "title": MECHANISM_LABELS.get(mech_id, mech_id),
                 "mechanism_tags": [mech_id],
                 "evidence_refs": [ref],
             }
-            if rec.get("adopted") and str(rec.get("digest") or "") in trunk:
-                ops.append({"op": "MARK_ABSORBED", "category": "confirmed_mechanism", **common})
+            if is_trunk_adopted:
+                ops.append({
+                    "op": "MARK_ABSORBED",
+                    "category": (
+                        "engineering_ops"
+                        if is_eng_tag
+                        else ("harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism")
+                    ),
+                    **common,
+                })
             elif verdict in _POSITIVE_VERDICTS:
+                if not rec.get("adopted") and _in_unadopted_cooldown(mech_id):
+                    continue
                 ops.append({
                     "op": "SUPPORT",
-                    "category": "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism",
+                    "category": (
+                        "engineering_ops"
+                        if is_eng_tag
+                        else ("harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism")
+                    ),
                     **common,
                 })
             elif verdict in _BAD_TRAILING_VERDICTS:
+                if is_eng_tag:
+                    continue
                 # Never emit permanent REFUTE ops from template-positive scissors divergence,
                 # non-incumbent-base candidates that improved over their own base,
                 # multi-mechanism (>=3 tags) bundles, or naive-incumbent local_baseline_mismatch=True.
@@ -1516,11 +1705,25 @@ def curate_round_deltas(
                     **common,
                 })
             elif verdict == VERDICT_TRADE_OFF_SPECIALIST:
+                if is_eng_tag:
+                    continue
+                # P0-2: Do not emit Playbook REFINE_CONDITION solely from unreliable R=1 relay base_groups!
+                if (
+                    bhd_val is not None
+                    and rec.get("base_groups")
+                    and rec.get("base_groups_reliable") is False
+                ):
+                    continue
                 flags_txt = "；".join(rec.get("verdict_flags") or ())
+                if not flags_txt:
+                    ref_tag_fb = (
+                        f"相对起点 `{b_lbl_str or '非在任起点'}`" if bhd_val is not None else "相对在任"
+                    )
+                    flags_txt = f"存在跨时距或跨数据组方向分化（{ref_tag_fb}）"
                 ops.append({
                     "op": "REFINE_CONDITION",
                     "category": "regime_boundary",
-                    "condition": flags_txt or "存在跨时距或跨数据组方向分化",
+                    "condition": flags_txt,
                     **common,
                 })
     if not ops:
@@ -1801,7 +2004,7 @@ def render_experience_bank(playbook: Mapping[str, Any]) -> str:
             (
                 "## 1. 已确认有效机制与待叠加踏脚石",
                 "这些方向在隐藏期已出现正向兑现且尚未完全吸收进在任主干，优先保留或正交叠加：",
-                lambda e: e.get("category") in ("confirmed_mechanism", "harness_ops")
+                lambda e: e.get("category") in ("confirmed_mechanism", "harness_ops", "engineering_ops")
                 and e.get("status") in ("confirmed", "provisional", "inherited_provisional"),
             ),
             (
@@ -1952,9 +2155,11 @@ def render_evolve_experience_summary(playbook: Mapping[str, Any], *, stagnant_ro
 __all__ = [
     "ALL_VERDICTS",
     "DIMENSION_LABELS",
+    "ENGINEERING_OPS_TAGS",
     "EVIDENCE_DELTA_TOL",
     "EXPLORATION_DIMENSIONS",
     "MAX_PLAYBOOK_ENTRIES",
+    "MECHANISM_UNADOPTED_COOLDOWN_ROUNDS",
     "PLAYBOOK_CATEGORIES",
     "PLAYBOOK_OPS",
     "PLAYBOOK_STATUSES",
@@ -1971,6 +2176,7 @@ __all__ = [
     "audit_mechanism_coverage",
     "build_experience_playbook",
     "curate_round_deltas",
+    "is_engineering_ops_tag",
     "playbook_dead_ends",
     "render_evolve_experience_summary",
     "render_experience_bank",
