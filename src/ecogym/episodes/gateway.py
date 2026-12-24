@@ -93,7 +93,13 @@ SLOW_WAIT_COMPENSATION_MAX_SECONDS = 240.0  # hard cap (4 min) on non-error slow
 STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
 OUTAGE_TRIP_CONSECUTIVE_FAILURES = 3  # consecutive hard transport/5xx chat failures before probing attached outage gate
+OUTAGE_ROLLING_WINDOW_SECONDS = 300.0  # rolling window for non-consecutive hard failure outage detection
+OUTAGE_TRIP_ROLLING_FAILURES = 4  # hard transport/5xx failures within rolling window before probing outage gate
 OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure reports to shared ModelHealth/ServiceGate
+EARLY_PACING_LLM_WAIT_SHARE = 0.85  # emit early pacing hint once llm_wait / elapsed exceeds 85%
+EARLY_PACING_MIN_ELAPSED_SECONDS = 300.0  # minimum awake elapsed seconds before judging LLM-wait ratio
+EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE = 0.35  # or >=35% of session budget when shorter than 300s
+EARLY_PACING_MIN_CALLS = 3  # minimum answered LLM calls before emitting early pacing hint
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
 LOCAL_QUEUE_MAX_WAIT = 120.0  # bound local limiter wait so calls return retryable 429 before client 300s disconnects
@@ -1724,6 +1730,18 @@ def tokens_of(usage: dict[str, Any] | None) -> int:
     return max(sum(int(usage.get(key) or 0) for key in pair) for pair in pairs)
 
 
+def output_tokens_of(usage: dict[str, Any] | None) -> int:
+    """Return output/completion token count from a provider ``usage`` mapping."""
+
+    if not isinstance(usage, Mapping):
+        return 0
+    for key in ("completion_tokens", "output_tokens"):
+        val = usage.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    return 0
+
+
 def metered_tokens(usage: dict[str, Any] | None) -> int:
     """Cost-weighted tokens: cached prompt tokens count ``CACHE_WEIGHT`` each."""
 
@@ -2096,6 +2114,7 @@ class Gateway:
         self.sse_keepalive_interval = SSE_KEEPALIVE_INTERVAL
         self.queue_wait_timeout: float | None = None
         self.tokens = 0  # every token the provider reported
+        self.output_tokens = 0  # completion/output tokens from answered chat calls
         self.metered = 0  # cost-weighted tokens, what the budget counts
         self.calls = 0
         self.answered = 0  # upstream replied 200 with a body
@@ -2114,6 +2133,9 @@ class Gateway:
         self.noop_hints_emitted = 0
         self.budget_hint_callback: Callable[[], str | None] | None = budget_hint_callback
         self.budget_hints_emitted = 0
+        self.pacing_hints_emitted = 0
+        self._early_pacing_hint_emitted = False
+        self._started_at: float = clock.now()
         self.slow_call_count = 0
         self.excess_slow_wait_seconds = 0.0
         self.ttfb_excess_seconds = 0.0
@@ -2127,6 +2149,7 @@ class Gateway:
         self._outage_pause_spans: list[tuple[float, float]] = []
         self._active_outage_pauses: dict[int, float] = {}
         self._consecutive_hard_failures = 0
+        self._hard_failure_timestamps: collections.deque[float] = collections.deque()
         self._last_outage_report_at = 0.0
         self._tool_loop_breaker = _ToolLoopBreaker(
             repeat_threshold=tool_loop_threshold,
@@ -2308,15 +2331,77 @@ class Gateway:
         ref = getattr(self, "model_ref", None)
         return get_model_health(ref) if ref else None
 
+    def _prune_rolling_hard_failures_locked(self, ref_ts: float | None = None) -> int:
+        if not self._hard_failure_timestamps:
+            return 0
+        anchor = (
+            self._hard_failure_timestamps[-1]
+            if ref_ts is None
+            else max(float(ref_ts), self._hard_failure_timestamps[-1])
+        )
+        cutoff = anchor - OUTAGE_ROLLING_WINDOW_SECONDS
+        while self._hard_failure_timestamps and self._hard_failure_timestamps[0] < cutoff:
+            self._hard_failure_timestamps.popleft()
+        return len(self._hard_failure_timestamps)
+
     def _should_report_outage_failure(self) -> bool:
         now = time.monotonic()
         with self._lock:
-            if self._consecutive_hard_failures < OUTAGE_TRIP_CONSECUTIVE_FAILURES:
+            consec_tripped = self._consecutive_hard_failures >= OUTAGE_TRIP_CONSECUTIVE_FAILURES
+            rolling_count = self._prune_rolling_hard_failures_locked()
+            rolling_tripped = rolling_count >= OUTAGE_TRIP_ROLLING_FAILURES
+            if not (consec_tripped or rolling_tripped):
                 return False
             if (now - self._last_outage_report_at) < OUTAGE_REPORT_COOLDOWN_SECONDS:
                 return False
             self._last_outage_report_at = now
             return True
+
+    def consume_early_pacing_hint(
+        self,
+        now: float | None = None,
+        *,
+        base_budget: float | None = None,
+        started_at: float | None = None,
+    ) -> str | None:
+        """One-shot pacing hint when ``llm_wait_seconds / elapsed > 0.85`` so slow thinking streams wrap up early."""
+
+        now_awake = clock.now() if now is None else float(now)
+        eff_dl = self.effective_deadline(now_awake)
+        if eff_dl is not None and now_awake >= eff_dl:
+            return None
+        with self._lock:
+            if self._early_pacing_hint_emitted:
+                return None
+            if self.answered < EARLY_PACING_MIN_CALLS:
+                return None
+            origin = self._started_at if started_at is None else float(started_at)
+            elapsed = max(0.0, now_awake - origin)
+            if base_budget is not None and float(base_budget) > 0.0:
+                budget_s = float(base_budget)
+            elif self.deadline is not None and self.deadline > origin:
+                budget_s = float(self.deadline - origin)
+            else:
+                budget_s = 0.0
+            min_elapsed = (
+                min(EARLY_PACING_MIN_ELAPSED_SECONDS, EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE * budget_s)
+                if budget_s > 0.0
+                else EARLY_PACING_MIN_ELAPSED_SECONDS
+            )
+            if elapsed < max(30.0, min_elapsed):
+                return None
+            wait_s = float(self.llm_wait_seconds)
+            ratio = wait_s / elapsed if elapsed > 0.0 else 0.0
+            if ratio <= EARLY_PACING_LLM_WAIT_SHARE:
+                return None
+            self._early_pacing_hint_emitted = True
+            self.pacing_hints_emitted += 1
+        rem_txt = f"（当前还剩 {(eff_dl - now_awake) / 60.0:.1f} 分钟）" if eff_dl is not None else ""
+        return (
+            f"[ecogym 节奏提示 · LLM 等待占比 {ratio:.0%}{rem_txt}] "
+            "当前模型思考/流式返回耗时已占已用时间的 85% 以上，极易在中途超时。"
+            "请立即缩短冗长思考输出、合并单次代码改动与本地检验步数，尽早确认并通过 submit 或 keep_start 收尾。"
+        )
 
     def _report_outage_failure(self, error: str) -> None:
         hook = self._resolve_health_hook()
@@ -2357,17 +2442,21 @@ class Gateway:
         slow_comp = self.slow_wait_compensated_seconds(now, include_ongoing=False)
         outage_paused = self.outage_pause_seconds(now, include_ongoing=False)
         with self._lock:
+            rolling_fails = self._prune_rolling_hard_failures_locked(now)
             return {
                 "tokens": int(self.tokens),
+                "output_tokens": int(self.output_tokens),
                 "metered_tokens": int(self.metered),
                 "llm_calls": int(self.calls),
                 "answered_calls": int(self.answered),
                 "failed_calls": int(self.failed),
+                "rolling_hard_failures": int(rolling_fails),
                 "refused_calls": int(self.refused),
                 "degenerate_aborts": int(self.degenerate_aborts),
                 "tool_loop_aborted": bool(self.tool_loop_aborted),
                 "tool_loop_reason": str(self.tool_loop_reason or ""),
                 "budget_hints_emitted": int(self.budget_hints_emitted),
+                "pacing_hints_emitted": int(self.pacing_hints_emitted),
                 "noop_hints_emitted": int(self.noop_hints_emitted),
                 "slow_call_count": int(self.slow_call_count),
                 "excess_slow_wait_seconds": round(float(self.excess_slow_wait_seconds), 1),
@@ -2716,6 +2805,7 @@ class Gateway:
                 )
                 if valid_reply:
                     self.answered += 1
+                    self.output_tokens += output_tokens_of(entry.get("usage"))
                     self._consecutive_hard_failures = 0
                     finished_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, True))
@@ -2827,11 +2917,13 @@ class Gateway:
                             entry["slow_call"] = True
                 else:
                     self.failed += 1
+                    failed_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     if _is_hard_outage_entry(entry):
                         self._consecutive_hard_failures += 1
+                        self._hard_failure_timestamps.append(failed_at)
+                        self._prune_rolling_hard_failures_locked(failed_at)
                     else:
                         self._consecutive_hard_failures = 0
-                    failed_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, False))
                     self._outcome_events.append((began, failed_at, False))
                     if entry.get("status") == 200 and "error" not in entry:
@@ -3103,6 +3195,13 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             entry["budget_hint_injected"] = budget_hint
                             with gateway._lock:
                                 gateway.budget_hints_emitted += 1
+                elif not callable(budget_cb):
+                    early_pacing = gateway.consume_early_pacing_hint(awake)
+                    if early_pacing is not None:
+                        patched = _inject_tool_hint(patched_request, early_pacing)
+                        if patched is not None:
+                            patched_request = patched
+                            entry["pacing_hint_injected"] = early_pacing
                 if patched_request is not entry["request"]:
                     outbound_body = json.dumps(patched_request, ensure_ascii=False).encode("utf-8")
             if is_chat_request:
@@ -3698,13 +3797,17 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP", "LOCAL_QUEUE_MAX_WAIT",
+__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
+           "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE",
+           "EARLY_PACING_MIN_CALLS", "EARLY_PACING_MIN_ELAPSED_SECONDS", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
-           "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
+           "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
+           "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
            "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT",
            "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
            "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after", "assemble", "get_model_health",
-           "metered_tokens", "register_model_health", "tokens_of", "unregister_model_health", "usage_of"]
+           "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
+           "unregister_model_health", "usage_of"]

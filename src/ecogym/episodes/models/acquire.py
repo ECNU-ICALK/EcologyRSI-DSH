@@ -50,14 +50,41 @@ MAX_PACKAGES_PER_CALL = 8
 MAX_GLOB_PATTERNS = 64
 ACQUIRED_REGISTRY_SCHEMA = "ecogym.acquired-resources/1"
 PROTECTED_PACKAGES: frozenset[str] = frozenset({"ecogym"})
-_CORE_PROTECTED_PACKAGES: tuple[str, ...] = (
+# Strict CUDA/C-ABI packages pinned to exact installed versions so CPU wheels never clobber GPU/ABI stacks.
+_CORE_ABI_PIN_PACKAGES: tuple[str, ...] = (
     "torch",
     "numpy",
-    "scipy",
-    "scikit-learn",
     "onnxruntime",
-    "safetensors",
 )
+# Pure-Python / semver-flexible scientific packages guarded by compatible major-version ranges instead of exact pins
+# so companion frameworks (e.g. granite-tsfm requiring scikit-learn<1.8) can resolve cleanly.
+_CORE_RANGE_GUARD_SPECS: dict[str, str] = {
+    "scipy": "scipy>=1.10,<2.0",
+    "scikit-learn": "scikit-learn>=1.5,<2.0",
+    "safetensors": "safetensors>=0.4,<1.0",
+}
+_CORE_PROTECTED_PACKAGES: tuple[str, ...] = (
+    *_CORE_ABI_PIN_PACKAGES,
+    *tuple(_CORE_RANGE_GUARD_SPECS.keys()),
+)
+
+
+def _core_constraint_spec(pkg: str, installed_version: str) -> str:
+    """Return exact ABI pin for ``_CORE_ABI_PIN_PACKAGES`` or semver range guard for flexible core packages."""
+
+    if pkg in _CORE_ABI_PIN_PACKAGES:
+        return f"{pkg}=={installed_version}"
+    default_range = _CORE_RANGE_GUARD_SPECS.get(pkg)
+    if default_range:
+        m = re.match(r"^(\d+)", str(installed_version).strip())
+        if m:
+            maj = int(m.group(1))
+            if pkg == "safetensors" and maj >= 1:
+                return f"{pkg}>={maj}.0,<{maj + 1}.0"
+            if pkg in ("scikit-learn", "scipy") and maj >= 2:
+                return f"{pkg}>={maj}.0,<{maj + 1}.0"
+        return default_range
+    return f"{pkg}=={installed_version}"
 # Known HuggingFace repo prefixes -> (import_module_name, pip_package_hint) for non-blocking runtime checks.
 _REPO_COMPANION_FRAMEWORKS: tuple[tuple[str, str, str], ...] = (
     ("ibm-granite/granite-timeseries-ttm", "tsfm_public", "granite-tsfm"),
@@ -1199,6 +1226,7 @@ def install_model_package(
 
     protected_torch: str | None = None
     protected_packages: dict[str, str] = {}
+    protected_constraints: dict[str, str] = {}
     constraints_path: Path | None = None
     try:
         if protect_torch:
@@ -1207,13 +1235,14 @@ def install_model_package(
                 ver = probed_core.get(pkg)
                 if ver:
                     protected_packages[pkg] = ver
+                    protected_constraints[pkg] = _core_constraint_spec(pkg, ver)
             protected_torch = protected_packages.get("torch")
-            if protected_packages:
+            if protected_constraints:
                 fd, tmp_name = tempfile.mkstemp(prefix="ecogym-core-constraints-", suffix=".txt")
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                        for pkg, ver in protected_packages.items():
-                            stream.write(f"{pkg}=={ver}\n")
+                        for cspec in protected_constraints.values():
+                            stream.write(f"{cspec}\n")
                 except BaseException:
                     with contextlib.suppress(OSError):
                         os.unlink(tmp_name)
@@ -1221,14 +1250,14 @@ def install_model_package(
                 constraints_path = Path(tmp_name)
 
         uv_bin = shutil.which("uv")
-        cmd = (
+        base_cmd = (
             [uv_bin, "pip", "install", "--python", str(py_path)]
             if uv_bin
             else [str(py_path), "-m", "pip", "install"]
         )
         if constraints_path is not None:
-            cmd += ["-c", str(constraints_path)]
-        cmd += ["--", *validated_specs]
+            base_cmd += ["-c", str(constraints_path)]
+        cmd = [*base_cmd, "--", *validated_specs]
 
         rem = max(1.0, deadline - time.monotonic())
         install_env = sanitize_subprocess_env(os.environ, allow_hf_token=False)
@@ -1248,6 +1277,7 @@ def install_model_package(
                 "installed_versions": {},
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
+                "protected_constraints": dict(protected_constraints),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installer failed to start: {exc}",
@@ -1260,6 +1290,7 @@ def install_model_package(
                 "installed_versions": {},
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
+                "protected_constraints": dict(protected_constraints),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": "package installation cancelled",
@@ -1271,22 +1302,145 @@ def install_model_package(
                 "installed_versions": {},
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
+                "protected_constraints": dict(protected_constraints),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installation timed out after {float(timeout):.1f}s",
             }
 
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-1200:]
+            batch_err_tail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-1200:]
+            # Per-package isolated fallback when a multi-package batch fails dependency resolution atomically:
+            # install every compatible package and report the exact conflicting package(s) clearly.
+            if len(validated_specs) > 1:
+                succeeded_specs: list[str] = []
+                succeeded_names: list[str] = []
+                installed_versions_fb: dict[str, str] = {}
+                failed_packages: dict[str, str] = {}
+                smoke_results_fb: dict[str, Any] = {}
+                for single_spec in validated_specs:
+                    single_rem = deadline - time.monotonic()
+                    if cancel is not None and cancel.is_set():
+                        failed_packages[single_spec] = "package installation cancelled"
+                        continue
+                    if single_rem <= 1.0:
+                        failed_packages[single_spec] = "package installation timed out before isolated fallback"
+                        continue
+                    try:
+                        s_proc, s_to, s_cancel = _run_subprocess_bounded(
+                            [*base_cmd, "--", single_spec],
+                            timeout=max(1.0, single_rem),
+                            cancel=cancel,
+                            env=install_env,
+                        )
+                    except OSError as exc:
+                        failed_packages[single_spec] = f"installer failed to start: {exc}"
+                        continue
+                    if s_cancel:
+                        failed_packages[single_spec] = "package installation cancelled"
+                        continue
+                    if s_to or s_proc is None:
+                        failed_packages[single_spec] = f"package installation timed out after {float(timeout):.1f}s"
+                        continue
+                    if s_proc.returncode != 0:
+                        s_tail = (s_proc.stderr or s_proc.stdout or f"exit code {s_proc.returncode}").strip()[-600:]
+                        failed_packages[single_spec] = f"exit code {s_proc.returncode}: {s_tail}"
+                        continue
+                    pkg_name_i = _extract_pkg_name(single_spec)
+                    probed_i = _probe_dist_versions(py_path, [pkg_name_i])
+                    ver_i = probed_i.get(pkg_name_i)
+                    if not ver_i:
+                        failed_packages[single_spec] = (
+                            f"installer exited 0 but {pkg_name_i!r} was not verified in target environment"
+                        )
+                        continue
+                    if verify_import:
+                        sm_i = smoke_check_installed_packages(
+                            py_path, [single_spec], timeout=float(smoke_timeout)
+                        )
+                        smoke_results_fb[single_spec] = sm_i
+                        if sm_i.get("status") == "failed":
+                            err_d = str(
+                                sm_i.get("error")
+                                or ", ".join(str(x) for x in (sm_i.get("failed") or ()))
+                                or "import failed"
+                            )[:360]
+                            failed_packages[single_spec] = f"import smoke check failed: {err_d}"
+                            continue
+                    succeeded_specs.append(single_spec)
+                    succeeded_names.append(pkg_name_i)
+                    installed_versions_fb[pkg_name_i] = ver_i
+
+                if succeeded_specs:
+                    _safe_chmod_venv_prefix(py_path)
+                    reg = AcquiredResourceRegistry(root=root)
+                    for spec_str, pkg_name in zip(succeeded_specs, succeeded_names, strict=True):
+                        reg.record_package(
+                            pkg_name,
+                            spec=spec_str,
+                            version=str(installed_versions_fb.get(pkg_name) or ""),
+                            reason=clean_reason,
+                            model_python=py_path,
+                        )
+                    with contextlib.suppress(Exception):
+                        from .catalog import invalidate_capability_cache
+
+                        invalidate_capability_cache()
+                    with contextlib.suppress(Exception):
+                        from .broker import recycle_global_broker_workers
+
+                        recycle_global_broker_workers()
+                    fail_summary = "; ".join(f"{k}: {v[:200]}" for k, v in failed_packages.items())
+                    return {
+                        "ok": True,
+                        "partial": bool(failed_packages),
+                        "fallback_mode": "per_package",
+                        "packages": succeeded_specs,
+                        "requested_packages": validated_specs,
+                        "installed_versions": installed_versions_fb,
+                        "failed_packages": failed_packages,
+                        "protected_torch": protected_torch,
+                        "protected_packages": dict(protected_packages),
+                        "protected_constraints": dict(protected_constraints),
+                        **({"import_smoke": smoke_results_fb} if smoke_results_fb else {}),
+                        "warning": (
+                            f"Atomic multi-package install failed; per-package fallback installed "
+                            f"{len(succeeded_specs)}/{len(validated_specs)} package(s) "
+                            f"({', '.join(succeeded_specs)})."
+                            + (f" Conflicting/failed package(s): {fail_summary}" if fail_summary else "")
+                        ),
+                        "elapsed_seconds": round(time.monotonic() - t0, 3),
+                        "reason": clean_reason,
+                    }
+                return {
+                    "ok": False,
+                    "partial": False,
+                    "fallback_mode": "per_package",
+                    "packages": validated_specs,
+                    "installed_versions": {},
+                    "failed_packages": failed_packages,
+                    "protected_torch": protected_torch,
+                    "protected_packages": dict(protected_packages),
+                    "protected_constraints": dict(protected_constraints),
+                    "elapsed_seconds": round(time.monotonic() - t0, 3),
+                    "reason": clean_reason,
+                    "error": (
+                        f"package installation failed (code {proc.returncode}) and per-package fallback "
+                        f"installed 0/{len(validated_specs)} packages: {batch_err_tail}"
+                    ),
+                }
+
             return {
                 "ok": False,
                 "packages": validated_specs,
                 "installed_versions": {},
+                "failed_packages": {validated_specs[0]: batch_err_tail},
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
+                "protected_constraints": dict(protected_constraints),
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
-                "error": f"package installation failed (code {proc.returncode}): {err_tail}",
+                "error": f"package installation failed (code {proc.returncode}): {batch_err_tail}",
             }
 
         _safe_chmod_venv_prefix(py_path)
@@ -1358,6 +1512,7 @@ def install_model_package(
             "installed_versions": installed_versions,
             "protected_torch": protected_torch,
             "protected_packages": dict(protected_packages),
+            "protected_constraints": dict(protected_constraints),
             **({"import_smoke": import_smoke} if import_smoke is not None else {}),
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,

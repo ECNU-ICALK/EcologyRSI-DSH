@@ -8602,9 +8602,67 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                     "device": out_m.get("device", req_dev),
                     "device_used": out_m.get("device_used", req_dev),
                 }
-            raise ValueError(
-                f"stage_dense batching is only supported for built-in tabular/sequence artifacts, got {lkind!r}"
-            )
+            # Single-worker in-process causal stage loop fallback for other non-sandbox_py artifacts (Track-1 ONNX).
+            # Preserves strict per-origin causal slicing (<= origin_idx[oi]) within ONE worker IPC call.
+            rows_fallback: list[np.ndarray] = []
+            fb_targets: list[str] = [str(t) for t in ((spec_b or {}).get("targets") or ())]
+            fb_horizons: list[int] = [int(h) for h in ((spec_b or {}).get("horizons") or (1,))]
+            dev_used_fb = req_dev
+            for oi, o_pos in enumerate(origin_idx.tolist()):
+                end_i = int(o_pos) + 1
+                start_i = max(0, end_i - tail_len)
+                sub_arrs_i: dict[str, np.ndarray] = {
+                    "history_tail": np.ascontiguousarray(full_hist[start_i:end_i], dtype=np.float64),
+                }
+                if fut_3d is not None:
+                    sub_arrs_i["future"] = np.ascontiguousarray(fut_3d[oi], dtype=np.float64)
+                if full_seg is not None:
+                    sub_arrs_i["segment_id"] = np.ascontiguousarray(full_seg[start_i:end_i], dtype=np.int64)
+                oa_i, om_i = _predict_from_artifact(
+                    wpath,
+                    manifest,
+                    sub_arrs_i,
+                    device=req_dev,
+                    spec=spec_b,
+                    history_columns=h_cols,
+                    future_columns=f_cols,
+                    mask_future_columns=top_mask_fcols,
+                    control_mask=top_ctrl_mask,
+                )
+                dev_used_fb = str(om_i.get("device_used") or dev_used_fb)
+                if om_i.get("targets"):
+                    fb_targets = [str(t) for t in om_i["targets"]]
+                if om_i.get("horizons"):
+                    fb_horizons = [int(h) for h in om_i["horizons"]]
+                if "forecasts" in oa_i:
+                    r_arr = np.asarray(oa_i["forecasts"], dtype=np.float64)
+                else:
+                    raw_p = np.asarray(oa_i.get("predictions", next(iter(oa_i.values()))), dtype=np.float64)
+                    n_t = max(1, len(fb_targets))
+                    n_h = max(1, len(fb_horizons))
+                    if raw_p.ndim == 2 and raw_p.shape == (n_t, n_h):
+                        r_arr = raw_p
+                    elif raw_p.ndim == 2 and raw_p.shape == (n_h, n_t):
+                        r_arr = raw_p.T
+                    elif raw_p.ndim == 1 and n_t == 1 and raw_p.size >= n_h:
+                        r_arr = raw_p[:n_h][None, :]
+                    elif raw_p.ndim == 1 and raw_p.size == n_t * n_h:
+                        r_arr = raw_p.reshape(n_t, n_h)
+                    else:
+                        raise ValueError(
+                            f"stage_dense fallback unsupported output shape {raw_p.shape} for {lkind!r}"
+                        )
+                rows_fallback.append(r_arr)
+            fc_fb = np.ascontiguousarray(np.stack(rows_fallback, axis=0), dtype=np.float64)
+            _save_npz(msg["resp_ipc"], {"forecasts": fc_fb})
+            return {
+                "output_kind": "forecasts_batch",
+                "targets": fb_targets,
+                "horizons": fb_horizons,
+                "count": n_orig,
+                "device": dev_used_fb,
+                "device_used": dev_used_fb,
+            }
 
         items_meta = list(msg.get("items") or ())
         top_spec = msg.get("spec")

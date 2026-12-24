@@ -542,6 +542,33 @@ _IMPORT_NAME_TO_PIP: dict[str, str] = {
     "numpy": "numpy",
     "safetensors": "safetensors",
     "huggingface_hub": "huggingface_hub",
+    "neuralforecast": "neuralforecast",
+    "tsfm_public": "granite-tsfm",
+}
+
+# Dynamically-acquired open-source framework adapters surfaced for discovery/builder visibility
+# without altering TRAINER_CATALOG / ALL_MODEL_TOOLS or pre-installing extra packages.
+ACQUIRED_FRAMEWORK_ADAPTERS: dict[str, dict[str, Any]] = {
+    "neuralforecast": {
+        "package": "neuralforecast",
+        "import_module": "neuralforecast",
+        "models": ["TiDE", "NBEATSx"],
+        "stage_dense_contract": "sandbox_py_predict_batch",
+        "description": (
+            "Acquired NeuralForecast deep sequence models (TiDE, NBEATSx) executed via "
+            "sandbox_py model_def.py with batched stage_dense / predict_batch warmup."
+        ),
+    },
+    "granite_tsfm": {
+        "package": "granite-tsfm",
+        "import_module": "tsfm_public",
+        "models": ["TinyTimeMixer"],
+        "stage_dense_contract": "sandbox_py_predict_batch",
+        "description": (
+            "Acquired IBM Granite TTM (tsfm_public) executed via sandbox_py model_def.py "
+            "with batched stage_dense / predict_batch warmup."
+        ),
+    },
 }
 
 
@@ -765,6 +792,7 @@ mods = [
     "numpy", "pandas", "scipy", "sklearn", "safetensors", "onnx", "onnxruntime",
     "torch", "torchdiffeq", "chronos", "timesfm", "tirex2", "tabicl", "tabpfn",
     "lightgbm", "xgboost", "catboost", "pytabkit", "peft", "huggingface_hub",
+    "neuralforecast", "tsfm_public",
 ]
 present = {m: importlib.util.find_spec(m) is not None for m in mods}
 
@@ -1177,6 +1205,13 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
             "huggingface_hub",
         )
     }
+    acquired_frameworks = {
+        fw_id: {
+            **meta,
+            "installed": bool(present.get(str(meta["import_module"]), False)),
+        }
+        for fw_id, meta in ACQUIRED_FRAMEWORK_ADAPTERS.items()
+    }
     result = {
         "model_runtime_ready": model_runtime_ready,
         "model_python": str(model_py) if model_py is not None else None,
@@ -1184,6 +1219,7 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         "hardware": hardware,
         "profiles": list(MODEL_PROFILES.keys()),
         "operators_present": operators_present,
+        "acquired_frameworks": acquired_frameworks,
         "artifact_count": _count_artifacts(),
         "groups": groups,
         "models": models_map,
@@ -1380,6 +1416,7 @@ def catalog_ids_for_repo(repo_id: str) -> tuple[str, ...]:
 
 
 __all__ = [
+    "ACQUIRED_FRAMEWORK_ADAPTERS",
     "ALL_MODEL_TOOLS",
     "GENERIC_OPERATOR_PACKAGES",
     "GROUP_META",

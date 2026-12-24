@@ -132,6 +132,13 @@ WALK_FORWARD_PRE_FLOOR = 0.0
 RECOVERY_SCORE_FLOOR = -0.05
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_HORIZON_MAX_CAP = 0.06  # upper cap on SE-widened walk-forward per-horizon loss tolerance
+STRONG_TEMPLATE_SCORE_FLOOR = 0.15  # non-naive strong template threshold for tightened overwrite guards
+STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold requiring pre_delta >= 0 and uq_delta > 0
+STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # high probe compliance floor paired with >STRONG_START_FLOOR
+STRONG_TEMPLATE_HORIZON_CAP = 0.03  # tightened per-horizon regression cap when overwriting strong templates
+STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # tightened pre-fold floor on strong templates below 0.20
+BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to block full overwrite
+LOCAL_ACTIVE_CONTROL_NONREG_TOL = 0.02  # tolerance on local active_control_pass_rate non-regression
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
 LOCAL_PROBE_SAMPLE_SIZE = 8
@@ -177,11 +184,39 @@ def summarize_local_probes(
     skipped = int(summary.get("skipped") or 0)
     evaluated = passed + failed
     failed_items: list[dict[str, Any]] = []
+    active_total = 0
+    active_passed = 0
+    inv_total = 0
+    inv_passed = 0
+    passed_invariance: list[str] = []
+    failed_invariance: list[str] = []
     for item in raw_report.get("probes") or ():
-        if not isinstance(item, Mapping) or item.get("status") != "failed":
+        if not isinstance(item, Mapping):
+            continue
+        item_status = str(item.get("status") or "").strip().lower()
+        if item_status.startswith("skipped") or (
+            item_status not in ("passed", "failed") and item.get("passed") is None
+        ):
             continue
         col = str(item.get("column") or "")
         target = str(item.get("target") or "")
+        pname = str(item.get("name") or f"{col}->{target}")
+        raw_sign = item.get("expected_sign", 0)
+        exp_sign = int(raw_sign) if isinstance(raw_sign, (int, float)) and not isinstance(raw_sign, bool) else 0
+        item_passed = item_status == "passed" if item_status in ("passed", "failed") else bool(item.get("passed"))
+        if exp_sign == 0:
+            inv_total += 1
+            if item_passed:
+                inv_passed += 1
+                passed_invariance.append(pname)
+            else:
+                failed_invariance.append(pname)
+        else:
+            active_total += 1
+            if item_passed:
+                active_passed += 1
+        if item_status != "failed":
+            continue
         med = item.get("median_delta")
         comp = item.get("compliance_rate")
         reason = str(item.get("reason") or "").strip()
@@ -196,11 +231,11 @@ def summarize_local_probes(
                         failed_horizons.append(int(hk))
             failed_horizons.sort()
         entry: dict[str, Any] = {
-            "name": str(item.get("name") or f"{col}->{target}"),
+            "name": pname,
             "relation": f"{col} -> {target}",
             "control": col,
             "target": target,
-            "expected_sign": int(item.get("expected_sign", 0)),
+            "expected_sign": exp_sign,
             "observed_sign": _observed_sign_from_probe(item),
             "median_delta": (
                 round(float(med), 5)
@@ -229,6 +264,26 @@ def summarize_local_probes(
         "status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
         "sample_size": int(sample_size),
         "failed_probes": failed_items[:12],
+        **(
+            {
+                "active_control_passed": active_passed,
+                "active_control_total": active_total,
+                "active_control_pass_rate": round(float(active_passed) / float(active_total), 4),
+            }
+            if active_total > 0
+            else {}
+        ),
+        **(
+            {
+                "invariance_passed": inv_passed,
+                "invariance_total": inv_total,
+                "invariance_pass_rate": round(float(inv_passed) / float(inv_total), 4),
+                "passed_invariance_probes": passed_invariance[:24],
+                "failed_invariance_probes": failed_invariance[:24],
+            }
+            if inv_total > 0
+            else {}
+        ),
     }
 
 
@@ -761,6 +816,145 @@ def _probe_pass_rate(summary: Mapping[str, Any] | None) -> float | None:
     return None
 
 
+def _extract_local_active_control(
+    summary: Mapping[str, Any] | None,
+) -> tuple[int | None, int | None, float | None]:
+    """Extract ``(active_control_passed, active_control_total, active_control_pass_rate)`` from a probe summary."""
+
+    if not isinstance(summary, Mapping):
+        return None, None, None
+    if str(summary.get("status") or "").strip().lower() in ("skipped_low_budget", "skipped_inactive", "error"):
+        return None, None, None
+    raw_tot = summary.get("active_control_total")
+    raw_pass = summary.get("active_control_passed")
+    raw_rate = summary.get("active_control_pass_rate")
+    ac_tot = (
+        int(raw_tot)
+        if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool) and math.isfinite(float(raw_tot))
+        else None
+    )
+    ac_pass = (
+        int(raw_pass)
+        if isinstance(raw_pass, (int, float)) and not isinstance(raw_pass, bool) and math.isfinite(float(raw_pass))
+        else None
+    )
+    ac_rate = (
+        max(0.0, min(1.0, float(raw_rate)))
+        if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and math.isfinite(float(raw_rate))
+        else None
+    )
+    if ac_rate is None and ac_tot is not None and ac_tot > 0 and ac_pass is not None:
+        ac_rate = round(max(0.0, min(1.0, float(ac_pass) / float(ac_tot))), 4)
+    if ac_rate is not None or (ac_tot is not None and ac_tot <= 0):
+        return ac_pass, ac_tot, ac_rate
+    probes_seq = summary.get("probes")
+    if isinstance(probes_seq, Sequence) and not isinstance(probes_seq, (str, bytes)):
+        tot = 0
+        ok = 0
+        for item in probes_seq:
+            if not isinstance(item, Mapping):
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st.startswith("skipped") or (st not in ("passed", "failed") and item.get("passed") is None):
+                continue
+            raw_s = item.get("expected_sign")
+            if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and int(raw_s) != 0:
+                tot += 1
+                if st == "passed" or (st not in ("passed", "failed") and bool(item.get("passed"))):
+                    ok += 1
+        if tot > 0:
+            return ok, tot, round(float(ok) / float(tot), 4)
+    return None, None, None
+
+
+def _extract_local_invariance(summary: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract neutrality/invariance probe compliance details (``expected_sign == 0``) from a local probe summary."""
+
+    empty: dict[str, Any] = {
+        "total": None,
+        "passed": None,
+        "pass_rate": None,
+        "passed_names": set(),
+        "failed_names": set(),
+    }
+    if not isinstance(summary, Mapping):
+        return empty
+    if str(summary.get("status") or "").strip().lower() in ("skipped_low_budget", "skipped_inactive", "error"):
+        return empty
+    raw_tot = summary.get("invariance_total")
+    raw_pass = summary.get("invariance_passed")
+    raw_rate = summary.get("invariance_pass_rate")
+    inv_tot = (
+        int(raw_tot)
+        if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool) and math.isfinite(float(raw_tot))
+        else None
+    )
+    inv_pass = (
+        int(raw_pass)
+        if isinstance(raw_pass, (int, float)) and not isinstance(raw_pass, bool) and math.isfinite(float(raw_pass))
+        else None
+    )
+    inv_rate = (
+        max(0.0, min(1.0, float(raw_rate)))
+        if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and math.isfinite(float(raw_rate))
+        else None
+    )
+    passed_names: set[str] = {
+        str(n).strip() for n in (summary.get("passed_invariance_probes") or ()) if str(n).strip()
+    }
+    failed_names: set[str] = {
+        str(n).strip() for n in (summary.get("failed_invariance_probes") or ()) if str(n).strip()
+    }
+    for fp in summary.get("failed_probes") or ():
+        if not isinstance(fp, Mapping):
+            continue
+        raw_s = fp.get("expected_sign")
+        if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and int(raw_s) == 0:
+            name = str(fp.get("name") or fp.get("relation") or "").strip()
+            if name:
+                failed_names.add(name)
+    probes_seq = summary.get("probes")
+    if isinstance(probes_seq, Sequence) and not isinstance(probes_seq, (str, bytes)):
+        p_tot = 0
+        p_ok = 0
+        for item in probes_seq:
+            if not isinstance(item, Mapping):
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st.startswith("skipped") or (st not in ("passed", "failed") and item.get("passed") is None):
+                continue
+            raw_s = item.get("expected_sign")
+            if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool) and int(raw_s) == 0:
+                p_tot += 1
+                col = str(item.get("column") or "")
+                target = str(item.get("target") or "")
+                pname = str(item.get("name") or f"{col}->{target}").strip()
+                is_ok = st == "passed" if st in ("passed", "failed") else bool(item.get("passed"))
+                if is_ok:
+                    p_ok += 1
+                    if pname:
+                        passed_names.add(pname)
+                else:
+                    if pname:
+                        failed_names.add(pname)
+        if p_tot > 0:
+            if inv_tot is None:
+                inv_tot = p_tot
+            if inv_pass is None:
+                inv_pass = p_ok
+            if inv_rate is None:
+                inv_rate = round(float(p_ok) / float(p_tot), 4)
+    if inv_rate is None and inv_tot is not None and inv_tot > 0 and inv_pass is not None:
+        inv_rate = round(max(0.0, min(1.0, float(inv_pass) / float(inv_tot))), 4)
+    return {
+        "total": inv_tot,
+        "passed": inv_pass,
+        "pass_rate": inv_rate,
+        "passed_names": passed_names,
+        "failed_names": failed_names,
+    }
+
+
 def _to_suite_probe_entry(summary: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(summary, Mapping):
         return None
@@ -774,12 +968,16 @@ def _to_suite_probe_entry(summary: Mapping[str, Any] | None) -> dict[str, Any] |
             "failed" if summary.get("all_passed") is False else ""
         )
     pr = _probe_pass_rate(summary)
+    ac_passed, ac_total, ac_rate = _extract_local_active_control(summary)
     return {
         "probe_status": mapped_status or None,
         "probe_pass_rate": pr,
         "probe_passed": summary.get("all_passed"),
         "evaluated": summary.get("evaluated"),
         "passed_count": summary.get("passed"),
+        **({"active_control_passed": ac_passed} if ac_passed is not None else {}),
+        **({"active_control_total": ac_total} if ac_total is not None else {}),
+        **({"active_control_pass_rate": ac_rate} if ac_rate is not None else {}),
         "failed_probes": [
             str(fp.get("name") or fp.get("relation") or "")
             for fp in (summary.get("failed_probes") or ())
@@ -981,35 +1179,12 @@ def apply_probe_non_regression_guard(
     )
     eff_required = verdict.required_pass_rate
     eff_passed = verdict.passed
-    if min_probe_pass_rate is not None and eff_min_rate > 0.0 and eff_required is not None:
-        raw_n_eval = (
-            candidate_probes.get("evaluated")
-            if isinstance(candidate_probes, Mapping)
-            else None
-        )
-        if not (isinstance(raw_n_eval, (int, float)) and not isinstance(raw_n_eval, bool) and int(raw_n_eval) > 0):
-            raw_n_eval = (
-                start_probes.get("evaluated")
-                if isinstance(start_probes, Mapping)
-                else None
-            )
-        n_eval = (
-            int(raw_n_eval)
-            if isinstance(raw_n_eval, (int, float)) and not isinstance(raw_n_eval, bool) and int(raw_n_eval) > 0
-            else 0
-        )
-        small_sample_tol = min(1.0 / n_eval, 0.10) if n_eval > 0 else 0.0
-        local_cap = round(
-            max(min(CALIBRATED_PROBE_FLOOR, eff_min_rate), eff_min_rate - small_sample_tol),
-            4,
-        )
-        if eff_required > local_cap:
-            eff_required = local_cap
-            if not verdict.probe_errors and cand_pr + 1e-9 >= eff_required:
-                eff_passed = True
-    # Avoid floor inversion: when start_pr itself is below eff_required and the candidate strictly improves
-    # probes with zero probe errors (e.g. 0.20 -> 0.40), relax the effective floor to start_pr so a strict
-    # double improvement is NEVER rejected and reverted to a worse start.
+    # Never clamp the relative non-regression bar downward to ``min_probe_pass_rate - small_sample_tol``:
+    # ``min_probe_pass_rate`` is a cold-start absolute survival floor, NOT an upper cap on non-regression
+    # for high-compliance evolved templates.
+    # Avoid floor inversion ONLY when ``start_pr`` itself is below ``eff_required`` and the candidate strictly
+    # improves probes with zero probe errors (e.g. 0.20 -> 0.40), so a strict double improvement is never
+    # reverted to a worse start.
     has_cand_error = bool(
         verdict.probe_errors
         or cand_status == "error"
@@ -1023,6 +1198,12 @@ def apply_probe_non_regression_guard(
     ):
         eff_required = round(start_pr, 4)
         eff_passed = True
+
+    start_inv = _extract_local_invariance(start_probes)
+    cand_inv = _extract_local_invariance(candidate_probes)
+    _, _, start_ac_r = _extract_local_active_control(start_probes)
+    _, _, cand_ac_r = _extract_local_active_control(candidate_probes)
+
     updated = {
         **selection,
         "probe_pass_rate": round(cand_pr, 4),
@@ -1031,6 +1212,14 @@ def apply_probe_non_regression_guard(
         **(
             {"required_probe_pass_rate": eff_required}
             if eff_required is not None
+            else {}
+        ),
+        **({"active_control_pass_rate": round(cand_ac_r, 4)} if cand_ac_r is not None else {}),
+        **({"start_active_control_pass_rate": round(start_ac_r, 4)} if start_ac_r is not None else {}),
+        **({"invariance_pass_rate": round(cand_inv["pass_rate"], 4)} if cand_inv["pass_rate"] is not None else {}),
+        **(
+            {"start_invariance_pass_rate": round(start_inv["pass_rate"], 4)}
+            if start_inv["pass_rate"] is not None
             else {}
         ),
     }
@@ -1061,6 +1250,54 @@ def apply_probe_non_regression_guard(
                 "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
             )
         return updated, warn
+
+    # Enforce zero regression on invariance/neutrality probes (expected_sign == 0) passed by start.
+    if require_probes and updated.get("passed") and not has_cand_error:
+        regressed_inv_names = sorted(start_inv["passed_names"] & cand_inv["failed_names"])
+        start_all_passed = bool(
+            (isinstance(start_probes, Mapping) and start_probes.get("all_passed") is True)
+            or start_pr >= 1.0 - 1e-9
+        )
+        if not regressed_inv_names and start_all_passed and not start_inv["failed_names"] and cand_inv["failed_names"]:
+            regressed_inv_names = sorted(cand_inv["failed_names"])
+        inv_rate_regressed = bool(
+            start_inv["pass_rate"] is not None
+            and cand_inv["pass_rate"] is not None
+            and start_inv["pass_rate"] > 0.0
+            and cand_inv["pass_rate"] + 1e-9 < start_inv["pass_rate"]
+        )
+        if regressed_inv_names or inv_rate_regressed:
+            updated["passed"] = False
+            updated["reason"] = "probe_invariance_regression"
+            if regressed_inv_names:
+                updated["regressed_invariance_probes"] = regressed_inv_names[:12]
+            names_txt = f"（{', '.join(regressed_inv_names[:4])}）" if regressed_inv_names else ""
+            warn = (
+                f"本地中性/不变性反事实探针发生零容忍退步{names_txt}；"
+                "起始模板已通过的中性探针不得被破坏，require_probes 门控已拦截本次替换。"
+            )
+            return updated, warn
+
+    # Enforce non-regression on active directional control probes whenever start passed active probes.
+    if (
+        require_probes
+        and updated.get("passed")
+        and not has_cand_error
+        and start_ac_r is not None
+        and start_ac_r > 0.0
+        and cand_ac_r is not None
+    ):
+        ac_tol = min(float(drop_cap), LOCAL_ACTIVE_CONTROL_NONREG_TOL)
+        if cand_ac_r + 1e-9 < start_ac_r - ac_tol:
+            updated["passed"] = False
+            updated["reason"] = "probe_active_control_regression"
+            updated["required_active_control_pass_rate"] = round(max(0.0, start_ac_r - ac_tol), 4)
+            warn = (
+                f"本地主动控制方向探针退步（active_control {start_ac_r:.1%} -> {cand_ac_r:.1%}，"
+                f"允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
+            )
+            return updated, warn
+
     if drop > WALK_FORWARD_PROBE_WARN_DROP + SCORE_TOLERANCE:
         warn = (
             f"⚠ 本地反事实探针较起始模板下降（{start_pr:.1%} -> {cand_pr:.1%}，Δ={cand_pr - start_pr:+.1%}）；"
@@ -1068,6 +1305,37 @@ def apply_probe_non_regression_guard(
         )
         return updated, warn
     return updated, None
+
+
+def _blend50_uq_score(candidate: Evaluation, start: Evaluation) -> float | None:
+    """Evaluate the 50/50 shrinkage blend ``0.5 * start + 0.5 * candidate`` on the shared local stage."""
+
+    c_pred = getattr(candidate, "predicted", None)
+    s_pred = getattr(start, "predicted", None)
+    stage = getattr(candidate, "stage", None)
+    if c_pred is None or s_pred is None or stage is None:
+        return None
+    try:
+        c_arr = np.asarray(c_pred, dtype=np.float64)
+        s_arr = np.asarray(s_pred, dtype=np.float64)
+        if c_arr.shape != s_arr.shape or c_arr.size == 0:
+            return None
+        both_fin = np.isfinite(c_arr) & np.isfinite(s_arr)
+        blend_pred = np.where(
+            both_fin,
+            0.5 * s_arr + 0.5 * c_arr,
+            np.where(np.isfinite(c_arr), c_arr, s_arr),
+        )
+        blend_eval = Evaluation(
+            candidate.genome,
+            stage,
+            blend_pred,
+            np.zeros(len(stage.cells), dtype=np.int64),
+        )
+        val = float(blend_eval.score())
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
 
 
 def _calibrated_target_probe_bar(
@@ -1269,6 +1537,22 @@ def walk_forward_selection(
     repair_wf_tol = (
         PROBE_REPAIR_SKILL_TOL if strong_start_probe_floor_repair else PROBE_BAR_REPAIR_WF_TOL
     )
+    is_strong_template_start = bool(
+        math.isfinite(start_score)
+        and (
+            start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_SCORE_FLOOR
+            or (
+                start_score > STRONG_START_FLOOR
+                and start_pr_for_pre is not None
+                and start_pr_for_pre + 1e-9 >= STRONG_TEMPLATE_PROBE_FLOOR
+            )
+        )
+    )
+    tighten_strong_template = bool(
+        is_strong_template_start and not strong_start_probe_repair and not strong_start_probe_fix
+    )
+    eff_base_h_cap = STRONG_TEMPLATE_HORIZON_CAP if tighten_strong_template else WALK_FORWARD_HORIZON_CAP
+    eff_max_h_cap = STRONG_TEMPLATE_HORIZON_CAP if tighten_strong_template else WALK_FORWARD_HORIZON_MAX_CAP
 
     uq_h_se: dict[int, float] = dict(uq_se_stats["horizons"])
     uq_h_caps: dict[int, float] = {}
@@ -1276,11 +1560,14 @@ def walk_forward_selection(
     uq_catastrophic_tripped: list[tuple[int, float, float]] = []
     for h, h_delta in uq_h_raw.items():
         se_h = uq_h_se.get(h)
-        h_cap = (
-            round(max(WALK_FORWARD_HORIZON_CAP, SE_HORIZON_Z * float(se_h)), 4)
-            if (isinstance(se_h, (int, float)) and math.isfinite(float(se_h)) and float(se_h) > 1e-9)
-            else WALK_FORWARD_HORIZON_CAP
-        )
+        if tighten_strong_template:
+            h_cap = STRONG_TEMPLATE_HORIZON_CAP
+        else:
+            h_cap = (
+                round(max(eff_base_h_cap, SE_HORIZON_Z * float(se_h)), 4)
+                if (isinstance(se_h, (int, float)) and math.isfinite(float(se_h)) and float(se_h) > 1e-9)
+                else eff_base_h_cap
+            )
         uq_h_caps[h] = h_cap
         if math.isfinite(h_delta):
             if h_delta < -h_cap - SCORE_TOLERANCE:
@@ -1291,7 +1578,8 @@ def walk_forward_selection(
     uq_horizon_exceeded = bool(uq_tripped)
     uq_horizon_catastrophic = bool(uq_catastrophic_tripped)
     uq_h_caps_out = {str(h): cap for h, cap in uq_h_caps.items()}
-    eff_horizon_cap = round(max(uq_h_caps.values()), 4) if uq_h_caps else WALK_FORWARD_HORIZON_CAP
+    eff_horizon_cap = round(max(uq_h_caps.values()), 4) if uq_h_caps else eff_base_h_cap
+    blend50_score = _blend50_uq_score(candidate, start) if is_strong_template_start else None
 
     base: dict[str, Any] = {
         **diagnostic,
@@ -1307,6 +1595,15 @@ def walk_forward_selection(
         "effective_mean_margin": eff_mean_margin,
         "effective_window_loss_cap": eff_window_cap,
         "effective_horizon_loss_cap": eff_horizon_cap,
+        "strong_template_guard": tighten_strong_template,
+        **(
+            {
+                "blend50_uq_score": round(blend50_score, 4),
+                "blend50_uq_gap": round(cand_score - blend50_score, 4),
+            }
+            if (blend50_score is not None and math.isfinite(cand_score))
+            else {}
+        ),
         **({"se_uq_paired": round(se_uq, 6)} if se_uq is not None else {}),
     }
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
@@ -1323,6 +1620,19 @@ def walk_forward_selection(
             uq_probe_fix_bypass = True
         else:
             return {**base, "reason": "overall_gain_below_margin"}
+    if (
+        tighten_strong_template
+        and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
+        and uq_delta <= SCORE_TOLERANCE
+    ):
+        return {**base, "reason": "overall_gain_below_margin"}
+    if (
+        tighten_strong_template
+        and blend50_score is not None
+        and math.isfinite(cand_score)
+        and blend50_score > cand_score + BLEND_SHRINKAGE_TOL
+    ):
+        return {**base, "reason": "blend_shrinkage_beats_replacement"}
     if len(win_gains) >= WINDOW_COUNT and window_loss_exceeded:
         return {**base, "reason": "window_loss_above_cap"}
     if two_fold_scale:
@@ -1470,7 +1780,8 @@ def walk_forward_selection(
 
     pre_asymmetry_relaxed = False
     if (
-        math.isfinite(start_score)
+        not tighten_strong_template
+        and math.isfinite(start_score)
         and start_score > NON_TRIVIAL_START_SCORE
         and math.isfinite(pre_base)
         and (pre_base - start_score) >= PRE_ASYMMETRY_MIN_GAP - SCORE_TOLERANCE
@@ -1483,6 +1794,15 @@ def walk_forward_selection(
     ):
         pre_floor = round(PRE_ASYMMETRY_SOFT_FLOOR, 6)
         pre_asymmetry_relaxed = True
+
+    if tighten_strong_template:
+        strong_pre_floor = (
+            0.0
+            if start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
+            else STRONG_TEMPLATE_PRE_SOFT_FLOOR
+        )
+        if pre_floor < strong_pre_floor:
+            pre_floor = round(strong_pre_floor, 6)
 
     negative_pre_probe_relaxed = False
     if (
@@ -1574,13 +1894,25 @@ def walk_forward_selection(
         else:
             s_wf_h = None
         h_cap = (
-            round(min(WALK_FORWARD_HORIZON_MAX_CAP, max(WALK_FORWARD_HORIZON_CAP, SE_HORIZON_Z * s_wf_h)), 4)
-            if s_wf_h is not None
-            else WALK_FORWARD_HORIZON_CAP
+            STRONG_TEMPLATE_HORIZON_CAP
+            if tighten_strong_template
+            else (
+                round(min(eff_max_h_cap, max(eff_base_h_cap, SE_HORIZON_Z * s_wf_h)), 4)
+                if s_wf_h is not None
+                else eff_base_h_cap
+            )
         )
         wf_h_caps[h] = h_cap
         if math.isfinite(wf_h_val) and wf_h_val < -h_cap - SCORE_TOLERANCE:
             wf_tripped.append((h, wf_h_val, h_cap))
+    strong_uq_h_tripped: list[tuple[int, float, float]] = []
+    if tighten_strong_template and uq_tripped:
+        # On strong non-naive templates, block single-fold UQ horizon collapses (>0.03) unless the earlier
+        # pre-fold genuinely reverses the loss (wf_h >= 0.0).
+        for h, h_delta, h_cap in uq_tripped:
+            wf_h_val = wf_h_raw.get(h)
+            if wf_h_val is None or not math.isfinite(wf_h_val) or wf_h_val < -SCORE_TOLERANCE:
+                strong_uq_h_tripped.append((h, h_delta, h_cap))
     wf_horizon_exceeded = bool(wf_tripped)
     pre_fold_explicitly_relaxed = bool(
         naive_start_pre_relaxed
@@ -1641,6 +1973,19 @@ def walk_forward_selection(
                 "tripped_horizon_cap": tripped_cap,
                 "tripped_horizon_scope": "walk_forward",
             }
+    if strong_uq_h_tripped:
+        tripped_h, tripped_delta, tripped_cap = min(
+            strong_uq_h_tripped, key=lambda item: (item[1] + item[2], item[0])
+        )
+        return {
+            **enriched,
+            "reason": "horizon_loss_above_cap",
+            "effective_horizon_loss_cap": tripped_cap,
+            "tripped_horizon": tripped_h,
+            "tripped_horizon_delta": round(tripped_delta, 4),
+            "tripped_horizon_cap": tripped_cap,
+            "tripped_horizon_scope": "uq_strong_template",
+        }
     if pre_catastrophic_tripped:
         tripped_h, tripped_delta, tripped_cap = min(
             pre_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
@@ -4608,6 +4953,31 @@ class EpisodeTools:
                     detail = f"：本地反事实探针较起始模板大幅退步（{s_pr:.1%} -> {c_pr:.1%}）"
                 else:
                     detail = "：本地反事实探针较起始模板大幅退步"
+            elif reason == "probe_invariance_regression":
+                bad_inv = selection.get("regressed_invariance_probes")
+                inv_txt = (
+                    f"（{', '.join(str(x) for x in bad_inv[:4])}）"
+                    if isinstance(bad_inv, list) and bad_inv
+                    else ""
+                )
+                detail = f"：本地中性/不变性反事实探针发生零容忍退步{inv_txt}，起始模板已通过的中性约束不可破坏"
+            elif reason == "probe_active_control_regression":
+                c_ac = selection.get("active_control_pass_rate")
+                s_ac = selection.get("start_active_control_pass_rate")
+                if isinstance(c_ac, (int, float)) and isinstance(s_ac, (int, float)):
+                    detail = f"：本地主动控制方向探针退步（active_control {s_ac:.1%} -> {c_ac:.1%}）"
+                else:
+                    detail = "：本地主动控制方向探针较起始模板退步"
+            elif reason == "blend_shrinkage_beats_replacement":
+                b50 = selection.get("blend50_uq_score")
+                c_sc = summary.get("score")
+                if isinstance(b50, (int, float)) and isinstance(c_sc, (int, float)):
+                    detail = (
+                        f"：强模板保护拦截整份覆写——50/50 收缩集成 0.5*start+0.5*cand 本地得分 {float(b50):+.4f} "
+                        f"高于候选独立得分 {float(c_sc):+.4f}，请与起始模板残差融合而非破坏性全量替换"
+                    )
+                else:
+                    detail = "：强模板保护拦截整份覆写——50/50 收缩集成优于独立替换，请与起始模板融合后再提交"
             elif reason == "probe_unverified_low_budget":
                 detail = "：剩余预算不足未能完成本地反事实探针校验，require_probes 门控拦截替换"
             elif reason == "recovery_score_below_floor":
@@ -4928,9 +5298,10 @@ class EpisodeTools:
                 "message": "已转给专家；不会立即回答，请继续工作。"}
 
 
-__all__ = ["BEST_LOCAL_SELECTION", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
+__all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
            "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
-           "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
+           "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_ACTIVE_CONTROL_NONREG_TOL",
+           "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
            "MIN_REPLACE_MARGIN", "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
@@ -4940,7 +5311,9 @@ __all__ = ["BEST_LOCAL_SELECTION", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL
            "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
+           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP", "STRONG_TEMPLATE_PRE_SOFT_FLOOR",
+           "STRONG_TEMPLATE_PROBE_FLOOR", "STRONG_TEMPLATE_SCORE_FLOOR", "STRONG_TEMPLATE_STRICT_PRE_FLOOR",
+           "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",

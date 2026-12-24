@@ -2132,7 +2132,13 @@ def _detect_device() -> str:
     return "cpu"
 
 
-def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) -> int:
+def _run_predict_rpc_loop(
+    send: Any,
+    handler: Any,
+    *,
+    array_error_label: str,
+    stage_dense_handler: Any = None,
+) -> int:
     device_used = _detect_device()
     send({"op": "ready", "pid": os.getpid(), "device": device_used, "device_used": device_used})
     for line in sys.stdin:
@@ -2147,6 +2153,27 @@ def _run_predict_rpc_loop(send: Any, handler: Any, *, array_error_label: str) ->
             if op == "shutdown":
                 send({"id": req_id, "ok": True, "result": {"shutdown": True}})
                 return 0
+            if op == "predict_stage_dense":
+                if not callable(stage_dense_handler):
+                    raise ValueError("predict_stage_dense is not supported by this sandbox worker")
+                arrays = _load_npz(Path(msg["req_ipc"]))
+                fc_arr, meta = stage_dense_handler(arrays, msg)
+                arr = np.asarray(fc_arr, dtype=np.float64)
+                if arr.dtype == object:
+                    raise ValueError(f"{array_error_label} stage_dense returned forbidden object array")
+                _save_npz(Path(msg["resp_ipc"]), {"forecasts": arr})
+                send({
+                    "id": req_id,
+                    "ok": True,
+                    "result": {
+                        "output_kind": "forecasts_batch",
+                        "shape": list(arr.shape),
+                        **dict(meta or {}),
+                        "device": device_used,
+                        "device_used": device_used,
+                    },
+                })
+                continue
             if op != "predict":
                 raise ValueError(f"unknown op {op!r}")
             arrays = _load_npz(Path(msg["req_ipc"]))
@@ -2231,6 +2258,267 @@ def _call_predict(
     return fn(weights_path, arrays, manifest, spec)
 
 
+def _call_predict_batch(
+    fn: Any,
+    weights_path: str,
+    items: list[dict[str, np.ndarray]],
+    histories: list[np.ndarray],
+    futures: list[np.ndarray] | None,
+    manifest: dict[str, Any],
+    spec: Any,
+) -> Any:
+    sig = inspect.signature(fn)
+    params = [
+        p for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_var = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    names = [p.name for p in params]
+    n_pos = len(params)
+    # Support ergonomic predict_batch signatures:
+    #   (weights_path, histories, futures, manifest, spec)
+    #   (weights_path, histories, futures, spec)
+    #   (histories, futures, spec)
+    #   (weights_path, items, manifest, spec)
+    if n_pos >= 2 and names[0] in ("histories", "history_list", "history_batch"):
+        if has_var or n_pos >= 4:
+            return fn(histories, futures, manifest, spec)
+        if n_pos == 3:
+            return fn(histories, futures, spec)
+        return fn(histories, futures)
+    if n_pos >= 2 and names[1] in ("histories", "history_list", "history_batch"):
+        if has_var or n_pos >= 5:
+            return fn(weights_path, histories, futures, manifest, spec)
+        if n_pos == 4:
+            if names[3] == "spec":
+                return fn(weights_path, histories, futures, spec)
+            return fn(weights_path, histories, futures, manifest)
+        if n_pos == 3:
+            return fn(weights_path, histories, futures)
+        return fn(weights_path, histories)
+    if has_var or n_pos >= 4:
+        return fn(weights_path, items, manifest, spec)
+    if n_pos == 3:
+        if names[2] == "spec":
+            return fn(weights_path, items, spec)
+        return fn(weights_path, items, manifest)
+    if n_pos == 2:
+        return fn(weights_path, items)
+    return fn(weights_path, items, manifest, spec)
+
+
+def _coerce_origin_output(
+    out_i: Any,
+    targets: list[str],
+    horizons: list[int],
+) -> tuple[np.ndarray, list[str], list[int]]:
+    eff_targets = list(targets)
+    eff_horizons = list(horizons)
+    if isinstance(out_i, Mapping):
+        if not eff_targets:
+            eff_targets = [str(k) for k in out_i.keys()]
+        if not eff_horizons:
+            first_vals = next(iter(out_i.values()), None)
+            n_h = int(np.asarray(first_vals).reshape(-1).size) if first_vals is not None else 1
+            eff_horizons = list(range(1, max(1, n_h) + 1))
+        row = np.full((len(eff_targets), len(eff_horizons)), np.nan, dtype=np.float64)
+        for ti, tgt in enumerate(eff_targets):
+            raw_v = out_i.get(tgt)
+            if raw_v is None:
+                continue
+            vec = np.asarray(raw_v, dtype=np.float64).reshape(-1)
+            take = min(vec.size, len(eff_horizons))
+            if take > 0:
+                row[ti, :take] = vec[:take]
+        return row, eff_targets, eff_horizons
+    arr = np.asarray(out_i, dtype=np.float64)
+    if arr.dtype == object:
+        raise ValueError("model_def predict returned forbidden object array")
+    n_t = max(1, len(eff_targets))
+    n_h = max(1, len(eff_horizons))
+    if not eff_targets:
+        if arr.ndim == 2:
+            n_t, n_h = int(arr.shape[0]), int(arr.shape[1])
+        elif arr.ndim == 1:
+            n_t, n_h = 1, int(arr.size)
+        else:
+            n_t, n_h = 1, 1
+        eff_targets = [f"target_{i}" for i in range(n_t)]
+        if not eff_horizons:
+            eff_horizons = list(range(1, n_h + 1))
+    row = np.full((len(eff_targets), len(eff_horizons)), np.nan, dtype=np.float64)
+    if arr.ndim == 0 and len(eff_targets) == 1 and len(eff_horizons) == 1:
+        row[0, 0] = float(arr)
+    elif arr.ndim == 1:
+        if len(eff_targets) == 1:
+            take = min(arr.size, len(eff_horizons))
+            row[0, :take] = arr[:take]
+        elif len(eff_horizons) == 1:
+            take = min(arr.size, len(eff_targets))
+            row[:take, 0] = arr[:take]
+        else:
+            flat = arr.reshape(-1)
+            if flat.size == len(eff_targets) * len(eff_horizons):
+                row[:, :] = flat.reshape(len(eff_targets), len(eff_horizons))
+            else:
+                raise ValueError(
+                    f"incompatible 1D prediction shape {arr.shape} for "
+                    f"targets={len(eff_targets)}, horizons={len(eff_horizons)}"
+                )
+    elif arr.ndim == 2:
+        if arr.shape == (len(eff_targets), len(eff_horizons)):
+            row[:, :] = arr
+        elif arr.shape == (len(eff_horizons), len(eff_targets)):
+            row[:, :] = arr.T
+        elif arr.shape[0] == 1 and arr.shape[1] == len(eff_targets) * len(eff_horizons):
+            row[:, :] = arr.reshape(len(eff_targets), len(eff_horizons))
+        else:
+            raise ValueError(
+                f"incompatible 2D prediction shape {arr.shape} for "
+                f"targets={len(eff_targets)}, horizons={len(eff_horizons)}"
+            )
+    else:
+        raise ValueError(f"unsupported prediction ndim {arr.ndim} in sandbox_py stage_dense")
+    return row, eff_targets, eff_horizons
+
+
+def _coerce_batch_output(
+    raw_batch: Any,
+    n_orig: int,
+    targets: list[str],
+    horizons: list[int],
+) -> tuple[np.ndarray, list[str], list[int]]:
+    eff_targets = list(targets)
+    eff_horizons = list(horizons)
+    if isinstance(raw_batch, Mapping):
+        if not eff_targets:
+            eff_targets = [str(k) for k in raw_batch.keys()]
+        if not eff_horizons:
+            first_v = next(iter(raw_batch.values()), None)
+            fv_arr = np.asarray(first_v, dtype=np.float64) if first_v is not None else np.zeros((n_orig, 1))
+            n_h = int(fv_arr.shape[1]) if fv_arr.ndim >= 2 else 1
+            eff_horizons = list(range(1, max(1, n_h) + 1))
+        fc = np.full((n_orig, len(eff_targets), len(eff_horizons)), np.nan, dtype=np.float64)
+        for ti, tgt in enumerate(eff_targets):
+            raw_v = raw_batch.get(tgt)
+            if raw_v is None:
+                continue
+            mat = np.asarray(raw_v, dtype=np.float64)
+            if mat.ndim == 1:
+                mat = mat[:, None]
+            if mat.shape[0] != n_orig:
+                raise ValueError(f"predict_batch[{tgt!r}] returned {mat.shape[0]} origins, expected {n_orig}")
+            take = min(mat.shape[1], len(eff_horizons))
+            if take > 0:
+                fc[:, ti, :take] = mat[:, :take]
+        return fc, eff_targets, eff_horizons
+    if isinstance(raw_batch, (list, tuple)) and len(raw_batch) == n_orig:
+        rows: list[np.ndarray] = []
+        for item in raw_batch:
+            r_i, eff_targets, eff_horizons = _coerce_origin_output(item, eff_targets, eff_horizons)
+            rows.append(r_i)
+        return np.stack(rows, axis=0), eff_targets, eff_horizons
+    arr = np.asarray(raw_batch, dtype=np.float64)
+    if arr.dtype == object:
+        raise ValueError("predict_batch returned forbidden object array")
+    if arr.ndim == 3:
+        if arr.shape[0] != n_orig:
+            raise ValueError(f"predict_batch returned {arr.shape[0]} origins, expected {n_orig}")
+        if eff_targets and eff_horizons:
+            if arr.shape[1] == len(eff_targets) and arr.shape[2] == len(eff_horizons):
+                return np.ascontiguousarray(arr, dtype=np.float64), eff_targets, eff_horizons
+            if arr.shape[1] == len(eff_horizons) and arr.shape[2] == len(eff_targets):
+                return np.ascontiguousarray(np.transpose(arr, (0, 2, 1)), dtype=np.float64), eff_targets, eff_horizons
+        if not eff_targets:
+            eff_targets = [f"target_{i}" for i in range(int(arr.shape[1]))]
+        if not eff_horizons:
+            eff_horizons = list(range(1, int(arr.shape[2]) + 1))
+        return np.ascontiguousarray(arr, dtype=np.float64), eff_targets, eff_horizons
+    if arr.ndim == 2 and arr.shape[0] == n_orig:
+        if len(eff_targets) == 1:
+            return np.ascontiguousarray(arr[:, None, :], dtype=np.float64), eff_targets, eff_horizons
+        if len(eff_horizons) == 1:
+            return np.ascontiguousarray(arr[:, :, None], dtype=np.float64), eff_targets, eff_horizons
+    if arr.ndim == 1 and arr.shape[0] == n_orig and len(eff_targets) == 1 and len(eff_horizons) == 1:
+        return np.ascontiguousarray(arr[:, None, None], dtype=np.float64), eff_targets, eff_horizons
+    raise ValueError(
+        f"incompatible predict_batch output shape {arr.shape} for n_orig={n_orig}, "
+        f"targets={len(eff_targets)}, horizons={len(eff_horizons)}"
+    )
+
+
+def _run_stage_dense(
+    predict_fn: Any,
+    predict_batch_fn: Any,
+    weights_path: str,
+    manifest: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+    msg: dict[str, Any],
+) -> tuple[np.ndarray, dict[str, Any]]:
+    full_hist = np.asarray(arrays["history"], dtype=np.float64)
+    origin_idx = np.asarray(arrays["origin_indices"], dtype=np.int64).reshape(-1)
+    full_seg = arrays.get("segment_id")
+    fut_3d = arrays.get("future")
+    spec = msg.get("spec") if isinstance(msg.get("spec"), Mapping) else {}
+    max_tail = int(msg.get("max_tail") or 0)
+    history_key = str(msg.get("history_key") or "history_tail")
+    targets = [str(t) for t in (spec.get("targets") or ())]
+    horizons = [int(h) for h in (spec.get("horizons") or (1,))]
+    n_orig = int(origin_idx.size)
+    if n_orig == 0:
+        return (
+            np.zeros((0, len(targets), len(horizons)), dtype=np.float64),
+            {"targets": targets, "horizons": horizons, "count": 0, "used_predict_batch": False},
+        )
+    n_rows = int(full_hist.shape[0])
+    eff_tail = min(n_rows, max_tail) if max_tail > 0 else n_rows
+    histories: list[np.ndarray] = []
+    futures: list[np.ndarray] | None = [] if fut_3d is not None else None
+    items: list[dict[str, np.ndarray]] = []
+    # Strict per-origin causal slicing: origin i ONLY ever sees rows <= origin_idx[i].
+    for oi, raw_pos in enumerate(origin_idx.tolist()):
+        end = int(raw_pos) + 1
+        if end <= 0 or end > n_rows:
+            raise IndexError(f"origin index {raw_pos} out of bounds for history length {n_rows}")
+        start = max(0, end - eff_tail)
+        h_i = np.ascontiguousarray(full_hist[start:end], dtype=np.float64)
+        histories.append(h_i)
+        arrs_i: dict[str, np.ndarray] = {history_key: h_i}
+        arrs_i.setdefault("history_tail", h_i)
+        arrs_i.setdefault("history", h_i)
+        if fut_3d is not None:
+            f_i = np.ascontiguousarray(fut_3d[oi], dtype=np.float64)
+            assert futures is not None
+            futures.append(f_i)
+            arrs_i["future"] = f_i
+        if full_seg is not None:
+            arrs_i["segment_id"] = np.ascontiguousarray(full_seg[start:end], dtype=np.int64)
+        items.append(arrs_i)
+
+    if callable(predict_batch_fn):
+        raw_batch = _call_predict_batch(
+            predict_batch_fn, weights_path, items, histories, futures, manifest, spec
+        )
+        fc_batch, eff_targets, eff_horizons = _coerce_batch_output(raw_batch, n_orig, targets, horizons)
+        return (
+            fc_batch,
+            {"targets": eff_targets, "horizons": eff_horizons, "count": n_orig, "used_predict_batch": True},
+        )
+
+    rows: list[np.ndarray] = []
+    eff_targets = list(targets)
+    eff_horizons = list(horizons)
+    for arrs_i in items:
+        out_i = _call_predict(predict_fn, weights_path, arrs_i, manifest, spec)
+        r_i, eff_targets, eff_horizons = _coerce_origin_output(out_i, eff_targets, eff_horizons)
+        rows.append(r_i)
+    fc_batch = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float64)
+    return (
+        fc_batch,
+        {"targets": eff_targets, "horizons": eff_horizons, "count": n_orig, "used_predict_batch": False},
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifact-dir", required=True)
@@ -2252,11 +2540,15 @@ def main() -> int:
     predict_fn = getattr(mod, "predict", None)
     if not callable(predict_fn):
         raise AttributeError("model_def.py must define a callable predict(weights_path, arrays, manifest, spec)")
+    predict_batch_fn = getattr(mod, "predict_batch", None)
 
     return _run_predict_rpc_loop(
         send,
         lambda arrays, msg: _call_predict(predict_fn, weights_path, arrays, manifest, msg.get("spec")),
         array_error_label="model_def.predict",
+        stage_dense_handler=lambda arrays, msg: _run_stage_dense(
+            predict_fn, predict_batch_fn, weights_path, manifest, arrays, msg
+        ),
     )
 
 
@@ -2800,9 +3092,81 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
                     raise RuntimeError(str(parsed.get("error") or "sandboxed inference failed"))
                 res = dict(parsed.get("result") or {})
                 out_arrays: dict[str, np.ndarray] = {}
-                if res.get("output_kind") == "array" and resp_path.exists():
+                if res.get("output_kind") in ("array", "forecasts_batch") and resp_path.exists():
                     if resp_path.is_symlink() or not resp_path.is_file():
                         raise PermissionError("sandboxed inference produced non-regular or symlink resp_ipc")
+                    out_arrays = _load_untrusted_ipc_npz(resp_path)
+                return res, out_arrays
+            finally:
+                for p in (req_path, resp_path):
+                    if p.exists():
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+
+    def predict_stage_dense(
+        self,
+        arrays: Mapping[str, np.ndarray],
+        *,
+        spec: Mapping[str, Any] | None = None,
+        max_tail: int = 0,
+        history_key: str = "history_tail",
+        timeout: float = 120.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Execute a strictly-causal batched stage warmup inside ONE confined sandbox worker RPC."""
+
+        eff_timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("sandboxed inference worker is closed")
+            call_id = uuid.uuid4().hex[:12]
+            req_path = self._work_dir / f"req_sd_{call_id}.npz"
+            resp_path = self._work_dir / f"resp_sd_{call_id}.npz"
+            try:
+                _save_npz_safe(req_path, arrays)
+                _sandbox.prepare_workspace_tree(req_path)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(f"sandboxed stage_dense inference timed out after {eff_timeout:.1f}s")
+                self._start_locked(timeout=rem, cancel=cancel)
+                assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                envelope = {
+                    "id": call_id,
+                    "op": "predict_stage_dense",
+                    "req_ipc": str(req_path),
+                    "resp_ipc": str(resp_path),
+                    "spec": jsonable(dict(spec)) if spec else None,
+                    "max_tail": int(max_tail),
+                    "history_key": str(history_key or "history_tail"),
+                }
+                self._proc.stdin.write((json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8"))
+                self._proc.stdin.flush()
+                read_rem = deadline - time.monotonic()
+                if read_rem <= 0.0:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed stage_dense inference timed out after {eff_timeout:.1f}s")
+                done, raw = self._read_line_bounded(self._proc.stdout, timeout=max(0.5, read_rem), cancel=cancel)
+                if not done:
+                    self._kill_locked(force=True)
+                    raise TimeoutError(f"sandboxed stage_dense inference timed out after {eff_timeout:.1f}s")
+                if not raw or isinstance(raw, Exception):
+                    err = self._recent_stderr(600)
+                    self._kill_locked()
+                    raise RuntimeError(f"sandboxed stage_dense worker crashed{f': {err}' if err else ''}")
+                parsed = json.loads(raw.decode("utf-8"))
+                if parsed.get("id") != call_id:
+                    self._kill_locked(force=True)
+                    raise RuntimeError(
+                        f"sandboxed inference protocol desync: expected id {call_id!r}, got {parsed.get('id')!r}"
+                    )
+                if not parsed.get("ok"):
+                    raise RuntimeError(str(parsed.get("error") or "sandboxed stage_dense inference failed"))
+                res = dict(parsed.get("result") or {})
+                out_arrays: dict[str, np.ndarray] = {}
+                if resp_path.exists():
+                    if resp_path.is_symlink() or not resp_path.is_file():
+                        raise PermissionError("sandboxed stage_dense produced non-regular or symlink resp_ipc")
                     out_arrays = _load_untrusted_ipc_npz(resp_path)
                 return res, out_arrays
             finally:
@@ -6309,6 +6673,7 @@ class ModelBroker:
         control_mask: Mapping[str, Sequence[str]] | None = None,
         probe_positions: Sequence[int] | np.ndarray | None = None,
         max_tail_override: int | None = None,
+        history_key: str = "history_tail",
         device: str | None = None,
         cache: ModelCache | None = None,
         artifacts: ArtifactStore | None = None,
@@ -6318,11 +6683,13 @@ class ModelBroker:
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Strictly causal dense/probe stage warmup for built-in featurized tabular/sequence artifacts.
+        """Strictly causal dense/probe stage warmup for built-in and ``sandbox_py`` artifacts.
 
         Computes ALL ``0..len(stage_values)-1`` origins (or explicit non-sealed ``probe_positions``)
         in O(1) batched worker RPCs (never inspecting ``stream.ask`` on sealed stages) and caches
-        the resulting ``(N_origins, T, H)`` tensor in a bounded LRU.
+        the resulting ``(N_origins, T, H)`` tensor in a bounded LRU. ``sandbox_py`` artifacts always
+        execute inside confined ``_SandboxedInferenceWorker`` subprocesses with strict per-origin
+        causal slicing.
         """
 
         if probe_positions is not None and str(stage) in SEALED_STAGES:
@@ -6333,6 +6700,7 @@ class ModelBroker:
         eff_device = str(device or self.device).strip().lower()
         eff_mask_fcols = list(_canonical_mask_future_columns(mask_future_columns))
         eff_ctrl_mask = _canonical_control_mask(control_mask)
+        eff_history_key = str(history_key or "history_tail")
         info = eff_artifacts.verify(
             digest,
             allowed_tasks=allowed_tasks,
@@ -6345,8 +6713,8 @@ class ModelBroker:
             manifest.get("model_def_file")
             or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
         )
-        if is_sandbox_py:
-            raise ValueError("warmup_artifact_stage does not support sandbox_py artifacts")
+        if is_sandbox_py and (not manifest.get("model_def_file") or not info.get("model_def_path")):
+            raise ArtifactError(f"artifact {info['digest']}: sandbox_py stage warmup requires verified model_def.py")
 
         fit_arr = np.asarray(fit_values, dtype=np.float64)
         stg_arr = np.asarray(stage_values, dtype=np.float64)
@@ -6392,6 +6760,7 @@ class ModelBroker:
             "future_columns": fut_cols,
             "spec_digest": canonical_hash("spec", spec_canonical) if spec_canonical is not None else "",
             "max_tail": max_tail,
+            **({"history_key": eff_history_key} if is_sandbox_py else {}),
             **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
             **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
         }
@@ -6455,57 +6824,150 @@ class ModelBroker:
             out_targets: list[str] = list(spec.get("targets") or ())
             out_horizons: list[int] = [int(h) for h in (spec.get("horizons") or (1,))]
             dev_used = ""
+            used_predict_batch = False
             chunk_size = _STAGE_ARTIFACT_CHUNK_ORIGINS
-            for start in range(0, n_eval, chunk_size):
-                end = min(n_eval, start + chunk_size)
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    raise TimeoutError(f"warmup_artifact_stage timed out after {eff_timeout:.1f}s")
-                sub_stage_pos = pos_arr[start:end]
-                sub_origins = (n_fit + sub_stage_pos).astype(np.int64)
-                # Slice only the causal prefix needed for this chunk (minimizes IPC .npz bytes).
-                lo_hist = max(0, int(sub_origins[0]) + 1 - max_tail)
-                hi_hist = int(sub_origins[-1]) + 1
-                hist_slice = np.ascontiguousarray(full_hist[lo_hist:hi_hist], dtype=np.float64)
-                rel_origins = (sub_origins - lo_hist).astype(np.int64)
-                in_arrays: dict[str, np.ndarray] = {
-                    "history": hist_slice,
-                    "origin_indices": rel_origins,
-                }
-                if full_seg is not None:
-                    in_arrays["segment_id"] = np.ascontiguousarray(full_seg[lo_hist:hi_hist], dtype=np.int64)
-                if stage_fut_arr is not None:
-                    in_arrays["future"] = np.ascontiguousarray(stage_fut_arr[sub_stage_pos], dtype=np.float64)
-                res, out_arrays = self._worker_call_with_arrays(
-                    "predict_artifact_batch",
-                    {
-                        "mode": "stage_dense",
-                        "weights_path": weights_path,
-                        "manifest": jsonable(manifest),
-                        "spec": jsonable(dict(spec)),
-                        "history_columns": col_list,
-                        **({"future_columns": fut_cols} if fut_cols else {}),
-                        **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
-                        **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
-                        "max_tail": max_tail,
-                    },
-                    in_arrays,
-                    expect_out_arrays=True,
-                    device=eff_device,
-                    timeout=rem,
+            if is_sandbox_py:
+                sb_spec = dict(spec) if spec else {}
+                if col_list:
+                    sb_spec.setdefault("_history_columns", col_list)
+                if fut_cols:
+                    sb_spec.setdefault("_future_columns", fut_cols)
+                    sb_spec.setdefault("known_future_columns", fut_cols)
+                slot_cm = _enter_slot(
+                    _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
                     cancel=cancel,
+                    timeout=eff_timeout,
                 )
-                chunks.append(np.asarray(out_arrays["forecasts"], dtype=np.float64))
-                if res.get("targets"):
-                    out_targets = [str(t) for t in res["targets"]]
-                if res.get("horizons"):
-                    out_horizons = [int(h) for h in res["horizons"]]
-                dev_used = (
-                    _extract_device_used(res)
-                    or _extract_device_used(manifest)
-                    or _normalize_device_label(eff_device)
-                    or dev_used
-                )
+                with (
+                    self._borrow_sandbox_model_def_worker(
+                        digest=info["digest"],
+                        weights_path=Path(weights_path),
+                        manifest=manifest,
+                        device=eff_device,
+                    ) as sb_worker,
+                    slot_cm,
+                ):
+                    for start in range(0, n_eval, chunk_size):
+                        end = min(n_eval, start + chunk_size)
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise TimeoutError(f"warmup_artifact_stage timed out after {eff_timeout:.1f}s")
+                        sub_stage_pos = pos_arr[start:end]
+                        sub_origins = (n_fit + sub_stage_pos).astype(np.int64)
+                        lo_hist = max(0, int(sub_origins[0]) + 1 - max_tail)
+                        hi_hist = int(sub_origins[-1]) + 1
+                        hist_slice = np.ascontiguousarray(full_hist[lo_hist:hi_hist], dtype=np.float64)
+                        rel_origins = (sub_origins - lo_hist).astype(np.int64)
+                        in_arrays: dict[str, np.ndarray] = {
+                            "history": hist_slice,
+                            "origin_indices": rel_origins,
+                        }
+                        if full_seg is not None:
+                            in_arrays["segment_id"] = np.ascontiguousarray(full_seg[lo_hist:hi_hist], dtype=np.int64)
+                        if stage_fut_arr is not None:
+                            in_arrays["future"] = np.ascontiguousarray(stage_fut_arr[sub_stage_pos], dtype=np.float64)
+                        res, out_arrays = sb_worker.predict_stage_dense(
+                            in_arrays,
+                            spec=sb_spec,
+                            max_tail=max_tail,
+                            history_key=eff_history_key,
+                            timeout=rem,
+                            cancel=cancel,
+                        )
+                        chunk_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64).copy()
+                        if res.get("targets"):
+                            out_targets = [str(t) for t in res["targets"]]
+                        if res.get("horizons"):
+                            out_horizons = [int(h) for h in res["horizons"]]
+                        if res.get("used_predict_batch"):
+                            used_predict_batch = True
+                        # Preserve exact postprocessing parity with single-origin predict_artifact().
+                        if isinstance(spec, Mapping) and chunk_fc.size > 0 and out_targets:
+                            for oi, rel_o in enumerate(rel_origins.tolist()):
+                                o_end = int(rel_o) + 1
+                                o_start = max(0, o_end - max_tail)
+                                raw_fc = {
+                                    out_targets[ti]: [float(x) for x in chunk_fc[oi, ti].tolist()]
+                                    for ti in range(min(len(out_targets), chunk_fc.shape[1]))
+                                }
+                                post_fc = _tabular_features.apply_physical_postprocess(
+                                    raw_fc,
+                                    hist_slice[o_start:o_end],
+                                    spec=spec,
+                                    history_columns=(col_list or None),
+                                    segment_id=(
+                                        in_arrays["segment_id"][o_start:o_end]
+                                        if "segment_id" in in_arrays
+                                        else None
+                                    ),
+                                )
+                                if isinstance(post_fc, Mapping):
+                                    for ti, tname in enumerate(out_targets[: chunk_fc.shape[1]]):
+                                        vals_t = post_fc.get(tname)
+                                        if vals_t is not None:
+                                            arr_t = np.asarray(vals_t, dtype=np.float64).reshape(-1)
+                                            take = min(arr_t.size, chunk_fc.shape[2])
+                                            if take > 0:
+                                                chunk_fc[oi, ti, :take] = arr_t[:take]
+                        chunks.append(chunk_fc)
+                        dev_used = (
+                            _extract_device_used(res)
+                            or _normalize_device_label(getattr(sb_worker, "resolved_device", ""))
+                            or _extract_device_used(manifest)
+                            or _normalize_device_label(eff_device)
+                            or dev_used
+                        )
+            else:
+                for start in range(0, n_eval, chunk_size):
+                    end = min(n_eval, start + chunk_size)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise TimeoutError(f"warmup_artifact_stage timed out after {eff_timeout:.1f}s")
+                    sub_stage_pos = pos_arr[start:end]
+                    sub_origins = (n_fit + sub_stage_pos).astype(np.int64)
+                    # Slice only the causal prefix needed for this chunk (minimizes IPC .npz bytes).
+                    lo_hist = max(0, int(sub_origins[0]) + 1 - max_tail)
+                    hi_hist = int(sub_origins[-1]) + 1
+                    hist_slice = np.ascontiguousarray(full_hist[lo_hist:hi_hist], dtype=np.float64)
+                    rel_origins = (sub_origins - lo_hist).astype(np.int64)
+                    in_arrays = {
+                        "history": hist_slice,
+                        "origin_indices": rel_origins,
+                    }
+                    if full_seg is not None:
+                        in_arrays["segment_id"] = np.ascontiguousarray(full_seg[lo_hist:hi_hist], dtype=np.int64)
+                    if stage_fut_arr is not None:
+                        in_arrays["future"] = np.ascontiguousarray(stage_fut_arr[sub_stage_pos], dtype=np.float64)
+                    res, out_arrays = self._worker_call_with_arrays(
+                        "predict_artifact_batch",
+                        {
+                            "mode": "stage_dense",
+                            "weights_path": weights_path,
+                            "manifest": jsonable(manifest),
+                            "spec": jsonable(dict(spec)),
+                            "history_columns": col_list,
+                            **({"future_columns": fut_cols} if fut_cols else {}),
+                            **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
+                            **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
+                            "max_tail": max_tail,
+                        },
+                        in_arrays,
+                        expect_out_arrays=True,
+                        device=eff_device,
+                        timeout=rem,
+                        cancel=cancel,
+                    )
+                    chunks.append(np.asarray(out_arrays["forecasts"], dtype=np.float64))
+                    if res.get("targets"):
+                        out_targets = [str(t) for t in res["targets"]]
+                    if res.get("horizons"):
+                        out_horizons = [int(h) for h in res["horizons"]]
+                    dev_used = (
+                        _extract_device_used(res)
+                        or _extract_device_used(manifest)
+                        or _normalize_device_label(eff_device)
+                        or dev_used
+                    )
 
             dense_fc = (
                 np.concatenate(chunks, axis=0)
@@ -6518,6 +6980,7 @@ class ModelBroker:
                 "targets": out_targets,
                 "horizons": out_horizons,
                 "max_tail": max_tail,
+                **({"used_predict_batch": used_predict_batch} if is_sandbox_py else {}),
                 **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
             }
             with self._artifact_stage_warmup_lock:
@@ -6983,9 +7446,11 @@ class ModelBroker:
         if not req_arrays or "X_test" in req_arrays:
             return None, "prefeaturized_x_test"
         sub_hist = None
+        hist_key = "history_tail"
         for hk in ("history_tail", "history", "values", "payload"):
             if hk in req_arrays:
                 sub_hist = req_arrays[hk]
+                hist_key = hk
                 break
         if sub_hist is None or sub_hist.ndim != 2:
             return None, "missing_or_non2d_history"
@@ -7007,18 +7472,21 @@ class ModelBroker:
             or str(manifest.get("inference_track") or "").strip().lower() == "sandbox_py"
         )
         if is_sandbox_py:
-            return None, "sandbox_py_artifact"
-        m_kind = str(manifest.get("kind") or "").strip().lower()
-        m_trainer = str(manifest.get("trainer") or "").strip().lower()
-        m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
-        is_seq_kind = m_kind.startswith("sequence") or (m_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS)
-        is_featurized = (
-            _sequence_features.has_sequence_feature_schema(m_fs)
-            if is_seq_kind
-            else _tabular_features.has_tabular_feature_schema(m_fs)
-        )
-        if not is_featurized:
-            return None, "non_featurized_artifact"
+            if not manifest.get("model_def_file") or not info.get("model_def_path"):
+                return None, "missing_model_def"
+            is_seq_kind = True
+        else:
+            m_kind = str(manifest.get("kind") or "").strip().lower()
+            m_trainer = str(manifest.get("trainer") or "").strip().lower()
+            m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+            is_seq_kind = m_kind.startswith("sequence") or (m_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS)
+            is_featurized = (
+                _sequence_features.has_sequence_feature_schema(m_fs)
+                if is_seq_kind
+                else _tabular_features.has_tabular_feature_schema(m_fs)
+            )
+            if not is_featurized:
+                return None, "non_featurized_artifact"
 
         fit_arr = np.asarray(fit_values, dtype=np.float64)
         stg_arr = np.asarray(stage_values, dtype=np.float64)
@@ -7046,27 +7514,30 @@ class ModelBroker:
         req_lb = min(max_tail, self._artifact_stage_required_lookback(manifest, req_spec))
         sub_seg = req_arrays.get("segment_id")
         full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
-        eff_req_lb = req_lb
-        if not is_seq_kind:
-            raw_win_len = min(avail_len, max_tail)
-            raw_start = avail_len - raw_win_len
-            if raw_start >= n_fit:
-                raw_win_hist = stg_arr[raw_start - n_fit : pos + 1]
-            elif n_fit == 0:
-                raw_win_hist = stg_arr[raw_start : pos + 1]
-            else:
-                raw_win_hist = np.vstack([fit_arr[raw_start:], stg_arr[: pos + 1]])
-            raw_win_seg = (
-                full_seg[raw_start:avail_len] if (sub_seg is not None and full_seg is not None) else None
-            )
-            cur_nan_gap = self._tabular_trailing_nan_gap(
-                raw_win_hist,
-                req_hcols or col_list,
-                req_spec,
-                seg_arr=raw_win_seg,
-                cap=max_tail,
-            )
-            eff_req_lb = min(max_tail, req_lb + cur_nan_gap)
+        if is_sandbox_py:
+            eff_req_lb = 1
+        else:
+            eff_req_lb = req_lb
+            if not is_seq_kind:
+                raw_win_len = min(avail_len, max_tail)
+                raw_start = avail_len - raw_win_len
+                if raw_start >= n_fit:
+                    raw_win_hist = stg_arr[raw_start - n_fit : pos + 1]
+                elif n_fit == 0:
+                    raw_win_hist = stg_arr[raw_start : pos + 1]
+                else:
+                    raw_win_hist = np.vstack([fit_arr[raw_start:], stg_arr[: pos + 1]])
+                raw_win_seg = (
+                    full_seg[raw_start:avail_len] if (sub_seg is not None and full_seg is not None) else None
+                )
+                cur_nan_gap = self._tabular_trailing_nan_gap(
+                    raw_win_hist,
+                    req_hcols or col_list,
+                    req_spec,
+                    seg_arr=raw_win_seg,
+                    cap=max_tail,
+                )
+                eff_req_lb = min(max_tail, req_lb + cur_nan_gap)
         if sub_len < min(avail_len, eff_req_lb):
             return None, "history_shorter_than_lookback"
 
@@ -7132,9 +7603,11 @@ class ModelBroker:
                 pos_u if (loc < pos_u.size and int(pos_u[loc]) == pos) else np.array([pos], dtype=np.int64)
             )
 
-        needs_exact_tail = self._artifact_needs_exact_tail_len(manifest)
+        needs_exact_tail = True if is_sandbox_py else self._artifact_needs_exact_tail_len(manifest)
         tail_override: int | None = None
-        if sub_len < min(avail_len, max_tail) and needs_exact_tail:
+        if is_sandbox_py:
+            tail_override = sub_len if sub_len < avail_len else n_fit + n_stage
+        elif sub_len < min(avail_len, max_tail) and needs_exact_tail:
             tail_override = sub_len
 
         warmed = self.warmup_artifact_stage(
@@ -7152,6 +7625,7 @@ class ModelBroker:
             control_mask=(eff_ctrl_mask or None),
             probe_positions=eff_probe_pos,
             max_tail_override=tail_override,
+            history_key=hist_key,
             device=eff_device,
             cache=eff_cache,
             artifacts=eff_artifacts,
@@ -7187,7 +7661,9 @@ class ModelBroker:
             skey = str(warmed.get("stage_key") or "")
             if not skey or skey not in known_keys:
                 full_hist = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
-                if needs_exact_tail:
+                if is_sandbox_py:
+                    fp_len = int(warmed.get("max_tail") or tail_override or sub_len)
+                elif needs_exact_tail:
                     fp_len = sub_len if tail_override is not None else max_tail
                 elif not is_seq_kind:
                     eff_hcols = req_hcols or col_list
