@@ -33,6 +33,8 @@ from ..task.spec import TaskSpec
 STAGES = ("calibration_fit", "calibration_uq", "model_selection", "validation", "final_test")
 DEVELOPMENT_STAGES = ("calibration_fit", "calibration_uq", "model_selection")
 SEALED_STAGES = frozenset({"validation", "final_test"})
+MIN_SPARSE_UQ_ELIGIBLE = 10
+MIN_SPARSE_FIT_ELIGIBLE = 20
 
 
 class ProtocolError(ValueError):
@@ -189,10 +191,12 @@ def _guard_sparse_calibration_split(
     task: TaskSpec,
 ) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
     """Minimally adjust the episode-local ``calibration_fit | calibration_uq`` split when sparse gaps
-    leave either visible calibration stage with 0 eligible origins.
+    leave ``calibration_fit`` empty or ``calibration_uq`` below the sparse origin floor.
 
     Strictly preserves:
-    - Legacy boundaries whenever both stages already have >= 1 eligible origin (or ``min_history_finite is None``).
+    - Legacy boundaries whenever ``fit_n > 0`` and ``uq_n >= min_uq_eligible`` (or ``min_history_finite is None``).
+    - Healthy ``calibration_fit`` retention (at least ``min(MIN_SPARSE_FIT_ELIGIBLE, visible_elig // 2)``)
+      when widening tiny non-zero ``calibration_uq`` windows.
     - Cross-episode calendar boundaries (``a = 0`` and ``b = fit_end`` never move; ``model_selection``,
       ``validation``, and ``final_test`` are never touched).
     - Embargo separation ``ts[uq_start] >= ts[cut - 1] + protocol.embargo``.
@@ -236,12 +240,13 @@ def _guard_sparse_calibration_split(
 
     fit_n = _fit_elig(cut)
     uq_n = _uq_elig(cut)
-    if fit_n > 0 and uq_n > 0:
+    min_uq_eligible = min(MIN_SPARSE_UQ_ELIGIBLE, max(1, int(protocol.min_uq_rows)))
+    if fit_n > 0 and uq_n >= min_uq_eligible:
         return ranges, evidence
 
     chosen_cut: int | None = None
 
-    if uq_n == 0 and cut - 1 > a:
+    if fit_n > 0 and uq_n < min_uq_eligible and cut - 1 > a:
         # uq_elig(c) is monotonically non-increasing in c; fit_elig(c) is monotonically non-decreasing in c.
         # Binary search finds the largest c < cut (minimal shift) satisfying uq_elig(c) >= target.
         def _largest_cut_for_uq(target_uq: int) -> int | None:
@@ -256,9 +261,27 @@ def _guard_sparse_calibration_split(
                     hi = mid - 1
             return best
 
-        desired_uq = max(1, min(protocol.min_uq_rows, protocol.min_uq_blocks * 2))
-        c_desired = _largest_cut_for_uq(desired_uq) if desired_uq > 1 else None
-        c_any = _largest_cut_for_uq(1)
+        def _smallest_cut_for_fit_left(target_fit: int) -> int | None:
+            lo, hi = a + 1, cut - 1
+            best: int | None = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if _fit_elig(mid) >= target_fit:
+                    best = mid
+                    hi = mid - 1
+                else:
+                    lo = mid + 1
+            return best
+
+        total_visible_elig = _episode_eligible_count(frame, episode, *_time_bounds(a, b), task)
+        min_healthy_fit = min(MIN_SPARSE_FIT_ELIGIBLE, max(1, total_visible_elig // 2))
+        c_target = _largest_cut_for_uq(min_uq_eligible)
+        c_fit_floor = _smallest_cut_for_fit_left(min_healthy_fit)
+        c_bounded: int | None = None
+        if c_fit_floor is not None:
+            max_achievable_uq = _uq_elig(c_fit_floor)
+            if max_achievable_uq > uq_n:
+                c_bounded = _largest_cut_for_uq(max_achievable_uq)
 
         def _fit_meets_evidence(cand: int) -> bool:
             cand_ev = _recompute_calibration_evidence(ts, a, cand, _uq_start_for(cand), b, task)
@@ -267,15 +290,27 @@ def _guard_sparse_calibration_split(
                 and cand_ev["fit_blocks"] >= protocol.min_fit_blocks
             )
 
-        for cand, require_ev in (
-            (c_desired, True),
-            (c_any, True),
-            (c_desired, False),
-            (c_any, False),
-        ):
+        candidates: list[tuple[int | None, int, bool]] = [
+            (c_target, min_healthy_fit, True),
+            (c_target, min_healthy_fit, False),
+            (c_bounded, min_healthy_fit, True),
+            (c_bounded, min_healthy_fit, False),
+        ]
+        if uq_n == 0:
+            c_any = _largest_cut_for_uq(1)
+            candidates.extend([
+                (c_target, 1, True),
+                (c_any, 1, True),
+                (c_target, 1, False),
+                (c_any, 1, False),
+            ])
+
+        for cand, req_fit, require_ev in candidates:
             if cand is None:
                 continue
-            if _fit_elig(cand) < 1:
+            if _uq_elig(cand) <= uq_n:
+                continue
+            if _fit_elig(cand) < req_fit:
                 continue
             if require_ev and not _fit_meets_evidence(cand):
                 continue
@@ -311,15 +346,19 @@ def _guard_sparse_calibration_split(
                 and cand_ev["uq_blocks"] >= protocol.min_uq_blocks
             )
 
-        for cand, require_ev in (
-            (c_desired, True),
-            (c_any, True),
-            (c_desired, False),
-            (c_any, False),
+        for cand, req_uq, require_ev in (
+            (c_desired, min_uq_eligible, True),
+            (c_any, min_uq_eligible, True),
+            (c_desired, min_uq_eligible, False),
+            (c_any, min_uq_eligible, False),
+            (c_desired, 1, True),
+            (c_any, 1, True),
+            (c_desired, 1, False),
+            (c_any, 1, False),
         ):
             if cand is None:
                 continue
-            if _uq_elig(cand) < 1:
+            if _uq_elig(cand) < req_uq:
                 continue
             if require_ev and not _uq_meets_evidence(cand):
                 continue

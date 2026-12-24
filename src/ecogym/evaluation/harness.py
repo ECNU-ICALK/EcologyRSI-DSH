@@ -23,7 +23,7 @@ from ..data.catalog import dataset_spec, load_frame
 from ..data.frame import Frame
 from ..kernel.canonical import digest
 from ..protocol.baselines import BaselineProfile, baseline_values, select_baselines
-from ..protocol.origins import blocks, eligible
+from ..protocol.origins import blocks, eligible, eligible_cells
 from ..protocol.partitions import SEALED_STAGES, Partitions, four_stage
 from ..protocol.views import Origins, SealedAccess, open_stage
 from ..solvers.base import Genome, SolverContext, SolverError, get_solver
@@ -46,6 +46,7 @@ class StageData:
     scales: np.ndarray
     weights: np.ndarray
     strata: np.ndarray | None = None
+    cell_eligible: np.ndarray | None = None
 
     @property
     def size(self) -> int:
@@ -72,8 +73,14 @@ class Evaluation:
     def sums(self, subset: np.ndarray | None = None) -> BlockSums:
         index = slice(None) if subset is None else subset
         stage = self.stage
-        return block_sums(self.errors[:, index], stage.baseline[:, index] - stage.observed[:, index],
-                          stage.blocks[index], stage.scales)
+        cell_elig = stage.cell_eligible[:, index] if stage.cell_eligible is not None else None
+        return block_sums(
+            self.errors[:, index],
+            stage.baseline[:, index] - stage.observed[:, index],
+            stage.blocks[index],
+            stage.scales,
+            cell_eligible=cell_elig,
+        )
 
     def score(self, subset: np.ndarray | None = None) -> float:
         return float(objective(self.sums(subset).total(), self.stage.weights)[0])
@@ -81,8 +88,11 @@ class Evaluation:
     def horizon_scores(self, subset: np.ndarray | None = None) -> dict[int, float]:
         """Weighted mean cell objective grouped by forecast horizon."""
 
+        sparse = self.stage.cell_eligible is not None
         sums: dict[int, tuple[float, float]] = {}
         for cell, row, weight in zip(self.stage.cells, self.cells(subset), self.stage.weights, strict=True):
+            if sparse and (int(row["eligible"]) <= 0 or not math.isfinite(float(row["objective"]))):
+                continue
             total, total_weight = sums.get(cell.horizon, (0.0, 0.0))
             sums[cell.horizon] = (total + float(weight) * float(row["objective"]), total_weight + float(weight))
         return {horizon: total / weight for horizon, (total, weight) in sorted(sums.items()) if weight > 0}
@@ -97,21 +107,29 @@ class Evaluation:
         for position, cell in enumerate(stage.cells):
             error = self.errors[position, index]
             base = (stage.baseline[position, index] - stage.observed[position, index])
-            forecast = np.isfinite(error)
+            if stage.cell_eligible is None:
+                eligible_count = int(error.shape[0])
+                forecast = np.isfinite(error)
+                obj_val = float(objectives[position])
+            else:
+                elig_mask = stage.cell_eligible[position, index] & np.isfinite(base)
+                eligible_count = int(elig_mask.sum())
+                forecast = elig_mask & np.isfinite(error)
+                obj_val = float(objectives[position]) if eligible_count > 0 else float("nan")
             n = int(forecast.sum())
             rmse = float(np.sqrt(np.mean(error[forecast] ** 2))) if n else float("nan")
             base_rmse = float(np.sqrt(np.mean(base[forecast] ** 2))) if n else float("nan")
             rows.append({
                 "cell": cell.key,
                 "n": n,
-                "eligible": int(error.shape[0]),
+                "eligible": eligible_count,
                 "rmse": rmse,
                 "baseline_rmse": base_rmse,
                 "mae": float(np.mean(np.abs(error[forecast]))) if n else float("nan"),
                 "bias": float(np.mean(error[forecast])) if n else float("nan"),
                 "nrmse": rmse / float(stage.scales[position]),
                 "skill": float(skill(np.array(rmse), np.array(base_rmse))) if n else float("nan"),
-                "objective": float(objectives[position]),
+                "objective": obj_val,
                 "clipped": int(self.clipped[position]),
             })
         return rows
@@ -177,10 +195,22 @@ class Bench:
         if name in self._stages:
             return self._stages[name]
         opened = open_stage(self.frame, self.partitions, self.task, name, sealed=sealed)
-        origins = opened.take(eligible(opened, self.task))
+        if self.task.protocol.min_history_finite is not None:
+            raw_cell_elig = eligible_cells(opened, self.task)
+            mask = np.any(raw_cell_elig, axis=0) if raw_cell_elig.shape[0] > 0 else np.ones(opened.size, dtype=bool)
+        else:
+            raw_cell_elig = None
+            mask = eligible(opened, self.task)
+        origins = opened.take(mask)
         cells = self.task.cells
         observed = np.stack([origins.label(cell.target, cell.horizon) for cell in cells])
         naive = baseline_values(origins, self.task, self.baselines)
+        baseline = np.stack([naive[cell.key] for cell in cells])
+        cell_eligible = (
+            raw_cell_elig[:, mask] & np.isfinite(observed) & np.isfinite(baseline)
+            if raw_cell_elig is not None
+            else None
+        )
         strata: np.ndarray | None = None
         if self.task.strata_column and self.task.strata_column in self.frame.columns:
             strata = np.stack([
@@ -192,11 +222,12 @@ class Bench:
             origins=origins,
             cells=cells,
             observed=observed,
-            baseline=np.stack([naive[cell.key] for cell in cells]),
+            baseline=baseline,
             blocks=blocks(origins.time, self.task.block_steps),
             scales=np.array([self.scales[cell.target] for cell in cells]),
             weights=np.array([self.task.cell_weight(cell) for cell in cells]),
             strata=strata,
+            cell_eligible=cell_eligible,
         )
         if name not in SEALED_STAGES:
             self._stages[name] = data

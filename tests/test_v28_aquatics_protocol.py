@@ -58,7 +58,7 @@ from ecogym.episodes.judge import calibration_pre_stage
 from ecogym.evaluation.harness import Bench, Evaluation, StageData
 from ecogym.evaluation.suite import summarize_probes
 from ecogym.kernel.config import ConfigError
-from ecogym.protocol.origins import eligible
+from ecogym.protocol.origins import eligible, eligible_per_target
 from ecogym.protocol.partitions import STAGES, four_stage
 from ecogym.protocol.views import Origins, open_stage
 from ecogym.task.spec import GateSpec, ProtocolSpec, Target, TaskSpec, check_task, load_task_spec, task_spec, variant
@@ -575,36 +575,51 @@ class TestP02SparseSondeOriginsAndPartitions(unittest.TestCase):
             gates=GateSpec(),
         )
 
-        # 1) Legacy None == min_history_finite=history_steps bit-for-bit
+        # 1) Legacy None preserves strict contiguous cross-target conjunction bit-for-bit;
+        #    full-history per-target conjunction matches legacy_mask bit-for-bit.
         legacy_mask = eligible(origins, base_task)
         full_hist_task = replace(base_task, protocol=replace(base_task.protocol, min_history_finite=14))
-        np.testing.assert_array_equal(legacy_mask, eligible(origins, full_hist_task))
+        full_per_tgt = eligible_per_target(origins, full_hist_task)
+        np.testing.assert_array_equal(legacy_mask, full_per_tgt["y1"] & full_per_tgt["y2"])
         # Under legacy contiguous 14/14, gaps at 10 & 15 kill every origin from 0..28!
         self.assertFalse(np.any(legacy_mask[:29]))
 
-        # 2) Sparse min_history_finite=4:
+        # 2) Sparse min_history_finite=4 (V29 per-target eligibility):
         sparse_task = replace(base_task, protocol=replace(base_task.protocol, min_history_finite=4))
+        sparse_per_tgt = eligible_per_target(origins, sparse_task)
         sparse_mask = eligible(origins, sparse_task)
+        np.testing.assert_array_equal(sparse_mask, sparse_per_tgt["y1"] | sparse_per_tgt["y2"])
         # First 3 rows (idx 0, 1, 2) can have at most 1, 2, 3 readable steps inside partition -> MUST be ineligible!
         self.assertFalse(np.any(sparse_mask[:3]))
-        # idx 3 has lags 0..3 all finite (count=4) AND labels at 4, 6, 10 -> y1[10] is NaN so idx 3 ineligible!
-        self.assertFalse(bool(sparse_mask[3]))
-        # idx 4 has lags 0..4 finite (count=5 >= 4) AND labels at 5, 7, 11 all finite -> ELIGIBLE!
+        # idx 3: y1[10] is NaN so y1 is ineligible, while y2 has finite lags 0..3 and labels 4, 6, 10 -> y2 eligible!
+        self.assertFalse(bool(sparse_per_tgt["y1"][3]))
+        self.assertTrue(bool(sparse_per_tgt["y2"][3]))
+        self.assertTrue(bool(sparse_mask[3]))
+        # idx 4 has lags 0..4 finite (count=5 >= 4) AND labels at 5, 7, 11 all finite -> BOTH targets ELIGIBLE!
+        self.assertTrue(bool(sparse_per_tgt["y1"][4]))
+        self.assertTrue(bool(sparse_per_tgt["y2"][4]))
         self.assertTrue(bool(sparse_mask[4]))
-        # idx 10 (y1 lag-0 is NaN) and idx 15 (y2 lag-0 is NaN) MUST be ineligible!
-        self.assertFalse(bool(sparse_mask[10]))
-        self.assertFalse(bool(sparse_mask[15]))
+        # idx 10 (y1 lag-0 is NaN -> y1 ineligible, y2 still eligible) and idx 15 (y2 lag-0 is NaN -> y2 ineligible)
+        self.assertFalse(bool(sparse_per_tgt["y1"][10]))
+        self.assertTrue(bool(sparse_per_tgt["y2"][10]))
+        self.assertTrue(bool(sparse_mask[10]))
+        self.assertTrue(bool(sparse_per_tgt["y1"][15]))
+        self.assertFalse(bool(sparse_per_tgt["y2"][15]))
+        self.assertTrue(bool(sparse_mask[15]))
         # idx 11 has lag-0 finite (y1[11], y2[11]), 11 finite in last 12d (>= 4), labels 12/14/18 finite -> ELIGIBLE!
+        self.assertTrue(bool(sparse_per_tgt["y1"][11]))
+        self.assertTrue(bool(sparse_per_tgt["y2"][11]))
         self.assertTrue(bool(sparse_mask[11]))
-        # Verify every selected origin has finite lag-0, >= 4 finite in 14d lookback, and finite labels at 1, 3, 7
-        chosen = origins.take(sparse_mask)
-        self.assertGreater(chosen.size, int(np.count_nonzero(legacy_mask)))
+        # Verify every per-target eligible origin has finite lag-0, >= 4 finite in 14d lookback, and finite labels
+        self.assertGreater(int(np.count_nonzero(sparse_mask)), int(np.count_nonzero(legacy_mask)))
         for tgt in ("y1", "y2"):
-            self.assertTrue(np.all(np.isfinite(chosen.past(tgt, 0))))
-            counts = sum(np.isfinite(chosen.past(tgt, k)).astype(int) for k in range(14))
+            chosen_tgt = origins.take(sparse_per_tgt[tgt])
+            self.assertGreater(chosen_tgt.size, int(np.count_nonzero(legacy_mask)))
+            self.assertTrue(np.all(np.isfinite(chosen_tgt.past(tgt, 0))))
+            counts = sum(np.isfinite(chosen_tgt.past(tgt, k)).astype(int) for k in range(14))
             self.assertTrue(np.all(counts >= 4))
             for h in (1, 3, 7):
-                self.assertTrue(np.all(np.isfinite(chosen.label(tgt, h))))
+                self.assertTrue(np.all(np.isfinite(chosen_tgt.label(tgt, h))))
 
         # 3) Exact threshold test: 3 finite values in 14d window -> ineligible; 4 finite -> eligible
         y_thresh = np.full(n, np.nan, dtype=np.float64)

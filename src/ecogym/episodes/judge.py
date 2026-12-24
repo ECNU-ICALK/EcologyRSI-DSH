@@ -53,7 +53,7 @@ from ..data.spec import (
 from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
 from ..protocol.baselines import baseline_values
-from ..protocol.origins import blocks, eligible
+from ..protocol.origins import blocks, eligible, eligible_cells
 from ..protocol.partitions import SEALED_STAGES, Partitions
 from ..protocol.views import SealedAccess, open_stage
 from ..solvers.base import Genome
@@ -587,7 +587,13 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
         parts = Partitions(bench.task.id, intervals, stage_rows, bench.partitions.calendar, bench.partitions.evidence,
                            "pre")
         opened = open_stage(bench.frame, parts, bench.task, PRE_LOCAL_STAGE)
-        origins = opened.take(eligible(opened, bench.task))
+        if bench.task.protocol.min_history_finite is not None:
+            raw_cell_elig = eligible_cells(opened, bench.task)
+            mask = np.any(raw_cell_elig, axis=0) if raw_cell_elig.shape[0] > 0 else np.ones(opened.size, dtype=bool)
+        else:
+            raw_cell_elig = None
+            mask = eligible(opened, bench.task)
+        origins = opened.take(mask)
         if origins.size == 0:
             return None
         stage_blocks = blocks(origins.time, bench.task.block_steps)
@@ -596,6 +602,12 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
         cells = bench.task.cells
         observed = np.stack([origins.label(cell.target, cell.horizon) for cell in cells])
         naive = baseline_values(origins, bench.task, bench.baselines)
+        baseline = np.stack([naive[cell.key] for cell in cells])
+        cell_eligible = (
+            raw_cell_elig[:, mask] & np.isfinite(observed) & np.isfinite(baseline)
+            if raw_cell_elig is not None
+            else None
+        )
         strata: np.ndarray | None = None
         if bench.task.strata_column and bench.task.strata_column in bench.frame.columns:
             strata = np.stack(
@@ -609,11 +621,12 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
             origins=origins,
             cells=cells,
             observed=observed,
-            baseline=np.stack([naive[cell.key] for cell in cells]),
+            baseline=baseline,
             blocks=stage_blocks,
             scales=np.array([bench.scales[cell.target] for cell in cells]),
             weights=np.array([bench.task.cell_weight(cell) for cell in cells]),
             strata=strata,
+            cell_eligible=cell_eligible,
         )
         bench._stages[PRE_LOCAL_STAGE] = data
         return interval, data
@@ -3106,6 +3119,16 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
     )
     if run_dev and run_dev not in run_devs:
         run_devs = sorted({*run_devs, run_dev})
+    cell_elig = evaluation.stage.cell_eligible
+    if cell_elig is not None:
+        elig_count = int(np.count_nonzero(cell_elig))
+        coverage = (
+            float(np.count_nonzero(np.isfinite(evaluation.predicted) & cell_elig)) / float(elig_count)
+            if elig_count > 0
+            else 0.0
+        )
+    else:
+        coverage = float(np.isfinite(evaluation.predicted).mean()) if evaluation.predicted.size else 0.0
     out: dict[str, Any] = {
         "stage": stage,
         "judge_protocol": resolved_protocol,
@@ -3114,7 +3137,7 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         "target_count": len(bench.task.target_names),
         "score": evaluation.score(),
         "interval": [low, high],
-        "coverage": float(np.isfinite(evaluation.predicted).mean()) if evaluation.predicted.size else 0.0,
+        "coverage": coverage,
         "cells": evaluation.cells(),
         "fit_seconds": run.fit_seconds if run is not None else None,
         "seconds": total_seconds,

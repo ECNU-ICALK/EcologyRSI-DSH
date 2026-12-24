@@ -766,6 +766,7 @@ def _pair_block_sums(evaluation: Evaluation, cluster_ids: np.ndarray | None = No
         stage.baseline - stage.observed,
         cluster_ids,
         stage.scales,
+        cell_eligible=stage.cell_eligible,
     )
 
 
@@ -834,7 +835,11 @@ def report_horizon_scores(report: Mapping[str, Any]) -> dict[int, float]:
 
 def _cells(evaluations: Sequence[Evaluation]) -> dict[str, float]:
     rows = [{row["cell"]: row["objective"] for row in item.cells()} for item in evaluations]
-    return {key: float(np.mean([row[key] for row in rows])) for key in rows[0]}
+    out: dict[str, float] = {}
+    for key in rows[0]:
+        vals = [float(row[key]) for row in rows if math.isfinite(float(row[key]))]
+        out[key] = float(np.mean(vals)) if vals else float("nan")
+    return out
 
 
 def _pair_step_unit(pair: TaskPair) -> str:
@@ -1028,10 +1033,15 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         by_horizon: dict[int, list[tuple[float, float]]] = {}
         for cell, weight in zip(stage.cells, stage.weights, strict=True):
             gain = after[cell.key] - before[cell.key]
+            if not math.isfinite(gain):
+                continue
             cell_gains.setdefault(cell.key, []).append(gain)
             by_horizon.setdefault(cell.horizon, []).append((gain, float(weight)))
         for horizon, values in by_horizon.items():
-            h_gain = sum(gain * weight for gain, weight in values) / sum(weight for _, weight in values)
+            total_w = sum(weight for _, weight in values)
+            if total_w <= 0.0:
+                continue
+            h_gain = sum(gain * weight for gain, weight in values) / total_w
             horizon_gains.setdefault(horizon, []).append(h_gain)
             unit_horizon_gains.setdefault((unit_key, horizon), []).append(h_gain)
     gains = np.array([verdict.delta for verdict in verdicts])

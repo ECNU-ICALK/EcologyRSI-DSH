@@ -38,6 +38,7 @@ from .scoring import skill
 
 _EPOCH = np.datetime64("1899-12-30T00:00:00")
 _SIGN_EPS = 1e-9
+DEFAULT_LOCAL_PROBE_SAMPLE_SIZE = 24
 
 DiagnosticFn = Callable[[Evaluation, Mapping[str, Any], np.ndarray | None], dict[str, Any]]
 
@@ -1183,11 +1184,26 @@ def run_counterfactual_probe(
                 pert_frame = _make_perturbed_frame(base_origins._frame, column, delta, probe_clip)
                 pert_frame_cache[pf_key] = pert_frame
 
+        # On sparse-sensor stages (min_history_finite set), prefer origins where the probed
+        # target's lag-0 observation is finite when the target is partially observed, so sparse
+        # targets do not waste probe samples on offline timestamps.
+        target_lag0_mask: np.ndarray | None = None
+        if task.protocol.min_history_finite is not None and base_origins.size > 0:
+            try:
+                lag0_vals = base_origins.past(target, 0)
+            except (KeyError, LeakageError):
+                lag0_vals = None
+            if lag0_vals is not None:
+                lag0_fin = np.isfinite(lag0_vals)
+                if np.any(lag0_fin) and not bool(np.all(lag0_fin)):
+                    target_lag0_mask = lag0_fin
+
         # Reuse shared sample when unconditional and it already contains perturbable origins;
         # otherwise sample deterministically from condition-matching perturbable origins.
         sampled_pert = _apply_probe_perturbation(sampled_origins, perturb_fn, pert_frame=pert_frame)
         can_reuse_shared = (
             cond_mask is None
+            and target_lag0_mask is None
             and eff_sample == sample_size
             and any(
                 np.any(
@@ -1211,6 +1227,8 @@ def run_counterfactual_probe(
                 )
             if cond_mask is not None:
                 valid_any &= cond_mask
+            if target_lag0_mask is not None and np.any(valid_any & target_lag0_mask):
+                valid_any &= target_lag0_mask
             valid_pos = np.flatnonzero(valid_any)
             if valid_pos.size == 0:
                 planned.append({
@@ -1963,6 +1981,7 @@ def evaluate_diagnostics(
 
 __all__ = [
     "BOUNDS_DIAGNOSTIC",
+    "DEFAULT_LOCAL_PROBE_SAMPLE_SIZE",
     "DiagnosticFn",
     "DiagnosticSpec",
     "check_bounds",

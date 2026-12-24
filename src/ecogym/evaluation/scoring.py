@@ -55,19 +55,36 @@ class BlockSums:
 
 
 def block_sums(
-    method_errors: np.ndarray, base_errors: np.ndarray, block_ids: np.ndarray, scales: np.ndarray
+    method_errors: np.ndarray,
+    base_errors: np.ndarray,
+    block_ids: np.ndarray,
+    scales: np.ndarray,
+    cell_eligible: np.ndarray | None = None,
 ) -> BlockSums:
-    """Sum errors (cells, rows) by block; errors are divided by the per-cell ``scales``."""
+    """Sum errors (cells, rows) by block; errors are divided by the per-cell ``scales``.
+
+    When ``cell_eligible`` (boolean mask of shape ``(cells, rows)``) is supplied for sparse
+    multi-sensor protocols, each cell's eligible denominator and error sums include only origins
+    where that cell is eligible and has a finite baseline error.
+    """
 
     blocks, position = np.unique(block_ids, return_inverse=True)
     cells = method_errors.shape[0]
-    forecast = np.isfinite(method_errors)
+    if cell_eligible is None:
+        elig_mask: np.ndarray | None = None
+        forecast = np.isfinite(method_errors)
+    else:
+        elig_mask = np.asarray(cell_eligible, dtype=bool) & np.isfinite(base_errors)
+        forecast = elig_mask & np.isfinite(method_errors)
     method = np.where(forecast, method_errors / scales[:, None], 0.0)
     base = np.where(forecast, base_errors / scales[:, None], 0.0)
     shape = (cells, blocks.size)
     eligible, n, sse_method, sse_base = (np.zeros(shape) for _ in range(4))
     for cell in range(cells):
-        eligible[cell] = np.bincount(position, minlength=blocks.size)
+        if elig_mask is None:
+            eligible[cell] = np.bincount(position, minlength=blocks.size)
+        else:
+            eligible[cell] = np.bincount(position, weights=elig_mask[cell].astype(float), minlength=blocks.size)
         n[cell] = np.bincount(position, weights=forecast[cell].astype(float), minlength=blocks.size)
         sse_method[cell] = np.bincount(position, weights=method[cell] ** 2, minlength=blocks.size)
         sse_base[cell] = np.bincount(position, weights=base[cell] ** 2, minlength=blocks.size)
@@ -97,9 +114,22 @@ def cell_objectives(sums: BlockSums) -> np.ndarray:
 
 
 def objective(sums: BlockSums, weights: np.ndarray) -> np.ndarray:
-    """Weighted task objective of collapsed sums, shape (resamples,)."""
+    """Weighted task objective of collapsed sums, shape (resamples,).
 
-    return weights @ cell_objectives(sums) / weights.sum()
+    Excludes cells with zero eligible origins in a draw (e.g. an offline sensor under sparse
+    per-target eligibility) and re-normalizes weights over active cells; returns
+    ``MISSING_PENALTY`` when no cell has any eligible origins.
+    """
+
+    objs = cell_objectives(sums)
+    active = sums.eligible > 0
+    if bool(np.all(active)):
+        return weights @ objs / weights.sum()
+    eff_w = np.where(active, weights[:, None], 0.0)
+    total_w = eff_w.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        weighted = (eff_w * objs).sum(axis=0) / total_w
+    return np.where(total_w > 0.0, weighted, MISSING_PENALTY)
 
 
 __all__ = ["MISSING_PENALTY", "BlockSums", "block_sums", "cell_objectives", "objective", "skill"]

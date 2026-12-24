@@ -87,6 +87,9 @@ def _paired_cell_sums(candidate: Evaluation, incumbent: Evaluation, subset: np.n
     a = candidate.errors[:, subset] / scales
     b = incumbent.errors[:, subset] / scales
     both = np.isfinite(a) & np.isfinite(b)
+    if stage.cell_eligible is not None:
+        base_ok = np.isfinite(stage.baseline[:, subset] - stage.observed[:, subset])
+        both &= stage.cell_eligible[:, subset] & base_ok
     position = np.searchsorted(blocks, stage.blocks[subset])
     shape = (len(stage.cells), blocks.size)
     n, sse_a, sse_b = np.zeros(shape), np.zeros(shape), np.zeros(shape)
@@ -121,12 +124,16 @@ def compare(
     sufficient = blocks.size >= gates.min_blocks and len(starts) >= gates.min_starts
     draws = moving_counts(blocks.tolist(), gates.moving_block, gates.resamples, {"gate": "cells", **material})
     n, sse_a, sse_b = _paired_cell_sums(candidate, incumbent, subset, blocks)
+    cell_elig_totals = cand_sums.eligible.sum(axis=1)
     verdicts = []
     for position, cell in enumerate(stage.cells):
         total = n[position].sum()
         if total <= 0:
             nan = float("nan")
-            verdicts.append(CellVerdict(cell.key, 0, nan, nan, nan, None, None, nan, False, "no_paired_forecasts"))
+            if stage.cell_eligible is not None and cell_elig_totals[position] <= 0:
+                verdicts.append(CellVerdict(cell.key, 0, nan, nan, nan, None, None, nan, True, "no_eligible_origins"))
+            else:
+                verdicts.append(CellVerdict(cell.key, 0, nan, nan, nan, None, None, nan, False, "no_paired_forecasts"))
             continue
         nrmse_a = float(np.sqrt(sse_a[position].sum() / total))
         nrmse_b = float(np.sqrt(sse_b[position].sum() / total))
