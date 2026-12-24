@@ -1227,5 +1227,454 @@ class TestCombinedFourRunV26LedgerReplays(unittest.TestCase):
             )
 
 
+class TestV27CriticRegressionFixes(unittest.TestCase):
+    """Focused regression tests for all 5 bugs caught by adversarial critic review (#110)."""
+
+    def test_01_tsfm_warmup_overwrites_stale_future_columns_after_keep_ch_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker = broker_mod.ModelBroker(
+                device="cpu",
+                cache=cache_mod.ModelCache(root / "cache"),
+                artifacts=artifacts_mod.ArtifactStore(root / "arts"),
+            )
+            # dead_env is all-NaN in fit -> dropped by _live_future_channel_indices (keep_ch = [1, 2])
+            columns = ["y_temp", "dead_env", "u_heat", "u_co2"]
+            fit_vals = np.column_stack([
+                np.linspace(20.0, 22.0, 12),
+                np.full(12, np.nan),
+                np.linspace(1.0, 2.0, 12),
+                np.linspace(400.0, 420.0, 12),
+            ])
+            stg_vals = np.column_stack([
+                np.linspace(22.0, 23.0, 4),
+                np.full(4, np.nan),
+                np.linspace(2.0, 3.0, 4),
+                np.linspace(420.0, 430.0, 4),
+            ])
+            stg_fut = np.ones((4, 2, 3), dtype=np.float64)
+            fcols = ("dead_env", "u_heat", "u_co2")
+            spec = {
+                "targets": ["y_temp"],
+                "horizons": [1, 2],
+                "columns": [
+                    {"name": "y_temp", "role": "target"},
+                    {"name": "dead_env", "role": "environment"},
+                    {"name": "u_heat", "role": "action"},
+                    {"name": "u_co2", "role": "action"},
+                ],
+                "known_future_columns": list(fcols),
+                "probes": [
+                    {"name": "co2_neutral", "column": "u_co2", "target": "y_temp", "expected_sign": 0},
+                ],
+            }
+            seen_worker: list[tuple[list[str], int]] = []
+
+            def _fake_worker(_op: str, payload: dict[str, Any], in_arrays: dict[str, np.ndarray], **_kw: Any):
+                fc = list((payload.get("params") or {}).get("future_columns") or ())
+                n_ch = int(in_arrays["future_covariates"].shape[2])
+                seen_worker.append((fc, n_ch))
+                n_win = int(in_arrays["batch_windows"].shape[0])
+                return {"device_used": "cpu"}, {"forecasts": np.zeros((n_win, 1, 2), dtype=np.float64)}
+
+            # Caller supplies all 3 future_columns in params (exact client_shim behavior!)
+            caller_params = {"future_columns": list(fcols)}
+            with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=_fake_worker):
+                broker.warmup_stage_tsfm(
+                    "timesfm25",
+                    stage="calibration_uq",
+                    columns=columns,
+                    fit_time=np.arange(12),
+                    fit_values=fit_vals,
+                    stage_time=np.arange(12, 16),
+                    stage_values=stg_vals,
+                    step="1h",
+                    spec=spec,
+                    stage_future=stg_fut,
+                    future_columns=fcols,
+                    context_length=8,
+                    params=caller_params,
+                )
+                broker.warmup_probe_tsfm(
+                    "timesfm25",
+                    stage="calibration_uq",
+                    columns=columns,
+                    fit_time=np.arange(12),
+                    fit_values=fit_vals,
+                    stage_time=np.arange(12, 16),
+                    stage_values=stg_vals,
+                    step="1h",
+                    spec=spec,
+                    probe_positions=np.array([0, 2], dtype=np.int64),
+                    stage_future=stg_fut + 0.5,
+                    future_columns=fcols,
+                    context_length=8,
+                    params=caller_params,
+                )
+            self.assertEqual(len(seen_worker), 2)
+            for fc_seen, n_ch_seen in seen_worker:
+                self.assertEqual(n_ch_seen, 2)
+                self.assertEqual(fc_seen, ["u_heat", "u_co2"])
+
+    def test_02_judge_forecast_tsfm_subset_and_reordered_future_no_crash_and_exact_pairing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker = broker_mod.ModelBroker(
+                device="cpu",
+                cache=cache_mod.ModelCache(root / "cache"),
+                artifacts=artifacts_mod.ArtifactStore(root / "arts"),
+            )
+            ipc_dir = root / "ipc"
+            ipc_dir.mkdir()
+            columns = ["y_temp", "dead_env", "u_heat", "u_co2"]
+            fit_vals = np.ones((6, 4), dtype=np.float64)
+            stg_vals = np.ones((3, 4), dtype=np.float64)
+            stg_fut = np.ones((3, 2, 3), dtype=np.float64)
+            stage_fcols = ("dead_env", "u_heat", "u_co2")
+            stage_f2p = np.array([1, 2, 3], dtype=np.int32)
+            spec = {
+                "targets": ["y_temp"],
+                "horizons": [1, 2],
+                "known_future_columns": list(stage_fcols),
+            }
+            ctx_allow = SimpleNamespace(
+                enabled=True,
+                config=SimpleNamespace(model_device="cpu"),
+                cache=None,
+                artifacts=None,
+                is_model_allowed=lambda *_a, **_kw: True,
+                allowed_train_tasks=(),
+                forbidden_tasks=(),
+            )
+            seen_f2p: list[list[int]] = []
+
+            def _fake_single(
+                *_a: Any,
+                future_covariates: Any = None,
+                future_to_past_col_map: Any = None,
+                **_kw: Any,
+            ):
+                self.assertEqual(np.asarray(future_covariates).shape, (2, 2))
+                seen_f2p.append([int(x) for x in future_to_past_col_map])
+                return {"y_temp": [1.0, 2.0]}, False
+
+            # Subset + reordered 2-column future: ["u_co2", "u_heat"] -> past indices MUST be [3, 2]!
+            sub_fut = np.array([[10.0, 20.0], [11.0, 21.0]], dtype=np.float64)
+            with mock.patch.object(broker, "forecast_tsfm", side_effect=_fake_single):
+                for pos, fname in ((-1, "req_fit.npz"), (1, "req_mod.npz")):
+                    np.savez(ipc_dir / fname, future_covariates=sub_fut)
+                    res = broker.handle_judge_call(
+                        "forecast_tsfm",
+                        {
+                            "model_id": "timesfm25",
+                            "source": "raw_history",
+                            "params": {"future_columns": ["u_co2", "u_heat"]},
+                            "ipc_file": fname,
+                        },
+                        session_id="s_sub",
+                        ipc_dir=ipc_dir,
+                        stage="calibration_uq",
+                        columns=columns,
+                        fit_time=np.arange(6),
+                        fit_values=fit_vals,
+                        stage_time=np.arange(6, 9),
+                        stage_values=stg_vals,
+                        step="1h",
+                        spec=spec,
+                        position=pos,
+                        context=ctx_allow,
+                        stage_future=stg_fut,
+                        future_columns=stage_fcols,
+                        future_to_past_col_map=stage_f2p,
+                    )
+                    self.assertTrue(res["ok"], res)
+            self.assertEqual(seen_f2p, [[3, 2], [3, 2]])
+
+    def test_03_stage_dense_exact_tail_fp_len_and_tabular_trailing_nan_lookback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arts = artifacts_mod.ArtifactStore(root / "arts")
+            broker = broker_mod.ModelBroker(
+                device="cpu",
+                cache=cache_mod.ModelCache(root / "cache"),
+                artifacts=arts,
+            )
+            ipc_dir = root / "ipc"
+            ipc_dir.mkdir()
+            ctx_allow = SimpleNamespace(
+                enabled=True,
+                config=SimpleNamespace(model_device="cpu"),
+                cache=None,
+                artifacts=arts,
+                is_model_allowed=lambda *_a, **_kw: True,
+                allowed_train_tasks=(),
+                forbidden_tasks=(),
+            )
+            # --- (3a) Sequence artifact with per_series_standardized=True: fp_len MUST equal max_tail (not req_lb!) ---
+            w_seq = root / "w_seq.npz"
+            np.savez(w_seq, w=np.array([1.0], dtype=np.float32))
+            seq_mf = arts.save(
+                name="seq_pstd",
+                kind="sequence_forecaster",
+                trainer="dlinear_revin",
+                weights=w_seq,
+                weights_filename="weights.npz",
+                config={"lookback": 24, "per_series_standardized": True},
+                feature_schema={
+                    "sequence_feature_version": 1,
+                    "lookback": 24,
+                    "shared_targets": ["y"],
+                },
+                train_tasks=["t1"],
+                max_stage="calibration_fit_prefix",
+            )
+            n_fit, n_stg = 600, 10
+            fit_v = np.arange(n_fit, dtype=np.float64)[:, None]
+            stg_v = np.arange(n_fit, n_fit + n_stg, dtype=np.float64)[:, None]
+            seq_spec = {"targets": ["y"], "horizons": [1], "season_steps": 1}
+            full_hist_pos5 = np.vstack([fit_v, stg_v[:6]])
+            exp_max_tail = broker._artifact_stage_max_tail(seq_mf, seq_spec, n_fit + n_stg)
+            self.assertGreater(exp_max_tail, 100)
+
+            with mock.patch.object(
+                broker,
+                "warmup_artifact_stage",
+                return_value={
+                    "forecasts": np.zeros((n_stg, 1, 1), dtype=np.float64),
+                    "targets": ["y"],
+                    "horizons": [1],
+                    "cache_hit": True,
+                    "stage_key": "sk_pstd",
+                    "device_used": "cpu",
+                },
+            ):
+                hit, miss_r = broker._try_stage_batched_judge_artifact(
+                    {"digest": seq_mf["digest"], "accept_stage_cache": True},
+                    {"history_tail": full_hist_pos5[-exp_max_tail:]},
+                    stage="calibration_uq",
+                    columns=["y"],
+                    fit_values=fit_v,
+                    stage_values=stg_v,
+                    spec=seq_spec,
+                    position=5,
+                    stage_future=None,
+                    future_columns=(),
+                    fit_segment_id=None,
+                    stage_segment_id=None,
+                    probe_positions=None,
+                    ipc_path=ipc_dir,
+                    context=ctx_allow,
+                    timeout=30.0,
+                    cancel=None,
+                )
+            self.assertIsNone(miss_r)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            scache = hit["stage_dense_cache"]
+            self.assertIsNotNone(scache)
+            self.assertEqual(scache["fp_len"], exp_max_tail)
+
+            # --- (3b) Tabular artifact with 5 trailing NaNs on target + segment_id ---
+            w_tab = root / "w_tab.npz"
+            np.savez(w_tab, w=np.array([1.0], dtype=np.float32))
+            tab_mf = arts.save(
+                name="tab_nan",
+                kind="tabular_regressor",
+                trainer="tabm",
+                weights=w_tab,
+                weights_filename="weights.npz",
+                config={},
+                feature_schema={
+                    "tabular_feature_version": 2,
+                    "feature_dim": 12,
+                    "shared_targets": ["y"],
+                    "exog_col_stats": {"x": [0.0, 1.0]},
+                },
+                train_tasks=["t1"],
+                max_stage="calibration_fit_prefix",
+            )
+            tab_spec = {"targets": ["y"], "horizons": [1], "season_steps": 24}
+            req_lb_tab = broker._artifact_stage_required_lookback(tab_mf, tab_spec)  # 25
+            self.assertEqual(req_lb_tab, 25)
+            n_f2, n_s2 = 80, 10
+            fit_t = np.linspace(1.0, 80.0, n_f2)[:, None]
+            stg_t = np.linspace(81.0, 90.0, n_s2)[:, None]
+            # Put 5 trailing NaNs right up to pos=7 in the same segment!
+            stg_t[3:8, 0] = np.nan
+            fit_seg = np.ones(n_f2, dtype=np.int64)
+            stg_seg = np.ones(n_s2, dtype=np.int64)
+            hist_p7 = np.vstack([fit_t, stg_t[:8]])
+            seg_p7 = np.concatenate([fit_seg, stg_seg[:8]])
+
+            # Submitting only req_lb=25 rows MUST miss with history_shorter_than_lookback (needs 25 + 5 = 30)!
+            hit_short, miss_short = broker._try_stage_batched_judge_artifact(
+                {"digest": tab_mf["digest"], "accept_stage_cache": True},
+                {"history_tail": hist_p7[-25:], "segment_id": seg_p7[-25:]},
+                stage="calibration_uq",
+                columns=["y"],
+                fit_values=fit_t,
+                stage_values=stg_t,
+                spec=tab_spec,
+                position=7,
+                stage_future=None,
+                future_columns=(),
+                fit_segment_id=fit_seg,
+                stage_segment_id=stg_seg,
+                probe_positions=None,
+                ipc_path=ipc_dir,
+                context=ctx_allow,
+                timeout=30.0,
+                cancel=None,
+            )
+            self.assertIsNone(hit_short)
+            self.assertEqual(miss_short, "history_shorter_than_lookback")
+
+            # Submitting 35 rows (>= 30) MUST hit and set stage_dense_cache fp_len >= 30!
+            with mock.patch.object(
+                broker,
+                "warmup_artifact_stage",
+                return_value={
+                    "forecasts": np.zeros((n_s2, 1, 1), dtype=np.float64),
+                    "targets": ["y"],
+                    "horizons": [1],
+                    "cache_hit": True,
+                    "stage_key": "sk_tab_nan",
+                    "device_used": "cpu",
+                },
+            ):
+                hit_ok, miss_ok = broker._try_stage_batched_judge_artifact(
+                    {"digest": tab_mf["digest"], "accept_stage_cache": True},
+                    {"history_tail": hist_p7[-35:], "segment_id": seg_p7[-35:]},
+                    stage="calibration_uq",
+                    columns=["y"],
+                    fit_values=fit_t,
+                    stage_values=stg_t,
+                    spec=tab_spec,
+                    position=7,
+                    stage_future=None,
+                    future_columns=(),
+                    fit_segment_id=fit_seg,
+                    stage_segment_id=stg_seg,
+                    probe_positions=None,
+                    ipc_path=ipc_dir,
+                    context=ctx_allow,
+                    timeout=30.0,
+                    cancel=None,
+                )
+            self.assertIsNone(miss_ok)
+            self.assertIsNotNone(hit_ok)
+            assert hit_ok is not None
+            self.assertGreaterEqual(hit_ok["stage_dense_cache"]["fp_len"], 30)
+
+    def test_04_train_standalone_dedup_key_and_post_train_artifact_store_restart_fallback(self) -> None:
+        bench = _make_dual_target_action_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art_store = artifacts_mod.ArtifactStore(root / "arts")
+            train_calls: list[str] = []
+
+            class _PostTrainDerivedBroker:
+                def train_standalone(self, **kwargs: Any) -> dict[str, Any]:
+                    train_calls.append(str(kwargs["name"]))
+                    w_path = root / f"w_{len(train_calls)}.npz"
+                    np.savez(w_path, w=np.array([1.0], dtype=np.float32))
+                    # Simulate broker.train_standalone injecting post-training derived keys into config & schema!
+                    fschema_saved = dict(kwargs["feature_schema"])
+                    cfg_saved = dict(kwargs["config"])
+                    for dk in (
+                        "target_onehot_names",
+                        "target_onehot_indices",
+                        "shared_targets",
+                        "per_target_masked_indices",
+                        "per_target_monotone_signs",
+                        "action_policy",
+                    ):
+                        if dk in fschema_saved:
+                            cfg_saved[dk] = fschema_saved[dk]
+                    mf = art_store.save(
+                        name=kwargs["name"],
+                        kind=kwargs["kind"],
+                        trainer=kwargs["trainer"],
+                        weights=w_path,
+                        weights_filename="weights.npz",
+                        config=cfg_saved,
+                        train_tasks=kwargs["train_tasks"],
+                        max_stage=kwargs["max_stage"],
+                        feature_schema=fschema_saved,
+                        metrics={"device_used": "cpu"},
+                    )
+                    return {"artifact_digest": mf["digest"], "manifest": mf}
+
+            ctx = model_config_mod.ModelToolsContext.from_config(
+                model_config_mod.ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=False,
+                    model_training_enabled=True,
+                    enabled_models=("tabm",),
+                    model_max_trains_per_gen=6,
+                ),
+                run_id="evo:dedup_restart",
+                generation=1,
+                artifacts=art_store,
+                broker=_PostTrainDerivedBroker(),
+            )
+            tools = _make_evolver_tools(root / "w", benches=[bench], model_context=ctx)
+
+            # (4a) Canonicalized feature_schema produces identical dedup key for None vs {"channel_independent": True}
+            fs_none = evolver_mod._canonical_standalone_feature_schema(None, control_blind=False)
+            fs_expl = evolver_mod._canonical_standalone_feature_schema(
+                {"channel_independent": True}, control_blind=False
+            )
+            self.assertEqual(fs_none, fs_expl)
+            # Post-training derived keys stripped cleanly
+            fs_post = evolver_mod._canonical_standalone_feature_schema(
+                {
+                    "channel_independent": True,
+                    "role_semantic_exog": True,
+                    "shared_targets": ["y_temp", "y_co2"],
+                    "shared_exog": ["w_env"],
+                },
+                control_blind=False,
+            )
+            self.assertEqual(fs_none, fs_post)
+
+            with mock.patch.object(
+                tools, "_evaluate_probe_template", return_value={"status": "ok", "mean": 0.14}
+            ):
+                # Call 1: omitted feature_schema & omitted action_policy (spec infers neutral masks!)
+                r1 = tools.train_standalone_model("branch_a", "tabular_regressor", "tabm", config={"epochs": 3})
+                # Call 2: explicit {"channel_independent": True} in-memory -> exact dedup hit!
+                r2 = tools.train_standalone_model(
+                    "branch_b",
+                    "tabular_regressor",
+                    "tabm",
+                    feature_schema={"channel_independent": True},
+                    config={"n_epochs": 3},
+                )
+                # (4b) Clear in-memory cache (simulating process restart!) -> MUST STILL hit ArtifactStore fallback!
+                with evolver_mod._STANDALONE_TRAIN_DEDUP_LOCK:
+                    evolver_mod._STANDALONE_TRAIN_CACHE.clear()
+                r3 = tools.train_standalone_model(
+                    "branch_c_after_restart",
+                    "tabular_regressor",
+                    "tabm",
+                    feature_schema={"channel_independent": True},
+                    config={"epochs": 3},
+                )
+            self.assertEqual(r1["artifact_digest"], r2["artifact_digest"])
+            self.assertEqual(r1["artifact_digest"], r3["artifact_digest"])
+            self.assertEqual(train_calls, ["branch_a"])
+
+    def test_05_playbook_engineering_ops_tag_o1_and_jit_regex(self) -> None:
+        self.assertTrue(playbook_mod.is_engineering_ops_tag("o1_rolling_mean"))
+        self.assertTrue(playbook_mod.is_engineering_ops_tag("o1_future_tail_slice"))
+        self.assertTrue(playbook_mod.is_engineering_ops_tag("jit_compiled_kernel"))
+        self.assertTrue(playbook_mod.is_engineering_ops_tag("numba_jit"))
+        self.assertTrue(playbook_mod.is_engineering_ops_tag("vectorized_feature_cache"))
+        self.assertFalse(playbook_mod.is_engineering_ops_tag("proto1_model"))
+        self.assertFalse(playbook_mod.is_engineering_ops_tag("mojito_blend"))
+        self.assertFalse(playbook_mod.is_engineering_ops_tag("nonlinear_model_family"))
+
+
 if __name__ == "__main__":
     unittest.main()

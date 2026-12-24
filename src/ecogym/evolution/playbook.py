@@ -77,8 +77,8 @@ ENGINEERING_OPS_TAGS = frozenset({
 })
 
 _ENGINEERING_OPS_TAG_RE = re.compile(
-    r"(?:^|_)(?:vectoriz\w*|cache\w*|caching|memoiz\w*|tail_slice|o1_|speedup|runtime_opt|latency_opt|"
-    r"fast_path|precomput\w*|batch_ipc|stage_dense|perf_opt|memory_opt|engineering_ops|compile_opt|jit_)(?:$|_)",
+    r"(?:^|_)(?:vectoriz\w*|cache\w*|caching|memoiz\w*|tail_slice|o1|speedup|runtime_opt|latency_opt|"
+    r"fast_path|precomput\w*|batch_ipc|stage_dense|perf_opt|memory_opt|engineering_ops|compile_opt|jit)(?:$|_)",
     re.IGNORECASE,
 )
 

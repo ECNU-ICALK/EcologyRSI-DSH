@@ -315,6 +315,11 @@ _DEDUP_STRIP_CONFIG_KEYS = frozenset({
     "out_dim",
     "max_seconds",
     "time_budget_seconds",
+    "target_onehot_names",
+    "target_onehot_indices",
+    "shared_targets",
+    "per_target_masked_indices",
+    "per_target_monotone_signs",
 })
 
 
@@ -322,8 +327,14 @@ def _canonical_standalone_feature_schema(
     feature_schema: Mapping[str, Any] | None,
     *,
     control_blind: bool = False,
+    base_action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    base_control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    """Canonicalize user-controlled ``feature_schema`` fields for exact cross-branch dedup comparison."""
+    """Canonicalize user-controlled ``feature_schema`` fields for exact cross-branch dedup comparison.
+
+    Strips post-training derived fields (``role_semantic_exog``, ``shared_targets``, ``shared_exog``,
+    ``col_stats``, etc.) so pre-training schemas match post-training persisted ArtifactStore manifests.
+    """
 
     raw = dict(feature_schema or {})
     out: dict[str, Any] = {
@@ -332,10 +343,7 @@ def _canonical_standalone_feature_schema(
     }
     for key in (
         "univariate_only",
-        "role_semantic_exog",
         "exog_columns",
-        "shared_targets",
-        "shared_exog",
         "input_mode",
         "context_length",
         "generic_probe",
@@ -346,9 +354,11 @@ def _canonical_standalone_feature_schema(
     tf_mod = _import_tabular_features_module()
     raw_ap = raw.get("action_policy")
     raw_cm = raw.get("control_mask")
-    if tf_mod is not None and callable(getattr(tf_mod, "normalize_action_policy", None)):
+    if tf_mod is not None and callable(getattr(tf_mod, "_merge_action_policies", None)):
         with contextlib.suppress(ValueError):
-            norm_ap, norm_cm = tf_mod.normalize_action_policy(raw_ap, raw_cm)
+            norm_ap, norm_cm = tf_mod._merge_action_policies(
+                base_action_policy, base_control_mask, raw_ap, raw_cm
+            )
             if norm_ap:
                 out["action_policy"] = norm_ap
             if norm_cm:
@@ -371,6 +381,8 @@ def _canonical_standalone_train_config(
     *,
     seed: int = 0,
     control_blind: bool = False,
+    base_action_policy: Mapping[str, Mapping[str, Any]] | None = None,
+    base_control_mask: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Canonicalize ``train_standalone_model`` config with all defaults filled so omitted-default variants
     across parallel beam branches hash to the exact same deterministic dedup key."""
@@ -397,9 +409,11 @@ def _canonical_standalone_train_config(
     raw_ap = out.get("action_policy")
     raw_cm = out.get("control_mask")
     tf_mod = _import_tabular_features_module()
-    if tf_mod is not None and callable(getattr(tf_mod, "normalize_action_policy", None)):
+    if tf_mod is not None and callable(getattr(tf_mod, "_merge_action_policies", None)):
         try:
-            norm_ap, norm_cm = tf_mod.normalize_action_policy(raw_ap, raw_cm)
+            norm_ap, norm_cm = tf_mod._merge_action_policies(
+                base_action_policy, base_control_mask, raw_ap, raw_cm
+            )
             out["action_policy"] = jsonable(norm_ap) if norm_ap else None
             out["control_mask"] = (
                 jsonable({str(k): sorted(str(x) for x in v) for k, v in norm_cm.items()}) if norm_cm else None
@@ -19190,12 +19204,34 @@ class EvolverTools:
                 eff_control_blind = bool(channel_independent)
             f_schema["control_blind"] = eff_control_blind
             cfg_dict["control_blind"] = eff_control_blind
-            # V27 P1-1: Canonicalize config with all defaults filled + fit_prefix_digest so parallel beam
-            # branches never burn 60s GPU time training bit-identical artifacts under different names/omitted defaults.
+            # V27 P1-1: Canonicalize config & feature_schema (including spec-inferred neutral action_policy
+            # for built-in tabular trainers) so omitted-default variants coalesce on _STANDALONE_TRAIN_INFLIGHT
+            # AND match persisted post-training ArtifactStore manifests after restarts.
+            spec_pol_dedup: dict[str, dict[str, str]] | None = None
+            spec_cm_dedup: dict[str, list[str]] | None = None
+            if (
+                is_builtin_trainer
+                and not is_sequence
+                and tf_mod_pol is not None
+                and callable(getattr(tf_mod_pol, "infer_action_policy_from_specs", None))
+            ):
+                spec_pol_dedup, spec_cm_dedup = tf_mod_pol.infer_action_policy_from_specs(
+                    [it.get("spec") if isinstance(it.get("spec"), Mapping) else None for it in train_data]
+                )
             canon_cfg = _canonical_standalone_train_config(
-                trainer_ref, cfg_dict, seed=raw_seed, control_blind=eff_control_blind
+                trainer_ref,
+                cfg_dict,
+                seed=raw_seed,
+                control_blind=eff_control_blind,
+                base_action_policy=spec_pol_dedup,
+                base_control_mask=spec_cm_dedup,
             )
-            canon_fs = _canonical_standalone_feature_schema(f_schema, control_blind=eff_control_blind)
+            canon_fs = _canonical_standalone_feature_schema(
+                f_schema,
+                control_blind=eff_control_blind,
+                base_action_policy=spec_pol_dedup,
+                base_control_mask=spec_cm_dedup,
+            )
             if is_builtin_trainer and "n_epochs" in cfg_dict and "epochs" not in cfg_dict:
                 cfg_dict["epochs"] = canon_cfg.get("epochs", cfg_dict["n_epochs"])
             fit_prefix_dig = _fit_prefix_digest(train_data)
@@ -19212,7 +19248,7 @@ class EvolverTools:
                 train_task_ids=train_task_ids,
                 fit_prefix_dig=fit_prefix_dig,
                 canonical_config=canon_cfg,
-                feature_schema=f_schema,
+                feature_schema=canon_fs,
                 script_sha256=script_sha,
             )
 
@@ -19255,9 +19291,19 @@ class EvolverTools:
                             a_seed_i = int(a_seed) if isinstance(a_seed, int) and not isinstance(a_seed, bool) else 0
                             a_cb = bool(a_cfg_raw.get("control_blind", a_fs.get("control_blind", False)))
                             a_canon = _canonical_standalone_train_config(
-                                trainer_ref, a_cfg_raw, seed=a_seed_i, control_blind=a_cb
+                                trainer_ref,
+                                a_cfg_raw,
+                                seed=a_seed_i,
+                                control_blind=a_cb,
+                                base_action_policy=spec_pol_dedup,
+                                base_control_mask=spec_cm_dedup,
                             )
-                            a_canon_fs = _canonical_standalone_feature_schema(a_fs, control_blind=a_cb)
+                            a_canon_fs = _canonical_standalone_feature_schema(
+                                a_fs,
+                                control_blind=a_cb,
+                                base_action_policy=spec_pol_dedup,
+                                base_control_mask=spec_cm_dedup,
+                            )
                             if a_canon == canon_cfg and a_canon_fs == canon_fs:
                                 matched = True
                     if not matched:

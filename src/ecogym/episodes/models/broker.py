@@ -3913,7 +3913,7 @@ class ModelBroker:
                 future_columns=future_columns,
             )
             worker_tsfm_params = dict(eff_params)
-            if "future_covariates" in in_arrays and "future_columns" not in worker_tsfm_params:
+            if "future_covariates" in in_arrays:
                 kept_fcols = self._kept_future_columns_for_tsfm(
                     fit_aligned=fit_aligned,
                     col_map_arr=col_map_arr,
@@ -3922,6 +3922,8 @@ class ModelBroker:
                 )
                 if kept_fcols:
                     worker_tsfm_params["future_columns"] = kept_fcols
+            else:
+                worker_tsfm_params.pop("future_columns", None)
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
@@ -4192,7 +4194,7 @@ class ModelBroker:
                 future_columns=future_columns,
             )
             worker_probe_params = dict(eff_params)
-            if "future_covariates" in in_arrays and "future_columns" not in worker_probe_params:
+            if "future_covariates" in in_arrays:
                 kept_fcols_p = self._kept_future_columns_for_tsfm(
                     fit_aligned=fit_aligned,
                     col_map_arr=col_map_arr,
@@ -4201,6 +4203,8 @@ class ModelBroker:
                 )
                 if kept_fcols_p:
                     worker_probe_params["future_columns"] = kept_fcols_p
+            else:
+                worker_probe_params.pop("future_columns", None)
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
                 raise TimeoutError(f"warmup_probe_tsfm timed out after {eff_timeout:.1f}s")
@@ -6212,6 +6216,48 @@ class ModelBroker:
         return max(lags[-1], s_steps if s_steps > 1 else 0, max_h, 8) + 1
 
     @staticmethod
+    def _tabular_trailing_nan_gap(
+        hist_2d: np.ndarray,
+        col_names: Sequence[str],
+        spec: Mapping[str, Any] | None,
+        *,
+        seg_arr: np.ndarray | None = None,
+        cap: int = 256,
+    ) -> int:
+        """Maximum trailing non-finite gap on target columns (respecting active segment_id) up to ``cap``."""
+
+        n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+        if n_rows <= 0 or hist_2d.shape[1] <= 0 or cap <= 0:
+            return 0
+        col_idx = {str(c): i for i, c in enumerate(col_names)}
+        targets = [str(t) for t in ((spec or {}).get("targets") or ())]
+        target_cols = [col_idx[t] for t in targets if t in col_idx and col_idx[t] < hist_2d.shape[1]]
+        if not target_cols:
+            target_cols = list(range(hist_2d.shape[1]))
+        use_seg = seg_arr is not None and int(seg_arr.shape[0]) == n_rows
+        cur_seg = int(seg_arr[-1]) if use_seg else 0
+        lim = min(n_rows, int(cap))
+        max_gap = 0
+        for ci in target_cols:
+            gap = 0
+            idx = n_rows - 1
+            hit_finite = False
+            while idx >= 0 and gap < lim:
+                if use_seg and int(seg_arr[idx]) != cur_seg:
+                    break
+                if np.isfinite(hist_2d[idx, ci]):
+                    hit_finite = True
+                    break
+                gap += 1
+                idx -= 1
+            if hit_finite:
+                if gap > max_gap:
+                    max_gap = gap
+            elif gap > max_gap:
+                max_gap = gap
+        return max_gap
+
+    @staticmethod
     def _artifact_needs_exact_tail_len(manifest: Mapping[str, Any]) -> bool:
         """Return True when serve-time normalization depends on the full submitted tail length."""
 
@@ -6998,7 +7044,30 @@ class ModelBroker:
         req_spec = payload.get("spec") if isinstance(payload.get("spec"), Mapping) and payload.get("spec") else spec
         max_tail = self._artifact_stage_max_tail(manifest, req_spec, n_fit + n_stage)
         req_lb = min(max_tail, self._artifact_stage_required_lookback(manifest, req_spec))
-        if sub_len < min(avail_len, req_lb):
+        sub_seg = req_arrays.get("segment_id")
+        full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
+        eff_req_lb = req_lb
+        if not is_seq_kind:
+            raw_win_len = min(avail_len, max_tail)
+            raw_start = avail_len - raw_win_len
+            if raw_start >= n_fit:
+                raw_win_hist = stg_arr[raw_start - n_fit : pos + 1]
+            elif n_fit == 0:
+                raw_win_hist = stg_arr[raw_start : pos + 1]
+            else:
+                raw_win_hist = np.vstack([fit_arr[raw_start:], stg_arr[: pos + 1]])
+            raw_win_seg = (
+                full_seg[raw_start:avail_len] if (sub_seg is not None and full_seg is not None) else None
+            )
+            cur_nan_gap = self._tabular_trailing_nan_gap(
+                raw_win_hist,
+                req_hcols or col_list,
+                req_spec,
+                seg_arr=raw_win_seg,
+                cap=max_tail,
+            )
+            eff_req_lb = min(max_tail, req_lb + cur_nan_gap)
+        if sub_len < min(avail_len, eff_req_lb):
             return None, "history_shorter_than_lookback"
 
         # Verify submitted history tail matches the exact raw causal stage suffix (protects counterfactuals).
@@ -7038,8 +7107,6 @@ class ModelBroker:
             use_stage_fut = sf_arr
             use_fut_cols = list(req_fcols or fcol_list)
 
-        sub_seg = req_arrays.get("segment_id")
-        full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
         if sub_seg is not None:
             if full_seg is None:
                 return None, "segment_id_mismatch"
@@ -7065,8 +7132,9 @@ class ModelBroker:
                 pos_u if (loc < pos_u.size and int(pos_u[loc]) == pos) else np.array([pos], dtype=np.int64)
             )
 
+        needs_exact_tail = self._artifact_needs_exact_tail_len(manifest)
         tail_override: int | None = None
-        if sub_len < min(avail_len, max_tail) and self._artifact_needs_exact_tail_len(manifest):
+        if sub_len < min(avail_len, max_tail) and needs_exact_tail:
             tail_override = sub_len
 
         warmed = self.warmup_artifact_stage(
@@ -7119,7 +7187,28 @@ class ModelBroker:
             skey = str(warmed.get("stage_key") or "")
             if not skey or skey not in known_keys:
                 full_hist = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
-                fp_len = sub_len if tail_override is not None else req_lb
+                if needs_exact_tail:
+                    fp_len = sub_len if tail_override is not None else max_tail
+                elif not is_seq_kind:
+                    eff_hcols = req_hcols or col_list
+                    max_stage_nan_gap = 0
+                    for raw_p in wpos_arr.tolist():
+                        avail_p = n_fit + int(raw_p) + 1
+                        win_len_p = min(avail_p, max_tail)
+                        g_p = self._tabular_trailing_nan_gap(
+                            full_hist[avail_p - win_len_p : avail_p],
+                            eff_hcols,
+                            req_spec,
+                            seg_arr=(full_seg[avail_p - win_len_p : avail_p] if full_seg is not None else None),
+                            cap=max_tail,
+                        )
+                        if g_p > max_stage_nan_gap:
+                            max_stage_nan_gap = g_p
+                            if max_stage_nan_gap >= max_tail:
+                                break
+                    fp_len = min(max_tail, req_lb + max_stage_nan_gap)
+                else:
+                    fp_len = req_lb
                 stage_cache_bundle = self._build_stage_dense_cache_bundle(
                     warmed=warmed,
                     stage_positions=wpos_arr,
@@ -7293,16 +7382,31 @@ class ModelBroker:
                                 sf_2d = sf_2d[:, None]
                             if sf_2d.size > 0:
                                 fit_fut_last = np.ascontiguousarray(sf_2d, dtype=np.float64)
-                                eff_fc_fit = list(params.get("future_columns") or future_columns or ())
-                                fit_f2p = (
+                                eff_fc_fit = [str(c) for c in (params.get("future_columns") or future_columns or ())]
+                                req_f2p_fit = (
                                     np.asarray(req_arrays["future_to_past_col_map"], dtype=np.int32).reshape(-1)
                                     if "future_to_past_col_map" in req_arrays
+                                    else None
+                                )
+                                stage_fcols_list = [str(c) for c in future_columns]
+                                safe_stage_f2p_fit = (
+                                    future_to_past_col_map
+                                    if (
+                                        future_to_past_col_map is not None
+                                        and len(future_to_past_col_map) == fit_fut_last.shape[1]
+                                        and (not eff_fc_fit or eff_fc_fit == stage_fcols_list)
+                                    )
+                                    else None
+                                )
+                                fit_f2p = (
+                                    req_f2p_fit
+                                    if (req_f2p_fit is not None and req_f2p_fit.size == fit_fut_last.shape[1])
                                     else _resolve_future_to_past_col_map(
                                         n_future_cols=fit_fut_last.shape[1],
                                         n_past_cols=fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1,
                                         columns=columns,
                                         future_columns=eff_fc_fit,
-                                        future_to_past_col_map=future_to_past_col_map,
+                                        future_to_past_col_map=safe_stage_f2p_fit,
                                         spec=req_spec,
                                     )
                                 )
@@ -7327,7 +7431,7 @@ class ModelBroker:
                                 if keep_ch:
                                     fit_fut_last = np.ascontiguousarray(ff_arr[-1][:, keep_ch], dtype=np.float64)
                                     fit_f2p = np.asarray(raw_f2p[keep_ch], dtype=np.int32)
-                                    if "future_columns" not in params and future_columns:
+                                    if future_columns:
                                         kept_fit_fcols = [
                                             str(future_columns[ci])
                                             for ci in keep_ch
@@ -7335,6 +7439,8 @@ class ModelBroker:
                                         ]
                                         if kept_fit_fcols:
                                             params = {**params, "future_columns": kept_fit_fcols}
+                                else:
+                                    params = {k: v for k, v in params.items() if k != "future_columns"}
                         tsfm_meta: dict[str, Any] = {}
                         fc, hit = self.forecast_tsfm(
                             model_id,
@@ -7387,16 +7493,31 @@ class ModelBroker:
                             )
                             if full_seg_mod is not None and hist_mod.shape[0] > 0:
                                 hist_mod = _mask_window_for_segment(hist_mod, full_seg_mod[: hist_mod.shape[0]])
-                            eff_fc_mod = list(params.get("future_columns") or future_columns or ())
-                            mod_f2p = (
+                            eff_fc_mod = [str(c) for c in (params.get("future_columns") or future_columns or ())]
+                            req_f2p_mod = (
                                 np.asarray(req_arrays["future_to_past_col_map"], dtype=np.int32).reshape(-1)
                                 if "future_to_past_col_map" in req_arrays
+                                else None
+                            )
+                            stage_fcols_mod = [str(c) for c in future_columns]
+                            safe_stage_f2p_mod = (
+                                future_to_past_col_map
+                                if (
+                                    future_to_past_col_map is not None
+                                    and len(future_to_past_col_map) == sub_f_2d.shape[1]
+                                    and (not eff_fc_mod or eff_fc_mod == stage_fcols_mod)
+                                )
+                                else None
+                            )
+                            mod_f2p = (
+                                req_f2p_mod
+                                if (req_f2p_mod is not None and req_f2p_mod.size == sub_f_2d.shape[1])
                                 else _resolve_future_to_past_col_map(
                                     n_future_cols=sub_f_2d.shape[1],
                                     n_past_cols=hist_mod.shape[1] if hist_mod.ndim == 2 else 1,
                                     columns=columns,
                                     future_columns=eff_fc_mod,
-                                    future_to_past_col_map=future_to_past_col_map,
+                                    future_to_past_col_map=safe_stage_f2p_mod,
                                     spec=req_spec,
                                 )
                             )
