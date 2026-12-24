@@ -776,6 +776,45 @@ def _provider_starved_excess_wait(ep: Mapping[str, Any] | None) -> float | None:
     return best
 
 
+def _provider_starved_uncompensated_excess_wait(ep: Mapping[str, Any] | None) -> float | None:
+    """Extract finite ``uncompensated_excess_slow_wait_seconds`` (or derive ``max(0, excess - slow_comp)``)."""
+
+    if not isinstance(ep, Mapping):
+        return None
+    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
+    best_explicit: float | None = None
+    for source in (ep, stats):
+        val = finite_float(source.get("uncompensated_excess_slow_wait_seconds"))
+        if val is not None:
+            clamped = max(0.0, float(val))
+            if best_explicit is None or clamped > best_explicit:
+                best_explicit = clamped
+    if best_explicit is not None:
+        return best_explicit
+    excess = _provider_starved_excess_wait(ep)
+    if excess is None:
+        return None
+    slow_comp = finite_float(ep.get("slow_wait_compensated_seconds", stats.get("slow_wait_compensated_seconds")))
+    if slow_comp is not None and slow_comp > 0.0:
+        return max(0.0, float(excess) - float(slow_comp))
+    return max(0.0, float(excess))
+
+
+def _is_tool_loop_aborted_payload(ep: Mapping[str, Any] | None) -> bool:
+    """True when an episode record/payload aborted on degenerate tool-call looping."""
+
+    if not isinstance(ep, Mapping):
+        return False
+    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
+    return bool(
+        ep.get("tool_loop_aborted")
+        or stats.get("tool_loop_aborted")
+        or str(ep.get("status") or "").strip().lower() == "tool_loop_aborted"
+        or str(ep.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+        or str(stats.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+    )
+
+
 def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
     """True when an episode record/payload indicates slow-streaming upstream API starvation."""
 
@@ -783,13 +822,22 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
         return False
     if ep.get("status") == "finished":
         return False
+    # Contract #4: never blame the upstream provider when the agent aborted on a tool-call loop.
+    if _is_tool_loop_aborted_payload(ep):
+        return False
     stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
     if bool(ep.get("provider_starved") or stats.get("provider_starved")):
         return True
     has_split_telem = any(
         k in src
         for src in (ep, stats)
-        for k in ("ttfb_excess_seconds", "stream_pause_seconds", "output_tokens", "streaming_tokens_per_sec")
+        for k in (
+            "ttfb_excess_seconds",
+            "stream_pause_seconds",
+            "output_tokens",
+            "streaming_tokens_per_sec",
+            "uncompensated_excess_slow_wait_seconds",
+        )
     )
     if has_split_telem:
         if ep.get("provider_starved") is False or stats.get("provider_starved") is False:
@@ -814,6 +862,13 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
             if low_progress and stall_wait >= 240.0 and max(slow_calls, 1) >= 2:
                 return True
         tps = finite_float(ep.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
+        uncomp_excess = _provider_starved_uncompensated_excess_wait(ep)
+        if (
+            uncomp_excess is not None
+            and uncomp_excess >= 0.30 * budget_s
+            and (low_progress or (tps is not None and tps < 20.0))
+        ):
+            return True
         llm_wait = finite_float(ep.get("llm_wait_seconds", stats.get("llm_wait_seconds")))
         active_stream_s = max(0.0, llm_wait - stall_wait) if llm_wait is not None else 0.0
         return bool(
@@ -823,7 +878,7 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
             and active_stream_s >= 180.0
             and (active_stream_s >= 0.35 * budget_s or low_progress)
         )
-    excess = _provider_starved_excess_wait(ep)
+    excess = _provider_starved_uncompensated_excess_wait(ep)
     return excess is not None and excess >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS
 
 
@@ -859,6 +914,7 @@ def _episode_health_fields(
     )
     start_local = _extract_start_local_score(source, started=started)
     explicit_keep_raw = source.get("explicit_keep_start", stats_map.get("explicit_keep_start"))
+    tool_loop_aborted = _is_tool_loop_aborted_payload(source)
     out: dict[str, Any] = {
         "exit_code": source.get("exit_code"),
         "local_evaluations": int(raw_evals) if isinstance(raw_evals, int) and not isinstance(raw_evals, bool) else None,
@@ -874,10 +930,7 @@ def _episode_health_fields(
             if "auto_workspace_ratchet" in scored_map
             else source.get("auto_workspace_ratchet")
         ),
-        "tool_loop_aborted": bool(
-            source.get("tool_loop_aborted")
-            or str(source.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
-        ),
+        "tool_loop_aborted": tool_loop_aborted,
         "start_local_score": round(float(start_local), 6) if start_local is not None else None,
     }
     if extended > 0.0:
@@ -898,7 +951,13 @@ def _episode_health_fields(
     has_split_source = any(
         k in src
         for src in (source, stats_map)
-        for k in ("ttfb_excess_seconds", "stream_pause_seconds", "output_tokens", "streaming_tokens_per_sec")
+        for k in (
+            "ttfb_excess_seconds",
+            "stream_pause_seconds",
+            "output_tokens",
+            "streaming_tokens_per_sec",
+            "uncompensated_excess_slow_wait_seconds",
+        )
     )
     explicit_false = source.get("provider_starved") is False or stats_map.get("provider_starved") is False
     if starved_flag:
@@ -906,12 +965,25 @@ def _episode_health_fields(
     excess_wait = _provider_starved_excess_wait(source)
     if excess_wait is not None and excess_wait > 0.0:
         out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
-    if not starved_flag and has_split_source and (
+    explicit_uncomp_present = (
+        "uncompensated_excess_slow_wait_seconds" in source
+        or "uncompensated_excess_slow_wait_seconds" in stats_map
+    )
+    uncomp_excess_wait = _provider_starved_uncompensated_excess_wait(source)
+    if uncomp_excess_wait is not None and (
+        explicit_uncomp_present
+        or uncomp_excess_wait > 0.0
+        or (excess_wait is not None and excess_wait > 0.0)
+    ):
+        out["uncompensated_excess_slow_wait_seconds"] = round(float(uncomp_excess_wait), 1)
+    if not starved_flag and (has_split_source or tool_loop_aborted) and (
         explicit_false
+        or tool_loop_aborted
         or source.get("status") == "finished"
         or "ttfb_excess_seconds" in out
         or "stream_pause_seconds" in out
         or "streaming_tokens_per_sec" in out
+        or "uncompensated_excess_slow_wait_seconds" in out
         or (excess_wait is not None and excess_wait >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS)
     ):
         out["provider_starved"] = False
@@ -4324,16 +4396,16 @@ class Evolution:
             yield ledger
 
     def _gen0_repeats(self) -> int:
-        """Gen 0 replicate count: auto-scale to 4 on high-concurrency runs (C > 4, C >= n_tasks, n_tasks <= 8)
-        to slash high-variance seed baseline SE (paid once in Gen 0 and pooled across all generations)."""
+        """Gen 0 replicate count: auto-scale to 4 ONLY when ``concurrency >= 2 * n_tasks`` (<= 2 waves)
+        so moderate-concurrency runs (e.g. C=8 on K=8) do not spend 4 waves (~2h) on naive seed Gen 0."""
 
         base_repeats = self.config.repeats
         n_tasks = len(self.tasks)
         if not getattr(self.config, "gen0_auto_repeats", True) or n_tasks <= 0:
             return base_repeats
-        if self.config.concurrency > 4 and self.config.concurrency >= n_tasks and n_tasks <= 8:
-            return max(base_repeats, 4)
         if self.config.concurrency > 4 and self.config.concurrency >= 2 * n_tasks:
+            if n_tasks <= 8:
+                return max(base_repeats, 4)
             return max(base_repeats, min(4, self.config.concurrency // n_tasks))
         return base_repeats
 
@@ -4898,10 +4970,13 @@ class Evolution:
         snapshot: Snapshot,
         measurement: str,
         generation: int,
+        *,
+        min_pool_reps: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, int]] | None:
         """When some tasks in the newest valid incumbent round are stable and reusable while 1+ task(s) suffered
-        extreme dispersion or a crash outlier, reuse the stable tasks and schedule targeted incremental refresh
-        replicates ONLY for the unstable/under-replicated task(s)."""
+        extreme dispersion, a crash outlier, or a pool-count deficit (e.g. Gen 0 timeout before graduation),
+        reuse the stable/sufficient tasks and schedule targeted incremental refresh replicates ONLY for the
+        unstable/under-replicated task(s)."""
 
         if not self.config.reuse_incumbent or generation <= 0 or not self.tasks:
             return None
@@ -5039,13 +5114,25 @@ class Evolution:
                         continue
                 reused_stable: list[dict[str, Any]] = []
                 refresh_tasks: dict[str, int] = {}
+                eff_pool_floor = (
+                    max(self.config.repeats, int(min_pool_reps))
+                    if min_pool_reps is not None
+                    else None
+                )
                 for tid in task_ids:
                     t_entries = sorted(by_task.get(tid, ()), key=lambda item: int(item.get("replicate", 0)))
                     selected = t_entries[: self.config.repeats]
                     hist_t = hist_pool.get(tid, ())
-                    has_enough = len(selected) >= self.config.repeats
-                    is_unstable = _task_entries_unstable_for_reuse(selected) and (
-                        len(hist_t) <= 2 or _task_entries_unstable_for_reuse(hist_t)
+                    has_enough = len(selected) >= self.config.repeats and (
+                        eff_pool_floor is None or len(hist_t) >= eff_pool_floor
+                    )
+                    is_unstable = (
+                        _task_entries_unstable_for_reuse(selected)
+                        and (len(hist_t) <= 2 or _task_entries_unstable_for_reuse(hist_t))
+                    ) or (
+                        eff_pool_floor is not None
+                        and bool(hist_t)
+                        and _task_entries_unstable_for_reuse(hist_t)
                     )
                     if has_enough and not is_unstable:
                         for rep_idx, entry in enumerate(selected):
@@ -5068,10 +5155,14 @@ class Evolution:
                             )
                             if has_catastrophic and len(hist_t) <= 2:
                                 refresh_tasks[tid] = min(self.config.repeats, 2)
+                            elif eff_pool_floor is not None and len(hist_t) < eff_pool_floor:
+                                refresh_tasks[tid] = (
+                                    1 if len(hist_t) >= 2 else max(1, self.config.repeats - len(hist_t))
+                                )
                             else:
                                 refresh_tasks[tid] = max(1, self.config.repeats - len(hist_t))
                 if (
-                    not refresh_tasks
+                    eff_pool_floor is None
                     and is_stochastic
                     and self.config.repeats >= 2
                     and any(len(hist_pool.get(tid, ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS for tid in task_ids)
@@ -5082,7 +5173,10 @@ class Evolution:
                         if len(hist_pool.get(str(e.get("task") or ""), ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS
                     ]
                     for tid in task_ids:
-                        if len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                        if (
+                            tid not in refresh_tasks
+                            and len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                        ):
                             refresh_tasks[tid] = 1
                 if reused_stable and refresh_tasks:
                     return reused_stable, refresh_tasks
@@ -5096,7 +5190,11 @@ class Evolution:
             pool_max_age = (
                 STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if pool_is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
             )
-            min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+            min_needed = max(
+                self.config.repeats,
+                STOCHASTIC_INCUMBENT_MIN_POOL_REPS,
+                int(min_pool_reps or 0),
+            )
             partial_reused: list[dict[str, Any]] = []
             partial_refresh: dict[str, int] = {}
             for tid in task_ids:
@@ -6934,7 +7032,11 @@ class Evolution:
                         if (best_hard is None or bh_score is None or bh_score < plateau_grad_floor)
                         else plat_reason
                     )
-            elif step >= 2 and best_score < 0.50 * inc_agent_score:
+            elif (
+                step >= 2
+                and best_score < 0.50 * inc_agent_score
+                and (not eff_gains or eff_gains[-1] < BOOTSTRAP_PLATEAU_MIN_GAIN)
+            ):
                 completed = True
                 graduated = False
                 exit_reason = "below_half_agent_baseline"
@@ -7167,6 +7269,16 @@ class Evolution:
                 )
                 if reused_pack is not None and min_hist >= 4 and not has_unstable_hist:
                     return reused_pack[0], None, None
+                targeted_grad = self._targeted_incumbent_reuse_plan(
+                    view,
+                    incumbent,
+                    snapshot,
+                    measurement,
+                    generation,
+                    min_pool_reps=STOCHASTIC_INCUMBENT_MIN_POOL_REPS,
+                )
+                if targeted_grad is not None:
+                    return targeted_grad[0], None, targeted_grad[1]
                 if min_hist >= 2 and self.config.repeats >= 2:
                     return None, 1, None
                 return None, None, None
