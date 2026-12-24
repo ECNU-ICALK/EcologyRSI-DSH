@@ -2458,9 +2458,11 @@ def _run_stage_dense(
     full_hist = np.asarray(arrays["history"], dtype=np.float64)
     origin_idx = np.asarray(arrays["origin_indices"], dtype=np.int64).reshape(-1)
     full_seg = arrays.get("segment_id")
+    full_time = arrays.get("time")
     fut_3d = arrays.get("future")
     spec = msg.get("spec") if isinstance(msg.get("spec"), Mapping) else {}
     max_tail = int(msg.get("max_tail") or 0)
+    base_offset = int(msg.get("base_offset") or 0)
     history_key = str(msg.get("history_key") or "history_tail")
     targets = [str(t) for t in (spec.get("targets") or ())]
     horizons = [int(h) for h in (spec.get("horizons") or (1,))]
@@ -2470,6 +2472,10 @@ def _run_stage_dense(
             np.zeros((0, len(targets), len(horizons)), dtype=np.float64),
             {"targets": targets, "horizons": horizons, "count": 0, "used_predict_batch": False},
         )
+    m_fschema = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+    m_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+    raw_ctx = m_fschema.get("context_length", m_cfg.get("context_length"))
+    ctx_len = int(raw_ctx) if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else 0
     n_rows = int(full_hist.shape[0])
     eff_tail = min(n_rows, max_tail) if max_tail > 0 else n_rows
     histories: list[np.ndarray] = []
@@ -2482,17 +2488,32 @@ def _run_stage_dense(
             raise IndexError(f"origin index {raw_pos} out of bounds for history length {n_rows}")
         start = max(0, end - eff_tail)
         h_i = np.ascontiguousarray(full_hist[start:end], dtype=np.float64)
+        orig_len = int(h_i.shape[0])
+        if full_time is not None and int(full_time.shape[0]) >= end:
+            t_i = np.ascontiguousarray(full_time[start:end], dtype=np.int64).reshape(-1)
+        else:
+            t_i = np.arange(base_offset + start, base_offset + end, dtype=np.int64)
+        seg_i = np.ascontiguousarray(full_seg[start:end], dtype=np.int64) if full_seg is not None else None
+        if ctx_len > 0 and orig_len > ctx_len:
+            h_i = np.ascontiguousarray(h_i[-ctx_len:], dtype=np.float64)
+            t_i = np.ascontiguousarray(t_i[-ctx_len:], dtype=np.int64)
+            if seg_i is not None:
+                seg_i = np.ascontiguousarray(seg_i[-ctx_len:], dtype=np.int64)
         histories.append(h_i)
         arrs_i: dict[str, np.ndarray] = {history_key: h_i}
         arrs_i.setdefault("history_tail", h_i)
         arrs_i.setdefault("history", h_i)
+        arrs_i.setdefault("values", h_i)
+        arrs_i["history_len"] = np.array([orig_len], dtype=np.int64)
+        arrs_i["time"] = t_i
         if fut_3d is not None:
             f_i = np.ascontiguousarray(fut_3d[oi], dtype=np.float64)
             assert futures is not None
             futures.append(f_i)
             arrs_i["future"] = f_i
-        if full_seg is not None:
-            arrs_i["segment_id"] = np.ascontiguousarray(full_seg[start:end], dtype=np.int64)
+            arrs_i["future_covariates"] = f_i
+        if seg_i is not None:
+            arrs_i["segment_id"] = seg_i
         items.append(arrs_i)
 
     if callable(predict_batch_fn):
@@ -3109,6 +3130,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
         *,
         spec: Mapping[str, Any] | None = None,
         max_tail: int = 0,
+        base_offset: int = 0,
         history_key: str = "history_tail",
         timeout: float = 120.0,
         cancel: threading.Event | None = None,
@@ -3138,6 +3160,7 @@ class _SandboxedInferenceWorker(_SubprocessWorkerMixin):
                     "resp_ipc": str(resp_path),
                     "spec": jsonable(dict(spec)) if spec else None,
                     "max_tail": int(max_tail),
+                    "base_offset": int(base_offset),
                     "history_key": str(history_key or "history_tail"),
                 }
                 self._proc.stdin.write((json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8"))
@@ -6551,7 +6574,9 @@ class ModelBroker:
         m_fs = manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
         s_steps = int((spec or {}).get("season_steps") or 1)
         h_list = [int(h) for h in ((spec or {}).get("horizons") or (1,))]
-        lb_hint = int(m_cfg.get("lookback") or m_fs.get("lookback") or 24)
+        raw_ctx = m_fs.get("context_length", m_cfg.get("context_length"))
+        ctx_hint = int(raw_ctx) if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else 0
+        lb_hint = max(int(m_cfg.get("lookback") or m_fs.get("lookback") or 24), ctx_hint)
         min_tail = max(lb_hint + 32, s_steps * 3 + (max(h_list) if h_list else 1) + 16, 128)
         if total_rows <= 512:
             return max(2, int(total_rows))
@@ -6669,6 +6694,8 @@ class ModelBroker:
         future_columns: Sequence[str] = (),
         fit_segment_id: np.ndarray | None = None,
         stage_segment_id: np.ndarray | None = None,
+        fit_time: np.ndarray | None = None,
+        stage_time: np.ndarray | None = None,
         mask_future_columns: Sequence[str] | None = None,
         control_mask: Mapping[str, Sequence[str]] | None = None,
         probe_positions: Sequence[int] | np.ndarray | None = None,
@@ -6728,6 +6755,15 @@ class ModelBroker:
         fut_cols = [str(c) for c in future_columns]
         full_hist = np.vstack([fit_arr, stg_arr]) if n_fit > 0 else stg_arr
         full_seg = _combine_fit_stage_segments(n_fit, n_stage, fit_segment_id, stage_segment_id)
+        full_time: np.ndarray | None = None
+        if stage_time is not None:
+            st_t = np.asarray(stage_time, dtype=np.int64).reshape(-1)
+            if n_fit == 0 and st_t.shape[0] == n_stage:
+                full_time = st_t
+            elif fit_time is not None:
+                ft_t = np.asarray(fit_time, dtype=np.int64).reshape(-1)
+                if ft_t.shape[0] == n_fit and st_t.shape[0] == n_stage:
+                    full_time = np.concatenate([ft_t, st_t])
         default_max_tail = self._artifact_stage_max_tail(manifest, spec, int(full_hist.shape[0]))
         if max_tail_override is not None and int(max_tail_override) >= 2:
             max_tail = min(int(full_hist.shape[0]), int(max_tail_override))
@@ -6749,6 +6785,18 @@ class ModelBroker:
         else:
             pos_arr = np.arange(n_stage, dtype=np.int64)
 
+        manifest_fschema = (
+            manifest.get("feature_schema") if isinstance(manifest.get("feature_schema"), Mapping) else {}
+        )
+        manifest_cfg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        is_sb_control_blind = bool(
+            is_sandbox_py
+            and (
+                manifest_fschema.get("control_blind")
+                or manifest_cfg.get("control_blind")
+                or manifest.get("control_blind")
+            )
+        )
         spec_canonical = _normalize_spec_for_cache(spec)
         base_meta: dict[str, Any] = {
             "op": "warmup_artifact_stage",
@@ -6760,7 +6808,15 @@ class ModelBroker:
             "future_columns": fut_cols,
             "spec_digest": canonical_hash("spec", spec_canonical) if spec_canonical is not None else "",
             "max_tail": max_tail,
-            **({"history_key": eff_history_key} if is_sandbox_py else {}),
+            **(
+                {
+                    "history_key": eff_history_key,
+                    "model_def_sha256": str(manifest.get("model_def_sha256") or ""),
+                    **({"control_blind": True} if is_sb_control_blind else {}),
+                }
+                if is_sandbox_py
+                else {}
+            ),
             **({"mask_future_columns": eff_mask_fcols} if eff_mask_fcols else {}),
             **({"control_mask": eff_ctrl_mask} if eff_ctrl_mask else {}),
         }
@@ -6769,6 +6825,8 @@ class ModelBroker:
             dense_arrays["stage_future"] = stage_fut_arr
         if full_seg is not None:
             dense_arrays["segment_id"] = full_seg
+        if is_sandbox_py and full_time is not None:
+            dense_arrays["time"] = full_time
         dense_stage_key = eff_cache.make_key("infer", base_meta, dense_arrays)
         dense_lru_key = (str(eff_cache.root.resolve()), dense_stage_key)
 
@@ -6799,6 +6857,8 @@ class ModelBroker:
                 probe_arrays["stage_future_probe"] = np.ascontiguousarray(stage_fut_arr[pos_arr], dtype=np.float64)
             if full_seg is not None:
                 probe_arrays["segment_id"] = full_seg
+            if is_sandbox_py and full_time is not None:
+                probe_arrays["time"] = full_time
             stage_key = eff_cache.make_key("infer", probe_meta, probe_arrays)
         else:
             stage_key = dense_stage_key
@@ -6827,9 +6887,62 @@ class ModelBroker:
             used_predict_batch = False
             chunk_size = _STAGE_ARTIFACT_CHUNK_ORIGINS
             if is_sandbox_py:
+                # Mirror single-origin predict_artifact() column alignment, control_blind & mask_future_columns
+                # masking, and time/values/history_len/context_length parity bit-for-bit.
+                sb_full_hist = full_hist
+                aligned_col_list = list(col_list)
+                spec_col_names = [str(c) for c in (spec.get("columns") or ())] if isinstance(spec, Mapping) else []
+                if (
+                    col_list
+                    and spec_col_names
+                    and len(col_list) == len(spec_col_names)
+                    and len(set(col_list)) == len(col_list)
+                    and set(col_list) == set(spec_col_names)
+                ):
+                    if col_list != spec_col_names and sb_full_hist.ndim == 2 and sb_full_hist.shape[1] == len(col_list):
+                        sb_full_hist = _align_columns_to_order(sb_full_hist, col_list, spec_col_names)
+                    aligned_col_list = list(spec_col_names)
+
+                sb_stage_fut_arr = stage_fut_arr
+                if sb_stage_fut_arr is not None and (is_sb_control_blind or eff_mask_fcols):
+                    froles = _tabular_features.task_future_roles(spec)
+                    fcols_cb = list(fut_cols)
+                    if not fcols_cb and isinstance(spec, Mapping):
+                        fcols_cb = [str(c) for c in (spec.get("known_future_columns") or ())]
+                        if not fcols_cb:
+                            fcols_cb = [
+                                str(e["name"])
+                                for e in (spec.get("known_future_specs") or ())
+                                if isinstance(e, Mapping) and e.get("name")
+                            ]
+                    safe_cb_buckets = frozenset({"environment", "calendar", "forecast"})
+                    explicit_mask_set = set(eff_mask_fcols)
+                    masked_fut = np.array(sb_stage_fut_arr, dtype=np.float64, copy=True)
+                    n_fc = int(masked_fut.shape[-1])
+                    for ci in range(n_fc):
+                        mask_col = False
+                        if ci < len(fcols_cb):
+                            fc_name = fcols_cb[ci]
+                            if fc_name in explicit_mask_set:
+                                mask_col = True
+                            elif is_sb_control_blind:
+                                raw_role = froles.get(fc_name, "")
+                                bucket = _tabular_features.canonical_role_bucket(raw_role)
+                                mask_col = bucket == "action" or (
+                                    not raw_role
+                                    and _tabular_features.canonical_role_bucket(fc_name) not in safe_cb_buckets
+                                )
+                        elif is_sb_control_blind:
+                            mask_col = True
+                        if mask_col:
+                            masked_fut[..., ci] = np.where(
+                                np.isfinite(masked_fut[..., ci]), 0.0, masked_fut[..., ci]
+                            )
+                    sb_stage_fut_arr = masked_fut
+
                 sb_spec = dict(spec) if spec else {}
-                if col_list:
-                    sb_spec.setdefault("_history_columns", col_list)
+                if aligned_col_list:
+                    sb_spec.setdefault("_history_columns", aligned_col_list)
                 if fut_cols:
                     sb_spec.setdefault("_future_columns", fut_cols)
                     sb_spec.setdefault("known_future_columns", fut_cols)
@@ -6856,7 +6969,7 @@ class ModelBroker:
                         sub_origins = (n_fit + sub_stage_pos).astype(np.int64)
                         lo_hist = max(0, int(sub_origins[0]) + 1 - max_tail)
                         hi_hist = int(sub_origins[-1]) + 1
-                        hist_slice = np.ascontiguousarray(full_hist[lo_hist:hi_hist], dtype=np.float64)
+                        hist_slice = np.ascontiguousarray(sb_full_hist[lo_hist:hi_hist], dtype=np.float64)
                         rel_origins = (sub_origins - lo_hist).astype(np.int64)
                         in_arrays: dict[str, np.ndarray] = {
                             "history": hist_slice,
@@ -6864,12 +6977,17 @@ class ModelBroker:
                         }
                         if full_seg is not None:
                             in_arrays["segment_id"] = np.ascontiguousarray(full_seg[lo_hist:hi_hist], dtype=np.int64)
-                        if stage_fut_arr is not None:
-                            in_arrays["future"] = np.ascontiguousarray(stage_fut_arr[sub_stage_pos], dtype=np.float64)
+                        if full_time is not None:
+                            in_arrays["time"] = np.ascontiguousarray(full_time[lo_hist:hi_hist], dtype=np.int64)
+                        if sb_stage_fut_arr is not None:
+                            in_arrays["future"] = np.ascontiguousarray(
+                                sb_stage_fut_arr[sub_stage_pos], dtype=np.float64
+                            )
                         res, out_arrays = sb_worker.predict_stage_dense(
                             in_arrays,
                             spec=sb_spec,
                             max_tail=max_tail,
+                            base_offset=lo_hist,
                             history_key=eff_history_key,
                             timeout=rem,
                             cancel=cancel,
@@ -6894,7 +7012,7 @@ class ModelBroker:
                                     raw_fc,
                                     hist_slice[o_start:o_end],
                                     spec=spec,
-                                    history_columns=(col_list or None),
+                                    history_columns=(aligned_col_list or None),
                                     segment_id=(
                                         in_arrays["segment_id"][o_start:o_end]
                                         if "segment_id" in in_arrays
@@ -7437,6 +7555,8 @@ class ModelBroker:
         context: ModelToolsContext | None,
         timeout: float,
         cancel: threading.Event | None,
+        fit_time: np.ndarray | None = None,
+        stage_time: np.ndarray | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Serve verified streaming & probe ``predict_artifact`` calls from O(1) stage-batched warmup.
 
@@ -7445,6 +7565,19 @@ class ModelBroker:
 
         if not req_arrays or "X_test" in req_arrays:
             return None, "prefeaturized_x_test"
+        allowed_req_keys = frozenset({
+            "history_tail",
+            "history",
+            "values",
+            "payload",
+            "future",
+            "future_covariates",
+            "segment_id",
+            "time",
+            "_ecogym_inferred_time",
+        })
+        if any(str(k) not in allowed_req_keys for k in req_arrays):
+            return None, "extra_custom_arrays"
         sub_hist = None
         hist_key = "history_tail"
         for hk in ("history_tail", "history", "values", "payload"):
@@ -7590,6 +7723,24 @@ class ModelBroker:
             stage_segment_id = None
             full_seg = None
 
+        sub_time = req_arrays.get("time")
+        if sub_time is None:
+            sub_time = req_arrays.get("_ecogym_inferred_time")
+        if sub_time is not None:
+            if stage_time is None or (n_fit > 0 and fit_time is None):
+                return None, "time_modified"
+            st_t = np.asarray(stage_time, dtype=np.int64).reshape(-1)
+            full_t = (
+                np.concatenate([np.asarray(fit_time, dtype=np.int64).reshape(-1), st_t])
+                if (n_fit > 0 and fit_time is not None)
+                else st_t
+            )
+            if full_t.shape[0] != n_fit + n_stage:
+                return None, "time_modified"
+            exp_t = full_t[start_idx:avail_len]
+            if not np.array_equal(exp_t, np.asarray(sub_time, dtype=np.int64).reshape(-1)):
+                return None, "time_modified"
+
         eff_mask_fcols = list(_canonical_mask_future_columns(payload.get("mask_future_columns")))
         eff_ctrl_mask = _canonical_control_mask(payload.get("control_mask"))
         eff_probe_pos: np.ndarray | None = None
@@ -7621,6 +7772,8 @@ class ModelBroker:
             future_columns=use_fut_cols,
             fit_segment_id=fit_segment_id,
             stage_segment_id=stage_segment_id,
+            fit_time=fit_time,
+            stage_time=stage_time,
             mask_future_columns=(eff_mask_fcols or None),
             control_mask=(eff_ctrl_mask or None),
             probe_positions=eff_probe_pos,
@@ -7780,6 +7933,8 @@ class ModelBroker:
                     future_columns=future_columns,
                     fit_segment_id=fit_segment_id,
                     stage_segment_id=stage_segment_id,
+                    fit_time=fit_time,
+                    stage_time=stage_time,
                     probe_positions=probe_positions,
                     ipc_path=ipc_path,
                     context=context,

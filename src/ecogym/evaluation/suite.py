@@ -1001,6 +1001,13 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 diagnostic_violations[pair.task] = d_rate
             elif d_status in ("missing", "error"):
                 diagnostic_errors[pair.task] = d_status
+            elif d_status == "skipped_empty":
+                cand_empty = bool(pair.candidate) and all(ev.stage.size == 0 for ev in pair.candidate)
+                inc_empty = bool(pair.incumbent) and all(ev.stage.size == 0 for ev in pair.incumbent)
+                if not cand_empty:
+                    diagnostic_errors[pair.task] = "skipped_empty_nonempty_stage"
+                elif not inc_empty:
+                    diagnostic_errors[pair.task] = "skipped_empty_incumbent_nonempty"
             elif d_rate is None and d_status != "not_declared":
                 # Fail closed when diagnostic computation failed or was omitted on a gated suite.
                 diagnostic_errors[pair.task] = "missing"

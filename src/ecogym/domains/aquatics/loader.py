@@ -1333,9 +1333,20 @@ def backfill_vintage_nans(
             continue
         real_arr = ep_vint[vcol]
         if real_arr.shape != synth_arr.shape:
-            width = min(real_arr.shape[1], synth_arr.shape[1])
             merged = synth_arr.copy()
-            merged[:, :width] = np.where(np.isfinite(real_arr[:, :width]), real_arr[:, :width], synth_arr[:, :width])
+            if real_arr.ndim == 2 and synth_arr.ndim == 2:
+                rows = min(real_arr.shape[0], synth_arr.shape[0])
+                width = min(real_arr.shape[1], synth_arr.shape[1])
+                if rows > 0 and width > 0:
+                    merged[:rows, :width] = np.where(
+                        np.isfinite(real_arr[:rows, :width]),
+                        real_arr[:rows, :width],
+                        synth_arr[:rows, :width],
+                    )
+            elif real_arr.ndim == 1 and synth_arr.ndim == 1:
+                rows = min(real_arr.shape[0], synth_arr.shape[0])
+                if rows > 0:
+                    merged[:rows] = np.where(np.isfinite(real_arr[:rows]), real_arr[:rows], synth_arr[:rows])
         else:
             merged = np.where(np.isfinite(real_arr), real_arr, synth_arr)
         if np.any(np.isfinite(merged)):

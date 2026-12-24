@@ -542,7 +542,7 @@ class TestV28GatewayAndRunnerResilience(unittest.TestCase):
                 service_gate=fake_gate,
             )
             try:
-                t0 = 10_000.0
+                t0 = clock.now() - 240.0
                 # 4 hard failures within 240s, each separated by a lucky 200 answer (consecutive count never > 1!)
                 for k in range(4):
                     ft = t0 + k * 70.0

@@ -1072,18 +1072,32 @@ def _compute_water_physics_diagnostic(
         else None
     )
 
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        stage_origins = int(np.count_nonzero(sub_arr)) if sub_arr.dtype == bool else int(sub_arr.size)
     n_checked = int(agg_raw["n_checked"])
-    diag_status = "ok" if n_checked > 0 else "skipped_empty"
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif n_checked == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(agg_raw["passed"])
     return {
         "pre_clip_water_physics": agg_raw,
         "post_clip_water_physics": agg_post,
         "do_percent_saturation": agg_pct,
+        "stage_origins": stage_origins,
         "n_checked": n_checked,
         "diagnostic_status": diag_status,
         "violation_rate": agg_raw["violation_rate"],
         "violation_count": agg_raw["violation_count"],
         "horizons": by_horizon,
-        "passed": bool(agg_raw["passed"]),
+        "passed": diag_passed,
     }
 
 

@@ -5496,7 +5496,7 @@ def evaluate_program_diagnostics(bench: Bench, evaluation: Evaluation | None) ->
     vr = finite_float(dsum.get("violation_rate"))
     n_checked = _raw_diagnostics_n_checked(raw_diag)
     if vr is None:
-        if n_checked == 0 or stage_origins == 0:
+        if stage_origins == 0 or (stage_origins is None and n_checked == 0):
             return {
                 **dsum,
                 "passed": True,

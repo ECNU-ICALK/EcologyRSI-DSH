@@ -2348,7 +2348,7 @@ class Gateway:
         now = time.monotonic()
         with self._lock:
             consec_tripped = self._consecutive_hard_failures >= OUTAGE_TRIP_CONSECUTIVE_FAILURES
-            rolling_count = self._prune_rolling_hard_failures_locked()
+            rolling_count = self._prune_rolling_hard_failures_locked(clock.now())
             rolling_tripped = rolling_count >= OUTAGE_TRIP_ROLLING_FAILURES
             if not (consec_tripped or rolling_tripped):
                 return False
@@ -2357,15 +2357,14 @@ class Gateway:
             self._last_outage_report_at = now
             return True
 
-    def consume_early_pacing_hint(
+    def _build_early_pacing_hint(
         self,
         now: float | None = None,
         *,
         base_budget: float | None = None,
         started_at: float | None = None,
+        commit: bool = False,
     ) -> str | None:
-        """One-shot pacing hint when ``llm_wait_seconds / elapsed > 0.85`` so slow thinking streams wrap up early."""
-
         now_awake = clock.now() if now is None else float(now)
         eff_dl = self.effective_deadline(now_awake)
         if eff_dl is not None and now_awake >= eff_dl:
@@ -2394,14 +2393,53 @@ class Gateway:
             ratio = wait_s / elapsed if elapsed > 0.0 else 0.0
             if ratio <= EARLY_PACING_LLM_WAIT_SHARE:
                 return None
-            self._early_pacing_hint_emitted = True
-            self.pacing_hints_emitted += 1
+            if commit:
+                self._early_pacing_hint_emitted = True
+                self.pacing_hints_emitted += 1
         rem_txt = f"（当前还剩 {(eff_dl - now_awake) / 60.0:.1f} 分钟）" if eff_dl is not None else ""
         return (
             f"[ecogym 节奏提示 · LLM 等待占比 {ratio:.0%}{rem_txt}] "
             "当前模型思考/流式返回耗时已占已用时间的 85% 以上，极易在中途超时。"
             "请立即缩短冗长思考输出、合并单次代码改动与本地检验步数，尽早确认并通过 submit 或 keep_start 收尾。"
         )
+
+    def peek_early_pacing_hint(
+        self,
+        now: float | None = None,
+        *,
+        base_budget: float | None = None,
+        started_at: float | None = None,
+    ) -> str | None:
+        """Side-effect-free check for the one-shot early pacing hint (commit only after injection succeeds)."""
+
+        return self._build_early_pacing_hint(now=now, base_budget=base_budget, started_at=started_at, commit=False)
+
+    def mark_early_pacing_hint_emitted(self) -> None:
+        """Commit the one-shot early pacing hint after message injection succeeds."""
+
+        with self._lock:
+            if not self._early_pacing_hint_emitted:
+                self._early_pacing_hint_emitted = True
+                self.pacing_hints_emitted += 1
+
+    def rollback_early_pacing_hint(self) -> None:
+        """Undo an uncommitted one-shot pacing hint when outbound message injection fails."""
+
+        with self._lock:
+            if self._early_pacing_hint_emitted:
+                self._early_pacing_hint_emitted = False
+                self.pacing_hints_emitted = max(0, self.pacing_hints_emitted - 1)
+
+    def consume_early_pacing_hint(
+        self,
+        now: float | None = None,
+        *,
+        base_budget: float | None = None,
+        started_at: float | None = None,
+    ) -> str | None:
+        """One-shot pacing hint when ``llm_wait_seconds / elapsed > 0.85`` so slow thinking streams wrap up early."""
+
+        return self._build_early_pacing_hint(now=now, base_budget=base_budget, started_at=started_at, commit=True)
 
     def _report_outage_failure(self, error: str) -> None:
         hook = self._resolve_health_hook()
@@ -3189,19 +3227,26 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         if isinstance(raw_hint, str) and raw_hint.strip():
                             budget_hint = raw_hint.strip()
                     if budget_hint is not None:
+                        is_early_pacing = budget_hint.startswith("[ecogym 节奏提示")
                         patched = _inject_tool_hint(patched_request, budget_hint)
                         if patched is not None:
                             patched_request = patched
-                            entry["budget_hint_injected"] = budget_hint
-                            with gateway._lock:
-                                gateway.budget_hints_emitted += 1
+                            if is_early_pacing:
+                                entry["pacing_hint_injected"] = budget_hint
+                            else:
+                                entry["budget_hint_injected"] = budget_hint
+                                with gateway._lock:
+                                    gateway.budget_hints_emitted += 1
+                        elif is_early_pacing:
+                            gateway.rollback_early_pacing_hint()
                 elif not callable(budget_cb):
-                    early_pacing = gateway.consume_early_pacing_hint(awake)
+                    early_pacing = gateway.peek_early_pacing_hint(awake)
                     if early_pacing is not None:
                         patched = _inject_tool_hint(patched_request, early_pacing)
                         if patched is not None:
                             patched_request = patched
                             entry["pacing_hint_injected"] = early_pacing
+                            gateway.mark_early_pacing_hint_emitted()
                 if patched_request is not entry["request"]:
                     outbound_body = json.dumps(patched_request, ensure_ascii=False).encode("utf-8")
             if is_chat_request:

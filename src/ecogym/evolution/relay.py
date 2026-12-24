@@ -627,7 +627,7 @@ def _extract_diag_dict(raw: Any) -> dict[str, Any] | None:
         out["diagnostic_status"] = status
     elif rate is not None:
         out["diagnostic_status"] = "ok"
-    for key in ("stage_origins", "n_checked", "n_total"):
+    for key in ("stage_origins", "diagnostic_stage_origins"):
         raw_n = raw.get(key)
         if (
             isinstance(raw_n, (int, float))
@@ -811,6 +811,7 @@ def _evaluate_relay_constraints(
     task_groups: Mapping[str, str] | None,
     min_group_probe_rate: float | None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_diagnostics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate relay candidate probe & diagnostic feasibility via ``evaluation.gates``."""
 
@@ -831,8 +832,11 @@ def _evaluate_relay_constraints(
         eff_probes = {"__aggregate__": agg_probe}
 
     eff_diags: dict[str, Mapping[str, Any]] | None = None
+    eff_inc_diags: Mapping[str, Any] | None = None
     if task_diags:
         eff_diags = dict(task_diags)
+        if incumbent_diagnostics:
+            eff_inc_diags = dict(incumbent_diagnostics)
     elif agg_diag is not None:
         eff_diags = {"__aggregate__": agg_diag}
 
@@ -848,6 +852,7 @@ def _evaluate_relay_constraints(
         policy,
         task_groups=eff_groups,
         incumbent_probes=eff_inc_probes,
+        incumbent_diagnostics=eff_inc_diags,
         required_probe_override=req_probe,
     )
 
@@ -888,6 +893,7 @@ def rank_stage_candidates(
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_diagnostics: Mapping[str, Any] | None = None,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -925,6 +931,7 @@ def rank_stage_candidates(
     inc_fast_track: dict[str, list[bool]] = {}
     inc_entry_tpl: dict[str, float] = {}
     inc_ep_probes: dict[str, list[dict[str, Any]]] = {}
+    inc_ep_diags: dict[str, list[dict[str, Any]]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
     cand_kept_start: dict[tuple[str, str], list[bool]] = {}
     cand_ep_probes: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -947,6 +954,9 @@ def rank_stage_candidates(
             inc_p = _extract_entry_probe(entry)
             if inc_p is not None:
                 inc_ep_probes.setdefault(task_id, []).append(inc_p)
+            inc_d = _extract_entry_diag(entry)
+            if inc_d is not None:
+                inc_ep_diags.setdefault(task_id, []).append(inc_d)
         elif entry.get("role") == "candidate" and entry.get("candidate"):
             cname = str(entry["candidate"])
             cand_scores.setdefault((cname, task_id), []).append(score)
@@ -969,6 +979,18 @@ def rank_stage_candidates(
             merged_ip = _merge_task_probe_records(inc_ep_probes.get(task_id, ()))
             if merged_ip is not None:
                 resolved_inc_probes[task_id] = merged_ip
+
+    resolved_inc_diags: dict[str, Any] = {}
+    if isinstance(incumbent_diagnostics, Mapping):
+        for tid, raw_id in incumbent_diagnostics.items():
+            parsed_id = _extract_diag_dict(raw_id)
+            if parsed_id is not None:
+                resolved_inc_diags[str(tid)] = parsed_id
+    for task_id in task_ids:
+        if task_id not in resolved_inc_diags:
+            merged_id = _merge_task_diag_records(inc_ep_diags.get(task_id, ()))
+            if merged_id is not None:
+                resolved_inc_diags[task_id] = merged_id
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
@@ -1146,6 +1168,7 @@ def rank_stage_candidates(
             task_groups=eff_task_groups or None,
             min_group_probe_rate=eff_group_floor,
             incumbent_probes=resolved_inc_probes or None,
+            incumbent_diagnostics=resolved_inc_diags or None,
         )
         row_out: dict[str, Any] = {
             "name": name,
@@ -1186,6 +1209,8 @@ def rank_stage_candidates(
             row_out["task_groups"] = dict(eff_task_groups)
         if resolved_task_diags:
             row_out["task_diagnostics"] = resolved_task_diags
+        if resolved_inc_diags:
+            row_out["incumbent_task_diagnostics"] = dict(resolved_inc_diags)
         if min_delta_task_sd is not None:
             row_out["min_delta_task_sd"] = round(min_delta_task_sd, 6)
         if cand_rep_counts:
@@ -1378,6 +1403,7 @@ def _row_constraint_summary(
     task_groups: Mapping[str, str] | None,
     min_group_probe_rate: float | None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_diagnostics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     explicit = any(
         v is not None for v in (required_probe_pass_rate, max_diagnostic_violation_rate, min_group_probe_rate)
@@ -1392,6 +1418,14 @@ def _row_constraint_summary(
                 parsed_ip = _extract_probe_dict(raw_ip)
                 if parsed_ip is not None:
                     merged_inc[str(tid)] = parsed_ip
+        merged_inc_d: dict[str, Any] = {}
+        if isinstance(row.get("incumbent_task_diagnostics"), Mapping):
+            merged_inc_d.update(row["incumbent_task_diagnostics"])
+        if isinstance(incumbent_diagnostics, Mapping):
+            for tid, raw_id in incumbent_diagnostics.items():
+                parsed_id = _extract_diag_dict(raw_id)
+                if parsed_id is not None:
+                    merged_inc_d[str(tid)] = parsed_id
         eff_groups = (
             task_groups
             if task_groups is not None
@@ -1407,6 +1441,7 @@ def _row_constraint_summary(
             task_groups=eff_groups,
             min_group_probe_rate=min_group_probe_rate,
             incumbent_probes=merged_inc or None,
+            incumbent_diagnostics=merged_inc_d or None,
         )
     p_feas = bool(row.get("probe_feasible", True))
     d_feas = bool(row.get("diag_feasible", True))
@@ -1545,6 +1580,7 @@ def pick_stage_elites(
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_diagnostics: Mapping[str, Any] | None = None,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -1577,6 +1613,7 @@ def pick_stage_elites(
             task_groups=task_groups,
             min_group_probe_rate=eff_group_floor,
             incumbent_probes=incumbent_probes,
+            incumbent_diagnostics=incumbent_diagnostics,
         )
         for row in ranked
     ]
@@ -1997,6 +2034,7 @@ def select_finalists(
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_diagnostics: Mapping[str, Any] | None = None,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -2038,6 +2076,8 @@ def select_finalists(
     inc_ep_probes_all: dict[str, list[dict[str, Any]]] = {}
     row_inc_probes_all: dict[str, Any] = {}
     row_task_groups_all: dict[str, str] = {}
+    inc_ep_diags_all: dict[str, list[dict[str, Any]]] = {}
+    row_inc_diags_all: dict[str, dict[str, Any]] = {}
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
     final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_signal)
     final_carried_keys: set[str] = set()
@@ -2085,6 +2125,9 @@ def select_finalists(
                     inc_p = _extract_entry_probe(ep)
                     if inc_p is not None:
                         inc_ep_probes_all.setdefault(ep_tid, []).append(inc_p)
+                    inc_d = _extract_entry_diag(ep)
+                    if inc_d is not None:
+                        inc_ep_diags_all.setdefault(ep_tid, []).append(inc_d)
                 continue
             if ep.get("role") != "candidate":
                 continue
@@ -2111,6 +2154,11 @@ def select_finalists(
                     parsed_ip = _extract_probe_dict(inc_val)
                     if parsed_ip is not None:
                         row_inc_probes_all.setdefault(str(inc_tid), parsed_ip)
+            if isinstance(row.get("incumbent_task_diagnostics"), Mapping):
+                for inc_tid, inc_dval in row["incumbent_task_diagnostics"].items():
+                    parsed_id = _extract_diag_dict(inc_dval)
+                    if parsed_id is not None:
+                        row_inc_diags_all.setdefault(str(inc_tid), parsed_id)
             if isinstance(row.get("task_groups"), Mapping):
                 for g_tid, g_val in row["task_groups"].items():
                     g_str = str(g_val or "").strip()
@@ -2728,6 +2776,16 @@ def select_finalists(
                 parsed_ip = _extract_probe_dict(raw_ip)
                 if parsed_ip is not None:
                     resolved_final_inc_probes[str(inc_tid)] = parsed_ip
+        resolved_final_inc_diags: dict[str, Any] = dict(row_inc_diags_all)
+        for inc_tid, inc_drecs in inc_ep_diags_all.items():
+            merged_id = _merge_task_diag_records(inc_drecs)
+            if merged_id is not None:
+                resolved_final_inc_diags[inc_tid] = merged_id
+        if isinstance(incumbent_diagnostics, Mapping):
+            for inc_tid, raw_id in incumbent_diagnostics.items():
+                parsed_id = _extract_diag_dict(raw_id)
+                if parsed_id is not None:
+                    resolved_final_inc_diags[str(inc_tid)] = parsed_id
         eff_final_groups: Mapping[str, str] | None = (
             task_groups if task_groups is not None else (row_task_groups_all or None)
         )
@@ -2742,6 +2800,7 @@ def select_finalists(
                 task_groups=eff_final_groups,
                 min_group_probe_rate=eff_group_floor,
                 incumbent_probes=resolved_final_inc_probes or None,
+                incumbent_diagnostics=resolved_final_inc_diags or None,
             )
         else:
             c_meta = _evaluate_relay_constraints(
@@ -2754,6 +2813,7 @@ def select_finalists(
                 task_groups=eff_final_groups,
                 min_group_probe_rate=None,
                 incumbent_probes=resolved_final_inc_probes or None,
+                incumbent_diagnostics=resolved_final_inc_diags or None,
             )
             if bucket["row_constraints"]:
                 rc_list = bucket["row_constraints"]

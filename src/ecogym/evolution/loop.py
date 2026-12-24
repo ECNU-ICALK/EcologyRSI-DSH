@@ -796,10 +796,33 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
             return False
         ttfb_ex = finite_float(ep.get("ttfb_excess_seconds", stats.get("ttfb_excess_seconds"))) or 0.0
         pause_s = finite_float(ep.get("stream_pause_seconds", stats.get("stream_pause_seconds"))) or 0.0
-        if (ttfb_ex + pause_s) >= 240.0:
-            return True
+        stall_wait = ttfb_ex + pause_s
+        budget_s = max(60.0, finite_float(ep.get("budget_seconds", stats.get("budget_seconds"))) or 1800.0)
+        evals = int(ep.get("local_evaluations") or 0)
+        subs = int(ep.get("submissions") or 0)
+        low_progress = evals <= 1 and subs == 0
+        raw_slow = ep.get("slow_call_count", stats.get("slow_call_count"))
+        slow_calls = int(raw_slow) if isinstance(raw_slow, int) and not isinstance(raw_slow, bool) else 0
+        raw_calls = ep.get("answered_calls", ep.get("llm_calls", stats.get("answered_calls")))
+        calls = max(
+            int(raw_calls) if isinstance(raw_calls, int) and not isinstance(raw_calls, bool) else 0,
+            slow_calls,
+        )
+        if stall_wait > 0.0:
+            if stall_wait >= 0.20 * budget_s and max(slow_calls, 1) >= 3:
+                return True
+            if low_progress and stall_wait >= 240.0 and max(slow_calls, 1) >= 2:
+                return True
         tps = finite_float(ep.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
-        return bool(tps is not None and tps < 12.0)
+        llm_wait = finite_float(ep.get("llm_wait_seconds", stats.get("llm_wait_seconds")))
+        active_stream_s = max(0.0, llm_wait - stall_wait) if llm_wait is not None else 0.0
+        return bool(
+            tps is not None
+            and tps < 12.0
+            and calls >= 3
+            and active_stream_s >= 180.0
+            and (active_stream_s >= 0.35 * budget_s or low_progress)
+        )
     excess = _provider_starved_excess_wait(ep)
     return excess is not None and excess >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS
 
@@ -872,17 +895,28 @@ def _episode_health_fields(
     if asleep_s is not None and asleep_s > 0.0:
         out["asleep_seconds"] = round(float(asleep_s), 1)
     starved_flag = _is_provider_starved(source)
+    has_split_source = any(
+        k in src
+        for src in (source, stats_map)
+        for k in ("ttfb_excess_seconds", "stream_pause_seconds", "output_tokens", "streaming_tokens_per_sec")
+    )
+    explicit_false = source.get("provider_starved") is False or stats_map.get("provider_starved") is False
     if starved_flag:
         out["provider_starved"] = True
     excess_wait = _provider_starved_excess_wait(source)
     if excess_wait is not None and excess_wait > 0.0:
         out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
-        if not starved_flag and source.get("status") != "finished" and (
-            source.get("provider_starved") is False or stats_map.get("provider_starved") is False
-        ):
-            out["provider_starved"] = False
-            if ttfb_excess is not None and "ttfb_excess_seconds" not in out:
-                out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
+    if not starved_flag and has_split_source and (
+        explicit_false
+        or source.get("status") == "finished"
+        or "ttfb_excess_seconds" in out
+        or "stream_pause_seconds" in out
+        or "streaming_tokens_per_sec" in out
+        or (excess_wait is not None and excess_wait >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS)
+    ):
+        out["provider_starved"] = False
+        if ttfb_excess is not None and "ttfb_excess_seconds" not in out:
+            out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
     if budget_seconds is not None and is_finite(budget_seconds):
         out["budget_seconds"] = round(float(budget_seconds), 1)
     return out
@@ -5763,14 +5797,14 @@ class Evolution:
                         diag_errors.append(str(dsum.get("error") or d_st or "error"))
                     elif d_st == "skipped_empty":
                         raw_orig = dsum.get("stage_origins")
-                        if raw_orig is None:
-                            raw_orig = dsum.get("n_checked")
                         d_orig = (
                             int(raw_orig)
                             if isinstance(raw_orig, (int, float)) and not isinstance(raw_orig, bool)
-                            else bench_stage_size
+                            else None
                         )
-                        if d_orig is not None and d_orig > 0:
+                        if (d_orig is not None and d_orig > 0) or (
+                            bench_stage_size is not None and bench_stage_size > 0
+                        ):
                             diag_errors.append("diagnostic_skipped_empty_nonempty_stage")
                         else:
                             diag_skipped_empty_count += 1
@@ -6002,8 +6036,6 @@ class Evolution:
                     continue
                 st = str(dsum.get("diagnostic_status") or dsum.get("status") or "").strip().lower()
                 raw_o = dsum.get("stage_origins")
-                if raw_o is None:
-                    raw_o = dsum.get("n_checked")
                 if isinstance(raw_o, (int, float)) and not isinstance(raw_o, bool) and int(raw_o) >= 0:
                     origins_vals.append(int(raw_o))
                 if st == "skipped_empty":
@@ -7759,6 +7791,23 @@ class Evolution:
                         decision["adopted"] = False
                         decision["reason"] = v2_verdict.probe_reason
                         decision["probe_failures"] = dict(v2_verdict.probe_failures)
+                    elif decision.get("adopted") and not v2_verdict.diag_passed:
+                        decision["adopted"] = False
+                        if v2_verdict.diagnostic_violations:
+                            bad_diag = sorted(
+                                set(v2_verdict.diagnostic_violations) | set(v2_verdict.diagnostic_errors)
+                            )
+                            decision["reason"] = "diagnostic_violation_above_cap:" + ",".join(bad_diag)
+                        elif v2_verdict.diagnostic_errors:
+                            decision["reason"] = "diagnostic_gate_failed:" + ",".join(
+                                sorted(v2_verdict.diagnostic_errors)
+                            )
+                        else:
+                            decision["reason"] = "diagnostic_gate_failed"
+                        if v2_verdict.diagnostic_violations:
+                            decision["diagnostic_violations"] = dict(v2_verdict.diagnostic_violations)
+                        if v2_verdict.diagnostic_errors:
+                            decision["diagnostic_errors"] = dict(v2_verdict.diagnostic_errors)
                     decision["pooled_delta"] = decision.get("delta")
                     decision["within_round_delta"] = (
                         round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)

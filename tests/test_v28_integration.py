@@ -58,10 +58,12 @@ from ecogym.data.spec import ColumnSpec
 from ecogym.domains import load_domains
 from ecogym.domains.aquatics import expert as aq_expert
 from ecogym.domains.aquatics import loader as aq_loader
+from ecogym.episodes import gateway as gw_mod
 from ecogym.episodes.gateway import Gateway
 from ecogym.episodes.history import fold_episode
 from ecogym.episodes.judge import Limits
-from ecogym.episodes.runner import _is_slow_stream_provider_starved
+from ecogym.episodes.models import ArtifactStore, ModelBroker, ModelToolsConfig, ModelToolsContext
+from ecogym.episodes.runner import _is_slow_stream_provider_starved, _make_budget_hint_callback
 from ecogym.episodes.tools import (
     WALK_FORWARD_SELECTION,
     apply_probe_non_regression_guard,
@@ -72,7 +74,7 @@ from ecogym.evaluation.gates import (
     evaluate_candidate_gates,
 )
 from ecogym.evaluation.harness import Evaluation, Genome
-from ecogym.evaluation.suite import TaskPair
+from ecogym.evaluation.suite import TaskPair, compare_suite
 from ecogym.evolution import beam as beam_mod
 from ecogym.evolution import experience as experience_mod
 from ecogym.evolution import loop as loop_mod
@@ -1061,6 +1063,549 @@ class TestV28ClientJsAndColabV16DefaultsAndSchemaParity(unittest.TestCase):
                 self.assertIn("evolver_model", resume_keys)
                 self.assertIn("deadline_unix", resume_keys)
                 self.assertIn("auto_verify_on_finish", resume_keys)
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial Critic Review Regression Tests (Findings #1-#5)
+# ---------------------------------------------------------------------------
+
+
+class TestV28CriticFindingsRegressions(unittest.TestCase):
+    def test_finding1_compare_suite_skipped_empty_and_all_nan_nonempty_fail_closed(self) -> None:
+        load_domains()
+        n_days = 400
+        times = np.arange(10_000, 10_000 + n_days, dtype=np.int64)
+        valid_t = 15.0 + 3.0 * np.sin(np.arange(n_days) / 20.0)
+        valid_do = 8.5 + 0.4 * np.cos(np.arange(n_days) / 20.0)
+        specs = {
+            "water_temperature": ColumnSpec("water_temperature", "state", "C"),
+            "dissolved_oxygen": ColumnSpec("dissolved_oxygen", "state", "mg/L"),
+        }
+        base_syn = synthetic_task(
+            id="aq.nonempty@1",
+            dataset="aq.syn",
+            episodes=("BARC",),
+            targets=(Target("water_temperature", 0.5), Target("dissolved_oxygen", 0.5)),
+            horizons=(1,),
+            history_steps=14,
+            block_steps=7,
+            season_steps=7,
+        )
+        daily_proto = replace(base_syn.protocol, embargo=1, feedback_gap=1, min_uq_rows=7, min_uq_blocks=1)
+        nonempty_task = replace(
+            base_syn,
+            protocol=daily_proto,
+            diagnostics=({"name": "water_physics", "id": "aquatics.water_physics@1"},),
+        )
+        valid_frame = Frame.build(
+            "aq.syn", "1d", [("BARC", times, {"water_temperature": valid_t, "dissolved_oxygen": valid_do})], specs
+        )
+        ne_bench = synthetic_bench(task=nonempty_task, frame=valid_frame)
+        ne_stage = ne_bench.stage("model_selection")
+        self.assertGreater(ne_stage.size, 0)
+
+        # 1a) Broken all-NaN candidate on NON-EMPTY stage MUST fail closed (never "skipped_empty")!
+        nan_pred = np.full((len(ne_stage.cells), ne_stage.size), np.nan, dtype=np.float64)
+        nan_eval = Evaluation(
+            Genome("nan_cand", {}),
+            ne_stage,
+            nan_pred,
+            np.zeros(len(ne_stage.cells), dtype=np.int64),
+            raw_predicted=nan_pred.copy(),
+        )
+        raw_d = aq_expert._compute_water_physics_diagnostic(nan_eval, {}, None)
+        self.assertEqual(raw_d["stage_origins"], ne_stage.size)
+        self.assertEqual(raw_d["n_checked"], 0)
+        self.assertEqual(raw_d["diagnostic_status"], "missing")
+        self.assertFalse(raw_d["passed"])
+
+        ev_d = evaluate_program_diagnostics(ne_bench, nan_eval)
+        assert ev_d is not None
+        self.assertEqual(ev_d["diagnostic_status"], "missing")
+        self.assertFalse(ev_d["passed"])
+
+        # 1b) compare_suite() allows genuine skipped_empty ONLY when BOTH candidate & incumbent have stage.size == 0
+        nan_frame = Frame.build(
+            "aq.syn",
+            "1d",
+            [("BARC", times, {"water_temperature": np.full(n_days, np.nan),
+                              "dissolved_oxygen": np.full(n_days, np.nan)})],
+            specs,
+        )
+        empty_task = replace(nonempty_task, id="aq.empty@1")
+        empty_bench = synthetic_bench(task=empty_task, frame=nan_frame)
+        empty_stage = empty_bench.stage("model_selection")
+        self.assertEqual(empty_stage.size, 0)
+        empty_ev = Evaluation(
+            Genome("e", {}),
+            empty_stage,
+            np.empty((len(empty_stage.cells), 0), dtype=np.float64),
+            np.zeros(len(empty_stage.cells), dtype=np.int64),
+        )
+        good_cand = Evaluation(
+            Genome("c", {}),
+            ne_stage,
+            ne_stage.observed.copy(),
+            np.zeros(len(ne_stage.cells), dtype=np.int64),
+        )
+        good_inc = Evaluation(
+            Genome("i", {}),
+            ne_stage,
+            ne_stage.baseline.copy(),
+            np.zeros(len(ne_stage.cells), dtype=np.int64),
+        )
+        gates = SuiteGates(test="t", confidence=0.90, min_delta=0.001, max_diagnostic_violation_rate=0.05)
+
+        dec_genuine = compare_suite(
+            [
+                TaskPair(
+                    task="aq.nonempty@1",
+                    candidate=(good_cand,),
+                    incumbent=(good_inc,),
+                    diagnostic_violation_rate=0.0,
+                    diagnostic_status="ok",
+                ),
+                TaskPair(
+                    task="aq.empty@1",
+                    candidate=(empty_ev,),
+                    incumbent=(empty_ev,),
+                    diagnostic_violation_rate=None,
+                    diagnostic_status="skipped_empty",
+                ),
+            ],
+            gates,
+            {"test": "genuine_empty"},
+            deterministic=True,
+        ).to_dict()
+        self.assertNotIn("aq.empty@1", dec_genuine.get("diagnostic_errors") or {})
+
+        # Spoofed skipped_empty on non-empty stage MUST fail closed in compare_suite!
+        dec_spoof = compare_suite(
+            [
+                TaskPair(
+                    task="aq.nonempty@1",
+                    candidate=(good_cand,),
+                    incumbent=(good_inc,),
+                    diagnostic_violation_rate=None,
+                    diagnostic_status="skipped_empty",
+                ),
+            ],
+            gates,
+            {"test": "spoof_nonempty"},
+            deterministic=True,
+        ).to_dict()
+        self.assertFalse(dec_spoof["adopted"])
+        self.assertEqual(
+            (dec_spoof.get("diagnostic_errors") or {}).get("aq.nonempty@1"),
+            "skipped_empty_nonempty_stage",
+        )
+
+        # 1c) loop.py _task_pair_v2_metadata rejects spoofed {skipped_empty, n_checked: 0} when bench_stage_size > 0
+        fake_evo = object.__new__(Evolution)
+        fake_evo.suite = SimpleNamespace(gates=gates)
+        fake_evo.benches = {"aq.nonempty@1": ne_bench}
+        fake_evo.config = EvolveConfig(suite="greenhouse.wide.climate@2")
+        meta = fake_evo._task_pair_v2_metadata(
+            nonempty_task,
+            [{"role": "candidate", "task": "aq.nonempty@1", "status": "finished", "score": 0.5,
+              "predictions": "p.npz", "diagnostics": {"diagnostic_status": "skipped_empty", "n_checked": 0}}],
+            [good_cand],
+            None,
+            run_id="evo:test",
+            generation=1,
+        )
+        self.assertEqual(meta["diagnostic_status"], "error")
+
+        # 1d) relay.py rank_stage_candidates threads incumbent_diagnostics so candidate spoofing skipped_empty
+        #     against non-empty incumbent is marked infeasible!
+        ranked = relay_mod.rank_stage_candidates(
+            [{"name": "c1", "label": "c1", "digest": "d1", "behavior": "b1"}],
+            [
+                {"role": "incumbent", "task": "aq.nonempty@1", "status": "finished", "score": 0.1,
+                 "diagnostics": {"diagnostic_status": "ok", "violation_rate": 0.0, "stage_origins": 24}},
+                {"role": "candidate", "candidate": "c1", "task": "aq.nonempty@1", "status": "finished", "score": 0.3,
+                 "diagnostics": {"diagnostic_status": "skipped_empty", "violation_rate": None, "n_checked": 0}},
+            ],
+            [nonempty_task],
+            max_diagnostic_violation_rate=0.05,
+        )
+        self.assertFalse(ranked[0]["diag_feasible"])
+        self.assertFalse(ranked[0]["feasible"])
+
+    def test_finding2_sandbox_py_stage_dense_control_blind_mask_and_parity(self) -> None:
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ArtifactStore(root / "arts")
+            model_def_src = (
+                "import numpy as np\n"
+                "def predict(weights_path, arrays, manifest, spec):\n"
+                "    # Verify values, history_len, time parity & return sum of future col 0 + last hist col 0\n"
+                "    assert 'values' in arrays and 'history_len' in arrays and 'time' in arrays\n"
+                "    vals = np.asarray(arrays['values'], dtype=float)\n"
+                "    assert vals.shape[0] <= 4, f'ctx_len not enforced: {vals.shape}'\n"
+                "    fut = np.asarray(arrays.get('future', np.zeros((1, 2))), dtype=float)\n"
+                "    # Return [last_val + fut[0,0] (action), fut[0,1] (env)]\n"
+                "    y0 = float(vals[-1, 0]) + float(fut[0, 0]) + 10.0 * float(fut[0, 1])\n"
+                "    return {'y': [y0]}\n"
+            )
+            w_path = root / "w.npz"
+            np.savez(w_path, w=np.ones((1,), dtype=np.float32))
+            md_path = root / "model_def.py"
+            md_path.write_text(model_def_src, encoding="utf-8")
+
+            # Register a control_blind=True sandbox_py artifact with context_length=4
+            cb_man = store.save(
+                name="cb_sandbox_v28",
+                kind="sequence_forecaster",
+                trainer="custom_sandbox",
+                weights=w_path,
+                model_def=model_def_src,
+                inference_track="sandbox_py",
+                train_tasks=("syn@1",),
+                max_stage="calibration_fit_prefix",
+                config={"context_length": 4, "control_blind": True},
+                feature_schema={"context_length": 4, "control_blind": True},
+                metrics={"status": "ok"},
+            )
+            # Also register a non-control-blind sandbox_py artifact for explicit mask_future_columns test
+            open_man = store.save(
+                name="open_sandbox_v28",
+                kind="sequence_forecaster",
+                trainer="custom_sandbox",
+                weights=w_path,
+                model_def=model_def_src,
+                inference_track="sandbox_py",
+                train_tasks=("syn@1",),
+                max_stage="calibration_fit_prefix",
+                config={"context_length": 4, "control_blind": False},
+                feature_schema={"context_length": 4, "control_blind": False},
+                metrics={"status": "ok"},
+            )
+            from ecogym.episodes.models.cache import ModelCache
+
+            venv_py = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "python"
+            sb_py = venv_py if venv_py.is_file() else Path(sys.executable)
+            broker = ModelBroker(
+                python_executable=sb_py,
+                device="cpu",
+                artifacts=store,
+                cache=ModelCache(root / "cache"),
+            )
+            try:
+                spec = {
+                    "targets": ["y"],
+                    "horizons": [1],
+                    "columns": ["y", "x"],
+                    "known_future_columns": ["heat_act", "outside_temp"],
+                    "known_future_specs": [
+                        {"name": "heat_act", "role": "action"},
+                        {"name": "outside_temp", "role": "environment"},
+                    ],
+                }
+                fit_vals = np.column_stack([np.arange(1.0, 9.0), np.zeros(8)])
+                stg_vals = np.column_stack([np.array([10.0, 20.0]), np.zeros(2)])
+                fit_t = np.arange(100, 108, dtype=np.int64)
+                stg_t = np.arange(108, 110, dtype=np.int64)
+                # heat_act=999.0 (action), outside_temp=2.0 (environment)
+                stg_fut = np.array([[[999.0, 2.0]], [[777.0, 3.0]]], dtype=np.float64)
+
+                # 2a) control_blind=True MUST zero heat_act (999/777 -> 0.0) while keeping outside_temp (2/3)!
+                w_cb = broker.warmup_artifact_stage(
+                    cb_man["digest"],
+                    stage="calibration_uq",
+                    columns=["y", "x"],
+                    fit_values=fit_vals,
+                    stage_values=stg_vals,
+                    spec=spec,
+                    stage_future=stg_fut,
+                    future_columns=["heat_act", "outside_temp"],
+                    fit_time=fit_t,
+                    stage_time=stg_t,
+                )
+                np.testing.assert_allclose(w_cb["forecasts"][:, 0, 0], np.array([10.0 + 20.0, 20.0 + 30.0]))
+                # Verify bit-for-bit parity against single-origin predict_artifact()
+                single_cb, _ = broker.predict_artifact(
+                    cb_man["digest"],
+                    {
+                        "history_tail": np.vstack([fit_vals, stg_vals[:1]]),
+                        "future": stg_fut[0],
+                        "time": np.concatenate([fit_t, stg_t[:1]]),
+                    },
+                    spec=spec,
+                    columns=["y", "x"],
+                    future_columns=["heat_act", "outside_temp"],
+                    artifacts=store,
+                )
+                np.testing.assert_allclose(single_cb["y"], w_cb["forecasts"][0, 0])
+
+                # 2b) Non-control-blind with mask_future_columns=["heat_act"] MUST zero heat_act,
+                #     while unmasked includes heat_act (exact counterfactual parity)!
+                w_open = broker.warmup_artifact_stage(
+                    open_man["digest"],
+                    stage="calibration_uq",
+                    columns=["y", "x"],
+                    fit_values=fit_vals,
+                    stage_values=stg_vals,
+                    spec=spec,
+                    stage_future=stg_fut,
+                    future_columns=["heat_act", "outside_temp"],
+                    fit_time=fit_t,
+                    stage_time=stg_t,
+                )
+                np.testing.assert_allclose(
+                    w_open["forecasts"][:, 0, 0],
+                    np.array([10.0 + 999.0 + 20.0, 20.0 + 777.0 + 30.0]),
+                )
+                w_masked = broker.warmup_artifact_stage(
+                    open_man["digest"],
+                    stage="calibration_uq",
+                    columns=["y", "x"],
+                    fit_values=fit_vals,
+                    stage_values=stg_vals,
+                    spec=spec,
+                    stage_future=stg_fut,
+                    future_columns=["heat_act", "outside_temp"],
+                    fit_time=fit_t,
+                    stage_time=stg_t,
+                    mask_future_columns=["heat_act"],
+                )
+                np.testing.assert_allclose(w_masked["forecasts"][:, 0, 0], np.array([10.0 + 20.0, 20.0 + 30.0]))
+
+                # 2c) _try_stage_batched_judge_artifact rejects extra custom arrays cleanly!
+                hit, miss = broker._try_stage_batched_judge_artifact(
+                    {"digest": open_man["digest"]},
+                    {"history_tail": np.vstack([fit_vals, stg_vals[:1]]), "custom_aux": np.ones(3)},
+                    stage="calibration_uq",
+                    columns=["y", "x"],
+                    fit_values=fit_vals,
+                    stage_values=stg_vals,
+                    spec=spec,
+                    position=0,
+                    stage_future=stg_fut,
+                    future_columns=["heat_act", "outside_temp"],
+                    fit_segment_id=None,
+                    stage_segment_id=None,
+                    probe_positions=None,
+                    ipc_path=root / "ipc",
+                    context=ModelToolsContext(
+                        config=ModelToolsConfig(model_tools_enabled=True, model_training_enabled=True),
+                        artifacts=store,
+                    ),
+                    timeout=30.0,
+                    cancel=None,
+                    fit_time=fit_t,
+                    stage_time=stg_t,
+                )
+                self.assertIsNone(hit)
+                self.assertEqual(miss, "extra_custom_arrays")
+            finally:
+                broker.close()
+
+    def test_finding3_finished_and_short_stream_never_flip_provider_starved_in_loop(self) -> None:
+        # 3a) Finished episode with low tok/s or high ttfb_excess stays False after _episode_health_fields!
+        fin_ep = {
+            "status": "finished",
+            "exit_code": 0,
+            "local_evaluations": 3,
+            "submissions": 1,
+            "provider_starved": False,
+            "ttfb_excess_seconds": 250.0,
+            "stream_pause_seconds": 0.0,
+            "streaming_tokens_per_sec": 10.5,
+            "stats": {
+                "provider_starved": False,
+                "ttfb_excess_seconds": 250.0,
+                "stream_pause_seconds": 0.0,
+                "streaming_tokens_per_sec": 10.5,
+            },
+        }
+        self.assertFalse(_is_provider_starved(fin_ep))
+        fin_health = _episode_health_fields(fin_ep, budget_seconds=1800.0)
+        self.assertIs(fin_health.get("provider_starved"), False)
+        self.assertFalse(_is_provider_starved(fin_health))
+
+        # 3b) Non-starved timeout with excess_wait==0 and low tok/s over short 30s stream stays False!
+        short_to = {
+            "status": "timeout",
+            "exit_code": 1,
+            "local_evaluations": 2,
+            "submissions": 1,
+            "provider_starved": False,
+            "excess_slow_wait_seconds": 0.0,
+            "llm_wait_seconds": 30.0,
+            "ttfb_excess_seconds": 0.0,
+            "stream_pause_seconds": 0.0,
+            "streaming_tokens_per_sec": 8.0,
+            "stats": {"provider_starved": False, "streaming_tokens_per_sec": 8.0},
+        }
+        self.assertFalse(_is_provider_starved(short_to))
+        short_health = _episode_health_fields(short_to, budget_seconds=1800.0)
+        self.assertIs(short_health.get("provider_starved"), False)
+        self.assertFalse(_is_provider_starved(short_health))
+        # Even if provider_starved key is stripped, split-telemetry fallback aligns with runner.py (<180s -> False)
+        stripped = {k: v for k, v in short_health.items() if k != "provider_starved"}
+        self.assertFalse(_is_provider_starved(stripped))
+
+    def test_finding4_gateway_pacing_hint_no_double_count_and_failed_inject_retry(self) -> None:
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Tiny upstream stub echoing HTTP 200 JSON
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            seen_bodies: list[dict[str, Any]] = []
+
+            class _Upstream(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return None
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    seen_bodies.append(json.loads(raw))
+                    resp = json.dumps({
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"total_tokens": 10, "completion_tokens": 5},
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+
+            upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+            up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+            up_thread.start()
+            t0 = 100_000.0
+            try:
+                # 4a) With budget_hint_callback returning early pacing hint -> pacing_hints_emitted==1,
+                #     budget_hints_emitted==0 (no double-counting!)
+                tools_stub = SimpleNamespace(
+                    final=lambda: None, evaluations=0, deadline=t0 + 1800.0, scored_text=lambda: "start"
+                )
+                gw = Gateway(
+                    key="sk-test",
+                    token="tok1",
+                    log_path=Path(tmp) / "gw1.jsonl",
+                    upstream=f"http://127.0.0.1:{upstream.server_address[1]}/v1",
+                    deadline=t0 + 1800.0,
+                ).start()
+                gw._started_at = t0
+                gw.answered = 5
+                gw.llm_wait_seconds = 460.0
+                gw.budget_hint_callback = _make_budget_hint_callback(
+                    tools_stub,  # type: ignore[arg-type]
+                    base_budget=1800.0,
+                    deadline_fn=lambda: t0 + 1800.0,
+                    gateway=gw,
+                )
+                try:
+                    payload = {
+                        "model": "fake",
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "bash"}}]},
+                            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+                        ],
+                    }
+                    req = urllib.request.Request(
+                        f"{gw.base_url}/chat/completions",
+                        data=json.dumps(payload).encode(),
+                        headers={"Authorization": "Bearer tok1", "Content-Type": "application/json"},
+                    )
+                    with (
+                        mock.patch.object(clock, "now", return_value=t0 + 500.0),
+                        urllib.request.urlopen(req, timeout=5) as resp,
+                    ):
+                        resp.read()
+                    self.assertEqual(gw.pacing_hints_emitted, 1)
+                    self.assertEqual(gw.budget_hints_emitted, 0)
+                    self.assertIn("节奏提示", json.dumps(seen_bodies[-1], ensure_ascii=False))
+                finally:
+                    gw.close()
+
+                # 4b) Without budget_hint_callback (evolver): failed _inject_tool_hint on assistant-ending turn
+                #     MUST NOT burn the one-shot hint; next turn with trailing tool message injects it cleanly!
+                gw2 = Gateway(
+                    key="sk-test",
+                    token="tok2",
+                    log_path=Path(tmp) / "gw2.jsonl",
+                    upstream=f"http://127.0.0.1:{upstream.server_address[1]}/v1",
+                    deadline=t0 + 1800.0,
+                ).start()
+                gw2._started_at = t0
+                gw2.answered = 5
+                gw2.llm_wait_seconds = 460.0
+                try:
+                    no_tool_req = urllib.request.Request(
+                        f"{gw2.base_url}/chat/completions",
+                        data=json.dumps({
+                            "model": "fake",
+                            "messages": [
+                                {"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": "prefill"},
+                            ],
+                        }).encode(),
+                        headers={"Authorization": "Bearer tok2", "Content-Type": "application/json"},
+                    )
+                    with (
+                        mock.patch.object(clock, "now", return_value=t0 + 500.0),
+                        urllib.request.urlopen(no_tool_req, timeout=5) as resp,
+                    ):
+                        resp.read()
+                    self.assertEqual(gw2.pacing_hints_emitted, 0)  # not lost!
+
+                    tool_req = urllib.request.Request(
+                        f"{gw2.base_url}/chat/completions",
+                        data=json.dumps({
+                            "model": "fake",
+                            "messages": [
+                                {"role": "user", "content": "hi"},
+                                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                            ],
+                        }).encode(),
+                        headers={"Authorization": "Bearer tok2", "Content-Type": "application/json"},
+                    )
+                    with (
+                        mock.patch.object(clock, "now", return_value=t0 + 510.0),
+                        urllib.request.urlopen(tool_req, timeout=5) as resp,
+                    ):
+                        resp.read()
+                    self.assertEqual(gw2.pacing_hints_emitted, 1)
+                    self.assertEqual(gw2.budget_hints_emitted, 0)
+
+                    # 4c) Rolling outage prunes stale timestamps against clock.now()
+                    gw2._hard_failure_timestamps.extend([t0, t0 + 10.0, t0 + 20.0, t0 + 30.0])
+                    with mock.patch.object(clock, "now", return_value=t0 + gw_mod.OUTAGE_ROLLING_WINDOW_SECONDS + 50.0):
+                        self.assertFalse(gw2._should_report_outage_failure())
+                        self.assertEqual(len(gw2._hard_failure_timestamps), 0)
+                finally:
+                    gw2.close()
+            finally:
+                upstream.shutdown()
+                upstream.server_close()
+
+    def test_finding5_backfill_vintage_nans_mismatched_row_counts_safe(self) -> None:
+        steps_w = np.arange(10_000, 10_006, dtype=np.int64)
+        # Mismatched row count (4 vs 6) and mismatched horizon width (1 vs 2) must not raise ValueError
+        real_short = np.array([[np.nan], [18.5], [np.nan], [21.0]], dtype=np.float64)
+        vspec = {"nwp_air_temperature": ColumnSpec("nwp_air_temperature", "known_future", "C")}
+        merged = aq_loader.backfill_vintage_nans(
+            {"nwp_air_temperature": real_short},
+            dataset_id="aquatics.neon_lakes",
+            episode="BARC",
+            steps=steps_w,
+            weather={"air_temperature": np.array([15.0, 16.0, 17.0, 18.0, 19.0, 20.0], dtype=np.float64)},
+            vintage_specs=vspec,
+            max_horizon=2,
+            steps_per_day=1,
+        )
+        out = merged["nwp_air_temperature"]
+        self.assertEqual(out.shape, (6, 2))
+        self.assertEqual(float(out[1, 0]), 18.5)
+        self.assertEqual(float(out[3, 0]), 21.0)
+        self.assertTrue(bool(np.all(np.isfinite(out[:4, 0]))))
 
 
 if __name__ == "__main__":

@@ -332,7 +332,7 @@ def _extract_diag_meta(raw: Any) -> tuple[float | None, str | None, int | None]:
         if d_rate is None:
             d_rate = _finite_float(raw.get("diagnostic_violation_rate"))
         origins: int | None = None
-        for key in ("stage_origins", "n_checked", "n_total"):
+        for key in ("stage_origins", "diagnostic_stage_origins"):
             val = _finite_int(raw.get(key))
             if val is not None and val >= 0:
                 origins = val
@@ -342,7 +342,7 @@ def _extract_diag_meta(raw: Any) -> tuple[float | None, str | None, int | None]:
     raw_status = getattr(raw, "diagnostic_status", None)
     d_status = str(raw_status).strip().lower() if raw_status else None
     origins = None
-    for attr in ("stage_origins", "diagnostic_stage_origins", "n_checked"):
+    for attr in ("stage_origins", "diagnostic_stage_origins"):
         val = _finite_int(getattr(raw, attr, None))
         if val is not None and val >= 0:
             origins = val
