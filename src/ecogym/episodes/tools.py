@@ -55,11 +55,13 @@ from .judge import (
     Limits,
     ProbeScenario,
     Run,
+    Stream,
     calibration_pre_stage,
     judge_program,
     judge_protocol_for,
     predictor_spec,
     reference_scores,
+    run_predictor,
     run_predictor_scenarios,
     stage_stream,
 )
@@ -136,12 +138,14 @@ STRONG_TEMPLATE_SCORE_FLOOR = 0.15  # non-naive strong template threshold for ti
 STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold requiring pre_delta >= 0 and uq_delta > 0
 STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # high probe compliance floor paired with >STRONG_START_FLOOR
 STRONG_TEMPLATE_HORIZON_CAP = 0.03  # tightened per-horizon regression cap when overwriting strong templates
+STRONG_TEMPLATE_PRE_HORIZON_MULT = 1.5  # strong-template per-horizon pre-fold floor multiplier: -max(0.03, 1.5 * cap)
 STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # tightened pre-fold floor on strong templates below 0.20
 BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to block full overwrite
 LOCAL_ACTIVE_CONTROL_NONREG_TOL = 0.02  # tolerance on local active_control_pass_rate non-regression
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
-LOCAL_PROBE_SAMPLE_SIZE = 8
+LOCAL_PROBE_SAMPLE_SIZE = 24
+_DEFAULT_JUDGE_PROGRAM = judge_program
 LOCAL_PROBE_MAX_SECONDS = 60.0
 LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # fallback cap when standalone probe run is invoked without inline fit reuse
 LOCAL_PROBE_MAX_TOTAL_SECONDS = 210.0
@@ -752,6 +756,40 @@ def _healthy(report: dict[str, Any]) -> bool:
             and math.isfinite(report["score"]))
 
 
+def _is_empty_local_stage(report: Mapping[str, Any], evaluation: Evaluation | None = None) -> bool:
+    """True when the local stage itself legitimately has zero eligible origins (``stage_origins == 0``)."""
+
+    raw_origins = report.get("origins")
+    if isinstance(raw_origins, (int, float)) and not isinstance(raw_origins, bool):
+        return int(raw_origins) == 0
+    stage = getattr(evaluation, "stage", None)
+    return stage is not None and int(getattr(stage, "size", 0)) == 0
+
+
+def _check_empty_local_program_syntax(program: Path | None) -> tuple[bool, str | None]:
+    """Verify submission Python files parse cleanly and ``predictor.py`` exists."""
+
+    if program is None or not program.is_dir():
+        return True, None
+    pred_path = program / "predictor.py"
+    if not pred_path.is_file():
+        return False, "missing predictor.py"
+    for py_path in sorted(program.rglob("*.py")):
+        if py_path.is_symlink() or not py_path.is_file():
+            continue
+        if any(part in SKIP for part in py_path.relative_to(program).parts[:-1]):
+            continue
+        if _skip_submission_file(py_path.name):
+            continue
+        try:
+            src = py_path.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(py_path.name))
+        except (OSError, SyntaxError, ValueError) as exc:
+            rel = py_path.relative_to(program).as_posix()
+            return False, f"syntax error in {rel}: {type(exc).__name__}: {exc}"[:200]
+    return True, None
+
+
 def _same_local_stage(first: Any, second: Any) -> bool:
     if first is second:
         return first.name == LOCAL_STAGE
@@ -1010,16 +1048,30 @@ def apply_probe_non_regression_guard(
         else ""
     )
     recovering_start = selection.get("reason") in ("no_start", "recover_invalid_start")
-    if (
-        require_probes
-        and selection.get("passed")
-        and cand_status == "error"
-    ):
+    prior_passed = bool(selection.get("passed"))
+    prior_reason = str(selection.get("reason") or "").strip()
+    prior_failed_gates: list[str] = []
+    raw_prior_gates = selection.get("failed_gates")
+    if isinstance(raw_prior_gates, (list, tuple)):
+        for g in raw_prior_gates:
+            gs = str(g or "").strip()
+            if gs and gs not in prior_failed_gates:
+                prior_failed_gates.append(gs)
+    if not prior_passed and prior_reason and prior_reason not in prior_failed_gates:
+        prior_failed_gates.append(prior_reason)
+
+    if require_probes and cand_status == "error":
         err_msg = str((candidate_probes or {}).get("error") or "probe_error")[:160]
+        failed_gates = [*prior_failed_gates]
+        if "probe_eval_error" not in failed_gates:
+            failed_gates.append("probe_eval_error")
         updated = {
             **selection,
             "passed": False,
-            "reason": "probe_eval_error",
+            "reason": "probe_eval_error" if prior_passed else prior_reason or "probe_eval_error",
+            "failed_gates": failed_gates,
+            "probe_failed_gates": ["probe_eval_error"],
+            "probe_passed": False,
             "probe_status": "error",
             "probe_error": err_msg,
             **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
@@ -1033,7 +1085,6 @@ def apply_probe_non_regression_guard(
     if (
         cand_pr is None
         and require_probes
-        and selection.get("passed")
         and (
             recovering_start
             or start_pr is None
@@ -1042,10 +1093,16 @@ def apply_probe_non_regression_guard(
         )
         and cand_status == "skipped_low_budget"
     ):
+        failed_gates = [*prior_failed_gates]
+        if "probe_unverified_low_budget" not in failed_gates:
+            failed_gates.append("probe_unverified_low_budget")
         updated = {
             **selection,
             "passed": False,
-            "reason": "probe_unverified_low_budget",
+            "reason": "probe_unverified_low_budget" if prior_passed else prior_reason or "probe_unverified_low_budget",
+            "failed_gates": failed_gates,
+            "probe_failed_gates": ["probe_unverified_low_budget"],
+            "probe_passed": False,
             "probe_status": "skipped_low_budget",
             **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
         }
@@ -1151,7 +1208,6 @@ def apply_probe_non_regression_guard(
         start_pr is None
         and cand_pr is not None
         and require_probes
-        and selection.get("passed")
         and min_probe_pass_rate is not None
         and eff_min_rate > 0.0
     ):
@@ -1162,8 +1218,15 @@ def apply_probe_non_regression_guard(
             "required_probe_pass_rate": min_floor,
         }
         if cand_pr + 1e-9 < min_floor:
+            failed_gates = [*prior_failed_gates]
+            if "probe_below_recovery_floor" not in failed_gates:
+                failed_gates.append("probe_below_recovery_floor")
             updated["passed"] = False
-            updated["reason"] = "probe_below_recovery_floor"
+            if prior_passed:
+                updated["reason"] = "probe_below_recovery_floor"
+            updated["failed_gates"] = failed_gates
+            updated["probe_failed_gates"] = ["probe_below_recovery_floor"]
+            updated["probe_passed"] = False
             warn = (
                 f"本地反事实探针通过率 {cand_pr:.1%} 低于最低要求 {min_floor:.1%}，"
                 "已按 require_probes 门控拦截替换。"
@@ -1223,36 +1286,38 @@ def apply_probe_non_regression_guard(
             else {}
         ),
     }
-    if require_probes and updated.get("passed") and not eff_passed:
-        updated["passed"] = False
+    probe_failed_gates: list[str] = []
+    probe_warns: list[str] = []
+
+    if require_probes and not eff_passed:
         is_floor_shortfall = bool(
             eff_required is not None
             and cand_pr + 1e-9 < eff_required
             and drop <= drop_cap + 1e-9
         )
         if is_floor_shortfall and eff_required is not None:
-            updated["reason"] = "probe_below_required_floor"
-            warn = (
+            probe_failed_gates.append("probe_below_required_floor")
+            probe_warns.append(
                 f"本地反事实探针未达到最低要求（{cand_pr:.1%} < {eff_required:.1%}，起始模板 {start_pr:.1%}），"
                 "已按 require_probes 门控拦截替换；"
                 "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
             )
         else:
-            updated["reason"] = "probe_regression_above_cap"
+            probe_failed_gates.append("probe_regression_above_cap")
             req_txt = (
                 f"低于门控要求 {eff_required:.1%}"
                 if eff_required is not None
                 else f"下降 {drop:.1%} > {drop_cap:.0%} 容忍度"
             )
-            warn = (
+            probe_warns.append(
                 f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}，{req_txt}），"
                 "已按 require_probes 非退步门控拦截替换；"
                 "请先修复已知未来控制变量符号响应与 1..h 累计路径特征后再提交。"
             )
-        return updated, warn
 
     # Enforce zero regression on invariance/neutrality probes (expected_sign == 0) passed by start.
-    if require_probes and updated.get("passed") and not has_cand_error:
+    # Evaluated independently of prior fold/overall-probe failures so ALL failing gates surface together.
+    if require_probes and not has_cand_error:
         regressed_inv_names = sorted(start_inv["passed_names"] & cand_inv["failed_names"])
         start_all_passed = bool(
             (isinstance(start_probes, Mapping) and start_probes.get("all_passed") is True)
@@ -1267,21 +1332,19 @@ def apply_probe_non_regression_guard(
             and cand_inv["pass_rate"] + 1e-9 < start_inv["pass_rate"]
         )
         if regressed_inv_names or inv_rate_regressed:
-            updated["passed"] = False
-            updated["reason"] = "probe_invariance_regression"
+            probe_failed_gates.append("probe_invariance_regression")
             if regressed_inv_names:
                 updated["regressed_invariance_probes"] = regressed_inv_names[:12]
             names_txt = f"（{', '.join(regressed_inv_names[:4])}）" if regressed_inv_names else ""
-            warn = (
+            probe_warns.append(
                 f"本地中性/不变性反事实探针发生零容忍退步{names_txt}；"
                 "起始模板已通过的中性探针不得被破坏，require_probes 门控已拦截本次替换。"
             )
-            return updated, warn
 
     # Enforce non-regression on active directional control probes whenever start passed active probes.
+    # Evaluated independently so active-control regressions are never hidden behind pre_fold or overall probe fails.
     if (
         require_probes
-        and updated.get("passed")
         and not has_cand_error
         and start_ac_r is not None
         and start_ac_r > 0.0
@@ -1289,14 +1352,25 @@ def apply_probe_non_regression_guard(
     ):
         ac_tol = min(float(drop_cap), LOCAL_ACTIVE_CONTROL_NONREG_TOL)
         if cand_ac_r + 1e-9 < start_ac_r - ac_tol:
-            updated["passed"] = False
-            updated["reason"] = "probe_active_control_regression"
+            probe_failed_gates.append("probe_active_control_regression")
             updated["required_active_control_pass_rate"] = round(max(0.0, start_ac_r - ac_tol), 4)
-            warn = (
+            probe_warns.append(
                 f"本地主动控制方向探针退步（active_control {start_ac_r:.1%} -> {cand_ac_r:.1%}，"
                 f"允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
             )
-            return updated, warn
+
+    if probe_failed_gates:
+        all_failed_gates = list(prior_failed_gates)
+        for gate_name in probe_failed_gates:
+            if gate_name not in all_failed_gates:
+                all_failed_gates.append(gate_name)
+        updated["passed"] = False
+        if prior_passed:
+            updated["reason"] = probe_failed_gates[0]
+        updated["failed_gates"] = all_failed_gates
+        updated["probe_failed_gates"] = list(probe_failed_gates)
+        updated["probe_passed"] = False
+        return updated, "；".join(probe_warns)
 
     if drop > WALK_FORWARD_PROBE_WARN_DROP + SCORE_TOLERANCE:
         warn = (
@@ -1606,8 +1680,11 @@ def walk_forward_selection(
         ),
         **({"se_uq_paired": round(se_uq, 6)} if se_uq is not None else {}),
     }
+    def _finalize_fail(res: dict[str, Any]) -> dict[str, Any]:
+        return res if _two_fold_prelim else _finalize(res)
+
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
-        return {**base, "reason": "nonfinite_score"}
+        return _finalize_fail({**base, "reason": "nonfinite_score"})
     uq_probe_fix_bypass = False
     if uq_delta + SCORE_TOLERANCE < eff_margin:
         if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol) or (
@@ -1619,28 +1696,28 @@ def walk_forward_selection(
         ):
             uq_probe_fix_bypass = True
         else:
-            return {**base, "reason": "overall_gain_below_margin"}
+            return _finalize_fail({**base, "reason": "overall_gain_below_margin"})
     if (
         tighten_strong_template
         and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
         and uq_delta <= SCORE_TOLERANCE
     ):
-        return {**base, "reason": "overall_gain_below_margin"}
+        return _finalize_fail({**base, "reason": "overall_gain_below_margin"})
     if (
         tighten_strong_template
         and blend50_score is not None
         and math.isfinite(cand_score)
         and blend50_score > cand_score + BLEND_SHRINKAGE_TOL
     ):
-        return {**base, "reason": "blend_shrinkage_beats_replacement"}
+        return _finalize_fail({**base, "reason": "blend_shrinkage_beats_replacement"})
     if len(win_gains) >= WINDOW_COUNT and window_loss_exceeded:
-        return {**base, "reason": "window_loss_above_cap"}
+        return _finalize_fail({**base, "reason": "window_loss_above_cap"})
     if two_fold_scale:
         if uq_horizon_catastrophic:
             tripped_h, tripped_delta, tripped_cap = min(
                 uq_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
             )
-            return {
+            return _finalize_fail({
                 **base,
                 "reason": "horizon_loss_above_cap",
                 "effective_horizon_loss_cap": tripped_cap,
@@ -1648,12 +1725,12 @@ def walk_forward_selection(
                 "tripped_horizon_delta": round(tripped_delta, 4),
                 "tripped_horizon_cap": tripped_cap,
                 "tripped_horizon_scope": "uq_catastrophic",
-            }
+            })
     elif uq_horizon_exceeded:
         tripped_h, tripped_delta, tripped_cap = min(
             uq_tripped, key=lambda item: (item[1] + item[2], item[0])
         )
-        return {
+        return _finalize_fail({
             **base,
             "reason": "horizon_loss_above_cap",
             "effective_horizon_loss_cap": tripped_cap,
@@ -1661,7 +1738,7 @@ def walk_forward_selection(
             "tripped_horizon_delta": round(tripped_delta, 4),
             "tripped_horizon_cap": tripped_cap,
             "tripped_horizon_scope": "uq",
-        }
+        })
     if not pre_available:
         return _finalize({
             **base,
@@ -1928,6 +2005,21 @@ def walk_forward_selection(
                 pre_catastrophic_tripped.append((h, pre_h_val, PRE_HORIZON_CATASTROPHIC_CAP))
     wf_h_caps_out = {str(h): cap for h, cap in wf_h_caps.items()}
     eff_wf_horizon_cap = round(max(wf_h_caps.values()), 4) if wf_h_caps else eff_horizon_cap
+    strong_pre_h_tripped: list[tuple[int, float, float]] = []
+    strong_pre_h_floor_val: float | None = None
+    if tighten_strong_template and math.isfinite(pre_base) and pre_base >= 0.0 and not pre_fold_explicitly_relaxed:
+        strong_pre_h_floor_val = round(
+            -max(STRONG_TEMPLATE_HORIZON_CAP, STRONG_TEMPLATE_PRE_HORIZON_MULT * eff_wf_horizon_cap),
+            4,
+        )
+        for h, pre_h_val in pre_h_raw.items():
+            task_cap = float(wf_h_caps.get(h, eff_wf_horizon_cap))
+            pre_h_cap = round(
+                max(STRONG_TEMPLATE_HORIZON_CAP, STRONG_TEMPLATE_PRE_HORIZON_MULT * task_cap),
+                4,
+            )
+            if math.isfinite(pre_h_val) and pre_h_val < -pre_h_cap - SCORE_TOLERANCE:
+                strong_pre_h_tripped.append((h, pre_h_val, pre_h_cap))
 
     enriched: dict[str, Any] = {
         **base,
@@ -1935,6 +2027,11 @@ def walk_forward_selection(
         "effective_pre_floor": pre_floor,
         "effective_horizon_loss_cap": eff_wf_horizon_cap,
         "wf_horizon_caps": wf_h_caps_out,
+        **(
+            {"strong_template_pre_horizon_floor": strong_pre_h_floor_val}
+            if strong_pre_h_floor_val is not None
+            else {}
+        ),
         "pre_score": round(pre_score, 4),
         "pre_start": round(pre_base, 4),
         "pre_delta": pre_delta,
@@ -1948,13 +2045,13 @@ def walk_forward_selection(
         **({"se_wf_paired": round(se_wf, 6)} if se_wf is not None else {}),
     }
     if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
-        return {**enriched, "reason": "nonfinite_score"}
+        return _finalize({**enriched, "reason": "nonfinite_score"})
     pre_noise_tolerated = bool(
         pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
         and pre_delta + SCORE_TOLERANCE >= pre_floor
     )
     if pre_delta + SCORE_TOLERANCE < pre_floor:
-        return {**enriched, "reason": "pre_fold_regression"}
+        return _finalize({**enriched, "reason": "pre_fold_regression"})
     if wf_horizon_exceeded:
         pre_h_catastrophic = any(
             math.isfinite(v) and v + SCORE_TOLERANCE < NAIVE_START_PRE_CATASTROPHIC_FLOOR
@@ -1964,7 +2061,7 @@ def walk_forward_selection(
             tripped_h, tripped_delta, tripped_cap = min(
                 wf_tripped, key=lambda item: (item[1] + item[2], item[0])
             )
-            return {
+            return _finalize({
                 **enriched,
                 "reason": "horizon_loss_above_cap",
                 "effective_horizon_loss_cap": tripped_cap,
@@ -1972,12 +2069,12 @@ def walk_forward_selection(
                 "tripped_horizon_delta": round(tripped_delta, 4),
                 "tripped_horizon_cap": tripped_cap,
                 "tripped_horizon_scope": "walk_forward",
-            }
+            })
     if strong_uq_h_tripped:
         tripped_h, tripped_delta, tripped_cap = min(
             strong_uq_h_tripped, key=lambda item: (item[1] + item[2], item[0])
         )
-        return {
+        return _finalize({
             **enriched,
             "reason": "horizon_loss_above_cap",
             "effective_horizon_loss_cap": tripped_cap,
@@ -1985,12 +2082,25 @@ def walk_forward_selection(
             "tripped_horizon_delta": round(tripped_delta, 4),
             "tripped_horizon_cap": tripped_cap,
             "tripped_horizon_scope": "uq_strong_template",
-        }
+        })
+    if strong_pre_h_tripped:
+        tripped_h, tripped_delta, tripped_cap = min(
+            strong_pre_h_tripped, key=lambda item: (item[1] + item[2], item[0])
+        )
+        return _finalize({
+            **enriched,
+            "reason": "horizon_loss_above_cap",
+            "effective_horizon_loss_cap": tripped_cap,
+            "tripped_horizon": tripped_h,
+            "tripped_horizon_delta": round(tripped_delta, 4),
+            "tripped_horizon_cap": tripped_cap,
+            "tripped_horizon_scope": "pre_strong_template",
+        })
     if pre_catastrophic_tripped:
         tripped_h, tripped_delta, tripped_cap = min(
             pre_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
         )
-        return {
+        return _finalize({
             **enriched,
             "reason": "horizon_loss_above_cap",
             "effective_horizon_loss_cap": tripped_cap,
@@ -1998,7 +2108,7 @@ def walk_forward_selection(
             "tripped_horizon_delta": round(tripped_delta, 4),
             "tripped_horizon_cap": tripped_cap,
             "tripped_horizon_scope": "pre_catastrophic",
-        }
+        })
     probe_fix_unblocked = False
     if wf_delta + SCORE_TOLERANCE < eff_wf_margin:
         if naive_start_composite_relaxed:
@@ -2018,7 +2128,7 @@ def walk_forward_selection(
         ):
             probe_fix_unblocked = True
         else:
-            return {**enriched, "reason": "walk_forward_gain_below_margin"}
+            return _finalize({**enriched, "reason": "walk_forward_gain_below_margin"})
     return _finalize({
         **enriched,
         "passed": True,
@@ -3122,6 +3232,11 @@ def builtin_submission_audit(
 
     warnings: list[str] = list(runtime_blackbox_warnings(summary, task_id=task_id))
     del program, files
+    if selection.get("local_stage_empty"):
+        warnings.append(
+            "local_stage_empty: 本地检验期无有效起报点（stage_origins=0），"
+            "本次提交已通过语法/运行/有限性校验并放行，评分将以隐藏期为准。"
+        )
     if start_digest and digest and digest == start_digest:
         warnings.append(
             "当前 submission/ 与起始模板内容完全相同，未产生有效代码改动"
@@ -3595,7 +3710,14 @@ class EpisodeTools:
             else:
                 report, evaluation = raw
             self._record_report_devices(report)
-            if self._reuse_local and digest and _healthy(report):
+            if self._reuse_local and digest and (
+                _healthy(report)
+                or (
+                    _is_empty_local_stage(report, evaluation)
+                    and report.get("status") == "ok"
+                    and not report.get("errors")
+                )
+            ):
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
             if inline_runs is not None and _healthy(report) and digest:
@@ -3907,14 +4029,8 @@ class EpisodeTools:
                 ignore_deadline=ignore_deadline,
                 grace_seconds=grace_seconds,
             )
-        elif (
-            self.start is not None
-            and isinstance(self.start.get("probes"), Mapping)
-            and not _is_transient_local_probe(self.start.get("probes"))
-        ):
-            start_probes = copy.deepcopy(dict(self.start["probes"]))
         else:
-            start_probes = None
+            start_probes = self._cached_start_probes()
         return apply_probe_non_regression_guard(
             selection,
             probes,
@@ -4174,6 +4290,214 @@ class EpisodeTools:
             return max(KEEP_START_ZERO_EVAL_FLOOR, ref)
         return KEEP_START_ZERO_EVAL_FLOOR
 
+    def _verify_empty_local_finite_sanity(
+        self,
+        program: Path | None,
+        report: Mapping[str, Any],
+        evaluation: Evaluation | None,
+        *,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+    ) -> tuple[bool, str | None]:
+        """Verify syntax, runtime, and finite-prediction sanity when ``stage_origins == 0``."""
+
+        if report.get("status") != "ok":
+            return False, f"local status={report.get('status')!r}"
+        errs = report.get("errors") or []
+        if errs:
+            return False, f"local errors={errs[0]!s}"[:200]
+        pred = getattr(evaluation, "predicted", None)
+        if pred is not None and getattr(pred, "size", 0) > 0 and not bool(np.all(np.isfinite(pred))):
+            return False, "non-finite predictions on local stage"
+        syn_ok, syn_err = _check_empty_local_program_syntax(program)
+        if not syn_ok:
+            return False, syn_err
+        if (
+            program is None
+            or self.runtime is None
+            or not isinstance(self.bench, Bench)
+            or judge_program is not _DEFAULT_JUDGE_PROGRAM
+        ):
+            return True, None
+        py_path = getattr(self.runtime, "python", None)
+        if py_path is None or not Path(py_path).is_file():
+            return True, None
+        try:
+            base_stream, _ = stage_stream(self.bench, LOCAL_STAGE)
+            n_stage_rows = int(base_stream.values.shape[0])
+            if n_stage_rows > 0:
+                picks = sorted({0, n_stage_rows // 2, n_stage_rows - 1})
+                sanity_stream = Stream(
+                    stage=base_stream.stage,
+                    columns=base_stream.columns,
+                    fit_time=base_stream.fit_time,
+                    fit_values=base_stream.fit_values,
+                    time=base_stream.time,
+                    values=base_stream.values,
+                    ask=np.array(picks, dtype=np.int64),
+                    future_columns=base_stream.future_columns,
+                    fit_future=base_stream.fit_future,
+                    stage_future=base_stream.stage_future,
+                    fit_segment_id=base_stream.fit_segment_id,
+                    stage_segment_id=base_stream.stage_segment_id,
+                )
+            elif int(base_stream.fit_values.shape[0]) >= 2:
+                tail_n = min(2, int(base_stream.fit_values.shape[0]) - 1)
+                fit_end = int(base_stream.fit_values.shape[0]) - tail_n
+                sanity_stream = Stream(
+                    stage=base_stream.stage,
+                    columns=base_stream.columns,
+                    fit_time=base_stream.fit_time[:fit_end],
+                    fit_values=base_stream.fit_values[:fit_end],
+                    time=base_stream.fit_time[fit_end:],
+                    values=base_stream.fit_values[fit_end:],
+                    ask=np.arange(tail_n, dtype=np.int64),
+                    future_columns=base_stream.future_columns,
+                    fit_future=(
+                        base_stream.fit_future[:fit_end] if base_stream.fit_future is not None else None
+                    ),
+                    stage_future=(
+                        base_stream.fit_future[fit_end:] if base_stream.fit_future is not None else None
+                    ),
+                    fit_segment_id=(
+                        base_stream.fit_segment_id[:fit_end]
+                        if base_stream.fit_segment_id is not None
+                        else None
+                    ),
+                    stage_segment_id=(
+                        base_stream.fit_segment_id[fit_end:]
+                        if base_stream.fit_segment_id is not None
+                        else None
+                    ),
+                )
+            else:
+                return True, None
+            stop_event = (self.closing if check_open else None) if cancel is None else cancel
+            sanity_run = run_predictor(
+                program,
+                sanity_stream,
+                predictor_spec(self.bench),
+                self.runtime,
+                limits=self.limits,
+                step=self.bench.frame.step,
+                cancel=stop_event,
+                model_context=self.model_context,
+                check_runtime_diagnostics=False,
+            )
+        except Cancelled:
+            raise
+        except SandboxUnavailable:
+            return True, None
+        except Exception as exc:
+            return False, f"empty-local finite sanity check failed: {type(exc).__name__}: {exc}"[:200]
+        if sanity_run.status != "ok":
+            return False, f"empty-local sanity status={sanity_run.status!r}"
+        if sanity_run.errors:
+            return False, f"empty-local sanity error={sanity_run.errors[0]!s}"[:200]
+        if sanity_run.predicted.size == 0 or not bool(np.all(np.isfinite(sanity_run.predicted))):
+            return False, "empty-local sanity produced non-finite predictions"
+        return True, None
+
+    def _empty_local_selection(
+        self,
+        policy: str,
+        report: dict[str, Any],
+        evaluation: Evaluation,
+        *,
+        program: Path | None = None,
+        digest: str | None = None,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Handle legitimate ``stage_origins == 0`` local stages cleanly without ``invalid_submission`` deadlock."""
+
+        if report.get("status") != "ok" or report.get("errors"):
+            return False, {
+                "policy": policy,
+                "passed": False,
+                "reason": "invalid_submission",
+                "local_stage_empty": True,
+                "stage_origins": 0,
+            }
+        syn_ok, syn_err = _check_empty_local_program_syntax(program)
+        if not syn_ok:
+            return False, {
+                "policy": policy,
+                "passed": False,
+                "reason": "invalid_submission",
+                "local_stage_empty": True,
+                "stage_origins": 0,
+                "empty_local_sanity_error": syn_err,
+            }
+        if program is not None:
+            pre_stage = calibration_pre_stage(self.bench)
+            if pre_stage is not None:
+                pre_report, cand_pre, _ = self._judge_stage(
+                    program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                )
+                pre_origins = int(pre_report.get("origins") or 0)
+                if pre_origins > 0:
+                    if not _healthy(pre_report):
+                        return False, {
+                            "policy": policy,
+                            "passed": False,
+                            "reason": "pre_fold_invalid",
+                            "local_stage_empty": True,
+                            "stage_origins": 0,
+                            "pre_available": True,
+                        }
+                    cand_pre_score = cand_pre.score()
+                    if not math.isfinite(cand_pre_score) or cand_pre_score < RECOVERY_SCORE_FLOOR:
+                        return True, {
+                            "policy": policy,
+                            "passed": False,
+                            "reason": "pre_fold_regression",
+                            "local_stage_empty": True,
+                            "stage_origins": 0,
+                            "pre_available": True,
+                            "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
+                            "pre_floor": RECOVERY_SCORE_FLOOR,
+                        }
+                    return True, {
+                        "policy": policy,
+                        "passed": True,
+                        "reason": "local_stage_empty",
+                        "local_stage_empty": True,
+                        "stage_origins": 0,
+                        "pre_available": True,
+                        "pre_score": round(cand_pre_score, 4),
+                        "walk_forward_score": round(cand_pre_score, 6),
+                    }
+                if pre_report.get("status") != "ok" or pre_report.get("errors"):
+                    return False, {
+                        "policy": policy,
+                        "passed": False,
+                        "reason": "invalid_submission",
+                        "local_stage_empty": True,
+                        "stage_origins": 0,
+                        "pre_available": True,
+                    }
+        finite_ok, finite_err = self._verify_empty_local_finite_sanity(
+            program, report, evaluation, cancel=cancel, check_open=check_open
+        )
+        if not finite_ok:
+            return False, {
+                "policy": policy,
+                "passed": False,
+                "reason": "invalid_submission",
+                "local_stage_empty": True,
+                "stage_origins": 0,
+                **({"empty_local_sanity_error": finite_err} if finite_err else {}),
+            }
+        return True, {
+            "policy": policy,
+            "passed": True,
+            "reason": "local_stage_empty",
+            "local_stage_empty": True,
+            "stage_origins": 0,
+            "pre_available": False,
+        }
+
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
                    unique_evals: int = 0, cancel: threading.Event | None = None,
@@ -4182,6 +4506,10 @@ class EpisodeTools:
         margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
             accepted = summary["status"] == "ok" and summary["coverage"] > 0
+            if not accepted and _is_empty_local_stage(report, evaluation):
+                return self._empty_local_selection(
+                    policy, report, evaluation, program=program, digest=digest, cancel=cancel, check_open=check_open
+                )
             gain = None if self.start is None else summary["score"] - self.start["local"]["score"]
             passed = accepted and (self.start is None or
                                    summary["score"] >= self.start["local"]["score"] + REPLACE_MARGIN)
@@ -4190,6 +4518,10 @@ class EpisodeTools:
                               "reason": "passed" if passed else "below_margin" if accepted else "invalid_submission"}
         accepted = _healthy(report)
         if not accepted:
+            if _is_empty_local_stage(report, evaluation):
+                return self._empty_local_selection(
+                    policy, report, evaluation, program=program, digest=digest, cancel=cancel, check_open=check_open
+                )
             return False, {"policy": policy, "passed": False, "reason": "invalid_submission"}
         if self.start is None or self.start.get("healthy") is False:
             reason = "no_start" if self.start is None else "recover_invalid_start"
@@ -4593,6 +4925,8 @@ class EpisodeTools:
         else:
             parsed = _probe_pass_rate(item.get("probes"))
             pr = float(parsed) if parsed is not None else -1.0
+        if sel.get("local_stage_empty") and "pre_score" not in sel:
+            return wf_score, cand_score, pr, int(item["n"])
         return wf_score, cand_score, pr, -int(item["n"])
 
     def _rank_key(self, item: dict[str, Any]) -> _SubmissionRankKey:
@@ -4609,9 +4943,14 @@ class EpisodeTools:
 
         final = self.final()
         if final is not None:
+            sel = final.get("local_selection") or {}
+            if sel.get("local_stage_empty"):
+                pre_s = sel.get("pre_score")
+                pre_txt = f"，前折 {float(pre_s):+.4f}" if isinstance(pre_s, (int, float)) else ""
+                return f"第 {final['n']} 次提交（local_stage_empty，已通过语法/运行/有限性校验{pre_txt}）"
             score = final["local"]["score"]
             gain = "" if self.start is None else f"，相对起始程序 {score - self.start['local']['score']:+.4f}"
-            wf = final.get("local_selection", {}).get("walk_forward_delta")
+            wf = sel.get("walk_forward_delta")
             wf_text = f"，双折均增 {wf:+.4f}" if isinstance(wf, (int, float)) and math.isfinite(wf) else ""
             return f"第 {final['n']} 次提交（本地 {score:+.4f}{gain}{wf_text}）"
         if self.start is not None:
@@ -5311,7 +5650,8 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP", "STRONG_TEMPLATE_PRE_SOFT_FLOOR",
+           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP", "STRONG_TEMPLATE_PRE_HORIZON_MULT",
+           "STRONG_TEMPLATE_PRE_SOFT_FLOOR",
            "STRONG_TEMPLATE_PROBE_FLOOR", "STRONG_TEMPLATE_SCORE_FLOOR", "STRONG_TEMPLATE_STRICT_PRE_FLOOR",
            "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",

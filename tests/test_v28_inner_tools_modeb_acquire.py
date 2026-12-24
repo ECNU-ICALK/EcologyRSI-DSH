@@ -606,13 +606,17 @@ class TestV28GatewayAndRunnerResilience(unittest.TestCase):
             gw = Gateway(key=None, token="tok", log_path=Path(tmp) / "pace.jsonl", deadline=t0 + 1800.0)
             gw._started_at = t0
             try:
-                # 1) Too few calls or healthy ratio (<= 0.85) -> None
+                # 1) Too few calls, healthy ratio (<= 0.85), or early budget (<35% elapsed / >=45% remaining) -> None
                 gw.answered = 4
                 gw.llm_wait_seconds = 320.0
                 self.assertIsNone(gw.consume_early_pacing_hint(now=t0 + 500.0, base_budget=1800.0))
-
-                # 2) llm_wait / elapsed = 460 / 500 = 0.92 > 0.85 -> emits once via _make_budget_hint_callback!
                 gw.llm_wait_seconds = 460.0
+                # At 500s / 1800s (27.8% elapsed, 72.2% remaining), stay silent even at 92% wait share!
+                self.assertIsNone(gw.consume_early_pacing_hint(now=t0 + 500.0, base_budget=1800.0))
+
+                # 2) At 1100s / 1800s (61.1% elapsed >= 35%, 38.9% remaining < 45%) with llm_wait/elapsed = 1010/1100
+                #    = 91.8% > 85% -> emits once via _make_budget_hint_callback!
+                gw.llm_wait_seconds = 1010.0
                 tools_stub = SimpleNamespace(
                     final=lambda: None,
                     evaluations=0,
@@ -625,7 +629,7 @@ class TestV28GatewayAndRunnerResilience(unittest.TestCase):
                     deadline_fn=lambda: t0 + 1800.0,
                     gateway=gw,
                 )
-                with mock.patch.object(clock, "now", return_value=t0 + 500.0):
+                with mock.patch.object(clock, "now", return_value=t0 + 1100.0):
                     h1 = cb()
                     h2 = cb()
                 self.assertIsNotNone(h1)

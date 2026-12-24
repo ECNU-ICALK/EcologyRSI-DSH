@@ -974,7 +974,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         or bool(getattr(gateway, "deadline_refused", False))
         or (gateway.refused > 0 and ended >= final_deadline)
     )
-    timed_out = wall_timed_out or budget_refused or tool_loop_aborted
+    # Keep status="timeout" backward-compatible for ledger/loop consumers, while cleanly separating
+    # degenerate tool-call loop aborts from wall-clock timeouts via explicit tool_loop_aborted +
+    # termination_reason="tool_loop_aborted".
+    ended_by_timeout_or_guard = wall_timed_out or budget_refused or tool_loop_aborted
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
     crashed = cancelled is None and gateway.calls_started == 0 and gateway.refused == 0
@@ -983,7 +986,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         and not crashed
         and not mcp_tools_missing
         and gateway.answered > 0
-        and not timed_out
+        and not ended_by_timeout_or_guard
         and exit_code is not None
         and exit_code != 0
     )
@@ -993,7 +996,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         cancelled is None
         and not crashed
         and not mid_session_crashed
-        and not timed_out
+        and not ended_by_timeout_or_guard
         and not mcp_tools_missing
         and gateway.answered > 0
         and exit_code == 0
@@ -1008,7 +1011,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         "interrupted" if cancelled is not None
         else "error" if crashed
         else "infra_failed" if (mcp_tools_missing or gateway.answered == 0)
-        else "timeout" if timed_out
+        else "timeout" if ended_by_timeout_or_guard
         else "crashed" if mid_session_crashed
         else "finished"
     )

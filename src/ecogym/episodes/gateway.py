@@ -97,8 +97,9 @@ OUTAGE_ROLLING_WINDOW_SECONDS = 300.0  # rolling window for non-consecutive hard
 OUTAGE_TRIP_ROLLING_FAILURES = 4  # hard transport/5xx failures within rolling window before probing outage gate
 OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure reports to shared ModelHealth/ServiceGate
 EARLY_PACING_LLM_WAIT_SHARE = 0.85  # emit early pacing hint once llm_wait / elapsed exceeds 85%
-EARLY_PACING_MIN_ELAPSED_SECONDS = 300.0  # minimum awake elapsed seconds before judging LLM-wait ratio
-EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE = 0.35  # or >=35% of session budget when shorter than 300s
+EARLY_PACING_MIN_ELAPSED_SECONDS = 300.0  # legacy reference constant (gating uses budget share bounds)
+EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE = 0.35  # require >=35% of session budget elapsed before early pacing hint
+EARLY_PACING_MAX_REMAINING_SHARE = 0.45  # require <45% of session budget remaining (genuine deadline pressure)
 EARLY_PACING_MIN_CALLS = 3  # minimum answered LLM calls before emitting early pacing hint
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
@@ -108,6 +109,8 @@ IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s 
 MAX_IDLE_PER_UPSTREAM = 8
 UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT", "16") or "16"))
 UPSTREAM_MIN_INFLIGHT = 4
+UPSTREAM_RATE_LIMIT_MIN_INFLIGHT = 1  # AIMD floor for HTTP 429 concurrency throttling (never crashes below 1)
+UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS = 20.0  # one LLM-RTT AIMD epoch between multiplicative decreases on 429 waves
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,23 +348,44 @@ class _UpstreamLimiter:
 
     def __init__(self, *, max_inflight: int = UPSTREAM_MAX_INFLIGHT, min_inflight: int = UPSTREAM_MIN_INFLIGHT,
                  window: int = 20, backoff_rate: float = 0.15, backoff_cooldown: float = 10.0,
-                 recover_cooldown: float = 15.0, clock_fn: Callable[[], float] | None = None) -> None:
+                 recover_cooldown: float = 15.0,
+                 rate_limit_min_inflight: int = UPSTREAM_RATE_LIMIT_MIN_INFLIGHT,
+                 rate_limit_cooldown: float | None = None,
+                 clock_fn: Callable[[], float] | None = None) -> None:
         self.max_inflight = max(1, int(max_inflight))
         self.min_inflight = max(1, min(int(min_inflight), self.max_inflight))
+        self.rate_limit_min_inflight = max(1, min(int(rate_limit_min_inflight), self.max_inflight))
         self.limit = self.max_inflight
         self.inflight = 0
         self.next_dispatch_at = 0.0
         self._window: collections.deque[bool] = collections.deque(maxlen=max(4, int(window)))
         self._consecutive_ok = 0
+        self._consecutive_429 = 0
+        self.rate_limit_429_count = 0
         self._pace_step = 0.0
         self._backoff_rate = backoff_rate
         self._backoff_cooldown = backoff_cooldown
+        self._rate_limit_cooldown = (
+            max(0.0, float(rate_limit_cooldown))
+            if rate_limit_cooldown is not None
+            else (
+                0.0
+                if float(backoff_cooldown) <= 0.0
+                else max(float(backoff_cooldown), UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS)
+            )
+        )
         self._recover_cooldown = recover_cooldown
         self._last_adjust = 0.0
+        self._last_429_adjust: float | None = None
         self._clock = clock_fn or time.monotonic
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._waiters: collections.deque[_WaitTicket] = collections.deque()
+
+    @property
+    def consecutive_429(self) -> int:
+        with self._lock:
+            return int(self._consecutive_429)
 
     def _wake_head(self) -> None:
         if self._waiters:
@@ -431,12 +455,24 @@ class _UpstreamLimiter:
     def acquire(self, aborted: Callable[[], bool], *, max_wait: float | None = None) -> bool:
         return self.acquire_status(aborted, max_wait=max_wait) == "acquired"
 
-    def release(self, *, ok: bool | None, now: float | None = None, retry_after: float | None = None) -> None:
+    def release(
+        self,
+        *,
+        ok: bool | None,
+        now: float | None = None,
+        retry_after: float | None = None,
+        status_code: int | None = None,
+        rate_limited: bool = False,
+    ) -> None:
         """Free a slot; ``ok`` is the call's signal about the provider's load (``None``: none)."""
 
         ts = self._clock() if now is None else float(now)
+        is_429 = bool(rate_limited or status_code == 429 or (ok is False and retry_after is not None))
         with self._lock:
             self.inflight = max(0, self.inflight - 1)
+            if is_429:
+                self._consecutive_429 += 1
+                self.rate_limit_429_count += 1
             if retry_after is not None and math.isfinite(retry_after) and retry_after > 0.0:
                 clamped = min(30.0, float(retry_after))
                 self.next_dispatch_at = max(self.next_dispatch_at, ts + clamped)
@@ -448,6 +484,15 @@ class _UpstreamLimiter:
                     self._pace_step = min(0.15, max_step)
                 else:
                     self._pace_step = min(max_step, round(self._pace_step * 1.5, 4))
+            elif is_429:
+                # 429 without explicit Retry-After: apply bounded exponential dispatch pacing
+                fallback_wait = min(15.0, 1.0 * (1.5 ** min(max(0, self._consecutive_429 - 1), 6)))
+                self.next_dispatch_at = max(self.next_dispatch_at, ts + fallback_wait)
+                max_step = min(2.0, fallback_wait)
+                if self._pace_step <= 0.0:
+                    self._pace_step = min(0.15, max_step)
+                else:
+                    self._pace_step = min(max_step, round(self._pace_step * 1.5, 4))
             if ok is None:
                 if self.inflight < self.limit:
                     self._wake_head()
@@ -455,6 +500,7 @@ class _UpstreamLimiter:
             self._window.append(bool(ok))
             if ok:
                 self._consecutive_ok += 1
+                self._consecutive_429 = 0
                 if self._pace_step > 0.0 and self._consecutive_ok >= 4:
                     self._pace_step = 0.0 if self._pace_step <= 0.16 else round(self._pace_step * 0.75, 4)
             else:
@@ -463,7 +509,21 @@ class _UpstreamLimiter:
             fails = sum(1 for v in self._window if not v)
             rate = fails / n if n else 0.0
             recover_min = min(12, self._window.maxlen or 12)
-            if not ok and n >= 8 and rate > self._backoff_rate and (ts - self._last_adjust) >= self._backoff_cooldown:
+            if not ok and is_429:
+                # Immediate AIMD multiplicative decrease on HTTP 429 (even on Wave-1 cold starts with n < 8),
+                # guarded by a short burst cooldown and bounded strictly at >= rate_limit_min_inflight (>= 1).
+                can_429_decrease = (
+                    self._last_429_adjust is None
+                    or (ts - self._last_429_adjust) >= self._rate_limit_cooldown
+                )
+                if can_429_decrease:
+                    floor = max(1, self.rate_limit_min_inflight)
+                    new_limit = max(floor, self.limit // 2)
+                    if new_limit < self.limit:
+                        self.limit = new_limit
+                        self._last_adjust = ts
+                        self._last_429_adjust = ts
+            elif not ok and n >= 8 and rate > self._backoff_rate and (ts - self._last_adjust) >= self._backoff_cooldown:
                 new_limit = max(self.min_inflight, self.limit // 2)
                 if new_limit < self.limit:
                     self.limit = new_limit
@@ -2382,12 +2442,12 @@ class Gateway:
                 budget_s = float(self.deadline - origin)
             else:
                 budget_s = 0.0
-            min_elapsed = (
-                min(EARLY_PACING_MIN_ELAPSED_SECONDS, EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE * budget_s)
-                if budget_s > 0.0
-                else EARLY_PACING_MIN_ELAPSED_SECONDS
-            )
-            if elapsed < max(30.0, min_elapsed):
+            if budget_s <= 0.0:
+                return None
+            if elapsed < EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE * budget_s:
+                return None
+            remaining = (eff_dl - now_awake) if eff_dl is not None else max(0.0, budget_s - elapsed)
+            if remaining >= EARLY_PACING_MAX_REMAINING_SHARE * budget_s:
                 return None
             wait_s = float(self.llm_wait_seconds)
             ratio = wait_s / elapsed if elapsed > 0.0 else 0.0
@@ -2472,6 +2532,16 @@ class Gateway:
                 intervals.append((start, end))
         return _merge_interval_seconds(intervals) if intervals else 0.0
 
+    def uncompensated_excess_slow_wait_seconds(
+        self, until: float | None = None, *, include_ongoing: bool = True
+    ) -> float:
+        """Excess slow-wait seconds not already compensated via bounded slow-wait deadline extensions."""
+
+        slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
+        with self._lock:
+            excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
+        return max(0.0, excess_slow - slow_comp)
+
     def to_dict(self) -> dict[str, Any]:
         """Export gateway call, hint, compensation split, and LLM HTTP latency telemetry."""
 
@@ -2481,6 +2551,8 @@ class Gateway:
         outage_paused = self.outage_pause_seconds(now, include_ongoing=False)
         with self._lock:
             rolling_fails = self._prune_rolling_hard_failures_locked(now)
+            excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
+            uncomp_excess_slow = max(0.0, excess_slow - float(slow_comp))
             return {
                 "tokens": int(self.tokens),
                 "output_tokens": int(self.output_tokens),
@@ -2497,7 +2569,8 @@ class Gateway:
                 "pacing_hints_emitted": int(self.pacing_hints_emitted),
                 "noop_hints_emitted": int(self.noop_hints_emitted),
                 "slow_call_count": int(self.slow_call_count),
-                "excess_slow_wait_seconds": round(float(self.excess_slow_wait_seconds), 1),
+                "excess_slow_wait_seconds": round(excess_slow, 1),
+                "uncompensated_excess_slow_wait_seconds": round(uncomp_excess_slow, 1),
                 "llm_wait_seconds": round(float(self.llm_wait_seconds), 1),
                 "hard_stall_compensated_seconds": round(float(hard_comp), 1),
                 "slow_wait_compensated_seconds": round(float(slow_comp), 1),
@@ -3405,8 +3478,13 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 limiter_released = True
                 # the limit follows the provider's load only: an overloaded reply lowers it, an answer raises it,
                 # a failed connection or an aborted stream says nothing about load (``_UpstreamLimiter``)
-                if entry.get("status") in OVERLOAD_STATUSES:
-                    limiter.release(ok=False, retry_after=retry_after_seconds)
+                status_val = entry.get("status")
+                if status_val in OVERLOAD_STATUSES:
+                    limiter.release(
+                        ok=False,
+                        retry_after=retry_after_seconds,
+                        status_code=status_val if isinstance(status_val, int) else None,
+                    )
                 elif "error" in entry:
                     limiter.release(ok=None)
                 else:
@@ -3501,8 +3579,15 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 entry["headers_seconds"] = round(headers_at - upstream_started, 3)
                 if response.status == 429:
                     parsed_ra = _parse_retry_after(response.getheader("Retry-After"))
-                    base_ra = 2.0 if parsed_ra is None else max(0.5, min(parsed_ra, 30.0))
-                    retry_after_seconds = min(30.0, base_ra + random.uniform(0.0, 0.5))
+                    if parsed_ra is None:
+                        consec_429 = limiter.consecutive_429
+                        # Keep jittered backoff bounded (1.5..2.0s + 0..0.5s jitter) so single HTTP clients do
+                        # not time out while AIMD concurrency throttling + shared _pace_step drain the burst.
+                        base_ra = min(2.0, 1.5 + 0.1 * min(consec_429, 5))
+                        retry_after_seconds = min(30.0, base_ra + random.uniform(0.0, 0.5))
+                    else:
+                        base_ra = max(0.5, min(parsed_ra, 30.0))
+                        retry_after_seconds = min(30.0, base_ra + random.uniform(0.0, 0.5))
                 content_type = response.getheader("Content-Type", "")
                 if SEARCH_PATH in str(entry.get("path") or "") and response.status in (401, 403):
                     with gateway._lock:
@@ -3843,7 +3928,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 
 __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
-           "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE",
+           "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
+           "EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE",
            "EARLY_PACING_MIN_CALLS", "EARLY_PACING_MIN_ELAPSED_SECONDS", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
@@ -3852,7 +3938,8 @@ __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT",
-           "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
+           "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS", "UPSTREAM_RATE_LIMIT_MIN_INFLIGHT",
+           "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
            "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after", "assemble", "get_model_health",
            "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
            "unregister_model_health", "usage_of"]
