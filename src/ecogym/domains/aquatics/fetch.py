@@ -33,13 +33,15 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from ...data.catalog import data_root
+from ...data.catalog import data_root, dataset_spec
+from ...data.frame import Frame
 from .loader import (
     KELVIN_OFFSET,
     NEON_CHLA_SITES,
     NEON_SITE_METADATA,
     USGS_STATION_METADATA,
     USGS_STATIONS,
+    load_neon_aquatics_panel,
     normalize_neon_site,
     normalize_usgs_site,
     parse_utc_datetime,
@@ -56,7 +58,9 @@ NEON_GEFS_STAGE2_BASE_URL = (
     "https://sdsc.osn.xsede.org/bio230014-bucket01/neon4cast-drivers/noaa/gefs-v12/stage2"
 )
 
-DEFAULT_GEFS_START_DATE = "2023-01-01"
+DEFAULT_WEATHER_START_DATE = "2017-01-01"
+DEFAULT_WEATHER_END_DATE = "2025-12-31"
+DEFAULT_GEFS_START_DATE = "2020-09-25"
 DEFAULT_GEFS_END_DATE = "2024-12-31"
 DEFAULT_GEFS_MAX_HORIZON = 7
 
@@ -401,6 +405,218 @@ def fetch_usgs_dataset(
     ]
 
 
+def derive_neon_target_date_range(
+    source: Path | bytes,
+    *,
+    sites: Sequence[str] | None = None,
+) -> tuple[str, str] | None:
+    """Derive ``(earliest_date, latest_date)`` ISO dates from NEON ``aquatics-targets.csv(.gz)`` bytes or file."""
+
+    if isinstance(source, Path):
+        if not source.is_file():
+            return None
+        raw = source.read_bytes()
+    else:
+        raw = bytes(source)
+    if not raw:
+        return None
+
+    try:
+        text = (gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw).decode("utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return None
+
+    norm_fields = {str(k).strip().lower(): k for k in reader.fieldnames if k is not None}
+    time_key = next((norm_fields[c] for c in ("datetime", "date", "time", "timestamp") if c in norm_fields), None)
+    if time_key is None:
+        return None
+    site_key = next((norm_fields[c] for c in ("site_id", "site", "station", "episode") if c in norm_fields), None)
+    wanted = {normalize_neon_site(s) for s in sites if s} if sites else None
+
+    min_matched: date | None = None
+    max_matched: date | None = None
+    min_all: date | None = None
+    max_all: date | None = None
+
+    for row in reader:
+        dt = parse_utc_datetime(row.get(time_key))
+        if dt is None:
+            continue
+        day = dt.date()
+        if min_all is None or day < min_all:
+            min_all = day
+        if max_all is None or day > max_all:
+            max_all = day
+        if wanted is not None and site_key is not None:
+            raw_site = row.get(site_key)
+            if raw_site and normalize_neon_site(str(raw_site)) in wanted:
+                if min_matched is None or day < min_matched:
+                    min_matched = day
+                if max_matched is None or day > max_matched:
+                    max_matched = day
+
+    if min_matched is not None and max_matched is not None:
+        return min_matched.isoformat(), max_matched.isoformat()
+    if min_all is not None and max_all is not None:
+        return min_all.isoformat(), max_all.isoformat()
+    return None
+
+
+def validate_neon_weather_nwp_coverage(
+    root: Path | None = None,
+    *,
+    frame: Frame | None = None,
+    sites: Sequence[str] | None = None,
+    task_id: str = "aquatics.neon.lakes@1",
+    min_weather_coverage: float = 0.2,
+    min_nwp_coverage: float = 0.2,
+    stages: Sequence[str] = ("calibration_fit", "calibration_uq", "model_selection"),
+    raise_on_failure: bool = False,
+) -> dict[str, Any]:
+    """Validate observed weather and 3D ``nwp_*`` finite coverage across visible & scored NEON stages.
+
+    Prevents silent temporal-mismatch regressions (0% weather/NWP coverage) from shipping unnoticed.
+    Accepts either a loaded ``Frame`` or a directory ``root`` (either the dataset directory directly
+    or ``ECOGYM_DATA_ROOT`` containing ``aquatics/neon_aquatics_daily``).
+    """
+
+    import numpy as np
+
+    from ...protocol.origins import eligible
+    from ...protocol.partitions import ProtocolError, four_stage
+    from ...protocol.views import open_stage
+    from ...task.spec import task_spec, variant
+
+    dspec = dataset_spec("neon_aquatics_daily")
+    if frame is None:
+        if root is None:
+            neon_dir = data_root() / "aquatics" / "neon_aquatics_daily"
+        else:
+            cand = root / "aquatics" / "neon_aquatics_daily"
+            neon_dir = cand if cand.is_dir() else root
+        frame = load_neon_aquatics_panel(dspec, neon_dir)
+
+    weather_cols = tuple(col.name for col in dspec.columns if col.role == "outside_weather" and col.max_horizon is None)
+    nwp_cols = tuple(col.name for col in dspec.vintage_columns if col.role == "weather_forecast")
+
+    available = set(frame.episode_ids)
+    if sites is not None:
+        target_sites = [normalize_neon_site(s) for s in sites if normalize_neon_site(s) in available]
+    else:
+        target_sites = [s for s in NEON_CHLA_SITES if s in available] or list(frame.episode_ids)
+
+    opt_episodes = [ep for ep in frame.episode_ids if not dspec.is_external(ep)] or list(frame.episode_ids)
+    try:
+        base_task = task_spec(task_id)
+    except KeyError:
+        base_task = None
+
+    def _window_cov(mask: np.ndarray) -> tuple[dict[str, float], dict[str, float]]:
+        present_mask = mask & frame.present
+        eff = present_mask if np.any(present_mask) else mask
+        rows = np.flatnonzero(eff)
+        if rows.size == 0:
+            return ({c: 0.0 for c in weather_cols}, {c: 0.0 for c in nwp_cols})
+        w_cov: dict[str, float] = {}
+        for col in weather_cols:
+            arr = frame.columns.get(col)
+            w_cov[col] = float(np.mean(np.isfinite(arr[rows]))) if arr is not None else 0.0
+        n_cov: dict[str, float] = {}
+        for vcol in nwp_cols:
+            mat = frame.vintages.get(vcol)
+            n_cov[vcol] = float(np.mean(np.isfinite(mat[rows]))) if mat is not None else 0.0
+        return w_cov, n_cov
+
+    site_reports: dict[str, dict[str, Any]] = {}
+    failing_sites: list[str] = []
+    all_w_mins: list[float] = []
+    all_n_mins: list[float] = []
+
+    for site in target_sites:
+        stage_reports: dict[str, dict[str, Any]] = {}
+        partitioned = False
+        if base_task is not None:
+            try:
+                site_task = variant(base_task, site)
+                parts = four_stage(frame, site_task, opt_episodes if site in opt_episodes else [site])
+                partitioned = True
+                for st in stages:
+                    st_mask = parts.mask(frame, st)
+                    w_cov, n_cov = _window_cov(st_mask)
+                    opened = open_stage(frame, parts, site_task, st)
+                    elig_n = int(np.count_nonzero(eligible(opened, site_task)))
+                    w_min = min(w_cov.values()) if w_cov else 0.0
+                    n_min = min(n_cov.values()) if n_cov else 0.0
+                    st_ok = w_min >= min_weather_coverage and n_min >= min_nwp_coverage
+                    stage_reports[st] = {
+                        "rows": int(np.count_nonzero(st_mask & frame.present)),
+                        "eligible_origins": elig_n,
+                        "weather_coverage": {k: round(v, 4) for k, v in w_cov.items()},
+                        "nwp_coverage": {k: round(v, 4) for k, v in n_cov.items()},
+                        "min_weather_coverage": round(w_min, 4),
+                        "min_nwp_coverage": round(n_min, 4),
+                        "passed": st_ok,
+                    }
+            except (ProtocolError, KeyError, ValueError):
+                partitioned = False
+
+        if not partitioned:
+            ep_mask = frame.episode == frame.episode_code(site)
+            w_cov, n_cov = _window_cov(ep_mask)
+            w_min = min(w_cov.values()) if w_cov else 0.0
+            n_min = min(n_cov.values()) if n_cov else 0.0
+            stage_reports["all"] = {
+                "rows": int(np.count_nonzero(ep_mask & frame.present)),
+                "weather_coverage": {k: round(v, 4) for k, v in w_cov.items()},
+                "nwp_coverage": {k: round(v, 4) for k, v in n_cov.items()},
+                "min_weather_coverage": round(w_min, 4),
+                "min_nwp_coverage": round(n_min, 4),
+                "passed": w_min >= min_weather_coverage and n_min >= min_nwp_coverage,
+            }
+
+        site_w_min = min(r["min_weather_coverage"] for r in stage_reports.values())
+        site_n_min = min(r["min_nwp_coverage"] for r in stage_reports.values())
+        site_ok = all(r["passed"] for r in stage_reports.values())
+        all_w_mins.append(site_w_min)
+        all_n_mins.append(site_n_min)
+        if not site_ok:
+            failing_sites.append(site)
+        site_reports[site] = {
+            "partitioned": partitioned,
+            "min_weather_coverage": site_w_min,
+            "min_nwp_coverage": site_n_min,
+            "passed": site_ok,
+            "stages": stage_reports,
+        }
+
+    overall_passed = bool(site_reports) and not failing_sites
+    report: dict[str, Any] = {
+        "passed": overall_passed,
+        "sites_checked": len(site_reports),
+        "failing_sites": failing_sites,
+        "min_weather_coverage_threshold": float(min_weather_coverage),
+        "min_nwp_coverage_threshold": float(min_nwp_coverage),
+        "min_weather_coverage_observed": min(all_w_mins) if all_w_mins else 0.0,
+        "min_nwp_coverage_observed": min(all_n_mins) if all_n_mins else 0.0,
+        "sites": site_reports,
+    }
+    if raise_on_failure and not overall_passed:
+        details = ", ".join(
+            f"{s}(weather={site_reports[s]['min_weather_coverage']:.2f},"
+            f"nwp={site_reports[s]['min_nwp_coverage']:.2f})"
+            for s in failing_sites
+        )
+        raise ValueError(
+            f"NEON weather/NWP coverage check failed (thresholds weather>={min_weather_coverage:.2f}, "
+            f"nwp>={min_nwp_coverage:.2f}): {details or 'no sites found'}"
+        )
+    return report
+
+
 def fetch_neon_dataset(
     *,
     root: Path | None = None,
@@ -410,12 +626,18 @@ def fetch_neon_dataset(
     gefs_start_date: str | None = None,
     gefs_end_date: str | None = None,
     gefs_max_horizon: int = DEFAULT_GEFS_MAX_HORIZON,
-    weather_start_date: str = "2020-01-01",
-    weather_end_date: str = "2025-12-31",
+    weather_start_date: str | None = None,
+    weather_end_date: str | None = None,
     dry_run: bool = False,
     timeout: float = 60.0,
 ) -> dict[str, Any]:
-    """Download real NEON EFI ``aquatics-targets.csv.gz`` and optional compact daily NOAA GEFS ``.csv.gz``."""
+    """Download real NEON EFI ``aquatics-targets.csv.gz`` and optional compact daily NOAA GEFS ``.csv.gz``.
+
+    When ``include_weather=True`` and ``weather_start_date`` / ``weather_end_date`` are omitted,
+    the Open-Meteo ERA5 window is automatically derived from the earliest/latest observation date
+    present in ``aquatics-targets.csv.gz`` (falling back to ``DEFAULT_WEATHER_START_DATE`` =
+    ``"2017-01-01"`` / ``DEFAULT_WEATHER_END_DATE`` = ``"2025-12-31"``).
+    """
 
     dest = (root or data_root()) / "aquatics" / "neon_aquatics_daily"
     targets_path = dest / "aquatics-targets.csv.gz"
@@ -436,17 +658,37 @@ def fetch_neon_dataset(
         for site in norm_sites:
             gefs_jobs_by_site[site] = [(ds, build_neon_gefs_parquet_url(ds, site)) for ds in gefs_dates]
 
-    weather_jobs: list[tuple[str, str, str]] = []
-    if include_weather:
-        for site in norm_sites:
-            meta = NEON_SITE_METADATA.get(site)
-            if meta is not None:
-                url = build_open_meteo_url(
-                    float(meta["lat"]), float(meta["lon"]), weather_start_date, weather_end_date, hourly=False
-                )
-                weather_jobs.append((site, url, str(dest / "weather.csv")))
+    def _build_weather_jobs(w_start: str, w_end: str) -> list[tuple[str, str, str]]:
+        jobs: list[tuple[str, str, str]] = []
+        if include_weather:
+            for site in norm_sites:
+                meta = NEON_SITE_METADATA.get(site)
+                if meta is not None:
+                    url = build_open_meteo_url(
+                        float(meta["lat"]), float(meta["lon"]), w_start, w_end, hourly=False
+                    )
+                    jobs.append((site, url, str(dest / "weather.csv")))
+        return jobs
 
     if dry_run:
+        derived_range = (
+            derive_neon_target_date_range(targets_path, sites=norm_sites)
+            if include_weather and (weather_start_date is None or weather_end_date is None) and targets_path.is_file()
+            else None
+        )
+        eff_weather_start = (
+            weather_start_date
+            or (derived_range[0] if derived_range is not None else None)
+            or DEFAULT_WEATHER_START_DATE
+        )
+        eff_weather_end = (
+            weather_end_date
+            or (derived_range[1] if derived_range is not None else None)
+            or DEFAULT_WEATHER_END_DATE
+        )
+        if eff_weather_start > eff_weather_end:
+            eff_weather_end = eff_weather_start
+        weather_jobs = _build_weather_jobs(eff_weather_start, eff_weather_end)
         sample_urls = [u for jobs in gefs_jobs_by_site.values() for _, u in jobs][:3]
         return {
             "targets_url": NEON_EFI_TARGETS_URL,
@@ -455,13 +697,34 @@ def fetch_neon_dataset(
             "gefs_shards_planned": sum(len(jobs) for jobs in gefs_jobs_by_site.values()),
             "gefs_output_paths": [str(dest / "gefs" / f"{site}.csv.gz") for site in gefs_jobs_by_site],
             "gefs_sample_urls": sample_urls,
+            "weather_date_range": [eff_weather_start, eff_weather_end] if include_weather else None,
             "weather_sites_planned": [s for s, _, _ in weather_jobs],
+            "weather_sample_urls": [u for _, u, _ in weather_jobs][:3],
             "dry_run": True,
         }
 
     dest.mkdir(parents=True, exist_ok=True)
     raw_targets = _http_get_bytes(NEON_EFI_TARGETS_URL, timeout=timeout)
     targets_path.write_bytes(raw_targets)
+
+    derived_range = (
+        derive_neon_target_date_range(raw_targets, sites=norm_sites)
+        if include_weather and (weather_start_date is None or weather_end_date is None)
+        else None
+    )
+    eff_weather_start = (
+        weather_start_date
+        or (derived_range[0] if derived_range is not None else None)
+        or DEFAULT_WEATHER_START_DATE
+    )
+    eff_weather_end = (
+        weather_end_date
+        or (derived_range[1] if derived_range is not None else None)
+        or DEFAULT_WEATHER_END_DATE
+    )
+    if eff_weather_start > eff_weather_end:
+        eff_weather_end = eff_weather_start
+    weather_jobs = _build_weather_jobs(eff_weather_start, eff_weather_end)
 
     gefs_downloaded = 0
     gefs_rows_written = 0
@@ -524,6 +787,17 @@ def fetch_neon_dataset(
                     writer.writerow([ds, site, t_val, p_val, r_val, w_val])
                     weather_rows += 1
 
+    coverage_report: dict[str, Any] | None = None
+    if include_weather or include_gefs:
+        try:
+            coverage_report = validate_neon_weather_nwp_coverage(
+                dest,
+                sites=norm_sites,
+                raise_on_failure=False,
+            )
+        except (FileNotFoundError, ValueError, KeyError):
+            coverage_report = None
+
     return {
         "targets_path": str(targets_path),
         "targets_bytes": len(raw_targets),
@@ -532,7 +806,9 @@ def fetch_neon_dataset(
         "gefs_rows_written": gefs_rows_written,
         "gefs_output_paths": gefs_output_paths,
         "gefs_failed": len(gefs_failed),
+        "weather_date_range": [eff_weather_start, eff_weather_end] if include_weather else None,
         "weather_rows": weather_rows,
+        "coverage_report": coverage_report,
         "dry_run": False,
     }
 
@@ -568,6 +844,24 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=f"GEFS issue end date YYYY-MM-DD (default with --include-gefs: {DEFAULT_GEFS_END_DATE})",
     )
     parser.add_argument(
+        "--weather-start",
+        type=str,
+        default=None,
+        help=(
+            "NEON Open-Meteo start date YYYY-MM-DD "
+            f"(default: auto-derived from targets, fallback {DEFAULT_WEATHER_START_DATE})"
+        ),
+    )
+    parser.add_argument(
+        "--weather-end",
+        type=str,
+        default=None,
+        help=(
+            "NEON Open-Meteo end date YYYY-MM-DD "
+            f"(default: auto-derived from targets, fallback {DEFAULT_WEATHER_END_DATE})"
+        ),
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="print planned URLs and output paths without downloading"
     )
     return parser.parse_args(argv)
@@ -596,6 +890,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_gefs=args.include_gefs,
             gefs_start_date=args.gefs_start,
             gefs_end_date=args.gefs_end,
+            weather_start_date=args.weather_start,
+            weather_end_date=args.weather_end,
             dry_run=args.dry_run,
         )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
@@ -606,6 +902,8 @@ __all__ = [
     "DEFAULT_GEFS_END_DATE",
     "DEFAULT_GEFS_MAX_HORIZON",
     "DEFAULT_GEFS_START_DATE",
+    "DEFAULT_WEATHER_END_DATE",
+    "DEFAULT_WEATHER_START_DATE",
     "GEFS_COMPACT_COLUMNS",
     "NEON_EFI_TARGETS_URL",
     "NEON_GEFS_STAGE2_BASE_URL",
@@ -616,10 +914,12 @@ __all__ = [
     "build_neon_gefs_parquet_url",
     "build_open_meteo_url",
     "build_usgs_ogc_url",
+    "derive_neon_target_date_range",
     "fetch_neon_dataset",
     "fetch_usgs_dataset",
     "fetch_usgs_station",
     "main",
+    "validate_neon_weather_nwp_coverage",
 ]
 
 if __name__ == "__main__":

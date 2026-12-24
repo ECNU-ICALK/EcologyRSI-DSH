@@ -107,6 +107,7 @@ min_fit_origins = 60
 min_fit_blocks = 8
 min_uq_rows = 30
 min_uq_blocks = 4
+min_history_finite = 4
 
 [gates]
 min_delta = 0.005

@@ -853,6 +853,8 @@ def _water_physics_rates(
         nan = float("nan")
         return {
             "n": 0,
+            "n_checked": 0,
+            "diagnostic_status": "skipped_empty",
             "temp_out_of_bounds_count": 0,
             "temp_out_of_bounds_rate": nan,
             "do_negative_count": 0,
@@ -935,6 +937,8 @@ def _water_physics_rates(
     nan = float("nan")
     return {
         "n": n_total,
+        "n_checked": n_total,
+        "diagnostic_status": "ok" if n_total > 0 else "skipped_empty",
         "temp_out_of_bounds_count": temp_oob_count,
         "temp_out_of_bounds_rate": float(temp_oob_count) / float(temp_n) if temp_n > 0 else nan,
         "do_negative_count": do_neg_count,
@@ -1068,10 +1072,14 @@ def _compute_water_physics_diagnostic(
         else None
     )
 
+    n_checked = int(agg_raw["n_checked"])
+    diag_status = "ok" if n_checked > 0 else "skipped_empty"
     return {
         "pre_clip_water_physics": agg_raw,
         "post_clip_water_physics": agg_post,
         "do_percent_saturation": agg_pct,
+        "n_checked": n_checked,
+        "diagnostic_status": diag_status,
         "violation_rate": agg_raw["violation_rate"],
         "violation_count": agg_raw["violation_count"],
         "horizons": by_horizon,

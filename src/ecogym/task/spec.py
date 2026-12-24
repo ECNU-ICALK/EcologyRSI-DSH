@@ -58,6 +58,37 @@ class ProtocolSpec:
     min_fit_blocks: int = 14
     min_uq_rows: int = 40
     min_uq_blocks: int = 8
+    min_history_finite: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_history_finite is not None and (
+            isinstance(self.min_history_finite, bool)
+            or not isinstance(self.min_history_finite, int)
+            or self.min_history_finite < 1
+        ):
+            raise ValueError(
+                f"min_history_finite must be an integer >= 1, got {self.min_history_finite!r}"
+            )
+
+    def identity(self) -> dict[str, Any]:
+        """Canonical protocol identity (omits ``min_history_finite`` when unset for legacy digest parity)."""
+
+        body: dict[str, Any] = {
+            "kind": self.kind,
+            "train_fraction": self.train_fraction,
+            "feedback_fraction": self.feedback_fraction,
+            "development_fraction": self.development_fraction,
+            "feedback_gap": self.feedback_gap,
+            "embargo": self.embargo,
+            "calibration_percent": self.calibration_percent,
+            "min_fit_origins": self.min_fit_origins,
+            "min_fit_blocks": self.min_fit_blocks,
+            "min_uq_rows": self.min_uq_rows,
+            "min_uq_blocks": self.min_uq_blocks,
+        }
+        if self.min_history_finite is not None:
+            body["min_history_finite"] = self.min_history_finite
+        return body
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +179,7 @@ class TaskSpec:
             "periods": list(self.periods),
             "baselines": list(self.baselines),
             "tie_tolerance": self.tie_tolerance,
-            "protocol": self.protocol,
+            "protocol": self.protocol.identity(),
             "gates": self.gates,
         }
         if self.known_future_roles:
@@ -167,6 +198,13 @@ class TaskSpec:
 
 
 def _protocol(fields: Fields, horizon: int) -> ProtocolSpec:
+    raw_min_hist = fields.raw("min_history_finite", None)
+    if raw_min_hist is None:
+        min_history_finite = None
+    elif isinstance(raw_min_hist, bool) or not isinstance(raw_min_hist, int) or raw_min_hist < 1:
+        raise ConfigError(f"{fields.where}.min_history_finite must be an integer >= 1")
+    else:
+        min_history_finite = raw_min_hist
     spec = ProtocolSpec(
         kind=fields.str("kind", "four_stage", choices=("four_stage",)),
         train_fraction=fields.float("train_fraction", 0.6, lo=0.0, hi=1.0),
@@ -179,6 +217,7 @@ def _protocol(fields: Fields, horizon: int) -> ProtocolSpec:
         min_fit_blocks=fields.int("min_fit_blocks", 14, lo=1),
         min_uq_rows=fields.int("min_uq_rows", 40, lo=1),
         min_uq_blocks=fields.int("min_uq_blocks", 8, lo=1),
+        min_history_finite=min_history_finite,
     )
     fields.done()
     if spec.train_fraction + spec.development_fraction >= 1:
@@ -328,6 +367,14 @@ def load_task_spec(path: str | Path) -> TaskSpec:
         raise ConfigError(f"{spec.id}: role 'audit' cannot appear in exogenous_roles or known_future_roles")
     if "outcome" in spec.known_future_roles:
         raise ConfigError(f"{spec.id}: role 'outcome' cannot appear in known_future_roles")
+    if (
+        spec.protocol.min_history_finite is not None
+        and spec.protocol.min_history_finite > spec.history_steps
+    ):
+        raise ConfigError(
+            f"{spec.id}: protocol.min_history_finite ({spec.protocol.min_history_finite}) "
+            f"cannot exceed history_steps ({spec.history_steps})"
+        )
     return _with_digest(spec)
 
 
@@ -417,6 +464,14 @@ def check_task(spec: TaskSpec, dataset: DatasetSpec) -> None:
                 raise ConfigError(f"task {spec.id}: probe condition_column {c_col!r} cannot be an audit column")
     if spec.history_steps <= 0 or spec.season_steps > spec.history_steps:
         raise ConfigError(f"task {spec.id}: history_steps must cover one season ({spec.season_steps})")
+    if (
+        spec.protocol.min_history_finite is not None
+        and spec.protocol.min_history_finite > spec.history_steps
+    ):
+        raise ConfigError(
+            f"task {spec.id}: protocol.min_history_finite ({spec.protocol.min_history_finite}) "
+            f"cannot exceed history_steps ({spec.history_steps})"
+        )
     if any(dataset.is_external(name) for name in spec.episodes):
         raise ConfigError(f"task {spec.id}: external episodes cannot be optimized on")
 

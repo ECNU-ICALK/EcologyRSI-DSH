@@ -1292,6 +1292,57 @@ def _read_forecast_file(
     return acc
 
 
+def backfill_vintage_nans(
+    ep_vint: dict[str, np.ndarray],
+    *,
+    dataset_id: str,
+    episode: str,
+    steps: np.ndarray,
+    weather: Mapping[str, np.ndarray],
+    vintage_specs: Mapping[str, ColumnSpec],
+    max_horizon: int,
+    steps_per_day: int,
+) -> dict[str, np.ndarray]:
+    """Elementwise NaN backfill for 3D NWP forecast vintages.
+
+    Preserves every finite real NWP/NOAA GEFS forecast entry bit-for-bit and fills only NaN
+    gaps (e.g., pre-GEFS historical dates or missing forecast shards) from deterministic,
+    slice-invariant synoptic weather-derived NWP vintages when observed meteorology is available.
+    """
+
+    need_backfill = [
+        vcol
+        for vcol in vintage_specs
+        if vcol not in ep_vint or not np.all(np.isfinite(ep_vint[vcol]))
+    ]
+    if not need_backfill:
+        return ep_vint
+
+    synth = generate_synoptic_nwp_vintages(
+        dataset_id,
+        episode,
+        steps,
+        weather,
+        max_horizon=max_horizon,
+        steps_per_day=steps_per_day,
+        channels=need_backfill,
+    )
+    for vcol, synth_arr in synth.items():
+        if vcol not in ep_vint:
+            ep_vint[vcol] = synth_arr
+            continue
+        real_arr = ep_vint[vcol]
+        if real_arr.shape != synth_arr.shape:
+            width = min(real_arr.shape[1], synth_arr.shape[1])
+            merged = synth_arr.copy()
+            merged[:, :width] = np.where(np.isfinite(real_arr[:, :width]), real_arr[:, :width], synth_arr[:, :width])
+        else:
+            merged = np.where(np.isfinite(real_arr), real_arr, synth_arr)
+        if np.any(np.isfinite(merged)):
+            ep_vint[vcol] = merged
+    return ep_vint
+
+
 def _assemble_vintage_arrays(
     site_records: Mapping[str, Mapping[tuple[int, int], Sequence[float]]],
     steps: np.ndarray,
@@ -1590,21 +1641,22 @@ def load_usgs_hourly_tables(spec: DatasetSpec, root: Path) -> Frame:
                 shared_forecasts[ep_name], steps, max_h, vintage_specs=vintage_specs
             )
             for vcol, arr in shared_arrs.items():
-                ep_vint.setdefault(vcol, arr)
+                if vcol not in ep_vint:
+                    ep_vint[vcol] = arr
+                else:
+                    existing = ep_vint[vcol]
+                    ep_vint[vcol] = np.where(np.isfinite(existing), existing, arr)
 
-        missing_vcols = [vcol for vcol in vintage_specs if vcol not in ep_vint]
-        if missing_vcols:
-            synth = generate_synoptic_nwp_vintages(
-                spec.id,
-                ep_name,
-                steps,
-                kept,
-                max_horizon=max_h,
-                steps_per_day=24,
-                channels=missing_vcols,
-            )
-            for vcol, arr in synth.items():
-                ep_vint.setdefault(vcol, arr)
+        backfill_vintage_nans(
+            ep_vint,
+            dataset_id=spec.id,
+            episode=ep_name,
+            steps=steps,
+            weather=kept,
+            vintage_specs=vintage_specs,
+            max_horizon=max_h,
+            steps_per_day=24,
+        )
 
         episodes.append((ep_name, steps, kept))
         if ep_vint:
@@ -1920,19 +1972,16 @@ def load_neon_aquatics_panel(spec: DatasetSpec, root: Path) -> Frame:
             ep_vint.update(
                 _assemble_vintage_arrays(gefs_acc[site], steps, max_h, vintage_specs=vintage_specs)
             )
-        missing_vcols = [vcol for vcol in vintage_specs if vcol not in ep_vint]
-        if missing_vcols:
-            synth = generate_synoptic_nwp_vintages(
-                spec.id,
-                site,
-                steps,
-                kept,
-                max_horizon=max_h,
-                steps_per_day=1,
-                channels=missing_vcols,
-            )
-            for vcol, arr in synth.items():
-                ep_vint.setdefault(vcol, arr)
+        backfill_vintage_nans(
+            ep_vint,
+            dataset_id=spec.id,
+            episode=site,
+            steps=steps,
+            weather=kept,
+            vintage_specs=vintage_specs,
+            max_horizon=max_h,
+            steps_per_day=1,
+        )
 
         episodes.append((site, steps, kept))
         if ep_vint:
@@ -1963,6 +2012,7 @@ __all__ = [
     "NEON_SITE_METADATA",
     "USGS_STATIONS",
     "USGS_STATION_METADATA",
+    "backfill_vintage_nans",
     "calendar_doy_features",
     "compute_aquatic_event_flag",
     "compute_storm_flow_flag",
