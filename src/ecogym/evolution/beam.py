@@ -28,11 +28,181 @@ from .experience import candidate_judge_timeout_info
 
 MAX_BEAM_WIDTH = 4
 ELITE_LAG_TOLERANCE = 0.02  # keep strong non-incumbent elites only within this score gap of current incumbent
+STRICTLY_DOMINATED_LAG_THRESHOLD = 0.005  # prune non-incumbents strictly negative across all horizons beyond this lag
 COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this is treated as a naive cold-start template
 HORIZON_COMPLEMENT_MIN_WIN = 0.0015
 HORIZON_COMPLEMENT_MIN_LAG = -0.0015
 HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.0020
 _QUALIFIED_HORIZON_RE = re.compile(r"^[A-Za-z0-9_.-]+[:@]([1-9][0-9]*)$")
+
+DEFAULT_ORTHOGONAL_MECHANISM_AXES: tuple[tuple[str, str, str], ...] = (
+    (
+        "representation_features",
+        "状态表示与外生/滞后特征工程",
+        "聚焦跨期状态差分、外生驱动交互、多尺度滞后或结构化变换，严禁仅微调既有正则超参。",
+    ),
+    (
+        "model_family",
+        "异构模型族与非线性/时序架构切换",
+        "聚焦引入或融合不同模型族（非线性树模型、状态空间、神经或残差模型），探索与主干误差低相关的预测结构。",
+    ),
+    (
+        "control_coupling",
+        "因果控制耦合与单调/不变性约束",
+        "聚焦行动/外生变量的方向性因果约束、解耦或符号保护结构，同时提升预测与反事实探针表现。",
+    ),
+    (
+        "horizon_calibration",
+        "分时距路由、多尺度融合与自适应校准",
+        "聚焦按预测时距拆分建模路径、跨时距一致性融合或分段自适应校准机制。",
+    ),
+    (
+        "regularization_loss",
+        "正则化、时间衰减加权与稳健损失",
+        "聚焦非平凡样本权重、结构化先验收缩或稳健目标函数以降低本地到隐藏期缩水。",
+    ),
+    (
+        "residual_dynamics",
+        "残差动力学与误差修正机制",
+        "聚焦基线之上的一阶/二阶残差演化、自回归误差校正或物理守恒/边界修正路径。",
+    ),
+)
+
+
+def _is_strictly_horizon_dominated(
+    horizon_deltas: Mapping[str, float],
+    rel_delta: float | None,
+) -> bool:
+    """True when a non-incumbent trails materially in scalar score AND loses on every measured horizon."""
+
+    if not horizon_deltas or rel_delta is None:
+        return False
+    return (
+        round(float(rel_delta), 6) < -STRICTLY_DOMINATED_LAG_THRESHOLD
+        and max(float(v) for v in horizon_deltas.values()) <= 0.0
+    )
+
+
+def assign_beam_branch_charters(
+    n_branches: int,
+    *,
+    parents: Sequence[Mapping[str, Any]] = (),
+    incumbent_digest: str | None = None,
+    coverage_audit: Mapping[str, Any] | None = None,
+    fast_track_active: bool = False,
+    model_tools_enabled: bool = False,
+) -> list[dict[str, Any]]:
+    """Assign strictly disjoint primary mechanism-axis charters across parallel beam branches.
+
+    Draws unexplored/under-explored axes from ``audit_mechanism_coverage`` when available (filtering out
+    ``harness_workflow`` under template-only fast-track), guarantees every parallel branch receives a unique
+    ``dimension`` ID, and marks incumbent-forked exploration branches with explicit anti-duplication rules.
+    """
+
+    count = max(1, int(n_branches))
+    default_by_dim = {dim: (label, directive) for dim, label, directive in DEFAULT_ORTHOGONAL_MECHANISM_AXES}
+    ranked_dims: list[tuple[str, str, str]] = []
+    seen_dims: set[str] = set()
+
+    if isinstance(coverage_audit, Mapping):
+        rows_by_dim: dict[str, Mapping[str, Any]] = {}
+        for row in coverage_audit.get("rows") or ():
+            if isinstance(row, Mapping) and row.get("dimension"):
+                rows_by_dim[str(row["dimension"])] = row
+
+        def _append_dim(dim_id: str) -> None:
+            if not dim_id or dim_id in seen_dims:
+                return
+            if fast_track_active and dim_id == "harness_workflow":
+                return
+            row = rows_by_dim.get(dim_id)
+            lbl, desc = default_by_dim.get(
+                dim_id,
+                (
+                    str((row or {}).get("label") or dim_id),
+                    f"围绕维度 `{dim_id}` 构建实质性新机制，避免重复兄弟分支的局部调参。",
+                ),
+            )
+            if row and row.get("label"):
+                lbl = str(row["label"])
+            seen_dims.add(dim_id)
+            ranked_dims.append((dim_id, lbl, desc))
+
+        for dim_id in coverage_audit.get("blind_spots") or ():
+            _append_dim(str(dim_id))
+        for dim_id in coverage_audit.get("under_explored") or ():
+            _append_dim(str(dim_id))
+        remaining_rows = sorted(
+            (
+                (
+                    int(r.get("candidates") or 0),
+                    int(r.get("screen_variants") or 0),
+                    int(r.get("wins") or 0),
+                    str(r.get("dimension") or ""),
+                )
+                for r in rows_by_dim.values()
+                if str(r.get("dimension") or "") not in seen_dims
+            ),
+            key=lambda item: (item[0], item[1], item[2], item[3]),
+        )
+        for _, _, _, dim_id in remaining_rows:
+            _append_dim(dim_id)
+
+    for dim_id, lbl, desc in DEFAULT_ORTHOGONAL_MECHANISM_AXES:
+        if dim_id not in seen_dims:
+            seen_dims.add(dim_id)
+            ranked_dims.append((dim_id, lbl, desc))
+
+    # When Mode B model tools are enabled and >= 2 branches run, reserve model_family for an exploration branch.
+    if model_tools_enabled and count >= 2:
+        mf_idx = next((i for i, item in enumerate(ranked_dims) if item[0] == "model_family"), None)
+        if mf_idx is not None and mf_idx >= count:
+            mf_item = ranked_dims.pop(mf_idx)
+            ranked_dims.insert(1, mf_item)
+        elif mf_idx == 0 and len(ranked_dims) > 1:
+            # Keep branch 0 on an orthogonal feature/coupling axis and branch 1 on model_family exploration
+            ranked_dims[0], ranked_dims[1] = ranked_dims[1], ranked_dims[0]
+
+    assigned: list[tuple[str, str, str]] = [ranked_dims[i % len(ranked_dims)] for i in range(count)]
+    charters: list[dict[str, Any]] = []
+    for idx in range(count):
+        dim_id, lbl, desc = assigned[idx]
+        p_info = parents[idx] if idx < len(parents) else {}
+        p_dig = str(p_info.get("digest") or "")
+        is_inc_fork = bool(
+            idx > 0
+            and (
+                str(p_info.get("role") or "") == "incumbent_fork"
+                or (incumbent_digest and p_dig and p_dig == incumbent_digest)
+            )
+        )
+        sibling_axes = [
+            f"分支 {j + 1}：`{assigned[j][0]}`（{assigned[j][1]}）"
+            for j in range(count)
+            if j != idx
+        ]
+        lines = [
+            f"- **主攻正交机制轴**：`{dim_id}`（{lbl}）—— {desc}",
+        ]
+        if is_inc_fork:
+            lines.append(
+                "- **同源在任分叉强制错位**：本分支与分支 1 共享同一在任起点，**严禁重复分支 1 的同一特征/超参微调**，"
+                "必须沿着上述正交机制轴产出结构不同的候选。"
+            )
+        if sibling_axes:
+            lines.append(
+                f"- **禁止侵入的并行兄弟轴**：{'；'.join(sibling_axes)}（请勿复现兄弟分支的局部补丁或同构变体）。"
+            )
+        charters.append({
+            "branch_index": idx,
+            "dimension": dim_id,
+            "label": lbl,
+            "directive": desc,
+            "incumbent_fork": is_inc_fork,
+            "excluded_dimensions": [assigned[j][0] for j in range(count) if j != idx],
+            "markdown": "\n".join(lines),
+        })
+    return charters
 
 
 def _normalize_horizon_key(key: Any) -> str | None:
@@ -370,6 +540,8 @@ def select_top_k_frontier(
                 reanchored_h = {}
         else:
             reanchored_h = prev_h
+        if _is_strictly_horizon_dominated(reanchored_h, rel_delta):
+            continue
         retained = {
             "digest": dig,
             "behavior": str(item.get("behavior") or dig),
@@ -433,6 +605,8 @@ def select_top_k_frontier(
         cand_h = _extract_horizon_deltas(decision)
         if incumbent_changed:
             cand_h = _reanchor_horizon_deltas(cand_h, adopted_inc_h) if (cand_h and adopted_inc_h) else {}
+        if _is_strictly_horizon_dominated(cand_h, rel_delta):
+            continue
         entry: dict[str, Any] = {
             "digest": dig,
             "behavior": str(cand.get("behavior") or dig),
@@ -559,6 +733,7 @@ def render_beam_brief(
     fast_track_active: bool = False,
     incumbent_digest: str | None = None,
     incumbent_local_score: float | None = None,
+    branch_charter: Mapping[str, Any] | str | None = None,
 ) -> str:
     """Concise markdown brief for one independent Top-K beam branch evolver."""
 
@@ -649,6 +824,14 @@ def render_beam_brief(
                         "同时保留在任主干在优势时距上的表现。"
                     )
 
+    charter_lines: list[str] = []
+    if isinstance(branch_charter, Mapping):
+        md = str(branch_charter.get("markdown") or "").strip()
+        if md:
+            charter_lines = ["", "### 本分支正交探索任务书", "", md]
+    elif isinstance(branch_charter, str) and branch_charter.strip():
+        charter_lines = ["", "### 本分支正交探索任务书", "", branch_charter.strip()]
+
     lines = [
         f"## 有限宽度 Top-{beam_width} 束进化（第 {generation} 代 · 分支 {branch_index + 1}/{total_branches}）",
         "",
@@ -658,6 +841,7 @@ def render_beam_brief(
         "- **独立性与互补性**：请专注在当前起点谱系上做实质性改进（不要与下列其他并行分支重复相同补丁；"
         "所有分支的候选最终都会与在任版本同场配对评估并择优留存 Top-K）。",
         *crossover_hints,
+        *charter_lines,
         "",
         "### 本代并行活跃 Top-K 精英池",
         "",
@@ -722,8 +906,11 @@ def is_seed_only_frontier(
 
 __all__ = [
     "COLD_START_NAIVE_LOCAL_SCORE",
+    "DEFAULT_ORTHOGONAL_MECHANISM_AXES",
     "MAX_BEAM_WIDTH",
+    "STRICTLY_DOMINATED_LAG_THRESHOLD",
     "allocate_beam_slots",
+    "assign_beam_branch_charters",
     "extract_frontier",
     "is_seed_only_frontier",
     "render_beam_brief",

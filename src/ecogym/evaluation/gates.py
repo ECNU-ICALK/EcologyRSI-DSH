@@ -313,14 +313,14 @@ def _breakdown_has_active_control_probes(raw: Any) -> bool:
 extract_active_control_info = _extract_active_control_info
 
 
-def _extract_diag_info(raw: Any) -> tuple[float | None, str | None]:
-    """Extract ``(violation_rate, diagnostic_status)`` from a mapping, scalar, or pair-like object."""
+def _extract_diag_meta(raw: Any) -> tuple[float | None, str | None, int | None]:
+    """Extract ``(violation_rate, diagnostic_status, stage_origins)`` from a mapping, scalar, or pair-like object."""
 
     if raw is None:
-        return None, None
+        return None, None, None
     direct = _finite_float(raw)
     if direct is not None:
-        return direct, "ok"
+        return direct, "ok", None
     if isinstance(raw, Mapping):
         raw_status = raw.get("diagnostic_status")
         if raw_status is None:
@@ -331,10 +331,29 @@ def _extract_diag_info(raw: Any) -> tuple[float | None, str | None]:
             d_rate = _finite_float(raw.get("max_violation_rate"))
         if d_rate is None:
             d_rate = _finite_float(raw.get("diagnostic_violation_rate"))
-        return d_rate, d_status
+        origins: int | None = None
+        for key in ("stage_origins", "n_checked", "n_total"):
+            val = _finite_int(raw.get(key))
+            if val is not None and val >= 0:
+                origins = val
+                break
+        return d_rate, d_status, origins
     d_rate = _finite_float(getattr(raw, "diagnostic_violation_rate", None))
     raw_status = getattr(raw, "diagnostic_status", None)
     d_status = str(raw_status).strip().lower() if raw_status else None
+    origins = None
+    for attr in ("stage_origins", "diagnostic_stage_origins", "n_checked"):
+        val = _finite_int(getattr(raw, attr, None))
+        if val is not None and val >= 0:
+            origins = val
+            break
+    return d_rate, d_status, origins
+
+
+def _extract_diag_info(raw: Any) -> tuple[float | None, str | None]:
+    """Extract ``(violation_rate, diagnostic_status)`` from a mapping, scalar, or pair-like object."""
+
+    d_rate, d_status, _origins = _extract_diag_meta(raw)
     return d_rate, d_status
 
 
@@ -502,6 +521,11 @@ class CandidateValidityVerdict:
     probe_passed: bool
     probe_pass_rate: float | None
     active_control_pass_rate: float | None = None
+    incumbent_active_control_pass_rate: float | None = None
+    required_active_control_pass_rate: float | None = None
+    min_group_active_control_pass_rate: float | None = None
+    group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
+    required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     required_probe_pass_rate: float | None = None
     min_group_probe_pass_rate: float | None = None
     required_group_probe_pass_rate: float | None = None
@@ -533,6 +557,8 @@ def evaluate_candidate_gates(
     task_groups: Mapping[str, str] | None = None,
     incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
     incumbent_pass_rate: float | None = None,
+    incumbent_active_control_pass_rate: float | None = None,
+    incumbent_group_active_control_rates: Mapping[str, float] | None = None,
     incumbent_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | None = None,
     required_probe_override: float | None = None,
     min_required_probe_rate: float | None = None,
@@ -542,11 +568,14 @@ def evaluate_candidate_gates(
 
     Enforces:
     - Fail-closed probe error/missing checks and strict vs calibrated pass-rate targets;
-    - Separate active-control directional pass rate (``expected_sign != 0``) reporting;
+    - Separate active-control directional pass rate (``expected_sign != 0``) non-regression and per-group
+      floors so invariance probes cannot mask directional causal control regressions;
     - Per-group probe floor when ``policy.min_group_probe_rate`` is set OR when ``task_groups`` has
       ``>= 2`` distinct groups and ``policy.require_probes`` is enabled (floor ``max(0.50, required - 0.20)``,
       capped at ``required``), plus rejecting any single task with active directional probes at ``0.0%``;
-    - Strict diagnostic violation cap without silent ``preexisting_diag`` bypass unless explicitly enabled via
+    - Strict diagnostic violation cap (skipping ``diagnostic_status == "skipped_empty"`` strictly when both
+      candidate and incumbent have empty stages ``stage_origins == 0``, while staying fail-closed whenever
+      ``stage_origins > 0``) without silent ``preexisting_diag`` bypass unless explicitly enabled via
       ``policy.allow_preexisting_diag_exemption``.
     """
 
@@ -564,6 +593,7 @@ def evaluate_candidate_gates(
             str | None,
             list[str],
             float | None,
+            float | None,
             int | None,
             float | None,
             str,
@@ -573,10 +603,16 @@ def evaluate_candidate_gates(
     if isinstance(task_probes, Mapping):
         for tid, raw in task_probes.items():
             task_id = str(tid)
-            inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id)) if incumbent_probes else None
+            inc_entry = incumbent_probes.get(task_id) if incumbent_probes else None
+            inc_r = _extract_incumbent_rate(inc_entry)
+            _, _, inc_ac_r = (
+                _extract_active_control_info(inc_entry)
+                if isinstance(inc_entry, Mapping)
+                else (None, None, None)
+            )
             grp = str((task_groups or {}).get(task_id) or "").strip()
             if not isinstance(raw, Mapping):
-                rows.append((task_id, None, None, None, [], inc_r, None, None, grp, False))
+                rows.append((task_id, None, None, None, [], inc_r, inc_ac_r, None, None, grp, False))
                 continue
             p_passed = raw.get("probe_passed")
             if p_passed is not None:
@@ -602,7 +638,10 @@ def evaluate_candidate_gates(
             ]
             _ac_passed, ac_total, ac_rate = _extract_active_control_info(raw)
             has_bd_ac = _breakdown_has_active_control_probes(raw)
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, has_bd_ac))
+            rows.append((
+                task_id, p_passed, p_rate, p_status, failed_names,
+                inc_r, inc_ac_r, ac_total, ac_rate, grp, has_bd_ac,
+            ))
     elif task_probes is not None:
         for pair in task_probes:
             task_id = str(pair.task)
@@ -611,16 +650,23 @@ def evaluate_candidate_gates(
             raw_st = getattr(pair, "probe_status", None)
             p_status = str(raw_st).strip().lower() if raw_st else None
             failed_names = [str(name) for name in (getattr(pair, "failed_probes", ()) or ()) if str(name)]
+            inc_entry = incumbent_probes.get(task_id) if incumbent_probes else None
             inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
-            if inc_r is None and incumbent_probes:
-                inc_r = _extract_incumbent_rate(incumbent_probes.get(task_id))
+            if inc_r is None and inc_entry is not None:
+                inc_r = _extract_incumbent_rate(inc_entry)
+            inc_ac_r = _finite_rate(getattr(pair, "incumbent_active_control_pass_rate", None))
+            if inc_ac_r is None and isinstance(inc_entry, Mapping):
+                _, _, inc_ac_r = _extract_active_control_info(inc_entry)
             _ac_passed, ac_total, ac_rate = _extract_active_control_info(pair)
             grp = (
                 str(task_groups[task_id]).strip()
                 if (task_groups is not None and task_id in task_groups)
                 else str(getattr(pair, "group", "") or "").strip()
             )
-            rows.append((task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, False))
+            rows.append((
+                task_id, p_passed, p_rate, p_status, failed_names,
+                inc_r, inc_ac_r, ac_total, ac_rate, grp, False,
+            ))
 
     probe_errors: dict[str, list[str]] = {}
     strict_failures: dict[str, list[str]] = {}
@@ -632,9 +678,10 @@ def evaluate_candidate_gates(
     active_groups: dict[str, str] = {}
     inc_rates_for_active: list[float] = []
     inc_rates_by_task: dict[str, float] = {}
+    inc_ac_rates_by_task: dict[str, float] = {}
     early_exit_tasks: list[str] = []
 
-    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, ac_total, ac_rate, grp, has_bd_ac in rows:
+    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, inc_ac_r, ac_total, ac_rate, grp, has_bd_ac in rows:
         if p_status in ("skipped_inactive", "not_declared"):
             continue
         if p_status == "skipped_early_exit":
@@ -662,6 +709,8 @@ def evaluate_candidate_gates(
         if inc_r is not None:
             inc_rates_for_active.append(inc_r)
             inc_rates_by_task[task_id] = inc_r
+        if inc_ac_r is not None:
+            inc_ac_rates_by_task[task_id] = inc_ac_r
         if p_passed is False or p_status == "failed" or eff_rate < 1.0 - _RATE_EPS or bool(failed_names):
             strict_failures[task_id] = failed_names or [
                 f"probe_pass_rate={eff_rate:.2f}<1.00" if eff_rate < 1.0 - _RATE_EPS else "probe_failed"
@@ -685,10 +734,22 @@ def evaluate_candidate_gates(
     else:
         inc_agg = None
 
-    # Compute per-group candidate and incumbent probe pass rates (when groups or explicit floor exist)
+    explicit_inc_ac = _finite_rate(incumbent_active_control_pass_rate)
+    inc_ac_for_active = [inc_ac_rates_by_task[tid] for tid in active_ctrl_rates if tid in inc_ac_rates_by_task]
+    if explicit_inc_ac is not None:
+        inc_ac_agg: float | None = round(explicit_inc_ac, 4)
+    elif inc_ac_for_active:
+        inc_ac_agg = round(sum(inc_ac_for_active) / len(inc_ac_for_active), 4)
+    else:
+        inc_ac_agg = None
+
+    # Compute per-group candidate and incumbent probe & active-control pass rates
     group_lists: dict[str, list[float]] = {}
     group_task_ids: dict[str, list[str]] = {}
     inc_group_lists: dict[str, list[float]] = {}
+    group_ac_lists: dict[str, list[float]] = {}
+    group_ac_task_ids: dict[str, list[str]] = {}
+    inc_group_ac_lists: dict[str, list[float]] = {}
     for task_id, rate in active_rates.items():
         gname = active_groups.get(task_id, "")
         if not gname and explicit_group_floor is not None:
@@ -698,9 +759,25 @@ def evaluate_candidate_gates(
             group_task_ids.setdefault(gname, []).append(task_id)
             if task_id in inc_rates_by_task:
                 inc_group_lists.setdefault(gname, []).append(inc_rates_by_task[task_id])
+            if task_id in active_ctrl_rates:
+                group_ac_lists.setdefault(gname, []).append(active_ctrl_rates[task_id])
+                group_ac_task_ids.setdefault(gname, []).append(task_id)
+                if task_id in inc_ac_rates_by_task:
+                    inc_group_ac_lists.setdefault(gname, []).append(inc_ac_rates_by_task[task_id])
     group_rates = {g: round(sum(vals) / len(vals), 4) for g, vals in sorted(group_lists.items()) if vals}
     inc_group_rates = {g: round(sum(vals) / len(vals), 4) for g, vals in sorted(inc_group_lists.items()) if vals}
     min_group_rate = round(min(group_rates.values()), 4) if group_rates else None
+    group_ac_rates = {g: round(sum(vals) / len(vals), 4) for g, vals in sorted(group_ac_lists.items()) if vals}
+    inc_group_ac_rates = {
+        g: round(sum(vals) / len(vals), 4) for g, vals in sorted(inc_group_ac_lists.items()) if vals
+    }
+    if isinstance(incumbent_group_active_control_rates, Mapping):
+        for raw_g, raw_r in incumbent_group_active_control_rates.items():
+            gkey = str(raw_g or "").strip()
+            rval = _finite_rate(raw_r)
+            if gkey and rval is not None:
+                inc_group_ac_rates[gkey] = round(rval, 4)
+    min_group_ac_rate = round(min(group_ac_rates.values()), 4) if group_ac_rates else None
 
     blockers: list[str] = []
     warnings: list[str] = []
@@ -709,8 +786,10 @@ def evaluate_candidate_gates(
     probe_mode: str
     probe_reason: str
     required_rate: float | None = None
+    required_ac_rate: float | None = None
     req_group_rate: float | None = None
     req_group_rates: dict[str, float] = {}
+    req_group_ac_rates: dict[str, float] = {}
     probe_failures_out: dict[str, list[str]] = {}
     probe_deficit = 0.0
 
@@ -770,6 +849,11 @@ def evaluate_candidate_gates(
 
         tol_val = _finite_rate(policy.probe_regression_tol)
         eff_tol = 0.02 if tol_val is None else tol_val
+        ratchet_val = _finite_rate(policy.probe_ratchet_cap)
+        eff_ac_ratchet = max(
+            min_rate if min_rate is not None else 0.0,
+            CALIBRATED_PROBE_RATCHET_CAP if ratchet_val is None else ratchet_val,
+        )
         base_auto_floor = round(
             min(required_rate, max(AUTO_MIN_GROUP_PROBE_FLOOR, required_rate - AUTO_MIN_GROUP_PROBE_SLACK)),
             4,
@@ -795,6 +879,19 @@ def evaluate_candidate_gates(
                 )
             req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else unknown_auto_floor
 
+        # Active-control directional non-regression & per-group floors so invariance probes cannot mask
+        # active-control degradation (e.g., -10pp drop on one group while aggregate probe_pass_rate stays >= 0.90).
+        if active_ctrl_agg is not None and inc_ac_agg is not None:
+            required_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
+        for gname in group_ac_rates:
+            inc_g_ac = inc_group_ac_rates.get(gname)
+            if inc_g_ac is not None:
+                req_group_ac_rates[gname] = round(max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet)), 4)
+            elif explicit_group_floor is not None:
+                req_group_ac_rates[gname] = round(explicit_group_floor, 4)
+            elif len(group_ac_rates) >= 2:
+                req_group_ac_rates[gname] = unknown_auto_floor
+
         if probe_errors:
             probe_passed = False
             probe_reason = "probe_gate_failed:" + ",".join(sorted(probe_errors))
@@ -809,11 +906,21 @@ def evaluate_candidate_gates(
             probe_failures_out = {}
         else:
             overall_ok = (cand_agg + _RATE_EPS) >= required_rate
+            overall_ac_ok = (
+                required_ac_rate is None
+                or active_ctrl_agg is None
+                or (active_ctrl_agg + _RATE_EPS) >= required_ac_rate
+            )
             failing_groups: dict[str, tuple[float, float]] = {}
             for gname, g_rate in group_rates.items():
                 g_req = req_group_rates.get(gname)
                 if g_req is not None and g_rate + _RATE_EPS < g_req:
                     failing_groups[gname] = (g_rate, g_req)
+            failing_ac_groups: dict[str, tuple[float, float]] = {}
+            for gname, g_ac_rate in group_ac_rates.items():
+                g_ac_req = req_group_ac_rates.get(gname)
+                if g_ac_req is not None and g_ac_rate + _RATE_EPS < g_ac_req:
+                    failing_ac_groups[gname] = (g_ac_rate, g_ac_req)
 
             zero_collapse_tasks: dict[str, float] = {}
             for tid, rate in active_rates.items():
@@ -827,7 +934,14 @@ def evaluate_candidate_gates(
                 elif req_group_rate is not None and rate <= _RATE_EPS:
                     zero_collapse_tasks[tid] = rate
 
-            if overall_ok and not failing_groups and not zero_collapse_tasks and not active_ctrl_dropped_tasks:
+            if (
+                overall_ok
+                and overall_ac_ok
+                and not failing_groups
+                and not failing_ac_groups
+                and not zero_collapse_tasks
+                and not active_ctrl_dropped_tasks
+            ):
                 probe_passed = True
                 probe_reason = "ok"
                 probe_failures_out = {}
@@ -841,6 +955,19 @@ def evaluate_candidate_gates(
                             below_failures[task_id] = active_failed_names.get(task_id) or [
                                 f"probe_pass_rate={rate:.2f}<{required_rate:.2f}"
                             ]
+                if not overall_ac_ok and required_ac_rate is not None and active_ctrl_agg is not None:
+                    blockers.append(
+                        f"probe_active_control_regression:{active_ctrl_agg:.2f}<{required_ac_rate:.2f}"
+                    )
+                    bad_ac_tasks = [
+                        tid for tid, ac_r in active_ctrl_rates.items() if ac_r + _RATE_EPS < required_ac_rate
+                    ] or list(active_ctrl_rates)
+                    for tid in bad_ac_tasks:
+                        below_failures.setdefault(
+                            tid,
+                            active_failed_names.get(tid)
+                            or [f"active_control_pass_rate={active_ctrl_rates[tid]:.2f}<{required_ac_rate:.2f}"],
+                        )
                 if failing_groups:
                     for gname, (g_rate, g_req) in sorted(failing_groups.items()):
                         blockers.append(f"probe_group_floor_failed:{gname}={g_rate:.2f}<{g_req:.2f}")
@@ -851,6 +978,19 @@ def evaluate_candidate_gates(
                                 tid,
                                 active_failed_names.get(tid)
                                 or [f"group_probe_pass_rate={g_rate:.2f}<{g_req:.2f}"],
+                            )
+                if failing_ac_groups:
+                    for gname, (g_ac_rate, g_ac_req) in sorted(failing_ac_groups.items()):
+                        blockers.append(
+                            f"probe_active_control_group_failed:{gname}={g_ac_rate:.2f}<{g_ac_req:.2f}"
+                        )
+                        g_tids = group_ac_task_ids.get(gname, [])
+                        bad_in_g = [t for t in g_tids if active_ctrl_rates[t] + _RATE_EPS < g_ac_req] or g_tids
+                        for tid in bad_in_g:
+                            below_failures.setdefault(
+                                tid,
+                                active_failed_names.get(tid)
+                                or [f"group_active_control_pass_rate={g_ac_rate:.2f}<{g_ac_req:.2f}"],
                             )
                 if zero_collapse_tasks:
                     for tid, z_rate in sorted(zero_collapse_tasks.items()):
@@ -873,8 +1013,17 @@ def evaluate_candidate_gates(
                 probe_reason = "probe_gate_failed:" + ",".join(sorted(below_failures))
                 blockers.insert(0, probe_reason)
                 overall_def = max(0.0, required_rate - cand_agg)
+                overall_ac_def = (
+                    max(0.0, required_ac_rate - active_ctrl_agg)
+                    if (not overall_ac_ok and required_ac_rate is not None and active_ctrl_agg is not None)
+                    else 0.0
+                )
                 group_def = max(
                     (max(0.0, g_req - g_rate) for g_rate, g_req in failing_groups.values()),
+                    default=0.0,
+                )
+                group_ac_def = max(
+                    (max(0.0, g_ac_req - g_ac_rate) for g_ac_rate, g_ac_req in failing_ac_groups.values()),
                     default=0.0,
                 )
                 zero_def = (
@@ -887,28 +1036,52 @@ def evaluate_candidate_gates(
                     else 0.0
                 )
                 drop_def = required_rate if active_ctrl_dropped_tasks else 0.0
-                probe_deficit = round(max(overall_def, group_def, zero_def, drop_def), 4)
+                probe_deficit = round(max(overall_def, overall_ac_def, group_def, group_ac_def, zero_def, drop_def), 4)
 
     # Diagnostic violation cap enforcement
     cap_vr = _finite_rate(policy.max_diagnostic_violation_rate)
-    diag_rows: list[tuple[str, float | None, str | None]] = []
+    diag_rows: list[tuple[str, float | None, str | None, int | None]] = []
     if isinstance(task_diagnostics, Mapping):
         for tid, raw_d in task_diagnostics.items():
-            d_rate, d_status = _extract_diag_info(raw_d)
-            diag_rows.append((str(tid), d_rate, d_status))
+            d_rate, d_status, d_origins = _extract_diag_meta(raw_d)
+            diag_rows.append((str(tid), d_rate, d_status, d_origins))
     elif task_diagnostics is not None:
         for item in task_diagnostics:
             tid = str(getattr(item, "task", ""))
             if not tid:
                 continue
-            d_rate, d_status = _extract_diag_info(item)
-            diag_rows.append((tid, d_rate, d_status))
+            d_rate, d_status, d_origins = _extract_diag_meta(item)
+            diag_rows.append((tid, d_rate, d_status, d_origins))
 
     diagnostic_violations: dict[str, float] = {}
     diagnostic_errors: dict[str, str] = {}
     observed_diag_rates: list[float] = []
-    for tid, d_rate, d_status in diag_rows:
+    for tid, d_rate, d_status, d_origins in diag_rows:
         if d_status == "not_declared":
+            continue
+        if d_status == "skipped_empty":
+            # Empty-stage diagnostics contract: skip strictly when stage_origins == 0 (or unspecified empty)
+            # AND incumbent also has an empty stage when incumbent_diagnostics is provided; stay strictly
+            # fail-closed whenever stage_origins > 0 or incumbent evaluated non-empty diagnostics.
+            if d_origins is not None and d_origins > 0:
+                if cap_vr is not None:
+                    diagnostic_errors[tid] = "skipped_empty_nonempty_stage"
+                continue
+            if incumbent_diagnostics is not None and tid in incumbent_diagnostics:
+                ref_rate, ref_status, ref_origins = _extract_diag_meta(incumbent_diagnostics.get(tid))
+                inc_empty = (
+                    ref_status == "skipped_empty"
+                    or (ref_origins is not None and ref_origins == 0)
+                )
+                inc_nonempty = (
+                    (ref_origins is not None and ref_origins > 0)
+                    or (ref_rate is not None and ref_status not in ("skipped_empty", "not_declared"))
+                )
+                if inc_nonempty or not inc_empty:
+                    if cap_vr is not None:
+                        diagnostic_errors[tid] = "skipped_empty_incumbent_nonempty"
+                    continue
+            warnings.append(f"diagnostic_skipped_empty:{tid}")
             continue
         if d_rate is not None:
             observed_diag_rates.append(d_rate)
@@ -924,7 +1097,7 @@ def evaluate_candidate_gates(
                 ref_rate, ref_status = _extract_diag_info(incumbent_diagnostics.get(tid))
                 if (
                     ref_rate is not None
-                    and ref_status not in ("error", "missing")
+                    and ref_status not in ("error", "missing", "skipped_empty")
                     and ref_rate > cap_vr + _RATE_EPS
                     and d_rate <= ref_rate + _RATE_EPS
                 ):
@@ -951,6 +1124,11 @@ def evaluate_candidate_gates(
         probe_passed=probe_passed,
         probe_pass_rate=cand_agg,
         active_control_pass_rate=active_ctrl_agg,
+        incumbent_active_control_pass_rate=inc_ac_agg,
+        required_active_control_pass_rate=required_ac_rate,
+        min_group_active_control_pass_rate=min_group_ac_rate,
+        group_active_control_pass_rates=group_ac_rates,
+        required_group_active_control_pass_rates=req_group_ac_rates,
         required_probe_pass_rate=required_rate,
         min_group_probe_pass_rate=min_group_rate,
         required_group_probe_pass_rate=req_group_rate,

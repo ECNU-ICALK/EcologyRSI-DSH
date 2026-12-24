@@ -79,6 +79,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -129,7 +130,12 @@ from ..episodes.tools import (
 from ..episodes.tools import snapshot as snapshot_program
 from ..episodes.trajectory import extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
-from ..evaluation.gates import GatePolicy, extract_active_control_info
+from ..evaluation.gates import (
+    CandidateValidityVerdict,
+    GatePolicy,
+    evaluate_candidate_gates,
+    extract_active_control_info,
+)
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
     PARETO_DELTA_SHARE,
@@ -158,6 +164,7 @@ from .beam import (
     COLD_START_NAIVE_LOCAL_SCORE,
     MAX_BEAM_WIDTH,
     allocate_beam_slots,
+    assign_beam_branch_charters,
     extract_frontier,
     is_seed_only_frontier,
     render_beam_brief,
@@ -183,7 +190,7 @@ from .evolver import (
     smoke_cache_key,
     template_digest,
 )
-from .experience import curate_round_deltas
+from .experience import audit_mechanism_coverage, build_attribution_records, curate_round_deltas
 from .fold import (
     EVAL_SCALE_EPISODE,
     EVAL_SCALE_TEMPLATE,
@@ -277,6 +284,8 @@ RELAY_INCUMBENT_MAX_EXTENSION_SHARE = 0.40  # exclude high-extension relay incum
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
 VOI_REPROBE_INTERVAL = 4  # periodic agent VOI re-probe after N finished fast-track rounds since last agent VOI
 VOI_REPROBE_CUMULATIVE_GAIN = 0.025  # periodic agent VOI re-probe once fast-track adoptions gain >= +0.025
+VOI_REPROBE_FAST_TRACK_KEEP = 0.75  # incumbent scored_start floor keeping candidates on fast-track after VOI probe
+_LOOP_EVENT_KINDS = EVENT_KINDS | frozenset({"voi_reprobe_checked"})
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
 BOOTSTRAP_STEP_MAX_MINUTES = 40.0  # default bootstrap step evolver wall-clock cap
@@ -560,6 +569,9 @@ class EvolveConfig:
     model_max_trains_per_gen: int = 4  # max standalone trainings per generation
     bootstrap_max_steps: int = 3  # cold-start shadow deterministic template bootstrap steps (0 disables)
     gen0_auto_repeats: bool = True  # auto-scale Gen 0 repeats up to 4 on C > 4 with C >= len(tasks) (K <= 8)
+    deadline_unix: float | None = None  # optional host wall-clock deadline (Unix seconds) for graceful wind-down
+    holdout_verify_reserve_seconds: float = 2400.0  # seconds reserved before deadline_unix for final holdout verify
+    auto_verify_on_finish: bool = False  # automatically run verify_holdout on final incumbent when run finishes
 
     def __post_init__(self) -> None:
         int_fields = (
@@ -579,12 +591,27 @@ class EvolveConfig:
                 self.model_acquire_enabled,
                 self.model_pretrained_enabled,
                 self.model_training_enabled,
+                self.auto_verify_on_finish,
             )
         ):
             raise ValueError("boolean config fields must be booleans")
-        float_fields = (self.minutes, self.evolver_minutes, self.outage_minutes, self.model_train_seconds)
-        if any(not is_finite(v) for v in float_fields):
+        float_fields = (
+            self.minutes,
+            self.evolver_minutes,
+            self.outage_minutes,
+            self.model_train_seconds,
+            self.holdout_verify_reserve_seconds,
+        )
+        if any(isinstance(v, bool) or not is_finite(v) for v in float_fields):
             raise ValueError("minute and timing budgets must be finite numbers")
+        if self.holdout_verify_reserve_seconds < 0:
+            raise ValueError("holdout_verify_reserve_seconds must be a finite number of seconds, 0 or more")
+        if self.deadline_unix is not None and (
+            isinstance(self.deadline_unix, bool)
+            or not is_finite(self.deadline_unix)
+            or self.deadline_unix <= 0
+        ):
+            raise ValueError("deadline_unix must be a positive finite Unix timestamp or None")
         if self.generations < 1 or self.repeats < 1 or self.concurrency < 1 or self.retries < 0:
             raise ValueError("generations, repeats and concurrency must be positive, retries non-negative")
         if not 0 <= self.bootstrap_max_steps <= 10:
@@ -2966,7 +2993,7 @@ class Evolution:
                 lease.sync_tip()
 
     def _log(self, run_id: str, kind: str, body: dict[str, Any]) -> None:
-        if kind not in EVENT_KINDS:
+        if kind not in _LOOP_EVENT_KINDS:
             raise ValueError(f"unknown event kind {kind}")
         lock = getattr(self, "_lease_lock", None)
         lease = getattr(self, "_writer_lease", None)
@@ -3038,6 +3065,8 @@ class Evolution:
                 target_digest = str(view["seed"].get("digest") or "").strip()
 
         resolved_vals: dict[str, list[float]] = {}
+        resolved_ac_vals: dict[str, list[float]] = {}
+        resolved_ac_totals: dict[str, list[int]] = {}
         seen_eps: set[str] = set()
 
         def _collect_bucket(
@@ -3045,9 +3074,20 @@ class Evolution:
             *,
             require_incumbent_role: bool = False,
             skip_tasks: set[str] | None = None,
-        ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+        ) -> tuple[
+            dict[str, list[float]],
+            dict[str, list[float]],
+            dict[str, list[float]],
+            dict[str, list[float]],
+            dict[str, list[int]],
+            dict[str, list[int]],
+        ]:
             bucket_agent: dict[str, list[float]] = {}
             bucket_any: dict[str, list[float]] = {}
+            bucket_ac_agent: dict[str, list[float]] = {}
+            bucket_ac_any: dict[str, list[float]] = {}
+            bucket_tot_agent: dict[str, list[int]] = {}
+            bucket_tot_any: dict[str, list[int]] = {}
             for entry in entries:
                 if not isinstance(entry, Mapping):
                     continue
@@ -3071,23 +3111,45 @@ class Evolution:
                 if rate is None:
                     continue
                 bucket_any.setdefault(tid, []).append(rate)
+                _ac_p, ac_tot, ac_r = extract_active_control_info(entry.get("probes"))
+                if ac_tot is not None:
+                    bucket_tot_any.setdefault(tid, []).append(ac_tot)
+                if ac_r is not None:
+                    bucket_ac_any.setdefault(tid, []).append(ac_r)
                 if not entry.get("fast_track"):
                     bucket_agent.setdefault(tid, []).append(rate)
-            return bucket_agent, bucket_any
+                    if ac_tot is not None:
+                        bucket_tot_agent.setdefault(tid, []).append(ac_tot)
+                    if ac_r is not None:
+                        bucket_ac_agent.setdefault(tid, []).append(ac_r)
+            return bucket_agent, bucket_any, bucket_ac_agent, bucket_ac_any, bucket_tot_agent, bucket_tot_any
 
         def _commit_bucket(
             bucket_agent: Mapping[str, list[float]],
             bucket_any: Mapping[str, list[float]],
+            bucket_ac_agent: Mapping[str, list[float]],
+            bucket_ac_any: Mapping[str, list[float]],
+            bucket_tot_agent: Mapping[str, list[int]],
+            bucket_tot_any: Mapping[str, list[int]],
         ) -> None:
             for tid, vals_any in bucket_any.items():
                 if tid in resolved_vals:
                     continue
                 vals_agent = bucket_agent.get(tid)
-                resolved_vals[tid] = list(vals_agent) if vals_agent else list(vals_any)
+                use_agent = bool(vals_agent)
+                resolved_vals[tid] = list(vals_agent) if use_agent and vals_agent else list(vals_any)
+                ac_vals = (bucket_ac_agent.get(tid) if use_agent else None) or bucket_ac_any.get(tid)
+                if ac_vals:
+                    resolved_ac_vals[tid] = list(ac_vals)
+                tot_vals = (bucket_tot_agent.get(tid) if use_agent else None) or bucket_tot_any.get(tid)
+                if tot_vals:
+                    resolved_ac_totals[tid] = list(tot_vals)
 
         if extra_entries:
-            ex_agent, ex_any = _collect_bucket(extra_entries, require_incumbent_role=True)
-            _commit_bucket(ex_agent, ex_any)
+            ex_a, ex_any, ex_aca, ex_acany, ex_ta, ex_tany = _collect_bucket(
+                extra_entries, require_incumbent_role=True
+            )
+            _commit_bucket(ex_a, ex_any, ex_aca, ex_acany, ex_ta, ex_tany)
 
         if isinstance(view, Mapping):
             for round_ in reversed(view.get("rounds") or ()):
@@ -3096,40 +3158,65 @@ class Evolution:
                 covered = set(resolved_vals)
                 r_agent: dict[str, list[float]] = {}
                 r_any: dict[str, list[float]] = {}
+                r_ac_agent: dict[str, list[float]] = {}
+                r_ac_any: dict[str, list[float]] = {}
+                r_tot_agent: dict[str, list[int]] = {}
+                r_tot_any: dict[str, list[int]] = {}
                 if round_.get("finished"):
-                    ep_agent, ep_any = _collect_bucket(
+                    ep_a, ep_any, ep_aca, ep_acany, ep_ta, ep_tany = _collect_bucket(
                         round_.get("episodes") or (),
                         require_incumbent_role=False,
                         skip_tasks=covered,
                     )
                     for tid, vals in ep_any.items():
                         r_any.setdefault(tid, []).extend(vals)
-                    for tid, vals in ep_agent.items():
+                    for tid, vals in ep_a.items():
                         r_agent.setdefault(tid, []).extend(vals)
+                    for tid, vals in ep_acany.items():
+                        r_ac_any.setdefault(tid, []).extend(vals)
+                    for tid, vals in ep_aca.items():
+                        r_ac_agent.setdefault(tid, []).extend(vals)
+                    for tid, vals in ep_tany.items():
+                        r_tot_any.setdefault(tid, []).extend(vals)
+                    for tid, vals in ep_ta.items():
+                        r_tot_agent.setdefault(tid, []).extend(vals)
                 for st in reversed(round_.get("relay_stages") or ()):
                     if isinstance(st, Mapping) and (round_.get("finished") or st.get("finished")):
-                        st_agent, st_any = _collect_bucket(
+                        st_a, st_any, st_aca, st_acany, st_ta, st_tany = _collect_bucket(
                             st.get("episodes") or (),
                             require_incumbent_role=True,
                             skip_tasks=covered,
                         )
                         for tid, vals in st_any.items():
                             r_any.setdefault(tid, []).extend(vals)
-                        for tid, vals in st_agent.items():
+                        for tid, vals in st_a.items():
                             r_agent.setdefault(tid, []).extend(vals)
+                        for tid, vals in st_acany.items():
+                            r_ac_any.setdefault(tid, []).extend(vals)
+                        for tid, vals in st_aca.items():
+                            r_ac_agent.setdefault(tid, []).extend(vals)
+                        for tid, vals in st_tany.items():
+                            r_tot_any.setdefault(tid, []).extend(vals)
+                        for tid, vals in st_ta.items():
+                            r_tot_agent.setdefault(tid, []).extend(vals)
                 if r_any:
-                    _commit_bucket(r_agent, r_any)
+                    _commit_bucket(r_agent, r_any, r_ac_agent, r_ac_any, r_tot_agent, r_tot_any)
 
         if not resolved_vals:
             return {}, None
         by_task: dict[str, dict[str, Any]] = {}
         for tid, vals in resolved_vals.items():
             mean_r = round(sum(vals) / len(vals), 4)
-            by_task[tid] = {
+            rec: dict[str, Any] = {
                 "probe_pass_rate": mean_r,
                 "probe_passed": mean_r >= 1.0 - 1e-9,
                 "probe_status": "passed" if mean_r >= 1.0 - 1e-9 else "failed",
             }
+            if tid in resolved_ac_totals:
+                rec["active_control_total"] = max(resolved_ac_totals[tid])
+            if tid in resolved_ac_vals and (rec.get("active_control_total") is None or rec["active_control_total"] > 0):
+                rec["active_control_pass_rate"] = round(sum(resolved_ac_vals[tid]) / len(resolved_ac_vals[tid]), 4)
+            by_task[tid] = rec
         agg = round(sum(v["probe_pass_rate"] for v in by_task.values()) / len(by_task), 4)
         return by_task, agg
 
@@ -3466,7 +3553,150 @@ class Evolution:
 
     def view(self, run_id: str) -> dict[str, Any]:
         with Ledger(self.ledger_path) as ledger:
-            return fold(ledger.events(run_id))
+            events = ledger.events(run_id)
+        folded = fold(events)
+        voi_reprobes = [
+            {"at": ev.at, "seq": ev.seq, **ev.body}
+            for ev in events
+            if ev.kind == "voi_reprobe_checked" and isinstance(ev.body, Mapping)
+        ]
+        if voi_reprobes:
+            folded["voi_reprobes"] = voi_reprobes
+        return folded
+
+    def _incumbent_template_scores_by_task(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+    ) -> dict[str, float]:
+        """Extract newest-first per-task deterministic ``template_score`` for ``incumbent``."""
+
+        out: dict[str, float] = {}
+        target = incumbent.digest
+        for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping) or not round_.get("finished"):
+                continue
+            tattr = round_.get("template_attribution")
+            arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+            if isinstance(arms, Mapping):
+                for adata in arms.values():
+                    if not isinstance(adata, Mapping) or adata.get("harness") != target:
+                        continue
+                    tmap = adata.get("tasks")
+                    if isinstance(tmap, Mapping):
+                        for tid, tdata in tmap.items():
+                            if tid in out or not isinstance(tdata, Mapping):
+                                continue
+                            tpl = tdata.get("template")
+                            if (
+                                isinstance(tpl, Mapping)
+                                and tpl.get("status") in ("ok", "drift")
+                                and (sc := finite_float(tpl.get("score"))) is not None
+                            ):
+                                out[str(tid)] = float(sc)
+            for ep in round_.get("episodes") or ():
+                if not isinstance(ep, Mapping) or not ep.get("fast_track"):
+                    continue
+                if ep.get("harness") != target or not usable(ep):
+                    continue
+                tid = str(ep.get("task") or "")
+                if tid and tid not in out and (sc := finite_float(ep.get("score"))) is not None:
+                    out[tid] = float(sc)
+        return out
+
+    def _deadline_wind_down_needed(
+        self,
+        view: Mapping[str, Any],
+        generation: int,
+    ) -> dict[str, Any] | None:
+        """Check whether host ``deadline_unix`` leaves insufficient time for an upcoming round plus holdout reserve."""
+
+        deadline = getattr(self.config, "deadline_unix", None)
+        if deadline is None:
+            return None
+        now = time.time()
+        remaining = float(deadline) - now
+        reserve = float(getattr(self.config, "holdout_verify_reserve_seconds", 2400.0))
+        ft_expected = self._fast_track_regime(generation, dict(view)) if generation > 0 else False
+        est_round = estimate_upcoming_round_seconds(
+            view,
+            self.config,
+            generation=generation,
+            fast_track_expected=ft_expected,
+            n_tasks=len(self.tasks),
+        )
+        finished = [
+            int(r.get("generation") or 0)
+            for r in (view.get("rounds") or ())
+            if isinstance(r, Mapping) and r.get("finished")
+        ]
+        should_stop = (
+            remaining < (est_round + reserve)
+            if (generation >= 1 or bool(finished))
+            else remaining <= 0.0
+        )
+        if not should_stop:
+            return None
+        return {
+            "ended_early": True,
+            "reason": "wall_clock_deadline",
+            "deadline_unix": round(float(deadline), 3),
+            "remaining_seconds": round(remaining, 1),
+            "estimated_round_seconds": round(est_round, 1),
+            "holdout_verify_reserve_seconds": round(reserve, 1),
+            "planned_generations": self.config.generations,
+            "last_generation": max(finished) if finished else -1,
+            "skipped_generation": int(generation),
+        }
+
+    def _maybe_auto_verify_holdout(
+        self,
+        run_id: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Trigger ``verify_holdout`` automatically on finish when ``auto_verify_on_finish=True``."""
+
+        if not bool(getattr(self.config, "auto_verify_on_finish", False)):
+            return result
+        if not getattr(getattr(self, "suite", None), "holdout", ()):
+            return result
+        try:
+            view = self.view(run_id)
+        except Exception:
+            return result
+        if view.get("status") != "finished":
+            return result
+        final_dig = str(view.get("incumbent") or result.get("final") or "").strip()
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "")
+        ver_obj = view.get("verification") if isinstance(view.get("verification"), Mapping) else {}
+        held = ver_obj.get("holdout")
+        if isinstance(held, Mapping) and held.get("complete") is not False:
+            held_versions = held.get("versions") if isinstance(held.get("versions"), Mapping) else {}
+            target_label = "final" if (final_dig and final_dig != seed_dig) else "seed"
+            target_ver = held_versions.get(target_label)
+            verified_dig = str(target_ver.get("digest") or "") if isinstance(target_ver, Mapping) else ""
+            if held_versions and final_dig and verified_dig == final_dig:
+                return {**result, "holdout_verified": True, "holdout_verification_reused": True}
+        from .verify import verify_holdout
+
+        try:
+            verified = verify_holdout(
+                self.ledger_path,
+                run_id,
+                concurrency=self.config.concurrency,
+                cancel=self.cancel,
+            )
+        except (Cancelled, KeyboardInterrupt):
+            raise
+        except Exception as exc:
+            return {
+                **result,
+                "holdout_verified": False,
+                "holdout_verification_error": f"{type(exc).__name__}: {exc}"[:1000],
+            }
+        self._notify("holdout_verified", verified)
+        return {**result, "holdout_verified": True, "holdout_verification": verified}
 
     def _open_benches(self) -> None:
         """Open every training bench in this thread and fill the caches episodes read concurrently."""
@@ -3605,6 +3835,7 @@ class Evolution:
         if self.config.concurrency >= 8:
             for thread_var in _HIGH_CONCURRENCY_THREAD_VARS:
                 os.environ.setdefault(thread_var, "1")
+        final_result: dict[str, Any] | None = None
         with writer_lease(self.ledger_path, run_id) as lease:
             lease_lock = getattr(self, "_lease_lock", None)
             with lease_lock if lease_lock is not None else contextlib.nullcontext():
@@ -3621,7 +3852,7 @@ class Evolution:
                     with clock.awake():  # judging and the gaps between sessions too, not only the agents
                         result = self._rounds(run_id, stop)
                     if result is not None:
-                        return result
+                        final_result = dict(result)
                 except (RunStopped, Cancelled, KeyboardInterrupt) as error:
                     # asked to stop (Ctrl-C included): resumable
                     self.cancel.set()
@@ -3637,14 +3868,15 @@ class Evolution:
                     self.cancel.set()
                     self._log(run_id, "evolve_failed", {"error": f"{type(error).__name__}: {error}"[:2000]})
                     raise
-                with Ledger(self.ledger_path) as ledger:
-                    events = ledger.events(run_id)
-                    view = fold(events)
-                    spent = spent_by(ledger, view)
-                durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
-                result = {**result_of(view, spent), **durations}
-                self._log(run_id, "evolve_finished", result)
-                return result
+                if final_result is None:
+                    with Ledger(self.ledger_path) as ledger:
+                        events = ledger.events(run_id)
+                        view = fold(events)
+                        spent = spent_by(ledger, view)
+                    durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
+                    deadline_meta = getattr(self, "_deadline_wind_down", None) or {}
+                    final_result = {**result_of(view, spent), **durations, **deadline_meta}
+                    self._log(run_id, "evolve_finished", final_result)
             finally:
                 lease_lock = getattr(self, "_lease_lock", None)
                 with lease_lock if lease_lock is not None else contextlib.nullcontext():
@@ -3655,6 +3887,7 @@ class Evolution:
                         _ACTIVE_MODEL_RUNS = max(0, _ACTIVE_MODEL_RUNS - 1)
                         is_last = _ACTIVE_MODEL_RUNS == 0
                     self._release_model_context(last_active_run=is_last)
+        return self._maybe_auto_verify_holdout(run_id, final_result)
 
     def _rounds(self, run_id: str, stop: Callable[[], bool] | None) -> dict[str, Any] | None:
         """Every remaining round; the recorded result when the run had already finished, else None."""
@@ -3662,6 +3895,7 @@ class Evolution:
         self._open_benches()
         prev_stop = getattr(self, "_active_stop", None)
         self._active_stop = stop
+        self._deadline_wind_down: dict[str, Any] | None = None
         resumed = True
         try:
             while True:
@@ -3684,6 +3918,10 @@ class Evolution:
                     return None
                 if stop is not None and stop():
                     raise RunStopped(f"stopped before round {state.generation}")
+                wind_down = self._deadline_wind_down_needed(view, state.generation)
+                if wind_down is not None:
+                    self._deadline_wind_down = wind_down
+                    return None
                 if state.generation == 1:
                     if self._should_run_bootstrap(view, state):
                         grad_cand = self._run_bootstrap(run_id, view, state, stop=stop)
@@ -3691,6 +3929,10 @@ class Evolution:
                         state = self.state(view)
                         if stop is not None and stop():
                             raise RunStopped(f"stopped before round {state.generation}")
+                        wind_down_post_boot = self._deadline_wind_down_needed(view, state.generation)
+                        if wind_down_post_boot is not None:
+                            self._deadline_wind_down = wind_down_post_boot
+                            return None
                         if grad_cand is not None:
                             self._round(run_id, view, state, graduated_candidate=grad_cand)
                             continue
@@ -5485,16 +5727,35 @@ class Evolution:
         bench = self.benches[task.id]
         diag_rates: list[float] = []
         diag_errors: list[str] = []
+        diag_skipped_empty_count = 0
         probe_evals: list[dict[str, Any]] = []
         skipped_inactive_count = 0
         skipped_early_exit_count = 0
+        bench_stage_size: int | None = None
+        if has_diags:
+            with contextlib.suppress(Exception):
+                bench_stage_size = int(bench.stage(SCORED_STAGE).size)
 
         for entry in own_entries:
             if has_diags:
                 dsum = entry.get("diagnostics") if isinstance(entry.get("diagnostics"), Mapping) else None
                 if isinstance(dsum, Mapping):
-                    if dsum.get("diagnostic_status") in ("error", "missing") or dsum.get("error"):
-                        diag_errors.append(str(dsum.get("error") or dsum.get("diagnostic_status") or "error"))
+                    d_st = str(dsum.get("diagnostic_status") or dsum.get("status") or "").strip().lower()
+                    if d_st in ("error", "missing") or dsum.get("error"):
+                        diag_errors.append(str(dsum.get("error") or d_st or "error"))
+                    elif d_st == "skipped_empty":
+                        raw_orig = dsum.get("stage_origins")
+                        if raw_orig is None:
+                            raw_orig = dsum.get("n_checked")
+                        d_orig = (
+                            int(raw_orig)
+                            if isinstance(raw_orig, (int, float)) and not isinstance(raw_orig, bool)
+                            else bench_stage_size
+                        )
+                        if d_orig is not None and d_orig > 0:
+                            diag_errors.append("diagnostic_skipped_empty_nonempty_stage")
+                        else:
+                            diag_skipped_empty_count += 1
                     else:
                         vr = dsum.get("violation_rate")
                         if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
@@ -5537,6 +5798,9 @@ class Evolution:
         elif diag_rates:
             diag_rate = float(sum(diag_rates) / len(diag_rates))
             diag_status = "ok"
+        elif diag_skipped_empty_count > 0 and diag_skipped_empty_count == len(own_entries):
+            diag_rate = None
+            diag_status = "skipped_empty"
         else:
             diag_rate = None
             diag_status = "missing"
@@ -5648,6 +5912,141 @@ class Evolution:
         }
 
     @staticmethod
+    def _incumbent_active_control_summary(
+        incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+        task_groups: Mapping[str, str] | None = None,
+    ) -> tuple[float | None, dict[str, float], dict[str, dict[str, Any]]]:
+        """Extract incumbent overall & per-group ``active_control_pass_rate`` and per-task probe summaries."""
+
+        per_task: dict[str, dict[str, Any]] = {}
+        ac_by_task: dict[str, float] = {}
+        for tid, entries in incumbent_entries_by_task.items():
+            p_rates: list[float] = []
+            ac_rates: list[float] = []
+            ac_totals: list[int] = []
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                psum = entry.get("probes")
+                if not isinstance(psum, Mapping):
+                    continue
+                st = str(psum.get("probe_status") or psum.get("status") or "").strip().lower()
+                if st in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+                    continue
+                pr = finite_float(psum.get("probe_pass_rate"))
+                if pr is not None:
+                    p_rates.append(max(0.0, min(1.0, pr)))
+                _acp, ac_tot, ac_r = extract_active_control_info(psum)
+                if ac_tot is not None:
+                    ac_totals.append(ac_tot)
+                if ac_r is not None:
+                    ac_rates.append(ac_r)
+            if p_rates or ac_rates:
+                rec: dict[str, Any] = {}
+                if p_rates:
+                    mr = round(sum(p_rates) / len(p_rates), 4)
+                    rec["probe_pass_rate"] = mr
+                    rec["probe_passed"] = mr >= 1.0 - 1e-9
+                    rec["probe_status"] = "passed" if mr >= 1.0 - 1e-9 else "failed"
+                if ac_totals:
+                    rec["active_control_total"] = max(ac_totals)
+                if ac_rates and (rec.get("active_control_total") is None or rec["active_control_total"] > 0):
+                    mac = round(sum(ac_rates) / len(ac_rates), 4)
+                    rec["active_control_pass_rate"] = mac
+                    ac_by_task[str(tid)] = mac
+                per_task[str(tid)] = rec
+        inc_ac_agg = round(sum(ac_by_task.values()) / len(ac_by_task), 4) if ac_by_task else None
+        group_lists: dict[str, list[float]] = {}
+        for tid, ac_r in ac_by_task.items():
+            gname = str((task_groups or {}).get(tid) or "").strip()
+            if gname:
+                group_lists.setdefault(gname, []).append(ac_r)
+        inc_group_ac = {g: round(sum(vs) / len(vs), 4) for g, vs in sorted(group_lists.items()) if vs}
+        return inc_ac_agg, inc_group_ac, per_task
+
+    @staticmethod
+    def _incumbent_diagnostics_by_task(
+        incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> dict[str, dict[str, Any]]:
+        """Extract per-task incumbent diagnostic summaries (including ``skipped_empty`` and ``stage_origins``)."""
+
+        out: dict[str, dict[str, Any]] = {}
+        for tid, entries in incumbent_entries_by_task.items():
+            rates: list[float] = []
+            saw_empty = False
+            saw_not_declared = False
+            origins_vals: list[int] = []
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                dsum = entry.get("diagnostics")
+                if not isinstance(dsum, Mapping):
+                    continue
+                st = str(dsum.get("diagnostic_status") or dsum.get("status") or "").strip().lower()
+                raw_o = dsum.get("stage_origins")
+                if raw_o is None:
+                    raw_o = dsum.get("n_checked")
+                if isinstance(raw_o, (int, float)) and not isinstance(raw_o, bool) and int(raw_o) >= 0:
+                    origins_vals.append(int(raw_o))
+                if st == "skipped_empty":
+                    saw_empty = True
+                    continue
+                if st == "not_declared":
+                    saw_not_declared = True
+                    continue
+                vr = finite_float(dsum.get("violation_rate"))
+                if vr is not None:
+                    rates.append(vr)
+            if rates:
+                rec: dict[str, Any] = {"violation_rate": round(max(rates), 6), "diagnostic_status": "ok"}
+                if origins_vals:
+                    rec["stage_origins"] = max(origins_vals)
+                out[str(tid)] = rec
+            elif saw_empty:
+                rec = {"violation_rate": None, "diagnostic_status": "skipped_empty"}
+                if origins_vals:
+                    rec["stage_origins"] = max(origins_vals)
+                out[str(tid)] = rec
+            elif saw_not_declared:
+                out[str(tid)] = {"violation_rate": None, "diagnostic_status": "not_declared"}
+        return out
+
+    def _evaluate_outer_v2_gates(
+        self,
+        pairs: Sequence[TaskPair],
+        incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+        *,
+        task_groups: Mapping[str, str] | None = None,
+    ) -> CandidateValidityVerdict:
+        """Evaluate ``evaluate_candidate_gates`` with incumbent ``active_control_pass_rate`` & ``skipped_empty``."""
+
+        policy = self._gate_policy()
+        inc_ac_agg, inc_group_ac, inc_probes_map = self._incumbent_active_control_summary(
+            incumbent_entries_by_task, task_groups=task_groups
+        )
+        inc_diags_map = self._incumbent_diagnostics_by_task(incumbent_entries_by_task)
+        cand_diags_map: dict[str, dict[str, Any]] = {}
+        for pair in pairs:
+            d_rec: dict[str, Any] = {
+                "violation_rate": pair.diagnostic_violation_rate,
+                "diagnostic_status": pair.diagnostic_status,
+            }
+            if pair.task in self.benches:
+                with contextlib.suppress(Exception):
+                    d_rec["stage_origins"] = int(self.benches[pair.task].stage(SCORED_STAGE).size)
+            cand_diags_map[pair.task] = d_rec
+        return evaluate_candidate_gates(
+            pairs,
+            cand_diags_map,
+            policy,
+            task_groups=task_groups,
+            incumbent_probes=inc_probes_map or None,
+            incumbent_active_control_pass_rate=inc_ac_agg,
+            incumbent_group_active_control_rates=inc_group_ac or None,
+            incumbent_diagnostics=inc_diags_map or None,
+        )
+
+    @staticmethod
     def _build_task_pair(
         task: TaskSpec,
         own_evals: tuple[Evaluation, ...],
@@ -5690,9 +6089,11 @@ class Evolution:
         shared_probe_cache = self._prefetch_round_v2_metadata(
             run_id, generation, candidates, entries, incumbent_harness=incumbent_harness
         )
+        task_groups = self._task_groups_map()
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         for candidate in candidates:
             pairs = []
+            inc_by_task: dict[str, list[dict[str, Any]]] = {}
             missing = False
             for task in self.tasks:
                 own = [
@@ -5704,6 +6105,7 @@ class Evolution:
                 if not own or not theirs:
                     missing = True
                     break
+                inc_by_task[task.id] = theirs
                 own_evals = tuple(self._evaluation(entry) for entry in own)
                 v2_meta = self._task_pair_v2_metadata(
                     task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
@@ -5725,7 +6127,9 @@ class Evolution:
                 deterministic=True,
             )
             if decision.adopted:
-                return True
+                v2_verdict = self._evaluate_outer_v2_gates(pairs, inc_by_task, task_groups=task_groups)
+                if v2_verdict.ok:
+                    return True
         return False
 
     def _gen0_bootstrap_baseline(self, view: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -6630,7 +7034,9 @@ class Evolution:
             if (generation == 0 and plan)
             else (self._gen0_repeats() if generation == 0 else self.config.repeats)
         )
-        voi_reprobe_due, _ = _voi_reprobe_due(view, max_episode_seconds=self.config.minutes * 60.0)
+        voi_reprobe_due, voi_reprobe_reason = _voi_reprobe_due(
+            view, max_episode_seconds=self.config.minutes * 60.0
+        )
         gates_obj = getattr(getattr(self, "suite", None), "gates", None)
         raw_md = getattr(gates_obj, "min_delta", None)
         eff_min_delta = (
@@ -6641,6 +7047,36 @@ class Evolution:
             and float(raw_md) > 0.0
             else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
         )
+        voi_probe_record: dict[str, Any] | None = None
+        if (
+            voi_reprobe_due
+            and generation > 0
+            and not is_graduation
+            and not plan
+            and self.config.auto_fast_track
+            and not self.config.template_fast_track
+        ):
+            voi_probe_record = self._run_incumbent_voi_probe(
+                run_id,
+                generation,
+                incumbent,
+                view,
+                snapshot,
+                measurement,
+                reason=voi_reprobe_reason,
+                min_delta=eff_min_delta,
+            )
+            if voi_probe_record is not None:
+                prior_probes = [
+                    r for r in (view.get("voi_reprobes") or ())
+                    if isinstance(r, Mapping)
+                    and not (
+                        int(r.get("generation") or 0) == generation
+                        and str(r.get("incumbent") or "") == incumbent.digest
+                    )
+                ]
+                view = {**view, "voi_reprobes": [*prior_probes, voi_probe_record]}
+                voi_reprobe_due = False
         stall_is_shrinkage = _fast_track_stall_is_shrinkage(view, min_delta=eff_min_delta)
         stall_reset_probe = (
             generation > 0
@@ -6648,12 +7084,18 @@ class Evolution:
             and self.config.auto_fast_track
             and not self.config.template_fast_track
             and (
-                (
-                    _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
-                    and not stall_is_shrinkage
-                    and not _fast_track_stall_reset_blocked(view, max_episode_seconds=self.config.minutes * 60.0)[0]
+                bool(voi_probe_record.get("positive_voi"))
+                if voi_probe_record is not None
+                else (
+                    (
+                        _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+                        and not stall_is_shrinkage
+                        and not _fast_track_stall_reset_blocked(
+                            view, max_episode_seconds=self.config.minutes * 60.0
+                        )[0]
+                    )
+                    or voi_reprobe_due
                 )
-                or voi_reprobe_due
             )
         )
 
@@ -7280,6 +7722,25 @@ class Evolution:
                                                                        "candidate": candidate["name"]},
                                              confidence=confidence,
                                              **({"deterministic": True} if pair_det else {})).to_dict()
+                    v2_verdict = self._evaluate_outer_v2_gates(
+                        pairs,
+                        {task.id: filtered_pool.get(task.id, []) for task in self.tasks},
+                        task_groups=self._task_groups_map(),
+                    )
+                    if v2_verdict.incumbent_active_control_pass_rate is not None:
+                        decision["incumbent_active_control_pass_rate"] = v2_verdict.incumbent_active_control_pass_rate
+                    if v2_verdict.required_active_control_pass_rate is not None:
+                        decision["required_active_control_pass_rate"] = v2_verdict.required_active_control_pass_rate
+                    if v2_verdict.group_active_control_pass_rates:
+                        decision["group_active_control_pass_rates"] = dict(v2_verdict.group_active_control_pass_rates)
+                    if v2_verdict.required_group_active_control_pass_rates:
+                        decision["required_group_active_control_pass_rates"] = dict(
+                            v2_verdict.required_group_active_control_pass_rates
+                        )
+                    if decision.get("adopted") and not v2_verdict.probe_passed:
+                        decision["adopted"] = False
+                        decision["reason"] = v2_verdict.probe_reason
+                        decision["probe_failures"] = dict(v2_verdict.probe_failures)
                     decision["pooled_delta"] = decision.get("delta")
                     decision["within_round_delta"] = (
                         round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
@@ -8754,6 +9215,7 @@ class Evolution:
         bootstrap_step: int | None = None,
         fast_track_note_override: str | None = None,
         suppress_discovery: bool = False,
+        sibling_screens_path: Path | None = None,
     ) -> dict[str, Any]:
         config = self.config
         with Ledger(self.ledger_path) as ledger:  # the training tasks' guidance only: never a holdout task's
@@ -8876,6 +9338,8 @@ class Evolution:
                     ev_opt_payload["cold_start_drafts"] = cold_drafts
                 if suppress_discovery:
                     ev_opt_payload["suppress_discovery"] = True
+                if sibling_screens_path is not None:
+                    ev_opt_payload["sibling_screens_path"] = sibling_screens_path
                 ev_extra.update(_filter_optional_kwargs(run_evolver, ev_opt_payload))
                 ft_note = (
                     fast_track_note_override
@@ -9258,6 +9722,31 @@ class Evolution:
             if force_template_only is not None
             else self._auto_fast_track_force_template_only(generation, view)
         )
+        cov_audit: Mapping[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            cov_audit = audit_mechanism_coverage(
+                build_attribution_records(view),
+                view.get("screens") or (),
+            )
+        branch_charters = assign_beam_branch_charters(
+            n_branches,
+            parents=[p_info for p_info, _ in branch_plan],
+            incumbent_digest=incumbent.digest,
+            coverage_audit=cov_audit,
+            fast_track_active=fast_track_active,
+            model_tools_enabled=self._model_tools_enabled(),
+        )
+        sibling_screens_path: Path | None = None
+        if n_branches > 1 and isinstance(getattr(self, "ledger_path", None), Path):
+            safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stage_tag or "")).strip("_")
+            fname = (
+                f"g{generation}_{safe_tag}_sibling_screens.jsonl"
+                if safe_tag
+                else f"g{generation}_sibling_screens.jsonl"
+            )
+            sibling_screens_path = self._drafts_dir(run_id) / fname
+            with contextlib.suppress(OSError):
+                sibling_screens_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Partition generation standalone-training budget across parallel beam branches so one branch
         # cannot starve sibling branches while strictly respecting model_max_trains_per_gen.
@@ -9295,6 +9784,7 @@ class Evolution:
                 fast_track_active=fast_track_active,
                 incumbent_digest=incumbent.digest,
                 incumbent_local_score=inc_local_score,
+                branch_charter=branch_charters[idx] if idx < len(branch_charters) else None,
             )
             combined_note = f"{relay_note.strip()}\n\n{beam_note.strip()}\n" if relay_note.strip() else beam_note
             branch_archived = dict(extra_archived or {})
@@ -9331,6 +9821,7 @@ class Evolution:
                 isolated_caches=parallel,
                 workers=branch_workers,
                 branch_model_context=branch_mctxs[idx],
+                sibling_screens_path=sibling_screens_path,
                 **({"suppress_discovery": True} if suppress_discovery else {}),
                 **(
                     {"force_template_only": force_template_only}
@@ -9635,6 +10126,13 @@ class Evolution:
         )
         if config.beam_width > 1 and config.candidates >= 2:
             resolved_parents = self._resolve_beam_parents(state.frontier, incumbent)
+            if len(resolved_parents) == 1 and not seed_only_cold:
+                base_info, base_harness = resolved_parents[0]
+                base_lbl = str(base_info.get("label") or "incumbent")
+                resolved_parents.append((
+                    {**base_info, "role": "incumbent_fork", "label": f"{base_lbl}#explore"},
+                    base_harness,
+                ))
             if len(resolved_parents) >= 2:
                 seen |= {behavior_digest(h) for _, h in resolved_parents}
                 branch_results = self._run_beam_branches(
@@ -9776,6 +10274,21 @@ class Evolution:
             if config.beam_width > 1 and new_budget >= 2
             else []
         )
+        seed_dig_early = str(
+            ((live_view.get("seed") or {}) if isinstance(live_view.get("seed"), Mapping) else {}).get("digest") or ""
+        )
+        if (
+            len(beam_parents) == 1
+            and config.beam_width > 1
+            and new_budget >= 2
+            and not (is_seed_only_frontier(state.frontier, seed_dig_early) and incumbent.digest == seed_dig_early)
+        ):
+            base_info, base_harness = beam_parents[0]
+            base_lbl = str(base_info.get("label") or "incumbent")
+            beam_parents.append((
+                {**base_info, "role": "incumbent_fork", "label": f"{base_lbl}#explore"},
+                base_harness,
+            ))
         relay_note = render_relay_brief(
             generation=generation, stage=stage, total_stages=total_stages,
             stage_tasks=stage_tasks, prior_stages=completed_stages,
@@ -10366,10 +10879,12 @@ class Evolution:
                 stage_min_group_probe = (
                     stage_policy.min_group_probe_rate if stage_req_probe is not None else None
                 )
+                inc_tpl_scores = self._incumbent_template_scores_by_task(stage_live_view, incumbent)
                 ranked = rank_stage_candidates(
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
+                    incumbent_template_scores=inc_tpl_scores or None,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
                     required_probe_pass_rate=stage_req_probe,
@@ -10504,6 +11019,164 @@ class Evolution:
                     if future is not None:
                         future.cancel()
                 raise
+
+    def _run_incumbent_voi_probe(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        view: Mapping[str, Any],
+        snapshot: Snapshot,
+        measurement: str,
+        *,
+        reason: str = "",
+        min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
+    ) -> dict[str, Any] | None:
+        """Run a lightweight incumbent-only VOI probe (1 rep across ceil(K/2)..K stratified tasks, 0 candidate
+        agent episodes) against exact deterministic ``template_score``, log ``voi_reprobe_checked`` to reset
+        ``ft_rounds`` / ``ft_gain`` counters cleanly, and decide whether inner-loop agents show genuine VOI."""
+
+        for prev in reversed(view.get("voi_reprobes") or ()):
+            if (
+                isinstance(prev, Mapping)
+                and int(prev.get("generation") or 0) == int(generation)
+                and str(prev.get("incumbent") or "") == incumbent.digest
+            ):
+                return dict(prev)
+
+        probe_tasks = _select_voi_probe_tasks(self.tasks, generation=generation)
+        active_tasks = [t for t in probe_tasks if t.id in self.benches]
+        if not active_tasks:
+            return None
+
+        probe_plan_id = digest({
+            "schema": "ecogym.voi-reprobe/1",
+            "run": run_id,
+            "generation": int(generation),
+            "incumbent": incumbent.digest,
+            "tasks": [t.id for t in active_tasks],
+            "measurement": measurement,
+        })
+        specs: list[tuple[Harness, str, str | None, TaskSpec, int]] = [
+            (incumbent, "incumbent", None, task, 0) for task in active_tasks
+        ]
+        recovered, attempts = self._recover_episodes(run_id, generation, probe_plan_id, snapshot)
+        probe_entries = self._run_episode_pool(
+            specs, recovered, attempts, run_id, generation, snapshot, probe_plan_id,
+            prefix=f"voi-probe-g{generation}",
+        )
+        usable_entries = [e for e in probe_entries if isinstance(e, Mapping) and usable(dict(e))]
+        if not usable_entries:
+            return None
+
+        tpl_scores = self._incumbent_template_scores_by_task(view, incumbent)
+        missing_tpl_tasks: list[TaskSpec] = []
+        by_task_ep: dict[str, Mapping[str, Any]] = {}
+        for entry in usable_entries:
+            tid = str(entry.get("task") or "")
+            if tid:
+                by_task_ep[tid] = entry
+        for task in active_tasks:
+            ep = by_task_ep.get(task.id)
+            if ep is None:
+                continue
+            if task.id not in tpl_scores:
+                if ep.get("scored_start") and (sc := finite_float(ep.get("score"))) is not None:
+                    tpl_scores[task.id] = float(sc)
+                else:
+                    missing_tpl_tasks.append(task)
+        if missing_tpl_tasks:
+            with contextlib.suppress(Exception):
+                tpl_entries = self._fast_track_templates(
+                    run_id,
+                    generation,
+                    [(incumbent, "incumbent", None)],
+                    snapshot,
+                    f"{probe_plan_id}-tpl",
+                    tasks=missing_tpl_tasks,
+                    notify=False,
+                )
+                for te in tpl_entries:
+                    tid = str(te.get("task") or "")
+                    if tid and usable(te) and (sc := finite_float(te.get("score"))) is not None:
+                        tpl_scores[tid] = float(sc)
+
+        overs: list[float] = []
+        tpls: list[float] = []
+        task_details: dict[str, dict[str, Any]] = {}
+        probes_healthy = True
+        policy = self._gate_policy()
+        probe_floor = policy.min_probe_pass_rate if policy.require_probes else None
+
+        for task in active_tasks:
+            ep = by_task_ep.get(task.id)
+            if ep is None:
+                continue
+            ep_sc = finite_float(ep.get("score"))
+            tpl_sc = finite_float(tpl_scores.get(task.id))
+            if ep_sc is None:
+                continue
+            if tpl_sc is None and ep.get("scored_start"):
+                tpl_sc = ep_sc
+            if tpl_sc is None:
+                continue
+            over = float(ep_sc - tpl_sc)
+            overs.append(over)
+            tpls.append(float(tpl_sc))
+            task_details[task.id] = {
+                "episode": ep.get("episode"),
+                "episode_score": round(float(ep_sc), 6),
+                "template_score": round(float(tpl_sc), 6),
+                "episode_over_template": round(over, 6),
+                "scored_start": bool(ep.get("scored_start")),
+            }
+            psum = ep.get("probes") if isinstance(ep.get("probes"), Mapping) else None
+            if policy.require_probes and isinstance(psum, Mapping):
+                pst = str(psum.get("probe_status") or "").strip().lower()
+                pr = finite_float(psum.get("probe_pass_rate"))
+                if (
+                    pst in ("error", "missing")
+                    or (probe_floor is not None and pr is not None and pr + 1e-9 < float(probe_floor))
+                    or (probe_floor is None and psum.get("probe_passed") is False)
+                ):
+                    probes_healthy = False
+
+        n_tasks = len(overs)
+        if n_tasks <= 0:
+            return None
+        mean_tpl = sum(tpls) / n_tasks
+        mean_over = sum(overs) / n_tasks
+        scored_start_count = sum(1 for e in usable_entries if bool(e.get("scored_start")))
+        scored_start_rate = scored_start_count / len(usable_entries)
+        near_zero = min(AUTO_FAST_TRACK_NEAR_ZERO_OVER, 0.1 * float(min_delta))
+        positive_voi = bool(
+            mean_over > near_zero
+            and mean_over >= float(min_delta)
+            and scored_start_rate < VOI_REPROBE_FAST_TRACK_KEEP
+            and probes_healthy
+        )
+        record: dict[str, Any] = {
+            "schema": "ecogym.voi-reprobe/1",
+            "generation": int(generation),
+            "incumbent": incumbent.digest,
+            "reason": str(reason or ""),
+            "tasks": [t.id for t in active_tasks],
+            "episodes": [dict(e) for e in probe_entries],
+            "n_tasks": n_tasks,
+            "n_episodes": len(usable_entries),
+            "mean_tpl": round(mean_tpl, 6),
+            "mean_over": round(mean_over, 6),
+            "scored_start_count": scored_start_count,
+            "scored_start_rate": round(scored_start_rate, 4),
+            "min_delta": round(float(min_delta), 6),
+            "near_zero": round(near_zero, 6),
+            "probes_healthy": probes_healthy,
+            "positive_voi": positive_voi,
+            "decision": "full_agent" if positive_voi else "fast_track",
+            "task_details": task_details,
+        }
+        self._log(run_id, "voi_reprobe_checked", record)
+        return record
 
     def _relay_episodes(
         self,
@@ -11577,20 +12250,156 @@ def _extract_agent_local_baseline(
     return baseline
 
 
+def _select_voi_probe_tasks(tasks: Sequence[TaskSpec], *, generation: int) -> list[TaskSpec]:
+    """Select ``ceil(K/2)..K`` stratified tasks for the lightweight incumbent-only VOI probe."""
+
+    n = len(tasks)
+    if n <= 0:
+        return []
+    target_k = min(n, max(min(n, 4), math.ceil(n / 2)))
+    if target_k >= n:
+        return list(tasks)
+    return select_stage_tasks(
+        tasks,
+        generation=max(1, int(generation)),
+        stage=1,
+        total_stages=2,
+        batch_size=target_k,
+    )
+
+
+def _round_wall_duration_seconds(round_: Mapping[str, Any]) -> float | None:
+    """Observed wall-clock seconds for one finished round from timestamps or telemetry fallback."""
+
+    raw_wall = finite_float(round_.get("wall_seconds"))
+    if raw_wall is not None and raw_wall > 0.0:
+        return float(raw_wall)
+    started_at = round_.get("started_at")
+    finished_at = round_.get("finished_at")
+    if isinstance(started_at, str) and isinstance(finished_at, str):
+        with contextlib.suppress(ValueError):
+            delta = (datetime.fromisoformat(finished_at) - datetime.fromisoformat(started_at)).total_seconds()
+            if math.isfinite(delta) and delta > 0.0:
+                return float(delta)
+    ev_secs = 0.0
+    ev_obj = round_.get("evolver")
+    if isinstance(ev_obj, Mapping) and (s := finite_float(ev_obj.get("seconds"))) is not None and s > 0.0:
+        ev_secs += float(s)
+    ep_secs = [
+        float(s)
+        for ep in (round_.get("episodes") or ())
+        if isinstance(ep, Mapping)
+        and not ep.get("reused")
+        and (s := finite_float(ep.get("seconds"))) is not None
+        and s > 0.0
+    ]
+    if ev_secs > 0.0 or ep_secs:
+        return float(ev_secs + (max(ep_secs) if ep_secs else 0.0))
+    return None
+
+
+def estimate_upcoming_round_seconds(
+    view: Mapping[str, Any],
+    config: EvolveConfig,
+    *,
+    generation: int,
+    fast_track_expected: bool = False,
+    n_tasks: int = 0,
+) -> float:
+    """Estimate the upcoming round duration (seconds) from trailing observed rounds with a conservative fallback."""
+
+    ft_durs: list[float] = []
+    agent_gen_durs: list[float] = []
+    gen0_dur: float | None = None
+    for round_ in finished_rounds(view):
+        dur = _round_wall_duration_seconds(round_)
+        if dur is None or dur <= 0.0:
+            continue
+        gen = int(round_.get("generation") or 0)
+        if gen == 0:
+            gen0_dur = dur
+            continue
+        plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
+        is_ft = plan_ft or round_eval_scale(round_) == EVAL_SCALE_TEMPLATE
+        if is_ft:
+            ft_durs.append(dur)
+        else:
+            agent_gen_durs.append(dur)
+
+    def _median(vals: Sequence[float]) -> float:
+        ordered = sorted(vals)
+        mid = len(ordered) // 2
+        return ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
+
+    if fast_track_expected:
+        if ft_durs:
+            return round(_median(ft_durs[-3:]), 1)
+        return round(max(300.0, min(1800.0, float(config.evolver_minutes) * 60.0 * 0.5) + 180.0), 1)
+
+    if agent_gen_durs:
+        return round(_median(agent_gen_durs[-3:]), 1)
+    ev_s = float(config.evolver_minutes) * 60.0
+    if gen0_dur is not None:
+        return round(gen0_dur + ev_s, 1)
+    suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
+    suite_train = suite_obj.get("train") or ()
+    eff_tasks = max(1, int(n_tasks) or len(suite_train) or 4)
+    conc = max(1, int(config.concurrency))
+    waves = max(1, math.ceil((eff_tasks * max(1, int(config.repeats))) / conc))
+    ep_s = float(config.minutes) * 60.0 * waves
+    if generation == 0:
+        return round(ep_s, 1)
+    relay_extra = float(config.minutes) * 60.0 if config.stages > 1 else 0.0
+    return round(ev_s + ep_s + relay_extra, 1)
+
+
+def _latest_voi_reprobe(
+    view: Mapping[str, Any],
+    *,
+    incumbent: str | None = None,
+) -> Mapping[str, Any] | None:
+    """Return the most recent ``voi_reprobe_checked`` record (optionally filtered to ``incumbent``)."""
+
+    probes = view.get("voi_reprobes")
+    if not isinstance(probes, Sequence) or isinstance(probes, (str, bytes)):
+        return None
+    best: Mapping[str, Any] | None = None
+    best_gen = -1
+    for item in probes:
+        if not isinstance(item, Mapping):
+            continue
+        gen = int(item.get("generation") or 0)
+        if gen <= 0:
+            continue
+        if incumbent and item.get("incumbent") and str(item.get("incumbent")) != incumbent:
+            continue
+        if gen >= best_gen:
+            best_gen = gen
+            best = item
+    return best
+
+
 def _fast_track_drift_since_last_agent_voi(
     view: Mapping[str, Any],
 ) -> tuple[int, float, int | None, bool]:
-    """Count finished fast-track rounds and cumulative adopted fast-track gain since the last agent-episode round.
+    """Count finished fast-track rounds and cumulative adopted fast-track gain since the last agent-episode round
+    or lightweight ``voi_reprobe_checked`` event.
 
     Returns ``(ft_rounds, cumulative_ft_gain, last_agent_gen, last_agent_has_tattr)``.
     """
 
+    last_reprobe = _latest_voi_reprobe(view)
+    reprobe_gen = int(last_reprobe.get("generation") or 0) if last_reprobe is not None else 0
     ft_rounds = 0
     cumulative_gain = 0.0
     last_agent_gen: int | None = None
     last_agent_has_tattr = False
     for round_ in reversed(finished_rounds(view)):
         gen = int(round_.get("generation") or 0)
+        if reprobe_gen > 0 and gen < reprobe_gen:
+            last_agent_gen = reprobe_gen
+            last_agent_has_tattr = True
+            break
         scale = round_eval_scale(round_)
         plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
         eps = [e for e in (round_.get("episodes") or ()) if usable(e)]
@@ -11637,6 +12446,9 @@ def _fast_track_drift_since_last_agent_voi(
             last_agent_gen = gen
             last_agent_has_tattr = bool(round_.get("template_attribution"))
             break
+    if reprobe_gen > 0 and last_agent_gen is None:
+        last_agent_gen = reprobe_gen
+        last_agent_has_tattr = True
     return ft_rounds, round(cumulative_gain, 6), last_agent_gen, last_agent_has_tattr
 
 
@@ -12078,6 +12890,20 @@ def _auto_fast_track_status(
     )
     keep = _recent_template_keep_rate(dict(view), min_episodes=min_episodes)
     voi = _recent_template_attribution_voi(view, min_tasks=2, min_episodes=min_episodes)
+    latest_reprobe = _latest_voi_reprobe(view, incumbent=str(view.get("incumbent") or "") or None)
+    last_agent_round_gen = max(
+        (
+            int(r.get("generation") or 0)
+            for r in finished_rounds(view)
+            if round_eval_scale(r) == EVAL_SCALE_EPISODE or bool([e for e in _round_agent_episodes(r) if usable(e)])
+        ),
+        default=-1,
+    )
+    reprobe_is_fresh = bool(
+        latest_reprobe is not None and int(latest_reprobe.get("generation") or 0) > last_agent_round_gen
+    )
+    if reprobe_is_fresh and latest_reprobe is not None and bool(latest_reprobe.get("positive_voi")):
+        return False, ""
     stalled = _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
     runtime_guard = ""
     if stalled:
@@ -12088,18 +12914,38 @@ def _auto_fast_track_status(
                 f"（且当前在任模板单任务耗时中位数 {med_s:.0f}s，已占单回合预算 {max_episode_seconds:.0f}s 的 "
                 f"{med_s / max_episode_seconds:.0%}，为避免全回合探针大面积超时，保持快速通道并优先优化模板推理速度）"
             )
-        elif voi is not None and _fast_track_stall_is_shrinkage(view, min_delta=min_delta):
+        elif (voi is not None or reprobe_is_fresh) and _fast_track_stall_is_shrinkage(view, min_delta=min_delta):
             runtime_guard = (
                 "（近期快速通道未采纳源于本地→隐藏期缩水而非内循环空间回升，"
                 "保持快速通道并请切换新模型族或正交特征方向）"
             )
+        elif reprobe_is_fresh and latest_reprobe is not None and not bool(latest_reprobe.get("positive_voi")):
+            runtime_guard = (
+                "（轻量在任 VOI 探针证实内循环相对模板无正向空间，保持确定性快速通道）"
+            )
         else:
             return False, ""
     reprobe_due, _reprobe_reason = _voi_reprobe_due(
-        view, max_episode_seconds=max_episode_seconds, has_voi=(voi is not None)
+        view, max_episode_seconds=max_episode_seconds, has_voi=(voi is not None or reprobe_is_fresh)
     )
     if reprobe_due:
         return False, ""
+    if reprobe_is_fresh and latest_reprobe is not None and not bool(latest_reprobe.get("positive_voi")):
+        rp_over = finite_float(latest_reprobe.get("mean_over"))
+        rp_keep = finite_float(latest_reprobe.get("scored_start_rate"))
+        rp_tpl = finite_float(latest_reprobe.get("mean_tpl"))
+        rp_near = min(AUTO_FAST_TRACK_NEAR_ZERO_OVER, 0.1 * float(min_delta))
+        if (rp_over is not None and rp_over <= rp_near) or (
+            rp_keep is not None and rp_keep >= VOI_REPROBE_FAST_TRACK_KEEP
+        ):
+            over_txt = f"{rp_over:+.4f}" if rp_over is not None else "n/a"
+            keep_txt = f"{rp_keep:.0%}" if rp_keep is not None else "n/a"
+            tpl_txt = f"{rp_tpl:+.4f}" if rp_tpl is not None else "n/a"
+            return (
+                True,
+                f"轻量在任 VOI 探针已复核（模板固定分 {tpl_txt}，智能体净增 {over_txt}，"
+                f"起始模板评分率 {keep_txt}），内循环无新增空间，保持确定性快速通道{runtime_guard}",
+            )
     if voi is not None:
         if int(voi.get("n_episodes") or 0) < max(1, int(min_episodes)):
             return False, ""
@@ -12310,5 +13156,6 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
-           "claim_resume", "finish_run", "measured_sources", "orchestration_sources", "owner", "parse_model_ring",
-           "result_of", "run_models", "spent_by", "stale", "usable"]
+           "claim_resume", "estimate_upcoming_round_seconds", "finish_run", "measured_sources",
+           "orchestration_sources", "owner", "parse_model_ring", "result_of", "run_models", "spent_by", "stale",
+           "usable"]

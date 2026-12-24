@@ -41,6 +41,10 @@ def effective_relay_candidates(
 
 MIN_STAGE_MINUTES = 35.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
+ROBUST_TAIL_DEADZONE_CAP_SHARE = 0.25  # stage-ranking noise-calibrated tail deadzone floor as share of task_cap
+ROBUST_TAIL_DEADZONE_SD_MULT = 1.0  # stage-ranking noise-calibrated tail deadzone scaling on incumbent task SD
+INCUMBENT_R1_OUTLIER_THRESHOLD = 0.03  # |inc_ep - inc_tpl| threshold triggering R=1 incumbent outlier anchoring
+INCUMBENT_R1_OUTLIER_ANCHOR_BAND = 0.015  # winsorized half-band around inc_tpl for extreme R=1 incumbent outliers
 DEFAULT_MIN_DELTA = 0.005  # default practical suite delta (matches SuiteGates.min_delta)
 DEFAULT_TASK_CAP = 0.03  # default per-task regression cap (matches SuiteGates.task_cap)
 SPLIT_MIN_DELTA_SHARE = 0.4  # 50%-split & stepping-stone mean floor relative to practical min_delta
@@ -615,6 +619,16 @@ def _extract_diag_dict(raw: Any) -> dict[str, Any] | None:
         out["diagnostic_status"] = status
     elif rate is not None:
         out["diagnostic_status"] = "ok"
+    for key in ("stage_origins", "n_checked", "n_total"):
+        raw_n = raw.get(key)
+        if (
+            isinstance(raw_n, (int, float))
+            and not isinstance(raw_n, bool)
+            and math.isfinite(float(raw_n))
+            and int(raw_n) >= 0
+        ):
+            out["stage_origins"] = int(raw_n)
+            break
     return out
 
 
@@ -693,18 +707,27 @@ def _merge_task_diag_records(records: Sequence[Mapping[str, Any]]) -> dict[str, 
         return None
     rates: list[float] = []
     statuses: list[str] = []
+    origins_vals: list[int] = []
     for rec in records:
         st = str(rec.get("diagnostic_status") or "").strip().lower()
         if st:
             statuses.append(st)
+        raw_orig = rec.get("stage_origins")
+        if isinstance(raw_orig, int) and not isinstance(raw_orig, bool) and raw_orig >= 0:
+            origins_vals.append(raw_orig)
         if st in ("error", "missing"):
             return {"diagnostic_status": st, "violation_rate": None}
-        if st == "not_declared":
+        if st in ("not_declared", "skipped_empty"):
             continue
         r = finite_float(rec.get("violation_rate"))
         if r is not None:
             rates.append(max(0.0, r))
     if not rates:
+        if any(st == "skipped_empty" for st in statuses):
+            out_empty: dict[str, Any] = {"diagnostic_status": "skipped_empty", "violation_rate": None}
+            if origins_vals:
+                out_empty["stage_origins"] = max(origins_vals)
+            return out_empty
         if any(st == "not_declared" for st in statuses):
             return {"diagnostic_status": "not_declared", "violation_rate": None}
         return None
@@ -849,6 +872,7 @@ def rank_stage_candidates(
     *,
     incumbent_baseline: Mapping[str, float] | None = None,
     incumbent_prior_scores: Mapping[str, Sequence[float]] | None = None,
+    incumbent_template_scores: Mapping[str, float] | None = None,
     min_delta: float | None = DEFAULT_MIN_DELTA,
     task_cap: float | None = DEFAULT_TASK_CAP,
     required_probe_pass_rate: float | None = None,
@@ -890,6 +914,8 @@ def rank_stage_candidates(
     )
 
     inc_scores: dict[str, list[float]] = {}
+    inc_fast_track: dict[str, list[bool]] = {}
+    inc_entry_tpl: dict[str, float] = {}
     inc_ep_probes: dict[str, list[dict[str, Any]]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
     cand_kept_start: dict[tuple[str, str], list[bool]] = {}
@@ -906,6 +932,10 @@ def rank_stage_candidates(
         score = float(entry["score"])
         if entry.get("role") == "incumbent":
             inc_scores.setdefault(task_id, []).append(score)
+            inc_fast_track.setdefault(task_id, []).append(bool(entry.get("fast_track")))
+            ep_tpl = finite_float(entry.get("template_score"))
+            if ep_tpl is not None and task_id not in inc_entry_tpl:
+                inc_entry_tpl[task_id] = ep_tpl
             inc_p = _extract_entry_probe(entry)
             if inc_p is not None:
                 inc_ep_probes.setdefault(task_id, []).append(inc_p)
@@ -934,6 +964,7 @@ def rank_stage_candidates(
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
+    inc_anchored_by_task: dict[str, tuple[float, float]] = {}
     for task_id in task_ids:
         contemporary = inc_scores.get(task_id)
         prior_vals = [
@@ -942,15 +973,45 @@ def rank_stage_candidates(
             if is_finite(v)
         ]
         unified_pool: list[float] = []
+        is_contemporary_ft = bool(inc_fast_track.get(task_id)) and all(inc_fast_track.get(task_id, ()))
         if contemporary:
             unified_pool = [*contemporary, *prior_vals] if prior_vals else list(contemporary)
-            inc_mean_by_task[task_id] = (sum(unified_pool) / len(unified_pool), False)
+            inc_val_task = sum(unified_pool) / len(unified_pool)
+            from_prior_task = False
         elif incumbent_baseline and is_finite(incumbent_baseline.get(task_id)):
             if prior_vals:
                 unified_pool = list(prior_vals)
-                inc_mean_by_task[task_id] = (sum(unified_pool) / len(unified_pool), True)
+                inc_val_task = sum(unified_pool) / len(unified_pool)
             else:
-                inc_mean_by_task[task_id] = (float(incumbent_baseline[task_id]), True)
+                inc_val_task = float(incumbent_baseline[task_id])
+            from_prior_task = True
+        else:
+            inc_val_task = None
+            from_prior_task = False
+        if inc_val_task is not None:
+            # R=1 incumbent outlier anchoring: when a single stochastic incumbent episode diverges sharply
+            # (|inc_ep - inc_tpl| > 0.03) from its deterministic template_score (either a lucky spike or an
+            # inner-loop self-sabotage crash), winsorize toward inc_tpl so one R=1 roll cannot invert every
+            # candidate delta in Stage 1/2.
+            inc_tpl_raw = (
+                (incumbent_template_scores or {}).get(task_id)
+                if incumbent_template_scores is not None
+                else None
+            )
+            inc_tpl = finite_float(inc_tpl_raw)
+            if inc_tpl is None:
+                inc_tpl = inc_entry_tpl.get(task_id)
+            if (
+                len(unified_pool) == 1
+                and not is_contemporary_ft
+                and inc_tpl is not None
+                and abs(inc_val_task - inc_tpl) > INCUMBENT_R1_OUTLIER_THRESHOLD
+            ):
+                diff_tpl = inc_val_task - inc_tpl
+                anchored_val = inc_tpl + math.copysign(INCUMBENT_R1_OUTLIER_ANCHOR_BAND, diff_tpl)
+                inc_anchored_by_task[task_id] = (inc_val_task, inc_tpl)
+                inc_val_task = anchored_val
+            inc_mean_by_task[task_id] = (inc_val_task, from_prior_task)
         if len(unified_pool) >= 2:
             sd_mean = sum(unified_pool) / len(unified_pool)
             sd_var = sum((x - sd_mean) ** 2 for x in unified_pool) / (len(unified_pool) - 1)
@@ -1009,6 +1070,11 @@ def rank_stage_candidates(
                 }
                 if task_sd is not None:
                     td_item["incumbent_sd"] = round(task_sd, 6)
+                if task_id in inc_anchored_by_task:
+                    raw_i, tpl_i = inc_anchored_by_task[task_id]
+                    td_item["incumbent_raw"] = round(raw_i, 6)
+                    td_item["incumbent_template"] = round(tpl_i, 6)
+                    td_item["incumbent_outlier_anchored"] = True
                 if ks_flags and all(ks_flags):
                     td_item["kept_start"] = True
                 if task_id in resolved_task_probes and resolved_task_probes[task_id].get("probe_pass_rate") is not None:
@@ -1036,7 +1102,16 @@ def rank_stage_candidates(
         worst_task_reps = len(cand_scores.get((name, worst_task_id), ())) if worst_task_id is not None else None
         worst_ks_flags = cand_kept_start.get((name, worst_task_id), ()) if worst_task_id is not None else ()
         worst_task_ks = bool(worst_ks_flags and all(worst_ks_flags))
-        tail_loss = max(0.0, -(min_task_delta or 0.0) - TAIL_TOLERANCE) if min_task_delta is not None else 0.0
+        sd_deadzone = (
+            ROBUST_TAIL_DEADZONE_SD_MULT * min_delta_task_sd
+            if (min_delta_task_sd is not None and min_delta_task_sd > 0.0)
+            else 0.0
+        )
+        tail_deadzone = min(
+            eff_cap,
+            max(TAIL_TOLERANCE, ROBUST_TAIL_DEADZONE_CAP_SHARE * eff_cap, sd_deadzone),
+        )
+        tail_loss = max(0.0, -(min_task_delta or 0.0) - tail_deadzone) if min_task_delta is not None else 0.0
         robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
         beats = _relay_beats_incumbent(
@@ -1550,12 +1625,13 @@ def pick_stage_elites(
         if len(chosen) >= limit:
             return chosen
 
-    # When beam_width > 1 and constraints are active with zero feasible strict winners,
-    # reserve at least 1 slot for a probe- & diagnostic-feasible non-tail-vetoed candidate
-    # (preferring positive candidates, and preserving non-collapsed feasible candidates even if delta <= 0).
+    # When beam_width > 1 and constraints are active with zero feasible strict winners AND at least one
+    # infeasible winner threatening to evict compliant lineages, reserve 1 slot for a probe- & diagnostic-feasible
+    # non-tail-vetoed candidate. Never fire when infeasible_winners is empty (otherwise negative-delta candidates
+    # bypass _relay_stepping_stone and get promoted ahead of incumbent).
     has_feasible_chosen = bool(chosen)
     reserve_fallback_slot = False
-    if constraints_active and limit > 1 and not has_feasible_chosen:
+    if constraints_active and limit > 1 and not has_feasible_chosen and bool(infeasible_winners):
         feasible_pool = [
             (row, meta)
             for row, meta in zip(ranked, row_metas, strict=True)
@@ -1592,9 +1668,10 @@ def pick_stage_elites(
                         task_cap=task_cap,
                         incumbent_task_sd=incumbent_task_sd,
                     ),
-                    _finite_or_ninf(pair[0].get("hl_delta")),
-                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")) > 0.0,
                     _finite_or_ninf(pair[0].get("robust_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("hl_delta")),
                     float(pair[0].get("win_rate") or 0.0),
                 ),
             )
@@ -1648,9 +1725,10 @@ def pick_stage_elites(
             best_fps, best_fps_meta = max(
                 feas_pos_stepping,
                 key=lambda pair: (
-                    _finite_or_ninf(pair[0].get("hl_delta")),
-                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")) > 0.0,
                     _finite_or_ninf(pair[0].get("robust_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("hl_delta")),
                     float(pair[0].get("win_rate") or 0.0),
                 ),
             )
@@ -1700,9 +1778,10 @@ def pick_stage_elites(
                 key=lambda pair: (
                     bool(pair[1]["feasible"]) if constraints_active else True,
                     -float(pair[1]["probe_deficit"]) if constraints_active else 0.0,
-                    _finite_or_ninf(pair[0].get("hl_delta")),
-                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")) > 0.0,
                     _finite_or_ninf(pair[0].get("robust_delta")),
+                    _finite_or_ninf(pair[0].get("mean_delta")),
+                    _finite_or_ninf(pair[0].get("hl_delta")),
                     float(pair[0].get("win_rate") or 0.0),
                 ),
             )
