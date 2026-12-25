@@ -330,16 +330,31 @@
 
     .wall-gap {
       display: flex;
-      flex-direction: column;
+      flex-direction: row;
       align-items: center;
       justify-content: center;
+      gap: 3px;
       position: relative;
+    }
+
+    .embargo-bar-thin {
+      width: 7px;
+      height: 44px;
+      border-radius: 2px;
+      background: repeating-linear-gradient(
+        -45deg,
+        #FEF3C7,
+        #FEF3C7 2.5px,
+        #F59E0B 2.5px,
+        #F59E0B 4.5px
+      );
+      border: 1px solid #D97706;
     }
 
     .wall-sep {
       width: 0;
       height: 58px;
-      border-left: 2.5px dashed #E11D48;
+      border-left: 2.2px dashed #E11D48;
     }
 
     .wall-badge-mini {
@@ -529,7 +544,7 @@
                 <div class="kv-row"><span class="kv-k">探针：</span><span><b>5 项/任务</b>（暖气→T/VPD +1 · CO₂→T 中性 0）</span></div>
                 <div class="kv-row"><span class="kv-k">诊断：</span><span>湿空气热力学 <span class="mono">psychrometrics</span></span></div>
               </div>
-              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">AGC 2018/2019 · 含 Stale-Schedule 压测</div>
+              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">AGC 2018/2019 · 区分常规 / 人工覆盖分层</div>
             </div>
           </div>
 
@@ -613,7 +628,7 @@
                 <div class="kv-row"><span class="kv-k">探针：</span><span><b>3 项/任务</b>（下泄→库容 -1 · <span style="white-space:nowrap;">入库中性 0</span>）</span></div>
                 <div class="kv-row"><span class="kv-k">诊断：</span><span>水量质量守恒 <span class="mono">water_balance</span></span></div>
               </div>
-              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">一键 fetch · 严禁泄未来入库防混杂</div>
+              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">一键 fetch · 严禁泄露未来入库防混杂</div>
             </div>
           </div>
 
@@ -688,7 +703,8 @@
                   <div class="seg-zh">本地检验 / UQ</div>
                 </div>
 
-                <div class="wall-gap">
+                <div class="wall-gap" title="Embargo + 零泄漏防线">
+                  <div class="embargo-bar-thin"></div>
                   <div class="wall-sep"></div>
                   <span class="wall-badge-mini">防线</span>
                 </div>
@@ -698,7 +714,8 @@
                   <div class="seg-zh">隐藏进化打分期</div>
                 </div>
 
-                <div class="wall-gap">
+                <div class="wall-gap" title="Embargo + 原子封存锁">
+                  <div class="embargo-bar-thin"></div>
                   <div class="wall-sep"></div>
                   <span class="wall-badge-mini">封存</span>
                 </div>
@@ -768,7 +785,7 @@
                   <span class="badge badge-rose mono">Pre-Clip ≤ 5%</span>
                 </div>
                 <div class="tier-bd">
-                  在<b>裁剪到合法范围之前</b>检验热力学、亨利定律、水量守恒与未接种结构零；违约率 ≤ 5% 且有效预测覆盖率 100%。
+                  在<b>裁剪到合法范围之前</b>检验热力学、亨利定律、水量守恒与未接种结构零；违约率 ≤ 5%，本地前滚要求 100% 覆盖、缺测按 -1 罚分。
                 </div>
               </div>
 

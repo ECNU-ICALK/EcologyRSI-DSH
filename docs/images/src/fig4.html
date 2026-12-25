@@ -278,7 +278,7 @@
                   <span class="panel-tag" style="background:#BE123C;">B</span>
                   v2 外部基线“精度–因果”断层（118 项 · Dec 16 @1 严格口径）
                 </div>
-                <div class="panel-h-sub">纯观测模型被动技能达 0.38–0.47，但严格全时距探针仅 34%–67%（独立口径 · 不与左图混排）</div>
+                <div class="panel-h-sub">纯观测 Top 模型被动技能达 0.35–0.47，严格全时距探针仅 34%–70%（独立口径）</div>
               </div>
               <span class="badge badge-rose">目标区为空白</span>
             </div>
@@ -500,12 +500,12 @@
         out += `<text x="${tzX + tzW/2}" y="${tzY + 19}" text-anchor="middle" font-size="11.5" font-weight="800" fill="#047857">目标区：高精度 × 强因果</text>`;
         out += `<text x="${tzX + tzW/2}" y="${tzY + 35}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">（全部纯外部基线为空白）</text>`;
 
-        // Shaded Caution Zone (Lower Right: skill >= 0.295, probe <= 74%)
-        const czX = sx(0.295), czY = sy(74), czW = sx(0.505) - czX, czH = sy(20) - czY;
+        // Shaded Caution Zone (Lower Right: skill >= 0.30, probe <= 77%)
+        const czX = sx(0.298), czY = sy(77), czW = sx(0.505) - czX, czH = sy(20) - czY;
         out += `<rect x="${czX}" y="${czY}" width="${czW}" height="${czH}" rx="8" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.2" opacity="0.88"/>`;
         // Place Caution Zone title cleanly at the empty bottom strip (y=24%) so zero points collide!
         out += `<rect x="${czX + 12}" y="${sy(27.5)}" width="${czW - 24}" height="18" rx="9" fill="#FFE4E6" stroke="#FDA4AF" stroke-width="1"/>`;
-        out += `<text x="${czX + czW/2}" y="${sy(27.5) + 12.5}" text-anchor="middle" font-size="10.8" font-weight="800" fill="#BE123C">高分假懂区：纯观测模型反事实探针仅 34%–70%</text>`;
+        out += `<text x="${czX + czW/2}" y="${sy(27.5) + 12.5}" text-anchor="middle" font-size="10.8" font-weight="800" fill="#BE123C">高分假懂区：纯观测 Top 模型反事实探针仅 34%–70%</text>`;
 
         // Gridlines
         [0.15, 0.25, 0.35, 0.45].forEach((tx) => {
@@ -532,7 +532,7 @@
           // Greenhouse (circle)
           { x: 0.4239, y: 47, shape: 'c', col: '#4338CA', label: 'Chronos-3 (0.42/47%)', dx: -6, dy: -10, anchor: 'middle', bold: true },
           { x: 0.3726, y: 41, shape: 'c', col: '#4F46E5', label: 'Chronos-2 (41%)', dx: -9, dy: 4, anchor: 'end' },
-          { x: 0.3226, y: 67, shape: 'c', col: '#D97706', label: 'Online Ridge (67%)', dx: -9, dy: -6, anchor: 'end' },
+          { x: 0.3226, y: 67, shape: 'c', col: '#D97706', label: 'Online Ridge (67%)', dx: -24, dy: 17, anchor: 'start' },
           { x: 0.3135, y: 51, shape: 'c', col: '#6366F1', label: 'TiRex-2', dx: -10, dy: 4, anchor: 'end' },
           { x: 0.2549, y: 65, shape: 'c', col: '#D97706', label: 'TabM', dx: -9, dy: 4, anchor: 'end' },
           { x: 0.2359, y: 100, shape: 'c', col: '#0F766E', label: '温室专家 (100%)', dx: -4, dy: -10, anchor: 'middle', bold: true },
@@ -542,7 +542,7 @@
           { x: 0.4725, y: 58, shape: 'd', col: '#4338CA', label: 'TabPFNv2 (0.47/58%)', dx: 4, dy: -12, anchor: 'end', bold: true },
           { x: 0.4530, y: 34, shape: 'd', col: '#D97706', label: 'ET 静态 (34%)', dx: -10, dy: 3, anchor: 'end' },
           { x: 0.4461, y: 42, shape: 'd', col: '#D97706', label: 'ET 在线', dx: 10, dy: 4, anchor: 'start' },
-          { x: 0.3530, y: 70, shape: 'd', col: '#D97706', label: 'Pooled Ridge (70%)', dx: 10, dy: -3, anchor: 'start' },
+          { x: 0.3530, y: 70, shape: 'd', col: '#D97706', label: 'Pooled Ridge (70%)', dx: 10, dy: 3, anchor: 'start' },
           { x: 0.3452, y: 98, shape: 'd', col: '#0D9488', label: 'NSM-UDE (98%)', dx: -11, dy: 11, anchor: 'end' },
           { x: 0.3443, y: 100, shape: 'd', col: '#0F766E', label: '微宇宙专家 (100%)', dx: -6, dy: -10, anchor: 'end', bold: true },
           { x: 0.2095, y: 30, shape: 'd', col: '#64748B', label: '微宇宙 Past-Only', dx: 9, dy: 4, anchor: 'start' }
