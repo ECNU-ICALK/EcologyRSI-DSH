@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Automated deterministic source release, Colab notebook sync, and core-purity verifier (V30 Pillar 6).
+"""Automated deterministic source release, Colab notebook sync, and core-purity verifier (V31 Pillar 5 & 6).
 
 Usage:
-  python scripts/build_colab_release.py --release v30
+  python scripts/build_colab_release.py --release v31
   python scripts/build_colab_release.py --check
 """
 
@@ -27,10 +27,11 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+DEFAULT_RELEASE = "v31"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
-V30_NOTEBOOKS_DIR_REL = "dist/v30_notebooks"
+V31_NOTEBOOKS_DIR_REL = "dist/v31_notebooks"
 
 # Minimal reproducible build inputs needed for `uv pip install -e /opt/ecogym/repo` in Colab.
 TARBALL_TOP_FILES: tuple[str, ...] = (
@@ -54,6 +55,9 @@ CORE_PURITY_DOMAIN_DIRS: tuple[str, ...] = (
     "src/ecogym/evaluation",
     "src/ecogym/episodes",
     "src/ecogym/evolution",
+)
+CORE_PURITY_EXTRA_FILES: tuple[str, ...] = (
+    "src/ecogym/harness/seed/template/ecotk/models.py",
 )
 
 # Catalog of optional dynamic external-framework adapters (explicitly allowed to name adapter packages).
@@ -88,18 +92,19 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
     "prophet",
 )
 
-_V30_BANNER_SUMMARY = (
-    "基于 4 路 V28 进化全量账本反证审计完成 6 大第一性原理架构重构——"
-    "建立 `episodes/outcome.py` 唯一外生基础设施有效性真源与零死区重试↔复用闭环"
-    "（彻底清除隐藏分数剪枝与离群锚定）、"
-    "消除接力单锚自抵消并落地阶段局域探针门控与去零截断符号诚实 `auto_fast_track` VOI；"
-    "`gateway.py` 落地运行全生命周期高水位流式吞吐追踪与独立节流补偿通道 + TCP 慢启动 AIMD 恢复；"
-    "`tools.py`/`gates.py`/`evolver.py` 统一非短路两阶段门控、稀疏安全块 SE、"
-    "非阻塞 `blend_opportunity` 与唯一本地塌陷/探针常量真源；"
-    "Mode B 实现稀疏多目标掩码 GPU 训练、默认安全制品发现、诚实全目标策略校验、"
-    "512 行分块 `sandbox_py` 前缀 OOF 与精确技能对齐 `ecotk.models`；"
-    "协议层升级逐 `(target, horizon)` 稀疏可用性、逐目标分段护栏与稀疏 `calibration_pre` 左移，"
-    "并配套确定性自动化发布同步流水线。"
+_V31_BANNER_SUMMARY = (
+    "基于 4 路历史审计与 274 作业反事实回放完成 V31 6 大第一性原理搜索力恢复与去官僚化重构——"
+    "（P1）修复朴素起点逃逸探针棘轮倒挂与单组主动控制地板漏洞，区分严格外循环（0.70）与校准预筛抖动容差（0.10）；"
+    "（P2）移除/降级 ~32+ Goodhart 前置硬拦截（保留防硬编码/O(T²)/塌陷/探针硬契约），封堵内置 `ecotk` LOC 绕过"
+    "并落地跨代持久化功能克隆去重与零搭便车双循环协同进化；"
+    "（P3）`episodes/tools.py` 统一 Phase-1/2 SE 校准时距上限与 `pre_floor`，上线 10/24 样本超集键控两层内联探针；"
+    "（P4）精简 `evolver.md` 与模块化 Mode B `brief()`（修复三开关同时开启工具遗漏）、软化 Beam 分支宪章、"
+    "压缩 `archive.md` 并恢复 `seed/instructions.md` 科学基线；"
+    "（P5）收敛 `boot=1`（含防弱模板单飞保护）、`MIN_STAGE_MINUTES=20`、按并发自适应在任池与 "
+    "`ECOGYM_COLAB_MAX_HOURS=10.5` + 波次最大值零泄漏留出验证预留；"
+    "（P6）`ecotk/models.py` 新增纯 NumPy 域无关 `apply_sign_preserving_blend` 防稀释保号融合原语，"
+    "Mode B GPU 激活 `model_pretrained_enabled=True` 与非阻断 `chronos-forecasting` 安装"
+    "（沙箱保持 `HF_HUB_OFFLINE=1` 与 `HF_TOKEN` 宿主隔离）。"
 )
 
 
@@ -113,20 +118,20 @@ class ReleaseVariant:
     evo_label_template: str
 
 
-V30_VARIANTS: tuple[ReleaseVariant, ...] = (
+V31_VARIANTS: tuple[ReleaseVariant, ...] = (
     ReleaseVariant(
-        slug="GH1_ModeA_CPU_C8",
+        slug="GH1_ModeA_CPU_C12",
         template_rel=MODE_A_TEMPLATE,
         suite_id="greenhouse.control.climate@1",
-        persist_suffix="gh1_mode_a_cpu_c8",
+        persist_suffix="gh1_mode_a_cpu_c12",
         h1_template=(
-            "# EcologyRSI-DSH V30 ({sha}) · 温室控制单域 Mode A CPU 纯 Harness 版"
-            "（greenhouse.control.climate@1 · 并发 8 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 23.2h自动留出验证 · CPU High-RAM）"
+            "# EcologyRSI-DSH {rel} ({sha}) · 温室控制单域 Mode A CPU 纯 Harness 版"
+            "（greenhouse.control.climate@1 · 并发 12 · 8 训 2 留出 · "
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
         ),
         evo_label_template=(
-            "Colab CPU · V30 ({sha}) 温室控制单域 Mode A 纯Harness自进化 "
-            "(并发8 · 8训2留出 · 严格外生有效性+流式节流预算+非短路门控+23.2h留出验证)"
+            "Colab CPU · {rel} ({sha}) 温室控制单域 Mode A 纯Harness自进化 "
+            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+SE校准内循环+10.5h自动留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -135,27 +140,28 @@ V30_VARIANTS: tuple[ReleaseVariant, ...] = (
         suite_id="greenhouse.control.climate@1",
         persist_suffix="gh1_mode_b_gpu_c8",
         h1_template=(
-            "# EcologyRSI-DSH V30 ({sha}) · 温室控制单域 Mode B GPU 自主建模版"
+            "# EcologyRSI-DSH {rel} ({sha}) · 温室控制单域 Mode B GPU 自主建模版"
             "（greenhouse.control.climate@1 · 并发 8 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 23.2h自动留出验证 · NVIDIA L4 GPU）"
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
         ),
         evo_label_template=(
-            "Colab GPU · V30 ({sha}) 温室控制单域 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · 稀疏多目标掩码+分块OOF+技能对齐融合+23.2h留出验证)"
+            "Colab GPU · {rel} ({sha}) 温室控制单域 Mode B 自主建模自进化 "
+            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+SE校准内循环+10.5h自动留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
-        slug="Lake1_ModeA_CPU_C8",
+        slug="Lake1_ModeA_CPU_C12",
         template_rel=MODE_A_TEMPLATE,
         suite_id="aquatics.neon.daily@1",
-        persist_suffix="lake1_mode_a_cpu_c8",
+        persist_suffix="lake1_mode_a_cpu_c12",
         h1_template=(
-            "# EcologyRSI-DSH V30 ({sha}) · NEON 湖泊生态 Mode A CPU 纯 Harness 版"
-            "（aquatics.neon.daily@1 · 并发 8 · 8 训 2 留出 · Sage-S2.1-Flash-Data · 23.2h自动留出验证 · CPU High-RAM）"
+            "# EcologyRSI-DSH {rel} ({sha}) · NEON 湖泊生态 Mode A CPU 纯 Harness 版"
+            "（aquatics.neon.daily@1 · 并发 12 · 8 训 2 留出 · "
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
         ),
         evo_label_template=(
-            "Colab CPU · V30 ({sha}) NEON湖泊生态 Mode A 纯Harness自进化 "
-            "(并发8 · 8训2留出 · 逐格稀疏协议+流式节流预算+完整气象+23.2h留出验证)"
+            "Colab CPU · {rel} ({sha}) NEON湖泊生态 Mode A 纯Harness自进化 "
+            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+完整气象+10.5h自动留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -164,16 +170,23 @@ V30_VARIANTS: tuple[ReleaseVariant, ...] = (
         suite_id="aquatics.neon.daily@1",
         persist_suffix="lake1_mode_b_gpu_c8",
         h1_template=(
-            "# EcologyRSI-DSH V30 ({sha}) · NEON 湖泊生态 Mode B GPU 自主建模版"
+            "# EcologyRSI-DSH {rel} ({sha}) · NEON 湖泊生态 Mode B GPU 自主建模版"
             "（aquatics.neon.daily@1 · 并发 8 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 23.2h自动留出验证 · NVIDIA L4 GPU）"
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
         ),
         evo_label_template=(
-            "Colab GPU · V30 ({sha}) NEON湖泊生态 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · 逐格稀疏协议+稀疏多目标GPU训练+完整气象+23.2h留出验证)"
+            "Colab GPU · {rel} ({sha}) NEON湖泊生态 Mode B 自主建模自进化 "
+            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+完整气象+10.5h自动留出验证（可配置）)"
         ),
     ),
 )
+
+
+def _notebooks_dir_rel(release_tag: str) -> str:
+    tag = release_tag.lower()
+    if tag == DEFAULT_RELEASE:
+        return V31_NOTEBOOKS_DIR_REL
+    return f"dist/{tag}_notebooks"
 
 
 def _git_short_head(repo_root: Path) -> str:
@@ -302,7 +315,7 @@ def _update_template_notebook(
         c0_lines[0] = re.sub(r"^(# EcologyRSI-DSH )V\d+", rf"\1{release_upper}", c0_lines[0])
 
     new_banner_line = (
-        f"  - **最新交付基线（{release_upper} Commit `{git_sha}` · SHA256 `{sha12}`）**：{_V30_BANNER_SUMMARY}\n"
+        f"  - **最新交付基线（{release_upper} Commit `{git_sha}` · SHA256 `{sha12}`）**：{_V31_BANNER_SUMMARY}\n"
     )
     out_lines: list[str] = []
     inserted = False
@@ -350,17 +363,20 @@ def _specialize_variant_notebook(
     release_tag: str,
     git_sha: str,
 ) -> dict[str, Any]:
-    """Generate a single-suite C8 Colab notebook from a synced template."""
+    """Generate a single-suite V31 Colab notebook from a synced template."""
 
     nb = copy.deepcopy(template_nb)
     release_lower = release_tag.lower()
+    release_upper = release_tag.upper()
     persist_name = f"{release_lower}_{git_sha}_{variant.persist_suffix}"
 
     # Cell 0 H1 heading
     c0_lines = _cell_source_text(nb["cells"][0]).splitlines(keepends=True)
     if not c0_lines:
         raise ValueError("Empty Cell 0 in notebook template")
-    c0_lines[0] = variant.h1_template.format(sha=git_sha) + ("\n" if c0_lines[0].endswith("\n") else "")
+    c0_lines[0] = variant.h1_template.format(rel=release_upper, sha=git_sha) + (
+        "\n" if c0_lines[0].endswith("\n") else ""
+    )
     _set_cell_source_text(nb["cells"][0], "".join(c0_lines))
 
     # Cells 1, 2, 3: DRIVE_PERSIST_DIR assignment
@@ -378,7 +394,7 @@ def _specialize_variant_notebook(
     # Cell 4: TARGET_EVOS
     c4 = nb["cells"][4]
     c4_text = _cell_source_text(c4)
-    evo_label = variant.evo_label_template.format(sha=git_sha)
+    evo_label = variant.evo_label_template.format(rel=release_upper, sha=git_sha)
     target_entry = f'    ("{variant.suite_id}", "{evo_label}"),'
     new_c4, n_evos = TARGET_EVOS_RE.subn(rf"\g<1>{target_entry}\g<3>", c4_text, count=1)
     if n_evos != 1:
@@ -491,6 +507,149 @@ def validate_neon_weather_overlay(nb_path: Path) -> list[str]:
     return errors
 
 
+HARDCODED_232_RE = re.compile(r"\b23\.2\b")
+
+
+def _extract_cell4_static_configs(cell4_src: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Safely evaluate static ``_BASE_EVOLVE_CFG`` and ``DOMAIN_EVOLVE_CFGS`` dicts from Cell 4."""
+
+    tree = ast.parse(cell4_src)
+    selected: list[ast.stmt] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(name in ("_BASE_EVOLVE_CFG", "DOMAIN_EVOLVE_CFGS") for name in targets):
+                selected.append(node)
+    mod = ast.Module(body=selected, type_ignores=[])
+    ns: dict[str, Any] = {}
+    exec(compile(mod, "<cell4-configs>", "exec"), {"__builtins__": {}}, ns)
+    return ns["_BASE_EVOLVE_CFG"], ns["DOMAIN_EVOLVE_CFGS"]
+
+
+def _has_best_effort_chronos_install(cell2_src: str) -> bool:
+    """Confirm Cell 2 installs ``chronos-forecasting`` inside ``MODEL_VENV`` in a non-fatal ``try:`` block."""
+
+    try:
+        tree = ast.parse(cell2_src)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for sub in ast.walk(node):
+            if not (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "run"):
+                continue
+            has_check_false = any(
+                kw.arg == "check" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                for kw in sub.keywords
+            )
+            if not has_check_false:
+                continue
+            seg = ast.get_source_segment(cell2_src, sub) or ""
+            if "chronos-forecasting" in seg and "MODEL_VENV" in seg:
+                return True
+    return False
+
+
+def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
+    """Verify V31 Pillar 5 & 6 Colab contracts: configurable 10.5h deadline, defaults, and Mode B chronos/isolation."""
+
+    errors: list[str] = []
+    try:
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{nb_path}: invalid JSON ({exc})"]
+
+    cells = nb.get("cells") or []
+    if len(cells) < 5:
+        return [f"{nb_path}: expected >= 5 cells, found {len(cells)}"]
+
+    for idx, cell in enumerate(cells):
+        src = _cell_source_text(cell)
+        if HARDCODED_232_RE.search(src):
+            errors.append(
+                f"{nb_path}:cell{idx}: hardcoded 23.2 deadline forbidden; use ECOGYM_COLAB_MAX_HOURS"
+            )
+
+    c2_src = _cell_source_text(cells[2])
+    c3_src = _cell_source_text(cells[3])
+    c4_src = _cell_source_text(cells[4])
+
+    if "ECOGYM_COLAB_MAX_HOURS" not in c4_src:
+        errors.append(f"{nb_path}:cell4: missing ECOGYM_COLAB_MAX_HOURS")
+    elif not re.search(
+        r'ECOGYM_COLAB_MAX_HOURS\s*=\s*float\(os\.environ\.get\("ECOGYM_COLAB_MAX_HOURS",\s*"10\.5"\)\)',
+        c4_src,
+    ):
+        errors.append(f"{nb_path}:cell4: ECOGYM_COLAB_MAX_HOURS must default to '10.5' via os.environ.get")
+    if not re.search(r"deadline_unix\s*=\s*born\s*\+\s*ECOGYM_COLAB_MAX_HOURS\s*\*\s*3600\.0", c4_src):
+        errors.append(f"{nb_path}:cell4: deadline_unix must use born + ECOGYM_COLAB_MAX_HOURS * 3600.0")
+
+    try:
+        base_cfg, domain_cfgs = _extract_cell4_static_configs(c4_src)
+    except Exception as exc:
+        errors.append(f"{nb_path}:cell4: failed to extract static _BASE_EVOLVE_CFG/DOMAIN_EVOLVE_CFGS ({exc})")
+        return errors
+
+    if base_cfg.get("bootstrap_max_steps") != 1:
+        errors.append(
+            f"{nb_path}:cell4: expected bootstrap_max_steps == 1, got {base_cfg.get('bootstrap_max_steps')!r}"
+        )
+
+    expected_conc = 8 if is_mode_b else 12
+    expected_ev_min = 65.0 if is_mode_b else 60.0
+
+    if is_mode_b:
+        if not _has_best_effort_chronos_install(c2_src):
+            errors.append(
+                f"{nb_path}:cell2: Mode B must include best-effort non-fatal (try + check=False) "
+                "chronos-forecasting install in MODEL_VENV"
+            )
+        if "snapshot_download" in c2_src or "snapshot_download" in c3_src or "snapshot_download" in c4_src:
+            errors.append(f"{nb_path}: Mode B must not pre-download weights via snapshot_download")
+        if "HF_HUB_OFFLINE" not in c3_src or "TRANSFORMERS_OFFLINE" not in c3_src:
+            errors.append(f"{nb_path}:cell3: Mode B must preserve HF_HUB_OFFLINE=1 / TRANSFORMERS_OFFLINE=1 checks")
+        if "'HF_TOKEN' not in os.environ" not in c3_src or '"HF_TOKEN" not in trainer_env' not in c3_src:
+            errors.append(f"{nb_path}:cell3: Mode B must preserve host-only HF_TOKEN isolation checks")
+        if base_cfg.get("model_pretrained_enabled") is not True:
+            errors.append(
+                f"{nb_path}:cell4: Mode B must set model_pretrained_enabled=True, "
+                f"got {base_cfg.get('model_pretrained_enabled')!r}"
+            )
+    else:
+        if base_cfg.get("model_pretrained_enabled") is not False:
+            errors.append(
+                f"{nb_path}:cell4: Mode A must keep model_pretrained_enabled=False, "
+                f"got {base_cfg.get('model_pretrained_enabled')!r}"
+            )
+        if "ECOGYM_CONCURRENCY" not in c3_src or "ECOGYM_CONCURRENCY" not in c4_src:
+            errors.append(f"{nb_path}: Mode A must support ECOGYM_CONCURRENCY env override in Cells 3 and 4")
+        if "ECOGYM_MAX_CONCURRENT_EPISODES" not in c3_src:
+            errors.append(f"{nb_path}:cell3: Mode A missing ECOGYM_MAX_CONCURRENT_EPISODES")
+        if "ECOGYM_UPSTREAM_MAX_INFLIGHT" not in c3_src or '"20"' not in c3_src:
+            errors.append(f"{nb_path}:cell3: Mode A must default ECOGYM_UPSTREAM_MAX_INFLIGHT to '20'")
+
+    for sid, cfg in domain_cfgs.items():
+        if cfg.get("concurrency") != expected_conc:
+            errors.append(
+                f"{nb_path}:cell4: {sid} expected concurrency={expected_conc}, got {cfg.get('concurrency')!r}"
+            )
+        if cfg.get("minutes") != 35.0:
+            errors.append(f"{nb_path}:cell4: {sid} expected minutes=35.0, got {cfg.get('minutes')!r}")
+        if int(cfg.get("relay_stages", 1)) >= 2 and cfg.get("evolver_minutes") != expected_ev_min:
+            errors.append(
+                f"{nb_path}:cell4: {sid} expected evolver_minutes={expected_ev_min}, got {cfg.get('evolver_minutes')!r}"
+            )
+        if cfg.get("bootstrap_max_steps") != 1:
+            errors.append(f"{nb_path}:cell4: {sid} expected bootstrap_max_steps=1")
+        if cfg.get("model_pretrained_enabled") is not is_mode_b:
+            errors.append(
+                f"{nb_path}:cell4: {sid} expected model_pretrained_enabled={is_mode_b}, "
+                f"got {cfg.get('model_pretrained_enabled')!r}"
+            )
+    return errors
+
+
 def _extract_expected_shas(nb_path: Path) -> list[str]:
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     shas: list[str] = []
@@ -581,16 +740,26 @@ def validate_core_purity(repo_root: Path) -> list[str]:
                 violations.append(f"{rel}: unable to read ({exc})")
                 continue
             violations.extend(check_source_purity(src, rel, check_ext_libs=check_libs))
+    for rel_file in CORE_PURITY_EXTRA_FILES:
+        py_path = repo_root / rel_file
+        if not py_path.is_file():
+            continue
+        try:
+            src = py_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            violations.append(f"{rel_file}: unable to read ({exc})")
+            continue
+        violations.extend(check_source_purity(src, rel_file, check_ext_libs=True))
     return violations
 
 
 def build_release(
     repo_root: Path,
     *,
-    release_tag: str = "v30",
+    release_tag: str = DEFAULT_RELEASE,
     git_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Build deterministic tarball, sync ``colab/`` templates, and generate ``dist/v30_notebooks/``."""
+    """Build deterministic tarball, sync ``colab/`` templates, and generate ``dist/v31_notebooks/``."""
 
     eff_sha = git_sha or _git_short_head(repo_root)
     tar_path, src_sha, n_files = write_deterministic_src_tarball(repo_root)
@@ -605,14 +774,15 @@ def build_release(
         _write_notebook(tpl_path, nb_synced)
         synced_templates[tpl_rel] = nb_synced
 
-    nb_dir = repo_root / V30_NOTEBOOKS_DIR_REL
+    nb_dir_rel = _notebooks_dir_rel(release_tag)
+    nb_dir = repo_root / nb_dir_rel
     nb_dir.mkdir(parents=True, exist_ok=True)
     rel_upper = release_tag.upper()
     for stale in nb_dir.glob(f"EcologyRSI_Colab_{rel_upper}_*.ipynb"):
         stale.unlink()
 
     generated: list[str] = []
-    for variant in V30_VARIANTS:
+    for variant in V31_VARIANTS:
         out_name = f"EcologyRSI_Colab_{rel_upper}_{eff_sha}_{variant.slug}.ipynb"
         out_path = nb_dir / out_name
         nb_var = _specialize_variant_notebook(
@@ -638,10 +808,10 @@ def build_release(
 def check_release(
     repo_root: Path,
     *,
-    release_tag: str = "v30",
+    release_tag: str = DEFAULT_RELEASE,
     require_dist: bool = True,
 ) -> list[str]:
-    """Run all read-only Pillar 6 validators: AST, NEON overlay structure, SHA parity, and core purity."""
+    """Run all read-only V31 validators: AST, NEON overlay, V31 Colab contracts, SHA parity, and core purity."""
 
     errors: list[str] = []
     expected_sha = compute_deterministic_src_sha(repo_root)
@@ -650,14 +820,15 @@ def check_release(
     # 1. Core purity
     errors.extend(validate_core_purity(repo_root))
 
-    # 2. Colab templates: AST, NEON overlay, SHA parity, Cell 0 banner
-    for tpl_rel in (MODE_A_TEMPLATE, MODE_B_TEMPLATE):
+    # 2. Colab templates: AST, NEON overlay, V31 contracts, SHA parity, Cell 0 banner
+    for tpl_rel, is_mode_b in ((MODE_A_TEMPLATE, False), (MODE_B_TEMPLATE, True)):
         tpl_path = repo_root / tpl_rel
         if not tpl_path.is_file():
             errors.append(f"Missing template notebook: {tpl_rel}")
             continue
         errors.extend(validate_notebook_ast(tpl_path))
         errors.extend(validate_neon_weather_overlay(tpl_path))
+        errors.extend(validate_v31_colab_contracts(tpl_path, is_mode_b=is_mode_b))
         shas = _extract_expected_shas(tpl_path)
         if len(shas) < 2:
             errors.append(f"{tpl_rel}: expected >= 2 EXPECTED_SRC_SHA assignments, found {len(shas)}")
@@ -668,9 +839,10 @@ def check_release(
         if rel_upper not in c0 or expected_sha[:12] not in c0:
             errors.append(f"{tpl_rel}: Cell 0 missing {rel_upper} banner or SHA {expected_sha[:12]}")
 
-    # 3. Tarball & generated V30 notebooks under dist/
+    # 3. Tarball & generated V31 notebooks under dist/
     tar_path = repo_root / SRC_TARBALL_REL
-    nb_dir = repo_root / V30_NOTEBOOKS_DIR_REL
+    nb_dir_rel = _notebooks_dir_rel(release_tag)
+    nb_dir = repo_root / nb_dir_rel
     check_dist = require_dist or tar_path.is_file() or nb_dir.is_dir()
     if check_dist:
         if not tar_path.is_file():
@@ -683,19 +855,21 @@ def check_release(
                 )
 
         if not nb_dir.is_dir():
-            errors.append(f"Missing generated notebooks directory: {V30_NOTEBOOKS_DIR_REL}")
+            errors.append(f"Missing generated notebooks directory: {nb_dir_rel}")
         else:
             seen_persist_dirs: set[str] = set()
-            for variant in V30_VARIANTS:
+            for variant in V31_VARIANTS:
                 matches = sorted(nb_dir.glob(f"EcologyRSI_Colab_{rel_upper}_*_{variant.slug}.ipynb"))
                 if len(matches) != 1:
                     errors.append(
-                        f"{V30_NOTEBOOKS_DIR_REL}: expected exactly 1 notebook for {variant.slug}, found {len(matches)}"
+                        f"{nb_dir_rel}: expected exactly 1 notebook for {variant.slug}, found {len(matches)}"
                     )
                     continue
                 nb_path = matches[0]
+                is_mode_b = variant.template_rel == MODE_B_TEMPLATE
                 errors.extend(validate_notebook_ast(nb_path))
                 errors.extend(validate_neon_weather_overlay(nb_path))
+                errors.extend(validate_v31_colab_contracts(nb_path, is_mode_b=is_mode_b))
                 shas = _extract_expected_shas(nb_path)
                 if len(shas) < 2 or any(s != expected_sha for s in shas):
                     errors.append(f"{nb_path.name}: EXPECTED_SRC_SHA mismatch vs {expected_sha[:12]}")
@@ -712,18 +886,28 @@ def check_release(
                         errors.append(f"{nb_path.name}:cell{ci}: DRIVE_PERSIST_DIR missing {variant.persist_suffix}")
                     elif ci == 1:
                         seen_persist_dirs.add(m_p.group(2))
-            if len(seen_persist_dirs) != len(V30_VARIANTS):
-                errors.append(f"{V30_NOTEBOOKS_DIR_REL}: DRIVE_PERSIST_DIR must be unique per variant")
+            if len(seen_persist_dirs) != len(V31_VARIANTS):
+                errors.append(f"{nb_dir_rel}: DRIVE_PERSIST_DIR must be unique per variant")
 
     return errors
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build and verify deterministic V30 Colab release artifacts.")
+    parser = argparse.ArgumentParser(description="Build and verify deterministic V31 Colab release artifacts.")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--release", metavar="TAG", help="Generate/sync release artifacts (e.g. v30)")
+    mode.add_argument(
+        "--release",
+        nargs="?",
+        const=DEFAULT_RELEASE,
+        metavar="TAG",
+        help=f"Generate/sync release artifacts (default: {DEFAULT_RELEASE})",
+    )
     mode.add_argument("--check", action="store_true", help="Read-only verification of AST, overlay, SHA, and purity")
-    parser.add_argument("--tag", default="v30", help="Release tag for --check (default: v30)")
+    parser.add_argument(
+        "--tag",
+        default=DEFAULT_RELEASE,
+        help=f"Release tag for --check (default: {DEFAULT_RELEASE})",
+    )
     parser.add_argument("--git-sha", default=None, help="Optional override for short git SHA")
     parser.add_argument("--repo-root", default=str(REPO_ROOT), help="Repository root path")
     parser.add_argument(
