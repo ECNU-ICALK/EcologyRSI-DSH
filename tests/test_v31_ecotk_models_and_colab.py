@@ -247,11 +247,18 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
     def test_release_module_v31_defaults_and_variants(self) -> None:
         self.assertEqual(self.rel.DEFAULT_RELEASE, "v31")
         self.assertEqual(self.rel.V31_NOTEBOOKS_DIR_REL, "dist/v31_notebooks")
-        self.assertEqual(len(self.rel.V31_VARIANTS), 4)
+        self.assertEqual(len(self.rel.V31_VARIANTS), 6)
         slugs = [v.slug for v in self.rel.V31_VARIANTS]
         self.assertEqual(
             slugs,
-            ["GH1_ModeA_CPU_C12", "GH1_ModeB_GPU_C8", "Lake1_ModeA_CPU_C12", "Lake1_ModeB_GPU_C8"],
+            [
+                "GH1_ModeA_CPU_C12",
+                "GH1_ModeB_GPU_C8",
+                "Lake1_ModeA_CPU_C12",
+                "Lake1_ModeB_GPU_C8",
+                "MC2_ModeA_CPU_C12",
+                "MC2_ModeB_GPU_C8",
+            ],
         )
         for v in self.rel.V31_VARIANTS:
             self.assertIn("10.5h自动留出验证（可配置）", v.h1_template)
@@ -354,7 +361,7 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
             # Default build_release() -> v31 under dist/v31_notebooks/
             info1 = self.rel.build_release(troot, git_sha="abc1234")
             self.assertEqual(info1["release"], "v31")
-            self.assertEqual(len(info1["notebooks"]), 4)
+            self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
             self.assertTrue(all(nb.startswith("dist/v31_notebooks/") for nb in info1["notebooks"]))
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 

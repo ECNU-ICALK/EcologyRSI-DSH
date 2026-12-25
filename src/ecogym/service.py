@@ -82,6 +82,7 @@ PREVIEW_CHARS = 600
 AUTO_RESUME_DELAY = 60.0  # seconds after the service starts before it first resumes runs by itself
 AUTO_RESUME_EVERY = 300.0  # seconds between its looks at the ledger
 AUTO_RESUME_LIMIT = 12  # automatic resumes of one run; after that it waits for a person
+AUTO_RESUME_DEADLINE_MARGIN_SECONDS = 300.0  # skip auto-resume when deadline_unix is expired or too close
 
 
 def _flag(value: Any) -> bool:
@@ -1004,6 +1005,7 @@ class Service:
         from .episodes.models import probe_capabilities
         from .evolution import EvolveConfig
         from .evolution.methods import MethodRegistry
+        from .evolution.relay import MIN_STAGE_MINUTES
         from .harness import HarnessError, resolve
         from .task.suite import suite_specs
 
@@ -1046,6 +1048,7 @@ class Service:
                 **{key: defaults["limits"][key] for key in LIMIT_FIELDS},
                 **{key: defaults["timeouts"][key] for key in TIMEOUT_FIELDS},
             },
+            "min_stage_minutes": MIN_STAGE_MINUTES,
             "method_registry_available": registry_available,
             "datasets": sorted({task.dataset for task in all_tasks}),
             "solvers": [s.describe() for s in solver_specs()],
@@ -1409,6 +1412,7 @@ class Service:
         """Launch a stopped run again, recorded first (``loop.claim_resume``) so that no other process continues it
         too. ``expect``: only if the run's newest event is still that one (the automatic resume decided on it)."""
 
+        from .episodes import providers
         from .evolution import Evolution, EvolveConfig, fold
         from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
 
@@ -1426,11 +1430,17 @@ class Service:
         if auto_verify_on_finish is not None:
             overrides["auto_verify_on_finish"] = auto_verify_on_finish
 
+        # Reserve a pending resume under a short lock; perform ledger reads, model route checks,
+        # MethodRegistry/model-tool preflight, and claim_resume outside ``_jobs`` so concurrent
+        # status/stop/close calls never stall behind I/O or subprocess checks.
+        resume_token = f"resuming:{run_id}"
         with self._jobs:
             if self._closing.is_set():  # close() takes its snapshot of the runs under _jobs after setting this
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
-            if self._alive(run_id) or self._alive(run_id, verifying=True):
+            if self._alive(run_id) or self._alive(run_id, verifying=True) or resume_token in self._starting:
                 raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is already running in this service")
+            self._starting.add(resume_token)
+        try:
             with Ledger(self.ledger_path) as ledger:
                 events = ledger.events(run_id)
             if not events or events[0].kind != "evolve_started":
@@ -1438,10 +1448,15 @@ class Service:
             try:  # a config this version cannot run fails before anything is recorded
                 cfg_dict = dict(fold(events)["config"])
                 cfg_dict.update(overrides)
-                evolution = Evolution(EvolveConfig.from_dict(cfg_dict), self.ledger_path)
+                config = EvolveConfig.from_dict(cfg_dict)
+                for ref in dict.fromkeys(r for r in (model, evolver_model) if r is not None):
+                    providers.check(ref)
+                evolution = Evolution(config, self.ledger_path)
                 _preflight_model_tools(evolution.config)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
+            if self._closing.is_set():
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
             extra_claim = {k: v for k, v in overrides.items() if k != "concurrency"}
             try:  # the run reads as running in this process from here on, for every other process too
                 claim_resume(
@@ -1457,9 +1472,29 @@ class Service:
             except (ValueError, RunBusy, LedgerConflict) as error:
                 raise ApiError(HTTPStatus.CONFLICT, f"{error}" + ("; resume with force" if isinstance(error, RunBusy)
                                                                   else "")) from None
-            with self._state_lock:
-                self._errors.pop(run_id, None)
-            self._launch(run_id, evolution)
+            closing = False
+            with self._jobs:
+                if self._closing.is_set():
+                    closing = True
+                else:
+                    with self._state_lock:
+                        self._errors.pop(run_id, None)
+                    self._launch(run_id, evolution)
+                    self._starting.discard(resume_token)
+                    self._starting_done.notify_all()
+            if closing:
+                with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                    ledger.append(run_id, "evolve_failed", {
+                        "error": "the service shut down before the resumed run thread started",
+                        "stopped": True,
+                        "reason": "shutdown",
+                    })
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
+        finally:
+            with self._jobs:
+                if resume_token in self._starting:
+                    self._starting.discard(resume_token)
+                    self._starting_done.notify_all()
 
     def resumable(self, view: dict[str, Any]) -> str | None:
         """Why the service may resume this run by itself, or None: the run asked for it (``auto_resume``), runs
@@ -1474,10 +1509,21 @@ class Service:
                 or view.get("result") is not None:
             return None
         try:
-            if not EvolveConfig.from_dict(view["config"]).auto_resume:
+            cfg = EvolveConfig.from_dict(view["config"])
+            if not cfg.auto_resume:
                 return None
         except (KeyError, TypeError, ValueError):
             return None
+        if cfg.deadline_unix is not None:
+            reserve = max(0.0, float(cfg.holdout_verify_reserve_seconds))
+            raw_env_reserve = environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES", "").strip()
+            if raw_env_reserve:
+                with contextlib.suppress(ValueError):
+                    env_mins = float(raw_env_reserve)
+                    if math.isfinite(env_mins) and env_mins >= 0.0:
+                        reserve = env_mins * 60.0
+            if float(cfg.deadline_unix) - time.time() <= reserve + AUTO_RESUME_DEADLINE_MARGIN_SECONDS:
+                return None
         if sum(1 for item in view.get("resumes", []) if item.get("by") == "auto") >= AUTO_RESUME_LIMIT:
             return None
         reason = view.get("stop_reason")
@@ -1578,7 +1624,7 @@ class Service:
         from .evolution.loop import RunBusy, finish_run
 
         with self._jobs:  # no resume of this service can start in between; other processes: finish_run's checks
-            if self._alive(run_id) or self._alive(run_id, verifying=True):
+            if self._alive(run_id) or self._alive(run_id, verifying=True) or f"resuming:{run_id}" in self._starting:
                 raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is running in this service; stop it first")
             try:
                 result = finish_run(self.ledger_path, run_id, force=_flag(body.get("force")))
@@ -1610,8 +1656,15 @@ class Service:
             if not events or events[0].kind != "evolve_started":
                 raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
             view = fold(events)
+            if self._alive(run_id) or f"resuming:{run_id}" in self._starting:
+                if kind == "adoptions":
+                    raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is running; it checks its adoptions itself")
+                raise ApiError(
+                    HTTPStatus.CONFLICT,
+                    f"{run_id} is still active in this service (finishing or auto-verifying)",
+                )
             if kind == "adoptions":  # the loop checks between rounds: only a run nobody runs is checked here
-                if self._alive(run_id) or (view["status"] == "running" and not self._stale(view)):
+                if view["status"] == "running" and not self._stale(view):
                     raise ApiError(HTTPStatus.CONFLICT, f"{run_id} is running; it checks its adoptions itself")
             elif view["status"] != "finished":
                 raise ApiError(HTTPStatus.CONFLICT, f"{run_id} has not finished")
@@ -2207,12 +2260,28 @@ class Service:
                 self._starting_done.wait(remaining)
             still_starting = bool(self._starting)
         busy = [run_id for run_id, thread in threads.items() if thread.is_alive()]
-        for run_id in busy:
-            if run_id in evolutions:
-                with Ledger(self.ledger_path) as ledger:
-                    ledger.append(run_id, "evolve_failed", {"error": "the service stopped while a step was still "
-                                                                     "running", "stopped": True,
-                                                            "reason": evolutions[run_id].stop_reason})
+        if busy:
+            from .evolution import fold as fold_evolution
+
+            for run_id in busy:
+                if run_id in evolutions:
+                    with Ledger(self.ledger_path) as ledger:
+                        events = ledger.events(run_id)
+                        if (
+                            events
+                            and events[0].kind == "evolve_started"
+                            and fold_evolution(events)["status"] == "finished"
+                        ):
+                            continue
+                        ledger.append(
+                            run_id,
+                            "evolve_failed",
+                            {
+                                "error": "the service stopped while a step was still running",
+                                "stopped": True,
+                                "reason": evolutions[run_id].stop_reason,
+                            },
+                        )
         try:
             from .episodes.models import shutdown_model_broker
 

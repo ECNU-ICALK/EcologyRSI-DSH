@@ -140,6 +140,24 @@ class Ledger:
         key = self._file_key()
         with _INIT_LOCK:
             ready = key is not None and key in _INITIALIZED
+            if ready:
+                try:
+                    st_size = os.stat(self.path).st_size
+                except OSError:
+                    st_size = 0
+                if st_size <= 0:
+                    ready = False
+                else:
+                    try:
+                        has_events = self._db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+                        ).fetchone()
+                        if has_events is None:
+                            ready = False
+                    except sqlite3.Error:
+                        ready = False
+                if not ready and key is not None:
+                    _INITIALIZED.discard(key)
             if not ready:
                 try:
                     self._db.execute("PRAGMA journal_mode=WAL")
@@ -458,7 +476,8 @@ class Ledger:
                 expected = seq + 1
             row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
         finally:
-            self._db.execute("COMMIT")
+            if self._db.in_transaction:
+                self._db.execute("COMMIT")
             self._harden_files()
         if row is not None and int(row[0]) >= expected:
             missing.append((expected, int(row[0])))

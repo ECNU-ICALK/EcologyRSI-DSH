@@ -1185,16 +1185,29 @@ class EvolutionVisualizationTests(unittest.TestCase):
               models: { routes: [] },
             };
 
-            // 0. Under MIN_STAGE_MINUTES=35, relay_stages=2 with evolver_minutes=60 collapses to 1 stage in UI
+            // 0. Under V31 MIN_STAGE_MINUTES=20, relay_stages=2 with evolver_minutes=35 collapses to 1 stage in UI,
+            //    while evolver_minutes=60 and 65 stay 2-stage relay (matching backend EvolveConfig.stages).
             resetHooks();
             const starvedCat = {
               ...baseCatalog,
-              evolve_defaults: { ...baseCatalog.evolve_defaults, evolver_minutes: 60, relay_stages: 2 },
+              min_stage_minutes: 20,
+              evolve_defaults: { ...baseCatalog.evolve_defaults, evolver_minutes: 35, relay_stages: 2 },
             };
             const starvedText = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: starvedCat })));
             assert(
-              starvedText.includes("每阶段的评审至少要 35 分钟") && starvedText.includes("单段全量"),
-              `Expected 60m relay_stages=2 collapse notice in UI: ${starvedText}`,
+              starvedText.includes("每阶段的评审至少要 20 分钟") && starvedText.includes("单段全量"),
+              `Expected 35m relay_stages=2 collapse notice in UI: ${starvedText}`,
+            );
+            resetHooks();
+            const modeACat = {
+              ...baseCatalog,
+              min_stage_minutes: 20,
+              evolve_defaults: { ...baseCatalog.evolve_defaults, evolver_minutes: 60, relay_stages: 2 },
+            };
+            const modeAText = renderText(expand(exp.NewEvolutionForm({ go: () => {}, catalog: modeACat })));
+            assert(
+              !modeAText.includes("每阶段的评审至少要") && modeAText.includes("上限收敛为 1 个"),
+              `Expected 60m relay_stages=2 to stay active 2-stage relay in UI: ${modeAText}`,
             );
 
             // 1. Relay active (rs=2, evolver_minutes=70, k=4 on N=8): capped to finalK=1 (one-sided c=5)

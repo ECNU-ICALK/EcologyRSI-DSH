@@ -179,6 +179,36 @@ V31_VARIANTS: tuple[ReleaseVariant, ...] = (
             "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+完整气象+10.5h自动留出验证（可配置）)"
         ),
     ),
+    ReleaseVariant(
+        slug="MC2_ModeA_CPU_C12",
+        template_rel=MODE_A_TEMPLATE,
+        suite_id="microcosm.control.world_model@2",
+        persist_suffix="mc2_mode_a_cpu_c12",
+        h1_template=(
+            "# EcologyRSI-DSH {rel} ({sha}) · 微宇宙控制世界模型 @2 Mode A CPU 纯 Harness 版"
+            "（microcosm.control.world_model@2 · 并发 12 · 4 训 2 留出物理孔隔离 · "
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
+        ),
+        evo_label_template=(
+            "Colab CPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode A 纯Harness自进化 "
+            "(并发12 · 4训2留出物理孔隔离 · 去官僚门控+无棘轮探针+SE校准内循环+10.5h自动留出验证（可配置）)"
+        ),
+    ),
+    ReleaseVariant(
+        slug="MC2_ModeB_GPU_C8",
+        template_rel=MODE_B_TEMPLATE,
+        suite_id="microcosm.control.world_model@2",
+        persist_suffix="mc2_mode_b_gpu_c8",
+        h1_template=(
+            "# EcologyRSI-DSH {rel} ({sha}) · 微宇宙控制世界模型 @2 Mode B GPU 自主建模版"
+            "（microcosm.control.world_model@2 · 并发 8 · 4 训 2 留出物理孔隔离 · "
+            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
+        ),
+        evo_label_template=(
+            "Colab GPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode B 自主建模自进化 "
+            "(并发8 · 4训2留出物理孔隔离 · Chronos预训练激活+保号融合+SE校准内循环+10.5h自动留出验证（可配置）)"
+        ),
+    ),
 )
 
 
@@ -584,6 +614,14 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
         errors.append(f"{nb_path}:cell4: ECOGYM_COLAB_MAX_HOURS must default to '10.5' via os.environ.get")
     if not re.search(r"deadline_unix\s*=\s*born\s*\+\s*ECOGYM_COLAB_MAX_HOURS\s*\*\s*3600\.0", c4_src):
         errors.append(f"{nb_path}:cell4: deadline_unix must use born + ECOGYM_COLAB_MAX_HOURS * 3600.0")
+    if "--no-auto-resume" not in c3_src:
+        errors.append(
+            f"{nb_path}:cell3: ecogym serve must pass --no-auto-resume so Cell 4 owns deadline-refreshed resume"
+        )
+    if '"concurrency": ECOGYM_CONCURRENCY' not in c4_src:
+        errors.append(f"{nb_path}:cell4: resume_body must include '\"concurrency\": ECOGYM_CONCURRENCY'")
+    if not re.search(r'latest_status\s+in\s+\([^)]*"failed"[^)]*\)', c4_src):
+        errors.append(f"{nb_path}:cell4: auto-resume status check must include 'failed'")
 
     try:
         base_cfg, domain_cfgs = _extract_cell4_static_configs(c4_src)
