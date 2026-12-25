@@ -2544,7 +2544,14 @@ def forbidden_terms(tasks: Sequence[TaskSpec]) -> list[str]:
 
     terms = set()
     for task in tasks:
-        names = {task.dataset, base_id(task.id), task.id, *task.episodes}
+        raw_id = str(getattr(task, "id", "") or "")
+        raw_ds = str(getattr(task, "dataset", "") or "")
+        raw_eps = getattr(task, "episodes", ()) or ()
+        names = {
+            n
+            for n in (raw_ds, base_id(raw_id) if raw_id else "", raw_id, *(str(e) for e in raw_eps if e))
+            if n
+        }
         terms |= names
         terms |= {
             part for name in names for part in re.split(r"[._@:/-]", name)
@@ -7833,14 +7840,14 @@ class EvolverTools:
         *,
         ref_reports: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> bool:
-        """True iff incumbent is the initial naive seed digest OR has static local mean <= 0.05."""
+        """True iff incumbent's measured static local mean is <= 0.05 (or matches naive seed when unmeasured)."""
 
+        inc_mean = self._incumbent_template_local_mean(ref_reports=ref_reports)
+        if inc_mean is not None:
+            return inc_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
         seed_dig = str(getattr(self, "seed_digest", "") or "").strip()
         inc_dig = str(getattr(getattr(self, "incumbent", None), "digest", "") or "").strip()
-        if seed_dig and inc_dig and inc_dig == seed_dig:
-            return True
-        inc_mean = self._incumbent_template_local_mean(ref_reports=ref_reports)
-        return inc_mean is not None and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+        return bool(seed_dig and inc_dig and inc_dig == seed_dig)
 
     def _evaluate_screen_probe_gate(
         self,
@@ -7890,6 +7897,7 @@ class EvolverTools:
                 required_group_probe_pass_rate=cv.required_group_probe_pass_rate,
                 required_group_probe_pass_rates=dict(cv.required_group_probe_pass_rates),
                 group_probe_pass_rates=dict(cv.group_probe_pass_rates),
+                warnings=tuple(cv.warnings),
             )
 
         boot_mode = bool(getattr(self, "bootstrap_mode", False))
@@ -11472,6 +11480,37 @@ class EvolverTools:
                                 f"（在任回合均值 {inc_ep_rate:.1%} − 容差 {probe_tol:.1%}）；"
                                 "已放行进入内循环回合，但终审回合比较仍按在任回合门槛门控，建议同步补强控制响应。"
                             )
+                        below_outer_warn = next(
+                            (
+                                w
+                                for w in getattr(probe_verdict, "warnings", ())
+                                if isinstance(w, str) and w.startswith("screen_probe_below_outer_target:")
+                            ),
+                            None,
+                        )
+                        if below_outer_warn is not None:
+                            raw_pair = below_outer_warn.split(":", 1)[1]
+                            cand_txt, outer_txt = (
+                                raw_pair.split("<", 1) if "<" in raw_pair else (raw_pair, "")
+                            )
+                            try:
+                                cand_f = float(cand_txt)
+                                outer_f = float(outer_txt)
+                            except (TypeError, ValueError):
+                                cand_f = outer_f = None
+                            req_f = finite_float(probe_verdict.required_pass_rate)
+                            if (
+                                cand_f is not None
+                                and outer_f is not None
+                                and math.isfinite(cand_f)
+                                and math.isfinite(outer_f)
+                            ):
+                                req_s = f"{req_f:.1%}" if req_f is not None else "预筛下限"
+                                warnings.append(
+                                    f"⚠ 模板反事实探针通过率 {cand_f:.1%} 已通过预筛抖动下限（≥ {req_s}），"
+                                    f"但低于外循环严格采纳门槛 {outer_f:.1%}；"
+                                    "建议同步补强已知未来控制响应，避免在终审采纳阶段被探针门控拦截。"
+                                )
                         if (
                             (
                                 probe_agg is not None
@@ -11644,23 +11683,20 @@ class EvolverTools:
                     elif max_vr is not None and cap_vr is None and max_vr > 0.0:
                         bc_clause, _bc_hint, _ = _format_diagnostic_by_check(diag_agg)
                         warnings.append(f"诊断检查发现裁剪前物理/约束违例率最高 {max_vr:.2%}{bc_clause}")
-                is_local_deg, deg_problem = self._local_smoke_degraded_problem(
+                is_local_deg, _deg_advisory = self._local_smoke_degraded_problem(
                     name, smoke, for_collect=for_collect
                 )
                 if is_local_deg:
                     smoke["local_smoke_degraded"] = True
-                    if deg_problem:
-                        problems.append(deg_problem)
-                    else:
-                        deg_stats_w = _smoke_degradation_stats(smoke)
-                        if deg_stats_w is not None:
-                            d_md, d_imp, d_tot, _ = deg_stats_w
-                            warnings.append(
-                                f"⚠ 本地检验整体偏弱提醒（local_smoke_degraded，非阻塞）：候选 {name} "
-                                f"本地均分差 {d_md:+.4f}（仅 {d_imp}/{d_tot} 个任务优于在任模板）；"
-                                "已放行供终审检验跨期/结构收益"
-                                "（候选数超上限时 `select_local_finalists` 将优先保留非退化候选）。"
-                            )
+                    deg_stats_w = _smoke_degradation_stats(smoke)
+                    if deg_stats_w is not None:
+                        d_md, d_imp, d_tot, _ = deg_stats_w
+                        warnings.append(
+                            f"⚠ 本地检验整体偏弱提醒（local_smoke_degraded，非阻塞）：候选 {name} "
+                            f"本地均分差 {d_md:+.4f}（仅 {d_imp}/{d_tot} 个任务优于在任模板）；"
+                            "已放行供终审检验跨期/结构收益"
+                            "（候选数超上限时 `select_local_finalists` 将优先保留非退化候选）。"
+                        )
                 if changes:
                     cand_de_pr = (
                         finite_float(probe_agg.get("pass_rate"))
@@ -11688,16 +11724,6 @@ class EvolverTools:
                         else None
                     )
                     eff_de_fams = checked_tpl_families or cand_tpl_families
-                    problems.extend(self.dead_end_problems(
-                        name,
-                        mine=edit_pair[1],
-                        cand_families=eff_de_fams,
-                        template_changed=template_changed,
-                        cand_probe_pass_rate=cand_de_pr,
-                        cand_max_violation_rate=cand_de_vr,
-                        cand_min_group_local=cand_de_min_gl,
-                        violation_cap=cap_vr,
-                    ))
                     warnings.extend(self.dead_end_warnings(
                         name,
                         mine=edit_pair[1],
@@ -11973,9 +11999,6 @@ class EvolverTools:
                     "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
                 )
         if changes and not dead_end_checked:
-            problems.extend(self.dead_end_problems(
-                name, mine=edit_pair[1], cand_families=cand_tpl_families, template_changed=template_changed,
-            ))
             warnings.extend(self.dead_end_warnings(
                 name, mine=edit_pair[1], is_scalar_only=scalar_only,
                 changes=changes, summary=harness.summary, proposal=raw_proposal,
@@ -12011,7 +12034,7 @@ class EvolverTools:
             else "invalid" if problems
             else "proposed"
         )
-        agent_changed = asdict(harness.agent) != asdict(self.incumbent.agent)
+        agent_changed = effective_agent_changed
         template_only = (
             status == "proposed"
             and template_changed
@@ -12970,32 +12993,9 @@ class EvolverTools:
                 shown["status"] = "duplicate"
                 rejected_post = True
         if not rejected_post and edit_pair is not None:
-            # Order-consistent sibling overlap check matching collect()'s canonical self.names order:
-            # compare hard overlap against peers that are already validated-ok OR precede ``name`` in self.names,
-            # while still surfacing soft similarity warnings across all siblings.
-            my_idx = self.names.index(name)
             edits = {other: self._current_edits(other) for other in self.names if other != name}
             all_edits = {**edits, name: edit_pair}
-            with self._lock:
-                ok_set = {o for o in self.names if o != name and self.checks.get(o, {}).get("ok")}
-            overlap_peers = {
-                other: edits[other]
-                for idx_o, other in enumerate(self.names)
-                if other != name and (other in ok_set or idx_o < my_idx)
-            }
-            hard_overlap = (
-                self.overlap_problems(name, {**overlap_peers, name: edit_pair})
-                if overlap_peers
-                else []
-            )
-            if hard_overlap:
-                shown["problems"] = [*shown.get("problems", []), *hard_overlap]
-                shown["ok"] = False
-                if shown.get("status") == "proposed":
-                    shown["status"] = "invalid"
-                rejected_post = True
-            else:
-                shown["warnings"] = [*shown.get("warnings", []), *self.similar(name, all_edits)]
+            shown["warnings"] = [*shown.get("warnings", []), *self.similar(name, all_edits)]
         if shown.get("ok") and result.get("scalar_only") and self.stagnant_rounds >= 1 and len(self.names) >= 2:
             with self._lock:
                 other_scalar = any(
@@ -13498,6 +13498,37 @@ class EvolverTools:
                             f"但低于在任回合探针门槛 {max(0.0, inc_ep_r - p_tol):.1%}（在任回合均值 {inc_ep_r:.1%}），"
                             "建议继续增强控制响应以利于终审回合比较。"
                         )
+                    else:
+                        below_outer_scr = next(
+                            (
+                                w
+                                for w in getattr(verdict, "warnings", ())
+                                if isinstance(w, str) and w.startswith("screen_probe_below_outer_target:")
+                            ),
+                            None,
+                        )
+                        if below_outer_scr is not None:
+                            raw_pair = below_outer_scr.split(":", 1)[1]
+                            cand_txt, outer_txt = (
+                                raw_pair.split("<", 1) if "<" in raw_pair else (raw_pair, "")
+                            )
+                            try:
+                                cand_f = float(cand_txt)
+                                outer_f = float(outer_txt)
+                            except (TypeError, ValueError):
+                                cand_f = outer_f = None
+                            req_f = finite_float(verdict.required_pass_rate)
+                            if (
+                                cand_f is not None
+                                and outer_f is not None
+                                and math.isfinite(cand_f)
+                                and math.isfinite(outer_f)
+                            ):
+                                req_s = f"{req_f:.1%}" if req_f is not None else "预筛下限"
+                                item["probe_advisory"] = (
+                                    f"提示：模板探针通过率 {cand_f:.1%} 已通过预筛抖动下限（≥ {req_s}），"
+                                    f"但低于外循环严格采纳门槛 {outer_f:.1%}，建议继续补强控制响应。"
+                                )
         for item in results:
             if item.get("status") != "ok":
                 continue
@@ -25017,33 +25048,29 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         acq_status = "开启（只读 `ECOGYM_ACQUIRED_MODELS_DIR`）" if acquire_on else "关闭"
 
         mcp_tools_lines: list[str] = [
-            "  - `list_model_tools()`：查看硬件、基座/训练器、制品、已获取资源与剩余训练次数；",
+            "  - `list_model_tools()`：硬件/基座/训练器/制品/已获取资源/配额；",
         ]
         if pretrained_on:
             mcp_tools_lines.append(
                 "  - `probe_pretrained_model(model_id, params={}, scope='fast'|'full')`："
-                "在 `pre`/`uq` 探测预训练基座并预热因果缓存"
-                "（已知未来自动 `use_known_future=True`，`max_covariates=8`）；"
+                "`pre`/`uq` 探测基座并预热缓存（`use_known_future=True, max_covariates=8`）；"
             )
         if training_on:
             mcp_tools_lines.append(
                 "  - `train_standalone_model(name, kind, trainer_or_script, ..., eval_scope='fast', "
                 "parent_artifact_digest='', control_blind=None)`："
-                "在 `calibration_fit_prefix` 无网训练并导出无 pickle 制品"
-                "（`.onnx` 或 `model_def.py`+`.safetensors`/`.npz`），"
-                "自动评测写入 `evidence/model_artifacts.md`；"
+                "无网训练并导出无 pickle 制品（`.onnx`/`model_def.py`+`.safetensors`/`.npz`），"
+                "结果记入 `evidence/model_artifacts.md`；"
             )
         if acquire_on:
             mcp_tools_lines.append(
-                "  - `search_hf_hub(...)` / `search_pypi(...)` / `install_model_package(packages, reason='')` / "
-                "`download_model_weights(repo_id, ...)`："
-                "检索并按需安装框架或下载权重至只读 `ECOGYM_ACQUIRED_MODELS_DIR`"
-                "（记录于 `evidence/acquired_resources.md`）；"
+                "  - `search_hf_hub()` / `search_pypi()` / `install_model_package()` / `download_model_weights()`："
+                "按需装包或下权重至只读 `ECOGYM_ACQUIRED_MODELS_DIR`（见 `acquired_resources.md`）；"
             )
 
         inventory_bits: list[str] = [f"制品 `{eff_art_count}`"]
         if acquire_on:
-            inventory_bits.append(f"已获取资源 `{eff_acq_count}`")
+            inventory_bits.append(f"已获取 `{eff_acq_count}`")
         if unused_acq_pkg_list:
             inventory_bits.append(f"未入制品包 `{', '.join(unused_acq_pkg_list[:5])}`")
         if training_on and untested_generic_trainers:
@@ -25053,27 +25080,26 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         if pretrained_on:
             api_lines.append(
                 "  - `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, use_known_future=None, "
-                "context_length=512, max_covariates=8)`（首步批预热整段、后续 `<1ms`，勿用含首步均时熔断）；"
+                "context_length=512, max_covariates=8)`（首步预热、后续 `<1ms`）；"
             )
         if pretrained_on or training_on:
             api_lines.append(
-                "  - `fit_tabular(model_id, X_train, y_train, ...)` / `predict_tabular` / "
-                "`predict_tabular_batch`（神经表格 `realmlp`/`tabm` 须池化单句柄 + 批量推理）；"
+                "  - `fit_tabular` / `predict_tabular` / `predict_tabular_batch`（`realmlp`/`tabm` 单句柄批推）；"
             )
         if training_on:
             api_lines.extend([
                 "  - `fit_sequence` / `predict_sequence`；"
-                "`fit_custom_model(script_source, history, spec, *, future=None, config=None)` / "
-                "`predict_custom_model`；",
+                "`fit_custom_model(script_source, history, spec, *, future=None, config=None)`"
+                " / `predict_custom_model`；",
                 "  - `predict_artifact(digest, payload, *, future=None, spec=None)` / "
                 "`predict_artifact_batch(digest, history, *, origins=..., future=None, spec=None)` / "
-                "`load_artifact_tensors(digest)`（内置序列支持 6 路动作 + 8 路未来槽位；"
-                '`mode="prefix_oof"` 与批量推理用 `predict_artifact_batch`）；',
+                "`load_artifact_tensors(digest)`（内置序列支持 6 路动作+8 路未来槽位；"
+                "`mode=\"prefix_oof\"` 用 batch）；",
             ])
         if acquire_on:
             api_lines.append(
                 "  - `list_acquired_models()` / `list_acquired_packages()` / `acquired_model_path(repo_id)`"
-                "（无网沙箱配合 `local_files_only=True`）；"
+                "（`local_files_only=True`）；"
             )
 
         schema_example: dict[str, Any] = {"schema": "ecogym.model-tools/1"}
@@ -25089,24 +25115,23 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         mode_b_section = [
             "## 预测模型工具与独立训练（Mode B）",
             "",
-            f"- **能力与现状**：{hw_label}（`causal_stream/3`，无网隔离）；"
+            f"- **能力**：{hw_label}（`causal_stream/3`，无网）；"
             f"预训练：{pre_status}；训练：{tr_status}；获取：{acq_status}。"
-            f"当前：{'；'.join(inventory_bits)}（写入 `model_tools.json` 的组件须经 `screen_templates` 成对消融）。",
+            f"现状：{'；'.join(inventory_bits)}（接入 `model_tools.json` 前经 `screen_templates` 消融）。",
             "- **MCP 工具**：",
             *mcp_tools_lines,
-            "- **`ecogym_models` API**（模板内 `import ecogym_models`）：",
+            "- **`ecogym_models`**：",
             *api_lines,
-            "- **`ecotk.models` 纯 NumPy 原语**（`from ecotk.models import ...`，NaN 安全）：",
-            "  - `ecotk.models.select_skill_blend_weights(y_true, base_pred, art_pred, baseline_pred, *, grid=..., "
-            "l2_penalty=0.02, min_gain=0.002)`：逐格尺度不变最大化技能选权；",
-            "  - `ecotk.models.calibrate_artifact_residuals(y_true, art_pred, baseline_pred, *, alpha=10.0, "
-            "scale_min=0.25, scale_max=1.50)`：正缩放因果残差校准（保符号）；",
-            "  - `ecotk.models.apply_sign_preserving_blend(base_pred, aux_pred, weight, *, expected_sign=None, "
-            "active_mask=None, reference_pred=None, min_response_ratio=0.5)`："
-            "主动样本（`expected_sign != 0`）单侧防稀释与响应比保护"
-            "（防反号/低于 `min_response_ratio` 稀释，中性行透传）。",
+            "- **`ecotk.models`**（纯 NumPy、NaN 安全）："
+            "`ecotk.models.select_skill_blend_weights("
+            "y_true, base_pred, art_pred, baseline_pred, *, grid=..., l2_penalty=0.02, min_gain=0.002)`；"
+            "`ecotk.models.calibrate_artifact_residuals("
+            "y_true, art_pred, baseline_pred, *, alpha=10.0, scale_min=0.25, scale_max=1.50)`；"
+            "`ecotk.models.apply_sign_preserving_blend("
+            "base_pred, aux_pred, weight, *, expected_sign=None, active_mask=None, "
+            "reference_pred=None, min_response_ratio=0.5)`（主动行防稀释保响应比，中性行透传）。",
             "- **`template/model_tools.json`**：领域无关 `alias`；`pretrained`/`trainers` 用 "
-            "`{\"alias\", \"model_id\"}`（禁用 `trainer_id`），`artifacts` 用 `{\"alias\", \"digest\"}`："
+            "`{\"alias\", \"model_id\"}`（禁 `trainer_id`），`artifacts` 用 `{\"alias\", \"digest\"}`："
             f"`{schema_json}`",
             "",
         ]

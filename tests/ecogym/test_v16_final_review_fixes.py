@@ -1715,10 +1715,10 @@ class GuidanceDiscoveryAndFetchParityTests(unittest.TestCase):
         self.assertIn("download_model_weights", g)
 
         evolver_md = (REPO_ROOT / "src" / "ecogym" / "evolution" / "evolver.md").read_text(encoding="utf-8")
-        self.assertIn("路径 A", evolver_md)
-        self.assertIn("路径 B", evolver_md)
-        self.assertIn("install_model_package", evolver_md)
-        self.assertIn("template/model_tools.json", evolver_md)
+        # V31 Pillar 4: evolver.md points concisely to EVOLVE.md & template/model_tools.json for Mode B
+        self.assertIn("EVOLVE.md", evolver_md)
+        self.assertIn("model_tools.json", evolver_md)
+        self.assertIn("ecotk.models", evolver_md)
 
     def test_fetch_cli_supports_both_root_and_dest_aliases_and_dead_shims_removed(self) -> None:
         from ecogym import cli

@@ -232,11 +232,21 @@ class TestCPUReviewFixes(unittest.TestCase):
                 agent_changed=False,
             )
         )
-        self.assertFalse(
+        # V31 Pillar 2: instructions.md <= 15L rides fast-track; > 15L (16L) routes to inner-agent evaluation!
+        self.assertTrue(
             _is_trivial_doc_only_shell_edit(
                 [
                     {"path": "template/predictor.py", "added": 12, "removed": 4},
                     {"path": "instructions.md", "added": 15, "removed": 0},
+                ],
+                agent_changed=False,
+            )
+        )
+        self.assertFalse(
+            _is_trivial_doc_only_shell_edit(
+                [
+                    {"path": "template/predictor.py", "added": 12, "removed": 4},
+                    {"path": "instructions.md", "added": 16, "removed": 0},
                 ],
                 agent_changed=False,
             )

@@ -595,11 +595,11 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
             tools = _make_tools(root, benches=[bench])
             base_pred = (seed().root / "template" / "predictor.py").read_text(encoding="utf-8")
 
-            # 1) Monolith variant (> 550 lines, 0 user ecotk helpers)
+            # 1) Anti-DoS huge monolith (> 3500L non-stock) -> HARD BLOCKED; 560L passes cleanly under V31!
             v_mono = tools.work / "variants" / "v_mono"
             copy_tree(seed().root / "template", v_mono)
             (v_mono / "predictor.py").write_text(
-                base_pred + "\n" + "\n".join(f"_pad_{i} = {i}" for i in range(560)) + "\n",
+                base_pred + "\n" + "\n".join(f"_pad_{i} = {i}" for i in range(3600)) + "\n",
                 encoding="utf-8",
             )
 
@@ -636,7 +636,7 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
 
             by_v = {v["name"]: v for v in out["variants"]}
             self.assertTrue(
-                any("模板模块化硬拦截" in b for b in by_v["v_mono"].get("check_candidate_blockers") or ()),
+                any("模板总代码规模硬拦截" in b for b in by_v["v_mono"].get("check_candidate_blockers") or ()),
                 by_v["v_mono"],
             )
             self.assertTrue(
@@ -768,17 +768,19 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                 chk = tools.check_candidate("a")
             self.assertFalse(chk["ok"])
             probe_prob = next(p for p in chk["problems"] if "反事实物理单调性探针门控未通过" in p)
-            self.assertIn("门槛下限 70.0%", probe_prob)
+            # V31 Pillar 1: naive seed screen floor = max(0.50, 0.70 - SCREEN_PROBE_JITTER_TOL=0.10) = 60.0%
+            # (monotonic in candidate score; distinguishes floor 60.0% vs actual 0.0% tpl / 91.9% ep).
+            self.assertIn("门槛下限 60.0%", probe_prob)
             self.assertIn("0.0%", probe_prob)
             self.assertIn("91.9%", probe_prob)
-            self.assertNotIn("在任通过率 70.0%", probe_prob)
+            self.assertNotIn("在任通过率 60.0%", probe_prob)
             pg = chk["smoke"]["probe_gate"]
-            self.assertAlmostEqual(pg["required_pass_rate"], 0.70, places=4)
+            self.assertAlmostEqual(pg["required_pass_rate"], 0.60, places=4)
             self.assertIsNone(pg["incumbent_pass_rate"])
             self.assertAlmostEqual(pg["actual_incumbent_template_pass_rate"], 0.0, places=4)
             self.assertAlmostEqual(pg["actual_incumbent_episode_pass_rate"], 0.919, places=4)
 
-            # Case A2: strong candidate (>= 0.15) on naive seed aligns to calibrated outer bar minus jitter tol (87.9%)
+            # Case A2: strong candidate (>= 0.15) on naive seed gets IDENTICAL monotonic screen floor 60.0%!
             tools_s = _make_tools(
                 root / "cap_strong",
                 benches=[bench],
@@ -795,10 +797,10 @@ class TestV24Task2PreflightScreenWarningsProbeWordingAndScratchHygiene(unittest.
                 chk_s = tools_s.check_candidate("a")
             self.assertFalse(chk_s["ok"])
             probe_prob_s = next(p for p in chk_s["problems"] if "反事实物理单调性探针门控未通过" in p)
-            self.assertIn("门槛下限 87.9%", probe_prob_s)
+            self.assertIn("门槛下限 60.0%", probe_prob_s)
             self.assertIn("0.0%", probe_prob_s)
             self.assertIn("91.9%", probe_prob_s)
-            self.assertAlmostEqual(chk_s["smoke"]["probe_gate"]["required_pass_rate"], 0.879, places=4)
+            self.assertAlmostEqual(chk_s["smoke"]["probe_gate"]["required_pass_rate"], 0.60, places=4)
 
             # Case B: bootstrap floor 60.0%, actual incumbent 0.0% tpl / 91.9% episode
             tools_boot = _make_tools(
@@ -1792,11 +1794,11 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
                     evaluate_blend_gates=True,
                 )
 
-            # Probed unconstrained 0.35 -> stepped down 0.20 -> 0.15 (safe + positive gain -> stopped early!)
-            self.assertEqual(probed_weights, [0.35, 0.20, 0.15])
-            # Primary recommendation promoted to probe-safe w=0.15
-            self.assertAlmostEqual(res["blend_w"], 0.15, places=4)
-            self.assertAlmostEqual(res["blend_probe_pass_rate"], 0.915, places=4)
+            # Probed unconstrained 0.35 -> stepped down on V31 BLEND_WEIGHT_GRID (0.10, 0.20, 0.35, ...) to 0.20 -> 0.10
+            self.assertEqual(probed_weights, [0.35, 0.20, 0.10])
+            # Primary recommendation promoted to probe-safe w=0.10
+            self.assertAlmostEqual(res["blend_w"], 0.10, places=4)
+            self.assertAlmostEqual(res["blend_probe_pass_rate"], 0.935, places=4)
             self.assertAlmostEqual(res["blend_probe_bar"], 0.90, places=4)
             self.assertTrue(res["blend_probe_safe"])
             self.assertGreater(res["blend_pre_gain"], 0.0)

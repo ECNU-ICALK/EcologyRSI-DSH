@@ -501,8 +501,9 @@ class TestUnifiedProbeGatingAndUnbiasedBlend(unittest.TestCase):
             vdir.mkdir(parents=True)
             (vdir / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
 
-            # Candidate has 0.78 < 0.80 (required_rate from incumbent 0.85 - 0.02 = 0.83)
-            ref_report = {
+            # V31 Pillar 1: On naive seed (score=0.0), screen uses floor-only minus SCREEN_PROBE_JITTER_TOL (0.10):
+            # required_screen = max(0.50, 0.80 - 0.10) = 0.70, so 0.78 passes screen without false blocking!
+            ref_report_naive = {
                 bench.task.id: {
                     "status": "ok",
                     "score": 0.0,
@@ -511,7 +512,7 @@ class TestUnifiedProbeGatingAndUnbiasedBlend(unittest.TestCase):
                     "probes": {"probe_status": "ok", "probe_pass_rate": 0.85, "probe_passed": False},
                 }
             }
-            cand_report = {
+            cand_report_78 = {
                 bench.task.id: {
                     "status": "ok",
                     "score": 0.05,
@@ -526,15 +527,48 @@ class TestUnifiedProbeGatingAndUnbiasedBlend(unittest.TestCase):
                 }
             }
             with (
-                patch.object(tools, "incumbent_smoke", return_value=ref_report),
-                patch.object(tools, "_judge_template", return_value=cand_report),
+                patch.object(tools, "incumbent_smoke", return_value=ref_report_naive),
+                patch.object(tools, "_judge_template", return_value=cand_report_78),
+                patch.object(tools, "_judge_template_pre", return_value={}),
+            ):
+                out_naive = tools.screen_templates(["v1"], scope="fast")
+            self.assertNotIn("probe_warning", out_naive["variants"][0])
+
+            # On a non-naive incumbent (score=0.25, probe=0.85), evaluate_probe_gate applies non-regression
+            # minus SCREEN_PROBE_JITTER_TOL=0.10: max(0.80, 0.85 - 0.02) - 0.10 = 73.0%!
+            ref_report_strong = {
+                bench.task.id: {
+                    "status": "ok",
+                    "score": 0.25,
+                    "coverage": 1.0,
+                    "cells": [],
+                    "probes": {"probe_status": "ok", "probe_pass_rate": 0.85, "probe_passed": True},
+                }
+            }
+            cand_report_70 = {
+                bench.task.id: {
+                    "status": "ok",
+                    "score": 0.28,
+                    "coverage": 1.0,
+                    "cells": [],
+                    "probes": {
+                        "probe_status": "failed",
+                        "probe_pass_rate": 0.70,
+                        "probe_passed": False,
+                        "failed_probes": ["ctrl_sign"],
+                    },
+                }
+            }
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=ref_report_strong),
+                patch.object(tools, "_judge_template", return_value=cand_report_70),
                 patch.object(tools, "_judge_template_pre", return_value={}),
             ):
                 out = tools.screen_templates(["v1"], scope="fast")
             v1 = out["variants"][0]
             self.assertIn("probe_warning", v1)
-            # Required floor must be exact evaluate_probe_gate value: max(0.80, 0.85 - 0.02) = 83.0%
-            self.assertIn("83.0%", v1["probe_warning"])
+            # Required screen floor = exact evaluate_probe_gate value (83.0%) - SCREEN_PROBE_JITTER_TOL (10.0%) = 73.0%
+            self.assertIn("73.0%", v1["probe_warning"])
 
     def test_causal_blend_uses_pure_oos_blend_uq_gain_without_insample_pre_bias(self) -> None:
         obs = np.array([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]], dtype=np.float64)

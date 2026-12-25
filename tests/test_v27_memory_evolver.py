@@ -41,15 +41,12 @@ from ecogym.evolution.evolver import (
     _STANDALONE_TRAIN_CACHE,
     _STANDALONE_TRAIN_DEDUP_LOCK,
     BLEND_STARVED_PRE_MAX_W,
-    TEMPLATE_ABSOLUTE_HARD_MAX_LINES,
-    TEMPLATE_MODULE_HARD_MAX_LINES,
     TEMPLATE_MODULE_WARN_LINES,
     EvolverTools,
     _canonical_standalone_train_config,
     _compute_local_to_holdout_shrinkage,
     _effective_pretrained_enabled,
     _observed_incumbent_episode_probe_rate,
-    _resolve_probe_gate_incumbent,
     _template_monolith_check,
     brief,
     copy_tree,
@@ -699,7 +696,7 @@ class TestV27Workstream3ModeBPretrainedBlendAndDedup(unittest.TestCase):
                     tokens=100_000, deadline=time.monotonic() + 1800.0, archived={},
                     model_context=ctx,
                 )
-                self.assertIn("预训练基座开关：`开启`", md)
+                self.assertIn("预训练：开启", md)
                 self.assertIn("timesfm25", md)
 
     def test_render_pretrained_probe_template_passes_future_slices_segment_and_preserves_zero_wells(self) -> None:
@@ -896,11 +893,11 @@ class TestV27Workstream3ModeBPretrainedBlendAndDedup(unittest.TestCase):
                 )
 
             # Even though w=0.50 passed probes (1.0 >= bar), sign inversion (+0.09 pre / -0.014 uq) triggered
-            # safe step-down to w=0.15 (+0.015 uq_gain, probe-safe)!
+            # safe step-down on V31 BLEND_WEIGHT_GRID (0.10, 0.20, 0.35, 0.50, 0.65, 0.80) to w=0.20 (+0.012 uq_gain)!
             self.assertEqual(res.get("unconstrained_blend_w"), 0.50, res)
             self.assertEqual(res.get("blend_stepdown_reason"), "pre_uq_sign_inversion", res)
-            self.assertAlmostEqual(float(res.get("blend_w", 0.0)), 0.15, places=4)
-            self.assertAlmostEqual(float(res.get("blend_uq_gain", 0.0)), 0.015, places=4)
+            self.assertAlmostEqual(float(res.get("blend_w", 0.0)), 0.20, places=4)
+            self.assertAlmostEqual(float(res.get("blend_uq_gain", 0.0)), 0.012, places=4)
             self.assertTrue(res.get("blend_probe_safe"), res)
 
     def test_train_standalone_model_cross_branch_dedup_catches_omitted_defaults_and_concurrent_calls(self) -> None:
@@ -1054,21 +1051,21 @@ class TestV27Workstream4ProbeScopeFastScreenShrinkageSalvageComplexity(unittest.
             places=4,
         )
 
-        # CRITICAL anti-regression (#93): local check_candidate bar MUST keep calibrated local-vs-hidden tolerance
-        # (mode="screen" subtracts SCREEN_PROBE_JITTER_TOL=0.02 below outer bar, NEVER flattened to 90%!).
+        # V31 Pillar 1: local screen subtracts SCREEN_PROBE_JITTER_TOL (0.10) below outer target for non-naive
+        # incumbents (never flattened to 0.90!) and does NOT inflate via episode probe rate when ref_probes is None.
+        from ecogym.evaluation.gates import GatePolicy
         gates = SuiteGates(require_probes=True, min_probe_pass_rate=0.70, probe_regression_tol=0.02)
-        _ref_p, target_local = _resolve_probe_gate_incumbent(
-            None,
-            gates,
-            0.922,
-            ref_reports=None,
-            fast_track=False,
-            cand_mean_score=0.30,
-            bootstrap_mode=False,
+        policy = GatePolicy.from_suite_gates(gates)
+        target_local = policy.effective_probe_target(
+            incumbent_pass_rate=0.922,
+            incumbent_is_naive_template=False,
+            mode="screen",
+            screen_jitter_tol=0.10,
         )
         self.assertIsNotNone(target_local)
         assert target_local is not None
-        self.assertLess(target_local, 0.90)  # calibrated local tolerance preserved (~0.88, NOT flattened to 0.90!)
+        self.assertAlmostEqual(target_local, 0.80, places=4)
+        self.assertLess(target_local, 0.90)
 
         # Real cd1_mode_a V26 ledger replay
         ledger_a = _V26_AUDIT_ROOT / "cd1_mode_a" / "ledger.sqlite3"
@@ -1197,52 +1194,52 @@ class TestV27Workstream4ProbeScopeFastScreenShrinkageSalvageComplexity(unittest.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1) cd1_b bypass: 119L predictor.py + 1,201L ecotk/worldmodel.py -> HARD BLOCK!
+            # 1) V31 Pillar 2: 1,201L ecotk/worldmodel.py -> non-blocking warning (> 1200L/file), NOT hard block!
             t_cd1 = root / "t_cd1"
             (t_cd1 / "ecotk").mkdir(parents=True)
             (t_cd1 / "predictor.py").write_text("\n".join(f"a_{i} = {i}" for i in range(119)), encoding="utf-8")
             (t_cd1 / "ecotk" / "worldmodel.py").write_text(
                 "\n".join(f"w_{i} = {i}" for i in range(1201)), encoding="utf-8"
             )
-            blk_cd1, _ = _template_monolith_check(t_cd1)
-            self.assertIsNotNone(blk_cd1)
-            assert blk_cd1 is not None
-            self.assertIn("ecotk/worldmodel.py", blk_cd1)
-            self.assertIn("1201", blk_cd1)
-            self.assertIn(str(TEMPLATE_MODULE_HARD_MAX_LINES), blk_cd1)
+            blk_cd1, warn_cd1 = _template_monolith_check(t_cd1)
+            self.assertIsNone(blk_cd1)
+            self.assertIsNotNone(warn_cd1)
+            assert warn_cd1 is not None
+            self.assertIn("ecotk/worldmodel.py", warn_cd1)
+            self.assertIn("1201", warn_cd1)
 
             # 2) gh1_b loophole: 651L predictor.py + tiny 44L ecotk/ridge.py -> HARD BLOCK (smooth cap ~558L <= 600L)!
+            # V31 Pillar 2: 651L predictor.py & 610L+500L modular templates are NOT hard-blocked;
+            # single anti-DoS hard ceiling is TEMPLATE_TOTAL_HARD_MAX_LINES (3500L), and _BUILTIN_ECOTK_FILES
+            # loophole is closed (ONLY byte-identical stock seed ecotk/*.py is exempt).
             t_gh1 = root / "t_gh1"
             (t_gh1 / "ecotk").mkdir(parents=True)
             (t_gh1 / "predictor.py").write_text("\n".join(f"p_{i} = {i}" for i in range(651)), encoding="utf-8")
             (t_gh1 / "ecotk" / "ridge.py").write_text("\n".join(f"r_{i} = {i}" for i in range(44)), encoding="utf-8")
-            blk_gh1, _ = _template_monolith_check(t_gh1)
-            self.assertIsNotNone(blk_gh1)
-            assert blk_gh1 is not None
-            self.assertIn("651", blk_gh1)
+            self.assertEqual(_template_monolith_check(t_gh1), (None, None))
 
-            # 3) Even with 500L helpers (>40% share), predictor.py > 600L strict ceiling -> HARD BLOCK!
+            # 3) Total non-stock lines > TEMPLATE_TOTAL_HARD_MAX_LINES (3500L) -> HARD BLOCK!
             t_ceil = root / "t_ceil"
             (t_ceil / "ecotk").mkdir(parents=True)
             (t_ceil / "predictor.py").write_text(
-                "\n".join(f"p_{i} = {i}" for i in range(TEMPLATE_ABSOLUTE_HARD_MAX_LINES + 10)), encoding="utf-8"
+                "\n".join(f"p_{i} = {i}" for i in range(3100)), encoding="utf-8"
             )
             (t_ceil / "ecotk" / "mod_a.py").write_text("\n".join(f"m_{i} = {i}" for i in range(500)), encoding="utf-8")
             blk_ceil, _ = _template_monolith_check(t_ceil)
             self.assertIsNotNone(blk_ceil)
 
-            # 4) Clean modular template (gh1_a style: 467L predictor.py + 374L helpers + builtin backtest) -> PASS!
+            # 4) Clean modular template + byte-identical stock ecotk/backtest.py -> PASS (stock exempt);
+            #    edited huge ecotk/backtest.py (> 3500L) -> HARD BLOCK (loophole closed)!
             t_clean = root / "t_clean"
             (t_clean / "ecotk").mkdir(parents=True)
             (t_clean / "predictor.py").write_text("\n".join(f"p_{i} = {i}" for i in range(467)), encoding="utf-8")
             (t_clean / "ecotk" / "gbm.py").write_text("\n".join(f"g_{i} = {i}" for i in range(200)), encoding="utf-8")
             (t_clean / "ecotk" / "ridge.py").write_text("\n".join(f"r_{i} = {i}" for i in range(174)), encoding="utf-8")
-            # Builtin ecotk/backtest.py is strictly excluded from user module caps!
-            bt_src = "\n".join(f"b_{i} = {i}" for i in range(1100))
-            (t_clean / "ecotk" / "backtest.py").write_text(bt_src, encoding="utf-8")
+            stock_bt = Path("src/ecogym/harness/seed/template/ecotk/backtest.py").read_bytes()
+            (t_clean / "ecotk" / "backtest.py").write_bytes(stock_bt)
             self.assertEqual(_template_monolith_check(t_clean), (None, None))
 
-            # 5) Helper module between 550L warn and 850L hard -> non-blocking warning
+            # 5) Helper module > TEMPLATE_MODULE_WARN_LINES (1200L) -> non-blocking warning
             t_hwarn = root / "t_hwarn"
             (t_hwarn / "ecotk").mkdir(parents=True)
             (t_hwarn / "predictor.py").write_text("\n".join(f"p_{i} = {i}" for i in range(200)), encoding="utf-8")

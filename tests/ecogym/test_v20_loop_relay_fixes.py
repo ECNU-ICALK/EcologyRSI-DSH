@@ -631,18 +631,18 @@ class TestV20RelayTailGuardStageFloorAndSdTolerance(unittest.TestCase):
         )
 
     def test_min_stage_minutes_prevents_stage2_starvation(self) -> None:
-        self.assertGreaterEqual(MIN_STAGE_MINUTES, 35.0)
-        # 60m budget MUST collapse relay_stages=2 to 1 unstarved 60m stage instead of 33.6m + 26.4m!
-        self.assertEqual(effective_relay_stages(2, 60.0), 1)
-        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=60.0).stages, 1)
-        # >= 70m unlocks 2 stages, and front-loading still preserves >= MIN_STAGE_MINUTES for Stage 2
-        self.assertEqual(effective_relay_stages(2, 70.0), 2)
-        self.assertEqual(effective_relay_stages(2, 85.0), 2)
-        self.assertEqual(effective_relay_stages(3, 105.0), 3)
-        s1_75 = effective_stage_minutes(75.0, 2, 1, front_load=True)
-        s2_75 = effective_stage_minutes(75.0, 2, 2, front_load=True)
-        self.assertGreaterEqual(s2_75, MIN_STAGE_MINUTES)
-        self.assertAlmostEqual(s1_75 + s2_75, 75.0, places=1)
+        # V31 Pillar 5: MIN_STAGE_MINUTES = 20.0 unlocks 2-stage relay at 60m while still preventing <40m starvation!
+        self.assertAlmostEqual(MIN_STAGE_MINUTES, 20.0, places=4)
+        self.assertEqual(effective_relay_stages(2, 35.0), 1)
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=35.0).stages, 1)
+        self.assertEqual(effective_relay_stages(2, 60.0), 2)
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=60.0).stages, 2)
+        self.assertEqual(effective_relay_stages(3, 60.0), 3)
+        s1_60 = effective_stage_minutes(60.0, 2, 1, front_load=True)
+        s2_60 = effective_stage_minutes(60.0, 2, 2, front_load=True)
+        self.assertGreater(s1_60, s2_60)
+        self.assertGreaterEqual(s2_60, MIN_STAGE_MINUTES)
+        self.assertAlmostEqual(s1_60 + s2_60, 60.0, places=1)
         s1_85 = effective_stage_minutes(85.0, 2, 1, front_load=True)
         s2_85 = effective_stage_minutes(85.0, 2, 2, front_load=True)
         self.assertGreater(s1_85, s2_85)
@@ -1013,14 +1013,14 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             inc = _fake_harness("inc_strong", "inc_strong")
             snap = Snapshot(0, {t.id: None for t in tasks})
 
-            # Active on intermediate generation (gen 2 < 4), inactive on final generation (gen 4 == 4) and inactive view
-            self.assertTrue(evo._auto_fast_track_force_template_only(2, active_view))
+            # V31 Pillar 2: sticky force_template_only=True is deleted on Gen 1+ so dual-loop co-evolution is
+            # never hard-blocked; _auto_fast_track_force_template_only always returns False for Gen 1+.
+            self.assertFalse(evo._auto_fast_track_force_template_only(2, active_view))
             self.assertFalse(evo._auto_fast_track_force_template_only(4, active_view))
             self.assertFalse(evo._auto_fast_track_force_template_only(2, inactive_view))
-            self.assertIn("force_template_only=True", evo._fast_track_note(2, active_view))
+            self.assertNotIn("force_template_only=True", evo._fast_track_note(2, active_view))
 
-            # Verify _run_evolver_session defaults force_template_only=True when auto_fast_track activates,
-            # honors explicit force_template_only=False override, and sends False when auto_fast_track inactive!
+            # Verify _run_evolver_session defaults force_template_only=False on Gen 1+ and honors explicit override!
             seen_force: list[bool] = []
 
             def fake_run_evolver(**kwargs):
@@ -1051,7 +1051,8 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                 # Inactive auto_fast_track -> False!
                 evo._run_evolver_session("evo:ft", 2, inc, inactive_view, snap, settings=settings)
 
-            self.assertEqual(seen_force, [True, False, False, False])
+            # V31 Pillar 2: Gen 1+ defaults force_template_only=False (explicit override still honored)
+            self.assertEqual(seen_force, [False, False, False, False])
 
             # Verify _propose forwards force_template_only=True to _run_evolver_session when auto_fast_track is active
             propose_kwargs: list[dict] = []
@@ -1073,12 +1074,13 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                 evo._propose("evo:ft", 4, inc, active_view, st, snap)
                 evo._propose("evo:ft", 2, inc, inactive_view, st, snap)
 
-            self.assertTrue(propose_kwargs[0].get("force_template_only"))
+            # V31 Pillar 2: _propose does NOT force_template_only=True on Gen 1+ under sticky auto_fast_track
+            self.assertFalse(bool(propose_kwargs[0].get("force_template_only")))
             self.assertFalse(bool(propose_kwargs[1].get("force_template_only")))
             self.assertFalse(bool(propose_kwargs[2].get("force_template_only")))
 
-            # Verify _run_beam_branches forwards force_template_only=True by default under sticky auto_fast_track
-            # and honors explicit force_template_only=False override!
+            # Verify _run_beam_branches does NOT force_template_only=True by default under V31 Pillar 2,
+            # while honoring explicit force_template_only=True / False overrides!
             beam_kwargs: list[dict] = []
 
             def fake_beam_session(*args, **kwargs):
@@ -1106,12 +1108,18 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                 evo._run_beam_branches(
                     "evo:ft", 2, inc, active_view, snap, resolved_parents,
                     total_candidates=2, total_minutes=20.0, total_tokens=1000, chosen_model="deepseek-v4-pro",
+                    force_template_only=True,
+                )
+                evo._run_beam_branches(
+                    "evo:ft", 2, inc, active_view, snap, resolved_parents,
+                    total_candidates=2, total_minutes=20.0, total_tokens=1000, chosen_model="deepseek-v4-pro",
                     force_template_only=False,
                 )
-            self.assertEqual([k.get("force_template_only") for k in beam_kwargs[:2]], [True, True])
-            self.assertEqual([k.get("force_template_only") for k in beam_kwargs[2:4]], [False, False])
+            self.assertEqual([bool(k.get("force_template_only")) for k in beam_kwargs[:2]], [False, False])
+            self.assertEqual([k.get("force_template_only") for k in beam_kwargs[2:4]], [True, True])
+            self.assertEqual([k.get("force_template_only") for k in beam_kwargs[4:6]], [False, False])
 
-            # Verify _plan_relay_stage also passes force_template_only=True under sticky auto_fast_track
+            # Verify _plan_relay_stage also does NOT force_template_only=True on Gen 1+ under V31 Pillar 2
             relay_kwargs: list[dict] = []
 
             def fake_relay_session(*args, **kwargs):
@@ -1134,7 +1142,7 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                     stage_cands=2, stage_minutes=40.0, stage_tokens=1000,
                 )
             self.assertEqual(len(relay_kwargs), 1)
-            self.assertTrue(relay_kwargs[0].get("force_template_only"))
+            self.assertFalse(bool(relay_kwargs[0].get("force_template_only")))
 
     def test_auto_fast_track_force_template_only_respects_explicit_template_fast_track_precedence(self) -> None:
         """When explicit template_fast_track=True is set, sticky auto-fast-track does not force template-only
@@ -1152,8 +1160,8 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             suite="demo", generations=4, auto_fast_track=True, template_fast_track=False,
         )
         with patch.object(evo, "_auto_fast_track_state", return_value=(True, "retained >= 85%")):
-            self.assertTrue(evo._auto_fast_track_force_template_only(2, {}))
-            self.assertIn("force_template_only=True", evo._fast_track_note(2, {}))
+            self.assertFalse(evo._auto_fast_track_force_template_only(2, {}))
+            self.assertNotIn("force_template_only=True", evo._fast_track_note(2, {}))
 
 
 if __name__ == "__main__":

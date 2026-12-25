@@ -30,9 +30,6 @@ from ecogym.evolution.evolver import (
     SCREEN_VARIANT_TIMEOUT_FAST_SECONDS,
     SCREEN_VARIANT_TIMEOUT_FULL_SECONDS,
     STRONG_START_FLOOR,
-    TEMPLATE_ABSOLUTE_HARD_MAX_LINES,
-    TEMPLATE_ABSOLUTE_WARN_LINES,
-    TEMPLATE_MONOLITH_HARD_MAX_LINES,
     TEMPLATE_TOTAL_HARD_MAX_LINES,
     TRAIN_MIN_EXECUTION_SECONDS,
     EvolverSettings,
@@ -299,8 +296,8 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
         }
         ref_probes = {tid: rep["probes"] for tid, rep in inc_reports.items()}
 
-        # Strong candidate (>= STRONG_START_FLOOR=0.15) on naive seed aligns to max(0.70, outer_target - 0.02):
-        # outer_target(ep=0.85) = 0.83 -> screen aligned target = 0.81
+        # V31 Pillar 1: naive seed escape returns (None, None) regardless of candidate score or episode probe rate
+        # (no inverted >= 0.15 penalty cliff, no ephemeral episode ratchet; evaluate_candidate_gates enforces floor).
         eff_p_s, eff_r_s = _resolve_probe_gate_incumbent(
             ref_probes,
             gates,
@@ -311,9 +308,8 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             bootstrap_mode=False,
         )
         self.assertIsNone(eff_p_s)
-        self.assertAlmostEqual(eff_r_s or 0.0, 0.81, places=4)
+        self.assertIsNone(eff_r_s)
 
-        # Weak candidate (< 0.15) preserves soft min_rate transition (0.70)
         eff_p_w, eff_r_w = _resolve_probe_gate_incumbent(
             ref_probes,
             gates,
@@ -324,10 +320,9 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             bootstrap_mode=False,
         )
         self.assertIsNone(eff_p_w)
-        self.assertAlmostEqual(eff_r_w or 0.0, 0.70, places=4)
+        self.assertIsNone(eff_r_w)
 
-        # Bootstrap mode keeps soft transition even when score >= 0.15
-        _, eff_r_boot = _resolve_probe_gate_incumbent(
+        eff_p_boot, eff_r_boot = _resolve_probe_gate_incumbent(
             ref_probes,
             gates,
             0.85,
@@ -336,7 +331,8 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             cand_mean_score=0.25,
             bootstrap_mode=True,
         )
-        self.assertAlmostEqual(eff_r_boot or 0.0, 0.70, places=4)
+        self.assertIsNone(eff_p_boot)
+        self.assertIsNone(eff_r_boot)
 
         # Active-control 0.0% task collapse guard on multi-group suite blocks even when aggregate is 0.50/0.75:
         with tempfile.TemporaryDirectory() as tmp:
@@ -429,10 +425,6 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             b1.task.id: _ok_report(0.32, forecast_digest="fd_good_rb1"),
             b2.task.id: _ok_report(0.32, forecast_digest="fd_good_rb2"),
         }
-        bad_rep = {
-            b1.task.id: _ok_report(0.20, forecast_digest="fd_bad_rb1"),
-            b2.task.id: _ok_report(0.20, forecast_digest="fd_bad_rb2"),
-        }
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -448,8 +440,9 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
             self.assertTrue(chk_ok["ok"], chk_ok.get("problems"))
             self.assertTrue((tools.root / "validated" / "a" / "template" / "predictor.py").is_file())
 
-            # Step 2: late edit degrades a (triggers local_smoke_degraded) while b is unchecked twin of degraded/good
-            _patch_candidate(tools.work, "a", "late_clobber_degraded")
+            # Step 2: late edit breaks a via catastrophic local_collapse (real hard blocker under V31)
+            # while b is unchecked twin of a's validated version
+            _patch_candidate(tools.work, "a", "late_clobber_collapse")
             # Make candidate b a duplicate twin of candidate a's validated version
             good_pred = (tools.root / "validated" / "a" / "template" / "predictor.py").read_text(encoding="utf-8")
             (tools.work / "candidates" / "b" / "template" / "predictor.py").write_text(good_pred, encoding="utf-8")
@@ -462,10 +455,15 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
                 stored_names.append(h.name)
                 return orig_store(h)
 
+            collapse_rep = {
+                b1.task.id: _ok_report(-0.50, forecast_digest="fd_bad_rb1"),
+                b2.task.id: _ok_report(-0.50, forecast_digest="fd_bad_rb2"),
+            }
+
             def fake_judge(tpl_dir: Path, *_a, **_kw):
                 src = (tpl_dir / "predictor.py").read_text(encoding="utf-8")
-                if "late_clobber_degraded" in src:
-                    return bad_rep
+                if "late_clobber_collapse" in src:
+                    return collapse_rep
                 return good_rep
 
             with (
@@ -473,10 +471,10 @@ class TestV26Pillar1UnifiedGatesAndCollect(unittest.TestCase):
                 patch.object(tools, "_judge_template", side_effect=fake_judge),
                 patch("ecogym.evolution.evolver.store", side_effect=spy_store),
             ):
-                # check_candidate rejects late degraded edit with local_smoke_degraded
+                # check_candidate rejects late collapsed edit (hard collapse blocker)
                 chk_bad = tools.check_candidate("a")
                 self.assertFalse(chk_bad["ok"])
-                self.assertTrue(chk_bad["smoke"].get("local_smoke_degraded"))
+                self.assertTrue(chk_bad["problems"])
 
                 # collect() MUST roll back a to validated/a, reject twin b BEFORE calling store()!
                 collected = tools.collect()
@@ -933,52 +931,42 @@ class TestV26Pillar3DraftsRuntimeComplexityAndClamping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1) 0 user ecotk helpers + > 550 lines -> hard block
+            # V31 Pillar 2: per-file 550/600/850L Goodhart caps demoted; advisory warning > 1200L/file or > 2500L total,
+            # single anti-DoS hard ceiling at TEMPLATE_TOTAL_HARD_MAX_LINES (3500L).
             t_mono = root / "t_mono"
             t_mono.mkdir()
             (t_mono / "predictor.py").write_text(
-                "\n".join(f"x_{i} = {i}" for i in range(TEMPLATE_MONOLITH_HARD_MAX_LINES + 20)),
+                "\n".join(f"x_{i} = {i}" for i in range(620)),
                 encoding="utf-8",
             )
-            blk1, _ = _template_monolith_check(t_mono)
-            self.assertIsNotNone(blk1)
+            blk1, warn1 = _template_monolith_check(t_mono)
+            self.assertIsNone(blk1)
+            self.assertIsNone(warn1)
 
-            # 2) With user ecotk/helper.py + 700 lines predictor.py -> warning (>650L), not blocked
+            # 2) Single file > 1200L -> non-blocking advisory warning (not hard-blocked!)
             t_warn = root / "t_warn"
             (t_warn / "ecotk").mkdir(parents=True)
             (t_warn / "ecotk" / "helper.py").write_text("def f(): return 1\n", encoding="utf-8")
             (t_warn / "predictor.py").write_text(
-                "\n".join(f"x_{i} = {i}" for i in range(TEMPLATE_ABSOLUTE_WARN_LINES + 30)),
+                "\n".join(f"x_{i} = {i}" for i in range(1250)),
                 encoding="utf-8",
             )
             blk2, warn2 = _template_monolith_check(t_warn)
             self.assertIsNone(blk2)
             self.assertIsNotNone(warn2)
 
-            # 3) With user ecotk/helper.py + > 850 lines predictor.py -> UNCONDITIONAL hard block!
+            # 3) Anti-DoS hard block ONLY when total non-stock template lines > TEMPLATE_TOTAL_HARD_MAX_LINES (3500L)!
             t_hard = root / "t_hard"
             (t_hard / "ecotk").mkdir(parents=True)
             (t_hard / "ecotk" / "helper.py").write_text("def f(): return 1\n", encoding="utf-8")
             (t_hard / "predictor.py").write_text(
-                "\n".join(f"x_{i} = {i}" for i in range(TEMPLATE_ABSOLUTE_HARD_MAX_LINES + 20)),
+                "\n".join(f"x_{i} = {i}" for i in range(TEMPLATE_TOTAL_HARD_MAX_LINES + 20)),
                 encoding="utf-8",
             )
             blk3, _ = _template_monolith_check(t_hard)
             self.assertIsNotNone(blk3)
 
-            # Defect #5 regression: when ref_template_dir has the SAME 870-line predictor.py and only ecotk/ changed,
-            # calling _template_monolith_check(tpl_dir, ref_template_dir=ref_dir) WITHOUT ref_predictor_text
-            # returns (None, None) cleanly (100% parity between screen_templates and _inspect)!
-            t_hard_child = root / "t_hard_child"
-            (t_hard_child / "ecotk").mkdir(parents=True)
-            (t_hard_child / "ecotk" / "helper.py").write_text("def f(): return 2\n", encoding="utf-8")
-            (t_hard_child / "predictor.py").write_text(
-                (t_hard / "predictor.py").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            self.assertEqual(_template_monolith_check(t_hard_child, ref_template_dir=t_hard), (None, None))
-
-            # 4) Total template LOC > 2200 across ecotk/*.py -> hard block!
+            # 4) Total template LOC > TEMPLATE_TOTAL_HARD_MAX_LINES across ecotk/*.py -> hard block!
             t_tot = root / "t_tot"
             (t_tot / "ecotk").mkdir(parents=True)
             (t_tot / "predictor.py").write_text("class Predictor: pass\n", encoding="utf-8")

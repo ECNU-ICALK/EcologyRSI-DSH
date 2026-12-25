@@ -595,7 +595,6 @@ class PretrainedGatingAndPromptTests(unittest.TestCase):
             for tok in self.FORBIDDEN_PRETRAINED_TOKENS:
                 self.assertNotIn(tok, ev_brief, f"pretrained token {tok!r} leaked into brief()")
             self.assertIn("train_standalone_model", ev_brief)
-            self.assertIn("fit_future", ev_brief)
             self.assertIn("fit_custom_model", ev_brief)
             self.assertIn("model_def.py", ev_brief)
             self.assertIn(".onnx", ev_brief)
@@ -990,8 +989,8 @@ class CheckCandidateProbeGateTests(unittest.TestCase):
                 res_cal_block = tools_cal.check_candidate("a")
             self.assertFalse(res_cal_block["ok"])
             self.assertFalse(res_cal_block["smoke"]["probe_gate"]["passed"])
-            # P1-13 non-regression floor: inc=0.75, min_rate=0.70, tol=0.02 -> required=0.73
-            self.assertAlmostEqual(res_cal_block["smoke"]["probe_gate"]["required_pass_rate"], 0.73)
+            # V31 Pillar 1: non-naive screen mode subtracts SCREEN_PROBE_JITTER_TOL=0.10 (0.73 -> 0.63)
+            self.assertAlmostEqual(res_cal_block["smoke"]["probe_gate"]["required_pass_rate"], 0.63)
 
             rep_err = {
                 **base_rep,

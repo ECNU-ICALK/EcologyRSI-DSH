@@ -772,9 +772,11 @@ class TestV29ModeBControlBlindContractAndHandoff(unittest.TestCase):
                 bootstrap_mode=True,
                 unused_acquired_packages=["neuralforecast==3.4.1", "pygam==0.12.0"],
             )
+            # V31 Pillar 4: unified Mode B brief surfaces unused packages as concise factual inventory
+            # (deleting bullying Track-2 handoff / Discovery->Builder imperative blocks).
             self.assertIn("neuralforecast==3.4.1", boot1_brief)
             self.assertIn("pygam==0.12.0", boot1_brief)
-            self.assertIn("Track-2 `sandbox_py`", boot1_brief)
+            self.assertIn("未入制品包", boot1_brief)
 
             gen2_mf_brief = brief(
                 generation=2,
@@ -797,7 +799,7 @@ class TestV29ModeBControlBlindContractAndHandoff(unittest.TestCase):
                 is_model_family_branch=True,
                 unused_acquired_packages=["pygam==0.12.0"],
             )
-            self.assertIn("`model_family` 分支 Discovery → Builder 落地要求", gen2_mf_brief)
+            self.assertIn("未入制品包", gen2_mf_brief)
             self.assertIn("pygam==0.12.0", gen2_mf_brief)
 
     def test_sandbox_py_dry_run_enforces_action_policy_invariance_and_sign(self) -> None:
@@ -1330,8 +1332,9 @@ class TestV29OuterLoopFixes(unittest.TestCase):
         # Replay gh1_mode_b Gen 1 graduation: 8 tasks, 6 have 4 stable Gen 0 episodes,
         # 2 tasks (t0, t5) had 1 Gen 0 timeout -> n=3 (<4).
         # Graduation MUST reuse the 6 stable n=4 tasks and top up ONLY {t0: 1, t5: 1}!
+        # V31 Pillar 5: concurrency-aware incumbent pool enforces min_pool_reps=4 when concurrency >= 2*N (16 >= 16).
         with tempfile.TemporaryDirectory() as tmp:
-            evo = self._make_evo(8, repeats=2, concurrency=8, tmp=tmp)
+            evo = self._make_evo(8, repeats=2, concurrency=16, tmp=tmp)
             inc = _fake_harness("seed_dig")
             grad_h = _fake_harness("grad_dig")
             snap = Snapshot(0, {t.id: None for t in evo.tasks})

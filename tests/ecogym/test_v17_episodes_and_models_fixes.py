@@ -531,20 +531,21 @@ class TestV17RunnerAndWorkspaceFixes(unittest.TestCase):
 
 class TestV17ToolsGatingFixes(unittest.TestCase):
     def test_constants_and_effective_replace_margin(self) -> None:
-        self.assertAlmostEqual(tools_mod.MIN_PRACTICAL_GAIN, 0.005, places=9)
-        self.assertAlmostEqual(tools_mod.SE_LADDER_C0, 0.85, places=9)
+        # V31 Pillar 3: MIN_PRACTICAL_GAIN = 0.003, SE_LADDER_C0 = 0.70
+        self.assertAlmostEqual(tools_mod.MIN_PRACTICAL_GAIN, 0.003, places=9)
+        self.assertAlmostEqual(tools_mod.SE_LADDER_C0, 0.70, places=9)
         self.assertAlmostEqual(tools_mod.SE_PRE_Z, 0.90, places=9)
         self.assertAlmostEqual(tools_mod.PRE_MAX_LOSS_CAP, 0.025, places=9)
 
-        # Tiny SE hits MIN_PRACTICAL_GAIN = 0.005 floor
-        self.assertAlmostEqual(tools_mod.effective_replace_margin(0.20, 1, paired_se=0.001), 0.005, places=6)
-        # Moderate SE scales by SE_LADDER_C0 = 0.85 within free evals
-        self.assertAlmostEqual(tools_mod.effective_replace_margin(0.20, 3, paired_se=0.010), 0.0085, places=6)
+        # Tiny SE hits MIN_PRACTICAL_GAIN = 0.003 floor
+        self.assertAlmostEqual(tools_mod.effective_replace_margin(0.20, 1, paired_se=0.001), 0.003, places=6)
+        # Moderate SE scales by SE_LADDER_C0 = 0.70 within free evals
+        self.assertAlmostEqual(tools_mod.effective_replace_margin(0.20, 3, paired_se=0.010), 0.007, places=6)
 
     def test_walk_forward_pre_floor_capped_at_pre_max_loss_cap_and_practical_gain_floor(self) -> None:
-        # 1) Small gain (+0.003 < MIN_PRACTICAL_GAIN = 0.005) rejected even with tiny SE
+        # 1) Tiny gain (+0.002 < MIN_PRACTICAL_GAIN = 0.003) rejected even with tiny SE
         s_lo = _make_block_eval([0.50] * 12)
-        c_tiny = _make_block_eval([0.497 + 0.0001 * ((-1) ** i) for i in range(12)])
+        c_tiny = _make_block_eval([0.498 + 0.0001 * ((-1) ** i) for i in range(12)])
         res_tiny = tools_mod.walk_forward_selection(c_tiny, s_lo, candidate_pre=c_tiny, start_pre=s_lo, unique_evals=1)
         self.assertFalse(res_tiny["passed"])
         self.assertEqual(res_tiny["reason"], "overall_gain_below_margin")
@@ -570,7 +571,8 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         self.assertFalse(res_cap["passed"])
         self.assertEqual(res_cap["reason"], "pre_fold_regression")
 
-        # 3b) V28 strong-template guard (start=0.50 >= 0.20) tightens effective_pre_floor to 0.0
+        # 3b) V31 Pillar 3 strong-template guard (start=0.50 >= 0.20) uses SE-calibrated pre_floor
+        #     max(-0.015, -0.75 * se_pre) -> -0.015 here, still blocking the -0.04 regression!
         strong_uq = _make_block_eval([0.50] * 12, stage_name="calibration_uq")
         strong_cand_uq = _make_block_eval([0.40] * 12, stage_name="calibration_uq")
         strong_pre = _make_block_eval([0.50] * 12, stage_name="calibration_pre")
@@ -578,7 +580,7 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         res_strong_cap = tools_mod.walk_forward_selection(
             strong_cand_uq, strong_uq, candidate_pre=strong_pre_bad, start_pre=strong_pre, unique_evals=1
         )
-        self.assertEqual(res_strong_cap["effective_pre_floor"], 0.0)
+        self.assertAlmostEqual(res_strong_cap["effective_pre_floor"], -0.015, places=6)
         self.assertFalse(res_strong_cap["passed"])
         self.assertEqual(res_strong_cap["reason"], "pre_fold_regression")
 

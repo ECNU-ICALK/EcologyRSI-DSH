@@ -309,9 +309,9 @@ class V8TrajectoryAuditFixesTests(unittest.TestCase):
                 # 1) First run is not cached and includes 12-char template_digest
                 self.assertFalse(by_name["v_clone1"]["cached"])
                 self.assertEqual(len(by_name["v_clone1"]["template_digest"]), 12)
-                # 2) Stagnation early warning on variant with err_corr >= PARADIGM_SWITCH_MAX_ERR_CORR
+                # 2) V31 Pillar 2: Stagnation high-corr advisory when err_corr >= PARADIGM_SWITCH_MAX_ERR_CORR
                 self.assertGreaterEqual(by_name["v_inc_like"]["err_corr"], PARADIGM_SWITCH_MAX_ERR_CORR)
-                self.assertIn("停滞期高相关预警", by_name["v_inc_like"].get("novelty_warning", ""))
+                self.assertIn("停滞期高相关提醒", by_name["v_inc_like"].get("novelty_advisory", ""))
                 # 3) Pairwise high-corr warning surfaces BEFORE check_candidate
                 high_pairs = first.get("high_corr_pairs", [])
                 self.assertTrue(any(set(p["pair"]) == {"v_clone1", "v_clone2"} for p in high_pairs))

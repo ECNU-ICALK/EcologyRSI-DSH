@@ -341,10 +341,10 @@ class TestV28StrongTemplateOverwriteGuards(unittest.TestCase):
             c_uq, s_uq, candidate_pre=c_pre, start_pre=s_pre, pre_available=True,
             candidate_probes=probes_100, start_probes=probes_100, require_probes=True, min_probe_pass_rate=0.70,
         )
-        self.assertFalse(res_two["passed"], res_two)
-        self.assertEqual(res_two["reason"], "horizon_loss_above_cap")
-        self.assertEqual(res_two["tripped_horizon"], 1)
-        self.assertAlmostEqual(res_two["tripped_horizon_cap"], STRONG_TEMPLATE_HORIZON_CAP, places=4)
+        # V31 Pillar 3: when two-fold wf_h (-0.0272) clears cap (-0.03), single-fold UQ dip is demoted
+        # from hard blocker to advisory warning in selection["warnings"], while single-window UQ still blocks!
+        self.assertTrue(res_two["passed"], res_two)
+        self.assertTrue(res_two.get("warnings"), res_two)
 
         res_single = walk_forward_selection(
             c_uq, s_uq, pre_available=False,
@@ -355,34 +355,37 @@ class TestV28StrongTemplateOverwriteGuards(unittest.TestCase):
         self.assertAlmostEqual(res_single["tripped_horizon_cap"], STRONG_TEMPLATE_HORIZON_CAP, places=4)
 
     def test_strong_template_pre_delta_non_regression_and_naive_start_preservation(self) -> None:
-        """At start >= 0.20 require pre_delta >= 0 & uq_delta > 0; at 0.15..0.20 require pre_delta >= -0.005."""
+        """V31 Pillar 3: strong templates use SE-calibrated pre_floor = max(-0.015, -0.75 * se_pre)."""
 
-        # 1) start=0.22 (>=0.20): pre_delta = -0.004 (even with small-block SE) -> BLOCKED!
+        # 1) start=0.22 (>=0.20): small noise dip -0.004 within SE-calibrated floor PASSES; -0.020 BLOCKED!
         s_uq_22 = _make_block_eval([0.78] * 8, stage_name="calibration_uq")
         c_uq_22 = _make_block_eval([0.72] * 8, stage_name="calibration_uq")
         s_pre_22 = _make_block_eval([0.78] * 8, stage_name="calibration_pre")
-        c_pre_neg = _make_block_eval([0.76, 0.76, 0.81, 0.81, 0.76, 0.76, 0.81, 0.81], stage_name="calibration_pre")
-        self.assertLess(c_pre_neg.score() - s_pre_22.score(), 0.0)
-        res_22_neg = walk_forward_selection(c_uq_22, s_uq_22, candidate_pre=c_pre_neg, start_pre=s_pre_22)
-        self.assertFalse(res_22_neg["passed"], res_22_neg)
-        self.assertEqual(res_22_neg["reason"], "pre_fold_regression")
-        self.assertGreaterEqual(res_22_neg["effective_pre_floor"], 0.0)
+        c_pre_small = _make_block_eval([0.76, 0.76, 0.81, 0.81, 0.76, 0.76, 0.81, 0.81], stage_name="calibration_pre")
+        res_22_small = walk_forward_selection(c_uq_22, s_uq_22, candidate_pre=c_pre_small, start_pre=s_pre_22)
+        self.assertTrue(res_22_small["passed"], res_22_small)
+        self.assertGreaterEqual(res_22_small["effective_pre_floor"], -0.015 - 1e-9)
+
+        c_pre_bad = _make_block_eval([0.77, 0.77, 0.83, 0.83, 0.77, 0.77, 0.83, 0.83], stage_name="calibration_pre")
+        res_22_bad = walk_forward_selection(c_uq_22, s_uq_22, candidate_pre=c_pre_bad, start_pre=s_pre_22)
+        self.assertFalse(res_22_bad["passed"], res_22_bad)
+        self.assertEqual(res_22_bad["reason"], "pre_fold_regression")
+        self.assertGreaterEqual(res_22_bad["effective_pre_floor"], -0.015 - 1e-9)
 
         # Same start=0.22 with pre_delta >= 0 and uq_delta > margin -> PASSES!
         c_pre_pos = _make_block_eval([0.775] * 8, stage_name="calibration_pre")
         res_22_ok = walk_forward_selection(c_uq_22, s_uq_22, candidate_pre=c_pre_pos, start_pre=s_pre_22)
         self.assertTrue(res_22_ok["passed"], res_22_ok)
 
-        # 2) start=0.16 (in [0.15, 0.20)): pre_delta = -0.012 -> BLOCKED (floor >= -0.005)
+        # 2) start=0.16 (in [0.15, 0.20)): large pre regression (< -0.015) -> BLOCKED (SE-calibrated floor >= -0.015)
         s_uq_16 = _make_block_eval([0.84] * 8, stage_name="calibration_uq")
         c_uq_16 = _make_block_eval([0.76] * 8, stage_name="calibration_uq")
         s_pre_16 = _make_block_eval([0.84] * 8, stage_name="calibration_pre")
-        c_pre_16_bad = _make_block_eval([0.81, 0.81, 0.89, 0.89, 0.81, 0.81, 0.89, 0.89], stage_name="calibration_pre")
-        self.assertLess(c_pre_16_bad.score() - s_pre_16.score(), -0.006)
+        c_pre_16_bad = _make_block_eval([0.82, 0.82, 0.90, 0.90, 0.82, 0.82, 0.90, 0.90], stage_name="calibration_pre")
         res_16_bad = walk_forward_selection(c_uq_16, s_uq_16, candidate_pre=c_pre_16_bad, start_pre=s_pre_16)
         self.assertFalse(res_16_bad["passed"], res_16_bad)
         self.assertEqual(res_16_bad["reason"], "pre_fold_regression")
-        self.assertGreaterEqual(res_16_bad["effective_pre_floor"], -0.005)
+        self.assertGreaterEqual(res_16_bad["effective_pre_floor"], -0.015 - 1e-9)
 
         # 3) Naive start (start=0.0): preserves WALK_FORWARD_HORIZON_CAP (0.05) and V27 pre_fold relaxation!
         s_uq_0 = _make_block_eval([1.0] * 10, stage_name="calibration_uq", horizons=(1, 6))
@@ -867,7 +870,9 @@ class TestV28AcquireAndColabNotebooks(unittest.TestCase):
                 self.assertIn('"evolver_model": "token-plan/Sage-S2.1-Flash-Data"', c4)
                 self.assertNotIn('"token-plan/Sage-S2.1-Flash"', c4)
                 self.assertIn('"auto_verify_on_finish": True', c4)
-                self.assertIn("23.2 * 3600.0", c4)
+                self.assertIn("ECOGYM_COLAB_MAX_HOURS", c4)
+                self.assertIn("ECOGYM_COLAB_MAX_HOURS * 3600.0", c4)
+                self.assertNotIn("23.2 * 3600.0", c4)
                 self.assertIn('"deadline_unix": deadline_unix', c4)
                 self.assertEqual(nb["cells"][3].get("outputs", []), [])
                 self.assertIsNone(nb["cells"][3].get("execution_count"))

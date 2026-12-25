@@ -511,7 +511,9 @@ class PairedSEWalkForwardAndEarlyStopTests(unittest.TestCase):
         )
         self.assertFalse(res_strong_strict["passed"], res_strong_strict)
         self.assertEqual(res_strong_strict["reason"], "pre_fold_regression")
-        self.assertEqual(res_strong_strict["effective_pre_floor"], 0.0)
+        # V31 Pillar 3: SE-calibrated strong pre floor max(-0.015, -0.75 * se_pre) in [-0.015, 0.0]
+        self.assertGreaterEqual(res_strong_strict["effective_pre_floor"], -0.015)
+        self.assertLessEqual(res_strong_strict["effective_pre_floor"], 0.0)
 
         # 5) Scalar fallback effective_replace_margin has NO cliff at start=0.15
         m_below = effective_replace_margin(0.149, 6)
@@ -953,8 +955,9 @@ class PromptDeMicromanagementTests(unittest.TestCase):
             for forbidden in ("PROFILE_SHRINK", "_pick_exog", "EXOG_HINTS", "vpd", "dewpoint", "vapor_pressure"):
                 self.assertNotIn(forbidden, text.lower())
                 self.assertNotIn(forbidden, text)
-        # Ensure slimmed seed instructions & skill files stay concise
-        self.assertLessEqual(len(inst.splitlines()), 32)
+        # V31 Pillar 4: seed instructions restored with clean-slate & causal-probe guidance (<= 40 lines, <= 2600c)
+        self.assertLessEqual(len(inst.splitlines()), 40)
+        self.assertLessEqual(len(inst), 2600)
         self.assertLessEqual(len(skill.splitlines()), 30)
 
 

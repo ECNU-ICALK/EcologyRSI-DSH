@@ -861,7 +861,8 @@ class TestV23Item3ModelToolsJsonSchemaExamples(unittest.TestCase):
     def test_brief_contains_valid_json_schema_examples_for_both_mode_b_variants(self) -> None:
         bench = synthetic_bench(frame=synthetic_frame(days=20, seed=13))
         suite = SimpleNamespace(gates=SuiteGates())
-        json_block_re = re.compile(r"```json\s*\n(.*?)\n\s*```", re.DOTALL)
+        # V31 Pillar 4: unified compact Mode B brief embeds valid inline JSON schema example
+        json_inline_re = re.compile(r"`(\{\"schema\":\s*\"ecogym\.model-tools/1\"[^`]*\})`")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -895,8 +896,8 @@ class TestV23Item3ModelToolsJsonSchemaExamples(unittest.TestCase):
                     deadline=clock.now() + 600.0,
                     model_context=ctx,
                 )
-                blocks = json_block_re.findall(md)
-                self.assertTrue(blocks, f"missing ```json schema example when pretrained_on={pretrained_on}")
+                blocks = json_inline_re.findall(md)
+                self.assertTrue(blocks, f"missing inline JSON schema example when pretrained_on={pretrained_on}")
                 parsed = json.loads(blocks[0])
                 self.assertEqual(parsed["schema"], "ecogym.model-tools/1")
                 self.assertIsInstance(parsed["trainers"], list)
@@ -908,7 +909,7 @@ class TestV23Item3ModelToolsJsonSchemaExamples(unittest.TestCase):
                 self.assertIsInstance(parsed["artifacts"][0], dict)
                 self.assertIn("alias", parsed["artifacts"][0])
                 self.assertIn("digest", parsed["artifacts"][0])
-                self.assertIn("禁止写 `\"trainer_id\"` 或裸字符串", md)
+                self.assertIn("禁 `trainer_id`", md)
                 if pretrained_on:
                     self.assertIn("pretrained", parsed)
                     self.assertIn("model_id", parsed["pretrained"][0])
@@ -1525,18 +1526,20 @@ class TestV23Item5CrossoverAndDeadEndFixes(unittest.TestCase):
                     }
                 ],
             )
-            # Re-adding incumbent's knn_local/random_forest does NOT escape hard dead-end rejection
-            probs_readded = tools.dead_end_problems(
+            # V31 Pillar 2: raw line-overlap dead_end_problems is demoted to dead_end_warnings
+            # (functional clones are hard-blocked by _rejected_prediction_twin_problem instead).
+            self.assertEqual(
+                tools.dead_end_problems("b", mine=shared_lines, cand_families=readded_inc_cand, template_changed=True),
+                [],
+            )
+            warns_readded = tools.dead_end_warnings(
                 "b", mine=shared_lines, cand_families=readded_inc_cand, template_changed=True
             )
-            self.assertEqual(len(probs_readded), 1)
-            self.assertIn("停滞期重复死胡同硬拦截", probs_readded[0])
-
-            # Adding genuinely new mlp_neural absent from both g8b AND incumbent g6b DOES escape hard rejection
-            probs_new = tools.dead_end_problems(
+            self.assertTrue(warns_readded)
+            warns_new = tools.dead_end_warnings(
                 "b", mine=shared_lines, cand_families=truly_new_cand, template_changed=True
             )
-            self.assertEqual(probs_new, [])
+            self.assertTrue(warns_new)
 
 
 if __name__ == "__main__":

@@ -550,8 +550,9 @@ class TestV21UnifiedBootstrapGraduationAndFrontier(unittest.TestCase):
             view = evo.view(run_id)
             self.assertTrue(view["bootstrap_completed"])
             self.assertTrue(view["bootstrap_graduated"])
-            # Probe-balance ranking picks b3a (det=0.259, probe=84% vs target 80%) over b3b (det=0.260, probe=71%)!
-            self.assertEqual(grad_seen[0], "b3a")
+            # V31 Pillar 1: naive seed escape uses protocol floor 0.70 (NOT episode ratchet 0.80),
+            # so BOTH b3a (0.84 >= 0.70) and b3b (0.71 >= 0.70) clear the probe gate and b3b wins on higher det=0.260!
+            self.assertEqual(grad_seen[0], "b3b")
             # Both b3a (overall + GH + probe) AND b3b (MC specialist!) are persisted in view["bootstrap_frontier"]!
             bf_digests = [item["digest"] for item in view["bootstrap_frontier"]]
             self.assertIn("b3a", bf_digests)
@@ -759,7 +760,8 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             lp = Path(tmp) / "ledger.sqlite3"
-            cfg = EvolveConfig(suite="mc2", generations=8, candidates=2, repeats=2, reuse_incumbent=True)
+            # V31 Pillar 5: concurrency >= 2 * len(tasks) (8 >= 8) activates STOCHASTIC_INCUMBENT_MIN_POOL_REPS = 4
+            cfg = EvolveConfig(suite="mc2", generations=8, candidates=2, repeats=2, concurrency=8, reuse_incumbent=True)
             with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
                 evo = Evolution(cfg, lp)
             g2a = _fake_harness("g2a", "d_g2a")

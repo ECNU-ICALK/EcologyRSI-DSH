@@ -421,7 +421,9 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
 
             probe_calls: list[dict] = []
 
-            def fake_run_probes(*_args, precomputed_runs=None, **_kwargs):
+            req_n = tools_mod.LOCAL_SUBMIT_PROBE_SAMPLE_SIZE
+
+            def fake_run_probes(*_args, precomputed_runs=None, sample_size=req_n, **_kwargs):
                 probe_calls.append({"inline": precomputed_runs is not None})
                 if precomputed_runs is not None:
                     return {
@@ -434,7 +436,7 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                         "all_passed": False,
                         "status": "error",
                         "error": "probe_run_timeout",
-                        "sample_size": 8,
+                        "sample_size": int(sample_size),
                         "failed_probes": [],
                     }
                 return {
@@ -446,7 +448,7 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                     "pass_rate": 1.0,
                     "all_passed": True,
                     "status": "passed",
-                    "sample_size": 8,
+                    "sample_size": int(sample_size),
                     "failed_probes": [],
                 }
 
@@ -460,10 +462,11 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                 patch.object(tools_mod, "run_local_counterfactual_probes", side_effect=fake_run_probes),
             ):
                 _rep, _ev, _reused = tools._judge_stage(sub_dir, "cand-dig-1", LOCAL_STAGE, run_inline_probes=True)
-                # V26: inline probe error IS held in _inline_probe_results so _run_local_probes consumes it
+                # V31: _inline_probe_results and _local_probe_cache are keyed by (digest, sample_size);
+                # inline probe error is held in _inline_probe_results so _run_local_probes consumes it
                 # without wasting a duplicate standalone run, while NEVER poisoning _local_probe_cache!
-                self.assertIn("cand-dig-1", tools._inline_probe_results)
-                self.assertNotIn("cand-dig-1", tools._local_probe_cache)
+                self.assertIn(("cand-dig-1", req_n), tools._inline_probe_results)
+                self.assertFalse(any(k[0] == "cand-dig-1" for k in tools._local_probe_cache))
                 res = tools._run_local_probes(
                     sub_dir, "cand-dig-1", ev_good, {"status": "ok", "fit_seconds": 0.1}
                 )
@@ -472,16 +475,17 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
             assert res is not None
             self.assertEqual(res["status"], "error")
             self.assertEqual(res["error"], "probe_run_timeout")
-            self.assertNotIn("cand-dig-1", tools._local_probe_cache)
+            self.assertFalse(any(k[0] == "cand-dig-1" for k in tools._local_probe_cache))
 
             # Inline error returned directly (no duplicate standalone run) and require_probes STILL fails closed!
-            tools._inline_probe_results["cand-dig-2"] = {
+            tools._inline_probe_results[("cand-dig-2", req_n)] = {
                 "status": "error",
                 "error": "probe_run_timeout",
                 "evaluated": 1,
                 "passed": 0,
                 "failed": 1,
                 "pass_rate": 0.0,
+                "sample_size": req_n,
             }
             standalone_err = {
                 "status": "error",
@@ -492,6 +496,7 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
                 "total": 1,
                 "pass_rate": 0.0,
                 "all_passed": False,
+                "sample_size": req_n,
             }
             with patch.object(tools_mod, "run_local_counterfactual_probes", return_value=standalone_err) as sa_mock:
                 res2 = tools._run_local_probes(
@@ -502,7 +507,7 @@ class P1JudgeDiagnosticsTimingAndHeadroomTests(unittest.TestCase):
             assert res2 is not None
             self.assertEqual(res2["status"], "error")
             self.assertEqual(res2["error"], "probe_run_timeout")
-            self.assertNotIn("cand-dig-2", tools._local_probe_cache)
+            self.assertFalse(any(k[0] == "cand-dig-2" for k in tools._local_probe_cache))
             blocked, _warn = apply_probe_non_regression_guard(
                 {"passed": True, "reason": "passed"},
                 res2,

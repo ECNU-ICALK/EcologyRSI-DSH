@@ -1091,15 +1091,16 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                 )
 
             with patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge):
-                # 1) Intra-run dead-end overlap >= 60% -> hard rejected during stagnation
+                # 1) V31 Pillar 2: raw line-overlap dead-end is demoted to soft warning (functional clones are
+                #    hard-blocked by _rejected_prediction_twin_problem instead)
                 (root / "work" / "candidates" / "a" / "template" / "predictor.py").write_text(
                     "MODE = 'a_clone'\ndead_line_1 = 1\ndead_line_2 = 2\ndead_line_3 = 3\n", encoding="utf-8"
                 )
                 r_dead = tools.check_candidate("a")
-                self.assertFalse(r_dead["ok"])
-                self.assertTrue(any("停滞期重复死胡同硬拦截" in p for p in r_dead["problems"]))
+                self.assertTrue(r_dead["ok"], r_dead["problems"])
+                self.assertTrue(any("g1a" in w for w in r_dead["warnings"]), r_dead["warnings"])
 
-                # Prior-run dead-end overlap >= 60% stays WARNING, NOT hard rejected
+                # Prior-run dead-end overlap >= 60% also stays WARNING, NOT hard rejected
                 (root / "work" / "candidates" / "a" / "template" / "predictor.py").write_text(
                     "MODE = 'a_clone'\nprior_line_1 = 1\nprior_line_2 = 2\nprior_line_3 = 3\n", encoding="utf-8"
                 )
@@ -1107,7 +1108,8 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                 self.assertTrue(r_prior["ok"])
                 self.assertTrue(any("prior-g1a" in w for w in r_prior["warnings"]))
 
-                # 2) Paradigm-switch slot b with err_corr >= 0.992 -> hard rejected (even with instruction edit!)
+                # 2) V31 Pillar 2: paradigm_switch_slots err_corr >= 0.992 emits non-blocking advisory warning
+                #    (and non-template instruction co-evolution is never blocked by template-only clonal gate!)
                 (root / "work" / "candidates" / "b" / "template" / "predictor.py").write_text(
                     "MODE = 'b_clone'\nunique_b_feature = 42\n", encoding="utf-8"
                 )
@@ -1115,10 +1117,10 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                     "Use walk_forward/1 multi-window validation.\n# cosmetic edit\n", encoding="utf-8"
                 )
                 r_ps = tools.check_candidate("b")
-                self.assertFalse(r_ps["ok"])
-                self.assertTrue(any("停滞期行为新颖性硬拦截" in p for p in r_ps["problems"]))
+                self.assertTrue(r_ps["ok"], r_ps["problems"])
+                self.assertTrue(any("停滞期高相关提醒" in w for w in r_ps["warnings"]), r_ps["warnings"])
 
-                # 3) Clonal sibling rejection (when paradigm_switch_slots is empty so clonal gate is tested directly)
+                # 3) Clonal sibling rejection (template-only clone b vs a STILL hard-blocked under stagnation!)
                 tools.paradigm_switch_slots.clear()
                 (root / "work" / "candidates" / "b" / "instructions.md").write_text(
                     "Use walk_forward/1 multi-window validation before submitting.\n", encoding="utf-8"
@@ -1126,7 +1128,7 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                 r_clone = tools.check_candidate("b")
                 self.assertFalse(r_clone["ok"])
                 self.assertEqual(r_clone["status"], "duplicate")
-                self.assertTrue(any("停滞期行为同质克隆硬拦截" in p for p in r_clone["problems"]))
+                self.assertTrue(any("停滞期预测克隆硬拦截" in p for p in r_clone["problems"]), r_clone["problems"])
 
                 # 4) Orthogonal candidate b passes BOTH paradigm-switch and clonal sibling gates
                 tools.paradigm_switch_slots.add("b")
@@ -1153,7 +1155,10 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                 collected = {item["name"]: item for item in tools.collect()}
                 self.assertTrue(collected["a"]["ok"])
                 self.assertFalse(collected["b"]["ok"])
-                self.assertTrue(any("停滞期行为同质克隆硬拦截" in p for p in collected["b"]["problems"]))
+                self.assertTrue(
+                    any("停滞期预测克隆硬拦截" in p for p in collected["b"]["problems"]),
+                    collected["b"]["problems"],
+                )
 
 
 class P1DiagnosticsDiscoveryDirectivesAndRoutingTests(unittest.TestCase):
@@ -1955,13 +1960,14 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertFalse(r_noop["ok"])
                 self.assertTrue(any("Clean-Slate" in p for p in r_noop["problems"]))
 
-                # 3) Partial non-main timeout STILL computes err_corr and enforces paradigm-switch hard gate!
+                # 3) Partial non-main timeout STILL fails closed on secondary-task timeout AND computes err_corr
+                #    to emit the V31 non-blocking stagnation high-corr advisory warning!
                 (root / "ws" / "work" / "candidates" / "b" / "template" / "predictor.py").write_text(
                     "MODE = 'partial_clone'\n", encoding="utf-8"
                 )
                 r_part = tools.check_candidate("b")
                 self.assertFalse(r_part["ok"])
-                self.assertTrue(any("停滞期行为新颖性硬拦截" in p for p in r_part["problems"]))
+                self.assertTrue(any("停滞期高相关提醒" in w for w in r_part["warnings"]), r_part["warnings"])
 
                 # 4) Snapshot rollback on slot a still enforces clonal sibling gate against slot b in collect()
                 tools.clean_slate_slots.clear()
@@ -1983,7 +1989,10 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertTrue(collected["a"]["ok"])
                 self.assertTrue(collected["a"].get("restored_snapshot"))
                 self.assertFalse(collected["b"]["ok"])
-                self.assertTrue(any("停滞期行为同质克隆硬拦截" in p for p in collected["b"]["problems"]))
+                self.assertTrue(
+                    any("停滞期预测克隆硬拦截" in p for p in collected["b"]["problems"]),
+                    collected["b"]["problems"],
+                )
 
                 # 5) Partial-coverage NaN pre predictions must NOT produce blend_w in _attach_pre_screen
                 tools.closing.clear()

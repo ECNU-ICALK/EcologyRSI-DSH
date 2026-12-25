@@ -828,7 +828,7 @@ class RelayLoopTests(unittest.TestCase):
                 **({"relay_stage": relay_stage} if relay_stage is not None else {}),
             }
 
-        def fake_compare(pairs, gates, meta, confidence=0.95):
+        def fake_compare(pairs, gates, meta, confidence=0.95, **_kw):
             return SuiteDecision(
                 adopted=True, reason="improved", delta=0.09, interval=(0.06, 0.12),
                 confidence=confidence, task_confidence=0.95, basis="tasks_t",
@@ -859,8 +859,9 @@ class RelayLoopTests(unittest.TestCase):
         self.assertEqual(evolver_calls[1]["extra_archived"], ["g1r1a", "g1r1b"])
         self.assertFalse(evolver_calls[1]["allow_discovery"])
         self.assertIn("g1r1b", evolver_calls[1]["relay_note"])
-        # 70 evolver minutes in two stages of 35; stage 2 reads the research stage 1 handed over
-        self.assertEqual([call["minutes"] for call in evolver_calls], [35.0, 35.0])
+        # V31 Pillar 5: 70 evolver minutes front-loaded 56%/44% across two stages ([39.2, 30.8]);
+        # stage 2 reads the research stage 1 handed over
+        self.assertEqual([call["minutes"] for call in evolver_calls], [39.2, 30.8])
         self.assertIsNone(evolver_calls[0]["inherited"])
         self.assertEqual(evolver_calls[1]["inherited"]["records"], [{"source": "https://example.test/m"}])
 
@@ -968,7 +969,7 @@ class RelayLoopTests(unittest.TestCase):
                 "tokens": 100, "metered_tokens": 50, "seconds": 1.0,
             }
 
-        def fake_compare(pairs, gates, meta, confidence=0.95):
+        def fake_compare(pairs, gates, meta, confidence=0.95, **_kw):
             return SuiteDecision(
                 adopted=True, reason="improved", delta=0.09, interval=(0.06, 0.12),
                 confidence=confidence, task_confidence=0.95, basis="tasks_t",
@@ -1066,12 +1067,12 @@ class RelayLoopTests(unittest.TestCase):
             EvolveConfig(suite="s", relay_candidates=7)
         restored = EvolveConfig.from_dict({"suite": "s"})
         self.assertEqual((restored.relay_stages, restored.relay_batch, restored.relay_candidates), (1, 0, 0))
-        # each stage's evolver needs 35 minutes (MIN_STAGE_MINUTES): 60m collapses cleanly to 1 unstarved stage
+        # V31 Pillar 5: MIN_STAGE_MINUTES=20.0 -> 39m collapses cleanly to 1 stage, 40m->2, 60m->3
         self.assertEqual([EvolveConfig(suite="s", relay_stages=3, evolver_minutes=minutes).stages
-                          for minutes in (34, 60, 70, 104, 105)], [1, 1, 2, 2, 3])
-        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=60).episodes_per_round(8),
+                          for minutes in (19, 39, 40, 59, 60)], [1, 1, 2, 2, 3])
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=35).episodes_per_round(8),
                          EvolveConfig(suite="s").episodes_per_round(8))
-        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=70, candidates=2,
+        self.assertEqual(EvolveConfig(suite="s", relay_stages=2, evolver_minutes=60, candidates=2,
                                       repeats=2).episodes_per_round(8), (16, 8 * 2 * 3 + 2 * 4 * 2))
         service = Service(self.ledger_path)
         defaults = service.catalog()["evolve_defaults"]

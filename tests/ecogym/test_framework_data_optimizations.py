@@ -275,7 +275,7 @@ class RelaySignedRankPowerCapLoopTests(unittest.TestCase):
                     "tokens": 100, "metered_tokens": 50, "seconds": 1.0,
                 }
 
-            def fake_compare(pairs, gates, meta, confidence=0.95):
+            def fake_compare(pairs, gates, meta, confidence=0.95, **_kw):
                 compare_confs.append(confidence)
                 return SuiteDecision(
                     adopted=True, reason="improved", delta=0.09, interval=(0.05, 0.12),
@@ -349,7 +349,7 @@ class FunctionalOrthogonalityAndRuntimeGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            tools = self._make_tools(ws, bench, stagnant_rounds=0)
+            tools = self._make_tools(ws, bench, stagnant_rounds=1)
             cand_a = ws / "work" / "candidates" / "a" / "template" / "predictor.py"
             cand_b = ws / "work" / "candidates" / "b" / "template" / "predictor.py"
             _write_scaffolding_predictor(cand_a, mode="ridge")
@@ -374,21 +374,22 @@ class FunctionalOrthogonalityAndRuntimeGuardTests(unittest.TestCase):
                 self.assertGreaterEqual(raw_share, HARD_OVERLAP_EDITS)
 
                 # Candidate b (ExtraTrees) shares scaffolding with a (Ridge), yet err_corr ~ 0 & distinct family:
-                # check_candidate MUST allow it with an informational warning instead of hard-rejecting!
+                # check_candidate allows it with an informational warning instead of hard-rejecting!
                 res_b = tools.check_candidate("b")
                 self.assertTrue(res_b["ok"], res_b)
                 self.assertTrue(any("功能正交模型，已放行" in w for w in res_b["warnings"]), res_b["warnings"])
 
-                # Anti-spoofing: silently replace b with near-clonal Ridge WITHOUT calling check_candidate("b"):
-                # live template_digest no longer matches cached ExtraTrees digest -> overlap_problems HARD-REJECTS!
+                # V31 Pillar 2: raw textual overlap_problems is demoted to soft warning (similar()),
+                # while functional clonal twins (err_corr >= 0.999, tiny gap, rms_dist <= 0.01) STILL hard-block!
                 _write_scaffolding_predictor(cand_b, mode="ridge_clone")
                 all_edits_spoof = {n: tools._current_edits(n) for n in ("a", "b")}
-                self.assertTrue(tools.overlap_problems("b", all_edits_spoof))
+                self.assertEqual(tools.overlap_problems("b", all_edits_spoof), [])
+                self.assertTrue(tools.similar("b", all_edits_spoof))
 
                 # Checking clonal b caches its clonal evals (err_corr > 0.999) -> STILL HARD-REJECTED!
                 res_clone = tools.check_candidate("b")
                 self.assertFalse(res_clone["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_clone["problems"]), res_clone["problems"])
+                self.assertTrue(any("停滞期预测克隆硬拦截" in p for p in res_clone["problems"]), res_clone["problems"])
 
                 # Restore orthogonal ExtraTrees on b, re-check, and verify collect() keeps BOTH a and b!
                 _write_scaffolding_predictor(cand_b, mode="extratrees")
@@ -398,7 +399,7 @@ class FunctionalOrthogonalityAndRuntimeGuardTests(unittest.TestCase):
 
             # Separate session: collect() MUST still reject near-clonal pair even without interactive check_candidate
             ws2 = Path(tmp) / "s2"
-            tools2 = self._make_tools(ws2, bench, stagnant_rounds=0)
+            tools2 = self._make_tools(ws2, bench, stagnant_rounds=1)
             _write_scaffolding_predictor(ws2 / "work" / "candidates" / "a" / "template" / "predictor.py", mode="ridge")
             _write_scaffolding_predictor(
                 ws2 / "work" / "candidates" / "b" / "template" / "predictor.py", mode="ridge_clone"
@@ -425,10 +426,10 @@ class FunctionalOrthogonalityAndRuntimeGuardTests(unittest.TestCase):
             tools = self._make_tools(ws, bench, dead_ends=dead, stagnant_rounds=1)
             new_mine = set(list(shared_lines)[:35]) | {"template/predictor.py:extra_1", "template/predictor.py:extra_2"}
             self.assertGreaterEqual(len(new_mine & shared_lines) / len(new_mine), HARD_DEAD_END_OVERLAP)
-            # Same family ("linear_ridge") -> STILL hard-rejected under stagnation!
-            probs_same = tools.dead_end_problems("a", mine=new_mine, cand_families={"linear_ridge"})
-            self.assertTrue(probs_same)
-            # Adding genuinely new model family ("hist_gbdt") atop shared scaffolding -> NOT hard-rejected!
+            # V31 Pillar 2: raw line-overlap dead_end_problems is demoted to dead_end_warnings
+            # (functional clones are blocked by _rejected_prediction_twin_problem instead)
+            self.assertEqual(tools.dead_end_problems("a", mine=new_mine, cand_families={"linear_ridge"}), [])
+            self.assertTrue(tools.dead_end_warnings("a", mine=new_mine, cand_families={"linear_ridge"}))
             probs_new = tools.dead_end_problems("a", mine=new_mine, cand_families={"linear_ridge", "hist_gbdt"})
             self.assertEqual(probs_new, [])
 
@@ -738,8 +739,9 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
         self.assertEqual(effective_relay_finalists(4, tasks=8, test="signed_rank", confidence=0.0), 4)
 
         # EvolveConfig.episodes_per_round reflects capped 1 finalist on N<=8 when gate test is passed
-        # (2-stage relay activates at >= 70m under MIN_STAGE_MINUTES=35; 60m cleanly collapses to 1 stage)
-        self.assertEqual(EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=60).stages, 1)
+        # (V31 Pillar 5: MIN_STAGE_MINUTES=20.0 -> 35m collapses to 1 stage, 60m enables 2 stages)
+        self.assertEqual(EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=35).stages, 1)
+        self.assertEqual(EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=60).stages, 2)
         cfg = EvolveConfig(suite="s", candidates=4, repeats=2, relay_stages=2, evolver_minutes=70)
         self.assertEqual(cfg.episodes_per_round(8), (16, 8 * 2 * 5 + 2 * 4 * 4))
         self.assertEqual(
@@ -782,14 +784,16 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
 
             with patch("ecogym.evolution.evolver.judge_program", side_effect=fake_judge):
                 self.assertTrue(tools.check_candidate("a")["ok"])
-                # Step 2: Candidate b keeps incumbent template untouched and clones a's 60 lines of instructions.md!
+                # Step 2: Candidate b keeps naive incumbent template untouched and clones a's 60 lines of instructions.
+                # Cold-start prose-only guard hard-blocks b in check_candidate & collect() (and similar() warns).
                 inst_b = ws / "work" / "candidates" / "b" / "instructions.md"
                 inst_b.write_text(inst_b.read_text(encoding="utf-8") + "\n" + shared_inst + "\n", encoding="utf-8")
                 rb = tools.check_candidate("b")
                 self.assertFalse(rb["ok"], rb)
-                self.assertTrue(any("改动重叠度高达" in p for p in rb["problems"]), rb["problems"])
+                self.assertTrue(any("冷启动纯文稿拦截" in p for p in rb["problems"]), rb["problems"])
+                self.assertTrue(any("新增或改动的行有" in w for w in rb["warnings"]), rb["warnings"])
                 coll = tools.collect()
-                self.assertEqual([c["status"] for c in coll], ["proposed", "duplicate"])
+                self.assertEqual([c["status"] for c in coll], ["proposed", "invalid"])
 
     def test_fast_screen_cache_and_check_order_for_same_family_orthogonal_and_unused_import_spoof(self) -> None:
         base_t = synthetic_task()
@@ -979,7 +983,7 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
                     "tokens": 100, "metered_tokens": 50, "seconds": 1.0,
                 }
 
-            def fake_compare(pairs, gates, meta, confidence=0.95):
+            def fake_compare(pairs, gates, meta, confidence=0.95, **_kw):
                 compare_confs.append(confidence)
                 return SuiteDecision(
                     adopted=True, reason="improved", delta=0.09, interval=(0.05, 0.12),
@@ -1030,16 +1034,19 @@ class ReviewHardeningRegressionTests(unittest.TestCase):
                 deadline=clock.now() + 3600.0, usage=lambda: {}, event=lambda *_: None,
                 generation=2, stagnant_rounds=1, dead_ends=dead_ridge,
             )
-            # Escaping to a genuinely new family clears hard problem AND retains soft warning!
+            # V31 Pillar 2: raw line-overlap dead_end_problems is demoted to dead_end_warnings across all scopes
             self.assertEqual(tools.dead_end_problems("a", mine=mine, cand_families={"linear_ridge", "gbdt"}), [])
             warns = tools.dead_end_warnings(
                 "a", mine=mine, is_scalar_only=False, cand_families={"linear_ridge", "gbdt"}, template_changed=True,
             )
             self.assertTrue(any("g1d" in w for w in warns), warns)
-            # Non-template edit cannot use template family escape hatch!
-            self.assertTrue(
-                tools.dead_end_problems("a", mine=mine, cand_families={"gbdt"}, template_changed=False)
+            self.assertEqual(
+                tools.dead_end_problems("a", mine=mine, cand_families={"gbdt"}, template_changed=False), []
             )
+            warns_nt = tools.dead_end_warnings(
+                "a", mine=mine, is_scalar_only=False, cand_families={"gbdt"}, template_changed=False,
+            )
+            self.assertTrue(any("g1d" in w for w in warns_nt), warns_nt)
             # Pure-numpy dead end ("families": []) allows genuinely new ML family ("gbdt")
             dead_pure = [{**dead_ridge[0], "families": []}]
             tools_pure = EvolverTools(

@@ -253,8 +253,13 @@ class TestV31Pillar1ProbeAnchorAndJitter(unittest.TestCase):
             self.assertFalse(tools._incumbent_is_naive_template())
             self.assertAlmostEqual(tools._incumbent_template_local_mean() or 0.0, 0.25, places=6)
 
-            # Matching seed_digest -> True even if local mean > 0.05
+            # Warm-started strong champion (seed_digest == inc.digest, measured local mean 0.25 > 0.05) -> False!
             tools.seed_digest = inc.digest
+            self.assertFalse(tools._incumbent_is_naive_template())
+
+            # Unmeasured seed (seed_digest == inc.digest, no local score yet) -> True!
+            tools._incumbent_smoke = None
+            tools.smoke = None
             self.assertTrue(tools._incumbent_is_naive_template())
 
             # Different seed_digest but naive local mean <= 0.05 -> True

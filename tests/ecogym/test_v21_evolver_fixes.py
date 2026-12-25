@@ -317,51 +317,57 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
         ref_naive = {"t1": {"probe_status": "failed", "probe_pass_rate": 0.3412, "probe_passed": False}}
         ref_reports_naive = {"t1": {"status": "ok", "score": 0.0, "coverage": 1.0}}
 
-        # Run #1 replay: seed tpl 34.12% / score 0.0, Gen 0 episode probe rate = 81.73%
+        # V31 Pillar 1: naive seed escape returns (None, None) regardless of fast_track or episode probe rate;
+        # evaluate_probe_gate(..., incumbent_is_naive_template=True) enforces protocol floor 0.70 only!
         eff_p_pre, eff_r_pre = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.8173, ref_reports=ref_reports_naive, fast_track=False
         )
         self.assertIsNone(eff_p_pre)
-        self.assertAlmostEqual(eff_r_pre or 0.0, 0.70, places=4)
+        self.assertIsNone(eff_r_pre)
         v_pre = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.75, "probe_passed": False}},
             gates,
             incumbent_probes=eff_p_pre,
             incumbent_pass_rate=eff_r_pre,
+            incumbent_is_naive_template=True,
         )
         self.assertTrue(v_pre.passed)
         self.assertAlmostEqual(v_pre.required_pass_rate or 0.0, 0.70, places=4)
 
-        # Bare template below 70% still fails pre-episode hard gate
+        # Bare template below 70% still fails outer hard gate
         v_low = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.68, "probe_passed": False}},
             gates,
             incumbent_probes=eff_p_pre,
             incumbent_pass_rate=eff_r_pre,
+            incumbent_is_naive_template=True,
         )
         self.assertFalse(v_low.passed)
 
-        # Fast-track mode keeps full inc_ep - tol enforcement (81.73% - 2% = 79.73%)
+        # Fast-track on naive seed ALSO returns (None, None) (deleted V21 fast_track episode-probe inflation!)
         eff_p_ft, eff_r_ft = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.8173, ref_reports=ref_reports_naive, fast_track=True
         )
         self.assertIsNone(eff_p_ft)
-        self.assertAlmostEqual(eff_r_ft or 0.0, 0.8173, places=4)
+        self.assertIsNone(eff_r_ft)
         v_ft = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.75, "probe_passed": False}},
             gates,
             incumbent_probes=eff_p_ft,
             incumbent_pass_rate=eff_r_ft,
+            incumbent_is_naive_template=True,
         )
-        self.assertFalse(v_ft.passed)
-        self.assertAlmostEqual(v_ft.required_pass_rate or 0.0, 0.7973, places=4)
+        self.assertTrue(v_ft.passed)
+        self.assertAlmostEqual(v_ft.required_pass_rate or 0.0, 0.70, places=4)
 
-        # When episode rate itself < min_rate (e.g. 0.6672), cap never raises above episode rate
-        eff_p_lo, eff_r_lo = _resolve_probe_gate_incumbent(
-            ref_naive, gates, 0.6672, ref_reports=ref_reports_naive, fast_track=False
+        # Non-naive incumbent still anchors strictly to static template ref_probes (non-regression preserved!)
+        ref_strong = {"t1": {"probe_status": "passed", "probe_pass_rate": 0.84, "probe_passed": True}}
+        ref_reports_strong = {"t1": {"status": "ok", "score": 0.25, "coverage": 1.0}}
+        eff_p_st, eff_r_st = _resolve_probe_gate_incumbent(
+            ref_strong, gates, 0.95, ref_reports=ref_reports_strong, fast_track=False
         )
-        self.assertIsNone(eff_p_lo)
-        self.assertAlmostEqual(eff_r_lo or 0.0, 0.6672, places=4)
+        self.assertEqual(eff_p_st, ref_strong)
+        self.assertIsNone(eff_r_st)
 
     def test_check_candidate_emits_advisory_warning_instead_of_blocking_non_fast_track_template(self) -> None:
         bench = _make_multi_env_action_bench(task_id="v21.pr@1", days=20, seed_val=3)
@@ -398,7 +404,8 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Weak cold-start non-fast-track (< 0.15): 76% >= 70% PASSES with advisory warning about 79.7% episode bar!
+            # V31 Pillar 1: naive seed escape uses protocol floor 0.70 (screen 0.60) monotonically across
+            # weak/strong/fast-track candidates — 76% PASSES cleanly, while < 60% IS hard-blocked!
             tools_pre = _make_tools(
                 root / "pre",
                 benches=[bench],
@@ -413,9 +420,8 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
             ):
                 res_pre = tools_pre.check_candidate("a")
             self.assertTrue(res_pre["ok"], res_pre.get("problems"))
-            self.assertTrue(any("反事实探针回合参考提醒" in w for w in res_pre["warnings"]), res_pre["warnings"])
 
-            # Strong candidate (>= 0.15) on naive seed aligns to calibrated outer bar (79.73%), blocking 76% early!
+            # Strong candidate (>= 0.15) on naive seed at 76% ALSO passes (no inverted score cliff!)
             tools_strong = _make_tools(
                 root / "strong",
                 benches=[bench],
@@ -429,13 +435,18 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
                 patch.object(tools_strong, "_judge_template", return_value=cand_rep),
             ):
                 res_strong = tools_strong.check_candidate("a")
-            self.assertFalse(res_strong["ok"])
-            self.assertTrue(
-                any("反事实物理单调性探针门控未通过" in p for p in res_strong["problems"]),
-                res_strong["problems"],
-            )
+            self.assertTrue(res_strong["ok"], res_strong.get("problems"))
 
-            # Fast-track: same 76% < 79.73% IS hard-blocked!
+            # Fast-track on naive seed: 76% PASSES, while 55% (< 60% screen floor) IS hard-blocked!
+            cand_rep_55 = {
+                bench.task.id: {
+                    **cand_rep[bench.task.id],
+                    "probes": {
+                        "probe_status": "failed", "probe_pass_rate": 0.55, "probe_passed": False,
+                        "failed_probes": ["act_lowers_y"], "sample_size": 24,
+                    },
+                }
+            }
             tools_ft = _make_tools(
                 root / "ft",
                 benches=[bench],
@@ -446,7 +457,7 @@ class TestV21ProbeGateDecouplingAndPooling(unittest.TestCase):
             _patch_cand(tools_ft.work / "candidates" / "a", "fast-track tpl", "x_ft = 1")
             with (
                 patch.object(tools_ft, "incumbent_smoke", return_value=inc_rep),
-                patch.object(tools_ft, "_judge_template", return_value=cand_rep),
+                patch.object(tools_ft, "_judge_template", return_value=cand_rep_55),
             ):
                 res_ft = tools_ft.check_candidate("a")
             self.assertFalse(res_ft["ok"])
@@ -1127,14 +1138,14 @@ class TestV21FrontierOverlapErrCorrSeedingAndBlackBoxWarnings(unittest.TestCase)
             self.assertTrue(r_all["ok"], r_all.get("problems"))
             self.assertTrue(any("停滞期高相关软提醒" in w for w in r_all["warnings"]), r_all["warnings"])
 
-            # Case 3: Same family, mixed/flat tasks (+0.002, -0.001) -> STILL HARD BLOCKED!
+            # Case 3: V31 Pillar 2 demoted PARADIGM_SWITCH_MAX_ERR_CORR (0.992) from hard blocker to soft warning
             with (
                 patch.object(tools, "incumbent_smoke", return_value=_reps(0.20, 0.20, "inc")),
                 patch.object(tools, "_judge_template", return_value=_reps(0.202, 0.199, "stuck")),
             ):
-                r_blk = tools.check_candidate("b")
-            self.assertFalse(r_blk["ok"])
-            self.assertTrue(any("停滞期行为新颖性硬拦截" in p for p in r_blk["problems"]), r_blk["problems"])
+                r_warn = tools.check_candidate("b")
+            self.assertTrue(r_warn["ok"], r_warn.get("problems"))
+            self.assertTrue(any("停滞期高相关提醒" in w for w in r_warn["warnings"]), r_warn["warnings"])
 
     def test_forbidden_terms_excludes_generic_version_tokens_and_anti_crash_auto_seeding(self) -> None:
         t_v2 = synthetic_task(id="synth.panel_b1_2026_v2_disjoint@2", dataset="synth_panel_b1_2026_v2_disjoint")
@@ -1305,20 +1316,14 @@ class TestV21FrontierOverlapErrCorrSeedingAndBlackBoxWarnings(unittest.TestCase)
 
 class TestV21EvolverMdFirstPrinciples(unittest.TestCase):
     def test_evolver_md_teaches_four_domain_general_paradigms(self) -> None:
+        # V31 Pillar 4: evolver.md deleted the 4 rigid V21 modeling recipes in favor of concise
+        # scientific principles, anti-hardcoding/probe fidelity, co-evolution, and brand-neutral Mode B pointers.
         md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
-        # (i) Schema-driven regime dispatch
-        self.assertIn("season_steps > 1", md)
-        self.assertIn("segment_id", md)
-        # (ii) Causal-Residual Decomposition
-        self.assertIn("y_anchor + r_action_sign_constrained(u_fut) + g_control_blind(hist, env_fut)", md)
-        # (iii) Bounded-cost causal online periodic refitting via forecast_step
-        self.assertIn("forecast_step", md)
-        # (iv) Crisp Mode B GPU recipe over CPU lightgbm IPC
-        self.assertIn("ecogym_models.fit_tabular('realmlp'|'tabm')", md)
-        self.assertIn("dlinear_revin", md)
-        self.assertIn("timexer_revin", md)
-        self.assertIn("开源时序基座适配器", md)
-        self.assertIn("PRED_VENV", md)
+        self.assertLessEqual(len(md), 4200)
+        self.assertIn("screen_templates", md)
+        self.assertIn("EVOLVE.md", md)
+        self.assertIn("ecotk.models", md)
+        self.assertIn("check_candidate", md)
         # Brand neutrality check (no hardcoded third-party foundation model brand names)
         self.assertNotIn("chronos", md.lower())
 

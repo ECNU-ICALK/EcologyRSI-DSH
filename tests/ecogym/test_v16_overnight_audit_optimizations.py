@@ -387,17 +387,17 @@ class P02NaiveIncumbentProbeFloorTests(unittest.TestCase):
                 self.assertFalse(res["ok"], f"Low-probe {low_pr:.0%} should be blocked on naive incumbent")
                 self.assertTrue(any("探针门控" in p for p in res["problems"]), res["problems"])
 
-            # Case 2: When template ref_probes are unavailable, observed Gen-0 episode probe rate = 0.75
-            # governs unified evaluate_probe_gate: floor = max(0.70, 0.75 - 0.02) = 0.73 -> 68% BLOCKED, 76% PASSES!
+            # Case 2: V31 Pillar 1 naive seed escape uses protocol floor 0.70 with SCREEN_PROBE_JITTER_TOL=0.10
+            # (screen floor = 0.60, zero episode probe ratchet!): 55% BLOCKED, 68% and 76% PASS screen!
             tools_obs = _make_tools(obs_rate=0.75, inc_smoke_score=0.0)
             tools_obs.incumbent_smoke = lambda: {  # type: ignore[method-assign]
                 tid: {"status": "ok", "score": 0.0, "coverage": 1.0, "seconds": 1.0, "cells": []}
             }
             tools_obs._incumbent_probe_summaries = lambda *a, **kw: {}  # type: ignore[method-assign]
-            with patch.object(tools_obs, "_judge_template", return_value=_cand_reports(0.68)):
-                res_68 = tools_obs.check_candidate("a")
-            self.assertFalse(res_68["ok"])
-            self.assertTrue(any("探针门控" in p for p in res_68["problems"]), res_68["problems"])
+            with patch.object(tools_obs, "_judge_template", return_value=_cand_reports(0.55)):
+                res_55 = tools_obs.check_candidate("a")
+            self.assertFalse(res_55["ok"])
+            self.assertTrue(any("探针门控" in p for p in res_55["problems"]), res_55["problems"])
 
             with patch.object(tools_obs, "_judge_template", return_value=_cand_reports(0.76)):
                 res_76 = tools_obs.check_candidate("a")
@@ -1203,16 +1203,14 @@ class P29ModeBDiscoveryAndUnbiasedSurfacingTests(unittest.TestCase):
                 acquired_resource_count=0,
                 tested_trainers=("dlinear_revin",),
             )
-        # Must surface untested ready generic trainers (excluding already-tested dlinear_revin)
-        self.assertIn("尚未测试的就绪通用 GPU/树训练器", text)
-        self.assertIn("timexer_revin", text)
+        # V31 Pillar 4: unified concise Mode B brief surfaces untested trainers (top 6) & acquire tools factually
+        self.assertIn("未测训练器", text)
+        self.assertIn("lightgbm", text)
+        self.assertIn("catboost", text)
         self.assertIn("patchtst_revin", text)
         self.assertIn("tabm", text)
-        self.assertIn("nsm_ude_pulse", text)
-        # Must surface neutral host acquire reminder when 0 acquisitions occurred
-        self.assertIn("宿主动态获取工具提醒", text)
-        self.assertIn("install_model_package", text)
-        self.assertIn("download_model_weights", text)
+        self.assertIn("install_model_package()", text)
+        self.assertIn("download_model_weights()", text)
         # Must NEVER contain hardcoded preset pretrained foundation model brand tokens or repo IDs!
         lower = text.lower()
         for forbidden in (
@@ -1229,10 +1227,11 @@ class P29ModeBDiscoveryAndUnbiasedSurfacingTests(unittest.TestCase):
         nb_b = json.loads(nb_b_path.read_text(encoding="utf-8"))
         src_a = "\n".join("".join(c.get("source", [])) for c in nb_a.get("cells", []))
         src_b = "\n".join("".join(c.get("source", [])) for c in nb_b.get("cells", []))
-        self.assertIn('"concurrency": 8', src_a)
+        # V31 Pillar 5 & 6: Mode A concurrency=12, Mode B concurrency=8 & model_pretrained_enabled=True
+        self.assertIn('"concurrency": 12', src_a)
         self.assertIn('"concurrency": 8', src_b)
         self.assertIn('"model_max_trains_per_gen": 4', src_b)
-        self.assertIn('"model_pretrained_enabled": False', src_b)
+        self.assertIn('"model_pretrained_enabled": True', src_b)
         self.assertIn('"enabled_models": []', src_b)
         self.assertEqual(ModelToolsConfig.from_obj({"enabled": True}).model_max_trains_per_gen, 4)
 

@@ -1054,15 +1054,14 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertAlmostEqual(s1 + s2, 85.0, places=1)
         self.assertGreaterEqual(s2, MIN_STAGE_MINUTES)
 
-        # Tight 2-stage budget (70m -> 35.0 + 35.0, respects MIN_STAGE_MINUTES=35.0)
-        self.assertEqual(effective_stage_minutes(70.0, 2, 1, front_load=True), MIN_STAGE_MINUTES)
-        self.assertEqual(effective_stage_minutes(70.0, 2, 2, front_load=True), MIN_STAGE_MINUTES)
+        # V31 Pillar 5: MIN_STAGE_MINUTES = 20.0 -> tight 2-stage budget is 40m (20.0 + 20.0),
+        # sub-minimum 30m splits equally (15.0 + 15.0), and 60m front-loads cleanly (33.6 + 26.4 = 60.0)!
+        self.assertEqual(effective_stage_minutes(40.0, 2, 1, front_load=True), MIN_STAGE_MINUTES)
+        self.assertEqual(effective_stage_minutes(40.0, 2, 2, front_load=True), MIN_STAGE_MINUTES)
+        self.assertEqual(effective_stage_minutes(30.0, 2, 1, front_load=True), 15.0)
+        self.assertEqual(effective_stage_minutes(30.0, 2, 2, front_load=True), 15.0)
 
-        # Sub-minimum total budget (60m across 2 stages) MUST NOT exceed total (30.0 + 30.0 = 60.0)
-        self.assertEqual(effective_stage_minutes(60.0, 2, 1, front_load=True), 30.0)
-        self.assertEqual(effective_stage_minutes(60.0, 2, 2, front_load=True), 30.0)
-
-        # 3 stages with front_load=True (130m -> 54.6 + 37.7 + 37.7 = 130.0; tight 105m -> 35.0 each)
+        # 3 stages with front_load=True (130m -> 54.6 + 37.7 + 37.7 = 130.0; tight 60m -> 20.0 each)
         t1 = effective_stage_minutes(130.0, 3, 1, front_load=True)
         t2 = effective_stage_minutes(130.0, 3, 2, front_load=True)
         t3 = effective_stage_minutes(130.0, 3, 3, front_load=True)
@@ -1070,9 +1069,9 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(t2, t3)
         self.assertAlmostEqual(t1 + t2 + t3, 130.0, places=1)
         self.assertGreaterEqual(t2, MIN_STAGE_MINUTES)
-        self.assertEqual(effective_stage_minutes(105.0, 3, 1, front_load=True), MIN_STAGE_MINUTES)
-        self.assertEqual(effective_stage_minutes(105.0, 3, 2, front_load=True), MIN_STAGE_MINUTES)
-        self.assertEqual(effective_stage_minutes(105.0, 3, 3, front_load=True), MIN_STAGE_MINUTES)
+        self.assertEqual(effective_stage_minutes(60.0, 3, 1, front_load=True), MIN_STAGE_MINUTES)
+        self.assertEqual(effective_stage_minutes(60.0, 3, 2, front_load=True), MIN_STAGE_MINUTES)
+        self.assertEqual(effective_stage_minutes(60.0, 3, 3, front_load=True), MIN_STAGE_MINUTES)
 
         # front_load=False keeps exact equal split
         self.assertEqual(effective_stage_minutes(85.0, 2, 1, front_load=False), 42.5)

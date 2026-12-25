@@ -784,9 +784,11 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
             for cell in nb["cells"]
             if cell.get("cell_type") == "code"
         )
-        # Zero pre-downloaded foundation models
+        # Zero pre-downloaded foundation model weights (V31 Pillar 6 adds best-effort non-fatal
+        # chronos-forecasting package install in MODEL_VENV Cell 2 while keeping zero snapshot_download!)
         self.assertNotIn("snapshot_download", full_text)
-        for forbidden in ("chronos-forecasting", "chronos3_cov", "tabicl", "tabpfn", "timesfm", "tirex-2"):
+        self.assertIn("chronos-forecasting", full_code)
+        for forbidden in ("tabicl", "tabpfn", "timesfm", "tirex-2"):
             self.assertNotIn(forbidden, full_code, f"Forbidden token {forbidden!r} in Mode B V16 code")
 
         cell3 = _cell_source(nb, 3)
@@ -815,16 +817,17 @@ class V16AllDomainsColabNotebooksTests(unittest.TestCase):
         self.assertIn("hf_canary_secret_must_never_enter_sandbox", cell3)
         self.assertIn("HUGGING_FACE_HUB_TOKEN", cell3)
 
-        # Cell 4 config: Mode B autonomous defaults
+        # Cell 4 config: V31 Pillar 6 Mode B GPU defaults enable model_pretrained_enabled=True
+        # (while Python library default remains False for offline/CI safety!)
         base_cfg, domain_cfgs = _extract_cell4_configs(cell4)
         self.assertTrue(base_cfg["model_tools_enabled"])
         self.assertTrue(base_cfg["model_acquire_enabled"])
-        self.assertFalse(base_cfg["model_pretrained_enabled"])
+        self.assertTrue(base_cfg["model_pretrained_enabled"])
         self.assertTrue(base_cfg["model_training_enabled"])
         for suite_id, cfg in domain_cfgs.items():
             self.assertTrue(cfg["model_tools_enabled"], suite_id)
             self.assertTrue(cfg["model_acquire_enabled"], suite_id)
-            self.assertFalse(cfg["model_pretrained_enabled"], suite_id)
+            self.assertTrue(cfg["model_pretrained_enabled"], suite_id)
             self.assertTrue(cfg["model_training_enabled"], suite_id)
 
     def test_v16_notebooks_backup_restore_and_mode_b_replay_execute_end_to_end(self) -> None:

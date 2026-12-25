@@ -513,12 +513,12 @@ class V8V9SystemicAuditFixesTests(unittest.TestCase):
                 self.assertEqual(by_name["v_dead24"].get("dead_horizons"), [24])
                 self.assertIn("死时距预警", by_name["v_dead24"].get("dead_horizon_warning", ""))
                 self.assertIn("死时距提醒", out["note"])
-                # Breakthrough gain (>= 0.02) suppresses novelty_warning even when err_corr >= 0.992
+                # Breakthrough gain (>= 0.02) suppresses novelty_advisory even when err_corr >= 0.992
                 self.assertGreaterEqual(by_name["v_break"]["err_corr"], PARADIGM_SWITCH_MAX_ERR_CORR)
-                self.assertNotIn("novelty_warning", by_name["v_break"])
-                # Non-breakthrough stuck variant gets novelty_warning naming slot b
-                self.assertIn("停滞期高相关预警", by_name["v_stuck"].get("novelty_warning", ""))
-                self.assertIn("槽位 b", by_name["v_stuck"]["novelty_warning"])
+                self.assertNotIn("novelty_advisory", by_name["v_break"])
+                # Non-breakthrough stuck variant gets non-blocking novelty_advisory naming slot b
+                self.assertIn("停滞期高相关提醒", by_name["v_stuck"].get("novelty_advisory", ""))
+                self.assertIn("槽位 b", by_name["v_stuck"]["novelty_advisory"])
 
     def test_veel_naive_baseline_mismatch_and_micro_step_classification_replay_de3b_gen3(self) -> None:
         # Exact replay of evo:de3b6808d394 Gen 3:
@@ -763,9 +763,20 @@ class V8V9SystemicAuditFixesTests(unittest.TestCase):
             with patch("ecogym.evolution.evolver.judge_program", side_effect=judge_subset_clone):
                 # Cache a ONLY on b_easy (simulating scope="fast" subset screen)
                 tools2._judge_template(v_a, root2 / "checks" / "fast-a", benches=[b_easy])
-                res_clone_b = tools2.check_candidate("b")
-            self.assertFalse(res_clone_b["ok"], res_clone_b)
-            self.assertTrue(any("改动重叠度高达" in p for p in res_clone_b["problems"]), res_clone_b["problems"])
+                # V31 Pillar 2: raw textual overlap emits similar() warning on check_candidate("b"),
+                # while validating both a & b (or collect()) STILL hard-blocks the clonal twin on common tasks!
+                res_clone_b_warn = tools2.check_candidate("b")
+                self.assertTrue(
+                    any("新增或改动的行有" in w for w in res_clone_b_warn["warnings"]),
+                    res_clone_b_warn["warnings"],
+                )
+                collected_clone = {c["name"]: c for c in tools2.collect()}
+            self.assertTrue(collected_clone["a"]["ok"], collected_clone["a"])
+            self.assertFalse(collected_clone["b"]["ok"], collected_clone["b"])
+            self.assertTrue(
+                any("逐时刻预测完全一致" in p or "停滞期预测克隆硬拦截" in p for p in collected_clone["b"]["problems"]),
+                collected_clone["b"]["problems"],
+            )
 
         # Verify client.js renders stepping-stone label distinctly from strict stage win
         client_js = (

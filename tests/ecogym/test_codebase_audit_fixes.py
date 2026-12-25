@@ -716,24 +716,35 @@ class DeliverableAuditPassTests(unittest.TestCase):
                 "smoke": smoke,
             }
 
-        # Branch 1 has two non-degraded template_only candidates (put weaker first to verify ranking, not -idx);
-        # Branch 2 has a stronger non-template_only candidate.
-        # With prefer_template_only=True, beam diversity must NOT pull Branch 2 and collapse fast-track.
+        # Branch 1 has two non-degraded template_only candidates; Branch 2 has a slightly stronger non-template_only
+        # candidate within MATERIAL_FULL_HARNESS_OVERRIDE_MARGIN (0.015). With prefer_template_only=True, fast-track
+        # preference keeps [b1_weak, b1_strong] and prunes b2a.
         cands = [
             _cand("b1_weak", branch=1, tpl_only=True, deltas=[0.01, 0.01, 0.01, 0.01]),
             _cand("b1_strong", branch=1, tpl_only=True, deltas=[0.02, 0.02, 0.02, 0.02]),
-            _cand("b2a", branch=2, tpl_only=False, deltas=[0.05, 0.05, 0.05, 0.05]),
+            _cand("b2a", branch=2, tpl_only=False, deltas=[0.03, 0.03, 0.03, 0.03]),
         ]
         kept, pruned = select_local_finalists(cands, limit=2, total_tasks=4, prefer_template_only=True)
         self.assertEqual([c["name"] for c in kept], ["b1_weak", "b1_strong"])
         self.assertEqual([c["name"] for c, _ in pruned], ["b2a"])
 
-        # When BOTH branches have non-degraded template_only candidates, 1-per-branch beam diversity picks the
-        # highest-ranked template_only candidate in each branch (NOT index 0).
+        # V31 Pillar 2: when full-harness b2a is MATERIALLY stronger (> best_ft + 0.015), it MUST NOT be evicted
+        # by a weaker fast-track candidate!
+        cands_material = [
+            _cand("b1_weak", branch=1, tpl_only=True, deltas=[0.01, 0.01, 0.01, 0.01]),
+            _cand("b1_strong", branch=1, tpl_only=True, deltas=[0.02, 0.02, 0.02, 0.02]),
+            _cand("b2a", branch=2, tpl_only=False, deltas=[0.05, 0.05, 0.05, 0.05]),
+        ]
+        kept_mat, pruned_mat = select_local_finalists(cands_material, limit=2, total_tasks=4, prefer_template_only=True)
+        self.assertEqual([c["name"] for c in kept_mat], ["b1_strong", "b2a"])
+        self.assertEqual([c["name"] for c, _ in pruned_mat], ["b1_weak"])
+
+        # When BOTH branches have non-degraded template_only candidates (and b2_nontpl is within <= 0.015 of b1_high),
+        # 1-per-branch beam diversity picks the highest-ranked template_only candidate in each branch (NOT index 0).
         cands_both = [
             _cand("b1_low", branch=1, tpl_only=True, deltas=[0.01, 0.01, 0.01, 0.01]),
             _cand("b1_high", branch=1, tpl_only=True, deltas=[0.03, 0.03, 0.03, 0.03]),
-            _cand("b2_nontpl", branch=2, tpl_only=False, deltas=[0.05, 0.05, 0.05, 0.05]),
+            _cand("b2_nontpl", branch=2, tpl_only=False, deltas=[0.04, 0.04, 0.04, 0.04]),
             _cand("b2_tpl", branch=2, tpl_only=True, deltas=[0.005, 0.005, 0.005, 0.005]),
         ]
         kept_both, _ = select_local_finalists(cands_both, limit=2, total_tasks=4, prefer_template_only=True)

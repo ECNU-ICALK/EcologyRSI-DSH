@@ -864,6 +864,9 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
             id="s_reprobe", title="s_reprobe", train=[t.id for t in tasks], holdout=[], digest="sd_rp",
             gates=SuiteGates(min_delta=0.005), tasks=lambda _: tasks,
         )
+        from ecogym.evolution.loop import VOI_REPROBE_INTERVAL
+
+        n_ft = VOI_REPROBE_INTERVAL
         ft_adopted = [
             {
                 "generation": g, "finished": True, "incumbent": f"h{g - 1}", "incumbent_after": f"h{g}",
@@ -873,21 +876,23 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
                     _make_ep(f"fast:g{g}:{i}", f"t{i}", 0.22, harness=f"h{g}", fast_track=True) for i in range(4)
                 ],
             }
-            for g in range(3, 7)
+            for g in range(3, 3 + n_ft)
         ]
+        last_h = f"h{2 + n_ft}"
+        next_gen = 3 + n_ft
         view_reprobe = {
-            "seed": {"digest": "seed", "name": "seed"}, "incumbent": "h6",
+            "seed": {"digest": "seed", "name": "seed"}, "incumbent": last_h,
             "rounds": [{**r_agent, "incumbent_after": "h2"}, *ft_adopted],
         }
         with tempfile.TemporaryDirectory() as tmp:
             lp = Path(tmp) / "l.sqlite3"
             cfg = EvolveConfig(
-                suite="s_reprobe", generations=10, candidates=2, repeats=2,
+                suite="s_reprobe", generations=12, candidates=2, repeats=2,
                 relay_stages=2, evolver_minutes=60.0, auto_fast_track=True,
             )
             with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
                 evo = Evolution(cfg, lp)
-            h6 = _fake_harness("h6")
+            h6 = _fake_harness(last_h)
             relay_called = False
             propose_called = False
 
@@ -910,7 +915,7 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
                 })
             live_reprobe_view = {
                 **view_reprobe,
-                "rounds": [*view_reprobe["rounds"], {"generation": 7, "finished": False}],
+                "rounds": [*view_reprobe["rounds"], {"generation": next_gen, "finished": False}],
             }
             with (
                 patch("ecogym.evolution.loop.resolve", return_value=h6),
@@ -922,7 +927,7 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
                 patch.object(evo, "_propose", side_effect=_ok_propose),
                 patch.object(evo, "view", return_value=live_reprobe_view),
             ):
-                evo._round("evo:rp", view_reprobe, State(7, "h6", set(), ()))
+                evo._round("evo:rp", view_reprobe, State(next_gen, last_h, set(), ()))
             self.assertFalse(relay_called, "Periodic VOI reprobe MUST NOT re-enter 2-stage 32-episode relay!")
             self.assertTrue(propose_called)
 

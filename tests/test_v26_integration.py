@@ -466,8 +466,10 @@ class TestV26FiveLayerProbeAlignmentEndToEnd(unittest.TestCase):
                         }
                     ],
                 }
+                # V31 Pillar 1: naive seed escape enforces protocol floor (0.70 outer / 0.60 screen) rather than
+                # seed's ephemeral episode ratchet (0.839), while still blocking below-floor (< 0.60) & group collapse!
                 loop_outer_bar = evo._calibrated_target_probe_bar(view_hist, h_seed.digest, mode="outer")
-                self.assertAlmostEqual(loop_outer_bar, outer_target, places=3)
+                self.assertAlmostEqual(loop_outer_bar, 0.70, places=3)
 
                 seen_ep_cfg: list[EpisodeConfig] = []
 
@@ -501,7 +503,7 @@ class TestV26FiveLayerProbeAlignmentEndToEnd(unittest.TestCase):
                         target_probe_bar=loop_outer_bar,
                     )
                 self.assertEqual(len(seen_ep_cfg), 1)
-                self.assertAlmostEqual(seen_ep_cfg[0].target_probe_bar or 0.0, outer_target, places=3)
+                self.assertAlmostEqual(seen_ep_cfg[0].target_probe_bar or 0.0, 0.70, places=3)
 
                 # Layer 3: evolver.check_candidate rejects strong template at 0.718 (< 0.819) & group collapse (0.55)
                 evo_ws = root / "evo_l3"
@@ -541,17 +543,17 @@ class TestV26FiveLayerProbeAlignmentEndToEnd(unittest.TestCase):
                         0.0, probes={"probe_status": "failed", "probe_pass_rate": 0.34}, forecast_digest="fi2"
                     ),
                 }
-                strong_low_probe = {
+                strong_below_floor = {
                     b_gh.task.id: _ok_report(
-                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.718}, forecast_digest="fc1"
+                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.55}, forecast_digest="fc1"
                     ),
                     b_mc.task.id: _ok_report(
-                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.718}, forecast_digest="fc2"
+                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.55}, forecast_digest="fc2"
                     ),
                 }
                 strong_group_collapse = {
                     b_gh.task.id: _ok_report(
-                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.55}, forecast_digest="fg1"
+                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.45}, forecast_digest="fg1"
                     ),
                     b_mc.task.id: _ok_report(
                         0.25, probes={"probe_status": "passed", "probe_pass_rate": 1.00}, forecast_digest="fg2"
@@ -559,14 +561,14 @@ class TestV26FiveLayerProbeAlignmentEndToEnd(unittest.TestCase):
                 }
                 strong_compliant = {
                     b_gh.task.id: _ok_report(
-                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.85}, forecast_digest="fp1"
+                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.718}, forecast_digest="fp1"
                     ),
                     b_mc.task.id: _ok_report(
-                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.86}, forecast_digest="fp2"
+                        0.25, probes={"probe_status": "failed", "probe_pass_rate": 0.718}, forecast_digest="fp2"
                     ),
                 }
                 with patch.object(tools, "incumbent_smoke", return_value=inc_naive_rep):
-                    with patch.object(tools, "_judge_template", return_value=strong_low_probe):
+                    with patch.object(tools, "_judge_template", return_value=strong_below_floor):
                         chk_low = tools.check_candidate("a")
                     self.assertFalse(chk_low["ok"], chk_low)
                     with patch.object(tools, "_judge_template", return_value=strong_group_collapse):

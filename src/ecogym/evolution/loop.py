@@ -3183,8 +3183,6 @@ class Evolution:
                 inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
         if not inc_dig:
             inc_dig = seed_dig
-        if seed_dig and inc_dig and inc_dig == seed_dig:
-            return True
         if not inc_dig:
             return False
 
@@ -3202,6 +3200,14 @@ class Evolution:
                     return float(sum(vals) / len(vals))
             return finite_float(smoke_obj.get("score"))
 
+        # Check measured static local template score FIRST (so warm-started strong champions whose
+        # incumbent_digest == seed_digest are NOT misclassified as naive templates!).
+        if (
+            seed_dig
+            and inc_dig == seed_dig
+            and (seed_local_mean := _smoke_local_mean(seed_obj.get("smoke"))) is not None
+        ):
+            return seed_local_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
         for round_ in reversed(view.get("rounds") or ()):
             if not isinstance(round_, Mapping):
                 continue
@@ -3209,7 +3215,7 @@ class Evolution:
                 if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
                     continue
                 if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
-                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
+                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
             for st in reversed(round_.get("relay_stages") or ()):
                 if not isinstance(st, Mapping):
                     continue
@@ -3217,7 +3223,7 @@ class Evolution:
                     if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
                         continue
                     if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
-                        return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
+                        return local_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
         for st in reversed(view.get("bootstrap_steps") or ()):
             if not isinstance(st, Mapping):
                 continue
@@ -3225,8 +3231,9 @@ class Evolution:
                 if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
                     continue
                 if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
-                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
-        return False
+                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+        # Fall back to digest identity only when no static local template score has been recorded yet.
+        return bool(seed_dig and inc_dig == seed_dig)
 
     def _calibrated_target_probe_bar(
         self,
@@ -3614,12 +3621,19 @@ class Evolution:
                     out[tid] = float(sc)
         return out
 
-    def _holdout_verify_reserve_seconds(self, view: Mapping[str, Any] | None = None) -> float:
+    def _holdout_verify_reserve_seconds(
+        self,
+        view: Mapping[str, Any] | None = None,
+        *,
+        assume_two_arms: bool = False,
+    ) -> float:
         """Compute wave-max holdout verification reserve seconds before ``deadline_unix``.
 
         Supports explicit override via ``ECOGYM_HOLDOUT_RESERVE_MINUTES``; otherwise, when
         ``auto_verify_on_finish=True`` and holdout tasks exist, reserves
         ``waves * (minutes * 60) + 900`` bounded to ``[2400, 5400]`` seconds (40-90 min).
+        When ``assume_two_arms=True`` (used before starting Gen 1+), conservatively budgets
+        2 arms (``seed`` + ``final``) in case the upcoming generation adopts a champion.
         """
 
         raw_env = os.environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES")
@@ -3634,19 +3648,22 @@ class Evolution:
         holdout_tasks = tuple(getattr(getattr(self, "suite", None), "holdout", ()) or ())
         if not (bool(getattr(self.config, "auto_verify_on_finish", False)) and holdout_tasks):
             return cfg_reserve
-        seed_obj = view.get("seed") if isinstance(view, Mapping) and isinstance(view.get("seed"), Mapping) else {}
-        seed_dig = str(seed_obj.get("digest") or "").strip()
-        inc_dig = str(view.get("incumbent") or "").strip() if isinstance(view, Mapping) else ""
-        if not inc_dig and isinstance(view, Mapping):
-            finished = [
-                r for r in (view.get("rounds") or ())
-                if isinstance(r, Mapping) and r.get("finished")
-            ]
-            if finished:
-                inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
-        if not inc_dig:
-            inc_dig = seed_dig
-        n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
+        if assume_two_arms:
+            n_arms = 2
+        else:
+            seed_obj = view.get("seed") if isinstance(view, Mapping) and isinstance(view.get("seed"), Mapping) else {}
+            seed_dig = str(seed_obj.get("digest") or "").strip()
+            inc_dig = str(view.get("incumbent") or "").strip() if isinstance(view, Mapping) else ""
+            if not inc_dig and isinstance(view, Mapping):
+                finished = [
+                    r for r in (view.get("rounds") or ())
+                    if isinstance(r, Mapping) and r.get("finished")
+                ]
+                if finished:
+                    inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
+            if not inc_dig:
+                inc_dig = seed_dig
+            n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
         waves = max(1, math.ceil((n_arms * len(holdout_tasks)) / max(1, int(self.config.concurrency))))
         est_sec = waves * (float(self.config.minutes) * 60.0) + 900.0
         wave_reserve = min(5400.0, max(2400.0, est_sec))
@@ -3664,7 +3681,7 @@ class Evolution:
             return None
         now = time.time()
         remaining = float(deadline) - now
-        reserve = self._holdout_verify_reserve_seconds(view)
+        reserve = self._holdout_verify_reserve_seconds(view, assume_two_arms=(generation >= 1))
         ft_expected = self._fast_track_regime(generation, dict(view)) if generation > 0 else False
         est_round = estimate_upcoming_round_seconds(
             view,
@@ -9811,7 +9828,14 @@ class Evolution:
         proposer_model: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         changes = candidate.get("changes", [])
-        agent_changed = candidate.get("agent") != asdict(incumbent.agent)
+        raw_cand_agent = candidate.get("agent")
+        raw_inc_agent = asdict(incumbent.agent)
+        if bool(getattr(self.config, "model", None)) and isinstance(raw_cand_agent, Mapping):
+            agent_changed = {k: v for k, v in raw_cand_agent.items() if k != "model"} != {
+                k: v for k, v in raw_inc_agent.items() if k != "model"
+            }
+        else:
+            agent_changed = raw_cand_agent != raw_inc_agent
         is_template_only_diff = (
             not agent_changed
             and any(item["path"].startswith("template/") for item in changes)

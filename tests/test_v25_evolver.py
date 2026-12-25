@@ -696,8 +696,10 @@ class TestV25Task3LocalSmokeDegradedGate(unittest.TestCase):
             by_v = {it["name"]: it for it in out["variants"]}
             g10b = by_v["g10b_deg"]
             g10a = by_v["g10a_good"]
+            # V31 Pillar 2: local_smoke_degraded is demoted from hard blocker to advisory warning
+            # (preserving local_smoke_degraded telemetry flag and ranking tie-breaker in select_local_finalists).
             self.assertTrue(g10b.get("local_smoke_degraded"))
-            self.assertTrue(
+            self.assertFalse(
                 any("local_smoke_degraded" in b for b in g10b.get("check_candidate_blockers") or ()),
                 g10b.get("check_candidate_blockers"),
             )
@@ -745,7 +747,8 @@ class TestV25Task3LocalSmokeDegradedGate(unittest.TestCase):
                 txt = (tpl_dir / "predictor.py").read_text(encoding="utf-8")
                 return rep_deg if "g10b_deg" in txt else rep_good
 
-            # (1) 2-slot session with positive incumbent baseline & healthy budget -> rejects degraded g10b
+            # (1) V31 Pillar 2: local_smoke_degraded is demoted to advisory warning (never hard-blocks check_candidate),
+            # while still flagging smoke["local_smoke_degraded"]=True and emitting a clear non-blocking warning!
             tools = _make_tools(root / "evo1", benches=benches, names=("a", "b"), incumbent=inc)
             (tools.work / "candidates" / "a" / "template" / "predictor.py").write_text(
                 "# g10a_good\nclass Predictor:\n    def fit(self, h): return 1\n", encoding="utf-8"
@@ -760,14 +763,14 @@ class TestV25Task3LocalSmokeDegradedGate(unittest.TestCase):
                 chk_a = tools.check_candidate("a")
                 self.assertTrue(chk_a["ok"], chk_a.get("problems"))
                 chk_b = tools.check_candidate("b")
-                self.assertFalse(chk_b["ok"])
-                self.assertEqual(chk_b["status"], "invalid")
+                self.assertTrue(chk_b["ok"], chk_b.get("problems"))
+                self.assertTrue(chk_b["smoke"].get("local_smoke_degraded"))
                 self.assertTrue(
-                    any("local_smoke_degraded" in p and "select_local_finalists" in p for p in chk_b["problems"]),
-                    chk_b["problems"],
+                    any("local_smoke_degraded" in w for w in chk_b["warnings"]),
+                    chk_b["warnings"],
                 )
 
-            # (2) 2-slot session even BEFORE peer passes, when remaining budget > reserve -> rejects degraded
+            # (2) 2-slot session before peer passes: still non-blocking advisory warning
             tools2 = _make_tools(root / "evo2", benches=benches, names=("a", "b"), incumbent=inc)
             (tools2.work / "candidates" / "b" / "template" / "predictor.py").write_text(
                 "# g10b_deg\nclass Predictor:\n    def fit(self, h): return 2\n", encoding="utf-8"
@@ -777,8 +780,8 @@ class TestV25Task3LocalSmokeDegradedGate(unittest.TestCase):
                 patch.object(tools2, "_judge_template", side_effect=_judge_dispatch),
             ):
                 chk_first_deg = tools2.check_candidate("b")
-                self.assertFalse(chk_first_deg["ok"])
-                self.assertEqual(chk_first_deg["status"], "invalid")
+                self.assertTrue(chk_first_deg["ok"], chk_first_deg.get("problems"))
+                self.assertTrue(chk_first_deg["smoke"].get("local_smoke_degraded"))
 
             # (3) Final-second fallback exemption: <= reserve left AND no non-degraded peer -> allowed (no deadlock)
             tight_dl = clock.now() + max(5.0, LOCAL_DEGRADED_PIVOT_RESERVE_SECONDS * 0.5)
@@ -1372,7 +1375,8 @@ class TestV25Task6BlendProbeHardeningAndDeviceUsed(unittest.TestCase):
             self.assertTrue(res_pass["blend_probe_safe"])
             self.assertNotIn("unconstrained_blend_w", res_pass)
 
-            # (b) < 0.90 step-down: w=0.35 (0.86) -> w=0.20 (0.88) -> w=0.15 (0.91 >= 0.90)
+            # (b) < 0.90 step-down on V31 BLEND_WEIGHT_GRID (0.10, 0.20, 0.35, 0.50, 0.65, 0.80):
+            # w=0.35 (0.86) -> w=0.20 (0.88) -> w=0.10 (0.94 >= 0.90)
             probed_step: list[float] = []
 
             def _probe_step(_bench, tpl_dir: Path, *_a, **_kw):
@@ -1395,8 +1399,8 @@ class TestV25Task6BlendProbeHardeningAndDeviceUsed(unittest.TestCase):
                 res_step = tools._evaluate_probe_template(
                     art_tpl, label="artifact:step90", scope="full", run_probes=True, evaluate_blend_gates=True
                 )
-            self.assertEqual(probed_step, [0.35, 0.20, 0.15])
-            self.assertAlmostEqual(res_step["blend_w"], 0.15, places=4)
+            self.assertEqual(probed_step, [0.35, 0.20, 0.10])
+            self.assertAlmostEqual(res_step["blend_w"], 0.10, places=4)
             self.assertTrue(res_step["blend_probe_safe"])
 
     def test_empty_step_blend_clears_stale_unconstrained_and_frontier_keys(self) -> None:

@@ -572,16 +572,23 @@ class V16LocalToolsProbesTests(unittest.TestCase):
                 mock.patch("ecogym.episodes.tools.judge_program", return_value=(fake_report, ev_uq)),
                 mock.patch(
                     "ecogym.episodes.tools.run_local_counterfactual_probes",
-                    return_value=fake_probe_summary,
+                    side_effect=lambda *a, sample_size=LOCAL_PROBE_SAMPLE_SIZE, **kw: {
+                        **fake_probe_summary,
+                        "sample_size": sample_size,
+                    },
                 ) as probe_mock,
             ):
                 res1 = tools.evaluate_local()
                 res2 = tools.evaluate_local()
                 sub_res = tools.submit("v1")
+                res3 = tools.evaluate_local()
 
-            # Called ONCE with sample_size=8 and reused from cache for identical code digest!
-            probe_mock.assert_called_once()
-            self.assertEqual(probe_mock.call_args.kwargs["sample_size"], LOCAL_PROBE_SAMPLE_SIZE)
+            # V31 Pillar 3 two-tier probes: evaluate_local() runs sample_size=10 once & caches (digest, 10)
+            # for res2; submit() upgrades to sample_size=24, and res3 hits superset cache (digest, 24)!
+            self.assertEqual(probe_mock.call_count, 2)
+            self.assertEqual(probe_mock.call_args_list[0].kwargs["sample_size"], 10)
+            self.assertEqual(probe_mock.call_args_list[1].kwargs["sample_size"], LOCAL_PROBE_SAMPLE_SIZE)
+            self.assertEqual(res3["probes"]["sample_size"], LOCAL_PROBE_SAMPLE_SIZE)
             self.assertEqual(res1["probes"]["pass_rate"], 0.0)
             self.assertEqual(res1["probes"]["failed_probes"][0]["relation"], "x -> y")
             self.assertEqual(res1["probes"]["failed_probes"][0]["observed_sign"], -1)

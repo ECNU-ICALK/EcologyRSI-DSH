@@ -5442,9 +5442,12 @@ class EpisodeTools:
             )
             cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
             evaluation = cached_eval_entry[1] if cached_eval_entry is not None else None
+        has_task_probes = bool(
+            getattr(getattr(getattr(self, "bench", None), "task", None), "probes", None)
+        )
         if (
             cached_probes is None
-            and self.require_probes
+            and (self.require_probes or has_task_probes)
             and accepted
             and selection.get("passed")
         ):

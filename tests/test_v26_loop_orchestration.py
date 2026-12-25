@@ -284,13 +284,32 @@ class TestFiveLayerProbeContractPlumbing(unittest.TestCase):
                     ],
                 }],
             }
+            # V31 Pillar 1: naive seed (incumbent == seed) uses protocol floor 0.70 (no episode probe ratchet);
+            # non-naive incumbent retains calibrated non-regression (0.84 - 0.02 = 0.82, capped at 0.90).
+            self.assertEqual(evo._calibrated_target_probe_bar(view_84, "seed", mode="outer"), 0.70)
+
+            view_non_naive = {
+                "incumbent": "g1a",
+                "seed": {"digest": "seed"},
+                "rounds": [{
+                    "generation": 1,
+                    "finished": True,
+                    "episodes": [
+                        _make_ep(
+                            f"ep:g1:{t.id}", t.id, 0.25, harness="g1a",
+                            probes={"probe_status": "passed", "probe_pass_rate": 0.84, "probe_passed": True},
+                        )
+                        for t in tasks
+                    ],
+                }],
+            }
             expected_84 = policy.effective_probe_target(incumbent_pass_rate=0.84, mode="outer")
             self.assertAlmostEqual(expected_84 or 0.0, 0.82, places=4)
-            self.assertEqual(evo._calibrated_target_probe_bar(view_84, "seed", mode="outer"), expected_84)
+            self.assertEqual(evo._calibrated_target_probe_bar(view_non_naive, "g1a", mode="outer"), expected_84)
 
-            # High incumbent probe rate is capped by GatePolicy ratchet cap (0.90)
+            # High non-naive incumbent probe rate is capped by GatePolicy ratchet cap (0.90)
             self.assertEqual(
-                evo._calibrated_target_probe_bar(view_84, "seed", incumbent_probe_rate=0.96, mode="outer"),
+                evo._calibrated_target_probe_bar(view_non_naive, "g1a", incumbent_probe_rate=0.96, mode="outer"),
                 policy.effective_probe_target(incumbent_pass_rate=0.96, mode="outer"),
             )
             # Without incumbent data, falls back cleanly to suite min_probe_pass_rate (0.70)
@@ -448,9 +467,9 @@ class TestFiveLayerProbeContractPlumbing(unittest.TestCase):
                 evo._run_bootstrap(run_id, view, evo.state(view))
 
             self.assertEqual(len(seen_notes), 1)
-            # Calibrated target = min(0.84 - 0.02, 0.90) = 0.82 (NOT static 0.70)!
-            self.assertIn("`0.82`", seen_notes[0])
-            self.assertNotIn("探针通过率 ≥ `0.70`", seen_notes[0])
+            # V31 Pillar 1: naive seed bootstrap uses protocol floor 0.70 (NOT naive-seed episode ratchet 0.82)!
+            self.assertIn("`0.70`", seen_notes[0])
+            self.assertNotIn("`0.82`", seen_notes[0])
 
     def test_episode_passes_calibrated_target_probe_bar_to_episode_config(self) -> None:
         bench = synthetic_bench()
@@ -509,7 +528,8 @@ class TestFiveLayerProbeContractPlumbing(unittest.TestCase):
 
             self.assertEqual(len(captured_configs), 1)
             self.assertEqual(captured_configs[0].min_probe_pass_rate, 0.70)
-            self.assertAlmostEqual(captured_configs[0].target_probe_bar or 0.0, 0.82, places=4)
+            # V31 Pillar 1: naive seed uses protocol floor 0.70 (zero ephemeral episode ratchet)
+            self.assertAlmostEqual(captured_configs[0].target_probe_bar or 0.0, 0.70, places=4)
 
     def test_relay_prefetches_both_incumbent_and_candidate_probes_and_ranks_constraint_first(self) -> None:
         bench = synthetic_bench()
@@ -840,31 +860,35 @@ class TestDualScaleVoiReprobeSymmetricCensoringAndPlaybook(unittest.TestCase):
 
     def test_periodic_voi_reprobe_breaks_gen1_lockin_by_interval_and_cumulative_gain(self) -> None:
         r1 = _make_agent_round(1, "seed", incumbent_after="g1a", adopted="a", kept=14, total=16, ep_over_tpl=-0.004)
-        # 3 fast-track rounds with small gain (+0.015 < 0.025): still fast-tracked!
-        r2 = _make_fast_track_round(2, "g1a", adopted="a", new_inc="g2a", delta=0.008)
-        r3 = _make_fast_track_round(3, "g2a", adopted="a", new_inc="g3a", delta=0.007)
-        r4 = _make_fast_track_round(4, "g3a", adopted=None)
-        v_3ft = {"incumbent": "g3a", "rounds": [r1, r2, r3, r4]}
-        self.assertFalse(_voi_reprobe_due(v_3ft)[0])
-        self.assertTrue(_auto_fast_track_status(v_3ft, min_delta=0.005)[0])
+        # (VOI_REPROBE_INTERVAL - 1) fast-track rounds with small gain (< threshold): still fast-tracked!
+        pre_fts = [
+            _make_fast_track_round(g, f"g{g - 1}a", adopted="a", new_inc=f"g{g}a", delta=0.004)
+            for g in range(2, 2 + VOI_REPROBE_INTERVAL - 2)
+        ] + [_make_fast_track_round(VOI_REPROBE_INTERVAL, f"g{VOI_REPROBE_INTERVAL - 1}a", adopted=None)]
+        last_pre_inc = f"g{VOI_REPROBE_INTERVAL - 1}a"
+        v_pre = {"incumbent": last_pre_inc, "rounds": [r1, *pre_fts]}
+        self.assertFalse(_voi_reprobe_due(v_pre)[0])
+        self.assertTrue(_auto_fast_track_status(v_pre, min_delta=0.005)[0])
 
-        # 4th fast-track round (== VOI_REPROBE_INTERVAL): breaks Gen-1 VOI lock-in!
-        r5 = _make_fast_track_round(5, "g3a", adopted="b", new_inc="g5b", delta=0.004)
-        v_4ft = {"incumbent": "g5b", "rounds": [r1, r2, r3, r4, r5]}
-        due_int, reason_int = _voi_reprobe_due(v_4ft)
+        # VOI_REPROBE_INTERVAL-th fast-track round: breaks Gen-1 VOI lock-in!
+        r_last = _make_fast_track_round(
+            1 + VOI_REPROBE_INTERVAL, last_pre_inc, adopted="b", new_inc="g_last", delta=0.004
+        )
+        v_due = {"incumbent": "g_last", "rounds": [r1, *pre_fts, r_last]}
+        due_int, reason_int = _voi_reprobe_due(v_due)
         self.assertTrue(due_int)
         self.assertIn(f">={VOI_REPROBE_INTERVAL}", reason_int)
-        self.assertFalse(_auto_fast_track_status(v_4ft, min_delta=0.005)[0])
-        voi_info = _recent_template_attribution_voi(v_4ft)
+        self.assertFalse(_auto_fast_track_status(v_due, min_delta=0.005)[0])
+        voi_info = _recent_template_attribution_voi(v_due)
         assert voi_info is not None
         self.assertEqual(voi_info["source_generation"], 1)
         self.assertFalse(voi_info["matches_current_incumbent"])
         self.assertEqual(voi_info["stale_fast_track_rounds"], VOI_REPROBE_INTERVAL)
         self.assertTrue(voi_info["stale_reprobe_due"])
 
-        # Cumulative fast-track gain >= +0.025 across 2 rounds ALSO triggers VOI re-probe early!
-        r2_big = _make_fast_track_round(2, "g1a", adopted="a", new_inc="g2a", delta=0.015)
-        r3_big = _make_fast_track_round(3, "g2a", adopted="a", new_inc="g3a", delta=0.015)
+        # Cumulative fast-track gain >= VOI_REPROBE_CUMULATIVE_GAIN (+0.04) across 2 rounds ALSO triggers early!
+        r2_big = _make_fast_track_round(2, "g1a", adopted="a", new_inc="g2a", delta=0.022)
+        r3_big = _make_fast_track_round(3, "g2a", adopted="a", new_inc="g3a", delta=0.022)
         v_gain = {"incumbent": "g3a", "rounds": [r1, r2_big, r3_big]}
         due_g, reason_g = _voi_reprobe_due(v_gain)
         self.assertTrue(due_g)
@@ -874,9 +898,9 @@ class TestDualScaleVoiReprobeSymmetricCensoringAndPlaybook(unittest.TestCase):
         # Slow template runtime guard still suppresses suicidal full-episode re-probe
         slow_ft = [
             _make_fast_track_round(g, "g1a", adopted="a", new_inc=f"g{g}a", delta=0.01, seconds=1500.0)
-            for g in range(2, 6)
+            for g in range(2, 2 + VOI_REPROBE_INTERVAL)
         ]
-        v_slow = {"incumbent": "g5a", "rounds": [r1, *slow_ft]}
+        v_slow = {"incumbent": f"g{1 + VOI_REPROBE_INTERVAL}a", "rounds": [r1, *slow_ft]}
         self.assertFalse(_voi_reprobe_due(v_slow, max_episode_seconds=2100.0)[0])
         self.assertTrue(_auto_fast_track_status(v_slow, max_episode_seconds=2100.0, min_delta=0.005)[0])
 
@@ -1123,7 +1147,8 @@ class TestColdStartProtectionAndQuarantinedDrafts(unittest.TestCase):
         tasks_6 = [SimpleNamespace(id=f"d{i % 2}:t{i}", dataset=f"d{i % 2}", probes=("p1",)) for i in range(6)]
         tasks_4 = tasks_6[:4]
 
-        for label, tasks, expected_min in (("multi_6", tasks_6, 55.0), ("small_4", tasks_4, 40.0)):
+        # V31 Pillar 5: BOOTSTRAP_COLD_START_MULTI_DOMAIN_MAX_MINUTES=35.0, BOOTSTRAP_STEP_MAX_MINUTES=30.0
+        for label, tasks, expected_min in (("multi_6", tasks_6, 35.0), ("small_4", tasks_4, 30.0)):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 suite = SimpleNamespace(
                     id=f"s_{label}", title=label, train=[t.id for t in tasks], holdout=[], digest=f"sd_{label}",
@@ -1587,11 +1612,11 @@ class TestColdStartProtectionAndQuarantinedDrafts(unittest.TestCase):
                             probes={"probe_status": "passed", "probe_pass_rate": 0.85, "probe_passed": True},
                             diagnostics={"count": 1, "passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
                         ))
-                        # Strong score (+0.10) BUT probe=0.77 < calibrated 0.83 -> rejected by compare_suite!
+                        # Strong score (+0.10) BUT probe=0.65 < protocol floor 0.70 -> rejected by compare_suite!
                         eps.append(_make_ep(
                             f"ep:g1:cand:{t.id}:{r}", t.id, 0.35, harness="cand_probe77", role="candidate",
                             candidate="a", rep=r,
-                            probes={"probe_status": "passed", "probe_pass_rate": 0.77, "probe_passed": False},
+                            probes={"probe_status": "failed", "probe_pass_rate": 0.65, "probe_passed": False},
                             diagnostics={"count": 1, "passed": True, "violation_rate": 0.0, "diagnostic_status": "ok"},
                         ))
                 return eps
@@ -1621,7 +1646,7 @@ class TestColdStartProtectionAndQuarantinedDrafts(unittest.TestCase):
             self.assertEqual(rec["run_id"], run_id)
             self.assertEqual(rec["digest"], "cand_probe77")
             self.assertAlmostEqual(rec["local_score"], 0.35, places=3)
-            self.assertAlmostEqual(rec["probe_pass_rate"], 0.77, places=3)
+            self.assertAlmostEqual(rec["probe_pass_rate"], 0.65, places=3)
             self.assertTrue(any("probe" in b for b in rec["blockers"]))
             self.assertTrue(rec["quarantined"])
             self.assertFalse(rec["adoptable"])

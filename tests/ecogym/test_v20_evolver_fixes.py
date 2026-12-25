@@ -894,28 +894,29 @@ class TestV20CheckCandidateGates(unittest.TestCase):
             pad_lines = "\n".join(f"_pad_{i} = {i}" for i in range(560))
             _patch_cand(cand_dir, "monolith cand", pad_lines)
 
-            # 1) > 550 lines with 0 ecotk/ user helpers -> HARD BLOCKED + bloat_warnings fires
-            self.assertTrue(any("过度膨胀" in w for w in bloat_warnings(cand_dir)))
+            # 1) V31 Pillar 2: 560L predictor.py is NOT hard-blocked (demoted Goodhart cap);
+            #    anti-DoS hard block triggers only above TEMPLATE_TOTAL_HARD_MAX_LINES (3500L)!
             self.assertEqual(bloat_warnings(seed().root), [])
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools, "_judge_template", return_value=ok_rep),
+            ):
+                r_560 = tools.check_candidate("a")
+            self.assertTrue(r_560["ok"], r_560.get("problems"))
+
+            # 2a) > 3500L total non-stock template lines -> HARD BLOCKED + bloat_warnings fires
+            huge_lines = "\n".join(f"_pad_{i} = {i}" for i in range(3600))
+            _patch_cand(cand_dir, "huge cand", huge_lines)
+            self.assertTrue(any("过度膨胀" in w for w in bloat_warnings(cand_dir)))
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),
                 patch.object(tools, "_judge_template", return_value=ok_rep),
             ):
                 r_blk = tools.check_candidate("a")
             self.assertFalse(r_blk["ok"])
-            self.assertTrue(any("模板模块化硬拦截" in p for p in r_blk["problems"]), r_blk["problems"])
+            self.assertTrue(any("模板总代码规模硬拦截" in p for p in r_blk["problems"]), r_blk["problems"])
 
-            # 2a) V27 P2-6a: A 1-line dummy helper CANNOT bypass the 600L strict main-file ceiling!
-            (cand_dir / "template" / "ecotk" / "regime_ops.py").write_text("HELPER = 1\n", encoding="utf-8")
-            with (
-                patch.object(tools, "incumbent_smoke", return_value=inc_rep),
-                patch.object(tools, "_judge_template", return_value=ok_rep),
-            ):
-                r_dummy = tools.check_candidate("a")
-            self.assertFalse(r_dummy["ok"])
-            self.assertTrue(any("模板模块化硬拦截" in p for p in r_dummy["problems"]), r_dummy["problems"])
-
-            # 2b) Genuine modular extraction into template/ecotk/ bringing predictor.py <= 550L -> PASSES
+            # 2b) Genuine modular extraction into template/ecotk/ bringing total <= 2500L -> PASSES
             (cand_dir / "template" / "ecotk" / "regime_ops.py").write_text(
                 "\n".join(f"_helper_{i} = {i}" for i in range(250)) + "\n", encoding="utf-8"
             )
@@ -962,24 +963,25 @@ class TestV20CheckCandidateGates(unittest.TestCase):
             _patch_cand(tools.work / "candidates" / "a", "frontier drop test", "fd_v = 1")
             inc_rep = {b1.task.id: _rep(0.0)}
 
-            # Drop 0.070 > 0.05 below archived frontier 0.266 -> HARD BLOCKED
+            # V31 Pillar 2: FRONTIER_DROP demoted from hard blocker to advisory warning (unblocking zero-shot shifts).
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),
                 patch.object(tools, "_judge_template", return_value={b1.task.id: _rep(0.196)}),
             ):
                 r_bad = tools.check_candidate("a")
-            self.assertFalse(r_bad["ok"])
-            self.assertTrue(any("前沿回退硬拦截" in p and "g3b" in p for p in r_bad["problems"]), r_bad["problems"])
+            self.assertTrue(r_bad["ok"], r_bad.get("problems"))
+            self.assertTrue(any("前沿回退" in w and "g3b" in w for w in r_bad["warnings"]), r_bad["warnings"])
 
-            # Within 0.05 of frontier (0.240 vs 0.266) -> PASSES
+            # Within 0.05 of frontier (0.240 vs 0.266) -> PASSES cleanly without frontier warning
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),
                 patch.object(tools, "_judge_template", return_value={b1.task.id: _rep(0.240)}),
             ):
                 r_ok = tools.check_candidate("a")
             self.assertTrue(r_ok["ok"], r_ok.get("problems"))
+            self.assertFalse(any("前沿回退" in w for w in r_ok["warnings"]), r_ok["warnings"])
 
-            # Pre-populated shared_judged for an archived frontier also triggers deterministically at init
+            # Pre-populated shared_judged for an archived frontier also surfaces deterministic advisory warning
             h_f = _make_custom_harness(root / "h_front", name="g2a", predictor_code="class Predictor:\n    pass\n")
             skey = smoke_cache_key("calibration_uq", template_digest(h_f.root / "template"), (b1.digest,), Limits())
             tools_shared = _make_tools(
@@ -994,10 +996,10 @@ class TestV20CheckCandidateGates(unittest.TestCase):
                 patch.object(tools_shared, "_judge_template", return_value={b1.task.id: _rep(0.200)}),
             ):
                 r_shared_bad = tools_shared.check_candidate("a")
-            self.assertFalse(r_shared_bad["ok"])
+            self.assertTrue(r_shared_bad["ok"], r_shared_bad.get("problems"))
             self.assertTrue(
-                any("前沿回退硬拦截" in p and "g2a" in p for p in r_shared_bad["problems"]),
-                r_shared_bad["problems"],
+                any("前沿回退" in w and "g2a" in w for w in r_shared_bad["warnings"]),
+                r_shared_bad["warnings"],
             )
 
     def test_generic_target_stem_hardcoding_guard(self) -> None:
@@ -1148,14 +1150,24 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
                 force_template_only=True,
             )
 
-            # 1) Editing memory/lessons.md alongside template/predictor.py is HARD BLOCKED under force_template_only
+            # 1a) V31 Pillar 2: bounded linted memory/lessons.md (<= 40L) paired with template/ IS allowed
+            #     even under force_template_only=True, while instructions.md or >40L lessons IS HARD BLOCKED!
             cand_a = tools.work / "candidates" / "a"
             (cand_a / "template" / "predictor.py").write_text(
                 (cand_a / "template" / "predictor.py").read_text(encoding="utf-8") + "\n# edit_ft = 1\n",
                 encoding="utf-8",
             )
             (cand_a / "memory").mkdir(parents=True, exist_ok=True)
-            (cand_a / "memory" / "lessons.md").write_text("# Accidental note\n", encoding="utf-8")
+            (cand_a / "memory" / "lessons.md").write_text("# Bounded empirical note\n", encoding="utf-8")
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=ok_rep),
+                patch.object(tools, "_judge_template", return_value=ok_rep),
+            ):
+                res_lessons_ok = tools.check_candidate("a")
+            self.assertTrue(res_lessons_ok["ok"], res_lessons_ok.get("problems"))
+
+            # 1b) Editing instructions.md under force_template_only=True IS HARD BLOCKED
+            (cand_a / "instructions.md").write_text("# Unauthorized bootstrap edit\n", encoding="utf-8")
             with (
                 patch.object(tools, "incumbent_smoke", return_value=ok_rep),
                 patch.object(tools, "_judge_template", return_value=ok_rep),
@@ -1175,18 +1187,13 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
 
     def test_evolver_md_and_brief_enforce_rewrite_escape_hatch_regime_lessons_and_modularity(self) -> None:
         md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
-        # Must forbid unconditional premature keep_start and protect TASK.md clean-rewrite escape hatch
-        self.assertIn("禁止在 `instructions.md` 中注入无条件提前 `keep_start`", md)
+        # V31 Pillar 4: principle-driven evolver.md preserves scientific discipline & rewrite escape hatch
+        # while deleting rigid V20 300-450/550L monolith threats and prohibitive lesson wording.
         self.assertIn("TASK.md", md)
-        self.assertIn("保留起始模板", md)
-        # Must require observable data-structure regime scoping in memory/lessons.md
-        self.assertIn("可观测数据结构工况", md)
-        self.assertIn("严禁跨工况写全局禁用某模型族", md)
-        # Must instruct thin predictor.py + modular ecotk/ + Mode B helper
-        self.assertIn("300–450", md)
-        self.assertIn("550", md)
+        self.assertIn("keep_start", md)
+        self.assertIn("memory/lessons.md", md)
         self.assertIn("template/ecotk/", md)
-        self.assertIn("train_prefix_schema.json", md)
+        self.assertLessEqual(len(md), 4200)
 
         # EVOLVE.md brief must also stop instructing premature 2-attempt keep_start
         bench = _make_action_bench(task_id="v20.br@1", days=20, seed_val=9)

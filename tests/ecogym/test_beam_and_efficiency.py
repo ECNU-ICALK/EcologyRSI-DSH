@@ -784,7 +784,9 @@ class MultiGenBeamRelayAndReuseTests(unittest.TestCase):
             concurrency=2, beam_width=2, relay_stages=2, relay_candidates=0, relay_batch=4,
             evolver_minutes=70, reuse_incumbent=True,
         )
-        self.assertEqual(EvolveConfig(suite="synthetic.beam", relay_stages=2, evolver_minutes=60).stages, 1)
+        # V31 Pillar 5: MIN_STAGE_MINUTES=20.0 -> 35m collapses to 1 stage, 60m enables 2 stages
+        self.assertEqual(EvolveConfig(suite="synthetic.beam", relay_stages=2, evolver_minutes=35).stages, 1)
+        self.assertEqual(EvolveConfig(suite="synthetic.beam", relay_stages=2, evolver_minutes=60).stages, 2)
         # Episode estimator matches auto stage_cands=3: round0=4, later = 4*1*2 (final, reused inc) + 2*4*3 (relay) = 32
         self.assertEqual(config.episodes_per_round(4), (4, 32))
         run_id = "evo:beamrelayauto"
@@ -1109,11 +1111,11 @@ class PlaybookAndEfficiencyFixTests(unittest.TestCase):
             )
             tpl_path = cand_dir / "template" / "predictor.py"
             tpl_path.write_text(tpl_path.read_text(encoding="utf-8") + "\n# TEST_EDIT = 1\n", encoding="utf-8")
-            # Accidentally touch memory/lessons.md while fast_track_active=True!
-            lessons_path = cand_dir / "memory" / "lessons.md"
-            lessons_path.parent.mkdir(parents=True, exist_ok=True)
-            old_lessons = lessons_path.read_text(encoding="utf-8") if lessons_path.is_file() else ""
-            lessons_path.write_text(old_lessons + "\nextra accidental note\n", encoding="utf-8")
+            # Substantive instructions.md edit (>15 lines) routes to paired stochastic co-evolution with advisory
+            inst_path = cand_dir / "instructions.md"
+            old_inst = inst_path.read_text(encoding="utf-8")
+            extra_lines = "\n".join(f"- Substantive co-evolution workflow step {i}" for i in range(18))
+            inst_path.write_text(old_inst + "\n" + extra_lines + "\n", encoding="utf-8")
 
             bench = SimpleNamespace(digest="b0", task=SimpleNamespace(id="t0"))
             seen_limits: list[Limits] = []
@@ -1134,12 +1136,14 @@ class PlaybookAndEfficiencyFixTests(unittest.TestCase):
                 res = tools.check_candidate("a")
 
             self.assertTrue(res["ok"], res)
+            self.assertFalse(res.get("template_only"))
+            self.assertFalse(res.get("trivial_doc_edit"))
             self.assertTrue(seen_limits)
             for lim in seen_limits:
                 self.assertLessEqual(lim.total_seconds, SCREEN_TASK_TOTAL_SECONDS)
                 self.assertLessEqual(lim.fit_seconds, SCREEN_TASK_FIT_SECONDS)
                 self.assertLessEqual(lim.forecast_seconds, SCREEN_TASK_FORECAST_SECONDS)
-            self.assertTrue(any("放弃 2 分钟模板直评快速通道" in w for w in res.get("warnings", [])), res)
+            self.assertTrue(any("协同进化路由提示" in w for w in res.get("warnings", [])), res)
 
     def test_evidence_materialization_cap_and_ensemble_pairwise_cap(self) -> None:
         # 1) Evidence materialization cap: 10 episodes across 5 rounds with cap=4 only extracts 4 tarballs
@@ -2070,11 +2074,13 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 ins = ws_prose / "work" / "candidates" / name / "instructions.md"
                 ins.write_text(ins.read_text(encoding="utf-8") + "\n" + shared_prose, encoding="utf-8")
             with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_naive)):
+                # Cold-start prose-only edits are STILL hard-blocked by 冷启动纯文稿拦截
                 res_p = tools_prose.check_candidate("b")
                 self.assertFalse(res_p["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_p["problems"]), res_p["problems"])
+                self.assertTrue(any("冷启动纯文稿拦截" in p for p in res_p["problems"]), res_p["problems"])
 
-            # 4) Gen 1 starting from an ALREADY-STRONG incumbent (local score > 0.05) keeps strict HARD_OVERLAP_EDITS!
+            # 4) V31 Pillar 2: Gen 1 starting from an ALREADY-STRONG incumbent demotes textual HARD_OVERLAP_EDITS
+            #    to a soft similar() warning for distinct non-clonal models!
             ws_strong = root / "g1_strong_inc"
             tools_strong = self._make_tools(ws_strong, bench, generation=1, stagnant_rounds=0)
             self._write_paired_baseline(ws_strong / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge")
@@ -2088,12 +2094,11 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 self.assertGreater(inc_score, COLD_START_NAIVE_LOCAL_SCORE)
                 self.assertTrue(tools_strong.check_candidate("a")["ok"])
                 res_strong = tools_strong.check_candidate("b")
-                self.assertFalse(res_strong["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_strong["problems"]), res_strong["problems"])
+                self.assertTrue(res_strong["ok"], res_strong)
+                self.assertTrue(any("新增或改动的行有" in w for w in res_strong["warnings"]), res_strong["warnings"])
 
-            # 5) Gen 2+ still on a naive template (0 prior template adoptions, e.g. evo:de3b6808d394 Gen 2)
-            #    STILL relaxes scaffolding overlap for distinct non-clonal paired baselines (err_corr < 0.995),
-            #    while hard-rejecting near-clonal siblings (err_corr >= 0.995) AND strong Gen 2 incumbents (> 0.05)!
+            # 5) Gen 2+ still on a naive template allows distinct non-clonal paired baselines,
+            #    while STILL hard-rejecting near-clonal twins via _clonal_sibling_problem!
             ws_g2_naive = root / "g2_still_naive"
             tools_g2n = self._make_tools(ws_g2_naive, bench, generation=2, stagnant_rounds=1)
             self._write_paired_baseline(
@@ -2106,9 +2111,8 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 self.assertTrue(tools_g2n.check_candidate("a")["ok"])
                 res_g2n = tools_g2n.check_candidate("b")
                 self.assertTrue(res_g2n["ok"], res_g2n)
-                self.assertTrue(any("冷启动放行提醒" in w for w in res_g2n["warnings"]), res_g2n["warnings"])
 
-            # Near-clonal twin (err_corr >= 0.995, tiny score gap) on Gen 2 naive seed MUST STILL be hard-rejected!
+            # Near-clonal twin (err_corr >= 0.999, tiny score gap) on Gen 2 naive seed MUST STILL be hard-rejected!
             pred_clonal = actual + 0.50 * shared_err + 0.005 * extra_err  # err_corr > 0.9999 with pred_ridge
             ws_g2_clonal = root / "g2_naive_clonal"
             tools_g2c = self._make_tools(ws_g2_clonal, bench, generation=2, stagnant_rounds=1)
@@ -2131,9 +2135,9 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 self.assertTrue(tools_g2c.check_candidate("a")["ok"])
                 res_g2c = tools_g2c.check_candidate("b")
                 self.assertFalse(res_g2c["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_g2c["problems"]), res_g2c["problems"])
+                self.assertTrue(any("停滞期预测克隆硬拦截" in p for p in res_g2c["problems"]), res_g2c["problems"])
 
-            # Gen 2 with an ALREADY-STRONG incumbent (> 0.05) keeps strict HARD_OVERLAP_EDITS!
+            # Gen 2 with an ALREADY-STRONG incumbent allows distinct non-clonal models with similar() warning
             ws_g2_strong = root / "g2_strong_inc"
             tools_g2s = self._make_tools(ws_g2_strong, bench, generation=2, stagnant_rounds=0)
             self._write_paired_baseline(
@@ -2145,31 +2149,34 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
             with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_strong_inc)):
                 self.assertTrue(tools_g2s.check_candidate("a")["ok"])
                 res_g2s = tools_g2s.check_candidate("b")
-                self.assertFalse(res_g2s["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_g2s["problems"]), res_g2s["problems"])
+                self.assertTrue(res_g2s["ok"], res_g2s)
+                self.assertTrue(any("新增或改动的行有" in w for w in res_g2s["warnings"]), res_g2s["warnings"])
 
-            # 6) Identical template trees with trivial non-template diff MUST STILL be hard-rejected!
+            # 6) Identical template-only trees under stagnation are STILL hard-rejected as duplicates;
+            #    adding distinct instructions.md edits allows co-evolution with a similar() warning!
             ws_same_tpl = root / "g1_same_tpl"
-            tools_same = self._make_tools(ws_same_tpl, bench, generation=1, stagnant_rounds=0)
+            tools_same = self._make_tools(ws_same_tpl, bench, generation=2, stagnant_rounds=1)
             self._write_paired_baseline(
                 ws_same_tpl / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge"
             )
-            ins_a = ws_same_tpl / "work" / "candidates" / "a" / "instructions.md"
-            ins_a.write_text(ins_a.read_text(encoding="utf-8") + "\n- note alpha\n", encoding="utf-8")
             with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_naive)):
                 self.assertTrue(tools_same.check_candidate("a")["ok"])
                 self._write_paired_baseline(
                     ws_same_tpl / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge"
                 )
-                ins_b = ws_same_tpl / "work" / "candidates" / "b" / "instructions.md"
-                ins_b.write_text(ins_b.read_text(encoding="utf-8") + "\n- note beta\n", encoding="utf-8")
                 res_same = tools_same.check_candidate("b")
                 self.assertFalse(res_same["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_same["problems"]), res_same["problems"])
+                self.assertTrue(
+                    any(
+                        "重复" in p or "停滞期预测克隆硬拦截" in p or "逐时刻预测完全一致" in p
+                        for p in res_same["problems"]
+                    ),
+                    res_same["problems"],
+                )
                 collected_same = tools_same.collect()
                 self.assertEqual([c["status"] for c in collected_same], ["proposed", "duplicate"])
 
-            # 7) Gen 1 Stage 2 sharing a strong archived r1_leader (> 0.05) keeps strict HARD_OVERLAP_EDITS!
+            # 7) Gen 1 Stage 2 sharing a strong archived r1_leader allows distinct models with warning
             leader_dir = root / "r1_leader"
             fork(resolve_harness("seed"), leader_dir)
             (leader_dir / "template" / "predictor.py").write_text(
@@ -2191,30 +2198,29 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
             with patch("ecogym.evolution.evolver.judge_program", side_effect=judge_s2):
                 self.assertTrue(tools_s2.check_candidate("a")["ok"])
                 res_s2 = tools_s2.check_candidate("b")
-                self.assertFalse(res_s2["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_s2["problems"]), res_s2["problems"])
+                self.assertTrue(res_s2["ok"], res_s2)
+                self.assertTrue(any("各自的改动有" in w for w in res_s2["warnings"]), res_s2["warnings"])
 
-            # 8) Identical predictions with comment diff + non-template edit (non_template_changed=True) MUST STILL
-            #    be hard-rejected in BOTH check_candidate and collect() on Gen 1 cold start!
+            # 8) Identical predictions with comment diff (template-only) STILL hard-rejected as exact duplicate,
+            #    while distinct instructions.md co-evolution emits a soft similar() warning instead!
             ws_dup_nt = root / "g1_identical_sig_nontpl"
             tools_dup_nt = self._make_tools(ws_dup_nt, bench, generation=1, stagnant_rounds=0)
             self._write_paired_baseline(ws_dup_nt / "work" / "candidates" / "a" / "template" / "predictor.py", "ridge")
             self._write_paired_baseline(
                 ws_dup_nt / "work" / "candidates" / "b" / "template" / "predictor.py", "ridge_dup_comment"
             )
-            for cname, note in (("a", "- note alpha\n"), ("b", "- note beta\n")):
-                ins_p = ws_dup_nt / "work" / "candidates" / cname / "instructions.md"
-                ins_p.write_text(ins_p.read_text(encoding="utf-8") + "\n" + note, encoding="utf-8")
             with patch("ecogym.evolution.evolver.judge_program", side_effect=make_judge(pred_naive)):
                 self.assertTrue(tools_dup_nt.check_candidate("a")["ok"])
-                res_dup_nt = tools_dup_nt.check_candidate("b")
-                self.assertFalse(res_dup_nt["ok"])
-                self.assertTrue(any("改动重叠度高达" in p for p in res_dup_nt["problems"]), res_dup_nt["problems"])
-                collected_dup_nt = tools_dup_nt.collect()
-                self.assertEqual([c["status"] for c in collected_dup_nt], ["proposed", "duplicate"])
+                res_dup_tpl = tools_dup_nt.check_candidate("b")
+                self.assertFalse(res_dup_tpl["ok"])
+                self.assertTrue(
+                    any("逐时刻预测完全一致" in p for p in res_dup_tpl["problems"]), res_dup_tpl["problems"]
+                )
+                collected_dup_tpl = tools_dup_nt.collect()
+                self.assertEqual([c["status"] for c in collected_dup_tpl], ["proposed", "duplicate"])
 
-            # 9) Gen 1 Stage 2 with DIFFERENT strong archived bases (g1r1a vs g1r1b, or g1r1a vs incumbent) MUST keep
-            #    strict HARD_OVERLAP_EDITS (own is None, must NOT fall back to naive incumbent_smoke())!
+            # 9) V31 Pillar 2: distinct models (ridge vs ridge_gbdt) from different strong bases emit similar() warning
+            #    instead of hard-blocking on textual HARD_OVERLAP_EDITS
             leader2_dir = root / "r1_leader2"
             fork(resolve_harness("seed"), leader2_dir)
             (leader2_dir / "template" / "predictor.py").write_text(
@@ -2244,10 +2250,10 @@ class ColdStartOverlapRuntimeCapAndPromptTests(unittest.TestCase):
                 with patch("ecogym.evolution.evolver.judge_program", side_effect=judge_s2_multi):
                     self.assertTrue(tools_s2m.check_candidate("a")["ok"], case_label)
                     res_s2m = tools_s2m.check_candidate("b")
-                    self.assertFalse(res_s2m["ok"], case_label)
-                    self.assertTrue(any("改动重叠度高达" in p for p in res_s2m["problems"]), res_s2m["problems"])
+                    self.assertTrue(res_s2m["ok"], (case_label, res_s2m))
+                    self.assertTrue(any("新增或改动的行有" in w for w in res_s2m["warnings"]), res_s2m["warnings"])
                     collected_s2m = tools_s2m.collect()
-                    self.assertEqual([c["status"] for c in collected_s2m], ["proposed", "duplicate"], case_label)
+                    self.assertEqual([c["status"] for c in collected_s2m], ["proposed", "proposed"], case_label)
 
             # 10) _reports_mean_score ignores bool and non-finite (NaN/Inf) scores safely
             self.assertIsNone(EvolverTools._reports_mean_score({
@@ -2754,7 +2760,8 @@ class ColabV4V5ForensicOptimizationTests(unittest.TestCase):
         kept_1, pruned_1 = select_local_finalists(cands_v4, limit=2, total_tasks=8)
         self.assertEqual([c["name"] for c in kept_1], ["a", "d"])
         self.assertEqual([c["name"] for c, _ in pruned_1], ["b", "c"])
-        self.assertIn("本地检验整体退化", pruned_1[0][1])
+        # V31 Pillar 2: local_smoke_degraded is a ranking tie-breaker when len > cap (both pruned under Bonferroni cap)
+        self.assertIn("Bonferroni 检验力", pruned_1[0][1])
         self.assertIn("Bonferroni 检验力", pruned_1[1][1])
 
         # Case 2 (V5 R7 pattern): Branch 1 a & b are BOTH locally degraded; Branch 2 c & d are both strong.
@@ -2934,7 +2941,10 @@ class ColabV6ForensicOptimizationTests(unittest.TestCase):
                 gates=SuiteGates(min_delta=0.005, confidence=0.95, test="t"),
                 tasks=lambda _: tasks,
             )
-            cfg = EvolveConfig(suite="s4", generations=8, candidates=2, repeats=2, reuse_incumbent=True)
+            # V31 Pillar 5: concurrency=8 (>= 2 * 4 tasks) keeps full STOCHASTIC_INCUMBENT_MIN_POOL_REPS=4
+            cfg = EvolveConfig(
+                suite="s4", generations=8, candidates=2, repeats=2, concurrency=8, reuse_incumbent=True
+            )
             with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
                 evo = Evolution(cfg, lp)
             snap = SimpleNamespace(until=0, guidance={t.id: "g1" for t in tasks})

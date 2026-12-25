@@ -515,11 +515,13 @@ class TestP02AnchoringRiskAndGroupDRO(unittest.TestCase):
             self.assertEqual(ranked[1]["name"], "valley")
 
     def test_evolver_md_has_oof_blend_guidance(self) -> None:
+        # V31 Pillar 4: evolver.md deleted V17 anchoring_risk_warning prescription while keeping
+        # concise paired ablation & ecotk.models guidance (anchoring_risk_warning remains in EVOLVE.md brief()).
         md_path = Path(evolver.__file__).with_name("evolver.md")
         md = md_path.read_text(encoding="utf-8")
-        self.assertIn("anchoring_risk_warning", md)
-        self.assertIn("agent_local_ref + 0.02", md)
-        self.assertIn("OOF", md)
+        self.assertIn("screen_templates", md)
+        self.assertIn("ecotk.models", md)
+        self.assertLessEqual(len(md), 4200)
 
 
 class TestP01BootstrapAndForceTemplateOnly(unittest.TestCase):
@@ -809,6 +811,8 @@ class TestP1DeadEndRepairAndRelayEBShrinkage(unittest.TestCase):
             )
 
             mine = set(items[0]["lines"])
+            # V31 Pillar 2: raw line-overlap dead_end_problems is demoted to dead_end_warnings
+            # (while functional clones are hard-blocked by _rejected_prediction_twin_problem).
             probs_no_rep = tools.dead_end_problems(
                 "a",
                 mine=mine,
@@ -816,7 +820,15 @@ class TestP1DeadEndRepairAndRelayEBShrinkage(unittest.TestCase):
                 cand_max_violation_rate=0.11,
                 cand_min_group_local=0.03,
             )
-            self.assertTrue(probs_no_rep)
+            self.assertEqual(probs_no_rep, [])
+            warns_no_rep = tools.dead_end_warnings(
+                "a",
+                mine=mine,
+                cand_probe_pass_rate=0.56,
+                cand_max_violation_rate=0.11,
+                cand_min_group_local=0.03,
+            )
+            self.assertTrue(warns_no_rep)
 
             # Targeted probe repair (+0.05) -> downgraded to soft warning!
             probs_p = tools.dead_end_problems("a", mine=mine, cand_probe_pass_rate=0.61)
@@ -875,9 +887,13 @@ class TestP1DeadEndRepairAndRelayEBShrinkage(unittest.TestCase):
                 patch.object(tools, "_judge_template", return_value=rep_no_repair),
                 patch.object(tools, "incumbent_smoke", return_value=ref_rep),
             ):
-                chk_blocked = tools.check_candidate("a")
-            self.assertFalse(chk_blocked["ok"])
-            self.assertTrue(any("死胡同" in p for p in chk_blocked["problems"]), chk_blocked["problems"])
+                chk_warned = tools.check_candidate("a")
+            # V31 Pillar 2: raw line-overlap dead_end is demoted to soft warning (not hard block)
+            self.assertTrue(chk_warned["ok"], chk_warned["problems"])
+            self.assertTrue(
+                any("g1a" in w and "没有采纳" in w for w in chk_warned["warnings"]),
+                chk_warned["warnings"],
+            )
 
             with (
                 patch.object(tools, "_judge_template", return_value=rep_repaired),

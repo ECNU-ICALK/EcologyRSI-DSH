@@ -794,18 +794,18 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
             self.assertIn("parent_artifact_digest", schema_props)
             self.assertIn("optimization_note", schema_props)
 
-            # 2. evolver.md encodes the autonomous Mode B workflow cleanly
+            # 2. evolver.md encodes the concise V31 autonomous Mode B workflow cleanly
             evolver_md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
             for needle in (
                 "不强行每代训练",
                 "evidence/trainers/",
-                "parent_artifact_digest",
                 "screen_templates",
                 "template/model_tools.json",
+                "ecotk.models",
             ):
                 self.assertIn(needle, evolver_md)
 
-            # 3. brief() in Mode B vs Mode A
+            # 3. brief() in Mode B vs Mode A (V31 Pillar 4 concise Mode B contract)
             brief_b = brief(
                 generation=2, suite=suite, tasks=[bench.task], benches={bench.task.id: bench},
                 names=("a", "b"), repeats=1, episode_minutes=5, episode_tokens=5000, model="deepseek-chat",
@@ -813,10 +813,9 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                 deadline=clock.now() + 600.0, model_context=ctx, has_model_artifacts=True, has_model_trainers=True,
             )
             for needle in (
-                "自主协同进化三步闭环",
+                "train_standalone_model",
                 "parent_artifact_digest",
-                "optimization_note",
-                "evidence/trainers/",
+                "evidence/model_artifacts.md",
                 "screen_templates",
                 "template/model_tools.json",
             ):
@@ -900,7 +899,7 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                 )
             self.assertIn("不强行每代训练", str(captured["agents_md"]))
             self.assertIn("evidence/trainers/", str(captured["agents_md"]))
-            self.assertIn("parent_artifact_digest", str(captured["agents_md"]))
+            self.assertIn("train_standalone_model", str(captured["agents_md"]))
             self.assertIn("screen_templates", str(captured["agents_md"]))
             self.assertIn("train_standalone_model", str(captured["prompt"]))
             self.assertIn("exited with code 3", str(captured.get("train_err") or ""))
@@ -2048,7 +2047,7 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                 gates=SuiteGates(), tasks=lambda _: [bench.task],
             )
 
-            # 1. Gen 2+ brief() with artifacts == 0 proactively instructs lightweight standalone ablation
+            # 1. V31 Pillar 4 concise Mode B brief() surfaces artifact count & untested trainers without bloated recipes
             brief_g2_zero = brief(
                 generation=2, suite=suite, tasks=[bench.task], benches={bench.task.id: bench},
                 names=("a", "b"), repeats=1, episode_minutes=5, episode_tokens=5000, model="deepseek-chat",
@@ -2057,20 +2056,17 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                 model_artifact_count=0,
             )
             for needle in (
-                "artifacts == 0",
-                "dlinear_revin",
+                "制品 `0`",
                 "lightgbm",
                 "tabm",
-                "speed_tier",
-                "tabpfn_v2",
-                "tabicl_v2",
-                "批预热契约",
-                "均时熔断",
-                "前 2 次本地实验",
+                "predict_tabular_batch",
+                "predict_artifact_batch",
+                "ecotk.models.apply_sign_preserving_blend",
+                "screen_templates",
             ):
                 self.assertIn(needle, brief_g2_zero)
 
-            # Gen 2+ brief() with artifacts >= 1 does NOT emit the artifacts == 0 nudge
+            # Gen 2+ brief() with artifacts >= 1 reflects the live artifact count
             brief_g2_has_art = brief(
                 generation=2, suite=suite, tasks=[bench.task], benches={bench.task.id: bench},
                 names=("a", "b"), repeats=1, episode_minutes=5, episode_tokens=5000, model="deepseek-chat",
@@ -2078,7 +2074,8 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
                 deadline=clock.now() + 600.0, model_context=ctx, has_model_artifacts=True,
                 model_artifact_count=1,
             )
-            self.assertNotIn("artifacts == 0", brief_g2_has_art)
+            self.assertIn("制品 `1`", brief_g2_has_art)
+            self.assertNotIn("制品 `0`", brief_g2_has_art)
 
             # 2. operator_schedule_section Gen 2+ with artifacts == 0 emits lightweight ablation & short-panel TabFM
             sched_g2_zero = operator_schedule_section(
@@ -2107,11 +2104,11 @@ class AutonomousCoEvolutionPromptCalibrationTests(unittest.TestCase):
             self.assertNotIn("artifacts == 0", sched_g1)
             self.assertIn("tabpfn_v2", sched_g1)
 
-            # 3. evolver.md encodes anti-monolith switch rule and strong-template early-stop guidance
+            # 3. evolver.md encodes dead-branch cleanup and disciplined keep_start guidance
             evolver_md = Path("src/ecogym/evolution/evolver.md").read_text(encoding="utf-8")
-            self.assertIn("仅改开关", evolver_md)
-            self.assertIn("删除未启用死分支", evolver_md)
+            self.assertIn("清理未启用死分支", evolver_md)
             self.assertIn("保留起始模板", evolver_md)
+            self.assertIn("禁止在 `instructions.md` 中注入无条件提前 `keep_start` 规则", evolver_md)
 
 
 if __name__ == "__main__":

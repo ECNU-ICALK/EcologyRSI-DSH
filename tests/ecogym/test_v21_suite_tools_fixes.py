@@ -586,7 +586,8 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertAlmostEqual(res_0269["wf_horizon_caps"]["24"], WALK_FORWARD_HORIZON_MAX_CAP, places=4)
         self.assertEqual(res_0269["tripped_horizon_scope"], "walk_forward")
 
-        # 1b) V28 strong-template guard (start=0.15 >= STRONG_TEMPLATE_SCORE_FLOOR): tightens cap to 0.03
+        # 1b) V31 Pillar 3: strong-template guard SE-calibrates cap to min(0.06, max(0.03, 2*se_h)) -> 0.06 here,
+        #     and still hard-blocks the real -0.0667 crash!
         s_uq_strong = _make_wf_block_eval([0.85] * 12, stage_name="calibration_uq", horizons=horizons)
         s_pre_strong = _make_wf_block_eval([0.85] * 12, stage_name="calibration_pre", horizons=horizons)
         c_uq_strong = _make_wf_block_eval(
@@ -602,7 +603,7 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         )
         self.assertFalse(res_strong["passed"], res_strong)
         self.assertEqual(res_strong["reason"], "horizon_loss_above_cap")
-        self.assertAlmostEqual(res_strong["wf_horizon_caps"]["24"], 0.03, places=4)
+        self.assertAlmostEqual(res_strong["wf_horizon_caps"]["24"], WALK_FORWARD_HORIZON_MAX_CAP, places=4)
 
         # 2) Pre-horizon catastrophic floor (-0.10 when pre_start >= 0):
         #    Even when UQ h=24 surges +0.13 so wf_h[24] = 0.5*(+0.13 - 0.145) = -0.0075 >= -0.06,

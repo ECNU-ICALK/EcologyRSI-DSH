@@ -383,10 +383,13 @@ class TestV25CanonicalLocalSmokeDegradedGlue(unittest.TestCase):
                 patch.object(tools, "_judge_template", return_value=cand_reps),
             ):
                 res = tools.check_candidate("a")
-            self.assertFalse(res["ok"])
+            # V31 Pillar 2: canonical relay predicate is still shared and sets smoke["local_smoke_degraded"]
+            # + advisory warning (demoted from hard blocker so outer Judge decides cross-split value).
+            self.assertTrue(res["ok"], res.get("problems"))
+            self.assertTrue(res["smoke"].get("local_smoke_degraded"))
             self.assertTrue(
-                any("退化" in p or "degrad" in p.lower() for p in res.get("problems", [])),
-                f"expected local smoke degradation rejection, got: {res}",
+                any("local_smoke_degraded" in w or "偏弱" in w for w in res.get("warnings", [])),
+                f"expected local smoke degradation warning, got: {res}",
             )
 
 

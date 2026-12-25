@@ -457,29 +457,27 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             min_probe_pass_rate=0.80,
             probe_regression_tol=0.02,
         )
-        # 1) Run 3 / Run 4 naive seed incumbent (score=0.0, ref_probes=0.0%, episode probe=77.25%)
+        # V31 Pillar 1: naive seed escape returns (None, None) regardless of episode probe rate or fast_track
+        # (protocol floor only, zero ephemeral episode ratchet), while non-naive incumbents keep ref_probes!
         ref_naive = {"t1": {"probe_status": "failed", "probe_pass_rate": 0.0, "probe_passed": False}}
         ref_reports_naive = {"t1": {"status": "ok", "score": 0.0, "coverage": 1.0}}
         eff_p, eff_r = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.7725, ref_reports=ref_reports_naive
         )
         self.assertIsNone(eff_p)
-        self.assertAlmostEqual(eff_r or 0.0, 0.7725, places=4)
+        self.assertIsNone(eff_r)
 
-        # 2) Naive seed incumbent with high episode probe (0.92 > min_rate 0.80):
-        #    - non-fast-track caps hard floor at min_rate=0.80 (decoupling Run #1 deadlock)
-        #    - fast_track=True preserves full uncapped 0.92!
         eff_p_nft, eff_r_nft = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.92, ref_reports=ref_reports_naive, fast_track=False
         )
         self.assertIsNone(eff_p_nft)
-        self.assertAlmostEqual(eff_r_nft or 0.0, 0.80, places=4)
+        self.assertIsNone(eff_r_nft)
 
         eff_p_cap, eff_r_cap = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.92, ref_reports=ref_reports_naive, fast_track=True
         )
         self.assertIsNone(eff_p_cap)
-        self.assertAlmostEqual(eff_r_cap or 0.0, 0.92, places=4)
+        self.assertIsNone(eff_r_cap)
 
         # 3) Non-naive tuned incumbent (score=0.25 > 0.05, ref_probes=0.55): keep ref_probes unchanged!
         ref_tuned = {"t1": {"probe_status": "ok", "probe_pass_rate": 0.55, "probe_passed": False}}
@@ -490,17 +488,15 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
         self.assertIs(eff_p_t, ref_tuned)
         self.assertIsNone(eff_r_t)
 
-        # 4) Strong template incumbent (ref_probes=0.85 >= 0.80): keep ref_probes even if score=0.0!
+        # 4) Strong non-naive template incumbent (score=0.25, ref_probes=0.85): keep ref_probes!
         ref_strong = {"t1": {"probe_status": "ok", "probe_pass_rate": 0.85, "probe_passed": False}}
         eff_p_s, eff_r_s = _resolve_probe_gate_incumbent(
-            ref_strong, gates, 0.95, ref_reports=ref_reports_naive
+            ref_strong, gates, 0.95, ref_reports=ref_reports_tuned
         )
         self.assertIs(eff_p_s, ref_strong)
         self.assertIsNone(eff_r_s)
 
-        # 4b) Real cross_domain@1 suite min_probe_pass_rate=0.70:
-        #     Run 3 G0 (ep=0.7725) -> eff=0.7725 -> required=max(0.70, 0.7725 - 0.02)=75.25%;
-        #     Run 4 G0 (ep=0.6672) -> eff=0.6672 -> required=64.72%
+        # 4b) Real cross_domain@1 suite min_probe_pass_rate=0.70: naive seed escape enforces protocol floor 0.70!
         gates_70 = SuiteGates(
             min_delta=0.005,
             confidence=0.95,
@@ -508,41 +504,26 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             min_probe_pass_rate=0.70,
             probe_regression_tol=0.02,
         )
-        eff_p70_r3_nft, eff_r70_r3_nft = _resolve_probe_gate_incumbent(
-            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive, fast_track=False
-        )
-        self.assertIsNone(eff_p70_r3_nft)
-        self.assertAlmostEqual(eff_r70_r3_nft or 0.0, 0.70, places=4)
-
-        eff_p70_r3, eff_r70_r3 = _resolve_probe_gate_incumbent(
-            ref_naive, gates_70, 0.7725, ref_reports=ref_reports_naive, fast_track=True
-        )
-        self.assertIsNone(eff_p70_r3)
-        self.assertAlmostEqual(eff_r70_r3 or 0.0, 0.7725, places=4)
         v_r3 = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.65, "probe_passed": False}},
             gates_70,
-            incumbent_probes=eff_p70_r3,
-            incumbent_pass_rate=eff_r70_r3,
+            incumbent_probes=ref_naive,
+            incumbent_is_naive_template=True,
         )
         self.assertFalse(v_r3.passed)
-        self.assertAlmostEqual(v_r3.required_pass_rate or 0.0, 0.7525, places=4)
+        self.assertAlmostEqual(v_r3.required_pass_rate or 0.0, 0.70, places=4)
 
-        eff_p70_r4, eff_r70_r4 = _resolve_probe_gate_incumbent(
-            ref_naive, gates_70, 0.6672, ref_reports=ref_reports_naive
-        )
-        self.assertIsNone(eff_p70_r4)
-        self.assertAlmostEqual(eff_r70_r4 or 0.0, 0.6672, places=4)
         v_r4 = evaluate_probe_gate(
-            {"t1": {"probe_status": "ok", "probe_pass_rate": 0.60, "probe_passed": False}},
+            {"t1": {"probe_status": "ok", "probe_pass_rate": 0.75, "probe_passed": False}},
             gates_70,
-            incumbent_probes=eff_p70_r4,
-            incumbent_pass_rate=eff_r70_r4,
+            incumbent_probes=ref_naive,
+            incumbent_is_naive_template=True,
         )
-        self.assertFalse(v_r4.passed)
-        self.assertAlmostEqual(v_r4.required_pass_rate or 0.0, 0.6472, places=4)
+        self.assertTrue(v_r4.passed)
+        self.assertAlmostEqual(v_r4.required_pass_rate or 0.0, 0.70, places=4)
 
-        # 5) End-to-end check_candidate on Run 3 scenario: 60% candidate BLOCKED (floor 75.25%), 76% PASSES!
+        # 5) End-to-end check_candidate on naive seed with min_probe_pass_rate=0.80:
+        #    screen jitter floor = max(0.50, 0.80 - 0.10) = 0.70 -> 60% BLOCKED, 76% PASSES!
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
             inc = resolve("seed")
@@ -600,7 +581,7 @@ class TestNaiveIncumbentProbeFloorAlignment(unittest.TestCase):
             ):
                 res_60 = tools.check_candidate("a")
             self.assertFalse(res_60["ok"])
-            self.assertAlmostEqual(res_60["smoke"]["probe_gate"]["required_pass_rate"], 0.7525, places=4)
+            self.assertAlmostEqual(res_60["smoke"]["probe_gate"]["required_pass_rate"], 0.70, places=4)
 
             with (
                 patch.object(tools, "incumbent_smoke", return_value=inc_rep),

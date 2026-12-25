@@ -827,11 +827,16 @@ class TestTask4CanonicalIsLocallyDegradedSmoke(unittest.TestCase):
                 },
             },
         ]
-        kept, pruned = select_local_finalists(cands, limit=2, total_tasks=4)
+        # V31 Pillar 2: never pre-prune degraded candidates when len(items) <= cap;
+        # rank non-degraded strictly ahead and prune degraded when len(items) > cap!
+        kept_within, pruned_within = select_local_finalists(cands, limit=2, total_tasks=4)
+        self.assertEqual([c["name"] for c in kept_within], ["a", "b"])
+        self.assertEqual(pruned_within, [])
+
+        kept, pruned = select_local_finalists(cands, limit=1, total_tasks=4)
         self.assertEqual([c["name"] for c in kept], ["a"])
         self.assertEqual(len(pruned), 1)
         self.assertEqual(pruned[0][0]["name"], "b")
-        self.assertIn("本地检验整体退化", pruned[0][1])
 
 
 class TestTask5RelayRefreshAndEdgeCases(unittest.TestCase):

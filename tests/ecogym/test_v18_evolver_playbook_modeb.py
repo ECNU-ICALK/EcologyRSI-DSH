@@ -511,8 +511,10 @@ class TestP0PlaybookExperienceAndDeadEndCatch22(unittest.TestCase):
             )
             naive_ref = {bench.task.id: {"status": "ok", "score": 0.0, "coverage": 1.0}}
             with patch.object(tools, "incumbent_smoke", return_value=naive_ref):
-                # (a) Exact verbatim repeat with zero new lines -> STILL hard-blocked!
-                self.assertTrue(tools.dead_end_problems("a", mine=set(shared_tpl)))
+                # (a) V31 Pillar 2: raw line-overlap dead_end_problems demoted to dead_end_warnings
+                #     (functional clones are hard-blocked by _rejected_prediction_twin_problem instead!)
+                self.assertEqual(tools.dead_end_problems("a", mine=set(shared_tpl)), [])
+                self.assertTrue(tools.dead_end_warnings("a", mine=set(shared_tpl), template_changed=True))
                 # (b) New non-template workflow edits on top of shared template scaffold (Run #2 r1c) -> NOT blocked!
                 mine_wf = set(shared_tpl) | {
                     "instructions.md:tighten overfit guardrail",
@@ -562,7 +564,8 @@ class TestP0PlaybookExperienceAndDeadEndCatch22(unittest.TestCase):
 
 class TestP1CheckCandidateAndScreeningHardening(unittest.TestCase):
     def test_probe_gate_incumbent_no_longer_clamps_episode_rate(self) -> None:
-        # Run #4 Gen 2 exact numbers: ep_rate=0.8772, min_rate=0.70, tol=0.02 -> required=0.8572 (NOT 0.70!)
+        # V31 Pillar 1: naive seed escape returns (None, None) (protocol floor 0.70 only, zero episode ratchet);
+        # non-naive incumbents retain full matched-scale non-regression!
         gates = SuiteGates(
             min_delta=0.005,
             confidence=0.95,
@@ -572,36 +575,42 @@ class TestP1CheckCandidateAndScreeningHardening(unittest.TestCase):
         )
         ref_naive = {"t1": {"probe_status": "failed", "probe_pass_rate": 0.0, "probe_passed": False}}
         ref_reports = {"t1": {"status": "ok", "score": 0.0, "coverage": 1.0}}
-        # Non-fast-track V21 decoupling: naive seed incumbent caps check_candidate floor at min_probe_pass_rate=0.70
         eff_p_nft, eff_r_nft = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.8772, ref_reports=ref_reports, fast_track=False
         )
         self.assertIsNone(eff_p_nft)
-        self.assertAlmostEqual(eff_r_nft or 0.0, 0.70, places=4)
+        self.assertIsNone(eff_r_nft)
 
-        # Fast-track preserves full uncapped episode rate 0.8772 -> required=0.8572 (NOT 0.70!)
         eff_p, eff_r = _resolve_probe_gate_incumbent(
             ref_naive, gates, 0.8772, ref_reports=ref_reports, fast_track=True
         )
         self.assertIsNone(eff_p)
-        self.assertAlmostEqual(eff_r or 0.0, 0.8772, places=4)
+        self.assertIsNone(eff_r)
 
-        # g2a at 0.8415 MUST FAIL check_candidate probe gate (0.8415 < 0.8572)!
-        verdict_g2a = evaluate_probe_gate(
+        # On naive seed escape, 0.8415 >= 0.70 PASSES outer gate; against a non-naive 0.8772 incumbent, 0.8415 FAILS!
+        verdict_naive = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.8415, "probe_passed": False}},
             gates,
-            incumbent_probes=eff_p,
-            incumbent_pass_rate=eff_r,
+            incumbent_probes={"t1": {"probe_status": "ok", "probe_pass_rate": 0.8772}},
+            incumbent_is_naive_template=True,
         )
-        self.assertFalse(verdict_g2a.passed)
-        self.assertAlmostEqual(verdict_g2a.required_pass_rate or 0.0, 0.8572, places=4)
+        self.assertTrue(verdict_naive.passed)
+        self.assertAlmostEqual(verdict_naive.required_pass_rate or 0.0, 0.70, places=4)
 
-        # Candidate at 0.8650 PASSES (0.8650 >= 0.8572)
+        verdict_non_naive = evaluate_probe_gate(
+            {"t1": {"probe_status": "ok", "probe_pass_rate": 0.8415, "probe_passed": False}},
+            gates,
+            incumbent_probes={"t1": {"probe_status": "ok", "probe_pass_rate": 0.8772}},
+            incumbent_is_naive_template=False,
+        )
+        self.assertFalse(verdict_non_naive.passed)
+        self.assertAlmostEqual(verdict_non_naive.required_pass_rate or 0.0, 0.8572, places=4)
+
         verdict_ok = evaluate_probe_gate(
             {"t1": {"probe_status": "ok", "probe_pass_rate": 0.8650, "probe_passed": True}},
             gates,
-            incumbent_probes=eff_p,
-            incumbent_pass_rate=eff_r,
+            incumbent_probes={"t1": {"probe_status": "ok", "probe_pass_rate": 0.8772}},
+            incumbent_is_naive_template=False,
         )
         self.assertTrue(verdict_ok.passed)
 

@@ -1076,7 +1076,9 @@ class TestFix09RelayStageResumePopulatesSeen(unittest.TestCase):
             evo.config = EvolveConfig(
                 suite="demo", relay_stages=3, candidates=2, relay_batch=2, beam_width=1, evolver_minutes=105.0,
             )
-            self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=60.0).stages, 1)
+            # V31 Pillar 5: MIN_STAGE_MINUTES = 20.0 -> 60m enables 3 stages; < 40m (35m) collapses to 1 stage
+            self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=60.0).stages, 3)
+            self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=35.0).stages, 1)
             evo.tasks = tasks
             evo.benches = {t.id: SimpleNamespace() for t in tasks}
             evo.suite = SimpleNamespace(id="demo", gates=SuiteGates(), tasks=lambda _s: tasks)

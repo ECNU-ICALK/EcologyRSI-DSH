@@ -1781,13 +1781,15 @@ class DeepEvolutionFixesTests(unittest.TestCase):
                 limits=Limits(), forbidden=(), deadline=clock.now() + 1000, usage=dict,
                 event=lambda *_: None, generation=2, method_research="autonomous", stagnant_rounds=2,
             )
+            # V31 Pillar 2: textual overlap_problems is demoted to soft similar() warning; unedited sibling never warns
             same_lines = {"template/p.py:a = 1", "template/p.py:b = 2", "template/p.py:c = 3"}
             diff_lines = {"template/p.py:x = 9", "template/p.py:y = 8", "template/p.py:z = 7"}
             same, different = (same_lines, same_lines), (diff_lines, diff_lines)
-            self.assertTrue(tools.overlap_problems("b", {"a": same, "b": same}))
-            self.assertEqual(tools.overlap_problems("b", {"a": same, "b": different}), [])
-            # Unedited sibling (empty own edits) must not trigger false overlap block
-            self.assertEqual(tools.overlap_problems("a", {"a": (same_lines, same_lines), "b": (same_lines, set())}), [])
+            self.assertEqual(tools.overlap_problems("b", {"a": same, "b": same}), [])
+            self.assertTrue(tools.similar("b", {"a": same, "b": same}))
+            self.assertEqual(tools.similar("b", {"a": same, "b": different}), [])
+            # Unedited sibling (empty own edits) must not trigger false overlap warning
+            self.assertEqual(tools.similar("a", {"a": (same_lines, same_lines), "b": (same_lines, set())}), [])
 
             res = tools.record_method(
                 "https://doi.org/10.1287/opre.17.2.226 (Bates & Granger 1969)",

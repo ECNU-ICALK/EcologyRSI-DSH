@@ -141,6 +141,7 @@ class ProbeGateVerdict:
     required_group_probe_pass_rate: float | None = None
     required_group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
     group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -308,6 +309,7 @@ def evaluate_probe_gate(
         required_group_probe_pass_rate=verdict.required_group_probe_pass_rate,
         required_group_probe_pass_rates=dict(verdict.required_group_probe_pass_rates),
         group_probe_pass_rates=dict(verdict.group_probe_pass_rates),
+        warnings=tuple(verdict.warnings),
     )
 
 

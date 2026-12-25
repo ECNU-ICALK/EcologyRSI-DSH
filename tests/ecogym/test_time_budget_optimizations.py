@@ -50,12 +50,12 @@ class GenerousDefaultsTests(unittest.TestCase):
                 wrap_up_grace=180.0, stall_compensation_seconds=900.0,
             ),
         )
-        # Under MIN_STAGE_MINUTES=35.0, default 60 evolver minutes collapses cleanly to 1 unstarved stage;
-        # 2-stage and 3-stage relay activate at >= 70.0 and >= 105.0 evolver minutes respectively.
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2).stages, 1)
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3).stages, 1)
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2, evolver_minutes=70.0).stages, 2)
-        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=105.0).stages, 3)
+        # V31 Pillar 5: Under MIN_STAGE_MINUTES=20.0, default 60 evolver minutes enables 2-stage and 3-stage relay;
+        # 35.0 minutes collapses to 1 stage, and 50.0 minutes gives 2 stages for relay_stages=3.
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2).stages, 2)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3).stages, 3)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=2, evolver_minutes=35.0).stages, 1)
+        self.assertEqual(EvolveConfig(suite="demo", relay_stages=3, evolver_minutes=50.0).stages, 2)
 
         ep_cfg = EpisodeConfig(task="demo")
         self.assertEqual(ep_cfg.minutes, 45.0)

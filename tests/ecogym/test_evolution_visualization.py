@@ -1112,9 +1112,13 @@ class EvolutionVisualizationTests(unittest.TestCase):
         self.assertTrue(out["ok"])
 
     def test_new_evolution_form_and_analytics_parity_with_effective_relay_finalists(self) -> None:
-        # Under MIN_STAGE_MINUTES=35, evolver_minutes=60 cleanly collapses relay_stages=2 to 1 stage
+        # V31 Pillar 5: Under MIN_STAGE_MINUTES=20.0, evolver_minutes=35 collapses relay_stages=2 to 1 stage,
+        # while evolver_minutes=60 activates 2 stages!
         self.assertEqual(
-            EvolveConfig(suite="greenhouse.wide.climate@2", relay_stages=2, evolver_minutes=60).stages, 1
+            EvolveConfig(suite="greenhouse.wide.climate@2", relay_stages=2, evolver_minutes=35).stages, 1
+        )
+        self.assertEqual(
+            EvolveConfig(suite="greenhouse.wide.climate@2", relay_stages=2, evolver_minutes=60).stages, 2
         )
         cfg_relay = EvolveConfig(
             suite="greenhouse.wide.climate@2",

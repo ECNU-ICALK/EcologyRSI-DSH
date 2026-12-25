@@ -211,15 +211,16 @@ class GatePolicyTargetTests(unittest.TestCase):
         self.assertIsNone(off.effective_probe_target(incumbent_pass_rate=0.85, mode="outer"))
 
     def test_run1_g3_g4_screen_and_relay_target_alignment(self) -> None:
-        """Run 1 G3/G4 probe disconnect: strong template under naive seed aligns to episode incumbent target."""
+        """V31 Pillar 1: naive seed escape enforces protocol floor only (monotonic in candidate_local_score,
+        zero episode-probe ratchet), while non-naive incumbents retain matched-scale calibrated non-regression."""
         policy = GatePolicy(
             require_probes=True,
             min_probe_pass_rate=0.70,
             probe_regression_tol=0.02,
             probe_ratchet_cap=0.90,
         )
-        # Strong template (score 0.22 >= 0.15) with naive seed (0.0%) and episode incumbent (0.859)
-        for mode in ("screen", "relay"):
+        # Naive seed escape: outer & relay enforce protocol floor 0.70 regardless of score or episode probe rate
+        for mode in ("screen", "relay", "outer"):
             target = policy.effective_probe_target(
                 incumbent_pass_rate=0.0,
                 incumbent_episode_pass_rate=0.859,
@@ -228,23 +229,20 @@ class GatePolicyTargetTests(unittest.TestCase):
                 anchor_score_floor=0.15,
                 mode=mode,
             )
-            self.assertAlmostEqual(target, 0.839)
-            # dacf6171 (0.718) is strictly blocked; ccbe3efa (0.853) passes
-            self.assertLess(0.718, target)
-            self.assertGreaterEqual(0.853, target)
+            self.assertAlmostEqual(target, 0.70)
 
-        # Optional explicit tiny jitter tolerance
+        # Screen jitter tolerance applies cleanly down to CALIBRATED_PROBE_FLOOR (0.50)
         jittered = policy.effective_probe_target(
             incumbent_pass_rate=0.0,
             incumbent_episode_pass_rate=0.859,
             incumbent_is_naive_template=True,
             candidate_local_score=0.22,
             mode="screen",
-            screen_jitter_tol=0.01,
+            screen_jitter_tol=0.10,
         )
-        self.assertAlmostEqual(jittered, 0.829)
+        self.assertAlmostEqual(jittered, 0.60)
 
-        # Weak cold-start candidate (< anchor_score_floor) keeps min_probe_pass_rate / bootstrap_floor
+        # Weak cold-start candidate (< anchor_score_floor) gets identical monotonic floor (no score cliff)
         weak_default = policy.effective_probe_target(
             incumbent_pass_rate=0.0,
             incumbent_episode_pass_rate=0.859,
@@ -266,13 +264,17 @@ class GatePolicyTargetTests(unittest.TestCase):
         )
         self.assertAlmostEqual(weak_boot, 0.50)
 
-        # Ratchet cap respected even when episode incumbent is 0.98
+        # Non-naive incumbent retains matched-scale calibrated non-regression capped at 0.90
+        non_naive_target = policy.effective_probe_target(
+            incumbent_pass_rate=0.859,
+            incumbent_is_naive_template=False,
+            mode="relay",
+        )
+        self.assertAlmostEqual(non_naive_target, 0.839)
         capped = policy.effective_probe_target(
-            incumbent_pass_rate=0.0,
-            incumbent_episode_pass_rate=0.98,
-            incumbent_is_naive_template=True,
-            candidate_local_score=0.30,
-            mode="screen",
+            incumbent_pass_rate=0.98,
+            incumbent_is_naive_template=False,
+            mode="outer",
         )
         self.assertAlmostEqual(capped, 0.90)
 

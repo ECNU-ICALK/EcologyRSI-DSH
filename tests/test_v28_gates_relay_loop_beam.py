@@ -712,7 +712,7 @@ class TestP1LightweightIncumbentOnlyVoiProbe(unittest.TestCase):
                 patch.object(evo, "_episodes", side_effect=_boom_full_episodes),
                 patch.object(evo, "_record_round_playbook", return_value=None),
             ):
-                evo._round(run_id, view_4ft, State(7, "h2", set(), ()))
+                evo._round(run_id, view_4ft, State(3 + VOI_REPROBE_INTERVAL, "h2", set(), ()))
 
             # Strictly incumbent-only VOI probe (4 inc eps, 0 candidate agent eps!) + fast-track candidates
             self.assertEqual(seen_probe_roles, ["incumbent"] * 4)
@@ -959,7 +959,7 @@ class TestP1ActiveControlNonRegressionAndSkippedEmptyDiagnostics(unittest.TestCa
                 ledger.append(run_id, "evolve_started", {
                     "config": cfg.to_dict(),
                     "suite": {"id": suite.id, "train": suite.train, "digest": suite.digest},
-                    "seed": {"digest": "inc_dig", "behavior": "b_inc", "name": "seed"},
+                    "seed": {"digest": "seed_dig", "behavior": "b_seed", "name": "seed"},
                 })
             inc_h = _fake_harness("inc_dig")
             cand_h = _fake_harness("cand_dig")
@@ -987,7 +987,7 @@ class TestP1ActiveControlNonRegressionAndSkippedEmptyDiagnostics(unittest.TestCa
                 return out
 
             view = {
-                "seed": {"digest": "inc_dig", "name": "seed"},
+                "seed": {"digest": "seed_dig", "name": "seed"},
                 "incumbent": "inc_dig",
                 "rounds": [],
             }
@@ -1121,7 +1121,7 @@ class TestP1BeamDominancePruningDisjointChartersAndSiblingScreens(unittest.TestC
             {"representation_features", "model_family"},
         )
         self.assertTrue(charters[1]["incumbent_fork"])
-        self.assertIn("同源在任分叉强制错位", charters[1]["markdown"])
+        self.assertIn("同源在任分叉互补侧重", charters[1]["markdown"])
 
         # 2) End-to-end _propose + _run_beam_branches: pruned 1-element non-seed frontier forks Branch 2 from incumbent,
         # assigns disjoint charters into relay_note, AND forwards identical sibling_screens_path into run_evolver!
@@ -1186,13 +1186,13 @@ class TestP1BeamDominancePruningDisjointChartersAndSiblingScreens(unittest.TestC
             self.assertIsInstance(p0, Path)
             self.assertEqual(p0, p1)
             self.assertTrue(str(p0).endswith("sibling_screens.jsonl"))
-            # Both parallel branches received disjoint mechanism-axis charters!
+            # Both parallel branches received complementary mechanism-axis charters!
             n0 = captured_calls[0]["relay_note"]
             n1 = captured_calls[1]["relay_note"]
-            self.assertIn("本分支正交探索任务书", n0)
-            self.assertIn("本分支正交探索任务书", n1)
+            self.assertIn("本分支互补探索侧重", n0)
+            self.assertIn("本分支互补探索侧重", n1)
             self.assertNotEqual(n0, n1)
-            self.assertTrue("同源在任分叉强制错位" in n0 or "同源在任分叉强制错位" in n1)
+            self.assertTrue("同源在任分叉互补侧重" in n0 or "同源在任分叉互补侧重" in n1)
 
 
 if __name__ == "__main__":

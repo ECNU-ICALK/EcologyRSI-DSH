@@ -211,7 +211,8 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         self.assertAlmostEqual(res_7["pre_block_scale"], PRE_SMALL_BLOCK_MAX_SCALE, places=4)
         self.assertGreaterEqual(res_7["effective_pre_floor"], -PRE_MAX_LOSS_CAP - 1e-9)
 
-        # V28 strong-template guard: at start=0.20 (>= STRONG_TEMPLATE_STRICT_PRE_FLOOR), same -0.018 dip is BLOCKED
+        # V31 Pillar 3 strong-template guard: at start=0.20, SE-calibrated pre_floor = max(-0.015, -0.75*se_pre)
+        # still blocks the -0.018 dip cleanly!
         s_uq_s = _make_block_eval([0.80] * 7, stage_name="calibration_uq")
         c_uq_s = _make_block_eval([0.68] * 7, stage_name="calibration_uq")
         s_pre_s = _make_block_eval([0.80] * 7, stage_name="calibration_pre")
@@ -219,7 +220,8 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         res_strong = walk_forward_selection(c_uq_s, s_uq_s, candidate_pre=c_pre_s, start_pre=s_pre_s, unique_evals=1)
         self.assertFalse(res_strong["passed"], res_strong)
         self.assertEqual(res_strong["reason"], "pre_fold_regression")
-        self.assertEqual(res_strong["effective_pre_floor"], 0.0)
+        self.assertGreaterEqual(res_strong["effective_pre_floor"], -0.015 - 1e-9)
+        self.assertLess(res_strong["effective_pre_floor"], 0.0)
 
         # Now build well-powered n=36 with similar pre_delta (~ -0.018) and se_pre (~0.014):
         # Block-level waves of length 3 give moving-block SE ~= 0.014 while n=36 >= PRE_BLOCK_REF=30.

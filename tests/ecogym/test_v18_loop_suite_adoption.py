@@ -978,14 +978,15 @@ class TestP1BootstrapPlateauAndObservability(unittest.TestCase):
         self.assertTrue(v_plat["bootstrap_graduated"])
         self.assertEqual(v_plat["bootstrap_exit_reason"], "plateau_hard_gates_passed")
 
-        # 2) Run #1 Step 2 profile (overall 0.242 >= inc_agent 0.240, all groups >= 0.17, probes 0.85) -> exits Step 2!
+        # 2) V31 Pillar 5: multi-step early graduation requires margin >= BOOTSTRAP_EARLY_GRAD_MARGIN (+0.02);
+        #    overall 0.265 >= inc_agent 0.240 + 0.02 (all groups strong, probes 0.85) -> exits at Step 2!
         s_r1, v_r1 = run_bootstrap_scenario(
-            {1: 0.217, 2: 0.242, 3: 0.244},
+            {1: 0.217, 2: 0.265, 3: 0.267},
             inc_agent_score=0.240,
             group_scores_by_step={
                 1: {"gh": 0.18, "mc": 0.254},
-                2: {"gh": 0.176, "mc": 0.308},
-                3: {"gh": 0.179, "mc": 0.308},
+                2: {"gh": 0.222, "mc": 0.308},
+                3: {"gh": 0.226, "mc": 0.308},
             },
         )
         self.assertEqual(s_r1, [1, 2])

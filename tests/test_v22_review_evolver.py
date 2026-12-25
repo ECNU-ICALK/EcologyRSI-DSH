@@ -400,11 +400,11 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
             self.assertNotIn("train_standalone_model(script=", evolve_md)
             self.assertIn("control_blind=None", evolve_md)
             self.assertIn("numpy、pandas、scipy、scikit-learn、statsmodels、lightgbm、xgboost", evolve_md)
-            self.assertIn("history_columns=None, future_columns=None, segment_id=None", evolve_md)
-            self.assertIn("最多 6 路独立动作槽位 + 8 路逐列环境/气象未来槽位", evolve_md)
+            self.assertIn("predict_artifact_batch(", evolve_md)
+            self.assertIn("6 路动作+8 路未来槽位", evolve_md)
             if pre_on:
-                self.assertIn("`dlinear_revin` / `realmlp` / `tabm`", evolve_md)
-                self.assertNotIn("`dlinear_revin` / `lightgbm` / `tabm`", evolve_md)
+                self.assertIn("probe_pretrained_model(", evolve_md)
+                self.assertIn("forecast_tsfm(", evolve_md)
 
         # Verify _discovery_bottleneck_hint includes lightgbm / xgboost (both branches)
         hint_default = _discovery_bottleneck_hint(2, {"rounds": []}, (bench.task,))

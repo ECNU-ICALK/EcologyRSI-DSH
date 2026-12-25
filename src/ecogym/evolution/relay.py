@@ -3606,11 +3606,18 @@ def select_local_finalists(
             )
 
         # Preserve Top-K beam branch diversity while letting materially stronger full-harness branches compete
-        # alongside fast-track branches.
+        # alongside fast-track branches, and never letting an all-degraded branch steal a diversity slot from a
+        # healthy branch when non-degraded candidates exist.
         has_ft_tier = prefer_template_only and any(_effective_ft_tier(idx) for idx in survivors)
+        has_non_degraded = any(
+            stats_by_idx[idx] is None or not stats_by_idx[idx]["degraded"]
+            for idx in survivors
+        )
         by_branch: dict[Any, list[int]] = {}
         for idx in survivors:
             if has_ft_tier and not _effective_ft_tier(idx):
+                continue
+            if has_non_degraded and stats_by_idx[idx] is not None and stats_by_idx[idx]["degraded"]:
                 continue
             br = items[idx].get("beam_branch")
             if br is not None:
