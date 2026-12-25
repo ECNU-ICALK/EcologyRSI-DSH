@@ -461,13 +461,16 @@ def export_visible(bench: Bench, data_dir: Path, *, expert: str = "",
                 values=future_values,
             )
     # ``data/spec.json`` embeds the exact ``predictor_spec(bench)`` dict passed by the judge to
-    # ``Predictor(spec)``, plus 3 workspace-only reference metadata keys (``local_fit_end``,
-    # ``history_scope``, ``target_weights``) that are NOT supplied to ``Predictor(spec)`` at judge time.
+    # ``Predictor(spec)``, plus workspace-only reference metadata keys (``local_fit_end``,
+    # ``history_scope``, ``target_weights``, and ``min_history_finite`` when configured) that
+    # are NOT supplied to ``Predictor(spec)`` at judge time.
+    min_hist_finite = getattr(getattr(task, "protocol", None), "min_history_finite", None)
     spec = {
         **predictor_spec(bench),
         "local_fit_end": bounds["local_fit_end"],
         "history_scope": task.history_scope,
         "target_weights": {target.name: float(target.weight) for target in task.targets},
+        **({"min_history_finite": int(min_hist_finite)} if min_hist_finite is not None else {}),
     }
     (data_dir / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
     background = [f"# 背景资料（任务提供）\n\n{task.notes.strip()}" if task.notes.strip() else "# 背景资料（任务提供）"]
@@ -649,10 +652,10 @@ def _model_tools_section(model_context: Any) -> str:
 
     grouped_lines: list[str] = []
     unavailable_notes: list[str] = []
+    buckets: dict[str, list[str]] = {}
     try:
         from .models.catalog import ALL_MODEL_TOOLS, GROUP_META, MODEL_CATALOG
 
-        buckets: dict[str, list[str]] = {}
         unknown: list[str] = []
         for mid in allowed:
             if not pretrained_on and mid in MODEL_CATALOG:
@@ -755,24 +758,81 @@ def _model_tools_section(model_context: Any) -> str:
                 "（环境零预下载；可用 `ecogym_models.list_acquired_models()` 实时确认）。"
             )
 
+    tsfm_avail = list(buckets.get("tsfm") or ())
+    tabfm_avail = list(buckets.get("tabfm") or ())
+    tabular_avail = list(buckets.get("tabular_trainer") or ())
+    seq_avail = list(buckets.get("sequence_trainer") or ())
+
     if pretrained_on:
+        pretrained_avail = [*tsfm_avail, *tabfm_avail]
+        cached_pretrained = [
+            m for m in pretrained_avail if (caps_models.get(m) or {}).get("weights_cached") is True
+        ]
+        uncached_pretrained = [
+            m for m in pretrained_avail if (caps_models.get(m) or {}).get("weights_cached") is False
+        ]
+        if pretrained_avail and len(cached_pretrained) == len(pretrained_avail):
+            cache_clause = "宿主常驻 ML/GPU Worker 已本地缓存以下可用基座模型权重与附加训练器"
+        elif cached_pretrained and uncached_pretrained:
+            cached_list = "、".join(f"`{m}`" for m in cached_pretrained[:6])
+            cache_clause = (
+                f"宿主常驻 ML/GPU Worker 已就绪（本地已缓存权重：{cached_list}；"
+                "其余可用预训练基座首次调用时由宿主按需拉取并缓存）"
+            )
+        elif uncached_pretrained:
+            cache_clause = (
+                "宿主常驻 ML/GPU Worker 已就绪（可用预训练基座权重首次调用时由宿主按需下载并缓存，"
+                "而非全部预先本地缓存）"
+            )
+        else:
+            cache_clause = (
+                "宿主常驻 ML/GPU Worker 已就绪（可用预训练基座按本地缓存或首次调用时由宿主按需下载加载）"
+            )
+
+        rec_parts: list[str] = []
+        if tsfm_avail:
+            tsfm_str = "、".join(f"`{m}`" for m in tsfm_avail[:4])
+            has_cov_tsfm = any(m.endswith("_cov") or "timesfm" in m for m in tsfm_avail)
+            cov_hint = "（协变量基座在已知未来任务务必开 `use_known_future=True`）" if has_cov_tsfm else ""
+            rec_parts.append(f"连续物理序列优先试 {tsfm_str}{cov_hint} + 因果残差校准")
+        non_sandbox_tabular = [m for m in tabular_avail if m not in ("lightgbm", "xgboost", "sklearn")]
+        if tabfm_avail and non_sandbox_tabular:
+            tabfm_str = "、".join(f"`{m}`" for m in tabfm_avail[:3])
+            tab_tr_str = "、".join(f"`{m}`" for m in non_sandbox_tabular[:3])
+            rec_parts.append(
+                f"表格/批次周期及多协变量控制任务优先试 {tabfm_str}"
+                f"（批量推理，保留原生 `NaN` 并注入已知未来特征）及 {tab_tr_str}"
+            )
+        elif tabfm_avail:
+            tabfm_str = "、".join(f"`{m}`" for m in tabfm_avail[:3])
+            rec_parts.append(
+                f"表格/批次周期及多协变量控制任务优先试 {tabfm_str}"
+                "（批量推理，保留原生 `NaN` 并注入已知未来特征）"
+            )
+        elif non_sandbox_tabular or seq_avail:
+            alt_items = [*non_sandbox_tabular[:3], *seq_avail[:2]]
+            alt_str = "、".join(f"`{m}`" for m in alt_items)
+            rec_parts.append(f"表格/多协变量与深度时序任务优先试 {alt_str}")
+
+        rec_body = (
+            "；".join(rec_parts) + "，"
+            if rec_parts
+            else "先调用 `ecogym_models.list_available()` 确认当前可用模型与训练器，"
+        )
         intro_lines = [
             (
                 f"- **重要**：当前回合已启用预测模型工具（{submode_text}；{hw_label}）。"
                 "沙箱 Python 已预装 `numpy`/`pandas`/`scipy`/`scikit-learn`/`statsmodels`/`lightgbm`/`xgboost`，"
-                "同时**宿主常驻 ML/GPU Worker 已预装并缓存了以下基座模型与附加训练器**，"
+                f"同时**{cache_clause}**，"
                 "在工作区脚本与 `submission/predictor.py` 中直接 `import ecogym_models`"
                 " 即可跨进程调用，**无需在沙箱内安装任何包**。"
             ),
             (
-                "- **强烈建议尽早基准评测 GPU 基座模型（切勿仅停留在纯 CPU 树模型）**："
-                "在早期实验中应尽快实测并对比 GPU 基座模型与本地特征工程/残差校准/融合效果——"
-                "连续高频物理序列优先试 `chronos3_cov`（已知未来任务务必开 `use_known_future=True`）、"
-                "`tirex2` 与 `chronos3_univar` + 因果残差校准；"
-                "表格/批次周期及多协变量控制任务优先试 `tabpfn_v2` / `tabicl_v2`"
-                "（批量推理，保留原生 `NaN` 并注入已知未来特征）及 `catboost` / `realmlp`，"
+                "- **强烈建议尽早基准评测可用 GPU 基座/深度模型（切勿仅停留在纯 CPU 树模型）**："
+                "在早期实验中应尽快实测并对比当前可用模型与本地特征工程/残差校准/融合效果——"
+                f"{rec_body}"
                 "并在 `Predictor.fit()` 中用全部可见历史重训；"
-                "若某基座模型在本地双折校验上无正增益，请果断舍弃或改为与轻量模型加权集成。"
+                "若某模型在本地双折校验上无正增益，请果断舍弃或改为与轻量模型加权集成。"
             ),
         ]
     else:
@@ -842,12 +902,21 @@ def _model_tools_section(model_context: Any) -> str:
             "含未来协变量与物理/单调约束的神经网络或状态空间世界模型。"
         )
     if pretrained_on:
+        tab_remote_examples = [
+            *tabfm_avail[:2],
+            *[m for m in tabular_avail if m not in ("lightgbm", "xgboost", "sklearn")][:3],
+        ]
+        tab_remote_str = (
+            "/".join(f"`{m}`" for m in tab_remote_examples)
+            if tab_remote_examples
+            else "宿主提供的深度/GPU 表格训练器（见 `list_available()`）"
+        )
         api_lines.append(
             "  - `handle = ecogym_models.fit_tabular(model_id, X_train, y_train, *, action_monotonicity=None, "
             "config=None, seed=0)` + "
             "`ecogym_models.predict_tabular(handle, X_test)` / `ecogym_models.predict_tabular_batch(requests)`："
             "轻量 CPU GBDT（`lightgbm`/`xgboost`/`sklearn`）优先沙箱进程内直调；"
-            "`fit_tabular`/`predict_tabular` 保留给 `tabpfn_v2`/`tabicl_v2`/`catboost`/`tabm`/`realmlp`"
+            f"`fit_tabular`/`predict_tabular` 保留给 {tab_remote_str}"
             "（支持原生 `NaN`；可选传 `action_monotonicity` 透传 GBDT 单调约束并屏蔽中性列），"
             "推理时按句柄批量拼接 `(n_targets, F)` 并优先使用 `predict_tabular_batch`。"
         )

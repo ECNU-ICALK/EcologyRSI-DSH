@@ -131,6 +131,8 @@ class Session:
     slow_call_count: int = 0  # upstream LLM HTTP calls exceeding slow-call or TTFB thresholds
     excess_slow_wait_seconds: float = 0.0  # excess LLM HTTP wait seconds above baseline across slow calls
     llm_wait_seconds: float = 0.0  # total active upstream LLM HTTP wait seconds
+    active_stream_seconds: float = 0.0  # qualifying active SSE streaming seconds (excluding TTFB & pauses)
+    qualifying_output_tokens: int = 0  # completion tokens from qualifying streaming calls
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -158,6 +160,10 @@ SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
     "slow_wait_compensated_seconds",
     "ttfb_excess_seconds",
     "stream_pause_seconds",
+    "throttle_excess_seconds",
+    "throttle_compensated_seconds",
+    "baseline_stream_tps",
+    "throttle_cap_saturated",
     "degenerate_aborts",
     "token_budget_refused",
     "tool_loop_aborted",
@@ -168,6 +174,8 @@ SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
     "slow_call_count",
     "excess_slow_wait_seconds",
     "llm_wait_seconds",
+    "active_stream_seconds",
+    "qualifying_output_tokens",
 )
 
 _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
@@ -192,6 +200,10 @@ _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
     "slow_wait_compensated_seconds": 0.0,
     "ttfb_excess_seconds": 0.0,
     "stream_pause_seconds": 0.0,
+    "throttle_excess_seconds": 0.0,
+    "throttle_compensated_seconds": 0.0,
+    "baseline_stream_tps": None,
+    "throttle_cap_saturated": False,
     "degenerate_aborts": 0,
     "token_budget_refused": False,
     "tool_loop_aborted": False,
@@ -202,6 +214,8 @@ _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
     "slow_call_count": 0,
     "excess_slow_wait_seconds": 0.0,
     "llm_wait_seconds": 0.0,
+    "active_stream_seconds": 0.0,
+    "qualifying_output_tokens": 0,
 }
 
 
@@ -924,6 +938,14 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                     text = follow_up(continuations + 1, reply[-3000:])
                 if text is not None:
                     continuations += 1
+                    reset_breakers = getattr(gateway, "reset_tool_loop_breakers", None)
+                    if callable(reset_breakers):
+                        reset_breakers()
+                    else:
+                        breaker = getattr(gateway, "_tool_loop_breaker", None)
+                        reset_fn = getattr(breaker, "reset", None) if breaker is not None else None
+                        if callable(reset_fn):
+                            reset_fn()
                     stdout.write(f"\n\n---- 续跑 {continuations} ----\n\n".encode())
                     stdout.flush()
     except Cancelled as error:
@@ -1081,7 +1103,11 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       excess_slow_wait_seconds=round(
                           float(getattr(gateway, "excess_slow_wait_seconds", 0.0) or 0.0), 1
                       ),
-                      llm_wait_seconds=round(float(getattr(gateway, "llm_wait_seconds", 0.0) or 0.0), 1))
+                      llm_wait_seconds=round(float(getattr(gateway, "llm_wait_seconds", 0.0) or 0.0), 1),
+                      active_stream_seconds=round(
+                          float(getattr(gateway, "active_stream_seconds", 0.0) or 0.0), 1
+                      ),
+                      qualifying_output_tokens=int(getattr(gateway, "qualifying_output_tokens", 0) or 0))
     if cancelled is not None:
         cancelled.session = session
         raise cancelled

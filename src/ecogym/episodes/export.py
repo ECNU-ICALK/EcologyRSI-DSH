@@ -382,8 +382,15 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                     counts["notes"] += 1
                 scored_status = (record.get("scored") or {}).get("status")
                 judge_ok = meta["score_usable"] and scored_status in (None, "ok")
+                finished_body = record.get("finished") or {}
+                ep_loop_aborted = bool(
+                    meta["status"] == "tool_loop_aborted"
+                    or finished_body.get("tool_loop_aborted")
+                    or str(finished_body.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+                )
                 good = (
-                    meta["status"] in ("finished", "timeout", "tool_loop_aborted")
+                    meta["status"] in ("finished", "timeout")
+                    and not ep_loop_aborted
                     and validation is None
                     and judge_ok
                 )
@@ -418,9 +425,15 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                     skip(f"independent validation evolver ({validation})")
                     continue
                 proposed = any(item.get("status") == "proposed" for item in body.get("candidates", []))
+                ev_loop_aborted = bool(
+                    body.get("status") == "tool_loop_aborted"
+                    or body.get("tool_loop_aborted")
+                    or str(body.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+                )
                 passes = (
                     validation is None
-                    and body.get("status") in ("finished", "timeout", "tool_loop_aborted")
+                    and body.get("status") in ("finished", "timeout")
+                    and not ev_loop_aborted
                     and proposed
                 )
             if not calls.is_file():

@@ -508,6 +508,8 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         return 0.0
 
     llm_wait = _float_metric("llm_wait_seconds")
+    active_stream_measured = _float_metric("active_stream_seconds")
+    qualifying_out_tokens = _int_metric("qualifying_output_tokens")
     ttfb_excess = _float_metric("ttfb_excess_seconds")
     stream_pause = _float_metric("stream_pause_seconds")
     excess_slow = _float_metric("excess_slow_wait_seconds")
@@ -516,12 +518,15 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
     throttle_comp = _float_metric("throttle_compensated_seconds")
     uncomp_excess_slow = round(max(0.0, excess_slow - slow_comp - throttle_comp), 1)
     out_tokens = _resolve_output_tokens(session, gateway, gw_dict)
-    active_stream_s = max(0.0, llm_wait - (ttfb_excess + stream_pause))
-    tok_per_sec = (
-        round(float(out_tokens) / active_stream_s, 2)
-        if (out_tokens is not None and active_stream_s >= 1.0)
-        else None
-    )
+    if active_stream_measured >= 1.0 and qualifying_out_tokens > 0:
+        tok_per_sec = round(float(qualifying_out_tokens) / active_stream_measured, 2)
+    else:
+        active_stream_s = max(0.0, llm_wait - (ttfb_excess + stream_pause))
+        tok_per_sec = (
+            round(float(out_tokens) / active_stream_s, 2)
+            if (out_tokens is not None and active_stream_s >= 1.0)
+            else None
+        )
     raw_ref_tps = gw_dict.get("baseline_stream_tps")
     if raw_ref_tps is None:
         for src in (gateway, session):
@@ -557,6 +562,8 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "excess_slow_wait_seconds": excess_slow,
         "uncompensated_excess_slow_wait_seconds": uncomp_excess_slow,
         "llm_wait_seconds": llm_wait,
+        "active_stream_seconds": active_stream_measured,
+        "qualifying_output_tokens": qualifying_out_tokens,
         "hard_stall_compensated_seconds": _float_metric("hard_stall_compensated_seconds"),
         "slow_wait_compensated_seconds": slow_comp,
         "ttfb_excess_seconds": ttfb_excess,
@@ -1696,6 +1703,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "excess_slow_wait_seconds": gw_telem["excess_slow_wait_seconds"],
                 "uncompensated_excess_slow_wait_seconds": gw_telem["uncompensated_excess_slow_wait_seconds"],
                 "llm_wait_seconds": gw_telem["llm_wait_seconds"],
+                "active_stream_seconds": gw_telem["active_stream_seconds"],
+                "qualifying_output_tokens": gw_telem["qualifying_output_tokens"],
                 "hard_stall_compensated_seconds": gw_telem["hard_stall_compensated_seconds"],
                 "slow_wait_compensated_seconds": gw_telem["slow_wait_compensated_seconds"],
                 "ttfb_excess_seconds": gw_telem["ttfb_excess_seconds"],
@@ -1776,6 +1785,24 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             )
             if allow_auto_ratchet:
                 final = _final_program(tools, root, programs, allow_ratchet=True)
+                if (
+                    final is not None
+                    and final.get("auto_ratchet")
+                    and not final.get("auto_workspace_ratchet")
+                    and getattr(tools, "require_probes", False)
+                ):
+                    upgrade_fn = getattr(tools, "upgrade_ratchet_eval", None)
+                    if callable(upgrade_fn):
+                        try:
+                            upgraded = upgrade_fn(final, cancel=cancel)
+                        except Cancelled:
+                            raise
+                        except Exception:
+                            upgraded = None
+                        if upgraded is not None:
+                            final = upgraded
+                        else:
+                            final = _final_program(tools, root, programs, allow_ratchet=False)
             if allow_auto_ratchet and pending_workspace is not None:
                 ws_digest, ws_dir = pending_workspace
                 try:
