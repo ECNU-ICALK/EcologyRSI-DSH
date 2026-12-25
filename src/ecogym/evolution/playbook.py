@@ -121,6 +121,24 @@ EXPLORATION_DIMENSIONS: tuple[tuple[str, str], ...] = (
 )
 DIMENSION_LABELS: dict[str, str] = dict(EXPLORATION_DIMENSIONS)
 
+# Canonical alias table unifying beam.py legacy axis IDs with playbook.py EXPLORATION_DIMENSIONS.
+DIMENSION_ALIASES: dict[str, str] = {
+    "representation_features": "input_exog",
+    "model_family": "nonlinear_model",
+    "control_coupling": "cross_target",
+    "horizon_calibration": "oof_stacking",
+    "regularization_loss": "anchor_baseline",
+    "residual_dynamics": "residual_dynamics",
+    "harness_workflow": "harness_workflow",
+}
+
+
+def canonical_exploration_dimension(dim_id: str) -> str:
+    """Map legacy or canonical axis identifiers onto the single ``EXPLORATION_DIMENSIONS`` taxonomy."""
+
+    key = str(dim_id or "").strip()
+    return DIMENSION_ALIASES.get(key, key)
+
 _POSITIVE_VERDICTS = frozenset({VERDICT_CONFIRMED_WIN, VERDICT_CONFIRMED_MICRO_STEP})
 _NEGATIVE_VERDICTS = frozenset({VERDICT_CONFIRMED_REGRESSION, VERDICT_LOCAL_TO_HIDDEN_ILLUSION})
 _BAD_TRAILING_VERDICTS = frozenset({
@@ -616,10 +634,31 @@ def _synthesize_deterministic_entries(
             buckets.setdefault(tag, []).append(rec)
 
     entries: list[dict[str, Any]] = []
-    for mech_id, recs in sorted(buckets.items()):
+    for mech_id, raw_recs in sorted(buckets.items()):
+        recs = sorted(
+            raw_recs,
+            key=lambda r: (int(r.get("generation") or 0), str(r.get("label") or r.get("name") or "")),
+        )
+        # Track per-generation adoption outcomes for V27 P1-2a unadopted mechanism cooldown.
+        by_gen_adopted: dict[int, bool] = {}
+        for rec in recs:
+            g_r = int(rec.get("generation") or 0)
+            by_gen_adopted[g_r] = bool(by_gen_adopted.get(g_r, False) or bool(rec.get("adopted")))
+        sorted_gen_outcomes = sorted(by_gen_adopted.items())
+
+        def _in_unadopted_cooldown_at(
+            gen_now: int,
+            _outcomes: Sequence[tuple[int, bool]] = sorted_gen_outcomes,
+        ) -> bool:
+            prior_hist = [adopted_flag for g_prev, adopted_flag in _outcomes if g_prev < gen_now]
+            if len(prior_hist) < MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:
+                return False
+            return all(not flag for flag in prior_hist[-MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:])
+
         helpful = harmful = neutral = l2h_hits = l2h_total = illusions = refutable_illusions = 0
         sig_refutable_illusions = 0
         noops = tradeoffs = pos_tradeoffs = non_mismatch_harmful = 0
+        cooldown_suppressed = 0
         severe_unconfounded = False
         adopted_on_trunk = False
         adopted_gens: list[int] = []
@@ -650,9 +689,14 @@ def _synthesize_deterministic_entries(
                 if (ld > 0 and cmp_hd > 0) or (ld < 0 and cmp_hd < 0):
                     l2h_hits += 1
             if verdict in _POSITIVE_VERDICTS:
-                helpful += 1
-                supporting_gens.add(gen)
-                recent_outcomes.append("pos")
+                if not rec.get("adopted") and _in_unadopted_cooldown_at(gen):
+                    neutral += 1
+                    cooldown_suppressed += 1
+                    recent_outcomes.append("cooldown")
+                else:
+                    helpful += 1
+                    supporting_gens.add(gen)
+                    recent_outcomes.append("pos")
             elif verdict in _NEGATIVE_VERDICTS:
                 if is_scissors or is_base_protected:
                     neutral += 1
@@ -851,7 +895,7 @@ def _synthesize_deterministic_entries(
             category = "dead_end"
             condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
             guidance = "已证伪或无效方向；如确需重探，必须在提案 falsification 中写明打破了哪条旧边界条件。"
-        elif helpful >= 2 and len(supporting_gens) >= 2 and harmful == 0:
+        elif helpful >= 2 and len(supporting_gens) >= 2 and harmful == 0 and cooldown_suppressed == 0:
             status = "confirmed"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
             condition = (
@@ -863,12 +907,19 @@ def _synthesize_deterministic_entries(
         elif helpful >= 1 and harmful == 0:
             status = "provisional"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
-            condition = (
-                "同代多候选隐藏期正向兑现（待跨代独立二次确认或与正交踏脚石叠加）"
-                if helpful >= 2
-                else "单次隐藏期正向兑现（待独立二次确认或与正交踏脚石叠加）"
-            )
-            guidance = "可作为踏脚石组合候选，优先与作用在不同时距/维度的正增益机制叠加。"
+            if cooldown_suppressed > 0:
+                condition = (
+                    f"连续 {MECHANISM_UNADOPTED_COOLDOWN_ROUNDS}+ 代未采纳，已触发冷却"
+                    f"（已抑制 {cooldown_suppressed} 次未采纳正向累计）"
+                )
+                guidance = "该方向连续多代未跨过采纳门槛，已暂停自动推广；请与其他正交机制组合或转向盲区维度。"
+            else:
+                condition = (
+                    "同代多候选隐藏期正向兑现（待跨代独立二次确认或与正交踏脚石叠加）"
+                    if helpful >= 2
+                    else "单次隐藏期正向兑现（待独立二次确认或与正交踏脚石叠加）"
+                )
+                guidance = "可作为踏脚石组合候选，优先与作用在不同时距/维度的正增益机制叠加。"
         else:
             status = "provisional"
             if harmful > helpful:
@@ -906,6 +957,11 @@ def _synthesize_deterministic_entries(
             "evidence_refs": refs[-6:],
             "last_updated_gen": max((int(r["gen"]) for r in refs), default=0),
             "source": "inherited" if inherited else "deterministic",
+            **(
+                {"cooldown_suppressed": cooldown_suppressed, "cooldown_active": True}
+                if cooldown_suppressed > 0 and not adopted_on_trunk
+                else {}
+            ),
         }
         if inherited_from_status is not None:
             entry_obj["inherited_from_status"] = inherited_from_status
@@ -2128,6 +2184,7 @@ def render_evolve_experience_summary(playbook: Mapping[str, Any], *, stagnant_ro
         if e.get("category") == "confirmed_mechanism"
         and e.get("status") in ("confirmed", "provisional")
         and int(e.get("helpful_count") or 0) >= 1
+        and not e.get("cooldown_active")
     ]
     if not dead and not contested and not micros and not (stagnant_rounds >= 1 and blind):
         return ""
@@ -2154,6 +2211,7 @@ def render_evolve_experience_summary(playbook: Mapping[str, Any], *, stagnant_ro
 
 __all__ = [
     "ALL_VERDICTS",
+    "DIMENSION_ALIASES",
     "DIMENSION_LABELS",
     "ENGINEERING_OPS_TAGS",
     "EVIDENCE_DELTA_TOL",
@@ -2175,6 +2233,7 @@ __all__ = [
     "apply_playbook_deltas",
     "audit_mechanism_coverage",
     "build_experience_playbook",
+    "canonical_exploration_dimension",
     "curate_round_deltas",
     "is_engineering_ops_tag",
     "playbook_dead_ends",

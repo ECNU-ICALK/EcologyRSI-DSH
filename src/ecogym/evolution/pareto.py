@@ -2920,12 +2920,22 @@ def extract_points(
         decision = candidate.get("decision")
         if not isinstance(decision, dict) or candidate.get("missing"):
             continue
+        dec_reason = str(decision.get("reason") or "").strip()
+        if (
+            dec_reason == "pruned_after_replicate_0"
+            or dec_reason.startswith("missing_tasks")
+            or dec_reason.startswith("probe_gate_failed")
+            or dec_reason == "probe_failed"
+            or dec_reason.startswith("diagnostic_")
+            or dec_reason.startswith("under_replicated_timeout")
+        ):
+            continue
         raw_delta = finite_float(decision.get("delta"))
         if raw_delta is None:
             continue
 
         # Collect absolute scores from abs_by_digest (scale-pure when eval_scale/by_scale exist)
-        # and/or decision["tasks"] candidate fields.
+        # and/or decision["tasks"] candidate fields (only when decision scale matches inc_scale).
         cand_abs_entry = (abs_by_digest or {}).get(digest_id) or {}
         inc_scale = str((incumbent_abs or {}).get("eval_scale") or "")
         cand_by_scale = (
@@ -2934,32 +2944,80 @@ def extract_points(
             else None
         )
         scale_mismatch_only = False
+        sc_view_map: Mapping[str, Any] = {}
+        other_view_map: Mapping[str, Any] = {}
         if inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE) and cand_by_scale is not None:
-            sc_view = cand_by_scale.get(inc_scale) if isinstance(cand_by_scale.get(inc_scale), Mapping) else {}
+            sc_view_map = cand_by_scale.get(inc_scale) if isinstance(cand_by_scale.get(inc_scale), Mapping) else {}
             other_sc = EVAL_SCALE_TEMPLATE if inc_scale == EVAL_SCALE_EPISODE else EVAL_SCALE_EPISODE
-            other_view = cand_by_scale.get(other_sc) if isinstance(cand_by_scale.get(other_sc), Mapping) else {}
-            if not (sc_view.get("tasks") or sc_view.get("score") is not None) and (
-                other_view.get("tasks") or other_view.get("score") is not None
+            other_view_map = cand_by_scale.get(other_sc) if isinstance(cand_by_scale.get(other_sc), Mapping) else {}
+            if not (sc_view_map.get("tasks") or sc_view_map.get("score") is not None) and (
+                other_view_map.get("tasks") or other_view_map.get("score") is not None
             ):
                 scale_mismatch_only = True
-            active_abs_view: Mapping[str, Any] = sc_view
+            active_abs_view: Mapping[str, Any] = sc_view_map
         else:
             active_abs_view = cand_abs_entry
 
         if scale_mismatch_only:
             continue
-        same_parent = parent is None or cand_parent == parent
+
+        raw_cand_scale = str(candidate.get("eval_scale") or decision.get("eval_scale") or "").strip()
+        if raw_cand_scale not in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE):
+            if candidate.get("fast_track") is True or decision.get("fast_track") is True:
+                raw_cand_scale = EVAL_SCALE_TEMPLATE
+            elif candidate.get("fast_track") is False or decision.get("fast_track") is False:
+                raw_cand_scale = EVAL_SCALE_EPISODE
+            else:
+                raw_cand_scale = ""
+        tasks_list = decision.get("tasks") or []
+        decision_scale_mismatch = bool(
+            inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+            and raw_cand_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+            and raw_cand_scale != inc_scale
+        )
+        if (
+            not decision_scale_mismatch
+            and inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+            and cand_by_scale is not None
+            and tasks_list
+            and (other_view_map.get("tasks") or other_view_map.get("score") is not None)
+        ):
+            dec_cand_scores = {
+                str(it["task"]): cv
+                for it in tasks_list
+                if isinstance(it, Mapping)
+                and it.get("task")
+                and (cv := finite_float(it.get("candidate"))) is not None
+            }
+            sc_tasks_map = sc_view_map.get("tasks") if isinstance(sc_view_map.get("tasks"), Mapping) else {}
+            other_tasks_map = other_view_map.get("tasks") if isinstance(other_view_map.get("tasks"), Mapping) else {}
+            if dec_cand_scores:
+                dec_mean_c = sum(dec_cand_scores.values()) / len(dec_cand_scores)
+                sc_sc_val = finite_float(sc_view_map.get("score"))
+                other_sc_val = finite_float(other_view_map.get("score"))
+                shared_sc = [t for t in dec_cand_scores if finite_float(sc_tasks_map.get(t)) is not None]
+                shared_oth = [t for t in dec_cand_scores if finite_float(other_tasks_map.get(t)) is not None]
+                if shared_sc and shared_oth:
+                    err_sc = max(abs(dec_cand_scores[t] - float(sc_tasks_map[t])) for t in shared_sc)
+                    err_oth = max(abs(dec_cand_scores[t] - float(other_tasks_map[t])) for t in shared_oth)
+                    if err_oth <= 1e-4 and err_sc > 1e-3:
+                        decision_scale_mismatch = True
+                elif sc_sc_val is not None and other_sc_val is not None:
+                    if abs(dec_mean_c - other_sc_val) <= 1e-4 and abs(dec_mean_c - sc_sc_val) > 1e-3:
+                        decision_scale_mismatch = True
+
+        same_parent = (parent is None or cand_parent == parent) and not decision_scale_mismatch
         abs_tasks: dict[str, float] = {
             str(k): v
             for k, raw in (active_abs_view.get("tasks") or {}).items()
             if (v := finite_float(raw)) is not None
         }
-        tasks_list = decision.get("tasks") or []
-        for item in tasks_list:
-            if isinstance(item, Mapping) and item.get("task"):
-                tid = str(item["task"])
-                if tid not in abs_tasks and (cv := finite_float(item.get("candidate"))) is not None:
-                    abs_tasks[tid] = cv
+        if not decision_scale_mismatch:
+            for item in tasks_list:
+                if isinstance(item, Mapping) and item.get("task"):
+                    tid = str(item["task"])
+                    if tid not in abs_tasks and (cv := finite_float(item.get("candidate"))) is not None:
+                        abs_tasks[tid] = cv
         abs_horizons: dict[HorizonKey, float] = {
             hk: v
             for k, raw in (active_abs_view.get("horizons") or {}).items()
@@ -3803,7 +3861,13 @@ def build_island_table(
             continue
         b_dist = behavior_distance(pt.err_corr, pt.pred_rms_dist)
         has_new_family = bool(pt.families - inc_fams) and (pt.err_corr is None or pt.err_corr < 0.992)
-        behaviorally_distinct = b_dist is not None and b_dist >= BEHAVIOR_DIST_MIN
+        corr_distinct = pt.err_corr is None or pt.err_corr <= 1.0 - BEHAVIOR_DIST_MIN + 1e-9
+        rms_large_shift = pt.pred_rms_dist is not None and pt.pred_rms_dist >= 0.25
+        behaviorally_distinct = (
+            b_dist is not None
+            and b_dist >= BEHAVIOR_DIST_MIN
+            and (corr_distinct or rms_large_shift)
+        )
         if not (behaviorally_distinct or has_new_family):
             continue
         if pt.digest in crashed_by_digest:
@@ -4035,10 +4099,10 @@ def build_structural_directives(
         pre_agg = rstats.get("pre") or {}
         uq_agg = rstats.get("uq") or {}
         h_acf = (
-            uq_agg.get("h_acf_med")
-            or uq_agg.get("h_acf1_med")
-            or pre_agg.get("h_acf_med")
+            pre_agg.get("h_acf_med")
             or pre_agg.get("h_acf1_med")
+            or uq_agg.get("h_acf_med")
+            or uq_agg.get("h_acf1_med")
             or {}
         )
         long_acfs = [
@@ -4069,7 +4133,7 @@ def build_structural_directives(
                 "当当前状态偏离近期稳态水平较大时，在中长时距引入向稳态/季节廓线的阻尼回归项"
                 "（state mean-reversion damping），抑制极端态外推过冲。"
             )
-        phase_mse = uq_agg.get("phase_mse_share") or pre_agg.get("phase_mse_share") or {}
+        phase_mse = pre_agg.get("phase_mse_share") or uq_agg.get("phase_mse_share") or {}
         valid_phase = {
             int(q): float(v)
             for q, v in phase_mse.items()
@@ -4219,7 +4283,7 @@ def operator_schedule_section(
                     "（并保留改进后的 `instructions.md`、`ecotk/backtest.py` 与规则层）。"
                     f"**饱和模型族禁令**：禁止仅复现或微调 {sat_txt}；请从零构建全新异构模型族或特征范式，"
                     '并通过 `screen_templates(scope="fast")` 检验其与在任模板的误差相关性'
-                    "（硬门禁要求 `err_corr < 0.992`）及严格样本外因果凸融合增益 `blend_uq_gain`。"
+                    "（参考指标 `err_corr < 0.992`，非阻塞软提醒）及严格样本外因果凸融合增益 `blend_uq_gain`。"
                 )
             elif seeded_b:
                 island_tag = ""
@@ -4283,8 +4347,9 @@ def operator_schedule_section(
             if fast_track_active:
                 lines.append(
                     f"- **候选 `{extra}`（纯模板正交探索 / Template-Only Explore）**：当前代已满足快速通道条件，"
-                    "请**仅修改 `template/`**（勿改动 `instructions.md`、`memory/`、`skills/` 或 `hooks/` 以免丧失"
-                    " 2 分钟快速通道），探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
+                    "请优先仅修改 `template/`（或仅配套 ≤ 40 行 `memory/lessons.md` / ≤ 15 行 `instructions.md` "
+                    "的轻量经验更新以保留快速通道；若需实质改动工作流/技能/钩子层，宿主将自动转入配对内循环评测），"
+                    "探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
                 )
             elif generation == 1 and is_seed_start:
                 if mode_b_enabled and extra_idx == 0:
