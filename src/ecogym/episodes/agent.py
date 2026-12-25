@@ -113,6 +113,10 @@ class Session:
     slow_wait_compensated_seconds: float = 0.0
     ttfb_excess_seconds: float = 0.0  # pre-first-byte excess (> SLOW_TTFB_THRESHOLD_SECONDS) across answered calls
     stream_pause_seconds: float = 0.0  # intra-stream silent pauses (> STREAM_PAUSE_THRESHOLD_SECONDS) across SSE calls
+    throttle_excess_seconds: float = 0.0  # active SSE throttle delay when call_tps < 0.75 * ref_tps
+    throttle_compensated_seconds: float = 0.0  # bounded deadline extension from sibling throttle channel
+    baseline_stream_tps: float | None = None  # run-lifetime calibrated nominal tok/s for (pool_key, model)
+    throttle_cap_saturated: bool = False  # True when throttle compensation reached >= 90% of cap
     # tool and model calls still running when the session was sealed: they record nothing more, so its numbers
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
@@ -963,6 +967,24 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         if callable(slow_comp_fn)
         else 0.0
     )
+    throttle_comp_fn = getattr(gateway, "throttle_compensated_seconds", None)
+    throttle_compensated_seconds = (
+        round(float(throttle_comp_fn(ended, include_ongoing=False)), 1)
+        if callable(throttle_comp_fn)
+        else 0.0
+    )
+    throttle_sat_fn = getattr(gateway, "throttle_cap_saturated", None)
+    throttle_cap_saturated = (
+        bool(throttle_sat_fn(ended, include_ongoing=False))
+        if callable(throttle_sat_fn)
+        else False
+    )
+    raw_ref_tps = getattr(gateway, "baseline_stream_tps", None)
+    baseline_stream_tps = (
+        round(float(raw_ref_tps), 2)
+        if isinstance(raw_ref_tps, (int, float)) and not isinstance(raw_ref_tps, bool)
+        else None
+    )
     outage_pause_fn = getattr(gateway, "outage_pause_seconds", None)
     outage_paused = float(outage_pause_fn(ended, include_ongoing=False)) if callable(outage_pause_fn) else 0.0
     budget_refused = bool(getattr(gateway, "token_budget_refused", False))
@@ -974,9 +996,6 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         or bool(getattr(gateway, "deadline_refused", False))
         or (gateway.refused > 0 and ended >= final_deadline)
     )
-    # Keep status="timeout" backward-compatible for ledger/loop consumers, while cleanly separating
-    # degenerate tool-call loop aborts from wall-clock timeouts via explicit tool_loop_aborted +
-    # termination_reason="tool_loop_aborted".
     ended_by_timeout_or_guard = wall_timed_out or budget_refused or tool_loop_aborted
     # not one call entered the gateway (``calls_started`` counts those still unrecorded when it closed), and none
     # was refused: whether the agent failed, exited cleanly or ran out its time, no provider was involved
@@ -1011,7 +1030,8 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
         "interrupted" if cancelled is not None
         else "error" if crashed
         else "infra_failed" if (mcp_tools_missing or gateway.answered == 0)
-        else "timeout" if ended_by_timeout_or_guard
+        else "tool_loop_aborted" if tool_loop_aborted
+        else "timeout" if (wall_timed_out or budget_refused)
         else "crashed" if mid_session_crashed
         else "finished"
     )
@@ -1044,6 +1064,10 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       slow_wait_compensated_seconds=slow_wait_compensated_seconds,
                       ttfb_excess_seconds=round(float(getattr(gateway, "ttfb_excess_seconds", 0.0) or 0.0), 1),
                       stream_pause_seconds=round(float(getattr(gateway, "stream_pause_seconds", 0.0) or 0.0), 1),
+                      throttle_excess_seconds=round(float(getattr(gateway, "throttle_excess_seconds", 0.0) or 0.0), 1),
+                      throttle_compensated_seconds=throttle_compensated_seconds,
+                      baseline_stream_tps=baseline_stream_tps,
+                      throttle_cap_saturated=throttle_cap_saturated,
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts,
                       token_budget_refused=budget_refused,

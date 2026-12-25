@@ -92,11 +92,6 @@ NAIVE_START_COMPOSITE_UQ_WEIGHT = 0.75  # uq weight in baseline-aware composite 
 NAIVE_START_COMPOSITE_PRE_WEIGHT = 0.25  # pre weight in baseline-aware composite floor for naive/probe-failing starts
 NAIVE_START_COMPOSITE_PROBE_BONUS = 0.10  # probe-gain weight in baseline-aware composite floor on broken starts
 NAIVE_START_STRONG_WF_SCORE = 0.03  # minimum positive walk-forward score for naive-start small pre-fold blip relaxation
-NEGATIVE_START_PRE_SOFT_FLOOR = -2.0 * PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance escaping a broken (<0) start
-NEGATIVE_PRE_PROBE_MIN_GAIN = 0.40  # minimum probe jump (+40pp) to relax pre_fold on an already-negative pre_start
-NEGATIVE_PRE_PROBE_SOFT_FLOOR = -2.0 * PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance (-0.05) when pre_start < 0
-PRE_ASYMMETRY_MIN_GAP = 0.05  # minimum (pre_start - start_score) gap signaling pre/uq asymmetry on evolved starts
-PRE_ASYMMETRY_SOFT_FLOOR = -PRE_MAX_LOSS_CAP  # bounded pre-fold tolerance under strong pre/uq asymmetry
 UQ_CATASTROPHIC_HORIZON_MULT = 2.0  # single-fold catastrophic uq horizon guard multiplier when pre_fold is available
 PRE_HORIZON_CATASTROPHIC_CAP = 0.10  # bounded single-horizon collapse cap on pre_fold when pre_start >= 0
 PROBE_FIX_MIN_GAIN = 0.10  # minimum probe pass-rate gain (+10pp) to unblock strong-start probe-fix submissions
@@ -138,9 +133,8 @@ STRONG_TEMPLATE_SCORE_FLOOR = 0.15  # non-naive strong template threshold for ti
 STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold requiring pre_delta >= 0 and uq_delta > 0
 STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # high probe compliance floor paired with >STRONG_START_FLOOR
 STRONG_TEMPLATE_HORIZON_CAP = 0.03  # tightened per-horizon regression cap when overwriting strong templates
-STRONG_TEMPLATE_PRE_HORIZON_MULT = 1.5  # strong-template per-horizon pre-fold floor multiplier: -max(0.03, 1.5 * cap)
 STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # tightened pre-fold floor on strong templates below 0.20
-BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to block full overwrite
+BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to emit blend_opportunity tip
 LOCAL_ACTIVE_CONTROL_NONREG_TOL = 0.02  # tolerance on local active_control_pass_rate non-regression
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
@@ -621,13 +615,18 @@ def paired_block_se_stats(
     if counts is None:
         counts = iid_counts(n_blocks, int(resamples), seed_mat)
 
-    c_cells = cell_objectives(cand_sums.total(counts))
-    s_cells = cell_objectives(start_sums.total(counts))
-    diff_cells = c_cells - s_cells
-    w_sum = float(weights.sum())
-    overall_draws = (weights @ diff_cells) / w_sum
+    c_tot = cand_sums.total(counts)
+    s_tot = start_sums.total(counts)
+    raw_overall_draws = objective(c_tot, weights) - objective(s_tot, weights)
+    valid_overall = (c_tot.eligible > 0).any(axis=0) & (s_tot.eligible > 0).any(axis=0)
+    overall_draws = raw_overall_draws[valid_overall] if np.any(valid_overall) else raw_overall_draws
     fin_overall = overall_draws[np.isfinite(overall_draws)]
     se_overall = float(np.std(fin_overall, ddof=1)) if fin_overall.size >= 2 else None
+
+    c_cells = cell_objectives(c_tot)
+    s_cells = cell_objectives(s_tot)
+    c_active = c_tot.eligible > 0
+    s_active = s_tot.eligible > 0
 
     horizon_se: dict[int, float] = {}
     by_h: dict[int, list[int]] = {}
@@ -635,10 +634,19 @@ def paired_block_se_stats(
         by_h.setdefault(int(cell.horizon), []).append(ci)
     for h, idxs in by_h.items():
         hw = weights[idxs]
-        hw_sum = float(hw.sum())
-        if hw_sum <= 0.0:
+        if float(hw.sum()) <= 0.0:
             continue
-        h_draws = (hw @ diff_cells[idxs]) / hw_sum
+        c_eff_w = np.where(c_active[idxs], hw[:, None], 0.0)
+        s_eff_w = np.where(s_active[idxs], hw[:, None], 0.0)
+        c_w_sum = c_eff_w.sum(axis=0)
+        s_w_sum = s_eff_w.sum(axis=0)
+        valid_h = (c_w_sum > 0.0) & (s_w_sum > 0.0)
+        if not np.any(valid_h):
+            continue
+        with np.errstate(invalid="ignore", divide="ignore"):
+            c_h = (c_eff_w * c_cells[idxs]).sum(axis=0) / c_w_sum
+            s_h = (s_eff_w * s_cells[idxs]).sum(axis=0) / s_w_sum
+        h_draws = (c_h - s_h)[valid_h]
         fin_h = h_draws[np.isfinite(h_draws)]
         if fin_h.size >= 2:
             horizon_se[h] = float(np.std(fin_h, ddof=1))
@@ -1431,6 +1439,59 @@ def _calibrated_target_probe_bar(
     return max(CALIBRATED_PROBE_TARGET_BAR, min_floor)
 
 
+def _pre_invalid_diagnostics(pre_report: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract structured diagnostic telemetry from a failed or unhealthy pre-fold judge report."""
+
+    if not isinstance(pre_report, Mapping):
+        return {
+            "pre_status": "unavailable",
+            "pre_error": "",
+            "pre_coverage": None,
+            "pre_origins": None,
+            "pre_score": None,
+        }
+    raw_status = str(pre_report.get("status") or "unknown").strip() or "unknown"
+    err_parts: list[str] = []
+    raw_errors = pre_report.get("errors")
+    if isinstance(raw_errors, (list, tuple)):
+        err_parts.extend(str(item).strip() for item in raw_errors if item)
+    elif isinstance(raw_errors, str) and raw_errors.strip():
+        err_parts.append(raw_errors.strip())
+    raw_err = pre_report.get("error")
+    if isinstance(raw_err, str) and raw_err.strip() and raw_err.strip() not in err_parts:
+        err_parts.append(raw_err.strip())
+    if not err_parts:
+        raw_msg = pre_report.get("message") or pre_report.get("last_model_tool_error")
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            err_parts.append(raw_msg.strip())
+    pre_error = "; ".join(err_parts)[:400]
+    raw_cov = pre_report.get("coverage")
+    pre_cov = (
+        round(float(raw_cov), 4)
+        if isinstance(raw_cov, (int, float)) and not isinstance(raw_cov, bool) and math.isfinite(float(raw_cov))
+        else None
+    )
+    raw_orig = pre_report.get("origins")
+    pre_orig = (
+        int(raw_orig)
+        if isinstance(raw_orig, (int, float)) and not isinstance(raw_orig, bool) and math.isfinite(float(raw_orig))
+        else None
+    )
+    raw_score = pre_report.get("score")
+    pre_score = (
+        round(float(raw_score), 4)
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(float(raw_score))
+        else None
+    )
+    return {
+        "pre_status": raw_status,
+        "pre_error": pre_error,
+        "pre_coverage": pre_cov,
+        "pre_origins": pre_orig,
+        "pre_score": pre_score,
+    }
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -1439,6 +1500,7 @@ def walk_forward_selection(
     start_pre: Evaluation | None = None,
     pre_available: bool = True,
     pre_invalid: bool = False,
+    pre_report: Mapping[str, Any] | None = None,
     margin: float | None = None,
     unique_evals: int = 1,
     candidate_probes: Mapping[str, Any] | None = None,
@@ -1449,7 +1511,7 @@ def walk_forward_selection(
     target_probe_bar: float | None = None,
     _two_fold_prelim: bool = False,
 ) -> dict[str, Any]:
-    """Two-fold causal walk-forward selection gated by paired moving-block bootstrap ``SE_paired``."""
+    """Non-short-circuiting two-fold causal walk-forward selection gated by paired moving-block SE."""
 
     def _finalize(res: dict[str, Any]) -> dict[str, Any]:
         if candidate_probes is not None and (start_probes is not None or require_probes):
@@ -1655,6 +1717,26 @@ def walk_forward_selection(
     eff_horizon_cap = round(max(uq_h_caps.values()), 4) if uq_h_caps else eff_base_h_cap
     blend50_score = _blend50_uq_score(candidate, start) if is_strong_template_start else None
 
+    # Non-blocking advisory when 50/50 blend with start exceeds standalone replacement:
+    # never penalizes genuinely orthogonal models that beat start on UQ/pre/horizons/probes.
+    blend_opportunity: dict[str, Any] | None = None
+    if (
+        tighten_strong_template
+        and blend50_score is not None
+        and math.isfinite(cand_score)
+        and blend50_score > cand_score + BLEND_SHRINKAGE_TOL
+    ):
+        b50_gap = round(cand_score - blend50_score, 4)
+        blend_opportunity = {
+            "blend50_uq_score": round(blend50_score, 4),
+            "blend50_uq_gap": b50_gap,
+            "tip": (
+                f"0.5*start + 0.5*candidate 本地得分 {blend50_score:+.4f} 高于独立替换 {cand_score:+.4f}"
+                f"（潜在融合增益 {blend50_score - cand_score:+.4f}）；候选误差与起始模板互补，"
+                "建议考虑与起始模板融合以获取额外收益（非阻塞提示）。"
+            ),
+        }
+
     base: dict[str, Any] = {
         **diagnostic,
         "windows": enriched_windows,
@@ -1678,72 +1760,78 @@ def walk_forward_selection(
             if (blend50_score is not None and math.isfinite(cand_score))
             else {}
         ),
+        **({"blend_opportunity": blend_opportunity} if blend_opportunity is not None else {}),
         **({"se_uq_paired": round(se_uq, 6)} if se_uq is not None else {}),
     }
-    def _finalize_fail(res: dict[str, Any]) -> dict[str, Any]:
-        return res if _two_fold_prelim else _finalize(res)
+
+    # Accumulate ALL failing Phase-1 (UQ) gates without short-circuiting.
+    failed_gates: list[str] = []
+
+    def _add_fail(gate: str) -> None:
+        if gate not in failed_gates:
+            failed_gates.append(gate)
 
     if not math.isfinite(uq_delta) or not math.isfinite(min_uq_h) or not math.isfinite(min_win):
-        return _finalize_fail({**base, "reason": "nonfinite_score"})
+        _add_fail("nonfinite_score")
+
     uq_probe_fix_bypass = False
-    if uq_delta + SCORE_TOLERANCE < eff_margin:
-        if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol) or (
-            strong_start_probe_fix
-            and (
-                (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
-                or (not two_fold_scale and uq_delta > SCORE_TOLERANCE)
-            )
+    if math.isfinite(uq_delta):
+        if uq_delta + SCORE_TOLERANCE < eff_margin:
+            if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol) or (
+                strong_start_probe_fix
+                and (
+                    (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
+                    or (not two_fold_scale and uq_delta > SCORE_TOLERANCE)
+                )
+            ):
+                uq_probe_fix_bypass = True
+            else:
+                _add_fail("overall_gain_below_margin")
+        if (
+            tighten_strong_template
+            and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
+            and uq_delta <= SCORE_TOLERANCE
         ):
-            uq_probe_fix_bypass = True
-        else:
-            return _finalize_fail({**base, "reason": "overall_gain_below_margin"})
-    if (
-        tighten_strong_template
-        and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
-        and uq_delta <= SCORE_TOLERANCE
-    ):
-        return _finalize_fail({**base, "reason": "overall_gain_below_margin"})
-    if (
-        tighten_strong_template
-        and blend50_score is not None
-        and math.isfinite(cand_score)
-        and blend50_score > cand_score + BLEND_SHRINKAGE_TOL
-    ):
-        return _finalize_fail({**base, "reason": "blend_shrinkage_beats_replacement"})
+            _add_fail("overall_gain_below_margin")
+
     if len(win_gains) >= WINDOW_COUNT and window_loss_exceeded:
-        return _finalize_fail({**base, "reason": "window_loss_above_cap"})
+        _add_fail("window_loss_above_cap")
+
+    horizon_meta: dict[str, Any] = {}
     if two_fold_scale:
         if uq_horizon_catastrophic:
             tripped_h, tripped_delta, tripped_cap = min(
                 uq_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
             )
-            return _finalize_fail({
-                **base,
-                "reason": "horizon_loss_above_cap",
+            _add_fail("horizon_loss_above_cap")
+            horizon_meta = {
                 "effective_horizon_loss_cap": tripped_cap,
                 "tripped_horizon": tripped_h,
                 "tripped_horizon_delta": round(tripped_delta, 4),
                 "tripped_horizon_cap": tripped_cap,
                 "tripped_horizon_scope": "uq_catastrophic",
-            })
+            }
     elif uq_horizon_exceeded:
         tripped_h, tripped_delta, tripped_cap = min(
             uq_tripped, key=lambda item: (item[1] + item[2], item[0])
         )
-        return _finalize_fail({
-            **base,
-            "reason": "horizon_loss_above_cap",
+        _add_fail("horizon_loss_above_cap")
+        horizon_meta = {
             "effective_horizon_loss_cap": tripped_cap,
             "tripped_horizon": tripped_h,
             "tripped_horizon_delta": round(tripped_delta, 4),
             "tripped_horizon_cap": tripped_cap,
             "tripped_horizon_scope": "uq",
-        })
+        }
+
     if not pre_available:
-        return _finalize({
+        passed_p1 = len(failed_gates) == 0
+        p1_result: dict[str, Any] = {
             **base,
-            "passed": True,
-            "reason": "passed_single_fold",
+            **horizon_meta,
+            "passed": passed_p1,
+            "reason": "passed_single_fold" if passed_p1 else failed_gates[0],
+            "failed_gates": list(failed_gates),
             "walk_forward_score": cand_score,
             **(
                 {
@@ -1755,12 +1843,24 @@ def walk_forward_selection(
                         else {}
                     ),
                 }
-                if (uq_probe_fix_bypass and not _two_fold_prelim and probe_gain is not None)
+                if (passed_p1 and uq_probe_fix_bypass and not _two_fold_prelim and probe_gain is not None)
                 else {}
             ),
-        })
+        }
+        return p1_result if _two_fold_prelim else _finalize(p1_result)
+
     if pre_invalid or candidate_pre is None or start_pre is None:
-        return {**base, "reason": "pre_fold_invalid"}
+        _add_fail("pre_fold_invalid")
+        pre_diag = _pre_invalid_diagnostics(pre_report)
+        invalid_res = {
+            **base,
+            **horizon_meta,
+            **pre_diag,
+            "passed": False,
+            "reason": failed_gates[0],
+            "failed_gates": list(failed_gates),
+        }
+        return invalid_res if _two_fold_prelim else _finalize(invalid_res)
 
     pre_score = candidate_pre.score()
     pre_base = start_pre.score()
@@ -1816,89 +1916,19 @@ def walk_forward_selection(
     else:
         pre_block_scale = 1.0
     eff_pre_z = SE_PRE_Z * pre_block_scale
-    pre_floor = (
+    base_pre_floor = (
         round(max(-PRE_MAX_LOSS_CAP, -eff_pre_z * se_pre), 6)
         if (has_pre_se and se_pre is not None)
         else WALK_FORWARD_PRE_FLOOR
     )
 
+    # Three mutually disjoint pre_floor regimes: "probe_repair" | "naive_start" | "standard".
     is_naive_start = bool(
         math.isfinite(start_score)
         and start_score <= NON_TRIVIAL_START_SCORE
         and math.isfinite(pre_base)
         and pre_base <= NON_TRIVIAL_START_SCORE
     )
-    naive_start_pre_relaxed = False
-    if (
-        is_naive_start
-        and probes_ok_for_relax
-        and math.isfinite(wf_score)
-        and math.isfinite(wf_delta)
-        and wf_score >= NAIVE_START_STRONG_WF_SCORE
-        and wf_delta + SCORE_TOLERANCE >= eff_wf_margin
-        and pre_floor > NAIVE_START_PRE_SOFT_FLOOR
-    ):
-        pre_floor = round(NAIVE_START_PRE_SOFT_FLOOR, 6)
-        naive_start_pre_relaxed = True
-
-    negative_start_pre_relaxed = False
-    if (
-        math.isfinite(start_score)
-        and start_score < 0.0
-        and math.isfinite(cand_score)
-        and cand_score > 0.0
-        and probes_ok_for_relax
-        and math.isfinite(wf_delta)
-        and wf_delta + SCORE_TOLERANCE >= eff_wf_margin
-        and pre_floor > NEGATIVE_START_PRE_SOFT_FLOOR
-    ):
-        pre_floor = round(NEGATIVE_START_PRE_SOFT_FLOOR, 6)
-        negative_start_pre_relaxed = True
-
-    pre_asymmetry_relaxed = False
-    if (
-        not tighten_strong_template
-        and math.isfinite(start_score)
-        and start_score > NON_TRIVIAL_START_SCORE
-        and math.isfinite(pre_base)
-        and (pre_base - start_score) >= PRE_ASYMMETRY_MIN_GAP - SCORE_TOLERANCE
-        and probes_ok_for_relax
-        and math.isfinite(uq_delta)
-        and math.isfinite(wf_delta)
-        and uq_delta + SCORE_TOLERANCE >= 2.0 * eff_wf_margin
-        and wf_delta + SCORE_TOLERANCE >= 2.0 * eff_wf_margin
-        and pre_floor > PRE_ASYMMETRY_SOFT_FLOOR
-    ):
-        pre_floor = round(PRE_ASYMMETRY_SOFT_FLOOR, 6)
-        pre_asymmetry_relaxed = True
-
-    if tighten_strong_template:
-        strong_pre_floor = (
-            0.0
-            if start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
-            else STRONG_TEMPLATE_PRE_SOFT_FLOOR
-        )
-        if pre_floor < strong_pre_floor:
-            pre_floor = round(strong_pre_floor, 6)
-
-    negative_pre_probe_relaxed = False
-    if (
-        math.isfinite(pre_base)
-        and pre_base < 0.0
-        and math.isfinite(uq_delta)
-        and uq_delta > SCORE_TOLERANCE
-        and probes_ok_for_relax
-        and probe_gain is not None
-        and probe_gain + 1e-9 >= NEGATIVE_PRE_PROBE_MIN_GAIN
-        and cand_pr_for_pre is not None
-        and cand_pr_for_pre + 1e-9 >= probe_repair_floor
-        and pre_floor > NEGATIVE_PRE_PROBE_SOFT_FLOOR
-    ):
-        pre_floor = round(NEGATIVE_PRE_PROBE_SOFT_FLOOR, 6)
-        negative_pre_probe_relaxed = True
-
-    naive_start_composite_relaxed = False
-    naive_start_composite_score: float | None = None
     start_is_naive_baseline = bool(
         math.isfinite(start_score)
         and start_score <= NAIVE_START_SCORE_THRESHOLD
@@ -1909,50 +1939,81 @@ def walk_forward_selection(
         start_pr_for_pre is not None
         and start_pr_for_pre + 1e-9 < probe_repair_floor
         and math.isfinite(pre_base)
-        and 0.0 <= pre_base <= NON_TRIVIAL_START_SCORE
+        and pre_base <= NON_TRIVIAL_START_SCORE
     )
     cand_has_verified_probes = bool(
         cand_pr_for_pre is not None
         and cand_probe_status_for_pre not in ("skipped_inactive", "not_declared", "error")
         and cand_pr_for_pre + 1e-9 >= min_req_for_pre
         and (start_pr_for_pre is None or cand_pr_for_pre + 1e-9 >= start_pr_for_pre)
-        and (not start_is_probe_failing or (start_pr_for_pre is not None and cand_pr_for_pre > start_pr_for_pre + 1e-9))
-    )
-    if (
-        (start_is_naive_baseline or start_is_probe_failing)
-        and cand_has_verified_probes
-        and math.isfinite(uq_delta)
-        and uq_delta > SCORE_TOLERANCE
-        and math.isfinite(cand_score)
-        and cand_score > SCORE_TOLERANCE
-        and math.isfinite(pre_score)
-        and math.isfinite(pre_delta)
-        and pre_delta + SCORE_TOLERANCE < pre_floor
-        and pre_score + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
-        and pre_delta + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
-    ):
-        probe_bonus = NAIVE_START_COMPOSITE_PROBE_BONUS * max(0.0, float(probe_gain or 0.0))
-        comp_score = (
-            NAIVE_START_COMPOSITE_UQ_WEIGHT * float(uq_delta)
-            + NAIVE_START_COMPOSITE_PRE_WEIGHT * float(pre_delta)
-            + probe_bonus
+        and (
+            not start_is_probe_failing
+            or (start_pr_for_pre is not None and cand_pr_for_pre > start_pr_for_pre + 1e-9)
         )
-        if math.isfinite(comp_score) and comp_score + SCORE_TOLERANCE >= 0.0:
-            pre_floor = round(NAIVE_START_PRE_CATASTROPHIC_FLOOR, 6)
-            naive_start_composite_relaxed = True
-            naive_start_composite_score = round(comp_score, 4)
+    )
 
+    pre_floor = base_pre_floor
+    naive_start_pre_relaxed = False
+    naive_start_composite_relaxed = False
+    naive_start_composite_score: float | None = None
     probe_repair_pre_relaxed = False
-    if (
-        strong_start_probe_repair
-        and math.isfinite(uq_delta)
-        and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
-        and math.isfinite(wf_delta)
-        and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
-        and pre_floor > -repair_wf_tol
-    ):
-        pre_floor = round(-repair_wf_tol, 6)
-        probe_repair_pre_relaxed = True
+
+    if strong_start_probe_repair:
+        pre_regime = "probe_repair"
+        if (
+            math.isfinite(uq_delta)
+            and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
+            and math.isfinite(wf_delta)
+            and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
+            and pre_floor > -repair_wf_tol
+        ):
+            pre_floor = round(-repair_wf_tol, 6)
+            probe_repair_pre_relaxed = True
+    elif start_is_naive_baseline or start_is_probe_failing:
+        pre_regime = "naive_start"
+        if (
+            is_naive_start
+            and probes_ok_for_relax
+            and math.isfinite(wf_score)
+            and math.isfinite(wf_delta)
+            and wf_score >= NAIVE_START_STRONG_WF_SCORE
+            and wf_delta + SCORE_TOLERANCE >= eff_wf_margin
+            and pre_floor > NAIVE_START_PRE_SOFT_FLOOR
+        ):
+            pre_floor = round(NAIVE_START_PRE_SOFT_FLOOR, 6)
+            naive_start_pre_relaxed = True
+        if (
+            cand_has_verified_probes
+            and math.isfinite(uq_delta)
+            and uq_delta > SCORE_TOLERANCE
+            and math.isfinite(cand_score)
+            and cand_score > SCORE_TOLERANCE
+            and math.isfinite(pre_score)
+            and math.isfinite(pre_delta)
+            and pre_delta + SCORE_TOLERANCE < pre_floor
+            and pre_score + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
+            and pre_delta + SCORE_TOLERANCE >= NAIVE_START_PRE_CATASTROPHIC_FLOOR
+        ):
+            probe_bonus = NAIVE_START_COMPOSITE_PROBE_BONUS * max(0.0, float(probe_gain or 0.0))
+            comp_score = (
+                NAIVE_START_COMPOSITE_UQ_WEIGHT * float(uq_delta)
+                + NAIVE_START_COMPOSITE_PRE_WEIGHT * float(pre_delta)
+                + probe_bonus
+            )
+            if math.isfinite(comp_score) and comp_score + SCORE_TOLERANCE >= 0.0:
+                pre_floor = round(NAIVE_START_PRE_CATASTROPHIC_FLOOR, 6)
+                naive_start_composite_relaxed = True
+                naive_start_composite_score = round(comp_score, 4)
+    else:
+        pre_regime = "standard"
+        if tighten_strong_template:
+            strong_pre_floor = (
+                0.0
+                if start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
+                else STRONG_TEMPLATE_PRE_SOFT_FLOOR
+            )
+            if pre_floor < strong_pre_floor:
+                pre_floor = round(strong_pre_floor, 6)
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -1991,13 +2052,7 @@ def walk_forward_selection(
             if wf_h_val is None or not math.isfinite(wf_h_val) or wf_h_val < -SCORE_TOLERANCE:
                 strong_uq_h_tripped.append((h, h_delta, h_cap))
     wf_horizon_exceeded = bool(wf_tripped)
-    pre_fold_explicitly_relaxed = bool(
-        naive_start_pre_relaxed
-        or naive_start_composite_relaxed
-        or negative_start_pre_relaxed
-        or pre_asymmetry_relaxed
-        or negative_pre_probe_relaxed
-    )
+    pre_fold_explicitly_relaxed = bool(naive_start_pre_relaxed or naive_start_composite_relaxed)
     pre_catastrophic_tripped: list[tuple[int, float, float]] = []
     if math.isfinite(pre_base) and pre_base >= 0.0 and not pre_fold_explicitly_relaxed:
         for h, pre_h_val in pre_h_raw.items():
@@ -2005,33 +2060,91 @@ def walk_forward_selection(
                 pre_catastrophic_tripped.append((h, pre_h_val, PRE_HORIZON_CATASTROPHIC_CAP))
     wf_h_caps_out = {str(h): cap for h, cap in wf_h_caps.items()}
     eff_wf_horizon_cap = round(max(wf_h_caps.values()), 4) if wf_h_caps else eff_horizon_cap
-    strong_pre_h_tripped: list[tuple[int, float, float]] = []
-    strong_pre_h_floor_val: float | None = None
-    if tighten_strong_template and math.isfinite(pre_base) and pre_base >= 0.0 and not pre_fold_explicitly_relaxed:
-        strong_pre_h_floor_val = round(
-            -max(STRONG_TEMPLATE_HORIZON_CAP, STRONG_TEMPLATE_PRE_HORIZON_MULT * eff_wf_horizon_cap),
-            4,
-        )
-        for h, pre_h_val in pre_h_raw.items():
-            task_cap = float(wf_h_caps.get(h, eff_wf_horizon_cap))
-            pre_h_cap = round(
-                max(STRONG_TEMPLATE_HORIZON_CAP, STRONG_TEMPLATE_PRE_HORIZON_MULT * task_cap),
-                4,
-            )
-            if math.isfinite(pre_h_val) and pre_h_val < -pre_h_cap - SCORE_TOLERANCE:
-                strong_pre_h_tripped.append((h, pre_h_val, pre_h_cap))
 
+    # Accumulate ALL Phase-2 (pre-fold + walk-forward) failures without short-circuiting.
+    if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
+        _add_fail("nonfinite_score")
+
+    pre_noise_tolerated = bool(
+        math.isfinite(pre_delta)
+        and pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
+        and pre_delta + SCORE_TOLERANCE >= pre_floor
+    )
+    if math.isfinite(pre_delta) and pre_delta + SCORE_TOLERANCE < pre_floor:
+        _add_fail("pre_fold_regression")
+
+    if wf_horizon_exceeded:
+        pre_h_catastrophic = any(
+            math.isfinite(v) and v + SCORE_TOLERANCE < NAIVE_START_PRE_CATASTROPHIC_FLOOR
+            for v in pre_h_raw.values()
+        )
+        if not (naive_start_composite_relaxed and not uq_horizon_exceeded and not pre_h_catastrophic):
+            _add_fail("horizon_loss_above_cap")
+            if not horizon_meta:
+                tripped_h, tripped_delta, tripped_cap = min(
+                    wf_tripped, key=lambda item: (item[1] + item[2], item[0])
+                )
+                horizon_meta = {
+                    "effective_horizon_loss_cap": tripped_cap,
+                    "tripped_horizon": tripped_h,
+                    "tripped_horizon_delta": round(tripped_delta, 4),
+                    "tripped_horizon_cap": tripped_cap,
+                    "tripped_horizon_scope": "walk_forward",
+                }
+    if strong_uq_h_tripped:
+        _add_fail("horizon_loss_above_cap")
+        if not horizon_meta:
+            tripped_h, tripped_delta, tripped_cap = min(
+                strong_uq_h_tripped, key=lambda item: (item[1] + item[2], item[0])
+            )
+            horizon_meta = {
+                "effective_horizon_loss_cap": tripped_cap,
+                "tripped_horizon": tripped_h,
+                "tripped_horizon_delta": round(tripped_delta, 4),
+                "tripped_horizon_cap": tripped_cap,
+                "tripped_horizon_scope": "uq_strong_template",
+            }
+    if pre_catastrophic_tripped:
+        _add_fail("horizon_loss_above_cap")
+        if not horizon_meta:
+            tripped_h, tripped_delta, tripped_cap = min(
+                pre_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
+            )
+            horizon_meta = {
+                "effective_horizon_loss_cap": tripped_cap,
+                "tripped_horizon": tripped_h,
+                "tripped_horizon_delta": round(tripped_delta, 4),
+                "tripped_horizon_cap": tripped_cap,
+                "tripped_horizon_scope": "pre_catastrophic",
+            }
+
+    probe_fix_unblocked = False
+    if math.isfinite(wf_delta) and wf_delta + SCORE_TOLERANCE < eff_wf_margin:
+        if naive_start_composite_relaxed:
+            pass
+        elif (
+            strong_start_probe_repair
+            and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
+            and math.isfinite(uq_delta)
+            and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
+        ) or (
+            strong_start_probe_fix
+            and wf_delta > SCORE_TOLERANCE
+            and math.isfinite(uq_delta)
+            and uq_delta >= -SCORE_TOLERANCE
+        ):
+            probe_fix_unblocked = True
+        else:
+            _add_fail("walk_forward_gain_below_margin")
+
+    passed_all = len(failed_gates) == 0
     enriched: dict[str, Any] = {
         **base,
         "effective_mean_margin": eff_wf_margin,
         "effective_pre_floor": pre_floor,
+        "pre_regime": pre_regime,
         "effective_horizon_loss_cap": eff_wf_horizon_cap,
         "wf_horizon_caps": wf_h_caps_out,
-        **(
-            {"strong_template_pre_horizon_floor": strong_pre_h_floor_val}
-            if strong_pre_h_floor_val is not None
-            else {}
-        ),
         "pre_score": round(pre_score, 4),
         "pre_start": round(pre_base, 4),
         "pre_delta": pre_delta,
@@ -2043,109 +2156,24 @@ def walk_forward_selection(
         "walk_forward_score": wf_score,
         **({"se_pre_paired": round(se_pre, 6)} if se_pre is not None else {}),
         **({"se_wf_paired": round(se_wf, 6)} if se_wf is not None else {}),
-    }
-    if not math.isfinite(pre_delta) or not math.isfinite(min_pre_h) or not math.isfinite(min_wf_h):
-        return _finalize({**enriched, "reason": "nonfinite_score"})
-    pre_noise_tolerated = bool(
-        pre_delta + SCORE_TOLERANCE < WALK_FORWARD_PRE_FLOOR
-        and pre_delta + SCORE_TOLERANCE >= pre_floor
-    )
-    if pre_delta + SCORE_TOLERANCE < pre_floor:
-        return _finalize({**enriched, "reason": "pre_fold_regression"})
-    if wf_horizon_exceeded:
-        pre_h_catastrophic = any(
-            math.isfinite(v) and v + SCORE_TOLERANCE < NAIVE_START_PRE_CATASTROPHIC_FLOOR
-            for v in pre_h_raw.values()
-        )
-        if not (naive_start_composite_relaxed and not uq_horizon_exceeded and not pre_h_catastrophic):
-            tripped_h, tripped_delta, tripped_cap = min(
-                wf_tripped, key=lambda item: (item[1] + item[2], item[0])
-            )
-            return _finalize({
-                **enriched,
-                "reason": "horizon_loss_above_cap",
-                "effective_horizon_loss_cap": tripped_cap,
-                "tripped_horizon": tripped_h,
-                "tripped_horizon_delta": round(tripped_delta, 4),
-                "tripped_horizon_cap": tripped_cap,
-                "tripped_horizon_scope": "walk_forward",
-            })
-    if strong_uq_h_tripped:
-        tripped_h, tripped_delta, tripped_cap = min(
-            strong_uq_h_tripped, key=lambda item: (item[1] + item[2], item[0])
-        )
-        return _finalize({
-            **enriched,
-            "reason": "horizon_loss_above_cap",
-            "effective_horizon_loss_cap": tripped_cap,
-            "tripped_horizon": tripped_h,
-            "tripped_horizon_delta": round(tripped_delta, 4),
-            "tripped_horizon_cap": tripped_cap,
-            "tripped_horizon_scope": "uq_strong_template",
-        })
-    if strong_pre_h_tripped:
-        tripped_h, tripped_delta, tripped_cap = min(
-            strong_pre_h_tripped, key=lambda item: (item[1] + item[2], item[0])
-        )
-        return _finalize({
-            **enriched,
-            "reason": "horizon_loss_above_cap",
-            "effective_horizon_loss_cap": tripped_cap,
-            "tripped_horizon": tripped_h,
-            "tripped_horizon_delta": round(tripped_delta, 4),
-            "tripped_horizon_cap": tripped_cap,
-            "tripped_horizon_scope": "pre_strong_template",
-        })
-    if pre_catastrophic_tripped:
-        tripped_h, tripped_delta, tripped_cap = min(
-            pre_catastrophic_tripped, key=lambda item: (item[1] + item[2], item[0])
-        )
-        return _finalize({
-            **enriched,
-            "reason": "horizon_loss_above_cap",
-            "effective_horizon_loss_cap": tripped_cap,
-            "tripped_horizon": tripped_h,
-            "tripped_horizon_delta": round(tripped_delta, 4),
-            "tripped_horizon_cap": tripped_cap,
-            "tripped_horizon_scope": "pre_catastrophic",
-        })
-    probe_fix_unblocked = False
-    if wf_delta + SCORE_TOLERANCE < eff_wf_margin:
-        if naive_start_composite_relaxed:
-            pass
-        elif (
-            strong_start_probe_repair
-            and math.isfinite(wf_delta)
-            and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
-            and math.isfinite(uq_delta)
-            and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
-        ) or (
-            strong_start_probe_fix
-            and math.isfinite(wf_delta)
-            and wf_delta > SCORE_TOLERANCE
-            and math.isfinite(uq_delta)
-            and uq_delta >= -SCORE_TOLERANCE
-        ):
-            probe_fix_unblocked = True
-        else:
-            return _finalize({**enriched, "reason": "walk_forward_gain_below_margin"})
-    return _finalize({
-        **enriched,
-        "passed": True,
-        "reason": "passed",
-        **({"pre_noise_tolerated": True} if pre_noise_tolerated else {}),
-        **({"naive_start_pre_relaxed": True} if (naive_start_pre_relaxed and pre_noise_tolerated) else {}),
+        **horizon_meta,
+        "passed": passed_all,
+        "reason": "passed" if passed_all else failed_gates[0],
+        "failed_gates": list(failed_gates),
+        **({"pre_noise_tolerated": True} if (passed_all and pre_noise_tolerated) else {}),
+        **(
+            {"naive_start_pre_relaxed": True}
+            if (passed_all and naive_start_pre_relaxed and pre_noise_tolerated)
+            else {}
+        ),
         **(
             {
                 "naive_start_composite_relaxed": True,
                 "composite_score": naive_start_composite_score,
             }
-            if naive_start_composite_relaxed
+            if (passed_all and naive_start_composite_relaxed)
             else {}
         ),
-        **({"negative_start_pre_relaxed": True} if (negative_start_pre_relaxed and pre_noise_tolerated) else {}),
-        **({"pre_asymmetry_relaxed": True} if (pre_asymmetry_relaxed and pre_noise_tolerated) else {}),
-        **({"negative_pre_probe_relaxed": True} if (negative_pre_probe_relaxed and pre_noise_tolerated) else {}),
         **(
             {
                 "probe_fix_unblocked": True,
@@ -2156,10 +2184,15 @@ def walk_forward_selection(
                     else {}
                 ),
             }
-            if ((probe_fix_unblocked or uq_probe_fix_bypass or probe_repair_pre_relaxed) and probe_gain is not None)
+            if (
+                passed_all
+                and (probe_fix_unblocked or uq_probe_fix_bypass or probe_repair_pre_relaxed)
+                and probe_gain is not None
+            )
             else {}
         ),
-    })
+    }
+    return _finalize(enriched)
 
 
 def _skip_submission_file(name: str) -> bool:
@@ -4442,30 +4475,58 @@ class EpisodeTools:
                             "policy": policy,
                             "passed": False,
                             "reason": "pre_fold_invalid",
+                            "failed_gates": ["pre_fold_invalid"],
                             "local_stage_empty": True,
                             "stage_origins": 0,
                             "pre_available": True,
+                            **_pre_invalid_diagnostics(pre_report),
                         }
                     cand_pre_score = cand_pre.score()
-                    if not math.isfinite(cand_pre_score) or cand_pre_score < RECOVERY_SCORE_FLOOR:
+                    start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open)
+                    start_pre_score: float | None = None
+                    if start_pre is not None:
+                        raw_sp = start_pre.score()
+                        if isinstance(raw_sp, (int, float)) and math.isfinite(float(raw_sp)):
+                            start_pre_score = float(raw_sp)
+                    eff_pre_floor = (
+                        round(start_pre_score - PRE_MAX_LOSS_CAP, 6)
+                        if start_pre_score is not None
+                        else RECOVERY_SCORE_FLOOR
+                    )
+                    if not math.isfinite(cand_pre_score) or cand_pre_score + SCORE_TOLERANCE < eff_pre_floor:
                         return True, {
                             "policy": policy,
                             "passed": False,
                             "reason": "pre_fold_regression",
+                            "failed_gates": ["pre_fold_regression"],
                             "local_stage_empty": True,
                             "stage_origins": 0,
                             "pre_available": True,
                             "pre_score": round(cand_pre_score, 4) if math.isfinite(cand_pre_score) else None,
-                            "pre_floor": RECOVERY_SCORE_FLOOR,
+                            **({"pre_start": round(start_pre_score, 4)} if start_pre_score is not None else {}),
+                            **(
+                                {"pre_delta": round(cand_pre_score - start_pre_score, 6)}
+                                if (start_pre_score is not None and math.isfinite(cand_pre_score))
+                                else {}
+                            ),
+                            "pre_floor": eff_pre_floor,
                         }
                     return True, {
                         "policy": policy,
                         "passed": True,
                         "reason": "local_stage_empty",
+                        "failed_gates": [],
                         "local_stage_empty": True,
                         "stage_origins": 0,
                         "pre_available": True,
                         "pre_score": round(cand_pre_score, 4),
+                        **({"pre_start": round(start_pre_score, 4)} if start_pre_score is not None else {}),
+                        **(
+                            {"pre_delta": round(cand_pre_score - start_pre_score, 6)}
+                            if start_pre_score is not None
+                            else {}
+                        ),
+                        "pre_floor": eff_pre_floor,
                         "walk_forward_score": round(cand_pre_score, 6),
                     }
                 if pre_report.get("status") != "ok" or pre_report.get("errors"):
@@ -4553,8 +4614,10 @@ class EpisodeTools:
                             "policy": policy,
                             "passed": False,
                             "reason": "pre_fold_invalid",
+                            "failed_gates": ["pre_fold_invalid"],
                             "recovery_reason": reason,
                             "pre_available": True,
+                            **_pre_invalid_diagnostics(pre_report),
                         }
                     cand_pre_score = cand_pre.score()
                     eff_rec_pre_floor = recovery_floor
@@ -4722,6 +4785,7 @@ class EpisodeTools:
                             start_pre=None,
                             pre_available=True,
                             pre_invalid=True,
+                            pre_report=pre_report,
                             unique_evals=unique_evals,
                         )
                         return True, {
@@ -4729,6 +4793,7 @@ class EpisodeTools:
                             "passed": False,
                             "reason": "pre_fold_invalid",
                             "start_pre_unhealthy": True,
+                            **_pre_invalid_diagnostics(pre_report),
                         }
                     cand_pre_score = cand_pre.score()
                     start_loc_score = self._start_local_score()
@@ -4813,19 +4878,6 @@ class EpisodeTools:
                             and s_pre_val <= NAIVE_START_SCORE_THRESHOLD
                             and c_pre_val < s_pre_val
                         )
-                        or (s_uq_val < 0.0 and c_uq_val > 0.0 and c_pre_val < s_pre_val)
-                        or (
-                            s_uq_val > NON_TRIVIAL_START_SCORE
-                            and (s_pre_val - s_uq_val) >= PRE_ASYMMETRY_MIN_GAP - SCORE_TOLERANCE
-                            and c_pre_val < s_pre_val
-                        )
-                        or (
-                            s_pre_val < 0.0
-                            and c_uq_val > s_uq_val
-                            and c_pre_val < s_pre_val
-                            and sp_rate is not None
-                            and sp_rate <= 1.0 - NEGATIVE_PRE_PROBE_MIN_GAIN + 1e-9
-                        )
                         or (
                             s_uq_val > STRONG_START_FLOOR
                             and sp_rate is not None
@@ -4867,6 +4919,7 @@ class EpisodeTools:
                 start_pre=start_pre,
                 pre_available=True,
                 pre_invalid=not _healthy(pre_report),
+                pre_report=pre_report,
                 unique_evals=unique_evals,
                 candidate_probes=cand_probes,
                 start_probes=start_probes,
@@ -5248,7 +5301,17 @@ class EpisodeTools:
                 eff_win_cap = selection.get("effective_window_loss_cap", WALK_FORWARD_WINDOW_LOSS_CAP)
                 detail = f"：存在本地子窗口显著退化（超过单窗上限 {eff_win_cap:g}）"
             elif reason == "pre_fold_invalid":
-                detail = "：候选程序在更早拟合折前滚检验未通过完整性检查（可能超时或异常）"
+                diag_bits: list[str] = []
+                if selection.get("pre_status"):
+                    diag_bits.append(f"status={selection['pre_status']}")
+                if selection.get("pre_coverage") is not None:
+                    diag_bits.append(f"coverage={selection['pre_coverage']}")
+                if selection.get("pre_origins") is not None:
+                    diag_bits.append(f"origins={selection['pre_origins']}")
+                if selection.get("pre_error"):
+                    diag_bits.append(f"error={str(selection['pre_error'])[:160]}")
+                diag_txt = f"（{', '.join(diag_bits)}）" if diag_bits else "（可能超时或异常）"
+                detail = f"：候选程序在更早拟合折前滚检验未通过完整性检查{diag_txt}"
             elif reason == "pre_fold_unavailable":
                 detail = "：起始程序在更早拟合折前滚检验暂时失败（可重试），无法完成双折校验"
             elif reason == "pre_fold_regression" and isinstance(selection.get("pre_delta"), (int, float)):
@@ -5307,16 +5370,6 @@ class EpisodeTools:
                     detail = f"：本地主动控制方向探针退步（active_control {s_ac:.1%} -> {c_ac:.1%}）"
                 else:
                     detail = "：本地主动控制方向探针较起始模板退步"
-            elif reason == "blend_shrinkage_beats_replacement":
-                b50 = selection.get("blend50_uq_score")
-                c_sc = summary.get("score")
-                if isinstance(b50, (int, float)) and isinstance(c_sc, (int, float)):
-                    detail = (
-                        f"：强模板保护拦截整份覆写——50/50 收缩集成 0.5*start+0.5*cand 本地得分 {float(b50):+.4f} "
-                        f"高于候选独立得分 {float(c_sc):+.4f}，请与起始模板残差融合而非破坏性全量替换"
-                    )
-                else:
-                    detail = "：强模板保护拦截整份覆写——50/50 收缩集成优于独立替换，请与起始模板融合后再提交"
             elif reason == "probe_unverified_low_budget":
                 detail = "：剩余预算不足未能完成本地反事实探针校验，require_probes 门控拦截替换"
             elif reason == "recovery_score_below_floor":
@@ -5644,20 +5697,21 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "MIN_REPLACE_MARGIN", "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
-           "NEGATIVE_START_PRE_SOFT_FLOOR", "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
-           "PRE_ASYMMETRY_MIN_GAP", "PRE_ASYMMETRY_SOFT_FLOOR", "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
+           "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
+           "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
            "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",
            "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP", "STRONG_TEMPLATE_PRE_HORIZON_MULT",
+           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP",
            "STRONG_TEMPLATE_PRE_SOFT_FLOOR",
            "STRONG_TEMPLATE_PROBE_FLOOR", "STRONG_TEMPLATE_SCORE_FLOOR", "STRONG_TEMPLATE_STRICT_PRE_FLOOR",
            "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",
-           "EpisodeTools", "StartCache", "aggregate_runtime_blackbox_warnings", "apply_probe_non_regression_guard",
+           "EpisodeTools", "StartCache", "_pre_invalid_diagnostics", "aggregate_runtime_blackbox_warnings",
+           "apply_probe_non_regression_guard",
            "build_probe_scenario", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
            "find_tsfm_latency_kill_switch_in_files", "find_unbatched_tabular_predict_in_files",

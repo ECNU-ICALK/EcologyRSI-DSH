@@ -20,7 +20,7 @@ can never trade away a cell the incumbent had already won.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -1158,6 +1158,271 @@ def evaluate_candidate_gates(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class LocalCollapseVerdict:
+    """Canonical local collapse detection verdict shared by template screening and candidate checks."""
+
+    collapsed_tasks: list[dict[str, Any]] = field(default_factory=list)
+    collapsed_cells: list[dict[str, Any]] = field(default_factory=list)
+    tiny_n_tasks: list[dict[str, Any]] = field(default_factory=list)
+    tiny_n_cells: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def has_blocking_collapse(self) -> bool:
+        return bool(self.collapsed_tasks or self.collapsed_cells)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _exact_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    return None
+
+
+def _iter_cell_entries(raw_cells: Any) -> list[tuple[str, Mapping[str, Any]]]:
+    entries: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(raw_cells, Mapping):
+        for c_key, c_val in raw_cells.items():
+            if isinstance(c_val, Mapping):
+                entries.append((str(c_val.get("cell") or c_key or "?"), c_val))
+    elif isinstance(raw_cells, Sequence) and not isinstance(raw_cells, (str, bytes)):
+        for c_val in raw_cells:
+            if isinstance(c_val, Mapping):
+                entries.append((str(c_val.get("cell") or "?"), c_val))
+    return entries
+
+
+def check_local_collapse(
+    reports: Mapping[str, Any],
+    reference: Mapping[str, Any] | None = None,
+    *,
+    min_cell_n: int = 10,
+    task_floor: float = -0.05,
+    task_drop: float = 0.15,
+    task_neg_drop: float = 0.10,
+    cell_floor: float = -0.50,
+    explosive_skill: float = 5.0,
+    explosive_rmse_ratio: float = 20.0,
+    skipped_empty: Iterable[str] | None = None,
+    task_origins_fallback: Mapping[str, int] | None = None,
+) -> LocalCollapseVerdict:
+    """Single-source-of-truth local task/cell collapse guard shared by screening and candidate validation.
+
+    Preserves exact sparse-sensor and explosive-prediction semantics:
+    - Offline sparse cell (``eligible == 0``, or legacy stub without ``eligible`` where ``n == 0`` and
+      ``objective`` is absent/non-finite): skipped cleanly.
+    - Online all-NaN/Inf cell (``eligible > 0`` and ``n == 0``): hard-blocked in ``collapsed_cells``.
+    - Non-finite or explosive predictions (non-finite score/skill/rmse, ``|skill| > explosive_skill``,
+      or ``rmse > explosive_rmse_ratio * baseline_rmse``): always hard-blocked regardless of ``n``.
+    - Severe finite drawdown on tiny samples (``0 < n < min_cell_n``): downgraded to non-blocking
+      ``tiny_n_tasks`` / ``tiny_n_cells`` warnings; ``n >= min_cell_n`` (or unknown ``n``) hard-blocks.
+    """
+
+    collapsed_tasks: list[dict[str, Any]] = []
+    collapsed_cells: list[dict[str, Any]] = []
+    tiny_n_tasks: list[dict[str, Any]] = []
+    tiny_n_cells: list[dict[str, Any]] = []
+
+    if not isinstance(reports, Mapping):
+        return LocalCollapseVerdict()
+
+    ref_map: Mapping[str, Any] = reference if isinstance(reference, Mapping) else {}
+    skipped_set = {str(tid) for tid in (skipped_empty or ())}
+    origins_fb: Mapping[str, int] = task_origins_fallback if isinstance(task_origins_fallback, Mapping) else {}
+
+    for t_id_raw, t_rep in sorted(reports.items(), key=lambda item: str(item[0])):
+        t_id = str(t_id_raw)
+        if not isinstance(t_rep, Mapping) or t_id in skipped_set:
+            continue
+        if "status" in t_rep:
+            raw_status = str(t_rep.get("status") or "").strip().lower()
+            if raw_status and raw_status != "ok":
+                continue
+
+        cell_entries = _iter_cell_entries(t_rep.get("cells"))
+        task_origins = _exact_int(t_rep.get("origins"))
+        if task_origins is None and cell_entries:
+            cell_ns = [
+                v
+                for _, c_item in cell_entries
+                for v in (_exact_int(c_item.get("n")), _exact_int(c_item.get("eligible")))
+                if v is not None
+            ]
+            if cell_ns:
+                task_origins = max(cell_ns)
+        if task_origins is None and t_id in origins_fb:
+            fb_orig = _exact_int(origins_fb.get(t_id))
+            if fb_orig is not None and fb_orig > 0:
+                task_origins = fb_orig
+
+        ref_t = ref_map.get(t_id) if isinstance(ref_map.get(t_id), Mapping) else None
+        inc_sc = _finite_float(ref_t.get("score")) if isinstance(ref_t, Mapping) else None
+        base_inc_sc = inc_sc if inc_sc is not None else 0.0
+        if base_inc_sc >= 0.0:
+            eff_task_floor = max(float(task_floor), base_inc_sc - float(task_drop))
+        else:
+            eff_task_floor = min(float(task_floor), base_inc_sc - float(task_neg_drop))
+
+        raw_t_sc = t_rep.get("score")
+        t_sc = _finite_float(raw_t_sc)
+        if raw_t_sc is not None and t_sc is None:
+            collapsed_tasks.append({
+                "task": t_id,
+                "reason": "nonfinite_score",
+                "score": None,
+                "incumbent_score": inc_sc,
+                "floor": round(eff_task_floor, 6),
+                "origins": task_origins,
+            })
+        elif t_sc is not None and abs(t_sc) > float(explosive_skill):
+            collapsed_tasks.append({
+                "task": t_id,
+                "reason": "explosive_score",
+                "score": t_sc,
+                "incumbent_score": inc_sc,
+                "floor": round(eff_task_floor, 6),
+                "origins": task_origins,
+            })
+        elif t_sc is not None and t_sc < eff_task_floor - _RATE_EPS:
+            task_finding: dict[str, Any] = {
+                "task": t_id,
+                "reason": "score_below_floor",
+                "score": t_sc,
+                "incumbent_score": inc_sc,
+                "floor": round(eff_task_floor, 6),
+                "origins": task_origins,
+            }
+            if task_origins is not None and task_origins < int(min_cell_n):
+                tiny_n_tasks.append(task_finding)
+            else:
+                collapsed_tasks.append(task_finding)
+
+        ref_cell_map: dict[str, float] = {}
+        if isinstance(ref_t, Mapping):
+            for rc_name, rc_item in _iter_cell_entries(ref_t.get("cells")):
+                rv = _finite_float(rc_item.get("skill"))
+                if rv is not None:
+                    ref_cell_map[rc_name] = rv
+
+        for c_name, cell in cell_entries:
+            explicit_elig = _exact_int(cell.get("eligible"))
+            explicit_n = _exact_int(cell.get("n"))
+
+            # Offline sparse cell: skip ONLY when eligible == 0 (or legacy stub omitting
+            # "eligible" with n == 0 and absent/non-finite objective). NEVER skip an online
+            # cell (eligible > 0, n == 0) whose candidate output all NaN/Inf!
+            if explicit_elig == 0:
+                continue
+            if (
+                explicit_elig is None
+                and explicit_n == 0
+                and _finite_float(cell.get("objective")) is None
+            ):
+                continue
+            if explicit_elig is not None and explicit_elig > 0 and explicit_n == 0:
+                collapsed_cells.append({
+                    "task": t_id,
+                    "cell": c_name,
+                    "reason": "all_nonfinite_online_cell",
+                    "skill": None,
+                    "n": 0,
+                    "eligible": explicit_elig,
+                    "floor": float(cell_floor),
+                })
+                continue
+
+            cell_n: int | None = (
+                explicit_elig
+                if explicit_elig is not None
+                else (explicit_n if explicit_n is not None else task_origins)
+            )
+            raw_c_val = cell.get("skill")
+            c_val = _finite_float(raw_c_val)
+            raw_rmse = cell.get("rmse")
+            c_rmse = _finite_float(raw_rmse)
+            base_rmse = _finite_float(cell.get("baseline_rmse"))
+
+            is_nonfinite_cell = (raw_c_val is not None and c_val is None) or (
+                raw_rmse is not None and c_rmse is None
+            )
+            is_explosive_cell = bool(
+                (c_val is not None and abs(c_val) > float(explosive_skill))
+                or (
+                    c_rmse is not None
+                    and base_rmse is not None
+                    and base_rmse > 1e-12
+                    and c_rmse > float(explosive_rmse_ratio) * base_rmse
+                )
+                or (
+                    c_rmse is not None
+                    and (base_rmse is None or base_rmse <= 1e-12)
+                    and c_rmse > 1e6
+                )
+            )
+            if is_nonfinite_cell:
+                collapsed_cells.append({
+                    "task": t_id,
+                    "cell": c_name,
+                    "reason": "nonfinite_cell",
+                    "skill": None,
+                    "n": cell_n,
+                    "eligible": explicit_elig,
+                    "floor": float(cell_floor),
+                })
+                continue
+            if is_explosive_cell:
+                collapsed_cells.append({
+                    "task": t_id,
+                    "cell": c_name,
+                    "reason": "explosive_cell",
+                    "skill": c_val,
+                    "rmse": c_rmse,
+                    "baseline_rmse": base_rmse,
+                    "n": cell_n,
+                    "eligible": explicit_elig,
+                    "floor": float(cell_floor),
+                })
+                continue
+            if c_val is None or c_val >= float(cell_floor) - _RATE_EPS:
+                continue
+
+            ref_cv = ref_cell_map.get(c_name)
+            if ref_cv is not None and ref_cv <= c_val + 0.05:
+                continue
+            if (
+                ref_cv is None
+                and inc_sc is not None
+                and inc_sc <= float(cell_floor) + 0.15
+                and t_sc is not None
+                and t_sc >= inc_sc - 1e-6
+            ):
+                continue
+
+            cell_finding: dict[str, Any] = {
+                "task": t_id,
+                "cell": c_name,
+                "reason": "skill_below_floor",
+                "skill": c_val,
+                "ref_skill": ref_cv,
+                "n": cell_n,
+                "eligible": explicit_elig,
+                "floor": float(cell_floor),
+            }
+            if cell_n is not None and cell_n < int(min_cell_n):
+                tiny_n_cells.append(cell_finding)
+            else:
+                collapsed_cells.append(cell_finding)
+
+    return LocalCollapseVerdict(
+        collapsed_tasks=collapsed_tasks,
+        collapsed_cells=collapsed_cells,
+        tiny_n_tasks=tiny_n_tasks,
+        tiny_n_cells=tiny_n_cells,
+    )
+
+
 __all__ = [
     "AUTO_MIN_GROUP_PROBE_FLOOR",
     "AUTO_MIN_GROUP_PROBE_SLACK",
@@ -1167,6 +1432,8 @@ __all__ = [
     "CellVerdict",
     "Decision",
     "GatePolicy",
+    "LocalCollapseVerdict",
+    "check_local_collapse",
     "compare",
     "evaluate_candidate_gates",
     "extract_active_control_info",

@@ -82,6 +82,7 @@ from .judge import (
     save_predictions,
 )
 from .mcp import ToolError
+from .outcome import is_provider_starved
 from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
@@ -130,9 +131,8 @@ SLOW_STARVE_LOW_PROGRESS_SECONDS = 300.0  # legacy low-progress wait reference
 SLOW_STARVE_LOW_PROGRESS_MIN_CALLS = 4  # minimum slow LLM HTTP calls for low-progress threshold
 SLOW_STARVE_STALL_SHARE = 0.20  # (ttfb_excess + stream_pause) share of budget marking timeout as provider_starved
 SLOW_STARVE_STALL_LOW_PROGRESS_SECONDS = 240.0  # absolute (ttfb_excess + stream_pause) threshold on low progress
-SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC = 12.0  # degraded streaming throughput threshold (< 12 tok/s across >= 3 calls)
-SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC = 20.0  # healthy thinking stream floor (>= 20 tok/s stays non-starved)
-SLOW_STARVE_UNCOMP_EXCESS_SHARE = 0.30  # uncompensated excess slow wait share of budget for slow-throttle starvation
+SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC = 12.0  # fallback degraded throughput threshold (< 12 tok/s when uncalibrated)
+SLOW_STARVE_UNCOMP_EXCESS_SHARE = 0.30  # uncompensated stall + throttle delay share of budget for starvation
 SLOW_STARVE_MIN_THROUGHPUT_CALLS = 3  # minimum answered/slow calls before throughput starvation triggers
 SLOW_STARVE_MIN_STREAM_WAIT_SECONDS = 180.0  # minimum active streaming wait before judging throughput starvation
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
@@ -512,7 +512,9 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
     stream_pause = _float_metric("stream_pause_seconds")
     excess_slow = _float_metric("excess_slow_wait_seconds")
     slow_comp = _float_metric("slow_wait_compensated_seconds")
-    uncomp_excess_slow = round(max(0.0, excess_slow - slow_comp), 1)
+    throttle_excess = _float_metric("throttle_excess_seconds")
+    throttle_comp = _float_metric("throttle_compensated_seconds")
+    uncomp_excess_slow = round(max(0.0, excess_slow - slow_comp - throttle_comp), 1)
     out_tokens = _resolve_output_tokens(session, gateway, gw_dict)
     active_stream_s = max(0.0, llm_wait - (ttfb_excess + stream_pause))
     tok_per_sec = (
@@ -520,6 +522,32 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         if (out_tokens is not None and active_stream_s >= 1.0)
         else None
     )
+    raw_ref_tps = gw_dict.get("baseline_stream_tps")
+    if raw_ref_tps is None:
+        for src in (gateway, session):
+            if src is None:
+                continue
+            cand = getattr(src, "baseline_stream_tps", None)
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                raw_ref_tps = float(cand)
+                break
+    baseline_stream_tps = (
+        round(float(raw_ref_tps), 2)
+        if isinstance(raw_ref_tps, (int, float))
+        and not isinstance(raw_ref_tps, bool)
+        and math.isfinite(float(raw_ref_tps))
+        and float(raw_ref_tps) > 0.0
+        else None
+    )
+    raw_sat = gw_dict.get("throttle_cap_saturated")
+    if raw_sat is None:
+        sat_fn = getattr(gateway, "throttle_cap_saturated", None) if gateway is not None else None
+        if callable(sat_fn):
+            with contextlib.suppress(Exception):
+                raw_sat = bool(sat_fn(include_ongoing=False))
+        elif session is not None:
+            raw_sat = bool(getattr(session, "throttle_cap_saturated", False))
+    throttle_cap_saturated = bool(raw_sat)
 
     return {
         "budget_hints_emitted": _int_metric("budget_hints_emitted"),
@@ -533,6 +561,10 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "slow_wait_compensated_seconds": slow_comp,
         "ttfb_excess_seconds": ttfb_excess,
         "stream_pause_seconds": stream_pause,
+        "throttle_excess_seconds": throttle_excess,
+        "throttle_compensated_seconds": throttle_comp,
+        "throttle_cap_saturated": throttle_cap_saturated,
+        **({"baseline_stream_tps": baseline_stream_tps} if baseline_stream_tps is not None else {}),
         **({"output_tokens": int(out_tokens)} if out_tokens is not None else {}),
         **({"streaming_tokens_per_sec": tok_per_sec} if tok_per_sec is not None else {}),
     }
@@ -592,11 +624,18 @@ def _resolved_hard_stall_compensated(
 
     hard_val = _opt_float(gateway, "hard_stall_compensated_seconds")
     slow_val = _opt_float(gateway, "slow_wait_compensated_seconds")
+    throttle_val = _opt_float(gateway, "throttle_compensated_seconds")
     if hard_val is None:
         hard_val = _opt_float(session, "hard_stall_compensated_seconds")
     if slow_val is None:
         slow_val = _opt_float(session, "slow_wait_compensated_seconds")
-    if (hard_val is not None and hard_val > 0.0) or (slow_val is not None and slow_val > 0.0):
+    if throttle_val is None:
+        throttle_val = _opt_float(session, "throttle_compensated_seconds")
+    if (
+        (hard_val is not None and hard_val > 0.0)
+        or (slow_val is not None and slow_val > 0.0)
+        or (throttle_val is not None and throttle_val > 0.0)
+    ):
         return min(extended, hard_val or 0.0) if extended > 0.0 else (hard_val or 0.0)
     # Legacy telemetry where split fields are absent or both 0.0 while extended > 0.0:
     # if excess_slow_wait_seconds > 0 (V26 mixed ledger), strip its estimated 0.75 share so HTTP-200
@@ -613,6 +652,17 @@ def _resolved_hard_stall_compensated(
     return 0.0
 
 
+def _accepted_submissions_count(tools: Any) -> int:
+    subs = getattr(tools, "submissions", ()) or ()
+    return sum(
+        1
+        for item in subs
+        if isinstance(item, Mapping)
+        and isinstance(item.get("local_selection"), Mapping)
+        and bool(item["local_selection"].get("passed"))
+    )
+
+
 def _is_slow_stream_provider_starved(
     session: Any,
     tools: Any,
@@ -620,32 +670,20 @@ def _is_slow_stream_provider_starved(
     *,
     gateway: Any | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Detect HTTP-200 slow-streaming provider starvation from true provider stall or degraded throughput.
-
-    Keys strictly on:
-    1. Provider stall ``(ttfb_excess_seconds + stream_pause_seconds)`` share/seconds; OR
-    2. Degraded streaming throughput (``output_tokens / active_stream_seconds < 12 tok/s`` across ``>= 3`` calls).
-
-    Never fires on healthy long thinking streams (e.g. 50k+ output tokens streaming at >= 12 tok/s),
-    compute-heavy local Python episodes, or episodes that finished cleanly within budget.
-    """
+    """Delegate HTTP-200 slow-streaming / throttle starvation detection to canonical ``episodes.outcome``."""
 
     telem = _gateway_telemetry(session, gateway)
-    if getattr(session, "status", None) != "timeout":
-        return False, telem
-    is_tool_loop = bool(
-        getattr(session, "tool_loop_aborted", False)
-        or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
-        or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
-    )
-    if is_tool_loop:
-        return False, telem
-    slow_calls = int(telem["slow_call_count"])
-    ttfb_excess = float(telem["ttfb_excess_seconds"])
-    stream_pause = float(telem["stream_pause_seconds"])
-    stall_wait = ttfb_excess + stream_pause
-    llm_wait = float(telem["llm_wait_seconds"])
-    eff_budget = max(60.0, float(budget))
+    raw_answered = getattr(gateway, "answered", None) if gateway is not None else None
+    if not isinstance(raw_answered, int) or isinstance(raw_answered, bool) or raw_answered <= 0:
+        raw_answered = getattr(session, "answered_calls", None)
+    if not isinstance(raw_answered, int) or isinstance(raw_answered, bool) or raw_answered <= 0:
+        raw_answered = getattr(session, "llm_calls", None)
+    answered_calls = int(raw_answered) if isinstance(raw_answered, int) and not isinstance(raw_answered, bool) else 0
+
+    raw_tot = getattr(gateway, "tokens", None) if gateway is not None else None
+    if not isinstance(raw_tot, int) or isinstance(raw_tot, bool) or raw_tot <= 0:
+        raw_tot = getattr(session, "tokens", None)
+    total_tokens = int(raw_tot) if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) else 0
 
     final_fn = getattr(tools, "final", None)
     has_passing_sub = (
@@ -653,101 +691,47 @@ def _is_slow_stream_provider_starved(
     )
     best_passing_fn = getattr(tools, "best_passing_eval", None)
     has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
-    evals = int(getattr(tools, "evaluations", 0) or 0)
-    subs = len(getattr(tools, "submissions", ()) or ())
-    low_progress = (not has_passing) and evals <= 1 and subs == 0
 
-    # 1. True provider stall (pre-first-byte queueing + intra-stream silent freezes)
-    if stall_wait > 0.0:
-        if stall_wait >= SLOW_STARVE_STALL_SHARE * eff_budget and max(slow_calls, 1) >= SLOW_STARVE_MIN_CALLS:
-            return True, telem
-        if (
-            low_progress
-            and stall_wait >= SLOW_STARVE_STALL_LOW_PROGRESS_SECONDS
-            and max(slow_calls, 1) >= SLOW_STARVE_LOW_PROGRESS_MIN_CALLS
-        ):
-            return True, telem
-
-    # 2. Abnormally degraded streaming throughput (< 12 tok/s across >= 3 calls)
-    raw_answered = (
-        getattr(gateway, "answered", None)
-        if gateway is not None
-        else None
-    )
-    if not isinstance(raw_answered, int) or raw_answered <= 0:
-        raw_answered = getattr(session, "answered_calls", None)
-    if not isinstance(raw_answered, int) or raw_answered <= 0:
-        raw_answered = getattr(session, "llm_calls", None)
-    call_count = max(int(raw_answered or 0), slow_calls)
-    tok_per_sec = telem.get("streaming_tokens_per_sec")
-    active_stream_s = max(0.0, llm_wait - stall_wait)
-    if (
-        tok_per_sec is None
-        and active_stream_s >= SLOW_STARVE_MIN_STREAM_WAIT_SECONDS
-        and call_count >= SLOW_STARVE_MIN_THROUGHPUT_CALLS
-    ):
-        # output_tokens <= total_tokens always; if even total_tokens / active_stream_s < 12 tok/s,
-        # output streaming throughput is mathematically guaranteed to be < 12 tok/s.
-        raw_tot = getattr(gateway, "tokens", None) if gateway is not None else None
-        if not isinstance(raw_tot, int) or raw_tot <= 0:
-            raw_tot = getattr(session, "tokens", None)
-        if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) and raw_tot > 0:
-            upper_bound_tps = float(raw_tot) / active_stream_s
-            if upper_bound_tps < SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC:
-                tok_per_sec = round(upper_bound_tps, 2)
-    if (
-        isinstance(tok_per_sec, (int, float))
-        and math.isfinite(float(tok_per_sec))
-        and call_count >= SLOW_STARVE_MIN_THROUGHPUT_CALLS
-        and active_stream_s >= SLOW_STARVE_MIN_STREAM_WAIT_SECONDS
-        and (active_stream_s >= SLOW_STARVE_BUDGET_SHARE * eff_budget or low_progress)
-        and float(tok_per_sec) < SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC
-    ):
-        return True, telem
-
-    # 3. Genuine uncompensated slow-throttle timeouts: keep healthy high-throughput thinking streams
-    #    (>= 20 tok/s) as provider_starved=False, while flagging timeouts where uncompensated excess slow wait
-    #    >= 30% of budget AND (low_progress OR streaming_tokens_per_sec < 20 tok/s).
-    uncomp_excess_slow = float(telem["uncompensated_excess_slow_wait_seconds"])
-    healthy_high_throughput = (
-        isinstance(tok_per_sec, (int, float))
-        and math.isfinite(float(tok_per_sec))
-        and float(tok_per_sec) >= SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC
-    )
-    degraded_throttle_tps = (
-        isinstance(tok_per_sec, (int, float))
-        and math.isfinite(float(tok_per_sec))
-        and float(tok_per_sec) < SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC
-    )
-    if (
-        not healthy_high_throughput
-        and slow_calls >= SLOW_STARVE_MIN_CALLS
-        and uncomp_excess_slow >= SLOW_STARVE_UNCOMP_EXCESS_SHARE * eff_budget
-        and (low_progress or degraded_throttle_tps)
-    ):
-        return True, telem
-
-    # 4. Legacy pre-V27 test stubs lacking split telemetry fields (ttfb_excess_seconds / stream_pause_seconds /
-    #    output_tokens) and without a Gateway instance fall back cleanly to excess_slow_wait_seconds.
     has_split_telem = bool(
         gateway is not None
         or hasattr(session, "ttfb_excess_seconds")
         or hasattr(session, "stream_pause_seconds")
+        or hasattr(session, "throttle_excess_seconds")
         or "output_tokens" in telem
+        or "baseline_stream_tps" in telem
     )
-    if not has_split_telem:
-        excess_slow = float(telem["excess_slow_wait_seconds"])
-        if slow_calls > 0 and excess_slow > 0.0:
-            if excess_slow >= SLOW_STARVE_BUDGET_SHARE * eff_budget and slow_calls >= SLOW_STARVE_MIN_CALLS:
-                return True, telem
-            if (
-                low_progress
-                and excess_slow >= SLOW_STARVE_LOW_PROGRESS_SECONDS
-                and slow_calls >= SLOW_STARVE_LOW_PROGRESS_MIN_CALLS
-            ):
-                return True, telem
+    has_throttle_source = bool(
+        gateway is not None
+        or hasattr(session, "throttle_excess_seconds")
+        or float(telem.get("throttle_excess_seconds") or 0.0) > 0.0
+    )
 
-    return False, telem
+    payload: dict[str, Any] = {
+        **telem,
+        "status": getattr(session, "status", None),
+        "tool_loop_aborted": bool(
+            getattr(session, "tool_loop_aborted", False)
+            or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
+        ),
+        "termination_reason": str(getattr(session, "termination_reason", "") or ""),
+        "answered_calls": answered_calls,
+        "tokens": total_tokens,
+        "local_evaluations": int(getattr(tools, "evaluations", 0) or 0),
+        "submissions": len(getattr(tools, "submissions", ()) or ()),
+        "accepted_submissions": _accepted_submissions_count(tools),
+        "has_passing": has_passing,
+        "has_split_telemetry": has_split_telem,
+    }
+    if not has_throttle_source:
+        payload.pop("throttle_excess_seconds", None)
+        payload.pop("throttle_compensated_seconds", None)
+
+    starved = is_provider_starved(
+        payload,
+        budget_seconds=budget,
+        baseline_stream_tps=telem.get("baseline_stream_tps"),
+    )
+    return starved, telem
 
 
 def _provider_starved(
@@ -1676,24 +1660,38 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             )
             if stalled_note is not None:
                 status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
-            provider_starved_flag = bool(
-                stalled_note is not None
-                or slow_starved
-                or (
-                    status == "infra_failed"
-                    and not bool(getattr(session, "mcp_tools_missing", False))
-                    and int(getattr(session, "answered_calls", 0) or 0) == 0
-                )
-            )
             tool_loop_aborted_flag = bool(
                 getattr(session, "tool_loop_aborted", False)
                 or getattr(gateway, "tool_loop_aborted", False)
+                or str(getattr(session, "status", "") or "").strip().lower() == "tool_loop_aborted"
                 or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
             )
+            if tool_loop_aborted_flag and status not in ("infra_failed", "error", "crashed", "interrupted"):
+                status = "tool_loop_aborted"
+            eff_term_reason = (
+                "tool_loop_aborted"
+                if tool_loop_aborted_flag
+                else str(getattr(session, "termination_reason", "") or status)
+            )
+            provider_starved_flag = (
+                False
+                if tool_loop_aborted_flag
+                else bool(
+                    stalled_note is not None
+                    or slow_starved
+                    or (
+                        status == "infra_failed"
+                        and not bool(getattr(session, "mcp_tools_missing", False))
+                        and int(getattr(session, "answered_calls", 0) or 0) == 0
+                    )
+                )
+            )
+            accepted_submissions = _accepted_submissions_count(tools)
             stats_payload = {
                 "provider_starved": provider_starved_flag,
                 "tool_loop_aborted": tool_loop_aborted_flag,
-                "termination_reason": str(getattr(session, "termination_reason", "") or ""),
+                "termination_reason": eff_term_reason,
+                "accepted_submissions": accepted_submissions,
                 "slow_call_count": gw_telem["slow_call_count"],
                 "excess_slow_wait_seconds": gw_telem["excess_slow_wait_seconds"],
                 "uncompensated_excess_slow_wait_seconds": gw_telem["uncompensated_excess_slow_wait_seconds"],
@@ -1702,9 +1700,17 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "slow_wait_compensated_seconds": gw_telem["slow_wait_compensated_seconds"],
                 "ttfb_excess_seconds": gw_telem["ttfb_excess_seconds"],
                 "stream_pause_seconds": gw_telem["stream_pause_seconds"],
+                "throttle_excess_seconds": gw_telem["throttle_excess_seconds"],
+                "throttle_compensated_seconds": gw_telem["throttle_compensated_seconds"],
+                "throttle_cap_saturated": gw_telem["throttle_cap_saturated"],
                 "budget_hints_emitted": gw_telem["budget_hints_emitted"],
                 "pacing_hints_emitted": gw_telem["pacing_hints_emitted"],
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
+                **(
+                    {"baseline_stream_tps": gw_telem["baseline_stream_tps"]}
+                    if "baseline_stream_tps" in gw_telem
+                    else {}
+                ),
                 **({"output_tokens": gw_telem["output_tokens"]} if "output_tokens" in gw_telem else {}),
                 **(
                     {"streaming_tokens_per_sec": gw_telem["streaming_tokens_per_sec"]}
@@ -1736,7 +1742,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "termination_reason": infra_term,
                     "tool_loop_aborted": tool_loop_aborted_flag,
                     "local_evaluations": tools.evaluations,
-                    "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+                    "submissions": len(tools.submissions),
+                    "accepted_submissions": accepted_submissions,
+                    "notes": len(tools.notes), "questions": len(tools.questions),
                     "score": None, "local_check": LOCAL_STAGE,
                     "kept_start": False,
                     "explicit_keep_start": bool(tools.kept_start is not None),
@@ -1850,10 +1858,13 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 **session.to_dict(),
                 **session_telemetry_dict(session),
                 **gw_telem,
-                "status": session.status,
+                "status": status,
+                "termination_reason": eff_term_reason,
                 "tool_loop_aborted": tool_loop_aborted_flag,
                 "local_evaluations": tools.evaluations,
-                "submissions": len(tools.submissions), "notes": len(tools.notes), "questions": len(tools.questions),
+                "submissions": len(tools.submissions),
+                "accepted_submissions": accepted_submissions,
+                "notes": len(tools.notes), "questions": len(tools.questions),
                 "score": scored["score"], "local_check": LOCAL_STAGE,
                 "kept_start": explicit_keep_start_flag,
                 "explicit_keep_start": explicit_keep_start_flag,
@@ -1878,19 +1889,23 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "tool_loop_aborted": bool(getattr(gateway, "tool_loop_aborted", False)),
                     "tool_loop_reason": str(getattr(gateway, "tool_loop_reason", "") or ""),
                 }
+                err_accepted = _accepted_submissions_count(tools)
                 record = {
                     **base_telem,
                     "status": status,
                     "error": f"{type(error).__name__}: {error}"[:2000],
                     "seconds": round(time.time() - started, 1), "tokens": gateway.tokens,
                     "metered_tokens": gateway.metered, "llm_calls": gateway.calls,
-                    "submissions": len(tools.submissions), "unsettled": gateway.unsettled,
+                    "submissions": len(tools.submissions),
+                    "accepted_submissions": err_accepted,
+                    "unsettled": gateway.unsettled,
                     **err_telem,
                     "provider_starved": False,
                     "stats": {
                         "provider_starved": False,
                         "tool_loop_aborted": bool(base_telem.get("tool_loop_aborted", False)),
                         "termination_reason": str(base_telem.get("termination_reason") or status),
+                        "accepted_submissions": err_accepted,
                         **err_telem,
                     },
                     "trajectory": {"dir": str(trajectory)},
@@ -1913,7 +1928,6 @@ __all__ = ["CRASHED_TRANSPORT_FAILED_CALLS", "EVENT_KINDS", "NO_SUBMISSION_HARD_
            "NO_SUBMISSION_OUTAGE_FAILED_CALLS", "NO_SUBMISSION_OUTAGE_LOST_SHARE",
            "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
            "PREDICTIONS", "PROMPT", "SESSION_TELEMETRY_KEYS", "SLOW_STARVE_BUDGET_SHARE",
-           "SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC",
            "SLOW_STARVE_LOW_PROGRESS_MIN_CALLS", "SLOW_STARVE_LOW_PROGRESS_SECONDS", "SLOW_STARVE_MIN_CALLS",
            "SLOW_STARVE_MIN_STREAM_WAIT_SECONDS", "SLOW_STARVE_MIN_THROUGHPUT_CALLS",
            "SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC", "SLOW_STARVE_STALL_LOW_PROGRESS_SECONDS",

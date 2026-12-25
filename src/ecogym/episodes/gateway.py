@@ -90,6 +90,19 @@ STREAM_PAUSE_THRESHOLD_SECONDS = 30.0  # silent gap between consecutive SSE chun
 SLOW_WAIT_COMPENSATION_WEIGHT = 0.75  # bounded share of TTFB excess + stream pauses returned to deadline
 SLOW_WAIT_COMPENSATION_SHARE = 0.20  # tight independent cap share of base budget for non-error slow-wait compensation
 SLOW_WAIT_COMPENSATION_MAX_SECONDS = 240.0  # hard cap (4 min) on non-error slow-wait extension (TTFB + stream pauses)
+BASELINE_STREAM_TPS_ENV = "ECOGYM_BASELINE_STREAM_TPS"  # optional explicit nominal stream tok/s override
+THROUGHPUT_RECENT_WINDOW = 60  # recent sliding window for per-(pool_key, model) streaming tok/s tracking
+THROUGHPUT_RESERVOIR_MAX = 2000  # run-lifetime reservoir size so multi-hour slowdowns never flush nominal speed
+THROUGHPUT_MIN_SAMPLES = 8  # minimum qualifying streaming calls before calibrated ref_tps activates
+THROUGHPUT_MIN_OUTPUT_TOKENS = 64  # minimum output tokens per call to qualify for throughput calibration
+THROUGHPUT_MIN_ACTIVE_SECONDS = 2.0  # minimum active streaming seconds per call to qualify for calibration
+THROUGHPUT_REF_MIN_TPS = 10.0  # lower clamp on tracker-calibrated nominal reference tok/s
+THROUGHPUT_REF_MAX_TPS = 120.0  # upper clamp on tracker-calibrated nominal reference tok/s
+THROTTLE_TRIGGER_RATIO = 0.75  # call_tps < 0.75 * ref_tps activates active-stream throttle compensation
+THROTTLE_TARGET_RATIO = 0.85  # nominal speed fraction used to compute excess throttle delay per call
+THROTTLE_COMPENSATION_SHARE = 0.50  # sibling throttle cap share of base budget (bounded by stall_compensation_cap)
+THROTTLE_COMPENSATION_MAX_SECONDS = 900.0  # hard cap (15 min) on active SSE throttle compensation
+THROTTLE_SATURATED_RATIO = 0.90  # >=90% of throttle cap consumed flags throttle_cap_saturated
 STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to provider stalls / queueing (up to cap)
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
 OUTAGE_TRIP_CONSECUTIVE_FAILURES = 3  # consecutive hard transport/5xx chat failures before probing attached outage gate
@@ -98,7 +111,6 @@ OUTAGE_TRIP_ROLLING_FAILURES = 4  # hard transport/5xx failures within rolling w
 OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure reports to shared ModelHealth/ServiceGate
 EARLY_PACING_LLM_WAIT_SHARE = 0.85  # emit early pacing hint once llm_wait / elapsed exceeds 85%
 EARLY_PACING_MIN_ELAPSED_SECONDS = 300.0  # legacy reference constant (gating uses budget share bounds)
-EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE = 0.35  # require >=35% of session budget elapsed before early pacing hint
 EARLY_PACING_MAX_REMAINING_SHARE = 0.45  # require <45% of session budget remaining (genuine deadline pressure)
 EARLY_PACING_MIN_CALLS = 3  # minimum answered LLM calls before emitting early pacing hint
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
@@ -163,10 +175,19 @@ class GatewayTimeouts:
                 max(0.0, SLOW_WAIT_COMPENSATION_SHARE * float(base_budget)),
                 gateway.stall_compensation_cap,
             )
+            gateway.throttle_compensation_cap = min(
+                THROTTLE_COMPENSATION_MAX_SECONDS,
+                max(0.0, THROTTLE_COMPENSATION_SHARE * float(base_budget)),
+                gateway.stall_compensation_cap,
+            )
         else:
             gateway.stall_compensation_cap = float(self.stall_compensation_seconds)
             gateway.slow_wait_compensation_cap = min(
                 SLOW_WAIT_COMPENSATION_MAX_SECONDS,
+                gateway.stall_compensation_cap,
+            )
+            gateway.throttle_compensation_cap = min(
+                THROTTLE_COMPENSATION_MAX_SECONDS,
                 gateway.stall_compensation_cap,
             )
 OVERLOAD_STATUSES = (429, 500, 502, 503, 504)  # replies that lower the upstream limit (``_UpstreamLimiter``)
@@ -509,6 +530,9 @@ class _UpstreamLimiter:
             fails = sum(1 for v in self._window if not v)
             rate = fails / n if n else 0.0
             recover_min = min(12, self._window.maxlen or 12)
+            below_min = self.limit < self.min_inflight
+            recover_needed = 2 if below_min else 6
+            eff_recover_cooldown = min(self._recover_cooldown, 10.0) if below_min else self._recover_cooldown
             if not ok and is_429:
                 # Immediate AIMD multiplicative decrease on HTTP 429 (even on Wave-1 cold starts with n < 8),
                 # guarded by a short burst cooldown and bounded strictly at >= rate_limit_min_inflight (>= 1).
@@ -531,9 +555,9 @@ class _UpstreamLimiter:
             elif (
                 ok
                 and self.limit < self.max_inflight
-                and (ts - self._last_adjust) >= self._recover_cooldown
+                and (ts - self._last_adjust) >= eff_recover_cooldown
                 and (
-                    self._consecutive_ok >= 6
+                    self._consecutive_ok >= recover_needed
                     or (n >= recover_min and rate <= 0.10)
                 )
             ):
@@ -554,6 +578,106 @@ def _limiter_for(pool_key: tuple[str, str, int, str]) -> _UpstreamLimiter:
         if lim is None:
             lim = _UPSTREAM_LIMITERS[pool_key] = _UpstreamLimiter()
         return lim
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = max(0.0, min(1.0, float(q))) * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] + frac * (ordered[hi] - ordered[lo])
+
+
+def _env_baseline_stream_tps() -> float | None:
+    raw = os.environ.get(BASELINE_STREAM_TPS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+class _ThroughputTracker:
+    """Process-global run-lifetime streaming throughput calibrator keyed by ``(pool_key, model)``.
+
+    Maintains both a recent sliding window (maxlen=60) and a run-lifetime reservoir (maxlen=2,000,
+    deterministic Algorithm-R retention once full) of answered streaming calls so multi-hour diurnal
+    slowdowns never flush the nominal reference speed ``ref_tps``.
+    """
+
+    def __init__(
+        self,
+        *,
+        recent_maxlen: int = THROUGHPUT_RECENT_WINDOW,
+        reservoir_maxlen: int = THROUGHPUT_RESERVOIR_MAX,
+        min_samples: int = THROUGHPUT_MIN_SAMPLES,
+    ) -> None:
+        self._recent: collections.deque[float] = collections.deque(maxlen=max(1, int(recent_maxlen)))
+        self._reservoir: list[float] = []
+        self._reservoir_max = max(1, int(reservoir_maxlen))
+        self._min_samples = max(1, int(min_samples))
+        self._seen = 0
+        self._rng = random.Random(0x5EED_795)
+        self._lock = threading.Lock()
+
+    def observe(self, tps: float) -> None:
+        val = float(tps)
+        if not math.isfinite(val) or val <= 0.0:
+            return
+        with self._lock:
+            self._seen += 1
+            self._recent.append(val)
+            if len(self._reservoir) < self._reservoir_max:
+                self._reservoir.append(val)
+            else:
+                slot = self._rng.randrange(self._seen)
+                if slot < self._reservoir_max:
+                    self._reservoir[slot] = val
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return int(self._seen)
+
+    def reference_tps(self) -> float | None:
+        override = _env_baseline_stream_tps()
+        if override is not None:
+            return override
+        with self._lock:
+            if self._seen < self._min_samples:
+                return None
+            p75_recent = _percentile(list(self._recent), 0.75)
+            p80_reservoir = _percentile(self._reservoir, 0.80)
+        candidates = [v for v in (p75_recent, p80_reservoir) if v is not None]
+        if not candidates:
+            return None
+        ref = max(candidates)
+        return max(THROUGHPUT_REF_MIN_TPS, min(THROUGHPUT_REF_MAX_TPS, float(ref)))
+
+
+_THROUGHPUT_LOCK = threading.Lock()
+_THROUGHPUT_TRACKERS: dict[tuple[tuple[str, str, int, str], str], _ThroughputTracker] = {}
+
+
+def _throughput_tracker_for(
+    pool_key: tuple[str, str, int, str],
+    model: str,
+) -> _ThroughputTracker:
+    key = (pool_key, str(model or "").strip().lower())
+    with _THROUGHPUT_LOCK:
+        tracker = _THROUGHPUT_TRACKERS.get(key)
+        if tracker is None:
+            tracker = _THROUGHPUT_TRACKERS[key] = _ThroughputTracker()
+        return tracker
 
 
 class _StreamAbortedError(OSError):
@@ -2135,6 +2259,7 @@ class Gateway:
                  stream_call_timeout: float = STREAM_CALL_TIMEOUT,
                  stall_compensation_cap: float = 0.0, grace_seconds: float = 0.0,
                  slow_wait_compensation_cap: float | None = None,
+                 throttle_compensation_cap: float | None = None,
                  service_gate: Any | None = None,
                  model_ref: str | None = None,
                  tool_loop_threshold: int = 10, noop_loop_threshold: int = 3,
@@ -2168,6 +2293,9 @@ class Gateway:
         self._slow_wait_compensation_cap: float | None = (
             None if slow_wait_compensation_cap is None else max(0.0, float(slow_wait_compensation_cap))
         )
+        self._throttle_compensation_cap: float | None = (
+            None if throttle_compensation_cap is None else max(0.0, float(throttle_compensation_cap))
+        )
         self.service_gate: Any | None = service_gate
         self.model_ref: str | None = str(model_ref).strip() if model_ref else None
         self.grace_seconds = max(0.0, float(grace_seconds))
@@ -2200,11 +2328,15 @@ class Gateway:
         self.excess_slow_wait_seconds = 0.0
         self.ttfb_excess_seconds = 0.0
         self.stream_pause_seconds = 0.0
+        self.throttle_excess_seconds = 0.0
         # Compensable slow-wait accumulated ONLY from pre-first-byte TTFB excess (> SLOW_TTFB_THRESHOLD_SECONDS)
         # and intra-stream silent pauses (> STREAM_PAUSE_THRESHOLD_SECONDS) on completed valid_reply calls —
         # NEVER active SSE token generation time, and strictly isolated from aborted_by_close / _queued_spans.
         self._compensated_slow_wait_seconds = 0.0
         self._compensated_slow_wait_events: list[tuple[float, float]] = []  # (completed_at, net_excess_seconds)
+        # Sibling active-stream throttle excess events (call_tps < 0.75 * ref_tps), never choking slow_wait cap.
+        self._throttle_events: list[tuple[float, float]] = []  # (completed_at, throttle_delta_seconds)
+        self._last_throughput_key: tuple[tuple[str, str, int, str], str] | None = None
         self.llm_wait_seconds = 0.0
         self._outage_pause_spans: list[tuple[float, float]] = []
         self._active_outage_pauses: dict[int, float] = {}
@@ -2384,6 +2516,44 @@ class Gateway:
     def slow_wait_compensation_cap(self, value: float | None) -> None:
         self._slow_wait_compensation_cap = None if value is None else max(0.0, float(value))
 
+    @property
+    def throttle_compensation_cap(self) -> float:
+        raw = getattr(self, "_throttle_compensation_cap", None)
+        if raw is not None:
+            return max(0.0, float(raw))
+        return min(THROTTLE_COMPENSATION_MAX_SECONDS, float(getattr(self, "stall_compensation_cap", 0.0)))
+
+    @throttle_compensation_cap.setter
+    def throttle_compensation_cap(self, value: float | None) -> None:
+        self._throttle_compensation_cap = None if value is None else max(0.0, float(value))
+
+    def _default_pool_key(self) -> tuple[str, str, int, str]:
+        if self.chat and self.chat in self._upstreams:
+            return self.pool_key(self._upstreams[self.chat][0])
+        if self._upstreams:
+            first_up = next(iter(self._upstreams.values()))[0]
+            return self.pool_key(first_up)
+        return ("local", "", 0, "")
+
+    @property
+    def baseline_stream_tps(self) -> float | None:
+        override = _env_baseline_stream_tps()
+        if override is not None:
+            return round(override, 2)
+        with self._lock:
+            key = self._last_throughput_key
+        if key is None:
+            model_hint = str(self.model_ref or "").strip().lower()
+            if not model_hint:
+                return None
+            key = (self._default_pool_key(), model_hint)
+        with _THROUGHPUT_LOCK:
+            tracker = _THROUGHPUT_TRACKERS.get(key)
+        if tracker is None:
+            return None
+        ref = tracker.reference_tps()
+        return round(ref, 2) if ref is not None else None
+
     def _resolve_health_hook(self) -> Any | None:
         gate = getattr(self, "service_gate", None)
         if gate is not None:
@@ -2443,8 +2613,6 @@ class Gateway:
             else:
                 budget_s = 0.0
             if budget_s <= 0.0:
-                return None
-            if elapsed < EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE * budget_s:
                 return None
             remaining = (eff_dl - now_awake) if eff_dl is not None else max(0.0, budget_s - elapsed)
             if remaining >= EARLY_PACING_MAX_REMAINING_SHARE * budget_s:
@@ -2535,12 +2703,13 @@ class Gateway:
     def uncompensated_excess_slow_wait_seconds(
         self, until: float | None = None, *, include_ongoing: bool = True
     ) -> float:
-        """Excess slow-wait seconds not already compensated via bounded slow-wait deadline extensions."""
+        """Excess slow-wait seconds not already compensated via bounded slow-wait/throttle extensions."""
 
         slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
+        throttle_comp = self.throttle_compensated_seconds(until, include_ongoing=include_ongoing)
         with self._lock:
             excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
-        return max(0.0, excess_slow - slow_comp)
+        return max(0.0, excess_slow - slow_comp - throttle_comp)
 
     def to_dict(self) -> dict[str, Any]:
         """Export gateway call, hint, compensation split, and LLM HTTP latency telemetry."""
@@ -2548,11 +2717,15 @@ class Gateway:
         now = clock.now()
         hard_comp = self.hard_stall_compensated_seconds(now, include_ongoing=False)
         slow_comp = self.slow_wait_compensated_seconds(now, include_ongoing=False)
+        throttle_comp = self.throttle_compensated_seconds(now, include_ongoing=False)
+        throttle_saturated = self.throttle_cap_saturated(now, include_ongoing=False)
         outage_paused = self.outage_pause_seconds(now, include_ongoing=False)
+        ref_tps = self.baseline_stream_tps
         with self._lock:
             rolling_fails = self._prune_rolling_hard_failures_locked(now)
             excess_slow = max(0.0, float(self.excess_slow_wait_seconds))
-            uncomp_excess_slow = max(0.0, excess_slow - float(slow_comp))
+            throttle_excess = max(0.0, float(self.throttle_excess_seconds))
+            uncomp_excess_slow = max(0.0, excess_slow - float(slow_comp) - float(throttle_comp))
             return {
                 "tokens": int(self.tokens),
                 "output_tokens": int(self.output_tokens),
@@ -2576,6 +2749,10 @@ class Gateway:
                 "slow_wait_compensated_seconds": round(float(slow_comp), 1),
                 "ttfb_excess_seconds": round(float(self.ttfb_excess_seconds), 1),
                 "stream_pause_seconds": round(float(self.stream_pause_seconds), 1),
+                "baseline_stream_tps": ref_tps,
+                "throttle_excess_seconds": round(throttle_excess, 1),
+                "throttle_compensated_seconds": round(float(throttle_comp), 1),
+                "throttle_cap_saturated": bool(throttle_saturated),
                 "outage_pause_seconds": round(float(outage_paused), 1),
             }
 
@@ -2761,18 +2938,63 @@ class Gateway:
         slow_cap = min(self.slow_wait_compensation_cap, remaining_total)
         return min(slow_cap, SLOW_WAIT_COMPENSATION_WEIGHT * answered_slow)
 
-    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
-        """Total bounded awake seconds returned to the session deadline: hard-stall/queue compensation plus
-        tightly-capped TTFB-excess / intra-stream-pause compensation.
+    def _throttle_excess_until(self, until: float | None = None) -> float:
+        with self._lock:
+            recorded_total = float(getattr(self, "throttle_excess_seconds", 0.0) or 0.0)
+            events = list(getattr(self, "_throttle_events", ()))
+        if until is not None and events:
+            return max(0.0, sum(delta for completed_at, delta in events if completed_at <= until))
+        return max(0.0, recorded_total)
 
-        Active SSE token generation duration is NOT compensated, keeping wall-clock predictable while
-        preserving full protection against real provider failures (up to ``stall_compensation_cap``) and
-        bounded protection against pre-first-byte queueing / mid-stream freezes (up to
-        ``slow_wait_compensation_cap``). Teardown-cutoff waits are never compensated."""
+    def throttle_compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Bounded awake seconds returned for active SSE throttling (``call_tps < 0.75 * ref_tps``).
+
+        Capped independently at ``throttle_compensation_cap`` (``<= min(0.50 * base_budget, 900s)``)
+        and bounded jointly with ``hard_stall_compensated_seconds`` and ``slow_wait_compensated_seconds``
+        under ``stall_compensation_cap``. Never rewards verbosity at nominal speed or natively slow models.
+        """
+
+        if self.stall_compensation_cap <= 0.0 or self.throttle_compensation_cap <= 0.0:
+            return 0.0
+        throttle_excess = self._throttle_excess_until(until)
+        if throttle_excess <= 0.0:
+            return 0.0
+        hard_comp = self.hard_stall_compensated_seconds(until, include_ongoing=include_ongoing)
+        slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
+        remaining_total = max(0.0, self.stall_compensation_cap - hard_comp - slow_comp)
+        eff_cap = min(self.throttle_compensation_cap, remaining_total)
+        return min(eff_cap, throttle_excess)
+
+    def throttle_cap_saturated(self, until: float | None = None, *, include_ongoing: bool = True) -> bool:
+        """True when active SSE throttle compensation reached >= 90% of its effective cap."""
+
+        throttle_excess = self._throttle_excess_until(until)
+        if throttle_excess <= 0.0 or self.stall_compensation_cap <= 0.0 or self.throttle_compensation_cap <= 0.0:
+            return False
+        hard_comp = self.hard_stall_compensated_seconds(until, include_ongoing=include_ongoing)
+        slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
+        throttle_comp = self.throttle_compensated_seconds(until, include_ongoing=include_ongoing)
+        throttle_cap = self.throttle_compensation_cap
+        if throttle_comp >= THROTTLE_SATURATED_RATIO * throttle_cap - 1e-9:
+            return True
+        remaining_total = max(0.0, self.stall_compensation_cap - hard_comp - slow_comp)
+        eff_cap = min(throttle_cap, remaining_total)
+        return bool(
+            eff_cap > 0.0
+            and throttle_excess >= eff_cap - 1e-9
+            and throttle_comp >= THROTTLE_SATURATED_RATIO * eff_cap - 1e-9
+        )
+
+    def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
+        """Total bounded awake seconds returned to the session deadline: hard-stall/queue compensation,
+        tightly-capped TTFB-excess / intra-stream-pause compensation, and sibling active-stream throttle
+        compensation, jointly bounded under ``stall_compensation_cap``. Teardown-cutoff waits are never
+        compensated."""
 
         hard_comp = self.hard_stall_compensated_seconds(until, include_ongoing=include_ongoing)
         slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
-        return min(self.stall_compensation_cap, hard_comp + slow_comp)
+        throttle_comp = self.throttle_compensated_seconds(until, include_ongoing=include_ongoing)
+        return min(self.stall_compensation_cap, hard_comp + slow_comp + throttle_comp)
 
     def effective_deadline(self, now: float | None = None) -> float | None:
         """Awake-clock deadline including bounded stall/pause compensation and clean outage sleep pauses."""
@@ -2846,6 +3068,7 @@ class Gateway:
         ended: float | None = None,
         search_auth_counted: bool = False,
         content_type: str = "",
+        pool_key: tuple[str, str, int, str] | None = None,
     ) -> None:
         """Count and log one call; ``started`` and ``ended`` are on the awake clock (default: now)."""
 
@@ -2916,7 +3139,8 @@ class Gateway:
                 )
                 if valid_reply:
                     self.answered += 1
-                    self.output_tokens += output_tokens_of(entry.get("usage"))
+                    call_out_tokens = output_tokens_of(entry.get("usage"))
+                    self.output_tokens += call_out_tokens
                     self._consecutive_hard_failures = 0
                     finished_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, True))
@@ -2945,6 +3169,38 @@ class Gateway:
                     if comp_slow_delta > 0.0:
                         self._compensated_slow_wait_seconds += comp_slow_delta
                         self._compensated_slow_wait_events.append((finished_at, comp_slow_delta))
+                    active_stream_s = max(0.0, call_wait - (net_ttfb or 0.0) - net_pause)
+                    if (
+                        call_out_tokens >= THROUGHPUT_MIN_OUTPUT_TOKENS
+                        and active_stream_s >= THROUGHPUT_MIN_ACTIVE_SECONDS
+                    ):
+                        eff_pool_key = pool_key if pool_key is not None else self._default_pool_key()
+                        req_obj = entry.get("request")
+                        rep_obj = entry.get("reply")
+                        raw_model = (
+                            entry.get("model")
+                            or (req_obj.get("model") if isinstance(req_obj, dict) else None)
+                            or (rep_obj.get("model") if isinstance(rep_obj, dict) else None)
+                            or self.model_ref
+                            or ""
+                        )
+                        eff_model = str(raw_model).strip().lower()
+                        self._last_throughput_key = (eff_pool_key, eff_model)
+                        call_tps = float(call_out_tokens) / active_stream_s
+                        tracker = _throughput_tracker_for(eff_pool_key, eff_model)
+                        tracker.observe(call_tps)
+                        ref_tps = tracker.reference_tps()
+                        if (
+                            ref_tps is not None
+                            and ref_tps > 0.0
+                            and call_tps < THROTTLE_TRIGGER_RATIO * ref_tps
+                        ):
+                            expected_active = float(call_out_tokens) / (THROTTLE_TARGET_RATIO * ref_tps)
+                            throttle_delta = max(0.0, active_stream_s - expected_active)
+                            if throttle_delta > 0.0:
+                                self.throttle_excess_seconds += throttle_delta
+                                self._throttle_events.append((finished_at, throttle_delta))
+                                entry["throttle_excess_seconds"] = round(throttle_delta, 3)
                     if (
                         call_wait >= SLOW_CALL_THRESHOLD_SECONDS
                         or (net_ttfb is not None and net_ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
@@ -3513,6 +3769,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     ended=clock.now(),
                     search_auth_counted=search_auth_counted,
                     content_type=content_type,
+                    pool_key=pool_key,
                 )
             try:
                 connection, reused = gateway._pool.acquire(pool_key, lambda: gateway.connection(upstream))
@@ -3927,9 +4184,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-__all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
+__all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
-           "EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE",
            "EARLY_PACING_MIN_CALLS", "EARLY_PACING_MIN_ELAPSED_SECONDS", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
@@ -3937,9 +4193,15 @@ __all__ = ["CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
            "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
            "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
-           "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT", "UPSTREAM_MAX_INFLIGHT",
+           "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT",
+           "THROTTLE_COMPENSATION_MAX_SECONDS", "THROTTLE_COMPENSATION_SHARE", "THROTTLE_SATURATED_RATIO",
+           "THROTTLE_TARGET_RATIO", "THROTTLE_TRIGGER_RATIO",
+           "THROUGHPUT_MIN_ACTIVE_SECONDS", "THROUGHPUT_MIN_OUTPUT_TOKENS", "THROUGHPUT_MIN_SAMPLES",
+           "THROUGHPUT_RECENT_WINDOW", "THROUGHPUT_REF_MAX_TPS", "THROUGHPUT_REF_MIN_TPS",
+           "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_MAX_INFLIGHT",
            "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS", "UPSTREAM_RATE_LIMIT_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
-           "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after", "assemble", "get_model_health",
+           "_ThroughputTracker", "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after",
+           "_throughput_tracker_for", "assemble", "get_model_health",
            "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
            "unregister_model_health", "usage_of"]
