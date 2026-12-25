@@ -340,20 +340,23 @@ class TestV29FastBenchesAndCollapseGate(unittest.TestCase):
             with patch("ecogym.evolution.evolver.calibration_pre_stage", side_effect=_fake_pre):
                 picked = tools._fast_benches()
 
-            self.assertEqual(len(picked), 1)
-            self.assertGreaterEqual(picked[0].local_origins, FAST_REP_MIN_ORIGINS)
-            self.assertTrue(picked[0].has_pre_stage)
-            # Among qualifying [BARC, SUGG, FLNT, PRPO], FLNT has largest deficit & lowest probe rate (0.67)
+            # V30 _fast_benches selects up to 3 diverse reliable qualifying sites on an 8-site single-dataset suite
+            # (never picking tiny-n/pre-None TOMB/BLWA/CRAM/LIRO)!
+            self.assertEqual(len(picked), 3)
+            for p_bench in picked:
+                self.assertGreaterEqual(p_bench.local_origins, FAST_REP_MIN_ORIGINS)
+                self.assertTrue(p_bench.has_pre_stage)
+                self.assertNotIn(
+                    p_bench.task.id,
+                    {
+                        "aquatics.neon.lakes@1:NEON_TOMB",
+                        "aquatics.neon.lakes@1:NEON_BLWA",
+                        "aquatics.neon.lakes@1:NEON_CRAM",
+                        "aquatics.neon.lakes@1:NEON_LIRO",
+                    },
+                )
+            # Worst qualifying site FLNT (largest deficit & lowest probe rate 0.67) is always included first!
             self.assertEqual(picked[0].task.id, "aquatics.neon.lakes@1:NEON_FLNT")
-            self.assertNotIn(
-                picked[0].task.id,
-                {
-                    "aquatics.neon.lakes@1:NEON_TOMB",
-                    "aquatics.neon.lakes@1:NEON_BLWA",
-                    "aquatics.neon.lakes@1:NEON_CRAM",
-                    "aquatics.neon.lakes@1:NEON_LIRO",
-                },
-            )
 
     def test_fast_benches_falls_back_to_largest_local_origins_when_none_meet_threshold(self) -> None:
         tiny_sites = [
@@ -1465,7 +1468,10 @@ class TestV29OuterLoopFixes(unittest.TestCase):
             "submissions": 1,
             "budget_seconds": 1800.0,
             "uncompensated_excess_slow_wait_seconds": 600.0,
-            "streaming_tokens_per_sec": 15.0,  # < 20.0 tok/s
+            "streaming_tokens_per_sec": 15.0,  # < 0.65 * 40.0 = 26.0 tok/s relative baseline
+            "baseline_stream_tps": 40.0,
+            "throttle_excess_seconds": 660.0,
+            "throttle_compensated_seconds": 60.0,
         }
         self.assertTrue(_is_provider_starved(slow_starved_low_tps))
 

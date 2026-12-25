@@ -42,6 +42,7 @@ from ecogym.evolution.ensemble import version_diversity
 from ecogym.evolution.evolver import (
     CALIBRATED_PROBE_FLOOR,
     DEFAULT_LOCAL_SELECTION,
+    DEFAULT_STANDALONE_PROBE_FLOOR,
     PRE_LOCAL_STAGE,
     EvolverSettings,
     EvolverTools,
@@ -1587,11 +1588,14 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
         self.assertFalse(agg_93["all_probes_passed"])
         self.assertEqual(agg_93["probe_errors"], 0)
 
-        # Exact floor (0.70, 0 errors) -> passed=True, all_probes_passed=False
+        # Exact standalone fallback floor (0.70, 0 errors) -> passed=True, all_probes_passed=False
+        # (while canonical gates.CALIBRATED_PROBE_FLOOR == 0.50).
+        self.assertAlmostEqual(CALIBRATED_PROBE_FLOOR, 0.50, places=4)
+        self.assertAlmostEqual(DEFAULT_STANDALONE_PROBE_FLOOR, 0.70, places=4)
         agg_floor = _aggregate_probe_summaries({
             "t1": {
                 "probe_passed": False,
-                "probe_pass_rate": CALIBRATED_PROBE_FLOOR,
+                "probe_pass_rate": DEFAULT_STANDALONE_PROBE_FLOOR,
                 "probe_status": "failed",
                 "failed_probes": ["p1"],
             }
@@ -1876,7 +1880,7 @@ class TestV24Task5ProbeSafeBlendStepDownAndCalibratedStandaloneProbes(unittest.T
                     art_tpl, label="artifact:floor_step", scope="full", run_probes=True, evaluate_blend_gates=True
                 )
 
-            self.assertAlmostEqual(res_step["blend_probe_bar"], CALIBRATED_PROBE_FLOOR, places=4)
+            self.assertAlmostEqual(res_step["blend_probe_bar"], DEFAULT_STANDALONE_PROBE_FLOOR, places=4)
             self.assertAlmostEqual(res_step["blend_w"], 0.10, places=4)
             self.assertAlmostEqual(res_step["blend_probe_pass_rate"], 0.78, places=4)
             self.assertTrue(res_step["blend_probe_safe"])

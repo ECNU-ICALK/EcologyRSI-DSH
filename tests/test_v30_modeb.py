@@ -412,11 +412,21 @@ class TestV30HonestTabularPolicyEnforcement(unittest.TestCase):
             )
         )
 
-        # Verified compiled masks MUST return True!
-        self.assertTrue(
+        # Uncompiled caller-only per_target_masked_indices (empty saved_cfg_in / entry_obj) MUST return False!
+        self.assertFalse(
             wm._compute_tabular_policy_enforced(
                 {"action_policy": masked_pol, "per_target_masked_indices": {"t0": [2]}},
                 {},
+                {},
+                n_input_features=4,
+            )
+        )
+
+        # Verified compiled masks MUST return True!
+        self.assertTrue(
+            wm._compute_tabular_policy_enforced(
+                {"action_policy": masked_pol},
+                {"per_target_masked_indices": {"t0": [2]}},
                 {},
                 n_input_features=4,
             )
@@ -451,16 +461,16 @@ class TestV30HonestTabularPolicyEnforcement(unittest.TestCase):
         two_masked = {"t0": {"u0": "masked"}, "t1": {"u1": "masked"}}
         self.assertFalse(
             wm._compute_tabular_policy_enforced(
-                {"action_policy": two_masked, "per_target_masked_indices": {"t0": [2]}},
-                {},
+                {"action_policy": two_masked},
+                {"per_target_masked_indices": {"t0": [2]}},
                 {},
                 n_input_features=4,
             )
         )
         self.assertTrue(
             wm._compute_tabular_policy_enforced(
-                {"action_policy": two_masked, "per_target_masked_indices": {"t0": [2], "t1": [3]}},
-                {},
+                {"action_policy": two_masked},
+                {"per_target_masked_indices": {"t0": [2], "t1": [3]}},
                 {},
                 n_input_features=4,
             )

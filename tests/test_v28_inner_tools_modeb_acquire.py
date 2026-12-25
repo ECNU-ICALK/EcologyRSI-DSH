@@ -422,13 +422,15 @@ class TestV28StrongTemplateOverwriteGuards(unittest.TestCase):
         c_uq_ref = _make_block_eval([0.72] * n_blocks, origins_per_block=opb, signed_errors=c_err_refine)
 
         res_flip = walk_forward_selection(c_uq_flip, s_uq, pre_available=False)
-        self.assertFalse(res_flip["passed"], res_flip)
-        self.assertEqual(res_flip["reason"], "blend_shrinkage_beats_replacement")
+        # V30 Invariant 9: never hard-block orthogonal superior models; surface non-blocking blend_opportunity!
+        self.assertTrue(res_flip["passed"], res_flip)
+        self.assertIsInstance(res_flip.get("blend_opportunity"), dict)
         self.assertGreater(res_flip["blend50_uq_score"], c_uq_flip.score())
         self.assertLess(res_flip["blend50_uq_gap"], 0.0)
 
         res_ref = walk_forward_selection(c_uq_ref, s_uq, pre_available=False)
         self.assertTrue(res_ref["passed"], res_ref)
+        self.assertIsNone(res_ref.get("blend_opportunity"))
         self.assertGreater(res_ref["blend50_uq_gap"], 0.0)
 
 

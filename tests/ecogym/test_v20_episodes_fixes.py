@@ -45,9 +45,8 @@ from ecogym.episodes.judge import (
 from ecogym.episodes.sandbox import SandboxUnavailable, discover_runtime
 from ecogym.episodes.tools import (
     KEEP_START_ZERO_EVAL_FLOOR,
-    NEGATIVE_START_PRE_SOFT_FLOOR,
+    NAIVE_START_PRE_CATASTROPHIC_FLOOR,
     NON_TRIVIAL_START_SCORE,
-    PRE_ASYMMETRY_SOFT_FLOOR,
     PROBE_FIX_MIN_GAIN,
     WALK_FORWARD_HORIZON_CAP,
     WALK_FORWARD_SELECTION,
@@ -642,7 +641,8 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         probes_ok = {"status": "ok", "evaluated": 5, "passed": 4, "pass_rate": 0.80, "all_passed": False}
         probes_bad = {"status": "ok", "evaluated": 5, "passed": 1, "pass_rate": 0.20, "all_passed": False}
 
-        # 1) Beats naive (>0), passing wf_delta (+0.01895), passing probes (80%), pre_delta=-0.0494 >= -0.05 -> PASSES!
+        # 1) Beats naive (>0), passing wf_delta (+0.01895), passing probes (80%), pre_delta=-0.0494 -> PASSES
+        #    under V30's unified naive_start composite regime!
         res = walk_forward_selection(
             c_uq,
             s_uq,
@@ -653,8 +653,9 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
             min_probe_pass_rate=0.70,
         )
         self.assertTrue(res["passed"], res)
-        self.assertTrue(res.get("negative_start_pre_relaxed"), res)
-        self.assertAlmostEqual(res["effective_pre_floor"], NEGATIVE_START_PRE_SOFT_FLOOR, places=6)
+        self.assertEqual(res.get("pre_regime"), "naive_start", res)
+        self.assertTrue(res.get("naive_start_composite_relaxed"), res)
+        self.assertAlmostEqual(res["effective_pre_floor"], NAIVE_START_PRE_CATASTROPHIC_FLOOR, places=6)
 
         # 2) Failing probes -> BLOCKED!
         res_bad_p = walk_forward_selection(
@@ -704,7 +705,10 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         probes_ok = {"status": "ok", "evaluated": 8, "passed": 8, "pass_rate": 1.0, "all_passed": True}
         probes_bad = {"status": "ok", "evaluated": 8, "passed": 2, "pass_rate": 0.25, "all_passed": False}
 
-        # 1) gap >= 0.05, uq_delta & wf_delta >= 2*eff_wf_margin, passing probes, pre_delta >= -0.025 -> PASSES!
+        # 1) V30 collapsed 8 overlapping pre_floor mutations into 3 disjoint regimes (probe_repair / naive_start /
+        #    standard) and deleted the ad-hoc pre_asymmetry_relaxed override: positive standard starts enforce
+        #    the clean SE-based base_pre_floor (0.0 on zero-variance blocks), blocking pre_delta=-0.0158 while
+        #    passing non-regressing pre_delta >= 0.0!
         res = walk_forward_selection(
             c_uq,
             s_uq,
@@ -714,9 +718,23 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
             require_probes=True,
             min_probe_pass_rate=0.70,
         )
-        self.assertTrue(res["passed"], res)
-        self.assertTrue(res.get("pre_asymmetry_relaxed"), res)
-        self.assertAlmostEqual(res["effective_pre_floor"], PRE_ASYMMETRY_SOFT_FLOOR, places=6)
+        self.assertFalse(res["passed"], res)
+        self.assertEqual(res.get("pre_regime"), "standard", res)
+        self.assertEqual(res["reason"], "pre_fold_regression")
+        self.assertAlmostEqual(res["effective_pre_floor"], 0.0, places=6)
+
+        c_pre_ok = _make_block_eval([0.768] * 10, stage_name="calibration_pre")
+        res_ok = walk_forward_selection(
+            c_uq,
+            s_uq,
+            candidate_pre=c_pre_ok,
+            start_pre=s_pre,
+            candidate_probes=probes_ok,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+        )
+        self.assertTrue(res_ok["passed"], res_ok)
+        self.assertEqual(res_ok.get("pre_regime"), "standard", res_ok)
 
         # 2) Failing probes -> BLOCKED!
         res_bad_p = walk_forward_selection(

@@ -6649,8 +6649,8 @@ def _compute_tabular_policy_enforced(
 
     if has_masked_pol:
         pt_masked_raw = saved_cfg_in.get("per_target_masked_indices")
-        if not isinstance(pt_masked_raw, Mapping):
-            pt_masked_raw = config.get("per_target_masked_indices")
+        if not isinstance(pt_masked_raw, Mapping) and isinstance(entry_obj, Mapping):
+            pt_masked_raw = entry_obj.get("per_target_masked_indices")
         has_pt_masked = False
         if isinstance(pt_masked_raw, Mapping):
             if explicit_pol_masked_targets:

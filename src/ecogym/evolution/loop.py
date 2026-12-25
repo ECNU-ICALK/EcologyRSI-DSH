@@ -9038,7 +9038,7 @@ class Evolution:
             status = str(ev.get("status") or "")
             if status in ("infra_failed", "error") or is_stalled or ev.get("early_abort") or ev.get("timeout_retry"):
                 failures[m] += 1.0
-            elif status == "timeout":
+            elif status in ("timeout", "tool_loop_aborted"):
                 failures[m] += 1.0 if not has_prop else 0.5
             elif has_prop:
                 valid_ok[m] += 1.0
@@ -9447,7 +9447,7 @@ class Evolution:
             stepped_effort = _step_down_reasoning_effort(active_settings.reasoning_effort)
             gate_deadlocked = stalled <= 0.0 and _has_deterministic_gate_rejections(outcome, min_failures=2)
             timed_out_empty = (
-                session.get("status") == "timeout"
+                session.get("status") in ("timeout", "tool_loop_aborted")
                 and no_proposed
                 and not reruns
                 and not gate_deadlocked
@@ -9513,7 +9513,9 @@ class Evolution:
                 elif active_inherited_discovery is not None:
                     active_allow_discovery = False
                 if stepped_effort != active_settings.reasoning_effort and (
-                    timed_out_empty or crippled or session.get("status") in ("timeout", "infra_failed")
+                    timed_out_empty
+                    or crippled
+                    or session.get("status") in ("timeout", "tool_loop_aborted", "infra_failed")
                 ):
                     active_settings = replace(active_settings, reasoning_effort=stepped_effort)
                 if (

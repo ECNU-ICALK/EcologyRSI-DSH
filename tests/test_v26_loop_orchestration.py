@@ -680,13 +680,15 @@ class TestTlaRetryReuseClosedPartitionAndStarvationHygiene(unittest.TestCase):
             )
         )
 
-        # Probe-failing or weak or peer-crash-outlier TLA ratchet recovery MUST still be rejected!
+        # V30 Invariant 1 (Strict Ex-Ante Validity): auto_workspace_ratchet=True TLA recovery does NOT condition on
+        # hidden probes or hidden score Y (only ex-ante infra failure such as auto_workspace_ratchet=False or
+        # provider_starved=True marks it invalid and eligible for retry!).
         bad_probe = {
             **recovered_tla,
             "probes": {"probe_status": "failed", "probe_pass_rate": 0.40, "probe_passed": False},
         }
-        self.assertFalse(_episode_healthy_for_reuse(bad_probe, peers=peers))
-        self.assertTrue(
+        self.assertTrue(_episode_healthy_for_reuse(bad_probe, peers=peers))
+        self.assertFalse(
             _should_retry_degenerate_episode(
                 bad_probe,
                 {"status": "ok", "auto_workspace_ratchet": True, "start": False},
@@ -696,7 +698,18 @@ class TestTlaRetryReuseClosedPartitionAndStarvationHygiene(unittest.TestCase):
             )
         )
         crash_outlier = {**recovered_tla, "score": 0.08}
-        self.assertFalse(_episode_healthy_for_reuse(crash_outlier, peers=peers))
+        self.assertTrue(_episode_healthy_for_reuse(crash_outlier, peers=peers))
+        unrecovered_tla = {**recovered_tla, "auto_workspace_ratchet": False}
+        self.assertFalse(_episode_healthy_for_reuse(unrecovered_tla, peers=peers))
+        self.assertTrue(
+            _should_retry_degenerate_episode(
+                unrecovered_tla,
+                {"status": "ok", "auto_workspace_ratchet": False, "start": True},
+                budget_seconds=1800.0,
+                score=0.34,
+                start_local_score=0.25,
+            )
+        )
 
     def test_dead_zone_2_unusable_tla_always_eligible_for_retry(self) -> None:
         # Exact Dead Zone 2 signature: evals >= 1, subs == 0, elapsed >= 0.5*budget, start_local > 0, no ws ratchet!
@@ -868,13 +881,14 @@ class TestDualScaleVoiReprobeSymmetricCensoringAndPlaybook(unittest.TestCase):
         self.assertTrue(_auto_fast_track_status(v_slow, max_episode_seconds=2100.0, min_delta=0.005)[0])
 
     def test_symmetric_arm_crash_outlier_censoring_candidate_and_incumbent(self) -> None:
-        # Both candidate and incumbent arms drop an isolated crash outlier symmetrically when healthy peers exist!
+        # V30 Invariant 1 (Strict Ex-Ante Validity): symmetric arm filtering drops ex-ante degenerate timeouts
+        # (timeout without accepted submission / ratchet) symmetrically on BOTH arms when healthy peers exist!
         cand_arm = [
             _make_ep("ep:c:0", "t0", 0.34, harness="cand_a", role="candidate", candidate="a", rep=0),
             _make_ep("ep:c:1", "t0", 0.35, harness="cand_a", role="candidate", candidate="a", rep=1),
             _make_ep(
                 "ep:c:2", "t0", -0.80, harness="cand_a", role="candidate", candidate="a", rep=2,
-                status="timeout", extra={"auto_ratchet": True, "submissions": 0, "local_evaluations": 1},
+                status="timeout", extra={"auto_ratchet": False, "submissions": 0, "local_evaluations": 1},
             ),
         ]
         inc_arm = [
@@ -882,7 +896,7 @@ class TestDualScaleVoiReprobeSymmetricCensoringAndPlaybook(unittest.TestCase):
             _make_ep("ep:i:1", "t0", 0.31, harness="seed", role="incumbent", rep=1),
             _make_ep(
                 "ep:i:2", "t0", -0.80, harness="seed", role="incumbent", rep=2,
-                status="timeout", extra={"auto_ratchet": True, "submissions": 0, "local_evaluations": 1},
+                status="timeout", extra={"auto_ratchet": False, "submissions": 0, "local_evaluations": 1},
             ),
         ]
         cand_filtered = _filter_degenerate_arm_entries(cand_arm)
@@ -942,7 +956,7 @@ class TestDualScaleVoiReprobeSymmetricCensoringAndPlaybook(unittest.TestCase):
                         eps.append(_make_ep(
                             f"ep:g1:cand:{t.id}:2", t.id, -0.80, harness="cand_a", role="candidate", candidate="a",
                             rep=2, status="timeout",
-                            extra={"auto_ratchet": True, "submissions": 0, "local_evaluations": 1},
+                            extra={"auto_ratchet": False, "submissions": 0, "local_evaluations": 1},
                         ))
                     else:
                         eps.append(_make_ep(

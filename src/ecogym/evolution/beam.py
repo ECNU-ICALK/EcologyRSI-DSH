@@ -25,6 +25,7 @@ from typing import Any
 from ..episodes.judge import score_usable
 from ..kernel.canonical import finite_float
 from .experience import candidate_judge_timeout_info
+from .fold import SCORED_STATUSES
 
 MAX_BEAM_WIDTH = 4
 ELITE_LAG_TOLERANCE = 0.02  # keep strong non-incumbent elites only within this score gap of current incumbent
@@ -354,7 +355,7 @@ def _incumbent_score_from_episodes(
         if not isinstance(ep, Mapping) or ep.get("harness") != incumbent_digest:
             continue
         score = finite_float(ep.get("score"))
-        if score is None or ep.get("status") not in ("finished", "timeout"):
+        if score is None or ep.get("status") not in SCORED_STATUSES:
             continue
         if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
             continue

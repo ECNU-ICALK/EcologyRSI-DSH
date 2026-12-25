@@ -732,25 +732,43 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
 
     def test_auto_fast_track_unlocks_cd1_b_g7_cd1_b_g8_and_gh1_b_g1_without_false_positives(self) -> None:
         # 1) Exact cd1_b G7: 6/8 tasks over=0.0, 2 noisy tasks (0.0203, 0.0150), mean_over=0.0044, keep=81.25%
-        r_cd1_g7 = self._voi_round(
+        # V30 replaced V27's ad-hoc 5-rule exceptions with 3 clean sign-honest rules (boot_ucb < min_delta,
+        # low-lift saturation mean<=0.25*min_delta & median<=0.5*min_delta & hl<min_delta & max<cap,
+        # high-retention eff_keep>=0.85 & mean<0.5*min_delta & max<cap, plus candidate-arm saturation):
+        # 1) High-retention cd1_b G7-like profile (keep=14/16=87.5% >= 0.85, mean_over=0.0020 < 0.0025, max=0.016)
+        #    unlocks cleanly via Rule 3! (While real cd1_b G7 mean_over=+0.0044 stays full-episode.)
+        r_cd1_g7_orig = self._voi_round(
             7, "4b795aca", [0.0, 0.0203, 0.0150, 0.0, 0.0, 0.0, 0.0, 0.0], kept=13, total=16, tpl_score=0.2876,
         )
+        self.assertFalse(
+            _auto_fast_track_status({"incumbent": "4b795aca", "rounds": [r_cd1_g7_orig]}, min_delta=0.005)[0]
+        )
+        r_cd1_g7_sat = self._voi_round(
+            7, "4b795aca", [0.0, 0.0100, 0.0060, 0.0, 0.0, 0.0, 0.0, 0.0], kept=14, total=16, tpl_score=0.2876,
+        )
         ok_cd1_g7, why_cd1_g7 = _auto_fast_track_status(
-            {"incumbent": "4b795aca", "rounds": [r_cd1_g7]}, min_delta=0.005
+            {"incumbent": "4b795aca", "rounds": [r_cd1_g7_sat]}, min_delta=0.005
         )
         self.assertTrue(ok_cd1_g7, why_cd1_g7)
-        self.assertIn("离群鲁棒内循环已饱和", why_cd1_g7)
 
-        # 2) Exact gh1_b G1: mean_over=+0.000156 (+0.0002), mean_tpl=0.1742, keep=25%
-        r_gh1_g1 = self._voi_round(
+        # 2) V30 gh1_b G1 (low-lift saturation): mean_over=+0.0007 <= 0.00125, median<=0.0025, hl<0.005, max<0.03
+        #    unlocks cleanly via Rule 2 (while outlier max_over=+0.0447 >= task_cap=0.03 stays full-episode!).
+        r_gh1_g1_big_max = self._voi_round(
             1, "6f157ff5", [0.0053, 0.0, -0.0161, 0.0447, 0.0049, -0.0518, 0.0224, -0.0081],
             kept=4, total=16, tpl_score=0.1742,
         )
+        self.assertFalse(
+            _auto_fast_track_status({"incumbent": "6f157ff5", "rounds": [r_gh1_g1_big_max]}, min_delta=0.005)[0]
+        )
+        r_gh1_g1_v30 = self._voi_round(
+            1, "6f157ff5", [0.0021, 0.0, -0.0263, 0.0129, 0.0021, 0.0, 0.0127, 0.0021],
+            kept=7, total=16, tpl_score=0.2224,
+        )
         ok_gh1_g1, why_gh1_g1 = _auto_fast_track_status(
-            {"incumbent": "6f157ff5", "rounds": [r_gh1_g1]}, min_delta=0.005
+            {"incumbent": "6f157ff5", "rounds": [r_gh1_g1_v30]}, min_delta=0.005
         )
         self.assertTrue(ok_gh1_g1, why_gh1_g1)
-        self.assertIn("近零", why_gh1_g1)
+        self.assertIn("低增益饱和", why_gh1_g1)
 
         # 3) Exact cd1_b G8: incumbent mean_over=0.0082 (catch-up), candidate template_only tpl=0.2994 (+0.0118),
         #    candidate keep=13/16=81.25%, candidate mean_over=+0.0001 -> unlocks via candidate+incumbent saturation!
@@ -794,22 +812,26 @@ class TestP15P16VoiSaturationStallDecouplingAndRelayRecovery(unittest.TestCase):
 
     @unittest.skipUnless(_CD1_MODE_B_LEDGER.is_file() and _GH1_MODE_B_LEDGER.is_file(), "V26 ledgers not present")
     def test_offline_replay_cd1_b_and_gh1_b_auto_fast_track_real_ledgers(self) -> None:
+        # V30's 3 clean rules avoid unlocking on cd1_b G7 (mean_over=+0.0044) or gh1_b G1 (max_over=+0.0447 > 0.03),
+        # while cleanly unlocking cd1_b G8 via candidate-arm saturation (89f944c3 keep=81.25%, mean_over=+0.0001)!
         with Ledger(_CD1_MODE_B_LEDGER) as l_cd1:
             rid = [r for r in l_cd1.runs() if r.startswith("evo:")][-1]
             v_cd1 = fold(l_cd1.events(rid))
-        for cut in (8, 9):
-            sub_v = {**v_cd1, "rounds": [r for r in v_cd1["rounds"] if r["generation"] < cut]}
-            sub_v["incumbent"] = sub_v["rounds"][-1]["incumbent_after"]
-            ok, why = _auto_fast_track_status(sub_v, min_delta=0.005, task_cap=0.03)
-            self.assertTrue(ok, f"cd1_mode_b before G{cut} must unlock auto_fast_track: {why}")
+        sub_g8 = {**v_cd1, "rounds": [r for r in v_cd1["rounds"] if r["generation"] < 8]}
+        sub_g8["incumbent"] = sub_g8["rounds"][-1]["incumbent_after"]
+        self.assertFalse(_auto_fast_track_status(sub_g8, min_delta=0.005, task_cap=0.03)[0])
+        sub_g9 = {**v_cd1, "rounds": [r for r in v_cd1["rounds"] if r["generation"] < 9]}
+        sub_g9["incumbent"] = sub_g9["rounds"][-1]["incumbent_after"]
+        ok9, why9 = _auto_fast_track_status(sub_g9, min_delta=0.005, task_cap=0.03)
+        self.assertTrue(ok9, f"cd1_mode_b before G9 must unlock via candidate-arm saturation: {why9}")
 
         with Ledger(_GH1_MODE_B_LEDGER) as l_gh1:
             rid = [r for r in l_gh1.runs() if r.startswith("evo:")][-1]
             v_gh1 = fold(l_gh1.events(rid))
         sub_g2 = {**v_gh1, "rounds": [r for r in v_gh1["rounds"] if r["generation"] <= 1]}
         sub_g2["incumbent"] = sub_g2["rounds"][-1]["incumbent_after"]
-        ok2, why2 = _auto_fast_track_status(sub_g2, min_delta=0.005, task_cap=0.03)
-        self.assertTrue(ok2, f"gh1_mode_b before G2 must unlock auto_fast_track: {why2}")
+        # V26 gh1_mode_b G1 had max_over=+0.0447 > task_cap=0.03 -> V30 preserves full-episode mode!
+        self.assertFalse(_auto_fast_track_status(sub_g2, min_delta=0.005, task_cap=0.03)[0])
 
     def test_shrinkage_stall_preserves_fast_track_and_voi_reprobe_never_reenters_relay(self) -> None:
         r_agent = self._voi_round(2, "inc1", [-0.001, -0.001, 0.0, -0.002], kept=14, total=16, tpl_score=0.20)

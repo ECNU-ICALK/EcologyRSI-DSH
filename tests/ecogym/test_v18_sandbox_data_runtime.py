@@ -761,7 +761,7 @@ class TestV18RuntimeMcpPreflightAndLoopBreaker(unittest.TestCase):
 
         # Verify termination_reason classification across tool_loop_aborted, wall_timeout, token_budget_exhausted
         for label, gw_flags, exp_status, exp_reason in (
-            ("tool_loop", {"tool_loop_aborted": True}, "timeout", "tool_loop_aborted"),
+            ("tool_loop", {"tool_loop_aborted": True}, "tool_loop_aborted", "tool_loop_aborted"),
             ("wall", {"deadline_refused": True}, "timeout", "wall_timeout"),
             ("budget", {"token_budget_refused": True}, "timeout", "token_budget_exhausted"),
             ("clean", {}, "finished", "finished"),

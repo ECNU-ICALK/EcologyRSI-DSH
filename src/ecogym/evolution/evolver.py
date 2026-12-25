@@ -3640,7 +3640,8 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             "        _ = (vals.shape, None if fut is None else fut.shape, None if seg is None else seg.shape)\n"
             "    np.savez(out_dir / 'weights.npz', scale=np.asarray(1.0, dtype=np.float64))\n"
             "    (out_dir / 'model_def.py').write_text(MODEL_DEF_SRC, encoding='utf-8')\n"
-            "    metrics = {'device_used': 'cpu', 'action_policy_enforced': bool(cfg.get('action_policy'))}\n"
+            "    # Set action_policy_enforced=True ONLY when model_def.py enforces every rule in action_policy.\n"
+            "    metrics = {'device_used': 'cpu', 'action_policy_enforced': False}\n"
             "    (out_dir / 'metrics.json').write_text(json.dumps(metrics), encoding='utf-8')\n"
             "\n"
             "if __name__ == '__main__':\n"
@@ -22421,7 +22422,7 @@ def _select_follow_up_widest(
             if reused or ep_id in seen_group_eps:
                 continue
             seen_group_eps.add(ep_id)
-            is_degen_timeout = st_val == "timeout" and (sc is None or sc <= 1e-9)
+            is_degen_timeout = st_val in ("timeout", "tool_loop_aborted") and (sc is None or sc <= 1e-9)
             if (
                 h_dig
                 and t_id
@@ -22444,7 +22445,7 @@ def _select_follow_up_widest(
         if ma["fast_track"] or mb["fast_track"]:
             return False
         for m in (ma, mb):
-            if m["status"] == "timeout" and (m["score"] is None or m["score"] <= 1e-9):
+            if m["status"] in ("timeout", "tool_loop_aborted") and (m["score"] is None or m["score"] <= 1e-9):
                 return False
         ha, hb = ma["harness"], mb["harness"]
         if post_seed and seed_dig and (ha == seed_dig or hb == seed_dig):

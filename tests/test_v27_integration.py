@@ -1620,12 +1620,14 @@ class TestV27CriticRegressionFixes(unittest.TestCase):
             )
             tools = _make_evolver_tools(root / "w", benches=[bench], model_context=ctx)
 
-            # (4a) Canonicalized feature_schema produces identical dedup key for None vs {"channel_independent": True}
+            # (4a) V30 preserves omitted channel_independent as None (synced with sequence_features auto_multi),
+            #      distinct from explicit True, while stripping post-training derived keys cleanly!
             fs_none = evolver_mod._canonical_standalone_feature_schema(None, control_blind=False)
             fs_expl = evolver_mod._canonical_standalone_feature_schema(
                 {"channel_independent": True}, control_blind=False
             )
-            self.assertEqual(fs_none, fs_expl)
+            self.assertIsNone(fs_none["channel_independent"])
+            self.assertIs(fs_expl["channel_independent"], True)
             # Post-training derived keys stripped cleanly
             fs_post = evolver_mod._canonical_standalone_feature_schema(
                 {
@@ -1636,7 +1638,7 @@ class TestV27CriticRegressionFixes(unittest.TestCase):
                 },
                 control_blind=False,
             )
-            self.assertEqual(fs_none, fs_post)
+            self.assertEqual(fs_expl, fs_post)
 
             with mock.patch.object(
                 tools, "_evaluate_probe_template", return_value={"status": "ok", "mean": 0.14}

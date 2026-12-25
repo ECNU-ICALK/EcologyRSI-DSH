@@ -401,7 +401,7 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
             self.assertIn("control_blind=None", evolve_md)
             self.assertIn("numpy、pandas、scipy、scikit-learn、statsmodels、lightgbm、xgboost", evolve_md)
             self.assertIn("history_columns=None, future_columns=None, segment_id=None", evolve_md)
-            self.assertIn("最多 4 路独立动作槽位", evolve_md)
+            self.assertIn("最多 6 路独立动作槽位 + 8 路逐列环境/气象未来槽位", evolve_md)
             if pre_on:
                 self.assertIn("`dlinear_revin` / `realmlp` / `tabm`", evolve_md)
                 self.assertNotIn("`dlinear_revin` / `lightgbm` / `tabm`", evolve_md)

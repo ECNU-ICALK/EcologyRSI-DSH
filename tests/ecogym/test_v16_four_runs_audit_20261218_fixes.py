@@ -1874,9 +1874,10 @@ class TestEarlyToolLoopAbortedRetry(unittest.TestCase):
                     "tokens": 1000,
                     "metered_tokens": 1000,
                     "submissions": 1,
+                    "accepted_submissions": 1,
                     "local_evaluations": 2,
                     "tool_loop_aborted": True,
-                    "scored": {"status": "ok", "score": 0.42},
+                    "scored": {"status": "ok", "score": 0.42, "start": False},
                 }
 
             with patch("ecogym.evolution.loop.run_episode", side_effect=_run_sub):

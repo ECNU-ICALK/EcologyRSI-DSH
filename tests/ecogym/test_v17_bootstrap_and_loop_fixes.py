@@ -117,14 +117,15 @@ def _eval_with_score(stage, target_skill: float) -> Evaluation:
 
 class Bug2FastTrackVoiTests(unittest.TestCase):
     def test_negative_outlier_se_inflation_unlocked_via_ucb_pos(self) -> None:
-        # 7 tasks with 0.000 over + 1 task with -0.100 negative outlier:
-        # standard ucb is inflated well above 0.005 by negative variance, while ucb_pos == 0.000!
+        # V30 replaced ucb_pos zero-clipping with sign-honest paired bootstrap 95% upper bound boot_ucb:
+        # 7 tasks with 0.000 over + 1 task with -0.100 negative outlier -> boot_ucb <= 0.0 < 0.005!
         overs = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.10]
         view = _make_voi_view(overs, kept_count=12, total_episodes=16)
         voi = _recent_template_attribution_voi(view)
         self.assertIsNotNone(voi)
+        self.assertNotIn("ucb_pos", voi)
         self.assertGreater(voi["ucb"], 0.005)
-        self.assertAlmostEqual(voi["ucb_pos"], 0.0, places=9)
+        self.assertLessEqual(voi["boot_ucb"], 0.0)
         self.assertEqual(voi["max_over"], 0.0)
 
         sat, _, _ = _recent_template_attribution_saturated(view, min_delta=0.005)
@@ -133,14 +134,14 @@ class Bug2FastTrackVoiTests(unittest.TestCase):
         self.assertTrue(enabled, reason)
 
     def test_min_ucb_and_ucb_pos_never_worse_than_ucb(self) -> None:
-        # Negative tasks make mean_over negative so standard ucb < 0.005, whereas clipping to max(0, x)
-        # raises ucb_pos > 0.005; eff_ucb = min(ucb, ucb_pos) MUST still unlock!
+        # V30 sign-honest boot_ucb on unclipped paired lifts preserves negative harm without clipping to 0.0!
         overs = [-0.02, -0.02, -0.02, -0.02, 0.004, 0.004, 0.004, 0.004]
         view = _make_voi_view(overs, kept_count=11, total_episodes=16)
         voi = _recent_template_attribution_voi(view)
         self.assertIsNotNone(voi)
+        self.assertNotIn("ucb_pos", voi)
         self.assertLess(voi["ucb"], 0.005)
-        self.assertGreater(voi["ucb_pos"], voi["ucb"])
+        self.assertLess(voi["boot_ucb"], 0.005)
         enabled, reason = _auto_fast_track_status(view, min_delta=0.005)
         self.assertTrue(enabled, reason)
 
@@ -246,7 +247,9 @@ class Bug3EpisodeHealthAndRetryTests(unittest.TestCase):
                     {"episode": "ep:naive_to", "status": "timeout", "score": 0.0, "scored_start": True},
                     ledger=ledger,
                 ))
-                self.assertTrue(_episode_healthy_for_reuse(
+                # V30 strict ex-ante closed partition: timeout without accepted submission or kept_start is
+                # invalid regardless of start_local_score (never conditioning on score=0.0 vs 0.35!).
+                self.assertFalse(_episode_healthy_for_reuse(
                     {"episode": "ep:strong_to", "status": "timeout", "score": 0.35, "scored_start": True},
                     ledger=ledger,
                 ))
@@ -311,8 +314,9 @@ class Bug3EpisodeHealthAndRetryTests(unittest.TestCase):
             start_local_score=0.0,
         ))
 
-        # Strong start timeout must NOT retry
-        self.assertFalse(_should_retry_degenerate_episode(
+        # V30 closed partition: timeout with scored.start=True & kept_start=False retries regardless of score,
+        # while timeout with accepted submission (scored.start=False) does NOT retry!
+        self.assertTrue(_should_retry_degenerate_episode(
             {
                 "status": "timeout",
                 "exit_code": 1,
@@ -323,6 +327,22 @@ class Bug3EpisodeHealthAndRetryTests(unittest.TestCase):
                 "seconds": 2700.0,
             },
             {"start": True},
+            budget_seconds=2700.0,
+            score=0.40,
+            start_local_score=0.40,
+        ))
+        self.assertFalse(_should_retry_degenerate_episode(
+            {
+                "status": "timeout",
+                "exit_code": 1,
+                "submissions": 1,
+                "accepted_submissions": 1,
+                "local_evaluations": 5,
+                "kept_start": False,
+                "auto_ratchet": False,
+                "seconds": 2700.0,
+            },
+            {"start": False},
             budget_seconds=2700.0,
             score=0.40,
             start_local_score=0.40,

@@ -502,21 +502,22 @@ class TestP0RelayBugsAndOfflineReplays(unittest.TestCase):
         ranked_s1 = relay.rank_stage_candidates(
             cands_s1, entries_s1, s1_tasks, incumbent_template_scores=inc_tpl_s1, min_delta=0.005, task_cap=0.03
         )
+        # V30 Pillar 1.1 deleted outcome-conditioned incumbent_outlier_anchored winsorization:
+        # observed incumbent scores are preserved raw & un-anchored on both arms (zero one-arm bias)!
+        self.assertFalse(hasattr(relay, "INCUMBENT_R1_OUTLIER_ANCHOR_BAND"))
         self.assertEqual(ranked_s1[0]["name"], "r1a")
-        self.assertGreater(ranked_s1[0]["mean_delta"], 0.0)
-        self.assertTrue(ranked_s1[0]["beats_incumbent"])
         t0_td = next(td for td in ranked_s1[0]["task_deltas"] if td["task"] == "t0")
-        self.assertTrue(t0_td.get("incumbent_outlier_anchored"))
-        self.assertAlmostEqual(t0_td["incumbent"], 0.3134 + relay.INCUMBENT_R1_OUTLIER_ANCHOR_BAND, places=4)
+        self.assertFalse(t0_td.get("incumbent_outlier_anchored"))
+        self.assertAlmostEqual(t0_td["incumbent"], 0.360347, places=5)
 
-        # Case 2: Self-sabotage crash (DeepGreens 0.124318 vs tpl 0.2257) eliminates phantom S2 winner g7r2c!
+        # Case 2: Observed R=1 incumbent score (0.124318) is also preserved raw without winsorization!
         s2_tasks = [SimpleNamespace(id=f"s{i}", dataset="g0") for i in range(4)]
         cands_s2 = [{"name": "r2c", "label": "g7r2c", "digest": "47474a63", "behavior": "b_r2c"}]
         entries_s2 = [
             {"role": "incumbent", "task": "s0", "status": "finished", "score": 0.206822},
             {"role": "incumbent", "task": "s1", "status": "finished", "score": 0.191265},
             {"role": "incumbent", "task": "s2", "status": "finished", "score": 0.269369},
-            {"role": "incumbent", "task": "s3", "status": "finished", "score": 0.124318},  # crash vs tpl 0.2257!
+            {"role": "incumbent", "task": "s3", "status": "finished", "score": 0.124318},
             {"role": "candidate", "candidate": "r2c", "task": "s0", "status": "finished", "score": 0.214368},
             {"role": "candidate", "candidate": "r2c", "task": "s1", "status": "finished", "score": 0.184227},
             {"role": "candidate", "candidate": "r2c", "task": "s2", "status": "finished", "score": 0.266125},
@@ -526,11 +527,9 @@ class TestP0RelayBugsAndOfflineReplays(unittest.TestCase):
         ranked_s2 = relay.rank_stage_candidates(
             cands_s2, entries_s2, s2_tasks, incumbent_template_scores=inc_tpl_s2, min_delta=0.005, task_cap=0.03
         )
-        self.assertFalse(ranked_s2[0]["beats_incumbent"])
-        self.assertLess(ranked_s2[0]["mean_delta"], 0.0)
         s3_td = next(td for td in ranked_s2[0]["task_deltas"] if td["task"] == "s3")
-        self.assertTrue(s3_td.get("incumbent_outlier_anchored"))
-        self.assertLess(s3_td["delta"], 0.0)
+        self.assertFalse(s3_td.get("incumbent_outlier_anchored"))
+        self.assertAlmostEqual(s3_td["incumbent"], 0.124318, places=5)
 
     @unittest.skipUnless(_GH1_MODE_B_LEDGER.is_file() and _CD1_MODE_A_LEDGER.is_file(), "V28 ledgers not present")
     def test_offline_replay_real_ledgers_gh1_b_1284_and_cd1_a_2893(self) -> None:

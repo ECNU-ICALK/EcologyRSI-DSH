@@ -594,8 +594,15 @@ class TestBatchAGatesLoopAndModeBFixes(unittest.TestCase):
         )
         self.assertEqual(len(pooled_match["t0"]), 2)
 
-        # Symmetric degenerate filter drops zero-progress crash, NEVER drops productive timeout!
-        healthy_timeout = {"status": "timeout", "exit_code": 124, "local_evaluations": 3, "submissions": 1}
+        # Symmetric degenerate filter drops zero-progress crash, NEVER drops productive timeout with accepted sub!
+        healthy_timeout = {
+            "status": "timeout",
+            "exit_code": 124,
+            "local_evaluations": 3,
+            "submissions": 1,
+            "accepted_submissions": 1,
+            "scored_start": False,
+        }
         zero_crash = {"status": "timeout", "exit_code": 124, "local_evaluations": 0, "submissions": 0}
         kept = _filter_degenerate_arm_entries([healthy_timeout, zero_crash])
         self.assertEqual(kept, [healthy_timeout])
@@ -640,8 +647,8 @@ class TestBatchAGatesLoopAndModeBFixes(unittest.TestCase):
         self.assertIn("calibrated_robust", chosen[0]["relay_origin"])
 
         # Case D: negative calibrated_robust runner-up filtered out in multi-slot selection
-        # (beats_incumbent=True, raw_robust>0, robust_norm>0, calibrated_delta>0, but calibrated_robust=-0.00775<=0)
-        s1_d = _mk_stage(1, tasks1, {"anchor": [0.07] * 4, "runner": [0.065, 0.065, 0.065, -0.065]})
+        # Under V30 EB shrinkage (0.25x for single carried anchor), use larger negative shift so calibrated_robust <= 0.
+        s1_d = _mk_stage(1, tasks1, {"anchor": [0.15] * 4, "runner": [0.065, 0.065, 0.065, -0.065]})
         s2_d = _mk_stage(2, tasks2, {"anchor": [0.03] * 4, "winner": [0.055] * 4}, carry="anchor")
         chosen_d = relay_mod.select_finalists([s1_d, s2_d], limit=3)
         self.assertNotIn("runner", [c["name"] for c in chosen_d])
