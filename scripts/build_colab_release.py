@@ -599,10 +599,13 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
                 f"{nb_path}:cell{idx}: hardcoded 23.2 deadline forbidden; use ECOGYM_COLAB_MAX_HOURS"
             )
 
+    c1_src = _cell_source_text(cells[1])
     c2_src = _cell_source_text(cells[2])
     c3_src = _cell_source_text(cells[3])
     c4_src = _cell_source_text(cells[4])
 
+    if "if ver < 16:" not in c1_src:
+        errors.append(f"{nb_path}:cell1: _find_bundle_in_persist_dirs must allow v16+ without an upper version cap")
     if "ECOGYM_COLAB_MAX_HOURS" not in c4_src:
         errors.append(f"{nb_path}:cell4: missing ECOGYM_COLAB_MAX_HOURS")
     elif not re.search(
@@ -620,6 +623,10 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
         errors.append(f"{nb_path}:cell4: resume_body must include '\"concurrency\": ECOGYM_CONCURRENCY'")
     if not re.search(r'latest_status\s+in\s+\([^)]*"failed"[^)]*\)', c4_src):
         errors.append(f"{nb_path}:cell4: auto-resume status check must include 'failed'")
+    if "AUTO_VERIFY_HOLDOUT" not in c4_src or '"force": True' not in c4_src:
+        errors.append(
+            f"{nb_path}:cell4: interrupted holdout recovery must send AUTO_VERIFY_HOLDOUT with '\"force\": True'"
+        )
 
     try:
         base_cfg, domain_cfgs = _extract_cell4_static_configs(c4_src)

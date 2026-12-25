@@ -54,7 +54,9 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import shutil
+import socket
 import tarfile
 import tempfile
 import threading
@@ -111,6 +113,7 @@ from ..task.spec import task_spec
 from ..task.suite import suite_spec
 from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
+from .lifecycle import _booted_at, _pid_alive
 from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig
 
 HOLDOUT = "holdout"
@@ -1250,7 +1253,15 @@ def _collect_holdout_diagnostic_probes(
 def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:
     means = {}
     for label, by_task in results.items():
-        scores = [item["score"] for item in by_task.values() if isinstance(item.get("score"), (int, float))]
+        scores = [
+            float(item["score"])
+            for item in by_task.values()
+            if item.get("infra_valid", True)
+            and score_usable(item.get("score_status"), item.get("score_rejudged"))
+            and isinstance(item.get("score"), (int, float))
+            and not isinstance(item.get("score"), bool)
+            and math.isfinite(float(item["score"]))
+        ]
         means[label] = float(np.mean(scores)) if scores else None
     return means
 
@@ -1521,10 +1532,35 @@ def _holdout_expert_until(ledger: Ledger, run_id: str, recorded: dict[str, Any])
     return events[-1].seq if events else ledger.last_seq()
 
 
+def _is_running_holdout_stale(record: Mapping[str, Any]) -> bool:
+    """True when a ``running`` holdout episode's recorded owner process on this host is provably gone."""
+
+    if record.get("status") != "running":
+        return False
+    proc_owner = record.get("owner")
+    if not isinstance(proc_owner, Mapping) or proc_owner.get("host") != socket.gethostname():
+        return False
+    pid = proc_owner.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    booted = _booted_at()
+    updated = record.get("updated_at")
+    if booted is not None and isinstance(updated, str):
+        with contextlib.suppress(ValueError):
+            if datetime.fromisoformat(updated).timestamp() < booted:
+                return True
+    return not _pid_alive(pid)
+
+
 def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = None,
                    cancel: threading.Event | None = None,
-                   allow_unverified_gates: bool = False) -> dict[str, Any]:
-    """Setting ``cancel`` stops the running episodes (recorded as interrupted, so they may run again)."""
+                   allow_unverified_gates: bool = False,
+                   force: bool = False) -> dict[str, Any]:
+    """Setting ``cancel`` stops the running episodes (recorded as interrupted, so they may run again).
+
+    Setting ``force=True`` reclaims orphaned ``running`` holdout attempts and unstarted exposure claims left
+    behind by a crashed/preempted VM without ever re-running already-scored valid holdout episodes.
+    """
 
     view = _finished_view(ledger_path, run_id)
     config = EvolveConfig.from_dict(view["config"])
@@ -1647,16 +1683,21 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
                         if (
-                            record["status"] == "running"
+                            (
+                                record["status"] == "running"
+                                and not force
+                                and not _is_running_holdout_stale(record)
+                            )
                             or (
-                                record["status"] not in RETRYABLE
+                                record["status"] != "running"
+                                and record["status"] not in RETRYABLE
                                 and score_usable((record.get("scored") or {}).get("status"),
                                                  (record.get("scored") or {}).get("rejudged"))
                                 and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
                             )
                         )
                         and _age(record["updated_at"]) < stale]
-                if live or (not tried and claim is not None and _age(claim["at"]) < CLAIM_GRACE):
+                if live or (not force and not tried and claim is not None and _age(claim["at"]) < CLAIM_GRACE):
                     raise PermissionError(f"{label} {harness[:12]} on {task.id} is being verified elsewhere "
                                           f"({live[-1]['episode'] if live else 'starting'})")
         entry: dict[str, Any] = {}

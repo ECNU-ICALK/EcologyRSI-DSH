@@ -207,8 +207,8 @@ ROUTES = (
     Route("POST", "evolutions/{run}/finish", "finish_evolution", "进化",
           "就此结束停下的运行：最后完成的一代之后的在任版本就是最终版本，之后可以验证，不能再继续", body=True),
     Route("POST", "evolutions/{run}/verify", "verify_evolution", "进化",
-          "在后台验证：{kind: holdout}、{kind: sealed, stage}，或 {kind: adoptions}"
-          "（还没复核的采纳，在训练任务的封存时期 validation 上复核）", status=202, body=True),
+          "在后台验证：{kind: holdout, concurrency?, force?}、{kind: sealed, stage, allow_mixed_scope?}，或 "
+          "{kind: adoptions}（还没复核的采纳，在训练任务的封存时期 validation 上复核）", status=202, body=True),
     Route("GET", "episodes", "episodes", "回合",
           "回合列表（支持 ?evolution=运行&generation=代&status=状态&limit=条数&offset=偏移&since_seq=游标）",
           query=("evolution", "status", "generation", "limit", "offset", "since_seq")),
@@ -1091,6 +1091,9 @@ class Service:
             order = list(self._evo_order)
             views = {rid: self._evo_views[rid] for rid in order if rid in self._evo_views}
             spent = {rid: self._evo_spent.get(rid) for rid in order}
+        with self._state_lock:
+            errors_snapshot = list(self._errors.items())
+        errors_by_run = dict(errors_snapshot)
         runs = []
         for rid in order:
             view = views.get(rid)
@@ -1100,10 +1103,11 @@ class Service:
             item["active"] = self._alive(item["run_id"])
             item["verifying"] = self._alive(item["run_id"], verifying=True)
             item["stale"] = not item["active"] and self._stale(view)
+            recorded_error = errors_by_run.get(item["run_id"])
+            if recorded_error and not item.get("error"):
+                item["error"] = str(recorded_error)[:300]
             runs.append(item)
         known = {item["run_id"] for item in runs}
-        with self._state_lock:
-            errors_snapshot = list(self._errors.items())
         for run_id, error in errors_snapshot:
             if run_id.startswith("evo:") and run_id not in known:
                 runs.append({"run_id": run_id, "status": "failed", "error": error, "active": False})
@@ -1644,11 +1648,24 @@ class Service:
 
         kind, stage = body.get("kind"), body.get("stage")
         allow_mixed_scope = _flag(body.get("allow_mixed_scope"))
+        force = _flag(body.get("force"))
+        concurrency: int | None = None
         if kind not in ("holdout", "sealed", "adoptions") or (kind == "sealed" and stage not in SEALED_ORDER):
             raise ApiError(HTTPStatus.BAD_REQUEST, "verify needs kind holdout, kind sealed with a sealed stage, "
                                                    "or kind adoptions")
         if allow_mixed_scope and kind != "sealed":
             raise ApiError(HTTPStatus.BAD_REQUEST, "allow_mixed_scope is only valid with kind sealed")
+        if force and kind != "holdout":
+            raise ApiError(HTTPStatus.BAD_REQUEST, "force is only valid with kind holdout")
+        if body.get("concurrency") not in (None, ""):
+            if kind != "holdout":
+                raise ApiError(HTTPStatus.BAD_REQUEST, "concurrency is only valid with kind holdout")
+            try:
+                concurrency = _int(body["concurrency"])
+            except (TypeError, ValueError):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "concurrency must be a positive whole number") from None
+            if concurrency < 1:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "concurrency must be a positive whole number")
         with self._jobs:  # one at a time: verifications of runs that share a version claim the same exposures
             if self._closing.is_set():
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
@@ -1678,7 +1695,13 @@ class Service:
             def work() -> None:
                 try:
                     if kind == "holdout":
-                        verify_holdout(self.ledger_path, run_id, cancel=cancel)
+                        verify_holdout(
+                            self.ledger_path,
+                            run_id,
+                            concurrency=concurrency,
+                            cancel=cancel,
+                            force=force,
+                        )
                     elif kind == "adoptions":
                         check_adoptions(self.ledger_path, run_id, cancel=cancel)
                     else:

@@ -1968,7 +1968,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         tasks.map((task) => {
           const entries = labels.map((label) => versions[label][field]?.[task] || {});
           const scores = entries.map((entry) => (field === "episodes"
-            ? (SCORED.includes(entry.status) && scoreUsable(entry) ? entry.score : null)
+            ? (SCORED.includes(entry.status) && entry.infra_valid !== false && scoreUsable(entry) ? entry.score : null)
             : (scoreUsable(entry) ? entry.score : null)));
           const change = labels.length > 1 && isNum(scores[0]) && isNum(scores[1]) ? scores[1] - scores[0] : null;
           return h("tr", { key: task }, h("td", null, h(TaskLabel, { catalog, id: task })),
@@ -1989,7 +1989,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const unfinished = holdout ? (holdout.tasks || []).filter((task) => Object.values(holdout.versions || {})
         .some((version) => {
           const ep = version.episodes?.[task];
-          return !SCORED.includes(ep?.status) || !scoreUsable(ep);
+          return !SCORED.includes(ep?.status) || ep?.infra_valid === false || !scoreUsable(ep);
         })) : [];
       const run = async (kind, stage) => {
         const ok = await ask(kind === "holdout" && unfinished.length
@@ -2051,7 +2051,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     const MISSING_REASONS = { no_program: "没有评过分的程序", awaiting_holdout: "留出验证还没有成绩", awaiting_validation: "validation 还没有结果", program_unavailable: "存档里的程序读不回或与评分时不符", holdout_conditions_differ: "留出回合的模型或预算与本次不同",
       missing_replicates: "重复回合不足", episode_record_unavailable: "找不到回合记录", mixed_episode_conditions: "回合条件不一致",
-      predictions_unavailable: "预测产物不可用", unscored_episode: "回合没有有效成绩", prior_exposure_differs: "已封存的程序与本次计划不一致",
+      predictions_unavailable: "预测产物不可用", unscored_episode: "回合没有有效成绩",
+      infra_invalid_episode: "回合受基础设施故障/限流或工具死循环污染", prior_exposure_differs: "已封存的程序与本次计划不一致",
       prior_judge_protocol_differs: "已封存结果的裁判协议不同", mixed_judge_protocols: "回合使用了不同的裁判协议",
       pending_in_source_run: "待原运行补齐已登记的封存程序", mixed_bench_identities: "回合数据或任务版本不同",
       bench_identity_changed: "数据或任务与原回合不同", duplicate_episode: "重复引用了同一回合" };

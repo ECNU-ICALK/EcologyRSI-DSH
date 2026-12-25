@@ -22,7 +22,7 @@ def fold_episode(events: Sequence[Event]) -> dict[str, Any]:
         **{key: start.body.get(key) for key in ("task_id", "label", "harness", "model", "agent", "minutes", "tokens",
                                                 "limits", "timeouts", "context", "root", "visible_rows", "boundaries",
                                                 "dsh", "start", "replace_margin", "local_selection", "judge_protocol",
-                                                "bench", "expert_until", "model_tools")},
+                                                "bench", "expert_until", "model_tools", "owner")},
         "evaluations": [],
         "submissions": [],
         "notes": [],

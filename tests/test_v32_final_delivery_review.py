@@ -29,13 +29,26 @@ import unittest
 import urllib.error
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
+
+from ecogym.cli import build_parser, cmd_evolve_verify
+from ecogym.episodes.judge import Limits
+from ecogym.episodes.models.artifacts import ArtifactStore
+from ecogym.episodes.models.config import ModelToolsConfig, ModelToolsContext
+from ecogym.evolution import evolver as evolver_mod
+from ecogym.evolution import verify as verify_mod
+from ecogym.evolution.evolver import EvolverTools
 from ecogym.evolution.fold import fold
 from ecogym.evolution.loop import EvolveConfig, compute_holdout_verify_reserve_seconds
+from ecogym.harness import Harness
+from ecogym.kernel import clock
 from ecogym.kernel.ledger import Ledger
 from ecogym.service import AUTO_RESUME_DEADLINE_MARGIN_SECONDS, ApiError, Service
+from tests.ecogym.helpers import synthetic_bench, synthetic_frame, synthetic_task
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CLIENT_JS = REPO_ROOT / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js"
@@ -352,6 +365,7 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                         exec(compile(_src, f"{_name}:c4_block", "exec"), ns)
                     return api_calls
 
+                expected_verify_body = {"kind": "holdout", "concurrency": 8, "force": True}
                 # 1) Finished with holdout_tasks=2 and verified.holdout=False -> triggers POST /verify
                 calls_unver = _run_block({
                     "run_id": "evo:fin1",
@@ -361,7 +375,7 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                     "suite": {"id": "greenhouse.control.climate@1", "holdout_tasks": 2},
                     "verified": {"holdout": False, "sealed": [], "incomplete": []},
                 })
-                self.assertEqual(calls_unver, [("POST", "/api/evolutions/evo:fin1/verify", {"kind": "holdout"})])
+                self.assertEqual(calls_unver, [("POST", "/api/evolutions/evo:fin1/verify", expected_verify_body)])
 
                 # 2) Finished with incomplete holdout verification -> triggers POST /verify to finish missing tasks
                 calls_inc = _run_block({
@@ -372,7 +386,7 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                     "suite": {"id": "greenhouse.control.climate@1", "holdout_tasks": 2},
                     "verified": {"holdout": True, "sealed": [], "incomplete": ["holdout"]},
                 })
-                self.assertEqual(calls_inc, [("POST", "/api/evolutions/evo:fin2/verify", {"kind": "holdout"})])
+                self.assertEqual(calls_inc, [("POST", "/api/evolutions/evo:fin2/verify", expected_verify_body)])
 
                 # 3) Finished with complete holdout -> no verify call
                 calls_done = _run_block({
@@ -408,7 +422,7 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                     },
                     verify_409=True,
                 )
-                self.assertEqual(calls_409, [("POST", "/api/evolutions/evo:fin5/verify", {"kind": "holdout"})])
+                self.assertEqual(calls_409, [("POST", "/api/evolutions/evo:fin5/verify", expected_verify_body)])
 
                 # 6) Finished with holdout_tasks=0 -> never triggers /verify
                 calls_no_holdout = _run_block({
@@ -420,6 +434,18 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                     "verified": {"holdout": False, "sealed": [], "incomplete": []},
                 })
                 self.assertEqual(calls_no_holdout, [])
+
+                # 7) Finished with permanent LeakageError recorded -> skip blind re-trigger
+                calls_leak = _run_block({
+                    "run_id": "evo:fin7",
+                    "status": "finished",
+                    "active": False,
+                    "verifying": False,
+                    "error": "verification failed: LeakageError: holdout isolation violated",
+                    "suite": {"id": "greenhouse.control.climate@1", "holdout_tasks": 2},
+                    "verified": {"holdout": False, "sealed": [], "incomplete": []},
+                })
+                self.assertEqual(calls_leak, [])
 
 
 class TestClientJsRunSummaryCatalogPropagation(unittest.TestCase):
@@ -514,6 +540,589 @@ process.stdout.write(JSON.stringify({ txt30, txt40 }));
         self.assertIn("接力阶段 1/2", out["txt30"])
         # With min_stage_minutes=40, floor(60/40)=1 stage -> non-relay headline (no 1/2)
         self.assertNotIn("接力阶段 1/2", out["txt40"])
+
+    def test_verification_and_versions_table_handle_infra_invalid_holdout(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available on PATH")
+        js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const storage = new Map();
+const localStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+  removeItem: (k) => storage.delete(k),
+};
+const React = {
+  Fragment: Symbol("Fragment"),
+  Component: class {},
+  createElement: (type, props, ...children) => ({
+    type, props: props || {}, children: children.flat(Infinity),
+  }),
+  useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+  useEffect: () => {},
+  useMemo: (fn) => fn(),
+  useRef: (v) => ({ current: v }),
+  useCallback: (fn) => fn,
+};
+let loadedDef = null;
+const sandbox = {
+  window: {
+    __ModuleLoader__: { load: (def) => { loadedDef = def; } },
+    location: { search: "", pathname: "/", origin: "http://127.0.0.1:8765" },
+    history: { pushState: () => {}, replaceState: () => {} },
+    addEventListener: () => {}, removeEventListener: () => {}, localStorage,
+  },
+  document: {
+    hidden: false,
+    createElement: () => ({ style: {}, dataset: {}, setAttribute: () => {}, appendChild: () => {}, textContent: "" }),
+    head: { appendChild: () => {}, append: () => {} },
+    getElementById: () => null, querySelector: () => null, title: "",
+    addEventListener: () => {}, removeEventListener: () => {},
+  },
+  localStorage, URL, URLSearchParams,
+  fetch: async () => ({
+    ok: true, status: 200, headers: { get: () => "application/json" },
+    json: async () => ({}), text: async () => "{}",
+  }),
+  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  Date, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, RegExp, Promise, Error, Intl, Symbol,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+const instrumented = src.replace(
+  "return module.exports;",
+  "exports.__test = { Verification, VersionsTable, MISSING_REASONS }; return module.exports;"
+);
+vm.runInNewContext(instrumented, sandbox);
+const exp = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
+const renderText = (node) => {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(renderText).join(" ");
+  if (typeof node.type === "function") return renderText(node.type({ ...(node.props || {}), children: node.children }));
+  return (node.children || []).map(renderText).join(" ");
+};
+const holdoutBody = {
+  tasks: ["h1", "h2"],
+  complete: false,
+  means: { seed: 0.25 },
+  missing: [{ version: "seed", task: "h1", reason: "infra_invalid_episode", detail: "provider_starved" }],
+  versions: {
+    seed: {
+      digest: "aaa",
+      episodes: {
+        h1: { episode: "ep:bad", status: "timeout", score: -0.912, infra_valid: false },
+        h2: { episode: "ep:ok", status: "finished", score: 0.25 },
+      },
+    },
+  },
+};
+const view = {
+  run_id: "evo:inv1",
+  status: "finished",
+  active: false,
+  verifying: false,
+  suite: { holdout_tasks: 2 },
+  gates: { test: "signed_rank" },
+  verification: { holdout: holdoutBody, sealed: {} },
+};
+const vText = renderText(exp.Verification({ view, catalog: { tasks: [] }, ask: async () => false, act: () => {} }));
+const tText = renderText(exp.VersionsTable({ body: holdoutBody, field: "episodes", catalog: { tasks: [] } }));
+process.stdout.write(JSON.stringify({
+  vText,
+  tText,
+  missingLabel: exp.MISSING_REASONS.infra_invalid_episode || null,
+}));
+"""
+        proc = subprocess.run(
+            [node, "-e", js, str(CLIENT_JS)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertIsNotNone(out["missingLabel"])
+        self.assertIn("1 个任务没有可用成绩", out["vText"])
+        self.assertIn("+0.250", out["tText"])
+        self.assertNotIn("-0.912", out["tText"])
+
+
+class TestHoldoutRecoveryForceErrorsAndDedupMetrics(unittest.TestCase):
+    def test_verify_holdout_force_reclaims_preempted_vm_and_dead_same_host_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lp = root / "ledger.sqlite3"
+            pred_ok = root / "ok.npz"
+            pred_ok.write_bytes(b"ok-pred")
+            cfg = EvolveConfig(
+                suite="greenhouse.wide.climate@2",
+                model="token-plan/Sage-S2.1-Flash",
+                evolver_model="token-plan/Sage-S2.1-Flash",
+                minutes=35.0,
+                concurrency=4,
+                auto_verify_on_finish=True,
+            )
+            with Ledger(lp) as db:
+                db.append("evo:preempt", "evolve_started", {
+                    "label": "vm-preempt",
+                    "config": cfg.to_dict(),
+                    "suite": {"id": cfg.suite, "title": "t", "digest": "sdig", "train": [], "holdout_tasks": 2},
+                    "seed": {"digest": "seed1234", "name": "seed", "summary": "seed"},
+                })
+                db.append("evo:preempt", "evolve_finished", {
+                    "seed": "seed1234", "final": "seed1234", "adoptions": 0, "episodes": 0,
+                })
+                # Task h1: already completed validly on VM #1 -> MUST be reused even with force=True
+                assert db.claim_exposure("exp-h1", task="h1", stage="holdout", method="seed1234", run_id="evo:preempt")
+                db.append("ep:h1_done", "episode_started", {
+                    "task_id": "h1",
+                    "harness": {"digest": "seed1234"},
+                    "model": cfg.model,
+                    "minutes": cfg.minutes,
+                    "tokens": cfg.tokens,
+                    "local_selection": cfg.local_selection,
+                    "context": {
+                        "evolution": "evo:preempt", "role": "holdout", "version": "seed",
+                        "exposure": "exp-h1", "attempt": 0,
+                    },
+                })
+                db.append("ep:h1_done", "episode_scored", {
+                    "digest": "prog1", "score": 0.4, "interval": None,
+                    "predictions": "ok.npz", "predictions_digest": verify_mod.file_digest(pred_ok),
+                    "judge_protocol": verify_mod.JUDGE_PROTOCOL, "status": "ok",
+                })
+                db.append("ep:h1_done", "episode_finished", {
+                    "status": "finished", "trajectory": {"dir": str(root)},
+                })
+                # Task h2: VM #1 died mid-episode (remote host, status="running")
+                assert db.claim_exposure("exp-h2", task="h2", stage="holdout", method="seed1234", run_id="evo:preempt")
+                db.append("ep:h2_orphan", "episode_started", {
+                    "task_id": "h2",
+                    "harness": {"digest": "seed1234"},
+                    "model": cfg.model,
+                    "minutes": cfg.minutes,
+                    "tokens": cfg.tokens,
+                    "local_selection": cfg.local_selection,
+                    "owner": {"pid": 424242, "host": "dead-colab-vm-1"},
+                    "context": {
+                        "evolution": "evo:preempt", "role": "holdout", "version": "seed",
+                        "exposure": "exp-h2", "attempt": 0,
+                    },
+                })
+
+            fake_suite = SimpleNamespace(
+                id=cfg.suite,
+                digest="sdig",
+                gates=SimpleNamespace(
+                    require_probes=False, min_probe_pass_rate=None, max_diagnostic_violation_rate=None
+                ),
+                tasks=lambda part: [SimpleNamespace(id="h1"), SimpleNamespace(id="h2")] if part == "holdout" else [],
+            )
+
+            def _open(tid: str, benches: dict[str, Any]) -> None:
+                benches[tid] = SimpleNamespace(task=SimpleNamespace(id=tid, probes=None, diagnostics=None))
+
+            ran_tasks: list[str] = []
+
+            def _fake_run(ep_cfg: Any, ledger_path: Path, **kwargs: Any) -> dict[str, Any]:
+                ran_tasks.append(ep_cfg.task)
+                p = root / f"{ep_cfg.task}_new.npz"
+                p.write_bytes(b"recovered")
+                return {
+                    "episode": f"ep:{ep_cfg.task}_new",
+                    "task": ep_cfg.task,
+                    "harness": ep_cfg.harness,
+                    "status": "finished",
+                    "predictions": str(p),
+                    "score": 0.6,
+                    "scored": {
+                        "interval": None,
+                        "judge_protocol": verify_mod.JUDGE_PROTOCOL,
+                        "predictions_digest": verify_mod.file_digest(p),
+                        "status": "ok",
+                    },
+                }
+
+            with (
+                patch.object(verify_mod, "suite_spec", return_value=fake_suite),
+                patch.object(verify_mod, "_open", side_effect=_open),
+                patch.object(verify_mod, "exposure_key", side_effect=lambda b, *a, **kw: f"exp-{b.task.id}"),
+                patch.object(verify_mod, "holdout_leakage", return_value=[]),
+                patch.object(verify_mod, "load_predictions", return_value=object()),
+                patch.object(verify_mod, "_compare", return_value=None),
+                patch.object(verify_mod, "run_episode", side_effect=_fake_run),
+            ):
+                # Without force, remote-host running episode is still protected
+                with self.assertRaises(PermissionError):
+                    verify_mod.verify_holdout(lp, "evo:preempt", concurrency=1, force=False)
+                self.assertEqual(ran_tasks, [])
+
+                # With force=True, h1 is reused (never re-run) and h2 is immediately recovered!
+                body = verify_mod.verify_holdout(lp, "evo:preempt", concurrency=1, force=True)
+                self.assertTrue(body["complete"])
+                self.assertEqual(ran_tasks, ["h2"])
+                self.assertEqual(body["versions"]["seed"]["episodes"]["h1"]["episode"], "ep:h1_done")
+                self.assertEqual(body["versions"]["seed"]["episodes"]["h2"]["episode"], "ep:h2_new")
+                self.assertAlmostEqual(body["means"]["seed"], 0.5)
+
+    def test_verify_holdout_same_host_dead_pid_and_unstarted_claim_force(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lp = root / "ledger.sqlite3"
+            cfg = EvolveConfig(
+                suite="greenhouse.wide.climate@2",
+                model="token-plan/Sage-S2.1-Flash",
+                evolver_model="token-plan/Sage-S2.1-Flash",
+                minutes=35.0,
+                concurrency=2,
+            )
+            with Ledger(lp) as db:
+                db.append("evo:samehost", "evolve_started", {
+                    "label": "same-host-crash",
+                    "config": cfg.to_dict(),
+                    "suite": {"id": cfg.suite, "title": "t", "digest": "sdig", "train": [], "holdout_tasks": 1},
+                    "seed": {"digest": "seed1234", "name": "seed", "summary": "seed"},
+                })
+                db.append("evo:samehost", "evolve_finished", {
+                    "seed": "seed1234", "final": "seed1234", "adoptions": 0, "episodes": 0,
+                })
+                assert db.claim_exposure("exp-h1", task="h1", stage="holdout", method="seed1234", run_id="evo:samehost")
+                db.append("ep:dead_local", "episode_started", {
+                    "task_id": "h1",
+                    "harness": {"digest": "seed1234"},
+                    "model": cfg.model,
+                    "minutes": cfg.minutes,
+                    "tokens": cfg.tokens,
+                    "local_selection": cfg.local_selection,
+                    "owner": {"pid": 99999999, "host": socket.gethostname()},
+                    "context": {
+                        "evolution": "evo:samehost", "role": "holdout", "version": "seed",
+                        "exposure": "exp-h1", "attempt": 0,
+                    },
+                })
+                # Second run: unstarted claim (no episode_started yet) within CLAIM_GRACE
+                db.append("evo:unstarted", "evolve_started", {
+                    "label": "unstarted-claim",
+                    "config": cfg.to_dict(),
+                    "suite": {"id": cfg.suite, "title": "t", "digest": "sdig", "train": [], "holdout_tasks": 1},
+                    "seed": {"digest": "seed5678", "name": "seed", "summary": "seed"},
+                })
+                db.append("evo:unstarted", "evolve_finished", {
+                    "seed": "seed5678", "final": "seed5678", "adoptions": 0, "episodes": 0,
+                })
+                assert db.claim_exposure(
+                    "exp-u1", task="h1", stage="holdout", method="seed5678", run_id="evo:unstarted"
+                )
+
+            fake_suite = SimpleNamespace(
+                id=cfg.suite,
+                digest="sdig",
+                gates=SimpleNamespace(
+                    require_probes=False, min_probe_pass_rate=None, max_diagnostic_violation_rate=None
+                ),
+                tasks=lambda part: [SimpleNamespace(id="h1")] if part == "holdout" else [],
+            )
+
+            def _open(tid: str, benches: dict[str, Any]) -> None:
+                benches[tid] = SimpleNamespace(task=SimpleNamespace(id=tid, probes=None, diagnostics=None))
+
+            def _fake_run(ep_cfg: Any, ledger_path: Path, **kwargs: Any) -> dict[str, Any]:
+                p = root / f"{ep_cfg.harness}_h1.npz"
+                p.write_bytes(b"ok")
+                return {
+                    "episode": f"ep:{ep_cfg.harness}_ok",
+                    "task": ep_cfg.task,
+                    "harness": ep_cfg.harness,
+                    "status": "finished",
+                    "predictions": str(p),
+                    "score": 0.35,
+                    "scored": {
+                        "interval": None,
+                        "judge_protocol": verify_mod.JUDGE_PROTOCOL,
+                        "predictions_digest": verify_mod.file_digest(p),
+                        "status": "ok",
+                    },
+                }
+
+            with (
+                patch.object(verify_mod, "suite_spec", return_value=fake_suite),
+                patch.object(verify_mod, "_open", side_effect=_open),
+                patch.object(verify_mod, "_pid_alive", return_value=False),
+                patch.object(verify_mod, "holdout_leakage", return_value=[]),
+                patch.object(verify_mod, "load_predictions", return_value=object()),
+                patch.object(verify_mod, "_compare", return_value=None),
+                patch.object(verify_mod, "run_episode", side_effect=_fake_run),
+            ):
+                # Same-host dead PID recovers automatically even with force=False
+                with patch.object(verify_mod, "exposure_key", return_value="exp-h1"):
+                    res1 = verify_mod.verify_holdout(lp, "evo:samehost", concurrency=1, force=False)
+                self.assertTrue(res1["complete"])
+
+                # Unstarted claim blocks without force, recovers immediately with force=True
+                with patch.object(verify_mod, "exposure_key", return_value="exp-u1"):
+                    with self.assertRaises(PermissionError):
+                        verify_mod.verify_holdout(lp, "evo:unstarted", concurrency=1, force=False)
+                    res2 = verify_mod.verify_holdout(lp, "evo:unstarted", concurrency=1, force=True)
+                self.assertTrue(res2["complete"])
+
+    def test_verify_means_excludes_infra_invalid_and_unusable_entries(self) -> None:
+        means = verify_mod._means({
+            "seed": {
+                "t1": {"score": -0.95, "infra_valid": False, "score_status": "ok"},
+                "t2": {"score": -0.80, "score_status": "timeout", "score_rejudged": False},
+                "t3": {"score": 0.30, "score_status": "ok"},
+                "t4": {"score": float("nan"), "score_status": "ok"},
+            },
+            "final": {
+                "t1": {"score": -0.50, "infra_valid": False},
+            },
+        })
+        self.assertAlmostEqual(means["seed"], 0.30)
+        self.assertIsNone(means["final"])
+
+    def test_service_verify_forwards_force_concurrency_and_evolutions_surfaces_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "ledger.sqlite3"
+            _seed_evo(lp, "evo:ver2", status="finished", holdout_tasks=2)
+            svc = Service(lp)
+            try:
+                # Reject force / concurrency on non-holdout kinds and invalid concurrency values
+                for bad_body in (
+                    {"kind": "sealed", "stage": "validation", "force": True},
+                    {"kind": "adoptions", "force": True},
+                    {"kind": "sealed", "stage": "validation", "concurrency": 4},
+                    {"kind": "holdout", "concurrency": 0},
+                    {"kind": "holdout", "concurrency": "abc"},
+                ):
+                    with self.assertRaises(ApiError) as ctx:
+                        svc.verify_evolution("evo:ver2", bad_body)
+                    self.assertEqual(ctx.exception.status, HTTPStatus.BAD_REQUEST)
+
+                seen: list[dict[str, Any]] = []
+                done = threading.Event()
+
+                def _fake_holdout(
+                    ledger_path: Path,
+                    run_id: str,
+                    *,
+                    concurrency: int | None = None,
+                    cancel: Any = None,
+                    force: bool = False,
+                ) -> dict[str, Any]:
+                    seen.append({"run_id": run_id, "concurrency": concurrency, "force": force})
+                    done.set()
+                    if force and concurrency == 99:
+                        raise RuntimeError("boom_verify")
+                    return {}
+
+                with patch("ecogym.evolution.verify_holdout", side_effect=_fake_holdout):
+                    svc.verify_evolution("evo:ver2", {"kind": "holdout", "concurrency": 6, "force": True})
+                    self.assertTrue(done.wait(timeout=5.0))
+                    for _ in range(50):
+                        if not svc._alive("evo:ver2", verifying=True):
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(seen[-1], {"run_id": "evo:ver2", "concurrency": 6, "force": True})
+
+                    # Trigger background failure and verify GET /api/evolutions surfaces the error too
+                    done.clear()
+                    svc.verify_evolution("evo:ver2", {"kind": "holdout", "concurrency": 99, "force": True})
+                    self.assertTrue(done.wait(timeout=5.0))
+                    for _ in range(50):
+                        if not svc._alive("evo:ver2", verifying=True):
+                            break
+                        time.sleep(0.02)
+                listing = svc.evolutions()
+                detail = svc.evolution("evo:ver2")
+                self.assertIn("boom_verify", str(listing[0].get("error") or ""))
+                self.assertIn("boom_verify", str(detail.get("error") or ""))
+            finally:
+                svc.close(timeout=2.0)
+
+    def test_cli_evolve_verify_force_concurrency_and_hides_infra_invalid_cells(self) -> None:
+        parser = build_parser()
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "ledger.sqlite3"
+            _seed_evo(lp, "evo:cliv1", status="finished", holdout_tasks=2)
+            ns_ok = parser.parse_args([
+                "evolve", "verify", "evo:cliv1", "--holdout", "--force", "--concurrency", "4",
+                "--ledger", str(lp),
+            ])
+            captured: dict[str, Any] = {}
+
+            def _fake_vh(
+                ledger_path: Path,
+                run_id: str,
+                *,
+                concurrency: int | None = None,
+                force: bool = False,
+            ) -> dict[str, Any]:
+                captured.update(run_id=run_id, concurrency=concurrency, force=force)
+                return {
+                    "versions": {
+                        "seed": {
+                            "digest": "deadbeef0000",
+                            "episodes": {
+                                "h1": {
+                                    "status": "timeout",
+                                    "score": -0.999,
+                                    "infra_valid": False,
+                                    "score_status": "ok",
+                                },
+                                "h2": {"status": "finished", "score": 0.421, "score_status": "ok"},
+                            },
+                        },
+                    },
+                    "means": {"seed": 0.421},
+                    "complete": False,
+                    "missing": [{"version": "seed", "task": "h1", "reason": "infra_invalid_episode"}],
+                }
+
+            buf = io.StringIO()
+            with patch("ecogym.evolution.verify_holdout", side_effect=_fake_vh), contextlib.redirect_stdout(buf):
+                rc = cmd_evolve_verify(ns_ok)
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured, {"run_id": "evo:cliv1", "concurrency": 4, "force": True})
+            out = buf.getvalue()
+            self.assertIn("h2 +0.421", out)
+            self.assertNotIn("-0.999", out)
+
+            ns_bad = parser.parse_args([
+                "evolve", "verify", "evo:cliv1", "--sealed", "validation", "--force", "--ledger", str(lp),
+            ])
+            with self.assertRaises(SystemExit):
+                cmd_evolve_verify(ns_bad)
+
+    def test_train_standalone_model_dedup_hit_preserves_cached_probe_and_diag_metrics(self) -> None:
+        bench = synthetic_bench(
+            task=synthetic_task(id="s.dd_probe@1", dataset="g1"),
+            frame=synthetic_frame(days=45, seed=7),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arts = ArtifactStore(root / "arts")
+            inc_dir = root / "inc"
+            (inc_dir / "template").mkdir(parents=True)
+            (inc_dir / "harness.toml").write_text(
+                'name = "inc"\nsummary = "test inc"\n\n[agent]\nmodel = "deepseek-v4-flash"\n',
+                encoding="utf-8",
+            )
+            (inc_dir / "instructions.md").write_text("# inc\n", encoding="utf-8")
+            (inc_dir / "template" / "predictor.py").write_text(
+                "class Predictor:\n    def fit(self, *a, **kw): pass\n    def forecast(self, *a, **kw): return {}\n",
+                encoding="utf-8",
+            )
+            h_inc = Harness.load(inc_dir)
+            (root / "work" / "evidence").mkdir(parents=True, exist_ok=True)
+
+            class _FakeBroker:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def train_standalone(self, **kwargs: Any) -> dict[str, Any]:
+                    self.calls += 1
+                    buf = io.BytesIO()
+                    np.savez(buf, w=np.ones((2,), dtype=np.float32))
+                    man = arts.save(
+                        name=kwargs["name"],
+                        kind=kwargs["kind"],
+                        trainer=kwargs["trainer"],
+                        weights=buf.getvalue(),
+                        weights_filename="weights.npz",
+                        config=kwargs["config"],
+                        train_tasks=list(kwargs["train_tasks"]),
+                        max_stage=kwargs["max_stage"],
+                        feature_schema=kwargs["feature_schema"],
+                        code_digest="b" * 64,
+                        metrics={"val_loss": 0.1},
+                        device_used="cpu",
+                    )
+                    return {"artifact_digest": man["digest"], "manifest": man, "device_used": "cpu"}
+
+            broker = _FakeBroker()
+            cfg = ModelToolsConfig(
+                model_tools_enabled=True,
+                model_training_enabled=True,
+                model_pretrained_enabled=False,
+                model_max_trains_per_gen=4,
+                model_device="cpu",
+            )
+            ctx = ModelToolsContext(config=cfg, artifacts=arts, broker=broker, train_budget_remaining=4)
+            tools = EvolverTools(
+                root=root,
+                incumbent=h_inc,
+                names=("a",),
+                tag="t",
+                smoke=bench,
+                runtime=SimpleNamespace(),
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 600.0,
+                usage=dict,
+                event=lambda *_: None,
+                generation=2,
+                model_context=ctx,
+            )
+            eval_calls = 0
+
+            def _fake_probe_eval(*_a: Any, scope: str = "full", **_kw: Any) -> dict[str, Any]:
+                nonlocal eval_calls
+                eval_calls += 1
+                return {
+                    "status": "ok",
+                    "scope": scope,
+                    "mean": 0.42,
+                    "gain": 0.05,
+                    "probes": {
+                        "pass_rate": 0.9167,
+                        "passed": True,
+                        "all_probes_passed": False,
+                        "evaluated_tasks": 8,
+                    },
+                    "task_diagnostics": {"s.dd_probe@1": {"violation_rate": 0.01}},
+                }
+
+            fake_prep = ({"X_train": np.zeros((4, 2)), "y_train": np.zeros((4, 1))}, False, {"control_blind": False})
+            with evolver_mod._STANDALONE_TRAIN_DEDUP_LOCK:
+                evolver_mod._STANDALONE_TRAIN_CACHE.clear()
+            with (
+                patch.object(tools, "_prepare_standalone_train_data", return_value=fake_prep),
+                patch.object(tools, "_evaluate_probe_template", side_effect=_fake_probe_eval),
+            ):
+                r1 = tools.train_standalone_model(
+                    name="m_probe_full",
+                    kind="tabular_regressor",
+                    trainer_or_script="tabm",
+                    config={"seed": 11},
+                    control_blind=False,
+                    eval_scope="full",
+                )
+                r2 = tools.train_standalone_model(
+                    name="m_probe_dup",
+                    kind="tabular_regressor",
+                    trainer_or_script="tabm",
+                    config={"seed": 11},
+                    control_blind=False,
+                    eval_scope="fast",
+                )
+            self.assertEqual(broker.calls, 1)
+            self.assertEqual(eval_calls, 1)
+            self.assertTrue(r2.get("dedup_hit"))
+            self.assertEqual(r1["artifact_digest"], r2["artifact_digest"])
+            ev2 = r2["evaluation"]
+            self.assertTrue(ev2.get("dedup_reused"))
+            self.assertAlmostEqual(ev2["probe_pass_rate"], 0.9167, places=4)
+            self.assertTrue(ev2["probe_passed"])
+            self.assertFalse(ev2["all_probes_passed"])
+            self.assertEqual(ev2["probe_evaluated_tasks"], 8)
+            self.assertEqual(ev2["probes"]["pass_rate"], 0.9167)
+            self.assertTrue(ev2["probes"]["passed"])
+            self.assertEqual(ev2["probes"]["evaluated_tasks"], 8)
+            self.assertIn("s.dd_probe@1", ev2["task_diagnostics"])
 
 
 if __name__ == "__main__":

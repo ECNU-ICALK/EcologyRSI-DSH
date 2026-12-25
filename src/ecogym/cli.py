@@ -1116,8 +1116,20 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
     if args.holdout:
         if getattr(args, "allow_mixed_scope", False):
             raise SystemExit("--allow-mixed-scope is only valid with --sealed")
-        body = verify_holdout(args.ledger, run_id)
+        verify_conc = getattr(args, "concurrency", None)
+        if verify_conc is not None and verify_conc < 1:
+            raise SystemExit("--concurrency must be >= 1")
+        body = verify_holdout(
+            args.ledger,
+            run_id,
+            concurrency=verify_conc,
+            force=bool(getattr(args, "force", False)),
+        )
     else:
+        if getattr(args, "force", False):
+            raise SystemExit("--force is only valid with --holdout")
+        if getattr(args, "concurrency", None) is not None:
+            raise SystemExit("--concurrency is only valid with --holdout")
         body = verify_sealed(
             args.ledger,
             run_id,
@@ -1136,7 +1148,7 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
         items = version.get("episodes") or version.get("tasks") or {}
         cells = ", ".join(
             f"{task} {_fmt_score(item['score'])}" for task, item in items.items()
-            if (not args.holdout or item.get("status") in SCORED_STATUSES)
+            if (not args.holdout or (item.get("status") in SCORED_STATUSES and item.get("infra_valid", True)))
             and score_usable(item.get("score_status"), item.get("score_rejudged"))
             and is_finite(item.get("score"))
         )
@@ -1483,6 +1495,13 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                         help="re-judge their programs on a sealed period")
     check.add_argument("--allow-mixed-scope", action="store_true",
                        help="allow --sealed verification across mixed template_direct and agent_episode scopes")
+    check.add_argument(
+        "--force",
+        action="store_true",
+        help="for --holdout, reclaim orphaned running attempts or unstarted exposure claims from a dead VM",
+    )
+    check.add_argument("--concurrency", type=int, default=None,
+                       help="for --holdout, override parallel holdout episode concurrency")
     for name, handler, text in (
         ("finish", cmd_evolve_finish,
          "end a stopped run where it is (its incumbent becomes the final version), to verify it"),

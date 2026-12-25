@@ -43,6 +43,7 @@ import contextlib
 import math
 import os
 import shutil
+import socket
 import stat
 import tempfile
 import threading
@@ -1571,6 +1572,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "visible_rows": visible["rows"], "boundaries": visible["boundaries"], "expert_entries": len(advice),
                 "expert_until": config.expert_until, "replace_margin": REPLACE_MARGIN,
                 "local_selection": config.local_selection,
+                "owner": {"pid": os.getpid(), "host": socket.gethostname()},
                 "start": None if start is None else {"digest": start["digest"], "local": start["local"]},
             }
             if model_tools_cond is not None:

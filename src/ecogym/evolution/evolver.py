@@ -21732,12 +21732,29 @@ class EvolverTools:
                         "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
                         "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
                         "frontier_masked_blend_diagnostic_violation_rate",
+                        "probe_pass_rate", "probe_passed", "all_probes_passed",
+                        "probe_evaluated_tasks", "probe_status",
+                        "task_diagnostics", "eval_error",
                         "model_tool_error_count", "model_tool_errors", "last_model_tool_error",
                         "standalone_action_probes_na", "standalone_probe_note",
                     )
                     if k in existing_metrics_map
                 },
             }
+            if "probes" not in eval_result and (
+                finite_float(existing_metrics_map.get("probe_pass_rate")) is not None
+                or existing_metrics_map.get("probe_passed") is not None
+            ):
+                reconstructed_probes: dict[str, Any] = {}
+                if finite_float(existing_metrics_map.get("probe_pass_rate")) is not None:
+                    reconstructed_probes["pass_rate"] = existing_metrics_map["probe_pass_rate"]
+                if existing_metrics_map.get("probe_passed") is not None:
+                    reconstructed_probes["passed"] = bool(existing_metrics_map["probe_passed"])
+                if existing_metrics_map.get("all_probes_passed") is not None:
+                    reconstructed_probes["all_probes_passed"] = bool(existing_metrics_map["all_probes_passed"])
+                if isinstance(existing_metrics_map.get("probe_evaluated_tasks"), int):
+                    reconstructed_probes["evaluated_tasks"] = int(existing_metrics_map["probe_evaluated_tasks"])
+                eval_result["probes"] = reconstructed_probes
             if "mean" not in eval_result and finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None:
                 eval_result["mean"] = existing_metrics_map["calibration_uq_mean"]
             if (
