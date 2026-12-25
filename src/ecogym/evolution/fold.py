@@ -74,7 +74,11 @@ EVENT_KINDS = frozenset({
     "outage_ended",
     "evolve_resumed",  # who continued a stopped run (a person, or the service by itself) and why it had stopped
 })
-SCORED_STATUSES = ("finished", "timeout")  # the agent ran; its submission counts, whatever its quality
+SCORED_STATUSES = (
+    "finished",
+    "timeout",
+    "tool_loop_aborted",
+)  # agent ran; unrecovered tool_loop_aborted is retried/excluded via infra_valid
 AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "adoption_checked"})
 _EVOLVER_SIDE_FIELDS = {
     "evolver_note": "notes",

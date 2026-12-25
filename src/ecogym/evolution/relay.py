@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..episodes.judge import score_usable
+from ..episodes.outcome import classify_episode_outcome
 from ..evaluation.gates import GatePolicy, evaluate_candidate_gates
 from ..evaluation.suite import signed_rank_critical
 from ..kernel.canonical import finite_float, is_finite
@@ -43,8 +44,6 @@ MIN_STAGE_MINUTES = 35.0  # evolver minutes each relay stage needs at least; few
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 ROBUST_TAIL_DEADZONE_CAP_SHARE = 0.25  # stage-ranking noise-calibrated tail deadzone floor as share of task_cap
 ROBUST_TAIL_DEADZONE_SD_MULT = 1.0  # stage-ranking noise-calibrated tail deadzone scaling on incumbent task SD
-INCUMBENT_R1_OUTLIER_THRESHOLD = 0.03  # |inc_ep - inc_tpl| threshold triggering R=1 incumbent outlier anchoring
-INCUMBENT_R1_OUTLIER_ANCHOR_BAND = 0.015  # winsorized half-band around inc_tpl for extreme R=1 incumbent outliers
 DEFAULT_MIN_DELTA = 0.005  # default practical suite delta (matches SuiteGates.min_delta)
 DEFAULT_TASK_CAP = 0.03  # default per-task regression cap (matches SuiteGates.task_cap)
 SPLIT_MIN_DELTA_SHARE = 0.4  # 50%-split & stepping-stone mean floor relative to practical min_delta
@@ -465,11 +464,8 @@ def _relay_beats_incumbent(
 
 
 def _tla_ratchet_recovered(entry: Mapping[str, Any]) -> bool:
-    """True when a ``tool_loop_aborted`` episode recovered a valid workspace-ratcheted submission.
-
-    Aligns with ``loop.py`` reuse rules so a recovered non-outlier workspace-ratchet episode is not
-    unconditionally dropped from relay pairing/anchoring.
-    """
+    """True when a ``tool_loop_aborted`` episode recovered a valid workspace-ratcheted submission
+    strictly by ex-ante validity (no conditioning on hidden score or hidden probe outcomes)."""
 
     if not bool(entry.get("auto_workspace_ratchet")):
         return False
@@ -478,27 +474,17 @@ def _tla_ratchet_recovered(entry: Mapping[str, Any]) -> bool:
     score_status = entry.get("score_status")
     if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
         return False
-    score_val = finite_float(entry.get("score"))
-    if score_val is None or score_val <= 0.0:
-        return False
-    probe = _extract_entry_probe(entry)
-    if probe is not None:
-        st = str(probe.get("probe_status") or "").strip().lower()
-        if st in ("error", "missing"):
-            return False
-        rate = _finite_unit_rate(probe.get("probe_pass_rate"))
-        if probe.get("probe_passed") is False and (rate is None or rate <= 0.0):
-            return False
-    return True
+    return classify_episode_outcome(entry).infra_valid
 
 
 def _entry_kept_start(entry: Mapping[str, Any]) -> bool:
     """True when a clean finished (or workspace-ratchet recovered) episode scored on its start template."""
 
-    tla_recovered = bool(entry.get("tool_loop_aborted")) and _tla_ratchet_recovered(entry)
+    outcome = classify_episode_outcome(entry)
+    tla_recovered = outcome.tool_loop_aborted and _tla_ratchet_recovered(entry)
     if entry.get("status") != "finished" and not tla_recovered:
         return False
-    if not tla_recovered and (entry.get("exit_code") not in (0, None) or bool(entry.get("tool_loop_aborted"))):
+    if not tla_recovered and (entry.get("exit_code") not in (0, None) or outcome.tool_loop_aborted):
         return False
     score_status = entry.get("score_status")
     if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
@@ -928,8 +914,6 @@ def rank_stage_candidates(
     )
 
     inc_scores: dict[str, list[float]] = {}
-    inc_fast_track: dict[str, list[bool]] = {}
-    inc_entry_tpl: dict[str, float] = {}
     inc_ep_probes: dict[str, list[dict[str, Any]]] = {}
     inc_ep_diags: dict[str, list[dict[str, Any]]] = {}
     cand_scores: dict[tuple[str, str], list[float]] = {}
@@ -947,10 +931,6 @@ def rank_stage_candidates(
         score = float(entry["score"])
         if entry.get("role") == "incumbent":
             inc_scores.setdefault(task_id, []).append(score)
-            inc_fast_track.setdefault(task_id, []).append(bool(entry.get("fast_track")))
-            ep_tpl = finite_float(entry.get("template_score"))
-            if ep_tpl is not None and task_id not in inc_entry_tpl:
-                inc_entry_tpl[task_id] = ep_tpl
             inc_p = _extract_entry_probe(entry)
             if inc_p is not None:
                 inc_ep_probes.setdefault(task_id, []).append(inc_p)
@@ -994,7 +974,6 @@ def rank_stage_candidates(
 
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
-    inc_anchored_by_task: dict[str, tuple[float, float]] = {}
     for task_id in task_ids:
         contemporary = inc_scores.get(task_id)
         prior_vals = [
@@ -1003,7 +982,6 @@ def rank_stage_candidates(
             if is_finite(v)
         ]
         unified_pool: list[float] = []
-        is_contemporary_ft = bool(inc_fast_track.get(task_id)) and all(inc_fast_track.get(task_id, ()))
         if contemporary:
             unified_pool = [*contemporary, *prior_vals] if prior_vals else list(contemporary)
             inc_val_task = sum(unified_pool) / len(unified_pool)
@@ -1019,28 +997,6 @@ def rank_stage_candidates(
             inc_val_task = None
             from_prior_task = False
         if inc_val_task is not None:
-            # R=1 incumbent outlier anchoring: when a single stochastic incumbent episode diverges sharply
-            # (|inc_ep - inc_tpl| > 0.03) from its deterministic template_score (either a lucky spike or an
-            # inner-loop self-sabotage crash), winsorize toward inc_tpl so one R=1 roll cannot invert every
-            # candidate delta in Stage 1/2.
-            inc_tpl_raw = (
-                (incumbent_template_scores or {}).get(task_id)
-                if incumbent_template_scores is not None
-                else None
-            )
-            inc_tpl = finite_float(inc_tpl_raw)
-            if inc_tpl is None:
-                inc_tpl = inc_entry_tpl.get(task_id)
-            if (
-                len(unified_pool) == 1
-                and not is_contemporary_ft
-                and inc_tpl is not None
-                and abs(inc_val_task - inc_tpl) > INCUMBENT_R1_OUTLIER_THRESHOLD
-            ):
-                diff_tpl = inc_val_task - inc_tpl
-                anchored_val = inc_tpl + math.copysign(INCUMBENT_R1_OUTLIER_ANCHOR_BAND, diff_tpl)
-                inc_anchored_by_task[task_id] = (inc_val_task, inc_tpl)
-                inc_val_task = anchored_val
             inc_mean_by_task[task_id] = (inc_val_task, from_prior_task)
         if len(unified_pool) >= 2:
             sd_mean = sum(unified_pool) / len(unified_pool)
@@ -1100,11 +1056,6 @@ def rank_stage_candidates(
                 }
                 if task_sd is not None:
                     td_item["incumbent_sd"] = round(task_sd, 6)
-                if task_id in inc_anchored_by_task:
-                    raw_i, tpl_i = inc_anchored_by_task[task_id]
-                    td_item["incumbent_raw"] = round(raw_i, 6)
-                    td_item["incumbent_template"] = round(tpl_i, 6)
-                    td_item["incumbent_outlier_anchored"] = True
                 if ks_flags and all(ks_flags):
                     td_item["kept_start"] = True
                 if task_id in resolved_task_probes and resolved_task_probes[task_id].get("probe_pass_rate") is not None:
@@ -1132,17 +1083,12 @@ def rank_stage_candidates(
         worst_task_reps = len(cand_scores.get((name, worst_task_id), ())) if worst_task_id is not None else None
         worst_ks_flags = cand_kept_start.get((name, worst_task_id), ()) if worst_task_id is not None else ()
         worst_task_ks = bool(worst_ks_flags and all(worst_ks_flags))
-        sd_deadzone = (
-            ROBUST_TAIL_DEADZONE_SD_MULT * min_delta_task_sd
-            if (min_delta_task_sd is not None and min_delta_task_sd > 0.0)
-            else 0.0
+        robust_delta = _robust_stage_delta(
+            paired_deltas,
+            None,
+            task_cap=eff_cap,
+            worst_task_sd=min_delta_task_sd,
         )
-        tail_deadzone = min(
-            eff_cap,
-            max(TAIL_TOLERANCE, ROBUST_TAIL_DEADZONE_CAP_SHARE * eff_cap, sd_deadzone),
-        )
-        tail_loss = max(0.0, -(min_task_delta or 0.0) - tail_deadzone) if min_task_delta is not None else 0.0
-        robust_delta = (hl_delta - tail_loss) if hl_delta is not None else None
         win_rate = better / paired if paired else 0.0
         beats = _relay_beats_incumbent(
             paired=paired,
@@ -1996,31 +1942,62 @@ def pick_stage_leader(
     return elites[0]
 
 
-def _robust_norm_from_deltas(
+def _robust_stage_delta(
     per_task: Sequence[float],
-    norm_per_task: Sequence[float],
+    norm_per_task: Sequence[float] | None = None,
     *,
     task_cap: float | None = DEFAULT_TASK_CAP,
+    worst_task_sd: float | None = None,
 ) -> float | None:
-    """Outlier-robust headroom-normalized gain with convex raw-scale tail penalty.
+    """Unified outlier-robust stage delta with noise-calibrated deadzone and convex raw-scale tail penalty.
 
-    Applies ``0.5x`` weight to raw worst-task losses up to ``2.0 * task_cap`` so modest dips on
-    high-incumbent tasks are not headroom-amplified into false negatives, and escalates to ``2.0x``
-    marginal weight above ``2.0 * task_cap`` so severe tail crashes cannot beat undefeated peers.
+    Shared by both ``rank_stage_candidates`` (``pick_stage_leader``) and ``select_finalists`` so
+    stage-leader selection and finalist selection apply identical tail-penalty geometry:
+    - Computes Hodges-Lehmann location on ``norm_per_task`` when supplied, else raw ``per_task``.
+    - Uses a noise-calibrated deadzone ``min(cap, max(TAIL_TOLERANCE, 0.25 * cap, sd_deadzone))``.
+    - Applies ``0.5x`` weight to excess raw worst-task losses up to ``2.0 * task_cap`` so modest dips on
+      high-incumbent tasks are not headroom-amplified into false negatives, and escalates to ``2.0x``
+      marginal weight above ``2.0 * task_cap`` so severe tail crashes cannot beat undefeated peers.
     """
 
     values = norm_per_task if norm_per_task else per_task
     if not values:
         return None
-    hl_norm = _hodges_lehmann(values)
-    if hl_norm is None:
+    hl_loc = _hodges_lehmann(values)
+    if hl_loc is None:
         return None
     raw_vals = per_task if per_task else values
     eff_cap = _coalesce_task_cap(task_cap)
+    sd_deadzone = (
+        ROBUST_TAIL_DEADZONE_SD_MULT * float(worst_task_sd)
+        if (worst_task_sd is not None and is_finite(worst_task_sd) and float(worst_task_sd) > 0.0)
+        else 0.0
+    )
+    tail_deadzone = min(
+        eff_cap,
+        max(TAIL_TOLERANCE, ROBUST_TAIL_DEADZONE_CAP_SHARE * eff_cap, sd_deadzone),
+    )
     severe_thresh = MAJORITY_MAX_LOSS_CAP_MULT * eff_cap
-    worst_loss = max(0.0, -min(raw_vals) - TAIL_TOLERANCE)
+    worst_loss = max(0.0, -min(raw_vals) - tail_deadzone)
     tail_penalty = 0.5 * min(worst_loss, severe_thresh) + 2.0 * max(0.0, worst_loss - severe_thresh)
-    return round(hl_norm - tail_penalty, 6)
+    return round(hl_loc - tail_penalty, 6)
+
+
+def _robust_norm_from_deltas(
+    per_task: Sequence[float],
+    norm_per_task: Sequence[float],
+    *,
+    task_cap: float | None = DEFAULT_TASK_CAP,
+    worst_task_sd: float | None = None,
+) -> float | None:
+    """Compatibility wrapper delegating to ``_robust_stage_delta``."""
+
+    return _robust_stage_delta(
+        per_task,
+        norm_per_task,
+        task_cap=task_cap,
+        worst_task_sd=worst_task_sd,
+    )
 
 
 def select_finalists(
@@ -2098,6 +2075,7 @@ def select_finalists(
     stage_beats: dict[tuple[str, int], bool] = {}
     final_stage_outcomes: dict[str, tuple[int, bool, float | None]] = {}
     final_stage_raw_stats: dict[str, tuple[float | None, float | None]] = {}
+    final_stage_feasible: dict[str, bool] = {}
     stage_carried_keys: set[tuple[int, str]] = set()
     parent_by_digest: dict[str, str] = {}
     timeout_digests: set[str] = set()
@@ -2206,14 +2184,23 @@ def select_finalists(
                     bucket["name"] = str(cand["name"])
             if stage_num not in bucket["stages_seen"]:
                 bucket["stages_seen"].append(stage_num)
-            if "feasible" in row or "probe_feasible" in row or "diag_feasible" in row:
+            has_row_constraint_flags = (
+                "feasible" in row or "probe_feasible" in row or "diag_feasible" in row
+            )
+            if has_row_constraint_flags:
+                rc_probe_feas = bool(row.get("probe_feasible", True))
+                rc_diag_feas = bool(row.get("diag_feasible", True))
+                rc_feas = bool(row.get("feasible", rc_probe_feas and rc_diag_feas))
                 bucket["row_constraints"].append({
-                    "probe_feasible": bool(row.get("probe_feasible", True)),
-                    "diag_feasible": bool(row.get("diag_feasible", True)),
-                    "feasible": bool(row.get("feasible", True)),
+                    "stage": stage_num,
+                    "probe_feasible": rc_probe_feas,
+                    "diag_feasible": rc_diag_feas,
+                    "feasible": rc_feas,
                     "probe_deficit": finite_float(row.get("probe_deficit")) or 0.0,
                     "probe_pass_rate": _finite_unit_rate(row.get("probe_pass_rate")),
                 })
+                if stage_num == final_stage:
+                    final_stage_feasible[key] = final_stage_feasible.get(key, True) and rc_feas
             # Strictly separate real hidden-episode / stage-ranking probes from local calibration_uq smoke
             # metadata: NEVER backfill untested tasks with local smoke.tasks, and NEVER average local smoke
             # probes with hidden-episode probes (hidden probes strictly supersede fallback metadata).
@@ -2230,21 +2217,31 @@ def select_finalists(
                 if stage_tids
                 else ({}, _extract_candidate_fallback_meta(cand)[1], {}, _extract_candidate_fallback_meta(cand)[3])
             )
+            st_row_tp: dict[str, dict[str, Any]] = {}
+            st_row_td: dict[str, dict[str, Any]] = {}
             for tid in stage_tids:
                 ep_ps = stage_ep_probes.get((key, tid))
                 if ep_ps:
                     bucket["hidden_task_probes"].setdefault(tid, []).extend(ep_ps)
+                    if (mp := _merge_task_probe_records(ep_ps)) is not None:
+                        st_row_tp[tid] = mp
                 elif tid in row_tp:
                     bucket["hidden_task_probes"].setdefault(tid, []).append(row_tp[tid])
+                    st_row_tp[tid] = dict(row_tp[tid])
                 elif tid in cand_tp:
                     bucket["fallback_task_probes"].setdefault(tid, []).append(cand_tp[tid])
+                    st_row_tp[tid] = dict(cand_tp[tid])
                 ep_ds = stage_ep_diags.get((key, tid))
                 if ep_ds:
                     bucket["hidden_task_diags"].setdefault(tid, []).extend(ep_ds)
+                    if (md := _merge_task_diag_records(ep_ds)) is not None:
+                        st_row_td[tid] = md
                 elif tid in row_td:
                     bucket["hidden_task_diags"].setdefault(tid, []).append(row_td[tid])
+                    st_row_td[tid] = dict(row_td[tid])
                 elif tid in cand_td:
                     bucket["fallback_task_diags"].setdefault(tid, []).append(cand_td[tid])
+                    st_row_td[tid] = dict(cand_td[tid])
             if row_ap is not None:
                 bucket["hidden_agg_probes"].append(row_ap)
             if cand_ap is not None:
@@ -2253,6 +2250,59 @@ def select_finalists(
                 bucket["hidden_agg_diags"].append(row_ad)
             if cand_ad is not None:
                 bucket["fallback_agg_diags"].append(cand_ad)
+            if not has_row_constraint_flags and explicit_constraints:
+                st_ap = row_ap if row_ap is not None else cand_ap
+                st_ad = row_ad if row_ad is not None else cand_ad
+                if st_row_tp or st_ap is not None or st_row_td or st_ad is not None:
+                    st_inc_p: dict[str, Any] = {}
+                    for tid in stage_tids:
+                        if isinstance(incumbent_probes, Mapping) and tid in incumbent_probes:
+                            if (pip := _extract_probe_dict(incumbent_probes[tid])) is not None:
+                                st_inc_p[tid] = pip
+                        elif tid in inc_ep_probes_all:
+                            if (pip := _merge_task_probe_records(inc_ep_probes_all[tid])) is not None:
+                                st_inc_p[tid] = pip
+                        elif tid in row_inc_probes_all:
+                            st_inc_p[tid] = row_inc_probes_all[tid]
+                    st_inc_d: dict[str, Any] = {}
+                    for tid in stage_tids:
+                        if isinstance(incumbent_diagnostics, Mapping) and tid in incumbent_diagnostics:
+                            if (pid := _extract_diag_dict(incumbent_diagnostics[tid])) is not None:
+                                st_inc_d[tid] = pid
+                        elif tid in inc_ep_diags_all:
+                            if (pid := _merge_task_diag_records(inc_ep_diags_all[tid])) is not None:
+                                st_inc_d[tid] = pid
+                        elif tid in row_inc_diags_all:
+                            st_inc_d[tid] = row_inc_diags_all[tid]
+                    st_groups = (
+                        task_groups
+                        if task_groups is not None
+                        else (row_task_groups_all or None)
+                    )
+                    st_cm = _evaluate_relay_constraints(
+                        task_probes=st_row_tp,
+                        agg_probe=st_ap,
+                        task_diags=st_row_td,
+                        agg_diag=st_ad,
+                        required_probe_pass_rate=eff_req_probe,
+                        max_diagnostic_violation_rate=eff_diag_cap,
+                        task_groups=st_groups,
+                        min_group_probe_rate=eff_group_floor,
+                        incumbent_probes=st_inc_p or None,
+                        incumbent_diagnostics=st_inc_d or None,
+                    )
+                    bucket["row_constraints"].append({
+                        "stage": stage_num,
+                        "probe_feasible": bool(st_cm["probe_feasible"]),
+                        "diag_feasible": bool(st_cm["diag_feasible"]),
+                        "feasible": bool(st_cm["feasible"]),
+                        "probe_deficit": float(st_cm["probe_deficit"]),
+                        "probe_pass_rate": st_cm["probe_pass_rate"],
+                    })
+                    if stage_num == final_stage:
+                        final_stage_feasible[key] = final_stage_feasible.get(key, True) and bool(
+                            st_cm["feasible"]
+                        )
             st_td = stage_task_deltas.setdefault((key, stage_num), {})
             st_norm = stage_task_norm_deltas.setdefault((key, stage_num), {})
             st_sd = stage_task_inc_sd.setdefault((key, stage_num), {})
@@ -2379,7 +2429,18 @@ def select_finalists(
         if st_td:
             stage_per_task = [sum(vals) / len(vals) for vals in st_td.values()]
             stage_norm_per_task = [sum(vals) / len(vals) for vals in stage_task_norm_deltas[(key, stage_num)].values()]
-            row_signal = _robust_norm_from_deltas(stage_per_task, stage_norm_per_task, task_cap=eff_cap)
+            st_w_sd, st_w_reps, st_w_ks = _worst_task_sd_reps_and_kept(
+                st_td,
+                stage_task_inc_sd.get((key, stage_num), {}),
+                stage_task_reps.get((key, stage_num), {}),
+                stage_task_kept_start.get((key, stage_num), {}),
+            )
+            row_signal = _robust_stage_delta(
+                stage_per_task,
+                stage_norm_per_task,
+                task_cap=eff_cap,
+                worst_task_sd=st_w_sd,
+            )
             loc_signal = _hodges_lehmann(stage_norm_per_task or stage_per_task)
             st_paired = len(stage_per_task)
             st_better = sum(1 for d in stage_per_task if d > 0.0)
@@ -2390,12 +2451,6 @@ def select_finalists(
                 (st_hl - max(0.0, -st_min - TAIL_TOLERANCE))
                 if (st_hl is not None and st_min is not None)
                 else row_signal
-            )
-            st_w_sd, st_w_reps, st_w_ks = _worst_task_sd_reps_and_kept(
-                st_td,
-                stage_task_inc_sd.get((key, stage_num), {}),
-                stage_task_reps.get((key, stage_num), {}),
-                stage_task_kept_start.get((key, stage_num), {}),
             )
             st_beats = _relay_beats_incumbent(
                 paired=st_paired,
@@ -2464,17 +2519,17 @@ def select_finalists(
                 _m = (sum(_pt) / _p) if _p else None
                 _hl = _hodges_lehmann(_pt)
                 _mn = min(_pt) if _pt else None
-                _rob = (
-                    (_hl - max(0.0, -_mn - TAIL_TOLERANCE))
-                    if (_hl is not None and _mn is not None)
-                    else _m
-                )
                 _exp = _expected_stage_tasks(_bkey, _bucket["stages_seen"])
                 _w_sd, _w_reps, _w_ks = _worst_task_sd_reps_and_kept(
                     _bucket["task_deltas"],
                     _bucket["task_inc_sd"],
                     _bucket["task_reps"],
                     _bucket["task_kept_start"],
+                )
+                _rob = (
+                    (_hl - max(0.0, -_mn - TAIL_TOLERANCE))
+                    if (_hl is not None and _mn is not None)
+                    else _m
                 )
                 if _m is not None and _m > 0.0 and _relay_beats_incumbent(
                     paired=_p,
@@ -2576,6 +2631,10 @@ def select_finalists(
                                 stage_single_crashed_anchor[s] = True
                         else:
                             stage_offsets[s] = eb_offset
+                    elif single_carried_s1 and raw_offset > 0.0:
+                        # Single S1 carried_leader anchor with positive Stage-2 surge: EB-shrink positive upward
+                        # extrapolation so an untested Stage-1 runner-up cannot ride the anchor's Stage-2 spike.
+                        stage_offsets[s] = SINGLE_CARRIED_ANCHOR_EB_SHRINK * raw_offset
                     elif crashed_single:
                         # Cap negative stage_offset propagation from a single crashed leader relative to
                         # task_cap so one model-specific collapse cannot auto-kill an untested majority winner.
@@ -2612,6 +2671,8 @@ def select_finalists(
             if c_hl is None or c_mean is None:
                 return False
             for ck in final_carried_keys:
+                if not final_stage_feasible.get(ck, True):
+                    continue
                 if not _has_full_final_coverage(ck):
                     continue
                 ck_viable = final_stage_deltas.get(ck, (False, 0.0))[0] or (ck in merged_verified_beats)
@@ -2630,20 +2691,31 @@ def select_finalists(
         beating_final = [
             (k, d)
             for k, (b, d) in final_stage_deltas.items()
-            if b and _has_full_final_coverage(k) and not _single_stage_blocked_by_carried(k)
+            if b
+            and final_stage_feasible.get(k, True)
+            and _has_full_final_coverage(k)
+            and not _single_stage_blocked_by_carried(k)
         ]
         if beating_final:
             best_k, best_d = max(beating_final, key=lambda pair: pair[1])
-            carried_deltas = [final_stage_deltas[k][1] for k in final_carried_keys if k in final_stage_deltas]
-            carried_beats = any(final_stage_deltas[k][0] for k in final_carried_keys if k in final_stage_deltas)
+            feasible_final_carried = [
+                k for k in final_carried_keys if final_stage_feasible.get(k, True)
+            ]
+            carried_deltas = [
+                final_stage_deltas[k][1] for k in feasible_final_carried if k in final_stage_deltas
+            ]
+            carried_beats = any(
+                final_stage_deltas[k][0] for k in feasible_final_carried if k in final_stage_deltas
+            )
             carried_locs = [
                 stage_loc_scores[k][final_stage]
-                for k in final_carried_keys
+                for k in feasible_final_carried
                 if k in stage_loc_scores and final_stage in stage_loc_scores[k]
             ]
             best_loc = (stage_loc_scores.get(best_k) or {}).get(final_stage)
             if (
                 best_k in final_carried_keys
+                or not feasible_final_carried
                 or (carried_deltas and best_d > max(carried_deltas) + 1e-9)
                 or (
                     not carried_beats
@@ -2687,8 +2759,18 @@ def select_finalists(
             norm_per_task = [sum(vals) / len(vals) for vals in bucket["task_norm_deltas"].values()]
             norm_mean_delta: float | None = (round(sum(norm_per_task) / len(norm_per_task), 6) if norm_per_task
                                              else mean_delta)
-            robust_norm_delta: float | None = _robust_norm_from_deltas(
-                per_task, norm_per_task, task_cap=eff_cap
+            expected_total = _expected_stage_tasks(key, bucket["stages_seen"])
+            m_w_sd, m_w_reps, m_w_ks = _worst_task_sd_reps_and_kept(
+                bucket["task_deltas"],
+                bucket["task_inc_sd"],
+                bucket["task_reps"],
+                bucket["task_kept_start"],
+            )
+            robust_norm_delta: float | None = _robust_stage_delta(
+                per_task,
+                norm_per_task,
+                task_cap=eff_cap,
+                worst_task_sd=m_w_sd,
             )
             if robust_norm_delta is None:
                 robust_norm_delta = norm_mean_delta
@@ -2699,13 +2781,6 @@ def select_finalists(
                 (hl_merged - max(0.0, -min_merged - TAIL_TOLERANCE))
                 if (hl_merged is not None and min_merged is not None)
                 else robust_norm_delta
-            )
-            expected_total = _expected_stage_tasks(key, bucket["stages_seen"])
-            m_w_sd, m_w_reps, m_w_ks = _worst_task_sd_reps_and_kept(
-                bucket["task_deltas"],
-                bucket["task_inc_sd"],
-                bucket["task_reps"],
-                bucket["task_kept_start"],
             )
             beats = _relay_beats_incumbent(
                 paired=paired,
@@ -2834,15 +2909,44 @@ def select_finalists(
             merged_loc_norm = _hodges_lehmann(norm_per_task or per_task)
             if merged_loc_norm is not None:
                 own_tail_penalty = max(0.0, float(merged_loc_norm) - float(robust_norm_delta))
-        if cand_loc_map:
+        unverified_earlier = final_stage > 1 and final_stage not in bucket["stages_seen"]
+        if not unverified_earlier:
+            # Candidate ran on final_stage (including multi-stage carried leaders):
+            # score by its unshifted pooled multi-stage location across all unique tasks (no self-cancellation!).
+            if bucket["task_deltas"]:
+                pooled_loc = _hodges_lehmann(norm_per_task or per_task)
+                calibrated_delta: float | None = (
+                    round(float(pooled_loc), 6) if pooled_loc is not None else robust_norm_delta
+                )
+            elif cand_loc_map:
+                calibrated_delta = round(sum(cand_loc_map.values()) / len(cand_loc_map), 6)
+            else:
+                calibrated_delta = robust_norm_delta
+            calibrated_robust: float | None = (
+                round(float(calibrated_delta) - own_tail_penalty, 6)
+                if calibrated_delta is not None
+                else robust_norm_delta
+            )
+        elif cand_loc_map:
             cal_vals = [val + stage_offsets.get(s, 0.0) for s, val in cand_loc_map.items()]
-            calibrated_delta: float | None = round(sum(cal_vals) / len(cal_vals), 6)
-            calibrated_robust: float | None = round(float(calibrated_delta) - own_tail_penalty, 6)
+            calibrated_delta = round(sum(cal_vals) / len(cal_vals), 6)
+            calibrated_robust = round(float(calibrated_delta) - own_tail_penalty, 6)
         else:
             calibrated_delta = robust_norm_delta
             calibrated_robust = robust_norm_delta
-        is_h2h_champ = bool(beats and key == h2h_champion_key and mean_delta is not None and mean_delta > 0.0)
-        unverified_earlier = final_stage > 1 and final_stage not in bucket["stages_seen"]
+        all_stages_feasible = (
+            all(rc["feasible"] for rc in bucket["row_constraints"])
+            if bucket["row_constraints"]
+            else is_feasible
+        )
+        is_h2h_champ = bool(
+            beats
+            and is_feasible
+            and final_stage_feasible.get(key, True)
+            and key == h2h_champion_key
+            and mean_delta is not None
+            and mean_delta > 0.0
+        )
         # Prevent unverified earlier-stage candidates with sub-threshold or negative anchor-calibrated gains
         # from outranking a Stage-2-verified carried leader that was actually cross-checked across both batches.
         verified_tier = (not unverified_earlier) or (
@@ -2876,6 +2980,7 @@ def select_finalists(
                 feas_healthy,
                 is_feasible,
                 bool(is_feasible and beats),
+                all_stages_feasible,
                 -probe_deficit,
                 bool(c_meta["diag_feasible"]),
                 beats,
@@ -2935,6 +3040,7 @@ def select_finalists(
             "probe_deficit": c_meta["probe_deficit"],
             "diag_feasible": c_meta["diag_feasible"],
             "feasible": c_meta["feasible"],
+            "all_stages_feasible": all_stages_feasible,
             "all_stages_nonpositive": all_stages_nonpositive,
         }
         if c_meta["active_control_pass_rate"] is not None:
