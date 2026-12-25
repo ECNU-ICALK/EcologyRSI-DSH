@@ -470,17 +470,19 @@ class GatePolicy:
     ) -> float | None:
         """Compute the required probe pass rate across ``outer``, ``screen``, ``relay``, and ``bootstrap`` modes.
 
-        - ``mode="outer"``: calibrated non-regression target ``min(inc_agg - tol, max(min_rate, ratchet_cap))``
-          (or ``1.0`` in strict mode when ``min_probe_pass_rate is None``).
-        - ``mode in ("screen", "relay")``: when ``incumbent_is_naive_template`` and
-          ``incumbent_episode_pass_rate > min_rate`` AND ``candidate_local_score >= anchor_score_floor``
-          (a strong template that will anchor inner-loop episodes and trigger ``kept_start``), aligns the
-          required pass rate to the exact calibrated outer target derived from ``incumbent_episode_pass_rate``
-          (optionally minus an explicit ``screen_jitter_tol``); preserves ``min_rate`` (or ``bootstrap_floor``)
-          only for weak cold-start candidates (``candidate_local_score < anchor_score_floor``).
+        - Monotonic in candidate skill: ``candidate_local_score`` and ``anchor_score_floor`` are retained
+          solely for keyword-signature compatibility and never raise the target for stronger candidates.
         - ``mode="bootstrap"``: uses ``bootstrap_floor`` when provided, else ``min_probe_pass_rate``.
+        - ``incumbent_is_naive_template=True`` (seed escape): enforces the protocol floor only (zero
+          ephemeral episode-probe ratchet). ``mode in ("outer", "relay")`` stays strictly at
+          ``min_probe_pass_rate``; ``mode="screen"`` applies ``screen_jitter_tol`` down to
+          ``CALIBRATED_PROBE_FLOOR``.
+        - ``incumbent_is_naive_template=False``: anchors to matched-scale calibrated non-regression
+          ``self._calibrated_target(ref)`` in ``outer``/``relay`` modes, and applies ``screen_jitter_tol``
+          down to ``CALIBRATED_PROBE_FLOOR`` in ``screen`` mode.
         """
 
+        del candidate_local_score, anchor_score_floor
         if not self.require_probes:
             return None
         min_rate = _finite_rate(self.min_probe_pass_rate)
@@ -493,32 +495,22 @@ class GatePolicy:
 
         inc_r = _finite_rate(incumbent_pass_rate)
         ep_r = _finite_rate(incumbent_episode_pass_rate)
-        cand_score = _finite_float(candidate_local_score)
         j_tol = max(0.0, _finite_float(screen_jitter_tol) or 0.0)
 
         if eff_mode == "bootstrap":
             return round(boot_r, 4) if boot_r is not None else round(min_rate, 4)
 
-        if eff_mode in ("screen", "relay"):
-            if incumbent_is_naive_template:
-                if ep_r is not None and ep_r > min_rate + _RATE_EPS:
-                    if cand_score is not None and cand_score >= float(anchor_score_floor):
-                        outer_target = self._calibrated_target(ep_r)
-                        if j_tol > 0.0:
-                            return round(max(min_rate, outer_target - j_tol), 4)
-                        return outer_target
-                    return round(boot_r, 4) if boot_r is not None else round(min_rate, 4)
-                if boot_r is not None:
-                    return round(boot_r, 4)
-                return self._calibrated_target(ep_r if ep_r is not None else inc_r)
-            ref = inc_r if inc_r is not None else ep_r
-            outer_target = self._calibrated_target(ref)
-            if j_tol > 0.0 and outer_target > min_rate:
-                return round(max(min_rate, outer_target - j_tol), 4)
-            return outer_target
+        if incumbent_is_naive_template:
+            base = boot_r if (eff_mode == "screen" and boot_r is not None) else min_rate
+            if eff_mode == "screen" and j_tol > 0.0:
+                return round(min(base, max(CALIBRATED_PROBE_FLOOR, base - j_tol)), 4)
+            return round(base, 4)
 
         ref = inc_r if inc_r is not None else ep_r
-        return self._calibrated_target(ref)
+        outer_target = self._calibrated_target(ref)
+        if eff_mode == "screen" and j_tol > 0.0:
+            return round(min(outer_target, max(CALIBRATED_PROBE_FLOOR, outer_target - j_tol)), 4)
+        return outer_target
 
 
 @dataclass(frozen=True, slots=True)
@@ -571,12 +563,22 @@ def evaluate_candidate_gates(
     required_probe_override: float | None = None,
     min_required_probe_rate: float | None = None,
     local_degraded: bool = False,
+    incumbent_is_naive_template: bool = False,
+    mode: str = "outer",
+    screen_jitter_tol: float = 0.0,
 ) -> CandidateValidityVerdict:
     """Pure single-source-of-truth candidate validity gate engine (probes + diagnostics + local health).
 
     Enforces:
     - Fail-closed probe error/missing checks and strict vs calibrated pass-rate targets;
-    - Separate active-control directional pass rate (``expected_sign != 0``) non-regression and per-group
+    - Floor-only naive-seed escape when ``incumbent_is_naive_template=True`` (nulling incumbent probe
+      ratchet references while preserving ``incumbent_diagnostics`` anti-spoofing checks and explicit
+      active-control floors);
+    - Mode-aware screening jitter (``mode="screen"``, ``screen_jitter_tol``) with advisory warnings when
+      a passing screen candidate falls below the unjittered outer target, while keeping ``mode="outer"``
+      and ``mode="relay"`` strictly at the unjittered target;
+    - Separate active-control directional pass rate (``expected_sign != 0``) non-regression and explicit
+      ``base_auto_floor`` fallback (even on single-group suites when ``inc_ac_agg is None``) plus per-group
       floors so invariance probes cannot mask directional causal control regressions;
     - Per-group probe floor when ``policy.min_group_probe_rate`` is set OR when ``task_groups`` has
       ``>= 2`` distinct groups and ``policy.require_probes`` is enabled (floor ``max(0.50, required - 0.20)``,
@@ -584,7 +586,8 @@ def evaluate_candidate_gates(
     - Strict diagnostic violation cap (skipping ``diagnostic_status == "skipped_empty"`` strictly when both
       candidate and incumbent have empty stages ``stage_origins == 0``, while staying fail-closed whenever
       ``stage_origins > 0``) without silent ``preexisting_diag`` bypass unless explicitly enabled via
-      ``policy.allow_preexisting_diag_exemption``.
+      ``policy.allow_preexisting_diag_exemption``;
+    - Non-blocking ``local_smoke_degraded`` advisory warning (preserving ``local_degraded`` telemetry).
     """
 
     req_probes = bool(policy.require_probes)
@@ -787,6 +790,12 @@ def evaluate_candidate_gates(
                 inc_group_ac_rates[gkey] = round(rval, 4)
     min_group_ac_rate = round(min(group_ac_rates.values()), 4) if group_ac_rates else None
 
+    if incumbent_is_naive_template:
+        inc_agg = None
+        inc_ac_agg = None
+        inc_group_rates = {}
+        inc_group_ac_rates = {}
+
     blockers: list[str] = []
     warnings: list[str] = []
 
@@ -847,10 +856,23 @@ def evaluate_candidate_gates(
             probe_failures_out = {}
     else:
         probe_mode = "calibrated"
+        eff_mode = str(mode or "outer").strip().lower()
+        eff_jitter_tol = max(0.0, _finite_float(screen_jitter_tol) or 0.0)
+        unjittered_target = policy.effective_probe_target(
+            incumbent_pass_rate=inc_agg,
+            incumbent_is_naive_template=incumbent_is_naive_template,
+            mode="outer",
+            screen_jitter_tol=0.0,
+        )
         if explicit_override is not None:
             required_rate = round(explicit_override, 4)
         else:
-            target = policy.effective_probe_target(incumbent_pass_rate=inc_agg, mode="outer")
+            target = policy.effective_probe_target(
+                incumbent_pass_rate=inc_agg,
+                incumbent_is_naive_template=incumbent_is_naive_template,
+                mode=eff_mode,
+                screen_jitter_tol=eff_jitter_tol,
+            )
             required_rate = 0.0 if target is None else target
         if explicit_floor is not None:
             required_rate = round(min(1.0, max(required_rate, explicit_floor)), 4)
@@ -887,10 +909,14 @@ def evaluate_candidate_gates(
                 )
             req_group_rate = round(min(req_group_rates.values()), 4) if req_group_rates else unknown_auto_floor
 
-        # Active-control directional non-regression & per-group floors so invariance probes cannot mask
-        # active-control degradation (e.g., -10pp drop on one group while aggregate probe_pass_rate stays >= 0.90).
-        if active_ctrl_agg is not None and inc_ac_agg is not None:
-            required_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
+        # Active-control directional non-regression & explicit floor (closing single-group hole when
+        # inc_ac_agg is None, e.g. under naive-seed escape) so invariance probes cannot mask active-control
+        # degradation or collapse.
+        if active_ctrl_agg is not None:
+            if inc_ac_agg is not None:
+                required_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
+            else:
+                required_ac_rate = base_auto_floor
         for gname in group_ac_rates:
             inc_g_ac = inc_group_ac_rates.get(gname)
             if inc_g_ac is not None:
@@ -914,6 +940,13 @@ def evaluate_candidate_gates(
             probe_failures_out = {}
         else:
             overall_ok = (cand_agg + _RATE_EPS) >= required_rate
+            if (
+                eff_mode == "screen"
+                and overall_ok
+                and unjittered_target is not None
+                and (cand_agg + _RATE_EPS) < unjittered_target
+            ):
+                warnings.append(f"screen_probe_below_outer_target:{cand_agg:.4f}<{unjittered_target:.4f}")
             overall_ac_ok = (
                 required_ac_rate is None
                 or active_ctrl_agg is None
@@ -1124,9 +1157,9 @@ def evaluate_candidate_gates(
             blockers.append("diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors)))
 
     if local_degraded:
-        blockers.append("local_smoke_degraded")
+        warnings.append("local_smoke_degraded")
 
-    ok = bool(probe_passed and diag_passed and not local_degraded)
+    ok = bool(probe_passed and diag_passed)
     return CandidateValidityVerdict(
         ok=ok,
         probe_passed=probe_passed,

@@ -273,6 +273,7 @@ def evaluate_probe_gate(
     min_required_rate: float | None = None,
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
+    incumbent_is_naive_template: bool = False,
 ) -> ProbeGateVerdict:
     """Evaluate counterfactual probe gate semantics via ``evaluation.gates.evaluate_candidate_gates``.
 
@@ -290,6 +291,8 @@ def evaluate_probe_gate(
         incumbent_probes=incumbent_probes,
         incumbent_pass_rate=incumbent_pass_rate,
         min_required_probe_rate=min_required_rate,
+        incumbent_is_naive_template=incumbent_is_naive_template,
+        mode="outer",
     )
     return ProbeGateVerdict(
         passed=verdict.probe_passed,
@@ -851,7 +854,8 @@ def _pair_step_unit(pair: TaskPair) -> str:
 
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   confidence: float | None = None, deterministic: bool = False,
-                  n_candidates: int | None = None) -> SuiteDecision:
+                  n_candidates: int | None = None,
+                  incumbent_is_naive_template: bool = False) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
     its mean gain alone (``pareto_improvement``) when its per-task gain clears Holm-Bonferroni FWER adjustment
@@ -1109,7 +1113,11 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
         degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
                     if horizon not in horizons or horizons[horizon] < -cap]
-    probe_verdict = evaluate_probe_gate(pairs, gates)
+    probe_verdict = evaluate_probe_gate(
+        pairs,
+        gates,
+        incumbent_is_naive_template=incumbent_is_naive_template,
+    )
     probe_failures = dict(probe_verdict.probe_failures)
     max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
     probe_blocked = not probe_verdict.passed
