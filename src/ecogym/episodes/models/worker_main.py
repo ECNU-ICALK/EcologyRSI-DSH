@@ -3691,6 +3691,26 @@ def _fit_tabular_estimator(
         if raw_mono is not None
         else None
     )
+    if mono_parsed is None and y.shape[1] == 1:
+        pol_tab_s = _resolve_tabm_policy_spec(x.shape[1], config)
+        s_imask = pol_tab_s.get("input_mask")
+        s_msigns = pol_tab_s.get("single_monotone_signs")
+        if s_imask is not None or s_msigns is not None:
+            sign_single = np.zeros((x.shape[1], 1), dtype=np.float32)
+            cons_single = np.zeros((x.shape[1], 1), dtype=bool)
+            if s_imask is not None:
+                z_mask = np.asarray(s_imask, dtype=np.float32).reshape(-1) <= 0.0
+                if z_mask.shape[0] == x.shape[1]:
+                    cons_single[z_mask, 0] = True
+                    sign_single[z_mask, 0] = 0.0
+            if s_msigns is not None:
+                ms_arr = np.asarray(s_msigns, dtype=np.int64).reshape(-1)
+                if ms_arr.shape[0] == x.shape[1]:
+                    nz_mask = (ms_arr != 0) & (~cons_single[:, 0])
+                    cons_single[nz_mask, 0] = True
+                    sign_single[nz_mask, 0] = np.sign(ms_arr[nz_mask]).astype(np.float32)
+            if bool(np.any(cons_single)):
+                mono_parsed = (sign_single, cons_single)
     clean_cfg = {
         k: v for k, v in config.items() if k not in ("action_monotonicity", "action_feature_indices", "series_slices")
     }
@@ -4023,6 +4043,7 @@ def _fit_tabular_estimator(
             "was_1d": was_1d,
             **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
             **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            **({"metrics": {"action_monotonicity_applied": 1.0}} if has_signed_mono else {}),
             "backend": "lightgbm",
         }
 
@@ -4055,6 +4076,7 @@ def _fit_tabular_estimator(
             "was_1d": was_1d,
             **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
             **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            **({"metrics": {"action_monotonicity_applied": 1.0}} if has_signed_mono else {}),
             "backend": "xgboost",
         }
 
@@ -4085,6 +4107,7 @@ def _fit_tabular_estimator(
             "was_1d": was_1d,
             **({"kept_cols": kept_cols_per_target} if kept_cols_per_target is not None else {}),
             **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            **({"metrics": {"action_monotonicity_applied": 1.0}} if has_signed_mono else {}),
             "backend": "catboost",
         }
 
@@ -6755,8 +6778,14 @@ def _save_standalone_artifact(
             for t_map in norm_pol_t.values()
             for mode in t_map.values()
         )
-        has_mono_applied = bool(saved_metrics_in.get("action_monotonicity_applied")) or bool(
-            (entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied")
+        has_mono_applied = (
+            bool(saved_metrics_in.get("action_monotonicity_applied"))
+            or bool((entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied"))
+            or any(
+                v != 0
+                for mvec in ((entry_obj or {}).get("monotone_constraints") or ())
+                for v in (mvec or ())
+            )
         )
         arch_c = saved_cfg_in.get("arch_cfg")
         if isinstance(arch_c, Mapping) and (
@@ -8993,51 +9022,101 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
                     "device": req_dev,
                     "device_used": req_dev,
                 }
-            sub_arrs_d: dict[str, np.ndarray] = {"history_tail": hist_3d_d}
-            if "future" in arrays:
-                sub_arrs_d["future"] = np.asarray(arrays["future"], dtype=np.float64)
-            unpadded_has_seg_d: bool | None = None
-            if "segment_id" in arrays:
-                seg_2d_d = np.asarray(arrays["segment_id"], dtype=np.int64)
-                sub_arrs_d["segment_id"] = seg_2d_d
-                unpadded_segs_d = [
-                    seg_2d_d[oi, -max(1, int(valid_lens_d[oi])) :]
-                    for oi in range(min(n_items_d, int(valid_lens_d.size)))
-                ]
-                if unpadded_segs_d:
-                    sflat_d = np.concatenate(unpadded_segs_d)
-                    if sflat_d.size > 0:
-                        unpadded_has_seg_d = bool(np.any(sflat_d < 0)) or int(np.unique(sflat_d).size) > 1
-            out_a_d, out_m_d = _predict_from_artifact(
-                wpath,
-                manifest,
-                sub_arrs_d,
-                device=req_dev,
-                spec=spec_d,
-                history_columns=h_cols_d,
-                future_columns=f_cols_d,
-                has_segments_override=unpadded_has_seg_d,
-                origin_valid_lengths=valid_lens_d,
-                mask_future_columns=top_mask_fcols,
-                control_mask=top_ctrl_mask,
-            )
-            if "predictions" in out_a_d:
-                fc_batch_d = np.transpose(np.asarray(out_a_d["predictions"], dtype=np.float64), (0, 2, 1)).copy()
-            else:
-                fc_one_d = np.asarray(out_a_d["forecasts"], dtype=np.float64)
-                fc_batch_d = fc_one_d[None, :, :]
-            out_arrays_d = {
-                f"pred_{i}": np.ascontiguousarray(fc_batch_d[i], dtype=np.float64) for i in range(n_items_d)
-            }
-            _save_npz(msg["resp_ipc"], out_arrays_d)
-            dev_used_d = str(out_m_d.get("device_used") or req_dev)
+            loaded_d = _load_artifact_model_cached(wpath, manifest, req_dev)
+            lkind_d = str(loaded_d.get("kind") or "")
+            if lkind_d in (_BUILTIN_TABULAR_ARTIFACT_KINDS | _BUILTIN_SEQUENCE_ARTIFACT_KINDS):
+                sub_arrs_d: dict[str, np.ndarray] = {"history_tail": hist_3d_d}
+                if "future" in arrays:
+                    sub_arrs_d["future"] = np.asarray(arrays["future"], dtype=np.float64)
+                unpadded_has_seg_d: bool | None = None
+                if "segment_id" in arrays:
+                    seg_2d_d = np.asarray(arrays["segment_id"], dtype=np.int64)
+                    sub_arrs_d["segment_id"] = seg_2d_d
+                    unpadded_segs_d = [
+                        seg_2d_d[oi, -max(1, int(valid_lens_d[oi])) :]
+                        for oi in range(min(n_items_d, int(valid_lens_d.size)))
+                    ]
+                    if unpadded_segs_d:
+                        sflat_d = np.concatenate(unpadded_segs_d)
+                        if sflat_d.size > 0:
+                            unpadded_has_seg_d = bool(np.any(sflat_d < 0)) or int(np.unique(sflat_d).size) > 1
+                out_a_d, out_m_d = _predict_from_artifact(
+                    wpath,
+                    manifest,
+                    sub_arrs_d,
+                    device=req_dev,
+                    spec=spec_d,
+                    history_columns=h_cols_d,
+                    future_columns=f_cols_d,
+                    has_segments_override=unpadded_has_seg_d,
+                    origin_valid_lengths=valid_lens_d,
+                    mask_future_columns=top_mask_fcols,
+                    control_mask=top_ctrl_mask,
+                )
+                if "predictions" in out_a_d:
+                    fc_batch_d = np.transpose(np.asarray(out_a_d["predictions"], dtype=np.float64), (0, 2, 1)).copy()
+                else:
+                    fc_one_d = np.asarray(out_a_d["forecasts"], dtype=np.float64)
+                    fc_batch_d = fc_one_d[None, :, :]
+                out_arrays_d = {
+                    f"pred_{i}": np.ascontiguousarray(fc_batch_d[i], dtype=np.float64) for i in range(n_items_d)
+                }
+                _save_npz(msg["resp_ipc"], out_arrays_d)
+                dev_used_d = str(out_m_d.get("device_used") or req_dev)
+                return {
+                    "output_kind": "forecasts",
+                    "count": n_items_d,
+                    "targets": list(out_m_d.get("targets") or ()),
+                    "horizons": [int(h) for h in (out_m_d.get("horizons") or ())],
+                    "device": dev_used_d,
+                    "device_used": dev_used_d,
+                }
+            # Non-builtin artifacts (e.g. Track-1 ONNX) do not understand left-NaN padding or
+            # origin_valid_lengths; slice each item to its exact unpadded causal history tail.
+            fut_3d_fb = np.asarray(arrays["future"], dtype=np.float64) if "future" in arrays else None
+            seg_2d_fb = np.asarray(arrays["segment_id"], dtype=np.int64) if "segment_id" in arrays else None
+            out_arrays_fb: dict[str, np.ndarray] = {}
+            out_kind_fb = "forecasts"
+            targets_fb: list[str] = list((spec_d or {}).get("targets") or ())
+            horizons_fb: list[int] = [int(h) for h in ((spec_d or {}).get("horizons") or ())]
+            dev_used_fb_d = req_dev
+            for i in range(n_items_d):
+                vlen_i = max(1, int(valid_lens_d[i])) if i < int(valid_lens_d.size) else int(hist_3d_d.shape[1])
+                sub_fb_i: dict[str, np.ndarray] = {
+                    "history_tail": np.ascontiguousarray(hist_3d_d[i, -vlen_i:], dtype=np.float64),
+                }
+                if fut_3d_fb is not None and i < int(fut_3d_fb.shape[0]):
+                    sub_fb_i["future"] = np.ascontiguousarray(fut_3d_fb[i], dtype=np.float64)
+                if seg_2d_fb is not None and i < int(seg_2d_fb.shape[0]):
+                    sub_fb_i["segment_id"] = np.ascontiguousarray(seg_2d_fb[i, -vlen_i:], dtype=np.int64)
+                oa_fb_i, om_fb_i = _predict_from_artifact(
+                    wpath,
+                    manifest,
+                    sub_fb_i,
+                    device=req_dev,
+                    spec=spec_d,
+                    history_columns=h_cols_d,
+                    future_columns=f_cols_d,
+                    mask_future_columns=top_mask_fcols,
+                    control_mask=top_ctrl_mask,
+                )
+                dev_used_fb_d = str(om_fb_i.get("device_used") or dev_used_fb_d)
+                if i == 0:
+                    out_kind_fb = str(om_fb_i.get("output_kind") or out_kind_fb)
+                if om_fb_i.get("targets"):
+                    targets_fb = list(om_fb_i["targets"])
+                if om_fb_i.get("horizons"):
+                    horizons_fb = [int(h) for h in om_fb_i["horizons"]]
+                arr_fb_i = oa_fb_i["forecasts"] if "forecasts" in oa_fb_i else next(iter(oa_fb_i.values()))
+                out_arrays_fb[f"pred_{i}"] = np.ascontiguousarray(np.asarray(arr_fb_i, dtype=np.float64))
+            _save_npz(msg["resp_ipc"], out_arrays_fb)
             return {
-                "output_kind": "forecasts",
+                "output_kind": out_kind_fb,
                 "count": n_items_d,
-                "targets": list(out_m_d.get("targets") or ()),
-                "horizons": [int(h) for h in (out_m_d.get("horizons") or ())],
-                "device": dev_used_d,
-                "device_used": dev_used_d,
+                "targets": targets_fb,
+                "horizons": horizons_fb,
+                "device": dev_used_fb_d,
+                "device_used": dev_used_fb_d,
             }
 
         items_meta = list(msg.get("items") or ())

@@ -28,6 +28,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -55,7 +56,7 @@ from ecogym.domains.aquatics.loader import (
 from ecogym.episodes.gateway import Gateway, _UpstreamLimiter
 from ecogym.episodes.judge import Limits, calibration_pre_stage, judge_program
 from ecogym.episodes.models import broker as broker_mod
-from ecogym.episodes.models import client_shim
+from ecogym.episodes.models import client_shim, worker_main
 from ecogym.episodes.models import sequence_features as sf
 from ecogym.episodes.models.artifacts import ArtifactStore
 from ecogym.episodes.models.config import ModelToolsConfig, ModelToolsContext
@@ -1617,6 +1618,449 @@ class TestV29OfflineV28AuditLedgerReplays(unittest.TestCase):
         self.assertEqual(res523["reason"], "horizon_loss_above_cap")
         self.assertEqual(res523.get("tripped_horizon_scope"), "pre_strong_template")
         self.assertEqual(res523.get("tripped_horizon"), 6)
+
+
+# ---------------------------------------------------------------------------
+# 6. Critic Adversarial Review Regression Guards (#163 Findings 1-4)
+# ---------------------------------------------------------------------------
+
+
+class TestV29CriticFindingsRegressions(unittest.TestCase):
+    def test_finding1_check_candidate_blocks_all_nan_online_cell_on_smoke_task(self) -> None:
+        """All-NaN broken candidate on an ONLINE cell (eligible=20, n=0) MUST hard-block even on self.smoke."""
+
+        bench_smoke = _make_sparse_sensor_bench(
+            "aquatics.neon.lakes@1:NEON_BARC", site="NEON_BARC", days=1200, do_visible_valid=True, seed=101
+        )
+        bench_other = _make_sparse_sensor_bench(
+            "aquatics.neon.lakes@1:NEON_CRAM", site="NEON_BARC", days=1200, do_visible_valid=False, seed=102
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = discover_runtime()
+            ev_tools = EvolverTools(
+                root=Path(tmp) / "ev",
+                incumbent=seed_harness(),
+                names=("a",),
+                tag="critic_f1",
+                smoke=bench_smoke,
+                others=[bench_other],
+                runtime=rt,
+                limits=Limits(fit_seconds=15.0, forecast_seconds=15.0, total_seconds=45.0),
+                forbidden=(),
+                deadline=clock.now() + 1800.0,
+                usage=lambda: {},
+                event=lambda _k, _b: None,
+                generation=1,
+                suite_gates=SuiteGates(),
+            )
+            cand_dir = ev_tools.work / "candidates" / "a"
+            (cand_dir / "template").mkdir(parents=True, exist_ok=True)
+            (cand_dir / "instructions.md").write_text("# inst\n", encoding="utf-8")
+            (cand_dir / "harness.toml").write_text(
+                'summary = "critic f1 test"\n[agent]\nmodel = "deepseek-v4-flash"\n',
+                encoding="utf-8",
+            )
+            (cand_dir / "proposal.md").write_text("# p\n", encoding="utf-8")
+            (cand_dir / "template" / "predictor.py").write_text(
+                "class Predictor:\n"
+                "    def __init__(self, spec): self.spec = spec\n"
+                "    def fit(self, history, future=None): return None\n"
+                "    def forecast(self, history, future=None):\n"
+                "        return {t: [0.0 for _ in self.spec['horizons']] for t in self.spec['targets']}\n",
+                encoding="utf-8",
+            )
+            inc_smoke = {
+                bench_smoke.task.id: {"status": "ok", "score": 0.0, "coverage": 1.0, "origins": 20, "cells": []},
+                bench_other.task.id: {"status": "ok", "score": 0.0, "coverage": 1.0, "origins": 20, "cells": []},
+            }
+            # Broken all-NaN online cell on self.smoke.task.id (eligible=20, n=0) with coverage == 1.0
+            # (partial-target scoring marks origin covered when water_temperature is finite)
+            # so it passes top-level coverage + task_floor and MUST be hard-blocked by our per-cell guard!
+            broken_rep = {
+                bench_smoke.task.id: {
+                    "status": "ok",
+                    "score": 0.12,
+                    "coverage": 1.0,
+                    "origins": 20,
+                    "fit_seconds": 0.1,
+                    "seconds": 0.2,
+                    "errors": [],
+                    "stderr": "",
+                    "cells": [
+                        {"cell": "water_temperature@1", "n": 20, "eligible": 20, "skill": 0.20, "rmse": 0.4},
+                        {
+                            "cell": "dissolved_oxygen@1",
+                            "n": 0,
+                            "eligible": 20,
+                            "skill": float("nan"),
+                            "rmse": float("nan"),
+                            "objective": -1.0,
+                        },
+                    ],
+                    "forecast_digest": "fd_broken_f1",
+                },
+                bench_other.task.id: {
+                    "status": "ok",
+                    "score": 0.14,
+                    "coverage": 1.0,
+                    "origins": 20,
+                    "fit_seconds": 0.1,
+                    "seconds": 0.2,
+                    "errors": [],
+                    "stderr": "",
+                    "cells": [
+                        {"cell": "water_temperature@1", "n": 20, "eligible": 20, "skill": 0.14, "rmse": 0.5},
+                        {
+                            "cell": "dissolved_oxygen@1",
+                            "n": 0,
+                            "eligible": 0,
+                            "skill": float("nan"),
+                            "rmse": float("nan"),
+                            "objective": float("nan"),
+                        },
+                    ],
+                    "forecast_digest": "fd_clean_f1",
+                },
+            }
+            with (
+                mock.patch.object(ev_tools, "incumbent_smoke", return_value=inc_smoke),
+                mock.patch.object(ev_tools, "_judge_template", return_value=broken_rep),
+            ):
+                chk_bad = ev_tools.check_candidate("a")
+            self.assertFalse(chk_bad["ok"], chk_bad)
+            self.assertTrue(
+                any("dissolved_oxygen@1=NaN/Inf" in p for p in chk_bad["problems"]),
+                chk_bad["problems"],
+            )
+
+            # Contrast: when dissolved_oxygen@1 is genuinely offline (eligible=0, n=0) everywhere -> PASSES!
+            offline_rep = {
+                **broken_rep,
+                bench_smoke.task.id: {
+                    **broken_rep[bench_smoke.task.id],
+                    "coverage": 1.0,
+                    "cells": [
+                        {"cell": "water_temperature@1", "n": 20, "eligible": 20, "skill": 0.20, "rmse": 0.4},
+                        {
+                            "cell": "dissolved_oxygen@1",
+                            "n": 0,
+                            "eligible": 0,
+                            "skill": float("nan"),
+                            "rmse": float("nan"),
+                            "objective": float("nan"),
+                        },
+                    ],
+                },
+            }
+            with (
+                mock.patch.object(ev_tools, "incumbent_smoke", return_value=inc_smoke),
+                mock.patch.object(ev_tools, "_judge_template", return_value=offline_rep),
+            ):
+                chk_ok = ev_tools.check_candidate("a")
+            self.assertTrue(chk_ok["ok"], chk_ok.get("problems"))
+
+    def test_finding2_sandbox_py_dry_run_control_mask_allowlist_wildcard_and_mixed_sign(self) -> None:
+        """sandbox_py dry-run honors control_mask allowlist, '*' wildcards, and rejects mixed wrong-sign deltas."""
+
+        bench = synthetic_bench(
+            task=synthetic_task(id="critic.f2@1", dataset="f2"), frame=synthetic_frame(days=40, seed=11)
+        )
+        n_rows = 120
+        vals = np.column_stack([
+            np.linspace(18.0, 24.0, n_rows),
+            np.linspace(500.0, 800.0, n_rows),
+            np.linspace(19.0, 23.0, n_rows),
+            np.linspace(550.0, 750.0, n_rows),
+        ])
+        fit_future = np.zeros((n_rows, 6, 2), dtype=np.float64)
+        fit_future[:, :, 0] = 20.0
+        fit_future[:, :, 1] = 600.0
+        train_data = [{
+            "task_id": bench.task.id,
+            "stage": "calibration_fit_prefix",
+            "columns": ["y1", "y2", "act_a", "act_b"],
+            "future_columns": ["act_a", "act_b"],
+            "time": np.arange(n_rows, dtype=np.int64),
+            "values": vals,
+            "fit_future": fit_future,
+            "spec": {
+                "targets": ["y1", "y2"],
+                "horizons": [1, 6],
+                "season_steps": 1,
+                "known_future_columns": ["act_a", "act_b"],
+                "columns": [
+                    {"name": "y1", "role": "target"},
+                    {"name": "y2", "role": "target"},
+                    {"name": "act_a", "role": "action", "known_future": True},
+                    {"name": "act_b", "role": "action", "known_future": True},
+                ],
+            },
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = ModelToolsConfig(
+                model_tools_enabled=True,
+                model_training_enabled=True,
+                model_pretrained_enabled=False,
+                model_acquire_enabled=False,
+                model_device="cpu",
+            )
+            ctx = ModelToolsContext(
+                cfg,
+                run_id="evo:critic_f2",
+                artifacts=ArtifactStore(root / "arts"),
+                cache=broker_mod.ModelCache(root / "cache"),
+            )
+            tools = EvolverTools(
+                root=root / "ev",
+                incumbent=seed_harness(),
+                names=("a",),
+                tag="critic_f2",
+                smoke=bench,
+                runtime=discover_runtime(),
+                limits=Limits(fit_seconds=15.0, forecast_seconds=15.0, total_seconds=45.0),
+                forbidden=(),
+                deadline=clock.now() + 1800.0,
+                usage=lambda: {},
+                event=lambda _k, _b: None,
+                generation=1,
+                suite_gates=SuiteGates(),
+                model_context=ctx,
+            )
+            tools.work.mkdir(parents=True, exist_ok=True)
+
+            def _write_sbx(fname: str, y1_h: tuple[float, float], y1_b: float, y2_a: float, y2_b: float) -> None:
+                script = (
+                    "import argparse, json\n"
+                    "from pathlib import Path\n"
+                    "import numpy as np\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--data-dir'); p.add_argument('--output-dir'); p.add_argument('--config')\n"
+                    "a = p.parse_args()\n"
+                    "out = Path(a.output_dir); out.mkdir(parents=True, exist_ok=True)\n"
+                    f"np.savez(out / 'weights.npz', w=np.array([{y1_h[0]}, {y1_h[1]}, {y1_b}, {y2_a}, {y2_b}]))\n"
+                    "(out / 'model_def.py').write_text(\n"
+                    "    'import numpy as np\\n'\n"
+                    "    'def predict(weights_path, arrays, manifest, spec):\\n'\n"
+                    "    '    w = np.load(weights_path)[\"w\"]\\n'\n"
+                    "    '    vals = np.asarray(arrays[\"values\"], dtype=np.float64)\\n'\n"
+                    "    '    fut = np.asarray(arrays[\"future\"], dtype=np.float64)\\n'\n"
+                    "    '    fa = float(np.mean(fut[:, 0])); fb = float(np.mean(fut[:, 1]))\\n'\n"
+                    "    '    y1_0 = float(vals[-1, 0]); y2_0 = float(vals[-1, 1])\\n'\n"
+                    "    '    return {\\n'\n"
+                    "    '        \"y1\": [y1_0 + w[0]*fa + w[2]*fb, y1_0 + w[1]*fa + w[2]*fb],\\n'\n"
+                    "    '        \"y2\": [y2_0 + w[3]*fa + w[4]*fb, y2_0 + w[3]*fa + w[4]*fb],\\n'\n"
+                    "    '    }\\n',\n"
+                    "    encoding='utf-8',\n"
+                    ")\n"
+                    "(out / 'metrics.json').write_text(json.dumps({'device_used': 'cpu'}), encoding='utf-8')\n"
+                )
+                (tools.work / fname).write_text(script, encoding="utf-8")
+
+            cm_allow = {"y1": ["act_a"], "y2": ["act_b"]}
+            try:
+                # 2a) Valid allowlist model: y1 sensitive to allowed act_a & invariant to unlisted act_b -> PASSES!
+                _write_sbx("train_allow_ok.py", y1_h=(0.5, 0.5), y1_b=0.0, y2_a=0.0, y2_b=0.4)
+                res_ok = tools._run_custom_trainer_script(
+                    script_rel="train_allow_ok.py",
+                    name="sbx_allow_ok",
+                    kind="custom_sandbox",
+                    train_data=train_data,
+                    train_task_ids=[bench.task.id],
+                    feature_schema={"control_mask": cm_allow, "context_length": 24},
+                    config={"seed": 0, "control_mask": cm_allow},
+                    timeout=60.0,
+                    control_blind=False,
+                )
+                self.assertTrue(res_ok["contract_dry_run"]["ok"])
+                self.assertTrue(res_ok["contract_dry_run"]["action_policy_checks_passed"])
+
+                # 2b) Leaky model: y1 responds to DISALLOWED act_b -> MUST FAIL action_policy_invariance_violation!
+                _write_sbx("train_allow_leak.py", y1_h=(0.5, 0.5), y1_b=0.3, y2_a=0.0, y2_b=0.4)
+                with self.assertRaises(Exception) as cm_leak:
+                    tools._run_custom_trainer_script(
+                        script_rel="train_allow_leak.py",
+                        name="sbx_allow_leak",
+                        kind="custom_sandbox",
+                        train_data=train_data,
+                        train_task_ids=[bench.task.id],
+                        feature_schema={"control_mask": cm_allow, "context_length": 24},
+                        config={"seed": 0, "control_mask": cm_allow},
+                        timeout=60.0,
+                        control_blind=False,
+                    )
+                self.assertIn("action_policy_invariance_violation", str(cm_leak.exception))
+
+                # 2c) Wildcard '*' policy with mixed wrong-sign deltas [-0.5, +0.01] -> MUST FAIL sign check!
+                wild_pol = {"*": {"act_a": "positive", "act_b": "neutral"}}
+                _write_sbx("train_mixed_sign.py", y1_h=(-0.5, 0.01), y1_b=0.0, y2_a=0.5, y2_b=0.0)
+                with self.assertRaises(Exception) as cm_mix:
+                    tools._run_custom_trainer_script(
+                        script_rel="train_mixed_sign.py",
+                        name="sbx_mixed_sign",
+                        kind="custom_sandbox",
+                        train_data=train_data,
+                        train_task_ids=[bench.task.id],
+                        feature_schema={"action_policy": wild_pol, "context_length": 24},
+                        config={"seed": 0, "action_policy": wild_pol},
+                        timeout=60.0,
+                        control_blind=False,
+                    )
+                self.assertIn("action_policy_sign_violation", str(cm_mix.exception))
+            finally:
+                if ctx.broker is not None:
+                    ctx.broker.close()
+
+    def test_finding3_gbdt_signed_action_policy_emits_action_policy_enforced_true(self) -> None:
+        """Single-target GBDT with signed action_policy applies monotone constraints & emits enforced=True."""
+
+        seen_mono: list[Any] = []
+
+        class _FakeBooster:
+            def save_model(self, path: str) -> None:
+                Path(path).write_text("fake_lgb_model\n", encoding="utf-8")
+
+        class _FakeLGBMRegressor:
+            def __init__(self, **kwargs: Any) -> None:
+                self.kwargs = dict(kwargs)
+                self.booster_ = _FakeBooster()
+
+            def fit(self, x: np.ndarray, y: np.ndarray, **kwargs: Any) -> _FakeLGBMRegressor:
+                seen_mono.append(self.kwargs.get("monotone_constraints"))
+                return self
+
+        fake_lgb = SimpleNamespace(
+            LGBMRegressor=_FakeLGBMRegressor,
+            early_stopping=lambda *_a, **_kw: None,
+        )
+        rng = np.random.default_rng(7)
+        x_tr = rng.normal(0.0, 1.0, (80, 5))
+        y_tr = 2.0 * x_tr[:, 1] + rng.normal(0.0, 0.1, 80)
+        pol = {"y1": {"u_pos": "positive", "u_neut": "neutral"}}
+        cfg = {
+            "action_policy": pol,
+            "per_target_masked_indices": {"y1": [2]},
+            "per_target_monotone_signs": {"y1": {"1": 1}},
+            "early_stopping": False,
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {"lightgbm": fake_lgb}):
+            res = worker_main._save_standalone_artifact(
+                "lightgbm",
+                "tabular_regressor",
+                {"X_train": x_tr, "y_train": y_tr},
+                Path(tmp),
+                device="cpu",
+                config=cfg,
+                seed=0,
+            )
+        # Col 2 dropped (neutral), col 1 mapped to +1 in monotone_constraints!
+        self.assertTrue(seen_mono)
+        self.assertEqual(seen_mono[-1], [0, 1, 0, 0])
+        self.assertEqual(res["metrics"].get("action_monotonicity_applied"), 1.0)
+        self.assertTrue(res["action_policy_enforced"])
+        self.assertTrue(res["config"]["action_policy_enforced"])
+        self.assertTrue(res["metrics"]["action_policy_enforced"])
+        self.assertTrue(
+            _is_action_policy_enforced(
+                res, is_builtin_trainer=True, is_sequence=False, eff_action_policy=pol
+            )
+        )
+        self.assertEqual(_classify_artifact_contract(res), "current")
+
+    def test_finding4_onnx_artifact_with_action_policy_avoids_nan_padded_items_dense(self) -> None:
+        """Track-1 ONNX artifacts carrying action_policy never receive 3D left-NaN-padded tensors."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ArtifactStore(root / "arts")
+            cache = broker_mod.ModelCache(root / "cache")
+            onnx_file = root / "dummy.onnx"
+            onnx_file.write_bytes(b"ONNX_DUMMY_BYTES")
+            manifest = store.save(
+                name="onnx_with_policy",
+                kind="sequence_forecaster",
+                trainer="custom:train_onnx.py",
+                weights=onnx_file,
+                weights_filename="model.onnx",
+                config={"action_policy": {"y1": {"u1": "positive"}}},
+                train_tasks=["t1"],
+                max_stage="calibration_fit_prefix",
+                feature_schema={"action_policy": {"y1": {"u1": "positive"}}, "context_length": 8},
+                code_digest="onnx_code_dig",
+                metrics={"device_used": "cpu"},
+                inference_track="onnx",
+            )
+            digest = manifest["digest"]
+
+            # 4a) broker.predict_artifact_batch MUST NOT route ONNX to mode="items_dense"
+            broker = broker_mod.ModelBroker(device="cpu", cache=cache, artifacts=store)
+            seen_modes: list[str] = []
+
+            def _fake_worker_call(op: str, payload: dict[str, Any], arrays: dict[str, np.ndarray], **_kw: Any) -> Any:
+                seen_modes.append(str(payload.get("mode") or "items"))
+                return (
+                    {"output_kind": "forecasts", "count": 2, "targets": ["y1"], "horizons": [1], "device_used": "cpu"},
+                    {"pred_0": np.array([[1.0]]), "pred_1": np.array([[2.0]])},
+                )
+
+            try:
+                with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=_fake_worker_call):
+                    outs, _ = broker.predict_artifact_batch(
+                        digest,
+                        [
+                            {"history": np.ones((5, 2), dtype=np.float64)},
+                            {"history": np.ones((9, 2), dtype=np.float64)},
+                        ],
+                        spec={"targets": ["y1"], "horizons": [1]},
+                    )
+                self.assertEqual(len(outs), 2)
+                self.assertEqual(seen_modes, ["items"])
+                self.assertNotIn("items_dense", seen_modes)
+            finally:
+                broker.close()
+
+            # 4b) Defense-in-depth in worker_main: even if mode="items_dense" arrives for an ONNX kind,
+            #     worker slices each item to its exact unpadded origin_valid_lengths (zero NaN padding!).
+            hist_3d = np.full((2, 9, 2), np.nan, dtype=np.float64)
+            hist_3d[0, -5:, :] = 3.0
+            hist_3d[1, -9:, :] = 7.0
+            req_ipc = root / "req.npz"
+            resp_ipc = root / "resp.npz"
+            np.savez(req_ipc, history_tail=hist_3d, origin_valid_lengths=np.array([5, 9], dtype=np.int64))
+            seen_shapes_and_finite: list[tuple[tuple[int, ...], bool]] = []
+
+            def _fake_predict_from_artifact(
+                _wp: Any, _man: Any, sub_arrs: dict[str, np.ndarray], **_kw: Any
+            ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+                h_in = np.asarray(sub_arrs["history_tail"], dtype=np.float64)
+                seen_shapes_and_finite.append((tuple(h_in.shape), bool(np.all(np.isfinite(h_in)))))
+                return (
+                    {"forecasts": np.array([[float(np.mean(h_in))]], dtype=np.float64)},
+                    {"output_kind": "forecasts", "targets": ["y1"], "horizons": [1], "device_used": "cpu"},
+                )
+
+            with (
+                mock.patch.object(worker_main, "_load_artifact_model_cached", return_value={"kind": "onnx"}),
+                mock.patch.object(worker_main, "_predict_from_artifact", side_effect=_fake_predict_from_artifact),
+            ):
+                resp_meta = worker_main._handle_request(
+                    {
+                        "op": "predict_artifact_batch",
+                        "mode": "items_dense",
+                        "weights_path": str(onnx_file),
+                        "manifest": manifest,
+                        "req_ipc": str(req_ipc),
+                        "resp_ipc": str(resp_ipc),
+                        "spec": {"targets": ["y1"], "horizons": [1]},
+                        "device": "cpu",
+                    },
+                    "cpu",
+                )
+            self.assertEqual(resp_meta["count"], 2)
+            self.assertEqual(seen_shapes_and_finite, [((5, 2), True), ((9, 2), True)])
+            with np.load(resp_ipc) as out_z:
+                self.assertAlmostEqual(float(out_z["pred_0"][0, 0]), 3.0, places=6)
+                self.assertAlmostEqual(float(out_z["pred_1"][0, 0]), 7.0, places=6)
 
 
 if __name__ == "__main__":

@@ -7165,10 +7165,20 @@ class ModelBroker:
         is_seq_kind = manifest_kind.startswith("sequence") or (
             manifest_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS
         )
-        is_featurized_builtin = not is_sandbox_py and (
-            _sequence_features.has_sequence_feature_schema(manifest_fschema)
-            if is_seq_kind
-            else _tabular_features.has_tabular_feature_schema(manifest_fschema)
+        weights_fn = str(manifest.get("weights_file") or weights_path.name).strip().lower()
+        is_onnx_art = bool(
+            weights_fn.endswith(".onnx")
+            or str(manifest.get("inference_track") or "").strip().lower() == "onnx"
+            or manifest_kind == "onnx"
+        )
+        is_featurized_builtin = (
+            not is_sandbox_py
+            and not is_onnx_art
+            and (
+                _sequence_features.has_sequence_feature_schema(manifest_fschema)
+                if is_seq_kind
+                else _tabular_features.has_tabular_feature_schema(manifest_fschema)
+            )
         )
 
         # Normalize all items first so cache key + batched dispatch share exact arrays & metadata.

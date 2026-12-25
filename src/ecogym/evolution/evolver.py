@@ -11035,17 +11035,39 @@ class EvolverTools:
                             if not isinstance(cell, Mapping):
                                 continue
                             c_name = str(cell.get("cell") or "?")
-                            raw_cn = cell.get("n")
-                            if not (isinstance(raw_cn, int) and not isinstance(raw_cn, bool)):
-                                raw_cn = cell.get("eligible")
-                            explicit_cell_n = (
-                                int(raw_cn)
-                                if isinstance(raw_cn, int) and not isinstance(raw_cn, bool)
+                            raw_elig = cell.get("eligible")
+                            explicit_elig = (
+                                int(raw_elig)
+                                if isinstance(raw_elig, int) and not isinstance(raw_elig, bool)
                                 else None
                             )
-                            if explicit_cell_n == 0:
+                            raw_n = cell.get("n")
+                            explicit_n = (
+                                int(raw_n)
+                                if isinstance(raw_n, int) and not isinstance(raw_n, bool)
+                                else None
+                            )
+                            # Offline sparse cell: skip ONLY when eligible == 0 (or legacy stub omitting
+                            # "eligible" with n == 0 and absent/non-finite objective). NEVER skip an online
+                            # cell (eligible > 0, n == 0) whose candidate output all NaN/Inf!
+                            if explicit_elig == 0:
                                 continue
-                            cell_n: int | None = explicit_cell_n if explicit_cell_n is not None else task_origins
+                            if (
+                                explicit_elig is None
+                                and explicit_n == 0
+                                and finite_float(cell.get("objective")) is None
+                            ):
+                                continue
+                            if explicit_elig is not None and explicit_elig > 0 and explicit_n == 0:
+                                collapsed_cells.append(
+                                    f"`{t_id}` {c_name}=NaN/Inf (0/{explicit_elig} finite)"
+                                )
+                                continue
+                            cell_n: int | None = (
+                                explicit_elig
+                                if explicit_elig is not None
+                                else (explicit_n if explicit_n is not None else task_origins)
+                            )
                             raw_c_val = cell.get("skill")
                             c_val = finite_float(raw_c_val)
                             raw_rmse = cell.get("rmse")
@@ -19542,22 +19564,63 @@ class EvolverTools:
                                 )
                             )
                             col_rules_dr: dict[str, list[tuple[str, str]]] = {}
-                            if isinstance(eff_pol_dr, Mapping):
-                                for t_nm, c_map in eff_pol_dr.items():
-                                    if str(t_nm) not in sample_targets or not isinstance(c_map, Mapping):
-                                        continue
-                                    for c_nm, r_val in c_map.items():
-                                        r_low = str(r_val or "").strip().lower()
-                                        if r_low in ("masked", "neutral", "zero", "positive", "negative"):
-                                            col_rules_dr.setdefault(str(c_nm), []).append((str(t_nm), r_low))
-                            if isinstance(eff_cm_dr, Mapping):
-                                for t_nm, c_list in eff_cm_dr.items():
-                                    if str(t_nm) not in sample_targets or not isinstance(c_list, (list, tuple, set)):
-                                        continue
-                                    for c_nm in c_list:
-                                        existing_r = col_rules_dr.setdefault(str(c_nm), [])
-                                        if not any(rt[0] == str(t_nm) for rt in existing_r):
-                                            existing_r.append((str(t_nm), "masked"))
+                            f_roles_pol_dr = _task_future_roles(sample_spec)
+                            act_cols_pol_dr = {
+                                str(fc)
+                                for fc in raw_fcols_dr
+                                if _canonical_role_bucket(f_roles_pol_dr.get(fc)) == "action"
+                            }
+                            tf_mod_dr = _import_tabular_features_module()
+                            if (
+                                tf_mod_dr is not None
+                                and callable(getattr(tf_mod_dr, "normalize_action_policy", None))
+                                and callable(getattr(tf_mod_dr, "resolve_action_mode", None))
+                            ):
+                                norm_pol_dr, norm_cm_dr = tf_mod_dr.normalize_action_policy(
+                                    eff_pol_dr if isinstance(eff_pol_dr, Mapping) else None,
+                                    eff_cm_dr if isinstance(eff_cm_dr, Mapping) else None,
+                                )
+                                for t_nm in sample_targets:
+                                    for c_nm in raw_fcols_dr:
+                                        mode_dr = tf_mod_dr.resolve_action_mode(
+                                            str(t_nm),
+                                            str(c_nm),
+                                            action_policy=norm_pol_dr or None,
+                                            control_mask=norm_cm_dr or None,
+                                            control_blind=False,
+                                            is_action_col=(str(c_nm) in act_cols_pol_dr),
+                                        )
+                                        if mode_dr in ("masked", "positive", "negative"):
+                                            col_rules_dr.setdefault(str(c_nm), []).append((str(t_nm), mode_dr))
+                            else:
+                                pol_map_fb = eff_pol_dr if isinstance(eff_pol_dr, Mapping) else {}
+                                cm_map_fb = eff_cm_dr if isinstance(eff_cm_dr, Mapping) else {}
+                                for t_nm in sample_targets:
+                                    t_str = str(t_nm)
+                                    for c_nm in raw_fcols_dr:
+                                        c_str = str(c_nm)
+                                        resolved_r = "free"
+                                        for tk in (t_str, "*"):
+                                            tm = pol_map_fb.get(tk)
+                                            if isinstance(tm, Mapping):
+                                                if c_str in tm:
+                                                    resolved_r = str(tm[c_str] or "").strip().lower()
+                                                    break
+                                                if "*" in tm:
+                                                    resolved_r = str(tm["*"] or "").strip().lower()
+                                                    break
+                                        if resolved_r in ("neutral", "zero", "mask", "masked"):
+                                            resolved_r = "masked"
+                                        elif resolved_r == "free" and c_str in act_cols_pol_dr and cm_map_fb:
+                                            allowed_fb = cm_map_fb.get(t_str, cm_map_fb.get("*"))
+                                            if isinstance(allowed_fb, (list, tuple, set)):
+                                                resolved_r = (
+                                                    "free"
+                                                    if c_str in {str(x) for x in allowed_fb}
+                                                    else "masked"
+                                                )
+                                        if resolved_r in ("masked", "positive", "negative"):
+                                            col_rules_dr.setdefault(c_str, []).append((t_str, resolved_r))
                             ff_dr_arr = np.asarray(raw_ff_dr, dtype=np.float64)
                             base_f_dr = np.asarray(dry_npz["future"], dtype=np.float64)
                             for p_idx, (col_nm, r_pairs) in enumerate(sorted(col_rules_dr.items())):
@@ -19832,23 +19895,23 @@ class EvolverTools:
                         "                        )\n"
                         "                        _fail('action_policy_invariance_violation', msg, case_d=case_d)\n"
                         "                elif rule_str == 'positive':\n"
-                        "                    max_d = float(np.max(diff))\n"
+                        "                    min_d = float(np.min(diff))\n"
                         "                    mean_d = float(np.mean(diff))\n"
-                        "                    if max_d < -1e-6 or (mean_d < -1e-6 and max_d <= 1e-9):\n"
+                        "                    if mean_d < -1e-6 or min_d < -1e-6:\n"
                         "                        msg = (\n"
                         "                            f'predict() violated action_policy sign for '\n"
                         "                            f'{pp[\"col\"]} -> {t_nm} (rule=positive, '\n"
-                        "                            f'mean_dy={mean_d:+.3e}, max_dy={max_d:+.3e})'\n"
+                        "                            f'mean_dy={mean_d:+.3e}, min_dy={min_d:+.3e})'\n"
                         "                        )\n"
                         "                        _fail('action_policy_sign_violation', msg, case_d=case_d)\n"
                         "                elif rule_str == 'negative':\n"
-                        "                    min_d = float(np.min(diff))\n"
+                        "                    max_d = float(np.max(diff))\n"
                         "                    mean_d = float(np.mean(diff))\n"
-                        "                    if min_d > 1e-6 or (mean_d > 1e-6 and min_d >= -1e-9):\n"
+                        "                    if mean_d > 1e-6 or max_d > 1e-6:\n"
                         "                        msg = (\n"
                         "                            f'predict() violated action_policy sign for '\n"
                         "                            f'{pp[\"col\"]} -> {t_nm} (rule=negative, '\n"
-                        "                            f'mean_dy={mean_d:+.3e}, min_dy={min_d:+.3e})'\n"
+                        "                            f'mean_dy={mean_d:+.3e}, max_dy={max_d:+.3e})'\n"
                         "                        )\n"
                         "                        _fail('action_policy_sign_violation', msg, case_d=case_d)\n"
                         "    checked_tids.append(str(case_d.get('task_id') or ''))\n"
