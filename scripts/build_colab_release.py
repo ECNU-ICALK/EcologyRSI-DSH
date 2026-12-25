@@ -93,18 +93,16 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _V31_BANNER_SUMMARY = (
-    "基于 4 路历史审计与 274 作业反事实回放完成 V31 6 大第一性原理搜索力恢复与去官僚化重构——"
-    "（P1）修复朴素起点逃逸探针棘轮倒挂与单组主动控制地板漏洞，区分严格外循环（0.70）与校准预筛抖动容差（0.10）；"
-    "（P2）移除/降级 ~32+ Goodhart 前置硬拦截（保留防硬编码/O(T²)/塌陷/探针硬契约），封堵内置 `ecotk` LOC 绕过"
-    "并落地跨代持久化功能克隆去重与零搭便车双循环协同进化；"
-    "（P3）`episodes/tools.py` 统一 Phase-1/2 SE 校准时距上限与 `pre_floor`，上线 10/24 样本超集键控两层内联探针；"
-    "（P4）精简 `evolver.md` 与模块化 Mode B `brief()`（修复三开关同时开启工具遗漏）、软化 Beam 分支宪章、"
-    "压缩 `archive.md` 并恢复 `seed/instructions.md` 科学基线；"
-    "（P5）收敛 `boot=1`（含防弱模板单飞保护）、`MIN_STAGE_MINUTES=20`、按并发自适应在任池与 "
-    "`ECOGYM_COLAB_MAX_HOURS=10.5` + 波次最大值零泄漏留出验证预留；"
-    "（P6）`ecotk/models.py` 新增纯 NumPy 域无关 `apply_sign_preserving_blend` 防稀释保号融合原语，"
-    "Mode B GPU 激活 `model_pretrained_enabled=True` 与非阻断 `chronos-forecasting` 安装"
-    "（沙箱保持 `HF_HUB_OFFLINE=1` 与 `HF_TOKEN` 宿主隔离）。"
+    "基于全历史逐版本审计与 V31/V32 闭环加固完成最终可交付基线——"
+    "V31 六大搜索力恢复与去官僚化重构（单调无棘轮探针门控、移除 ~32+ Goodhart 前置硬拦截并落地跨代功能克隆去重"
+    "与零搭便车双循环协同、SE 校准内循环与 10/24 两层内联探针、去处方化提示词、`boot=1`/`MIN_STAGE_MINUTES=20`/"
+    "`10.5h` 自动留出验证、`apply_sign_preserving_blend` 与预训练激活）+"
+    "V32 50+ 项高把握根因修复（同口径 `active_stream_seconds` 防误杀健康长上下文回合、线程隔离 `_ToolLoopBreaker`、"
+    "`ecotk/backtest.py` 逐格稀疏准入、Mode B Chronos 中位数/日出零保护/因果动作掩码/ONNX 与 `sandbox_py` 分组扇出/"
+    "`stage_dense` 缓存守卫与防 OOM 分块验证、外循环 `TaskPair.incumbent_active_control_pass_rate` 单一门控真源与"
+    "小 K 单调性/接力子集探针/混合封存配对、`evolver.py` 复活局部→留出衰减校准与 Track-2 熔断、`beam.py` 同尺度精英与"
+    " 7 轴统一分类、`playbook.py` 确定性机制冷却、`Service` 锁外续跑/波次留出预留真源/混合封存接口与"
+    "跨 VM 中断留出自动补验）。"
 )
 
 

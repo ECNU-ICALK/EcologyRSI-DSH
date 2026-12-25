@@ -1549,7 +1549,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         // every section stays mounted (hidden when not chosen), so opened generations and scroll targets survive a switch
         h("div", { hidden: section !== "overview" },
           view.active ? h(LiveCard, { view, catalog, go, liveEpisodes, liveInfo }) : null,
-          h(RunSummary, { view, go }),
+          h(RunSummary, { view, catalog, go }),
           bootSteps.length ? h(BootstrapCard, { view, go }) : null,
           (artList.length || failList.length) ? h(Card, {
             title: artCardTitle,
@@ -3225,7 +3225,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
 
     /** The run in plain words: what came out and what that means; what it does, where it started and how to read a
      * score are folded away. */
-    function RunSummary({ view, go }) {
+    function RunSummary({ view, catalog, go }) {
       const rounds = lastAttempts(view);
       const tasks = view.suite?.train || [];
       const config = view.config || {};
@@ -3242,7 +3242,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const link = (step) => h(Link, { onClick: () => go({ page: "evolution", id: step.run_id }) }, step.run_id);
 
       let headline;
-      if (live) headline = `正在进行：${phaseOf(view)}。`;
+      if (live) headline = `正在进行：${phaseOf(view, catalog)}。`;
       else if (adopted.length) {
         headline = `进化了 ${adopted.length} 次：训练任务上的成绩从 ${signed(adopted[0].before, 3)} 提到 ${signed(adopted[adopted.length - 1].after, 3)}。`;
       } else if (compared.length) headline = "这次没有找到可信的提升，最终仍用起点版本。";

@@ -1,5 +1,26 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-25 V30–V32 架构重构、全仓根因闭环加固与最终可交付版本）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V26–V29（统一 `evaluation/gates.py` 门控模块、`active_control_pass_rate` 透传、NEON 气象与稀疏传感器协议、`auto_verify_on_finish` 管线与 `predict_artifact_batch`）基础上，连续完成 **V30（外生有效态与吞吐校准）→ V31（六大第一性原理去官僚化重构）→ V32（50 项跨模块高把握根因修复）→ 最终交付整体复核加固**，同步生成确定性源码包与全 6 变体 Colab 发行模板：
+
+- **V30 · 外生有效态真源、生命周期吞吐校准与自动化发布流水线**（`episodes/{outcome,gateway,tools,models/*}.py`、`protocol/{origins,partitions}.py`、`evolution/{loop,relay,evolver}.py`、`domains/aquatics/*`、`scripts/build_colab_release.py`）：
+  - 新建单一真相源 `episodes/outcome.py`（`EpisodeOutcome`、`classify_episode_outcome`、`is_provider_starved`），彻底移除全部按隐藏分数条件裁剪复用的 `REUSE_CRASH_*` / `incumbent_outlier_anchored` 补丁，实现“重试 ⇔ 不可复用 ⇔ 纯外生 `infra_valid=False`”零死区闭环并恢复 `_gen0_repeats()` 终结 Gen 0 `R=4` 四波空转；
+  - `gateway.py` 上线运行生命周期高水位 `_ThroughputTracker`、独立限速补偿通道与 AIMD TCP 慢启动恢复；`relay.py` 消除单锚自抵消并按阶段子集校准探针；`auto_fast_track` 改用去零截断配对 Bootstrap；`protocol/origins.py` 支持 `min_history_finite` 逐 `(target, horizon)` 稀疏准入，Mode B 支持稀疏多目标掩码 GPU 训练与默认安全制品过滤；新增 `scripts/build_colab_release.py` 自动化确定性打包、AST/NEON 补丁结构与核心纯净度校验。
+- **V31 · 六大第一性原理搜索力恢复与去官僚化重构**（`evaluation/gates.py`、`evolution/{evolver,evolver.md,beam,evidence,loop,relay}.py`、`episodes/tools.py`、`harness/seed/{instructions.md,template/ecotk/models.py}`、`colab/*.ipynb`）：
+  - 单调化 `GatePolicy.effective_probe_target`（删除 `>=0.15` 倒挂惩罚与逃离 `seed` 时的回合探针棘轮，同时守住单组主动控制 `>=50%` 底线与预筛 `0.10` 抖动容差）；
+  - 降级 ~32+ Goodhart 前置硬拦截（保留防硬编码、`O(T²)`、塌陷与探针硬契约），以 SHA-256 封堵内置 `ecotk` 行数免检漏洞，落地跨代持久化功能克隆去重与零搭便车双循环协同进化（快车道允许轻量 `lessons <= 40L` / `instructions <= 15L`）；
+  - `episodes/tools.py` 统一 Phase-1/2 SE 校准视野上限与 `pre_floor`，上线 `10/24` 两级超集缓存内联探针；精简 `evolver.md` 与 Mode B `brief()`（修复三开关齐开丢工具 Bug），恢复 `seed/instructions.md` 基线；收敛 `boot=1`、`MIN_STAGE_MINUTES=20`、`ECOGYM_COLAB_MAX_HOURS=10.5` + 波次留出验证预留；`ecotk/models.py` 新增域无关 `apply_sign_preserving_blend` 原语并重开 Mode B 预训练适配。
+- **V32 · 五条文件隔离工作流 50 项高把握根因修复**（`episodes/{gateway,agent,runner,outcome,tools,workspace,export,models/*}.py`、`evaluation/{gates,suite}.py`、`evolution/{loop,relay,lifecycle,verify,evolver,beam,playbook,experience,pareto,evidence}.py`、`service.py`、`cli.py`、`kernel/ledger.py`、`web/plugin/lib/client.js`、`ecotk/backtest.py`）：
+  - **内循环与运行时**：同口径累加 `active_stream_seconds`/`qualifying_output_tokens` 防误杀健康长上下文回合、按对话线程隔离 `_ToolLoopBreaker` 并在续跑重置、补全 `SESSION_TELEMETRY_KEYS` 6 项字段、SFT 导出剔除 `tool_loop_aborted`、修复 `apply_probe_non_regression_guard` 透传 `incumbent_probes` 与 0% 主动控制塌陷拦截、打通 `n=10 -> n=24` 提交与超时自动棘轮探针升级、`ecotk/backtest.py` 实现与 `protocol/origins.py` 同口径逐格稀疏回测、`TASK.md` 按实际可用模型动态渲染；
+  - **Mode B 模型层**：修复 `_apply_tsfm_nonneg_zero_guard` 窗口（由 `dynamic_lag_offsets` 推导并在活跃未来控制开机时跳过置零）、修复 `_extract_chronos_point` 3D 中位数提取、为 `chronos2_cov`/`chronos3_cov`/`tirex2` 与 ONNX/`sandbox_py` 补齐逐目标 `control_mask` 过滤与名映射分组扇出、修复 `warmup_artifact_stage` dict 列对齐与 `stage_dense` 特征版本门控 + 512 分块 OOF、修复 `estimate_causal_action_monotonicity` 稀疏多目标支持、镜像 `client_shim._STAGE_DENSE_CACHE` 全部守卫、消除裁判 `forecast_tsfm(use_raw_history=True)` 在 `fit()` 切片中的未来泄露，并上线零逐块同步的 GPU 分块序列验证与 LRU 显存驱逐；
+  - **外循环、进化器、服务与 Colab**：为 `TaskPair` 补齐 `incumbent_active_control_pass_rate` 并将 `compare_suite()` 统一委托给 `evaluate_candidate_gates()`（消除双门控矛盾裁决）、修正小 $K$ 确定性单调性与接力子集探针校准、保护热启动强冠军不被误判朴素 `seed`、修复 `lifecycle.py` 滞回与全放弃死锁、打通 `verify_sealed` 逐任务混合配对（`hybrid_paired`）与 `verify_holdout` 统一经 `outcome.py` 重试；修复 `evolver.py` 一字键名拼错复活局部→留出衰减校准、收口 `trivial_doc_edit` 去重漏洞与 Track-2 同哈希干跑熔断、`screen_templates` 零额外拟合输出 `paired_block_se_stats`、`beam.py` 同尺度精英与 7 轴统一分类、`playbook.py` 确定性机制冷却、`evidence.py` 单趟 provenance 索引；加固 `Service` 锁外续跑/`close()` 终态保护/`Ledger._INITIALIZED` POSIX inode 复用安全、全栈对齐 `MIN_STAGE_MINUTES=20` 与 6 变体 Colab 发行（含 `MC2_ModeA_CPU_C12` 与 `MC2_ModeB_GPU_C8`）。
+- **最终交付整体复核加固**（`evolution/loop.py`、`service.py`、`web/plugin/lib/client.js`、`colab/*.ipynb`、`scripts/build_colab_release.py`、`README.md`、`CHANGELOG.md`、`tests/test_v32_final_delivery_review.py`）：
+  - 提取 `loop.compute_holdout_verify_reserve_seconds` 单一真相源，使 `Service.resumable()` 与 `Evolution._holdout_verify_reserve_seconds()` 严格对齐波次留出验证预留（消除 `600s–3000s` 假续跑后立即触发截止收尾的窗口）；
+  - 为 `Service.verify_evolution()` 补齐 `allow_mixed_scope` HTTP API 参数转发与非 `sealed` 400 校验（与 CLI `--allow-mixed-scope` 对齐）；
+  - 在双 Colab 模板 Cell 4 补齐“进化已 `finished` 但留出验证因 VM 抢占中断/未完成时自动补触发 `POST /verify {kind: holdout}`（容错 409）”，并移除 Cell 1 持久化目录扫描的 `<= 32` 版本号硬上限；
+  - 在 `client.js` 将 `catalog` 透传至 `RunSummary` 的 `phaseOf(view, catalog)`，同步交付横幅、文档测试数与确定性打包制品。
+
 ## ecogym 0.6.0（2026-12-22 V25 四路 20h 过夜实跑与 V24 审计闭环修复：无偏在任池与双超时防绕过、交叉血统与非在任基线归因、同尺度交叉/本地退化硬门控、按序列隔离带表格早停与全链路 `device_used` 遥测）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 4 路 V24 20h 过夜实跑（`run1_cd_a`、`run2_cd_b`、`run3_mc2_a`、`run4_mc2_b`）及 V24 深度审计，完成 5 大工作流全部已证实根因闭环修复（新增 6 套 V25 专项与跨分支集成测试 `test_v25_{episodes_models,loop_relay,evidence_ensemble,experience_playbook,evolver,integration}.py`）、跨模块接缝对齐与双 V16 Colab 交付 Notebook 同步：

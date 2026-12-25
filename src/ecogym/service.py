@@ -38,7 +38,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -1502,7 +1502,7 @@ class Service:
         or a process of this machine that is gone (a crash, a restart of the machine)."""
 
         from .evolution import EvolveConfig
-        from .evolution.loop import stale
+        from .evolution.loop import compute_holdout_verify_reserve_seconds, stale
 
         run_id = view["run_id"]
         if self._alive(run_id) or self._alive(run_id, verifying=True) or view["status"] == "finished" \
@@ -1515,15 +1515,15 @@ class Service:
         except (KeyError, TypeError, ValueError):
             return None
         if cfg.deadline_unix is not None:
-            reserve = 0.0
-            if cfg.auto_verify_on_finish:
-                reserve = max(0.0, float(cfg.holdout_verify_reserve_seconds))
-                raw_env_reserve = environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES", "").strip()
-                if raw_env_reserve:
-                    with contextlib.suppress(ValueError):
-                        env_mins = float(raw_env_reserve)
-                        if math.isfinite(env_mins) and env_mins >= 0.0:
-                            reserve = env_mins * 60.0
+            finished_gens = [
+                r for r in (view.get("rounds") or ())
+                if isinstance(r, Mapping) and r.get("finished")
+            ]
+            reserve = compute_holdout_verify_reserve_seconds(
+                cfg,
+                view,
+                assume_two_arms=bool(finished_gens),
+            )
             if float(cfg.deadline_unix) - time.time() <= reserve + AUTO_RESUME_DEADLINE_MARGIN_SECONDS:
                 return None
         if sum(1 for item in view.get("resumes", []) if item.get("by") == "auto") >= AUTO_RESUME_LIMIT:
@@ -1643,9 +1643,12 @@ class Service:
         from .evolution.verify import check_adoptions
 
         kind, stage = body.get("kind"), body.get("stage")
+        allow_mixed_scope = _flag(body.get("allow_mixed_scope"))
         if kind not in ("holdout", "sealed", "adoptions") or (kind == "sealed" and stage not in SEALED_ORDER):
             raise ApiError(HTTPStatus.BAD_REQUEST, "verify needs kind holdout, kind sealed with a sealed stage, "
                                                    "or kind adoptions")
+        if allow_mixed_scope and kind != "sealed":
+            raise ApiError(HTTPStatus.BAD_REQUEST, "allow_mixed_scope is only valid with kind sealed")
         with self._jobs:  # one at a time: verifications of runs that share a version claim the same exposures
             if self._closing.is_set():
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
@@ -1679,7 +1682,13 @@ class Service:
                     elif kind == "adoptions":
                         check_adoptions(self.ledger_path, run_id, cancel=cancel)
                     else:
-                        verify_sealed(self.ledger_path, run_id, str(stage), cancel=cancel)
+                        verify_sealed(
+                            self.ledger_path,
+                            run_id,
+                            str(stage),
+                            cancel=cancel,
+                            allow_mixed_scope=allow_mixed_scope,
+                        )
                 except Exception as error:
                     with self._state_lock:
                         self._errors[run_id] = f"verification failed: {type(error).__name__}: {error}"

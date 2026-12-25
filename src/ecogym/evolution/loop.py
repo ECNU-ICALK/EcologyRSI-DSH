@@ -3644,49 +3644,15 @@ class Evolution:
         *,
         assume_two_arms: bool = False,
     ) -> float:
-        """Compute wave-max holdout verification reserve seconds before ``deadline_unix``.
+        """Compute wave-max holdout verification reserve seconds before ``deadline_unix``."""
 
-        Supports explicit override via ``ECOGYM_HOLDOUT_RESERVE_MINUTES``; otherwise, when
-        ``auto_verify_on_finish=True`` and holdout tasks exist, reserves
-        ``waves * (minutes * 60) + 900`` bounded to ``[2400, 5400]`` seconds (40-90 min).
-        When ``assume_two_arms=True`` (used before starting Gen 1+), conservatively budgets
-        2 arms (``seed`` + ``final``) in case the upcoming generation adopts a champion.
-        """
-
-        if not bool(getattr(self.config, "auto_verify_on_finish", False)):
-            return 0.0
-        raw_env = os.environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES")
-        if raw_env is not None and raw_env.strip() != "":
-            try:
-                env_mins = float(raw_env.strip())
-                if math.isfinite(env_mins) and env_mins >= 0.0:
-                    return env_mins * 60.0
-            except ValueError:
-                pass
-        cfg_reserve = float(getattr(self.config, "holdout_verify_reserve_seconds", 2400.0))
         holdout_tasks = tuple(getattr(getattr(self, "suite", None), "holdout", ()) or ())
-        if not holdout_tasks:
-            return cfg_reserve
-        if assume_two_arms:
-            n_arms = 2
-        else:
-            seed_obj = view.get("seed") if isinstance(view, Mapping) and isinstance(view.get("seed"), Mapping) else {}
-            seed_dig = str(seed_obj.get("digest") or "").strip()
-            inc_dig = str(view.get("incumbent") or "").strip() if isinstance(view, Mapping) else ""
-            if not inc_dig and isinstance(view, Mapping):
-                finished = [
-                    r for r in (view.get("rounds") or ())
-                    if isinstance(r, Mapping) and r.get("finished")
-                ]
-                if finished:
-                    inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
-            if not inc_dig:
-                inc_dig = seed_dig
-            n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
-        waves = max(1, math.ceil((n_arms * len(holdout_tasks)) / max(1, int(self.config.concurrency))))
-        est_sec = waves * (float(self.config.minutes) * 60.0) + 900.0
-        wave_reserve = min(5400.0, max(2400.0, est_sec))
-        return max(cfg_reserve, wave_reserve)
+        return compute_holdout_verify_reserve_seconds(
+            self.config,
+            view,
+            holdout_task_count=len(holdout_tasks),
+            assume_two_arms=assume_two_arms,
+        )
 
     def _deadline_wind_down_needed(
         self,
@@ -12727,6 +12693,67 @@ def _round_wall_duration_seconds(round_: Mapping[str, Any]) -> float | None:
     return None
 
 
+def compute_holdout_verify_reserve_seconds(
+    config: EvolveConfig,
+    view: Mapping[str, Any] | None = None,
+    *,
+    holdout_task_count: int | None = None,
+    assume_two_arms: bool = False,
+) -> float:
+    """Single source of truth for wave-max holdout verification reserve seconds before ``deadline_unix``.
+
+    Returns ``0.0`` when ``config.auto_verify_on_finish`` is False. Otherwise honors
+    ``ECOGYM_HOLDOUT_RESERVE_MINUTES`` when set, falls back to ``config.holdout_verify_reserve_seconds``
+    when no holdout tasks are present, and otherwise reserves
+    ``max(cfg_reserve, min(5400, max(2400, waves * minutes * 60 + 900)))``.
+    """
+
+    if not bool(getattr(config, "auto_verify_on_finish", False)):
+        return 0.0
+    raw_env = os.environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES")
+    if raw_env is not None and raw_env.strip() != "":
+        try:
+            env_mins = float(raw_env.strip())
+            if math.isfinite(env_mins) and env_mins >= 0.0:
+                return env_mins * 60.0
+        except ValueError:
+            pass
+    cfg_reserve = max(0.0, float(getattr(config, "holdout_verify_reserve_seconds", 2400.0)))
+    if holdout_task_count is None:
+        suite_meta = view.get("suite") if isinstance(view, Mapping) and isinstance(view.get("suite"), Mapping) else {}
+        raw_ht = suite_meta.get("holdout_tasks")
+        if isinstance(raw_ht, int) and not isinstance(raw_ht, bool) and raw_ht > 0:
+            n_holdout = int(raw_ht)
+        elif isinstance(suite_meta.get("holdout"), (list, tuple)):
+            n_holdout = len(suite_meta["holdout"])
+        else:
+            n_holdout = 0
+    else:
+        n_holdout = max(0, int(holdout_task_count))
+    if n_holdout <= 0:
+        return cfg_reserve
+    if assume_two_arms:
+        n_arms = 2
+    else:
+        seed_obj = view.get("seed") if isinstance(view, Mapping) and isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "").strip()
+        inc_dig = str(view.get("incumbent") or "").strip() if isinstance(view, Mapping) else ""
+        if not inc_dig and isinstance(view, Mapping):
+            finished = [
+                r for r in (view.get("rounds") or ())
+                if isinstance(r, Mapping) and r.get("finished")
+            ]
+            if finished:
+                inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
+        if not inc_dig:
+            inc_dig = seed_dig
+        n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
+    waves = max(1, math.ceil((n_arms * n_holdout) / max(1, int(config.concurrency))))
+    est_sec = waves * (float(config.minutes) * 60.0) + 900.0
+    wave_reserve = min(5400.0, max(2400.0, est_sec))
+    return max(cfg_reserve, wave_reserve)
+
+
 def estimate_upcoming_round_seconds(
     view: Mapping[str, Any],
     config: EvolveConfig,
@@ -13577,6 +13604,6 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
-           "claim_resume", "estimate_upcoming_round_seconds", "finish_run", "measured_sources",
-           "orchestration_sources", "owner", "parse_model_ring", "result_of", "run_models", "spent_by", "stale",
-           "usable"]
+           "claim_resume", "compute_holdout_verify_reserve_seconds", "estimate_upcoming_round_seconds", "finish_run",
+           "measured_sources", "orchestration_sources", "owner", "parse_model_ring", "result_of", "run_models",
+           "spent_by", "stale", "usable"]
