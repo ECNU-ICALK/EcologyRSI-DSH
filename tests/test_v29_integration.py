@@ -2016,6 +2016,32 @@ class TestV29CriticFindingsRegressions(unittest.TestCase):
                 self.assertEqual(len(outs), 2)
                 self.assertEqual(seen_modes, ["items"])
                 self.assertNotIn("items_dense", seen_modes)
+
+                # Legacy/stub manifest omitting weights_file & inference_track where weights_path is str
+                seen_modes.clear()
+                legacy_manifest = {
+                    k: v
+                    for k, v in manifest.items()
+                    if k not in ("weights_file", "weights_filename", "inference_track")
+                }
+                with (
+                    mock.patch.object(
+                        store,
+                        "verify",
+                        return_value={"digest": digest, "manifest": legacy_manifest, "weights_path": str(onnx_file)},
+                    ),
+                    mock.patch.object(broker, "_worker_call_with_arrays", side_effect=_fake_worker_call),
+                ):
+                    outs_legacy, _ = broker.predict_artifact_batch(
+                        digest,
+                        [
+                            {"history": np.full((5, 2), 2.0, dtype=np.float64)},
+                            {"history": np.full((9, 2), 2.0, dtype=np.float64)},
+                        ],
+                        spec={"targets": ["y1"], "horizons": [1]},
+                    )
+                self.assertEqual(len(outs_legacy), 2)
+                self.assertEqual(seen_modes, ["items"])
             finally:
                 broker.close()
 

@@ -7165,7 +7165,9 @@ class ModelBroker:
         is_seq_kind = manifest_kind.startswith("sequence") or (
             manifest_trainer in _sequence_features.BUILTIN_SEQUENCE_TRAINERS
         )
-        weights_fn = str(manifest.get("weights_file") or weights_path.name).strip().lower()
+        weights_fn = str(
+            manifest.get("weights_file") or manifest.get("weights_filename") or Path(weights_path).name
+        ).strip().lower()
         is_onnx_art = bool(
             weights_fn.endswith(".onnx")
             or str(manifest.get("inference_track") or "").strip().lower() == "onnx"
