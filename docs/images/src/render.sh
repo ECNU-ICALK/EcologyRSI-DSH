@@ -31,22 +31,47 @@ render_one() {
     "file://${src_path}" >/dev/null 2>&1
 }
 
-render_one "fig1.html" "fig1-system-architecture.png" 1200 696
-render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1200 696
-render_one "fig3.html" "fig3-domains-and-protocol.png" 1200 696
-render_one "fig4.html" "fig4-results-story.png" 1200 800
+TARGETS=("$@")
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+  TARGETS=("fig1" "fig2" "fig3" "fig4" "fig5")
+fi
 
-/usr/bin/python3 - "$OUT_DIR" <<'PY'
+RENDERED_FILES=()
+for t in "${TARGETS[@]}"; do
+  case "$t" in
+    fig1)
+      render_one "fig1.html" "fig1-system-architecture.png" 1200 696
+      RENDERED_FILES+=("fig1-system-architecture.png")
+      ;;
+    fig2)
+      render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1200 696
+      RENDERED_FILES+=("fig2-mode-a-vs-mode-b.png")
+      ;;
+    fig3)
+      render_one "fig3.html" "fig3-domains-and-protocol.png" 1200 696
+      RENDERED_FILES+=("fig3-domains-and-protocol.png")
+      ;;
+    fig4)
+      render_one "fig4.html" "fig4-results-story.png" 1200 800
+      RENDERED_FILES+=("fig4-results-story.png")
+      ;;
+    fig5)
+      render_one "fig5.html" "fig5-evolution-trajectories.png" 1200 800
+      RENDERED_FILES+=("fig5-evolution-trajectories.png")
+      ;;
+    *)
+      echo "ERROR: Unknown figure target '$t' (expected fig1..fig5)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+/usr/bin/python3 - "$OUT_DIR" "${RENDERED_FILES[@]}" <<'PY'
 import os, sys
 from PIL import Image
 
 out_dir = sys.argv[1]
-files = [
-    "fig1-system-architecture.png",
-    "fig2-mode-a-vs-mode-b.png",
-    "fig3-domains-and-protocol.png",
-    "fig4-results-story.png",
-]
+files = sys.argv[2:]
 for f in files:
     p = os.path.join(out_dir, f)
     im = Image.open(p)

@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 5 · Verified Multi-Generation Evolution Trajectories</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    .slide {
+      width: 1200px;
+      height: 800px;
+      padding: 10px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .qpanel {
+      gap: 7px;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .qpanel .banner {
+      height: 41px;
+      font-size: 18px;
+      padding: 0 7px;
+      letter-spacing: -0.15px;
+    }
+
+    .sealed-bar {
+      height: 55px;
+      background: var(--gold-bg);
+      border: 2px solid var(--gold-border);
+      border-radius: 9px;
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .sealed-title {
+      font-family: var(--font-serif);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--gold-text);
+      line-height: 1.15;
+      white-space: nowrap;
+    }
+
+    .sealed-num {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #4A3306;
+      margin-top: 2px;
+      white-space: nowrap;
+      letter-spacing: -0.5px;
+    }
+
+    .val-halo {
+      paint-order: stroke;
+      stroke: #FDFBF5;
+      stroke-width: 4.5px;
+      stroke-linejoin: round;
+    }
+
+    .val-halo-blush {
+      paint-order: stroke;
+      stroke: #FDF1F2;
+      stroke-width: 4.5px;
+      stroke-linejoin: round;
+    }
+  </style>
+</head>
+<body>
+<div class="slide">
+
+  <!-- Shared Reusable SVG Marker Definitions -->
+  <svg width="0" height="0" style="position:absolute;">
+    <defs>
+      <!-- Pine border + Gold fill star (Hero Mode A / Sealed Adopted) -->
+      <polygon id="star-pine-gold"
+        points="0,-7.8 2.0,-2.7 7.4,-2.4 3.2,1.0 4.6,6.3 0,3.3 -4.6,6.3 -3.2,1.0 -7.4,-2.4 -2.0,-2.7"
+        fill="#FDE88A" stroke="#154023" stroke-width="1.65" stroke-linejoin="round"/>
+      <!-- Navy star (Mode B Adopted) -->
+      <polygon id="star-navy"
+        points="0,-7.6 1.9,-2.6 7.2,-2.3 3.1,1.0 4.5,6.1 0,3.2 -4.5,6.1 -3.1,1.0 -7.2,-2.3 -1.9,-2.6"
+        fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.15" stroke-linejoin="round"/>
+      <!-- Navy-outline gold star (Mode B Lake Hero Adopted) -->
+      <polygon id="star-navy-gold"
+        points="0,-7.8 2.0,-2.7 7.4,-2.4 3.2,1.0 4.6,6.3 0,3.3 -4.6,6.3 -3.2,1.0 -7.4,-2.4 -2.0,-2.7"
+        fill="#FDE88A" stroke="#183D61" stroke-width="1.65" stroke-linejoin="round"/>
+      <!-- Smaller Slate-Blue star (V26 Reference Adopted) -->
+      <polygon id="star-slate"
+        points="0,-5.8 1.5,-2.0 5.5,-1.8 2.4,0.8 3.4,4.7 0,2.4 -3.4,4.7 -2.4,0.8 -5.5,-1.8 -1.5,-2.0"
+        fill="#6F869B" stroke="#FFFFFF" stroke-width="0.9" stroke-linejoin="round"/>
+      <!-- Coral/Rose Blocked X Marker -->
+      <g id="mark-blocked">
+        <circle cx="0" cy="0" r="6.8" fill="#F8C8CB" stroke="#B8323B" stroke-width="1.4"/>
+        <path d="M-3.4,-3.4 L3.4,3.4 M3.4,-3.4 L-3.4,3.4" stroke="#9E252E" stroke-width="2.2" stroke-linecap="round"/>
+      </g>
+    </defs>
+  </svg>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (a): GREENHOUSE CONTROL v2 · V28 (2 GENS) vs V26 (7 GENS)        -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-pine">(a) Greenhouse Control v2 · V28 (2 Gens) vs V26 (7 Gens)</div>
+    <div class="plot-frame">
+      <svg width="560" height="312" viewBox="0 0 560 312" style="display:block; width:100%; height:100%;">
+        <!-- Y-axis: 0.10 (y=236) to 0.27 (y=14); 1305.8824 px/unit -->
+        <!-- X-axis: G0..G7 -> x = 112 + g*60 (112, 172, 232, 292, 352, 412, 472, 532) -->
+
+        <!-- Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="60" y1="40.1"  x2="546" y2="40.1"/>   <!-- 0.25 -->
+          <line x1="60" y1="105.4" x2="546" y2="105.4"/>  <!-- 0.20 -->
+          <line x1="60" y1="170.7" x2="546" y2="170.7"/>  <!-- 0.15 -->
+          <line x1="112" y1="14" x2="112" y2="236"/>
+          <line x1="232" y1="14" x2="232" y2="236"/>
+          <line x1="352" y1="14" x2="352" y2="236"/>
+          <line x1="472" y1="14" x2="472" y2="236"/>
+        </g>
+
+        <!-- Horizontal Reference Lines -->
+        <!-- Expert (Eq.) 0.2321 -> y=63.5 (label cleanly in open top-left quadrant) -->
+        <line x1="60" y1="63.5" x2="546" y2="63.5" stroke="#99721B" stroke-width="1.8" stroke-dasharray="5.5 3.5"/>
+        <text x="68" y="56.5" text-anchor="start" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert (Eq.) <tspan font-family="Menlo, monospace">0.232</tspan></text>
+
+        <!-- Past-Only 0.1455 -> y=176.6 -->
+        <line x1="60" y1="176.6" x2="546" y2="176.6" stroke="#7A776E" stroke-width="1.5" stroke-dasharray="4.5 3.5"/>
+        <text x="544" y="193" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#5A635D">Past-Only <tspan font-family="Menlo, monospace" font-style="normal">0.146</tspan></text>
+
+        <!-- SERIES 3: V26 Mode B 7-Gen Reference (muted slate-blue dashed) -->
+        <!-- Adopted incumbent: G0 0.1392 (184.8), G1★ 0.1743 (139.0), G2★ 0.1917 (116.2), G3★ 0.2113 (90.7), G4★..G7 0.2170 (83.2) -->
+        <polyline points="112,184.8 172,139.0 232,116.2 292,90.7 352,83.2 412,83.2 472,83.2 532,83.2"
+          fill="none" stroke="#6F869B" stroke-width="2.4" stroke-dasharray="6 3.5" stroke-linejoin="round"/>
+        <!-- Unadopted G5-G7 cands (0.2184 -> 81.4, 0.2195 -> 79.9, 0.2208 -> 78.2) -->
+        <line x1="412" y1="83.2" x2="412" y2="81.4" stroke="#6F869B" stroke-width="1.2"/>
+        <line x1="472" y1="83.2" x2="472" y2="79.9" stroke="#6F869B" stroke-width="1.2"/>
+        <line x1="532" y1="83.2" x2="532" y2="78.2" stroke="#6F869B" stroke-width="1.2"/>
+        <circle cx="112" cy="184.8" r="4.2" fill="#6F869B" stroke="#FFFFFF" stroke-width="1.1"/>
+        <use href="#star-slate" x="172" y="139.0"/>
+        <use href="#star-slate" x="232" y="116.2"/>
+        <use href="#star-slate" x="292" y="90.7"/>
+        <use href="#star-slate" x="352" y="83.2"/>
+        <!-- Tiny open dots for unadopted G5-G7 cands -->
+        <circle cx="412" cy="79.6" r="3.9" fill="#FDFBF5" stroke="#53687C" stroke-width="1.7"/>
+        <circle cx="472" cy="78.1" r="3.9" fill="#FDFBF5" stroke="#53687C" stroke-width="1.7"/>
+        <circle cx="532" cy="76.4" r="3.9" fill="#FDFBF5" stroke="#53687C" stroke-width="1.7"/>
+
+        <!-- SERIES 2: V28 Live Mode B (L4 GPU, thick Navy #1F4E79 + navy stars) -->
+        <!-- G0 0.1501 (170.6), G1★ 0.2231 (75.2), G2★ 0.2297 (66.7) -->
+        <polyline points="112,170.6 172,75.2 232,66.7"
+          fill="none" stroke="#1F4E79" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="112" cy="170.6" r="4.8" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+        <use href="#star-navy" x="172" y="75.2"/>
+        <use href="#star-navy" x="232" y="66.7"/>
+
+        <!-- SERIES 1: V28 Live Mode A (CPU, thick Pine #1C542F + gold-filled stars) -->
+        <!-- G0 0.1469 (174.7), G1★ 0.2122 (89.4), G2★ 0.2495 (40.8) -->
+        <polyline points="112,174.7 172,89.4 232,40.8"
+          fill="none" stroke="#1C542F" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="112" cy="174.7" r="4.8" fill="#1C542F" stroke="#FFFFFF" stroke-width="1.2"/>
+        <use href="#star-pine-gold" x="172" y="89.4"/>
+        <use href="#star-pine-gold" x="232" y="40.8"/>
+
+        <!-- VALUE LABELS & CALLOUT BADGES (Strict >=13.5px, zero overlaps) -->
+        <!-- G0 values stacked cleanly to left of G0=112 -->
+        <text x="104" y="160" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.150</text>
+        <text x="104" y="178" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.147</text>
+        <text x="104" y="196" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4E6478">0.139</text>
+
+        <!-- G1 values -->
+        <text x="160" y="77" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.223</text>
+        <text x="183" y="99" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.212</text>
+
+        <!-- Mode A G2★ Hero Callout Badge (butter-gold pill, above Expert line, dashed leader) -->
+        <line x1="241" y1="36.5" x2="255" y2="27" stroke="#154023" stroke-width="1.35" stroke-dasharray="2.5 2"/>
+        <rect x="255" y="14" width="248" height="23" rx="5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.6"/>
+        <text x="379" y="30.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.3" fill="#3D2B07">G2★ 0.250 (100% · &gt; Expert)</text>
+
+        <!-- Mode B G2★ value (honestly below Expert line) + clean navy pill -->
+        <text x="242" y="79.5" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.230</text>
+        <line x1="240" y1="62" x2="255" y2="51" stroke="#1F4E79" stroke-width="1.35" stroke-dasharray="2.5 2"/>
+        <rect x="255" y="40.5" width="180" height="20" rx="4.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.4"/>
+        <text x="345" y="55" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.25" fill="#183D61">CUDA TimeXer · 100%</text>
+
+        <!-- V26 Milestone Value Labels -->
+        <text x="178" y="156" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4E6478">0.174</text>
+        <text x="238" y="133" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4E6478">0.192</text>
+        <text x="297" y="108" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4E6478">0.211</text>
+        <text x="358" y="101" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4E6478">0.217★</text>
+
+        <!-- Clean V26 Summary Annotation Box in open lower-right meadow -->
+        <rect x="304" y="114" width="240" height="54" rx="6" fill="#F5F7FA" stroke="#7E94A8" stroke-width="1.35" stroke-dasharray="4 2.5"/>
+        <text x="424" y="131" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#3B5166">V26 Mode B (7 Gens · 4★)</text>
+        <text x="424" y="147" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.3" fill="#4E6478">Ad. 0.217 · cands .218–.221</text>
+        <text x="424" y="162.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#154023">V28 beats 7G V26 in 1–2 gens</text>
+
+        <!-- Spines -->
+        <line x1="60" y1="14" x2="60" y2="236" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="60" y1="236" x2="546" y2="236" stroke="#1E2A26" stroke-width="2"/>
+
+        <!-- Y-Axis Ticks & Title -->
+        <text x="53" y="45"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.25</text>
+        <text x="53" y="110" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="53" y="175" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.15</text>
+        <text x="53" y="239" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="14" y="125" text-anchor="middle" transform="rotate(-90 14 125)" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#1E2A26">Skill Score</text>
+
+        <!-- X-Axis Ticks & Title -->
+        <text x="112" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G0</text>
+        <text x="172" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G1</text>
+        <text x="232" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G2</text>
+        <text x="292" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G3</text>
+        <text x="352" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G4</text>
+        <text x="412" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G5</text>
+        <text x="472" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G6</text>
+        <text x="532" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G7</text>
+        <text x="303" y="272" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Generation · <tspan font-family="Menlo, monospace" font-size="13.5" fill="#154023">greenhouse.control.climate@1</tspan> (8 train)</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="282" width="544" height="24" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.1"/>
+        <line x1="17" y1="294" x2="36" y2="294" stroke="#1C542F" stroke-width="3.2"/>
+        <use href="#star-pine-gold" x="26.5" y="294" transform="translate(26.5,294) scale(0.75) translate(-26.5,-294)"/>
+        <text x="41" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">V28 Mode A</text>
+
+        <line x1="146" y1="294" x2="165" y2="294" stroke="#1F4E79" stroke-width="3.2"/>
+        <use href="#star-navy" x="155.5" y="294" transform="translate(155.5,294) scale(0.75) translate(-155.5,-294)"/>
+        <text x="170" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">V28 Mode B</text>
+
+        <line x1="274" y1="294" x2="296" y2="294" stroke="#6F869B" stroke-width="2.4" stroke-dasharray="5 3"/>
+        <text x="301" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#4E6478">V26 B (7G)</text>
+
+        <circle cx="406" cy="294" r="4" fill="#FDFBF5" stroke="#53687C" stroke-width="1.7"/>
+        <text x="415" y="298.5" font-family="Georgia, serif" font-size="13.5" fill="#4A5550">Cand · ★ Adopted</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (b): NEON AQUATICS LAKES v2 · LIVE V28 SKILL & PROBE CLIMB       -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-navy qpanel">
+    <div class="banner banner-navy">(b) NEON Aquatics Lakes v2 · Live V28 Skill &amp; Probe Climb</div>
+    <div class="plot-frame">
+      <svg width="560" height="312" viewBox="0 0 560 312" style="display:block; width:100%; height:100%;">
+        <!-- Y-axis: -0.09 (y=230) to +0.125 (y=16); H=214px; 995.3488 px/unit -->
+        <!-- Y(v) = 230 - (v + 0.09) * 995.3488 -->
+        <!-- +0.10->40.9, +0.0995->41.4, +0.0954->45.5, +0.0869->53.9, +0.0826->58.2, +0.0589->81.8, +0.0524->88.3, +0.05->90.7, +0.0407->99.9, 0.00->140.4, -0.05->190.2, -0.0669->207.0 -->
+        <!-- X-axis: G0=116, G1=244, G2=372 (Mode B 367 / Mode A 377), G3 S1*=500 -->
+
+        <!-- Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="64" y1="40.9"  x2="546" y2="40.9"/>   <!-- +0.10 -->
+          <line x1="64" y1="90.7"  x2="546" y2="90.7"/>   <!-- +0.05 -->
+          <line x1="64" y1="190.2" x2="546" y2="190.2"/>  <!-- -0.05 -->
+          <line x1="116" y1="16" x2="116" y2="230"/>
+          <line x1="244" y1="16" x2="244" y2="230"/>
+          <line x1="372" y1="16" x2="372" y2="230"/>
+          <line x1="500" y1="16" x2="500" y2="230"/>
+        </g>
+
+        <!-- Horizontal Reference Lines -->
+        <!-- Naive 0.000 -> y=140.4 -->
+        <line x1="64" y1="140.4" x2="546" y2="140.4" stroke="#5A635D" stroke-width="1.7" stroke-dasharray="5 3.5"/>
+        <text x="544" y="135" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#4A5550">Naive <tspan font-family="Menlo, monospace">0.000</tspan></text>
+
+        <!-- V28 Expert -0.0669 -> y=207.0 -->
+        <line x1="64" y1="207.0" x2="546" y2="207.0" stroke="#B56035" stroke-width="1.8" stroke-dasharray="5.5 3.5"/>
+        <rect x="380" y="196" width="169" height="17" rx="3" fill="#FDFBF5"/>
+        <text x="544" y="209.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#8C3E18">V28 Expert <tspan font-family="Menlo, monospace">-0.067</tspan></text>
+
+        <!-- Probe Climb Highlight Callout Box in clean open band between Naive (140) and V28 Expert (207) -->
+        <rect x="74" y="148" width="464" height="41" rx="7" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.5"/>
+        <text x="306" y="164.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">Mode B Active Probes · <tspan font-family="Menlo, monospace" font-size="13.5">aquatics.neon.daily@1</tspan> (8 sites)</text>
+        <text x="306" y="182" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.6" letter-spacing="-0.25" fill="#154023">62.5% (G0) → 89.6% (G1★) → 91.7% (G2) → 100%* (G3 S1)</text>
+
+        <!-- SERIES 2: V28 Live Mode A (CPU, thick Pine #2E7D52) -->
+        <!-- G0 +0.0407 (99.9) -> G1 cand +0.0589 (81.8, hollow) -> dashed to G2 S1* +0.0826 (58.2, open) -->
+        <line x1="116" y1="99.9" x2="244" y2="81.8" stroke="#2E7D52" stroke-width="3.0" stroke-linecap="round"/>
+        <line x1="244" y1="81.8" x2="380" y2="58.2" stroke="#2E7D52" stroke-width="2.6" stroke-dasharray="6 3.5" stroke-linecap="round"/>
+        <circle cx="116" cy="99.9" r="5.0" fill="#2E7D52" stroke="#FFFFFF" stroke-width="1.2"/>
+        <circle cx="244" cy="81.8" r="5.4" fill="#FDFBF5" stroke="#2E7D52" stroke-width="2.6"/>
+        <circle cx="380" cy="58.2" r="5.6" fill="#FDFBF5" stroke="#2E7D52" stroke-width="2.5" stroke-dasharray="3.5 1.8"/>
+
+        <!-- SERIES 1: V28 Live Mode B (L4 GPU, thick Navy #1F4E79) -->
+        <!-- G0 +0.0524 (88.3) -> G1★ +0.0954 (45.5) -> G2 cand +0.0869 (53.9, hollow) -> dashed to G3 S1* +0.0995 (41.4, open) -->
+        <line x1="116" y1="88.3" x2="244" y2="45.5" stroke="#1F4E79" stroke-width="3.4" stroke-linecap="round"/>
+        <line x1="244" y1="45.5" x2="364" y2="53.9" stroke="#1F4E79" stroke-width="2.5" stroke-linecap="round"/>
+        <line x1="364" y1="53.9" x2="500" y2="41.4" stroke="#1F4E79" stroke-width="2.7" stroke-dasharray="6 3.5" stroke-linecap="round"/>
+        <circle cx="116" cy="88.3" r="5.0" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+        <use href="#star-navy-gold" x="244" y="45.5"/>
+        <circle cx="364" cy="53.9" r="5.4" fill="#FDFBF5" stroke="#1F4E79" stroke-width="2.6"/>
+        <circle cx="500" cy="41.4" r="5.8" fill="#FDFBF5" stroke="#1F4E79" stroke-width="2.6" stroke-dasharray="3.5 1.8"/>
+
+        <!-- POINT ANNOTATIONS (Strict >=13.5px, zero overlaps) -->
+        <!-- Mode B G0 -->
+        <text x="116" y="61" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">+0.052</text>
+        <text x="116" y="76" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-size="13.5" fill="#2A5885">(62.5%)</text>
+
+        <!-- Mode A G0 -->
+        <text x="72" y="122" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">+0.041 <tspan font-weight="400">(66.7%)</tspan></text>
+
+        <!-- Mode B G1★ (shifted slightly left for generous gap before G2 label) -->
+        <text x="214" y="28" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.6" fill="#183D61">G1★ +0.095 (89.6%)</text>
+
+        <!-- Mode A G1 cand -->
+        <text x="246" y="102" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">+0.059 <tspan font-weight="400">(79.2%)</tspan></text>
+
+        <!-- Mode B G2 cand (cleanly centered right of G1★ label, clear of G3 S1*) -->
+        <text x="382" y="25" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">+0.087 (91.7%)</text>
+        <text x="384" y="40" text-anchor="middle" class="val-halo" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#2A5885">tpl +0.081</text>
+
+        <!-- Mode A G2 S1* (cleanly below dodged dot 380, 58.2) -->
+        <text x="388" y="82" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">+0.083*</text>
+        <text x="388" y="97" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-size="13.5" fill="#2E7D52">(75% S1)</text>
+
+        <!-- Mode B G3 S1* (500, 41.4) -->
+        <text x="502" y="27" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">+0.100*</text>
+        <text x="502" y="62" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1C542F">(100%*)</text>
+
+        <!-- Spines -->
+        <line x1="64" y1="16" x2="64" y2="230" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="64" y1="230" x2="546" y2="230" stroke="#1E2A26" stroke-width="2"/>
+
+        <!-- Y-Axis Ticks & Title -->
+        <text x="58" y="45"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">+0.10</text>
+        <text x="58" y="95"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">+0.05</text>
+        <text x="58" y="145" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1E2A26">0.00</text>
+        <text x="58" y="195" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">-0.05</text>
+        <text x="13" y="123" text-anchor="middle" transform="rotate(-90 13 123)" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#1E2A26">Skill Score</text>
+
+        <!-- X-Axis Ticks -->
+        <text x="116" y="248" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1E2A26">G0</text>
+        <text x="244" y="248" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1E2A26">G1</text>
+        <text x="372" y="248" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1E2A26">G2</text>
+        <text x="500" y="248" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">G3 S1*</text>
+
+        <!-- Legend Bar -->
+        <rect x="8" y="257" width="544" height="24" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.1"/>
+        <line x1="18" y1="269" x2="38" y2="269" stroke="#1F4E79" stroke-width="3.2"/>
+        <use href="#star-navy-gold" x="28" y="269" transform="translate(28,269) scale(0.75) translate(-28,-269)"/>
+        <text x="43" y="273.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Mode B (GPU)</text>
+
+        <line x1="162" y1="269" x2="182" y2="269" stroke="#2E7D52" stroke-width="3.0"/>
+        <circle cx="172" cy="269" r="3.8" fill="#2E7D52"/>
+        <text x="187" y="273.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Mode A (CPU)</text>
+
+        <circle cx="305" cy="269" r="4.2" fill="#FDFBF5" stroke="#1F4E79" stroke-width="2.2"/>
+        <text x="314" y="273.5" font-family="Georgia, serif" font-size="13.5" fill="#4A5550">Unad.</text>
+
+        <line x1="368" y1="269" x2="390" y2="269" stroke="#1F4E79" stroke-width="2.4" stroke-dasharray="5 3"/>
+        <text x="395" y="273.5" font-family="Georgia, serif" font-size="13.5" fill="#4A5550">S1* (4/8 sites) · ★ Ad.</text>
+
+        <!-- Footnote (Strict >= 13.5px) -->
+        <text x="10" y="302" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#5A635D">*4-site S1 subset (dashed); 0% water-physics viol; V28 expert pre-V30 chla.</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (c): CROSS-DOMAIN @1 (10-GEN) · CAUSAL GATE BLOCKS SHORTCUTS     -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-cream" style="letter-spacing:-0.4px;">(c) Cross-Domain @1 (10-Gen) · Causal Gate Blocks Shortcuts</div>
+    <div class="plot-frame">
+      <svg width="560" height="312" viewBox="0 0 560 312" style="display:block; width:100%; height:100%;">
+        <!-- Y-axis: 0.24 (y=236) to 0.34 (y=14); H=222px; 2220 px/unit -->
+        <!-- X-axis: G0..G10 -> x = 82 + g*44 (82, 126, 170, 214, 258, 302, 346, 390, 434, 478, 522) -->
+
+        <!-- Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="60" y1="58.4"  x2="546" y2="58.4"/>   <!-- 0.32 -->
+          <line x1="60" y1="102.8" x2="546" y2="102.8"/>  <!-- 0.30 -->
+          <line x1="60" y1="147.2" x2="546" y2="147.2"/>  <!-- 0.28 -->
+          <line x1="60" y1="191.6" x2="546" y2="191.6"/>  <!-- 0.26 -->
+          <line x1="170" y1="14" x2="170" y2="236"/>      <!-- G2 -->
+          <line x1="258" y1="14" x2="258" y2="236"/>      <!-- G4 -->
+          <line x1="346" y1="14" x2="346" y2="236"/>      <!-- G6 -->
+          <line x1="434" y1="14" x2="434" y2="236"/>      <!-- G8 -->
+          <line x1="522" y1="14" x2="522" y2="236"/>      <!-- G10 -->
+        </g>
+
+        <!-- SUBTLE BLUSH CALLOUT BOX FOR BLOCKED SPURIOUS SHORTCUTS (G3-G5) -->
+        <!-- Header pill above the box (generous left/right padding!) -->
+        <rect x="65" y="12" width="289" height="23" rx="5" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.5"/>
+        <text x="209.5" y="28.2" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#9E252E">G3–G5 Blocked <tspan font-family="Menlo, monospace" font-size="13.5" letter-spacing="-0.35">(70–74% Probe &lt; Gate)</tspan></text>
+        <line x1="258" y1="35" x2="258" y2="41" stroke="#C23A43" stroke-width="1.6"/>
+        <!-- Dashed blush zone enclosing G3 (214,54.1), G4 (258,68.4), G5 (302,85.3) -->
+        <rect x="196" y="41" width="138" height="77" rx="7" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.6" stroke-dasharray="5 3"/>
+
+        <!-- Horizontal Reference Line: Dual-Domain Expert 0.2878 -> y=129.9 -->
+        <line x1="60" y1="129.9" x2="546" y2="129.9" stroke="#99721B" stroke-width="1.8" stroke-dasharray="5.5 3.5"/>
+        <text x="68" y="146.5" text-anchor="start" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Dual-Domain Expert <tspan font-family="Menlo, monospace">0.288</tspan></text>
+
+        <!-- SERIES 3: Blocked Spurious High-Skill Candidates (G3 0.322, G4 0.316, G5 0.308) -->
+        <polyline points="214,54.1 258,68.4 302,85.3"
+          fill="none" stroke="#C23A43" stroke-width="1.8" stroke-dasharray="3.5 3"/>
+        <use href="#mark-blocked" x="214" y="54.1"/>
+        <use href="#mark-blocked" x="258" y="68.4"/>
+        <use href="#mark-blocked" x="302" y="85.3"/>
+        <text x="228" y="57.5" text-anchor="start" class="val-halo-blush" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">0.322</text>
+        <text x="272" y="72.5" text-anchor="start" class="val-halo-blush" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">0.316</text>
+        <text x="294" y="109" text-anchor="end" class="val-halo-blush" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">0.308</text>
+
+        <!-- SERIES 2: Mode B Adopted Step Curve (evo:f36f6db6, Navy #1F4E79) -->
+        <!-- G0-G5 0.2541 (drawn at 207.2 for clean visual separation from Mode A 203.6) -> G6★ 0.2920 (120.6) -> G7-G8 inc 0.2920 -->
+        <path d="M82,207.2 H346 V120.6 H434"
+          fill="none" stroke="#1F4E79" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
+        <!-- Unadopted G7/G8 cands: G7 0.2993 (104.4), G8 0.2995 (103.9) -->
+        <line x1="390" y1="120.6" x2="390" y2="104.4" stroke="#1F4E79" stroke-width="1.4" stroke-dasharray="2.5 2"/>
+        <line x1="434" y1="120.6" x2="434" y2="103.9" stroke="#1F4E79" stroke-width="1.4" stroke-dasharray="2.5 2"/>
+        <circle cx="82" cy="207.2" r="4.2" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1"/>
+        <use href="#star-navy" x="346" y="120.6"/>
+        <circle cx="390" cy="104.4" r="4.8" fill="#FDFBF5" stroke="#1F4E79" stroke-width="2.2"/>
+        <circle cx="434" cy="103.9" r="4.8" fill="#FDFBF5" stroke="#1F4E79" stroke-width="2.2"/>
+
+        <!-- SERIES 1: Mode A Adopted Incumbent Step Curve (evo:39768383, thick Pine #1C542F) -->
+        <!-- G0-G6 0.2546 (203.6) -> G7★ 0.3049 (92.0) -> G8★ 0.3070 (87.2) -> G9★ 0.3130 (73.9) -> G10 0.3130 -->
+        <path d="M82,203.6 H390 V92.0 H434 V87.2 H478 V73.9 H522"
+          fill="none" stroke="#1C542F" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/>
+        <!-- Unadopted G10 cand: 0.3181 (62.6) CI crosses 0 -->
+        <line x1="522" y1="73.9" x2="522" y2="62.6" stroke="#1C542F" stroke-width="1.5" stroke-dasharray="2.5 2"/>
+        <circle cx="82" cy="203.6" r="4.5" fill="#1C542F" stroke="#FFFFFF" stroke-width="1.1"/>
+        <use href="#star-pine-gold" x="390" y="92.0"/>
+        <use href="#star-pine-gold" x="434" y="87.2"/>
+        <use href="#star-pine-gold" x="478" y="73.9"/>
+        <circle cx="522" cy="73.9" r="4.2" fill="#1C542F" stroke="#FFFFFF" stroke-width="1"/>
+        <circle cx="522" cy="62.6" r="4.9" fill="#FDFBF5" stroke="#1C542F" stroke-width="2.2"/>
+
+        <!-- MODE A BREAKTHROUGH CALLOUT (top-right butter-gold pill) -->
+        <rect x="360" y="12" width="186" height="36" rx="5.5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
+        <text x="453" y="27" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.35" fill="#3D2B07">G7★→G9★ .305→.313</text>
+        <text x="453" y="43" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.45" fill="#154023">92–94% Probe · 0% viol</text>
+
+        <!-- MODE A & B POINT ANNOTATIONS -->
+        <text x="515" y="62.5" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4A5550">0.318 (CI)</text>
+        <text x="516" y="92.5" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.313</text>
+        <text x="382" y="83" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.305</text>
+
+        <!-- Mode B G6★ label (below-left of star, clearing Expert label) -->
+        <text x="340" y="159" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">G6★ 0.292</text>
+        <text x="340" y="175" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#2A5885">(98% Probe)</text>
+
+        <!-- Mode B G7-G8 cands box (cleanly right of Mode A step x=390) -->
+        <line x1="434" y1="111" x2="434" y2="148" stroke="#2A5885" stroke-width="1.35" stroke-dasharray="3 2.5"/>
+        <rect x="401" y="148" width="141" height="40" rx="5.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.35"/>
+        <text x="471.5" y="164" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Mode B G7–G8</text>
+        <text x="471.5" y="181" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.3" fill="#183D61">.299/.300 (97%)</text>
+
+        <!-- Baseline label -->
+        <text x="90" y="226" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4A5550">G0–G6: 0.255 (A) / 0.254 (B)</text>
+
+        <!-- Spines -->
+        <line x1="60" y1="14" x2="60" y2="236" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="60" y1="236" x2="546" y2="236" stroke="#1E2A26" stroke-width="2"/>
+
+        <!-- Y-Axis Ticks & Title -->
+        <text x="53" y="63"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.32</text>
+        <text x="53" y="107" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.30</text>
+        <text x="53" y="152" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.28</text>
+        <text x="53" y="196" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.26</text>
+        <text x="53" y="239" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.24</text>
+        <text x="14" y="125" text-anchor="middle" transform="rotate(-90 14 125)" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#1E2A26">Skill Score</text>
+
+        <!-- X-Axis Ticks & Title -->
+        <text x="82"  y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G0</text>
+        <text x="170" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G2</text>
+        <text x="258" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G4</text>
+        <text x="346" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G6</text>
+        <text x="434" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G8</text>
+        <text x="522" y="253" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">G10</text>
+        <text x="303" y="272" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Generation · <tspan font-family="Menlo, monospace" font-size="13.5" fill="#4F4523">ecology.control.cross_domain@1</tspan> (8 train)</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="282" width="544" height="24" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.1"/>
+        <line x1="16" y1="294" x2="35" y2="294" stroke="#1C542F" stroke-width="3.2"/>
+        <use href="#star-pine-gold" x="25.5" y="294" transform="translate(25.5,294) scale(0.75) translate(-25.5,-294)"/>
+        <text x="40" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Mode A Step</text>
+
+        <line x1="149" y1="294" x2="168" y2="294" stroke="#1F4E79" stroke-width="2.8"/>
+        <use href="#star-navy" x="158.5" y="294" transform="translate(158.5,294) scale(0.75) translate(-158.5,-294)"/>
+        <text x="173" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Mode B Step</text>
+
+        <use href="#mark-blocked" x="284" y="294" transform="translate(284,294) scale(0.82) translate(-284,-294)"/>
+        <text x="295" y="298.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#9E252E">Gate Blocked</text>
+
+        <circle cx="406" cy="294" r="4.2" fill="#FDFBF5" stroke="#1C542F" stroke-width="2"/>
+        <text x="415" y="298.5" font-family="Georgia, serif" font-size="13.5" fill="#4A5550">Unad. (CI / keep)</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (d): ZERO-LEAKAGE GENERALIZATION · SEALED FUTURE LINEAGE         -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-rose qpanel">
+    <div class="banner banner-rose">(d) Zero-Leakage Generalization · Sealed Future Lineage</div>
+    <div class="plot-frame" style="flex:1;">
+      <svg width="560" height="250" viewBox="0 0 560 250" style="display:block; width:100%; height:100%;">
+        <!-- Y-axis: 0.07 (y=192) to 0.235 (y=12); H=180px; 1090.9091 px/unit -->
+        <!-- X-axis: Seed=110, Step 1=232, Step 2=354, Step 3=476 -->
+
+        <!-- Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="60" y1="50.2"  x2="546" y2="50.2"/>   <!-- 0.20 -->
+          <line x1="60" y1="104.7" x2="546" y2="104.7"/>  <!-- 0.15 -->
+          <line x1="60" y1="159.3" x2="546" y2="159.3"/>  <!-- 0.10 -->
+          <line x1="110" y1="12" x2="110" y2="192"/>
+          <line x1="232" y1="12" x2="232" y2="192"/>
+          <line x1="354" y1="12" x2="354" y2="192"/>
+          <line x1="476" y1="12" x2="476" y2="192"/>
+        </g>
+
+        <!-- Horizontal Reference Line: Train Expert 0.1464 -> y=108.7 -->
+        <line x1="60" y1="108.7" x2="546" y2="108.7" stroke="#99721B" stroke-width="1.8" stroke-dasharray="5.5 3.5"/>
+        <text x="544" y="103" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Train Expert <tspan font-family="Menlo, monospace">0.146</tspan></text>
+
+        <!-- Framing Summary Card in Open Lower-Right Meadow (generous side padding!) -->
+        <rect x="280" y="122" width="262" height="61" rx="6" fill="#FBF5E6" stroke="#8C7E55" stroke-width="1.45"/>
+        <text x="411" y="139.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">greenhouse.wide.climate@2</text>
+        <text x="411" y="157" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#4F4523">All 3 splits climb in lockstep</text>
+        <text x="411" y="174.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#1C542F">Sealed &gt; Expert (evolution.md)</text>
+
+        <!-- SERIES 1: Holdout (2 Unseen Sites, Navy #1F4E79 dashed-dot) -->
+        <!-- 0.109 (149.5) -> 0.171 (81.8) -> 0.190 (61.1) -> 0.216 (32.7) -->
+        <polyline points="110,149.5 232,81.8 354,61.1 476,32.7"
+          fill="none" stroke="#1F4E79" stroke-width="2.7" stroke-dasharray="8 3 2.5 3" stroke-linejoin="round"/>
+        <circle cx="110" cy="149.5" r="5.0" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+        <circle cx="232" cy="81.8"  r="5.6" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+        <circle cx="354" cy="61.1"  r="5.0" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+        <circle cx="476" cy="32.7"  r="5.2" fill="#1F4E79" stroke="#FFFFFF" stroke-width="1.2"/>
+
+        <!-- SERIES 2: Train (8 Sites, warm Olive/Brown #6E6339 solid) -->
+        <!-- 0.098 (161.5) -> 0.171 (81.8) -> 0.183 (68.7) -> 0.195 (55.6) -->
+        <polyline points="110,161.5 232,81.8 354,68.7 476,55.6"
+          fill="none" stroke="#6E6339" stroke-width="2.5" stroke-linejoin="round"/>
+        <rect x="106" y="157.5" width="8" height="8" rx="1.5" fill="#6E6339" stroke="#FFFFFF" stroke-width="1.1"/>
+        <rect x="228.3" y="78.1" width="7.4" height="7.4" rx="1.2" fill="#C48B20" stroke="#4F4523" stroke-width="1.2"/>
+        <rect x="350" y="64.7" width="8" height="8" rx="1.5" fill="#6E6339" stroke="#FFFFFF" stroke-width="1.1"/>
+        <rect x="472" y="51.6" width="8" height="8" rx="1.5" fill="#6E6339" stroke="#FFFFFF" stroke-width="1.1"/>
+
+        <!-- SERIES 3: Sealed Unseen Future validation (10 Sites, BOLD Pine #1C542F + gold stars ★) -->
+        <!-- 0.093 (166.9) -> 0.150★ (104.7) -> 0.166★ (87.3) -> 0.175★ (77.5) -->
+        <polyline points="110,166.9 232,104.7 354,87.3 476,77.5"
+          fill="none" stroke="#1C542F" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="110" cy="166.9" r="5.0" fill="#1C542F" stroke="#FFFFFF" stroke-width="1.2"/>
+        <use href="#star-pine-gold" x="232" y="104.7"/>
+        <use href="#star-pine-gold" x="354" y="87.3"/>
+        <use href="#star-pine-gold" x="476" y="77.5"/>
+
+        <!-- VALUE ANNOTATIONS (Strict >=13.5px, zero overlaps) -->
+        <!-- Seed values cleanly stacked left of x=110 with 4px gap from Y-spine -->
+        <text x="104" y="148" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.109</text>
+        <text x="104" y="165" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.098</text>
+        <text x="104" y="182" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.093</text>
+
+        <!-- Step 1 values -->
+        <text x="224" y="73" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.171</text>
+        <line x1="232" y1="113" x2="232" y2="122" stroke="#154023" stroke-width="1.3"/>
+        <text x="232" y="135" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.150★</text>
+
+        <!-- Step 2 values -->
+        <text x="354" y="34" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.190</text>
+        <text x="354" y="50" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.183</text>
+        <text x="352" y="105" text-anchor="middle" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.166★</text>
+
+        <!-- Step 3 end values cleanly to right of x=476 -->
+        <text x="486" y="37" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.216</text>
+        <text x="486" y="60" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4F4523">0.195</text>
+        <text x="486" y="82" text-anchor="start" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#154023">0.175★</text>
+
+        <!-- Spines -->
+        <line x1="60" y1="12" x2="60" y2="192" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="60" y1="192" x2="546" y2="192" stroke="#1E2A26" stroke-width="2"/>
+
+        <!-- Y-Axis Ticks & Title -->
+        <text x="53" y="54.5" text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="53" y="109"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.15</text>
+        <text x="53" y="164"  text-anchor="end" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="14" y="102"  text-anchor="middle" transform="rotate(-90 14 102)" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#1E2A26">Skill Score</text>
+
+        <!-- X-Axis Ticks -->
+        <text x="110" y="210" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Seed</text>
+        <text x="232" y="210" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Step 1</text>
+        <text x="354" y="210" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Step 2</text>
+        <text x="476" y="210" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Step 3</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="220" width="544" height="24" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.1"/>
+        <line x1="18" y1="232" x2="39" y2="232" stroke="#1F4E79" stroke-width="2.7" stroke-dasharray="7 2.5 2 2.5"/>
+        <text x="44" y="236.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Holdout (2)</text>
+
+        <line x1="150" y1="232" x2="170" y2="232" stroke="#6E6339" stroke-width="2.6"/>
+        <rect x="156.5" y="228.5" width="7" height="7" rx="1" fill="#6E6339"/>
+        <text x="175" y="236.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#4F4523">Train (8)</text>
+
+        <line x1="262" y1="232" x2="284" y2="232" stroke="#1C542F" stroke-width="3.4"/>
+        <use href="#star-pine-gold" x="273" y="232" transform="translate(273,232) scale(0.75) translate(-273,-232)"/>
+        <text x="289" y="236.5" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Sealed Unseen Future (10 sites)</text>
+      </svg>
+    </div>
+
+    <!-- Bottom Butter-Gold Sealed Summary Pill + NO-OVERFIT Stamp -->
+    <div class="sealed-bar">
+      <div style="min-width:0;">
+        <div class="sealed-title">Sealed Future Gain (10 Sites · 0 Evolution Exposure)</div>
+        <div class="sealed-num">0.093 → 0.175 (+0.082 · +88% rel · 9/10 sites · CI &gt; 0)</div>
+      </div>
+      <div class="stamp stamp-pass" style="font-size:13.5px; padding:5px 7px; flex-shrink:0;">NO-OVERFIT</div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
