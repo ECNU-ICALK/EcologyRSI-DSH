@@ -40,32 +40,32 @@ DEFAULT_ORTHOGONAL_MECHANISM_AXES: tuple[tuple[str, str, str], ...] = (
     (
         "representation_features",
         "状态表示与外生/滞后特征工程",
-        "聚焦跨期状态差分、外生驱动交互、多尺度滞后或结构化变换，严禁仅微调既有正则超参。",
+        "侧重跨期状态差分、外生驱动交互、多尺度滞后或结构化变换，而非仅微调既有正则超参。",
     ),
     (
         "model_family",
         "异构模型族与非线性/时序架构切换",
-        "聚焦引入或融合不同模型族（非线性树模型、状态空间、神经或残差模型），探索与主干误差低相关的预测结构。",
+        "侧重引入或融合不同模型族（非线性树模型、状态空间、神经或残差模型），探索与主干误差低相关的预测结构。",
     ),
     (
         "control_coupling",
         "因果控制耦合与单调/不变性约束",
-        "聚焦行动/外生变量的方向性因果约束、解耦或符号保护结构，同时提升预测与反事实探针表现。",
+        "侧重行动/外生变量的方向性因果约束、解耦或符号保护结构，同时提升预测与反事实探针表现。",
     ),
     (
         "horizon_calibration",
         "分时距路由、多尺度融合与自适应校准",
-        "聚焦按预测时距拆分建模路径、跨时距一致性融合或分段自适应校准机制。",
+        "侧重按预测时距拆分建模路径、跨时距一致性融合或分段自适应校准机制。",
     ),
     (
         "regularization_loss",
         "正则化、时间衰减加权与稳健损失",
-        "聚焦非平凡样本权重、结构化先验收缩或稳健目标函数以降低本地到隐藏期缩水。",
+        "侧重非平凡样本权重、结构化先验收缩或稳健目标函数以降低本地到隐藏期缩水。",
     ),
     (
         "residual_dynamics",
         "残差动力学与误差修正机制",
-        "聚焦基线之上的一阶/二阶残差演化、自回归误差校正或物理守恒/边界修正路径。",
+        "侧重基线之上的一阶/二阶残差演化、自回归误差校正或物理守恒/边界修正路径。",
     ),
 )
 
@@ -93,11 +93,12 @@ def assign_beam_branch_charters(
     fast_track_active: bool = False,
     model_tools_enabled: bool = False,
 ) -> list[dict[str, Any]]:
-    """Assign strictly disjoint primary mechanism-axis charters across parallel beam branches.
+    """Assign complementary primary mechanism-axis focus themes across parallel beam branches.
 
     Draws unexplored/under-explored axes from ``audit_mechanism_coverage`` when available (filtering out
-    ``harness_workflow`` under template-only fast-track), guarantees every parallel branch receives a unique
-    ``dimension`` ID, and marks incumbent-forked exploration branches with explicit anti-duplication rules.
+    ``harness_workflow`` under template-only fast-track), gives each parallel branch a distinct suggested
+    ``dimension`` focus, and encourages complementary exploration while permitting cross-axis synthesis when
+    empirical evidence warrants.
     """
 
     count = max(1, int(n_branches))
@@ -121,7 +122,7 @@ def assign_beam_branch_charters(
                 dim_id,
                 (
                     str((row or {}).get("label") or dim_id),
-                    f"围绕维度 `{dim_id}` 构建实质性新机制，避免重复兄弟分支的局部调参。",
+                    f"围绕维度 `{dim_id}` 探索实质性新机制，优先与并行兄弟分支形成互补。",
                 ),
             )
             if row and row.get("label"):
@@ -183,16 +184,17 @@ def assign_beam_branch_charters(
             if j != idx
         ]
         lines = [
-            f"- **主攻正交机制轴**：`{dim_id}`（{lbl}）—— {desc}",
+            f"- **建议优先主攻方向**：`{dim_id}`（{lbl}）—— {desc}",
         ]
         if is_inc_fork:
             lines.append(
-                "- **同源在任分叉强制错位**：本分支与分支 1 共享同一在任起点，**严禁重复分支 1 的同一特征/超参微调**，"
-                "必须沿着上述正交机制轴产出结构不同的候选。"
+                "- **同源在任分叉互补侧重**：本分支与分支 1 共享同一在任起点，建议优先沿着上述机制方向探索与分支 1 "
+                "误差低相关的差异化思路，减少重复局部微调。"
             )
         if sibling_axes:
             lines.append(
-                f"- **禁止侵入的并行兄弟轴**：{'；'.join(sibling_axes)}（请勿复现兄弟分支的局部补丁或同构变体）。"
+                f"- **并行兄弟分支侧重**：{'；'.join(sibling_axes)}"
+                "（建议保持整体方向互补；当本地双折或探针证据表明跨轴协同/组合更优时，允许并鼓励进行跨轴综合）。"
             )
         charters.append({
             "branch_index": idx,
@@ -768,7 +770,8 @@ def render_beam_brief(
     score_txt = f"（{'，'.join(p_metrics)}）" if p_metrics else ""
     init_note = (
         f"`candidates/` 下的 {branch_quota} 个候选目录已保留当前在任版本的非模板外壳并移植了 "
-        f"`{p_label}` 的 `template/`，请**仅修改 `template/`** 以保持 2 分钟模板直评快速通道。"
+        f"`{p_label}` 的 `template/`；聚焦 `template/`（或配对精简笔记更新）可沿用模板直评快速通道，"
+        "若需实质调整工作流/指令层则会由宿主自动转入配对内循环实测。"
         if fast_track_active and not parent_is_inc
         else f"`candidates/` 下的 {branch_quota} 个候选目录均已初始化为该版本的完整副本。"
     )
@@ -792,9 +795,9 @@ def render_beam_brief(
                 )
             else:
                 crossover_hints.append(
-                    f"- **跨分支分时距互补杂交（高优先）**：本分支相对在任主干已在 {win_s} 显著领先，"
-                    f"但背负 {lag_s} 固定负亏空。**切勿只在领先时距上反复微调而永久背负短板**，"
-                    f"优先对照当前在任主干 `incumbent/template/` 将其 {lag_hs} 路径定向移植进本分支以消除负亏空。"
+                    f"- **跨分支分时距互补杂交（建议优先）**：本分支相对在任主干已在 {win_s} 显著领先，"
+                    f"但背负 {lag_s} 负亏空。建议避免只在领先时距上反复微调而长期背负短板，"
+                    f"优先对照当前在任主干 `incumbent/template/` 将其 {lag_hs} 路径定向移植进本分支以补齐短板。"
                 )
     else:
         for idx_s, sib in enumerate(frontier):
@@ -814,13 +817,13 @@ def render_beam_brief(
                     crossover_hints.append(
                         f"- **跨分支分时距互补杂交（冷启动）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
                         f"{lag_clause}；当前在任主干模板仍为朴素基线（本地均分 ≤ {COLD_START_NAIVE_LOCAL_SCORE:.2f}），"
-                        f"**切勿保留朴素 `incumbent/template/` 路径**，优先参考 `archive/{sib_lbl}/template/` "
+                        f"建议不要沿用朴素 `incumbent/template/` 路径，优先参考 `archive/{sib_lbl}/template/` "
                         f"并结合 `evidence/triage.md` 与 `evidence/episodes/*/best_attempt/`（或 `submission/`）中在 "
                         f"{lag_hs} 表现突出的内循环实证代码构建强模板。"
                     )
                 else:
                     crossover_hints.append(
-                        f"- **跨分支分时距互补杂交（高优先）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
+                        f"- **跨分支分时距互补杂交（建议优先）**：并行精英分支 `{sib_lbl}` 在 {win_s} 显著领先在任主干"
                         f"{lag_clause}；优先参考 `archive/{sib_lbl}/template/` 将其领先时距机制定向合入在任主干，"
                         "同时保留在任主干在优势时距上的表现。"
                     )
@@ -829,9 +832,9 @@ def render_beam_brief(
     if isinstance(branch_charter, Mapping):
         md = str(branch_charter.get("markdown") or "").strip()
         if md:
-            charter_lines = ["", "### 本分支正交探索任务书", "", md]
+            charter_lines = ["", "### 本分支互补探索侧重", "", md]
     elif isinstance(branch_charter, str) and branch_charter.strip():
-        charter_lines = ["", "### 本分支正交探索任务书", "", branch_charter.strip()]
+        charter_lines = ["", "### 本分支互补探索侧重", "", branch_charter.strip()]
 
     lines = [
         f"## 有限宽度 Top-{beam_width} 束进化（第 {generation} 代 · 分支 {branch_index + 1}/{total_branches}）",
@@ -839,7 +842,8 @@ def render_beam_brief(
         f"- **本分支独立进化起点**：`{p_label}`（`{p_dig}`）{score_txt}；{init_note}",
         f"- **严格容量上限**：本代全部 {total_branches} 个活跃分支合计只产出固定数量的新候选，评估后仅保留表现最好的 "
         f"**Top-{beam_width}** 个互异精英进入下一代，候选池绝不无限膨胀。",
-        "- **独立性与互补性**：请专注在当前起点谱系上做实质性改进（不要与下列其他并行分支重复相同补丁；"
+        "- **独立性与互补性**：建议专注在当前起点谱系上做实质性改进，并与下列并行分支保持思路互补"
+        "（若有本地双折或探针证据支持跨轴/跨分支组合，允许直接综合；"
         "所有分支的候选最终都会与在任版本同场配对评估并择优留存 Top-K）。",
         *crossover_hints,
         *charter_lines,
