@@ -872,10 +872,13 @@ def _progress(kind: str, body: dict[str, Any]) -> None:
 
 
 def cmd_evolve_run(args: argparse.Namespace) -> int:
+    from .episodes import providers
     from .evolution import Evolution, EvolveConfig, fold
+    from .evolution.relay import MIN_STAGE_MINUTES
 
     run_id = None
-    resume_concurrency: int | None = None
+    resume_overrides: dict[str, Any] = {}
+    resume_model_overrides: list[str] = []
     if args.resume:
         from .evolution.loop import RunBusy, _preflight_model_tools, claim_resume
         from .kernel.ledger import LedgerConflict
@@ -883,22 +886,56 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
         with Ledger(args.ledger) as ledger:
             run_id = _match(ledger, args.resume, "evolve_started", "evo:")
             cfg_dict = dict(fold(ledger.events(run_id))["config"])
-            if args.concurrency is not None:
-                cfg_dict["concurrency"] = args.concurrency
-                resume_concurrency = args.concurrency
+        if args.concurrency is not None:
+            cfg_dict["concurrency"] = args.concurrency
+            resume_overrides["concurrency"] = args.concurrency
+        if args.model is not None:
+            model_ref = args.model.strip()
+            if not model_ref:
+                raise SystemExit("--model must be a non-empty string")
+            cfg_dict["model"] = model_ref
+            resume_overrides["model"] = model_ref
+            resume_model_overrides.append(model_ref)
+        if args.evolver_model is not None:
+            ev_model_ref = args.evolver_model.strip()
+            if not ev_model_ref:
+                raise SystemExit("--evolver-model must be a non-empty string")
+            cfg_dict["evolver_model"] = ev_model_ref
+            resume_overrides["evolver_model"] = ev_model_ref
+            resume_model_overrides.append(ev_model_ref)
+        if args.deadline_unix is not None:
+            cfg_dict["deadline_unix"] = args.deadline_unix
+            resume_overrides["deadline_unix"] = args.deadline_unix
+        if args.holdout_verify_reserve_seconds is not None:
+            cfg_dict["holdout_verify_reserve_seconds"] = args.holdout_verify_reserve_seconds
+            resume_overrides["holdout_verify_reserve_seconds"] = args.holdout_verify_reserve_seconds
+        if args.auto_verify_on_finish is not None:
+            cfg_dict["auto_verify_on_finish"] = args.auto_verify_on_finish
+            resume_overrides["auto_verify_on_finish"] = args.auto_verify_on_finish
+        try:
             config = EvolveConfig.from_dict(cfg_dict)
+            for ref in dict.fromkeys(resume_model_overrides):
+                providers.check(ref)
+        except ValueError as error:
+            raise SystemExit(f"{error}") from None
     else:
         if not args.suite:
             raise SystemExit("evolve run needs --suite (or --resume RUN)")
         from .task.suite import suite_spec
 
         repeats = args.repeats if args.repeats is not None else suite_spec(args.suite).repeats
+        evolver_model = args.evolver_model if args.evolver_model is not None else "deepseek-v4-pro"
+        reserve_seconds = (
+            2400.0
+            if args.holdout_verify_reserve_seconds is None
+            else args.holdout_verify_reserve_seconds
+        )
         config = EvolveConfig(suite=args.suite, harness=args.harness, generations=args.generations,
                               candidates=args.candidates, repeats=repeats, minutes=args.minutes,
                               tokens=args.tokens, model=args.model,
                               episode_reasoning_effort=getattr(args, "episode_reasoning_effort", None),
                               evolver_minutes=args.evolver_minutes,
-                              evolver_tokens=args.evolver_tokens, evolver_model=args.evolver_model,
+                              evolver_tokens=args.evolver_tokens, evolver_model=evolver_model,
                               evolver_models=getattr(args, "evolver_models", ""),
                               concurrency=3 if args.concurrency is None else args.concurrency, retries=args.retries,
                               outage_minutes=args.outage_minutes, auto_resume=args.auto_resume,
@@ -917,12 +954,15 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                               relay_stages=args.relay_stages,
                               relay_batch=args.relay_batch,
                               relay_candidates=args.relay_candidates,
+                              deadline_unix=args.deadline_unix,
+                              holdout_verify_reserve_seconds=reserve_seconds,
+                              auto_verify_on_finish=bool(args.auto_verify_on_finish),
                               **_model_tool_kwargs(args))
     evolution = Evolution(config, args.ledger, on_event=None if args.json else _progress)
     if run_id is not None:
         try:  # claim only after checking the environment that will resume it
             _preflight_model_tools(config)
-            claim_resume(args.ledger, run_id, by="cli", force=args.force, concurrency=resume_concurrency)
+            claim_resume(args.ledger, run_id, by="cli", force=args.force, **resume_overrides)
         except (ValueError, RunBusy, LedgerConflict) as error:
             raise SystemExit(f"{error}" + ("; pass --force if it is not" if isinstance(error, RunBusy)
                                            else "")) from None
@@ -938,8 +978,8 @@ def cmd_evolve_run(args: argparse.Namespace) -> int:
                   " (latest: no version evolved on these tasks yet)" if seed.get("requested") else "")
         print(f"start {seed.get('name', '')} {seed['digest'][:12]}{origin}", flush=True)
         if config.relay_stages > config.stages:
-            print(f"relay: {config.relay_stages} stages asked, {config.stages} run (each stage needs 35 of the "
-                  f"{config.evolver_minutes:g} evolver minutes)", flush=True)
+            print(f"relay: {config.relay_stages} stages asked, {config.stages} run (each stage needs "
+                  f"{MIN_STAGE_MINUTES:g} of the {config.evolver_minutes:g} evolver minutes)", flush=True)
         print(f"{run_id} on {config.suite}: {len(evolution.tasks)} training tasks, {config.generations} rounds x "
               f"{config.candidates} candidates, {config.repeats} episode(s) per harness and task\n"
               f"  {first + config.generations * later} episodes (plus retries and rerun rounds) of "
@@ -1073,7 +1113,17 @@ def cmd_evolve_verify(args: argparse.Namespace) -> int:
 
     with Ledger(args.ledger) as ledger:
         run_id = _match(ledger, args.run, "evolve_started", "evo:")
-    body = verify_holdout(args.ledger, run_id) if args.holdout else verify_sealed(args.ledger, run_id, args.sealed)
+    if args.holdout:
+        if getattr(args, "allow_mixed_scope", False):
+            raise SystemExit("--allow-mixed-scope is only valid with --sealed")
+        body = verify_holdout(args.ledger, run_id)
+    else:
+        body = verify_sealed(
+            args.ledger,
+            run_id,
+            args.sealed,
+            allow_mixed_scope=bool(getattr(args, "allow_mixed_scope", False)),
+        )
     if args.json:
         _print_json(body)
         return 0
@@ -1335,6 +1385,7 @@ def _add_dsh_commands(commands) -> None:
 
 
 def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]) -> None:
+    from .evolution.relay import MIN_STAGE_MINUTES
     from .harness import EFFORTS
 
     evolve = commands.add_parser("evolve", help="evolve an agent harness on a suite's training tasks")
@@ -1354,12 +1405,15 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--minutes", type=float, default=45.0, help="time budget of one episode (awake time)")
     start.add_argument("--tokens", type=int, default=5_000_000, help="cost-weighted token budget of one episode")
     start.add_argument("--model", default=None,
-                       help="pin the inner agents' model, <provider>/<model> (default: each harness's own)")
+                       help="pin the inner agents' model, <provider>/<model> (default: each harness's own; "
+                            "overrides saved value on --resume)")
     start.add_argument("--episode-reasoning-effort", choices=EFFORTS, default=None,
                        help="override inner-loop episode reasoning_effort (off/low/high/max; default: harness's own)")
     start.add_argument("--evolver-minutes", type=float, default=60.0)
     start.add_argument("--evolver-tokens", type=int, default=6_000_000)
-    start.add_argument("--evolver-model", default="deepseek-v4-pro", help="the evolver's model, <provider>/<model>")
+    start.add_argument("--evolver-model", default=None,
+                       help="the evolver's model, <provider>/<model> (default: deepseek-v4-pro; "
+                            "overrides saved value on --resume)")
     start.add_argument("--evolver-models", default="",
                        help="optional comma-separated rotation ring of proposer models across generations/stages")
     start.add_argument("--method-research", choices=("internal", "supplied", "autonomous"), default="autonomous",
@@ -1371,8 +1425,17 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     start.add_argument("--retries", type=int, default=1, help="reruns of an episode that never got a model reply")
     start.add_argument("--outage-minutes", type=float, default=120.0,
                        help="how long a round waits for a model service that stopped answering (0: stop at once)")
-    start.add_argument("--auto-resume", action="store_true",
+    start.add_argument("--auto-resume", action=argparse.BooleanOptionalAction, default=False,
                        help="let the service resume the run if it stops for an outage or this process dies")
+    start.add_argument("--deadline-unix", type=float, default=None,
+                       help="optional host wall-clock deadline in Unix seconds for graceful wind-down "
+                            "(overrides saved value on --resume)")
+    start.add_argument("--holdout-verify-reserve-seconds", type=float, default=None,
+                       help="seconds reserved before --deadline-unix for final holdout verification "
+                            "(default 2400; overrides saved value on --resume)")
+    start.add_argument("--auto-verify-on-finish", action=argparse.BooleanOptionalAction, default=None,
+                       help="automatically run holdout verification when the run finishes "
+                            "(off by default; overrides saved value on --resume)")
     start.add_argument("--check-adoptions", action=argparse.BooleanOptionalAction, default=False,
                        help="check each adoption on the training tasks' sealed validation period (off by default)")
     start.add_argument("--template-fast-track", action=argparse.BooleanOptionalAction, default=False,
@@ -1398,7 +1461,7 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
                             "each run is independent)")
     start.add_argument("--relay-stages", type=int, default=1,
                        help="intra-generation mini-batch relay stages (1: off, 2-3: multi-stage relay); each stage "
-                            "needs 35 of the evolver minutes, fewer stages run otherwise")
+                            f"needs {MIN_STAGE_MINUTES:g} of the evolver minutes, fewer stages run otherwise")
     start.add_argument("--relay-batch", type=int, default=0,
                        help="training tasks per relay stage (0: auto stratified ceil(tasks / relay_stages))")
     start.add_argument("--relay-candidates", type=int, default=0,
@@ -1418,6 +1481,8 @@ def _add_evolve_commands(commands, default_sel: str, sel_policies: Sequence[str]
     target.add_argument("--holdout", action="store_true", help="run seed and final harness on the holdout tasks")
     target.add_argument("--sealed", choices=("validation", "final_test"),
                         help="re-judge their programs on a sealed period")
+    check.add_argument("--allow-mixed-scope", action="store_true",
+                       help="allow --sealed verification across mixed template_direct and agent_episode scopes")
     for name, handler, text in (
         ("finish", cmd_evolve_finish,
          "end a stopped run where it is (its incumbent becomes the final version), to verify it"),

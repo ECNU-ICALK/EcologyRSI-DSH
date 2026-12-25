@@ -1292,7 +1292,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 `采纳 ${run.adoptions ?? 0} 次`, `${run.episodes ?? 0} 个回合${run.fast_evaluations ? ` · ${run.fast_evaluations} 次直评` : ""}`, run.tokens ? `${tokens(run.tokens)} token` : null, when(run.started_at)].filter(Boolean).join(" · ")),
               h(GainTags, { verified: run.verified, style: { marginTop: "4px" } })),
             h("span", { className: "eg-row-side" }, h(Tag, { tone }, text), run.ended_early ? h(Tag, { title: "停下后就此结束，剩下的代没有运行" }, "提前结束") : null,
-              run.verifying ? h(Tag, { tone: "info" }, "验证中") : null));
+              (run.verifying || (run.status === "finished" && run.active)) ? h(Tag, { tone: "info" }, "验证中") : null));
         })));
     }
 
@@ -1316,7 +1316,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       hard_gates_not_passed: "硬门禁未通过",
     };
 
-    function phaseOf(view) {
+    function phaseOf(view, catalog) {
       const rounds = view.rounds || [];
       const round = rounds[rounds.length - 1];
       if (!round) return "准备中：读取任务数据和参考成绩";
@@ -1350,7 +1350,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }
         return `第 1 代 · 模板引导毕业门禁：正在按官方 Wilcoxon 门槛比较毕业候选与种子${elapsed}`;
       }
-      const relayTotal = relayCount(view.config);
+      const relayTotal = relayCount(view.config, catalog);
       if (relayTotal > 1 && !round.plan) {
         const stages = round.relay_stages || [];
         const activeStage = stages.find((st) => !st.finished);
@@ -1526,7 +1526,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-head-main" },
             h("div", { className: "eg-title-line" }, h("h1", null, view.label || view.run_id), h(Tag, { tone }, text),
               bootBadge,
-              view.verifying ? h(Tag, { tone: "info" }, "验证进行中") : null),
+              (view.verifying || (view.status === "finished" && view.active)) ? h(Tag, { tone: "info" }, "验证进行中") : null),
             h("div", { className: "eg-meta" },
               h("span", null, h("b", null, "任务组"), view.suite?.title || view.suite?.id),
               h("span", null, h("b", null, "起点 → 在任"), h(Mono, null, `${short(view.seed?.digest)} → ${short(view.incumbent)}`), ` ${versionAlias(view, view.incumbent)}`),
@@ -1830,7 +1830,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const bootSteps = Array.isArray(view.bootstrap_steps) ? view.bootstrap_steps : [];
       const activeBoot = bootSteps.find((st) => st && !st.finished);
       const mine = round && !roundFinished ? filterRoundEpisodes(round, liveEpisodes) : [];
-      const relayTotal = relayCount(view.config);
+      const relayTotal = relayCount(view.config, catalog);
       const activeStage = !roundFinished && !round?.plan && relayTotal > 1 ? (round?.relay_stages || []).find((st) => !st.finished && st.plan_id) : null;
       const resumed = timeOf(round?.resumed_at) ?? 0;
       const live = mine.filter((item) => item.status === "running" && (timeOf(item.started_at) ?? 0) >= resumed - 1000);
@@ -1875,7 +1875,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           : reviewing ? "评审智能体正在读证据、写候选；它结束后回合才开始。"
             : idle ? "这一代没有可以运行的候选，不跑回合。" : "现在没有运行中的回合。";
       const scoredDone = (liveInfo?.scored || []).slice().sort((a, b) => (timeOf(b.started_at) ?? 0) - (timeOf(a.started_at) ?? 0));
-      return h(Card, { title: "正在进行", hint: phaseOf(view) },
+      return h(Card, { title: "正在进行", hint: phaseOf(view, catalog) },
         total ? h("div", { className: "eg-live" },
           h("div", { className: "eg-progress" }, h("i", { style: { width: `${Math.min(100, (done / total) * 100)}%` } })),
           h("span", null, `${scopeLabel}${Math.min(done, total)} / ${total} 个回合已结束${live.length ? `，${live.length} 个正在运行` : ""}`
@@ -1984,7 +1984,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const finished = view.status === "finished";
       const sealed = view.verification?.sealed || {};
       const count = view.suite?.holdout_tasks ?? 0;
-      const busy = view.verifying;
+      const busy = Boolean(view.verifying || (finished && view.active));
       const holdout = view.verification?.holdout;
       const unfinished = holdout ? (holdout.tasks || []).filter((task) => Object.values(holdout.versions || {})
         .some((version) => {
@@ -3600,7 +3600,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         if (!byGenCompared.has(item.round.generation)) byGenCompared.set(item.round.generation, []);
         byGenCompared.get(item.round.generation).push(item);
       }
-      const activeRelayStages = relayCount(view.config);
+      const activeRelayStages = relayCount(view.config, catalog);
       const requestedK = Math.max(1, Number(view.config?.candidates) || 1);
       const plannedFinalK = activeRelayStages > 1
         ? effectiveRelayFinalists(requestedK, { tasks: tasks.length, test: view.gates?.test, confidence })
@@ -4929,7 +4929,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         return h("div", { className: "eg-live-scores" },
           h("div", { className: "eg-live-row" },
             h(Tag, { tone: "info" }, `第 ${liveInfo.generation} 代 · 正在准备`),
-            h("span", null, phaseOf(view)),
+            h("span", null, phaseOf(view, catalog)),
             liveInfo.generation === 1 ? h("span", { className: "eg-faint" },
               "（第 0 代仅测定起点基线不改版本；本代候选回合完结后，圆点与实时曲线会立即显示在上方图中）") : null));
       }
@@ -4937,7 +4937,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       return h("div", { className: "eg-live-scores" },
         relayStages.length ? h("div", { style: { marginBottom: liveInfo.scored.length ? "10px" : 0 } },
           h("div", { className: "eg-label", style: { marginTop: 0 } },
-            `第 ${liveInfo.generation} 代内接力阶段进展（共 ${Math.max(relayCount(view.config), relayStages.length)} 段）`),
+            `第 ${liveInfo.generation} 代内接力阶段进展（共 ${Math.max(relayCount(view.config, catalog), relayStages.length)} 段）`),
           h("div", { className: "eg-cell-chips", style: { marginTop: "6px" } },
             relayStages.map((st) => {
               const lead = st.leader;
@@ -5152,10 +5152,30 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         body) : null);
     }
 
-    /** Relay stages a generation runs (ecogym.evolution.relay.effective_relay_stages): each needs 35 evolver minutes. */
-    function relayCount(config) {
-      const wanted = Math.max(1, Number(config?.relay_stages) || 1);
-      return Math.max(1, Math.min(wanted, Math.floor((Number(config?.evolver_minutes) || 0) / 35)));
+    const DEFAULT_MIN_STAGE_MINUTES = 20;
+
+    function minStageMinutes(catalog) {
+      const val = Number(catalog?.min_stage_minutes);
+      return Number.isFinite(val) && val > 0 ? val : DEFAULT_MIN_STAGE_MINUTES;
+    }
+
+    /** Relay stages a generation runs (ecogym.evolution.relay.effective_relay_stages): each needs minStageMinutes (default 20). */
+    function relayCount(config, minStageOrWanted, minStageOverride) {
+      if (config && typeof config === "object") {
+        const stageMin = typeof minStageOrWanted === "object"
+          ? minStageMinutes(minStageOrWanted)
+          : (Number.isFinite(Number(minStageOrWanted)) && Number(minStageOrWanted) > 0
+            ? Number(minStageOrWanted)
+            : DEFAULT_MIN_STAGE_MINUTES);
+        const wanted = Math.max(1, Number(config.relay_stages) || 1);
+        return Math.max(1, Math.min(wanted, Math.floor((Number(config.evolver_minutes) || 0) / stageMin)));
+      }
+      const evolverMinutes = Number(config) || 0;
+      const wanted = Math.max(1, Number(minStageOrWanted) || 1);
+      const stageMin = Number.isFinite(Number(minStageOverride)) && Number(minStageOverride) > 0
+        ? Number(minStageOverride)
+        : DEFAULT_MIN_STAGE_MINUTES;
+      return Math.max(1, Math.min(wanted, Math.floor(evolverMinutes / stageMin)));
     }
 
     /** Dual-mode model-tool defaults, status tags, and fallback catalog when catalog.model_tools is absent. */
@@ -6031,7 +6051,8 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     /** The run's settings; advice for its agents is written on the 专家 page (one form for every run). */
     function ConfigCard({ view, catalog, go }) {
       const config = view.config || {};
-      const stages = relayCount(config);
+      const minStage = minStageMinutes(catalog);
+      const stages = relayCount(config, minStage);
       const trainTasks = (view.suite?.train || []).length;
       const finalCap = stages > 1
         ? effectiveRelayFinalists(config.candidates, {
@@ -6043,7 +6064,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       const relayText = stages > 1
         ? `${stages} 阶段接力（每阶段 ${config.relay_candidates || `自动 ${effectiveRelayCandidates(config.candidates, 0, config.beam_width)}`} 候选 × ${config.relay_batch || "自动分层"} 任务） → 终审${finalCap < Number(config.candidates || 1) ? `上限 ${finalCap}（配置 ${config.candidates}）` : ` ${finalCap} `}候选`
         : Number(config.relay_stages || 1) > 1
-          ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 35 分钟，0.6.0 起按单段全量运行`
+          ? `设了 ${config.relay_stages} 阶段，但每代评审 ${config.evolver_minutes} 分钟不够每阶段 ${minStage} 分钟，0.6.0 起按单段全量运行`
           : "关闭（单段全量）";
       const fastText = config.template_fast_track ? "纯模板候选一律走快速通道"
         : config.auto_fast_track ? "智能体 ≥85% 保留模板，或 ≥65% 保留且强模板 ≥0.25、智能体相对模板净增 ≤+0.001 时，纯模板候选自动走快速通道（连续 3 代未采纳回切 1 代智能体探针；最后一代仍跑智能体）" : "常规双层回合";
@@ -6473,15 +6494,16 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         }));
         toast("已恢复推荐默认配置（保留模型选择）");
       };
+      const minStage = minStageMinutes(catalog);
       const set = (key) => (event) => {
         const value = event.target.value;
         setValues((old) => {
           const next = { ...old, [key]: value };
           const picked = key === "suite" ? suites.find((item) => item.id === value) : null;
           if (picked?.repeats) next.repeats = picked.repeats; // another suite: its own design
-          // each relay stage's evolver needs 35 minutes (relay.MIN_STAGE_MINUTES): give it the time it asks for
+          // each relay stage's evolver needs minStage minutes (relay.MIN_STAGE_MINUTES, default 20): give it the time it asks for
           const stages = key === "relay_stages" ? Number(value) || 1 : 1;
-          if (stages > 1 && (Number(old.evolver_minutes) || 0) < 35 * stages) next.evolver_minutes = String(35 * stages);
+          if (stages > 1 && (Number(old.evolver_minutes) || 0) < minStage * stages) next.evolver_minutes = String(minStage * stages);
           return next;
         });
       };
@@ -6510,7 +6532,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
         ? `当前同时运行 ${c} 个回合（> 16），过高并发易触发模型服务商 RPM 限流（HTTP 429）与本机排队积压，建议控制在 4–16 以内。`
         : "";
       const rsWanted = Math.max(1, Number(values.relay_stages) || 1);
-      const rs = relayCount(values);
+      const rs = relayCount(values, minStage);
       const conf = suite?.gates?.confidence ?? 0.95;
       const isSignedRank = suite?.gates?.test === "signed_rank" && n >= 3;
       const srCrit1 = isSignedRank ? (rankCritical(suite, 1) ?? signedRankCritical(n, 1 - conf)) : null;
@@ -6750,7 +6772,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 h("option", { value: "2" }, "2 阶段接力（互补子集快筛 → 优胜接力 → 全量终审）"),
                 h("option", { value: "3" }, "3 阶段接力（更密迭代：3 轮小批接力 → 全量终审）")),
               h("small", null, rsWanted > rs
-                ? `每阶段的评审至少要 35 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
+                ? `每阶段的评审至少要 ${minStage} 分钟：每代评审 ${Number(values.evolver_minutes) || 0} 分钟时按 ${rs > 1 ? `${rs} 阶段` : "单段全量"}运行（请调大每代评审分钟数）`
                 : "在单代内部并行多候选快筛并基于优胜版本接力迭代，最后仅选最优者进入全量门控，不增加 Bonferroni 惩罚；评审时间按阶段均分")),
             rs > 1 ? field("relay_candidates", "每接力阶段候选数（0 = 自动）", { type: "number", min: 0, max: 6, step: 1 },
               rcManual > 0 && beamW > 1 && rc < beamW + 1
@@ -6774,7 +6796,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                     candidates: "1",
                     relay_stages: String(stages),
                     relay_candidates: String(keepExplore),
-                    evolver_minutes: String(Math.max(Number(old.evolver_minutes) || 0, 35 * stages)),
+                    evolver_minutes: String(Math.max(Number(old.evolver_minutes) || 0, minStage * stages)),
                   };
                 }),
               }, "改用推荐：终审 1 候选 + 2 阶段接力")) : null) : null,
@@ -6802,7 +6824,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               variant: m === epMin && em === evMin ? "primary" : "outline",
               onClick: () => setValues((old) => {
                 const stages = Math.max(1, Number(old.relay_stages) || 1);
-                return { ...old, minutes: String(epMin), evolver_minutes: String(Math.max(evMin, stages > 1 ? 35 * stages : evMin)) };
+                return { ...old, minutes: String(epMin), evolver_minutes: String(Math.max(evMin, stages > 1 ? minStage * stages : evMin)) };
               }),
             }, `${name}${note ? ` · ${note}` : ""}`))),
             h("small", null, "时间预算是上限不是强制等待：快模型做完会提前结束；慢推理模型（如 Sage）建议选 30–45 分钟以上，减少「到时结束」。")),

@@ -173,7 +173,7 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
 
             info1 = self.rel.build_release(troot, release_tag="v31", git_sha="deadbee")
             self.assertEqual(info1["release"], "v31")
-            self.assertEqual(len(info1["notebooks"]), 4)
+            self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
             self.assertTrue(all(p.startswith("dist/v31_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
@@ -189,7 +189,7 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
 
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
         # Always validates live colab/ templates (AST, NEON overlay, V31 contracts, SHA parity vs deterministic src/)
-        # & core purity; when dist/ artifacts exist (after --release v31), validates tarball & all 4 V31 notebooks too.
+        # & core purity; when dist/ artifacts exist (after --release v31), validates tarball & all 6 V31 notebooks too.
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
         errors = self.rel.check_release(REPO_ROOT, release_tag="v31", require_dist=has_dist)
         self.assertEqual(errors, [], f"Live repo release sync errors: {errors}")
