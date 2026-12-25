@@ -208,6 +208,327 @@ _BOILERPLATE_FALSIFICATIONS = frozenset({
 })
 _MAX_FRONTMATTER_CHARS = 16_384
 
+MODE_B_SCOPED_MECHANISMS: frozenset[str] = frozenset({
+    "standalone_model_artifact",
+    "causal_model_training",
+    "pretrained_model_tool",
+    "deep_ts",
+    "deep_tabular",
+    "sciml_neural",
+    "tsfm_foundation",
+    "tabfm_foundation",
+    "standalone_artifact",
+    "custom_model",
+})
+_MODE_B_BUILTIN_TRAINER_RE = re.compile(
+    r"\b(dlinear_revin|itransformer_revin|timexer_revin|patchtst_revin|"
+    r"mirnn_masked|nsm_ude_pulse|builtin_ridge_mlp|realmlp|tabm|"
+    r"chronos3_cov|chronos3_univar|timesfm25|tabpfn_v2|tabicl_v2|"
+    r"custom:[A-Za-z0-9_./-]+)\b",
+    re.I,
+)
+_MODE_B_TOPIC_RE = re.compile(
+    r"(?:mode\s*[-_]?b|gpu|standalone[_ ]?model|predict_artifact|train_standalone|"
+    r"sandbox_py|model_def\.py|sequence_forecaster|tabular_regressor|"
+    r"dlinear_revin|itransformer_revin|timexer_revin|patchtst_revin|"
+    r"mirnn_masked|nsm_ude_pulse|realmlp|tabm|tsfm|tabfm|"
+    r"深度模型|神经模型|神经网络|模型制品|独立训练|独立模型)",
+    re.I,
+)
+_MODE_B_NEGATIVE_RE = re.compile(
+    r"(?:失败|无效|证伪|跳过|放弃|不适用|退化|崩塌|崩溃|停用|禁用|黑名单|"
+    r"fail(?:ed|ure)?|falsif(?:y|ied)|skip(?:ped)?|drop(?:ped)?|abandon|"
+    r"blacklist|dead[_ -]?end|negative|worse|regress(?:ion|ed)?|unusable|harmful)",
+    re.I,
+)
+_MODE_B_SCOPE_TAG_RE = re.compile(r"\[mode_b_scope:", re.I)
+_UNSPECIFIED_SCOPE_TOKENS: frozenset[str] = frozenset({"", "unspecified", "unknown", "none", "n/a", "all", "*"})
+
+
+@dataclass(frozen=True, slots=True)
+class ModeBFailureScope:
+    """Explicit scope tuple ``(trainer, feature_schema_version, action_policy_enforced)`` for Mode B outcomes."""
+
+    trainer: str = ""
+    feature_schema_version: str = ""
+    action_policy_enforced: bool | None = None
+
+    def scope_key(self) -> tuple[str, str, bool | None]:
+        return (
+            str(self.trainer or "").strip().lower(),
+            str(self.feature_schema_version or "").strip().lower(),
+            self.action_policy_enforced if isinstance(self.action_policy_enforced, bool) else None,
+        )
+
+    def is_specified(self) -> bool:
+        t_norm = str(self.trainer or "").strip().lower()
+        return t_norm not in _UNSPECIFIED_SCOPE_TOKENS
+
+    def label(self) -> str:
+        t_val = str(self.trainer or "").strip() or "unspecified"
+        s_val = str(self.feature_schema_version or "").strip() or "unspecified"
+        e_val = (
+            "true"
+            if self.action_policy_enforced is True
+            else ("false" if self.action_policy_enforced is False else "unknown")
+        )
+        return f"trainer={t_val}, feature_schema_version={s_val}, action_policy_enforced={e_val}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trainer": str(self.trainer or "").strip() or "unspecified",
+            "feature_schema_version": str(self.feature_schema_version or "").strip() or "unspecified",
+            "action_policy_enforced": (
+                self.action_policy_enforced if isinstance(self.action_policy_enforced, bool) else None
+            ),
+        }
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | ModeBFailureScope | None) -> ModeBFailureScope:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, Mapping):
+            return cls()
+        raw_enf = raw.get("action_policy_enforced")
+        enf: bool | None = raw_enf if isinstance(raw_enf, bool) else None
+        return cls(
+            trainer=str(raw.get("trainer") or "").strip(),
+            feature_schema_version=str(raw.get("feature_schema_version") or "").strip(),
+            action_policy_enforced=enf,
+        )
+
+
+def extract_mode_b_failure_scope(
+    item: Mapping[str, Any] | None,
+    *,
+    fallback_text: str = "",
+) -> ModeBFailureScope:
+    """Extract canonical ``(trainer, feature_schema_version, action_policy_enforced)`` from an artifact or note."""
+
+    raw = item if isinstance(item, Mapping) else {}
+    nested_scope = raw.get("mode_b_scope") if isinstance(raw.get("mode_b_scope"), Mapping) else {}
+    metrics = raw.get("metrics") if isinstance(raw.get("metrics"), Mapping) else {}
+    fs = raw.get("feature_schema") if isinstance(raw.get("feature_schema"), Mapping) else {}
+    cfg = raw.get("config") if isinstance(raw.get("config"), Mapping) else {}
+
+    trainer = ""
+    for cand_t in (
+        nested_scope.get("trainer"),
+        raw.get("trainer"),
+        raw.get("trainer_or_script"),
+        raw.get("model_id"),
+        metrics.get("trainer"),
+    ):
+        s = str(cand_t or "").strip()
+        if s and s.lower() not in _UNSPECIFIED_SCOPE_TOKENS:
+            trainer = s
+            break
+    if not trainer and fallback_text:
+        m_tr = _MODE_B_BUILTIN_TRAINER_RE.search(fallback_text)
+        if m_tr:
+            trainer = m_tr.group(1)
+
+    schema_ver = ""
+    for cand_s in (
+        nested_scope.get("feature_schema_version"),
+        raw.get("feature_schema_version"),
+        fs.get("feature_schema_version"),
+        metrics.get("feature_schema_version"),
+    ):
+        s = str(cand_s or "").strip()
+        if s and s.lower() not in _UNSPECIFIED_SCOPE_TOKENS:
+            schema_ver = s
+            break
+    if not schema_ver:
+        seq_v = fs.get("sequence_feature_version")
+        tab_v = fs.get("tabular_feature_version")
+        if isinstance(seq_v, int) and not isinstance(seq_v, bool) and seq_v > 0:
+            schema_ver = f"seq_v{seq_v}"
+        elif isinstance(tab_v, int) and not isinstance(tab_v, bool) and tab_v > 0:
+            schema_ver = f"tab_v{tab_v}"
+        else:
+            cv = str(raw.get("contract_version") or metrics.get("contract_version") or "").strip()
+            track_val = str(raw.get("inference_track") or metrics.get("inference_track") or "").strip().lower()
+            if cv:
+                schema_ver = cv
+            elif track_val == "sandbox_py":
+                schema_ver = "sandbox_py_v2"
+
+    enf: bool | None = None
+    for container in (nested_scope, raw, metrics, fs, cfg):
+        v = container.get("action_policy_enforced")
+        if isinstance(v, bool):
+            enf = v
+            break
+
+    return ModeBFailureScope(
+        trainer=trainer,
+        feature_schema_version=schema_ver,
+        action_policy_enforced=enf,
+    )
+
+
+def is_mode_b_negative_note(text: str, *, kind: str = "") -> bool:
+    """True when a note records a negative outcome or falsification claim involving Mode B modeling."""
+
+    txt = str(text or "").strip()
+    if not txt or not _MODE_B_TOPIC_RE.search(txt):
+        return False
+    if str(kind or "").strip().lower() == "dead_end":
+        return True
+    return bool(_MODE_B_NEGATIVE_RE.search(txt))
+
+
+def scope_mode_b_note(
+    text: str,
+    *,
+    kind: str = "dead_end",
+    trainer: str = "",
+    feature_schema_version: str = "",
+    action_policy_enforced: bool | None = None,
+    model_artifacts: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Attach an explicit ``(trainer, feature_schema_version, action_policy_enforced)`` scope to Mode B notes.
+
+    Prevents a single misconfigured built-in call or pre-V30 schema failure from becoming an unscoped
+    blanket blacklist against Mode B GPU modeling across future generations.
+    """
+
+    clean_text = str(text or "").strip()
+    has_explicit_scope = bool(
+        str(trainer or "").strip()
+        or str(feature_schema_version or "").strip()
+        or isinstance(action_policy_enforced, bool)
+    )
+    if not has_explicit_scope and not is_mode_b_negative_note(clean_text, kind=kind):
+        return {"scoped": False, "text": clean_text, "mode_b_scope": None}
+
+    inferred = extract_mode_b_failure_scope({}, fallback_text=clean_text)
+    matched_art: Mapping[str, Any] | None = None
+    low_txt = clean_text.lower()
+    for art in reversed(list(model_artifacts or ())):
+        if not isinstance(art, Mapping):
+            continue
+        a_tr = str(art.get("trainer") or "").strip().lower()
+        a_name = str(art.get("name") or "").strip().lower()
+        a_dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()[:12]
+        if (
+            (trainer and a_tr == str(trainer).strip().lower())
+            or (inferred.trainer and a_tr == inferred.trainer.lower())
+            or (a_name and len(a_name) >= 4 and a_name in low_txt)
+            or (a_dig and len(a_dig) >= 8 and a_dig in low_txt)
+        ):
+            matched_art = art
+            break
+    art_scope = extract_mode_b_failure_scope(matched_art) if matched_art is not None else ModeBFailureScope()
+
+    eff_trainer = str(trainer or "").strip() or art_scope.trainer or inferred.trainer or "unspecified"
+    eff_schema = (
+        str(feature_schema_version or "").strip()
+        or art_scope.feature_schema_version
+        or inferred.feature_schema_version
+        or "unspecified"
+    )
+    eff_enf: bool | None = (
+        action_policy_enforced
+        if isinstance(action_policy_enforced, bool)
+        else (
+            art_scope.action_policy_enforced
+            if isinstance(art_scope.action_policy_enforced, bool)
+            else inferred.action_policy_enforced
+        )
+    )
+    scope = ModeBFailureScope(
+        trainer=eff_trainer,
+        feature_schema_version=eff_schema,
+        action_policy_enforced=eff_enf,
+    )
+    if _MODE_B_SCOPE_TAG_RE.search(clean_text):
+        scoped_text = clean_text
+    else:
+        tag = (
+            f"[mode_b_scope: {scope.label()} | "
+            "仅限该具体配置，不证伪其他 Mode B 训练器/轨道或升级后契约]"
+        )
+        scoped_text = f"{clean_text} {tag}".strip()
+    return {
+        "scoped": True,
+        "text": scoped_text,
+        "mode_b_scope": scope.to_dict(),
+    }
+
+
+def mode_b_falsification_applies(
+    recorded_scope: Mapping[str, Any] | ModeBFailureScope | None,
+    target_scope: Mapping[str, Any] | ModeBFailureScope | None,
+) -> bool:
+    """Return True ONLY when a Mode B falsification scope matches the target's exact configuration.
+
+    Guarantees:
+    - Unscoped blanket notes (``trainer`` missing/unspecified) NEVER block any Mode B configuration.
+    - Unenforced/misconfigured failures (``action_policy_enforced`` is False/None) NEVER block enforced runs.
+    - Different trainers or upgraded ``feature_schema_version`` (e.g. pre-V30 -> V30) NEVER cross-block.
+    """
+
+    rec = ModeBFailureScope.from_mapping(recorded_scope)
+    tgt = ModeBFailureScope.from_mapping(target_scope)
+    rec_t, rec_s, rec_e = rec.scope_key()
+    tgt_t, tgt_s, tgt_e = tgt.scope_key()
+
+    if rec_t in _UNSPECIFIED_SCOPE_TOKENS or tgt_t in _UNSPECIFIED_SCOPE_TOKENS:
+        return False
+    if rec_t != tgt_t:
+        return False
+    if tgt_e is True and rec_e is not True:
+        return False
+    if rec_e is not None and tgt_e is not None and rec_e != tgt_e:
+        return False
+    if rec_s in _UNSPECIFIED_SCOPE_TOKENS and tgt_s not in _UNSPECIFIED_SCOPE_TOKENS:
+        return False
+    return not (rec_s not in _UNSPECIFIED_SCOPE_TOKENS and tgt_s not in _UNSPECIFIED_SCOPE_TOKENS and rec_s != tgt_s)
+
+
+def _extract_candidate_mode_b_scopes(
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    mechanism_tags: Sequence[str],
+    model_artifacts: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect deduplicated ``ModeBFailureScope`` dicts for Mode B artifacts referenced by a candidate."""
+
+    if not (set(mechanism_tags or ()) & MODE_B_SCOPED_MECHANISMS):
+        return []
+    blob = "\n".join(
+        str(ch.get("patch") or "")
+        for ch in (changes or ())
+        if isinstance(ch, Mapping) and str(ch.get("path") or "").startswith("template/")
+    ).lower()
+    scopes: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, bool | None]] = set()
+    for art in model_artifacts or ():
+        if not isinstance(art, Mapping):
+            continue
+        dig = str(art.get("artifact_digest") or art.get("digest") or "").strip().lower()
+        name = str(art.get("name") or "").strip().lower()
+        trainer = str(art.get("trainer") or "").strip().lower()
+        matched = bool(
+            (dig and len(dig) >= 12 and dig[:12] in blob)
+            or (name and len(name) >= 4 and name in blob)
+            or (trainer and len(trainer) >= 4 and trainer in blob)
+        )
+        if not matched:
+            continue
+        sc = extract_mode_b_failure_scope(art)
+        sk = sc.scope_key()
+        if sk not in seen_keys:
+            seen_keys.add(sk)
+            scopes.append(sc.to_dict())
+    if not scopes and blob:
+        inferred = extract_mode_b_failure_scope({}, fallback_text=blob)
+        if inferred.is_specified():
+            scopes.append(inferred.to_dict())
+    return scopes
+
 
 def _signed(value: Any, digits: int = 4) -> str:
     fv = finite_float(value)
@@ -3915,6 +4236,11 @@ def build_attribution_records(
                 set(profile.get("model_families") or ())
                 | {str(f) for f in (cand.get("families") or ()) if str(f)}
             )
+            cand_mode_b_scopes = _extract_candidate_mode_b_scopes(
+                changes,
+                mechanism_tags=(*profile["mechanism_tags"], *cand_families),
+                model_artifacts=(*all_model_artifacts, *round_artifacts),
+            )
             records.append({
                 "generation": gen,
                 "name": name,
@@ -3957,6 +4283,7 @@ def build_attribution_records(
                     else {}
                 ),
                 "mechanism_tags": profile["mechanism_tags"],
+                **({"mode_b_scopes": cand_mode_b_scopes} if cand_mode_b_scopes else {}),
                 "edit_scopes": profile["edit_scopes"],
                 "changed_symbols": profile["changed_symbols"],
                 "dimensions": profile["dimensions"],
@@ -4752,8 +5079,11 @@ def _render_model_artifacts_section(view: Mapping[str, Any]) -> list[str]:
         "",
         "## 4. 独立训练模型制品记录（`evolver_model_trained`）",
         "",
-        "| 代 | 名称 | 类型 | 训练器 | 制品摘要 | 样本外 pre | 样本外 uq | 耗时(s) |",
-        "|---:|---|---|---|---|---:|---:|---:|",
+        "> 负向结果严格限定在对应 `(trainer, feature_schema_version, action_policy_enforced)` 配置内，"
+        "不代表整个 Mode B GPU 建模或其他训练器/升级后契约失效。",
+        "",
+        "| 代 | 名称 | 类型 | 训练器 | Schema / 策略约束 | 制品摘要 | 样本外 pre | 样本外 uq | 耗时(s) |",
+        "|---:|---|---|---|---|---|---:|---:|---:|",
     ]
     for art in model_artifacts[-12:]:
         dig = str(art.get("artifact_digest") or art.get("digest") or "")[:12]
@@ -4762,9 +5092,14 @@ def _render_model_artifacts_section(view: Mapping[str, Any]) -> list[str]:
         uq_s = _signed(metrics.get("calibration_uq_mean", art.get("uq_mean")), 4)
         sec_v = finite_float(art.get("seconds"))
         sec_s = f"{sec_v:.1f}" if sec_v is not None else "–"
+        sc = extract_mode_b_failure_scope(art)
+        enf_lbl = "enforced=true" if sc.action_policy_enforced is True else (
+            "enforced=false" if sc.action_policy_enforced is False else "enforced=?"
+        )
+        scope_cell = f"`{sc.feature_schema_version or 'unspecified'}` / `{enf_lbl}`"
         out.append(
             f"| g{int(art.get('generation') or 0)} | `{art.get('name', '')}` | `{art.get('kind', '')}` | "
-            f"`{art.get('trainer', '')}` | `{dig}` | {pre_s} | {uq_s} | {sec_s} |"
+            f"`{art.get('trainer', '')}` | {scope_cell} | `{dig}` | {pre_s} | {uq_s} | {sec_s} |"
         )
     return out
 
@@ -4955,6 +5290,8 @@ def render_trial_journal(
             syms = ",".join((var.get("changed_symbols") or ())[:3])
             m_cell = f"{mechs}" + (f" (`{syms}`)" if syms else "")
             note = _clip(str(var.get("problem") or ("分组符号分裂" if var.get("group_split") else "本地显著为负")), 80)
+            if set(var.get("mechanisms") or ()) & MODE_B_SCOPED_MECHANISMS and not _MODE_B_SCOPE_TAG_RE.search(note):
+                note = f"{note} [仅限该 Mode B 配置，不证伪其他训练器/契约]"
             rstage = var.get("relay_stage")
             gen_lbl = f"g{var['generation']}-r{rstage}" if rstage else f"g{var['generation']}"
             lines.append(
@@ -5121,10 +5458,40 @@ def build_experience_artifacts(
     has_rounds = any(int(r.get("generation") or 0) > 0 for r in (view.get("rounds") or ()))
     has_screens = bool(view.get("screens"))
     has_artifacts = bool(view.get("model_artifacts"))
+    dead_ends_raw = playbook_dead_ends(playbook)
+    # Attach explicit Mode B failure scopes to Mode B dead-end entries so downstream checks never
+    # permanently blacklist Mode B GPU modeling from a single misconfigured or pre-V30 failure.
+    scopes_by_mech: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        rec_scopes = rec.get("mode_b_scopes")
+        if not isinstance(rec_scopes, list) or not rec_scopes:
+            continue
+        for tag in (*(rec.get("mechanism_tags") or ()), *(rec.get("model_families") or ())):
+            if tag in MODE_B_SCOPED_MECHANISMS:
+                bucket = scopes_by_mech.setdefault(str(tag), [])
+                for sc in rec_scopes:
+                    if isinstance(sc, Mapping) and sc not in bucket:
+                        bucket.append(dict(sc))
+    scoped_dead_ends: list[dict[str, Any]] = []
+    for item in dead_ends_raw:
+        entry_copy = dict(item)
+        e_tags = set(entry_copy.get("mechanism_tags") or ())
+        if entry_copy.get("mechanism_id"):
+            e_tags.add(str(entry_copy["mechanism_id"]))
+        mb_hits = sorted(e_tags & MODE_B_SCOPED_MECHANISMS)
+        if mb_hits:
+            collected: list[dict[str, Any]] = []
+            for tag in mb_hits:
+                for sc in scopes_by_mech.get(tag, ()):
+                    if sc not in collected:
+                        collected.append(sc)
+            entry_copy["scoped_mode_b_only"] = True
+            entry_copy["mode_b_scopes"] = collected
+        scoped_dead_ends.append(entry_copy)
     return {
         "attribution_records": records,
         "playbook": playbook,
-        "playbook_dead_ends": playbook_dead_ends(playbook),
+        "playbook_dead_ends": scoped_dead_ends,
         "attribution_md": render_attribution_ledger(records) if records else "",
         "lineage_md": render_lineage_chain(view, records) if (records or has_rounds) else "",
         "trial_journal_md": render_trial_journal(view, records) if (has_screens or has_artifacts) else "",
@@ -5146,6 +5513,7 @@ __all__ = [
     "MECHANISM_LABELS",
     "MECHANISM_TAXONOMY",
     "MECHANISM_TO_DIM",
+    "MODE_B_SCOPED_MECHANISMS",
     "PLAYBOOK_CATEGORIES",
     "PLAYBOOK_OPS",
     "PLAYBOOK_STATUSES",
@@ -5160,6 +5528,7 @@ __all__ = [
     "VERDICT_LOCAL_TO_HIDDEN_ILLUSION",
     "VERDICT_TRADE_OFF_SPECIALIST",
     "HypothesisSpec",
+    "ModeBFailureScope",
     "analyze_screen_ablations",
     "apply_playbook_deltas",
     "audit_mechanism_coverage",
@@ -5171,8 +5540,11 @@ __all__ = [
     "episode_note_veracity_badge",
     "extract_change_profile",
     "extract_diff_symbols",
+    "extract_mode_b_failure_scope",
     "has_meaningful_falsification",
     "hypothesis_warnings",
+    "is_mode_b_negative_note",
+    "mode_b_falsification_applies",
     "parse_hypothesis",
     "playbook_dead_ends",
     "render_attribution_ledger",
@@ -5180,6 +5552,7 @@ __all__ = [
     "render_experience_bank",
     "render_lineage_chain",
     "render_trial_journal",
+    "scope_mode_b_note",
     "strip_hypothesis_frontmatter",
     "summarize_screen_batch",
     "verify_playbook_delta",
