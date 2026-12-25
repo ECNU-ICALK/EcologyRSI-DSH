@@ -1,820 +1,767 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Fig 1 · EcologyRSI-DSH 全局架构</title>
+  <title>Fig 1 · System Architecture</title>
   <link rel="stylesheet" href="common.css" />
   <style>
-    html, body {
-      width: 1460px;
-      height: 900px;
+    .slide {
+      width: 1400px;
+      height: 800px;
+      padding: 10px;
+      gap: 10px;
     }
 
-    .body-stage {
+    .top-flow {
+      display: flex;
+      align-items: stretch;
+      height: 658px;
+      gap: 0;
+    }
+
+    /* Stage A */
+    .stage-a {
+      width: 278px;
+      flex-shrink: 0;
+      gap: 0;
+    }
+    .stage-a-body {
       flex: 1;
-      position: relative;
-      padding: 16px 22px 46px 22px;
-      display: grid;
-      grid-template-columns: 304px 44px 1fr;
-      grid-template-rows: 1fr;
-      background: #FFFFFF;
-      min-height: 0;
-    }
-
-    /* Overlay SVG strictly for clean gutter arrows */
-    #connector-layer {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      pointer-events: none;
-      z-index: 20;
-    }
-
-    /* Left Column: Harness Anatomy */
-    .harness-col {
-      background: linear-gradient(180deg, #F8FAFC 0%, #F0FDFA 100%);
-      border: 1.5px solid #0F766E;
-      border-radius: 13px;
-      padding: 14px 14px 12px 14px;
       display: flex;
       flex-direction: column;
-      gap: 9px;
-      position: relative;
-      z-index: 2;
-      box-shadow: 0 2px 8px rgba(15, 118, 110, 0.06);
-    }
-
-    .col-header {
-      display: flex;
-      align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      padding-bottom: 8px;
-      border-bottom: 1px solid #CCFBF1;
+      padding-top: 9px;
     }
 
-    .col-title {
-      font-size: 14.5px;
-      font-weight: 800;
-      color: var(--teal-strong);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      white-space: nowrap;
-    }
-
-    .file-card {
-      background: #FFFFFF;
-      border: 1px solid #CBD5E1;
-      border-left: 3.5px solid #0D9488;
-      border-radius: 8px;
-      padding: 8px 10px;
+    /* Coral inter-stage corridor */
+    .corridor {
+      width: 50px;
+      flex-shrink: 0;
       display: flex;
       flex-direction: column;
-      gap: 3px;
-    }
-
-    .file-card.optional {
-      border-left-color: #4F46E5;
-      border-style: dashed;
-      border-left-style: solid;
-      background: #F8FAFF;
-    }
-
-    .file-name {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--ink-primary);
-      display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 5px;
-      white-space: nowrap;
-    }
-
-    .file-desc {
-      font-size: 12.5px;
-      color: var(--ink-secondary);
-      line-height: 1.32;
-    }
-
-    .harness-footer {
-      margin-top: auto;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: #CCFBF1;
-      border: 1px solid #99F6E4;
-      font-size: 12px;
-      font-weight: 600;
-      color: #0F766E;
-      line-height: 1.35;
-      text-align: center;
-    }
-
-    /* Right Side: Dual-Loop Architecture */
-    .right-arena {
-      grid-column: 3;
-      display: grid;
-      grid-template-rows: 342px 44px 1fr;
-      height: 100%;
-      position: relative;
-      z-index: 2;
-      min-width: 0;
-    }
-
-    /* Top Row: Sandbox Inner Loop + Leakage Wall + Host Judge */
-    .top-row {
-      display: grid;
-      grid-template-columns: 1.24fr 64px 0.96fr;
-      height: 100%;
-    }
-
-    .zone-box {
-      border-radius: 13px;
-      padding: 13px 15px;
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-      position: relative;
-    }
-
-    .zone-sandbox {
-      background: #FFFDF7;
-      border: 2px dashed #D97706;
-      box-shadow: 0 2px 8px rgba(217, 119, 6, 0.06);
-    }
-
-    .zone-judge {
-      background: #F6FEFC;
-      border: 1.8px solid #0F766E;
-      box-shadow: 0 2px 8px rgba(15, 118, 110, 0.07);
-    }
-
-    .zone-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .zone-title {
-      font-size: 15px;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      gap: 7px;
-    }
-
-    .inner-card {
-      background: #FFFFFF;
-      border: 1px solid #E2E8F0;
-      border-radius: 8px;
-      padding: 8px 11px;
-      display: flex;
-      flex-direction: column;
+      justify-content: center;
       gap: 4px;
     }
-
-    .inner-card.amber-soft {
-      background: #FEF3C7;
-      border-color: #FDE68A;
-    }
-
-    .inner-card.teal-soft {
-      background: #CCFBF1;
-      border-color: #99F6E4;
-    }
-
-    .inner-card.indigo-soft {
-      background: #EEF2FF;
-      border: 1px dashed #818CF8;
-    }
-
-    .card-hd {
+    .corridor .arrow-lbl {
       font-size: 13px;
-      font-weight: 700;
-      color: var(--ink-primary);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
     }
 
-    .card-bd {
-      font-size: 12.5px;
-      color: var(--ink-secondary);
-      line-height: 1.36;
+    /* Stage B (HERO) */
+    .stage-b {
+      width: 668px;
+      flex-shrink: 0;
+      gap: 0;
     }
-
-    .bridge-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 8px;
-      margin-top: auto;
-    }
-
-    /* Leakage Wall Column */
-    .wall-gutter {
+    .stage-b-body {
+      flex: 1;
       display: flex;
       flex-direction: column;
+      padding-top: 8px;
+      position: relative;
+    }
+
+    .inner-loop-zone {
+      border: 1.8px dashed var(--pine-border);
+      background: rgba(255, 255, 255, 0.48);
+      border-radius: 11px;
+      padding: 8px;
+      display: flex;
+      gap: 8px;
+    }
+
+    .mid-row {
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+    }
+
+    .mid-arrow {
+      width: 46px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+    }
+
+    .v-arrow-row {
+      height: 25px;
+      display: flex;
       align-items: center;
       justify-content: center;
       position: relative;
     }
 
-    .wall-line {
-      position: absolute;
-      top: 10px;
-      bottom: 10px;
-      left: 50%;
-      width: 0;
-      border-left: 2.5px dashed #E11D48;
-      transform: translateX(-50%);
-    }
-
-    .wall-pill {
-      position: relative;
-      z-index: 3;
-      background: #FFF1F2;
-      border: 1.5px solid #E11D48;
-      color: #BE123C;
-      font-size: 11.5px;
-      font-weight: 800;
-      padding: 6px 5px;
-      border-radius: 7px;
-      writing-mode: vertical-rl;
-      letter-spacing: 0.12em;
-      margin-top: 66px;
-    }
-
-    /* Bottom Row: Outer Meta-Evolver + Adoption Gate + Independent Verify & Outputs */
-    .bottom-row {
-      grid-row: 3;
-      display: grid;
-      grid-template-columns: 1.55fr 40px 0.85fr;
-      height: 100%;
-    }
-
-    .zone-evolver {
-      background: #F8F9FF;
-      border: 1.8px solid #4338CA;
-      border-radius: 13px;
-      padding: 13px 15px;
+    .gate-card {
+      padding: 9px 12px;
       display: flex;
-      flex-direction: column;
-      gap: 10px;
-      box-shadow: 0 2px 8px rgba(67, 56, 202, 0.06);
-    }
-
-    .evolver-split {
-      display: grid;
-      grid-template-columns: 1.24fr 0.88fr;
+      align-items: center;
       gap: 12px;
-      flex: 1;
     }
 
-    .engine-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      justify-content: space-between;
+    .loop-footer {
+      height: 28px;
+      margin-top: 3px;
+      position: relative;
     }
 
-    .engine-item {
-      background: #FFFFFF;
-      border: 1px solid #C7D2FE;
-      border-left: 3.5px solid #4338CA;
-      border-radius: 8px;
-      padding: 7px 10px;
-    }
-
-    .engine-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--indigo-strong);
-      margin-bottom: 2px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .engine-desc {
-      font-size: 12.2px;
-      color: var(--ink-secondary);
-      line-height: 1.32;
-    }
-
-    .gate-box {
-      background: #ECFDF5;
-      border: 1.8px solid #059669;
-      border-radius: 10px;
-      padding: 10px 11px;
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-
-    .gate-title {
-      font-size: 14px;
-      font-weight: 800;
-      color: #047857;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding-bottom: 5px;
-      border-bottom: 1px solid #A7F3D0;
-    }
-
-    .gate-check {
-      font-size: 12.4px;
-      color: #0F172A;
-      line-height: 1.35;
-      display: flex;
-      align-items: flex-start;
-      gap: 6px;
-    }
-
-    .chk-icon {
-      color: #059669;
-      font-weight: 900;
+    /* Stage C */
+    .stage-c {
+      width: 334px;
       flex-shrink: 0;
+      gap: 0;
     }
-
-    .gate-adopt-tag {
-      margin-top: auto;
-      background: #047857;
-      color: #FFFFFF;
-      font-size: 12px;
-      font-weight: 700;
-      padding: 6px 8px;
-      border-radius: 7px;
-      text-align: center;
-    }
-
-    /* Right Bottom: Independent Verify + Outputs */
-    .zone-outputs {
-      grid-column: 3;
-      background: #F8FAFC;
-      border: 1.5px solid #94A3B8;
-      border-radius: 13px;
-      padding: 13px 14px;
+    .stage-c-body {
+      flex: 1;
       display: flex;
       flex-direction: column;
+      justify-content: space-between;
+      padding-top: 9px;
+    }
+
+    /* Card internals */
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .card-with-icon {
+      display: flex;
+      align-items: center;
       gap: 9px;
     }
 
-    .verify-card {
-      background: #FFF1F2;
-      border: 1.5px solid #FDA4AF;
-      border-radius: 9px;
-      padding: 9px 10px;
+    .icon-box {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .gold-center {
+      text-align: center;
       display: flex;
       flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 11px 10px;
+    }
+
+    .gold-center .big-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--gold-text);
+    }
+
+    .gold-center .sub-mono {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #5C430C;
+    }
+
+    .gold-center .sub-italic {
+      font-size: 13.5px;
+      font-style: italic;
+      color: var(--gold-text);
+    }
+
+    /* Score gauge block in Stage C */
+    .gauge-card {
+      padding: 10px 12px 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .gauge-eq {
+      text-align: center;
+      font-family: var(--font-serif);
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    /* Certified bottom card */
+    .cert-card {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 13px 12px;
+    }
+
+    .cert-card .cert-title {
+      font-size: 19px;
+      font-weight: 700;
+      color: var(--white);
+    }
+
+    .cert-card .cert-sub {
+      font-size: 13.5px;
+      font-style: italic;
+      color: #DCECE0;
+    }
+
+    /* Bottom Running Case Strip */
+    .bottom-strip {
+      height: 110px;
+      border-radius: 14px;
+      background: var(--paper-warm);
+      border: 2px dashed var(--cream-border);
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .case-lead {
+      width: 208px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .case-lead-title {
+      font-size: 16.5px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.2;
+    }
+
+    .case-lead-sub {
+      font-size: 14.5px;
+      font-style: italic;
+      font-weight: 700;
+      color: var(--coral-text);
+      margin-top: 2px;
+    }
+
+    .case-steps {
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+    }
+
+    .case-card {
+      flex: 1;
+      background: var(--white);
+      border-radius: 10px;
+      border: 2px solid;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
       gap: 4px;
     }
 
-    .verify-title {
+    .case-card .c-head {
+      font-size: 15.5px;
+      font-weight: 700;
+      line-height: 1.15;
+    }
+
+    .case-card .c-body {
       font-size: 13.5px;
-      font-weight: 700;
-      color: #BE123C;
+      color: var(--ink);
+      line-height: 1.22;
+    }
+
+    .case-arrow {
+      width: 24px;
+      flex-shrink: 0;
       display: flex;
       align-items: center;
-      justify-content: space-between;
+      justify-content: center;
     }
 
-    .verify-list {
-      font-size: 12.2px;
-      color: #334155;
-      line-height: 1.38;
-    }
-
-    .asset-stack {
+    .case-outcome {
+      width: 130px;
+      flex-shrink: 0;
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      flex: 1;
-      justify-content: space-between;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding-left: 6px;
     }
 
-    .asset-pill {
-      background: #FFFFFF;
-      border: 1px solid #CBD5E1;
-      border-radius: 8px;
-      padding: 7px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .asset-hd {
-      font-size: 12.8px;
+    .case-score {
+      font-family: var(--font-mono);
+      font-size: 22px;
       font-weight: 700;
-      color: #0F172A;
+      color: var(--pine-text);
+      line-height: 1;
     }
 
-    .asset-sub {
+    .case-probe {
+      font-family: var(--font-mono);
       font-size: 12px;
-      color: #475569;
-    }
-
-    /* Bottom Feedback Return Lane Banner */
-    .feedback-footnote {
-      position: absolute;
-      bottom: 4px;
-      left: 24px;
-      right: 24px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 11.5px;
-      color: #64748B;
-      z-index: 5;
+      font-weight: 700;
+      color: var(--slate);
     }
   </style>
 </head>
 <body>
-  <div class="page-frame">
-    <div class="canvas-card">
-      <div class="top-accent"></div>
+<div class="slide">
+  <!-- TOP 3-STAGE ARCHITECTURE FLOW -->
+  <div class="top-flow">
 
-      <!-- Header -->
-      <div class="fig-header">
-        <div class="fig-header-left">
-          <div class="fig-kicker-row">
-            <span class="kicker">FIG 1 · GLOBAL ARCHITECTURE</span>
-            <span class="kicker-sub">EcologyRSI-DSH (ecogym v0.6) · 冻结权重双闭环自进化与零泄漏信任边界</span>
+    <!-- STAGE (A): HARNESS ASSET PACK -->
+    <div class="stage stage-cream stage-a">
+      <div class="banner banner-cream">(A) Harness Asset Pack</div>
+      <div class="stage-a-body">
+
+        <!-- Card A1: Policy & Skills -->
+        <div class="card card-cream card-with-icon" style="padding: 16px 10px;">
+          <div class="icon-box">
+            <!-- Hand-inked Scroll / Folder Blueprint SVG -->
+            <svg width="52" height="54" viewBox="0 0 54 56" fill="none">
+              <rect x="7" y="10" width="38" height="40" rx="5" fill="#FBF5E6" stroke="#1E2A26" stroke-width="1.8"/>
+              <path d="M7 16C7 12.5 9.5 10 13 10H23L27 15H41C43.2 15 45 16.8 45 19V22H7V16Z" fill="#E8D8AE" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
+              <rect x="13" y="25" width="26" height="4" rx="2" fill="#256B4E"/>
+              <line x1="13" y1="34" x2="36" y2="34" stroke="#1E2A26" stroke-width="1.7" stroke-linecap="round"/>
+              <line x1="13" y1="40" x2="31" y2="40" stroke="#6E6339" stroke-width="1.7" stroke-linecap="round"/>
+              <circle cx="41" cy="41" r="8.5" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.7"/>
+              <path d="M37.5 41L40 43.5L44.8 38.3" stroke="#1B4D2B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
           </div>
-          <div class="fig-title">全局架构：冻结权重双闭环 Harness 自进化与零泄漏隔离边界</div>
-          <div class="fig-subtitle">冻结 LLM 参数权重，持续进化内容寻址的文件化 Harness；OS 级无网沙箱与宿主确定性零 LLM 裁判严格物理隔离</div>
-        </div>
-        <div class="fig-legend">
-          <span class="legend-pill"><span class="legend-dot" style="background:#D97706"></span>OS 无网解题沙箱</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>宿主零 LLM 裁判</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>外循环元进化</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#BE123C"></span>零泄漏 / 封存边界</span>
-        </div>
-      </div>
-
-      <!-- Stage -->
-      <div class="body-stage" id="stage">
-        <svg id="connector-layer"></svg>
-
-        <!-- Left Column: Harness Asset Anatomy -->
-        <div class="harness-col" id="box-harness">
-          <div class="col-header">
-            <div class="col-title">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-              在任 Harness 资产
-            </div>
-            <span class="badge badge-teal mono">v<sub>t</sub> · SHA-256</span>
-          </div>
-
-          <div class="file-card">
-            <div class="file-name"><span>harness.toml</span><span class="badge badge-slate">清单</span></div>
-            <div class="file-desc">版本元数据、父代谱系指针与运行配置</div>
-          </div>
-
-          <div class="file-card">
-            <div class="file-name"><span>instructions.md</span><span class="badge badge-slate">规范</span></div>
-            <div class="file-desc">研究智能体工作策略、诊断流程与约束</div>
-          </div>
-
-          <div class="file-card">
-            <div class="file-name"><span>skills/*/SKILL.md</span><span class="badge badge-slate">3 技能</span></div>
-            <div class="file-desc">预测实验、时序特征与方法提炼技能库</div>
-          </div>
-
-          <div class="file-card">
-            <div class="file-name"><span>template/predictor.py</span><span class="badge badge-teal">+ ecotk/</span></div>
-            <div class="file-desc">因果预测模板与共享库（回测/特征/混合）</div>
-          </div>
-
-          <div class="file-card">
-            <div class="file-name"><span>memory/lessons.md</span><span class="badge badge-slate">经验</span></div>
-            <div class="file-desc">跨代验证沉淀的结构化机理认知与避坑教训</div>
-          </div>
-
-          <div class="file-card optional">
-            <div class="file-name"><span>template/model_tools.json</span><span class="badge badge-indigo">Mode B</span></div>
-            <div class="file-desc">可选：自主 GPU 训练与安全工件注册配置</div>
-          </div>
-
-          <div class="harness-footer" style="font-size:11.6px;">
-            内容寻址存档 · 逐行可 <span class="mono">diff</span> · 只读挂载沙箱
+          <div style="flex:1;">
+            <div class="card-title" style="color:var(--cream-text); margin-bottom:6px;">Policy &amp; Skills</div>
+            <ul class="bullets" style="font-size:13.8px; gap:5px;">
+              <li><span class="mono">harness.toml</span></li>
+              <li><span class="mono">instructions.md</span></li>
+              <li><span class="mono">skills/*/SKILL.md</span></li>
+            </ul>
           </div>
         </div>
 
-        <!-- Right Arena -->
-        <div class="right-arena">
-          <!-- Top Row: Inner Loop Sandbox + Wall + Host Judge -->
-          <div class="top-row">
-            <!-- Zone 1: Inner Loop Sandbox -->
-            <div class="zone-box zone-sandbox" id="box-sandbox">
-              <div class="zone-header">
-                <div class="zone-title" style="color:#B45309;">
-                  <span class="step-num" style="background:#D97706;">1</span>
-                  内循环解题沙箱（OS 隔离 · 无外网）
-                </div>
-                <span class="badge badge-amber mono">sandbox-exec / bwrap</span>
-              </div>
+        <!-- Down Arrow -->
+        <div class="v-arrow-row" style="height:44px;">
+          <svg width="24" height="40" viewBox="0 0 24 40">
+            <line x1="12" y1="2" x2="12" y2="31" stroke="#B8323B" stroke-width="2.2"/>
+            <polygon points="12,38 7.5,29 16.5,29" fill="#B8323B"/>
+          </svg>
+          <span class="arrow-lbl" style="position:absolute; left:144px;">compose</span>
+        </div>
 
-              <div class="inner-card amber-soft">
-                <div class="card-hd">
-                  <span>可见数据范围（严格限定本地期）</span>
-                  <span class="mono" style="font-size:11.5px; color:#92400E;">禁止访问隐藏 / 封存期</span>
-                </div>
-                <div class="card-bd">
-                  仅挂载 <span class="code-chip">calibration_fit</span> + <span class="code-chip">calibration_uq</span>、数据剖析 <span class="code-chip">profile.md</span> 与起点基线 <span class="code-chip">start_eval.json</span>
-                </div>
-              </div>
-
-              <div class="inner-card">
-                <div class="card-hd">
-                  <span>冻结权重研究智能体 &amp; 局部防过拟合门控</span>
-                  <span class="badge badge-slate mono">walk_forward/1</span>
-                </div>
-                <div class="card-bd">
-                  自主迭代 <span class="code-chip">predictor.py</span> → 须过 <b>100% 覆盖</b>、阶梯替换门槛、<b>3 子窗一致</b>、早折 <span class="code-chip">calibration_pre</span> 非退化与本地探针棘轮，方提交候选（或结构化 <span class="code-chip">keep_start</span>）
-                </div>
-              </div>
-
-              <div class="bridge-grid">
-                <div class="inner-card" style="background:#FFFBEB; border-color:#FCD34D;">
-                  <div class="card-hd" style="font-size:12.5px; color:#92400E;">宿主回环 LLM 网关</div>
-                  <div class="card-bd" style="font-size:11.8px;">
-                    真密钥留宿主绝不入沙箱 · 缓存加权计费 + FIFO AIMD 429 限流
-                  </div>
-                </div>
-                <div class="inner-card indigo-soft">
-                  <div class="card-hd" style="font-size:12.5px; color:#4338CA;">Mode B GPU 代理（可选）</div>
-                  <div class="card-bd" style="font-size:11.8px;">
-                    Loopback Bearer + 离线缓存 · 隔离调用 GPU 训练与推理
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Leakage Wall Gutter -->
-            <div class="wall-gutter">
-              <div class="wall-line"></div>
-              <div class="wall-pill">零泄漏信任边界</div>
-            </div>
-
-            <!-- Zone 2: Host Deterministic Judge -->
-            <div class="zone-box zone-judge" id="box-judge">
-              <div class="zone-header">
-                <div class="zone-title" style="color:#0F766E;">
-                  <span class="step-num" style="background:#0F766E;">2</span>
-                  宿主确定性裁判（零 LLM）
-                </div>
-                <span class="badge badge-teal mono">causal_stream/2|3</span>
-              </div>
-
-              <div class="inner-card teal-soft">
-                <div class="card-hd">
-                  <span>独占隐藏评测期</span>
-                  <span class="mono" style="font-size:11.5px; color:#0F766E;">Agent 不可见</span>
-                </div>
-                <div class="card-bd">
-                  仅宿主进程读取 <span class="code-chip">model_selection</span>，杜绝模型自评与任何未来信息泄漏
-                </div>
-              </div>
-
-              <div class="inner-card">
-                <div class="card-hd">
-                  <span>逐时间步因果流式推演</span>
-                  <span class="badge badge-slate">无网子进程</span>
-                </div>
-                <div class="card-bd">
-                  单步管道喂入当前状态 + 未来已知控制 <span class="code-chip">known_future</span>；<span style="white-space:nowrap;">Mode&nbsp;B</span> 经反向 RPC 调用安全工件推理
-                </div>
-              </div>
-
-              <div class="inner-card" style="margin-top:auto; border-left:3.5px solid #0F766E;">
-                <div class="card-hd">
-                  <span>确定性双轴客观打分</span>
-                </div>
-                <div class="card-bd">
-                  • 有界对称技能 <span class="mono" style="font-weight:700; color:#0F766E;">skill ∈ [-1, 1]</span> &amp; 覆盖惩罚<br/>
-                  • <b>v2 反事实干预探针</b>（方向 ±1 / 中性 0）+ <b>裁剪前物理违约检查</b>
-                </div>
-              </div>
-            </div>
+        <!-- Card A2: Causal Template -->
+        <div class="card card-cream card-dashed card-with-icon" style="padding: 16px 10px;">
+          <div style="flex:1;">
+            <div class="card-title" style="color:var(--ink); margin-bottom:6px;">Causal Template</div>
+            <ul class="bullets" style="font-size:13.8px; gap:5px;">
+              <li><span class="mono">predictor.py</span></li>
+              <li><span class="mono">ecotk/</span> physics lib</li>
+              <li><span class="mono">memory/lessons</span></li>
+            </ul>
           </div>
-
-          <!-- Bottom Row: Outer Meta-Evolver + Gate | Independent Verify + 3 Outputs -->
-          <div class="bottom-row">
-            <!-- Zone 3 & 4: Outer Evolver + Adoption Gate -->
-            <div class="zone-evolver" id="box-evolver">
-              <div class="zone-header">
-                <div class="zone-title" style="color:#4338CA;">
-                  <span class="step-num" style="background:#4338CA;">3</span>
-                  外循环元进化（Meta-Evolver）&amp;
-                  <span class="step-num" style="background:#059669;">4</span>
-                  统计物理门控
-                </div>
-                <span class="badge badge-indigo">束搜索 × 接力赛马 × 可验证经验</span>
-              </div>
-
-              <div class="evolver-split">
-                <!-- Left: 3 Meta-Evolver Engines -->
-                <div class="engine-stack">
-                  <div class="engine-item">
-                    <div class="engine-title">
-                      <span>Data Atlas · 零 LLM 数据图谱</span>
-                      <span class="mono" style="font-size:11px; color:#6366F1;">Thresholdout</span>
-                    </div>
-                    <div class="engine-desc">确定性分组剖析 + 双折残差探针（防过拟合符号确认），为评审提供客观病灶</div>
-                  </div>
-
-                  <div class="engine-item">
-                    <div class="engine-title">
-                      <span>VEEL · 可验证进化经验库</span>
-                      <span class="mono" style="font-size:11px; color:#6366F1;">6 类裁决</span>
-                    </div>
-                    <div class="engine-desc">假设归因、谱系追踪、宿主账本防幻觉验真与 7 维机理覆盖审计</div>
-                  </div>
-
-                  <div class="engine-item">
-                    <div class="engine-title">
-                      <span>Top-K 正交束搜索 × 多阶段接力</span>
-                      <span class="mono" style="font-size:11px; color:#6366F1;">Beam × Relay</span>
-                    </div>
-                    <div class="engine-desc">正交机制轴分工 + 分层小批快筛赛马 + 强模板自动快速通道与帕累托岛屿</div>
-                  </div>
-                </div>
-
-                <!-- Right: Adoption Gate -->
-                <div class="gate-box" id="box-gate">
-                  <div class="gate-title">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#047857" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
-                    采纳硬门控（全过方替换）
-                  </div>
-                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>物理与因果底线</b>：裁剪前违约 <span style="white-space:nowrap;">≤&nbsp;5%</span>；v2 探针与主动控制硬达标</span></div>
-                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>成对统计显著</b>：增益 &gt; 0.005 且 95% CI 严正（Wilcoxon / Bonferroni）</span></div>
-                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>防单点崩溃</b>：任意单任务回退 &gt; 0.03 一票否决</span></div>
-                  <div class="gate-adopt-tag">通过 → 正式晋升 Harness v<sub>t+1</sub></div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Zone 5: Independent Verification & 3 Reusable Outputs -->
-            <div class="zone-outputs" id="box-outputs">
-              <div class="verify-card">
-                <div class="verify-title">
-                  <span>⑤ 进化结束后 · 一次性独立验收</span>
-                  <span class="badge badge-rose">原子锁</span>
-                </div>
-                <div class="verify-list">
-                  • <b>Holdout / LODO</b>：未见任务与零样本跨领域泛化<br/>
-                  • <b>Sealed</b>：<span class="mono">validation → final_test</span> 一次性验真
-                </div>
-              </div>
-
-              <div style="font-size:12.5px; font-weight:700; color:#334155; display:flex; align-items:center; justify-content:space-between;">
-                <span>3 类可复用持久资产产出</span>
-                <span class="mono" style="font-size:11px; color:#64748B;">ecogym export / verify</span>
-              </div>
-
-              <div class="asset-stack">
-                <div class="asset-pill" style="border-left:3.5px solid #0F766E;">
-                  <div class="asset-hd">① 版本化可迁移 Harness</div>
-                  <div class="asset-sub">跨任务复用 · <span class="mono">harness diff / bundle</span></div>
-                </div>
-                <div class="asset-pill" style="border-left:3.5px solid #4338CA;">
-                  <div class="asset-hd">② 带客观标注多轮轨迹</div>
-                  <div class="asset-sub">脱敏 SFT &amp; 偏好对（严格排除留出）</div>
-                </div>
-                <div class="asset-pill" style="border-left:3.5px solid #475569;">
-                  <div class="asset-hd">③ SHA-256 哈希链审计账本</div>
-                  <div class="asset-sub">SQLite WAL · 随时中断续跑与防篡改验真</div>
-                </div>
-              </div>
-            </div>
+          <div class="icon-box">
+            <!-- Hand-inked Code + Leaf Gear SVG -->
+            <svg width="52" height="54" viewBox="0 0 54 56" fill="none">
+              <rect x="6" y="7" width="36" height="42" rx="5" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.8"/>
+              <rect x="6" y="7" width="36" height="10" rx="4" fill="#DDF0E6" stroke="#1E2A26" stroke-width="1.6"/>
+              <circle cx="12" cy="12" r="1.7" fill="#B8323B"/>
+              <circle cx="17.5" cy="12" r="1.7" fill="#C48B20"/>
+              <circle cx="23" cy="12" r="1.7" fill="#1C542F"/>
+              <path d="M13 26L18 22L13 18" stroke="#1F4E79" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              <line x1="21" y1="26" x2="34" y2="26" stroke="#1E2A26" stroke-width="1.8" stroke-linecap="round"/>
+              <line x1="13" y1="33" x2="31" y2="33" stroke="#8C7E55" stroke-width="1.7" stroke-linecap="round"/>
+              <line x1="13" y1="39" x2="26" y2="39" stroke="#256B4E" stroke-width="1.7" stroke-linecap="round"/>
+              <!-- Sprout badge -->
+              <circle cx="40" cy="40" r="9.5" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.7"/>
+              <path d="M40 45V36M40 39C36 39 35 35.5 39.5 34.5M40 41C44 40.5 45 37 40.5 36.5" stroke="#1B4D2B" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
           </div>
         </div>
+
+        <!-- Down Arrow -->
+        <div class="v-arrow-row" style="height:44px;">
+          <svg width="24" height="40" viewBox="0 0 24 40">
+            <line x1="12" y1="2" x2="12" y2="31" stroke="#B8323B" stroke-width="2.2"/>
+            <polygon points="12,38 7.5,29 16.5,29" fill="#B8323B"/>
+          </svg>
+          <span class="arrow-lbl" style="position:absolute; left:144px;">digest</span>
+        </div>
+
+        <!-- Card A3: Gold Versioned Pack -->
+        <div class="card-gold gold-center" style="padding:15px 10px; gap:6px;">
+          <div class="big-title">SHA-256 Harness <span class="math">v<sub>t</sub></span></div>
+          <div class="sub-mono">CPU Mode A · GPU Mode B</div>
+          <div class="sub-italic">Zero core edits · Diffable bundle</div>
+          <div style="margin-top:2px;">
+            <span class="stamp stamp-pass" style="font-size:11.8px; padding:3px 9px;">PORTABLE · ZERO-LEAK</span>
+          </div>
+        </div>
+
       </div>
     </div>
+
+    <!-- CORAL BLOCK ARROW 1: mount -->
+    <div class="corridor">
+      <svg width="36" height="32" viewBox="0 0 36 32">
+        <polygon points="2,10 19,10 19,3 34,16 19,29 19,22 2,22" fill="#F8C8CB" stroke="#C23A43" stroke-width="1.9" stroke-linejoin="round"/>
+      </svg>
+      <div class="arrow-lbl">mount</div>
+    </div>
+
+    <!-- STAGE (B) HERO: DUAL-LOOP EVOLUTION CORE -->
+    <div class="stage stage-pine-hero stage-b">
+      <div class="banner banner-pine">(B) Dual-Loop Evolution Core <span class="sec">(Frozen LLM · Self-Evolving Harness)</span></div>
+      <div class="stage-b-body">
+
+        <!-- TOP SUB-ZONE: Sandbox Inner Loop + Host Gateway -->
+        <div class="inner-loop-zone">
+          <!-- Inner Loop Card -->
+          <div class="card card-pine" style="flex: 1.24; padding: 8px 10px;">
+            <div class="card-head">
+              <span class="chip chip-pine">INNER SANDBOX LOOP</span>
+              <span class="stamp stamp-pass" style="font-size:11.5px; padding:2px 7px;">NO-NET</span>
+            </div>
+            <div class="card-with-icon">
+              <div class="icon-box">
+                <!-- Hand-inked Sandbox Lock + Agent SVG -->
+                <svg width="48" height="50" viewBox="0 0 50 52" fill="none">
+                  <rect x="6" y="21" width="32" height="24" rx="5" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.8"/>
+                  <path d="M13 21V15C13 9.5 17 6 22 6C27 6 31 9.5 31 15V21" stroke="#1E2A26" stroke-width="2.1" stroke-linecap="round"/>
+                  <circle cx="22" cy="31" r="3.4" fill="#1C542F"/>
+                  <line x1="22" y1="34" x2="22" y2="39" stroke="#1C542F" stroke-width="2.2" stroke-linecap="round"/>
+                  <rect x="29" y="30" width="16" height="16" rx="4" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.6"/>
+                  <path d="M33 38L36 41L41.5 35" stroke="#1B4D2B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <ul class="bullets" style="font-size:13.5px;">
+                <li><span class="mono">sandbox-exec / bwrap</span></li>
+                <li><span class="mono">cal_fit + cal_uq</span> only</li>
+                <li><span class="mono">walk_forward/1</span> · 100% cov</li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- Host Gateway & Mode B RPC Card -->
+          <div class="card card-navy" style="flex: 0.92; padding: 8px 10px;">
+            <div class="card-head">
+              <span class="chip chip-navy">AIMD GATEWAY</span>
+              <span class="stamp stamp-navy" style="font-size:11.5px; padding:2px 7px;">RPC</span>
+            </div>
+            <ul class="bullets" style="font-size:13.5px; margin-top:4px;">
+              <li>Loopback + AIMD 429</li>
+              <li>Mode B <span class="mono">ModelBroker</span></li>
+              <li>Host keys · zero in box</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Dual Vertical Arrows down to Outer Meta-Evolver -->
+        <div style="display:flex; height:28px; align-items:center;">
+          <div style="flex:1; display:flex; align-items:center; justify-content:center; gap:6px;">
+            <svg width="18" height="24" viewBox="0 0 18 24">
+              <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+              <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+            </svg>
+            <span class="arrow-lbl">traces &amp; residuals</span>
+          </div>
+          <div style="flex:1; display:flex; align-items:center; justify-content:center; gap:6px;">
+            <svg width="18" height="24" viewBox="0 0 18 24">
+              <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+              <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+            </svg>
+            <span class="arrow-lbl">OOF artifacts</span>
+          </div>
+        </div>
+
+        <!-- MIDDLE ROW: Data Atlas → Meta-Evolver -->
+        <div class="mid-row" style="height:164px;">
+          <!-- Data Atlas -->
+          <div class="card card-pine" style="flex:0.96; padding:11px 11px; display:flex; flex-direction:column; justify-content:space-between;">
+            <div class="card-head">
+              <div class="card-title" style="color:var(--pine-text);">Data Atlas</div>
+              <span class="chip chip-pine">ZERO-LLM</span>
+            </div>
+            <div class="card-with-icon" style="flex:1;">
+              <div class="icon-box">
+                <!-- Hand-inked Diagnostic Atlas / Magnifier Chart SVG -->
+                <svg width="54" height="56" viewBox="0 0 56 58" fill="none">
+                  <rect x="6" y="8" width="38" height="36" rx="4" fill="#FDFBF5" stroke="#1E2A26" stroke-width="1.8"/>
+                  <rect x="11" y="28" width="6" height="11" rx="1" fill="#6B773C" stroke="#1E2A26" stroke-width="1.3"/>
+                  <rect x="20" y="21" width="6" height="18" rx="1" fill="#27537A" stroke="#1E2A26" stroke-width="1.3"/>
+                  <rect x="29" y="15" width="6" height="24" rx="1" fill="#256B4E" stroke="#1E2A26" stroke-width="1.3"/>
+                  <circle cx="38" cy="38" r="10" fill="#E5EFF9" stroke="#1E2A26" stroke-width="1.9"/>
+                  <path d="M34 38H42M38 34V42" stroke="#1F4E79" stroke-width="1.7" stroke-linecap="round"/>
+                  <line x1="45" y1="45" x2="52" y2="52" stroke="#1E2A26" stroke-width="3" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <ul class="bullets" style="font-size:13.8px; gap:5px;">
+                <li>Group error diagnostics</li>
+                <li>Thresholdout 2-fold</li>
+                <li>Zero hallucination</li>
+              </ul>
+            </div>
+          </div>
+
+          <!-- Horizontal Coral Arrow: triage -->
+          <div class="mid-arrow">
+            <span class="arrow-lbl">triage</span>
+            <svg width="38" height="16" viewBox="0 0 38 16">
+              <line x1="2" y1="8" x2="29" y2="8" stroke="#B8323B" stroke-width="2.2"/>
+              <polygon points="37,8 28,3.5 28,12.5" fill="#B8323B"/>
+            </svg>
+          </div>
+
+          <!-- Outer Meta-Evolver -->
+          <div class="card card-navy" style="flex:1.14; padding:11px 11px; display:flex; flex-direction:column; justify-content:space-between;">
+            <div class="card-head">
+              <div class="card-title" style="color:var(--navy-text);">Outer Meta-Evolver</div>
+              <span class="chip chip-navy">BEAM × RELAY</span>
+            </div>
+            <div class="card-with-icon" style="flex:1;">
+              <div class="icon-box">
+                <!-- Hand-inked Evolutionary Beam Compass SVG -->
+                <svg width="54" height="56" viewBox="0 0 56 58" fill="none">
+                  <circle cx="28" cy="29" r="21" fill="#FDFBF5" stroke="#1E2A26" stroke-width="1.8"/>
+                  <circle cx="28" cy="29" r="15" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.3" stroke-dasharray="3 2.5"/>
+                  <polygon points="28,11 33,29 28,26 23,29" fill="#B8323B" stroke="#1E2A26" stroke-width="1.4" stroke-linejoin="round"/>
+                  <polygon points="28,47 33,29 28,32 23,29" fill="#1C542F" stroke="#1E2A26" stroke-width="1.4" stroke-linejoin="round"/>
+                  <circle cx="28" cy="29" r="3.5" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+                  <circle cx="44" cy="14" r="5" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+                  <circle cx="12" cy="44" r="4" fill="#CBE7D1" stroke="#1E2A26" stroke-width="1.4"/>
+                </svg>
+              </div>
+              <ul class="bullets" style="font-size:13.8px; gap:5px;">
+                <li><b>VEEL</b> 6-verdict ledger</li>
+                <li>Top-<i>K</i> orthogonal beam</li>
+                <li>3-niche Pareto relay</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Vertical Arrow down to 3-Tier Gate -->
+        <div class="v-arrow-row" style="height:28px;">
+          <svg width="20" height="24" viewBox="0 0 20 24">
+            <line x1="10" y1="1" x2="10" y2="16" stroke="#B8323B" stroke-width="2.2"/>
+            <polygon points="10,23 5.8,15 14.2,15" fill="#B8323B"/>
+          </svg>
+          <span class="arrow-lbl" style="position:absolute; left:340px;">candidate harness <i>v</i><sub>c</sub></span>
+        </div>
+
+        <!-- BOTTOM GATE CARD (Rose tinted) -->
+        <div class="card card-rose gate-card" style="flex:1;">
+          <div class="icon-box">
+            <!-- Hand-inked Brass Balance Scales SVG -->
+            <svg width="58" height="58" viewBox="0 0 60 60" fill="none">
+              <line x1="30" y1="9" x2="30" y2="49" stroke="#1E2A26" stroke-width="2.2" stroke-linecap="round"/>
+              <path d="M18 52H42L39 48H21L18 52Z" fill="#C48B20" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
+              <line x1="11" y1="18" x2="49" y2="18" stroke="#1E2A26" stroke-width="2.2" stroke-linecap="round"/>
+              <circle cx="30" cy="12" r="3.5" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.6"/>
+              <!-- Left pan (Physics) -->
+              <line x1="14" y1="18" x2="9" y2="33" stroke="#7A3642" stroke-width="1.5"/>
+              <line x1="14" y1="18" x2="19" y2="33" stroke="#7A3642" stroke-width="1.5"/>
+              <path d="M7 33H21C20 38 17 40 14 40C11 40 8 38 7 33Z" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.6"/>
+              <!-- Right pan (CI Lift) -->
+              <line x1="46" y1="18" x2="41" y2="31" stroke="#7A3642" stroke-width="1.5"/>
+              <line x1="46" y1="18" x2="51" y2="31" stroke="#7A3642" stroke-width="1.5"/>
+              <path d="M39 31H53C52 36 49 38 46 38C43 38 40 36 39 31Z" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.6"/>
+            </svg>
+          </div>
+          <div style="flex:1;">
+            <div class="card-title" style="color:var(--rose-text); margin-bottom:6px;">3-Tier Adoption Gate <span style="font-weight:400; font-style:italic; font-size:14.5px;">(GatePolicy)</span></div>
+            <ul class="bullets" style="font-size:14px; gap:5px;">
+              <li><b>1. Physics &amp; Probes:</b> <span class="mono">Pre-Clip ≤ 5%</span> · <span class="mono">Probes ≥ 70%→90%</span></li>
+              <li><b>2. Paired Lift:</b> <span class="mono">95% CI &gt; 0</span> · <span class="mono">Max drop ≤ 0.03</span></li>
+              <li><b>3. Reject Path:</b> Failed patch → VEEL diagnosis &amp; revise</li>
+            </ul>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:7px; align-items:stretch; width:108px; flex-shrink:0;">
+            <span class="stamp stamp-pass" style="padding:4px 6px;">NO-LEAK</span>
+            <span class="stamp stamp-gold" style="padding:4px 6px;">ADOPTED</span>
+            <span class="stamp stamp-fail" style="padding:4px 6px;">REJECT</span>
+          </div>
+        </div>
+
+        <!-- Bottom Feedback Loop SVG (promote v_{t+1}) -->
+        <div class="loop-footer">
+          <svg width="644" height="28" viewBox="0 0 644 28">
+            <polyline points="546,2 546,18 96,18 96,6" fill="none" stroke="#B8323B" stroke-width="2" stroke-dasharray="7 5"/>
+            <polygon points="96,0 91.5,8 100.5,8" fill="#B8323B"/>
+            <rect x="174" y="6" width="296" height="20" rx="4" fill="#E1F1E4"/>
+            <text x="322" y="20" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#9E252E">promote v<tspan dy="3" font-size="10">t+1</tspan><tspan dy="-3"> (next gen) · reject → revise</tspan></text>
+          </svg>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- CORAL BLOCK ARROW 2: verify -->
+    <div class="corridor">
+      <svg width="36" height="32" viewBox="0 0 36 32">
+        <polygon points="2,10 19,10 19,3 34,16 19,29 19,22 2,22" fill="#F8C8CB" stroke="#C23A43" stroke-width="1.9" stroke-linejoin="round"/>
+      </svg>
+      <div class="arrow-lbl">verify</div>
+    </div>
+
+    <!-- STAGE (C): HOST JUDGE & SEALED AUDIT -->
+    <div class="stage stage-navy stage-c">
+      <div class="banner banner-navy">(C) Host Judge &amp; Audit</div>
+      <div class="stage-c-body">
+
+        <!-- Card C1: Zero-LLM Host Judge -->
+        <div class="card card-navy" style="padding:14px 12px;">
+          <div class="card-head">
+            <div class="card-title" style="color:var(--navy-text);">Zero-LLM Judge</div>
+            <span class="chip chip-dark" style="text-transform:none;">net=none</span>
+          </div>
+          <div class="card-with-icon" style="margin-top:6px;">
+            <div class="icon-box">
+              <!-- Hand-inked Air-Gap Shield SVG -->
+              <svg width="50" height="54" viewBox="0 0 50 54" fill="none">
+                <path d="M25 5L42 12V26C42 37.5 34.5 45.5 25 49C15.5 45.5 8 37.5 8 26V12L25 5Z" fill="#DFECF7" stroke="#1E2A26" stroke-width="1.9" stroke-linejoin="round"/>
+                <path d="M25 11L36 16V26C36 34 31 40 25 43C19 40 14 34 14 26V16L25 11Z" fill="#FFFFFF" stroke="#2A5885" stroke-width="1.4"/>
+                <path d="M19 27L23.2 31.2L31.5 22.5" stroke="#1C542F" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <ul class="bullets" style="font-size:13.8px; gap:5px;">
+              <li><span class="mono">causal_stream/2|3</span></li>
+              <li>Hidden <span class="mono">model_selection</span></li>
+              <li>3-dim anti-leakage</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Down Arrow -->
+        <div class="v-arrow-row" style="height:40px;">
+          <svg width="20" height="36" viewBox="0 0 20 36">
+            <line x1="10" y1="2" x2="10" y2="27" stroke="#B8323B" stroke-width="2.2"/>
+            <polygon points="10,34 5.8,26 14.2,26" fill="#B8323B"/>
+          </svg>
+          <span class="arrow-lbl" style="position:absolute; left:172px;">skill &amp; probes</span>
+        </div>
+
+        <!-- Card C2: Continuous Skill & Probe Gauge (exact SciEnv gradient bar!) -->
+        <div class="card card-navy card-dashed gauge-card" style="padding:12px 12px 12px 12px;">
+          <div class="card-head" style="margin-bottom:2px;">
+            <div class="card-title" style="color:var(--navy-text); font-size:16.5px;">Dual-Axis Score</div>
+            <span class="stamp stamp-pass" style="font-size:12px;">PASS</span>
+          </div>
+          <div class="gauge-eq">
+            <i>Skill</i> <span class="math">∈ [-1, 1]</span> · <i>Probe</i> <span class="math">∈ [0, 1]</span>
+          </div>
+          <!-- Editorial Segmented Gradient Scale Bar -->
+          <svg width="286" height="72" viewBox="0 0 286 72" style="display:block; margin:0 auto;">
+            <rect x="4"   y="8" width="37.5" height="24" fill="#FAF4E3"/>
+            <rect x="41"  y="8" width="37.5" height="24" fill="#F0EED9"/>
+            <rect x="78"  y="8" width="37.5" height="24" fill="#E2EBD2"/>
+            <rect x="115" y="8" width="37.5" height="24" fill="#CEE3C6"/>
+            <rect x="152" y="8" width="37.5" height="24" fill="#B6D9B8"/>
+            <rect x="189" y="8" width="37"   height="24" fill="#9ACFA7"/>
+            <rect x="225" y="8" width="57" height="24" fill="#237544"/>
+            <rect x="4" y="8" width="278" height="24" fill="none" stroke="#1E2A26" stroke-width="1.8"/>
+            <line x1="4"   y1="4" x2="4"   y2="36" stroke="#1E2A26" stroke-width="1.6"/>
+            <line x1="225" y1="3" x2="225" y2="37" stroke="#1B4D2B" stroke-width="2.2"/>
+            <line x1="282" y1="4" x2="282" y2="36" stroke="#1B4D2B" stroke-width="1.6"/>
+            <text x="4"   y="51" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#4A5550">0.0</text>
+            <text x="225" y="51" text-anchor="middle" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#154023">90%</text>
+            <text x="282" y="51" text-anchor="end" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#154023">100%</text>
+            <text x="4"   y="68" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#4A5550">Naive / Past-Only</text>
+            <text x="282" y="68" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#154023">Target [≥90% Probe]</text>
+          </svg>
+          <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--slate); border-top:1px dashed var(--taupe); padding-top:6px;">
+            <span><b>Holdout / LODO</b></span>
+            <span><b>Sealed</b> <span class="mono">val → final</span></span>
+          </div>
+        </div>
+
+        <!-- Down Arrow -->
+        <div class="v-arrow-row" style="height:40px;">
+          <svg width="20" height="36" viewBox="0 0 20 36">
+            <line x1="10" y1="2" x2="10" y2="27" stroke="#B8323B" stroke-width="2.2"/>
+            <polygon points="10,34 5.8,26 14.2,26" fill="#B8323B"/>
+          </svg>
+          <span class="arrow-lbl" style="position:absolute; left:172px;">atomic seal</span>
+        </div>
+
+        <!-- Card C3: Certified Harness v* (Solid Dark Pine) -->
+        <div class="card-pine-solid cert-card" style="padding:16px 12px; gap:6px;">
+          <div class="cert-title">Certified Harness <span class="math">v*</span></div>
+          <div class="cert-sub">Zero-Leakage · Replayable · SQLite WAL</div>
+        </div>
+
+      </div>
+    </div>
+
   </div>
 
-  <script>
-    document.addEventListener('DOMContentLoaded', () => {
-      const stage = document.getElementById('stage');
-      const svg = document.getElementById('connector-layer');
-      const sRect = stage.getBoundingClientRect();
-      svg.setAttribute('viewBox', `0 0 ${sRect.width} ${sRect.height}`);
+  <!-- BOTTOM STRIP: RUNNING CASE · GREENHOUSE CONTROL -->
+  <div class="bottom-strip">
+    <div class="case-lead">
+      <!-- Hand-inked Greenhouse Glasshouse Spot Illustration -->
+      <svg width="56" height="58" viewBox="0 0 58 60" fill="none">
+        <path d="M9 28L29 12L49 28V50H9V28Z" fill="#DDF0E6" stroke="#1E2A26" stroke-width="1.9" stroke-linejoin="round"/>
+        <path d="M29 12V50M19 20V50M39 20V50M9 34H49" stroke="#256B4E" stroke-width="1.2" opacity="0.65"/>
+        <!-- Sprout inside -->
+        <path d="M29 48V34M29 40C23 40 21 34 27.5 33M29 38C35 37.5 36.5 32 30.5 31.5" stroke="#184A35" stroke-width="2.1" stroke-linecap="round"/>
+        <!-- Sun -->
+        <circle cx="46" cy="12" r="5" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+        <path d="M46 4V5.5M53 12H54.5M51 7L52 6" stroke="#C48B20" stroke-width="1.4" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="case-lead-title">Running Case</div>
+        <div class="case-lead-sub">Greenhouse Control</div>
+      </div>
+    </div>
 
-      const rel = (id) => {
-        const r = document.getElementById(id).getBoundingClientRect();
-        return {
-          l: r.left - sRect.left,
-          r: r.right - sRect.left,
-          t: r.top - sRect.top,
-          b: r.bottom - sRect.top,
-          cx: (r.left + r.right) / 2 - sRect.left,
-          cy: (r.top + r.bottom) / 2 - sRect.top,
-          w: r.width,
-          h: r.height
-        };
-      };
+    <div class="case-steps">
+      <div class="case-card" style="border-color: var(--cream-border);">
+        <div class="c-head" style="color: var(--cream-text);">1. State + 24h Actions</div>
+        <div class="c-body"><span class="mono">T, VPD, CO₂</span> + 4 setpoints</div>
+      </div>
+      <div class="case-arrow">
+        <svg width="20" height="14" viewBox="0 0 20 14">
+          <line x1="1" y1="7" x2="12" y2="7" stroke="#B8323B" stroke-width="2.2"/>
+          <polygon points="19,7 11,3 11,11" fill="#B8323B"/>
+        </svg>
+      </div>
+      <div class="case-card" style="border-color: var(--pine-border);">
+        <div class="c-head" style="color: var(--pine-text);">2. Causal Stream</div>
+        <div class="c-body"><span class="mono">causal_stream/2</span> · 8 sites</div>
+      </div>
+      <div class="case-arrow">
+        <svg width="20" height="14" viewBox="0 0 20 14">
+          <line x1="1" y1="7" x2="12" y2="7" stroke="#B8323B" stroke-width="2.2"/>
+          <polygon points="19,7 11,3 11,11" fill="#B8323B"/>
+        </svg>
+      </div>
+      <div class="case-card" style="border-color: var(--rose-border);">
+        <div class="c-head" style="color: var(--rose-text);">3. Probes &amp; Physics</div>
+        <div class="c-body">5 probes · <span class="mono">0%</span> psychro. viol</div>
+      </div>
+      <div class="case-arrow">
+        <svg width="20" height="14" viewBox="0 0 20 14">
+          <line x1="1" y1="7" x2="12" y2="7" stroke="#B8323B" stroke-width="2.2"/>
+          <polygon points="19,7 11,3 11,11" fill="#B8323B"/>
+        </svg>
+      </div>
+      <div class="case-card" style="border-color: var(--navy-border);">
+        <div class="c-head" style="color: var(--navy-text);">4. G2 Mode A Adopted</div>
+        <div class="c-body"><span class="mono">8/8</span> wins · beats Expert (<span class="mono">0.232</span>)</div>
+      </div>
+    </div>
 
-      const h = rel('box-harness');
-      const sb = rel('box-sandbox');
-      const jd = rel('box-judge');
-      const ev = rel('box-evolver');
-      const gt = rel('box-gate');
-      const out = rel('box-outputs');
-
-      const defs = `
-        <defs>
-          <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0F766E" />
-          </marker>
-          <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706" />
-          </marker>
-          <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4338CA" />
-          </marker>
-          <marker id="arr-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#047857" />
-          </marker>
-          <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
-          </marker>
-        </defs>
-      `;
-
-      const pill = (x, y, text, bg, border, fg) => {
-        const w = Math.max(text.length * 10.5 + 16, 62);
-        return `
-          <g>
-            <rect x="${x - w/2}" y="${y - 11}" width="${w}" height="22" rx="11" fill="${bg}" stroke="${border}" stroke-width="1.2"/>
-            <text x="${x}" y="${y + 4}" text-anchor="middle" font-family="PingFang SC, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="${fg}">${text}</text>
-          </g>
-        `;
-      };
-
-      const paths = [];
-
-      // 1. Harness -> Sandbox (mount read-only)
-      const y1 = sb.t + 108;
-      paths.push(`<path d="M ${h.r} ${y1} L ${sb.l - 2} ${y1}" stroke="#0F766E" stroke-width="2.4" fill="none" marker-end="url(#arr-teal)"/>`);
-      paths.push(pill((h.r + sb.l)/2, y1 - 19, "挂载", "#F0FDFA", "#99F6E4", "#0F766E"));
-
-      // 2. Sandbox -> Judge (submit causal predictor across leakage wall)
-      const y2 = sb.t + 70;
-      paths.push(`<path d="M ${sb.r} ${y2} L ${jd.l - 2} ${y2}" stroke="#D97706" stroke-width="2.4" fill="none" marker-end="url(#arr-amber)"/>`);
-      paths.push(pill((sb.r + jd.l)/2, y2 - 20, "提交程序", "#FFFBEB", "#FDE68A", "#B45309"));
-
-      // 3. Judge -> Outer Evolver (deterministic score + probes + diagnostics, routed cleanly down the middle gutter)
-      const midY = (sb.b + ev.t) / 2;
-      const startX3 = jd.cx - 40;
-      const targetX3 = ev.l + ev.w * 0.48;
-      paths.push(`
-        <path d="M ${startX3} ${jd.b} L ${startX3} ${midY - 8} Q ${startX3} ${midY} ${startX3 - 8} ${midY} L ${targetX3 + 8} ${midY} Q ${targetX3} ${midY} ${targetX3} ${midY + 8} L ${targetX3} ${ev.t - 2}"
-          stroke="#0F766E" stroke-width="2.4" fill="none" marker-end="url(#arr-teal)"/>
-      `);
-      paths.push(pill((startX3 + targetX3)/2, midY, "隐藏期得分 · 探针 · 违约分诊", "#F0FDFA", "#99F6E4", "#0F766E"));
-
-      // 4. Outer Evolver -> Sandbox (candidate harness re-evaluation upward arrow in left part of horizontal gutter)
-      const upX = sb.cx - 25;
-      paths.push(`
-        <path d="M ${upX} ${ev.t} L ${upX} ${sb.b + 2}"
-          stroke="#4338CA" stroke-width="2.2" stroke-dasharray="6 4" fill="none" marker-end="url(#arr-indigo)"/>
-      `);
-      paths.push(pill(upX, midY, "正交候选复评", "#EEF2FF", "#C7D2FE", "#4338CA"));
-
-      // 5. Adoption Gate -> Harness v_{t+1} (clean bottom-gutter return feedback arrow!)
-      const retY = ev.b + 22;
-      const gx = gt.cx;
-      const hx = h.cx;
-      paths.push(`
-        <path d="M ${gx} ${gt.b + 12} L ${gx} ${retY - 7} Q ${gx} ${retY} ${gx - 7} ${retY} L ${hx + 7} ${retY} Q ${hx} ${retY} ${hx} ${retY - 7} L ${hx} ${h.b + 2}"
-          stroke="#047857" stroke-width="2.6" fill="none" marker-end="url(#arr-emerald)"/>
-      `);
-      // Connector tick from gate box bottom into evolver border
-      paths.push(`<line x1="${gx}" y1="${gt.b}" x2="${gx}" y2="${gt.b + 12}" stroke="#047857" stroke-width="2.6"/>`);
-      const rx = (gx + hx) / 2;
-      paths.push(`
-        <g>
-          <rect x="${rx - 148}" y="${retY - 12}" width="296" height="24" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
-          <text x="${rx}" y="${retY + 4}" text-anchor="middle" font-family="PingFang SC, -apple-system, sans-serif" font-size="12" font-weight="800" fill="#047857">采纳替换 → 升级下一代 Harness v<tspan baseline-shift="sub" font-size="9">t+1</tspan></text>
-        </g>
-      `);
-
-      // 6. Evolver/Gate -> Independent Verification & Outputs (dashed horizontal arrow)
-      const y6 = ev.cy - 24;
-      paths.push(`
-        <path d="M ${ev.r} ${y6} L ${out.l - 2} ${y6}"
-          stroke="#475569" stroke-width="2.2" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-slate)"/>
-      `);
-      paths.push(pill((ev.r + out.l)/2, y6 - 20, "终局", "#F1F5F9", "#CBD5E1", "#334155"));
-
-      svg.innerHTML = defs + paths.join('\n');
-    });
-  </script>
+    <div class="case-outcome">
+      <span class="stamp stamp-pass" style="font-size:14px; padding:4px 16px;">PASS</span>
+      <div class="case-score">0.250</div>
+      <div class="case-probe">100% Probe</div>
+    </div>
+  </div>
+</div>
 </body>
 </html>

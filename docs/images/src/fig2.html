@@ -1,559 +1,577 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Fig 2 · Mode A vs Mode B 双模式能力对比</title>
+  <title>Fig 2 · Mode A vs Mode B</title>
   <link rel="stylesheet" href="common.css" />
   <style>
-    html, body {
-      width: 1460px;
-      height: 895px;
-    }
-
-    .body-wrap {
-      flex: 1;
-      padding: 14px 22px 15px 22px;
-      display: flex;
-      flex-direction: column;
-      gap: 11px;
-      background: #FFFFFF;
-      min-height: 0;
-    }
-
-    .columns {
-      flex: 1;
-      display: grid;
-      grid-template-columns: 0.85fr 1.40fr;
-      gap: 16px;
-      min-height: 0;
-    }
-
-    /* Mode A Column */
-    .mode-panel {
-      border-radius: 14px;
-      padding: 12px 15px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      position: relative;
-      min-width: 0;
-    }
-
-    .mode-a {
-      background: linear-gradient(180deg, #F0FDFA 0%, #F8FAFC 100%);
-      border: 1.8px solid #0F766E;
-    }
-
-    .mode-b {
-      background: linear-gradient(180deg, #EEF2FF 0%, #F8FAFF 100%);
-      border: 1.8px solid #4338CA;
-    }
-
-    .mode-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
+    .slide {
+      width: 1380px;
+      height: 760px;
+      padding: 10px;
       gap: 10px;
-      padding-bottom: 9px;
-      border-bottom: 1.5px solid rgba(15, 23, 42, 0.08);
     }
 
-    .mode-title {
-      font-size: 16.5px;
-      font-weight: 800;
+    .main-row {
+      display: flex;
+      align-items: stretch;
+      height: 660px;
+      gap: 0;
+    }
+
+    /* Left Panel: Mode A */
+    .panel-a {
+      width: 460px;
+      flex-shrink: 0;
+      gap: 8px;
+    }
+
+    .a-header-meta {
       display: flex;
       align-items: center;
-      gap: 8px;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 4px;
     }
 
-    .mode-sub {
-      font-size: 12.5px;
-      color: var(--ink-secondary);
-      margin-top: 2px;
-    }
-
-    /* Mode A Vertical Cards */
     .a-stack {
       flex: 1;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      gap: 9px;
     }
 
-    .a-card {
-      background: #FFFFFF;
-      border: 1px solid #99F6E4;
-      border-left: 4px solid #0D9488;
+    .step-card {
+      background: var(--white);
+      border: 1.9px solid var(--cream-border);
       border-radius: 10px;
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
+      padding: 12px 12px;
     }
 
-    .a-card-hd {
-      font-size: 13.8px;
-      font-weight: 700;
-      color: #0F766E;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .a-card-bd {
-      font-size: 12.6px;
-      color: #334155;
-      line-height: 1.42;
-    }
-
-    .a-highlight {
-      background: #CCFBF1;
-      border: 1px solid #5EEAD4;
-      border-radius: 10px;
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-
-    .a-hl-title {
-      font-size: 13px;
-      font-weight: 800;
-      color: #0F766E;
-    }
-
-    .a-hl-text {
-      font-size: 12.4px;
-      color: #134E4A;
-      line-height: 1.4;
-    }
-
-    .down-arrow-row {
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      height: 12px;
-      margin: -4px 0;
-    }
-
-    /* Mode B 3-Layer Isolation Stack */
-    .b-stack {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .layer-box {
-      background: #FFFFFF;
-      border: 1.4px solid #C7D2FE;
-      border-radius: 11px;
-      padding: 8px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      position: relative;
-    }
-
-    .layer-box.l1 { border-left: 4.5px solid #D97706; }
-    .layer-box.l2 { border-left: 4.5px solid #0F766E; }
-    .layer-box.l3 { border-left: 4.5px solid #4338CA; }
-
-    .layer-hd {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .layer-title {
-      font-size: 14px;
-      font-weight: 800;
-      color: var(--ink-primary);
-      display: flex;
-      align-items: center;
-      gap: 7px;
-    }
-
-    .layer-tag {
+    .step-tag {
       font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 800;
-      padding: 2px 7px;
-      border-radius: 5px;
-      color: #FFFFFF;
+      font-size: 12.2px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.35px;
+      margin-bottom: 5px;
     }
 
-    .sub-grid-2 {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 9px;
+    .v-conn {
+      height: 26px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
 
-    .sub-tile {
-      background: #F8FAFC;
-      border: 1px solid #E2E8F0;
-      border-radius: 8px;
-      padding: 7px 10px;
+    .gold-results {
+      background: var(--gold-bg);
+      border: 2px solid var(--gold-border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      text-align: center;
       display: flex;
       flex-direction: column;
       gap: 3px;
     }
 
-    .sub-tile.amber { background: #FFFBEB; border-color: #FDE68A; }
-    .sub-tile.teal { background: #F0FDFA; border-color: #99F6E4; }
-    .sub-tile.indigo { background: #EEF2FF; border-color: #C7D2FE; }
-    .sub-tile.rose { background: #FFF1F2; border-color: #FECDD3; }
-
-    .tile-hd {
-      font-size: 12.6px;
-      font-weight: 700;
-      color: var(--ink-primary);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 4px;
-    }
-
-    .tile-bd {
-      font-size: 12px;
-      color: #334155;
-      line-height: 1.36;
-    }
-
-    .chip-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-      margin-top: 2px;
-    }
-
-    .mini-chip {
+    .gold-results .gr-line1 {
       font-family: var(--font-mono);
-      font-size: 10.6px;
+      font-size: 13.5px;
       font-weight: 700;
-      padding: 1.5px 5.5px;
-      border-radius: 4px;
-      background: #FFFFFF;
-      border: 1px solid #CBD5E1;
-      color: #1E293B;
+      color: var(--gold-text);
     }
 
-    .mini-chip.safe {
-      background: #ECFDF5;
-      border-color: #A7F3D0;
-      color: #047857;
+    .gold-results .gr-line2 {
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      font-weight: 700;
+      color: #5B420A;
     }
 
-    .mini-chip.ban {
-      background: #FFF1F2;
-      border-color: #FECDD3;
-      color: #BE123C;
-      text-decoration: line-through;
-    }
-
-    .layer-connector {
+    /* Center Corridor */
+    .mid-corridor {
+      width: 58px;
+      flex-shrink: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 10px;
-      height: 16px;
-      margin: -3px 0;
+      gap: 5px;
+    }
+    .mid-corridor .arrow-lbl {
+      font-size: 13px;
     }
 
-    .conn-pill {
-      font-size: 11.2px;
-      font-weight: 700;
-      color: #4338CA;
-      background: #E0E7FF;
-      border: 1px solid #C7D2FE;
-      padding: 1px 10px;
-      border-radius: 999px;
+    /* Right Panel HERO: Mode B */
+    .panel-b {
+      flex: 1;
+      gap: 0;
     }
 
-    /* Bottom Synergy Strip */
-    .synergy-strip {
-      background: linear-gradient(90deg, #F0FDFA 0%, #ECFDF5 48%, #EEF2FF 100%);
-      border: 1.5px solid #0D9488;
-      border-radius: 12px;
-      padding: 10px 18px;
-      display: grid;
-      grid-template-columns: auto 1fr auto;
-      align-items: center;
-      gap: 16px;
-      flex-shrink: 0;
-    }
-
-    .syn-title {
-      font-size: 14px;
-      font-weight: 800;
-      color: #0F766E;
+    .b-banner-row {
       display: flex;
       align-items: center;
       gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .b-layers {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .layer-card {
+      background: var(--white);
+      border-radius: 11px;
+      border: 2px solid var(--navy-border);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .layer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .layer-head-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .layer-badge {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--white);
+      padding: 2.5px 7px;
+      border-radius: 5px;
+    }
+
+    .layer-body-2col {
+      display: flex;
+      align-items: stretch;
+      gap: 9px;
+    }
+
+    .sub-box {
+      flex: 1;
+      background: var(--paper);
+      border: 1.4px solid var(--taupe);
+      border-radius: 8px;
+      padding: 7px 9px;
+    }
+
+    .sub-box-title {
+      font-family: var(--font-serif);
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    /* Model chip pills */
+    .pill-row {
+      display: flex;
+      align-items: center;
+      gap: 5.5px;
+      flex-wrap: nowrap;
+    }
+
+    .model-pill {
+      flex: 1;
+      text-align: center;
+      padding: 3.5px 5px;
+      border-radius: 5px;
+      background: var(--navy-light);
+      border: 1.3px solid var(--navy-border);
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      font-weight: 700;
+      color: var(--navy-text);
       white-space: nowrap;
+    }
+
+    .fmt-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4.5px;
+      margin-top: 3px;
+    }
+
+    .fmt-ok {
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--pine-bg);
+      border: 1.3px solid var(--pine-border);
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      font-weight: 700;
+      color: var(--pine-text);
+    }
+
+    .fmt-no {
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--rose-bg);
+      border: 1.4px solid var(--coral-border);
+      font-family: var(--font-mono);
+      font-size: 11.8px;
+      font-weight: 700;
+      color: var(--coral-text);
+      text-decoration: line-through;
+    }
+
+    .b-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top: 1.5px dashed var(--navy-border);
+      gap: 10px;
+    }
+
+    /* Bottom Synergy Bar */
+    .synergy-bar {
+      height: 70px;
+      background: var(--pine-header);
+      border: 2.2px solid #13381E;
+      border-radius: 12px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      color: var(--white);
     }
 
     .syn-flow {
       display: flex;
       align-items: center;
-      justify-content: center;
-      gap: 10px;
-      font-size: 12.8px;
-      font-weight: 600;
-      color: #0F172A;
+      gap: 8px;
     }
 
-    .syn-box {
-      padding: 5px 11px;
-      border-radius: 8px;
-      background: #FFFFFF;
-      border: 1.2px solid #CBD5E1;
+    .syn-pill {
+      padding: 6px 11px;
+      border-radius: 7px;
+      font-family: var(--font-serif);
+      font-size: 14.5px;
+      font-weight: 700;
+      border: 1.6px solid;
       white-space: nowrap;
     }
 
-    .syn-box.a { border-color: #0D9488; color: #0F766E; }
-    .syn-box.b { border-color: #4F46E5; color: #4338CA; }
-    .syn-box.out { border-color: #059669; background: #047857; color: #FFFFFF; font-weight: 700; }
-
-    .syn-note {
-      font-size: 12px;
-      color: #475569;
-      text-align: right;
-      line-height: 1.35;
-      white-space: nowrap;
+    .syn-op {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+      color: #FDE88A;
     }
   </style>
 </head>
 <body>
-  <div class="page-frame">
-    <div class="canvas-card">
-      <div class="top-accent"></div>
+<div class="slide">
+  <div class="main-row">
 
-      <!-- Header -->
-      <div class="fig-header">
-        <div class="fig-header-left">
-          <div class="fig-kicker-row">
-            <span class="kicker">FIG 2 · DUAL-MODE CAPABILITY</span>
-            <span class="kicker-sub">Mode A (Pure CPU) × Mode B (--model-tools · Zero-Predownload Autonomous GPU)</span>
+    <!-- LEFT PANEL: MODE A · PURE CPU HARNESS -->
+    <div class="stage stage-cream panel-a">
+      <div class="banner banner-cream">(A) Mode A · Pure CPU Harness</div>
+
+      <div class="a-header-meta">
+        <div style="display:flex; align-items:center; gap:9px;">
+          <!-- Hand-inked CPU + Leaf Medallion SVG -->
+          <svg width="46" height="46" viewBox="0 0 48 48" fill="none">
+            <circle cx="24" cy="24" r="22" fill="#F3E9CB" stroke="#6E6339" stroke-width="1.8"/>
+            <rect x="14" y="14" width="20" height="20" rx="3" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
+            <rect x="18.5" y="18.5" width="11" height="11" rx="1.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.3"/>
+            <!-- Pins -->
+            <path d="M18 10V14M24 10V14M30 10V14M18 34V38M24 34V38M30 34V38M10 18H14M10 24H14M10 30H14M34 18H38M34 24H38M34 30H38" stroke="#1E2A26" stroke-width="1.6" stroke-linecap="round"/>
+            <!-- Tiny leaf inside core -->
+            <path d="M24 27V21M24 24C21.5 24 21 21.5 23.8 21" stroke="#1C542F" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <div>
+            <div style="font-size:15.5px; font-weight:700; color:var(--cream-text);">Lightweight File Evolution</div>
+            <div style="font-size:13px; font-style:italic; color:var(--slate);">Zero GPU · Fast CPU Screening</div>
           </div>
-          <div class="fig-title" style="font-size:20.5px;">双模式能力对比：Mode A（纯 CPU 机理/特征/树模板）× Mode B（零预下载自主 GPU 建模）</div>
-          <div class="fig-subtitle">从无卡轻量极速进化到自主拉取开源底座与编译因果神经网络，统一沉淀入可 diff 版本化 Harness</div>
         </div>
-        <div class="fig-legend">
-          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>Mode A · 纯 CPU 默认</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>Mode B · 自主 GPU 栈</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#D97706"></span>安全获取与离线隔离</span>
+        <span class="stamp stamp-pass" style="font-size:12.5px;">CPU-ONLY</span>
+      </div>
+
+      <div class="a-stack">
+        <!-- Tier 1 -->
+        <div class="step-card" style="border-color: var(--cream-border);">
+          <div class="step-tag" style="color: var(--cream-header);">1. File Harness &amp; ecotk/</div>
+          <ul class="bullets" style="font-size:14px;">
+            <li><span class="mono">predictor.py + ecotk/</span> physics modules</li>
+            <li><span class="mono">skills/*/SKILL.md</span> + VEEL memory</li>
+            <li>100% readable · diffable · auditable</li>
+          </ul>
+        </div>
+
+        <div class="v-conn">
+          <svg width="18" height="24" viewBox="0 0 18 24">
+            <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+            <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+          </svg>
+        </div>
+
+        <!-- Tier 2 -->
+        <div class="step-card" style="border-color: var(--pine-border);">
+          <div class="step-tag" style="color: var(--pine-header);">2. Mechanistic + Tree Ensembles</div>
+          <ul class="bullets" style="font-size:14px;">
+            <li>Physics anchors + residual learners</li>
+            <li><span class="mono">EWMA · Ridge · ExtraTrees · GBDT</span></li>
+            <li>Sign-constrained causal control heads</li>
+          </ul>
+        </div>
+
+        <div class="v-conn">
+          <svg width="18" height="24" viewBox="0 0 18 24">
+            <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+            <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+          </svg>
+        </div>
+
+        <!-- Tier 3 -->
+        <div class="step-card" style="border-color: var(--navy-border);">
+          <div class="step-tag" style="color: var(--navy-header);">3. High-Concurrency C32 Screening</div>
+          <ul class="bullets" style="font-size:14px;">
+            <li><span class="mono">causal_stream/2</span> · zero VRAM cost</li>
+            <li><span class="mono">C8–C32</span> parallel beam × relay</li>
+            <li>Fast multi-gen hypothesis search</li>
+          </ul>
+        </div>
+
+        <!-- Gold Verified Results Strip -->
+        <div class="gold-results" style="margin-top:8px;">
+          <div class="gr-line1">GH v2: 0.250 [100%] · MC @2: 0.295</div>
+          <div class="gr-line2">v1 MC: 0.492 (#1) · Cross-Dom: 0.342</div>
         </div>
       </div>
 
-      <div class="body-wrap">
-        <div class="columns">
-          <!-- LEFT COLUMN: MODE A -->
-          <div class="mode-panel mode-a">
-            <div class="mode-head">
-              <div>
-                <div class="mode-title" style="color:#0F766E;">
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-                  Mode A · 纯 CPU Harness 进化
-                </div>
-                <div class="mode-sub">默认模式（零 GPU 依赖）· 高并发极速迭代与强机理基线</div>
-              </div>
-              <span class="badge badge-teal mono">CPU-Only</span>
+      <!-- Bottom 4 Circular Check Seals -->
+      <div class="seal-row" style="padding-top:4px; border-top:1.4px dashed var(--cream-border);">
+        <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Zero GPU</span></div>
+        <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Fast C32</span></div>
+        <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Interpretable</span></div>
+        <div class="seal-item"><span class="seal seal-mid">~</span><span class="seal-lbl">Deep Seq</span></div>
+      </div>
+    </div>
+
+    <!-- CENTER CORAL BLOCK ARROW: + --model-tools -->
+    <div class="mid-corridor">
+      <div class="arrow-lbl">extend</div>
+      <svg width="38" height="32" viewBox="0 0 38 32">
+        <polygon points="2,10 21,10 21,3 36,16 21,29 21,22 2,22" fill="#F8C8CB" stroke="#C23A43" stroke-width="1.9" stroke-linejoin="round"/>
+      </svg>
+      <div style="font-family:var(--font-mono); font-size:10.5px; font-weight:700; color:var(--navy-text); text-align:center; line-height:1.15;">+GPU<br/>tools</div>
+    </div>
+
+    <!-- RIGHT PANEL (HERO): MODE B · AUTONOMOUS GPU -->
+    <div class="stage stage-navy-hero panel-b">
+      <div class="b-banner-row">
+        <div class="banner banner-navy" style="flex:1;">(B) Mode B · Autonomous GPU <span class="sec">(--model-tools)</span></div>
+        <span class="stamp stamp-gold" style="height:40px; padding:0 11px; font-size:12.5px;">GPU STACK</span>
+        <span class="stamp stamp-pass" style="height:40px; padding:0 10px; font-size:12.5px;">OFFLINE</span>
+      </div>
+
+      <div class="b-layers">
+        <!-- L1: Dynamic Acquire -->
+        <div class="layer-card" style="border-color: var(--navy-border);">
+          <div class="layer-head">
+            <div class="layer-head-left">
+              <span class="layer-badge" style="background:var(--navy-header);">L1</span>
+              <div class="card-title" style="color:var(--navy-text); font-size:16.5px;">Dynamic Acquire <span class="mono" style="font-size:13.5px; color:var(--slate);">(acquire.py)</span></div>
             </div>
-
-            <div class="a-stack">
-              <div class="a-card">
-                <div class="a-card-hd">
-                  <span>① 文件化 Harness 与共享工具进化</span>
-                  <span class="badge badge-slate mono">template/ + ecotk/</span>
-                </div>
-                <div class="a-card-bd">
-                  同步进化工作说明、技能、因果预测模板 <span class="code-chip">predictor.py</span> 与 <span class="code-chip">ecotk/</span>（<span class="mono">features</span> 特征、<span class="mono">backtest</span> 回测、<span class="mono">models</span> 技能对齐融合与探针保序校准）。
-                </div>
-              </div>
-
-              <div class="down-arrow-row">
-                <svg width="24" height="14" viewBox="0 0 24 14"><path d="M12 0 L12 10 M7 6 L12 12 L17 6" stroke="#0D9488" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </div>
-
-              <div class="a-card">
-                <div class="a-card-hd">
-                  <span>② 机理残差 × 多步特征 × 轻量树集成</span>
-                  <span class="badge badge-teal">强可解释</span>
-                </div>
-                <div class="a-card-bd">
-                  • <b>物理/生态机理锚点</b>：热力学、脉冲稀释衰减、水量/硝化守恒<br/>
-                  • <b>多尺度时序特征</b>：滞后项、昼夜周期、控制差分与残差校正<br/>
-                  • <b>轻量 CPU 模型</b>：在线流式 EWMA / Ridge / ExtraTrees 等异质集成
-                </div>
-              </div>
-
-              <div class="down-arrow-row">
-                <svg width="24" height="14" viewBox="0 0 24 14"><path d="M12 0 L12 10 M7 6 L12 12 L17 6" stroke="#0D9488" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </div>
-
-              <div class="a-card">
-                <div class="a-card-hd">
-                  <span>③ 极低开销隔离管道与高并发快筛</span>
-                  <span class="badge badge-slate mono">causal_stream/2</span>
-                </div>
-                <div class="a-card-bd">
-                  仅依赖隔离科学计算 venv（<span class="mono">numpy/scipy/sklearn/statsmodels</span>），无显存调度瓶颈，支持 C32 高并发快速推进 10+ 代束搜索与接力赛马。
-                </div>
-              </div>
-
-              <div class="a-highlight">
-                <div class="a-hl-title">典型适用场景 &amp; 实证表现</div>
-                <div class="a-hl-text">
-                  • <b>适用</b>：个人笔记本、纯 CPU 服务器、强因果基线快速构建与可解释机理发现<br/>
-                  • <b>实证</b>：v1 微宇宙 <b>0.4923 登顶总榜 #1</b>；v2 <span class="mono">@2</span> 物理孔隔离 <b>0.2895–0.2948</b>（4/4 <span style="white-space:nowrap;">全胜专家</span>，探针 94.1%–99.2%，违约 0.00%）
-                </div>
-              </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span class="chip chip-navy">ZERO-PREDOWNLOAD</span>
+              <span class="stamp stamp-pass" style="font-size:11.5px; padding:2px 7px;">HF_HUB_OFFLINE=1</span>
             </div>
           </div>
 
-          <!-- RIGHT COLUMN: MODE B (3-LAYER ISOLATION STACK) -->
-          <div class="mode-panel mode-b">
-            <div class="mode-head">
-              <div>
-                <div class="mode-title" style="color:#4338CA;">
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#4338CA" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                  Mode B · 零预下载自主 GPU 神经 / 混合建模
-                </div>
-                <div class="mode-sub">启用 <span class="code-chip">--model-tools</span> · 三层严格隔离栈（动态获取 → 宿主模型代理 → 因果编译与自定义训练）</div>
-              </div>
-              <span class="badge badge-indigo mono">GPU · 3-Layer Stack</span>
+          <div class="layer-body-2col">
+            <!-- Hand-inked Cloud-to-Vault SVG -->
+            <div style="display:flex; align-items:center; justify-content:center; width:54px; flex-shrink:0;">
+              <svg width="52" height="54" viewBox="0 0 54 56" fill="none">
+                <path d="M13 24C9.5 24 7 21.5 7 18C7 14.8 9.2 12.2 12.3 11.8C13.8 8 17.5 5.5 22 5.5C27.5 5.5 32 9.2 32.8 14.2C36 14.6 38.5 17 38.5 20C38.5 22.5 36.5 24 33.8 24H13Z" fill="#DFECF7" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
+                <line x1="23" y1="24" x2="23" y2="33" stroke="#B8323B" stroke-width="2"/>
+                <polygon points="23,36 19.5,31 26.5,31" fill="#B8323B"/>
+                <rect x="9" y="37" width="36" height="14" rx="4" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.8"/>
+                <circle cx="16" cy="44" r="2.2" fill="#1C542F"/>
+                <line x1="22" y1="44" x2="39" y2="44" stroke="#1E2A26" stroke-width="1.7" stroke-linecap="round"/>
+              </svg>
             </div>
+            <div class="sub-box">
+              <div class="sub-box-title" style="color:var(--navy-text);">PyPI ABI-Pinned Install</div>
+              <ul class="bullets" style="font-size:13.2px;">
+                <li><span class="mono">PEP-508</span> + torch/CUDA ABI guard</li>
+                <li>Live: <span class="mono">neuralforecast · pygam</span></li>
+              </ul>
+            </div>
+            <div class="sub-box">
+              <div class="sub-box-title" style="color:var(--pine-text);">Host-Only HF Cache Pull</div>
+              <ul class="bullets" style="font-size:13.2px;">
+                <li><span class="mono">≤ 6 GB/repo</span> · SHA-verified cache</li>
+                <li>Sandbox runs strictly offline</li>
+              </ul>
+            </div>
+          </div>
 
-            <div class="b-stack">
-              <!-- LAYER 1 -->
-              <div class="layer-box l1">
-                <div class="layer-hd">
-                  <div class="layer-title">
-                    <span class="layer-tag" style="background:#D97706;">L1</span>
-                    按需动态获取层（<span class="mono">acquire.py</span>）
-                  </div>
-                  <span class="badge badge-amber">零预下载 · 主机侧受控拉取</span>
-                </div>
-                <div class="sub-grid-2">
-                  <div class="sub-tile amber">
-                    <div class="tile-hd"><span>受控 PyPI 依赖安装</span><span class="mono" style="font-size:11px; color:#B45309;">ABI 保护</span></div>
-                    <div class="tile-bd">PEP-508 校验 + 严格锁定 <span class="mono">torch / numpy / onnxruntime</span> C/CUDA ABI 与 semver 护栏，杜绝依赖破坏。</div>
-                  </div>
-                  <div class="sub-tile amber">
-                    <div class="tile-hd"><span>受控 HuggingFace 权重拉取</span><span class="mono" style="font-size:11px; color:#B45309;">HF_HUB_OFFLINE=1</span></div>
-                    <div class="tile-bd">仅主机侧下载（单仓 ≤6GB / 总量 ≤12GB，<span class="mono">HF_TOKEN</span> 不入沙箱），推理沙箱全程断网离线复用。</div>
-                  </div>
-                </div>
-                <div class="chip-row">
-                  <span style="font-size:11.5px; font-weight:700; color:#64748B; margin-right:2px;">13 底座 + 2 适配器:</span>
-                  <span class="mini-chip">Chronos-2/3</span>
-                  <span class="mini-chip">TimesFM-2.5</span>
-                  <span class="mini-chip">TiRex-2</span>
-                  <span class="mini-chip">TabPFNv2</span>
-                  <span class="mini-chip">TabICLv2</span>
-                  <span class="mini-chip">NeuralForecast</span>
-                  <span class="mini-chip">Granite-TTM</span>
-                </div>
-              </div>
+          <div class="pill-row">
+            <span class="model-pill">Chronos-2/3</span>
+            <span class="model-pill">TimesFM-2.5</span>
+            <span class="model-pill">TiRex-2</span>
+            <span class="model-pill">TabPFNv2</span>
+            <span class="model-pill">TabICLv2</span>
+            <span class="model-pill">NeuralForecast</span>
+            <span class="model-pill">Granite-TTM</span>
+          </div>
+        </div>
 
-              <div class="layer-connector">
-                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
-                <span class="conn-pill">本地验证缓存 → 宿主独立 model-python 常驻进程</span>
-                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
-              </div>
+        <div class="v-conn" style="height:26px;">
+          <svg width="18" height="24" viewBox="0 0 18 24">
+            <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+            <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+          </svg>
+        </div>
 
-              <!-- LAYER 2 -->
-              <div class="layer-box l2">
-                <div class="layer-hd">
-                  <div class="layer-title">
-                    <span class="layer-tag" style="background:#0F766E;">L2</span>
-                    宿主隔离模型代理层（<span class="mono">ModelBroker</span> + <span class="mono">worker_main</span> + <span class="mono">ecogym_models</span>）
-                  </div>
-                  <span class="badge badge-teal mono">Zero-Pickle 安全工件</span>
-                </div>
-                <div class="sub-grid-2">
-                  <div class="sub-tile teal">
-                    <div class="tile-hd"><span>双通路安全隔离通信</span><span class="mono" style="font-size:11px; color:#0F766E;">双向零越权</span></div>
-                    <div class="tile-bd">
-                      • <b>Agent 沙箱</b>：127.0.0.1 Bearer HTTP（<span class="mono">0600</span> 鉴权）<br/>
-                      • <b>裁判沙箱</b>：零依赖 <span class="mono">ecogym_models</span> shim + <span class="mono">causal_stream/3</span> 反向 RPC（<span class="mono">_ecogym_ipc/*.npz</span>，≤64KB 内联）
-                    </div>
-                  </div>
-                  <div class="sub-tile">
-                    <div class="tile-hd"><span>无 Pickle 工件库（<span class="mono">artifacts.py</span>）</span><span class="badge badge-emerald" style="font-size:10.5px;">可跨机打包</span></div>
-                    <div class="tile-bd">仅允许安全数值格式与图模型，严禁反序列化执行任意代码：</div>
-                    <div class="chip-row">
-                      <span class="mini-chip safe">.safetensors</span>
-                      <span class="mini-chip safe">.cbm/.ubj/.lgb</span>
-                      <span class="mini-chip safe">.onnx/.npz</span>
-                      <span class="mini-chip ban">.pkl/.pt/.joblib</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
+        <!-- L2: Isolated ModelBroker & Zero-Pickle Store -->
+        <div class="layer-card" style="border-color: var(--pine-border);">
+          <div class="layer-head">
+            <div class="layer-head-left">
+              <span class="layer-badge" style="background:var(--pine-header);">L2</span>
+              <div class="card-title" style="color:var(--pine-text); font-size:16.5px;">Isolated ModelBroker &amp; Zero-Pickle Store</div>
+            </div>
+            <span class="stamp stamp-gold" style="font-size:11.5px; padding:2px 8px;">ZERO-PICKLE</span>
+          </div>
 
-              <div class="layer-connector">
-                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
-                <span class="conn-pill">GPU/CPU 并发调度 + 因果预测缓存</span>
-                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
-              </div>
-
-              <!-- LAYER 3 -->
-              <div class="layer-box l3">
-                <div class="layer-hd">
-                  <div class="layer-title">
-                    <span class="layer-tag" style="background:#4338CA;">L3</span>
-                    双轨建模与因果结构编译层
-                  </div>
-                  <span class="badge badge-indigo">内置 12 训练器 + 自定义沙箱架构</span>
-                </div>
-                <div class="sub-grid-2">
-                  <div class="sub-tile indigo">
-                    <div class="tile-hd"><span>Track 1 · 12 种内置表格 / 序列训练器</span></div>
-                    <div class="tile-bd">
-                      • <b>表格 (6)</b>：<span class="mono">LightGBM · XGBoost · CatBoost · TabM · RealMLP · Ridge-MLP</span><br/>
-                      • <b>序列 / SciML (6)</b>：<span class="mono">PatchTST · DLinear · iTransformer · TimeXer · MiRNN · NSM-UDE</span><br/>
-                      • <b>因果编译</b>：<span class="mono">action_policy</span> 编译为 <span class="mono">softplus</span> 单调权重 + 精确 <span class="mono">0.0</span> 中性掩码 + 按列气象强迫 + 稀疏掩码训练
-                    </div>
-                  </div>
-                  <div class="sub-tile indigo">
-                    <div class="tile-hd"><span>Track 2 · <span class="mono">sandbox_py</span> 独立进程自定义模型</span></div>
-                    <div class="tile-bd">
-                      • 智能体自主编写自定义 PyTorch/混合架构（<span class="mono">model_def.py</span>）<br/>
-                      • 注册前强制 <b>干跑策略检验</b>（<span class="mono">contract_dry_run</span> + <span class="mono">action_policy_enforced</span>）<br/>
-                      • <span class="mono">fit()</span> 阶段缓存批量 OOF（512 分块）与因果 <span class="mono">stage_dense</span> 预热提速
-                    </div>
-                  </div>
-                </div>
+          <div class="layer-body-2col">
+            <!-- Hand-inked Broker Vault SVG -->
+            <div style="display:flex; align-items:center; justify-content:center; width:54px; flex-shrink:0;">
+              <svg width="52" height="54" viewBox="0 0 54 56" fill="none">
+                <rect x="7" y="9" width="40" height="38" rx="6" fill="#FBF5E6" stroke="#1E2A26" stroke-width="1.9"/>
+                <circle cx="27" cy="28" r="11" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.8"/>
+                <circle cx="27" cy="28" r="4" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+                <path d="M27 17V21M27 35V39M16 28H20M34 28H38" stroke="#1B4D2B" stroke-width="1.8" stroke-linecap="round"/>
+                <rect x="4" y="18" width="5" height="6" rx="1.5" fill="#8C7E55" stroke="#1E2A26" stroke-width="1.3"/>
+                <rect x="4" y="32" width="5" height="6" rx="1.5" fill="#8C7E55" stroke="#1E2A26" stroke-width="1.3"/>
+              </svg>
+            </div>
+            <div class="sub-box">
+              <div class="sub-box-title" style="color:var(--navy-text);">Dual-Channel Air-Gapped IPC</div>
+              <ul class="bullets" style="font-size:13.2px;">
+                <li>Agent: <span class="mono">127.0.0.1</span> Bearer <span class="mono">0600</span></li>
+                <li>Judge: <span class="mono">causal_stream/3</span> RPC</li>
+              </ul>
+            </div>
+            <div class="sub-box" style="flex:1.15;">
+              <div class="sub-box-title" style="color:var(--pine-text);">Safe Weight Formats Only</div>
+              <div class="fmt-row">
+                <span class="fmt-ok">.safetensors</span>
+                <span class="fmt-ok">.cbm</span>
+                <span class="fmt-ok">.ubj</span>
+                <span class="fmt-ok">.lgb</span>
+                <span class="fmt-ok">.onnx</span>
+                <span class="fmt-ok">.npz</span>
+                <span class="fmt-no" style="text-decoration:none;">✕ <span style="text-decoration:line-through;">.pkl · .pt · .joblib</span></span>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Bottom Synergy Strip -->
-        <div class="synergy-strip">
-          <div class="syn-title">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.3"><path d="M17 2.1l4 4-4 4"/><path d="M3 12.2v-2a4 4 0 0 1 4-4h12.8"/><path d="M7 21.9l-4-4 4-4"/><path d="M21 11.8v2a4 4 0 0 1-4 4H4.2"/></svg>
-            双模式协同闭环
+        <div class="v-conn" style="height:26px;">
+          <svg width="18" height="24" viewBox="0 0 18 24">
+            <line x1="9" y1="1" x2="9" y2="16" stroke="#B8323B" stroke-width="2.1"/>
+            <polygon points="9,23 5,15 13,15" fill="#B8323B"/>
+          </svg>
+        </div>
+
+        <!-- L3: Dual-Track Causal Modeling -->
+        <div class="layer-card" style="border-color: var(--rose-border);">
+          <div class="layer-head">
+            <div class="layer-head-left">
+              <span class="layer-badge" style="background:var(--rose-header);">L3</span>
+              <div class="card-title" style="color:var(--rose-text); font-size:16.5px;">Dual-Track Causal Modeling <span class="mono" style="font-size:13.5px; color:var(--slate);">(CUDA Worker)</span></div>
+            </div>
+            <span class="chip chip-rose">CAUSAL MASK</span>
           </div>
-          <div class="syn-flow">
-            <span class="syn-box a">Mode A 机理锚点 + 领域特征</span>
-            <span style="font-weight:900; color:#0F766E;">＋</span>
-            <span class="syn-box b">Mode B 因果神经 / 预训练残差制品</span>
-            <span style="font-weight:900; color:#4338CA;">→</span>
-            <span class="syn-box out">OOF 门控融合 → 同一版本化 Harness &amp; 零泄漏因果裁判</span>
+
+          <div class="layer-body-2col">
+            <!-- Hand-inked GPU Neural Chip SVG -->
+            <div style="display:flex; align-items:center; justify-content:center; width:54px; flex-shrink:0;">
+              <svg width="52" height="54" viewBox="0 0 54 56" fill="none">
+                <rect x="6" y="10" width="42" height="36" rx="5" fill="#F8E4E7" stroke="#1E2A26" stroke-width="1.9"/>
+                <!-- Neural nodes -->
+                <circle cx="15" cy="20" r="3.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.5"/>
+                <circle cx="15" cy="36" r="3.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.5"/>
+                <circle cx="27" cy="28" r="3.8" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+                <circle cx="39" cy="20" r="3.2" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.5"/>
+                <circle cx="39" cy="36" r="3.2" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.5"/>
+                <path d="M18 21.5L23.5 26M18 34.5L23.5 30M30.5 26L36 21.5M30.5 30L36 34.5" stroke="#7A3642" stroke-width="1.5"/>
+                <!-- Bottom gold PCIe teeth -->
+                <rect x="13" y="46" width="5" height="5" fill="#C48B20" stroke="#1E2A26" stroke-width="1.2"/>
+                <rect x="21" y="46" width="5" height="5" fill="#C48B20" stroke="#1E2A26" stroke-width="1.2"/>
+                <rect x="29" y="46" width="5" height="5" fill="#C48B20" stroke="#1E2A26" stroke-width="1.2"/>
+                <rect x="37" y="46" width="5" height="5" fill="#C48B20" stroke="#1E2A26" stroke-width="1.2"/>
+              </svg>
+            </div>
+            <div class="sub-box">
+              <div class="sub-box-title" style="color:var(--pine-text);">12 Built-In Trainers (6 Tab + 6 Seq)</div>
+              <ul class="bullets" style="font-size:13.2px;">
+                <li><span class="mono">softplus</span> mono + <span class="mono">0.0</span> neutral mask</li>
+                <li>Per-col weather &amp; signed action policy</li>
+              </ul>
+            </div>
+            <div class="sub-box">
+              <div class="sub-box-title" style="color:var(--rose-text);"><span class="mono">sandbox_py</span> Custom PyTorch</div>
+              <ul class="bullets" style="font-size:13.2px;">
+                <li>Evolved <span class="mono">model_def.py</span> on GPU</li>
+                <li>Dry-run + <span class="mono">512-chunk</span> OOF gate</li>
+              </ul>
+            </div>
           </div>
-          <div class="syn-note">
-            已实证：v2 <span class="mono">@2</span> 首纳双 CUDA 制品<br/>
-            保持 <b>100.0% 探针 / 0.00% 违约</b>
-          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Seals + Live Verification Stamp -->
+      <div class="b-footer">
+        <div class="seal-row" style="flex:1.15;">
+          <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Zero Preload</span></div>
+          <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Zero Pickle</span></div>
+          <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">Causal Mask</span></div>
+          <div class="seal-item"><span class="seal seal-yes">✓</span><span class="seal-lbl">CUDA Verified</span></div>
+        </div>
+        <div style="background:var(--white); border:1.8px solid var(--pine-border); border-radius:8px; padding:5px 10px; text-align:right; flex-shrink:0;">
+          <div style="font-family:var(--font-mono); font-size:12px; font-weight:700; color:var(--pine-text);">GH G2 CUDA TimeXer: 15/16 eps</div>
+          <div style="font-family:var(--font-mono); font-size:11.8px; font-weight:700; color:var(--navy-text);">Lake G1 Mode B: +0.095 · 89.6%</div>
         </div>
       </div>
     </div>
+
   </div>
+
+  <!-- BOTTOM FULL-WIDTH DARK-PINE SYNERGY STRIP -->
+  <div class="synergy-bar">
+    <div class="syn-flow">
+      <div style="font-family:var(--font-serif); font-size:16.5px; font-weight:700; color:#FDE88A; margin-right:2px;">Synergy:</div>
+      <span class="syn-pill" style="background:var(--cream-bg); border-color:var(--cream-border); color:var(--cream-text);">Mode A Anchors</span>
+      <span class="syn-op">+</span>
+      <span class="syn-pill" style="background:var(--navy-bg); border-color:var(--navy-border); color:var(--navy-text);">Mode B Causal Neural</span>
+      <span class="syn-op">→</span>
+      <span class="syn-pill" style="background:var(--pine-bg); border-color:#8CC59A; color:var(--pine-text);">OOF-Gated Blend</span>
+      <span class="syn-op">→</span>
+      <span class="syn-pill" style="background:var(--white); border-color:var(--ink); color:var(--ink);">Single Versioned Harness</span>
+    </div>
+    <span class="stamp stamp-gold" style="font-size:12.5px; padding:6px 11px; text-transform:none;">GH G2 CUDA TimeXer 100% · MC @2 Dual CUDA 100%</span>
+  </div>
+</div>
 </body>
 </html>

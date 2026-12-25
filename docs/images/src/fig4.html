@@ -1,635 +1,547 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>Fig 4 · 核心实验证据：打破“高精度 × 强因果”断层</title>
+  <title>Fig 4 · Verified Experimental Results</title>
   <link rel="stylesheet" href="common.css" />
   <style>
-    html, body {
-      width: 1460px;
-      height: 870px;
-    }
-
-    .body-grid {
-      flex: 1;
-      padding: 14px 22px 15px 22px;
+    .slide {
+      width: 1400px;
+      height: 840px;
+      padding: 10px;
       display: grid;
-      grid-template-columns: 1.05fr 0.95fr;
-      gap: 15px;
-      background: #FFFFFF;
-      min-height: 0;
-    }
-
-    .panel {
-      background: #FAFBFD;
-      border: 1.4px solid #CBD5E1;
-      border-radius: 13px;
-      padding: 12px 14px 11px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      min-height: 0;
-      min-width: 0;
-      overflow: hidden;
-    }
-
-    .panel.left-hero {
-      border-color: #0F766E;
-      background: linear-gradient(180deg, #FBFEFD 0%, #FFFFFF 100%);
-    }
-
-    .right-col {
-      display: flex;
-      flex-direction: column;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
       gap: 12px;
-      min-height: 0;
-      min-width: 0;
     }
 
-    svg.chart-svg {
-      width: 100%;
-      height: auto;
-      display: block;
-    }
-
-    .panel-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
+    .qpanel {
       gap: 8px;
-      padding-bottom: 6px;
-      border-bottom: 1px solid #E2E8F0;
+      min-width: 0;
+      min-height: 0;
     }
 
-    .panel-h-title {
-      font-size: 14.8px;
-      font-weight: 800;
-      color: var(--ink-primary);
+    .qpanel .banner {
+      height: 38px;
+      font-size: 17.8px;
+    }
+
+    .qpanel .banner .sec {
+      font-size: 14.5px;
+    }
+
+    .sealed-bar {
+      height: 60px;
+      background: var(--gold-bg);
+      border: 2px solid var(--gold-border);
+      border-radius: 9px;
+      padding: 0 13px;
       display: flex;
       align-items: center;
-      gap: 7px;
-      line-height: 1.22;
-    }
-
-    .panel-h-sub {
-      font-size: 11.8px;
-      color: var(--ink-muted);
-      margin-top: 2px;
-    }
-
-    .panel-tag {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 800;
-      padding: 2px 7px;
-      border-radius: 5px;
-      color: #FFFFFF;
+      justify-content: space-between;
+      gap: 10px;
       flex-shrink: 0;
     }
 
-    /* Sub-group block inside Left Panel */
-    .sub-block {
-      background: #FFFFFF;
-      border: 1px solid #E2E8F0;
-      border-radius: 10px;
-      padding: 9px 11px 8px 11px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }
-
-    .sub-block-hd {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 2px;
-    }
-
-    .sub-block-title {
-      font-size: 13px;
-      font-weight: 800;
-      color: #0F172A;
-    }
-
-    .sub-block-note {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: #64748B;
-    }
-
-    .left-footnote {
-      font-size: 11.4px;
-      color: #475569;
-      line-height: 1.38;
-      background: #F1F5F9;
-      border-radius: 8px;
-      padding: 7px 10px;
-      margin-top: auto;
-    }
-
-    /* Right Top Scatter Container */
-    .scatter-wrap {
-      flex: 1;
-      background: #FFFFFF;
-      border: 1px solid #E2E8F0;
-      border-radius: 10px;
-      padding: 4px 6px 2px 6px;
-      display: flex;
-      flex-direction: column;
-      justify-content: center;
-    }
-
-    /* Right Bottom v1 SOTA Container */
-    .v1-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      flex: 1;
-    }
-
-    .v1-card {
-      background: #FFFFFF;
-      border: 1px solid #E2E8F0;
-      border-radius: 9px;
-      padding: 8px 10px 6px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-
-    .v1-card-hd {
-      font-size: 12.5px;
-      font-weight: 800;
-      color: #0F172A;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .sealed-strip {
-      background: linear-gradient(90deg, #ECFDF5 0%, #D1FAE5 100%);
-      border: 1.3px solid #059669;
-      border-radius: 9px;
-      padding: 7px 12px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .sealed-left {
-      font-size: 12.2px;
+    .sealed-title {
+      font-family: var(--font-serif);
+      font-size: 14.5px;
       font-weight: 700;
-      color: #065F46;
-      display: flex;
-      align-items: center;
-      gap: 6px;
+      color: var(--gold-text);
+      line-height: 1.2;
     }
 
-    .sealed-metric {
+    .sealed-num {
       font-family: var(--font-mono);
-      font-size: 13px;
-      font-weight: 800;
-      color: #047857;
-      background: #FFFFFF;
-      padding: 2.5px 9px;
-      border-radius: 999px;
-      border: 1px solid #6EE7B7;
-      white-space: nowrap;
-    }
-
-    svg text {
-      font-family: 'PingFang SC', -apple-system, 'SF Pro Display', sans-serif;
-    }
-
-    svg .num {
-      font-family: 'SF Mono', 'Menlo', monospace;
-      font-variant-numeric: tabular-nums;
+      font-size: 14px;
+      font-weight: 700;
+      color: #4A3306;
+      margin-top: 2px;
     }
   </style>
 </head>
 <body>
-  <div class="page-frame">
-    <div class="canvas-card">
-      <div class="top-accent"></div>
+<div class="slide">
 
-      <!-- Header -->
-      <div class="fig-header">
-        <div class="fig-header-left">
-          <div class="fig-kicker-row">
-            <span class="kicker">FIG 4 · EXPERIMENTAL EVIDENCE</span>
-            <span class="kicker-sub">严格分协议与分套件口径展示 · 全部数值核验自 README 与 BENCHMARK_SUMMARY.md</span>
-          </div>
-          <div class="fig-title">核心实验证据：打破“高精度 × 强因果”断层（严格分口径展示）</div>
-          <div class="fig-subtitle" style="font-size:13px;">左：HEAD 硬门控下 v2 自进化突破 · 右上：Dec 16 严格口径 118 项 v2 外部基线断层 · 右下：v1 四轨外部 SOTA 与封存验证</div>
-        </div>
-        <div class="fig-legend">
-          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>Mode A 纯 CPU 进化</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>Mode B GPU 进化 / 基础模型</span>
-          <span class="legend-pill"><span class="legend-dot" style="background:#059669"></span>目标区 / 封存验真</span>
-        </div>
-      </div>
+  <!-- ====================================================================== -->
+  <!-- PANEL (a): LATEST V28 LIVE CONTROL BENCHMARKS (10.5h · HEAD)           -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-pine">(a) Latest V28 Live Control Benchmarks <span class="sec">(10.5h · HEAD)</span></div>
+    <div class="plot-frame">
+      <svg width="660" height="335" viewBox="0 0 660 335" style="display:block;">
+        <!-- SECTION 1: Greenhouse control.climate@1 (8 sites, 0% viol) -->
+        <!-- Scale: 0.00 -> x=168, 0.30 -> x=468 (1000 px per unit) -->
+        <text x="14" y="18" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">control.climate@1</tspan> (8 sites · 0% viol)</text>
 
-      <div class="body-grid">
-        <!-- LEFT PANEL: v2 SELF-EVOLUTION BREAKTHROUGH (HEAD) -->
-        <div class="panel left-hero">
-          <div class="panel-head">
-            <div>
-              <div class="panel-h-title">
-                <span class="panel-tag" style="background:#0F766E;">A</span>
-                v2 可控世界模型自进化突破（HEAD 同口径）
-              </div>
-              <div class="panel-h-sub">隐藏期 <span class="mono">model_selection</span> · 开启反事实探针与物理违约硬门控 · 独立 <span class="mono">seed</span> 起步</div>
-            </div>
-            <span class="badge badge-teal">探针 ≥92.5% · 4/4 &amp; 8/8 全胜专家</span>
-          </div>
+        <!-- Vertical dashed gridlines (Section 1) -->
+        <line x1="268" y1="25" x2="268" y2="147" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+        <line x1="368" y1="25" x2="368" y2="147" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+        <line x1="468" y1="25" x2="468" y2="147" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
 
-          <!-- Sub-chart A1: Microcosm @2 -->
-          <div class="sub-block">
-            <div class="sub-block-hd">
-              <span class="sub-block-title">① 微宇宙物理孔严格零交集（<span class="mono">microcosm.control.world_model@2</span> · 4 训任务）</span>
-              <span class="sub-block-note">4 路 10/10 代完结</span>
-            </div>
-            <svg id="svg-a1" class="chart-svg" viewBox="0 0 690 232"></svg>
-          </div>
+        <!-- Expert Reference Line (0.2321 -> x=400.1) -->
+        <line x1="400.1" y1="25" x2="400.1" y2="147" stroke="#99721B" stroke-width="1.6" stroke-dasharray="4 3"/>
 
-          <!-- Sub-chart A2: Cross-domain @1 -->
-          <div class="sub-block">
-            <div class="sub-block-hd">
-              <span class="sub-block-title">② 跨领域双域控制（<span class="mono">ecology.control.cross_domain@1</span> · 4 温室 + 4 微宇宙）</span>
-              <span class="sub-block-note">8 训任务联合进化</span>
-            </div>
-            <svg id="svg-a2" class="chart-svg" viewBox="0 0 690 200"></svg>
-          </div>
+        <!-- Row 1: Past-Only 0.1455 (w=145.5) -->
+        <text x="160" y="42" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#4A5550">Past-Only</text>
+        <path d="M168,29 H309.5 Q313.5,29 313.5,33 V42 Q313.5,46 309.5,46 H168 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.3"/>
+        <text x="320" y="42" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#4A5550">0.146</text>
 
-          <div class="left-footnote">
-            <b>口径说明</b>：○ 白心圆点为第 0 代 <span class="mono">seed</span> 起点，竖虚线为手工控制专家线；* 现行 HEAD 口径对微宇宙恒定因子实行历史同步扰动使 Past-Only 探针抬升，但其核心稀释控制探针仍为 <b>0%</b>。所有 v2 进化成绩目前为 <span class="mono">model_selection</span> 隐藏期结果（留出与封存独立验收待执行）。
-          </div>
-        </div>
+        <!-- Row 2: Gen-0 Seed 0.1469 (w=146.9) -->
+        <text x="160" y="65" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#4A5550">Gen-0 Seed</text>
+        <path d="M168,52 H310.9 Q314.9,52 314.9,56 V65 Q314.9,69 310.9,69 H168 Z" fill="#D9CCA2" stroke="#6E6339" stroke-width="1.3"/>
+        <text x="321" y="65" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#4F4523">0.147</text>
 
-        <!-- RIGHT COLUMN: TWO STACKED PANELS -->
-        <div class="right-col">
-          <!-- RIGHT TOP: PANEL B - v2 EXTERNAL BASELINES CAUSALITY GAP -->
-          <div class="panel" style="flex: 1.12;">
-            <div class="panel-head">
-              <div>
-                <div class="panel-h-title">
-                  <span class="panel-tag" style="background:#BE123C;">B</span>
-                  v2 外部基线“精度–因果”断层（118 项 · Dec 16 @1 严格口径）
-                </div>
-                <div class="panel-h-sub">纯观测 Top 模型被动技能达 0.35–0.47，严格全时距探针仅 34%–70%（独立口径）</div>
-              </div>
-              <span class="badge badge-rose">目标区为空白</span>
-            </div>
-            <div class="scatter-wrap">
-              <svg id="svg-b" class="chart-svg" viewBox="0 0 610 278"></svg>
-            </div>
-          </div>
+        <!-- Row 3: Expert 0.2321 (w=232.1) -->
+        <text x="160" y="88" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#785715">Expert (Eq.)</text>
+        <path d="M168,75 H396.1 Q400.1,75 400.1,79 V88 Q400.1,92 396.1,92 H168 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.4"/>
+        <text x="406" y="88" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#785715">0.232</text>
 
-          <!-- RIGHT BOTTOM: PANEL C - v1 SOTA + SEALED VALIDATION -->
-          <div class="panel" style="flex: 0.96;">
-            <div class="panel-head">
-              <div>
-                <div class="panel-h-title">
-                  <span class="panel-tag" style="background:#4338CA;">C</span>
-                  v1 双域自进化挑战 4 轨外部 SOTA &amp; 封存期泛化验证
-                </div>
-                <div class="panel-h-sub">对比 118 项零泄漏外部基线（Colab T4 Gate 3 · 8 训练任务同口径）</div>
-              </div>
-              <span class="badge badge-emerald">微宇宙 #1 · 封存翻倍</span>
-            </div>
+        <!-- Row 4: Mode B (CUDA TimeXer) 0.2297 (w=229.7) -->
+        <text x="160" y="111" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#183D61">Mode B (TimeXer)</text>
+        <path d="M168,98 H393.7 Q397.7,98 397.7,102 V111 Q397.7,115 393.7,115 H168 Z" fill="#27537A" stroke="#183D61" stroke-width="1.5"/>
+        <text x="405" y="111" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#183D61">0.230</text>
+        <rect x="454" y="98" width="96" height="17" rx="4" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.2"/>
+        <text x="502" y="110.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11" fill="#183D61">100% · CUDA</text>
 
-            <div class="v1-grid">
-              <div class="v1-card">
-                <div class="v1-card-hd">
-                  <span>微宇宙 v1（<span class="mono">community@1</span>）</span>
-                  <span class="badge badge-emerald" style="font-size:10.5px;">CPU 进化 #1</span>
-                </div>
-                <svg id="svg-c1" class="chart-svg" viewBox="0 0 296 150"></svg>
-              </div>
+        <!-- Row 5: Mode A (CPU G2) 0.2495 (w=249.5) HERO -->
+        <text x="160" y="135" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#154023">Mode A (CPU G2)</text>
+        <path d="M168,121 H413.5 Q417.5,121 417.5,125 V135 Q417.5,139 413.5,139 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.7"/>
+        <text x="424" y="135" font-family="Menlo, monospace" font-weight="700" font-size="13" fill="#154023">0.250</text>
+        <rect x="474" y="121" width="174" height="18" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.4"/>
+        <text x="561" y="134" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#3D2B07">100% · Beats Expert</text>
 
-              <div class="v1-card">
-                <div class="v1-card-hd">
-                  <span>温室 v1（<span class="mono">wide.climate@2</span>）</span>
-                  <span class="badge badge-indigo" style="font-size:10.5px;">GPU 逼近榜首</span>
-                </div>
-                <svg id="svg-c2" class="chart-svg" viewBox="0 0 296 150"></svg>
-              </div>
-            </div>
+        <!-- Section 1 Spines & Ticks -->
+        <line x1="168" y1="25" x2="168" y2="147" stroke="#1E2A26" stroke-width="1.8"/>
+        <line x1="168" y1="147" x2="478" y2="147" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="168" y="160" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.00</text>
+        <text x="268" y="160" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.10</text>
+        <text x="368" y="160" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.20</text>
+        <text x="468" y="160" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.30</text>
 
-            <div class="sealed-strip">
-              <div class="sealed-left">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#047857" stroke-width="2.4"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-                <span>独立封存期 <span class="mono">validation</span>（温室 10 隔间 · 全程不可见）：纯 CPU 长期版连续 3 轮 95% CI 严正 &gt; 0</span>
-              </div>
-              <span class="sealed-metric">0.093 → 0.175 (+0.082)</span>
-            </div>
-          </div>
-        </div>
-      </div>
+        <!-- Divider between Greenhouse & NEON Lakes -->
+        <line x1="12" y1="169" x2="648" y2="169" stroke="#D8CBB8" stroke-width="1.3" stroke-dasharray="5 3"/>
+
+        <!-- SECTION 2: NEON Lakes aquatics.neon.daily@1 (8 sites, 0% viol) -->
+        <!-- Scale: -0.10 -> x=196, 0.00 -> x=326, +0.12 -> x=482 (1300 px per unit) -->
+        <text x="14" y="187" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">NEON Lakes <tspan font-family="Menlo, monospace" font-size="12">aquatics.neon.daily@1</tspan> (8 sites · 0% viol)</text>
+
+        <!-- Vertical Gridlines (Section 2) -->
+        <line x1="196" y1="194" x2="196" y2="305" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+        <line x1="261" y1="194" x2="261" y2="305" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+        <line x1="391" y1="194" x2="391" y2="305" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+        <line x1="456" y1="194" x2="456" y2="305" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
+
+        <!-- Row 1: Expert (V28) -0.0669 (w=87.0 -> x=239.0..326) -->
+        <text x="160" y="210" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#7D3F1E">Expert (V28)</text>
+        <path d="M326,198 H243 Q239,198 239,202 V210 Q239,214 243,214 H326 Z" fill="#C46B48" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="234" y="210" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#7D3F1E">-0.067</text>
+
+        <!-- Row 2: Naive 0.000 -->
+        <text x="160" y="232" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#4A5550">Naive</text>
+        <rect x="323.5" y="220" width="5" height="16" rx="2" fill="#707872"/>
+        <text x="334" y="232" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#4A5550">0.000</text>
+
+        <!-- Row 3: Gen-0 Seed +0.0524 (w=68.1 -> x=326..394.1) -->
+        <text x="160" y="254" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#4A5550">Gen-0 Seed</text>
+        <path d="M326,242 H390.1 Q394.1,242 394.1,246 V254 Q394.1,258 390.1,258 H326 Z" fill="#D9CCA2" stroke="#6E6339" stroke-width="1.3"/>
+        <text x="401" y="254" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#4F4523">+0.052</text>
+
+        <!-- Row 4: Mode A (G2 S1*) +0.0826 (w=107.4 -> x=326..433.4) -->
+        <text x="160" y="276" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#1B4D2B">Mode A (G2 S1*)</text>
+        <path d="M326,264 H429.4 Q433.4,264 433.4,268 V276 Q433.4,280 429.4,280 H326 Z" fill="#469666" stroke="#1B4D2B" stroke-width="1.4" stroke-dasharray="4 2"/>
+        <text x="440" y="276" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#154023">+0.083</text>
+        <rect x="496" y="264" width="60" height="16" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.1"/>
+        <text x="526" y="275.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#154023">75% S1</text>
+
+        <!-- Row 5: Mode B (G1 Adopted) +0.0954 (w=124.0 -> x=326..450.0) HERO -->
+        <text x="160" y="299" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#183D61">Mode B (G1 Ad.)</text>
+        <path d="M326,286 H446 Q450,286 450,290 V299 Q450,303 446,303 H326 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.7"/>
+        <text x="457" y="299" font-family="Menlo, monospace" font-weight="700" font-size="12.8" fill="#183D61">+0.095</text>
+        <rect x="515" y="286" width="132" height="17" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.3"/>
+        <text x="581" y="298" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11" fill="#3D2B07">89.6% · 7/8 &gt; Exp</text>
+
+        <!-- Zero Spine & Bottom Axis (Section 2) -->
+        <line x1="326" y1="194" x2="326" y2="306" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="176" y1="306" x2="482" y2="306" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="196" y="318" text-anchor="middle" font-family="Menlo, monospace" font-size="10.8" fill="#4A5550">-0.10</text>
+        <text x="261" y="318" text-anchor="middle" font-family="Menlo, monospace" font-size="10.8" fill="#4A5550">-0.05</text>
+        <text x="326" y="318" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1E2A26">0.00</text>
+        <text x="391" y="318" text-anchor="middle" font-family="Menlo, monospace" font-size="10.8" fill="#4A5550">+0.05</text>
+        <text x="456" y="318" text-anchor="middle" font-family="Menlo, monospace" font-size="10.8" fill="#4A5550">+0.10</text>
+
+        <!-- Footnote -->
+        <text x="14" y="331" font-family="Georgia, serif" font-style="italic" font-size="11.8" fill="#5A635D">*4-site S1 subset; Mode B G3 S1 +0.100 [100%]. V28 expert pre-V30 chla.</text>
+      </svg>
     </div>
   </div>
 
-  <script>
-    document.addEventListener('DOMContentLoaded', () => {
-      // Helper to render Left Panel horizontal comparison charts with seed dots + probe/diag pill badges
-      function renderV2BarChart(svgId, rows, expertVal, maxX) {
-        const svg = document.getElementById(svgId);
-        const labelW = 188;
-        const barX0 = 194;
-        const barW = 248;
-        const probeX = 532;
-        const diagX = 612;
-        const topPad = 23;
-        const rowH = 31;
+  <!-- ====================================================================== -->
+  <!-- PANEL (b): ACCURACY-CAUSALITY GAP (118 v2 EXTERNAL BASELINES, DEC 16)  -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-navy qpanel">
+    <div class="banner banner-navy">(b) Accuracy–Causality Gap <span class="sec">(118 v2 Baselines · Dec 16 @1)</span></div>
+    <div class="plot-frame">
+      <svg width="660" height="335" viewBox="0 0 660 335" style="display:block;">
+        <!-- Plot area: X=[0.12..0.52] -> x=64..640 (1440 px/unit); Y=[20%..106%] -> y=274..16 (3.0 px/%) -->
+        <!-- Dashed gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="64" y1="34"  x2="640" y2="34"/>   <!-- 100% -->
+          <line x1="64" y1="94"  x2="640" y2="94"/>   <!-- 80% -->
+          <line x1="64" y1="154" x2="640" y2="154"/>  <!-- 60% -->
+          <line x1="64" y1="214" x2="640" y2="214"/>  <!-- 40% -->
+          <line x1="179.2" y1="16" x2="179.2" y2="274"/> <!-- 0.20 -->
+          <line x1="323.2" y1="16" x2="323.2" y2="274"/> <!-- 0.30 -->
+          <line x1="467.2" y1="16" x2="467.2" y2="274"/> <!-- 0.40 -->
+          <line x1="611.2" y1="16" x2="611.2" y2="274"/> <!-- 0.50 -->
+        </g>
 
-        const sx = (v) => barX0 + (v / maxX) * barW;
-        let out = '';
+        <!-- Warm Blush Caution Zone (High Skill / Low Causality 30-73%) -->
+        <rect x="268" y="114" width="366" height="148" rx="8" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.6" stroke-dasharray="5 3.5"/>
+        <!-- Caution Zone Header cleanly placed inside bottom-left band of box -->
+        <text x="451" y="254" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="11.5" fill="#9E252E">Caution Zone: High Passive Skill, Low Causality (34%–70%)</text>
 
-        // Column headers
-        out += `<text x="${barX0}" y="14" font-size="11" font-weight="700" fill="#64748B">预测技能 Skill (model_selection)</text>`;
-        out += `<text x="${probeX + 35}" y="14" text-anchor="middle" font-size="11" font-weight="700" fill="#0F766E">反事实探针</text>`;
-        out += `<text x="${diagX + 36}" y="14" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">裁剪前违约</text>`;
+        <!-- UNOCCUPIED TARGET ZONE (Top-Right Pine Dashed Box) -->
+        <rect x="410" y="13" width="226" height="90" rx="9" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="2" stroke-dasharray="6 3.5"/>
+        <text x="523" y="29" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.4" fill="#154023">TARGET ZONE · 0/110 ML/FM</text>
 
-        // Gridlines
-        const ticks = [0, 0.10, 0.20, 0.30, 0.40].filter((t) => t <= maxX + 0.001);
-        const bottomY = topPad + rows.length * rowH + 2;
-        ticks.forEach((t) => {
-          const x = sx(t);
-          out += `<line x1="${x}" y1="${topPad - 3}" x2="${x}" y2="${bottomY}" stroke="#E2E8F0" stroke-width="1"/>`;
-          out += `<text x="${x}" y="${bottomY + 13}" text-anchor="middle" class="num" font-size="10.5" fill="#64748B">${t.toFixed(2)}</text>`;
-        });
+        <!-- Hero White Callout Pill + Gold Star inside Target Zone -->
+        <rect x="420" y="36" width="206" height="59" rx="7" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.6"/>
+        <!-- Gold-ringed Star Marker -->
+        <circle cx="443" cy="65" r="15" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
+        <circle cx="443" cy="65" r="10.5" fill="#1C542F"/>
+        <polygon points="443,57.5 445.1,62.2 450.2,62.6 446.3,65.9 447.5,70.8 443,68.1 438.5,70.8 439.7,65.9 435.8,62.6 440.9,62.2" fill="#FDE88A"/>
+        <text x="466" y="53" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#154023">Evolved Mode A/B</text>
+        <text x="466" y="69" font-family="Georgia, serif" font-size="12" fill="#1E2A26">→ Panels (a) &amp; (c)</text>
+        <text x="466" y="84" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#1B4D2B">Beat Expert · 90–100%</text>
 
-        // Expert reference dashed line
-        const exX = sx(expertVal);
-        out += `<line x1="${exX}" y1="${topPad - 5}" x2="${exX}" y2="${bottomY}" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+        <!-- DATA POINTS (Exact Dec 16 @1 All-Task coordinates: X=64+(s-0.12)*1440, Y=274-(p-20)*3) -->
+        <!-- 1. Mechanistic / Expert (Squares) -->
+        <!-- Expert GH (0.236, 100%) -> (231.0, 34) -->
+        <rect x="225.5" y="28.5" width="11" height="11" rx="2" fill="#1C542F" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="219" y="38" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12" fill="#154023">Expert (GH)</text>
+        <text x="219" y="51" text-anchor="end" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.24 / 100%</text>
 
-        rows.forEach((r, idx) => {
-          const y = topPad + idx * rowH;
-          const cy = y + 13;
-          const bw = Math.max((r.val / maxX) * barW, 2);
+        <!-- Expert MC (0.344, 100%) -> (386.6, 34) -->
+        <rect x="381.1" y="28.5" width="11" height="11" rx="2" fill="#1C542F" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="375" y="38" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12" fill="#154023">Expert (MC)</text>
 
-          // Subtle highlight row background for evolved rows
-          if (r.highlight) {
-            out += `<rect x="0" y="${y + 1}" width="688" height="${rowH - 3}" rx="6" fill="${r.rowBg || '#F0FDFA'}" opacity="0.58"/>`;
-          }
+        <!-- NSM-UDE (0.345, 98%) -> (388.0, 40) -->
+        <rect x="382.5" y="37" width="10" height="10" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="375" y="53" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#485224">NSM-UDE <tspan font-family="Menlo, monospace" font-size="10.8">98%</tspan></text>
 
-          // Label
-          out += `<text x="${labelW}" y="${cy + 4}" text-anchor="end" font-size="12" font-weight="${r.bold ? '700' : '600'}" fill="${r.labelColor || '#1E293B'}">${r.label}</text>`;
+        <!-- MiRNN (0.339, 89%) -> (379.4, 67) -->
+        <rect x="374.4" y="62" width="10" height="10" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="368" y="71" text-anchor="end" font-family="Georgia, serif" font-size="11.6" fill="#485224">MiRNN <tspan font-family="Menlo, monospace" font-size="10.8">89%</tspan></text>
 
-          // Bar track background
-          out += `<rect x="${barX0}" y="${y + 4.5}" width="${barW}" height="17" rx="4" fill="#F1F5F9"/>`;
+        <!-- 2. ML / Online / Trees (Terracotta Circles) — ZERO OVERLAPS -->
+        <!-- Pooled Ridge MC (0.353, 70%) -> (399.5, 124) -->
+        <circle cx="399.5" cy="124" r="5.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="410" y="128" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">Pooled Ridge <tspan font-family="Menlo, monospace" font-size="10.6">0.35/70%</tspan></text>
 
-          // Actual value bar
-          if (r.outlined) {
-            out += `<rect x="${barX0}" y="${y + 4.5}" width="${bw}" height="17" rx="4" fill="${r.fill}" stroke="${r.stroke}" stroke-width="1.5"/>`;
-          } else {
-            out += `<rect x="${barX0}" y="${y + 4.5}" width="${bw}" height="17" rx="4" fill="${r.fill}"/>`;
-          }
+        <!-- Online Ridge GH (0.323, 67%) -> (356.3, 133) -->
+        <circle cx="356.3" cy="133" r="5.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="347" y="148" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">Online Ridge <tspan font-family="Menlo, monospace" font-size="10.6">0.32/67%</tspan></text>
 
-          // Optional seed starting dot + gold connector segment
-          if (r.seed != null) {
-            const xSeed = sx(r.seed);
-            const xEnd = barX0 + bw;
-            out += `<line x1="${xSeed}" y1="${cy}" x2="${xEnd - 3}" y2="${cy}" stroke="#FDE68A" stroke-width="2.4" stroke-linecap="round"/>`;
-            out += `<circle cx="${xSeed}" cy="${cy}" r="4.1" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8"/>`;
-          }
+        <!-- TabM MC (0.430, 66%) -> (510.4, 136) -->
+        <circle cx="510.4" cy="136" r="5" fill="#B56035" stroke="#1E2A26" stroke-width="1.3"/>
 
-          // Numeric value right of bar
-          out += `<text x="${barX0 + bw + 6}" y="${cy + 4}" class="num" font-size="11.8" font-weight="800" fill="${r.valColor || '#0F172A'}">${r.val.toFixed(4)}</text>`;
+        <!-- ET Online MC (0.446, 42%) -> (533.4, 208) -->
+        <circle cx="533.4" cy="208" r="5" fill="#B56035" stroke="#1E2A26" stroke-width="1.3"/>
 
-          // Delta tag cleanly positioned after value
-          if (r.delta) {
-            out += `<text x="${barX0 + bw + 56}" y="${cy + 3.5}" class="num" font-size="10.4" font-weight="700" fill="#059669">${r.delta}</text>`;
-          }
+        <!-- ET Resid MC (0.453, 34%) -> (543.5, 232) -->
+        <circle cx="543.5" cy="232" r="5.8" fill="#B56035" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="534" y="236" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.6" fill="#7D3F1E">ET Resid <tspan font-family="Menlo, monospace" font-size="10.8">0.45/34%</tspan></text>
 
-          // Probe pill
-          out += `<rect x="${probeX}" y="${y + 3.5}" width="70" height="19" rx="9.5" fill="${r.probeBg}" stroke="${r.probeBorder}" stroke-width="1.1"/>`;
-          out += `<text x="${probeX + 35}" y="${cy + 3.8}" text-anchor="middle" class="num" font-size="11" font-weight="800" fill="${r.probeFg}">${r.probe}</text>`;
+        <!-- 3. Foundation Models (Navy Circles) — ZERO OVERLAPS -->
+        <!-- TabICLv2 MC (0.444, 63%) -> (530.6, 145) -->
+        <circle cx="530.6" cy="145" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
 
-          // Diag pill
-          out += `<rect x="${diagX}" y="${y + 3.5}" width="72" height="19" rx="9.5" fill="${r.diagBg}" stroke="${r.diagBorder}" stroke-width="1.1"/>`;
-          out += `<text x="${diagX + 36}" y="${cy + 3.8}" text-anchor="middle" class="num" font-size="10.6" font-weight="700" fill="${r.diagFg}">${r.diag}</text>`;
-        });
+        <!-- TabPFNv2 MC (0.473, 58%) -> (572.3, 160) -->
+        <circle cx="572.3" cy="160" r="6.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="626" y="176" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">TabPFNv2</text>
+        <text x="626" y="189" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.47 / 58%</text>
 
-        svg.innerHTML = out;
-      }
+        <!-- TiRex-2 GH (0.314, 51%) -> (343.4, 181) -->
+        <circle cx="343.4" cy="181" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
+        <text x="334" y="185" text-anchor="end" font-family="Georgia, serif" font-size="11.4" fill="#183D61">TiRex-2</text>
 
-      // Render A1: Microcosm @2
-      renderV2BarChart('svg-a1', [
-        {
-          label: '纯历史对照 (Past-Only)', val: 0.1229, fill: '#94A3B8',
-          probe: '70.1%*', probeBg: '#F1F5F9', probeBorder: '#CBD5E1', probeFg: '#475569',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: '手工控制专家 (Expert)', val: 0.2391, fill: '#CCFBF1', stroke: '#0D9488', outlined: true, bold: true, labelColor: '#0F766E', valColor: '#0F766E',
-          probe: '100.0%', probeBg: '#CCFBF1', probeBorder: '#5EEAD4', probeFg: '#0F766E',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode B · GPU (双CUDA制品)', val: 0.2738, seed: 0.1868, delta: '+0.035', fill: '#4338CA', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
-          probe: '100.0%', probeBg: '#D1FAE5', probeBorder: '#34D399', probeFg: '#047857',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode B · GPU (高分完结)', val: 0.2803, seed: 0.2277, delta: '+0.041', fill: '#6366F1', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
-          probe: '95.3%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode A · CPU (高因果)', val: 0.2895, seed: 0.2240, delta: '+0.050', fill: '#0D9488', bold: true, highlight: true, rowBg: '#F0FDFA', labelColor: '#0F766E', valColor: '#0F766E',
-          probe: '99.2%', probeBg: '#D1FAE5', probeBorder: '#34D399', probeFg: '#047857',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode A · CPU (精度峰值)', val: 0.2948, seed: 0.1797, delta: '+0.056', fill: '#0F766E', bold: true, highlight: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46',
-          probe: '94.1%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        }
-      ], 0.2391, 0.38);
+        <!-- Chronos-3 GH (0.424, 47%) -> (501.8, 193) — label cleanly ABOVE-LEFT -->
+        <circle cx="501.8" cy="193" r="6.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="493" y="180" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">Chronos-3</text>
+        <text x="493" y="193" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.42 / 47%</text>
 
-      // Render A2: Cross-domain @1
-      renderV2BarChart('svg-a2', [
-        {
-          label: '纯历史对照 (Past-Only)', val: 0.1833, fill: '#94A3B8',
-          probe: '55.0%*', probeBg: '#F1F5F9', probeBorder: '#CBD5E1', probeFg: '#475569',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: '早期无硬门控对照 (V15)', val: 0.2925, seed: 0.2361, fill: '#F59E0B', labelColor: '#92400E', valColor: '#92400E',
-          probe: '65.2%', probeBg: '#FFE4E6', probeBorder: '#FDA4AF', probeFg: '#BE123C',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: '双域手工专家 (Expert)', val: 0.2878, fill: '#CCFBF1', stroke: '#0D9488', outlined: true, bold: true, labelColor: '#0F766E', valColor: '#0F766E',
-          probe: '100.0%', probeBg: '#CCFBF1', probeBorder: '#5EEAD4', probeFg: '#0F766E',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode B · GPU (8/8 全胜)', val: 0.3065, seed: 0.2619, delta: '+0.019', fill: '#4338CA', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
-          probe: '93.0%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
-          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        },
-        {
-          label: 'Mode A · CPU (8/8 全胜)', val: 0.3420, seed: 0.2809, delta: '+0.054', fill: '#0F766E', bold: true, highlight: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46',
-          probe: '92.5%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
-          diag: '≤5% 达标', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
-        }
-      ], 0.2878, 0.40);
+        <!-- Chronos-2 GH (0.373, 41%) -> (428.3, 211) — label cleanly LEFT -->
+        <circle cx="428.3" cy="211" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
+        <text x="419" y="215" text-anchor="end" font-family="Georgia, serif" font-size="11.2" fill="#183D61">Chronos-2</text>
 
-      // Render B: v2 External Baselines Scatter Plot (118 runs · Dec 16 @1 strict)
-      (function renderScatterB() {
-        const svg = document.getElementById('svg-b');
-        const padL = 52, padR = 16, padT = 16, padB = 42;
-        const W = 610, H = 278;
-        const plotW = W - padL - padR;
-        const plotH = H - padT - padB;
-        const xMin = 0.12, xMax = 0.51;
-        const yMin = 18, yMax = 109;
+        <!-- Past-Only GH (0.152, 39%) -> (110.1, 217) & MC (0.210, 30%) -> (193.6, 244) -->
+        <circle cx="110.1" cy="217" r="4.8" fill="#A6A093" stroke="#1E2A26" stroke-width="1.3"/>
+        <circle cx="193.6" cy="244" r="4.8" fill="#A6A093" stroke="#1E2A26" stroke-width="1.3"/>
+        <text x="119" y="221" font-family="Georgia, serif" font-style="italic" font-size="11.5" fill="#5A635D">Past-Only</text>
 
-        const sx = (v) => padL + ((v - xMin) / (xMax - xMin)) * plotW;
-        const sy = (v) => padT + ((yMax - v) / (yMax - yMin)) * plotH;
+        <!-- Spines -->
+        <line x1="64" y1="16" x2="64" y2="274" stroke="#1E2A26" stroke-width="1.9"/>
+        <line x1="64" y1="274" x2="640" y2="274" stroke="#1E2A26" stroke-width="1.9"/>
 
-        let out = '';
+        <!-- Y-Axis Ticks & Title -->
+        <text x="56" y="38"  text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">100%</text>
+        <text x="56" y="98"  text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">80%</text>
+        <text x="56" y="158" text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">60%</text>
+        <text x="56" y="218" text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">40%</text>
+        <text x="56" y="276" text-anchor="end" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">20%</text>
+        <text x="16" y="148" text-anchor="middle" transform="rotate(-90 16 148)" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#1E2A26">Strict Causal Probe (%)</text>
 
-        // Shaded Target Zone (Upper Right: skill >= 0.365, probe >= 86%)
-        const tzX = sx(0.37), tzY = sy(107), tzW = sx(0.505) - tzX, tzH = sy(85) - tzY;
-        out += `<rect x="${tzX}" y="${tzY}" width="${tzW}" height="${tzH}" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.5" stroke-dasharray="5 3"/>`;
-        out += `<text x="${tzX + tzW/2}" y="${tzY + 19}" text-anchor="middle" font-size="11.5" font-weight="800" fill="#047857">目标区：高精度 × 强因果</text>`;
-        out += `<text x="${tzX + tzW/2}" y="${tzY + 35}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">（全部纯外部基线为空白）</text>`;
+        <!-- X-Axis Ticks & Title -->
+        <text x="179.2" y="290" text-anchor="middle" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">0.20</text>
+        <text x="323.2" y="290" text-anchor="middle" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">0.30</text>
+        <text x="467.2" y="290" text-anchor="middle" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">0.40</text>
+        <text x="611.2" y="290" text-anchor="middle" font-family="Menlo, monospace" font-size="11.5" fill="#4A5550">0.50</text>
+        <text x="352" y="307" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#1E2A26">Passive Forecast Skill (All Tasks · Dec 16 @1)</text>
 
-        // Shaded Caution Zone (Lower Right: skill >= 0.30, probe <= 77%)
-        const czX = sx(0.298), czY = sy(77), czW = sx(0.505) - czX, czH = sy(20) - czY;
-        out += `<rect x="${czX}" y="${czY}" width="${czW}" height="${czH}" rx="8" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.2" opacity="0.88"/>`;
-        // Place Caution Zone title cleanly at the empty bottom strip (y=24%) so zero points collide!
-        out += `<rect x="${czX + 12}" y="${sy(27.5)}" width="${czW - 24}" height="18" rx="9" fill="#FFE4E6" stroke="#FDA4AF" stroke-width="1"/>`;
-        out += `<text x="${czX + czW/2}" y="${sy(27.5) + 12.5}" text-anchor="middle" font-size="10.8" font-weight="800" fill="#BE123C">高分假懂区：纯观测 Top 模型反事实探针仅 34%–70%</text>`;
+        <!-- Compact Bottom Legend -->
+        <rect x="64" y="313" width="576" height="19" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1"/>
+        <circle cx="84"  cy="322.5" r="4.5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.2"/>
+        <text x="94"  y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#183D61">Foundation (FM)</text>
+        <circle cx="222" cy="322.5" r="4.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.2"/>
+        <text x="232" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">ML / Online</text>
+        <rect x="330" y="318" width="9" height="9" rx="1.5" fill="#1C542F" stroke="#1E2A26" stroke-width="1.2"/>
+        <text x="345" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#154023">Expert / SciML</text>
+        <text x="630" y="326.5" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="11" fill="#6C746E">Strict protocol separation</text>
+      </svg>
+    </div>
+  </div>
 
-        // Gridlines
-        [0.15, 0.25, 0.35, 0.45].forEach((tx) => {
-          const x = sx(tx);
-          out += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="#E2E8F0" stroke-width="1"/>`;
-          out += `<text x="${x}" y="${padT + plotH + 15}" text-anchor="middle" class="num" font-size="10.8" fill="#64748B">${tx.toFixed(2)}</text>`;
-        });
-        [30, 50, 70, 90, 100].forEach((ty) => {
-          const y = sy(ty);
-          out += `<line x1="${padL}" y1="${y}" x2="${padL + plotW}" y2="${y}" stroke="${ty === 90 ? '#6EE7B7' : '#E2E8F0'}" stroke-width="${ty === 90 ? '1.3' : '1'}" ${ty === 90 ? 'stroke-dasharray="4 3"' : ''}/>`;
-          out += `<text x="${padL - 7}" y="${y + 4}" text-anchor="end" class="num" font-size="10.5" fill="#64748B">${ty}%</text>`;
-        });
+  <!-- ====================================================================== -->
+  <!-- PANEL (c): MICROCOSM @2 DISJOINT & CROSS-DOMAIN @1 (HEAD)              -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-cream">(c) Microcosm @2 Disjoint &amp; Cross-Domain @1 <span class="sec">(HEAD)</span></div>
+    <div class="plot-frame">
+      <svg width="660" height="335" viewBox="0 0 660 335" style="display:block;">
+        <!-- Unified Scale: 0.00 -> x=156, 0.36 -> x=500 (955.56 px per unit) -->
+        <!-- Vertical Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="251.6" y1="22" x2="251.6" y2="296"/> <!-- 0.10 -->
+          <line x1="347.1" y1="22" x2="347.1" y2="296"/> <!-- 0.20 -->
+          <line x1="442.7" y1="22" x2="442.7" y2="296"/> <!-- 0.30 -->
+        </g>
 
-        // Axes frame
-        out += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#94A3B8" stroke-width="1.3"/>`;
-        out += `<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="#94A3B8" stroke-width="1.3"/>`;
+        <!-- SECTION 1: Microcosm @2 Disjoint (4 tasks · 4/4 > Expert) -->
+        <text x="14" y="17" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#485224">Microcosm <tspan font-family="Menlo, monospace" font-size="11.8">@2</tspan> Disjoint Wells (4 tasks · <tspan fill="#154023">4/4 &gt; Expert</tspan>)</text>
+        <!-- Expert Ref Line 0.2391 -> x=384.5 -->
+        <line x1="384.5" y1="22" x2="384.5" y2="156" stroke="#99721B" stroke-width="1.6" stroke-dasharray="4 3"/>
 
-        // Axis titles
-        out += `<text x="${padL + plotW/2}" y="${H - 4}" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">被动预测技能 Skill（全任务均分）</text>`;
-        out += `<text x="14" y="${padT + plotH/2}" text-anchor="middle" transform="rotate(-90 14 ${padT + plotH/2})" font-size="11.5" font-weight="700" fill="#334155">反事实探针通过率</text>`;
+        <!-- 6 Bars (h=15, step=21, y=26..131) -->
+        <!-- 1. Past-Only 0.1229 (w=117.4 -> 273.4) -->
+        <text x="148" y="38" text-anchor="end" font-family="Georgia, serif" font-size="12.6" fill="#4A5550">Past-Only</text>
+        <path d="M156,26 H269.4 Q273.4,26 273.4,30 V37 Q273.4,41 269.4,41 H156 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.3"/>
+        <text x="280" y="38" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#4A5550">0.123</text>
 
-        // Data points (100% verified from results_v2_control/BENCHMARK_SUMMARY.md)
-        const pts = [
-          // Greenhouse (circle)
-          { x: 0.4239, y: 47, shape: 'c', col: '#4338CA', label: 'Chronos-3 (0.42/47%)', dx: -6, dy: -10, anchor: 'middle', bold: true },
-          { x: 0.3726, y: 41, shape: 'c', col: '#4F46E5', label: 'Chronos-2 (41%)', dx: -9, dy: 4, anchor: 'end' },
-          { x: 0.3226, y: 67, shape: 'c', col: '#D97706', label: 'Online Ridge (67%)', dx: -24, dy: 17, anchor: 'start' },
-          { x: 0.3135, y: 51, shape: 'c', col: '#6366F1', label: 'TiRex-2', dx: -10, dy: 4, anchor: 'end' },
-          { x: 0.2549, y: 65, shape: 'c', col: '#D97706', label: 'TabM', dx: -9, dy: 4, anchor: 'end' },
-          { x: 0.2359, y: 100, shape: 'c', col: '#0F766E', label: '温室专家 (100%)', dx: -4, dy: -10, anchor: 'middle', bold: true },
-          { x: 0.1515, y: 39, shape: 'c', col: '#64748B', label: '温室 Past-Only', dx: 6, dy: -9, anchor: 'start' },
+        <!-- 2. Expert 0.2391 (w=228.5 -> 384.5) -->
+        <text x="148" y="59" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#785715">Expert (Eq.)</text>
+        <path d="M156,47 H380.5 Q384.5,47 384.5,51 V58 Q384.5,62 380.5,62 H156 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.3"/>
+        <text x="391" y="59" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#785715">0.239</text>
 
-          // Microcosm (diamond)
-          { x: 0.4725, y: 58, shape: 'd', col: '#4338CA', label: 'TabPFNv2 (0.47/58%)', dx: 4, dy: -12, anchor: 'end', bold: true },
-          { x: 0.4530, y: 34, shape: 'd', col: '#D97706', label: 'ET 静态 (34%)', dx: -10, dy: 3, anchor: 'end' },
-          { x: 0.4461, y: 42, shape: 'd', col: '#D97706', label: 'ET 在线', dx: 10, dy: 4, anchor: 'start' },
-          { x: 0.3530, y: 70, shape: 'd', col: '#D97706', label: 'Pooled Ridge (70%)', dx: 10, dy: 3, anchor: 'start' },
-          { x: 0.3452, y: 98, shape: 'd', col: '#0D9488', label: 'NSM-UDE (98%)', dx: -11, dy: 11, anchor: 'end' },
-          { x: 0.3443, y: 100, shape: 'd', col: '#0F766E', label: '微宇宙专家 (100%)', dx: -6, dy: -10, anchor: 'end', bold: true },
-          { x: 0.2095, y: 30, shape: 'd', col: '#64748B', label: '微宇宙 Past-Only', dx: 9, dy: 4, anchor: 'start' }
-        ];
+        <!-- 3. Mode B (2xCUDA) 0.2738 (w=261.6 -> 417.6), seed 0.1868 (334.5) -->
+        <text x="148" y="80" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#183D61">Mode B (2×CUDA)</text>
+        <path d="M156,68 H413.6 Q417.6,68 417.6,72 V79 Q417.6,83 413.6,83 H156 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.4"/>
+        <circle cx="334.5" cy="75.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="424" y="80" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#183D61">0.274</text>
+        <rect x="472" y="68" width="54" height="15" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.1"/>
+        <text x="499" y="79" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#154023">100%</text>
 
-        pts.forEach((p) => {
-          const px = sx(p.x), py = sy(p.y);
-          if (p.shape === 'c') {
-            out += `<circle cx="${px}" cy="${py}" r="5.5" fill="${p.col}" stroke="#FFFFFF" stroke-width="1.6"/>`;
-          } else {
-            out += `<polygon points="${px},${py-6.5} ${px+6.5},${py} ${px},${py+6.5} ${px-6.5},${py}" fill="${p.col}" stroke="#FFFFFF" stroke-width="1.5"/>`;
-          }
-          out += `<text x="${px + p.dx}" y="${py + p.dy}" text-anchor="${p.anchor}" font-size="10.4" font-weight="${p.bold ? '800' : '600'}" fill="${p.bold ? '#0F172A' : '#334155'}">${p.label}</text>`;
-        });
+        <!-- 4. Mode B (V21) 0.2803 (w=267.8 -> 423.8), seed 0.2277 (373.6) -->
+        <text x="148" y="101" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#183D61">Mode B (V21)</text>
+        <path d="M156,89 H419.8 Q423.8,89 423.8,93 V100 Q423.8,104 419.8,104 H156 Z" fill="#46739C" stroke="#183D61" stroke-width="1.4"/>
+        <circle cx="373.6" cy="96.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="430" y="101" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#183D61">0.280</text>
+        <rect x="478" y="89" width="54" height="15" rx="3.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.1"/>
+        <text x="505" y="100" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#183D61">95.3%</text>
 
-        // Clean Legend top-left inside empty space (no duplicate glyphs!)
-        out += `<rect x="${padL + 6}" y="${padT + 28}" width="132" height="58" rx="6" fill="#FFFFFF" fill-opacity="0.94" stroke="#E2E8F0" stroke-width="1"/>`;
-        out += `<circle cx="${padL + 17}" cy="${padT + 42}" r="4.2" fill="#4338CA"/><text x="${padL + 27}" y="${padT + 45.5}" font-size="10.2" font-weight="600" fill="#334155">温室 v2 (@1)</text>`;
-        out += `<polygon points="${padL+17},${padT+53} ${padL+21.5},${padT+57.5} ${padL+17},${padT+62} ${padL+12.5},${padT+57.5}" fill="#4338CA"/><text x="${padL + 27}" y="${padT + 61}" font-size="10.2" font-weight="600" fill="#334155">微宇宙 v2 (@1)</text>`;
-        out += `<rect x="${padL + 13}" y="${padT + 70}" width="8" height="8" rx="2" fill="#4338CA"/><text x="${padL + 24}" y="${padT + 77.5}" font-size="9.8" fill="#475569">基础</text>`;
-        out += `<rect x="${padL + 50}" y="${padT + 70}" width="8" height="8" rx="2" fill="#D97706"/><text x="${padL + 61}" y="${padT + 77.5}" font-size="9.8" fill="#475569">树/ML</text>`;
-        out += `<rect x="${padL + 95}" y="${padT + 70}" width="8" height="8" rx="2" fill="#0F766E"/><text x="${padL + 106}" y="${padT + 77.5}" font-size="9.8" fill="#475569">机理</text>`;
+        <!-- 5. Mode A (V23) 0.2895 (w=276.6 -> 432.6), seed 0.2240 (370.0) -->
+        <text x="148" y="122" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#154023">Mode A (V23)</text>
+        <path d="M156,110 H428.6 Q432.6,110 432.6,114 V121 Q432.6,125 428.6,125 H156 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.4"/>
+        <circle cx="370.0" cy="117.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="439" y="122" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#154023">0.290</text>
+        <rect x="487" y="110" width="54" height="15" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.1"/>
+        <text x="514" y="121" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#154023">99.2%</text>
 
-        svg.innerHTML = out;
-      })();
+        <!-- 6. Mode A (V21) 0.2948 (w=281.7 -> 437.7), seed 0.1797 (327.7) HERO -->
+        <text x="148" y="143" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#154023">Mode A (V21)</text>
+        <path d="M156,131 H433.7 Q437.7,131 437.7,135 V142 Q437.7,146 433.7,146 H156 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.6"/>
+        <circle cx="327.7" cy="138.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="444" y="143" font-family="Menlo, monospace" font-weight="700" font-size="12.4" fill="#154023">0.295</text>
+        <rect x="493" y="131" width="110" height="15.5" rx="3.5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.2"/>
+        <text x="548" y="142.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#3D2B07">94.1% · Peak</text>
 
-      // Render C1 & C2: Compact v1 SOTA horizontal bars
-      function renderMiniV1(svgId, rows, maxX, expertVal) {
-        const svg = document.getElementById(svgId);
-        const labelW = 122;
-        const barX0 = 127;
-        const barW = 112;
-        const topPad = 8;
-        const rowH = 26;
-        const sx = (v) => barX0 + (v / maxX) * barW;
-        let out = '';
+        <!-- Divider -->
+        <line x1="12" y1="158" x2="648" y2="158" stroke="#D8CBB8" stroke-width="1.3" stroke-dasharray="5 3"/>
 
-        // Expert vertical dashed line
-        const exX = sx(expertVal);
-        out += `<line x1="${exX}" y1="${topPad - 2}" x2="${exX}" y2="${topPad + rows.length * rowH}" stroke="#94A3B8" stroke-width="1.3" stroke-dasharray="3 3"/>`;
+        <!-- SECTION 2: Cross-Domain @1 (8 tasks · 8/8 > Expert) -->
+        <text x="14" y="175" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#4F4523">Cross-Domain <tspan font-family="Menlo, monospace" font-size="11.8">@1</tspan> (8 tasks · <tspan fill="#154023">8/8 &gt; Expert</tspan>)</text>
+        <!-- Expert Ref Line 0.2878 -> x=431.0 -->
+        <line x1="431.0" y1="180" x2="431.0" y2="296" stroke="#99721B" stroke-width="1.6" stroke-dasharray="4 3"/>
 
-        rows.forEach((r, idx) => {
-          const y = topPad + idx * rowH;
-          const cy = y + 11;
-          const bw = Math.max((r.val / maxX) * barW, 2);
+        <!-- 5 Bars (h=15, step=21, y=184..268) -->
+        <!-- 1. Past-Only 0.1833 (w=175.2 -> 331.2) -->
+        <text x="148" y="196" text-anchor="end" font-family="Georgia, serif" font-size="12.6" fill="#4A5550">Past-Only</text>
+        <path d="M156,184 H327.2 Q331.2,184 331.2,188 V195 Q331.2,199 327.2,199 H156 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.3"/>
+        <text x="338" y="196" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#4A5550">0.183</text>
 
-          if (r.star) {
-            out += `<rect x="0" y="${y}" width="294" height="${rowH - 3}" rx="5" fill="${r.rowBg || '#ECFDF5'}" opacity="0.75"/>`;
-          }
+        <!-- 2. Expert 0.2878 (w=275.0 -> 431.0) -->
+        <text x="148" y="217" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#785715">Expert (Eq.)</text>
+        <path d="M156,205 H427.0 Q431.0,205 431.0,209 V216 Q431.0,220 427.0,220 H156 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.3"/>
+        <text x="438" y="217" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#785715">0.288</text>
 
-          out += `<text x="${labelW}" y="${cy + 3.5}" text-anchor="end" font-size="11.2" font-weight="${r.bold ? '800' : '600'}" fill="${r.labelColor || '#334155'}">${r.label}</text>`;
-          out += `<rect x="${barX0}" y="${y + 4}" width="${barW}" height="14" rx="3.5" fill="#F1F5F9"/>`;
-          out += `<rect x="${barX0}" y="${y + 4}" width="${bw}" height="14" rx="3.5" fill="${r.fill}"/>`;
+        <!-- 3. Ungated V15 0.2925 (w=279.5 -> 435.5), seed 0.2361 (381.6) -->
+        <text x="148" y="238" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="12.6" fill="#9E252E">Ungated V15</text>
+        <path d="M156,226 H431.5 Q435.5,226 435.5,230 V237 Q435.5,241 431.5,241 H156 Z" fill="#E5989F" stroke="#9D4B55" stroke-width="1.4" stroke-dasharray="4 2"/>
+        <circle cx="381.6" cy="233.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="442" y="238" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#9E252E">0.293</text>
+        <rect x="490" y="226" width="76" height="15.5" rx="3.5" fill="#F8E4E7" stroke="#B8323B" stroke-width="1.3"/>
+        <text x="528" y="237.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#A6262F">65% ✕ FAIL</text>
 
-          if (r.seed != null) {
-            const xS = sx(r.seed);
-            out += `<line x1="${xS}" y1="${cy}" x2="${barX0 + bw - 2}" y2="${cy}" stroke="#FDE68A" stroke-width="2"/>`;
-            out += `<circle cx="${xS}" cy="${cy}" r="3.4" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.5"/>`;
-          }
+        <!-- 4. Mode B (V21) 0.3065 (w=292.9 -> 448.9), seed 0.2619 (406.3) -->
+        <text x="148" y="259" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#183D61">Mode B (V21)</text>
+        <path d="M156,247 H444.9 Q448.9,247 448.9,251 V258 Q448.9,262 444.9,262 H156 Z" fill="#27537A" stroke="#183D61" stroke-width="1.4"/>
+        <circle cx="406.3" cy="254.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="456" y="259" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#183D61">0.307</text>
+        <rect x="504" y="247" width="54" height="15" rx="3.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.1"/>
+        <text x="531" y="258" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#183D61">93.0%</text>
 
-          out += `<text x="${barX0 + bw + 5}" y="${cy + 3.5}" class="num" font-size="11.2" font-weight="800" fill="${r.valColor || '#0F172A'}">${r.val.toFixed(4)}</text>`;
-        });
+        <!-- 5. Mode A (V16) 0.3420 (w=326.8 -> 482.8), seed 0.2809 (424.4) HERO -->
+        <text x="148" y="281" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#154023">Mode A (V16)</text>
+        <path d="M156,268 H478.8 Q482.8,268 482.8,272 V280 Q482.8,284 478.8,284 H156 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.6"/>
+        <circle cx="424.4" cy="276" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="490" y="281" font-family="Menlo, monospace" font-weight="700" font-size="12.4" fill="#154023">0.342</text>
+        <rect x="539" y="268.5" width="108" height="15.5" rx="3.5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.2"/>
+        <text x="593" y="279.8" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#3D2B07">92.5% · 8/8</text>
 
-        // Axis baseline labels
-        const by = topPad + rows.length * rowH + 11;
-        out += `<text x="${barX0}" y="${by}" class="num" font-size="10" fill="#64748B">0.0</text>`;
-        out += `<text x="${barX0 + barW}" y="${by}" text-anchor="end" class="num" font-size="10" fill="#64748B">${maxX.toFixed(2)}</text>`;
+        <!-- Spines & Ticks -->
+        <line x1="156" y1="22" x2="156" y2="296" stroke="#1E2A26" stroke-width="1.8"/>
+        <line x1="156" y1="296" x2="508" y2="296" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="156"   y="309" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.00</text>
+        <text x="251.6" y="309" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.10</text>
+        <text x="347.1" y="309" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.20</text>
+        <text x="442.7" y="309" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.30</text>
 
-        svg.innerHTML = out;
-      }
+        <!-- Legend Bar -->
+        <rect x="14" y="314" width="632" height="18" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1"/>
+        <circle cx="30" cy="323" r="4" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="40" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#1E2A26">Gen-0 Seed</text>
+        <line x1="138" y1="317" x2="138" y2="329" stroke="#99721B" stroke-width="1.8" stroke-dasharray="3 2"/>
+        <text x="146" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#785715">Expert Ref</text>
+        <text x="242" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#A6262F">✕ Failed Causal Gate (Ungated Ablation)</text>
+        <text x="638" y="326.5" text-anchor="end" font-family="Menlo, monospace" font-size="10.8" fill="#154023">0% diag viol</text>
+      </svg>
+    </div>
+  </div>
 
-      renderMiniV1('svg-c1', [
-        { label: '★ Mode A CPU 进化', val: 0.4923, seed: 0.3878, fill: '#0F766E', bold: true, star: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46' },
-        { label: 'TabPFNv2 (GPU #1)', val: 0.4859, fill: '#6366F1' },
-        { label: 'ExtraTrees 在线', val: 0.4799, fill: '#94A3B8' },
-        { label: 'Mode B GPU (2代)', val: 0.4573, seed: 0.3321, fill: '#4338CA', bold: true, labelColor: '#3730A3', valColor: '#3730A3' },
-        { label: '手工专家 (Expert)', val: 0.4055, fill: '#CBD5E1' }
-      ], 0.55, 0.4055);
+  <!-- ====================================================================== -->
+  <!-- PANEL (d): v1 FOUR-TRACK SOTA (118 RUNS) & SEALED VALIDATION           -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-rose qpanel">
+    <div class="banner banner-rose">(d) v1 Four-Track SOTA (118 Runs) &amp; Sealed Validation</div>
+    <div class="plot-frame" style="flex:1;">
+      <svg width="660" height="265" viewBox="0 0 660 265" style="display:block;">
+        <!-- Unified Scale: 0.00 -> x=148, 0.55 -> x=495 (630.91 px per unit) -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="211.1" y1="22" x2="211.1" y2="244"/> <!-- 0.10 -->
+          <line x1="274.2" y1="22" x2="274.2" y2="244"/> <!-- 0.20 -->
+          <line x1="337.3" y1="22" x2="337.3" y2="244"/> <!-- 0.30 -->
+          <line x1="400.4" y1="22" x2="400.4" y2="244"/> <!-- 0.40 -->
+          <line x1="463.5" y1="22" x2="463.5" y2="244"/> <!-- 0.50 -->
+        </g>
 
-      renderMiniV1('svg-c2', [
-        { label: 'Chronos-3 Cov (#1)', val: 0.2690, fill: '#6366F1' },
-        { label: '★ Mode B GPU 进化', val: 0.2542, seed: 0.1372, fill: '#4338CA', bold: true, star: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3' },
-        { label: 'Chronos-3 Univar', val: 0.2315, fill: '#A5B4FC' },
-        { label: 'Mode A CPU 长期版', val: 0.2180, fill: '#0D9488', bold: true, labelColor: '#0F766E', valColor: '#0F766E' },
-        { label: '手工专家 (Expert)', val: 0.1464, fill: '#CBD5E1' }
-      ], 0.30, 0.1464);
-    });
-  </script>
+        <!-- Group 1: Microcosm community@1 (8 train) -->
+        <text x="14" y="17" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#485224">Microcosm <tspan font-family="Menlo, monospace" font-size="12">community@1</tspan> (8 train · 29 baselines)</text>
+
+        <!-- 1. Expert 0.4055 (w=255.8 -> 403.8) -->
+        <text x="140" y="40" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#785715">Expert (Eq.)</text>
+        <path d="M148,27 H399.8 Q403.8,27 403.8,31 V40 Q403.8,44 399.8,44 H148 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.3"/>
+        <text x="410" y="40" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#785715">0.406</text>
+
+        <!-- 2. ET Online 0.4799 (w=302.8 -> 450.8) -->
+        <text x="140" y="64" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#7D3F1E">ET Online</text>
+        <path d="M148,51 H446.8 Q450.8,51 450.8,55 V64 Q450.8,68 446.8,68 H148 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.3"/>
+        <text x="457" y="64" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#7D3F1E">0.480</text>
+
+        <!-- 3. TabPFNv2 0.4859 (w=306.6 -> 454.6) -->
+        <text x="140" y="88" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#183D61">TabPFNv2</text>
+        <path d="M148,75 H450.6 Q454.6,75 454.6,79 V88 Q454.6,92 450.6,92 H148 Z" fill="#3E6891" stroke="#183D61" stroke-width="1.4"/>
+        <text x="461" y="88" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#183D61">0.486</text>
+
+        <!-- 4. Mode A (CPU) 0.4923 (w=310.6 -> 458.6) HERO #1 -->
+        <text x="140" y="113" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.2" fill="#154023">Mode A (CPU)</text>
+        <path d="M148,99 H454.6 Q458.6,99 458.6,103 V112 Q458.6,116 454.6,116 H148 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.7"/>
+        <text x="465" y="112" font-family="Menlo, monospace" font-weight="700" font-size="13" fill="#154023">0.492</text>
+        <rect x="516" y="99" width="128" height="17" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.4"/>
+        <text x="580" y="111.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#3D2B07">#1 OVERALL SOTA</text>
+
+        <!-- Divider -->
+        <line x1="12" y1="126" x2="648" y2="126" stroke="#D8CBB8" stroke-width="1.3" stroke-dasharray="5 3"/>
+
+        <!-- Group 2: Greenhouse wide.climate@2 (8 train) -->
+        <text x="14" y="143" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">wide.climate@2</tspan> (8 train · 29 baselines)</text>
+
+        <!-- 1. Expert 0.1464 (w=92.4 -> 240.4) -->
+        <text x="140" y="165" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#785715">Expert (Eq.)</text>
+        <path d="M148,152 H236.4 Q240.4,152 240.4,156 V165 Q240.4,169 236.4,169 H148 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.3"/>
+        <text x="247" y="165" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#785715">0.146</text>
+
+        <!-- 2. Mode A (CPU) 0.2180 (w=137.5 -> 285.5) -->
+        <text x="140" y="189" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#154023">Mode A (CPU)</text>
+        <path d="M148,176 H281.5 Q285.5,176 285.5,180 V189 Q285.5,193 281.5,193 H148 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.4"/>
+        <text x="292" y="189" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#154023">0.218</text>
+        <rect x="342" y="176" width="122" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.2"/>
+        <text x="403" y="188.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#154023">#1 CPU (ho 0.216)</text>
+
+        <!-- 3. Mode B (GPU) 0.2542 (w=160.4 -> 308.4) HERO -->
+        <text x="140" y="213" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#183D61">Mode B (GPU)</text>
+        <path d="M148,200 H304.4 Q308.4,200 308.4,204 V213 Q308.4,217 304.4,217 H148 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.6"/>
+        <text x="315" y="213" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#183D61">0.254</text>
+        <rect x="366" y="200" width="134" height="17" rx="4" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.3"/>
+        <text x="433" y="212.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#183D61">Chronos-3 Fusion</text>
+
+        <!-- 4. Chronos-3 Cov 0.2690 (w=169.7 -> 317.7) -->
+        <text x="140" y="237" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#4A5550">Chronos-3 Cov</text>
+        <path d="M148,224 H313.7 Q317.7,224 317.7,228 V237 Q317.7,241 313.7,241 H148 Z" fill="#6F869B" stroke="#3C4E5E" stroke-width="1.3"/>
+        <text x="324" y="237" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#4A5550">0.269</text>
+        <rect x="374" y="224" width="84" height="17" rx="4" fill="#F3E9CB" stroke="#8C7E55" stroke-width="1.1"/>
+        <text x="416" y="236.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#4F4523">Track I FM</text>
+
+        <!-- Framed Editorial Summary Box in Open Lower-Right Quadrant (matching task_analysis.png!) -->
+        <rect x="514" y="152" width="132" height="90" rx="7" fill="#FBF5E6" stroke="#8C7E55" stroke-width="1.5"/>
+        <rect x="520" y="158" width="120" height="20" rx="4" fill="#1C542F"/>
+        <text x="580" y="172" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#FFFFFF">4-TRACK AUDIT</text>
+        <text x="580" y="194" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#1E2A26">118 Valid Runs</text>
+        <text x="580" y="211" text-anchor="middle" font-family="Georgia, serif" font-size="11" fill="#4F4523">MC: Mode A #1</text>
+        <text x="580" y="227" text-anchor="middle" font-family="Georgia, serif" font-size="11" fill="#183D61">GH: Mode B +0.108</text>
+        <text x="580" y="239" text-anchor="middle" font-family="Menlo, monospace" font-size="9.8" fill="#6C746E">vs Expert</text>
+
+        <!-- Spines & Ticks -->
+        <line x1="148" y1="22" x2="148" y2="245" stroke="#1E2A26" stroke-width="1.8"/>
+        <line x1="148" y1="245" x2="506" y2="245" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="148"   y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.00</text>
+        <text x="211.1" y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.10</text>
+        <text x="274.2" y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.20</text>
+        <text x="337.3" y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.30</text>
+        <text x="400.4" y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.40</text>
+        <text x="463.5" y="259" text-anchor="middle" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.50</text>
+      </svg>
+    </div>
+
+    <!-- Bottom Butter-Gold Sealed Callout Bar -->
+    <div class="sealed-bar">
+      <div>
+        <div class="sealed-title">Sealed Validation (10 Unseen Greenhouse · Atomic 1-Shot)</div>
+        <div class="sealed-num">0.093 <span class="math">→</span> 0.175  (+0.082 · +88% rel · 3/3 CI &gt; 0)</div>
+      </div>
+      <span class="stamp stamp-pass" style="font-size:13.5px; padding:6px 12px;">SEALED PASS</span>
+    </div>
+  </div>
+
+</div>
 </body>
 </html>

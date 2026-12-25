@@ -30,10 +30,10 @@ render_one() {
     "file://${src_path}" >/dev/null 2>&1
 }
 
-render_one "fig1.html" "fig1-system-architecture.png" 1460 900
-render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1460 895
-render_one "fig3.html" "fig3-domains-and-protocol.png" 1460 875
-render_one "fig4.html" "fig4-results-story.png" 1460 870
+render_one "fig1.html" "fig1-system-architecture.png" 1400 800
+render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1380 760
+render_one "fig3.html" "fig3-domains-and-protocol.png" 1380 760
+render_one "fig4.html" "fig4-results-story.png" 1400 840
 
 /usr/bin/python3 - "$OUT_DIR" <<'PY'
 import os, sys
@@ -51,13 +51,15 @@ for f in files:
     im = Image.open(p)
     w, h = im.size
     ratio = w / h
-    kb = os.path.getsize(p) / 1024.0
-    # Flatten RGBA -> opaque RGB on pure white so dark mode never gets unexpected alpha
     if im.mode == "RGBA":
         bg = Image.new("RGB", (w, h), (255, 255, 255))
         bg.paste(im, mask=im.split()[3])
         bg.save(p, format="PNG", optimize=True)
         im = Image.open(p)
-        kb = os.path.getsize(p) / 1024.0
-    print(f"{f}: {w}x{h} (ratio {ratio:.2f}:1) mode={im.mode} size={kb:.1f} KB")
+    # Check outer border pixels are clean white (zero clipping)
+    px = im.load()
+    corners = [px[2, 2], px[w - 3, 2], px[2, h - 3], px[w - 3, h - 3]]
+    white_ok = all(c == (255, 255, 255) for c in corners)
+    kb = os.path.getsize(p) / 1024.0
+    print(f"{f}: {w}x{h} (ratio {ratio:.2f}:1) mode={im.mode} white_border={white_ok} size={kb:.1f} KB")
 PY

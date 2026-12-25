@@ -1,219 +1,376 @@
-/* Unified Publication-Grade Design System for EcologyRSI-DSH README Figures */
+/* ============================================================================
+ * EcologyRSI-DSH · SciEnv-PPT Warm Hand-Inked Academic Editorial Stylesheet
+ * Palette & primitives faithfully matched to SciEnv_Paper/ppt_figures/pptx_editorial.py
+ * Rules: ZERO box-shadow, solid #FFFFFF outer canvas, razor-thin 10px margin,
+ *        Georgia serif + Menlo monospace, dashed outer stages + solid HERO stage.
+ * ============================================================================ */
+
 :root {
-  --ink-primary: #0F172A;
-  --ink-secondary: #334155;
-  --ink-muted: #64748B;
-  --bg-canvas: #FFFFFF;
-  --bg-subtle: #F8FAFC;
-  --bg-surface: #F1F5F9;
-  --border-light: #E2E8F0;
-  --border-med: #CBD5E1;
+  /* Core Neutrals */
+  --white: #FFFFFF;
+  --paper: #FDFBF5;
+  --paper-warm: #FBF7EE;
+  --ink: #1E2A26;
+  --slate: #4A5550;
+  --muted: #6C746E;
+  --grid: #D8D2C2;
+  --taupe: #D8CBB8;
 
-  --teal-strong: #0F766E;
-  --teal-mid: #0D9488;
-  --teal-bg: #F0FDFA;
-  --teal-pill: #CCFBF1;
-  --teal-border: #99F6E4;
+  /* Primary Stage Themes (bg / border / header / light / text) */
+  --cream-bg: #FBF5E6;
+  --cream-border: #8C7E55;
+  --cream-header: #6E6339;
+  --cream-light: #F3E9CB;
+  --cream-text: #4F4523;
 
-  --indigo-strong: #4338CA;
-  --indigo-mid: #4F46E5;
-  --indigo-bg: #EEF2FF;
-  --indigo-pill: #E0E7FF;
-  --indigo-border: #C7D2FE;
+  --pine-bg: #E1F1E4;
+  --pine-border: #1B4D2B;
+  --pine-header: #1C542F;
+  --pine-light: #CBE7D1;
+  --pine-text: #154023;
+  --pine-mid: #2E7D52;
 
-  --amber-strong: #B45309;
-  --amber-mid: #D97706;
-  --amber-bg: #FFFBEB;
-  --amber-pill: #FEF3C7;
-  --amber-border: #FDE68A;
+  --navy-bg: #E5EFF9;
+  --navy-border: #2A5885;
+  --navy-header: #1F4E79;
+  --navy-light: #D0E3F5;
+  --navy-text: #183D61;
 
-  --rose-strong: #BE123C;
-  --rose-mid: #E11D48;
-  --rose-bg: #FFF1F2;
-  --rose-pill: #FFE4E6;
-  --rose-border: #FECDD3;
+  --rose-bg: #F8E4E7;
+  --rose-border: #9D4B55;
+  --rose-header: #7A3642;
+  --rose-light: #F1CFD4;
+  --rose-text: #6E202C;
+  --rose-soft: #FDF6F7;
 
-  --emerald-strong: #047857;
-  --emerald-mid: #059669;
-  --emerald-bg: #ECFDF5;
-  --emerald-pill: #D1FAE5;
-  --emerald-border: #A7F3D0;
+  --plum-bg: #F3E8EF;
+  --plum-border: #7A5B75;
+  --plum-header: #5F4863;
+  --plum-light: #E5D5E2;
+  --plum-text: #49334D;
 
-  --font-sans: 'PingFang SC', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif;
-  --font-mono: 'SF Mono', 'Menlo', 'Monaco', 'Consolas', monospace;
+  --gold-bg: #FDE88A;
+  --gold-border: #8E6A1A;
+  --gold-header: #99721B;
+  --gold-light: #FEF3BE;
+  --gold-text: #3D2B07;
+  --gold-accent: #C48B20;
+
+  --coral-fill: #F8C8CB;
+  --coral-border: #C23A43;
+  --coral-ink: #B8323B;
+  --coral-text: #9E252E;
+
+  /* 5-Domain Vintage Atlas Palette */
+  --dom-gh-hdr: #256B4E;
+  --dom-gh-bg: #DDF0E6;
+  --dom-gh-bd: #184A35;
+
+  --dom-mc-hdr: #6B773C;
+  --dom-mc-bg: #ECF0DC;
+  --dom-mc-bd: #485224;
+
+  --dom-aq-hdr: #27537A;
+  --dom-aq-bg: #DFECF7;
+  --dom-aq-bd: #193954;
+
+  --dom-hy-hdr: #B56035;
+  --dom-hy-bg: #F7E4D8;
+  --dom-hy-bd: #7D3F1E;
+
+  --dom-br-hdr: #7A4C72;
+  --dom-br-bg: #EFE0EC;
+  --dom-br-bd: #52304C;
+
+  /* Typography */
+  --font-serif: "Georgia", "Times New Roman", serif;
+  --font-mono: "Menlo", "SF Mono", "Consolas", monospace;
+  --font-sans: "Helvetica Neue", -apple-system, sans-serif;
+  --font-math: "STIXGeneral", "Georgia", serif;
 }
 
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+  box-shadow: none !important;
 }
 
 html, body {
-  background: #FFFFFF;
-  color: var(--ink-primary);
-  font-family: var(--font-sans);
+  background: var(--white);
+  color: var(--ink);
+  font-family: var(--font-serif);
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  text-rendering: geometricPrecision;
   overflow: hidden;
 }
 
-.page-frame {
-  width: 100%;
-  height: 100%;
-  padding: 12px;
-  background: #FFFFFF;
-}
-
-.canvas-card {
-  width: 100%;
-  height: 100%;
-  background: #FFFFFF;
-  border: 1.5px solid #CBD5E1;
-  border-radius: 16px;
+.slide {
+  background: var(--white);
+  padding: 10px;
   display: flex;
   flex-direction: column;
+  gap: 10px;
   overflow: hidden;
   position: relative;
 }
 
-.top-accent {
-  height: 5px;
-  width: 100%;
-  background: linear-gradient(90deg, #0F766E 0%, #0D9488 35%, #4338CA 75%, #4F46E5 100%);
-  flex-shrink: 0;
-}
-
-.fig-header {
-  padding: 16px 24px 12px 24px;
-  border-bottom: 1px solid var(--border-light);
-  background: linear-gradient(180deg, #FAFBFD 0%, #FFFFFF 100%);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-shrink: 0;
-}
-
-.fig-header-left {
+/* Stage Containers */
+.stage {
+  border-radius: 14px;
+  padding: 9px 10px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  position: relative;
 }
 
-.fig-kicker-row {
+.stage-cream {
+  background: var(--cream-bg);
+  border: 2px dashed var(--cream-border);
+}
+
+.stage-pine {
+  background: var(--pine-bg);
+  border: 2px dashed var(--pine-border);
+}
+
+.stage-pine-hero {
+  background: var(--pine-bg);
+  border: 3px solid var(--pine-border);
+}
+
+.stage-navy {
+  background: var(--navy-bg);
+  border: 2px dashed var(--navy-border);
+}
+
+.stage-navy-hero {
+  background: var(--navy-bg);
+  border: 3px solid var(--navy-header);
+}
+
+.stage-rose {
+  background: var(--rose-bg);
+  border: 2px dashed var(--rose-border);
+}
+
+.stage-paper {
+  background: var(--paper-warm);
+  border: 2px dashed var(--cream-border);
+}
+
+/* Solid Rounded Stage Banners */
+.banner {
+  height: 40px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.kicker {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 12px;
+  color: var(--white);
+  font-family: var(--font-serif);
+  font-size: 19px;
   font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  padding: 2px 8px;
-  border-radius: 5px;
-  background: var(--ink-primary);
-  color: #FFFFFF;
-}
-
-.kicker-sub {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-muted);
-}
-
-.fig-title {
-  font-size: 22px;
-  font-weight: 700;
-  color: var(--ink-primary);
-  letter-spacing: -0.015em;
-  line-height: 1.25;
-}
-
-.fig-subtitle {
-  font-size: 13.5px;
-  color: var(--ink-secondary);
-  line-height: 1.35;
-}
-
-.fig-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  justify-content: flex-end;
+  letter-spacing: 0.1px;
   flex-shrink: 0;
 }
 
-.legend-pill {
+.banner .sec {
+  font-size: 15.5px;
+  font-weight: 400;
+  font-style: italic;
+  color: #E7EFE9;
+}
+
+.banner-cream { background: var(--cream-header); }
+.banner-pine  { background: var(--pine-header); }
+.banner-navy  { background: var(--navy-header); }
+.banner-rose  { background: var(--rose-header); }
+.banner-plum  { background: var(--plum-header); }
+
+/* Editorial Cards (Zero Shadows) */
+.card {
+  background: var(--white);
+  border: 1.8px solid var(--ink);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.card-cream  { border-color: var(--cream-border); }
+.card-pine   { border-color: var(--pine-border); }
+.card-navy   { border-color: var(--navy-border); }
+.card-rose   { background: var(--rose-soft); border: 2px solid var(--rose-border); }
+.card-plum   { border-color: var(--plum-border); }
+.card-dashed { border-style: dashed; }
+
+.card-gold {
+  background: var(--gold-bg);
+  border: 2px solid var(--gold-border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  color: var(--gold-text);
+}
+
+.card-pine-solid {
+  background: var(--pine-header);
+  border: 2px solid #13381E;
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--white);
+}
+
+/* Rubber-Stamp Badges (add_stamp) */
+.stamp {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 2px solid;
+  font-family: var(--font-mono);
   font-size: 12.5px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-light);
-  background: #FFFFFF;
-  color: var(--ink-secondary);
+  font-weight: 700;
+  letter-spacing: 0.45px;
+  line-height: 1.1;
+  text-transform: uppercase;
   white-space: nowrap;
 }
 
-.legend-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  flex-shrink: 0;
+.stamp-pass { background: var(--white); border-color: #1E6F3D; color: #1A6035; }
+.stamp-fail { background: var(--white); border-color: #B8323B; color: #A6262F; }
+.stamp-gold { background: #FCE889; border-color: #7D5B12; color: #2F2104; }
+.stamp-navy { background: var(--white); border-color: #1F4E79; color: #1B456B; }
+.stamp-warn { background: #FFFDF4; border-color: #9E6E16; color: #875B0E; }
+
+/* Solid Tag Chips (add_tag_chip) */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2.5px 8px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+  font-weight: 700;
+  letter-spacing: 0.35px;
+  line-height: 1.15;
+  text-transform: uppercase;
+  color: var(--white);
+  white-space: nowrap;
+}
+
+.chip-pine  { background: var(--pine-header); }
+.chip-navy  { background: var(--navy-header); }
+.chip-rose  { background: var(--rose-header); }
+.chip-cream { background: var(--cream-header); }
+.chip-plum  { background: var(--plum-header); }
+.chip-dark  { background: #2D3834; }
+
+/* Micro-copy Helpers */
+.card-title {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.18;
 }
 
 .mono {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.code-chip {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #F1F5F9;
-  color: #0F172A;
-  border: 1px solid #E2E8F0;
-}
-
-.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
   font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-  white-space: nowrap;
+  font-size: 0.91em;
 }
 
-.badge-teal { background: var(--teal-pill); color: var(--teal-strong); border: 1px solid var(--teal-border); }
-.badge-indigo { background: var(--indigo-pill); color: var(--indigo-strong); border: 1px solid var(--indigo-border); }
-.badge-amber { background: var(--amber-pill); color: var(--amber-strong); border: 1px solid var(--amber-border); }
-.badge-rose { background: var(--rose-pill); color: var(--rose-strong); border: 1px solid var(--rose-border); }
-.badge-emerald { background: var(--emerald-pill); color: var(--emerald-strong); border: 1px solid var(--emerald-border); }
-.badge-slate { background: #F1F5F9; color: #334155; border: 1px solid #CBD5E1; }
+.math {
+  font-family: var(--font-math);
+}
 
-.step-num {
+.bullets {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3.5px;
+  font-family: var(--font-serif);
+  font-size: 14px;
+  line-height: 1.26;
+  color: var(--ink);
+}
+
+.bullets li {
+  position: relative;
+  padding-left: 11px;
+}
+
+.bullets li::before {
+  content: "•";
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.arrow-lbl {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--coral-text);
+  line-height: 1.1;
+  text-align: center;
+}
+
+/* Circular Check Seals */
+.seal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.seal-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+}
+
+.seal {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1.6px solid;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
   font-weight: 800;
-  color: #FFFFFF;
-  flex-shrink: 0;
+  line-height: 1;
+}
+
+.seal-yes { background: #238047; border-color: #15572F; color: var(--white); }
+.seal-mid { background: #F5D78A; border-color: #9E6E16; color: #7A520B; }
+.seal-no  { background: #C93B43; border-color: #8E2228; color: var(--white); }
+
+.seal-lbl {
+  font-family: var(--font-serif);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Inline Plot Frame (matching task_analysis.png) */
+.plot-frame {
+  background: var(--paper);
+  border: 1.4px solid var(--taupe);
+  border-radius: 8px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
