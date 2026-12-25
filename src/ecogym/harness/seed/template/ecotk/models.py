@@ -260,4 +260,100 @@ def calibrate_artifact_residuals(
     return calibrated
 
 
-__all__ = ["Ridge", "calibrate_artifact_residuals", "select_skill_blend_weights"]
+def apply_sign_preserving_blend(
+    base_pred: np.ndarray,
+    aux_pred: np.ndarray,
+    weight: float | np.ndarray,
+    *,
+    expected_sign: np.ndarray | float | None = None,
+    active_mask: np.ndarray | None = None,
+    reference_pred: np.ndarray | None = None,
+    min_response_ratio: float = 0.5,
+) -> np.ndarray:
+    """Convex blend of ``base_pred`` and ``aux_pred`` with one-sided directional & response-ratio protection.
+
+    Computes the NaN-safe convex combination::
+
+        raw = where(isfinite(aux), (1 - w) * base + w * aux, base)
+
+    with ``w = clip(weight, 0, 1)`` (non-finite weights default to ``0.0``). When ``expected_sign`` is
+    omitted, returns ``raw`` directly.
+
+    When ``expected_sign`` is supplied (broadcastable ``+1`` / ``-1`` / ``0`` / ``NaN`` per element),
+    elements where ``isfinite(expected_sign) & (sign(expected_sign) != 0) & isfinite(base)`` (intersected
+    with ``active_mask`` if provided) are guarded against directional dilution or sign inversion:
+
+    - **Case A (``reference_pred is None`` or per-element ``~isfinite(reference_pred)``):**
+      Whenever ``s * (raw - base) < 0``, clamps back to ``base`` so ``aux_pred`` can reinforce the
+      expected direction but never pull against it.
+    - **Case B (``reference_pred is not None`` and ``isfinite(reference_pred)``):**
+      Let ``base_resp = s * (base - ref)`` and ``blend_resp = s * (raw - ref)``. Wherever
+      ``base_resp > 0`` and ``blend_resp < ratio * base_resp`` (with finite ``min_response_ratio``
+      clamped to ``[0.0, 1.0]``, defaulting to ``0.5`` when non-finite), clamps to
+      ``ref + s * (ratio * base_resp)``. Non-finite entries of ``reference_pred`` fall back cleanly
+      to Case A and never emit ``NaN``.
+
+    Neutral-invariance precondition:
+        On neutral elements (``expected_sign == 0``, non-finite ``expected_sign``, or ``active_mask == False``),
+        this helper passes ``raw`` through untouched. Exact counterfactual neutrality therefore holds whenever
+        ``aux_pred`` itself is control-blind or neutral-invariant on neutral elements, while active elements
+        (``s != 0``) are mathematically guaranteed directional non-inversion and minimum response preservation.
+    """
+
+    base = np.asarray(base_pred, dtype=np.float64)
+    aux = np.asarray(aux_pred, dtype=np.float64)
+    w_in = np.asarray(weight, dtype=np.float64)
+    w_fin = np.isfinite(w_in)
+    w = np.where(w_fin, np.clip(np.where(w_fin, w_in, 0.0), 0.0, 1.0), 0.0)
+
+    aux_fin = np.isfinite(aux)
+    aux_safe = np.where(aux_fin, aux, 0.0)
+    with np.errstate(invalid="ignore", over="ignore"):
+        raw = np.where(aux_fin, (1.0 - w) * base + w * aux_safe, base)
+
+    try:
+        ratio_raw = float(min_response_ratio)
+    except (TypeError, ValueError):
+        ratio_raw = 0.5
+    ratio = float(min(1.0, max(0.0, ratio_raw))) if math.isfinite(ratio_raw) else 0.5
+
+    if expected_sign is None:
+        return np.asarray(raw, dtype=np.float64)
+
+    sign_in = np.asarray(expected_sign, dtype=np.float64)
+    sign_fin = np.isfinite(sign_in)
+    s = np.where(sign_fin, np.sign(np.where(sign_fin, sign_in, 0.0)), 0.0)
+    mask = sign_fin & (s != 0.0) & np.isfinite(base)
+    if active_mask is not None:
+        mask = mask & np.asarray(active_mask, dtype=bool)
+
+    if reference_pred is None:
+        base_b, raw_b, s_b, mask_b = np.broadcast_arrays(base, raw, s, mask)
+        base_safe = np.where(mask_b, base_b, 0.0)
+        raw_safe = np.where(mask_b & np.isfinite(raw_b), raw_b, base_safe)
+        case_a_clamp = mask_b & (s_b * (raw_safe - base_safe) < 0.0)
+        return np.asarray(np.where(case_a_clamp, base_b, raw_b), dtype=np.float64)
+
+    ref = np.asarray(reference_pred, dtype=np.float64)
+    base_b, raw_b, s_b, mask_b, ref_b = np.broadcast_arrays(base, raw, s, mask, ref)
+    ref_fin = np.isfinite(ref_b)
+    ref_safe = np.where(ref_fin, ref_b, 0.0)
+    base_safe = np.where(mask_b, base_b, 0.0)
+    raw_safe = np.where(mask_b & np.isfinite(raw_b), raw_b, base_safe)
+
+    base_resp = s_b * (base_safe - ref_safe)
+    blend_resp = s_b * (raw_safe - ref_safe)
+    floor = ref_safe + s_b * (ratio * base_resp)
+
+    case_b_clamp = mask_b & ref_fin & (base_resp > 0.0) & (blend_resp < ratio * base_resp)
+    case_a_clamp = mask_b & (~ref_fin) & (s_b * (raw_safe - base_safe) < 0.0)
+    out = np.where(case_b_clamp, floor, np.where(case_a_clamp, base_b, raw_b))
+    return np.asarray(out, dtype=np.float64)
+
+
+__all__ = [
+    "Ridge",
+    "apply_sign_preserving_blend",
+    "calibrate_artifact_residuals",
+    "select_skill_blend_weights",
+]
