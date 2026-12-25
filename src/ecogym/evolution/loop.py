@@ -76,7 +76,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
@@ -119,6 +119,11 @@ from ..episodes.models import (
     validate_model_tools_config,
 )
 from ..episodes.models.acquire import AcquiredResourceRegistry
+from ..episodes.outcome import (
+    classify_episode_outcome,
+    episode_has_accepted_submission,
+    is_provider_starved,
+)
 from ..episodes.runner import STALL_SHARE, WEAK_START_THRESHOLD, EpisodeConfig, run_episode
 from ..episodes.sandbox import SandboxUnavailable, discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import (
@@ -273,11 +278,10 @@ AUTO_FAST_TRACK_FALLBACK_KEEP = 0.85
 AUTO_FAST_TRACK_KEEP = AUTO_FAST_TRACK_FALLBACK_KEEP  # backward-compatible alias for stochastic-arm checks
 AUTO_FAST_TRACK_DEFAULT_MIN_DELTA = 0.005
 AUTO_FAST_TRACK_DEFAULT_TASK_CAP = 0.03
-AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR = 0.15  # positive template floor for mean_over <= near-zero VOI fast-track
-AUTO_FAST_TRACK_NEAR_ZERO_OVER = 0.0005  # noise-floor epsilon eliminating brittle <= 0.0 VOI cliff
-AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE = 0.75  # outlier-robust share of tasks with over <= 0.002
-AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER = 0.002  # per-task saturation threshold for outlier-robust VOI
-AUTO_FAST_TRACK_ROBUST_SAT_MEDIAN = 0.001  # median task over ceiling for outlier-robust VOI
+AUTO_FAST_TRACK_NEAR_ZERO_OVER = 0.0005  # noise-floor epsilon for lightweight VOI re-probe check
+AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE = 0.75  # candidate-arm share of tasks with over <= task_sat_tol
+AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER = 0.002  # per-task saturation threshold for candidate-arm VOI
+AUTO_FAST_TRACK_ROBUST_SAT_MEDIAN = 0.001  # median task over ceiling for candidate-arm VOI
 AUTO_FAST_TRACK_CAND_SAT_KEEP = 0.75  # candidate-arm retention floor for template_only joint saturation
 AUTO_FAST_TRACK_CAND_SAT_OVER = 0.001  # candidate-arm ep_over_tpl ceiling for template_only joint saturation
 RELAY_INCUMBENT_MAX_EXTENSION_SHARE = 0.40  # exclude high-extension relay incumbent outliers from final pooling
@@ -312,16 +316,11 @@ BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR = 0.05  # apply agent-share floor when 
 BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE = -0.05  # block bootstrap graduation on catastrophic negative task score
 BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT = 0.12  # max allowed group deficit vs group_inc_agent at max_steps/2-step stall
 BOOTSTRAP_EARLY_PLATEAU_MAX_GROUP_DEFICIT = 0.07  # stricter group-deficit cap for early (< max_steps) plateau exit
-REUSE_CRASH_SCORE_THRESHOLD = -0.25  # catastrophic hidden score crash for standalone probe-failing reuse gating
-REUSE_CRASH_PROBE_RATE_THRESHOLD = 0.50  # paired low probe pass rate flagging crash-outlier / naive-zero reuse anchor
-REUSE_PEER_CRASH_SCORE_THRESHOLD = -0.15  # negative score threshold for peer-divergent crash-outlier rejection
-REUSE_PEER_CRASH_MIN_PEER_SCORE = 0.05  # min healthy same-task peer score for peer-divergent / naive-zero rejection
-PROVIDER_STARVED_EXCESS_WAIT_SECONDS = 300.0  # slow-streaming LLM API wait threshold flagging provider starvation
 MAX_INCUMBENT_TIMEOUT_REPLACEMENTS_PER_ROUND = 2  # cap on targeted pre-compare incumbent replacement episodes per round
-REUSE_PEER_CRASH_SPREAD_THRESHOLD = 0.35  # min positive-peer spread for peer-divergent negative crash rejection
-REUSE_NAIVE_ZERO_EPS = 1e-6  # |score| <= eps identifying exact 0.0 naive-fallback episodes
-REUSE_RATCHET_PEER_DROP_THRESHOLD = 0.15  # min positive-peer drop flagging a 0-eval/0-sub ratchet outlier
 REUSE_TASK_MAX_SPREAD = 0.25  # max tolerated replicate spread at low N (<= 2) before targeted refresh
+STALE_TPS_REUSE_RATIO = 0.60  # guard stale stochastic reuse when live median TPS < 0.60 * reused median TPS
+STALE_TPS_SATURATED_SHARE = 0.50  # fraction of live episodes saturating throttle cap confirming extreme slowdown
+QUARANTINE_DRAFT_MIN_SCORE = -0.25  # minimum local/det score for quarantined cold-start draft selection
 _MODEL_CORE_RUNTIME_PACKAGES: frozenset[str] = frozenset({
     "numpy",
     "scipy",
@@ -762,128 +761,147 @@ def _extract_start_local_score(
     return None
 
 
-def _provider_starved_excess_wait(ep: Mapping[str, Any] | None) -> float | None:
-    """Extract finite ``excess_slow_wait_seconds`` from top-level or nested ``stats`` payload."""
-
-    if not isinstance(ep, Mapping):
-        return None
-    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
-    best: float | None = None
-    for source in (ep, stats):
-        val = finite_float(source.get("excess_slow_wait_seconds"))
-        if val is not None and (best is None or val > best):
-            best = val
-    return best
+_is_provider_starved = is_provider_starved
 
 
-def _provider_starved_uncompensated_excess_wait(ep: Mapping[str, Any] | None) -> float | None:
-    """Extract finite ``uncompensated_excess_slow_wait_seconds`` (or derive ``max(0, excess - slow_comp)``)."""
+def _entry_throttle_cap_saturated(entry: Mapping[str, Any]) -> bool:
+    """True when an episode record explicitly flags or mathematically saturated (>=90%) its throttle cap."""
 
-    if not isinstance(ep, Mapping):
-        return None
-    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
-    best_explicit: float | None = None
-    for source in (ep, stats):
-        val = finite_float(source.get("uncompensated_excess_slow_wait_seconds"))
-        if val is not None:
-            clamped = max(0.0, float(val))
-            if best_explicit is None or clamped > best_explicit:
-                best_explicit = clamped
-    if best_explicit is not None:
-        return best_explicit
-    excess = _provider_starved_excess_wait(ep)
-    if excess is None:
-        return None
-    slow_comp = finite_float(ep.get("slow_wait_compensated_seconds", stats.get("slow_wait_compensated_seconds")))
-    if slow_comp is not None and slow_comp > 0.0:
-        return max(0.0, float(excess) - float(slow_comp))
-    return max(0.0, float(excess))
-
-
-def _is_tool_loop_aborted_payload(ep: Mapping[str, Any] | None) -> bool:
-    """True when an episode record/payload aborted on degenerate tool-call looping."""
-
-    if not isinstance(ep, Mapping):
+    if not isinstance(entry, Mapping):
         return False
-    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
-    return bool(
-        ep.get("tool_loop_aborted")
-        or stats.get("tool_loop_aborted")
-        or str(ep.get("status") or "").strip().lower() == "tool_loop_aborted"
-        or str(ep.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
-        or str(stats.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
+    stats = entry.get("stats") if isinstance(entry.get("stats"), Mapping) else {}
+    for src in (entry, stats):
+        raw = src.get("throttle_cap_saturated")
+        if isinstance(raw, bool):
+            return raw
+    throttle_comp = finite_float(
+        entry.get("throttle_compensated_seconds", stats.get("throttle_compensated_seconds"))
     )
-
-
-def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
-    """True when an episode record/payload indicates slow-streaming upstream API starvation."""
-
-    if not isinstance(ep, Mapping):
+    if throttle_comp is None or throttle_comp <= 0.0:
         return False
-    if ep.get("status") == "finished":
-        return False
-    # Contract #4: never blame the upstream provider when the agent aborted on a tool-call loop.
-    if _is_tool_loop_aborted_payload(ep):
-        return False
-    stats = ep.get("stats") if isinstance(ep.get("stats"), Mapping) else {}
-    if bool(ep.get("provider_starved") or stats.get("provider_starved")):
-        return True
-    has_split_telem = any(
-        k in src
-        for src in (ep, stats)
-        for k in (
-            "ttfb_excess_seconds",
-            "stream_pause_seconds",
-            "output_tokens",
-            "streaming_tokens_per_sec",
-            "uncompensated_excess_slow_wait_seconds",
-        )
+    throttle_cap = finite_float(
+        entry.get("throttle_compensation_cap", stats.get("throttle_compensation_cap"))
     )
-    if has_split_telem:
-        if ep.get("provider_starved") is False or stats.get("provider_starved") is False:
-            return False
-        ttfb_ex = finite_float(ep.get("ttfb_excess_seconds", stats.get("ttfb_excess_seconds"))) or 0.0
-        pause_s = finite_float(ep.get("stream_pause_seconds", stats.get("stream_pause_seconds"))) or 0.0
-        stall_wait = ttfb_ex + pause_s
-        budget_s = max(60.0, finite_float(ep.get("budget_seconds", stats.get("budget_seconds"))) or 1800.0)
-        evals = int(ep.get("local_evaluations") or 0)
-        subs = int(ep.get("submissions") or 0)
-        low_progress = evals <= 1 and subs == 0
-        raw_slow = ep.get("slow_call_count", stats.get("slow_call_count"))
-        slow_calls = int(raw_slow) if isinstance(raw_slow, int) and not isinstance(raw_slow, bool) else 0
-        raw_calls = ep.get("answered_calls", ep.get("llm_calls", stats.get("answered_calls")))
-        calls = max(
-            int(raw_calls) if isinstance(raw_calls, int) and not isinstance(raw_calls, bool) else 0,
-            slow_calls,
-        )
-        if stall_wait > 0.0:
-            if stall_wait >= 0.20 * budget_s and max(slow_calls, 1) >= 3:
-                return True
-            if low_progress and stall_wait >= 240.0 and max(slow_calls, 1) >= 2:
-                return True
-        tps = finite_float(ep.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
-        uncomp_excess = _provider_starved_uncompensated_excess_wait(ep)
-        healthy_high_tps = tps is not None and tps >= 20.0
-        slow_calls_ok = (raw_slow is None) or (slow_calls >= 3)
-        if (
-            not healthy_high_tps
-            and slow_calls_ok
-            and uncomp_excess is not None
-            and uncomp_excess >= 0.30 * budget_s
-            and (low_progress or (tps is not None and tps < 20.0))
-        ):
-            return True
-        llm_wait = finite_float(ep.get("llm_wait_seconds", stats.get("llm_wait_seconds")))
-        active_stream_s = max(0.0, llm_wait - stall_wait) if llm_wait is not None else 0.0
-        return bool(
-            tps is not None
-            and tps < 12.0
-            and calls >= 3
-            and active_stream_s >= 180.0
-            and (active_stream_s >= 0.35 * budget_s or low_progress)
-        )
-    excess = _provider_starved_uncompensated_excess_wait(ep)
-    return excess is not None and excess >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS
+    if throttle_cap is None:
+        budget_s = finite_float(entry.get("budget_seconds", stats.get("budget_seconds")))
+        if budget_s is not None and budget_s > 0.0:
+            throttle_cap = min(0.50 * budget_s, 900.0)
+    if throttle_cap is None or throttle_cap <= 0.0:
+        return False
+    return throttle_comp >= 0.90 * throttle_cap - 1e-9
+
+
+def _median_positive_tps(entries: Sequence[Mapping[str, Any]]) -> float | None:
+    """Median positive finite ``streaming_tokens_per_sec`` across non-fast-track episodes."""
+
+    vals: list[float] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping) or entry.get("fast_track"):
+            continue
+        stats = entry.get("stats") if isinstance(entry.get("stats"), Mapping) else {}
+        tps = finite_float(entry.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
+        if tps is not None and tps > 0.0:
+            vals.append(float(tps))
+    if not vals:
+        return None
+    vals.sort()
+    mid = len(vals) // 2
+    return vals[mid] if len(vals) % 2 == 1 else 0.5 * (vals[mid - 1] + vals[mid])
+
+
+def _stale_tps_stochastic_reuse_triggered(
+    reused_entries: Sequence[Mapping[str, Any]],
+    live_entries: Sequence[Mapping[str, Any]],
+    *,
+    tps_ratio: float = STALE_TPS_REUSE_RATIO,
+    saturated_share: float = STALE_TPS_SATURATED_SHARE,
+) -> bool:
+    """Guard stale *stochastic* ``reuse_incumbent`` under extreme provider slowdowns.
+
+    Returns ``True`` iff:
+    1. ``reused_entries`` are stochastic (non-fast-track and template retention < ``AUTO_FAST_TRACK_KEEP``);
+    2. Live non-fast-track, non-reused episodes have median ``streaming_tokens_per_sec < 0.60 * reused_median_tps``;
+    3. Live episodes saturate the throttle compensation cap (``>= 50%`` with ``throttle_cap_saturated=True``).
+
+    Never fires on deterministic fast-track, high-retention template reuse, normal runs, or moderate
+    slowdowns absorbed cleanly below the throttle cap.
+    """
+
+    reused_list = [e for e in reused_entries if isinstance(e, Mapping) and not e.get("fast_track")]
+    if not reused_list:
+        return False
+    scored_flags = [bool(e.get("scored_start")) for e in reused_list if "scored_start" in e]
+    is_stochastic = bool(scored_flags) and (
+        (sum(scored_flags) / len(scored_flags)) < AUTO_FAST_TRACK_KEEP
+    )
+    if not is_stochastic:
+        return False
+    live_list = [
+        e
+        for e in live_entries
+        if isinstance(e, Mapping) and not e.get("fast_track") and not e.get("reused")
+    ]
+    if not live_list:
+        return False
+    reused_med_tps = _median_positive_tps(reused_list)
+    live_med_tps = _median_positive_tps(live_list)
+    if reused_med_tps is None or live_med_tps is None or reused_med_tps <= 0.0:
+        return False
+    if live_med_tps >= float(tps_ratio) * reused_med_tps:
+        return False
+    sat_count = sum(1 for e in live_list if _entry_throttle_cap_saturated(e))
+    return (sat_count / len(live_list)) >= float(saturated_share) - 1e-9
+
+
+def _recent_live_episodes_after(
+    view: Mapping[str, Any],
+    *,
+    after_generation: int,
+    current_generation: int,
+) -> list[Mapping[str, Any]]:
+    """Collect the freshest live (non-fast-track, non-reused) episodes strictly newer than ``after_generation``.
+
+    Prefers completed relay stages in ``current_generation`` when present, otherwise inspects the newest
+    finished round with ``after_generation < src_gen < current_generation``.
+    """
+
+    rounds = view.get("rounds") or ()
+    cur_relay_live: list[Mapping[str, Any]] = []
+    for round_ in reversed(rounds):
+        if not isinstance(round_, Mapping):
+            continue
+        r_gen = int(round_.get("generation", -1))
+        if not round_.get("finished") and r_gen == current_generation and r_gen > after_generation:
+            for st in round_.get("relay_stages") or ():
+                if not isinstance(st, Mapping) or not st.get("finished"):
+                    continue
+                for ep in st.get("episodes") or ():
+                    if isinstance(ep, Mapping) and not ep.get("fast_track") and not ep.get("reused"):
+                        cur_relay_live.append(ep)
+    if cur_relay_live:
+        return cur_relay_live
+    for round_ in reversed(rounds):
+        if not isinstance(round_, Mapping) or not round_.get("finished"):
+            continue
+        r_gen = int(round_.get("generation", -1))
+        if r_gen <= after_generation or r_gen >= current_generation:
+            continue
+        live = [
+            ep
+            for ep in (round_.get("episodes") or ())
+            if isinstance(ep, Mapping) and not ep.get("fast_track") and not ep.get("reused")
+        ]
+        if not live:
+            live = [
+                ep
+                for st in (round_.get("relay_stages") or ())
+                if isinstance(st, Mapping)
+                for ep in (st.get("episodes") or ())
+                if isinstance(ep, Mapping) and not ep.get("fast_track") and not ep.get("reused")
+            ]
+        if live:
+            return live
+    return []
 
 
 def _episode_health_fields(
@@ -893,7 +911,7 @@ def _episode_health_fields(
     scored: Mapping[str, Any] | None = None,
     started: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compact episode health summary persisted onto round episode entries for reuse/baseline gating."""
+    """Compact ex-ante episode health summary persisted onto round episode entries for reuse/baseline gating."""
 
     stats_map = source.get("stats") if isinstance(source.get("stats"), Mapping) else {}
     lost = finite_float(source.get("lost_seconds")) or 0.0
@@ -905,20 +923,33 @@ def _episode_health_fields(
     slow_comp = finite_float(
         source.get("slow_wait_compensated_seconds", stats_map.get("slow_wait_compensated_seconds"))
     )
+    throttle_excess = finite_float(
+        source.get("throttle_excess_seconds", stats_map.get("throttle_excess_seconds"))
+    )
+    throttle_comp = finite_float(
+        source.get("throttle_compensated_seconds", stats_map.get("throttle_compensated_seconds"))
+    )
     ttfb_excess = finite_float(source.get("ttfb_excess_seconds", stats_map.get("ttfb_excess_seconds")))
     stream_pause = finite_float(source.get("stream_pause_seconds", stats_map.get("stream_pause_seconds")))
     stream_tps = finite_float(source.get("streaming_tokens_per_sec", stats_map.get("streaming_tokens_per_sec")))
+    baseline_tps = finite_float(source.get("baseline_stream_tps", stats_map.get("baseline_stream_tps")))
     asleep_s = finite_float(source.get("asleep_seconds"))
     eff_stall_comp = hard_comp if hard_comp is not None else extended
     uncomp = round(max(0.0, max(lost, stalled) - eff_stall_comp), 1)
     raw_evals = source.get("local_evaluations")
     raw_subs = source.get("submissions")
+    raw_acc_subs = source.get("accepted_submissions", stats_map.get("accepted_submissions"))
     scored_map = scored if isinstance(scored, Mapping) else (
         source.get("scored") if isinstance(source.get("scored"), Mapping) else {}
     )
     start_local = _extract_start_local_score(source, started=started)
     explicit_keep_raw = source.get("explicit_keep_start", stats_map.get("explicit_keep_start"))
-    tool_loop_aborted = _is_tool_loop_aborted_payload(source)
+    outcome = classify_episode_outcome(
+        source,
+        scored=scored_map if scored_map else None,
+        budget_seconds=budget_seconds,
+        baseline_stream_tps=baseline_tps,
+    )
     out: dict[str, Any] = {
         "exit_code": source.get("exit_code"),
         "local_evaluations": int(raw_evals) if isinstance(raw_evals, int) and not isinstance(raw_evals, bool) else None,
@@ -934,61 +965,115 @@ def _episode_health_fields(
             if "auto_workspace_ratchet" in scored_map
             else source.get("auto_workspace_ratchet")
         ),
-        "tool_loop_aborted": tool_loop_aborted,
+        "tool_loop_aborted": outcome.tool_loop_aborted,
         "start_local_score": round(float(start_local), 6) if start_local is not None else None,
     }
+    if isinstance(raw_acc_subs, int) and not isinstance(raw_acc_subs, bool):
+        out["accepted_submissions"] = int(raw_acc_subs)
+    elif "start" in scored_map:
+        out["accepted_submissions"] = 1 if episode_has_accepted_submission(source, scored=scored_map) else 0
     if extended > 0.0:
         out["extended_seconds"] = round(float(extended), 1)
     if hard_comp is not None and hard_comp > 0.0:
         out["hard_stall_compensated_seconds"] = round(float(hard_comp), 1)
     if slow_comp is not None and (slow_comp > 0.0 or (hard_comp is not None and hard_comp > 0.0)):
         out["slow_wait_compensated_seconds"] = round(float(slow_comp), 1)
+    if throttle_excess is not None and throttle_excess > 0.0:
+        out["throttle_excess_seconds"] = round(float(throttle_excess), 1)
+    if throttle_comp is not None and throttle_comp > 0.0:
+        out["throttle_compensated_seconds"] = round(float(throttle_comp), 1)
+    raw_throttle_sat: bool | None = (
+        source["throttle_cap_saturated"]
+        if isinstance(source.get("throttle_cap_saturated"), bool)
+        else (
+            stats_map["throttle_cap_saturated"]
+            if isinstance(stats_map.get("throttle_cap_saturated"), bool)
+            else None
+        )
+    )
+    if raw_throttle_sat is None and throttle_comp is not None and throttle_comp > 0.0:
+        throttle_cap = finite_float(
+            source.get("throttle_compensation_cap", stats_map.get("throttle_compensation_cap"))
+        )
+        if (
+            throttle_cap is None
+            and budget_seconds is not None
+            and is_finite(budget_seconds)
+            and float(budget_seconds) > 0.0
+        ):
+            throttle_cap = min(0.50 * float(budget_seconds), 900.0)
+        if throttle_cap is not None and throttle_cap > 0.0:
+            raw_throttle_sat = throttle_comp >= 0.90 * throttle_cap - 1e-9
+    if isinstance(raw_throttle_sat, bool):
+        out["throttle_cap_saturated"] = raw_throttle_sat
     if ttfb_excess is not None and ttfb_excess > 0.0:
         out["ttfb_excess_seconds"] = round(float(ttfb_excess), 1)
     if stream_pause is not None and stream_pause > 0.0:
         out["stream_pause_seconds"] = round(float(stream_pause), 1)
     if stream_tps is not None and stream_tps >= 0.0:
         out["streaming_tokens_per_sec"] = round(float(stream_tps), 2)
+    if baseline_tps is not None and baseline_tps > 0.0:
+        out["baseline_stream_tps"] = round(float(baseline_tps), 2)
     if asleep_s is not None and asleep_s > 0.0:
         out["asleep_seconds"] = round(float(asleep_s), 1)
-    starved_flag = _is_provider_starved(source)
+
+    excess_wait: float | None = None
+    for src in (source, stats_map):
+        val = finite_float(src.get("excess_slow_wait_seconds"))
+        if val is not None and (excess_wait is None or val > excess_wait):
+            excess_wait = val
+    if excess_wait is not None and excess_wait > 0.0:
+        out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
+
+    uncomp_excess_explicit: float | None = None
+    for src in (source, stats_map):
+        val = finite_float(src.get("uncompensated_excess_slow_wait_seconds"))
+        if val is not None:
+            clamped = max(0.0, float(val))
+            if uncomp_excess_explicit is None or clamped > uncomp_excess_explicit:
+                uncomp_excess_explicit = clamped
+    uncomp_excess_wait = (
+        uncomp_excess_explicit
+        if uncomp_excess_explicit is not None
+        else (
+            max(0.0, float(excess_wait) - max(0.0, slow_comp or 0.0) - max(0.0, throttle_comp or 0.0))
+            if excess_wait is not None
+            else None
+        )
+    )
+    if uncomp_excess_wait is not None and (
+        uncomp_excess_explicit is not None
+        or uncomp_excess_wait > 0.0
+        or (excess_wait is not None and excess_wait > 0.0)
+    ):
+        out["uncompensated_excess_slow_wait_seconds"] = round(float(uncomp_excess_wait), 1)
+
     has_split_source = any(
         k in src
         for src in (source, stats_map)
         for k in (
             "ttfb_excess_seconds",
             "stream_pause_seconds",
+            "throttle_excess_seconds",
+            "throttle_compensated_seconds",
             "output_tokens",
             "streaming_tokens_per_sec",
             "uncompensated_excess_slow_wait_seconds",
+            "baseline_stream_tps",
         )
     )
     explicit_false = source.get("provider_starved") is False or stats_map.get("provider_starved") is False
-    if starved_flag:
+    if outcome.provider_starved:
         out["provider_starved"] = True
-    excess_wait = _provider_starved_excess_wait(source)
-    if excess_wait is not None and excess_wait > 0.0:
-        out["excess_slow_wait_seconds"] = round(float(excess_wait), 1)
-    explicit_uncomp_present = (
-        "uncompensated_excess_slow_wait_seconds" in source
-        or "uncompensated_excess_slow_wait_seconds" in stats_map
-    )
-    uncomp_excess_wait = _provider_starved_uncompensated_excess_wait(source)
-    if uncomp_excess_wait is not None and (
-        explicit_uncomp_present
-        or uncomp_excess_wait > 0.0
-        or (excess_wait is not None and excess_wait > 0.0)
-    ):
-        out["uncompensated_excess_slow_wait_seconds"] = round(float(uncomp_excess_wait), 1)
-    if not starved_flag and (has_split_source or tool_loop_aborted) and (
+    elif (has_split_source or outcome.tool_loop_aborted) and (
         explicit_false
-        or tool_loop_aborted
+        or outcome.tool_loop_aborted
         or source.get("status") == "finished"
         or "ttfb_excess_seconds" in out
         or "stream_pause_seconds" in out
+        or "throttle_excess_seconds" in out
         or "streaming_tokens_per_sec" in out
         or "uncompensated_excess_slow_wait_seconds" in out
-        or (excess_wait is not None and excess_wait >= PROVIDER_STARVED_EXCESS_WAIT_SECONDS)
     ):
         out["provider_starved"] = False
         if ttfb_excess is not None and "ttfb_excess_seconds" not in out:
@@ -1033,19 +1118,20 @@ def _needs_health_ledger_lookup(entry: Mapping[str, Any]) -> bool:
     )
     if not has_v1:
         return True
-    is_timeout_or_fail = (entry.get("status") == "timeout") or (entry.get("exit_code") not in (0, None))
+    is_timeout_or_fail = (entry.get("status") in ("timeout", "tool_loop_aborted")) or (
+        entry.get("exit_code") not in (0, None)
+    )
     if is_timeout_or_fail:
         if "tool_loop_aborted" not in entry:
             return True
-        if entry.get("submissions") == 0:
-            has_v2 = (
-                "kept_start" in entry
-                and "auto_ratchet" in entry
-                and "auto_workspace_ratchet" in entry
-                and "start_local_score" in entry
-            )
-            if not has_v2:
-                return True
+        if "accepted_submissions" not in entry and "scored_start" not in entry:
+            return True
+        if (
+            "kept_start" not in entry
+            or "auto_ratchet" not in entry
+            or "auto_workspace_ratchet" not in entry
+        ):
+            return True
     return False
 
 
@@ -1065,7 +1151,7 @@ def _entry_probe_pass_rate(entry: Mapping[str, Any]) -> float | None:
 
 
 def _task_entries_unstable_for_reuse(entries: Sequence[Mapping[str, Any]]) -> bool:
-    """True when a task's reusable incumbent replicates exhibit extreme low-N dispersion or a crash outlier
+    """True when a task's reusable incumbent replicates exhibit extreme low-N dispersion
     that should trigger targeted incremental refresh instead of freezing an N<=2 baseline."""
 
     scores = [s for e in entries if (s := finite_float(e.get("score"))) is not None]
@@ -1075,8 +1161,6 @@ def _task_entries_unstable_for_reuse(entries: Sequence[Mapping[str, Any]]) -> bo
         lo, hi = min(scores), max(scores)
         if (hi - lo) > REUSE_TASK_MAX_SPREAD:
             return True
-        if lo < REUSE_CRASH_SCORE_THRESHOLD and hi > 0.0:
-            return True
     return False
 
 
@@ -1085,7 +1169,7 @@ def _group_usable_task_peers(
     *,
     harness: str | None = None,
 ) -> dict[str, list[Mapping[str, Any]]]:
-    """Group non-fast-track, non-reused usable episodes by task ID for peer crash-outlier comparison."""
+    """Group non-fast-track, non-reused usable episodes by task ID."""
 
     grouped: dict[str, list[Mapping[str, Any]]] = {}
     for entry in entries:
@@ -1107,89 +1191,6 @@ def _group_usable_task_peers(
     return grouped
 
 
-def _has_healthy_positive_crash_peer(
-    entry: Mapping[str, Any],
-    score_val: float,
-    peers: Sequence[Mapping[str, Any]],
-    *,
-    ledger: Ledger | None = None,
-    min_spread: float = REUSE_PEER_CRASH_SPREAD_THRESHOLD,
-    min_peer_score: float = 0.0,
-) -> bool:
-    """True when a healthy same-task peer scores > ``min_peer_score`` and exceeds ``score_val`` by > ``min_spread``."""
-
-    entry_ep = str(entry.get("episode") or "")
-    entry_task = entry.get("task")
-    for peer in peers:
-        if not isinstance(peer, Mapping) or peer is entry:
-            continue
-        if entry_ep and str(peer.get("episode") or "") == entry_ep:
-            continue
-        if entry_task is not None and peer.get("task") is not None and peer.get("task") != entry_task:
-            continue
-        peer_sc = finite_float(peer.get("score"))
-        if peer_sc is None or peer_sc <= min_peer_score or (peer_sc - score_val) <= min_spread:
-            continue
-        if _episode_healthy_for_reuse(peer, ledger=ledger, check_crash_outlier=False):
-            return True
-    return False
-
-
-def _tla_workspace_ratchet_recovered(
-    entry: Mapping[str, Any],
-    *,
-    status: Any,
-    score_val: float | None,
-    auto_ws_ratchet_flag: bool,
-    check_crash_outlier: bool = True,
-    peers: Sequence[Mapping[str, Any]] | None = None,
-    ledger: Ledger | None = None,
-) -> bool:
-    """True when a ``tool_loop_aborted`` episode recovered a valid local-passing, probe-passing, non-outlier
-    prediction via ``auto_workspace_ratchet=True`` (closing Dead Zone 1 and matching ``relay.py``)."""
-
-    if not auto_ws_ratchet_flag:
-        return False
-    if status is not None and status not in SCORED_STATUSES:
-        return False
-    score_status = entry.get("score_status")
-    if score_status is not None and not score_usable(score_status, entry.get("score_rejudged")):
-        return False
-    if entry.get("local_passed") is False:
-        return False
-    scored_sub = entry.get("scored")
-    if isinstance(scored_sub, Mapping) and scored_sub.get("local_passed") is False:
-        return False
-    if score_val is None or score_val <= WEAK_START_THRESHOLD:
-        return False
-    probes_raw = entry.get("probes")
-    if isinstance(probes_raw, Mapping):
-        p_status = str(probes_raw.get("probe_status") or "").strip().lower()
-        if p_status in ("error", "missing"):
-            return False
-        probe_rate = _entry_probe_pass_rate(entry)
-        if probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD:
-            return False
-        if probe_rate is None and probes_raw.get("probe_passed") is False:
-            return False
-    diag_raw = entry.get("diagnostics")
-    if isinstance(diag_raw, Mapping):
-        d_status = str(diag_raw.get("diagnostic_status") or "").strip().lower()
-        if d_status in ("error", "missing") or diag_raw.get("passed") is False:
-            return False
-    return not (
-        check_crash_outlier
-        and peers
-        and _has_healthy_positive_crash_peer(
-            entry,
-            score_val,
-            peers,
-            ledger=ledger,
-            min_spread=REUSE_RATCHET_PEER_DROP_THRESHOLD,
-        )
-    )
-
-
 def _episode_healthy_for_reuse(
     entry: Mapping[str, Any],
     *,
@@ -1197,197 +1198,68 @@ def _episode_healthy_for_reuse(
     check_crash_outlier: bool = True,
     peers: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Return False when an episode entry shows crash/zero-progress, unrecovered ``tool_loop_aborted``,
-    a 0-eval/0-sub ``auto_ratchet`` crash outlier, naive-start zero-score timeout fallback, >25% uncompensated
-    outage/stall loss, or (when ``check_crash_outlier=True``) a catastrophic probe-failing or peer-divergent
-    crash outlier.
+    """Strict ex-ante infrastructure/execution validity check for episode reuse and arm filtering.
 
-    A ``tool_loop_aborted=True`` episode whose ``auto_workspace_ratchet=True`` recovered a valid
-    local-passing, probe-passing, non-outlier prediction remains usable (matching ``relay.py`` and closing
-    Dead Zone 1). Backwards-compatible with legacy ledgers lacking compact health fields: when ``ledger`` is
-    supplied and ``entry["episode"]`` exists, inspects its ``episode_started``/``episode_scored``/
-    ``episode_finished`` events; otherwise degrades safely without rejecting healthy legacy entries.
+    Delegates directly to ``episodes.outcome.classify_episode_outcome(...).infra_valid`` — NEVER
+    conditioning on hidden evaluation score ``Y``, hidden probe pass rate, or peer score divergence
+    (``check_crash_outlier`` and ``peers`` are accepted only for signature compatibility). Forms an
+    exact closed partition with ``_should_retry_degenerate_episode`` (zero dead zone).
     """
 
-    status = entry.get("status")
-    exit_code = entry.get("exit_code")
-    local_evals = entry.get("local_evaluations")
-    submissions = entry.get("submissions")
-    uncomp = finite_float(entry.get("uncompensated_lost_seconds"))
-    budget_s = finite_float(entry.get("budget_seconds"))
-    kept_start = bool(entry.get("kept_start")) if "kept_start" in entry else None
-    auto_ratchet = bool(entry.get("auto_ratchet")) if "auto_ratchet" in entry else None
-    auto_ws_ratchet = bool(entry.get("auto_workspace_ratchet")) if "auto_workspace_ratchet" in entry else None
-    tool_loop_aborted: bool | None = (
-        bool(entry.get("tool_loop_aborted"))
-        if "tool_loop_aborted" in entry
-        else (
-            True
-            if str(entry.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
-            else None
-        )
+    del check_crash_outlier, peers
+    if not isinstance(entry, Mapping):
+        return False
+    payload: dict[str, Any] = dict(entry)
+    budget_s = finite_float(payload.get("budget_seconds"))
+    scored_body: Mapping[str, Any] | None = (
+        payload.get("scored") if isinstance(payload.get("scored"), Mapping) else None
     )
-    scored_start = bool(entry.get("scored_start")) if "scored_start" in entry else None
-    start_local = finite_float(entry.get("start_local_score"))
-    score_val = finite_float(entry.get("score"))
-    has_v1 = (
-        "exit_code" in entry
-        or "local_evaluations" in entry
-        or "submissions" in entry
-        or "uncompensated_lost_seconds" in entry
-    )
-    if _needs_health_ledger_lookup(entry) and ledger is not None:
-        ep_id = str(entry["episode"])
+    if _needs_health_ledger_lookup(payload) and ledger is not None:
+        ep_id = str(payload["episode"])
         try:
             ep_events = ledger.events(ep_id)
         except Exception:
             ep_events = []
         if ep_events:
             started_body: Mapping[str, Any] = {}
-            scored_body: Mapping[str, Any] = {}
+            scored_ev: Mapping[str, Any] = {}
             finished_body: Mapping[str, Any] = {}
             for ev in ep_events:
                 if ev.kind == "episode_started" and isinstance(ev.body, Mapping):
                     started_body = ev.body
                 elif ev.kind == "episode_scored" and isinstance(ev.body, Mapping):
-                    scored_body = ev.body
+                    scored_ev = ev.body
                 elif ev.kind == "episode_finished" and isinstance(ev.body, Mapping):
                     finished_body = ev.body
-            if finished_body or scored_body or started_body:
+            if finished_body or scored_ev or started_body:
                 mins = finite_float(started_body.get("minutes"))
+                resolved_budget = mins * 60.0 if (mins is not None and mins > 0) else budget_s
                 derived = _episode_health_fields(
                     finished_body,
-                    budget_seconds=(mins * 60.0 if mins is not None and mins > 0 else budget_s),
-                    scored=scored_body,
+                    budget_seconds=resolved_budget,
+                    scored=scored_ev,
                     started=started_body,
                 )
-                if not has_v1:
-                    exit_code = derived["exit_code"]
-                    local_evals = derived["local_evaluations"]
-                    submissions = derived["submissions"]
-                    uncomp = finite_float(derived.get("uncompensated_lost_seconds"))
-                    if budget_s is None:
-                        budget_s = finite_float(derived.get("budget_seconds"))
-                if status is None and finished_body.get("status") is not None:
-                    status = finished_body.get("status")
-                if kept_start is None:
-                    kept_start = bool(derived["kept_start"])
-                if auto_ratchet is None:
-                    auto_ratchet = bool(derived["auto_ratchet"])
-                if auto_ws_ratchet is None:
-                    auto_ws_ratchet = bool(derived["auto_workspace_ratchet"])
-                if tool_loop_aborted is None:
-                    tool_loop_aborted = bool(derived["tool_loop_aborted"])
-                if scored_start is None and "start" in scored_body:
-                    scored_start = bool(scored_body.get("start"))
-                if start_local is None:
-                    start_local = finite_float(derived.get("start_local_score"))
-                if score_val is None:
-                    score_val = finite_float(scored_body.get("score"))
-                    if score_val is None:
-                        score_val = finite_float(finished_body.get("score"))
-    kept_start_flag = bool(kept_start)
-    auto_ratchet_flag = bool(auto_ratchet)
-    auto_ws_ratchet_flag = bool(auto_ws_ratchet)
-    if bool(tool_loop_aborted) and not _tla_workspace_ratchet_recovered(
-        entry,
-        status=status,
-        score_val=score_val,
-        auto_ws_ratchet_flag=auto_ws_ratchet_flag,
-        check_crash_outlier=check_crash_outlier,
-        peers=peers,
-        ledger=ledger,
-    ):
-        return False
-    if exit_code not in (0, None) and local_evals == 0 and submissions == 0:
-        if not auto_ratchet_flag and not auto_ws_ratchet_flag:
-            return False
-        if auto_ratchet_flag and not auto_ws_ratchet_flag:
-            return False
-        if (auto_ratchet_flag or auto_ws_ratchet_flag) and (
-            score_val is not None and score_val <= WEAK_START_THRESHOLD
-        ):
-            return False
-        if (
-            check_crash_outlier
-            and (auto_ratchet_flag or auto_ws_ratchet_flag)
-            and score_val is not None
-            and peers
-            and _has_healthy_positive_crash_peer(
-                entry,
-                score_val,
-                peers,
-                ledger=ledger,
-                min_spread=REUSE_RATCHET_PEER_DROP_THRESHOLD,
-            )
-        ):
-            return False
-    is_timeout_or_fail = (status == "timeout") or (exit_code not in (0, None))
-    naive_start = (
-        (start_local is not None and start_local <= WEAK_START_THRESHOLD)
-        or (score_val is not None and score_val <= 0.0)
-    )
-    if (
-        is_timeout_or_fail
-        and submissions == 0
-        and not kept_start_flag
-        and not auto_ratchet_flag
-        and not auto_ws_ratchet_flag
-        and scored_start is True
-        and naive_start
-    ):
-        return False
-    if (
-        uncomp is not None
-        and budget_s is not None
-        and budget_s > 0.0
-        and uncomp > 0.25 * budget_s
-    ):
-        return False
-    if check_crash_outlier and score_val is not None:
-        probe_rate = _entry_probe_pass_rate(entry)
-        if (
-            score_val < REUSE_CRASH_SCORE_THRESHOLD
-            and probe_rate is not None
-            and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD
-        ):
-            return False
-        is_normal_finished_work = (
-            status == "finished"
-            and exit_code in (0, None)
-            and (
-                (local_evals is not None and local_evals >= 1)
-                or (submissions is not None and submissions >= 1)
-            )
-        )
-        if abs(score_val) <= REUSE_NAIVE_ZERO_EPS and peers and not is_normal_finished_work:
-            is_naive_scored_start = (scored_start is True) and (
-                start_local is None or start_local <= WEAK_START_THRESHOLD
-            )
-            is_low_probe_zero = probe_rate is not None and probe_rate < REUSE_CRASH_PROBE_RATE_THRESHOLD
-            if (is_naive_scored_start or is_low_probe_zero) and _has_healthy_positive_crash_peer(
-                entry,
-                score_val,
-                peers,
-                ledger=ledger,
-                min_spread=0.0,
-                min_peer_score=REUSE_PEER_CRASH_MIN_PEER_SCORE,
-            ):
-                return False
-        if (
-            score_val < REUSE_PEER_CRASH_SCORE_THRESHOLD
-            and peers
-            and _has_healthy_positive_crash_peer(
-                entry,
-                score_val,
-                peers,
-                ledger=ledger,
-                min_spread=REUSE_PEER_CRASH_SPREAD_THRESHOLD,
-                min_peer_score=REUSE_PEER_CRASH_MIN_PEER_SCORE,
-            )
-        ):
-            return False
-    return True
+                merged_payload: dict[str, Any] = dict(derived)
+                if finished_body.get("status") is not None:
+                    merged_payload["status"] = finished_body.get("status")
+                if finished_body.get("termination_reason") is not None:
+                    merged_payload["termination_reason"] = finished_body.get("termination_reason")
+                if "start" in scored_ev:
+                    merged_payload["scored_start"] = bool(scored_ev.get("start"))
+                for k, v in payload.items():
+                    if v is not None or k not in merged_payload:
+                        merged_payload[k] = v
+                payload = merged_payload
+                if scored_ev:
+                    scored_body = scored_ev
+                if resolved_budget is not None:
+                    budget_s = resolved_budget
+    return classify_episode_outcome(
+        payload,
+        scored=scored_body,
+        budget_seconds=budget_s,
+    ).infra_valid
 
 
 def _bootstrap_graduation_gate(
@@ -2029,144 +1901,24 @@ def _should_retry_degenerate_episode(
     score: Any,
     start_local_score: float | None = None,
 ) -> bool:
-    """True when an episode ended in an unrecovered degenerate loop / zero-progress / naive-start zero-score timeout."""
+    """True iff an episode failed ex-ante infrastructure/execution validity (excluding ``infra_failed`` and
+    ``interrupted``, which use dedicated handling). Delegates directly to ``classify_episode_outcome`` so
+    retry and incumbent reuse form a closed partition with zero dead zone."""
 
-    if finished.get("status") == "infra_failed":
+    del score, start_local_score
+    if not isinstance(finished, Mapping):
         return False
-    score_nonpositive = score is None or (is_finite(score) and float(score) <= 0.0)
-    no_ratchet = (
-        not bool(scored.get("auto_workspace_ratchet"))
-        and not bool(scored.get("auto_ratchet"))
+    raw_status = str(finished.get("status") or "").strip().lower()
+    if raw_status in ("infra_failed", "interrupted"):
+        return False
+    outcome = classify_episode_outcome(
+        finished,
+        scored=scored if isinstance(scored, Mapping) else None,
+        budget_seconds=budget_seconds,
     )
-    no_submissions = int(finished.get("submissions") or 0) == 0
-    raw_evals = finished.get("local_evaluations")
-    no_local_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
-    zero_eval_timeout = (
-        finished.get("status") == "timeout"
-        and finished.get("exit_code") not in (0, None)
-        and no_local_evals
-    )
-    budget_s = max(1.0, float(budget_seconds))
-    raw_sec = finished.get("seconds")
-    elapsed_s = (
-        float(raw_sec)
-        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and is_finite(raw_sec)
-        else budget_s
-    )
-    not_kept_start = not bool(finished.get("kept_start"))
-    resolved_start_local = (
-        finite_float(start_local_score)
-        if start_local_score is not None
-        else _extract_start_local_score(finished)
-    )
-    naive_start_timeout_zero = (
-        finished.get("status") == "timeout"
-        and finished.get("exit_code") not in (0, None)
-        and bool(scored.get("start"))
-        and no_submissions
-        and no_ratchet
-        and not_kept_start
-        and score_nonpositive
-        and (
-            (resolved_start_local is not None and resolved_start_local <= WEAK_START_THRESHOLD)
-            or (resolved_start_local is None and elapsed_s >= 0.80 * budget_s)
-        )
-    )
-    is_tool_loop_aborted = bool(
-        finished.get("tool_loop_aborted")
-        or str(finished.get("termination_reason") or "").strip().lower() == "tool_loop_aborted"
-    )
-    # Closed Retry vs Reuse partition (Dead Zone 2): ANY zero-submission tool_loop_aborted episode that
-    # _episode_healthy_for_reuse marks unusable (including evals >= 1, subs == 0, elapsed >= 0.5*budget,
-    # start_local > 0) MUST be eligible for retry while retry slots remain; conversely, a valid
-    # auto_workspace_ratchet recovery (or an explicit submissions >= 1 win) does NOT waste a retry.
-    if is_tool_loop_aborted and no_submissions:
-        tla_probe_entry: dict[str, Any] = {
-            "status": finished.get("status"),
-            "exit_code": finished.get("exit_code"),
-            "local_evaluations": finished.get("local_evaluations"),
-            "submissions": finished.get("submissions"),
-            "kept_start": bool(finished.get("kept_start")),
-            "auto_ratchet": bool(
-                scored.get("auto_ratchet") if "auto_ratchet" in scored else finished.get("auto_ratchet")
-            ),
-            "auto_workspace_ratchet": bool(
-                scored.get("auto_workspace_ratchet")
-                if "auto_workspace_ratchet" in scored
-                else finished.get("auto_workspace_ratchet")
-            ),
-            "tool_loop_aborted": True,
-            "scored_start": bool(scored.get("start")) if "start" in scored else bool(finished.get("scored_start")),
-            "start_local_score": resolved_start_local,
-            "score": score,
-            "score_status": scored.get("status") if "status" in scored else finished.get("score_status"),
-            "score_rejudged": (
-                scored.get("rejudged") if "rejudged" in scored else finished.get("score_rejudged")
-            ),
-            "budget_seconds": budget_s,
-            **(
-                {"probes": finished["probes"]}
-                if isinstance(finished.get("probes"), Mapping)
-                else ({"probes": scored["probes"]} if isinstance(scored.get("probes"), Mapping) else {})
-            ),
-            **(
-                {"diagnostics": finished["diagnostics"]}
-                if isinstance(finished.get("diagnostics"), Mapping)
-                else (
-                    {"diagnostics": scored["diagnostics"]}
-                    if isinstance(scored.get("diagnostics"), Mapping)
-                    else {}
-                )
-            ),
-            **(
-                {"local_passed": finished["local_passed"]}
-                if "local_passed" in finished
-                else ({"local_passed": scored["local_passed"]} if "local_passed" in scored else {})
-            ),
-        }
-        if not _episode_healthy_for_reuse(tla_probe_entry, check_crash_outlier=False):
-            return True
-    early_tool_loop_no_sub = (
-        is_tool_loop_aborted
-        and no_submissions
-        and no_ratchet
-        and not_kept_start
-        and elapsed_s < 0.50 * budget_s
-    )
-    zero_progress_abort = (
-        (
-            (
-                is_tool_loop_aborted
-                or bool(finished.get("token_budget_refused"))
-                or zero_eval_timeout
-            )
-            and no_local_evals
-            and no_submissions
-            and no_ratchet
-            and not_kept_start
-        )
-        or early_tool_loop_no_sub
-    )
-    degenerate_zero = (
-        (
-            is_tool_loop_aborted
-            or bool(finished.get("token_budget_refused"))
-            or zero_eval_timeout
-        )
-        and no_submissions
-        and no_ratchet
-        and not_kept_start
-        and score_nonpositive
-    )
-    provider_starved_zero_progress = (
-        finished.get("status") == "timeout"
-        and _is_provider_starved(finished)
-        and no_local_evals
-        and no_submissions
-        and no_ratchet
-        and not_kept_start
-    )
-    return bool(degenerate_zero or zero_progress_abort or naive_start_timeout_zero or provider_starved_zero_progress)
+    if outcome.status in ("infra_failed", "interrupted"):
+        return False
+    return not outcome.infra_valid
 
 
 def _check_timeout_incumbent_sensitivity(
@@ -2738,7 +2490,7 @@ def _select_cold_start_draft(
                         score = sum(vals) / len(vals)
                 if score is None:
                     score = finite_float(smoke.get("score"))
-        if score is None or score <= REUSE_CRASH_SCORE_THRESHOLD:
+        if score is None or score <= QUARANTINE_DRAFT_MIN_SCORE:
             continue
 
         pr = finite_float(raw.get("probe_pass_rate"))
@@ -3183,8 +2935,13 @@ class Evolution:
         incumbent_digest: str | None = None,
         *,
         extra_entries: Sequence[Mapping[str, Any]] = (),
+        task_ids: Collection[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], float | None]:
         """Collect per-task empirical probe pass rates and aggregate rate for ``incumbent_digest``.
+
+        When ``task_ids`` is supplied (e.g., a relay stage's task subset), restricts both the returned
+        per-task map and aggregate probe pass rate strictly to ``task_ids`` so full-suite averages
+        never leak into stage-local probe bars.
 
         Resolves per task (never dropping uncovered tasks or letting older rounds shadow fresh probes):
         1. Fresh ``extra_entries`` incumbent probes take precedence per task (preferring non-``fast_track``
@@ -3200,6 +2957,9 @@ class Evolution:
             if not target_digest and isinstance(view.get("seed"), Mapping):
                 target_digest = str(view["seed"].get("digest") or "").strip()
 
+        allowed_tasks: set[str] | None = (
+            {str(tid) for tid in task_ids if str(tid)} if task_ids is not None else None
+        )
         resolved_vals: dict[str, list[float]] = {}
         resolved_ac_vals: dict[str, list[float]] = {}
         resolved_ac_totals: dict[str, list[int]] = {}
@@ -3237,6 +2997,8 @@ class Evolution:
                     continue
                 tid = str(entry.get("task") or "")
                 if not tid or (skip_tasks is not None and tid in skip_tasks):
+                    continue
+                if allowed_tasks is not None and tid not in allowed_tasks:
                     continue
                 ep_id = str(entry.get("episode") or "")
                 if ep_id:
@@ -3363,6 +3125,7 @@ class Evolution:
         *,
         incumbent_probe_rate: float | None = None,
         extra_entries: Sequence[Mapping[str, Any]] = (),
+        task_ids: Collection[str] | None = None,
         mode: str = "outer",
         incumbent_is_naive_template: bool = False,
         candidate_local_score: float | None = None,
@@ -3379,7 +3142,7 @@ class Evolution:
         inc_rate = finite_float(incumbent_probe_rate)
         if inc_rate is None and (isinstance(view, Mapping) or extra_entries):
             _, inc_rate = self._incumbent_probe_summary(
-                view, incumbent_digest, extra_entries=extra_entries
+                view, incumbent_digest, extra_entries=extra_entries, task_ids=task_ids
             )
         if inc_rate is None and mode == "outer" and policy.min_probe_pass_rate is not None:
             return round(float(policy.min_probe_pass_rate), 4)
@@ -4892,6 +4655,11 @@ class Evolution:
                             continue
                         if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
                             continue
+                        live_recent = _recent_live_episodes_after(
+                            view, after_generation=src_gen, current_generation=generation
+                        )
+                        if _stale_tps_stochastic_reuse_triggered(matched_all, live_recent):
+                            continue
                         # Incremental top-up guard: never freeze an under-pooled (n_pool < 4/task) stochastic
                         # incumbent across generations; let incremental refresh add 1 rep/task until n_pool >= 4.
                         if self.config.repeats >= 2:
@@ -4947,11 +4715,21 @@ class Evolution:
                 STOCHASTIC_INCUMBENT_REUSE_MAX_AGE if pool_is_stochastic else INCUMBENT_REUSE_MAX_AGE_ROUNDS
             )
             if (generation - fresh_gen) <= pool_max_age:
+                live_recent_pool = (
+                    _recent_live_episodes_after(
+                        view, after_generation=fresh_gen, current_generation=generation
+                    )
+                    if pool_is_stochastic
+                    else []
+                )
                 min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
-                if all(
-                    len(hist_pool.get(tid, ())) >= min_needed
-                    and not _task_entries_unstable_for_reuse(hist_pool[tid])
-                    for tid in task_ids
+                if (
+                    not _stale_tps_stochastic_reuse_triggered(pool_entries_all, live_recent_pool)
+                    and all(
+                        len(hist_pool.get(tid, ())) >= min_needed
+                        and not _task_entries_unstable_for_reuse(hist_pool[tid])
+                        for tid in task_ids
+                    )
                 ):
                     reused_pooled: list[dict[str, Any]] = []
                     for tid in task_ids:
@@ -5116,6 +4894,11 @@ class Evolution:
                         continue
                     if (generation - src_gen) > STOCHASTIC_INCUMBENT_REUSE_MAX_AGE:
                         continue
+                    live_recent = _recent_live_episodes_after(
+                        view, after_generation=src_gen, current_generation=generation
+                    )
+                    if _stale_tps_stochastic_reuse_triggered(matched_all, live_recent):
+                        continue
                 reused_stable: list[dict[str, Any]] = []
                 refresh_tasks: dict[str, int] = {}
                 eff_pool_floor = (
@@ -5152,12 +4935,7 @@ class Evolution:
                         if not hist_t:
                             refresh_tasks[tid] = self.config.repeats
                         else:
-                            has_catastrophic = any(
-                                (sc := finite_float(e.get("score"))) is not None
-                                and sc < REUSE_CRASH_SCORE_THRESHOLD
-                                for e in (*selected, *hist_t)
-                            )
-                            if has_catastrophic and len(hist_t) <= 2:
+                            if len(hist_t) <= 2 and _task_entries_unstable_for_reuse((*selected, *hist_t)):
                                 refresh_tasks[tid] = min(self.config.repeats, 2)
                             elif eff_pool_floor is not None and len(hist_t) < eff_pool_floor:
                                 refresh_tasks[tid] = (
@@ -5204,11 +4982,19 @@ class Evolution:
             for tid in task_ids:
                 hist_t = hist_pool.get(tid, ())
                 t_gen = newest_inc_gen_by_task.get(tid)
+                live_recent_t = (
+                    _recent_live_episodes_after(
+                        view, after_generation=t_gen, current_generation=generation
+                    )
+                    if (pool_is_stochastic and t_gen is not None)
+                    else []
+                )
                 is_fresh_pooled = (
                     t_gen is not None
                     and (generation - t_gen) <= pool_max_age
                     and len(hist_t) >= min_needed
                     and not _task_entries_unstable_for_reuse(hist_t)
+                    and not _stale_tps_stochastic_reuse_triggered(hist_t, live_recent_t)
                 )
                 if is_fresh_pooled:
                     for rep_idx, entry in enumerate(hist_t[: self.config.repeats]):
@@ -7674,6 +7460,34 @@ class Evolution:
                 **_filter_optional_kwargs(self._episodes, ep_opt_kwargs),
             )
             eff_stop = stop if stop is not None else getattr(self, "_active_stop", None)
+            stale_tps_refreshed = False
+            if (
+                reused_incumbent
+                and generation > 0
+                and candidates
+                and not self.cancel.is_set()
+                and not (eff_stop is not None and eff_stop())
+            ):
+                reused_inc_eps = [
+                    e for e in entries if e.get("role") == "incumbent" and e.get("reused")
+                ]
+                live_round_eps = [
+                    e for e in entries if not e.get("reused") and not e.get("fast_track")
+                ]
+                if _stale_tps_stochastic_reuse_triggered(reused_inc_eps, live_round_eps):
+                    fresh_inc_entries = self._episodes(
+                        run_id,
+                        generation,
+                        [(incumbent, "incumbent", None)],
+                        snapshot,
+                        plan["id"],
+                    )
+                    entries = [
+                        *(e for e in entries if not (e.get("role") == "incumbent" and e.get("reused"))),
+                        *fresh_inc_entries,
+                    ]
+                    reused_incumbent = None
+                    stale_tps_refreshed = True
             if (
                 generation > 0
                 and self.config.repeats >= 2
@@ -7691,10 +7505,12 @@ class Evolution:
                     entries,
                     view,
                     measurement,
-                    allow_pool=allow_prune_pool,
+                    allow_pool=allow_prune_pool and not stale_tps_refreshed,
                     required_replicates=self.config.repeats,
                     stop=eff_stop,
                 )
+        if pre_entries is not None or fast_tracked:
+            stale_tps_refreshed = False
         shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
         if any(usable(entry) for entry in entries):
             shared_probe_cache = self._prefetch_round_v2_metadata(
@@ -7716,25 +7532,10 @@ class Evolution:
             for entry in entries:
                 if entry.get("role") == "incumbent" and usable(entry):
                     gen0_raw_by_task.setdefault(str(entry.get("task") or ""), []).append(entry)
-            gen0_peers = _group_usable_task_peers(
-                [e for e in entries if isinstance(e, Mapping) and e.get("role") == "incumbent"],
-                harness=incumbent.digest,
-            )
             gen0_pool: dict[str, list[dict[str, Any]]] = {}
             with self._reuse_ledger([e for vals in gen0_raw_by_task.values() for e in vals]) as g0_ledger:
                 for tid, vals in gen0_raw_by_task.items():
-                    deg_ok = _filter_degenerate_arm_entries(vals, ledger=g0_ledger)
-                    if len(deg_ok) > 1:
-                        peers_t = gen0_peers.get(tid) or deg_ok
-                        healthy = [
-                            e for e in deg_ok
-                            if _episode_healthy_for_reuse(
-                                e, ledger=g0_ledger, check_crash_outlier=True, peers=peers_t
-                            )
-                        ]
-                        gen0_pool[tid] = healthy if healthy else deg_ok
-                    else:
-                        gen0_pool[tid] = deg_ok
+                    gen0_pool[tid] = _filter_degenerate_arm_entries(vals, ledger=g0_ledger)
             gen0_task_means = [
                 sum(sc_vals) / len(sc_vals)
                 for task in self.tasks
@@ -7776,7 +7577,9 @@ class Evolution:
             research = round_research(self.view(run_id)["rounds"][-1])
         pool = self._pool_incumbent_entries(
             view, incumbent, snapshot, measurement, generation, entries,
-            allow_pool=bool((self.config.reuse_incumbent or is_graduation) and not fast_tracked),
+            allow_pool=bool(
+                (self.config.reuse_incumbent or is_graduation) and not fast_tracked and not stale_tps_refreshed
+            ),
         )
         with self._reuse_ledger([e for vals in pool.values() for e in vals]) as pool_ledger:
             filtered_pool: dict[str, list[dict[str, Any]]] = {
@@ -8882,6 +8685,11 @@ class Evolution:
                         if cur_age <= INCUMBENT_POOL_MAX_AGE_GENS:
                             recent_counts[tid] = recent_counts.get(tid, 0) + 1
             if candidate_hist:
+                live_current = [
+                    e
+                    for e in current_entries
+                    if isinstance(e, Mapping) and not e.get("reused") and not e.get("fast_track")
+                ]
                 for round_ in reversed(rounds):
                     if not isinstance(round_, Mapping):
                         continue
@@ -8923,6 +8731,12 @@ class Evolution:
                             )
                         )
                     else:
+                        continue
+                    if (
+                        src_gen < generation
+                        and live_current
+                        and _stale_tps_stochastic_reuse_triggered(round_candidates, live_current)
+                    ):
                         continue
                     for entry in round_candidates:
                         tid = str(entry.get("task") or "")
@@ -10999,8 +10813,12 @@ class Evolution:
                     self._prefetch_round_v2_metadata(
                         run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
                     )
+                stage_task_id_set = {t.id for t in stage_tasks}
                 stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
-                    stage_live_view, incumbent.digest, extra_entries=stage_entries
+                    stage_live_view,
+                    incumbent.digest,
+                    extra_entries=stage_entries,
+                    task_ids=stage_task_id_set,
                 )
                 stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
                     isinstance(e.get("probes"), Mapping) for e in stage_entries
@@ -11011,6 +10829,7 @@ class Evolution:
                         incumbent.digest,
                         incumbent_probe_rate=stage_inc_probe_rate,
                         extra_entries=stage_entries,
+                        task_ids=stage_task_id_set,
                         mode="outer",
                     )
                     if stage_has_probes
@@ -11042,8 +10861,12 @@ class Evolution:
                     self._prefetch_round_v2_metadata(
                         run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
                     )
+                stage_task_id_set = {t.id for t in stage_tasks}
                 stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
-                    stage_live_view, incumbent.digest, extra_entries=stage_entries
+                    stage_live_view,
+                    incumbent.digest,
+                    extra_entries=stage_entries,
+                    task_ids=stage_task_id_set,
                 )
                 stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
                     isinstance(e.get("probes"), Mapping) for e in stage_entries
@@ -11054,6 +10877,7 @@ class Evolution:
                         incumbent.digest,
                         incumbent_probe_rate=stage_inc_probe_rate,
                         extra_entries=stage_entries,
+                        task_ids=stage_task_id_set,
                         mode="outer",
                     )
                     if stage_has_probes
@@ -11500,9 +11324,14 @@ class Evolution:
                 else self.config.minutes * 60.0
             )
             rec_start_local = _extract_start_local_score(finished, started=started)
+            rec_outcome = classify_episode_outcome(
+                finished,
+                scored=scored if isinstance(scored, Mapping) else None,
+                budget_seconds=rec_budget,
+            )
             max_rec_deg_reruns = (
                 min(2, max(1, int(self.config.retries)))
-                if (record["status"] == "timeout" and _is_provider_starved(finished))
+                if rec_outcome.provider_starved
                 else 1
             )
             if (
@@ -12079,13 +11908,20 @@ class Evolution:
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)
-                if result["status"] == "crashed" and failures < self.config.retries:
-                    failures += 1
-                    continue
-                is_provider_starved = result.get("status") == "timeout" and _is_provider_starved(result)
+                if result["status"] == "crashed":
+                    if failures < self.config.retries:
+                        failures += 1
+                        continue
+                    break
+                ep_outcome = classify_episode_outcome(
+                    result,
+                    scored=scored if isinstance(scored, Mapping) else None,
+                    budget_seconds=self.config.minutes * 60.0,
+                )
+                is_provider_starved_ep = ep_outcome.provider_starved
                 max_degenerate_reruns = (
                     min(2, max(1, int(self.config.retries)))
-                    if is_provider_starved
+                    if is_provider_starved_ep
                     else 1
                 )
                 if (
@@ -12101,7 +11937,7 @@ class Evolution:
                 ):
                     degenerate_reruns += 1
                     entry["degenerate_reruns"] = degenerate_reruns
-                    if not is_provider_starved:
+                    if not is_provider_starved_ep:
                         cur_effort = active_effort or str(
                             getattr(getattr(harness, "agent", None), "reasoning_effort", "") or ""
                         )
@@ -12664,15 +12500,35 @@ def _voi_reprobe_due(
     return True, reason
 
 
+def _paired_bootstrap_ucb95(
+    values: Sequence[float],
+    *,
+    n_boot: int = 2000,
+    seed: int = 20260401,
+) -> float:
+    """Deterministic, permutation-invariant paired bootstrap 95% upper confidence bound on unclipped lifts."""
+
+    xs = np.sort(np.asarray([float(v) for v in values], dtype=np.float64))
+    n = int(xs.size)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(xs[0])
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(max(1, int(n_boot)), n))
+    boot_means = xs[idx].mean(axis=1)
+    return float(np.quantile(boot_means, 0.95))
+
+
 def _recent_template_attribution_voi(
     view: Mapping[str, Any], *, min_tasks: int = 2, min_episodes: int = 1
 ) -> dict[str, Any] | None:
-    """Compute paired Value-of-Information (VOI) statistics over per-task ``episode_over_template`` gains
-    from the most recent finished agent round(s) measuring the current incumbent.
+    """Compute sign-honest paired Value-of-Information (VOI) statistics over unclipped per-task
+    ``episode_over_template`` gains from the most recent finished agent round(s) measuring the incumbent.
 
-    Returns ``{"n", "n_episodes", "mean_tpl", "mean_over", "se", "ucb", "ucb_pos", "max_over", "keep_rate"}``
-    or ``None`` when fewer than ``min_tasks`` paired tasks or fewer than ``min_episodes`` usable arm episodes
-    are available.
+    Returns ``{"n", "n_episodes", "mean_tpl", "mean_over", "se", "ucb", "boot_ucb", "max_over", "keep_rate"}``
+    (plus robust location & candidate-arm summaries) or ``None`` when fewer than ``min_tasks`` paired tasks
+    or fewer than ``min_episodes`` usable arm episodes are available.
     """
 
     incumbent = view.get("incumbent")
@@ -12750,21 +12606,16 @@ def _recent_template_attribution_voi(
         median_over = sorted_overs[mid_o] if n % 2 == 1 else 0.5 * (sorted_overs[mid_o - 1] + sorted_overs[mid_o])
         hl_over = _hodges_lehmann(ep_overs)
         sat_task_share = sum(1 for x in ep_overs if x <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER + 1e-12) / n
-        pos_overs = [max(0.0, x) for x in ep_overs]
-        mean_pos = sum(pos_overs) / n
         max_over = max(ep_overs)
+        boot_ucb = _paired_bootstrap_ucb95(ep_overs)
         if n >= 2:
             var = sum((x - mean_over) ** 2 for x in ep_overs) / (n - 1)
             se = math.sqrt(max(0.0, var) / n)
             crit = _t_upper_crit_95(n - 1)
             ucb = mean_over + crit * se
-            var_pos = sum((x - mean_pos) ** 2 for x in pos_overs) / (n - 1)
-            se_pos = math.sqrt(max(0.0, var_pos) / n)
-            ucb_pos = mean_pos + crit * se_pos
         else:
             se = 0.0
             ucb = mean_over
-            ucb_pos = mean_pos
         if (
             pooled_ep_count > len(arm_eps)
             and pooled_tasks_with_ep_count > 0
@@ -12893,7 +12744,7 @@ def _recent_template_attribution_voi(
             "sat_task_share": sat_task_share,
             "se": se,
             "ucb": ucb,
-            "ucb_pos": ucb_pos,
+            "boot_ucb": boot_ucb,
             "max_over": max_over,
             "keep_rate": keep_rate,
             "candidate_saturation": best_cand_sat,
@@ -12915,15 +12766,15 @@ def _recent_template_attribution_saturated(
     min_tasks: int = 2,
     min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
 ) -> tuple[bool, float, float]:
-    """Paired-UCB VOI saturation check: True when the effective 95% one-sided upper confidence bound
-    ``min(ucb, ucb_pos)`` on recent agent-round ``episode_over_template`` gains falls strictly below
-    ``min_delta`` (score-scale independent and immune to negative-outlier SE inflation)."""
+    """Sign-honest paired-bootstrap VOI saturation check: True when the incumbent template exceeds
+    ``WEAK_START_THRESHOLD`` and the deterministic paired bootstrap 95% upper confidence bound ``boot_ucb``
+    on unclipped per-task ``episode_over_template`` lifts falls strictly below ``min_delta``."""
 
     voi = _recent_template_attribution_voi(view, min_tasks=min_tasks)
     if voi is None:
         return False, 0.0, 0.0
-    eff_ucb = min(float(voi["ucb"]), float(voi.get("ucb_pos", voi["ucb"])))
-    saturated = eff_ucb < float(min_delta)
+    boot_ucb = float(voi.get("boot_ucb", voi["ucb"]))
+    saturated = float(voi["mean_tpl"]) > WEAK_START_THRESHOLD and boot_ucb < float(min_delta)
     return saturated, float(voi["mean_tpl"]), float(voi["mean_over"])
 
 
@@ -13051,15 +12902,13 @@ def _auto_fast_track_status(
     min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
     task_cap: float | None = None,
 ) -> tuple[bool, str]:
-    """VOI-based auto-fast-track gate using outlier-robust saturation criteria:
-    1) Effective paired UCB ``min(ucb, ucb_pos) < min_delta``;
-    2) Near-zero / non-positive ``mean_over <= min(0.0005, 0.1 * min_delta)`` with bounded Hodges-Lehmann
-       median over a strong template (``mean_tpl >= 0.15``), eliminating the brittle ``<= 0.0`` cliff;
-    3) Outlier-robust task-majority saturation (``>= 75%`` tasks with ``over <= 0.002``, ``median_over <= 0.001``,
-       ``mean_over < min_delta``, ``max_over < task_cap``, ``keep >= 60%``);
-    4) High-retention capped-upside unlock (``keep >= 85%``, ``mean_over < 0.5 * min_delta``, ``max_over < task_cap``);
-    5) Candidate+incumbent joint saturation when a stronger ``template_only`` candidate arm already saturates
-       (``keep >= 75%``, ``ep_over_tpl <= 0.001``) while incumbent upside stays bounded.
+    """Sign-honest VOI-based auto-fast-track gate using 3 clean, non-contradictory rules on unclipped paired
+    task lifts ``{d_i}`` over a non-naive template (``mean_tpl > WEAK_START_THRESHOLD = 0.05``):
+    1) Paired deterministic bootstrap 95% upper bound ``boot_ucb < min_delta``;
+    2) Low-lift saturation: ``mean_over <= 0.25 * min_delta`` AND ``median_over <= 0.50 * min_delta`` AND
+       ``hl_over < min_delta`` AND ``max_over < eff_task_cap``;
+    3) High-retention / candidate-arm saturation: ``eff_keep >= 0.85`` AND ``mean_over < 0.50 * min_delta`` AND
+       ``max_over < eff_task_cap`` (or stronger ``template_only`` candidate-arm saturation without clipping).
 
     Honors bounded periodic VOI re-probe and decouples local-to-holdout shrinkage stalls from full-agent resets."""
 
@@ -13137,68 +12986,44 @@ def _auto_fast_track_status(
             if voi.get("keep_rate") is not None
             else keep
         )
-        eff_ucb = min(float(voi["ucb"]), float(voi.get("ucb_pos", voi["ucb"])))
+        boot_ucb = float(voi.get("boot_ucb", voi["ucb"]))
         mean_tpl = float(voi["mean_tpl"])
         mean_over = float(voi["mean_over"])
         median_over = float(voi.get("median_over", mean_over))
         hl_over = finite_float(voi.get("hl_over"))
-        task_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER, 0.4 * float(min_delta))
-        median_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_MEDIAN, 0.2 * float(min_delta))
-        voi_overs = voi.get("ep_overs")
-        if isinstance(voi_overs, Sequence) and voi_overs:
-            sat_task_share = sum(1 for x in voi_overs if float(x) <= task_sat_tol + 1e-12) / len(voi_overs)
-        else:
-            sat_task_share = float(voi.get("sat_task_share", 0.0))
-        n_tasks_voi = int(voi.get("n") or 0)
         max_over = float(voi.get("max_over", mean_over))
-        near_zero_tol = min(AUTO_FAST_TRACK_NEAR_ZERO_OVER, 0.1 * float(min_delta))
-        if eff_ucb < float(min_delta):
+        non_naive_tpl = mean_tpl > WEAK_START_THRESHOLD
+        # Rule 1: Paired deterministic bootstrap 95% upper bound on unclipped task lifts < min_delta
+        if non_naive_tpl and boot_ucb < float(min_delta):
             return (
                 True,
                 f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}、"
                 f"智能体相对模板净增 {mean_over:+.4f}"
-                f"（配对 95% UCB={eff_ucb:+.4f} < min_delta {float(min_delta):+.4f}），"
+                f"（配对 Bootstrap 95% UCB={boot_ucb:+.4f} < min_delta {float(min_delta):+.4f}），"
                 f"内循环已饱和{runtime_guard}",
             )
+        # Rule 2: Low-lift saturation (robust margin across mean, median, Hodges-Lehmann, and max)
         if (
-            mean_tpl >= AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR
-            and mean_over <= near_zero_tol
-            and (hl_over is None or hl_over <= 0.5 * float(min_delta))
-        ):
-            if mean_over <= 0.0:
-                return (
-                    True,
-                    f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}"
-                    f"（≥ {AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR:.2f}）上智能体相对模板净增非正"
-                    f"（{mean_over:+.4f} ≤ 0，配对 95% UCB={eff_ucb:+.4f}），"
-                    f"内循环已饱和{runtime_guard}",
-                )
-            return (
-                True,
-                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}"
-                f"（≥ {AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR:.2f}）上智能体相对模板净增近零"
-                f"（{mean_over:+.4f} ≤ {near_zero_tol:+.4f}，配对 95% UCB={eff_ucb:+.4f}），"
-                f"内循环已饱和{runtime_guard}",
-            )
-        if (
-            n_tasks_voi >= 4
-            and eff_keep >= AUTO_FAST_TRACK_MIN_KEEP
-            and sat_task_share >= AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE - 1e-9
-            and median_over <= median_sat_tol + 1e-12
-            and mean_over < float(min_delta)
+            non_naive_tpl
+            and mean_over <= 0.25 * float(min_delta) + 1e-12
+            and median_over <= 0.50 * float(min_delta) + 1e-12
+            and (hl_over is None or hl_over < float(min_delta))
             and max_over < eff_task_cap
         ):
             return (
                 True,
-                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且 {sat_task_share:.0%} 任务已饱和"
-                f"（中位净增 {median_over:+.4f} ≤ {median_sat_tol:+.4f}，"
-                f"均值净增 {mean_over:+.4f} < min_delta {float(min_delta):+.4f}，"
+                f"上一代 {eff_keep:.0%} 的回合按起始模板评分，且在任模板固定分 {mean_tpl:+.4f}"
+                f"（> {WEAK_START_THRESHOLD:.2f}）上智能体相对模板低增益饱和"
+                f"（均值 {mean_over:+.4f} ≤ {0.25 * float(min_delta):+.4f}，"
+                f"中位 {median_over:+.4f} ≤ {0.50 * float(min_delta):+.4f}，"
                 f"最大单任务净增 {max_over:+.4f} < 上限 {eff_task_cap:+.4f}），"
-                f"离群鲁棒内循环已饱和{runtime_guard}",
+                f"内循环已饱和{runtime_guard}",
             )
+        # Rule 3a: High-retention saturation
         if (
-            eff_keep >= AUTO_FAST_TRACK_FALLBACK_KEEP
-            and mean_over < 0.5 * float(min_delta)
+            non_naive_tpl
+            and eff_keep >= AUTO_FAST_TRACK_FALLBACK_KEEP
+            and mean_over < 0.50 * float(min_delta)
             and max_over < eff_task_cap
         ):
             return (
@@ -13207,6 +13032,9 @@ def _auto_fast_track_status(
                 f"（最大单任务净增 {max_over:+.4f} < 上限 {eff_task_cap:+.4f}），"
                 f"高留存内循环已饱和{runtime_guard}",
             )
+        # Rule 3b: Stronger template_only candidate-arm saturation (unclipped)
+        task_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER, 0.4 * float(min_delta))
+        median_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_MEDIAN, 0.2 * float(min_delta))
         cand_sat = voi.get("candidate_saturation")
         cand_over_tol = min(AUTO_FAST_TRACK_CAND_SAT_OVER, 0.2 * float(min_delta))
         cand_overs_seq = cand_sat.get("ep_overs") if isinstance(cand_sat, Mapping) else None
@@ -13221,7 +13049,7 @@ def _auto_fast_track_status(
             and int(cand_sat.get("n") or 0) >= 4
             and int(cand_sat.get("n_episodes") or 0) >= max(1, int(min_episodes))
             and float(cand_sat.get("mean_tpl") or 0.0)
-            >= max(AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR, mean_tpl + 0.5 * float(min_delta))
+            >= max(WEAK_START_THRESHOLD, mean_tpl + 0.5 * float(min_delta))
             and float(cand_sat.get("keep_rate") or 0.0) >= AUTO_FAST_TRACK_CAND_SAT_KEEP
             and float(cand_sat.get("mean_over") or 0.0) <= cand_over_tol + 1e-12
             and cand_sat_share >= AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE - 1e-9
