@@ -2154,6 +2154,7 @@ def _candidate_fp_keys(
     *,
     harness: Any = None,
     template_only: bool = False,
+    trivial_doc_edit: bool = False,
     fast_track_mode: bool = False,
 ) -> set[tuple[Any, ...]]:
     """Prediction-fingerprint deduplication keys for cross-branch / cross-stage candidates.
@@ -2161,8 +2162,9 @@ def _candidate_fp_keys(
     Keys on ``(non_template_shell_digest, template_sig)`` so candidates with different code but identical
     local predictions and identical non-template shell are caught as duplicates, while strategy-only
     candidates that modify ``instructions.md``/``hooks/``/``[agent]`` get a distinct shell digest and are
-    never falsely blocked. In pure-template / fast-track mode, pure ``template_only`` candidates also dedup
-    directly on ``template_sig``.
+    never falsely blocked. In pure-template / fast-track mode, ``template_only`` and ``trivial_doc_edit``
+    candidates also dedup directly on ``template_sig`` because docs are not executed on deterministic
+    fast-track.
     """
 
     tpl_sig = _normalize_template_sig(cand.get("template_sig"))
@@ -2172,7 +2174,10 @@ def _candidate_fp_keys(
     shell_dig = cand.get("non_template_shell_digest") or _safe_shell_digest(harness)
     if isinstance(shell_dig, str) and shell_dig:
         keys.add(("shell_tpl", shell_dig, tpl_sig))
-    if fast_track_mode and template_only:
+    eff_tpl_only = bool(
+        template_only or trivial_doc_edit or cand.get("template_only") or cand.get("trivial_doc_edit")
+    )
+    if fast_track_mode and eff_tpl_only:
         keys.add(("tpl_only", tpl_sig))
     return keys
 
@@ -3232,8 +3237,16 @@ class Evolution:
                     continue
                 if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
                     return local_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
-        # Fall back to digest identity only when no static local template score has been recorded yet.
-        return bool(seed_dig and inc_dig == seed_dig)
+        # Before falling back to digest identity on warm-started champions (where seed_digest ==
+        # incumbent_digest and evolve_started never populated seed["smoke"]), query recorded
+        # template measurements (Gen-0 template_attribution / bootstrap inc_tpl_score / fast-track
+        # template scores) for seed_dig so warm-started strong champions are NOT misclassified as naive.
+        if seed_dig and inc_dig == seed_dig:
+            measured_tpl = self._measured_incumbent_template_score(view, inc_dig)
+            if measured_tpl is not None:
+                return measured_tpl <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+            return True
+        return False
 
     def _calibrated_target_probe_bar(
         self,
@@ -3284,7 +3297,7 @@ class Evolution:
     def _measured_incumbent_template_score(
         self,
         view: Mapping[str, Any],
-        incumbent: Harness,
+        incumbent: Harness | str,
     ) -> float | None:
         """Measured template-direct score of ``incumbent`` from attribution, bootstrap, smoke, or episodes.
 
@@ -3292,12 +3305,16 @@ class Evolution:
         template measurements from being misclassified as cold-start naive templates).
         """
 
+        inc_dig = incumbent if isinstance(incumbent, str) else str(getattr(incumbent, "digest", "") or "")
+        if not inc_dig:
+            return None
         seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
         seed_dig = str(seed_obj.get("digest") or "")
-        if seed_dig and incumbent.digest == seed_dig:
-            baseline = self._gen0_bootstrap_baseline(view)
-            if baseline is not None and (tpl_sc := finite_float(baseline.get("inc_tpl_score"))) is not None:
-                return tpl_sc
+        if seed_dig and inc_dig == seed_dig:
+            if getattr(self, "tasks", None):
+                baseline = self._gen0_bootstrap_baseline(view)
+                if baseline is not None and (tpl_sc := finite_float(baseline.get("inc_tpl_score"))) is not None:
+                    return tpl_sc
             for st in reversed(view.get("bootstrap_steps") or ()):
                 if isinstance(st, Mapping) and (tpl_sc := finite_float(st.get("inc_tpl_score"))) is not None:
                     return tpl_sc
@@ -3308,7 +3325,7 @@ class Evolution:
             arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
             if isinstance(arms, Mapping):
                 for adata in arms.values():
-                    if not isinstance(adata, Mapping) or adata.get("harness") != incumbent.digest:
+                    if not isinstance(adata, Mapping) or adata.get("harness") != inc_dig:
                         continue
                     tmap = adata.get("tasks")
                     if isinstance(tmap, Mapping):
@@ -3326,7 +3343,7 @@ class Evolution:
                 sc
                 for ep in (round_.get("episodes") or ())
                 if isinstance(ep, Mapping)
-                and ep.get("harness") == incumbent.digest
+                and ep.get("harness") == inc_dig
                 and ep.get("fast_track")
                 and usable(ep)
                 and (sc := finite_float(ep.get("score"))) is not None
@@ -3334,7 +3351,7 @@ class Evolution:
             if ft_vals:
                 return sum(ft_vals) / len(ft_vals)
             for cand in round_.get("candidates") or ():
-                if not isinstance(cand, Mapping) or cand.get("digest") != incumbent.digest:
+                if not isinstance(cand, Mapping) or cand.get("digest") != inc_dig:
                     continue
                 smoke = cand.get("smoke")
                 if isinstance(smoke, Mapping):
@@ -3636,6 +3653,8 @@ class Evolution:
         2 arms (``seed`` + ``final``) in case the upcoming generation adopts a champion.
         """
 
+        if not bool(getattr(self.config, "auto_verify_on_finish", False)):
+            return 0.0
         raw_env = os.environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES")
         if raw_env is not None and raw_env.strip() != "":
             try:
@@ -3646,7 +3665,7 @@ class Evolution:
                 pass
         cfg_reserve = float(getattr(self.config, "holdout_verify_reserve_seconds", 2400.0))
         holdout_tasks = tuple(getattr(getattr(self, "suite", None), "holdout", ()) or ())
-        if not (bool(getattr(self.config, "auto_verify_on_finish", False)) and holdout_tasks):
+        if not holdout_tasks:
             return cfg_reserve
         if assume_two_arms:
             n_arms = 2
@@ -5249,6 +5268,30 @@ class Evolution:
         return round(float(sum(rates) / len(rates)), 4)
 
     @staticmethod
+    def _incumbent_active_control_pass_rate(incumbent_entries: Sequence[Mapping[str, Any]]) -> float | None:
+        ac_rates: list[float] = []
+        ac_totals: list[int] = []
+        for entry in incumbent_entries:
+            if not isinstance(entry, Mapping):
+                continue
+            psum = entry.get("probes")
+            if not isinstance(psum, Mapping):
+                continue
+            status = str(psum.get("probe_status") or psum.get("status") or "").strip().lower()
+            if status in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+                continue
+            _acp, ac_tot, ac_r = extract_active_control_info(psum)
+            if ac_tot is not None:
+                ac_totals.append(ac_tot)
+            if ac_r is not None:
+                ac_rates.append(ac_r)
+        if ac_totals and max(ac_totals) <= 0:
+            return None
+        if not ac_rates:
+            return None
+        return round(float(sum(ac_rates) / len(ac_rates)), 4)
+
+    @staticmethod
     def _probe_triggers_early_exit(psum: Mapping[str, Any] | None, *, strict_mode: bool) -> bool:
         if not isinstance(psum, Mapping):
             return False
@@ -5439,6 +5482,8 @@ class Evolution:
         candidates: Sequence[dict[str, Any]],
         entries: Sequence[dict[str, Any]],
         incumbent_harness: Harness | None = None,
+        *,
+        include_incumbent_probes: bool = False,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """Run missing post-round counterfactual probes & clipped diagnostics concurrently across all candidates.
 
@@ -5525,18 +5570,19 @@ class Evolution:
                 continue
             prog_dig = self._entry_program_digest(entry, harness)
             need_diag = bool(has_diags and not isinstance(entry.get("diagnostics"), Mapping))
-            need_probe = bool(
+            wants_probe = bool(
                 has_probes
                 and require_probes
-                and (role == "candidate" or min_probe_rate is not None)
+                and (role == "candidate" or min_probe_rate is not None or include_incumbent_probes)
+            )
+            need_probe = bool(
+                wants_probe
                 and not isinstance(entry.get("probes"), Mapping)
                 and not (prog_dig and (tid, prog_dig) in shared_probe_cache)
             )
             if not need_diag and not need_probe:
                 if (
-                    has_probes
-                    and require_probes
-                    and (role == "candidate" or min_probe_rate is not None)
+                    wants_probe
                     and prog_dig
                     and (tid, prog_dig) in shared_probe_cache
                     and not isinstance(entry.get("probes"), Mapping)
@@ -5544,9 +5590,7 @@ class Evolution:
                     entry["probes"] = dict(shared_probe_cache[(tid, prog_dig)])
                 continue
             if (
-                has_probes
-                and require_probes
-                and (role == "candidate" or min_probe_rate is not None)
+                wants_probe
                 and prog_dig
                 and (tid, prog_dig) in shared_probe_cache
                 and not isinstance(entry.get("probes"), Mapping)
@@ -5729,12 +5773,14 @@ class Evolution:
             else True
         )
         inc_probe_rate = self._incumbent_probe_pass_rate(incumbent_entries) if has_probes else None
+        inc_ac_rate = self._incumbent_active_control_pass_rate(incumbent_entries) if has_probes else None
         if not has_probes and not has_diags:
             return {
                 "probe_passed": None,
                 "probe_pass_rate": None,
                 "probe_status": "not_declared",
                 "incumbent_probe_pass_rate": None,
+                "incumbent_active_control_pass_rate": None,
                 "active_control_pass_rate": None,
                 "active_control_total": None,
                 "diagnostic_violation_rate": None,
@@ -5951,6 +5997,7 @@ class Evolution:
                 "probe_pass_rate": None,
                 "probe_status": "not_declared",
                 "incumbent_probe_pass_rate": None,
+                "incumbent_active_control_pass_rate": None,
                 "active_control_pass_rate": None,
                 "active_control_total": None,
                 "diagnostic_violation_rate": diag_rate,
@@ -5964,6 +6011,7 @@ class Evolution:
                     "probe_pass_rate": None,
                     "probe_status": "skipped_early_exit",
                     "incumbent_probe_pass_rate": inc_probe_rate,
+                    "incumbent_active_control_pass_rate": inc_ac_rate,
                     "active_control_pass_rate": None,
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
@@ -5976,6 +6024,7 @@ class Evolution:
                     "probe_pass_rate": None,
                     "probe_status": "skipped_inactive",
                     "incumbent_probe_pass_rate": inc_probe_rate,
+                    "incumbent_active_control_pass_rate": inc_ac_rate,
                     "active_control_pass_rate": None,
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
@@ -5988,6 +6037,7 @@ class Evolution:
                     "probe_pass_rate": 0.0,
                     "probe_status": "missing",
                     "incumbent_probe_pass_rate": inc_probe_rate,
+                    "incumbent_active_control_pass_rate": inc_ac_rate,
                     "active_control_pass_rate": None,
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
@@ -5999,6 +6049,7 @@ class Evolution:
                 "probe_pass_rate": None,
                 "probe_status": "missing",
                 "incumbent_probe_pass_rate": inc_probe_rate,
+                "incumbent_active_control_pass_rate": inc_ac_rate,
                 "active_control_pass_rate": None,
                 "active_control_total": None,
                 "diagnostic_violation_rate": diag_rate,
@@ -6044,6 +6095,7 @@ class Evolution:
             "probe_pass_rate": probe_pass_rate,
             "probe_status": probe_status,
             "incumbent_probe_pass_rate": inc_probe_rate,
+            "incumbent_active_control_pass_rate": inc_ac_rate,
             "active_control_pass_rate": active_control_pass_rate,
             "active_control_total": active_control_total,
             "diagnostic_violation_rate": diag_rate,
@@ -6210,6 +6262,7 @@ class Evolution:
             incumbent_probe_pass_rate=v2_meta.get("incumbent_probe_pass_rate"),
             active_control_pass_rate=v2_meta.get("active_control_pass_rate"),
             active_control_total=v2_meta.get("active_control_total"),
+            incumbent_active_control_pass_rate=v2_meta.get("incumbent_active_control_pass_rate"),
         )
 
     def _any_fast_track_passes(
@@ -6231,11 +6284,9 @@ class Evolution:
         shared_probe_cache = self._prefetch_round_v2_metadata(
             run_id, generation, candidates, entries, incumbent_harness=incumbent_harness
         )
-        task_groups = self._task_groups_map()
         confidence = adjusted_confidence(self.suite.gates.confidence, len(candidates))
         for candidate in candidates:
             pairs = []
-            inc_by_task: dict[str, list[dict[str, Any]]] = {}
             missing = False
             for task in self.tasks:
                 own = [
@@ -6247,7 +6298,6 @@ class Evolution:
                 if not own or not theirs:
                     missing = True
                     break
-                inc_by_task[task.id] = theirs
                 own_evals = tuple(self._evaluation(entry) for entry in own)
                 v2_meta = self._task_pair_v2_metadata(
                     task, own, own_evals, candidate.get("harness"), run_id=run_id, generation=generation,
@@ -6270,14 +6320,7 @@ class Evolution:
                 incumbent_is_naive_template=incumbent_is_naive_template,
             )
             if decision.adopted:
-                v2_verdict = self._evaluate_outer_v2_gates(
-                    pairs,
-                    inc_by_task,
-                    task_groups=task_groups,
-                    incumbent_is_naive_template=incumbent_is_naive_template,
-                )
-                if v2_verdict.ok:
-                    return True
+                return True
         return False
 
     def _gen0_bootstrap_baseline(self, view: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -7460,6 +7503,11 @@ class Evolution:
                 grad_behavior = str(
                     graduated_candidate.get("behavior") or _safe_behavior(grad_harness, grad_harness.digest)
                 )
+                grad_tpl_dig = graduated_candidate.get("template_digest") or _safe_template_digest(grad_harness)
+                grad_shell_dig = (
+                    graduated_candidate.get("non_template_shell_digest") or _safe_shell_digest(grad_harness)
+                )
+                grad_tpl_sig = _normalize_template_sig(graduated_candidate.get("template_sig"))
                 grad_body: dict[str, Any] = {
                     "generation": generation,
                     "name": "a",
@@ -7482,6 +7530,9 @@ class Evolution:
                     "bootstrap_graduated": True,
                     "bootstrap_step": graduated_candidate.get("step"),
                     "bootstrap_det_score": graduated_candidate.get("det_score"),
+                    **({"template_digest": grad_tpl_dig} if grad_tpl_dig else {}),
+                    **({"non_template_shell_digest": grad_shell_dig} if grad_shell_dig else {}),
+                    **({"template_sig": list(grad_tpl_sig)} if grad_tpl_sig is not None else {}),
                     **(
                         {"proposer_model": graduated_candidate["proposer_model"]}
                         if graduated_candidate.get("proposer_model")
@@ -7495,6 +7546,9 @@ class Evolution:
                     "harness": grad_harness,
                     "template_only": True,
                     "bootstrap_graduated": True,
+                    **({"template_digest": grad_tpl_dig} if grad_tpl_dig else {}),
+                    **({"non_template_shell_digest": grad_shell_dig} if grad_shell_dig else {}),
+                    **({"template_sig": list(grad_tpl_sig)} if grad_tpl_sig is not None else {}),
                 }]
                 fast_tracked = False
             elif self.config.stages > 1 and (
@@ -7965,43 +8019,6 @@ class Evolution:
                         incumbent_is_naive_template=inc_is_naive_round,
                         **({"deterministic": True} if pair_det else {}),
                     ).to_dict()
-                    v2_verdict = self._evaluate_outer_v2_gates(
-                        pairs,
-                        {task.id: filtered_pool.get(task.id, []) for task in self.tasks},
-                        task_groups=self._task_groups_map(),
-                        incumbent_is_naive_template=inc_is_naive_round,
-                    )
-                    if v2_verdict.incumbent_active_control_pass_rate is not None:
-                        decision["incumbent_active_control_pass_rate"] = v2_verdict.incumbent_active_control_pass_rate
-                    if v2_verdict.required_active_control_pass_rate is not None:
-                        decision["required_active_control_pass_rate"] = v2_verdict.required_active_control_pass_rate
-                    if v2_verdict.group_active_control_pass_rates:
-                        decision["group_active_control_pass_rates"] = dict(v2_verdict.group_active_control_pass_rates)
-                    if v2_verdict.required_group_active_control_pass_rates:
-                        decision["required_group_active_control_pass_rates"] = dict(
-                            v2_verdict.required_group_active_control_pass_rates
-                        )
-                    if decision.get("adopted") and not v2_verdict.probe_passed:
-                        decision["adopted"] = False
-                        decision["reason"] = v2_verdict.probe_reason
-                        decision["probe_failures"] = dict(v2_verdict.probe_failures)
-                    elif decision.get("adopted") and not v2_verdict.diag_passed:
-                        decision["adopted"] = False
-                        if v2_verdict.diagnostic_violations:
-                            bad_diag = sorted(
-                                set(v2_verdict.diagnostic_violations) | set(v2_verdict.diagnostic_errors)
-                            )
-                            decision["reason"] = "diagnostic_violation_above_cap:" + ",".join(bad_diag)
-                        elif v2_verdict.diagnostic_errors:
-                            decision["reason"] = "diagnostic_gate_failed:" + ",".join(
-                                sorted(v2_verdict.diagnostic_errors)
-                            )
-                        else:
-                            decision["reason"] = "diagnostic_gate_failed"
-                        if v2_verdict.diagnostic_violations:
-                            decision["diagnostic_violations"] = dict(v2_verdict.diagnostic_violations)
-                        if v2_verdict.diagnostic_errors:
-                            decision["diagnostic_errors"] = dict(v2_verdict.diagnostic_errors)
                     decision["pooled_delta"] = decision.get("delta")
                     decision["within_round_delta"] = (
                         round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
@@ -9211,29 +9228,87 @@ class Evolution:
 
     @staticmethod
     def _incumbent_local_score(view: Mapping[str, Any], incumbent: Harness) -> float | None:
-        """Best known local template score of ``incumbent`` (0.0 for naive built-in seed)."""
+        """Best known template score of ``incumbent`` (0.0 fallback only for unmeasured naive seed)."""
 
-        seed_dig = str(((view.get("seed") or {}) if isinstance(view.get("seed"), Mapping) else {}).get("digest") or "")
-        if seed_dig and incumbent.digest == seed_dig:
-            return 0.0
+        def _smoke_mean(smoke_obj: Any) -> float | None:
+            if not isinstance(smoke_obj, Mapping):
+                return None
+            tasks_map = smoke_obj.get("tasks")
+            if isinstance(tasks_map, Mapping):
+                vals = [
+                    float(v)
+                    for item in tasks_map.values()
+                    if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None
+                ]
+                if vals:
+                    return float(sum(vals) / len(vals))
+            return finite_float(smoke_obj.get("score"))
+
+        inc_dig = str(getattr(incumbent, "digest", "") or "")
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "")
+        if seed_dig and inc_dig == seed_dig:
+            if (seed_sm := _smoke_mean(seed_obj.get("smoke"))) is not None:
+                return seed_sm
+            for st in reversed(view.get("bootstrap_steps") or ()):
+                if isinstance(st, Mapping) and (tpl_sc := finite_float(st.get("inc_tpl_score"))) is not None:
+                    return tpl_sc
         for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping):
+                continue
             for cand in round_.get("candidates") or ():
-                if not isinstance(cand, Mapping) or cand.get("digest") != incumbent.digest:
+                if not isinstance(cand, Mapping) or cand.get("digest") != inc_dig:
                     continue
-                smoke = cand.get("smoke")
-                if isinstance(smoke, Mapping):
-                    tasks_map = smoke.get("tasks")
-                    if isinstance(tasks_map, Mapping):
-                        vals = [
-                            float(v)
-                            for item in tasks_map.values()
-                            if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None
-                        ]
-                        if vals:
-                            return float(sum(vals) / len(vals))
-                    sc = finite_float(smoke.get("score"))
-                    if sc is not None:
+                if (sc := _smoke_mean(cand.get("smoke"))) is not None:
+                    return sc
+            for st in reversed(round_.get("relay_stages") or ()):
+                if not isinstance(st, Mapping):
+                    continue
+                for cand in st.get("candidates") or ():
+                    if not isinstance(cand, Mapping) or cand.get("digest") != inc_dig:
+                        continue
+                    if (sc := _smoke_mean(cand.get("smoke"))) is not None:
                         return sc
+            if round_.get("finished"):
+                tattr = round_.get("template_attribution")
+                arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+                if isinstance(arms, Mapping):
+                    for adata in arms.values():
+                        if not isinstance(adata, Mapping) or adata.get("harness") != inc_dig:
+                            continue
+                        tmap = adata.get("tasks")
+                        if isinstance(tmap, Mapping):
+                            t_vals = [
+                                sc
+                                for tdata in tmap.values()
+                                if isinstance(tdata, Mapping)
+                                and isinstance(tdata.get("template"), Mapping)
+                                and tdata["template"].get("status") in ("ok", "drift")
+                                and (sc := finite_float(tdata["template"].get("score"))) is not None
+                            ]
+                            if t_vals:
+                                return sum(t_vals) / len(t_vals)
+                ft_vals = [
+                    sc
+                    for ep in (round_.get("episodes") or ())
+                    if isinstance(ep, Mapping)
+                    and ep.get("harness") == inc_dig
+                    and ep.get("fast_track")
+                    and usable(ep)
+                    and (sc := finite_float(ep.get("score"))) is not None
+                ]
+                if ft_vals:
+                    return sum(ft_vals) / len(ft_vals)
+        for st in reversed(view.get("bootstrap_steps") or ()):
+            if not isinstance(st, Mapping):
+                continue
+            for cand in (*(st.get("candidates") or ()), *(st.get("frontier") or ())):
+                if not isinstance(cand, Mapping) or cand.get("digest") != inc_dig:
+                    continue
+                if (sc := _smoke_mean(cand.get("smoke"))) is not None:
+                    return sc
+        if seed_dig and inc_dig == seed_dig:
+            return 0.0
         return None
 
     def _task_difficulty(
@@ -9856,9 +9931,14 @@ class Evolution:
         tpl_dig = candidate.get("template_digest") or _safe_template_digest(harness_obj)
         tpl_sig_norm = _normalize_template_sig(candidate.get("template_sig"))
         fp_keys = _candidate_fp_keys(
-            {**candidate, **({"non_template_shell_digest": shell_dig} if shell_dig else {})},
+            {
+                **candidate,
+                **({"non_template_shell_digest": shell_dig} if shell_dig else {}),
+                **({"trivial_doc_edit": True} if is_trivial_doc_edit else {}),
+            },
             harness=harness_obj,
             template_only=is_template_only_diff,
+            trivial_doc_edit=is_trivial_doc_edit,
             fast_track_mode=fast_track_mode,
         )
         behavior = behavior_digest(harness_obj) if candidate["status"] == "proposed" else None
@@ -10865,18 +10945,22 @@ class Evolution:
             isinstance(ep.get("probes"), Mapping) for ep in all_stage_eps
         )
         fin_inc_is_naive = self._incumbent_is_naive_template(live_view, incumbent_digest=incumbent.digest)
-        fin_req_probe = (
-            self._calibrated_target_probe_bar(
-                live_view,
-                incumbent.digest,
-                incumbent_probe_rate=fin_inc_probe_rate,
-                extra_entries=all_stage_eps,
-                mode="relay",
-                incumbent_is_naive_template=fin_inc_is_naive,
-            )
-            if fin_has_probes
-            else None
-        )
+        if fin_has_probes and policy.require_probes:
+            if fin_inc_probes and policy.min_probe_pass_rate is not None:
+                # Pass protocol floor when per-task incumbent_probes are available so select_finalists /
+                # gates.py calibrates every finalist strictly against its own tested task subset.
+                fin_req_probe: float | None = round(float(policy.min_probe_pass_rate), 4)
+            else:
+                fin_req_probe = self._calibrated_target_probe_bar(
+                    live_view,
+                    incumbent.digest,
+                    incumbent_probe_rate=fin_inc_probe_rate,
+                    extra_entries=all_stage_eps,
+                    mode="relay",
+                    incumbent_is_naive_template=fin_inc_is_naive,
+                )
+        else:
+            fin_req_probe = None
         fin_task_groups = self._task_groups_map()
         finalists = select_finalists(
             completed_stages,
@@ -11388,6 +11472,21 @@ class Evolution:
         if not usable_entries:
             return None
 
+        policy = self._gate_policy()
+        if policy.require_probes and any(getattr(t, "probes", None) for t in active_tasks):
+            with contextlib.suppress(Exception):
+                prefetch_kw = _filter_optional_kwargs(
+                    self._prefetch_round_v2_metadata,
+                    {"incumbent_harness": incumbent, "include_incumbent_probes": True},
+                )
+                self._prefetch_round_v2_metadata(
+                    run_id,
+                    generation,
+                    [],
+                    usable_entries,
+                    **prefetch_kw,
+                )
+
         tpl_scores = self._incumbent_template_scores_by_task(view, incumbent)
         missing_tpl_tasks: list[TaskSpec] = []
         by_task_ep: dict[str, Mapping[str, Any]] = {}
@@ -11424,7 +11523,6 @@ class Evolution:
         tpls: list[float] = []
         task_details: dict[str, dict[str, Any]] = {}
         probes_healthy = True
-        policy = self._gate_policy()
         probe_floor = policy.min_probe_pass_rate if policy.require_probes else None
 
         for task in active_tasks:

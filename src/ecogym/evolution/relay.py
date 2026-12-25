@@ -827,6 +827,14 @@ def _evaluate_relay_constraints(
     elif agg_diag is not None:
         eff_diags = {"__aggregate__": agg_diag}
 
+    has_matched_inc_probes = bool(eff_inc_probes) and bool(task_probes) and any(
+        tid in eff_inc_probes for tid in task_probes
+    )
+    use_probe_override = (
+        req_probe
+        if (not has_matched_inc_probes or (req_probe is not None and req_probe >= 1.0 - 1e-9))
+        else None
+    )
     policy = GatePolicy(
         require_probes=probe_active,
         min_probe_pass_rate=req_probe if req_probe is not None else (req_group if req_group is not None else None),
@@ -840,7 +848,7 @@ def _evaluate_relay_constraints(
         task_groups=eff_groups,
         incumbent_probes=eff_inc_probes,
         incumbent_diagnostics=eff_inc_diags,
-        required_probe_override=req_probe,
+        required_probe_override=use_probe_override,
         incumbent_is_naive_template=incumbent_is_naive_template,
         mode="relay",
         screen_jitter_tol=0.0,
