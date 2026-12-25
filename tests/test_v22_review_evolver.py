@@ -178,24 +178,25 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
             art_store = ArtifactStore(root / "artifacts")
             weights_src = root / "w.npz"
             np.savez(weights_src, ridge_w=np.array([1.0], dtype=np.float64))
-            saved = art_store.save(
-                name="ridge_tel",
-                kind="tabular_regressor",
-                trainer="builtin_ridge_mlp",
-                weights=weights_src,
-                train_tasks=[bench.task.id],
-                max_stage="calibration_fit_prefix",
-                config={"seed": 0},
-                feature_schema={},
-                metrics={"train_loss": 0.1},
-                created_by_run="run_v22",
-                created_by_gen=2,
-            )
-            digest = saved["digest"]
+            saved_box: dict[str, str] = {}
 
             class _FakeBroker:
                 def train_standalone(self, **_kw):
-                    return {"artifact_digest": digest, "manifest": saved, "device_used": "cuda"}
+                    saved = art_store.save(
+                        name="ridge_tel",
+                        kind="tabular_regressor",
+                        trainer="builtin_ridge_mlp",
+                        weights=weights_src,
+                        train_tasks=[bench.task.id],
+                        max_stage="calibration_fit_prefix",
+                        config={"seed": 0},
+                        feature_schema={},
+                        metrics={"train_loss": 0.1},
+                        created_by_run="run_v22",
+                        created_by_gen=2,
+                    )
+                    saved_box["digest"] = saved["digest"]
+                    return {"artifact_digest": saved["digest"], "manifest": saved, "device_used": "cuda"}
 
             ctx = ModelToolsContext(
                 config=ModelToolsConfig(
@@ -246,6 +247,7 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
                 ["RuntimeError: worker bridge failed", "ValueError: bad cols"],
             )
             # Re-read directly from ArtifactStore on disk to confirm persistence
+            digest = saved_box["digest"]
             reloaded = art_store.verify(digest, allowed_tasks=[bench.task.id], require_prefix_stage=True)
             self.assertEqual(reloaded["manifest"]["metrics"]["model_tool_error_count"], 3)
             self.assertEqual(reloaded["manifest"]["metrics"]["last_model_tool_error"], "ValueError: bad cols")
@@ -1168,12 +1170,19 @@ class TestV22ReviewEvolverFixes(unittest.TestCase):
                         use_prior_runs=False,
                     )
 
-            # cross_points call (parent=None) received abs_by_digest and incumbent_abs
+            # Every extract_points call (own_points + cross_generation=True all_points) received
+            # abs_by_digest and incumbent_abs; V32 O17 suppresses stale parent=None fallback when
+            # incumbent absolute scores are already available.
+            self.assertGreaterEqual(len(seen_extract_kwargs), 2)
+            for kw in seen_extract_kwargs:
+                self.assertIn("abs_by_digest", kw)
+                self.assertIsNotNone(kw["abs_by_digest"])
+                self.assertIn("incumbent_abs", kw)
+                self.assertIsNotNone(kw["incumbent_abs"])
+            cg_calls = [kw for kw in seen_extract_kwargs if kw.get("cross_generation")]
+            self.assertGreaterEqual(len(cg_calls), 1)
             cross_calls = [kw for kw in seen_extract_kwargs if kw.get("parent") is None]
-            self.assertGreaterEqual(len(cross_calls), 1)
-            self.assertIn("abs_by_digest", cross_calls[0])
-            self.assertIsNotNone(cross_calls[0]["abs_by_digest"])
-            self.assertIn("incumbent_abs", cross_calls[0])
+            self.assertEqual(cross_calls, [])
 
             # Every crossover_pairs call received incumbent_abs
             self.assertGreaterEqual(len(seen_crossover_kwargs), 1)

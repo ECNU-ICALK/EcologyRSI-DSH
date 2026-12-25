@@ -579,6 +579,7 @@ class TestV11SharedModelHealthAndFairSlots(unittest.TestCase):
             self.assertTrue(gate_a.confirm("503"))
         self.assertEqual([k for k, _ in logs_a], ["outage_started"])
         health_ok.record_probe("ok", "200")
+        health_ok.record_probe("ok", "200")
         gate_a.wait(threading.Event())
         self.assertEqual([k for k, _ in logs_a], ["outage_started", "outage_ended"])
         self.assertTrue(logs_a[1][1]["recovered"])
@@ -605,6 +606,7 @@ class TestV11SharedModelHealthAndFairSlots(unittest.TestCase):
         gate_ev = ServiceGate("v11test/race-evict", 5.0, lambda k, b: logs_ev.append((k, b)), health=health_evict)
         with patch("ecogym.evolution.lifecycle.providers.answers", return_value=("down", "503")):
             self.assertTrue(gate_ev.confirm("503"))
+        health_evict.record_probe("ok", "200")
         health_evict.record_probe("ok", "200")
         health_evict._outage_outcomes.clear()
         gate_ev.wait(threading.Event())
@@ -1328,10 +1330,17 @@ class TestV11CrossBranchDedup(unittest.TestCase):
                 })
                 ledger.append("evo:dedup", "round_started", {"generation": 3, "incumbent": h_inc.digest})
 
-            def _cand_dict(name: str, h: Harness, *, tpl_sig: list[str], extra_path: str | None = None) -> dict:
+            def _cand_dict(
+                name: str,
+                h: Harness,
+                *,
+                tpl_sig: list[str],
+                extra_path: str | None = None,
+                extra_patch: str = "+rule",
+            ) -> dict:
                 changes = [{"path": "template/predictor.py", "status": "modified", "patch": "+x"}]
                 if extra_path:
-                    changes.append({"path": extra_path, "status": "modified", "patch": "+rule"})
+                    changes.append({"path": extra_path, "status": "modified", "patch": extra_patch})
                 return {
                     "name": name,
                     "status": "proposed",
@@ -1433,7 +1442,11 @@ class TestV11CrossBranchDedup(unittest.TestCase):
             seen_fps_ft: set[tuple] = set()
             c_ft1 = _cand_dict("a", h_c1, tpl_sig=sig_same)
             c_ft2 = _cand_dict("b", h_other_shell, tpl_sig=sig_same)  # pure template_only diff, different shell
-            c_strat2 = _cand_dict("c", h_strat, tpl_sig=sig_same, extra_path="instructions.md")  # NOT template_only!
+            # Substantive strategy edit (>15 lines in instructions.md, NOT template_only / NOT trivial_doc_edit)
+            substantive_patch = "\n".join(f"+strategy rule {idx}" for idx in range(20))
+            c_strat2 = _cand_dict(
+                "c", h_strat, tpl_sig=sig_same, extra_path="instructions.md", extra_patch=substantive_patch,
+            )
             b1, t1 = evo._candidate_record(
                 3, h_inc, c_ft1, seen_ft, seen_fps=seen_fps_ft, fast_track_mode=True,
             )

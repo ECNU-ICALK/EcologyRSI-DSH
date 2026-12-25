@@ -214,10 +214,13 @@ class TestV26SessionTelemetryAndStateMachine(unittest.TestCase):
             "stalled_seconds", "queued_seconds", "lost_seconds", "extended_seconds",
             "hard_stall_compensated_seconds", "slow_wait_compensated_seconds",
             "ttfb_excess_seconds", "stream_pause_seconds",
+            "throttle_excess_seconds", "throttle_compensated_seconds",
+            "baseline_stream_tps", "throttle_cap_saturated",
             "degenerate_aborts", "token_budget_refused", "tool_loop_aborted",
             "tool_loop_reason",
             "mcp_tools_missing", "budget_hints_emitted", "noop_hints_emitted",
             "slow_call_count", "excess_slow_wait_seconds", "llm_wait_seconds",
+            "active_stream_seconds", "qualifying_output_tokens",
         )
         self.assertEqual(SESSION_TELEMETRY_KEYS, expected_keys)
 

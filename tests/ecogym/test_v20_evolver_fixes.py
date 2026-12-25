@@ -1150,8 +1150,9 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
                 force_template_only=True,
             )
 
-            # 1a) V31 Pillar 2: bounded linted memory/lessons.md (<= 40L) paired with template/ IS allowed
-            #     even under force_template_only=True, while instructions.md or >40L lessons IS HARD BLOCKED!
+            # 1a) V31 Pillar 2 + V32 O8: bounded linted memory/lessons.md (<= 40L) paired with a
+            #     substantive template/ edit (distinct forecast_digest) IS allowed even under
+            #     force_template_only=True, while instructions.md or >40L lessons IS HARD BLOCKED!
             cand_a = tools.work / "candidates" / "a"
             (cand_a / "template" / "predictor.py").write_text(
                 (cand_a / "template" / "predictor.py").read_text(encoding="utf-8") + "\n# edit_ft = 1\n",
@@ -1159,9 +1160,10 @@ class TestV20FastBenchesStickyFastTrackAndPrompt(unittest.TestCase):
             )
             (cand_a / "memory").mkdir(parents=True, exist_ok=True)
             (cand_a / "memory" / "lessons.md").write_text("# Bounded empirical note\n", encoding="utf-8")
+            cand_rep = {bench.task.id: {**ok_rep[bench.task.id], "forecast_digest": "fd_ft_new"}}
             with (
                 patch.object(tools, "incumbent_smoke", return_value=ok_rep),
-                patch.object(tools, "_judge_template", return_value=ok_rep),
+                patch.object(tools, "_judge_template", return_value=cand_rep),
             ):
                 res_lessons_ok = tools.check_candidate("a")
             self.assertTrue(res_lessons_ok["ok"], res_lessons_ok.get("problems"))

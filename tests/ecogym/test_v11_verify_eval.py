@@ -540,12 +540,14 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
 
         self.assertEqual(missing, [])
         by_label = {look.label: look for look in looks}
-        self.assertEqual(by_label["seed"].mode, "episodes")
+        # V32 O18: unfrozen seed pairs as template_direct on fast-track train task for scale parity
+        self.assertEqual(by_label["seed"].mode, verify.TEMPLATE_DIRECT)
         self.assertEqual(by_label["final"].mode, verify.TEMPLATE_DIRECT)
         self.assertEqual(by_label["final"].conditions, {"mode": verify.TEMPLATE_DIRECT})
 
         # Exposure key for template_direct must be strictly distinct from an episode-backed look on the same harness
-        ep_like = verify.Look("final", fast_h.digest, "train_a", ("ep:other",), by_label["seed"].conditions)
+        ep_conditions = verify.holdout_conditions(self.config)
+        ep_like = verify.Look("final", fast_h.digest, "train_a", ("ep:other",), ep_conditions)
         self.assertNotEqual(
             verify.look_key(bench, by_label["final"], "validation"),
             verify.look_key(bench, ep_like, "validation"),
@@ -588,7 +590,111 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
             patch.object(verify, "_evaluations", return_value=(object(),)),
             patch.object(verify, "_compare", return_value={"adopted": True, "delta": 0.08}),
         ):
-            # V26 refuses mixed scope (template_direct vs episodes) by default before burning exposures
+            # Paired template_direct on train_a passes by default without needing allow_mixed_scope=True
+            val_body = verify.verify_sealed(self.ledger, self.run, "validation")
+            ft_body = verify.verify_sealed(self.ledger, self.run, "final_test")
+
+        self.assertTrue(val_body["complete"])
+        self.assertEqual(val_body["status"], "verified")
+        self.assertEqual(val_body["scope"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(val_body["mode"], verify.TEMPLATE_DIRECT)
+        self.assertFalse(val_body.get("mixed_scope", False))
+        self.assertEqual(val_body["versions"]["seed"]["tasks"]["train_a"]["mode"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(val_body["versions"]["final"]["tasks"]["train_a"]["mode"], verify.TEMPLATE_DIRECT)
+
+        self.assertTrue(ft_body["complete"])
+        self.assertEqual(ft_body["status"], "verified")
+        self.assertEqual(ft_body["scope"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(ft_body["mode"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(val_body["plan"], ft_body["plan"])
+        # Re-running validation/final_test is idempotent and does not re-judge
+        with (
+            patch.object(verify, "_key_bench", return_value=bench),
+            patch.object(verify, "_open", return_value=bench),
+            patch.object(verify, "judge_program") as judge_again,
+        ):
+            val_again = verify.verify_sealed(self.ledger, self.run, "validation")
+            ft_again = verify.verify_sealed(self.ledger, self.run, "final_test")
+        judge_again.assert_not_called()
+        self.assertEqual(val_again["scope"], verify.TEMPLATE_DIRECT)
+        self.assertEqual(ft_again["scope"], verify.TEMPLATE_DIRECT)
+
+    def test_frozen_episodes_seed_and_fast_track_final_refuse_mixed_scope_until_opted_in(self):
+        seed_h, _ = self._make_stored_harness("seed-frozen", "seed frozen")
+        fast_h, fast_tpl_digest = self._make_stored_harness("final-fast-mixed", "fast mixed winner")
+
+        self.append(
+            "evolve_started",
+            {"seed": {"digest": seed_h.digest}, "suite": {"digest": "suite-demo"}, "config": self.config.to_dict()},
+        )
+        self.append("round_started", {"generation": 0, "incumbent": seed_h.digest})
+        ep0 = self._add_agent_episode("ep:fm0", seed_h.digest)
+        ep1 = self._add_agent_episode("ep:fm1", seed_h.digest)
+        self.append("episodes_finished", {"episodes": [ep0, ep1]})
+        self.append("round_finished", {"generation": 0, "incumbent": seed_h.digest})
+        self.append("round_started", {"generation": 1, "incumbent": seed_h.digest})
+        self.append("candidate_proposed", {"generation": 1, "name": "a", "digest": fast_h.digest})
+        self.append("round_planned", {"id": "plan-1", "fast_track": True})
+        self.append(
+            "episodes_finished",
+            {
+                "episodes": [
+                    {"episode": "fast:g1-inc", "task": "train_a", "harness": seed_h.digest, "role": "incumbent",
+                     "status": "finished", "score": 0.15, "fast_track": True},
+                    {"episode": "fast:g1-a", "task": "train_a", "harness": fast_h.digest, "role": "candidate",
+                     "candidate": "a", "status": "finished", "score": 0.25, "fast_track": True,
+                     "program_digest": fast_tpl_digest},
+                ]
+            },
+        )
+        self.append("harness_adopted", {"generation": 1, "name": "a", "digest": fast_h.digest, "delta": 0.10})
+        self.append("round_finished", {"generation": 1, "incumbent": fast_h.digest, "adopted": "a"})
+        self.append("evolve_finished", {"final": fast_h.digest})
+
+        bench = synthetic_bench()
+        # Freeze an episode-backed validation look for seed so seed cannot pair as template_direct
+        with (
+            patch.object(verify, "_key_bench", return_value=bench),
+            Ledger(self.ledger) as db,
+        ):
+            seed_looks, seed_missing = verify._looks(db, [("seed", seed_h.digest, "train_a", ("ep:fm0", "ep:fm1"))])
+            self.assertEqual(seed_missing, [])
+            seed_look = seed_looks[0]
+            seed_key = verify.look_key(bench, seed_look, "validation")
+            verify._record_look(db, self.run, "validation", seed_look, seed_key, {}, protocol=JUDGE_PROTOCOL)
+            view = verify.fold(db.events(self.run))
+            looks, missing = verify.sealed_plan(db, view, self.suite, "validation")
+
+        self.assertEqual(missing, [])
+        by_label = {look.label: look for look in looks}
+        self.assertEqual(by_label["seed"].mode, "episodes")
+        self.assertEqual(by_label["final"].mode, verify.TEMPLATE_DIRECT)
+
+        def fake_judge(_bench, _program_dir, _stage, *_args, **_kwargs):
+            return {"status": "ok", "score": 0.22, "interval": [0.1, 0.3], "coverage": 1.0,
+                    "origins": 5, "cells": []}, object()
+
+        def fake_extract(_ledger_path, look, scratch):
+            if look.mode == verify.TEMPLATE_DIRECT:
+                return verify._extract_template_direct(look, scratch)
+            out = []
+            for idx, ep in enumerate(look.episodes):
+                d = scratch / f"ep-{idx}"
+                d.mkdir(parents=True, exist_ok=True)
+                out.append((ep, d))
+            return out, []
+
+        with (
+            patch.object(verify, "_key_bench", return_value=bench),
+            patch.object(verify, "_open", return_value=bench),
+            patch.object(verify, "discover_runtime", return_value=object()),
+            patch.object(verify, "_extract", side_effect=fake_extract),
+            patch.object(verify, "judge_program", side_effect=fake_judge),
+            patch.object(verify, "save_predictions", side_effect=lambda path, *_: path.write_text("pred")),
+            patch.object(verify, "_evaluations", return_value=(object(),)),
+            patch.object(verify, "_compare", return_value={"adopted": True, "delta": 0.08}),
+        ):
+            # Refuses mixed scope (episodes vs template_direct on same task) by default before burning exposures
             with self.assertRaises(ValueError):
                 verify.verify_sealed(self.ledger, self.run, "validation")
             # Explicit opt-in with allow_mixed_scope=True verifies validation -> final_test cleanly
@@ -600,6 +706,7 @@ class TemplateDirectSealedVerificationTests(unittest.TestCase):
         self.assertEqual(val_body["scope"], "mixed")
         self.assertEqual(val_body["mode"], "mixed")
         self.assertTrue(val_body["mixed_scope"])
+        self.assertEqual(val_body["versions"]["seed"]["tasks"]["train_a"].get("mode", "episodes"), "episodes")
         self.assertEqual(val_body["versions"]["final"]["tasks"]["train_a"]["mode"], verify.TEMPLATE_DIRECT)
 
         self.assertTrue(ft_body["complete"])

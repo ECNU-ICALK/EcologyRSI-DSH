@@ -7897,6 +7897,10 @@ class EvolverTools:
 
         if getattr(self, "_incumbent_smoke", None) is not None:
             return
+        judged_cache = getattr(self, "_judged", None)
+        shared_cache = getattr(self, "_shared_judged", None)
+        if not judged_cache and not shared_cache:
+            return
         inc_obj = getattr(self, "incumbent", None)
         inc_root = getattr(inc_obj, "root", None) if inc_obj is not None else None
         template = (inc_root / "template") if isinstance(inc_root, Path) else None
@@ -7910,13 +7914,18 @@ class EvolverTools:
         except OSError:
             return
         bench_digs = tuple(b.digest for b in all_b)
-        mt_dig = self._model_tools_digest()
-        shared_key = smoke_cache_key(LOCAL_STAGE, inc_dig, bench_digs, self.limits, model_tools_digest=mt_dig)
+        shared_key: tuple[Any, ...] | None = None
+        if shared_cache and all(
+            hasattr(self.limits, attr)
+            for attr in ("fit_seconds", "forecast_seconds", "total_seconds", "max_error_share")
+        ):
+            mt_dig = self._model_tools_digest()
+            shared_key = smoke_cache_key(LOCAL_STAGE, inc_dig, bench_digs, self.limits, model_tools_digest=mt_dig)
         lock = getattr(self, "_lock", None)
         with lock if lock is not None else contextlib.nullcontext():
-            cached = (getattr(self, "_judged", None) or {}).get((inc_dig, bench_digs))
-            if cached is None and getattr(self, "_shared_judged", None) is not None:
-                cached = self._shared_judged.get(shared_key)
+            cached = (judged_cache or {}).get((inc_dig, bench_digs))
+            if cached is None and shared_cache is not None and shared_key is not None:
+                cached = shared_cache.get(shared_key)
         if isinstance(cached, Mapping) and all(b.task.id in cached for b in all_b):
             entries = self._smoke_entries(dict(cached))
             self._incumbent_smoke = entries

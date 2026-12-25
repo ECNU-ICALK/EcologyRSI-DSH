@@ -1244,6 +1244,7 @@ class TestBug8ConcurrentModelArtifactsMdAtomicWrite(unittest.TestCase):
                         f"concurrent_art_{idx}",
                         "sequence_forecaster",
                         "patchtst_revin",
+                        config={"seed": idx},
                     )
                 except BaseException as exc:  # pragma: no cover - surfaced in assertion below
                     errors.append(exc)

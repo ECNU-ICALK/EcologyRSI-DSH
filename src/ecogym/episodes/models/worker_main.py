@@ -6446,8 +6446,9 @@ def _fit_sequence_estimator(
             ):
                 net.eval()
                 with torch.no_grad():
-                    val_num = 0.0
-                    val_den = 0.0
+                    val_num_t: Any = None
+                    val_den_t: Any = None
+                    val_cnt = 0
                     n_val = int(yv_w.shape[0])
                     val_bs = max(1, int(bs))
                     for vs in range(0, n_val, val_bs):
@@ -6460,13 +6461,28 @@ def _fit_sequence_estimator(
                         vdiff = (vp - yv_f[vs:ve]) / yv_s[vs:ve]
                         vsq = vdiff * vdiff
                         if yv_m is None:
-                            val_num += float(vsq.sum().item())
-                            val_den += float(vsq.numel())
+                            vb_n = int(ve - vs)
+                            vb_term = torch.mean(vsq) * float(vb_n)
+                            val_num_t = vb_term if val_num_t is None else (val_num_t + vb_term)
+                            val_cnt += vb_n
                         else:
                             vm_sl = yv_m[vs:ve]
-                            val_num += float((vsq * vm_sl).sum().item())
-                            val_den += float(vm_sl.sum().item())
-                    val_loss = val_num / max(1.0, val_den)
+                            vb_num = (vsq * vm_sl).sum()
+                            vb_den = vm_sl.sum()
+                            val_num_t = vb_num if val_num_t is None else (val_num_t + vb_num)
+                            val_den_t = vb_den if val_den_t is None else (val_den_t + vb_den)
+                    if yv_m is None:
+                        val_loss = (
+                            float((val_num_t / float(val_cnt)).item())
+                            if (val_num_t is not None and val_cnt > 0)
+                            else float("nan")
+                        )
+                    else:
+                        val_loss = (
+                            float((val_num_t / torch.clamp(val_den_t, min=1.0)).item())
+                            if (val_num_t is not None and val_den_t is not None)
+                            else float("nan")
+                        )
                 if math.isfinite(val_loss) and val_loss + 1e-6 < best_val:
                     best_val = val_loss
                     best_epoch = epochs_ran
