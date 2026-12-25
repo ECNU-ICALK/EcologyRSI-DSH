@@ -545,13 +545,13 @@
           </div>
         </div>
 
-        <!-- Vertical Arrow down to 3-Tier Gate -->
-        <div class="v-arrow-row" style="height:28px;">
+        <!-- Vertical Arrow down from Outer Meta-Evolver to 3-Tier Gate -->
+        <div class="v-arrow-row" style="height:28px; justify-content:flex-end; padding-right:154px;">
+          <span class="arrow-lbl" style="margin-right:8px;">candidate harness <i>v</i><sub>c</sub></span>
           <svg width="20" height="24" viewBox="0 0 20 24">
             <line x1="10" y1="1" x2="10" y2="16" stroke="#B8323B" stroke-width="2.2"/>
             <polygon points="10,23 5.8,15 14.2,15" fill="#B8323B"/>
           </svg>
-          <span class="arrow-lbl" style="position:absolute; left:340px;">candidate harness <i>v</i><sub>c</sub></span>
         </div>
 
         <!-- BOTTOM GATE CARD (Rose tinted) -->
@@ -655,24 +655,33 @@
           <div class="gauge-eq">
             <i>Skill</i> <span class="math">∈ [-1, 1]</span> · <i>Probe</i> <span class="math">∈ [0, 1]</span>
           </div>
-          <!-- Editorial Segmented Gradient Scale Bar -->
-          <svg width="286" height="72" viewBox="0 0 286 72" style="display:block; margin:0 auto;">
-            <rect x="4"   y="8" width="37.5" height="24" fill="#FAF4E3"/>
-            <rect x="41"  y="8" width="37.5" height="24" fill="#F0EED9"/>
-            <rect x="78"  y="8" width="37.5" height="24" fill="#E2EBD2"/>
-            <rect x="115" y="8" width="37.5" height="24" fill="#CEE3C6"/>
-            <rect x="152" y="8" width="37.5" height="24" fill="#B6D9B8"/>
-            <rect x="189" y="8" width="37"   height="24" fill="#9ACFA7"/>
-            <rect x="225" y="8" width="57" height="24" fill="#237544"/>
-            <rect x="4" y="8" width="278" height="24" fill="none" stroke="#1E2A26" stroke-width="1.8"/>
-            <line x1="4"   y1="4" x2="4"   y2="36" stroke="#1E2A26" stroke-width="1.6"/>
-            <line x1="225" y1="3" x2="225" y2="37" stroke="#1B4D2B" stroke-width="2.2"/>
-            <line x1="282" y1="4" x2="282" y2="36" stroke="#1B4D2B" stroke-width="1.6"/>
-            <text x="4"   y="51" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#4A5550">0.0</text>
-            <text x="225" y="51" text-anchor="middle" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#154023">90%</text>
-            <text x="282" y="51" text-anchor="end" font-family="Menlo, monospace" font-size="12" font-weight="700" fill="#154023">100%</text>
-            <text x="4"   y="68" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#4A5550">Naive / Past-Only</text>
-            <text x="282" y="68" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#154023">Target [≥90% Probe]</text>
+          <!-- Editorial Segmented Gradient Scale Bar (Unified 0%–100% Causal Probe Scale) -->
+          <svg width="286" height="76" viewBox="0 0 286 76" style="display:block; margin:0 auto;">
+            <!-- Linear 0%..100% mapped to x=4..282 (278px): 70%->198.6, 90%->254.2 -->
+            <rect x="4"     y="16" width="48.8" height="22" fill="#FAF4E3"/>
+            <rect x="52.6"  y="16" width="48.8" height="22" fill="#F2ECD8"/>
+            <rect x="101.2" y="16" width="48.8" height="22" fill="#E6EAD2"/>
+            <rect x="149.8" y="16" width="49.0" height="22" fill="#D5E4C8"/>
+            <!-- 70%..90% Ratchet Zone -->
+            <rect x="198.6" y="16" width="55.8" height="22" fill="#9ACFA7"/>
+            <!-- 90%..100% Target Certified Zone -->
+            <rect x="254.2" y="16" width="27.8" height="22" fill="#237544"/>
+            <!-- Crisp outer frame -->
+            <rect x="4" y="16" width="278" height="22" fill="none" stroke="#1E2A26" stroke-width="1.8"/>
+            <!-- Ticks -->
+            <line x1="4"     y1="13" x2="4"     y2="42" stroke="#1E2A26" stroke-width="1.6"/>
+            <line x1="198.6" y1="13" x2="198.6" y2="42" stroke="#8E6A1A" stroke-width="1.9"/>
+            <line x1="254.2" y1="12" x2="254.2" y2="42" stroke="#1B4D2B" stroke-width="2.2"/>
+            <line x1="282"   y1="13" x2="282"   y2="42" stroke="#1B4D2B" stroke-width="1.6"/>
+            <!-- 90% top callout tick (avoids colliding with 100%) -->
+            <text x="254.2" y="10" text-anchor="middle" font-family="Menlo, monospace" font-size="11.2" font-weight="700" fill="#154023">90%</text>
+            <!-- Bottom tick numbers -->
+            <text x="4"     y="55" font-family="Menlo, monospace" font-size="11.8" font-weight="700" fill="#4A5550">0%</text>
+            <text x="198.6" y="55" text-anchor="middle" font-family="Menlo, monospace" font-size="11.8" font-weight="700" fill="#785715">70%</text>
+            <text x="282"   y="55" text-anchor="end" font-family="Menlo, monospace" font-size="11.8" font-weight="700" fill="#154023">100%</text>
+            <!-- Bottom semantic labels -->
+            <text x="4"     y="72" font-family="Georgia, serif" font-style="italic" font-size="12.2" fill="#6E202C">Spurious ML (≤70%)</text>
+            <text x="282"   y="72" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.2" fill="#154023">Target [≥90% Probe]</text>
           </svg>
           <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--slate); border-top:1px dashed var(--taupe); padding-top:6px;">
             <span><b>Holdout / LODO</b></span>
@@ -752,7 +761,7 @@
       </div>
       <div class="case-card" style="border-color: var(--navy-border);">
         <div class="c-head" style="color: var(--navy-text);">4. G2 Mode A Adopted</div>
-        <div class="c-body"><span class="mono">8/8</span> wins · beats Expert (<span class="mono">0.232</span>)</div>
+        <div class="c-body"><span class="mono">8/8</span> vs G1 · <span class="mono">6/8 &gt;</span> Expert</div>
       </div>
     </div>
 

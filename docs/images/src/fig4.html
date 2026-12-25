@@ -70,9 +70,9 @@
     <div class="banner banner-pine">(a) Latest V28 Live Control Benchmarks <span class="sec">(10.5h · HEAD)</span></div>
     <div class="plot-frame">
       <svg width="660" height="335" viewBox="0 0 660 335" style="display:block;">
-        <!-- SECTION 1: Greenhouse control.climate@1 (8 sites, 0% viol) -->
+        <!-- SECTION 1: Greenhouse control.climate@1 (8 train, 0% adopted viol) -->
         <!-- Scale: 0.00 -> x=168, 0.30 -> x=468 (1000 px per unit) -->
-        <text x="14" y="18" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">control.climate@1</tspan> (8 sites · 0% viol)</text>
+        <text x="14" y="18" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">control.climate@1</tspan> (8 train · 0% adopted viol)</text>
 
         <!-- Vertical dashed gridlines (Section 1) -->
         <line x1="268" y1="25" x2="268" y2="147" stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3"/>
@@ -135,7 +135,9 @@
         <!-- Row 1: Expert (V28) -0.0669 (w=87.0 -> x=239.0..326) -->
         <text x="160" y="210" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#7D3F1E">Expert (V28)</text>
         <path d="M326,198 H243 Q239,198 239,202 V210 Q239,214 243,214 H326 Z" fill="#C46B48" stroke="#7D3F1E" stroke-width="1.4"/>
-        <text x="234" y="210" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#7D3F1E">-0.067</text>
+        <!-- Backing mask pill so -0.10 gridline never cuts through -0.067 -->
+        <rect x="184" y="198" width="51" height="16" rx="2" fill="#FDFBF5"/>
+        <text x="233" y="210" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="12" fill="#7D3F1E">-0.067</text>
 
         <!-- Row 2: Naive 0.000 -->
         <text x="160" y="232" text-anchor="end" font-family="Georgia, serif" font-size="13" fill="#4A5550">Naive</text>
@@ -196,14 +198,14 @@
           <line x1="611.2" y1="16" x2="611.2" y2="274"/> <!-- 0.50 -->
         </g>
 
-        <!-- Warm Blush Caution Zone (High Skill / Low Causality 30-73%) -->
-        <rect x="268" y="114" width="366" height="148" rx="8" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.6" stroke-dasharray="5 3.5"/>
-        <!-- Caution Zone Header cleanly placed inside bottom-left band of box -->
-        <text x="451" y="254" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="11.5" fill="#9E252E">Caution Zone: High Passive Skill, Low Causality (34%–70%)</text>
+        <!-- Warm Blush Caution Zone (High Skill / Low Causality 34-70%) -->
+        <rect x="250" y="110" width="386" height="154" rx="8" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.6" stroke-dasharray="5 3.5"/>
+        <!-- Caution Zone footer cleanly centered inside bottom band with generous side padding -->
+        <text x="443" y="256" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="11.5" fill="#9E252E">Caution Zone: High Skill, Low Causality (34%–70%)</text>
 
         <!-- UNOCCUPIED TARGET ZONE (Top-Right Pine Dashed Box) -->
         <rect x="410" y="13" width="226" height="90" rx="9" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="2" stroke-dasharray="6 3.5"/>
-        <text x="523" y="29" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.4" fill="#154023">TARGET ZONE · 0/110 ML/FM</text>
+        <text x="523" y="29" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#154023">TARGET ZONE · 0/46 PURE ML/FM</text>
 
         <!-- Hero White Callout Pill + Gold Star inside Target Zone -->
         <rect x="420" y="36" width="206" height="59" rx="7" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.6"/>
@@ -215,70 +217,66 @@
         <text x="466" y="69" font-family="Georgia, serif" font-size="12" fill="#1E2A26">→ Panels (a) &amp; (c)</text>
         <text x="466" y="84" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#1B4D2B">Beat Expert · 90–100%</text>
 
-        <!-- DATA POINTS (Exact Dec 16 @1 All-Task coordinates: X=64+(s-0.12)*1440, Y=274-(p-20)*3) -->
+        <!-- DATA POINTS (100% Labeled Landmarks — Zero Orphan Dots, Zero Collisions!) -->
         <!-- 1. Mechanistic / Expert (Squares) -->
         <!-- Expert GH (0.236, 100%) -> (231.0, 34) -->
         <rect x="225.5" y="28.5" width="11" height="11" rx="2" fill="#1C542F" stroke="#1E2A26" stroke-width="1.5"/>
-        <text x="219" y="38" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12" fill="#154023">Expert (GH)</text>
-        <text x="219" y="51" text-anchor="end" font-family="Menlo, monospace" font-size="11" fill="#4A5550">0.24 / 100%</text>
+        <text x="219" y="35" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12" fill="#154023">Expert (GH)</text>
+        <text x="219" y="48" text-anchor="end" font-family="Menlo, monospace" font-size="10.8" fill="#4A5550">0.24 / 100%</text>
 
-        <!-- Expert MC (0.344, 100%) -> (386.6, 34) -->
-        <rect x="381.1" y="28.5" width="11" height="11" rx="2" fill="#1C542F" stroke="#1E2A26" stroke-width="1.5"/>
-        <text x="375" y="38" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12" fill="#154023">Expert (MC)</text>
+        <!-- Expert MC (0.344, 100%) -> (386.6, 33) — cleanly separated from NSM-UDE -->
+        <rect x="381.6" y="27.5" width="10" height="10" rx="2" fill="#1C542F" stroke="#1E2A26" stroke-width="1.5"/>
+        <text x="375" y="31" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#154023">Expert (MC)</text>
+        <text x="375" y="43" text-anchor="end" font-family="Menlo, monospace" font-size="10.6" fill="#4A5550">0.34 / 100%</text>
 
-        <!-- NSM-UDE (0.345, 98%) -> (388.0, 40) -->
-        <rect x="382.5" y="37" width="10" height="10" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
-        <text x="375" y="53" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#485224">NSM-UDE <tspan font-family="Menlo, monospace" font-size="10.8">98%</tspan></text>
+        <!-- NSM-UDE (0.345, 98%) -> visually separated by 3px gap at y=45 -->
+        <rect x="383.5" y="42" width="9" height="9" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="375" y="56" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#485224">NSM-UDE <tspan font-family="Menlo, monospace" font-size="10.5">0.35/98%</tspan></text>
 
         <!-- MiRNN (0.339, 89%) -> (379.4, 67) -->
-        <rect x="374.4" y="62" width="10" height="10" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
-        <text x="368" y="71" text-anchor="end" font-family="Georgia, serif" font-size="11.6" fill="#485224">MiRNN <tspan font-family="Menlo, monospace" font-size="10.8">89%</tspan></text>
+        <rect x="374.4" y="62.5" width="9.5" height="9.5" rx="2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/>
+        <text x="368" y="71" text-anchor="end" font-family="Georgia, serif" font-size="11.4" fill="#485224">MiRNN <tspan font-family="Menlo, monospace" font-size="10.5">0.34/89%</tspan></text>
 
-        <!-- 2. ML / Online / Trees (Terracotta Circles) — ZERO OVERLAPS -->
+        <!-- 2. ML / Online / Trees (Terracotta Circles) — ALL Labeled Inside Box -->
         <!-- Pooled Ridge MC (0.353, 70%) -> (399.5, 124) -->
         <circle cx="399.5" cy="124" r="5.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.4"/>
         <text x="410" y="128" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">Pooled Ridge <tspan font-family="Menlo, monospace" font-size="10.6">0.35/70%</tspan></text>
 
-        <!-- Online Ridge GH (0.323, 67%) -> (356.3, 133) -->
+        <!-- Online Ridge GH (0.323, 67%) -> (356.3, 133) — stacked 2-line strictly inside x>=250 -->
         <circle cx="356.3" cy="133" r="5.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.4"/>
-        <text x="347" y="148" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">Online Ridge <tspan font-family="Menlo, monospace" font-size="10.6">0.32/67%</tspan></text>
-
-        <!-- TabM MC (0.430, 66%) -> (510.4, 136) -->
-        <circle cx="510.4" cy="136" r="5" fill="#B56035" stroke="#1E2A26" stroke-width="1.3"/>
-
-        <!-- ET Online MC (0.446, 42%) -> (533.4, 208) -->
-        <circle cx="533.4" cy="208" r="5" fill="#B56035" stroke="#1E2A26" stroke-width="1.3"/>
+        <text x="347" y="137" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.5" fill="#7D3F1E">Online Ridge</text>
+        <text x="347" y="150" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.5" fill="#7D3F1E">0.32 / 67%</text>
 
         <!-- ET Resid MC (0.453, 34%) -> (543.5, 232) -->
         <circle cx="543.5" cy="232" r="5.8" fill="#B56035" stroke="#1E2A26" stroke-width="1.5"/>
         <text x="534" y="236" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.6" fill="#7D3F1E">ET Resid <tspan font-family="Menlo, monospace" font-size="10.8">0.45/34%</tspan></text>
 
-        <!-- 3. Foundation Models (Navy Circles) — ZERO OVERLAPS -->
-        <!-- TabICLv2 MC (0.444, 63%) -> (530.6, 145) -->
-        <circle cx="530.6" cy="145" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
-
+        <!-- 3. Foundation Models (Navy Circles) — ALL Labeled Inside Box -->
         <!-- TabPFNv2 MC (0.473, 58%) -> (572.3, 160) -->
         <circle cx="572.3" cy="160" r="6.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.6"/>
-        <text x="626" y="176" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">TabPFNv2</text>
-        <text x="626" y="189" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.47 / 58%</text>
+        <text x="626" y="177" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">TabPFNv2</text>
+        <text x="626" y="190" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.47 / 58%</text>
 
         <!-- TiRex-2 GH (0.314, 51%) -> (343.4, 181) -->
-        <circle cx="343.4" cy="181" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
+        <circle cx="343.4" cy="181" r="5.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
         <text x="334" y="185" text-anchor="end" font-family="Georgia, serif" font-size="11.4" fill="#183D61">TiRex-2</text>
 
-        <!-- Chronos-3 GH (0.424, 47%) -> (501.8, 193) — label cleanly ABOVE-LEFT -->
+        <!-- Chronos-3 GH (0.424, 47%) -> (501.8, 193) -->
         <circle cx="501.8" cy="193" r="6.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.6"/>
-        <text x="493" y="180" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">Chronos-3</text>
-        <text x="493" y="193" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.42 / 47%</text>
+        <text x="492" y="181" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">Chronos-3</text>
+        <text x="492" y="194" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1F4E79">0.42 / 47%</text>
 
-        <!-- Chronos-2 GH (0.373, 41%) -> (428.3, 211) — label cleanly LEFT -->
-        <circle cx="428.3" cy="211" r="5" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
+        <!-- Chronos-2 GH (0.373, 41%) -> (428.3, 211) -->
+        <circle cx="428.3" cy="211" r="5.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.3"/>
         <text x="419" y="215" text-anchor="end" font-family="Georgia, serif" font-size="11.2" fill="#183D61">Chronos-2</text>
 
-        <!-- Past-Only GH (0.152, 39%) -> (110.1, 217) & MC (0.210, 30%) -> (193.6, 244) -->
+        <!-- 4. Past-Only Landmarks (Both Labeled Cleanly!) -->
+        <!-- Past-Only GH (0.152, 39%) -> (110.1, 217) -->
         <circle cx="110.1" cy="217" r="4.8" fill="#A6A093" stroke="#1E2A26" stroke-width="1.3"/>
+        <text x="119" y="221" font-family="Georgia, serif" font-style="italic" font-size="11.2" fill="#5A635D">Past-Only (GH)</text>
+        <!-- Past-Only MC (0.210, 30%) -> (193.6, 244) -->
         <circle cx="193.6" cy="244" r="4.8" fill="#A6A093" stroke="#1E2A26" stroke-width="1.3"/>
-        <text x="119" y="221" font-family="Georgia, serif" font-style="italic" font-size="11.5" fill="#5A635D">Past-Only</text>
+        <text x="184" y="248" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="11.2" fill="#5A635D">Past-Only (MC)</text>
 
         <!-- Spines -->
         <line x1="64" y1="16" x2="64" y2="274" stroke="#1E2A26" stroke-width="1.9"/>
@@ -320,11 +318,14 @@
     <div class="plot-frame">
       <svg width="660" height="335" viewBox="0 0 660 335" style="display:block;">
         <!-- Unified Scale: 0.00 -> x=156, 0.36 -> x=500 (955.56 px per unit) -->
-        <!-- Vertical Gridlines -->
+        <!-- Vertical Gridlines SPLIT into two segments (never crossing Section 2 heading!) -->
         <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
-          <line x1="251.6" y1="22" x2="251.6" y2="296"/> <!-- 0.10 -->
-          <line x1="347.1" y1="22" x2="347.1" y2="296"/> <!-- 0.20 -->
-          <line x1="442.7" y1="22" x2="442.7" y2="296"/> <!-- 0.30 -->
+          <line x1="251.6" y1="22"  x2="251.6" y2="152"/>
+          <line x1="347.1" y1="22"  x2="347.1" y2="152"/>
+          <line x1="442.7" y1="22"  x2="442.7" y2="152"/>
+          <line x1="251.6" y1="181" x2="251.6" y2="296"/>
+          <line x1="347.1" y1="181" x2="347.1" y2="296"/>
+          <line x1="442.7" y1="181" x2="442.7" y2="296"/>
         </g>
 
         <!-- SECTION 1: Microcosm @2 Disjoint (4 tasks · 4/4 > Expert) -->
@@ -433,7 +434,7 @@
         <line x1="138" y1="317" x2="138" y2="329" stroke="#99721B" stroke-width="1.8" stroke-dasharray="3 2"/>
         <text x="146" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#785715">Expert Ref</text>
         <text x="242" y="326.5" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#A6262F">✕ Failed Causal Gate (Ungated Ablation)</text>
-        <text x="638" y="326.5" text-anchor="end" font-family="Menlo, monospace" font-size="10.8" fill="#154023">0% diag viol</text>
+        <text x="638" y="326.5" text-anchor="end" font-family="Menlo, monospace" font-size="10.4" fill="#154023">≤5% gate (0% V21–V23)</text>
       </svg>
     </div>
   </div>
@@ -446,12 +447,18 @@
     <div class="plot-frame" style="flex:1;">
       <svg width="660" height="265" viewBox="0 0 660 265" style="display:block;">
         <!-- Unified Scale: 0.00 -> x=148, 0.55 -> x=495 (630.91 px per unit) -->
+        <!-- Split Gridlines (never crossing Section 2 heading!) -->
         <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
-          <line x1="211.1" y1="22" x2="211.1" y2="244"/> <!-- 0.10 -->
-          <line x1="274.2" y1="22" x2="274.2" y2="244"/> <!-- 0.20 -->
-          <line x1="337.3" y1="22" x2="337.3" y2="244"/> <!-- 0.30 -->
-          <line x1="400.4" y1="22" x2="400.4" y2="244"/> <!-- 0.40 -->
-          <line x1="463.5" y1="22" x2="463.5" y2="244"/> <!-- 0.50 -->
+          <line x1="211.1" y1="22"  x2="211.1" y2="120"/>
+          <line x1="274.2" y1="22"  x2="274.2" y2="120"/>
+          <line x1="337.3" y1="22"  x2="337.3" y2="120"/>
+          <line x1="400.4" y1="22"  x2="400.4" y2="120"/>
+          <line x1="463.5" y1="22"  x2="463.5" y2="120"/>
+          <line x1="211.1" y1="149" x2="211.1" y2="244"/>
+          <line x1="274.2" y1="149" x2="274.2" y2="244"/>
+          <line x1="337.3" y1="149" x2="337.3" y2="244"/>
+          <line x1="400.4" y1="149" x2="400.4" y2="244"/>
+          <line x1="463.5" y1="149" x2="463.5" y2="244"/>
         </g>
 
         <!-- Group 1: Microcosm community@1 (8 train) -->
@@ -482,8 +489,8 @@
         <!-- Divider -->
         <line x1="12" y1="126" x2="648" y2="126" stroke="#D8CBB8" stroke-width="1.3" stroke-dasharray="5 3"/>
 
-        <!-- Group 2: Greenhouse wide.climate@2 (8 train) -->
-        <text x="14" y="143" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">wide.climate@2</tspan> (8 train · 29 baselines)</text>
+        <!-- Group 2: Greenhouse wide.climate@2 (8 train · 30 baselines) -->
+        <text x="14" y="143" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Greenhouse <tspan font-family="Menlo, monospace" font-size="12">wide.climate@2</tspan> (8 train · 30 baselines)</text>
 
         <!-- 1. Expert 0.1464 (w=92.4 -> 240.4) -->
         <text x="140" y="165" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#785715">Expert (Eq.)</text>
@@ -535,8 +542,8 @@
     <!-- Bottom Butter-Gold Sealed Callout Bar -->
     <div class="sealed-bar">
       <div>
-        <div class="sealed-title">Sealed Validation (10 Unseen Greenhouse · Atomic 1-Shot)</div>
-        <div class="sealed-num">0.093 <span class="math">→</span> 0.175  (+0.082 · +88% rel · 3/3 CI &gt; 0)</div>
+        <div class="sealed-title">Sealed Future Validation (10 Greenhouse · Unseen Future)</div>
+        <div class="sealed-num">0.093 <span class="math">→</span> 0.175 (+0.082 · +88% rel · 9/10 sites · CI &gt; 0)</div>
       </div>
       <span class="stamp stamp-pass" style="font-size:13.5px; padding:6px 12px;">SEALED PASS</span>
     </div>
