@@ -5459,19 +5459,20 @@ def build_experience_artifacts(
     has_screens = bool(view.get("screens"))
     has_artifacts = bool(view.get("model_artifacts"))
     dead_ends_raw = playbook_dead_ends(playbook)
-    # Attach explicit Mode B failure scopes to Mode B dead-end entries so downstream checks never
-    # permanently blacklist Mode B GPU modeling from a single misconfigured or pre-V30 failure.
-    scopes_by_mech: dict[str, list[dict[str, Any]]] = {}
+    # Attach explicit Mode B failure scopes strictly from each dead-end entry's own negative evidence_refs
+    # so neutral/winning trainers under the same coarse Mode B tag are never cross-contaminated.
+    neg_ref_verdicts = frozenset({
+        VERDICT_CONFIRMED_REGRESSION,
+        VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
+        VERDICT_INEFFECTIVE_NOOP,
+    })
+    records_by_ref_key: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
     for rec in records:
         rec_scopes = rec.get("mode_b_scopes")
         if not isinstance(rec_scopes, list) or not rec_scopes:
             continue
-        for tag in (*(rec.get("mechanism_tags") or ()), *(rec.get("model_families") or ())):
-            if tag in MODE_B_SCOPED_MECHANISMS:
-                bucket = scopes_by_mech.setdefault(str(tag), [])
-                for sc in rec_scopes:
-                    if isinstance(sc, Mapping) and sc not in bucket:
-                        bucket.append(dict(sc))
+        r_key = (int(rec.get("generation") or 0), str(rec.get("label") or rec.get("name") or ""))
+        records_by_ref_key.setdefault(r_key, []).append(rec)
     scoped_dead_ends: list[dict[str, Any]] = []
     for item in dead_ends_raw:
         entry_copy = dict(item)
@@ -5480,11 +5481,35 @@ def build_experience_artifacts(
             e_tags.add(str(entry_copy["mechanism_id"]))
         mb_hits = sorted(e_tags & MODE_B_SCOPED_MECHANISMS)
         if mb_hits:
+            mb_hit_set = set(mb_hits)
             collected: list[dict[str, Any]] = []
-            for tag in mb_hits:
-                for sc in scopes_by_mech.get(tag, ()):
-                    if sc not in collected:
-                        collected.append(sc)
+            for ref in entry_copy.get("evidence_refs") or ():
+                if not isinstance(ref, Mapping):
+                    continue
+                ref_verdict = str(ref.get("verdict") or "")
+                ref_delta = finite_float(ref.get("attr_delta") if "attr_delta" in ref else ref.get("delta"))
+                is_neg_ref = (ref_verdict in neg_ref_verdicts) or (
+                    not ref_verdict and ref_delta is not None and ref_delta <= 0.0
+                )
+                if not is_neg_ref:
+                    continue
+                ref_key = (int(ref.get("gen") or 0), str(ref.get("cand") or ""))
+                for rec in records_by_ref_key.get(ref_key, ()):
+                    rec_verdict = str(rec.get("verdict") or "")
+                    if rec_verdict and rec_verdict not in neg_ref_verdicts:
+                        continue
+                    rec_tags = {
+                        str(t)
+                        for t in (*(rec.get("mechanism_tags") or ()), *(rec.get("model_families") or ()))
+                        if str(t)
+                    }
+                    if rec_tags and not (rec_tags & mb_hit_set):
+                        continue
+                    for sc in rec.get("mode_b_scopes") or ():
+                        if isinstance(sc, Mapping):
+                            sc_dict = dict(sc)
+                            if sc_dict not in collected:
+                                collected.append(sc_dict)
             entry_copy["scoped_mode_b_only"] = True
             entry_copy["mode_b_scopes"] = collected
         scoped_dead_ends.append(entry_copy)

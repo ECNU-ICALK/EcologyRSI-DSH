@@ -135,6 +135,7 @@ from ..episodes.tools import (
     build_probe_scenario,
     instruction_warnings,
     is_scalar_only_template_diff,
+    paired_block_se_stats,
     plan_local_probe_scenarios,
     reuse_base_predictions,
     run_audit_hook,
@@ -219,6 +220,7 @@ from .experience import (
     strip_hypothesis_frontmatter,
     summarize_screen_batch,
 )
+from .fold import round_eval_scale
 from .pareto import (
     _MODE_B_RUNTIME_FAMILIES,
     HorizonKey,
@@ -241,6 +243,7 @@ from .pareto import (
     select_stepping_stone_parent,
     unused_ml_families,
 )
+from .playbook import unified_dead_end_mechanisms
 from .relay import is_locally_degraded_smoke
 
 
@@ -1173,9 +1176,12 @@ def _augment_model_artifacts_md(
     ev_dir.mkdir(parents=True, exist_ok=True)
     art_md = ev_dir / "model_artifacts.md"
     existing = art_md.read_text(encoding="utf-8") if art_md.is_file() else "# 独立训练模型制品汇总（Mode B）\n\n"
-    marker = "## 契约分组与调研蓝图覆盖追踪（V28）"
-    if marker in existing:
-        existing = existing.split(marker, 1)[0].rstrip() + "\n\n"
+    for marker in (
+        "## 契约分组与调研蓝图覆盖追踪（V30）",
+        "## 契约分组与调研蓝图覆盖追踪（V28）",
+    ):
+        if marker in existing:
+            existing = existing.split(marker, 1)[0].rstrip() + "\n\n"
     content = existing.rstrip() + "\n\n" + section_md.lstrip()
     fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
     tmp_path = Path(tmp_name)
@@ -2238,6 +2244,7 @@ IPC_CALLS_PER_ORIGIN_HARD_CAP = 12.0  # excessive per-origin Mode B IPC calls tr
 PROJECTED_HIDDEN_IPC_HARD_CAP = 4000.0  # projected total hidden-stage Mode B IPC calls paired with runtime pressure
 FINALIZE_RESERVE_SECONDS = 120.0  # reserve kept at session end for check_candidate/proposals when clamping heavy tools
 TRAIN_MIN_EXECUTION_SECONDS = 30.0  # minimum usable wall-clock window to start train_standalone_model
+CUSTOM_DRY_RUN_MAX_CONSECUTIVE_FAILURES = 2  # per-session identical-hash Track-2 dry-run circuit breaker
 FRONTIER_DROP_BLOCK_THRESHOLD = 0.05  # check_candidate severe drop below archived non-naive frontier best template
 FRONTIER_MIN_NON_NAIVE_SCORE = 0.05  # minimum archived frontier local score to enable frontier drop guard
 FRONTIER_DROP_DISTINCT_ERR_CORR = 0.90  # distinct model family err_corr ceiling softening frontier drop to warning
@@ -4239,7 +4246,12 @@ def _combined_by_label(
         other_id = str(other.get("run_id") or "")
         for round_, cand in _compared(other):
             lbl = version_label(other_id, round_["generation"], cand["name"], current=cur_id)
-            by_label[lbl] = cand
+            if isinstance(cand, Mapping) and not cand.get("eval_scale"):
+                cand_copy = dict(cand)
+                cand_copy["eval_scale"] = round_eval_scale(round_)
+                by_label[lbl] = cand_copy
+            else:
+                by_label[lbl] = cand
     return by_label
 
 
@@ -4491,6 +4503,8 @@ def saturated_mechanisms(
     buckets: dict[str, list[str]] = {}
     labels_map = {**MECHANISM_LABELS, **{cid: label for cid, label, _ in MECHANISM_CLUSTERS}}
     for item in failed:
+        if item.get("above_min_delta"):
+            continue
         mechs = item.get("mechanisms")
         if mechs is None:
             mechs = classify_mechanisms(item.get("lines") or (), str(item.get("summary") or ""))
@@ -4558,15 +4572,19 @@ def dead_ends(
                 if gsc is not None:
                     boot_scores_by_digest[str(grad_c["digest"])] = (gsc, inc_tpl_sc)
 
+        is_same_run = (view.get("run_id") or view.get("id")) == current
         for round_, candidate in _compared(view, finished_only=True):
             decision = candidate["decision"]
             delta = finite_float(decision.get("delta"))
-            if decision.get("adopted") or delta is None or delta >= min_delta:
+            if decision.get("adopted"):
+                continue
+            reason = str(decision.get("reason") or "")
+            above_min_delta = delta is None or delta >= min_delta
+            if above_min_delta and (not is_same_run or (delta is None and not reason.strip())):
                 continue
             cand_digest = str(candidate.get("digest") or "")
             if cand_digest and cand_digest in protected_digests:
                 continue  # active stepping-stone / frontier ancestor must never hard-block follow-up edits
-            reason = str(decision.get("reason") or "")
             if reason == "pruned_after_replicate_0":
                 continue  # 1-replicate early-pruned candidate must not hard-block a mechanism as a dead end
             req_pr = finite_float(decision.get("required_probe_pass_rate"))
@@ -4632,7 +4650,9 @@ def dead_ends(
             ci_hi = finite_float(interval[1]) if isinstance(interval, (list, tuple)) and len(interval) >= 2 else None
             ci_crosses_zero = ci_lo is not None and ci_hi is not None and ci_lo <= 0.0 <= ci_hi
             if (
-                local_inc_mean is not None
+                not above_min_delta
+                and delta is not None
+                and local_inc_mean is not None
                 and local_inc_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
                 and local_cand_mean is not None
                 and local_cand_mean >= COLD_START_NAIVE_LOCAL_SCORE + 0.05
@@ -4722,9 +4742,10 @@ def dead_ends(
                 found.append({
                     "label": version_label(view["run_id"], round_["generation"], candidate["name"], current=current),
                     **({"digest": cand_digest} if cand_digest else {}),
-                    "same_run": (view.get("run_id") or view.get("id")) == current,
+                    "same_run": is_same_run,
                     "delta": delta,
                     "reason": str(decision.get("reason") or ""),
+                    **({"above_min_delta": True} if above_min_delta else {}),
                     "lines": lines,
                     "summary": summary,
                     "mechanisms": sorted(classify_mechanisms(lines, summary)),
@@ -4929,6 +4950,7 @@ def archive_readme(
     abs_by_digest: Mapping[str, Mapping[str, Any]] | None = None,
     families_by_digest: Mapping[str, frozenset[str]] | None = None,
     err_corr_by_digest: Mapping[str, float] | None = None,
+    pred_rms_dist_by_digest: Mapping[str, float] | None = None,
     task_groups: Mapping[str, str] | None = None,
     clade_stats: Mapping[str, Mapping[str, Any]] | None = None,
     islands: Mapping[str, Any] | None = None,
@@ -5014,11 +5036,65 @@ def archive_readme(
         abs_by_digest=abs_by_digest,
         families_by_digest=families_by_digest,
         err_corr_by_digest=err_corr_by_digest,
+        pred_rms_dist_by_digest=pred_rms_dist_by_digest,
         task_groups=task_groups,
         clade_stats=clade_stats,
         islands=islands,
     )
     return "\n".join(lines) + "\n" + pareto_md
+
+
+def _paired_stage_se_and_t(
+    cand_evals: Mapping[str, Any] | None,
+    inc_evals: Mapping[str, Any] | None,
+    *,
+    mean_delta: float | None = None,
+) -> tuple[float | None, float | None]:
+    """Zero-extra-fit advisory moving-block bootstrap SE and t-statistic across paired task Evaluations."""
+
+    if not cand_evals or not inc_evals:
+        return (None, None)
+    common_tids = sorted(set(cand_evals) & set(inc_evals))
+    if not common_tids:
+        return (None, None)
+    task_ses: list[float] = []
+    task_deltas: list[float] = []
+    scored_common = 0
+    for tid in common_tids:
+        c_ev = cand_evals.get(tid)
+        i_ev = inc_evals.get(tid)
+        if c_ev is None or i_ev is None:
+            continue
+        c_sc_fn = getattr(c_ev, "score", None)
+        i_sc_fn = getattr(i_ev, "score", None)
+        c_sc = finite_float(c_sc_fn() if callable(c_sc_fn) else None)
+        i_sc = finite_float(i_sc_fn() if callable(i_sc_fn) else None)
+        if c_sc is not None and i_sc is not None:
+            scored_common += 1
+        st = paired_block_se_stats(c_ev, i_ev)
+        se_t = finite_float(st.get("se")) if isinstance(st, Mapping) else None
+        if se_t is not None and se_t >= 0.0:
+            task_ses.append(se_t)
+            if c_sc is not None and i_sc is not None:
+                task_deltas.append(c_sc - i_sc)
+    if not task_ses:
+        return (None, None)
+    agg_se = math.sqrt(sum(s * s for s in task_ses)) / float(len(task_ses))
+    if mean_delta is not None and scored_common > 0 and len(task_ses) == scored_common:
+        eff_delta: float | None = float(mean_delta)
+    elif len(task_deltas) == len(task_ses) and task_deltas:
+        eff_delta = float(sum(task_deltas) / len(task_deltas))
+    elif mean_delta is not None:
+        eff_delta = float(mean_delta)
+    else:
+        eff_delta = None
+    t_val: float | None = None
+    if eff_delta is not None:
+        if agg_se > 1e-12:
+            t_val = round(eff_delta / agg_se, 3)
+        elif abs(eff_delta) <= 1e-12:
+            t_val = 0.0
+    return (round(agg_se, 6), t_val)
 
 
 def _forecast_digest(evaluation: Any) -> str | None:
@@ -7791,9 +7867,11 @@ class EvolverTools:
                                 self.frontier_local_scores[str(f_lbl)] = float(sum(f_scs) / len(f_scs))
         self.web_search = bool(web_search)
         self._acquire_md_lock = threading.Lock()
+        self._custom_dry_run_failures: dict[str, dict[str, Any]] = {}
         # set when the session ends: the tools refuse, and template checks still running stop
         self.closing = threading.Event()
         self._judge_cancel: Any = self.closing  # bounded cancel once the session is over
+        self._hydrate_incumbent_smoke_from_cache()
         if self._model_tools_enabled():
             ev_dir = self.work / "evidence"
             if ev_dir.is_dir() and not (ev_dir / "train_prefix_schema.json").exists():
@@ -7813,6 +7891,37 @@ class EvolverTools:
             return None
         return round(min(min_rate, max(BOOTSTRAP_PROBE_FLOOR_MIN, min_rate - BOOTSTRAP_PROBE_FLOOR_OFFSET)), 4)
 
+    def _hydrate_incumbent_smoke_from_cache(self) -> None:
+        """Populate ``self._incumbent_smoke`` (and cached probes) from ``_judged`` / ``_shared_judged``
+        without launching any new judging so fast-bench selection and naiveness checks see full incumbent data."""
+
+        if getattr(self, "_incumbent_smoke", None) is not None:
+            return
+        inc_obj = getattr(self, "incumbent", None)
+        inc_root = getattr(inc_obj, "root", None) if inc_obj is not None else None
+        template = (inc_root / "template") if isinstance(inc_root, Path) else None
+        if template is None or not (template / "predictor.py").is_file():
+            return
+        all_b = self._all_benches()
+        if not all_b or not all(getattr(b, "digest", None) is not None for b in all_b):
+            return
+        try:
+            inc_dig = template_digest(template)
+        except OSError:
+            return
+        bench_digs = tuple(b.digest for b in all_b)
+        mt_dig = self._model_tools_digest()
+        shared_key = smoke_cache_key(LOCAL_STAGE, inc_dig, bench_digs, self.limits, model_tools_digest=mt_dig)
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            cached = (getattr(self, "_judged", None) or {}).get((inc_dig, bench_digs))
+            if cached is None and getattr(self, "_shared_judged", None) is not None:
+                cached = self._shared_judged.get(shared_key)
+        if isinstance(cached, Mapping) and all(b.task.id in cached for b in all_b):
+            entries = self._smoke_entries(dict(cached))
+            self._incumbent_smoke = entries
+            self._record_incumbent_probes_from_entries(entries)
+
     def _incumbent_template_local_mean(
         self,
         *,
@@ -7820,12 +7929,15 @@ class EvolverTools:
     ) -> float | None:
         """Return incumbent static template mean local score (visible ``LOCAL_STAGE`` only)."""
 
+        self._hydrate_incumbent_smoke_from_cache()
+        if getattr(self, "_incumbent_smoke", None) is not None:
+            full_mean = self._reports_mean_score(self._incumbent_smoke)
+            if full_mean is not None:
+                return full_mean
         if isinstance(ref_reports, Mapping) and ref_reports:
             ref_mean = self._reports_mean_score(ref_reports)
             if ref_mean is not None:
                 return ref_mean
-        if getattr(self, "_incumbent_smoke", None) is not None:
-            return self._reports_mean_score(self._incumbent_smoke)
         if getattr(self, "smoke", None) is None or getattr(self, "incumbent", None) is None:
             return None
         try:
@@ -8481,6 +8593,7 @@ class EvolverTools:
         all_benches = self._all_benches()
         if not all_benches:
             return []
+        self._hydrate_incumbent_smoke_from_cache()
         by_group: dict[str, list[Bench]] = {}
         for bench in all_benches:
             grp = str(getattr(bench.task, "dataset", "") or base_id(bench.task.id))
@@ -9156,6 +9269,8 @@ class EvolverTools:
         )
         found = []
         for item in self.dead_ends:
+            if item.get("above_min_delta"):
+                continue
             share = edit_overlap(mine, item["lines"])
             repair_reason = (
                 self._dead_end_targeted_repair(
@@ -10949,9 +11064,13 @@ class EvolverTools:
                 shutil.copyfile(inc_bt, ref_template / "ecotk" / "backtest.py")
         else:
             ref_template = baseline / "template"
+        effective_non_template_changed = non_template_changed and not (
+            trivial_doc_edit_ok
+            and (bool(getattr(self, "fast_track_active", False)) or bool(getattr(self, "force_template_only", False)))
+        )
         scalar_only = (
             template_changed
-            and not non_template_changed
+            and not effective_non_template_changed
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
         cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
@@ -11841,7 +11960,7 @@ class EvolverTools:
                 checked_tpl_sig = sig
                 inc_sig = _template_signature(reference, task_ids)
                 blocked_sig = False
-                if not non_template_changed and sig is not None and sig == inc_sig:
+                if not effective_non_template_changed and sig is not None and sig == inc_sig:
                     is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                         reports, reference, task_ids
                     )
@@ -11866,7 +11985,7 @@ class EvolverTools:
                     if sig == arch_sig:
                         arch_tpl_edited = any(line.startswith("template/") for line in edit_pair[1])
                         arch_other_edited = (
-                            non_template_changed
+                            effective_non_template_changed
                             if base_scope == "template"
                             else (
                                 any(not item["path"].startswith("template/") and item["path"] != "harness.toml"
@@ -11917,7 +12036,7 @@ class EvolverTools:
                         cand_mean=cand_mean,
                         reports=reports,
                         task_ids=task_ids,
-                        non_template_changed=non_template_changed,
+                        non_template_changed=effective_non_template_changed,
                     )
                     if rej_twin_msg is not None:
                         if not problems:
@@ -11971,7 +12090,7 @@ class EvolverTools:
                                 f"与在任模板本地误差相关性 {inc_err_corr:.4f}（≥ {PARADIGM_SWITCH_MAX_ERR_CORR:.3f}）；"
                                 "已降级为软提醒放行，建议核查是否真正引入异构信息（切勿靠人为加噪压低相关性）。"
                             )
-                if not blocked_sig and not non_template_changed and not problems:
+                if not blocked_sig and not effective_non_template_changed and not problems:
                     final_sig = sig
                     final_tpl_digest = cand_tpl_digest
                     final_tpl_mean = cand_mean
@@ -13167,6 +13286,7 @@ class EvolverTools:
         if bad:
             raise ToolError(f"{bad[0]}: a variant is the name of a directory under variants/ (letters, digits, . _ -)")
         started = time.monotonic()
+        self._hydrate_incumbent_smoke_from_cache()
         all_benches = self._all_benches()
         active_benches = self._fast_benches() if scope_norm == "fast" else all_benches
         task_groups = self._task_group_map(active_benches)
@@ -14480,6 +14600,21 @@ class EvolverTools:
             if pre_benches is not None
             else [b for b in uq_target if calibration_pre_stage(b) is not None]
         )
+        inc_tpl_dig_pre = self._incumbent_template_digest()
+        cand_pre_evals = self._get_cached_evals(PRE_LOCAL_STAGE, cand_dig, pre_target, allow_subset=True)
+        inc_pre_evals = (
+            self._get_cached_evals(PRE_LOCAL_STAGE, inc_tpl_dig_pre, pre_target, allow_subset=True)
+            if inc_tpl_dig_pre
+            else None
+        )
+        if cand_pre_evals and inc_pre_evals:
+            se_pre, t_pre = _paired_stage_se_and_t(
+                cand_pre_evals, inc_pre_evals, mean_delta=finite_float(item.get("pre_gain"))
+            )
+            if se_pre is not None:
+                item["se_pre"] = se_pre
+            if t_pre is not None:
+                item["t_pre"] = t_pre
         blend = self._compute_causal_blend(
             cand_dig,
             active_benches=uq_target,
@@ -14693,6 +14828,13 @@ class EvolverTools:
             bdist = behavior_distance(ec, rms_d)
             if bdist is not None:
                 res["behavior_dist"] = round(bdist, 4)
+            se_uq, t_uq = _paired_stage_se_and_t(
+                cand_evals, inc_evals, mean_delta=finite_float(res.get("gain"))
+            )
+            if se_uq is not None:
+                res["se_uq"] = se_uq
+            if t_uq is not None:
+                res["t_uq"] = t_uq
         feat_warns = _report_feature_degeneracy_warnings(reports, cand_evals)
         if feat_warns:
             res["feature_warnings"] = list(dict.fromkeys(feat_warns))[:4]
@@ -18195,7 +18337,7 @@ class EvolverTools:
             and (sc := finite_float(rep.get("score"))) is not None
         ]
         inc_det_score = float(sum(inc_det_scores) / len(inc_det_scores)) if inc_det_scores else None
-        inc_is_naive = inc_det_score is None or inc_det_score <= 0.01
+        inc_is_naive = inc_det_score is None or inc_det_score <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
         folder = self.root / "checks" / f"probe-{self._next():03d}-{self._safe_alias(label, 'p')[:24]}"
         eff_run_probes = (
             bool(run_probes)
@@ -18864,17 +19006,15 @@ class EvolverTools:
                                             and not _is_transient_probe_summary(cand_ref_p)
                                         ):
                                             ref_probe_map[b.task.id] = cand_ref_p
-                                ref_tpl_pr, inc_ep_pr = _actual_incumbent_probe_rates(
+                                ref_tpl_pr, _ = _actual_incumbent_probe_rates(
                                     ref_probe_map,
-                                    getattr(self, "incumbent_episode_probe_rate", None),
+                                    None,
                                 )
                                 raw_ref_pr: float | None = None
                                 if ref_tpl_pr is not None and (
                                     not inc_is_naive or ref_tpl_pr >= DEFAULT_STANDALONE_PROBE_FLOOR - 1e-9
                                 ):
                                     raw_ref_pr = ref_tpl_pr
-                                elif inc_ep_pr is not None:
-                                    raw_ref_pr = inc_ep_pr
                                 probe_bar = _calibrated_blend_probe_bar(
                                     raw_ref_pr,
                                     suite_gates=getattr(self, "suite_gates", None),
@@ -19151,14 +19291,21 @@ class EvolverTools:
                     and _effective_pretrained_enabled(self.model_context)
                 )
                 if label.startswith("pretrained:") and pretrained_on:
+                    fast_tsfm_hint = "chronos_bolt"
+                    if self.model_context is not None:
+                        for cand_mid in ("chronos_bolt", "chronos2_cov", "chronos3_univar"):
+                            if self.model_context.is_model_allowed(cand_mid, category="pretrained"):
+                                fast_tsfm_hint = cand_mid
+                                break
                     res["fallback_suggestions"] = [
-                        "Switch to chronos3_univar (univariate TSFM with much faster warmup)",
+                        f"Switch to {fast_tsfm_hint} (faster pretrained TSFM warmup)",
                         "Retry with max_covariates=6 (or context_length=256) to reduce covariate warmup latency",
-                        "On short-trajectory/panel tasks, prefer probe_pretrained_model('tabpfn_v2') or 'tabicl_v2'",
+                        "On short-trajectory/panel tasks, check list_model_tools() and prefer fit_tabular "
+                        "(catboost/realmlp/tabm) or an installed tabular pretrained model",
                     ]
                     res["note"] = (
                         f"probe 触发会话剩余时间硬上限（完成 {len(completed_uq)}/{len(uq_reports)} 个任务），"
-                        "已返回已完成任务的局部结果；建议改用 `chronos3_univar` 或降低 `max_covariates=6` 重试。"
+                        f"已返回已完成任务的局部结果；建议改用 `{fast_tsfm_hint}` 或降低 `max_covariates=6` 重试。"
                     )
                 else:
                     res["fallback_suggestions"] = [
@@ -19205,6 +19352,23 @@ class EvolverTools:
 
         script_bytes = orig_path.read_bytes()
         code_digest = hashlib.sha256(script_bytes).hexdigest()
+        dry_fail_store = getattr(self, "_custom_dry_run_failures", None)
+        if not isinstance(dry_fail_store, dict):
+            dry_fail_store = {}
+            self._custom_dry_run_failures = dry_fail_store
+        dry_lock = getattr(self, "_lock", None)
+        with dry_lock if dry_lock is not None else contextlib.nullcontext():
+            prior_dry_fail = dict(dry_fail_store.get(code_digest) or {})
+        if int(prior_dry_fail.get("count") or 0) >= CUSTOM_DRY_RUN_MAX_CONSECUTIVE_FAILURES:
+            last_dry_err = str(prior_dry_fail.get("last_error") or "model_def.py contract dry-run failed")[:400]
+            raise ToolError(
+                f"custom trainer dry-run circuit breaker tripped for {raw!r} "
+                f"(code_digest={code_digest[:12]}, {int(prior_dry_fail['count'])} consecutive identical-hash "
+                f"model_def.py contract dry-run failures): refusing to re-run an unchanged failing script. "
+                f"Modify {raw!r} to fix the model_def.py contract bug (or switch to a built-in structured "
+                f"trainer such as 'dlinear_revin', 'patchtst_revin', 'tabm', or 'realmlp'). "
+                f"Last dry-run error: {last_dry_err}"
+            )
         train_dir = Path(tempfile.mkdtemp(prefix=f"ecogym-custom-train-{self._next():03d}-", dir=scratch_root()))
         profile = train_dir.parent / f"{train_dir.name}.sb"
         dry_profile = train_dir.parent / f"{train_dir.name}-dry.sb"
@@ -20190,7 +20354,15 @@ class EvolverTools:
                         f"future_shape={fail_meta.get('future_shape', 'none')})"
                     )
                     if dry_timed_out:
-                        raise ToolError(f"{ctx_hdr}: timed out after {dry_timeout:.0f}s")
+                        err_msg = f"{ctx_hdr}: timed out after {dry_timeout:.0f}s"
+                        with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                            prev_f = dry_fail_store.get(code_digest) or {}
+                            dry_fail_store[code_digest] = {
+                                "count": int(prev_f.get("count") or 0) + 1,
+                                "last_error": err_msg[:600],
+                                "script": raw,
+                            }
+                        raise ToolError(err_msg)
                     if dproc.returncode != 0 or not verdict.get("ok"):
                         v_kind = str(verdict.get("kind") or "runtime_error")
                         v_detail = str(verdict.get("detail") or "").strip()
@@ -20207,7 +20379,16 @@ class EvolverTools:
                         err_msg = ": ".join(diag_parts[:2])
                         if len(diag_parts) > 2:
                             err_msg += f"\n{diag_parts[2]}"
+                        with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                            prev_f = dry_fail_store.get(code_digest) or {}
+                            dry_fail_store[code_digest] = {
+                                "count": int(prev_f.get("count") or 0) + 1,
+                                "last_error": err_msg[:600],
+                                "script": raw,
+                            }
                         raise ToolError(err_msg)
+                    with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                        dry_fail_store.pop(code_digest, None)
                     checked_tids = [str(t) for t in (verdict.get("tasks_checked") or [c["task_id"] for c in dry_cases])]
                     contract_dry_run = {
                         "ok": True,
@@ -21492,10 +21673,70 @@ class EvolverTools:
             or "ridge_w" in tensor_keys
         )
         run_auto_eval = is_builtin_trainer or standard_custom_format or bool(f_schema.get("generic_probe", False))
+        existing_metrics_map = (
+            dict(manifest.get("metrics"))
+            if isinstance(manifest.get("metrics"), Mapping)
+            else {}
+        )
+        _scope_rank = {"fast": 1, "full": 2}
+        existing_eval_scope = str(existing_metrics_map.get("eval_scope") or "").strip().lower()
+        has_cached_eval_metrics = bool(
+            existing_metrics_map.get("status") in ("ok", "ready", "custom_artifact_ready")
+            or finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None
+            or finite_float(existing_metrics_map.get("mean")) is not None
+        )
+        dedup_needs_upgrade = bool(
+            dedup_hit
+            and run_auto_eval
+            and has_cached_eval_metrics
+            and eval_scope_norm == "full"
+            and existing_eval_scope == "fast"
+        )
+        reuse_dedup_eval = bool(
+            dedup_hit
+            and (not run_auto_eval or (has_cached_eval_metrics and not dedup_needs_upgrade))
+        )
         active_eval_benches = self._fast_benches() if eval_scope_norm == "fast" else self._all_benches()
         tasks_have_probes = any(bool(getattr(b.task, "probes", None)) for b in active_eval_benches)
         eval_result: dict[str, Any]
-        if run_auto_eval:
+        if reuse_dedup_eval:
+            default_reuse_status = "ok" if run_auto_eval else "custom_artifact_ready"
+            eval_result = {
+                "status": str(existing_metrics_map.get("status") or default_reuse_status),
+                "scope": existing_eval_scope or eval_scope_norm,
+                "dedup_reused": True,
+                **{
+                    k: existing_metrics_map[k]
+                    for k in (
+                        "mean", "gain", "pre_mean", "pre_gain",
+                        "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
+                        "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
+                        "blend_weight_curve", "blend_uq_horizons",
+                        "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
+                        "blend_stepdown_reason",
+                        "blend_probe_safe", "blend_probe_bar", "blend_probe_pass_rate",
+                        "blend_diagnostic_violation_rate", "masked_blend_diagnostic_violation_rate",
+                        "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
+                        "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
+                        "blend_ref_version", "blend_ref_digest", "blend_ref_score",
+                        "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
+                        "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
+                        "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
+                        "frontier_masked_blend_diagnostic_violation_rate",
+                        "model_tool_error_count", "model_tool_errors", "last_model_tool_error",
+                        "standalone_action_probes_na", "standalone_probe_note",
+                    )
+                    if k in existing_metrics_map
+                },
+            }
+            if "mean" not in eval_result and finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None:
+                eval_result["mean"] = existing_metrics_map["calibration_uq_mean"]
+            if (
+                "pre_mean" not in eval_result
+                and finite_float(existing_metrics_map.get("calibration_pre_mean")) is not None
+            ):
+                eval_result["pre_mean"] = existing_metrics_map["calibration_pre_mean"]
+        elif run_auto_eval:
             with self._screen_lock:
                 folder = self.root / "checks" / f"art-eval-{self._next():03d}"
                 tpl_dir = folder / "template"
@@ -21654,6 +21895,7 @@ class EvolverTools:
         eval_metrics["device_used"] = device_used
         eval_metrics["inference_track"] = inference_track
         eval_metrics["control_blind"] = eff_control_blind
+        eval_metrics["eval_scope"] = str(eval_result.get("scope") or eval_scope_norm)
         eval_metrics["_train_dedup_key"] = dedup_key
         mt_err_count = int(eval_result.get("model_tool_error_count") or 0)
         mt_errors = [
@@ -21761,23 +22003,41 @@ class EvolverTools:
             eval_metrics["calibration_uq_mean"] = eval_result["mean"]
         if "pre_mean" in eval_result:
             eval_metrics["calibration_pre_mean"] = eval_result["pre_mean"]
-        # Contract #1: Stamp "v28_action_policy" ONLY when action_policy was genuinely enforced (or tabular applied).
-        policy_enforced = _is_action_policy_enforced(
-            manifest,
-            train_out=train_out,
-            is_builtin_trainer=is_builtin_trainer,
-            is_sequence=is_sequence,
-            eff_action_policy=eff_action_policy,
-            eff_control_mask=eff_control_mask,
-            dry_run=train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None,
-        )
-        has_requested_policy = bool(eff_action_policy or eff_control_mask)
-        if policy_enforced:
-            stamped_contract_version = CURRENT_ARTIFACT_CONTRACT_VERSION
-        elif has_requested_policy:
-            stamped_contract_version = UNENFORCED_ARTIFACT_CONTRACT_VERSION
+        if reuse_dedup_eval and isinstance(existing_metrics_map.get("action_policy_enforced"), bool):
+            policy_enforced = bool(existing_metrics_map["action_policy_enforced"])
+            has_requested_policy = bool(
+                existing_metrics_map.get("has_action_policy", bool(eff_action_policy or eff_control_mask))
+            )
+            stamped_contract_version = str(
+                existing_metrics_map.get("contract_version")
+                or (
+                    CURRENT_ARTIFACT_CONTRACT_VERSION
+                    if policy_enforced
+                    else (
+                        UNENFORCED_ARTIFACT_CONTRACT_VERSION
+                        if has_requested_policy
+                        else UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
+                    )
+                )
+            )
         else:
-            stamped_contract_version = UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
+            # Contract #1: Stamp "v28_action_policy" ONLY when action_policy was genuinely enforced.
+            policy_enforced = _is_action_policy_enforced(
+                manifest,
+                train_out=train_out,
+                is_builtin_trainer=is_builtin_trainer,
+                is_sequence=is_sequence,
+                eff_action_policy=eff_action_policy,
+                eff_control_mask=eff_control_mask,
+                dry_run=train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None,
+            )
+            has_requested_policy = bool(eff_action_policy or eff_control_mask)
+            if policy_enforced:
+                stamped_contract_version = CURRENT_ARTIFACT_CONTRACT_VERSION
+            elif has_requested_policy:
+                stamped_contract_version = UNENFORCED_ARTIFACT_CONTRACT_VERSION
+            else:
+                stamped_contract_version = UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
         eval_metrics["contract_version"] = stamped_contract_version
         eval_metrics["action_policy_enforced"] = bool(policy_enforced)
         eval_metrics["has_action_policy"] = has_requested_policy
@@ -21788,156 +22048,175 @@ class EvolverTools:
                 f"已按真实契约标记为 `{stamped_contract_version}`（未签发 `{CURRENT_ARTIFACT_CONTRACT_VERSION}`）。"
             )
             eval_metrics["action_policy_warning"] = action_policy_warning
-        if eval_metrics:
+        should_persist_metrics = bool(eval_metrics and not reuse_dedup_eval)
+        if should_persist_metrics and dedup_hit:
+            # Never downgrade persisted "full" artifact metrics on disk with a "fast" dedup call.
+            disk_scope = existing_eval_scope
+            with contextlib.suppress(ArtifactError, OSError):
+                disk_info = art_store.verify(
+                    artifact_digest,
+                    allowed_tasks=train_task_ids,
+                    require_prefix_stage=True,
+                )
+                disk_m = disk_info.get("manifest") if isinstance(disk_info, Mapping) else None
+                if isinstance(disk_m, Mapping) and isinstance(disk_m.get("metrics"), Mapping):
+                    disk_scope = str(disk_m["metrics"].get("eval_scope") or disk_scope).strip().lower()
+            if _scope_rank.get(disk_scope, 0) > _scope_rank.get(eval_scope_norm, 0):
+                should_persist_metrics = False
+        if should_persist_metrics:
             with contextlib.suppress(ArtifactError, OSError):
                 manifest = art_store.update_metrics(artifact_digest, eval_metrics)
 
-        event_body = {
-            "generation": self.generation,
-            "name": clean_name,
-            "kind": clean_kind,
-            "trainer": trainer_label,
-            "contract_version": stamped_contract_version,
-            "action_policy_enforced": bool(policy_enforced),
-            "has_action_policy": has_requested_policy,
-            "artifact_digest": artifact_digest,
-            "digest": artifact_digest,
-            "weights_file": manifest.get("weights_file"),
-            "device_used": device_used,
-            "inference_track": inference_track,
-            **({"model_def_file": manifest.get("model_def_file") or "model_def.py"} if has_model_def else {}),
-            **(
-                {"extra_files": sorted(manifest["extra_files"].keys())}
-                if isinstance(manifest.get("extra_files"), Mapping) and manifest.get("extra_files")
-                else {}
-            ),
-            **(
-                {"tensor_schema": manifest["tensor_schema"]}
-                if isinstance(manifest.get("tensor_schema"), Mapping) and manifest.get("tensor_schema")
-                else {}
-            ),
-            "max_stage": MAX_STAGE_STANDALONE,
-            "train_tasks": train_task_ids,
-            "config": dict(manifest.get("config") or cfg_dict),
-            "feature_schema": resolved_schema,
-            **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
-            **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
-            **(
-                {
-                    "has_trainer_source": True,
-                    "trainer_source_sha256": manifest["trainer_source_sha256"],
-                }
-                if manifest.get("trainer_source_file") and manifest.get("trainer_source_sha256")
-                else {}
-            ),
-            "seconds": elapsed,
-            "eval_scope": eval_scope_norm,
-            "metrics": dict(manifest.get("metrics") or eval_metrics),
-            **(
-                {"eval_error": eval_error_summary}
-                if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready")
-                else {}
-            ),
-            **({"task_diagnostics": compact_task_diag} if compact_task_diag else {}),
-            **({"model_tool_error_count": mt_err_count} if mt_err_count > 0 else {}),
-            **({"model_tool_errors": mt_errors} if mt_err_count > 0 and mt_errors else {}),
-            **({"last_model_tool_error": mt_last_err} if mt_err_count > 0 and mt_last_err else {}),
-            "train_budget_remaining": int(remaining_budget),
-            **(
-                {"acquired_models": manifest["acquired_models"]}
-                if isinstance(manifest.get("acquired_models"), list) and manifest.get("acquired_models")
-                else (
-                    {"acquired_models": train_out["acquired_models"]}
-                    if isinstance(train_out.get("acquired_models"), list) and train_out.get("acquired_models")
+        if not dedup_hit:
+            event_body = {
+                "generation": self.generation,
+                "name": clean_name,
+                "kind": clean_kind,
+                "trainer": trainer_label,
+                "contract_version": stamped_contract_version,
+                "action_policy_enforced": bool(policy_enforced),
+                "has_action_policy": has_requested_policy,
+                "artifact_digest": artifact_digest,
+                "digest": artifact_digest,
+                "weights_file": manifest.get("weights_file"),
+                "device_used": device_used,
+                "inference_track": inference_track,
+                **({"model_def_file": manifest.get("model_def_file") or "model_def.py"} if has_model_def else {}),
+                **(
+                    {"extra_files": sorted(manifest["extra_files"].keys())}
+                    if isinstance(manifest.get("extra_files"), Mapping) and manifest.get("extra_files")
                     else {}
-                )
-            ),
-            **(
-                {"acquired_packages": manifest["acquired_packages"]}
-                if isinstance(manifest.get("acquired_packages"), list) and manifest.get("acquired_packages")
-                else (
-                    {"acquired_packages": train_out["acquired_packages"]}
-                    if isinstance(train_out.get("acquired_packages"), list) and train_out.get("acquired_packages")
+                ),
+                **(
+                    {"tensor_schema": manifest["tensor_schema"]}
+                    if isinstance(manifest.get("tensor_schema"), Mapping) and manifest.get("tensor_schema")
                     else {}
-                )
-            ),
-            **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
-        }
-        with contextlib.suppress(Exception):
-            self.event("evolver_model_trained", event_body)
-        # Keep in-session evidence/model_artifacts.md up to date with control_blind, blend & eval diagnostics.
-        ev_dir = self.work / "evidence"
-        if ev_dir.is_dir():
-            meta_bits = [
-                f"digest=`{artifact_digest[:16]}`",
-                f"trainer=`{trainer_label}`",
-                f"contract=`{stamped_contract_version}`",
-                f"action_policy=`{str(has_requested_policy).lower()}`",
-                f"action_policy_enforced=`{str(bool(policy_enforced)).lower()}`",
-                f"control_blind=`{str(eff_control_blind).lower()}`",
-            ]
-            if standalone_action_probes_na:
-                meta_bits.append("standalone_action_probes=`N/A(control_blind)`")
-            if eval_metrics.get("probe_status"):
-                meta_bits.append(f"probe_status=`{eval_metrics['probe_status']}`")
-            if eval_result.get("blend_ref_version"):
-                meta_bits.append(f"blend_ref=`{eval_result['blend_ref_version']}`")
-            if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
-                meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
-            if (
-                "unconstrained_blend_w" in eval_result
-                and finite_float(eval_result.get("unconstrained_blend_w")) is not None
-            ):
-                meta_bits.append(
-                    f"unconstrained_blend_w=`{float(eval_result['unconstrained_blend_w']):.2f}`"
-                )
-            if blend_uq_score is not None:
-                meta_bits.append(f"blend_uq_score=`{blend_uq_score:+.4f}`")
-            if "blend_uq_gain" in eval_result and finite_float(eval_result.get("blend_uq_gain")) is not None:
-                meta_bits.append(f"blend_uq=`{float(eval_result['blend_uq_gain']):+.4f}`")
-            f_blend_gain = finite_float(eval_result.get("frontier_blend_uq_gain"))
-            if "frontier_blend_uq_gain" in eval_result and f_blend_gain is not None:
-                meta_bits.append(f"frontier_blend_uq=`{f_blend_gain:+.4f}`")
-            if blend_probe_pass_rate is not None:
-                meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
-            if blend_diagnostic_violation_rate is not None:
-                meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
-            if masked_blend_diagnostic_violation_rate is not None:
-                meta_bits.append(
-                    f"masked_blend_diagnostic_violation_rate=`{masked_blend_diagnostic_violation_rate:.6f}`"
-                )
-            if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
-                meta_bits.append(f"eval_error=`{eval_error_summary[:220]}`")
-            if mt_err_count > 0:
-                meta_bits.append(f"model_tool_error_count=`{mt_err_count}`")
-                if mt_last_err:
-                    meta_bits.append(f"last_model_tool_error=`{mt_last_err[:180]}`")
-                elif mt_errors:
-                    meta_bits.append(f"model_tool_errors=`{'; '.join(mt_errors)[:180]}`")
-            note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
-            md_lock = getattr(self, "_acquire_md_lock", None)
-            with (
-                md_lock if md_lock is not None else contextlib.nullcontext(),
-                contextlib.suppress(OSError),
-            ):
-                art_md = ev_dir / "model_artifacts.md"
-                if art_md.is_file():
-                    existing = art_md.read_text(encoding="utf-8")
-                    if "## 本代新增独立模型制品" not in existing:
-                        existing = existing.rstrip() + "\n\n## 本代新增独立模型制品（当前契约）\n\n"
-                    content = existing + note_line
-                else:
-                    content = "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品（当前契约）\n\n" + note_line
-                fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
-                tmp_path = Path(tmp_name)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(content)
-                    os.replace(tmp_path, art_md)
-                except BaseException:
-                    with contextlib.suppress(OSError):
-                        tmp_path.unlink(missing_ok=True)
-                    raise
+                ),
+                "max_stage": MAX_STAGE_STANDALONE,
+                "train_tasks": train_task_ids,
+                "config": dict(manifest.get("config") or cfg_dict),
+                "feature_schema": resolved_schema,
+                **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
+                **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
+                **(
+                    {
+                        "has_trainer_source": True,
+                        "trainer_source_sha256": manifest["trainer_source_sha256"],
+                    }
+                    if manifest.get("trainer_source_file") and manifest.get("trainer_source_sha256")
+                    else {}
+                ),
+                "seconds": elapsed,
+                "eval_scope": eval_scope_norm,
+                "metrics": dict(manifest.get("metrics") or eval_metrics),
+                **(
+                    {"eval_error": eval_error_summary}
+                    if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready")
+                    else {}
+                ),
+                **({"task_diagnostics": compact_task_diag} if compact_task_diag else {}),
+                **({"model_tool_error_count": mt_err_count} if mt_err_count > 0 else {}),
+                **({"model_tool_errors": mt_errors} if mt_err_count > 0 and mt_errors else {}),
+                **({"last_model_tool_error": mt_last_err} if mt_err_count > 0 and mt_last_err else {}),
+                "train_budget_remaining": int(remaining_budget),
+                **(
+                    {"acquired_models": manifest["acquired_models"]}
+                    if isinstance(manifest.get("acquired_models"), list) and manifest.get("acquired_models")
+                    else (
+                        {"acquired_models": train_out["acquired_models"]}
+                        if isinstance(train_out.get("acquired_models"), list) and train_out.get("acquired_models")
+                        else {}
+                    )
+                ),
+                **(
+                    {"acquired_packages": manifest["acquired_packages"]}
+                    if isinstance(manifest.get("acquired_packages"), list) and manifest.get("acquired_packages")
+                    else (
+                        {"acquired_packages": train_out["acquired_packages"]}
+                        if isinstance(train_out.get("acquired_packages"), list) and train_out.get("acquired_packages")
+                        else {}
+                    )
+                ),
+                **({"relay_stage": self.relay_stage} if self.relay_stage is not None else {}),
+            }
+            with contextlib.suppress(Exception):
+                self.event("evolver_model_trained", event_body)
+            # Keep in-session evidence/model_artifacts.md up to date with control_blind, blend & eval diagnostics.
+            ev_dir = self.work / "evidence"
+            if ev_dir.is_dir():
+                meta_bits = [
+                    f"digest=`{artifact_digest[:16]}`",
+                    f"trainer=`{trainer_label}`",
+                    f"contract=`{stamped_contract_version}`",
+                    f"action_policy=`{str(has_requested_policy).lower()}`",
+                    f"action_policy_enforced=`{str(bool(policy_enforced)).lower()}`",
+                    f"control_blind=`{str(eff_control_blind).lower()}`",
+                ]
+                if standalone_action_probes_na:
+                    meta_bits.append("standalone_action_probes=`N/A(control_blind)`")
+                if eval_metrics.get("probe_status"):
+                    meta_bits.append(f"probe_status=`{eval_metrics['probe_status']}`")
+                if eval_result.get("blend_ref_version"):
+                    meta_bits.append(f"blend_ref=`{eval_result['blend_ref_version']}`")
+                if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
+                    meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
+                if (
+                    "unconstrained_blend_w" in eval_result
+                    and finite_float(eval_result.get("unconstrained_blend_w")) is not None
+                ):
+                    meta_bits.append(
+                        f"unconstrained_blend_w=`{float(eval_result['unconstrained_blend_w']):.2f}`"
+                    )
+                if blend_uq_score is not None:
+                    meta_bits.append(f"blend_uq_score=`{blend_uq_score:+.4f}`")
+                if "blend_uq_gain" in eval_result and finite_float(eval_result.get("blend_uq_gain")) is not None:
+                    meta_bits.append(f"blend_uq=`{float(eval_result['blend_uq_gain']):+.4f}`")
+                f_blend_gain = finite_float(eval_result.get("frontier_blend_uq_gain"))
+                if "frontier_blend_uq_gain" in eval_result and f_blend_gain is not None:
+                    meta_bits.append(f"frontier_blend_uq=`{f_blend_gain:+.4f}`")
+                if blend_probe_pass_rate is not None:
+                    meta_bits.append(f"blend_probe_pass_rate=`{blend_probe_pass_rate:.4f}`")
+                if blend_diagnostic_violation_rate is not None:
+                    meta_bits.append(f"blend_diagnostic_violation_rate=`{blend_diagnostic_violation_rate:.6f}`")
+                if masked_blend_diagnostic_violation_rate is not None:
+                    meta_bits.append(
+                        f"masked_blend_diagnostic_violation_rate=`{masked_blend_diagnostic_violation_rate:.6f}`"
+                    )
+                if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
+                    meta_bits.append(f"eval_error=`{eval_error_summary[:220]}`")
+                if mt_err_count > 0:
+                    meta_bits.append(f"model_tool_error_count=`{mt_err_count}`")
+                    if mt_last_err:
+                        meta_bits.append(f"last_model_tool_error=`{mt_last_err[:180]}`")
+                    elif mt_errors:
+                        meta_bits.append(f"model_tool_errors=`{'; '.join(mt_errors)[:180]}`")
+                note_line = f"- **本代新训 `{clean_name}`**：" + "，".join(meta_bits) + "\n"
+                md_lock = getattr(self, "_acquire_md_lock", None)
+                with (
+                    md_lock if md_lock is not None else contextlib.nullcontext(),
+                    contextlib.suppress(OSError),
+                ):
+                    art_md = ev_dir / "model_artifacts.md"
+                    if art_md.is_file():
+                        existing = art_md.read_text(encoding="utf-8")
+                        if "## 本代新增独立模型制品" not in existing:
+                            existing = existing.rstrip() + "\n\n## 本代新增独立模型制品（当前契约）\n\n"
+                        content = existing + note_line
+                    else:
+                        content = (
+                            "# 独立训练模型制品汇总（Mode B）\n\n## 本代新增独立模型制品（当前契约）\n\n"
+                            + note_line
+                        )
+                    fd, tmp_name = tempfile.mkstemp(prefix=".model_artifacts.", suffix=".tmp", dir=str(ev_dir))
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(content)
+                        os.replace(tmp_path, art_md)
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            tmp_path.unlink(missing_ok=True)
+                        raise
 
         snippet = {
             "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
@@ -22651,9 +22930,11 @@ def evolver_follow_up(
             "差回合为什么没有做对。",
             "然后判断候选要不要据此修改：要改就改，并重新用 check_candidate 检查；不需要改就不要改。"
             "注意：若已有候选通过 `check_candidate` 且 `template_only: true`（仅修改 `template/`），"
-            "复盘总结请优先用 `note` 工具记录，切勿为了补充少量经验而随意编辑候选目录里的 "
-            "`memory/lessons.md` 或 `instructions.md`——改动非 `template/` 文件会破坏纯模板快速通道资格，"
-            "使原本秒级完成的模板验证退回高成本全量智能体回合；仅当确认必须改动指令/流程且收益明确时再改。",
+            "复盘总结请优先用 `note` 工具记录；附带 ≤ "
+            f"{TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行 `memory/lessons.md` 或 ≤ "
+            f"{TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['instructions.md']} 行 `instructions.md` "
+            "的轻量经验更新仍保留快速通道资格，但超出该上限或改动其他非 `template/` 工作流/技能/钩子文件"
+            "将自动转入配对内循环智能体评测（仅当确认必须实质改动指令/流程且收益明确时再改）。",
             "最终回复里先写一段你从这两份会话记录里看到的差别，再写各候选的方向、依据和预期。",
             "", "上一段会话的最终回复（节选）：", "", reply.strip()[-1500:] or "（没有）",
         ])
@@ -25104,7 +25385,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
 
         schema_example: dict[str, Any] = {"schema": "ecogym.model-tools/1"}
         if pretrained_on:
-            pre_id = enabled_pre[0] if enabled_pre else "chronos3_cov"
+            pre_id = next(
+                (m for m in ("chronos2_cov", "chronos_bolt") if m in enabled_pre),
+                enabled_pre[0] if enabled_pre else "chronos2_cov",
+            )
             schema_example["pretrained"] = [{"alias": "tsfm_a", "model_id": pre_id}]
         if training_on:
             tr_id = enabled_tr[0] if enabled_tr else "dlinear_revin"
@@ -25392,6 +25676,8 @@ def _warm_incumbent_evals(
     local_evals: Mapping[str, Any] | None,
     pre_evals: Mapping[str, Any] | None,
     model_context: Any | None = None,
+    run_probes: bool = False,
+    probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Reuse or pre-warm incumbent ``LOCAL_STAGE`` and ``PRE_LOCAL_STAGE`` evaluations so both ``data_atlas.md``
     and ``EvolverTools.incumbent_smoke()`` / ``incumbent_pre_smoke()`` hit cache with ~0s net overhead."""
@@ -25456,11 +25742,18 @@ def _warm_incumbent_evals(
             if cancel is not None and cancel.is_set():
                 raise Cancelled("judging was cancelled")
 
-            def _run_one(index: int, *, _stage: str = stage_name, _benches: list[Bench] = stage_benches) -> tuple[
-                dict[str, Any], Any
-            ]:
+            eff_probe_sample_size = max(1, int(probe_sample_size))
+
+            def _run_one(
+                index: int,
+                *,
+                _stage: str = stage_name,
+                _benches: list[Bench] = stage_benches,
+                _probe_sz: int = eff_probe_sample_size,
+            ) -> tuple[dict[str, Any], Any]:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled("judging was cancelled")
+                bench_i = _benches[index]
                 prog_dir = tmp_root / f"{_stage}-{index}"
                 shutil.rmtree(prog_dir, ignore_errors=True)
                 shutil.copytree(template, prog_dir)
@@ -25469,21 +25762,70 @@ def _warm_incumbent_evals(
                     if (model_context is not None and getattr(model_context, "enabled", False))
                     else {}
                 )
-                report, evaluation = _call_judge_program(
+                planned_scenarios: list[ProbeScenario] | None = None
+                if (
+                    _stage == LOCAL_STAGE
+                    and run_probes
+                    and getattr(bench_i.task, "probes", None)
+                    and run_program_counterfactual_probes is _REAL_RUN_PROGRAM_PROBES
+                    and _accepts_kwarg(judge_program, "probe_scenarios")
+                ):
+                    with contextlib.suppress(Exception):
+                        cand_sc = plan_local_probe_scenarios(
+                            bench_i, _stage, sample_size=_probe_sz
+                        )
+                        if cand_sc:
+                            planned_scenarios = cand_sc
+                call_extra = {**judge_extra}
+                if planned_scenarios is not None:
+                    call_extra["probe_scenarios"] = planned_scenarios
+                raw_judged = _call_judge_program(
                     judge_program,
-                    _benches[index],
+                    bench_i,
                     prog_dir,
                     _stage,
                     runtime,
                     limits=limits,
                     cancel=cancel,
                     check_runtime_diagnostics=(_stage == LOCAL_STAGE),
-                    **judge_extra,
+                    **call_extra,
                 )
+                inline_runs: list[Any] | None = None
+                if isinstance(raw_judged, tuple) and len(raw_judged) == 3:
+                    report, evaluation, inline_runs = raw_judged
+                else:
+                    report, evaluation = raw_judged
                 if report.get("status") == "ok":
                     fd = _forecast_digest(evaluation)
                     if fd is not None:
                         report = {**report, "forecast_digest": fd}
+                    if _stage == LOCAL_STAGE:
+                        diag_sum = evaluate_program_diagnostics(bench_i, evaluation)
+                        if diag_sum is not None:
+                            report = {**report, "diagnostics": diag_sum}
+                        if run_probes and getattr(bench_i.task, "probes", None) and inline_runs is not None:
+                            probe_sum: dict[str, Any] | None = None
+                            with contextlib.suppress(Exception):
+                                probe_sum = run_program_counterfactual_probes(
+                                    bench_i,
+                                    prog_dir,
+                                    _stage,
+                                    runtime,
+                                    limits=limits,
+                                    base_evaluation=evaluation,
+                                    sample_size=_probe_sz,
+                                    cancel=cancel,
+                                    model_context=(
+                                        model_context
+                                        if (model_context is not None and getattr(model_context, "enabled", False))
+                                        else None
+                                    ),
+                                    precomputed_runs=inline_runs,
+                                )
+                            if isinstance(probe_sum, Mapping) and not _is_transient_probe_summary(probe_sum):
+                                if "sample_size" not in probe_sum:
+                                    probe_sum = {**probe_sum, "sample_size": _probe_sz}
+                                report = {**report, "probes": dict(probe_sum)}
                 return report, evaluation
 
             try:
@@ -25617,7 +25959,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     session_shared_judged = shared_judged if shared_judged is not None else {}
     session_shared_evals = shared_evals if shared_evals is not None else {}
     mode_b = bool(model_context is not None and getattr(model_context, "enabled", False))
-    warm_extra = {"model_context": model_context} if mode_b else {}
+    warm_extra: dict[str, Any] = {"model_context": model_context} if mode_b else {}
+    if bool(getattr(getattr(suite, "gates", None), "require_probes", False)):
+        warm_extra["run_probes"] = True
     resolved_local_evals, resolved_pre_evals, warmed_inc = _warm_incumbent_evals(
         incumbent=incumbent, tasks=tasks, benches=benches, runtime=runtime, limits=limits, workers=workers,
         cancel=cancel, shared_judged=session_shared_judged, shared_evals=session_shared_evals,
@@ -26067,11 +26411,13 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
 
     # Exact current-parent stepping stones plus cross-generation absolute-score re-anchored points
     # (retains Gen 1 siblings without orphaning while blocking stale cross-parent deltas lacking absolute scores).
+    pred_rms_map = diversity.get("pred_rms_dist_vs_incumbent") if isinstance(diversity, Mapping) else None
     own_points = extract_points(
         by_label, archived_digests, parent=incumbent.digest,
         incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
         families_by_digest=families_by_digest,
         err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+        pred_rms_dist_by_digest=pred_rms_map,
         task_groups=task_groups,
     )
     all_points = extract_points(
@@ -26079,10 +26425,15 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         cross_generation=True, incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
         families_by_digest=families_by_digest,
         err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+        pred_rms_dist_by_digest=pred_rms_map,
         task_groups=task_groups,
     )
     cross_points: list[Any] = []
-    if len(all_points) < 2 and archived:
+    has_inc_abs_scores = bool(
+        isinstance(inc_abs, Mapping)
+        and (inc_abs.get("tasks") or finite_float(inc_abs.get("score")) is not None)
+    )
+    if len(all_points) < 2 and archived and not has_inc_abs_scores:
         known_lbls = {pt.label for pt in all_points}
         cross_points = [
             pt
@@ -26094,6 +26445,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 abs_by_digest=abs_by_digest,
                 families_by_digest=families_by_digest,
                 err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+                pred_rms_dist_by_digest=pred_rms_map,
                 task_groups=task_groups,
             )
             if pt.label not in known_lbls and pt.delta > 0.0
@@ -26113,6 +26465,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 view, archived, prior, incumbent.digest,
                 cross_generation=True, incumbent_abs=inc_abs, abs_by_digest=abs_by_digest,
                 families_by_digest=families_by_digest, err_corr_by_digest=diversity["err_corr_vs_incumbent"],
+                pred_rms_dist_by_digest=pred_rms_map,
                 task_groups=task_groups, clade_stats=clade_stats, islands=islands,
             )
             if archived
@@ -26473,6 +26826,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if mode_b_training_on
         else []
     )
+    pb_dead_end_ids = [
+        m
+        for m in unified_dead_end_mechanisms(exp_artifacts.get("playbook"))
+        if m not in MODE_B_SCOPED_MECHANISMS
+    ]
     op_guide = operator_schedule_section(
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
@@ -26489,6 +26847,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         stagnant_rounds=stagnant,
         unused_acquired=unused_acquired_resources,
         untouched_gpu_families=untouched_gpu_fams,
+        playbook_dead_ends=pb_dead_end_ids,
     )
     if mode_b and not mode_b_pretrained_on:
         mode_b_fams = frozenset({
@@ -26538,7 +26897,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     exp_summary = render_evolve_experience_summary(exp_artifacts["playbook"], stagnant_rounds=stagnant)
     if exp_summary.strip():
         op_guide = (op_guide.rstrip() + "\n\n" + exp_summary.strip()) if op_guide.strip() else exp_summary.strip()
-    shrink_info = _compute_local_to_holdout_shrinkage(exp_artifacts.get("records") or ())
+    shrink_info = _compute_local_to_holdout_shrinkage(
+        exp_artifacts.get("attribution_records") or exp_artifacts.get("records") or ()
+    )
     trailing_shrink_ratio: float | None = (
         finite_float(shrink_info.get("shrinkage_ratio")) if isinstance(shrink_info, Mapping) else None
     )
@@ -26658,7 +27019,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         cold_start_drafts=list(loaded_drafts.values()),
         has_sibling_screens=bool(sibling_screens_path is not None),
         unused_acquired_packages=unused_acq_sandbox_pkgs,
-        is_model_family_branch=bool("model_family" in str(relay_note or "").lower()),
+        is_model_family_branch=any(
+            tok in str(relay_note or "").lower() for tok in ("model_family", "nonlinear_model")
+        ),
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:
