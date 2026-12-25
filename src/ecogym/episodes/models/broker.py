@@ -3548,8 +3548,23 @@ class ModelBroker:
         self,
         art_store: ArtifactStore,
         context: ModelToolsContext | None,
+        *,
+        include_unsafe: bool = False,
     ) -> list[dict[str, Any]]:
         req_prefix, allowed_tasks, forbidden_tasks = self._artifact_policy(context)
+
+        def _opt_finite_float(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                return None
+            return fv if math.isfinite(fv) else None
+
+        def _opt_bool(val: Any) -> bool | None:
+            return val if isinstance(val, bool) else None
+
         out: list[dict[str, Any]] = []
         for item in art_store.list():
             dig = str(item.get("digest") or "")
@@ -3564,6 +3579,71 @@ class ModelBroker:
                 )
             except ArtifactError:
                 continue
+            metrics = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
+            cfg = item.get("config") if isinstance(item.get("config"), Mapping) else {}
+            fschema = item.get("feature_schema") if isinstance(item.get("feature_schema"), Mapping) else {}
+
+            probe_pass_rate = _opt_finite_float(
+                metrics.get("probe_pass_rate") if "probe_pass_rate" in metrics else item.get("probe_pass_rate")
+            )
+            probe_passed = _opt_bool(
+                metrics.get("probe_passed") if "probe_passed" in metrics else item.get("probe_passed")
+            )
+            action_policy_enforced = _opt_bool(
+                metrics.get("action_policy_enforced")
+                if "action_policy_enforced" in metrics
+                else (
+                    cfg.get("action_policy_enforced")
+                    if "action_policy_enforced" in cfg
+                    else item.get("action_policy_enforced")
+                )
+            )
+            norm_pol, norm_cm = _tabular_features.normalize_action_policy(
+                cfg.get("action_policy") if cfg.get("action_policy") is not None else fschema.get("action_policy"),
+                cfg.get("control_mask") if cfg.get("control_mask") is not None else fschema.get("control_mask"),
+            )
+            has_action_policy = bool(
+                metrics.get("has_action_policy") is True
+                or item.get("has_action_policy") is True
+                or norm_pol
+                or norm_cm
+            )
+            safe_for_inference = not (
+                (probe_passed is False)
+                or (has_action_policy and action_policy_enforced is False)
+            )
+            if not include_unsafe and not safe_for_inference:
+                continue
+
+            standalone_uq_mean = _opt_finite_float(
+                metrics.get("standalone_uq_mean")
+                if "standalone_uq_mean" in metrics
+                else (
+                    metrics.get("calibration_uq_mean")
+                    if "calibration_uq_mean" in metrics
+                    else (
+                        item.get("standalone_uq_mean")
+                        if "standalone_uq_mean" in item
+                        else item.get("uq_mean")
+                    )
+                )
+            )
+            blend_uq_gain = _opt_finite_float(
+                metrics.get("blend_uq_gain") if "blend_uq_gain" in metrics else item.get("blend_uq_gain")
+            )
+            blend_w_hint = _opt_finite_float(
+                metrics.get("blend_w_hint")
+                if "blend_w_hint" in metrics
+                else (
+                    metrics.get("blend_w")
+                    if "blend_w" in metrics
+                    else (
+                        item.get("blend_w_hint")
+                        if "blend_w_hint" in item
+                        else item.get("blend_w")
+                    )
+                )
+            )
             out.append({
                 "digest": item["digest"],
                 "name": item["name"],
@@ -3571,6 +3651,13 @@ class ModelBroker:
                 "trainer": item["trainer"],
                 "inference_track": item.get("inference_track", "builtin"),
                 **({"device_used": item["device_used"]} if item.get("device_used") else {}),
+                "probe_pass_rate": probe_pass_rate,
+                "probe_passed": probe_passed,
+                "action_policy_enforced": action_policy_enforced,
+                "standalone_uq_mean": standalone_uq_mean,
+                "blend_uq_gain": blend_uq_gain,
+                "blend_w_hint": blend_w_hint,
+                "safe_for_inference": safe_for_inference,
             })
         return out
 
@@ -8153,6 +8240,8 @@ class ModelBroker:
         self,
         context: ModelToolsContext | None,
         art_store: ArtifactStore,
+        *,
+        include_unsafe: bool = False,
     ) -> dict[str, Any]:
         if context is not None:
             raw_allowed = list(context.allowed_models)
@@ -8175,7 +8264,7 @@ class ModelBroker:
             "trainer_speed_tiers": {
                 m: ALL_MODEL_TOOLS[m].speed_tier for m in trainers if ALL_MODEL_TOOLS[m].speed_tier
             },
-            "artifacts": self._list_compliant_artifacts(art_store, context),
+            "artifacts": self._list_compliant_artifacts(art_store, context, include_unsafe=include_unsafe),
         }
 
     def _list_acquired_payload(self) -> dict[str, Any]:
@@ -8248,7 +8337,15 @@ class ModelBroker:
         eff_spec = payload.get("spec") or default_spec
 
         if method == "list_available":
-            return "json", self._list_available_payload(context, art_store), None
+            return (
+                "json",
+                self._list_available_payload(
+                    context,
+                    art_store,
+                    include_unsafe=bool(payload.get("include_unsafe", False)),
+                ),
+                None,
+            )
 
         if method == "list_acquired":
             return "json", self._list_acquired_payload(), None
@@ -8529,6 +8626,8 @@ class ModelBroker:
         mask_future_columns: Sequence[str],
         control_mask: Mapping[str, Sequence[str]],
         ipc_path: Path,
+        cache_key_override: str | None = None,
+        chunk_range: tuple[int, int] | None = None,
     ) -> dict[str, Any] | None:
         """Build a compact collision-free bulk origin lookup table for sandbox in-process caching."""
 
@@ -8566,13 +8665,18 @@ class ModelBroker:
         fps_list = list(fp_map.keys())
         fps_arr = np.frombuffer(b"".join(fps_list), dtype=np.uint8).reshape(len(fps_list), 16).copy()
         fc_arr = np.ascontiguousarray(np.stack([fp_map[k] for k in fps_list], axis=0), dtype=np.float64)
-        cache_key = str(warmed.get("stage_key") or "")
+        cache_key = str(cache_key_override or warmed.get("stage_key") or "")
         if not cache_key:
             cache_key = hashlib.sha256(fps_arr.tobytes()).hexdigest()[:24]
+        if chunk_range is not None:
+            c_start, c_end = int(chunk_range[0]), int(chunk_range[1])
+            c_suffix = f"#{c_start}:{c_end}"
+            if not cache_key.endswith(c_suffix):
+                cache_key = f"{cache_key}{c_suffix}"
         ipc_path.mkdir(parents=True, exist_ok=True)
         scache_fname = f"scache_{uuid.uuid4().hex[:12]}.npz"
         _save_npz_safe(ipc_path / scache_fname, {"stage_fps": fps_arr, "stage_forecasts": fc_arr})
-        return {
+        bundle: dict[str, Any] = {
             "cache_key": cache_key,
             "ipc_file": scache_fname,
             "fp_len": eff_fp_len,
@@ -8586,6 +8690,10 @@ class ModelBroker:
             "mask_future_columns": [str(c) for c in mask_future_columns],
             "control_mask": {str(k): list(v) for k, v in control_mask.items()},
         }
+        if chunk_range is not None:
+            bundle["chunk_start"] = int(chunk_range[0])
+            bundle["chunk_end"] = int(chunk_range[1])
+        return bundle
 
     def _try_stage_batched_judge_artifact(
         self,
@@ -9005,8 +9113,6 @@ class ModelBroker:
         if is_sandbox_py:
             if not manifest.get("model_def_file") or not info.get("model_def_path"):
                 return None
-            if (n_fit - pos_fit) > 512:
-                return None
             is_seq_kind = True
         else:
             m_kind = str(manifest.get("kind") or "").strip().lower()
@@ -9081,13 +9187,21 @@ class ModelBroker:
         needs_exact_tail = True if is_sandbox_py else self._artifact_needs_exact_tail_len(manifest)
 
         if is_sandbox_py:
-            fit_pos_arr: np.ndarray | None = np.arange(pos_fit, n_fit, dtype=np.int64)
+            chunk_start = pos_fit
+            chunk_end = min(n_fit, pos_fit + 512)
+            fit_pos_arr: np.ndarray | None = np.arange(chunk_start, chunk_end, dtype=np.int64)
         elif n_fit <= 1024:
+            chunk_start = 0
+            chunk_end = n_fit
             fit_pos_arr = None
         elif pos_fit >= n_fit - 1024:
-            fit_pos_arr = np.arange(n_fit - 1024, n_fit, dtype=np.int64)
+            chunk_start = n_fit - 1024
+            chunk_end = n_fit
+            fit_pos_arr = np.arange(chunk_start, chunk_end, dtype=np.int64)
         else:
-            fit_pos_arr = np.arange(pos_fit, min(n_fit, pos_fit + 1024), dtype=np.int64)
+            chunk_start = pos_fit
+            chunk_end = min(n_fit, pos_fit + 1024)
+            fit_pos_arr = np.arange(chunk_start, chunk_end, dtype=np.int64)
 
         empty_fit = np.zeros((0, fit_arr.shape[1]), dtype=np.float64)
         warmed = self.warmup_artifact_stage(
@@ -9140,8 +9254,11 @@ class ModelBroker:
         stage_cache_bundle: dict[str, Any] | None = None
         if bool(payload.get("accept_stage_cache")) and wpos_arr.size > 1:
             known_keys = {str(k) for k in (payload.get("known_stage_cache_keys") or ())}
-            skey = str(warmed.get("stage_key") or "")
-            if not skey or skey not in known_keys:
+            eff_chunk_start = int(wpos_arr[0])
+            eff_chunk_end = int(wpos_arr[-1]) + 1
+            base_skey = str(warmed.get("stage_key") or "")
+            eff_skey = f"{base_skey}#{eff_chunk_start}:{eff_chunk_end}" if base_skey else ""
+            if not eff_skey or eff_skey not in known_keys:
                 fp_len = (
                     int(warmed.get("max_tail") or n_fit)
                     if (needs_exact_tail or n_fit <= 1024)
@@ -9161,6 +9278,8 @@ class ModelBroker:
                     mask_future_columns=eff_mask_fcols,
                     control_mask=eff_ctrl_mask,
                     ipc_path=ipc_path,
+                    cache_key_override=eff_skey or None,
+                    chunk_range=(eff_chunk_start, eff_chunk_end),
                 )
 
         with self._stage_dense_stats_lock:
