@@ -488,6 +488,14 @@ def run(
     bounds = spec.get("bounds") or {}
     target_weights = spec.get("target_weights") or {}
     history_steps = max(1, int(spec.get("history_steps", 1)))
+    raw_min_hist = spec.get("min_history_finite")
+    min_history_finite: int | None = None
+    if raw_min_hist is not None and not isinstance(raw_min_hist, bool):
+        min_history_finite = int(raw_min_hist)
+        if min_history_finite < 1 or min_history_finite > history_steps:
+            raise ValueError(
+                f"min_history_finite ({min_history_finite}) must lie in [1, history_steps={history_steps}]"
+            )
     history_scope = str(spec.get("history_scope") or "partition")
     season_steps = max(1, int(spec.get("season_steps", 24)))
     role_map = _future_role_map(spec)
@@ -577,6 +585,90 @@ def run(
                 predictor.forecast, forecast_mode, (prefix,), fut_df
             )
         if seg_arr is not None and int(seg_arr[int(position)]) < 0:
+            continue
+        if min_history_finite is not None:
+            # Sparse/irregular per-(target, horizon) cell eligibility matching protocol.origins.eligible_cells().
+            readable_hist_positions: list[int | None] = []
+            if use_ts_lookup and ts_to_pos is not None:
+                for k in range(history_steps):
+                    prev_ts = ts - step * k
+                    if history_scope == "partition" and prev_ts < start:
+                        readable_hist_positions.append(None)
+                        continue
+                    prev_pos = ts_to_pos.get(prev_ts)
+                    if prev_pos is None or not _same_segment(seg_arr, int(position), prev_pos):
+                        readable_hist_positions.append(None)
+                    else:
+                        readable_hist_positions.append(prev_pos)
+                sparse_label_positions: dict[int, int | None] = {}
+                for h in horizons:
+                    fut_ts = ts + step * h
+                    if fut_ts >= end:
+                        sparse_label_positions[h] = None
+                        continue
+                    fut_pos = ts_to_pos.get(fut_ts)
+                    if fut_pos is None or not _same_segment(seg_arr, int(position), fut_pos):
+                        sparse_label_positions[h] = None
+                    else:
+                        sparse_label_positions[h] = fut_pos
+            else:
+                min_pos = first if history_scope == "partition" else 0
+                for k in range(history_steps):
+                    prev_pos = int(position) - k
+                    if prev_pos < min_pos or not _same_segment(seg_arr, int(position), prev_pos):
+                        readable_hist_positions.append(None)
+                    else:
+                        readable_hist_positions.append(prev_pos)
+                sparse_label_positions = {}
+                for h in horizons:
+                    fut_pos = int(position) + int(h)
+                    if fut_pos > last or not _same_segment(seg_arr, int(position), fut_pos):
+                        sparse_label_positions[h] = None
+                    else:
+                        sparse_label_positions[h] = fut_pos
+            lag0_pos = readable_hist_positions[0] if readable_hist_positions else None
+            target_hist_ok: dict[str, bool] = {}
+            for t in targets:
+                col_arr = columns[t]
+                if min_history_finite >= history_steps:
+                    target_hist_ok[t] = all(
+                        p is not None and bool(np.isfinite(col_arr[p])) for p in readable_hist_positions
+                    )
+                else:
+                    lag0_ok = lag0_pos is not None and bool(np.isfinite(col_arr[lag0_pos]))
+                    if not lag0_ok:
+                        target_hist_ok[t] = False
+                    else:
+                        fin_cnt = sum(
+                            1 for p in readable_hist_positions if p is not None and bool(np.isfinite(col_arr[p]))
+                        )
+                        target_hist_ok[t] = fin_cnt >= min_history_finite
+            if not any(target_hist_ok.values()):
+                continue
+            for t in targets:
+                if not target_hist_ok[t]:
+                    continue
+                raw = forecast.get(t) if isinstance(forecast, dict) else None
+                values = _forecast_items(raw)
+                for i, h in enumerate(horizons):
+                    lpos = sparse_label_positions.get(h)
+                    if lpos is None or not np.isfinite(columns[t][lpos]):
+                        continue
+                    truth = columns[t][lpos]
+                    asked[(t, h)] += 1
+                    value = values[i] if i < len(values) else None
+                    numeric = _finite_number(value)
+                    if numeric is not None:
+                        clipped = _clip(numeric, bounds, t)
+                        errors[(t, h)].append(clipped - truth)
+                        base[(t, h)].append(
+                            _baseline(
+                                columns[t], position, spec, t, h,
+                                ts=ts, ts_to_pos=ts_to_pos, step=step if use_ts_lookup else None,
+                                start=start, history_scope=history_scope, segment_id=seg_arr,
+                            )
+                            - truth
+                        )
             continue
         if use_ts_lookup and ts_to_pos is not None:
             hist_positions = []

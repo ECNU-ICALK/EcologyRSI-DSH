@@ -1313,17 +1313,28 @@ def apply_probe_non_regression_guard(
     if cand_pr is None or start_pr is None or (start_pr <= 0.0 and min_probe_pass_rate is None):
         return selection, None
     drop = start_pr - cand_pr
+    start_entry = _to_suite_probe_entry(start_probes)
     verdict = evaluate_probe_gate(
-        {"local": cand_entry}, gate_cfg, incumbent_pass_rate=start_pr
+        {"local": cand_entry},
+        gate_cfg,
+        incumbent_probes={"local": start_entry} if start_entry is not None else None,
+        incumbent_pass_rate=start_pr,
     )
     eff_required = verdict.required_pass_rate
     eff_passed = verdict.passed
+    start_inv = _extract_local_invariance(start_probes)
+    cand_inv = _extract_local_invariance(candidate_probes)
+    _, _, start_ac_r = _extract_local_active_control(start_probes)
+    _, cand_ac_tot, cand_ac_r = _extract_local_active_control(candidate_probes)
+    cand_ac_zero_collapse = bool(
+        cand_ac_tot is not None and cand_ac_tot > 0 and cand_ac_r is not None and cand_ac_r <= 1e-9
+    )
     # Never clamp the relative non-regression bar downward to ``min_probe_pass_rate - small_sample_tol``:
     # ``min_probe_pass_rate`` is a cold-start absolute survival floor, NOT an upper cap on non-regression
     # for high-compliance evolved templates.
     # Avoid floor inversion ONLY when ``start_pr`` itself is below ``eff_required`` and the candidate strictly
-    # improves probes with zero probe errors (e.g. 0.20 -> 0.40), so a strict double improvement is never
-    # reverted to a worse start.
+    # improves probes with zero probe errors AND passes all non-overall-floor checks (never wiping out
+    # 0% active-control collapse or active-control regression).
     has_cand_error = bool(
         verdict.probe_errors
         or cand_status == "error"
@@ -1334,14 +1345,22 @@ def apply_probe_non_regression_guard(
         and start_pr + 1e-9 < eff_required
         and cand_pr > start_pr + 1e-9
         and not has_cand_error
+        and not cand_ac_zero_collapse
     ):
-        eff_required = round(start_pr, 4)
-        eff_passed = True
-
-    start_inv = _extract_local_invariance(start_probes)
-    cand_inv = _extract_local_invariance(candidate_probes)
-    _, _, start_ac_r = _extract_local_active_control(start_probes)
-    _, _, cand_ac_r = _extract_local_active_control(candidate_probes)
+        relaxed_cfg = SimpleNamespace(
+            require_probes=bool(require_probes),
+            min_probe_pass_rate=round(start_pr, 4),
+            probe_regression_tol=float(drop_cap),
+        )
+        relaxed_verdict = evaluate_probe_gate(
+            {"local": cand_entry},
+            relaxed_cfg,
+            incumbent_probes={"local": start_entry} if start_entry is not None else None,
+            incumbent_pass_rate=start_pr,
+        )
+        if relaxed_verdict.passed:
+            eff_required = round(start_pr, 4)
+            eff_passed = True
 
     updated = {
         **selection,
@@ -1365,7 +1384,11 @@ def apply_probe_non_regression_guard(
     probe_failed_gates: list[str] = []
     probe_warns: list[str] = []
 
-    if require_probes and not eff_passed:
+    overall_failed = bool(
+        (eff_required is not None and cand_pr + 1e-9 < eff_required)
+        or (eff_required is None and drop > drop_cap + 1e-9)
+    )
+    if require_probes and not eff_passed and overall_failed:
         is_floor_shortfall = bool(
             eff_required is not None
             and cand_pr + 1e-9 < eff_required
@@ -1417,22 +1440,44 @@ def apply_probe_non_regression_guard(
                 "起始模板已通过的中性探针不得被破坏，require_probes 门控已拦截本次替换。"
             )
 
-    # Enforce non-regression on active directional control probes whenever start passed active probes.
-    # Evaluated independently so active-control regressions are never hidden behind pre_fold or overall probe fails.
-    if (
-        require_probes
-        and not has_cand_error
-        and start_ac_r is not None
-        and start_ac_r > 0.0
-        and cand_ac_r is not None
-    ):
-        ac_tol = min(float(drop_cap), LOCAL_ACTIVE_CONTROL_NONREG_TOL)
-        if cand_ac_r + 1e-9 < start_ac_r - ac_tol:
-            probe_failed_gates.append("probe_active_control_regression")
-            updated["required_active_control_pass_rate"] = round(max(0.0, start_ac_r - ac_tol), 4)
+    # Enforce active directional control non-regression (strict LOCAL_ACTIVE_CONTROL_NONREG_TOL=2%)
+    # and fail-closed 0% active-control collapse protection (even when start_ac_r == 0.0).
+    if require_probes and not has_cand_error:
+        if cand_ac_zero_collapse:
+            probe_failed_gates.append("probe_zero_task_collapse")
             probe_warns.append(
-                f"本地主动控制方向探针退步（active_control {start_ac_r:.1%} -> {cand_ac_r:.1%}，"
-                f"允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
+                f"本地主动控制方向探针完全坍塌（active_control 0/{cand_ac_tot} = 0.0%），"
+                "require_probes 门控已拦截本次替换；请先修复控制变量因果方向响应。"
+            )
+        elif start_ac_r is not None and start_ac_r > 0.0 and cand_ac_r is not None:
+            ac_tol = min(float(drop_cap), LOCAL_ACTIVE_CONTROL_NONREG_TOL)
+            if cand_ac_r + 1e-9 < start_ac_r - ac_tol:
+                probe_failed_gates.append("probe_active_control_regression")
+                updated["required_active_control_pass_rate"] = round(max(0.0, start_ac_r - ac_tol), 4)
+                probe_warns.append(
+                    f"本地主动控制方向探针退步（active_control {start_ac_r:.1%} -> {cand_ac_r:.1%}，"
+                    f"允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
+                )
+
+    # Fail-closed catch-all if evaluate_probe_gate failed for another reason (e.g. active_control floor when
+    # start lacked AC metadata, or dropped AC metadata) so verdict.passed=False is never silently bypassed.
+    if require_probes and not eff_passed and not probe_failed_gates:
+        if has_cand_error:
+            probe_failed_gates.append("probe_eval_error")
+            probe_warns.append(
+                "本地反事实探针校验异常，require_probes 门控已按 fail-closed 拦截本次替换。"
+            )
+        elif cand_ac_r is not None:
+            probe_failed_gates.append("probe_active_control_regression")
+            probe_warns.append(
+                f"本地主动控制方向探针未通过门控（active_control={cand_ac_r:.1%}），"
+                "require_probes 门控已拦截本次替换。"
+            )
+        else:
+            probe_failed_gates.append("probe_regression_above_cap")
+            probe_warns.append(
+                f"本地反事实探针未通过门控（{start_pr:.1%} -> {cand_pr:.1%}），"
+                "require_probes 门控已拦截本次替换。"
             )
 
     if probe_failed_gates:
@@ -4058,6 +4103,7 @@ class EpisodeTools:
             digest=digest,
             unique_evals=unique_evals,
             probe_sample_size=req_probe_n,
+            grace_seconds=extra_grace,
         )
         selection["candidate_score"] = report["score"]
         selection["unique_evaluations"] = unique_evals
@@ -4221,6 +4267,7 @@ class EpisodeTools:
         ignore_deadline: bool = False,
         grace_seconds: float = 0.0,
         probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+        max_total_seconds: float | None = None,
     ) -> dict[str, Any] | None:
         if not getattr(self.bench.task, "probes", None):
             return None
@@ -4258,6 +4305,8 @@ class EpisodeTools:
             min(LOCAL_PROBE_MAX_TOTAL_SECONDS, desired_fit + 30.0),
         )
         cap_s = desired_total if ignore_deadline else min(desired_total, max(10.0, left - 5.0))
+        if max_total_seconds is not None:
+            cap_s = min(cap_s, max(10.0, float(max_total_seconds)))
         fit_cap = min(desired_fit, max(5.0, cap_s - 10.0 if cap_s > 20.0 else cap_s * 0.5))
         forecast_cap = max(5.0, min(LOCAL_PROBE_MAX_SECONDS * 0.5, cap_s * 0.5))
         eff_fit_cap = min(self.limits.fit_seconds, fit_cap)
@@ -4409,6 +4458,104 @@ class EpisodeTools:
                 **({"probes": local_probes} if local_probes is not None else {}),
             }
         return None
+
+    def upgrade_ratchet_eval(
+        self,
+        cand: dict[str, Any],
+        *,
+        cancel: threading.Event | None = None,
+        grace_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Upgrade a ``fast_eval`` (n=10) auto-ratchet candidate to ``submit_full`` (n=24) probes on timeout.
+
+        Returns the upgraded candidate dict when it still passes local selection & probe gates at n=24,
+        or ``None`` (fail-closed) if upgraded probes fail, error, or cannot run within bounded grace.
+        """
+
+        if not self.require_probes or not getattr(self.bench.task, "probes", None):
+            return cand
+        cur_probes = cand.get("probes") if isinstance(cand.get("probes"), Mapping) else None
+        cur_n = _probe_summary_sample_size(
+            cur_probes,
+            default=int(cand.get("probe_sample_size") or LOCAL_EVAL_PROBE_SAMPLE_SIZE),
+        )
+        cur_tier = str(cand.get("probe_tier") or "")
+        if cur_tier != "fast_eval" and cur_n >= LOCAL_SUBMIT_PROBE_SAMPLE_SIZE:
+            return cand
+        digest = str(cand.get("digest") or "")
+        raw_program = cand.get("program")
+        if not digest or not raw_program:
+            return None
+        program = Path(raw_program)
+        summary = dict(cand.get("local") or {"status": "ok"})
+        with self._lock:
+            cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
+        cached_report = cached_eval_entry[0] if cached_eval_entry is not None else None
+        evaluation = cached_eval_entry[1] if cached_eval_entry is not None else None
+        eff_grace = (
+            max(0.0, float(grace_seconds))
+            if grace_seconds is not None
+            else max(LOCAL_PROBE_MAX_SECONDS, float(self.grace_seconds or 0.0))
+        )
+        if eff_grace < LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS:
+            return None
+        bounded_cap = min(LOCAL_PROBE_MAX_TOTAL_SECONDS, eff_grace)
+        upgraded_probes = self._run_local_probes(
+            program,
+            digest,
+            evaluation,
+            summary,
+            cancel=cancel,
+            check_open=False,
+            ignore_deadline=True,
+            probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+            max_total_seconds=bounded_cap,
+        )
+        if upgraded_probes is None:
+            return None
+        base_sel = dict(cand.get("local_selection") or {})
+        if cached_report is not None and evaluation is not None and program.is_dir():
+            unique_evals = int(base_sel.get("unique_evaluations") or len(self._unique_eval_digests))
+            accepted, sel = self._selection(
+                cached_report,
+                evaluation,
+                summary,
+                program=program,
+                digest=digest,
+                unique_evals=unique_evals,
+                cancel=cancel,
+                check_open=False,
+                probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+                grace_seconds=bounded_cap,
+            )
+            sel["candidate_score"] = cached_report.get("score")
+            sel["unique_evaluations"] = unique_evals
+            sel["probe_sample_size"] = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE
+            sel["probe_tier"] = "submit_full"
+        else:
+            accepted = True
+            sel = {
+                **base_sel,
+                "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+                "probe_tier": "submit_full",
+            }
+        sel, _ = self._apply_local_probe_guard(
+            sel,
+            upgraded_probes,
+            accepted=accepted,
+            cancel=cancel,
+            check_open=False,
+            ignore_deadline=True,
+        )
+        if not (accepted and sel.get("passed")):
+            return None
+        return {
+            **cand,
+            "local_selection": sel,
+            "probes": upgraded_probes,
+            "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+            "probe_tier": "submit_full",
+        }
 
     def _cached_candidate_probes(
         self,
@@ -4719,7 +4866,8 @@ class EpisodeTools:
                    program: Path | None = None, digest: str | None = None,
                    unique_evals: int = 0, cancel: threading.Event | None = None,
                    check_open: bool = True,
-                   probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE) -> tuple[bool, dict[str, Any]]:
+                   probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+                   grace_seconds: float = 0.0) -> tuple[bool, dict[str, Any]]:
         policy = self.selection_policy
         margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
@@ -4816,6 +4964,11 @@ class EpisodeTools:
             return True, {"policy": policy, "passed": False, "reason": "missing_start_predictions"}
         if policy == WALK_FORWARD_SELECTION:
             cand_probes = self._cached_candidate_probes(digest, probe_sample_size=probe_sample_size)
+            fast_probe_hint = (
+                self._cached_candidate_probes(digest, probe_sample_size=1)
+                if (cand_probes is None and int(probe_sample_size) > 1)
+                else None
+            )
             start_probes = self._cached_start_probes()
             probe_repair_floor = (
                 float(self.min_probe_pass_rate)
@@ -4827,15 +4980,27 @@ class EpisodeTools:
                 (self.min_probe_pass_rate is not None and float(self.min_probe_pass_rate) > 0.0)
                 or (self.target_probe_bar is not None and float(self.target_probe_bar) > 0.0)
             )
+            _probe_relaxable_gates = frozenset({"overall_gain_below_margin", "horizon_loss_above_cap"})
 
-            def _maybe_fetch_repair_probes(sel_result: Mapping[str, Any]) -> dict[str, Any] | None:
+            def _maybe_fetch_repair_probes(
+                sel_result: Mapping[str, Any],
+                *,
+                two_fold_prelim: bool = False,
+            ) -> dict[str, Any] | None:
                 if (
                     cand_probes is not None
                     or program is None
                     or not digest
                     or not getattr(self.bench.task, "probes", None)
-                    or sel_result.get("reason") != "overall_gain_below_margin"
                 ):
+                    return None
+                raw_fg = sel_result.get("failed_gates")
+                fg_set = (
+                    {str(g) for g in raw_fg if g}
+                    if isinstance(raw_fg, (list, tuple)) and raw_fg
+                    else ({str(sel_result.get("reason"))} if sel_result.get("reason") else set())
+                )
+                if not fg_set or not fg_set.issubset(_probe_relaxable_gates):
                     return None
                 s_uq_v = self.start["evaluation"].score()
                 c_uq_v = evaluation.score()
@@ -4846,6 +5011,12 @@ class EpisodeTools:
                     and s_uq_v > STRONG_START_FLOOR
                     and sp_r is not None
                 ):
+                    hint_pr = _probe_pass_rate(fast_probe_hint)
+                    hint_triggers_upgrade = bool(
+                        hint_pr is not None
+                        and sp_r + 1e-9 < eff_target_bar
+                        and (hint_pr - sp_r) + 1e-9 >= PROBE_FIX_MIN_GAIN
+                    )
                     in_floor_band = (
                         sp_r + 1e-9 < probe_repair_floor
                         and (c_uq_v - s_uq_v) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
@@ -4855,7 +5026,12 @@ class EpisodeTools:
                         and sp_r + 1e-9 < eff_target_bar
                         and (c_uq_v - s_uq_v) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
                     )
-                    if in_floor_band or in_bar_band:
+                    in_fix_band = (
+                        sp_r + 1e-9 < eff_target_bar
+                        and sp_r <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
+                        and (c_uq_v - s_uq_v) >= (-SCORE_TOLERANCE if two_fold_prelim else SCORE_TOLERANCE)
+                    )
+                    if hint_triggers_upgrade or in_floor_band or in_bar_band or in_fix_band:
                         return self._run_local_probes(
                             program,
                             digest,
@@ -4864,6 +5040,7 @@ class EpisodeTools:
                             cancel=cancel,
                             check_open=check_open,
                             ignore_deadline=not check_open,
+                            grace_seconds=grace_seconds,
                             probe_sample_size=probe_sample_size,
                         )
                 return None
@@ -4881,7 +5058,7 @@ class EpisodeTools:
                     target_probe_bar=self.target_probe_bar,
                 )
                 if not res["passed"]:
-                    fetched_p = _maybe_fetch_repair_probes(res)
+                    fetched_p = _maybe_fetch_repair_probes(res, two_fold_prelim=False)
                     if fetched_p is not None:
                         cand_probes = fetched_p
                         res = walk_forward_selection(
@@ -4908,7 +5085,7 @@ class EpisodeTools:
                 _two_fold_prelim=True,
             )
             if not prelim["passed"]:
-                fetched_p = _maybe_fetch_repair_probes(prelim)
+                fetched_p = _maybe_fetch_repair_probes(prelim, two_fold_prelim=True)
                 if fetched_p is not None:
                     cand_probes = fetched_p
                     prelim = walk_forward_selection(
@@ -5022,6 +5199,7 @@ class EpisodeTools:
                 c_uq_val = evaluation.score()
                 c_pre_val = cand_pre.score()
                 sp_rate = _probe_pass_rate(start_probes)
+                hint_rate = _probe_pass_rate(fast_probe_hint)
                 wf_val = 0.5 * ((c_uq_val - s_uq_val) + (c_pre_val - s_pre_val))
                 need_probe_check = bool(
                     math.isfinite(s_uq_val)
@@ -5041,6 +5219,11 @@ class EpisodeTools:
                             and sp_rate is not None
                             and (
                                 (
+                                    hint_rate is not None
+                                    and sp_rate + 1e-9 < eff_target_bar
+                                    and (hint_rate - sp_rate) + 1e-9 >= PROBE_FIX_MIN_GAIN
+                                )
+                                or (
                                     sp_rate + 1e-9 < eff_target_bar
                                     and sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
                                     and wf_val > 0.0
@@ -5069,6 +5252,7 @@ class EpisodeTools:
                         cancel=cancel,
                         check_open=check_open,
                         ignore_deadline=not check_open,
+                        grace_seconds=grace_seconds,
                         probe_sample_size=probe_sample_size,
                     )
             res = walk_forward_selection(
@@ -5228,12 +5412,19 @@ class EpisodeTools:
                     return f"[预算告急救援 · 剩 {left / 60:.1f} 分钟]\n{anchor}{text}"
             except OSError:
                 pass
+        has_task_probes = bool(getattr(getattr(self.bench, "task", None), "probes", None))
+        submit_cache_note = (
+            f"复用本地得分缓存，但会补跑完整 {LOCAL_SUBMIT_PROBE_SAMPLE_SIZE}-样本反事实探针校验，"
+            "请预留少量时间提前 submit"
+            if (has_task_probes and LOCAL_SUBMIT_PROBE_SAMPLE_SIZE > LOCAL_EVAL_PROBE_SAMPLE_SIZE)
+            else "复用缓存、零额外耗时"
+        )
         if has_valid_start and start_score is not None:
             return (
                 f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无通过替换条件的合格提交"
                 f"（当前自动保底使用起始模板，本地 {start_score:+.4f}，不会记 0 分）。"
                 "请立即停止开放式探索：若工作区有尚未检验的潜力改动，先调一次 evaluate_local 确认，"
-                "仅当 local_selection.passed 为 true 时立即 submit 锁定（复用缓存、零额外耗时）；"
+                f"仅当 local_selection.passed 为 true 时立即 submit 锁定（{submit_cache_note}）；"
                 "未过替换门槛切勿额外调用 submit，直接用 note 记录关键多窗结果与死路"
                 "（evaluate_local 快照已自动归档供提取），"
                 "并立即写出中文最终回复。"
@@ -5244,7 +5435,7 @@ class EpisodeTools:
                 f"[预算告急救援 · 剩 {left / 60:.1f} 分钟] 尚无合格提交，"
                 f"且当前起始模板仅为朴素/近零基线{score_txt}——若不提交，回退到起始模板将只得约 0 分！"
                 "请立即停止开放式探索：优先恢复你已验证、双折 walk_forward 为正且通过本地反事实探针的最佳模型，"
-                "调用 evaluate_local 确认覆盖率与替换条件后立刻 submit 锁定（复用缓存、零额外耗时）；"
+                f"调用 evaluate_local 确认覆盖率与替换条件后立刻 submit 锁定（{submit_cache_note}）；"
                 "切勿空手退出回退到 ~0.0 朴素基线。锁定后用 note 记录要点并写出中文最终回复。"
             )
         return (

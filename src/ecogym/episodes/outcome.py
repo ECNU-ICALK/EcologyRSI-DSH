@@ -44,6 +44,8 @@ _SPLIT_TELEMETRY_KEYS = (
     "throttle_excess_seconds",
     "throttle_compensated_seconds",
     "output_tokens",
+    "active_stream_seconds",
+    "qualifying_output_tokens",
     "streaming_tokens_per_sec",
     "uncompensated_excess_slow_wait_seconds",
     "baseline_stream_tps",
@@ -242,19 +244,34 @@ def is_provider_starved(
     throttle_measured = (ref_tps is not None) or (throttle_excess > 0.0) or (throttle_comp > 0.0)
 
     llm_wait = max(0.0, _lookup_float(stats, nested, "llm_wait_seconds") or 0.0)
-    active_stream_s = max(0.0, llm_wait - stall_wait)
+    explicit_active_stream = _lookup_float(stats, nested, "active_stream_seconds")
+    explicit_qual_tokens = _lookup_float(stats, nested, "qualifying_output_tokens")
+    has_explicit_active = bool(explicit_active_stream is not None and explicit_active_stream > 0.0)
+    active_stream_s = (
+        explicit_active_stream
+        if has_explicit_active
+        else max(0.0, llm_wait - stall_wait)
+    )
 
     tps = _lookup_float(stats, nested, "streaming_tokens_per_sec")
     if tps is None:
-        out_tokens = _lookup_float(stats, nested, "output_tokens")
-        if out_tokens is not None and active_stream_s >= 1.0:
-            tps = out_tokens / active_stream_s
-        elif active_stream_s >= PROVIDER_STARVED_MIN_STREAM_SECONDS:
-            total_tokens = _lookup_float(stats, nested, "tokens")
-            if total_tokens is not None and total_tokens > 0.0:
-                upper_bound_tps = total_tokens / active_stream_s
-                if upper_bound_tps < PROVIDER_STARVED_FALLBACK_MIN_TPS:
-                    tps = upper_bound_tps
+        if (
+            has_explicit_active
+            and explicit_qual_tokens is not None
+            and explicit_qual_tokens > 0.0
+            and active_stream_s >= 1.0
+        ):
+            tps = explicit_qual_tokens / active_stream_s
+        else:
+            out_tokens = _lookup_float(stats, nested, "output_tokens")
+            if out_tokens is not None and active_stream_s >= 1.0:
+                tps = out_tokens / active_stream_s
+            elif active_stream_s >= PROVIDER_STARVED_MIN_STREAM_SECONDS:
+                total_tokens = _lookup_float(stats, nested, "tokens")
+                if total_tokens is not None and total_tokens > 0.0:
+                    upper_bound_tps = total_tokens / active_stream_s
+                    if upper_bound_tps < PROVIDER_STARVED_FALLBACK_MIN_TPS:
+                        tps = upper_bound_tps
 
     raw_slow_calls = _lookup_int(stats, nested, "slow_call_count")
     slow_calls = max(0, raw_slow_calls) if raw_slow_calls is not None else 0
@@ -448,11 +465,11 @@ def classify_episode_outcome(
         eff_budget = _lookup_float(ep, stats, "budget_seconds")
     uncomp_lost = _resolved_uncompensated_lost(ep, stats) if isinstance(ep, Mapping) else 0.0
 
-    exit_code = ep.get("exit_code") if isinstance(ep, Mapping) else None
-    raw_evals = ep.get("local_evaluations") if isinstance(ep, Mapping) else None
-    explicit_zero_evals = isinstance(raw_evals, int) and not isinstance(raw_evals, bool) and raw_evals == 0
-    raw_subs = ep.get("submissions") if isinstance(ep, Mapping) else None
-    zero_subs = (_exact_int(raw_subs) or 0) == 0
+    exit_code = _lookup_int(ep, stats, "exit_code") if isinstance(ep, Mapping) else None
+    raw_evals = _lookup_int(ep, stats, "local_evaluations") if isinstance(ep, Mapping) else None
+    explicit_zero_evals = raw_evals is not None and raw_evals == 0
+    raw_subs = _lookup_int(ep, stats, "submissions") if isinstance(ep, Mapping) else None
+    zero_subs = (raw_subs or 0) == 0
     fast_track = bool(
         isinstance(ep, Mapping)
         and (

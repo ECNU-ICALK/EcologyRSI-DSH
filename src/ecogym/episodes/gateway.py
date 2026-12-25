@@ -110,7 +110,6 @@ OUTAGE_ROLLING_WINDOW_SECONDS = 300.0  # rolling window for non-consecutive hard
 OUTAGE_TRIP_ROLLING_FAILURES = 4  # hard transport/5xx failures within rolling window before probing outage gate
 OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure reports to shared ModelHealth/ServiceGate
 EARLY_PACING_LLM_WAIT_SHARE = 0.85  # emit early pacing hint once llm_wait / elapsed exceeds 85%
-EARLY_PACING_MIN_ELAPSED_SECONDS = 300.0  # legacy reference constant (gating uses budget share bounds)
 EARLY_PACING_MAX_REMAINING_SHARE = 0.45  # require <45% of session budget remaining (genuine deadline pressure)
 EARLY_PACING_MIN_CALLS = 3  # minimum answered LLM calls before emitting early pacing hint
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
@@ -262,6 +261,7 @@ def _is_hard_outage_entry(entry: Mapping[str, Any]) -> bool:
         or entry.get("aborted_in_queue")
         or entry.get("queue_timeout")
         or entry.get("mcp_tools_missing")
+        or entry.get("subagent_tool_loop_aborted")
         or entry.get("degenerate_loop")
     ):
         return False
@@ -400,7 +400,7 @@ class _UpstreamLimiter:
         self._last_429_adjust: float | None = None
         self._clock = clock_fn or time.monotonic
         self._lock = threading.Lock()
-        self._cond = threading.Condition(self._lock)
+        self._cond = self._lock  # lightweight compat alias for white-box tests acquiring limiter._cond
         self._waiters: collections.deque[_WaitTicket] = collections.deque()
 
     @property
@@ -668,11 +668,24 @@ _THROUGHPUT_LOCK = threading.Lock()
 _THROUGHPUT_TRACKERS: dict[tuple[tuple[str, str, int, str], str], _ThroughputTracker] = {}
 
 
+def _canonical_throughput_model(model: Any) -> str:
+    """Canonicalize ``provider/model`` and bare ``model`` strings to a consistent tracker key."""
+
+    raw = str(model or "").strip().lower()
+    if not raw:
+        return ""
+    if "/" in raw:
+        tail = raw.rsplit("/", 1)[-1].strip()
+        if tail:
+            return tail
+    return raw
+
+
 def _throughput_tracker_for(
     pool_key: tuple[str, str, int, str],
     model: str,
 ) -> _ThroughputTracker:
-    key = (pool_key, str(model or "").strip().lower())
+    key = (pool_key, _canonical_throughput_model(model))
     with _THROUGHPUT_LOCK:
         tracker = _THROUGHPUT_TRACKERS.get(key)
         if tracker is None:
@@ -1281,6 +1294,61 @@ def _extract_reply_tool_calls(reply: Any) -> list[tuple[str, str]]:
                     if name:
                         out.append((name, arg_str or ""))
     return out
+
+
+def _normalize_thread_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                txt = item.get("text") if isinstance(item.get("text"), str) else item.get("content")
+                if isinstance(txt, str):
+                    parts.append(txt)
+                else:
+                    parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return ""
+
+
+def _conversation_thread_key(request: Any) -> str:
+    """Stable per-conversation key derived from system prompt(s) + first user message digest.
+
+    Isolates concurrent subagent threads from the main agent's ``_ToolLoopBreaker`` state while
+    preserving ``"__default__"`` for synthetic requests lacking ``messages``.
+    """
+
+    if not isinstance(request, dict):
+        return "__default__"
+    sys_parts: list[str] = []
+    top_sys = request.get("system")
+    if top_sys is not None:
+        norm_top = _normalize_thread_content(top_sys).strip()
+        if norm_top:
+            sys_parts.append(norm_top)
+    raw_msgs = request.get("messages")
+    first_user = ""
+    if isinstance(raw_msgs, list):
+        for msg in raw_msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role in ("system", "developer"):
+                norm = _normalize_thread_content(msg.get("content")).strip()
+                if norm:
+                    sys_parts.append(norm)
+            elif role == "user" and not first_user:
+                first_user = _normalize_thread_content(msg.get("content")).strip()
+                break
+    if not sys_parts and not first_user:
+        return "__default__"
+    payload = json.dumps({"system": sys_parts, "first_user": first_user}, sort_keys=True, ensure_ascii=False)
+    return "thread:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 class _ToolLoopBreaker:
@@ -1966,10 +2034,33 @@ def usage_of(text: str, content_type: str) -> dict[str, Any] | None:
     usage: dict[str, Any] = {}
     for event in _events(text):
         if isinstance(event, dict):
-            for found in (event.get("usage"), (event.get("message") or {}).get("usage")):
+            msg_obj = event.get("message")
+            msg_usage = msg_obj.get("usage") if isinstance(msg_obj, dict) else None
+            for found in (event.get("usage"), msg_usage):
                 if isinstance(found, dict):
                     usage.update({key: value for key, value in found.items() if value is not None})
     return usage or None
+
+
+def _extract_delta_text(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        out: list[str] = []
+        for block in raw:
+            if isinstance(block, str):
+                if block:
+                    out.append(block)
+            elif isinstance(block, dict):
+                txt = block.get("text") if isinstance(block.get("text"), str) else block.get("content")
+                if isinstance(txt, str) and txt:
+                    out.append(txt)
+        return out
+    if isinstance(raw, dict):
+        txt = raw.get("text") if isinstance(raw.get("text"), str) else raw.get("content")
+        if isinstance(txt, str) and txt:
+            return [txt]
+    return []
 
 
 def assemble(text: str, content_type: str) -> dict[str, Any] | None:
@@ -2009,23 +2100,49 @@ def assemble(text: str, content_type: str) -> dict[str, Any] | None:
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
                 continue
-            if delta.get("content"):
-                content.append(delta["content"])
+            raw_content = delta.get("content")
+            if raw_content:
+                content.extend(_extract_delta_text(raw_content))
             for key in REASONING_FIELDS:  # the first field a provider uses, as pi-ai reads it
                 if isinstance(delta.get(key), str) and delta[key]:
                     reasoning.append(delta[key])
                     break
-            for call in delta.get("tool_calls") or []:
+            raw_calls = delta.get("tool_calls")
+            for call in raw_calls if isinstance(raw_calls, list) else ():
                 if not isinstance(call, dict):
                     continue
-                slot = calls.setdefault(int(call.get("index", 0)),
+                raw_idx = call.get("index")
+                if raw_idx is None or isinstance(raw_idx, bool):
+                    if not calls:
+                        idx = 0
+                    else:
+                        last_idx = max(calls)
+                        call_id = call.get("id")
+                        last_id = calls[last_idx].get("id")
+                        if isinstance(call_id, str) and call_id and last_id and call_id != last_id:
+                            idx = last_idx + 1
+                        else:
+                            idx = last_idx
+                else:
+                    try:
+                        idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        idx = max(calls) if calls else 0
+                slot = calls.setdefault(idx,
                                         {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                if call.get("id"):
-                    slot["id"] = call["id"]
+                raw_id = call.get("id")
+                if isinstance(raw_id, str) and raw_id:
+                    slot["id"] = raw_id
                 function = call.get("function") or {}
                 if isinstance(function, dict):
-                    slot["function"]["name"] += function.get("name") or ""
-                    slot["function"]["arguments"] += function.get("arguments") or ""
+                    fn_name = function.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        slot["function"]["name"] += fn_name
+                    fn_args = function.get("arguments")
+                    if isinstance(fn_args, str) and fn_args:
+                        slot["function"]["arguments"] += fn_args
+                    elif isinstance(fn_args, (dict, list)):
+                        slot["function"]["arguments"] += json.dumps(fn_args, ensure_ascii=False)
             if choice.get("finish_reason"):
                 finish = choice["finish_reason"]
     message: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
@@ -2303,6 +2420,8 @@ class Gateway:
         self.queue_wait_timeout: float | None = None
         self.tokens = 0  # every token the provider reported
         self.output_tokens = 0  # completion/output tokens from answered chat calls
+        self.active_stream_seconds = 0.0  # active SSE streaming seconds across qualifying answered calls
+        self.qualifying_output_tokens = 0  # completion tokens across qualifying answered calls
         self.metered = 0  # cost-weighted tokens, what the budget counts
         self.calls = 0
         self.answered = 0  # upstream replied 200 with a body
@@ -2343,13 +2462,17 @@ class Gateway:
         self._consecutive_hard_failures = 0
         self._hard_failure_timestamps: collections.deque[float] = collections.deque()
         self._last_outage_report_at = 0.0
-        self._tool_loop_breaker = _ToolLoopBreaker(
-            repeat_threshold=tool_loop_threshold,
-            noop_threshold=noop_loop_threshold,
-            poll_wall_seconds=poll_loop_wall_seconds,
-            poll_turn_threshold=poll_loop_turn_threshold,
-            error_repeat_threshold=error_loop_threshold,
-        )
+        self._tool_loop_breaker_kwargs = {
+            "repeat_threshold": tool_loop_threshold,
+            "noop_threshold": noop_loop_threshold,
+            "poll_wall_seconds": poll_loop_wall_seconds,
+            "poll_turn_threshold": poll_loop_turn_threshold,
+            "error_repeat_threshold": error_loop_threshold,
+        }
+        self._tool_loop_breaker = _ToolLoopBreaker(**self._tool_loop_breaker_kwargs)
+        self._main_thread_key: str | None = None
+        self._thread_loop_breakers: dict[str, _ToolLoopBreaker] = {}
+        self._aborted_thread_reasons: dict[str, str] = {}
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
         self._outcomes: list[tuple[float, bool]] = []  # (awake start, answered) for legacy/diagnostic inspection
         self._outcome_events: list[tuple[float, float, bool]] = []  # (awake start, awake end, answered)
@@ -2542,13 +2665,26 @@ class Gateway:
             return round(override, 2)
         with self._lock:
             key = self._last_throughput_key
-        if key is None:
-            model_hint = str(self.model_ref or "").strip().lower()
-            if not model_hint:
-                return None
-            key = (self._default_pool_key(), model_hint)
+        candidates: list[tuple[tuple[str, str, int, str], str]] = []
+        if key is not None:
+            candidates.append(key)
+            canon_k = _canonical_throughput_model(key[1])
+            if canon_k and canon_k != key[1]:
+                candidates.append((key[0], canon_k))
+        else:
+            raw_hint = str(self.model_ref or "").strip().lower()
+            canon_hint = _canonical_throughput_model(raw_hint)
+            pool = self._default_pool_key()
+            if canon_hint:
+                candidates.append((pool, canon_hint))
+            if raw_hint and raw_hint != canon_hint:
+                candidates.append((pool, raw_hint))
+        tracker = None
         with _THROUGHPUT_LOCK:
-            tracker = _THROUGHPUT_TRACKERS.get(key)
+            for cand in candidates:
+                tracker = _THROUGHPUT_TRACKERS.get(cand)
+                if tracker is not None:
+                    break
         if tracker is None:
             return None
         ref = tracker.reference_tps()
@@ -2745,6 +2881,8 @@ class Gateway:
                 "excess_slow_wait_seconds": round(excess_slow, 1),
                 "uncompensated_excess_slow_wait_seconds": round(uncomp_excess_slow, 1),
                 "llm_wait_seconds": round(float(self.llm_wait_seconds), 1),
+                "active_stream_seconds": round(float(self.active_stream_seconds), 1),
+                "qualifying_output_tokens": int(self.qualifying_output_tokens),
                 "hard_stall_compensated_seconds": round(float(hard_comp), 1),
                 "slow_wait_compensated_seconds": round(float(slow_comp), 1),
                 "ttfb_excess_seconds": round(float(self.ttfb_excess_seconds), 1),
@@ -2966,7 +3104,7 @@ class Gateway:
         return min(eff_cap, throttle_excess)
 
     def throttle_cap_saturated(self, until: float | None = None, *, include_ongoing: bool = True) -> bool:
-        """True when active SSE throttle compensation reached >= 90% of its effective cap."""
+        """True when active SSE throttle compensation reached >= 90% of its cap monotonically."""
 
         throttle_excess = self._throttle_excess_until(until)
         if throttle_excess <= 0.0 or self.stall_compensation_cap <= 0.0 or self.throttle_compensation_cap <= 0.0:
@@ -2975,15 +3113,12 @@ class Gateway:
         slow_comp = self.slow_wait_compensated_seconds(until, include_ongoing=include_ongoing)
         throttle_comp = self.throttle_compensated_seconds(until, include_ongoing=include_ongoing)
         throttle_cap = self.throttle_compensation_cap
-        if throttle_comp >= THROTTLE_SATURATED_RATIO * throttle_cap - 1e-9:
+        sat_threshold = THROTTLE_SATURATED_RATIO * throttle_cap
+        if throttle_comp >= sat_threshold - 1e-9:
             return True
         remaining_total = max(0.0, self.stall_compensation_cap - hard_comp - slow_comp)
         eff_cap = min(throttle_cap, remaining_total)
-        return bool(
-            eff_cap > 0.0
-            and throttle_excess >= eff_cap - 1e-9
-            and throttle_comp >= THROTTLE_SATURATED_RATIO * eff_cap - 1e-9
-        )
+        return bool(throttle_excess >= sat_threshold - 1e-9 and throttle_excess > eff_cap)
 
     def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
         """Total bounded awake seconds returned to the session deadline: hard-stall/queue compensation,
@@ -3019,11 +3154,53 @@ class Gateway:
         with self._lock:
             return self._search_http_200 == 0 and self._search_auth_failed >= 2
 
-    def consume_pending_tool_loop_hint(self) -> str | None:
-        """Consume any pending single-turn corrective no-op hint scheduled by the loop breaker."""
+    def _thread_breaker_for_locked(
+        self, request: Any, *, register_main: bool = True
+    ) -> tuple[str, _ToolLoopBreaker, bool]:
+        """Resolve ``(thread_key, breaker, is_main_thread)`` under ``self._lock``."""
+
+        thread_key = _conversation_thread_key(request)
+        if thread_key == "__default__":
+            return thread_key, self._tool_loop_breaker, True
+        if self._main_thread_key is None and register_main:
+            self._main_thread_key = thread_key
+            self._thread_loop_breakers[thread_key] = self._tool_loop_breaker
+            return thread_key, self._tool_loop_breaker, True
+        if thread_key == self._main_thread_key:
+            return thread_key, self._tool_loop_breaker, True
+        breaker = self._thread_loop_breakers.get(thread_key)
+        if breaker is None:
+            breaker = self._thread_loop_breakers[thread_key] = _ToolLoopBreaker(
+                **self._tool_loop_breaker_kwargs
+            )
+        return thread_key, breaker, False
+
+    def reset_tool_loop_breakers(self) -> None:
+        """Reset all per-thread loop-breaker state (called between fresh continuations)."""
 
         with self._lock:
-            return self._tool_loop_breaker.consume_hint()
+            self._tool_loop_breaker.reset()
+            for br in self._thread_loop_breakers.values():
+                br.reset()
+            self._thread_loop_breakers.clear()
+            self._aborted_thread_reasons.clear()
+            self._main_thread_key = None
+
+    def subagent_loop_refusal(self, request: Any) -> str | None:
+        """Return abort reason iff ``request`` belongs to an isolated subagent thread that tripped its loop breaker."""
+
+        thread_key = _conversation_thread_key(request)
+        with self._lock:
+            if thread_key == "__default__" or thread_key == self._main_thread_key:
+                return None
+            return self._aborted_thread_reasons.get(thread_key)
+
+    def consume_pending_tool_loop_hint(self, request: Any = None) -> str | None:
+        """Consume any pending single-turn corrective no-op hint scheduled for ``request``'s conversation thread."""
+
+        with self._lock:
+            _key, breaker, _is_main = self._thread_breaker_for_locked(request, register_main=True)
+            return breaker.consume_hint()
 
     def refusal(self) -> str | None:
         if self.mcp_tools_missing:
@@ -3174,6 +3351,8 @@ class Gateway:
                         call_out_tokens >= THROUGHPUT_MIN_OUTPUT_TOKENS
                         and active_stream_s >= THROUGHPUT_MIN_ACTIVE_SECONDS
                     ):
+                        self.active_stream_seconds += active_stream_s
+                        self.qualifying_output_tokens += call_out_tokens
                         eff_pool_key = pool_key if pool_key is not None else self._default_pool_key()
                         req_obj = entry.get("request")
                         rep_obj = entry.get("reply")
@@ -3184,7 +3363,7 @@ class Gateway:
                             or self.model_ref
                             or ""
                         )
-                        eff_model = str(raw_model).strip().lower()
+                        eff_model = _canonical_throughput_model(raw_model)
                         self._last_throughput_key = (eff_pool_key, eff_model)
                         call_tps = float(call_out_tokens) / active_stream_s
                         tracker = _throughput_tracker_for(eff_pool_key, eff_model)
@@ -3213,17 +3392,25 @@ class Gateway:
                         )
                         self.excess_slow_wait_seconds += excess_delta
                         entry["slow_call"] = True
-                    loop_hit = self._tool_loop_breaker.observe(
+                    t_key, t_breaker, is_main_thread = self._thread_breaker_for_locked(
+                        entry.get("request"), register_main=True
+                    )
+                    loop_hit = t_breaker.observe(
                         entry.get("reply"),
                         request=entry.get("request"),
                         now=ended if ended is not None else began,
                     )
-                    if loop_hit is not None and not self.tool_loop_aborted:
-                        self.tool_loop_aborted = True
-                        self.tool_loop_reason = loop_hit
-                        self.degenerate_aborts += 1
-                        entry["tool_loop_aborted"] = loop_hit
-                    elif self._tool_loop_breaker.pending_hint is not None:
+                    if loop_hit is not None:
+                        if is_main_thread:
+                            if not self.tool_loop_aborted:
+                                self.tool_loop_aborted = True
+                                self.tool_loop_reason = loop_hit
+                                self.degenerate_aborts += 1
+                                entry["tool_loop_aborted"] = loop_hit
+                        else:
+                            self._aborted_thread_reasons[t_key] = loop_hit
+                            entry["subagent_tool_loop_aborted"] = loop_hit
+                    elif t_breaker.pending_hint is not None:
                         entry["noop_hint_scheduled"] = True
                     queued = float(entry.get("queued_seconds") or 0.0)
                     if queued >= 0.5:
@@ -3235,6 +3422,9 @@ class Gateway:
                     # Turn-1 MCP preflight refusal: local harness/DSH startup defect, never an upstream provider outage.
                     detail = entry.get("error") or self.mcp_tools_missing_reason or "missing required MCP tools"
                     self.last_failure = f"429: {str(detail).strip()[:400]}"
+                elif entry.get("subagent_tool_loop_aborted"):
+                    # Isolated subagent loop refusal: never pollutes main-agent failure/stall telemetry.
+                    pass
                 elif entry.get("queue_timeout"):
                     # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
                     # so compensation and _provider_starved account for it without falsely flipping ``failing``.
@@ -3537,8 +3727,17 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         return
             outbound_body = body
             if is_chat_request:
+                sub_loop_reason = gateway.subagent_loop_refusal(entry["request"])
+                if sub_loop_reason is not None:
+                    entry["status"] = 429
+                    entry["subagent_tool_loop_aborted"] = sub_loop_reason
+                    entry["error"] = f"subagent tool-call loop aborted: {sub_loop_reason}"
+                    entry["seconds"] = round(time.monotonic() - started, 3)
+                    gateway.record(entry, started=awake, ended=clock.now())
+                    self._json(429, f"session quota exhausted: subagent tool-call loop aborted ({sub_loop_reason})")
+                    return
                 patched_request = entry["request"]
-                pending_hint = gateway.consume_pending_tool_loop_hint()
+                pending_hint = gateway.consume_pending_tool_loop_hint(patched_request)
                 if pending_hint is not None:
                     patched = _inject_tool_hint(patched_request, pending_hint)
                     if patched is not None:
@@ -3753,8 +3952,16 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 recorded = True
                 _release_limiter()
                 text = captured.decode("utf-8", "replace")
-                entry["usage"] = usage_of(text, content_type)
-                reply = assemble(text, content_type) if entry.get("status") == 200 else None
+                try:
+                    entry["usage"] = usage_of(text, content_type)
+                except Exception:
+                    entry["usage"] = None
+                reply = None
+                if entry.get("status") == 200:
+                    try:
+                        reply = assemble(text, content_type)
+                    except Exception:
+                        reply = None
                 if reply is not None:
                     entry["reply"] = reply
                 elif text:
@@ -4186,7 +4393,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
-           "EARLY_PACING_MIN_CALLS", "EARLY_PACING_MIN_ELAPSED_SECONDS", "LOCAL_QUEUE_MAX_WAIT",
+           "EARLY_PACING_MIN_CALLS", "LOCAL_QUEUE_MAX_WAIT",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
            "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
