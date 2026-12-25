@@ -77,8 +77,8 @@ REPLACE_MARGIN = 0.02  # dimensionless scalar fallback margin when paired block 
 MIN_REPLACE_MARGIN = 0.008  # dimensionless scalar fallback floor
 STRONG_START_FLOOR = 0.05
 HEADROOM_MARGIN_SCALE = 0.048
-MIN_PRACTICAL_GAIN = 0.005  # minimum practical gain floor for paired-SE walk_forward/1 gating
-SE_LADDER_C0 = 0.85  # base paired-SE multiplier (calibrated in 0.75-0.95)
+MIN_PRACTICAL_GAIN = 0.003  # minimum practical gain floor for paired-SE walk_forward/1 gating
+SE_LADDER_C0 = 0.70  # base paired-SE multiplier (V31 SE-calibrated)
 SE_LADDER_C1 = 0.30  # gentle logarithmic Ladder multiplier (calibrated in 0.25-0.35)
 SE_PRE_Z = 0.90  # pre-fold non-regression z-score (calibrated in 0.85-1.0)
 PRE_MAX_LOSS_CAP = 0.025  # hard drawdown cap on pre-fold noise tolerance (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
@@ -130,15 +130,17 @@ RECOVERY_SCORE_FLOOR = -0.05
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_HORIZON_MAX_CAP = 0.06  # upper cap on SE-widened walk-forward per-horizon loss tolerance
 STRONG_TEMPLATE_SCORE_FLOOR = 0.15  # non-naive strong template threshold for tightened overwrite guards
-STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold requiring pre_delta >= 0 and uq_delta > 0
+STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold for SE-calibrated pre floor & uq_delta > 0
 STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # high probe compliance floor paired with >STRONG_START_FLOOR
-STRONG_TEMPLATE_HORIZON_CAP = 0.03  # tightened per-horizon regression cap when overwriting strong templates
-STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # tightened pre-fold floor on strong templates below 0.20
+STRONG_TEMPLATE_HORIZON_CAP = 0.03  # minimum SE-calibrated per-horizon regression cap when overwriting strong templates
+STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # legacy export retained for backward compatibility
 BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to emit blend_opportunity tip
 LOCAL_ACTIVE_CONTROL_NONREG_TOL = 0.02  # tolerance on local active_control_pass_rate non-regression
 WALK_FORWARD_WINDOW_LOSS_CAP = 0.025
 SCORE_TOLERANCE = 1e-12
-LOCAL_PROBE_SAMPLE_SIZE = 24
+LOCAL_EVAL_PROBE_SAMPLE_SIZE = 10  # exploratory evaluate_local() inline/standalone probe sample size
+LOCAL_SUBMIT_PROBE_SAMPLE_SIZE = 24  # formal submit() & ratchet snapshot probe sample size
+LOCAL_PROBE_SAMPLE_SIZE = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE  # preserved backwards-compatible alias
 _DEFAULT_JUDGE_PROGRAM = judge_program
 LOCAL_PROBE_MAX_SECONDS = 60.0
 LOCAL_PROBE_MAX_FIT_SECONDS = 150.0  # fallback cap when standalone probe run is invoked without inline fit reuse
@@ -710,7 +712,7 @@ def effective_replace_margin(
 
     When ``paired_se`` is supplied and positive, applies:
         ``max(min_floor, paired_se * (c_0 + c_1 * sqrt(max(0, log(max(1, q / q_free))))))``
-    with ``c_0 = SE_LADDER_C0`` (0.85), ``c_1 = SE_LADDER_C1`` (0.30), ``q_free = LADDER_FREE_EVALS`` (3).
+    with ``c_0 = SE_LADDER_C0`` (0.70), ``c_1 = SE_LADDER_C1`` (0.30), ``q_free = LADDER_FREE_EVALS`` (3).
     When only scalar ``start_score`` is supplied (legacy unit tests or pre-eval display), uses a continuous
     dimensionless fallback with no score-threshold cliffs.
     """
@@ -846,6 +848,72 @@ def _is_transient_local_probe(summary: Any) -> bool:
     if not isinstance(summary, Mapping):
         return False
     return str(summary.get("status") or "").strip().lower() in _TRANSIENT_LOCAL_PROBE_STATUSES
+
+
+def _probe_summary_sample_size(
+    summary: Mapping[str, Any] | None,
+    default: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+) -> int:
+    """Resolve the positive integer sample size recorded on a local probe summary."""
+
+    if isinstance(summary, Mapping):
+        raw_n = summary.get("sample_size")
+        if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and math.isfinite(float(raw_n)):
+            n = int(raw_n)
+            if n > 0:
+                return n
+    return max(1, int(default))
+
+
+def _probe_tier_for_sample_size(sample_size: int) -> str:
+    return "fast_eval" if int(sample_size) <= LOCAL_EVAL_PROBE_SAMPLE_SIZE else "submit_full"
+
+
+def _lookup_probe_cache(
+    cache: dict[Any, dict[str, Any]],
+    digest: str | None,
+    required_n: int,
+    *,
+    pop: bool = False,
+) -> dict[str, Any] | None:
+    """Look up a probe cache keyed by ``(digest, sample_size)`` using superset-only matching.
+
+    Returns the entry for ``digest`` with the smallest ``cached_n >= required_n`` (a cached
+    24-sample submit result satisfies a 10-sample ``evaluate_local`` lookup, while a cached
+    10-sample eval result NEVER satisfies a 24-sample ``submit`` or ratchet lookup).
+    """
+
+    if not digest or not cache:
+        return None
+    req = max(1, int(required_n))
+    best_key: Any = None
+    best_rank: tuple[int, int] | None = None
+    for key, val in cache.items():
+        if not isinstance(val, Mapping):
+            continue
+        if isinstance(key, tuple) and len(key) == 2:
+            k_dig, k_n = key
+            if k_dig != digest:
+                continue
+            try:
+                cached_n = int(k_n)
+            except (TypeError, ValueError):
+                continue
+            is_legacy = 0
+        elif isinstance(key, str) and key == digest:
+            cached_n = _probe_summary_sample_size(val, default=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE)
+            is_legacy = 1
+        else:
+            continue
+        if cached_n < req:
+            continue
+        rank = (cached_n, is_legacy)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_key = key
+    if best_key is None:
+        return None
+    return cache.pop(best_key) if pop else cache.get(best_key)
 
 
 def _probe_pass_rate(summary: Mapping[str, Any] | None) -> float | None:
@@ -1688,7 +1756,7 @@ def walk_forward_selection(
         is_strong_template_start and not strong_start_probe_repair and not strong_start_probe_fix
     )
     eff_base_h_cap = STRONG_TEMPLATE_HORIZON_CAP if tighten_strong_template else WALK_FORWARD_HORIZON_CAP
-    eff_max_h_cap = STRONG_TEMPLATE_HORIZON_CAP if tighten_strong_template else WALK_FORWARD_HORIZON_MAX_CAP
+    eff_max_h_cap = WALK_FORWARD_HORIZON_MAX_CAP
 
     uq_h_se: dict[int, float] = dict(uq_se_stats["horizons"])
     uq_h_caps: dict[int, float] = {}
@@ -1697,7 +1765,11 @@ def walk_forward_selection(
     for h, h_delta in uq_h_raw.items():
         se_h = uq_h_se.get(h)
         if tighten_strong_template:
-            h_cap = STRONG_TEMPLATE_HORIZON_CAP
+            h_cap = (
+                min(WALK_FORWARD_HORIZON_MAX_CAP, round(max(STRONG_TEMPLATE_HORIZON_CAP, 2.0 * float(se_h)), 4))
+                if (isinstance(se_h, (int, float)) and math.isfinite(float(se_h)) and float(se_h) > 1e-9)
+                else STRONG_TEMPLATE_HORIZON_CAP
+            )
         else:
             h_cap = (
                 round(max(eff_base_h_cap, SE_HORIZON_Z * float(se_h)), 4)
@@ -2008,12 +2080,11 @@ def walk_forward_selection(
         pre_regime = "standard"
         if tighten_strong_template:
             strong_pre_floor = (
-                0.0
-                if start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_STRICT_PRE_FLOOR
-                else STRONG_TEMPLATE_PRE_SOFT_FLOOR
+                max(-0.015, -0.75 * float(se_pre))
+                if (has_pre_se and se_pre is not None)
+                else -0.008
             )
-            if pre_floor < strong_pre_floor:
-                pre_floor = round(strong_pre_floor, 6)
+            pre_floor = round(strong_pre_floor, 6)
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -2031,26 +2102,36 @@ def walk_forward_selection(
             s_wf_h = float(s_p)
         else:
             s_wf_h = None
-        h_cap = (
-            STRONG_TEMPLATE_HORIZON_CAP
-            if tighten_strong_template
-            else (
+        if tighten_strong_template:
+            h_cap = (
+                min(WALK_FORWARD_HORIZON_MAX_CAP, round(max(STRONG_TEMPLATE_HORIZON_CAP, 2.0 * float(s_wf_h)), 4))
+                if (s_wf_h is not None and math.isfinite(float(s_wf_h)) and float(s_wf_h) > 1e-9)
+                else STRONG_TEMPLATE_HORIZON_CAP
+            )
+        else:
+            h_cap = (
                 round(min(eff_max_h_cap, max(eff_base_h_cap, SE_HORIZON_Z * s_wf_h)), 4)
                 if s_wf_h is not None
                 else eff_base_h_cap
             )
-        )
         wf_h_caps[h] = h_cap
         if math.isfinite(wf_h_val) and wf_h_val < -h_cap - SCORE_TOLERANCE:
             wf_tripped.append((h, wf_h_val, h_cap))
+    selection_warnings: list[str] = []
     strong_uq_h_tripped: list[tuple[int, float, float]] = []
     if tighten_strong_template and uq_tripped:
-        # On strong non-naive templates, block single-fold UQ horizon collapses (>0.03) unless the earlier
-        # pre-fold genuinely reverses the loss (wf_h >= 0.0).
+        # V31: When two-fold wf_h >= -cap_h passes its SE-calibrated cap, record the single-fold UQ
+        # horizon dip as an advisory warning in selection["warnings"] instead of failing passed.
         for h, h_delta, h_cap in uq_tripped:
             wf_h_val = wf_h_raw.get(h)
-            if wf_h_val is None or not math.isfinite(wf_h_val) or wf_h_val < -SCORE_TOLERANCE:
+            wf_cap_h = wf_h_caps.get(h, h_cap)
+            if wf_h_val is None or not math.isfinite(wf_h_val):
                 strong_uq_h_tripped.append((h, h_delta, h_cap))
+            elif wf_h_val >= -wf_cap_h - SCORE_TOLERANCE:
+                selection_warnings.append(
+                    f"strong_uq_horizon_dip: h={h} uq_delta={h_delta:+.4f} < -{h_cap:.4f} "
+                    f"(two-fold wf_delta={wf_h_val:+.4f} >= -{wf_cap_h:.4f}; advisory only)"
+                )
     wf_horizon_exceeded = bool(wf_tripped)
     pre_fold_explicitly_relaxed = bool(naive_start_pre_relaxed or naive_start_composite_relaxed)
     pre_catastrophic_tripped: list[tuple[int, float, float]] = []
@@ -2160,6 +2241,7 @@ def walk_forward_selection(
         "passed": passed_all,
         "reason": "passed" if passed_all else failed_gates[0],
         "failed_gates": list(failed_gates),
+        **({"warnings": list(selection_warnings)} if selection_warnings else {}),
         **({"pre_noise_tolerated": True} if (passed_all and pre_noise_tolerated) else {}),
         **(
             {"naive_start_pre_relaxed": True}
@@ -3560,8 +3642,8 @@ class EpisodeTools:
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
         self._local_cache: dict[tuple[str, str], tuple[dict[str, Any], Evaluation]] = {}
-        self._local_probe_cache: dict[str, dict[str, Any]] = {}
-        self._inline_probe_results: dict[str, dict[str, Any]] = {}
+        self._local_probe_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._inline_probe_results: dict[tuple[str, int], dict[str, Any]] = {}
         if (self._reuse_local and start and start.get("healthy")
                 and "digest" in start and "report" in start and "evaluation" in start):
             self._local_cache[(start["digest"], LOCAL_STAGE)] = (start["report"], start["evaluation"])
@@ -3569,7 +3651,9 @@ class EpisodeTools:
                 isinstance(start.get("probes"), Mapping)
                 and not _is_transient_local_probe(start.get("probes"))
             ):
-                self._local_probe_cache[str(start["digest"])] = copy.deepcopy(dict(start["probes"]))
+                start_probe_dict = copy.deepcopy(dict(start["probes"]))
+                start_probe_n = _probe_summary_sample_size(start_probe_dict)
+                self._local_probe_cache[(str(start["digest"]), start_probe_n)] = start_probe_dict
         self.submissions: list[dict[str, Any]] = []
         self.evaluations = 0
         self.fresh_evaluations = 0  # non-cached evaluate_local calls (so cached re-checks do not trigger follow-ups)
@@ -3696,10 +3780,33 @@ class EpisodeTools:
             return "mps"
         return devs[0]
 
-    def _judge_stage(self, program: Path, digest: str | None, stage: str, *,
-                     cancel: threading.Event | None = None,
-                     check_open: bool = True,
-                     run_inline_probes: bool = False) -> tuple[dict[str, Any], Evaluation, bool]:
+    def _store_local_probe_cache(self, digest: str, sample_size: int, probe_res: Mapping[str, Any]) -> None:
+        """Store a non-transient probe summary under ``(digest, sample_size)``, superseding lower-n entries.
+
+        Must be called while holding ``self._lock``.
+        """
+
+        n = max(1, int(sample_size))
+        stale_keys = [
+            k
+            for k in self._local_probe_cache
+            if isinstance(k, tuple) and len(k) == 2 and k[0] == digest and int(k[1]) < n
+        ]
+        for k in stale_keys:
+            self._local_probe_cache.pop(k, None)
+        self._local_probe_cache[(digest, n)] = copy.deepcopy(dict(probe_res))
+
+    def _judge_stage(
+        self,
+        program: Path,
+        digest: str | None,
+        stage: str,
+        *,
+        cancel: threading.Event | None = None,
+        check_open: bool = True,
+        run_inline_probes: bool = False,
+        probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+    ) -> tuple[dict[str, Any], Evaluation, bool]:
         if self._reuse_local and digest:
             with self._lock:
                 cached = self._local_cache.get((digest, stage))
@@ -3719,6 +3826,7 @@ class EpisodeTools:
             judge_extra: dict[str, Any] = (
                 {"model_context": self.model_context} if self.model_context is not None else {}
             )
+            req_probe_n = max(1, int(probe_sample_size))
             planned_scenarios: list[ProbeScenario] = []
             if (
                 run_inline_probes
@@ -3728,10 +3836,12 @@ class EpisodeTools:
                 and _accepts_kwarg(judge_program, "probe_scenarios")
             ):
                 with self._lock:
-                    cached_probe = self._local_probe_cache.get(digest) if digest else None
+                    cached_probe = (
+                        _lookup_probe_cache(self._local_probe_cache, digest, req_probe_n) if digest else None
+                    )
                 if cached_probe is None or _is_transient_local_probe(cached_probe):
                     planned_scenarios = plan_local_probe_scenarios(
-                        self.bench, LOCAL_STAGE, sample_size=LOCAL_PROBE_SAMPLE_SIZE
+                        self.bench, LOCAL_STAGE, sample_size=req_probe_n
                     )
             if planned_scenarios:
                 judge_extra["probe_scenarios"] = planned_scenarios
@@ -3763,7 +3873,7 @@ class EpisodeTools:
                         cancel=stop_event,
                         model_context=self.model_context,
                         base_evaluation=evaluation,
-                        sample_size=LOCAL_PROBE_SAMPLE_SIZE,
+                        sample_size=req_probe_n,
                         precomputed_runs=inline_runs,
                     )
                 except Cancelled:
@@ -3779,18 +3889,19 @@ class EpisodeTools:
                         "all_passed": False,
                         "status": "error",
                         "error": f"{type(exc).__name__}: {exc}"[:200],
-                        "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                        "sample_size": req_probe_n,
                         "failed_probes": [],
                     }
                 if probe_res is not None:
+                    res_n = _probe_summary_sample_size(probe_res, default=req_probe_n)
                     with self._lock:
                         # Always record the just-computed inline result (including status="error") in
-                        # _inline_probe_results so evaluate_local()/submit() consumes it immediately instead
-                        # of launching a duplicate 210s standalone sandbox re-fit. Only non-transient results
-                        # populate the long-lived _local_probe_cache.
-                        self._inline_probe_results[digest] = copy.deepcopy(probe_res)
+                        # _inline_probe_results keyed by (digest, sample_size) so evaluate_local()/submit()
+                        # consumes it immediately instead of launching a duplicate 210s standalone re-fit.
+                        # Only non-transient results populate the long-lived _local_probe_cache.
+                        self._inline_probe_results[(digest, res_n)] = copy.deepcopy(probe_res)
                         if not _is_transient_local_probe(probe_res):
-                            self._local_probe_cache[digest] = copy.deepcopy(probe_res)
+                            self._store_local_probe_cache(digest, res_n, probe_res)
         return report, evaluation, False
 
     def _start_pre_evaluation(self, *, cancel: threading.Event | None = None,
@@ -3883,12 +3994,22 @@ class EpisodeTools:
             if val > 1e-9:
                 self.last_se_uq_paired = val
 
-    def _run_local(self, kind: str) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
-        number, digest, program, summary, accepted, selection, _evaluation = self._run_local_with_eval(kind)
+    def _run_local(
+        self,
+        kind: str,
+        *,
+        probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+    ) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any]]:
+        number, digest, program, summary, accepted, selection, _evaluation = self._run_local_with_eval(
+            kind, probe_sample_size=probe_sample_size
+        )
         return number, digest, program, summary, accepted, selection
 
     def _run_local_with_eval(
-        self, kind: str
+        self,
+        kind: str,
+        *,
+        probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
     ) -> tuple[int, str, Path, dict[str, Any], bool, dict[str, Any], Evaluation]:
         self._open()
         extra_grace = self.grace_seconds if kind == "submissions" else 0.0
@@ -3919,16 +4040,29 @@ class EpisodeTools:
                 )
             )
         )
+        req_probe_n = max(1, int(probe_sample_size))
         report, evaluation, reused = self._judge_stage(
-            program, digest, LOCAL_STAGE, run_inline_probes=wants_inline
+            program,
+            digest,
+            LOCAL_STAGE,
+            run_inline_probes=wants_inline,
+            probe_sample_size=req_probe_n,
         )
         summary = _summary(report)
         unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
         accepted, selection = self._selection(
-            report, evaluation, summary, program=program, digest=digest, unique_evals=unique_evals
+            report,
+            evaluation,
+            summary,
+            program=program,
+            digest=digest,
+            unique_evals=unique_evals,
+            probe_sample_size=req_probe_n,
         )
         selection["candidate_score"] = report["score"]
         selection["unique_evaluations"] = unique_evals
+        selection["probe_sample_size"] = req_probe_n
+        selection["probe_tier"] = _probe_tier_for_sample_size(req_probe_n)
         if reused:
             selection["reused_local"] = True
         start_digest = self.start.get("digest") if self.start else None
@@ -3984,7 +4118,7 @@ class EpisodeTools:
         if not start_dig:
             return None
         with self._lock:
-            cached = self._local_probe_cache.get(start_dig)
+            cached = _lookup_probe_cache(self._local_probe_cache, start_dig, LOCAL_SUBMIT_PROBE_SAMPLE_SIZE)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
         start_cache = getattr(self, "start_cache", None)
@@ -3993,8 +4127,9 @@ class EpisodeTools:
         if start_cache is not None:
             shared_probes = start_cache.get_probes(self.bench, start_dig, self.limits, **ctx_extra)
             if shared_probes is not None and not _is_transient_local_probe(shared_probes):
+                shared_n = _probe_summary_sample_size(shared_probes)
                 with self._lock:
-                    self._local_probe_cache[start_dig] = copy.deepcopy(shared_probes)
+                    self._store_local_probe_cache(start_dig, shared_n, shared_probes)
                     self.start["probes"] = copy.deepcopy(shared_probes)
                 return shared_probes
         start_prog = self.start.get("program")
@@ -4018,14 +4153,16 @@ class EpisodeTools:
             start_dig,
             self.start.get("evaluation"),
             start_summary,
+            probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
             **extra_kw,
         )
         if (
             res is not None
             and str(res.get("status") or "").strip().lower() not in ("skipped_low_budget", "skipped_inactive", "error")
         ):
+            res_n = _probe_summary_sample_size(res)
             with self._lock:
-                self._local_probe_cache[start_dig] = copy.deepcopy(res)
+                self._store_local_probe_cache(start_dig, res_n, res)
                 self.start["probes"] = copy.deepcopy(res)
             if start_cache is not None:
                 start_cache.set_probes_if_absent(self.bench, start_dig, self.limits, res, **ctx_extra)
@@ -4083,22 +4220,25 @@ class EpisodeTools:
         check_open: bool = True,
         ignore_deadline: bool = False,
         grace_seconds: float = 0.0,
+        probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
     ) -> dict[str, Any] | None:
         if not getattr(self.bench.task, "probes", None):
             return None
         if summary.get("status") != "ok" or self.runtime is None:
             return None
+        req_n = max(1, int(probe_sample_size))
         with self._lock:
-            inline_hit = self._inline_probe_results.pop(digest, None)
-            cached = self._local_probe_cache.get(digest)
+            inline_hit = _lookup_probe_cache(self._inline_probe_results, digest, req_n, pop=True)
+            cached = _lookup_probe_cache(self._local_probe_cache, digest, req_n)
         if inline_hit is not None:
             inline_st = str(inline_hit.get("status") or "").strip().lower()
             if not _is_transient_local_probe(inline_hit) or inline_st == "error":
                 return copy.deepcopy(inline_hit)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
-        # Standalone fallback (only reached when inline single-fit probes did not run, e.g. start template
-        # without cached probes or direct unit-test invocation).
+        # Standalone fallback (only reached when inline single-fit probes did not run or need upgrade,
+        # e.g. start template without cached probes, submit(24) upgrading after evaluate_local(10),
+        # or direct unit-test invocation).
         left = self._current_deadline() + max(0.0, float(grace_seconds)) - clock.now()
         raw_obs_fit = summary.get("fit_seconds")
         obs_fit = (
@@ -4140,7 +4280,7 @@ class EpisodeTools:
                 "pass_rate": None,
                 "all_passed": None,
                 "status": "skipped_low_budget",
-                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                "sample_size": req_n,
                 "failed_probes": [],
             }
         probe_limits = replace(
@@ -4155,7 +4295,7 @@ class EpisodeTools:
                 if check_open:
                     self._open()
                 with self._lock:
-                    cached = self._local_probe_cache.get(digest)
+                    cached = _lookup_probe_cache(self._local_probe_cache, digest, req_n)
                 if cached is not None and not _is_transient_local_probe(cached):
                     return copy.deepcopy(cached)
                 probe_res = run_local_counterfactual_probes(
@@ -4164,7 +4304,7 @@ class EpisodeTools:
                     self.runtime,
                     base_evaluation=evaluation,
                     limits=probe_limits,
-                    sample_size=LOCAL_PROBE_SAMPLE_SIZE,
+                    sample_size=req_n,
                     cancel=eff_cancel,
                     model_context=self.model_context,
                 )
@@ -4181,12 +4321,13 @@ class EpisodeTools:
                 "all_passed": False,
                 "status": "error",
                 "error": f"{type(exc).__name__}: {exc}"[:200],
-                "sample_size": LOCAL_PROBE_SAMPLE_SIZE,
+                "sample_size": req_n,
                 "failed_probes": [],
             }
         if probe_res is not None and not _is_transient_local_probe(probe_res):
+            res_n = _probe_summary_sample_size(probe_res, default=req_n)
             with self._lock:
-                self._local_probe_cache[digest] = copy.deepcopy(probe_res)
+                self._store_local_probe_cache(digest, res_n, probe_res)
         return probe_res
 
     def has_evaluated_digest(self, digest: str) -> bool:
@@ -4212,15 +4353,19 @@ class EpisodeTools:
             cancel=cancel,
             check_open=False,
             run_inline_probes=bool(self.require_probes),
+            probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
         )
         summary = _summary(report)
         unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
         accepted, selection = self._selection(
             report, evaluation, summary, program=program, digest=digest, unique_evals=unique_evals,
             cancel=cancel, check_open=False,
+            probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
         )
         selection["candidate_score"] = report["score"]
         selection["unique_evaluations"] = unique_evals
+        selection["probe_sample_size"] = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE
+        selection["probe_tier"] = "submit_full"
         if reused:
             selection["reused_local"] = True
         local_probes: dict[str, Any] | None = None
@@ -4233,6 +4378,7 @@ class EpisodeTools:
                 cancel=cancel,
                 check_open=False,
                 ignore_deadline=True,
+                probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
             )
             selection, _ = self._apply_local_probe_guard(
                 selection,
@@ -4245,6 +4391,8 @@ class EpisodeTools:
         self.event("episode_evaluated", {
             "n": number, "digest": digest, "local": summary, "local_selection": selection,
             "auto_workspace_check": True,
+            "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+            "probe_tier": "submit_full",
             **({"probes": local_probes} if local_probes is not None else {}),
         })
         if accepted and selection.get("passed"):
@@ -4256,16 +4404,24 @@ class EpisodeTools:
                 "auto_workspace_ratchet": True,
                 "local": summary,
                 "local_selection": selection,
+                "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+                "probe_tier": "submit_full",
                 **({"probes": local_probes} if local_probes is not None else {}),
             }
         return None
 
-    def _cached_candidate_probes(self, digest: str | None) -> dict[str, Any] | None:
+    def _cached_candidate_probes(
+        self,
+        digest: str | None,
+        *,
+        probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+    ) -> dict[str, Any] | None:
         if not digest:
             return None
+        req_n = max(1, int(probe_sample_size))
         with self._lock:
-            inline_hit = self._inline_probe_results.get(digest)
-            cached = self._local_probe_cache.get(digest)
+            inline_hit = _lookup_probe_cache(self._inline_probe_results, digest, req_n)
+            cached = _lookup_probe_cache(self._local_probe_cache, digest, req_n)
         if inline_hit is not None and not _is_transient_local_probe(inline_hit):
             return copy.deepcopy(inline_hit)
         if cached is not None and not _is_transient_local_probe(cached):
@@ -4283,7 +4439,7 @@ class EpisodeTools:
         if not start_dig:
             return None
         with self._lock:
-            cached = self._local_probe_cache.get(start_dig)
+            cached = _lookup_probe_cache(self._local_probe_cache, start_dig, LOCAL_SUBMIT_PROBE_SAMPLE_SIZE)
         if cached is not None and not _is_transient_local_probe(cached):
             return copy.deepcopy(cached)
         start_cache = getattr(self, "start_cache", None)
@@ -4562,7 +4718,8 @@ class EpisodeTools:
     def _selection(self, report: dict[str, Any], evaluation: Evaluation, summary: dict[str, Any], *,
                    program: Path | None = None, digest: str | None = None,
                    unique_evals: int = 0, cancel: threading.Event | None = None,
-                   check_open: bool = True) -> tuple[bool, dict[str, Any]]:
+                   check_open: bool = True,
+                   probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE) -> tuple[bool, dict[str, Any]]:
         policy = self.selection_policy
         margin = self._effective_margin(unique_evals)
         if policy == SINGLE_WINDOW_SELECTION:
@@ -4658,7 +4815,7 @@ class EpisodeTools:
         if "evaluation" not in self.start:
             return True, {"policy": policy, "passed": False, "reason": "missing_start_predictions"}
         if policy == WALK_FORWARD_SELECTION:
-            cand_probes = self._cached_candidate_probes(digest)
+            cand_probes = self._cached_candidate_probes(digest, probe_sample_size=probe_sample_size)
             start_probes = self._cached_start_probes()
             probe_repair_floor = (
                 float(self.min_probe_pass_rate)
@@ -4707,6 +4864,7 @@ class EpisodeTools:
                             cancel=cancel,
                             check_open=check_open,
                             ignore_deadline=not check_open,
+                            probe_sample_size=probe_sample_size,
                         )
                 return None
 
@@ -4911,6 +5069,7 @@ class EpisodeTools:
                         cancel=cancel,
                         check_open=check_open,
                         ignore_deadline=not check_open,
+                        probe_sample_size=probe_sample_size,
                     )
             res = walk_forward_selection(
                 evaluation,
@@ -5156,8 +5315,26 @@ class EpisodeTools:
         }
 
     def evaluate_local(self) -> dict[str, Any]:
-        number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval("evals")
-        local_probes = self._run_local_probes(program, digest, evaluation, summary)
+        eval_kw: dict[str, Any] = (
+            {"probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE}
+            if _accepts_kwarg(self._run_local_with_eval, "probe_sample_size")
+            else {}
+        )
+        number, digest, program, summary, accepted, selection, evaluation = self._run_local_with_eval(
+            "evals", **eval_kw
+        )
+        probe_kw: dict[str, Any] = (
+            {"probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE}
+            if _accepts_kwarg(self._run_local_probes, "probe_sample_size")
+            else {}
+        )
+        local_probes = self._run_local_probes(
+            program,
+            digest,
+            evaluation,
+            summary,
+            **probe_kw,
+        )
         selection, probe_guard_warn = self._apply_local_probe_guard(selection, local_probes, accepted=accepted)
         with self._lock:
             self._open()
@@ -5172,6 +5349,8 @@ class EpisodeTools:
                     "auto_ratchet": True,
                     "local": summary,
                     "local_selection": selection,
+                    "probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE,
+                    "probe_tier": "fast_eval",
                     **({"probes": local_probes} if local_probes is not None else {}),
                 }
                 self._passing_evals.append(cand)
@@ -5228,24 +5407,38 @@ class EpisodeTools:
         wrap_up = self._wrap_up_notice()
         self.event("episode_evaluated", {"n": number, "digest": digest, "local": summary,
                                          "local_selection": selection,
+                                         "probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE,
+                                         "probe_tier": "fast_eval",
                                          **({"probes": local_probes} if local_probes is not None else {}),
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                                          **({"hook_error": hook_error} if hook_error else {})})
-        return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection, **summary,
+        return {"digest": digest[:12], "minutes_left": self._minutes_left(), "local_selection": selection,
+                "probe_sample_size": LOCAL_EVAL_PROBE_SAMPLE_SIZE, "probe_tier": "fast_eval", **summary,
                 **({"probes": local_probes} if local_probes is not None else {}),
                 **({"audit_warnings": audit_warnings} if audit_warnings else {}),
                 **({"budget_rescue": rescue} if rescue else {}),
                 **({"wrap_up_notice": wrap_up} if wrap_up else {})}
 
     def submit(self, note: str = "") -> dict[str, Any]:
-        number, digest, program, summary, accepted, selection = self._run_local("submissions")
+        run_local_kw: dict[str, Any] = (
+            {"probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE}
+            if _accepts_kwarg(self._run_local, "probe_sample_size")
+            else {}
+        )
+        number, digest, program, summary, accepted, selection = self._run_local(
+            "submissions", **run_local_kw
+        )
         with self._lock:
-            inline_hit = self._inline_probe_results.pop(digest, None)
+            inline_hit = _lookup_probe_cache(
+                self._inline_probe_results, digest, LOCAL_SUBMIT_PROBE_SAMPLE_SIZE, pop=True
+            )
             inline_st = str((inline_hit or {}).get("status") or "").strip().lower()
             cached_probes = (
                 copy.deepcopy(inline_hit)
                 if (inline_hit is not None and (not _is_transient_local_probe(inline_hit) or inline_st == "error"))
-                else copy.deepcopy(self._local_probe_cache.get(digest))
+                else copy.deepcopy(
+                    _lookup_probe_cache(self._local_probe_cache, digest, LOCAL_SUBMIT_PROBE_SAMPLE_SIZE)
+                )
             )
             cached_eval_entry = self._local_cache.get((digest, LOCAL_STAGE))
             evaluation = cached_eval_entry[1] if cached_eval_entry is not None else None
@@ -5256,13 +5449,19 @@ class EpisodeTools:
             and selection.get("passed")
         ):
             cached_probes = self._run_local_probes(
-                program, digest, evaluation, summary, grace_seconds=self.grace_seconds
+                program,
+                digest,
+                evaluation,
+                summary,
+                grace_seconds=self.grace_seconds,
+                probe_sample_size=LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
             )
         selection, probe_guard_warn = self._apply_local_probe_guard(
             selection, cached_probes, accepted=accepted, grace_seconds=self.grace_seconds
         )
         record = {"n": number, "digest": digest, "program": str(program), "accepted": accepted,
                   "note": str(note)[:4000], "at": time.time(), "local": summary, "local_selection": selection,
+                  "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE, "probe_tier": "submit_full",
                   **({"probes": cached_probes} if cached_probes is not None else {})}
         self._record(self.submissions, record)
         replaces = self.replaces_start(record)
@@ -5275,7 +5474,8 @@ class EpisodeTools:
         rescue = self._pacing_notice()
         wrap_up = self._wrap_up_notice()
         self.event("episode_submitted", {**{key: record[key] for key in ("n", "digest", "accepted", "note", "local",
-                                                                        "local_selection")},
+                                                                        "local_selection", "probe_sample_size",
+                                                                        "probe_tier")},
                                          "replaces_start": replaces,
                                          **({"probes": cached_probes} if cached_probes is not None else {}),
                                          **({"audit_warnings": audit_warnings} if audit_warnings else {}),
@@ -5413,7 +5613,8 @@ class EpisodeTools:
         )
         return {"n": number, "digest": digest[:12], "minutes_left": self._minutes_left(), "accepted": accepted,
                 "replaces_start": replaces, "submission_status": submission_status,
-                "selection_rejected": selection_rejected, "verdict": verdict, "local_selection": selection, **summary,
+                "selection_rejected": selection_rejected, "verdict": verdict, "local_selection": selection,
+                "probe_sample_size": LOCAL_SUBMIT_PROBE_SAMPLE_SIZE, "probe_tier": "submit_full", **summary,
                 **({"rejection_reason": rejection_reason} if rejection_reason else {}),
                 **({"rejection_warning": rejection_warning} if rejection_warning else {}),
                 **({"probes": cached_probes} if cached_probes is not None else {}),
@@ -5693,7 +5894,8 @@ class EpisodeTools:
 __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARGET_BAR", "DEFAULT_LOCAL_SELECTION",
            "HEADROOM_MARGIN_SCALE", "KEEP_START_ZERO_EVAL_FLOOR", "LADDER_FREE_EVALS",
            "LADDER_MAX_PENALTY", "LADDER_STEP_PENALTY", "LOCAL_ACTIVE_CONTROL_NONREG_TOL",
-           "LOCAL_SELECTION_POLICIES", "MIN_PRACTICAL_GAIN",
+           "LOCAL_EVAL_PROBE_SAMPLE_SIZE", "LOCAL_PROBE_SAMPLE_SIZE",
+           "LOCAL_SELECTION_POLICIES", "LOCAL_SUBMIT_PROBE_SAMPLE_SIZE", "MIN_PRACTICAL_GAIN",
            "MIN_REPLACE_MARGIN", "NAIVE_START_COMPOSITE_PRE_WEIGHT", "NAIVE_START_COMPOSITE_PROBE_BONUS",
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
@@ -5710,7 +5912,8 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",
-           "EpisodeTools", "StartCache", "_pre_invalid_diagnostics", "aggregate_runtime_blackbox_warnings",
+           "EpisodeTools", "StartCache", "_lookup_probe_cache", "_pre_invalid_diagnostics",
+           "aggregate_runtime_blackbox_warnings",
            "apply_probe_non_regression_guard",
            "build_probe_scenario", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
