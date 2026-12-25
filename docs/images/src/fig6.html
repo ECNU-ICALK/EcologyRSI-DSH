@@ -64,6 +64,13 @@
       <polygon id="evo-star"
         points="0,-6.2 1.65,-2.1 5.9,-1.9 2.55,0.85 3.65,5.0 0,2.6 -3.65,5.0 -2.55,0.85 -5.9,-1.9 -1.65,-2.1"
         fill="#FDE88A" stroke="#154023" stroke-width="1.35" stroke-linejoin="round"/>
+      <!-- Mini 3-Track Horizontal Bar Icon (Track I Navy / Track III Terracotta / Track II Olive) -->
+      <g id="train-bars-icon">
+        <rect x="0" y="-5.8" width="14.5" height="3.4" rx="1" fill="#1F4E79"/>
+        <rect x="0" y="-1.7" width="12.2" height="3.4" rx="1" fill="#B56035"/>
+        <rect x="0" y="2.4"  width="9.8"  height="3.4" rx="1" fill="#6B773C"/>
+        <line x1="0" y1="-6.4" x2="0" y2="6.4" stroke="#1E2A26" stroke-width="1.4"/>
+      </g>
     </defs>
   </svg>
 
@@ -185,7 +192,7 @@
 
         <!-- Bottom Takeaway Callout Strip -->
         <rect x="8" y="307" width="544" height="28" rx="5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.45"/>
-        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">All 26 pure ML/FM <tspan font-family="Menlo, monospace" fill="#9E252E">&le;67%</tspan> probes · <tspan fill="#154023">V28 Evo (HEAD): <tspan font-family="Menlo, monospace">0.250 [100%]</tspan></tspan></text>
+        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">All 26 pure ML/FM <tspan font-family="Menlo, monospace" fill="#9E252E">&le;67%</tspan> probes · <tspan fill="#154023">V28 Evo (8tr·HEAD): <tspan font-family="Menlo, monospace">0.250 [100%]</tspan></tspan></text>
       </svg>
     </div>
   </div>
@@ -449,8 +456,8 @@
         <use href="#evo-star" x="39" y="289.5" transform="translate(39,289.5) scale(0.85) translate(-39,-289.5)"/>
         <text x="48" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Track IV (Ours)</text>
 
-        <rect x="190" y="284.5" width="11" height="10" rx="2" fill="#6F869B" stroke="#1E2A26" stroke-width="1.1"/>
-        <text x="206" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
+        <use href="#train-bars-icon" x="188" y="289.5"/>
+        <text x="208" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
 
         <use href="#ho-diamond" x="303" y="289.5" transform="translate(303,289.5) scale(0.92) translate(-303,-289.5)"/>
         <text x="314" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Holdout (2)</text>
@@ -500,8 +507,8 @@
         <text x="162" y="36.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#154023">Mode A Evo (V9)</text>
         <path d="M168,24 H400.8 Q404.3,24 404.3,27.5 V36.5 Q404.3,40 400.8,40 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.8"/>
         <text x="462" y="36.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.492</text>
-        <rect x="468" y="23.5" width="86" height="17" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
-        <text x="511" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">#1 (tr)</text>
+        <rect x="468" y="23.5" width="86" height="17" rx="4" fill="#EFECE4" stroke="#9B9587" stroke-width="1.2" stroke-dasharray="3 2"/>
+        <text x="511" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" letter-spacing="-0.45" fill="#5A635D">train-only</text>
 
         <!-- Row 2: TabPFNv2 Pooled (Tr 0.4859->401.2, HO 0.4758->396.4, #1 HO, Track I) -->
         <text x="162" y="59.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">TabPFNv2 Pooled</text>
@@ -592,8 +599,8 @@
         <use href="#evo-star" x="39" y="289.5" transform="translate(39,289.5) scale(0.85) translate(-39,-289.5)"/>
         <text x="48" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Track IV (Ours)</text>
 
-        <rect x="190" y="284.5" width="11" height="10" rx="2" fill="#6F869B" stroke="#1E2A26" stroke-width="1.1"/>
-        <text x="206" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
+        <use href="#train-bars-icon" x="188" y="289.5"/>
+        <text x="208" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
 
         <use href="#ho-diamond" x="303" y="289.5" transform="translate(303,289.5) scale(0.92) translate(-303,-289.5)"/>
         <text x="314" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Holdout (4)</text>
