@@ -130,6 +130,7 @@ from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     LOCAL_SELECTION_POLICIES,
     StartCache,
+    instruction_warnings,
     submission_digest_of,
 )
 from ..episodes.tools import snapshot as snapshot_program
@@ -158,7 +159,7 @@ from ..evaluation.suite import (
     signed_rank_interval,
     t_quantile,
 )
-from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, resolve
+from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, resolve, term_problems
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
@@ -182,12 +183,14 @@ from .evolver import (
     MAX_SHARED_JUDGED,
     METHOD_RESEARCH_MODES,
     NAMES,
+    PROMPT_BLOAT_CHARS,
     SIMILAR_EDITS,
     EvolverSettings,
     _forecast_digest,
     edit_lines,
     edit_overlap,
     evaluate_program_diagnostics,
+    forbidden_terms,
     non_template_shell_digest,
     probe_failure_summary,
     run_evolver,
@@ -286,15 +289,16 @@ AUTO_FAST_TRACK_CAND_SAT_KEEP = 0.75  # candidate-arm retention floor for templa
 AUTO_FAST_TRACK_CAND_SAT_OVER = 0.001  # candidate-arm ep_over_tpl ceiling for template_only joint saturation
 RELAY_INCUMBENT_MAX_EXTENSION_SHARE = 0.40  # exclude high-extension relay incumbent outliers from final pooling
 FAST_TRACK_STALL_RESET = 3  # pause auto_fast_track for 1 agent round after N unadopted fast-track gens
-VOI_REPROBE_INTERVAL = 4  # periodic agent VOI re-probe after N finished fast-track rounds since last agent VOI
-VOI_REPROBE_CUMULATIVE_GAIN = 0.025  # periodic agent VOI re-probe once fast-track adoptions gain >= +0.025
+VOI_REPROBE_INTERVAL = 6  # periodic agent VOI re-probe after N finished fast-track rounds since last agent VOI
+VOI_REPROBE_CUMULATIVE_GAIN = 0.04  # periodic agent VOI re-probe once fast-track adoptions gain >= +0.04
 VOI_REPROBE_FAST_TRACK_KEEP = 0.75  # incumbent scored_start floor keeping candidates on fast-track after VOI probe
 _LOOP_EVENT_KINDS = EVENT_KINDS | frozenset({"voi_reprobe_checked"})
 FAST_TRACK_STALL_RESET_MAX_RUNTIME_SHARE = 0.50  # skip full-ep stall probe if template alone eats >=50% budget
 RELAY_AUTO_FAST_TRACK_KEEP = 0.75  # relay preliminary screening fast-track threshold when template retention is high
-BOOTSTRAP_STEP_MAX_MINUTES = 40.0  # default bootstrap step evolver wall-clock cap
-BOOTSTRAP_COLD_START_MULTI_DOMAIN_MAX_MINUTES = 55.0  # relaxed cold-start bootstrap cap on multi-domain suites
+BOOTSTRAP_STEP_MAX_MINUTES = 30.0  # default bootstrap step evolver wall-clock cap
+BOOTSTRAP_COLD_START_MULTI_DOMAIN_MAX_MINUTES = 35.0  # relaxed cold-start bootstrap cap on multi-domain suites
 BOOTSTRAP_COLD_START_MULTI_DOMAIN_MIN_TASKS = 6  # task count threshold defining a multi-domain suite for bootstrap cap
+BOOTSTRAP_EARLY_GRAD_MARGIN = 0.02  # required margin above inc_agent_score for early (< max_steps) bootstrap exit
 _EVOLVER_SIDE_EVENT_KINDS = frozenset({
     "evolver_note",
     "expert_question",
@@ -1563,12 +1567,25 @@ def _has_deterministic_gate_rejections(outcome: Mapping[str, Any], *, min_failur
     return invalid_gate_cands >= 1
 
 
-TRIVIAL_DOC_SHELL_PATHS = frozenset({"memory/lessons.md", "instructions.md"})
-TRIVIAL_DOC_SHELL_MAX_LINES = 10
+TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH: dict[str, int] = {
+    "memory/lessons.md": 40,
+    "instructions.md": 15,
+}
+TRIVIAL_DOC_SHELL_PATHS = frozenset(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH)
+TRIVIAL_DOC_SHELL_MAX_LINES = max(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH.values())
 
 
-def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_changed: bool) -> bool:
-    """True when a candidate edits ``template/`` plus only a tiny (<=10 lines) doc edit to lessons/instructions."""
+def _is_trivial_doc_only_shell_edit(
+    changes: Sequence[Mapping[str, Any]],
+    agent_changed: bool,
+    *,
+    harness: Harness | None = None,
+    local_selection: str = DEFAULT_LOCAL_SELECTION,
+    forbidden_terms_list: Collection[str] | None = None,
+) -> bool:
+    """True when a candidate edits ``template/`` plus only bounded linted doc edits (<=40 lines in
+    ``memory/lessons.md`` and/or <=15 lines in ``instructions.md``) with clean ``term_problems``,
+    ``PROMPT_BLOAT_CHARS`` compliance, and zero ``instruction_warnings``."""
 
     if agent_changed or not changes:
         return False
@@ -1580,10 +1597,10 @@ def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_
     ]
     if not shell_changes:
         return False
-    total_lines = 0
+    lines_by_path: dict[str, int] = {}
     for item in shell_changes:
         path = str(item.get("path") or "")
-        if path not in TRIVIAL_DOC_SHELL_PATHS:
+        if path not in TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH:
             return False
         raw_add = item.get("added")
         raw_rem = item.get("removed")
@@ -1593,7 +1610,7 @@ def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_
             and isinstance(raw_rem, int)
             and not isinstance(raw_rem, bool)
         ):
-            total_lines += max(0, raw_add) + max(0, raw_rem)
+            item_lines = max(0, raw_add) + max(0, raw_rem)
         else:
             patch = str(item.get("patch") or "")
             patch_lines_n = sum(
@@ -1603,14 +1620,31 @@ def _is_trivial_doc_only_shell_edit(changes: Sequence[Mapping[str, Any]], agent_
             )
             if patch_lines_n == 0 and str(item.get("kind") or "") != "unchanged":
                 return False
-            total_lines += patch_lines_n
-    return total_lines <= TRIVIAL_DOC_SHELL_MAX_LINES
+            item_lines = patch_lines_n
+        lines_by_path[path] = lines_by_path.get(path, 0) + item_lines
+    if any(count > TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH[path] for path, count in lines_by_path.items()):
+        return False
+    root = getattr(harness, "root", None)
+    if isinstance(root, Path) and root.is_dir():
+        prompt_chars = 0
+        for rel in ("instructions.md", "memory/lessons.md"):
+            doc_path = root / rel
+            if doc_path.is_file() and not doc_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    prompt_chars += len(doc_path.read_text(encoding="utf-8", errors="replace")[:200_000])
+        if prompt_chars > PROMPT_BLOAT_CHARS:
+            return False
+        if instruction_warnings(root, local_selection=local_selection):
+            return False
+        if forbidden_terms_list and term_problems(root, forbidden_terms_list):
+            return False
+    return True
 
 
 def _fast_track_eligible_candidates(candidates: Sequence[Mapping[str, Any]]) -> bool:
-    """True when every candidate is pure ``template_only`` or has at most a tiny doc-only shell edit
-    (<=10 lines in ``memory/lessons.md`` or ``instructions.md``), preventing routine minor lesson notes
-    across all candidates from deadlocking fast-track."""
+    """True when every candidate is pure ``template_only`` or has at most a bounded linted doc-only shell edit
+    (<=40 lines in ``memory/lessons.md`` and/or <=15 lines in ``instructions.md``), while substantive
+    ``instructions.md``/``skills/``/``hooks/``/``[agent]`` edits route finalists to paired inner-agent evaluation."""
 
     return bool(candidates) and all(
         item.get("template_only") or item.get("trivial_doc_edit") for item in candidates
@@ -1932,6 +1966,7 @@ def _check_timeout_incumbent_sensitivity(
     confidence: float,
     deterministic: bool,
     max_under_replicated: int,
+    incumbent_is_naive_template: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Defense-in-depth sensitivity gate when ``decision["adopted"]`` is True despite one or more
     incumbent tasks being under-replicated with zero ``status == "finished"`` replicates (100% timeouts).
@@ -1960,6 +1995,7 @@ def _check_timeout_incumbent_sensitivity(
         gates,
         seed,
         confidence=confidence,
+        incumbent_is_naive_template=incumbent_is_naive_template,
         **({"deterministic": True} if deterministic else {}),
     ).to_dict()
     if not clean_dec.get("adopted"):
@@ -3118,6 +3154,80 @@ class Evolution:
         agg = round(sum(v["probe_pass_rate"] for v in by_task.values()) / len(by_task), 4)
         return by_task, agg
 
+    def _incumbent_is_naive_template(
+        self,
+        view: Mapping[str, Any] | None = None,
+        *,
+        incumbent_digest: str | None = None,
+    ) -> bool:
+        """True iff incumbent matches seed digest OR its recorded static template local mean is
+        ``<= COLD_START_NAIVE_LOCAL_SCORE`` (0.05).
+
+        Strictly relies on visible local/digest identity (``seed.digest`` and ``LOCAL_STAGE`` candidate
+        ``smoke`` records) — NEVER peeks at hidden ``SCORED_STAGE`` or holdout scores.
+        """
+
+        if not isinstance(view, Mapping):
+            return False
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "").strip()
+        inc_dig = str(incumbent_digest or "").strip()
+        if not inc_dig:
+            inc_dig = str(view.get("incumbent") or "").strip()
+        if not inc_dig:
+            finished = [
+                r for r in (view.get("rounds") or ())
+                if isinstance(r, Mapping) and r.get("finished")
+            ]
+            if finished:
+                inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
+        if not inc_dig:
+            inc_dig = seed_dig
+        if seed_dig and inc_dig and inc_dig == seed_dig:
+            return True
+        if not inc_dig:
+            return False
+
+        def _smoke_local_mean(smoke_obj: Any) -> float | None:
+            if not isinstance(smoke_obj, Mapping):
+                return None
+            tasks_map = smoke_obj.get("tasks")
+            if isinstance(tasks_map, Mapping):
+                vals = [
+                    float(v)
+                    for item in tasks_map.values()
+                    if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None
+                ]
+                if vals:
+                    return float(sum(vals) / len(vals))
+            return finite_float(smoke_obj.get("score"))
+
+        for round_ in reversed(view.get("rounds") or ()):
+            if not isinstance(round_, Mapping):
+                continue
+            for cand in round_.get("candidates") or ():
+                if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
+                    continue
+                if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
+                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
+            for st in reversed(round_.get("relay_stages") or ()):
+                if not isinstance(st, Mapping):
+                    continue
+                for cand in st.get("candidates") or ():
+                    if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
+                        continue
+                    if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
+                        return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
+        for st in reversed(view.get("bootstrap_steps") or ()):
+            if not isinstance(st, Mapping):
+                continue
+            for cand in (*(st.get("candidates") or ()), *(st.get("frontier") or ())):
+                if not isinstance(cand, Mapping) or str(cand.get("digest") or "").strip() != inc_dig:
+                    continue
+                if (local_mean := _smoke_local_mean(cand.get("smoke"))) is not None:
+                    return local_mean <= COLD_START_NAIVE_LOCAL_SCORE
+        return False
+
     def _calibrated_target_probe_bar(
         self,
         view: Mapping[str, Any] | None = None,
@@ -3127,7 +3237,7 @@ class Evolution:
         extra_entries: Sequence[Mapping[str, Any]] = (),
         task_ids: Collection[str] | None = None,
         mode: str = "outer",
-        incumbent_is_naive_template: bool = False,
+        incumbent_is_naive_template: bool | None = None,
         candidate_local_score: float | None = None,
         bootstrap_floor: float | None = None,
         allow_unrequired: bool = False,
@@ -3139,17 +3249,26 @@ class Evolution:
             if not allow_unrequired:
                 return None
             policy = replace(policy, require_probes=True)
+        inc_is_naive = (
+            bool(incumbent_is_naive_template)
+            if incumbent_is_naive_template is not None
+            else (
+                self._incumbent_is_naive_template(view, incumbent_digest=incumbent_digest)
+                if isinstance(view, Mapping)
+                else False
+            )
+        )
         inc_rate = finite_float(incumbent_probe_rate)
         if inc_rate is None and (isinstance(view, Mapping) or extra_entries):
             _, inc_rate = self._incumbent_probe_summary(
                 view, incumbent_digest, extra_entries=extra_entries, task_ids=task_ids
             )
-        if inc_rate is None and mode == "outer" and policy.min_probe_pass_rate is not None:
+        if inc_rate is None and mode in ("outer", "relay") and policy.min_probe_pass_rate is not None:
             return round(float(policy.min_probe_pass_rate), 4)
         return policy.effective_probe_target(
             incumbent_pass_rate=inc_rate,
             incumbent_episode_pass_rate=inc_rate,
-            incumbent_is_naive_template=incumbent_is_naive_template,
+            incumbent_is_naive_template=inc_is_naive,
             candidate_local_score=candidate_local_score,
             mode=mode,
             bootstrap_floor=bootstrap_floor,
@@ -3495,6 +3614,44 @@ class Evolution:
                     out[tid] = float(sc)
         return out
 
+    def _holdout_verify_reserve_seconds(self, view: Mapping[str, Any] | None = None) -> float:
+        """Compute wave-max holdout verification reserve seconds before ``deadline_unix``.
+
+        Supports explicit override via ``ECOGYM_HOLDOUT_RESERVE_MINUTES``; otherwise, when
+        ``auto_verify_on_finish=True`` and holdout tasks exist, reserves
+        ``waves * (minutes * 60) + 900`` bounded to ``[2400, 5400]`` seconds (40-90 min).
+        """
+
+        raw_env = os.environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES")
+        if raw_env is not None and raw_env.strip() != "":
+            try:
+                env_mins = float(raw_env.strip())
+                if math.isfinite(env_mins) and env_mins >= 0.0:
+                    return env_mins * 60.0
+            except ValueError:
+                pass
+        cfg_reserve = float(getattr(self.config, "holdout_verify_reserve_seconds", 2400.0))
+        holdout_tasks = tuple(getattr(getattr(self, "suite", None), "holdout", ()) or ())
+        if not (bool(getattr(self.config, "auto_verify_on_finish", False)) and holdout_tasks):
+            return cfg_reserve
+        seed_obj = view.get("seed") if isinstance(view, Mapping) and isinstance(view.get("seed"), Mapping) else {}
+        seed_dig = str(seed_obj.get("digest") or "").strip()
+        inc_dig = str(view.get("incumbent") or "").strip() if isinstance(view, Mapping) else ""
+        if not inc_dig and isinstance(view, Mapping):
+            finished = [
+                r for r in (view.get("rounds") or ())
+                if isinstance(r, Mapping) and r.get("finished")
+            ]
+            if finished:
+                inc_dig = str(finished[-1].get("incumbent_after") or "").strip()
+        if not inc_dig:
+            inc_dig = seed_dig
+        n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
+        waves = max(1, math.ceil((n_arms * len(holdout_tasks)) / max(1, int(self.config.concurrency))))
+        est_sec = waves * (float(self.config.minutes) * 60.0) + 900.0
+        wave_reserve = min(5400.0, max(2400.0, est_sec))
+        return max(cfg_reserve, wave_reserve)
+
     def _deadline_wind_down_needed(
         self,
         view: Mapping[str, Any],
@@ -3507,7 +3664,7 @@ class Evolution:
             return None
         now = time.time()
         remaining = float(deadline) - now
-        reserve = float(getattr(self.config, "holdout_verify_reserve_seconds", 2400.0))
+        reserve = self._holdout_verify_reserve_seconds(view)
         ft_expected = self._fast_track_regime(generation, dict(view)) if generation > 0 else False
         est_round = estimate_upcoming_round_seconds(
             view,
@@ -3544,12 +3701,20 @@ class Evolution:
         self,
         run_id: str,
         result: dict[str, Any],
+        *,
+        stop: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        """Trigger ``verify_holdout`` automatically on finish when ``auto_verify_on_finish=True``."""
+        """Trigger ``verify_holdout`` automatically on finish when ``auto_verify_on_finish=True``.
+
+        Ignores ``deadline_unix`` proximity (honors explicit user ``stop`` / ``cancel`` only) and runs
+        strictly after ``status == "finished"`` is committed so holdout results never leak into evolution.
+        """
 
         if not bool(getattr(self.config, "auto_verify_on_finish", False)):
             return result
         if not getattr(getattr(self, "suite", None), "holdout", ()):
+            return result
+        if self.cancel.is_set() or (stop is not None and stop()):
             return result
         try:
             view = self.view(run_id)
@@ -3778,7 +3943,7 @@ class Evolution:
                         _ACTIVE_MODEL_RUNS = max(0, _ACTIVE_MODEL_RUNS - 1)
                         is_last = _ACTIVE_MODEL_RUNS == 0
                     self._release_model_context(last_active_run=is_last)
-        return self._maybe_auto_verify_holdout(run_id, final_result)
+        return self._maybe_auto_verify_holdout(run_id, final_result, stop=stop)
 
     def _rounds(self, run_id: str, stop: Callable[[], bool] | None) -> dict[str, Any] | None:
         """Every remaining round; the recorded result when the run had already finished, else None."""
@@ -4060,15 +4225,16 @@ class Evolution:
         )
 
     def _auto_fast_track_force_template_only(self, generation: int, view: Mapping[str, Any]) -> bool:
-        """True when sticky ``auto_fast_track`` is active on a non-final generation and should default
-        ``force_template_only=True`` so routine shell/doc edits do not cancel fast-track."""
+        """Always False for Gen 1+ evolution rounds (V31 Pillar 2).
 
-        if generation <= 0 or generation >= self.config.generations:
-            return False
-        if self.config.template_fast_track or not self.config.auto_fast_track:
-            return False
-        eligible, _ = self._auto_fast_track_state(view)
-        return eligible
+        Sticky ``force_template_only=True`` is removed from Gen 1+ so substantive doc/instruction/skill/hook
+        co-evolution is never hard-blocked pre-eval; bounded linted doc updates ride fast-track while
+        substantive shell edits automatically route finalists to paired stochastic inner-agent evaluation.
+        Cold-start bootstrap explicitly passes ``force_template_only=True``.
+        """
+
+        del generation, view
+        return False
 
     def _fast_track_regime(self, generation: int, view: dict[str, Any]) -> bool:
         """Whether this generation operates in the high-template-retention fast-track regime, where splitting the
@@ -4120,14 +4286,15 @@ class Evolution:
         )
         task_cap = self.suite.gates.task_cap
         cap_txt = f"{task_cap:g}" if task_cap is not None else f"{PARETO_TIE:g}"
-        sticky_suffix = (
-            "（自动快速通道已激活，默认启用 `force_template_only=True` 保留在任外壳，"
-            "避免零散文档改写意外退出快速通道。）"
+        co_evo_suffix = (
+            "（允许随模板协同更新有界合规的 `memory/lessons.md` ≤40 行或 `instructions.md` ≤15 行并保持快速通道；"
+            "若对 `instructions.md`（>15 行）、`skills/`、`hooks/` 或 `[agent]` 做实质性改写，将不予预筛硬拦截，"
+            "并在入围终审后自动路由至配对随机智能体回合实测，杜绝未实测搭便车。）"
             if sticky_auto
             else ""
         )
         return (
-            f"{when}：这一代的候选如果都只改 `template/`（指令、技能、经验、钩子和 [agent] 都不改），"
+            f"{when}：这一代的候选如果只改 `template/`（或附带上述有界合规文档更新），"
             "就不跑智能体回合，每个版本的模板在每个训练任务的隐藏期上各评一次。"
             f"这时的比较是确定性的：常规门控要求平均增益大于实用门槛且区间下限大于 0，"
             f"单任务退步上限为 {cap_txt}（关键时距未超限）；"
@@ -4136,7 +4303,7 @@ class Evolution:
             f"若平均增益未过实用门槛但大于 {pareto_floor:g}（关键时距未超限），"
             f"只要满足「区间下限大于 0 且无任务变差超过 {PLATEAU_TASK_TOLERANCE}」"
             f"或「至少一个任务达标提升且无任务变差超过 {PARETO_TIE}」，"
-            f"也可作为平台期严格帕累托改进采纳。{sticky_suffix}"
+            f"也可作为平台期严格帕累托改进采纳。{co_evo_suffix}"
         )
 
     def _incumbent_has_complete_agent_episodes(self, view: dict[str, Any], incumbent_digest: str) -> bool:
@@ -4181,6 +4348,20 @@ class Evolution:
 
         repeats = int(getattr(getattr(self, "config", None), "repeats", 2) or 2)
         return max(8, repeats * 4)
+
+    def _effective_incumbent_min_pool_reps(self) -> int:
+        """Concurrency-aware minimum unbiased incumbent pool replicates per task.
+
+        Returns ``max(repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)`` (4) when ``concurrency >= 2 * len(tasks)``,
+        else ``max(2, repeats)`` so lower-concurrency runs avoid extra serial incumbent top-up waves.
+        """
+
+        repeats = max(1, int(getattr(getattr(self, "config", None), "repeats", 2) or 2))
+        conc = max(1, int(getattr(getattr(self, "config", None), "concurrency", 4) or 4))
+        n_tasks = max(1, len(getattr(self, "tasks", ()) or ()))
+        if conc >= 2 * n_tasks:
+            return max(repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+        return max(2, repeats)
 
     def _round_relay_incumbent_entries(
         self,
@@ -4359,7 +4540,7 @@ class Evolution:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                         continue
-                    if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                    if is_stale_pool_round and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps():
                         continue
                     if len(by_task.get(tid, ())) >= max_pool_reps:
                         continue
@@ -4660,12 +4841,13 @@ class Evolution:
                         )
                         if _stale_tps_stochastic_reuse_triggered(matched_all, live_recent):
                             continue
-                        # Incremental top-up guard: never freeze an under-pooled (n_pool < 4/task) stochastic
-                        # incumbent across generations; let incremental refresh add 1 rep/task until n_pool >= 4.
+                        # Incremental top-up guard: never freeze an under-pooled stochastic incumbent across
+                        # generations; let incremental refresh add 1 rep/task until n_pool >= effective min pool.
                         if self.config.repeats >= 2:
                             hist_pool = _get_hist_pool()
+                            eff_min_pool = self._effective_incumbent_min_pool_reps()
                             if any(
-                                len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                                len(hist_pool.get(tid, ())) < eff_min_pool
                                 for tid in task_ids
                             ):
                                 continue
@@ -4722,7 +4904,7 @@ class Evolution:
                     if pool_is_stochastic
                     else []
                 )
-                min_needed = max(self.config.repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+                min_needed = max(self.config.repeats, self._effective_incumbent_min_pool_reps())
                 if (
                     not _stale_tps_stochastic_reuse_triggered(pool_entries_all, live_recent_pool)
                     and all(
@@ -4943,21 +5125,22 @@ class Evolution:
                                 )
                             else:
                                 refresh_tasks[tid] = max(1, self.config.repeats - len(hist_t))
+                eff_min_pool = self._effective_incumbent_min_pool_reps()
                 if (
                     eff_pool_floor is None
                     and is_stochastic
                     and self.config.repeats >= 2
-                    and any(len(hist_pool.get(tid, ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS for tid in task_ids)
-                    and any(len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS for tid in task_ids)
+                    and any(len(hist_pool.get(tid, ())) >= eff_min_pool for tid in task_ids)
+                    and any(len(hist_pool.get(tid, ())) < eff_min_pool for tid in task_ids)
                 ):
                     reused_stable = [
                         e for e in reused_stable
-                        if len(hist_pool.get(str(e.get("task") or ""), ())) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                        if len(hist_pool.get(str(e.get("task") or ""), ())) >= eff_min_pool
                     ]
                     for tid in task_ids:
                         if (
                             tid not in refresh_tasks
-                            and len(hist_pool.get(tid, ())) < STOCHASTIC_INCUMBENT_MIN_POOL_REPS
+                            and len(hist_pool.get(tid, ())) < eff_min_pool
                         ):
                             refresh_tasks[tid] = 1
                 if reused_stable and refresh_tasks:
@@ -4974,7 +5157,7 @@ class Evolution:
             )
             min_needed = max(
                 self.config.repeats,
-                STOCHASTIC_INCUMBENT_MIN_POOL_REPS,
+                self._effective_incumbent_min_pool_reps(),
                 int(min_pool_reps or 0),
             )
             partial_reused: list[dict[str, Any]] = []
@@ -5955,6 +6138,7 @@ class Evolution:
         incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
         *,
         task_groups: Mapping[str, str] | None = None,
+        incumbent_is_naive_template: bool = False,
     ) -> CandidateValidityVerdict:
         """Evaluate ``evaluate_candidate_gates`` with incumbent ``active_control_pass_rate`` & ``skipped_empty``."""
 
@@ -5982,6 +6166,8 @@ class Evolution:
             incumbent_active_control_pass_rate=inc_ac_agg,
             incumbent_group_active_control_rates=inc_group_ac or None,
             incumbent_diagnostics=inc_diags_map or None,
+            incumbent_is_naive_template=incumbent_is_naive_template,
+            mode="outer",
         )
 
     @staticmethod
@@ -6017,6 +6203,7 @@ class Evolution:
         entries: Sequence[dict[str, Any]],
         *,
         incumbent_harness: Harness | None = None,
+        incumbent_is_naive_template: bool = False,
     ) -> bool:
         """Return True when at least one candidate would pass deterministic suite comparison."""
 
@@ -6063,9 +6250,15 @@ class Evolution:
                 {"run": run_id, "generation": generation, "candidate": candidate["name"]},
                 confidence=confidence,
                 deterministic=True,
+                incumbent_is_naive_template=incumbent_is_naive_template,
             )
             if decision.adopted:
-                v2_verdict = self._evaluate_outer_v2_gates(pairs, inc_by_task, task_groups=task_groups)
+                v2_verdict = self._evaluate_outer_v2_gates(
+                    pairs,
+                    inc_by_task,
+                    task_groups=task_groups,
+                    incumbent_is_naive_template=incumbent_is_naive_template,
+                )
                 if v2_verdict.ok:
                     return True
         return False
@@ -6319,12 +6512,16 @@ class Evolution:
         )
         boot_probe_floor = round(max(0.55, min_probe_rate - 0.10), 4) if min_probe_rate is not None else None
 
+        boot_inc_naive = (
+            self._incumbent_is_naive_template(view, incumbent_digest=incumbent.digest)
+            or (inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE)
+        )
         probe_target_rate = self._calibrated_target_probe_bar(
             view,
             incumbent.digest,
             incumbent_probe_rate=inc_agent_probe_rate,
             mode="outer",
-            incumbent_is_naive_template=(inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE),
+            incumbent_is_naive_template=boot_inc_naive,
             allow_unrequired=(min_probe_rate is not None or inc_agent_probe_rate is not None),
         )
         if probe_target_rate is None and min_probe_rate is not None:
@@ -6475,20 +6672,35 @@ class Evolution:
                     proposer_model=chosen_model,
                 )
                 boot_label = f"b{step}{raw_cand['name']}"
-                if raw_cand.get("status") == "proposed" and not template_only:
+                boot_shell_paths = {
+                    str(ch.get("path") or "")
+                    for ch in (raw_cand.get("changes") or ())
+                    if isinstance(ch, Mapping)
+                    and not str(ch.get("path") or "").startswith("template/")
+                    and str(ch.get("path") or "") != "harness.toml"
+                }
+                boot_allowed_doc = bool(
+                    body.get("trivial_doc_edit") and boot_shell_paths == {"memory/lessons.md"}
+                )
+                if raw_cand.get("status") == "proposed" and not (template_only or boot_allowed_doc):
                     raw_cand["status"] = "rejected"
                     raw_cand["ok"] = False
                     raw_cand["problems"] = [*raw_cand.get("problems", []), "模板引导阶段仅接受纯 template/ 改动"]
                     body["status"] = "rejected"
                     body["problems"] = list(raw_cand["problems"])
-                if raw_cand.get("status") == "proposed" and template_only and raw_cand.get("harness") is not None:
+                if (
+                    raw_cand.get("status") == "proposed"
+                    and (template_only or boot_allowed_doc)
+                    and raw_cand.get("harness") is not None
+                ):
                     valid_cands.append({
                         **body,
                         "name": raw_cand["name"],
                         "label": boot_label,
                         "step": step,
                         "harness": raw_cand["harness"],
-                        "template_only": True,
+                        "template_only": bool(template_only),
+                        **({"trivial_doc_edit": True} if boot_allowed_doc else {}),
                     })
                     if body.get("behavior"):
                         prior_known.setdefault(str(body["behavior"]), f"模板引导前序候选 {boot_label}")
@@ -6594,9 +6806,13 @@ class Evolution:
                             {"run": run_id, "bootstrap_step": step, "candidate": cand["name"]},
                             confidence=conf,
                             deterministic=True,
+                            incumbent_is_naive_template=boot_inc_naive,
                         )
                         probe_verdict = evaluate_probe_gate(
-                            pairs, self.suite.gates, min_required_rate=min_probe_rate
+                            pairs,
+                            self.suite.gates,
+                            min_required_rate=min_probe_rate,
+                            incumbent_is_naive_template=boot_inc_naive,
                         )
                         probe_passed = bool(probe_verdict.passed)
                         probe_rate = probe_verdict.candidate_pass_rate
@@ -6768,11 +6984,13 @@ class Evolution:
             )
             early_strong, early_groups_healthy, early_score = _cand_strong_and_healthy(base_cand)
 
+            early_exit_margin = BOOTSTRAP_EARLY_GRAD_MARGIN if (max_steps >= 2 and step < max_steps) else 0.0
+
             if (
                 base_ok
                 and base_cand is not None
                 and early_score is not None
-                and early_score >= inc_agent_score
+                and early_score >= inc_agent_score + early_exit_margin
                 and bool(base_cand.get("group_balanced"))
             ):
                 completed = True
@@ -6787,7 +7005,7 @@ class Evolution:
                 and early_score is not None
                 and (
                     (eff_gains and eff_gains[-1] < BOOTSTRAP_PLATEAU_MIN_GAIN)
-                    or (early_score >= inc_agent_score and early_groups_healthy)
+                    or (early_score >= inc_agent_score + early_exit_margin and early_groups_healthy)
                 )
             ):
                 completed = True
@@ -6836,7 +7054,28 @@ class Evolution:
                     max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
                     reason_prefix="max_steps",
                 )
-                if max_ok and max_cand is not None:
+                max_score = finite_float(max_cand.get("det_score")) if max_cand is not None else None
+                if max_steps == 1:
+                    if (
+                        max_ok
+                        and max_cand is not None
+                        and max_score is not None
+                        and max_score >= inc_agent_score
+                    ):
+                        graduated = True
+                        exit_reason = max_reason
+                        graduated_cand = dict(max_cand)
+                    else:
+                        graduated = False
+                        if (
+                            max_score is not None
+                            and inc_tpl_score < max_score < inc_agent_score
+                            and max_reason in ("max_steps_hard_gates_passed", "max_steps_below_agent_baseline")
+                        ):
+                            exit_reason = "single_step_stepping_stone"
+                        else:
+                            exit_reason = max_reason
+                elif max_ok and max_cand is not None:
                     graduated = True
                     exit_reason = max_reason
                     graduated_cand = dict(max_cand)
@@ -6897,7 +7136,12 @@ class Evolution:
         incumbent = resolve(state.incumbent)
         prev_target_bar = getattr(self, "_active_target_probe_bar", None)
         self._active_target_probe_bar = self._calibrated_target_probe_bar(
-            view, incumbent.digest, mode="outer"
+            view,
+            incumbent.digest,
+            mode="outer",
+            incumbent_is_naive_template=self._incumbent_is_naive_template(
+                view, incumbent_digest=incumbent.digest
+            ),
         )
         self._last_session_drafts = []
         try:
@@ -7057,7 +7301,8 @@ class Evolution:
                     _task_entries_unstable_for_reuse(pool_entries.get(task.id, ()))
                     for task in self.tasks
                 )
-                if reused_pack is not None and min_hist >= 4 and not has_unstable_hist:
+                eff_min_pool = self._effective_incumbent_min_pool_reps()
+                if reused_pack is not None and min_hist >= eff_min_pool and not has_unstable_hist:
                     return reused_pack[0], None, None
                 targeted_grad = self._targeted_incumbent_reuse_plan(
                     view,
@@ -7065,7 +7310,7 @@ class Evolution:
                     snapshot,
                     measurement,
                     generation,
-                    min_pool_reps=STOCHASTIC_INCUMBENT_MIN_POOL_REPS,
+                    min_pool_reps=eff_min_pool,
                 )
                 if targeted_grad is not None:
                     return targeted_grad[0], None, targeted_grad[1]
@@ -7316,7 +7561,14 @@ class Evolution:
                     _cleanup_probe()
                     raise
                 if all(usable(entry) for entry in probe_entries) and not self._any_fast_track_passes(
-                    run_id, generation, candidates, probe_entries, incumbent_harness=incumbent
+                    run_id,
+                    generation,
+                    candidates,
+                    probe_entries,
+                    incumbent_harness=incumbent,
+                    incumbent_is_naive_template=self._incumbent_is_naive_template(
+                        view, incumbent_digest=incumbent.digest
+                    ),
                 ):
                     fast_tracked = True
                     plan = probe_plan
@@ -7607,6 +7859,7 @@ class Evolution:
         all_cand_usable = [
             entry for entry in entries if entry.get("role") == "candidate" and usable(entry)
         ]
+        inc_is_naive_round = self._incumbent_is_naive_template(view, incumbent_digest=incumbent.digest)
         with self._reuse_ledger(all_cand_usable) as cand_ledger:
             for candidate in candidates:
                 pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
@@ -7687,14 +7940,19 @@ class Evolution:
                     pair_det = fast_tracked or _all_scored_on_fixed_start(
                         compared_entries, candidate["name"], self.tasks
                     )
-                    decision = compare_suite(pairs, self.suite.gates, {"run": run_id, "generation": generation,
-                                                                       "candidate": candidate["name"]},
-                                             confidence=confidence,
-                                             **({"deterministic": True} if pair_det else {})).to_dict()
+                    decision = compare_suite(
+                        pairs,
+                        self.suite.gates,
+                        {"run": run_id, "generation": generation, "candidate": candidate["name"]},
+                        confidence=confidence,
+                        incumbent_is_naive_template=inc_is_naive_round,
+                        **({"deterministic": True} if pair_det else {}),
+                    ).to_dict()
                     v2_verdict = self._evaluate_outer_v2_gates(
                         pairs,
                         {task.id: filtered_pool.get(task.id, []) for task in self.tasks},
                         task_groups=self._task_groups_map(),
+                        incumbent_is_naive_template=inc_is_naive_round,
                     )
                     if v2_verdict.incumbent_active_control_pass_rate is not None:
                         decision["incumbent_active_control_pass_rate"] = v2_verdict.incumbent_active_control_pass_rate
@@ -7761,6 +8019,7 @@ class Evolution:
                             confidence=confidence,
                             deterministic=pair_det,
                             max_under_replicated=max_under_replicated,
+                            incumbent_is_naive_template=inc_is_naive_round,
                         )
                         decision["timeout_incumbent_sensitivity"] = sens_report
                         if not sens_ok:
@@ -8552,7 +8811,10 @@ class Evolution:
                         else:
                             if entry.get("role") != "incumbent" or tid not in fresh_tasks:
                                 continue
-                        if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                        if (
+                            is_stale_pool_round
+                            and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps()
+                        ):
                             continue
                         bucket = pooled.setdefault(tid, [])
                         if len(bucket) < max_pool_reps:
@@ -8753,7 +9015,10 @@ class Evolution:
                             continue
                         if tid not in pool or len(pool[tid]) >= max_pool_reps:
                             continue
-                        if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                        if (
+                            is_stale_pool_round
+                            and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps()
+                        ):
                             continue
                         if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                             continue
@@ -8886,7 +9151,7 @@ class Evolution:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                         continue
-                    if is_stale_pool_round and recent_counts.get(tid, 0) >= STOCHASTIC_INCUMBENT_MIN_POOL_REPS:
+                    if is_stale_pool_round and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps():
                         continue
                     if len(out.get(tid, ())) >= max_pool_reps:
                         continue
@@ -9319,6 +9584,8 @@ class Evolution:
                     active_meas = self._measurement()
                     if not self._harness_uses_model_tools(incumbent):
                         active_bmeas = self._base_measurement()
+                seed_obj_ev = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+                seed_digest_ev = str(seed_obj_ev.get("digest") or "")
                 ev_opt_payload: dict[str, Any] = {
                     "agent_local_baseline": agent_local_baseline or None,
                     "bootstrap_mode": bool(bootstrap_mode),
@@ -9328,6 +9595,7 @@ class Evolution:
                     "drafts_dir": self._drafts_dir(run_id),
                     "measurement": active_meas,
                     "base_measurement": active_bmeas,
+                    "seed_digest": seed_digest_ev,
                 }
                 if gate is not None:
                     ev_opt_payload["service_gate"] = gate
@@ -9549,11 +9817,17 @@ class Evolution:
             and any(item["path"].startswith("template/") for item in changes)
             and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
         )
+        harness_obj = candidate.get("harness")
         is_trivial_doc_edit = (
             not is_template_only_diff
-            and _is_trivial_doc_only_shell_edit(changes, agent_changed)
+            and _is_trivial_doc_only_shell_edit(
+                changes,
+                agent_changed,
+                harness=harness_obj,
+                local_selection=getattr(self.config, "local_selection", DEFAULT_LOCAL_SELECTION),
+                forbidden_terms_list=forbidden_terms(self.tasks) if getattr(self, "tasks", None) else (),
+            )
         )
-        harness_obj = candidate.get("harness")
         shell_dig = candidate.get("non_template_shell_digest") or _safe_shell_digest(harness_obj)
         tpl_dig = candidate.get("template_digest") or _safe_template_digest(harness_obj)
         tpl_sig_norm = _normalize_template_sig(candidate.get("template_sig"))
@@ -10566,13 +10840,15 @@ class Evolution:
         fin_has_probes = any(getattr(t, "probes", None) for t in getattr(self, "tasks", ())) or any(
             isinstance(ep.get("probes"), Mapping) for ep in all_stage_eps
         )
+        fin_inc_is_naive = self._incumbent_is_naive_template(live_view, incumbent_digest=incumbent.digest)
         fin_req_probe = (
             self._calibrated_target_probe_bar(
                 live_view,
                 incumbent.digest,
                 incumbent_probe_rate=fin_inc_probe_rate,
                 extra_entries=all_stage_eps,
-                mode="outer",
+                mode="relay",
+                incumbent_is_naive_template=fin_inc_is_naive,
             )
             if fin_has_probes
             else None
@@ -10588,6 +10864,7 @@ class Evolution:
             task_groups=fin_task_groups or None,
             min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
             incumbent_probes=fin_inc_probes or None,
+            incumbent_is_naive_template=fin_inc_is_naive,
         )
         resolved_finalists: list[tuple[str, str, dict[str, Any], Harness]] = []
         for idx, item in enumerate(finalists):
@@ -10792,6 +11069,9 @@ class Evolution:
             stage_min_delta = getattr(stage_gates, "min_delta", None)
             stage_task_cap = getattr(stage_gates, "task_cap", None)
             stage_task_groups = self._task_groups_map(stage_tasks)
+            stage_inc_is_naive = self._incumbent_is_naive_template(
+                stage_live_view, incumbent_digest=incumbent.digest
+            )
             stage_req_probe: float | None = None
             stage_max_diag = stage_policy.max_diagnostic_violation_rate
             stage_min_group_probe: float | None = None
@@ -10832,7 +11112,8 @@ class Evolution:
                         incumbent_probe_rate=stage_inc_probe_rate,
                         extra_entries=stage_entries,
                         task_ids=stage_task_id_set,
-                        mode="outer",
+                        mode="relay",
+                        incumbent_is_naive_template=stage_inc_is_naive,
                     )
                     if stage_has_probes
                     else None
@@ -10850,6 +11131,7 @@ class Evolution:
                     task_groups=stage_task_groups or None,
                     min_group_probe_rate=stage_min_group_probe,
                     incumbent_probes=stage_inc_probes or None,
+                    incumbent_is_naive_template=stage_inc_is_naive,
                 )
             else:
                 need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
@@ -10880,7 +11162,8 @@ class Evolution:
                         incumbent_probe_rate=stage_inc_probe_rate,
                         extra_entries=stage_entries,
                         task_ids=stage_task_id_set,
-                        mode="outer",
+                        mode="relay",
+                        incumbent_is_naive_template=stage_inc_is_naive,
                     )
                     if stage_has_probes
                     else None
@@ -10901,6 +11184,7 @@ class Evolution:
                     task_groups=stage_task_groups or None,
                     min_group_probe_rate=stage_min_group_probe,
                     incumbent_probes=stage_inc_probes or None,
+                    incumbent_is_naive_template=stage_inc_is_naive,
                 )
 
             allow_ss = stage < total_stages
@@ -10916,6 +11200,7 @@ class Evolution:
                 task_groups=stage_task_groups or None,
                 min_group_probe_rate=stage_min_group_probe,
                 incumbent_probes=stage_inc_probes or None,
+                incumbent_is_naive_template=stage_inc_is_naive,
             )
             if config.beam_width > 1:
                 stage_elites = pick_stage_elites(
@@ -10931,6 +11216,7 @@ class Evolution:
                     task_groups=stage_task_groups or None,
                     min_group_probe_rate=stage_min_group_probe,
                     incumbent_probes=stage_inc_probes or None,
+                    incumbent_is_naive_template=stage_inc_is_naive,
                 )
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,
