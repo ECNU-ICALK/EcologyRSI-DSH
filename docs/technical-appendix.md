@@ -26,7 +26,11 @@
   - [D1 2026-12-25 最新 4 路 V28 实时进化 10.5h 法医账本](#d1-2026-12-25-最新-4-路-v28-实时进化-105h-法医账本)
   - [D2 微宇宙 @2 物理孔隔离（4 路 10/10 代完结）](#d2-微宇宙-2-物理孔隔离4-路-1010-代完结)
   - [D3 跨领域 @1 全量进化记录与探针门控消融](#d3-跨领域-1-全量进化记录与探针门控消融)
-  - [D4 v1 四轨外部 SOTA 榜单与封存未来期验证](#d4-v1-四轨外部-sota-榜单与封存未来期验证)
+  - [D4 四轨 236 项外部基线完整榜单（v2 118 项 + v1 118 项）](#d4-四轨-236-项外部基线完整榜单v2-118-项--v1-118-项)
+    - [D4.1 温室控制 v2 完整 30 模型总榜（greenhouse.control.climate@1）](#d41-温室控制-v2-完整-30-模型总榜greenhousecontrolclimate1)
+    - [D4.2 微宇宙控制 v2 完整 29 模型总榜（microcosm.control.world_model@1）](#d42-微宇宙控制-v2-完整-29-模型总榜microcosmcontrolworld_model1)
+    - [D4.3 温室 v1 完整 30 模型 + 自进化总榜（greenhouse.wide.climate@2）](#d43-温室-v1-完整-30-模型--自进化总榜greenhousewideclimate2)
+    - [D4.4 微宇宙 v1 完整 29 模型 + 自进化总榜（microcosm.community@1）](#d44-微宇宙-v1-完整-29-模型--自进化总榜microcosmcommunity1)
   - [D5 反事实探针口径演进史与审计报告索引](#d5-反事实探针口径演进史与审计报告索引)
 - [附录 E 完整 20 项 CLI 命令环境变量与工程边界](#附录-e-完整-20-项-cli-命令环境变量与工程边界)
   - [E1 全部 20 项 CLI 顶层命令与子命令](#e1-全部-20-项-cli-顶层命令与子命令)
@@ -211,7 +215,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 | 领域 (`src/ecogym/domains/`) | 数据集（14 份） | 任务（15 项）· 目标 × 时距（格数） | `known_future` 语义与分层 | 反事实探针与裁剪前诊断 | 获取方式 |
 | --- | --- | --- | --- | --- | --- |
 | **温室气候** `greenhouse` | v1: `agc_cucumber_2018`, `agc_tomato_2019`<br>v2: `agc_cucumber_2018_v2`, `agc_tomato_2019_v2` | v1: `*.climate@1`（T/RH/CO₂ × `1,6,24h` = 9）<br>v2: `*.control_climate@1`（T/VPD/CO₂ × `1,6,24h` = 9；`hist=48h, embargo=24h`） | 4 原子设定值 `action`（暖气/通风/湿差/有效CO₂）+ 4 通道 3D NWP；`override_flag` 分层 | **5 项/任务**：`heating→temp(+1)`, `heating→vpd(+1)`, `vent→temp(+1, min_abs=0)`, `co2→co2(+1)`, `co2→temp_neutral(0)`；诊断 `greenhouse.psychrometrics@1`（`0≤VPD≤e_s(T)`、反推 RH `[0,100]`） | 手动下载 AGC 2018/2019 至 `$ECOGYM_DATA_ROOT/greenhouse/` |
-| **微藻微宇宙** `microcosm` | v1: `microcosm_algae_b1_2026`, `b2_2026`<br>v2 `@1`: `*_v2`<br>v2 `@2`: `*_v2_disjoint` | v1: `b1.community@1`（5×3=15）、`b2.community@1`（4×3=12）<br>v2: `b1.control@{1,2}`（15）、`b2.control@{1,2}`（12）；`hist=2d, embargo=3d` | 25× 脉冲 `dilution_event` + 温/光/光色/氮磷 `environment`；`dilution_shock_flag` 分层 | **16 项(B1) / 14 项(B2)**：稀释 `-1`、未接种零不变 `0`、磷 `+1`、氮 `+1`(B2)、遮光 ND `-1`、升温 `-1`(B1)；诊断 `microcosm.ecology@1`（`[0,8]`、未接种 `|raw|≤1e-6`） | **已内嵌仓库（~804 KB），零下载即跑** |
+| **微藻微宇宙** `microcosm` | v1: `microcosm_algae_b1_2026`, `b2_2026`<br>v2 `@1`: `*_v2`<br>v2 `@2`: `*_v2_disjoint` | v1: `b1.community@1`（5×3=15）、`b2.community@1`（4×3=12）<br>v2: `b1.control@{1,2}`（15）、`b2.control@{1,2}`（12）；`hist=2d, embargo=3d` | 25× 脉冲 `dilution_event` + 温/光/光色/氮磷 `environment`；`dilution_shock_flag` 分层 | **16 项(B1) / 14 项(B2)**：稀释 `-1`、未接种零不变 `0`、磷 `+1`、氮 `+1`(B2)、遮光 ND `-1`、升温 `-1`(B1)；诊断 `microcosm.ecology@1`（`[0,8]`、未接种 `abs(raw)≤1e-6`） | **已内嵌仓库（~804 KB），零下载即跑** |
 | **淡水水域** `aquatics` | `usgs_river_hourly`（1h, 10 站）<br>`neon_aquatics_daily`（1d, 10 站） | `usgs.river@1`（T/DO/log1pQ × `1,6,24h` = 9）<br>`neon.lakes@1`（T/DO/chla × `1,3,7d` = 9，`min_history_finite=4`）<br>`neon.thermal_do@1`（2×3=6） | USGS: 上游大坝下泄 `action` + ERA5 3D NWP（`storm_flow_flag`）；NEON: 真实 NOAA GEFS 3D NWP（`aquatic_event_flag`） | USGS **4 项**（气温→水温 `+1`/DO `-1`、降水/下泄→径流 `+1`）；NEON **3 项**（气温→水温 `+1`/DO `-1`、太阳辐射→叶绿素 `+1`）；诊断 `aquatics.water_physics@1`（非负 + 亨利定律 `DO ≤ 1.8·DO_sat(T)`） | `python -m ecogym.domains.aquatics.fetch --dataset all --include-gefs` |
 | **水文水库** `hydrology` | `resopsus_reservoir_daily`（1d, 10 水库） | `resopsus.reservoir@1`（入库流量/库容 × `1,3,7d` = 6；`hist=14d, embargo=7d`） | 人工下泄 `outflow_m3s`（严禁泄露未来入库）+ 7d 3D NWP；`high_release_flag` 分层 | **3 项**：`outflow→storage(-1)`、`outflow→inflow_neutral(0)`（防防洪混杂）、`nwp_precip→inflow(+1)`；诊断 `hydrology.water_balance@1`（非负 + 水量平衡残差） | `python -m ecogym.domains.hydrology.fetch` |
 | **生物反应器** `bioreactor` | `jena_wwtp_hourly`（1h UTC, Jena WWTP） | `jena.aeration@1`（DO/氨氮/硝态氮 × `1,6,24h` = 9；`hist=48h, embargo=24h`） | 原子曝气 `aeration_airflow`（进水流量仅历史可见）；`aeration_override_flag` 分层；**原生 LODO 零样本留出域** | **3 项**：`aeration→do(+1)`、`aeration→nh4(-1)`、`aeration→no3(+1)`（硝化计量 vs PID 混杂）；诊断 `bioreactor.nitrification@1`（区间、`DO≤15`、无机氮守恒） | `python -m ecogym.domains.bioreactor.fetch` |
@@ -456,18 +460,169 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 | `expert_equal_history` | 内置控制专家 | `0.2878` *(留出 `0.2936`)* | `0.0000` | `100.0%` | `0.00%` | GH `0.2273` / MC `0.3484` |
 | `past_only_expert` | 内置纯历史对照 | `0.1833` *(留出 `0.1762`)* | `-0.1045` | `55.0%` *(Dec 16 `32%`)* | `0.00%` | GH `0.1546` / MC `0.2120` |
 
-### D4 v1 四轨外部 SOTA 榜单与封存未来期验证
+### D4 四轨 236 项外部基线完整榜单（v2 118 项 + v1 118 项）
 
-118 项零泄漏四轨外部 SOTA 实测汇总（详见 [`v1 BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md)）：
+![四轨外部 SOTA 基线全景排行榜](images/fig6-external-baselines-leaderboard.png)
 
-| 轨道 / 方法 | `microcosm.community@1`（8 训 / 4 留） | `greenhouse.wide.climate@2`（8 训 / 2 留 / 封存 `validation`） |
-| --- | --- | --- |
-| **Track IV · 本项目 Mode A（CPU）** | **V9 G7a `evo:34c1dafba48d`：`0.4923`**（总榜 #1，纯模板 `0.4938`，G8 候选 `0.4947`；G0 `0.3878`）<br>*门控校准 V8 `evo:0ecf11c10dd9`：`0.3581 → G2a 0.4033`，G3a `0.4256` 因 95% 下限 `-0.00080` 被拦截* | **Local 4-Run G9：`0.2180 / 0.2160` · 封存 10 隔间 `0.093 → 0.175 (+0.082)`**（CPU #1）<br>Colab V14 `evo:94d45c01d94b`：`0.2109`（G0 `0.1419`）<br>早期 Colab V3→V4 `evo:f517a068ef03`：G4a/G7a 采纳 `0.2067` |
-| **Track IV · 本项目 Mode B（GPU）** | **V14 G2 `evo:0139a044b0f2`（`tabpfn_v2+ET`）：`0.4573`**（G0 `0.3321`，未采纳 G6 `0.4662`） | **V14 G7 `evo:96b307eb56ea`（`chronos3_cov` 融合）：`0.2542`**（G0 `0.1372`，超越 `Chronos3_Univar` `0.2315`、`Chronos2_Cov` `0.2311` 及全部 Track II/III） |
-| **Track I · 预训练基础模型（GPU 零样本）** | `TabPFNv2_Pooled` `0.4859 / 0.4758`（留出 #1） | `Chronos3_Small_Covariates` **`0.2690 / 0.2928`** |
-| **Track III · R3 因果在线流式** | `ExtraTrees_Online` `0.4799 / 0.4692` · `CatBoost_Online` `0.4379 / 0.4757` | GPU `Online_Chronos2_BiasCal` `0.2306 / 0.2587` · CPU `Online_EW4d_AdaptiveAR` `0.2034 / 0.2258` |
-| **Track II · R2 从零静态基线** | `Pooled_ET_Direct` `0.4788 / 0.4528` · `CatBoost_Huber` `0.4305 / 0.4664` | `EWMA_Diurnal_StaticAR` `0.1856 / 0.2177` |
-| **Built-in · 内置等历史专家** | `expert_equal_history` `0.4055 / 0.3937` | `expert_equal_history` `0.1464 / 0.1696` |
+本节完整收录全部 **`236` 项零泄漏外部 SOTA 基线实测**（`118` 项 v2 可控世界模型 + `118` 项 v1 历史预测基准；温室 **30 模型** × 微宇宙 **29 模型** × **4 大评测轨道** × **7 大方法家族** × [**38 篇同行评审文献**](../benchmarks/external_baselines/README.md)），均严格在 `stage == "model_selection"` 执行（封存 `validation`/`final_test` 零触碰），且所有多随机种子模型均报告 3 种子（`0, 1, 2`）精确配对 `mean ± std`。原始 JSON 与聚合报告见 [`v2 BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md) 与 [`v1 BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md)；配套全景图表见 [v2 精度–因果总览](images/benchmark-control-v2-overview.png) · [v2 跨领域对照](images/benchmark-control-v2-cross-domain.png) · [v1 双域四轨总览](images/benchmark-dual-domain-overview.png)。
+
+#### D4.1 温室控制 v2 完整 30 模型总榜（`greenhouse.control.climate@1`）
+
+> 8 训练 + 2 留出（`Sonoma`、`Automatoes`）；`2026-12-16` `@1` 旧严格探针口径（共 `49` 项探针，详见 [D5](#d5-反事实探针口径演进史与审计报告索引)）；Exact Wilcoxon `p` 与 `W/L/T` 均为全 10 隔间配对检验 `vs past_only_expert_equal_history`。配套详细柱状图见 [`benchmark-control-v2-greenhouse.png`](images/benchmark-control-v2-greenhouse.png)。
+
+| # | Method | Track | Train (8) | Holdout (2) | All | Δ vs `past_only` | Routine / Override | Probes | Pre-Clip Viol | Exact Wilcoxon `p` (W/L/T) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | `Chronos3_Small_FutureCov` | Track I (Foundation) | 0.4154 | 0.4581 | 0.4239 | +0.2724 | 0.3952 / 0.4252 | 47% (23/49) | 0.00% | 0.0020 (10/0/0) |
+| 2 | `Chronos2_FutureCov` | Track I (Foundation) | 0.3678 | 0.3918 | 0.3726 | +0.2211 | 0.3372 / 0.3641 | 41% (20/49) | 0.00% | 0.0020 (10/0/0) |
+| 3 | `Online_Chronos2_Future_BiasCal` | Track III (R3 Online) | 0.3678 | 0.3915 | 0.3726 | +0.2211 | 0.3377 / 0.3638 | 41% (20/49) | 0.00% | 0.0020 (10/0/0) |
+| 4 | `Online_Control_Ridge` | Track III (R3 Online) | 0.3172 | 0.3444 | 0.3226 | +0.1711 | 0.2923 / 0.3287 | 67% (33/49) | 0.05% | 0.0020 (10/0/0) |
+| 5 | `TiRex2_Multivar` | Track I (Foundation) | 0.3007 | 0.3646 | 0.3135 | +0.1620 | 0.2827 / 0.3123 | 51% (25/49) | 0.00% | 0.0020 (10/0/0) |
+| 6 | `TimesFM25_XReg_Future` | Track I (Foundation) | 0.3123 | 0.2509 | 0.3000 | +0.1485 | 0.2767 / 0.2997 | 53% (26/49) | 0.14% | 0.0020 (10/0/0) |
+| 7 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | 0.2876 ± 0.0003 | 0.2904 ± 0.0010 | 0.2882 ± 0.0001 | +0.1367 | 0.2649 / 0.2795 | 41% (20/49) | 0.00% | 0.0020 (10/0/0) |
+| 8 | `Online_CatBoost` | Track III (R3 Online) | 0.2814 ± 0.0005 | 0.3046 ± 0.0009 | 0.2860 ± 0.0006 | +0.1345 | 0.2609 / 0.2754 | 53% (26/49) | 0.00% | 0.0020 (10/0/0) |
+| 9 | `TabM_Control` | Track II (R2 Scratch) | 0.2498 ± 0.0012 | 0.2750 ± 0.0005 | 0.2549 ± 0.0009 | +0.1034 | 0.2264 / 0.2431 | 65% (32/49) | 0.00% | 0.0020 (10/0/0) |
+| 10 | `Control_Ridge` | Track II (R2 Scratch) | 0.2505 | 0.2655 | 0.2535 | +0.1020 | 0.2220 / 0.2528 | 67% (33/49) | 0.09% | 0.0039 (9/1/0) |
+| 11 | `TabICLv2_Control` | Track I (Foundation) | 0.2310 ± 0.0012 | 0.2820 ± 0.0012 | 0.2412 ± 0.0008 | +0.0897 | 0.2155 / 0.2138 | 49% (24/49) | 0.00% | 0.0039 (9/1/0) |
+| 12 | `Chronos3_Small_Univar` | Track I (Foundation) | 0.2417 | 0.2207 | 0.2375 | +0.0860 | 0.2208 / 0.2018 | 39% (19/49) | 0.00% | 0.0020 (10/0/0) |
+| 13 | `expert_equal_history` | Built-in | 0.2321 | 0.2512 | 0.2359 | +0.0844 | 0.2119 / 0.2252 | 100% (49/49) | 0.00% | 0.0020 (10/0/0) |
+| 14 | `ExtraTrees_Control` | Track II (R2 Scratch) | 0.2336 ± 0.0003 | 0.2378 ± 0.0007 | 0.2344 ± 0.0004 | +0.0829 | 0.2196 / 0.2074 | 55% (27/49) | 0.01% | 0.0039 (9/1/0) |
+| 15 | `CatBoost_Control` | Track II (R2 Scratch) | 0.2288 ± 0.0014 | 0.2483 ± 0.0014 | 0.2327 ± 0.0009 | +0.0812 | 0.2116 / 0.2091 | 57% (28/49) | 0.00% | 0.0039 (9/1/0) |
+| 16 | `XGBoost_Control` | Track II (R2 Scratch) | 0.2214 ± 0.0007 | 0.2461 ± 0.0005 | 0.2264 ± 0.0007 | +0.0749 | 0.2049 / 0.2058 | 47% (23/49) | 0.00% | 0.0039 (9/1/0) |
+| 17 | `TiRex2_Univar` | Track I (Foundation) | 0.2279 | 0.2103 | 0.2244 | +0.0729 | 0.2081 / 0.1899 | 39% (19/49) | 0.00% | 0.0020 (10/0/0) |
+| 18 | `LightGBM_Control` | Track II (R2 Scratch) | 0.2160 ± 0.0006 | 0.2436 ± 0.0029 | 0.2215 ± 0.0002 | +0.0700 | 0.2013 / 0.2005 | 45% (22/49) | 0.00% | 0.0039 (9/1/0) |
+| 19 | `Chronos2_Univar` | Track I (Foundation) | 0.2216 | 0.2094 | 0.2192 | +0.0677 | 0.2016 / 0.1893 | 39% (19/49) | 0.00% | 0.0020 (10/0/0) |
+| 20 | `Online_EW4d_AdaptiveAR` | Track III (R3 Online) | 0.2125 | 0.1931 | 0.2086 | +0.0571 | 0.1916 / 0.1776 | 39% (19/49) | 0.00% | 0.0020 (10/0/0) |
+| 21 | `TimesFM25_Univar` | Track I (Foundation) | 0.2087 | 0.1863 | 0.2042 | +0.0527 | 0.1878 / 0.1680 | 39% (19/49) | 0.00% | 0.0020 (10/0/0) |
+| 22 | `EWMA_Diurnal_StaticAR` | Track II (R2 Scratch) | 0.1973 | 0.1820 | 0.1943 | +0.0428 | 0.1793 / 0.1669 | 39% (19/49) | 0.02% | 0.0020 (10/0/0) |
+| 23 | `Anomaly-Ridge` | Track II (R2 Scratch) | 0.1860 | 0.1849 | 0.1858 | +0.0343 | 0.1712 / 0.1605 | 39% (19/49) | 0.04% | 0.0020 (10/0/0) |
+| 24 | `StatsForecast_MSTL_ARIMA` | Track II (R2 Scratch) | 0.1825 | 0.1521 | 0.1764 | +0.0249 | 0.1499 / 0.1509 | 39% (19/49) | 0.00% | 0.1055 (7/3/0) |
+| 25 | `past_only_expert_equal_history` | Built-in | 0.1524 | 0.1479 | 0.1515 | +0.0000 | 0.1357 / 0.1195 | 39% (19/49) | 0.01% | ref |
+| 26 | `DLinear_Proxy` | Track II (R2 Scratch) | 0.1344 | 0.1470 | 0.1369 | -0.0146 | 0.1149 / 0.1234 | 39% (19/49) | 0.02% | 0.0645 (3/7/0) |
+| 27 | `TimeXer_RevIN_Future` | Track II (R2 Scratch) | 0.1078 ± 0.0025 | 0.1163 ± 0.0046 | 0.1095 ± 0.0024 | -0.0420 | 0.0887 / 0.1066 | 24% (12/49) | 0.05% | 0.0039 (1/9/0) |
+| 28 | `recipe_seed_eq` | Built-in | 0.1094 | 0.1007 | 0.1076 | -0.0438 | 0.0979 / 0.1000 | 39% (19/49) | 0.00% | 0.0020 (0/10/0) |
+| 29 | `DLinear_RevIN_Exog` | Track II (R2 Scratch) | -0.0023 ± 0.0023 | 0.0556 ± 0.0005 | 0.0093 ± 0.0018 | -0.1422 | -0.0349 / 0.0566 | 35% (17/49) | 1.10% | 0.0020 (0/10/0) |
+| 30 | `naive` | Built-in | 0.0000 | 0.0000 | 0.0000 | -0.1515 | 0.0000 / 0.0000 | 38% (18/47) | 0.00% | 0.0020 (0/10/0) |
+
+#### D4.2 微宇宙控制 v2 完整 29 模型总榜（`microcosm.control.world_model@1`）
+
+> 4 训练 + 2 留出（`B1_OOD_B`、`B2_OOD_B`）；`2026-12-16` `@1` 旧严格探针口径（共 `90` 项探针，`@1` 切分不可与 `@2` 物理孔隔离套件混比）；Exact Wilcoxon `p` 与 `W/L/T` 均为全 6 任务配对检验 `vs past_only_expert_equal_history`。配套详细柱状图见 [`benchmark-control-v2-microcosm.png`](images/benchmark-control-v2-microcosm.png)。
+
+| # | Method | Track | Train (4) | Holdout (2) | All | Δ vs `past_only` | Routine / Dilution Shock | Probes | Pre-Clip Viol | Exact Wilcoxon `p` (W/L/T) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | `TabPFNv2_Pooled` | Track I (Foundation) | 0.4857 ± 0.0010 | 0.4459 ± 0.0010 | 0.4725 ± 0.0007 | +0.2629 | 0.4035 / 0.6260 | 58% (52/90) | 0.00% | 0.0312 (6/0/0) |
+| 2 | `Pooled_ET_Residual` | Track II (R2 Scratch) | 0.4620 ± 0.0002 | 0.4349 ± 0.0007 | 0.4530 ± 0.0001 | +0.2434 | 0.3754 / 0.6142 | 34% (31/90) | 0.00% | 0.0312 (6/0/0) |
+| 3 | `ExtraTrees_Online` | Track III (R3 Online) | 0.4569 ± 0.0003 | 0.4247 ± 0.0004 | 0.4461 ± 0.0002 | +0.2366 | 0.3662 / 0.6173 | 42% (38/90) | 0.00% | 0.0312 (6/0/0) |
+| 4 | `TabICLv2_Pooled` | Track I (Foundation) | 0.4454 ± 0.0009 | 0.4423 ± 0.0008 | 0.4443 ± 0.0004 | +0.2348 | 0.3727 / 0.6024 | 63% (57/90) | 0.00% | 0.0312 (6/0/0) |
+| 5 | `RealMLP_Pooled` | Track II (R2 Scratch) | 0.4533 | 0.4147 | 0.4404 | +0.2309 | 0.3634 / 0.6005 | 58% (52/90) | 0.00% | 0.0312 (6/0/0) |
+| 6 | `Pooled_ET_Direct` | Track II (R2 Scratch) | 0.4496 ± 0.0008 | 0.4107 ± 0.0003 | 0.4366 ± 0.0006 | +0.2271 | 0.3547 / 0.6115 | 47% (42/90) | 0.00% | 0.0312 (6/0/0) |
+| 7 | `TabM_Pooled` | Track II (R2 Scratch) | 0.4369 | 0.4148 | 0.4295 | +0.2200 | 0.3495 / 0.5972 | 66% (59/90) | 0.00% | 0.0312 (6/0/0) |
+| 8 | `GPR_Matern_White` | Track II (R2 Scratch) | 0.4224 ± 0.0000 | 0.3929 ± 0.0000 | 0.4125 ± 0.0000 | +0.2030 | 0.3319 / 0.5845 | 62% (56/90) | 0.00% | 0.0312 (6/0/0) |
+| 9 | `SVR_RBF` | Track II (R2 Scratch) | 0.4181 | 0.3995 | 0.4119 | +0.2023 | 0.3361 / 0.5839 | 57% (51/90) | 0.00% | 0.0312 (6/0/0) |
+| 10 | `EDM_SMap` | Track II (R2 Scratch) | 0.4219 | 0.3916 | 0.4118 | +0.2023 | 0.3321 / 0.5820 | 68% (61/90) | 0.00% | 0.0312 (6/0/0) |
+| 11 | `MDR_SMap_EN` | Track II (R2 Scratch) | 0.4153 | 0.3940 | 0.4082 | +0.1987 | 0.3244 / 0.5874 | 61% (55/90) | 0.00% | 0.0312 (6/0/0) |
+| 12 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | 0.4147 ± 0.0002 | 0.3946 ± 0.0009 | 0.4080 ± 0.0002 | +0.1985 | 0.3261 / 0.5840 | 66% (59/90) | 0.00% | 0.0312 (6/0/0) |
+| 13 | `CatBoost_Online` | Track III (R3 Online) | 0.4129 ± 0.0019 | 0.3966 ± 0.0010 | 0.4075 ± 0.0010 | +0.1980 | 0.3242 / 0.5850 | 64% (58/90) | 0.00% | 0.0312 (6/0/0) |
+| 14 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | 0.4145 ± 0.0008 | 0.3825 ± 0.0019 | 0.4039 ± 0.0001 | +0.1943 | 0.3162 / 0.5809 | 67% (60/90) | 0.00% | 0.0312 (6/0/0) |
+| 15 | `XGBoost_Pooled` | Track II (R2 Scratch) | 0.4114 ± 0.0006 | 0.3776 ± 0.0007 | 0.4001 ± 0.0002 | +0.1906 | 0.3135 / 0.5728 | 67% (60/90) | 0.00% | 0.0312 (6/0/0) |
+| 16 | `LightGBM_Pooled` | Track II (R2 Scratch) | 0.4037 ± 0.0009 | 0.3713 ± 0.0003 | 0.3929 ± 0.0007 | +0.1834 | 0.3065 / 0.5644 | 67% (60/90) | 0.00% | 0.0312 (6/0/0) |
+| 17 | `Pooled_Ridge` | Track II (R2 Scratch) | 0.3595 | 0.3400 | 0.3530 | +0.1434 | 0.2663 / 0.5328 | 70% (63/90) | 0.00% | 0.0312 (6/0/0) |
+| 18 | `PySINDy_Discrete_Pulse` | Track II (R2 Scratch) | 0.3620 | 0.3345 | 0.3528 | +0.1433 | 0.2563 / 0.5460 | 63% (57/90) | 0.00% | 0.0312 (6/0/0) |
+| 19 | `NSM_UDE_Pulse` | Track II (R2 Scratch) | 0.3528 | 0.3300 | 0.3452 | +0.1357 | 0.2522 / 0.5265 | 98% (88/90) | 0.00% | 0.0312 (6/0/0) |
+| 20 | `expert_equal_history` | Built-in | 0.3484 | 0.3361 | 0.3443 | +0.1348 | 0.2536 / 0.5292 | 100% (90/90) | 0.00% | 0.0312 (6/0/0) |
+| 21 | `Huber_a10` | Track II (R2 Scratch) | 0.3440 | 0.3433 | 0.3438 | +0.1342 | 0.2531 / 0.5396 | 70% (63/90) | 0.00% | 0.0312 (6/0/0) |
+| 22 | `MiRNN_Masked` | Track II (R2 Scratch) | 0.3423 | 0.3336 | 0.3394 | +0.1298 | 0.2517 / 0.5130 | 89% (80/90) | 0.00% | 0.0312 (6/0/0) |
+| 23 | `MAR1_Gompertz_Pulse` | Track II (R2 Scratch) | 0.3417 | 0.3322 | 0.3386 | +0.1290 | 0.2397 / 0.5389 | 90% (81/90) | 0.00% | 0.0312 (6/0/0) |
+| 24 | `gLV_Abundance_Pulse` | Track II (R2 Scratch) | 0.3237 | 0.3119 | 0.3198 | +0.1102 | 0.2133 / 0.5350 | 91% (82/90) | 0.00% | 0.0312 (6/0/0) |
+| 25 | `past_only_expert_equal_history` | Built-in | 0.2120 | 0.2046 | 0.2095 | +0.0000 | 0.1520 / 0.3022 | 30% (27/90) | 0.00% | ref |
+| 26 | `Univar_AR1` | Track II (R2 Scratch) | 0.0974 | 0.0939 | 0.0962 | -0.1133 | 0.0510 / 0.1627 | 30% (27/90) | 0.00% | 0.0312 (0/6/0) |
+| 27 | `recipe_seed_eq` | Built-in | 0.0883 | 0.0887 | 0.0884 | -0.1211 | 0.0640 / 0.1251 | 30% (27/90) | 100.00% | 0.0312 (0/6/0) |
+| 28 | `naive` | Built-in | 0.0000 | 0.0000 | 0.0000 | -0.2095 | 0.0000 / 0.0000 | 30% (27/90) | 0.00% | 0.0312 (0/6/0) |
+| 29 | `Chronos2_ShortSeq_Control` | Track I (Foundation) | -0.0874 | -0.1004 | -0.0917 | -0.3013 | -0.0400 / -0.1354 | 30% (27/90) | 0.00% | 0.0312 (0/6/0) |
+
+#### D4.3 温室 v1 完整 30 模型 + 自进化总榜（`greenhouse.wide.climate@2`）
+
+> 8 训练 + 2 留出（`Sonoma`、`IUACAAS`）；全量 30 项外部/内置基线 + 4 项 Track IV 里程碑逐行复现自 [`results/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) §2.1（括号内 `#k` 为留出榜排名）。配套柱状图见 [`benchmark-greenhouse-fair.png`](images/benchmark-greenhouse-fair.png)。
+
+| # | Method | Track | Train (8) | Holdout (2) | Δ vs `expert_eq` (tr) | Δ vs `expert_eq` (ho) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | `Chronos3_Small_Covariates` | Track I (Foundation) | 0.2690 | 0.2928 | +0.1226 | +0.1232 (#1) |
+| 2 | `Chronos3_Small_Univar` | Track I (Foundation) | 0.2315 | 0.2437 | +0.0851 | +0.0741 (#4) |
+| 3 | `Chronos2_Covariates` | Track I (Foundation) | 0.2311 | 0.2592 | +0.0847 | +0.0896 (#2) |
+| 4 | `Online_Chronos2_BiasCal` | Track III (R3 Online) | 0.2306 | 0.2587 | +0.0841 | +0.0891 (#3) |
+| 5 | **Evo Local 4-Run G9** | Track IV (Evo) | 0.2180 | 0.2160 | +0.0716 | +0.0464 (#11) |
+| 6 | `ChronosBolt_Base` | Track I (Foundation) | 0.2143 | 0.2316 | +0.0678 | +0.0620 (#6) |
+| 7 | `Chronos2_Univar` | Track I (Foundation) | 0.2104 | 0.2330 | +0.0640 | +0.0634 (#5) |
+| 8 | **Evo Colab V4 G7a (adopted)** | Track IV (Evo) | 0.2067 | N/A (train-only) | +0.0602 | — |
+| 9 | `Online_EW4d_AdaptiveAR` | Track III (R3 Online) | 0.2034 | 0.2258 | +0.0570 | +0.0562 (#9) |
+| 10 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | 0.2031 ± 0.0001 | 0.2266 ± 0.0009 | +0.0567 | +0.0570 (#8) |
+| 11 | **Evo Colab V9 G6d (adopted)** | Track IV (Evo) | 0.2023 | N/A (train-only) | +0.0559 | — |
+| 12 | `Online_EWMA_Anomaly_Ridge` | Track III (R3 Online) | 0.2016 | 0.2286 | +0.0552 | +0.0590 (#7) |
+| 13 | `TimesFM25_Univar` | Track I (Foundation) | 0.1995 | 0.2129 | +0.0531 | +0.0433 (#12) |
+| 14 | `TimesFM25_XReg` | Track I (Foundation) | 0.1952 | 0.2111 | +0.0488 | +0.0415 (#13) |
+| 15 | `EWMA_Diurnal_StaticAR` | Track II (R2 Scratch) | 0.1856 | 0.2177 | +0.0392 | +0.0481 (#10) |
+| 16 | `Anomaly-Ridge` | Track II (R2 Scratch) | 0.1785 | 0.2042 | +0.0321 | +0.0346 (#17) |
+| 17 | `ExtraTrees_Anomaly` | Track II (R2 Scratch) | 0.1769 ± 0.0006 | 0.2084 ± 0.0002 | +0.0304 | +0.0389 (#14) |
+| 18 | `TabM_Anomaly` | Track II (R2 Scratch) | 0.1767 ± 0.0003 | 0.1923 ± 0.0018 | +0.0303 | +0.0228 (#21) |
+| 19 | `CatBoost_Anomaly` | Track II (R2 Scratch) | 0.1744 ± 0.0005 | 0.2059 ± 0.0023 | +0.0279 | +0.0364 (#16) |
+| 20 | `DHR_TargetOnly` | Track II (R2 Scratch) | 0.1719 | 0.2068 | +0.0255 | +0.0372 (#15) |
+| 21 | `StatsForecast_MSTL_ARIMA` | Track II (R2 Scratch) | 0.1715 | 0.1931 | +0.0251 | +0.0235 (#20) |
+| 22 | `XGBoost_Anomaly` | Track II (R2 Scratch) | 0.1708 ± 0.0013 | 0.2034 ± 0.0004 | +0.0244 | +0.0338 (#18) |
+| 23 | `LightGBM_Anomaly` | Track II (R2 Scratch) | 0.1678 ± 0.0017 | 0.2033 ± 0.0023 | +0.0213 | +0.0337 (#19) |
+| 24 | **Evo Colab V4 Gen 0 (seed)** | Track IV (Evo) | 0.1602 | N/A (train-only) | +0.0137 | — |
+| 25 | `expert_equal_history` | Built-in | 0.1464 | 0.1696 | +0.0000 | +0.0000 (#23) |
+| 26 | `PatchTST_RevIN` | Track II (R2 Scratch) | 0.1303 ± 0.0007 | 0.1723 ± 0.0020 | -0.0161 | +0.0027 (#22) |
+| 27 | `DLinear_Proxy` | Track II (R2 Scratch) | 0.1297 | 0.1547 | -0.0167 | -0.0148 (#26) |
+| 28 | `DLinear_RevIN` | Track II (R2 Scratch) | 0.1291 ± 0.0006 | 0.1592 ± 0.0007 | -0.0173 | -0.0104 (#25) |
+| 29 | `TabICLv2_Anomaly` | Track I (Foundation) | 0.1219 ± 0.0004 | 0.1696 ± 0.0011 | -0.0245 | -0.0000 (#24) |
+| 30 | `iTransformer_RevIN` | Track II (R2 Scratch) | 0.1192 ± 0.0024 | 0.1357 ± 0.0055 | -0.0272 | -0.0339 (#28) |
+| 31 | `recipe_seed_eq` | Built-in | 0.1045 | 0.1134 | -0.0419 | -0.0562 (#29) |
+| 32 | `TimeXer_RevIN` | Track II (R2 Scratch) | 0.1024 ± 0.0008 | 0.1410 ± 0.0025 | -0.0441 | -0.0286 (#27) |
+| 33 | `GRU_Residual` | Track II (R2 Scratch) | 0.0509 ± 0.0041 | 0.0583 ± 0.0015 | -0.0956 | -0.1113 (#30) |
+| 34 | `naive` | Built-in | 0.0000 | 0.0000 | -0.1464 | -0.1696 (#31) |
+
+> **后续 Track IV 扩展里程碑与封存未来期验证（温室 v1）**：后续 **Mode B GPU V14 G7**（`evo:96b307eb56ea`，`chronos3_cov` 融合，仅训）由 G0 `0.1372` 跃升至 **`0.2542`**，全面超越 `Chronos3_Small_Univar`（`0.2315`）、`Chronos2_Covariates`（`0.2311`）及全部 Track II/III 基线；**Mode A CPU V14**（`evo:94d45c01d94b`，仅训）由 G0 `0.1419` 达 **`0.2109`**；**Local 4-Run G9** 演进链在完全未见封存未来期 `validation`（10 隔间）实现 **`0.093 → 0.175`（`+0.082`，+88%）** 真实泛化提升（详见 [D0 第 4 节](#d0-多代进化轨迹总览与逐代法医明细)）。
+
+#### D4.4 微宇宙 v1 完整 29 模型 + 自进化总榜（`microcosm.community@1`）
+
+> 8 训练 + 4 留出；全量 29 项外部/内置基线 + 4 项 Track IV 里程碑逐行复现自 [`results/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) §2.2（括号内 `#k` 为留出榜排名）。配套柱状图见 [`benchmark-microcosm-fair.png`](images/benchmark-microcosm-fair.png)。
+
+| # | Method | Track | Train (8) | Holdout (4) | Δ vs `expert_eq` (tr) | Δ vs `expert_eq` (ho) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | **Evo Colab V9 G7a (adopted)** | Track IV (Evo) | 0.4923 | N/A (train-only) | +0.0868 | — |
+| 2 | `TabPFNv2_Pooled` | Track I (Foundation) | 0.4859 ± 0.0013 | 0.4758 ± 0.0030 | +0.0804 | +0.0821 (#1) |
+| 3 | `ExtraTrees_Online` | Track III (R3 Online) | 0.4799 ± 0.0004 | 0.4692 ± 0.0014 | +0.0744 | +0.0755 (#3) |
+| 4 | `Pooled_ET_Direct` | Track II (R2 Scratch) | 0.4788 ± 0.0008 | 0.4528 ± 0.0021 | +0.0733 | +0.0591 (#6) |
+| 5 | `TabICLv2_Online` | Track III (R3 Online) | 0.4711 ± 0.0021 | 0.4256 ± 0.0026 | +0.0656 | +0.0319 (#12) |
+| 6 | `Pooled_ET_Residual` | Track II (R2 Scratch) | 0.4661 ± 0.0008 | 0.4643 ± 0.0008 | +0.0606 | +0.0706 (#5) |
+| 7 | `TabICLv2_Pooled` | Track I (Foundation) | 0.4480 ± 0.0019 | 0.4273 ± 0.0036 | +0.0425 | +0.0336 (#11) |
+| 8 | `MDR_SMap_EN` | Track II (R2 Scratch) | 0.4407 | 0.4128 | +0.0352 | +0.0191 (#16) |
+| 9 | `CatBoost_Online` | Track III (R3 Online) | 0.4379 ± 0.0016 | 0.4757 ± 0.0011 | +0.0324 | +0.0820 (#2) |
+| 10 | `EDM_SMap` | Track II (R2 Scratch) | 0.4361 | 0.3974 | +0.0306 | +0.0037 (#18) |
+| 11 | `RealMLP_Pooled` | Track II (R2 Scratch) | 0.4329 ± 0.0060 | 0.4227 ± 0.0078 | +0.0273 | +0.0290 (#13) |
+| 12 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | 0.4305 ± 0.0009 | 0.4664 ± 0.0012 | +0.0250 | +0.0727 (#4) |
+| 13 | **Evo Colab V8 G3a (unadopted)** | Track IV (Evo) | 0.4256 | N/A (train-only) | +0.0201 | — |
+| 14 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | 0.4253 ± 0.0019 | 0.4334 ± 0.0022 | +0.0198 | +0.0397 (#7) |
+| 15 | `SVR_RBF` | Track II (R2 Scratch) | 0.4168 | 0.3977 | +0.0113 | +0.0040 (#17) |
+| 16 | `XGBoost_Pooled` | Track II (R2 Scratch) | 0.4121 ± 0.0015 | 0.4275 ± 0.0013 | +0.0066 | +0.0338 (#10) |
+| 17 | `GPR_Matern_White` | Track II (R2 Scratch) | 0.4106 ± 0.0000 | 0.3747 ± 0.0000 | +0.0051 | -0.0190 (#23) |
+| 18 | `TabM_Pooled` | Track II (R2 Scratch) | 0.4092 ± 0.0052 | 0.4189 ± 0.0066 | +0.0037 | +0.0252 (#15) |
+| 19 | `Huber_a10` | Track II (R2 Scratch) | 0.4061 | 0.4329 | +0.0006 | +0.0392 (#8) |
+| 20 | `expert_equal_history` | Built-in | 0.4055 | 0.3937 | +0.0000 | +0.0000 (#19) |
+| 21 | `LightGBM_Pooled` | Track II (R2 Scratch) | 0.4050 ± 0.0016 | 0.4210 ± 0.0028 | -0.0005 | +0.0273 (#14) |
+| 22 | **Evo Colab V8 G2a (adopted)** | Track IV (Evo) | 0.4033 | N/A (train-only) | -0.0022 | — |
+| 23 | `Pooled_Ridge` | Track II (R2 Scratch) | 0.3964 | 0.4291 | -0.0091 | +0.0354 (#9) |
+| 24 | `MiRNN_Masked` | Track II (R2 Scratch) | 0.3917 ± 0.0067 | 0.3562 ± 0.0023 | -0.0138 | -0.0375 (#25) |
+| 25 | `MAR1_Gompertz_Pulse` | Track II (R2 Scratch) | 0.3789 | 0.3900 | -0.0267 | -0.0037 (#20) |
+| 26 | `NSM_UDE_Pulse` | Track II (R2 Scratch) | 0.3621 ± 0.0008 | 0.3873 ± 0.0046 | -0.0434 | -0.0064 (#21) |
+| 27 | `PySINDy_Discrete_Pulse` | Track II (R2 Scratch) | 0.3619 | 0.3809 | -0.0436 | -0.0128 (#22) |
+| 28 | `gLV_Abundance_Pulse` | Track II (R2 Scratch) | 0.3610 | 0.3745 | -0.0445 | -0.0192 (#24) |
+| 29 | **Evo Colab V8 Gen 0 (seed)** | Track IV (Evo) | 0.3581 | N/A (train-only) | -0.0474 | — |
+| 30 | `recipe_seed_eq` | Built-in | 0.1993 | 0.2234 | -0.2062 | -0.1703 (#26) |
+| 31 | `Univar_AR1` | Track II (R2 Scratch) | 0.1476 | 0.1392 | -0.2579 | -0.2545 (#27) |
+| 32 | `naive` | Built-in | 0.0000 | 0.0000 | -0.4055 | -0.3937 (#28) |
+| 33 | `Chronos2_ShortSeq_Control` | Track I (Foundation) | -0.1235 | -0.1531 | -0.5290 | -0.5468 (#29) |
+
+> **后续 Track IV 扩展里程碑与门控校准（微宇宙 v1）**：**Mode A CPU V9 G7a**（`evo:34c1dafba48d`，仅训）以 **`0.4923`**（纯模板 `0.4938`，G8 候选 `0.4947`；G0 `0.3878`）力压全部 29 项外部 CPU/GPU 基线登顶 #1；后续 **Mode B GPU V14 G2**（`evo:0139a044b0f2`，`tabpfn_v2+ET`，仅训）由 G0 `0.3321` 仅 2 代即突破至 **`0.4573`**（未采纳 G6 `0.4662`）；门控校准 **V8**（`evo:0ecf11c10dd9`）由 `0.3581` 经 G2a 采纳升至 `0.4033`，而 G3a（`0.4256`）因 95% 下限 `-0.00080` 被统计门控严格拦截。
 
 ### D5 反事实探针口径演进史与审计报告索引
 
