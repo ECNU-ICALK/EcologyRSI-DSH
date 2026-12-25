@@ -1515,13 +1515,15 @@ class Service:
         except (KeyError, TypeError, ValueError):
             return None
         if cfg.deadline_unix is not None:
-            reserve = max(0.0, float(cfg.holdout_verify_reserve_seconds))
-            raw_env_reserve = environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES", "").strip()
-            if raw_env_reserve:
-                with contextlib.suppress(ValueError):
-                    env_mins = float(raw_env_reserve)
-                    if math.isfinite(env_mins) and env_mins >= 0.0:
-                        reserve = env_mins * 60.0
+            reserve = 0.0
+            if cfg.auto_verify_on_finish:
+                reserve = max(0.0, float(cfg.holdout_verify_reserve_seconds))
+                raw_env_reserve = environ.get("ECOGYM_HOLDOUT_RESERVE_MINUTES", "").strip()
+                if raw_env_reserve:
+                    with contextlib.suppress(ValueError):
+                        env_mins = float(raw_env_reserve)
+                        if math.isfinite(env_mins) and env_mins >= 0.0:
+                            reserve = env_mins * 60.0
             if float(cfg.deadline_unix) - time.time() <= reserve + AUTO_RESUME_DEADLINE_MARGIN_SECONDS:
                 return None
         if sum(1 for item in view.get("resumes", []) if item.get("by") == "auto") >= AUTO_RESUME_LIMIT:

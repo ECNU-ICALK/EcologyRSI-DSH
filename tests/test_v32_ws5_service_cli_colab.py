@@ -279,6 +279,28 @@ class TestO19AutoResumeDeadlineGuard(unittest.TestCase):
             )
             _seed_evolution(
                 lp,
+                "evo:no_verify_within_default_reserve",
+                status="stopped",
+                stop_reason="shutdown",
+                config_overrides={
+                    "deadline_unix": now + 1800.0,
+                    "holdout_verify_reserve_seconds": 2400.0,
+                    "auto_verify_on_finish": False,
+                },
+            )
+            _seed_evolution(
+                lp,
+                "evo:no_verify_within_margin",
+                status="stopped",
+                stop_reason="shutdown",
+                config_overrides={
+                    "deadline_unix": now + AUTO_RESUME_DEADLINE_MARGIN_SECONDS - 10.0,
+                    "holdout_verify_reserve_seconds": 2400.0,
+                    "auto_verify_on_finish": False,
+                },
+            )
+            _seed_evolution(
+                lp,
                 "evo:no_deadline",
                 status="failed",
                 stop_reason="service_down",
@@ -294,6 +316,8 @@ class TestO19AutoResumeDeadlineGuard(unittest.TestCase):
                             "evo:expired_outage",
                             "evo:near_reserve",
                             "evo:plenty_time",
+                            "evo:no_verify_within_default_reserve",
+                            "evo:no_verify_within_margin",
                             "evo:no_deadline",
                         )
                     }
@@ -301,11 +325,16 @@ class TestO19AutoResumeDeadlineGuard(unittest.TestCase):
                 self.assertIsNone(svc.resumable(views["evo:expired_outage"]))
                 self.assertIsNone(svc.resumable(views["evo:near_reserve"]))
                 self.assertEqual(svc.resumable(views["evo:plenty_time"]), "shutdown")
+                # When auto_verify_on_finish=False, reserve is 0.0 (matching loop._holdout_verify_reserve_seconds)
+                # while AUTO_RESUME_DEADLINE_MARGIN_SECONDS still protects imminent deadlines.
+                self.assertEqual(svc.resumable(views["evo:no_verify_within_default_reserve"]), "shutdown")
+                self.assertIsNone(svc.resumable(views["evo:no_verify_within_margin"]))
                 self.assertEqual(svc.resumable(views["evo:no_deadline"]), "service_down")
 
-                # Respects ECOGYM_HOLDOUT_RESERVE_MINUTES override
+                # Respects ECOGYM_HOLDOUT_RESERVE_MINUTES override only when auto_verify_on_finish=True
                 with patch.dict(os.environ, {"ECOGYM_HOLDOUT_RESERVE_MINUTES": "180"}, clear=False):
                     self.assertIsNone(svc.resumable(views["evo:plenty_time"]))
+                    self.assertEqual(svc.resumable(views["evo:no_verify_within_default_reserve"]), "shutdown")
             finally:
                 svc.close(timeout=2.0)
 
