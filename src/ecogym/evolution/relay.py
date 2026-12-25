@@ -40,7 +40,7 @@ def effective_relay_candidates(
     return min(cap, max(min_auto, candidates))
 
 
-MIN_STAGE_MINUTES = 35.0  # evolver minutes each relay stage needs at least; fewer stages run otherwise
+MIN_STAGE_MINUTES = 20.0  # evolver minutes each relay stage needs at least; enables 2-stage relay at 60m
 TAIL_TOLERANCE = 0.0005  # single-task dip below this noise floor does not incur tail penalty (matches PARETO_TIE)
 ROBUST_TAIL_DEADZONE_CAP_SHARE = 0.25  # stage-ranking noise-calibrated tail deadzone floor as share of task_cap
 ROBUST_TAIL_DEADZONE_SD_MULT = 1.0  # stage-ranking noise-calibrated tail deadzone scaling on incumbent task SD
@@ -798,6 +798,7 @@ def _evaluate_relay_constraints(
     min_group_probe_rate: float | None,
     incumbent_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
 ) -> dict[str, Any]:
     """Evaluate relay candidate probe & diagnostic feasibility via ``evaluation.gates``."""
 
@@ -840,6 +841,9 @@ def _evaluate_relay_constraints(
         incumbent_probes=eff_inc_probes,
         incumbent_diagnostics=eff_inc_diags,
         required_probe_override=req_probe,
+        incumbent_is_naive_template=incumbent_is_naive_template,
+        mode="relay",
+        screen_jitter_tol=0.0,
     )
 
     if probe_active and not eff_probes:
@@ -880,6 +884,7 @@ def rank_stage_candidates(
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -1115,6 +1120,7 @@ def rank_stage_candidates(
             min_group_probe_rate=eff_group_floor,
             incumbent_probes=resolved_inc_probes or None,
             incumbent_diagnostics=resolved_inc_diags or None,
+            incumbent_is_naive_template=incumbent_is_naive_template,
         )
         row_out: dict[str, Any] = {
             "name": name,
@@ -1307,6 +1313,7 @@ def _fallback_item_feasible(
     task_groups: Mapping[str, str] | None,
     min_group_probe_rate: float | None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
 ) -> bool:
     if item.get("feasible") is False or item.get("probe_feasible") is False or item.get("diag_feasible") is False:
         return False
@@ -1337,6 +1344,7 @@ def _fallback_item_feasible(
         task_groups=eff_groups,
         min_group_probe_rate=min_group_probe_rate,
         incumbent_probes=eff_inc,
+        incumbent_is_naive_template=incumbent_is_naive_template,
     )
     return bool(meta["feasible"])
 
@@ -1350,6 +1358,7 @@ def _row_constraint_summary(
     min_group_probe_rate: float | None,
     incumbent_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
 ) -> dict[str, Any]:
     explicit = any(
         v is not None for v in (required_probe_pass_rate, max_diagnostic_violation_rate, min_group_probe_rate)
@@ -1388,6 +1397,7 @@ def _row_constraint_summary(
             min_group_probe_rate=min_group_probe_rate,
             incumbent_probes=merged_inc or None,
             incumbent_diagnostics=merged_inc_d or None,
+            incumbent_is_naive_template=incumbent_is_naive_template,
         )
     p_feas = bool(row.get("probe_feasible", True))
     d_feas = bool(row.get("diag_feasible", True))
@@ -1527,6 +1537,7 @@ def pick_stage_elites(
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -1560,6 +1571,7 @@ def pick_stage_elites(
             min_group_probe_rate=eff_group_floor,
             incumbent_probes=incumbent_probes,
             incumbent_diagnostics=incumbent_diagnostics,
+            incumbent_is_naive_template=incumbent_is_naive_template,
         )
         for row in ranked
     ]
@@ -1691,6 +1703,7 @@ def pick_stage_elites(
                         task_groups=task_groups,
                         min_group_probe_rate=eff_group_floor,
                         incumbent_probes=incumbent_probes,
+                        incumbent_is_naive_template=incumbent_is_naive_template,
                     )
                 ):
                     reserve_fallback_slot = True
@@ -1817,6 +1830,8 @@ def pick_stage_elites(
                             max_diagnostic_violation_rate=eff_diag_cap,
                             task_groups=task_groups,
                             min_group_probe_rate=eff_group_floor,
+                            incumbent_probes=incumbent_probes,
+                            incumbent_is_naive_template=incumbent_is_naive_template,
                         )
                     )
                 )
@@ -1918,6 +1933,7 @@ def pick_stage_leader(
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> dict[str, Any]:
@@ -1936,6 +1952,7 @@ def pick_stage_leader(
         task_groups=task_groups,
         min_group_probe_rate=min_group_probe_rate,
         incumbent_probes=incumbent_probes,
+        incumbent_is_naive_template=incumbent_is_naive_template,
         probe_target=probe_target,
         diag_cap=diag_cap,
     )
@@ -2012,6 +2029,7 @@ def select_finalists(
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
+    incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -2290,6 +2308,7 @@ def select_finalists(
                         min_group_probe_rate=eff_group_floor,
                         incumbent_probes=st_inc_p or None,
                         incumbent_diagnostics=st_inc_d or None,
+                        incumbent_is_naive_template=incumbent_is_naive_template,
                     )
                     bucket["row_constraints"].append({
                         "stage": stage_num,
@@ -2876,6 +2895,7 @@ def select_finalists(
                 min_group_probe_rate=eff_group_floor,
                 incumbent_probes=resolved_final_inc_probes or None,
                 incumbent_diagnostics=resolved_final_inc_diags or None,
+                incumbent_is_naive_template=incumbent_is_naive_template,
             )
         else:
             c_meta = _evaluate_relay_constraints(
@@ -2889,6 +2909,7 @@ def select_finalists(
                 min_group_probe_rate=None,
                 incumbent_probes=resolved_final_inc_probes or None,
                 incumbent_diagnostics=resolved_final_inc_diags or None,
+                incumbent_is_naive_template=incumbent_is_naive_template,
             )
             if bucket["row_constraints"]:
                 rc_list = bucket["row_constraints"]
@@ -3503,6 +3524,9 @@ def _local_smoke_stats(smoke: Mapping[str, Any] | None) -> dict[str, Any] | None
     }
 
 
+MATERIAL_FULL_HARNESS_OVERRIDE_MARGIN = 0.015
+
+
 def select_local_finalists(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -3514,8 +3538,11 @@ def select_local_finalists(
 
     Preserves statistical validity (zero peeking at hidden ``model_selection``), prevents small-N Bonferroni collapse
     (e.g. ``k=4 -> c=0`` cliff on N=8 Wilcoxon signed-rank suites during fast-track or final-generation rounds),
-    auto-prunes locally degraded candidates when viable alternatives exist, preserves Top-K beam branch diversity,
-    and avoids letting unscreened non-template edits evict locally positive template candidates or break fast-track.
+    never pre-prunes locally degraded candidates when ``len(candidates) <= limit`` (using ``not degraded`` strictly
+    as a ranking tie-breaker when ``len(survivors) > limit``), preserves Top-K beam branch diversity, recognizes both
+    ``template_only`` and bounded linted ``trivial_doc_edit`` candidates for fast-track preference, and ensures a
+    weaker fast-track candidate cannot evict a materially stronger (``robust_delta > best_ft + 0.015``) paired
+    full-harness candidate.
     """
 
     items = [dict(c) for c in candidates]
@@ -3525,36 +3552,52 @@ def select_local_finalists(
     stats_by_idx = [_local_smoke_stats(item.get("smoke")) for item in items]
     pruned_reasons: dict[int, str] = {}
 
-    if len(items) >= 2:
-        non_degraded = [i for i, st in enumerate(stats_by_idx) if st is None or not st["degraded"]]
-        if non_degraded:
-            for i, st in enumerate(stats_by_idx):
-                if st is not None and st["degraded"]:
-                    pruned_reasons[i] = (
-                        f"本地检验整体退化（均值差 {st['mean_delta']:+.4f}，"
-                        f"仅 {st['better']}/{st['paired']} 个任务优于在任版本），"
-                        "已由本地初筛自动拦截，不占用终审名额与 Bonferroni 检验力"
-                    )
-
-    survivors = [i for i in range(len(items)) if i not in pruned_reasons]
+    survivors = list(range(len(items)))
     if len(survivors) > cap:
+        def _is_ft_cand(idx: int) -> bool:
+            return bool(items[idx].get("template_only") or items[idx].get("trivial_doc_edit"))
+
         def _is_ft_pref(idx: int) -> bool:
             if not prefer_template_only:
                 return False
             st = stats_by_idx[idx]
-            return bool(items[idx].get("template_only")) and (st is None or not st["degraded"])
+            return _is_ft_cand(idx) and (st is None or not st["degraded"])
+
+        ft_pref_idxs = [idx for idx in survivors if _is_ft_pref(idx)]
+        ft_deltas = [
+            float(stats_by_idx[idx]["robust_delta"])
+            for idx in ft_pref_idxs
+            if stats_by_idx[idx] is not None
+        ]
+        best_ft: float | None = (
+            max(ft_deltas) if ft_deltas else (0.0 if ft_pref_idxs else None)
+        )
+
+        def _is_material_full_harness(idx: int) -> bool:
+            if not prefer_template_only or _is_ft_cand(idx) or best_ft is None:
+                return False
+            st = stats_by_idx[idx]
+            return (
+                st is not None
+                and not st["degraded"]
+                and float(st["robust_delta"]) > best_ft + MATERIAL_FULL_HARNESS_OVERRIDE_MARGIN
+            )
+
+        def _effective_ft_tier(idx: int) -> bool:
+            return _is_ft_pref(idx) or _is_material_full_harness(idx)
 
         def _rank_key(idx: int) -> tuple[Any, ...]:
             st = stats_by_idx[idx]
-            # In fast-track regime, keep non-degraded template_only candidates ahead of non-template edits so
-            # an unscreened hooks/instructions edit never breaks fast-track for the entire round.
-            ft_pref = _is_ft_pref(idx)
+            # In fast-track regime, keep non-degraded fast-track (template_only / trivial_doc_edit) candidates
+            # ahead of routine non-template edits, UNLESS a paired full-harness candidate is materially stronger
+            # (robust_delta > best_ft + 0.015).
+            ft_tier = _effective_ft_tier(idx)
             if st is None:
-                return (ft_pref, True, False, 0.0, 0.0, 0.5, 0.0, -idx)
+                return (ft_tier, True, False, 0.0, 0.0, 0.5, 0.0, -idx)
             return (
-                ft_pref,
+                ft_tier,
                 not st["degraded"],
-                bool(st.get("positive_local")),
+                bool(st.get("positive_local")) or _is_material_full_harness(idx),
                 round(float(st["robust_delta"]), 6),
                 round(float(st["mean_delta"]), 6),
                 round(st["better"] / st["paired"], 4),
@@ -3562,12 +3605,12 @@ def select_local_finalists(
                 -idx,
             )
 
-        # Preserve Top-K beam branch diversity without letting a branch lacking template_only candidates
-        # evict a non-degraded template_only finalist and collapse fast-track for the entire round.
-        has_ft_survivor = prefer_template_only and any(_is_ft_pref(idx) for idx in survivors)
+        # Preserve Top-K beam branch diversity while letting materially stronger full-harness branches compete
+        # alongside fast-track branches.
+        has_ft_tier = prefer_template_only and any(_effective_ft_tier(idx) for idx in survivors)
         by_branch: dict[Any, list[int]] = {}
         for idx in survivors:
-            if has_ft_survivor and not _is_ft_pref(idx):
+            if has_ft_tier and not _effective_ft_tier(idx):
                 continue
             br = items[idx].get("beam_branch")
             if br is not None:
