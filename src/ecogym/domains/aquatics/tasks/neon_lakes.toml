@@ -125,11 +125,12 @@ solver = "aquatics.hydro_thermal@1"
 note = "conditioned annual-calendar + Henry's law gap + sign-guarded 3D NOAA GEFS forecasts + water-physics clip"
 
 [presets.expert.params]
-alpha = 3.0
+alpha = 25.0
 ensemble_weight = 1.0
-scale = 1.0
+scale = 0.7
 profile_days = [1]
 diurnal_targets = []
+log1p_targets = ["chlorophyll_a"]
 use_known_future = "on"
 water_physics_clip = "on"
 max_supersat_ratio = 1.8

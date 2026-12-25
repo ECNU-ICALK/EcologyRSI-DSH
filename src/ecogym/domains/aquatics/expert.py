@@ -99,6 +99,12 @@ def validate_diurnal_targets(value: Any, task: TaskSpec) -> list[str]:
     return list(dict.fromkeys(str(item) for item in value))
 
 
+def validate_log1p_targets(value: Any, task: TaskSpec) -> list[str]:
+    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
+        raise SolverError("log1p_targets must be a list of target names")
+    return list(dict.fromkeys(str(item) for item in value))
+
+
 def _constrained_diurnal_anomaly(
     names: list[str],
     features: np.ndarray,
@@ -318,6 +324,7 @@ class HydroThermalCellModel:
     coefficients: np.ndarray | None = None
     rows: int = 0
     audit: dict[str, Any] | None = None
+    use_log1p: bool = False
 
     def features(self, origins: Origins, ctx: SolverContext) -> np.ndarray:
         if not self.builders:
@@ -329,13 +336,19 @@ class HydroThermalCellModel:
         if self.status != "fitted" or self.standardizer is None or self.coefficients is None:
             return anchor
         if not self.builders:
-            return anchor + self.scale * self.intercept
-        matrix = self.features(origins, ctx)
-        ok = np.all(np.isfinite(matrix), axis=1)
-        delta = np.zeros(origins.size, dtype=np.float64)
-        if ok.any():
-            z = self.standardizer.transform(matrix[ok])
-            delta[ok] = self.intercept + z @ self.coefficients
+            delta = np.full(origins.size, self.intercept, dtype=np.float64)
+        else:
+            matrix = self.features(origins, ctx)
+            ok = np.all(np.isfinite(matrix), axis=1)
+            delta = np.zeros(origins.size, dtype=np.float64)
+            if ok.any():
+                z = self.standardizer.transform(matrix[ok])
+                delta[ok] = self.intercept + z @ self.coefficients
+        if self.use_log1p:
+            valid = np.isfinite(anchor)
+            log_anchor = np.where(valid, np.log1p(np.maximum(anchor, 0.0)), np.nan)
+            log_pred = log_anchor + self.scale * delta
+            return np.where(valid, np.expm1(np.clip(log_pred, -20.0, 20.0)), np.nan)
         return anchor + self.scale * delta
 
 
@@ -348,7 +361,9 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
     use_future = str(params["use_known_future"]) == "on"
     min_cov = float(ctx.task.min_coverage)
     diurnal_targets = set(params["diurnal_targets"])
-    use_diurnal = (season > 1) and (target in diurnal_targets) and (season <= reach)
+    log1p_targets = set(params.get("log1p_targets") or ())
+    use_log1p = target in log1p_targets
+    use_diurnal = (not use_log1p) and (season > 1) and (target in diurnal_targets) and (season <= reach)
 
     # Infer steps_per_day cleanly from frame step
     steps_per_day = 24 if ctx.task.season_steps >= 24 else 1
@@ -444,15 +459,15 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
             continue
 
         if op == "calendar":
-            # Gate annual calendar terms on >= 180 days of fit coverage to prevent winter-to-summer extrapolation
+            # Gate annual calendar terms on >= 300 days of fit coverage to prevent seasonal extrapolation
             fit_times = subset.time
             fit_span_days = (
                 float(int(np.max(fit_times)) - int(np.min(fit_times))) / float(steps_per_day)
                 if fit_times.size >= 2
                 else 0.0
             )
-            if fit_span_days < 180.0:
-                skipped_terms.append({"op": op, "reason": f"fit_span_days={fit_span_days:.1f}<180"})
+            if fit_span_days < 300.0:
+                skipped_terms.append({"op": op, "reason": f"fit_span_days={fit_span_days:.1f}<300"})
                 continue
             sin_fit = _safe_past(subset, ctx, "doy_sin", 0)
             cos_fit = _safe_past(subset, ctx, "doy_cos", 0)
@@ -579,7 +594,10 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
 
     observed = labels[rows]
     anchor_vals = ctx.baseline(subset, cell.key)
-    residual = observed - anchor_vals
+    if use_log1p:
+        residual = np.log1p(np.maximum(observed, 0.0)) - np.log1p(np.maximum(anchor_vals, 0.0))
+    else:
+        residual = observed - anchor_vals
 
     if not builders:
         return HydroThermalCellModel(
@@ -591,7 +609,8 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
             intercept=float(np.mean(residual)),
             coefficients=np.zeros(0, dtype=np.float64),
             rows=int(rows.sum()),
-            audit={"skipped_terms": skipped_terms, "diurnal": False},
+            audit={"skipped_terms": skipped_terms, "diurnal": False, "log1p": use_log1p},
+            use_log1p=use_log1p,
         )
 
     temp = HydroThermalCellModel("fitted", scale, tuple(names), tuple(builders))
@@ -613,10 +632,14 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
             raise ArithmeticError("non-finite training features")
         standardizer = Standardizer.fit(features)
         z = standardizer.transform(features)
+        # Convert physical-unit prior_min (dy/dx) into log1p residual space via the chain rule
+        # d(log1p(y))/dx = (1 / (1 + y)) * (dy/dx) evaluated at the fit median.
+        log1p_jacobian = 1.0 / (1.0 + max(0.0, float(np.median(observed)))) if use_log1p else 1.0
         lower = np.full(len(names), -np.inf, dtype=np.float64)
         upper = np.full(len(names), np.inf, dtype=np.float64)
         for j, (sgn, pmin) in enumerate(sign_specs):
-            std_floor = pmin * float(standardizer.scale[j]) / eff_w if pmin > 0.0 else 0.0
+            eff_pmin = pmin * log1p_jacobian
+            std_floor = eff_pmin * float(standardizer.scale[j]) / eff_w if eff_pmin > 0.0 else 0.0
             if sgn > 0:
                 lower[j] = std_floor
             elif sgn < 0:
@@ -648,6 +671,7 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
 
     audit = {
         "diurnal": can_blend_diurnal,
+        "log1p": use_log1p,
         "ensemble_weight": weight,
         "constrained": constrained_audit,
         "skipped_terms": skipped_terms,
@@ -667,6 +691,7 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
         coefficients=final_coef,
         rows=int(rows.sum()),
         audit=audit,
+        use_log1p=use_log1p,
     )
 
 
@@ -794,6 +819,13 @@ HYDRO_THERMAL_SOLVER = register_solver(
                 ["water_temperature", "dissolved_oxygen"],
                 doc="targets eligible for diurnal-profile ensemble when season_steps > 1",
                 validate=validate_diurnal_targets,
+            ),
+            Param(
+                "log1p_targets",
+                "json",
+                [],
+                doc="skewed non-negative targets fitted in log1p residual space and inverted via expm1",
+                validate=validate_log1p_targets,
             ),
             Param(
                 "terms",
@@ -1121,5 +1153,6 @@ __all__ = [
     "HydroThermalCellModel",
     "validate_aquatics_terms",
     "validate_diurnal_targets",
+    "validate_log1p_targets",
     "validate_profile_days",
 ]

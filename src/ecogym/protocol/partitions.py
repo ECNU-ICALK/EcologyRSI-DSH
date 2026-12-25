@@ -20,7 +20,7 @@ per episode.
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -146,25 +146,75 @@ def _recompute_calibration_evidence(
     }
 
 
-def _episode_eligible_count(
+@dataclass(frozen=True, slots=True)
+class EpisodeEligibility:
+    """Exact origin eligibility summary for one episode slice."""
+
+    union: int
+    per_target: dict[str, int]
+    blocks: int
+
+
+def min_sparse_uq_eligible(task: TaskSpec) -> int:
+    """Minimum sparse eligible origin floor for calibration evaluation folds."""
+
+    return min(MIN_SPARSE_UQ_ELIGIBLE, max(1, int(task.protocol.min_uq_rows)))
+
+
+def min_sparse_healthy_fit(total_visible_elig: int) -> int:
+    """Healthy calibration_fit eligible origin retention floor during sparse boundary shifts."""
+
+    return min(MIN_SPARSE_FIT_ELIGIBLE, max(1, int(total_visible_elig) // 2))
+
+
+def rightmost_cut(lo: int, hi: int, predicate: Callable[[int], bool]) -> int | None:
+    """Binary search for the largest cut in ``[lo, hi]`` satisfying a downward-closed ``predicate``."""
+
+    best: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if predicate(mid):
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def leftmost_cut(lo: int, hi: int, predicate: Callable[[int], bool]) -> int | None:
+    """Binary search for the smallest cut in ``[lo, hi]`` satisfying an upward-closed ``predicate``."""
+
+    best: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if predicate(mid):
+            best = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
+
+
+def episode_eligibility(
     frame: Frame,
     episode: str,
     start_time: int,
     end_time: int,
     task: TaskSpec,
-) -> int:
-    """Exact ``eligible()`` origin count for one episode on half-open interval ``[start_time, end_time)``."""
+) -> EpisodeEligibility:
+    """Exact ``eligible()``, ``eligible_per_target()``, and unique block counts on ``[start_time, end_time)``."""
 
     if start_time >= end_time:
-        return 0
-    from .origins import eligible
+        return EpisodeEligibility(0, {t: 0 for t in task.target_names}, 0)
+    from .origins import blocks as origin_blocks
+    from .origins import eligible, eligible_per_target
     from .views import Origins
 
     ep_rows = frame.episode_rows(episode)
     ep_times = frame.time[ep_rows]
     local_mask = (ep_times >= start_time) & (ep_times < end_time)
     if not np.any(local_mask):
-        return 0
+        return EpisodeEligibility(0, {t: 0 for t in task.target_names}, 0)
     stage_mask = np.zeros(len(frame), dtype=bool)
     stage_mask[ep_rows] = local_mask
     history = stage_mask if task.history_scope == "partition" else np.ones(len(frame), dtype=bool)
@@ -179,7 +229,35 @@ def _episode_eligible_count(
         target_names=task.target_names,
         strata_column=task.strata_column,
     )
-    return int(np.count_nonzero(eligible(origins, task)))
+    per_t_masks = eligible_per_target(origins, task)
+    if task.protocol.min_history_finite is not None:
+        if task.target_names and task.horizons:
+            union_mask = np.zeros(origins.size, dtype=bool)
+            for target in task.target_names:
+                union_mask |= per_t_masks[target]
+        else:
+            union_mask = np.ones(origins.size, dtype=bool)
+    else:
+        union_mask = eligible(origins, task)
+    union_n = int(np.count_nonzero(union_mask))
+    n_blocks = int(np.unique(origin_blocks(origins.time[union_mask], task.block_steps)).size) if union_n > 0 else 0
+    return EpisodeEligibility(
+        union=union_n,
+        per_target={t: int(np.count_nonzero(per_t_masks[t])) for t in task.target_names},
+        blocks=n_blocks,
+    )
+
+
+def _episode_eligible_count(
+    frame: Frame,
+    episode: str,
+    start_time: int,
+    end_time: int,
+    task: TaskSpec,
+) -> int:
+    """Exact ``eligible()`` origin count for one episode on half-open interval ``[start_time, end_time)``."""
+
+    return episode_eligibility(frame, episode, start_time, end_time, task).union
 
 
 def _guard_sparse_calibration_split(
@@ -190,22 +268,32 @@ def _guard_sparse_calibration_split(
     evidence: dict[str, int],
     task: TaskSpec,
 ) -> tuple[dict[str, tuple[int, int]], dict[str, int]]:
-    """Minimally adjust the episode-local ``calibration_fit | calibration_uq`` split when sparse gaps
-    leave ``calibration_fit`` empty or ``calibration_uq`` below the sparse origin floor.
+    """Minimally adjust the episode-local ``calibration_fit | calibration_uq`` split under sparse sensors.
+
+    When ``protocol.min_history_finite is not None``, computes per-target visible eligible counts
+    ``vis_t`` and protects all ``active_targets = [t for t in targets if vis_t[t] >= min_uq_eligible]``:
+    1. First searches for the rightmost valid cut where ``min(uq_elig_t[t] for t in active_targets) >= min_uq_eligible``
+       subject to ``fit_elig >= min_healthy_fit`` and embargo.
+    2. Disjoint-window fallback: if active targets have non-overlapping sensor windows so no single
+       valid cut satisfies all simultaneously, selects the rightmost valid cut maximizing
+       ``(count(uq_t >= min_uq_eligible), sum(min(uq_t, min_uq_eligible)))`` subject to
+       ``fit_elig >= min_healthy_fit`` and embargo.
 
     Strictly preserves:
-    - Legacy boundaries whenever ``fit_n > 0`` and ``uq_n >= min_uq_eligible`` (or ``min_history_finite is None``).
-    - Healthy ``calibration_fit`` retention (at least ``min(MIN_SPARSE_FIT_ELIGIBLE, visible_elig // 2)``)
-      when widening tiny non-zero ``calibration_uq`` windows.
+    - Legacy boundaries whenever ``min_history_finite is None`` or default split is already healthy.
     - Cross-episode calendar boundaries (``a = 0`` and ``b = fit_end`` never move; ``model_selection``,
       ``validation``, and ``final_test`` are never touched).
     - Embargo separation ``ts[uq_start] >= ts[cut - 1] + protocol.embargo``.
     """
 
     protocol = task.protocol
+    if protocol.min_history_finite is None:
+        return ranges, evidence
+
     a, cut = ranges["calibration_fit"]
     _uq_start, b = ranges["calibration_uq"]
     after_last = ts[-1] + 1
+    empty_elig = EpisodeEligibility(0, {t: 0 for t in task.target_names}, 0)
 
     def _time_bounds(start_idx: int, end_idx: int) -> tuple[int, int]:
         return (
@@ -216,72 +304,50 @@ def _guard_sparse_calibration_split(
     def _uq_start_for(cand_cut: int) -> int:
         return max(cand_cut, bisect_left(ts, ts[cand_cut - 1] + protocol.embargo))
 
-    fit_cache: dict[int, int] = {}
-    uq_cache: dict[int, int] = {}
+    fit_cache: dict[int, EpisodeEligibility] = {}
+    uq_cache: dict[int, EpisodeEligibility] = {}
 
-    def _fit_elig(cand_cut: int) -> int:
+    def _fit_stats(cand_cut: int) -> EpisodeEligibility:
         val = fit_cache.get(cand_cut)
         if val is None:
-            val = _episode_eligible_count(frame, episode, *_time_bounds(a, cand_cut), task)
+            val = episode_eligibility(frame, episode, *_time_bounds(a, cand_cut), task)
             fit_cache[cand_cut] = val
         return val
 
-    def _uq_elig(cand_cut: int) -> int:
+    def _uq_stats(cand_cut: int) -> EpisodeEligibility:
         val = uq_cache.get(cand_cut)
         if val is None:
             cand_uq = _uq_start_for(cand_cut)
             val = (
-                0
+                empty_elig
                 if cand_uq >= b
-                else _episode_eligible_count(frame, episode, *_time_bounds(cand_uq, b), task)
+                else episode_eligibility(frame, episode, *_time_bounds(cand_uq, b), task)
             )
             uq_cache[cand_cut] = val
         return val
 
-    fit_n = _fit_elig(cut)
-    uq_n = _uq_elig(cut)
-    min_uq_eligible = min(MIN_SPARSE_UQ_ELIGIBLE, max(1, int(protocol.min_uq_rows)))
-    if fit_n > 0 and uq_n >= min_uq_eligible:
+    fit_cur = _fit_stats(cut)
+    uq_cur = _uq_stats(cut)
+    fit_n = fit_cur.union
+    uq_n = uq_cur.union
+    min_uq_eligible = min_sparse_uq_eligible(task)
+    vis_stats = episode_eligibility(frame, episode, *_time_bounds(a, b), task)
+    active_targets = tuple(t for t in task.target_names if vis_stats.per_target.get(t, 0) >= min_uq_eligible)
+
+    per_target_ok = (
+        all(uq_cur.per_target.get(t, 0) >= min_uq_eligible for t in active_targets)
+        if active_targets
+        else (uq_n >= min_uq_eligible)
+    )
+    if fit_n > 0 and uq_n >= min_uq_eligible and per_target_ok:
         return ranges, evidence
 
     chosen_cut: int | None = None
 
-    if fit_n > 0 and uq_n < min_uq_eligible and cut - 1 > a:
-        # uq_elig(c) is monotonically non-increasing in c; fit_elig(c) is monotonically non-decreasing in c.
-        # Binary search finds the largest c < cut (minimal shift) satisfying uq_elig(c) >= target.
-        def _largest_cut_for_uq(target_uq: int) -> int | None:
-            lo, hi = a + 1, cut - 1
-            best: int | None = None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                if _uq_elig(mid) >= target_uq:
-                    best = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            return best
-
-        def _smallest_cut_for_fit_left(target_fit: int) -> int | None:
-            lo, hi = a + 1, cut - 1
-            best: int | None = None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                if _fit_elig(mid) >= target_fit:
-                    best = mid
-                    hi = mid - 1
-                else:
-                    lo = mid + 1
-            return best
-
-        total_visible_elig = _episode_eligible_count(frame, episode, *_time_bounds(a, b), task)
-        min_healthy_fit = min(MIN_SPARSE_FIT_ELIGIBLE, max(1, total_visible_elig // 2))
-        c_target = _largest_cut_for_uq(min_uq_eligible)
-        c_fit_floor = _smallest_cut_for_fit_left(min_healthy_fit)
-        c_bounded: int | None = None
-        if c_fit_floor is not None:
-            max_achievable_uq = _uq_elig(c_fit_floor)
-            if max_achievable_uq > uq_n:
-                c_bounded = _largest_cut_for_uq(max_achievable_uq)
+    if fit_n > 0 and cut - 1 > a and (not per_target_ok or uq_n < min_uq_eligible):
+        # For every target t, uq_elig_t(c) is monotonically non-increasing in c and
+        # fit_elig(c) is monotonically non-decreasing in c.
+        min_healthy_fit = min_sparse_healthy_fit(vis_stats.union)
 
         def _fit_meets_evidence(cand: int) -> bool:
             cand_ev = _recompute_calibration_evidence(ts, a, cand, _uq_start_for(cand), b, task)
@@ -290,51 +356,86 @@ def _guard_sparse_calibration_split(
                 and cand_ev["fit_blocks"] >= protocol.min_fit_blocks
             )
 
-        candidates: list[tuple[int | None, int, bool]] = [
-            (c_target, min_healthy_fit, True),
-            (c_target, min_healthy_fit, False),
-            (c_bounded, min_healthy_fit, True),
-            (c_bounded, min_healthy_fit, False),
-        ]
-        if uq_n == 0:
-            c_any = _largest_cut_for_uq(1)
-            candidates.extend([
-                (c_target, 1, True),
-                (c_any, 1, True),
-                (c_target, 1, False),
-                (c_any, 1, False),
-            ])
+        c_fit_floor = leftmost_cut(a + 1, cut - 1, lambda c: _fit_stats(c).union >= min_healthy_fit)
+        c_fit_ev_floor = leftmost_cut(
+            a + 1,
+            cut - 1,
+            lambda c: _fit_stats(c).union >= min_healthy_fit and _fit_meets_evidence(c),
+        )
 
-        for cand, req_fit, require_ev in candidates:
-            if cand is None:
-                continue
-            if _uq_elig(cand) <= uq_n:
-                continue
-            if _fit_elig(cand) < req_fit:
-                continue
-            if require_ev and not _fit_meets_evidence(cand):
-                continue
-            chosen_cut = cand
-            break
+        if active_targets:
+            def _target_score(cand_cut: int) -> tuple[int, int]:
+                per_t = _uq_stats(cand_cut).per_target
+                n_ok = sum(1 for t in active_targets if per_t.get(t, 0) >= min_uq_eligible)
+                capped_sum = sum(min(per_t.get(t, 0), min_uq_eligible) for t in active_targets)
+                return (n_ok, capped_sum)
+
+            full_score = (len(active_targets), len(active_targets) * min_uq_eligible)
+            cur_score = _target_score(cut)
+
+            # 1) First search for rightmost valid cut where ALL active targets >= min_uq_eligible.
+            if c_fit_ev_floor is not None and _target_score(c_fit_ev_floor) >= full_score:
+                chosen_cut = rightmost_cut(
+                    c_fit_ev_floor, cut - 1, lambda c: _target_score(c) >= full_score
+                )
+            elif c_fit_floor is not None and _target_score(c_fit_floor) >= full_score:
+                chosen_cut = rightmost_cut(
+                    c_fit_floor, cut - 1, lambda c: _target_score(c) >= full_score
+                )
+            # 2) Disjoint-window / bounded fallback: maximize (count(uq_t >= floor), sum(min(uq_t, floor))).
+            elif c_fit_floor is not None:
+                best_score = _target_score(c_fit_floor)
+                if best_score > cur_score:
+                    if c_fit_ev_floor is not None and _target_score(c_fit_ev_floor) >= best_score:
+                        chosen_cut = rightmost_cut(
+                            c_fit_ev_floor, cut - 1, lambda c: _target_score(c) >= best_score
+                        )
+                    else:
+                        chosen_cut = rightmost_cut(
+                            c_fit_floor, cut - 1, lambda c: _target_score(c) >= best_score
+                        )
+        elif c_fit_floor is not None:
+            # All targets individually below min_uq_eligible: fall back to maximizing union uq origins.
+            best_uq = _uq_stats(c_fit_floor).union
+            if best_uq > uq_n:
+                target_u = min(min_uq_eligible, best_uq)
+                if c_fit_ev_floor is not None and _uq_stats(c_fit_ev_floor).union >= target_u:
+                    chosen_cut = rightmost_cut(
+                        c_fit_ev_floor, cut - 1, lambda c: _uq_stats(c).union >= target_u
+                    )
+                else:
+                    chosen_cut = rightmost_cut(
+                        c_fit_floor, cut - 1, lambda c: _uq_stats(c).union >= target_u
+                    )
+
+        # Last-resort rescue when default calibration_uq is completely empty (uq_n == 0).
+        if chosen_cut is None and uq_n == 0:
+            c_target = rightmost_cut(a + 1, cut - 1, lambda c: _uq_stats(c).union >= min_uq_eligible)
+            c_any = rightmost_cut(a + 1, cut - 1, lambda c: _uq_stats(c).union >= 1)
+            for cand, require_ev in (
+                (c_target, True),
+                (c_any, True),
+                (c_target, False),
+                (c_any, False),
+            ):
+                if cand is None:
+                    continue
+                if _uq_stats(cand).union <= 0 or _fit_stats(cand).union < 1:
+                    continue
+                if require_ev and not _fit_meets_evidence(cand):
+                    continue
+                chosen_cut = cand
+                break
 
     elif fit_n == 0 and uq_n > 0 and cut + 1 < b:
         # Mirror case: staggered sensor deployment left calibration_fit empty while calibration_uq has origins.
-        # Binary search finds the smallest c > cut (minimal shift) satisfying fit_elig(c) >= target.
-        def _smallest_cut_for_fit(target_fit: int) -> int | None:
-            lo, hi = cut + 1, b - 1
-            best: int | None = None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                if _fit_elig(mid) >= target_fit:
-                    best = mid
-                    hi = mid - 1
-                else:
-                    lo = mid + 1
-            return best
-
         desired_fit = max(1, protocol.min_fit_blocks)
-        c_desired = _smallest_cut_for_fit(desired_fit) if desired_fit > 1 else None
-        c_any = _smallest_cut_for_fit(1)
+        c_desired = (
+            leftmost_cut(cut + 1, b - 1, lambda c: _fit_stats(c).union >= desired_fit)
+            if desired_fit > 1
+            else None
+        )
+        c_any = leftmost_cut(cut + 1, b - 1, lambda c: _fit_stats(c).union >= 1)
 
         def _uq_meets_evidence(cand: int) -> bool:
             cand_uq = _uq_start_for(cand)
@@ -346,19 +447,36 @@ def _guard_sparse_calibration_split(
                 and cand_ev["uq_blocks"] >= protocol.min_uq_blocks
             )
 
-        for cand, req_uq, require_ev in (
-            (c_desired, min_uq_eligible, True),
-            (c_any, min_uq_eligible, True),
-            (c_desired, min_uq_eligible, False),
-            (c_any, min_uq_eligible, False),
-            (c_desired, 1, True),
-            (c_any, 1, True),
-            (c_desired, 1, False),
-            (c_any, 1, False),
-        ):
+        mirror_checks: list[tuple[int | None, str, bool]] = []
+        if active_targets:
+            mirror_checks.extend([
+                (c_desired, "all_active", True),
+                (c_any, "all_active", True),
+                (c_desired, "all_active", False),
+                (c_any, "all_active", False),
+            ])
+        mirror_checks.extend([
+            (c_desired, "union_floor", True),
+            (c_any, "union_floor", True),
+            (c_desired, "union_floor", False),
+            (c_any, "union_floor", False),
+            (c_desired, "union_any", True),
+            (c_any, "union_any", True),
+            (c_desired, "union_any", False),
+            (c_any, "union_any", False),
+        ])
+
+        for cand, mode, require_ev in mirror_checks:
             if cand is None:
                 continue
-            if _uq_elig(cand) < req_uq:
+            cand_uq_stats = _uq_stats(cand)
+            if mode == "all_active":
+                if any(cand_uq_stats.per_target.get(t, 0) < min_uq_eligible for t in active_targets):
+                    continue
+            elif mode == "union_floor":
+                if cand_uq_stats.union < min_uq_eligible:
+                    continue
+            elif cand_uq_stats.union < 1:
                 continue
             if require_ev and not _uq_meets_evidence(cand):
                 continue
@@ -416,7 +534,13 @@ __all__ = [
     "DEVELOPMENT_STAGES",
     "SEALED_STAGES",
     "STAGES",
+    "EpisodeEligibility",
     "Partitions",
     "ProtocolError",
+    "episode_eligibility",
     "four_stage",
+    "leftmost_cut",
+    "min_sparse_healthy_fit",
+    "min_sparse_uq_eligible",
+    "rightmost_cut",
 ]
