@@ -511,6 +511,8 @@ class BuiltinRidgeMLPModel:
         y_raw: np.ndarray,
         *,
         monotone_signs: np.ndarray | Sequence[Any] | None = None,
+        allow_partial_y: bool = False,
+        fallback_y: np.ndarray | Sequence[float] | None = None,
     ) -> dict[str, float]:
         x = np.asarray(x_raw, dtype=np.float64)
         if x.ndim == 1:
@@ -520,7 +522,7 @@ class BuiltinRidgeMLPModel:
         if was_1d:
             y = y[:, None]
 
-        valid_rows = np.all(np.isfinite(y), axis=1)
+        valid_rows = np.any(np.isfinite(y), axis=1) if allow_partial_y else np.all(np.isfinite(y), axis=1)
         if not np.any(valid_rows):
             raise ValueError("y_train has no finite target rows")
         x = x[valid_rows]
@@ -531,10 +533,13 @@ class BuiltinRidgeMLPModel:
         med, mean, std = _fit_tabular_scaler(x)
         z = _apply_tabular_scaler(x, med, mean, std)
 
-        y_mean = np.mean(y, axis=0)
-        y_std = np.std(y, axis=0)
-        y_std = np.where(y_std > 1e-8, y_std, 1.0)
-        yn = (y - y_mean[None, :]) / y_std[None, :]
+        has_partial_y = bool(allow_partial_y and not np.all(np.isfinite(y)))
+        fb_vec = np.zeros(o, dtype=np.float64)
+        if fallback_y is not None:
+            raw_fb = np.asarray(fallback_y, dtype=np.float64).reshape(-1)
+            for k in range(min(o, raw_fb.size)):
+                if math.isfinite(float(raw_fb[k])):
+                    fb_vec[k] = float(raw_fb[k])
 
         mono_mat: np.ndarray | None = None
         if monotone_signs is not None:
@@ -551,37 +556,94 @@ class BuiltinRidgeMLPModel:
         z_aug = np.hstack([z, np.ones((n, 1), dtype=np.float64)])
         reg = np.eye(f + 1, dtype=np.float64) * self.l2
         reg[-1, -1] = 1e-8
-        wb = np.linalg.solve(z_aug.T @ z_aug + reg, z_aug.T @ yn)
-        ridge_w = wb[:f, :]
-        ridge_b = wb[f, :]
-        if mono_mat is not None:
-            # Projected coordinate descent on the strictly convex Ridge objective so signed (+1/-1)
-            # constraints hold globally with zero sign violations.
-            ztz = z.T @ z + np.eye(f, dtype=np.float64) * self.l2
-            diag = np.maximum(np.diag(ztz), 1e-8)
-            for k in range(o):
-                wk = ridge_w[:, k].copy()
-                bk = float(ridge_b[k])
-                mk = mono_mat[:, k]
-                for j in range(f):
-                    if mk[j] > 0:
-                        wk[j] = max(0.0, float(wk[j]))
-                    elif mk[j] < 0:
-                        wk[j] = min(0.0, float(wk[j]))
-                for _it in range(40):
-                    bk = float(np.mean(yn[:, k] - z @ wk))
-                    zty = z.T @ (yn[:, k] - bk)
+
+        if not has_partial_y:
+            y_mean = np.mean(y, axis=0)
+            y_std = np.std(y, axis=0)
+            y_std = np.where(y_std > 1e-8, y_std, 1.0)
+            yn = (y - y_mean[None, :]) / y_std[None, :]
+            y_mask = np.ones((n, o), dtype=np.float64)
+
+            wb = np.linalg.solve(z_aug.T @ z_aug + reg, z_aug.T @ yn)
+            ridge_w = wb[:f, :]
+            ridge_b = wb[f, :]
+            if mono_mat is not None:
+                # Projected coordinate descent on the strictly convex Ridge objective so signed (+1/-1)
+                # constraints hold globally with zero sign violations.
+                ztz = z.T @ z + np.eye(f, dtype=np.float64) * self.l2
+                diag = np.maximum(np.diag(ztz), 1e-8)
+                for k in range(o):
+                    wk = ridge_w[:, k].copy()
+                    bk = float(ridge_b[k])
+                    mk = mono_mat[:, k]
                     for j in range(f):
-                        r_j = float(zty[j] - (ztz[j] @ wk - ztz[j, j] * wk[j])) / float(diag[j])
                         if mk[j] > 0:
-                            r_j = max(0.0, r_j)
+                            wk[j] = max(0.0, float(wk[j]))
                         elif mk[j] < 0:
-                            r_j = min(0.0, r_j)
-                        wk[j] = r_j
+                            wk[j] = min(0.0, float(wk[j]))
+                    for _it in range(40):
+                        bk = float(np.mean(yn[:, k] - z @ wk))
+                        zty = z.T @ (yn[:, k] - bk)
+                        for j in range(f):
+                            r_j = float(zty[j] - (ztz[j] @ wk - ztz[j, j] * wk[j])) / float(diag[j])
+                            if mk[j] > 0:
+                                r_j = max(0.0, r_j)
+                            elif mk[j] < 0:
+                                r_j = min(0.0, r_j)
+                            wk[j] = r_j
+                    ridge_w[:, k] = wk
+                    ridge_b[k] = float(np.mean(yn[:, k] - z @ wk))
+        else:
+            y_mask = np.isfinite(y).astype(np.float64)
+            y_mean = np.empty(o, dtype=np.float64)
+            y_std = np.ones(o, dtype=np.float64)
+            yn = np.zeros((n, o), dtype=np.float64)
+            ridge_w = np.zeros((f, o), dtype=np.float64)
+            ridge_b = np.zeros(o, dtype=np.float64)
+            for k in range(o):
+                ok_k = y_mask[:, k] > 0.5
+                if not np.any(ok_k):
+                    y_mean[k] = fb_vec[k]
+                    y_std[k] = 1.0
+                    continue
+                yk_fin = y[ok_k, k]
+                ym_k = float(np.mean(yk_fin))
+                ys_k = float(np.std(yk_fin))
+                y_mean[k] = ym_k if math.isfinite(ym_k) else fb_vec[k]
+                y_std[k] = ys_k if (math.isfinite(ys_k) and ys_k > 1e-8) else 1.0
+                yn_k = (yk_fin - y_mean[k]) / y_std[k]
+                yn[ok_k, k] = yn_k
+                zk_aug = z_aug[ok_k]
+                wb_k = np.linalg.solve(zk_aug.T @ zk_aug + reg, zk_aug.T @ yn_k)
+                wk = wb_k[:f].copy()
+                bk = float(wb_k[f])
+                if mono_mat is not None and np.any(mono_mat[:, k] != 0):
+                    zk = z[ok_k]
+                    ztz_k = zk.T @ zk + np.eye(f, dtype=np.float64) * self.l2
+                    diag_k = np.maximum(np.diag(ztz_k), 1e-8)
+                    mk = mono_mat[:, k]
+                    for j in range(f):
+                        if mk[j] > 0:
+                            wk[j] = max(0.0, float(wk[j]))
+                        elif mk[j] < 0:
+                            wk[j] = min(0.0, float(wk[j]))
+                    for _it in range(40):
+                        bk = float(np.mean(yn_k - zk @ wk))
+                        zty_k = zk.T @ (yn_k - bk)
+                        for j in range(f):
+                            r_j = float(zty_k[j] - (ztz_k[j] @ wk - ztz_k[j, j] * wk[j])) / float(diag_k[j])
+                            if mk[j] > 0:
+                                r_j = max(0.0, r_j)
+                            elif mk[j] < 0:
+                                r_j = min(0.0, r_j)
+                            wk[j] = r_j
+                    bk = float(np.mean(yn_k - zk @ wk))
                 ridge_w[:, k] = wk
-                ridge_b[k] = float(np.mean(yn[:, k] - z @ wk))
+                ridge_b[k] = bk
+
         ridge_pred = z @ ridge_w + ridge_b[None, :]
-        resid = yn - ridge_pred
+        resid = np.where(y_mask > 0.5, yn - ridge_pred, 0.0)
+        mask_denom = max(1.0, float(np.sum(y_mask)))
 
         rng = np.random.default_rng(self.seed)
         h = self.hidden_dim
@@ -601,8 +663,8 @@ class BuiltinRidgeMLPModel:
             for _ in range(self.steps):
                 act = np.tanh(z @ w1 + b1[None, :])
                 out = act @ w2 + b2[None, :]
-                err = out - resid
-                scale = 2.0 / float(n * o)
+                err = (out - resid) * y_mask
+                scale = 2.0 / mask_denom
                 g_out = err * scale
                 g_w2 = act.T @ g_out + wd * w2
                 g_b2 = np.sum(g_out, axis=0)
@@ -619,8 +681,8 @@ class BuiltinRidgeMLPModel:
                     w1 *= mlp_row_mask
                 b1 -= self.lr * np.clip(g_b1, -5.0, 5.0)
             mlp_out = np.tanh(z @ w1 + b1[None, :]) @ w2 + b2[None, :]
-            mse_ridge = float(np.mean((yn - ridge_pred) ** 2))
-            mse_comb = float(np.mean((yn - (ridge_pred + 0.5 * mlp_out)) ** 2))
+            mse_ridge = float(np.sum(((yn - ridge_pred) ** 2) * y_mask) / mask_denom)
+            mse_comb = float(np.sum(((yn - (ridge_pred + 0.5 * mlp_out)) ** 2) * y_mask) / mask_denom)
             alpha[0] = 0.5 if mse_comb < mse_ridge else 0.0
 
         self.tensors = {
@@ -639,8 +701,9 @@ class BuiltinRidgeMLPModel:
             "is_1d": np.array([1 if was_1d else 0], dtype=np.int64),
         }
         pred_train = self.predict(x)
-        y_cmp = y[:, 0] if was_1d else y
-        rmse = float(np.sqrt(np.mean((pred_train - y_cmp) ** 2)))
+        pred_2d = pred_train[:, None] if pred_train.ndim == 1 else pred_train
+        diff_fin = np.where(y_mask > 0.5, pred_2d - np.where(y_mask > 0.5, y, 0.0), 0.0)
+        rmse = float(np.sqrt(np.sum((diff_fin ** 2) * y_mask) / mask_denom))
         return {
             **({"train_rmse": rmse} if math.isfinite(rmse) else {}),
             "n_samples": float(n),
@@ -986,6 +1049,7 @@ def _build_sequence_samples(
     future: np.ndarray | None = None,
     segment_id: np.ndarray | None = None,
     lag_offsets: Sequence[int] | None = None,
+    allow_partial_targets: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
     arr = np.asarray(history, dtype=np.float64)
     t_len, _n_cols = arr.shape
@@ -1024,7 +1088,10 @@ def _build_sequence_samples(
         start_pos = (eff_lb - 1) if use_unpadded_only else 0
         for pos in range(start_pos, seg_len - max_h):
             y_fut = np.array([seg[pos + int(h), :n_targets] for h in horizons], dtype=np.float64)
-            if not np.all(np.isfinite(y_fut)):
+            if allow_partial_targets:
+                if not np.any(np.isfinite(y_fut)):
+                    continue
+            elif not np.all(np.isfinite(y_fut)):
                 continue
             win = seg[max(0, pos - eff_lb + 1) : pos + 1]
             xs.append(_window_to_seq_features(win, col_med, eff_lags))
@@ -1288,6 +1355,7 @@ class BuiltinSequenceModel:
                 future=aligned_futures[h_idx],
                 segment_id=aligned_segs[h_idx],
                 lag_offsets=self.lag_offsets,
+                allow_partial_targets=True,
             )
             meds.append(med)
             if x.shape[0] > 0:
@@ -1344,11 +1412,15 @@ class BuiltinSequenceModel:
             if (action_monotonicity is not None and self.n_fut > 0)
             else None
         )
+        n_h = len(self.horizons)
+        fallback_targets = [
+            float(self.col_med[k]) if (k < self.col_med.size and math.isfinite(float(self.col_med[k]))) else 0.0
+            for k in range(n_targets)
+        ]
         self.per_target_inners = []
         self.per_target_kept_cols = []
         if mono_parsed is not None:
             sign_np, cons_np = mono_parsed
-            n_h = len(self.horizons)
             rmses: list[float] = []
             for k in range(n_targets):
                 kept_k: list[int] = list(range(past_dim))
@@ -1360,14 +1432,38 @@ class BuiltinSequenceModel:
                         kept_k.append(past_dim + hi * self.n_fut + j)
                         mono_k.append(round(float(sign_np[j, k])) if bool(cons_np[j, k]) else 0)
                 yk = y_mat[:, [hi * n_targets + k for hi in range(n_h)]]
+                ok_k = np.any(np.isfinite(yk), axis=1)
                 mdl_k = BuiltinRidgeMLPModel(seed=self.seed + k)
-                m_k = mdl_k.fit(
-                    x_mat[:, kept_k],
-                    yk,
-                    monotone_signs=mono_k if any(v != 0 for v in mono_k) else None,
-                )
-                if "train_rmse" in m_k and math.isfinite(float(m_k["train_rmse"])):
-                    rmses.append(float(m_k["train_rmse"]))
+                fb_k = np.full(n_h, fallback_targets[k], dtype=np.float64)
+                if np.any(ok_k):
+                    m_k = mdl_k.fit(
+                        x_mat[ok_k][:, kept_k],
+                        yk[ok_k],
+                        monotone_signs=mono_k if any(v != 0 for v in mono_k) else None,
+                        allow_partial_y=True,
+                        fallback_y=fb_k,
+                    )
+                    if "train_rmse" in m_k and math.isfinite(float(m_k["train_rmse"])):
+                        rmses.append(float(m_k["train_rmse"]))
+                else:
+                    # Target k has zero finite labels across all windows; emit finite constant SafeTensors head.
+                    f_k = len(kept_k)
+                    h_k = mdl_k.hidden_dim
+                    mdl_k.tensors = {
+                        "feat_median": np.zeros(f_k, dtype=np.float64),
+                        "feat_mean": np.zeros(f_k, dtype=np.float64),
+                        "feat_std": np.ones(f_k, dtype=np.float64),
+                        "y_mean": fb_k.copy(),
+                        "y_std": np.ones(n_h, dtype=np.float64),
+                        "ridge_w": np.zeros((f_k, n_h), dtype=np.float64),
+                        "ridge_b": np.zeros(n_h, dtype=np.float64),
+                        "mlp_w1": np.zeros((f_k, h_k), dtype=np.float64),
+                        "mlp_b1": np.zeros(h_k, dtype=np.float64),
+                        "mlp_w2": np.zeros((h_k, n_h), dtype=np.float64),
+                        "mlp_b2": np.zeros(n_h, dtype=np.float64),
+                        "mlp_alpha": np.array([0.0], dtype=np.float64),
+                        "is_1d": np.array([0], dtype=np.int64),
+                    }
                 self.per_target_inners.append(mdl_k)
                 self.per_target_kept_cols.append(kept_k)
             fit_metrics: dict[str, float] = {
@@ -1378,7 +1474,11 @@ class BuiltinSequenceModel:
                 fit_metrics["train_rmse"] = float(sum(rmses) / len(rmses))
             return fit_metrics
 
-        fit_metrics = self.inner.fit(x_mat, y_mat)
+        fallback_flat = np.array(
+            [fallback_targets[k] for _hi in range(n_h) for k in range(n_targets)],
+            dtype=np.float64,
+        )
+        fit_metrics = self.inner.fit(x_mat, y_mat, allow_partial_y=True, fallback_y=fallback_flat)
         return {**fit_metrics, "n_windows": float(x_mat.shape[0])}
 
     def predict(
@@ -3757,6 +3857,7 @@ def _fit_tabular_estimator(
                 "models": models_rm,
                 "was_1d": was_1d,
                 "kept_cols": kept_cols_per_target,
+                **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
                 "metrics": {"action_monotonicity_applied": 1.0} if has_signed_mono else {},
                 "backend": "numpy_ridge_mlp",
             }
@@ -3775,7 +3876,13 @@ def _fit_tabular_estimator(
         metrics = model.fit(x, y[:, 0] if was_1d else y, monotone_signs=m_full)
         if has_signed_mono:
             metrics["action_monotonicity_applied"] = 1.0
-        return {"kind": "builtin_ridge_mlp", "model": model, "metrics": metrics, "backend": "numpy_ridge_mlp"}
+        return {
+            "kind": "builtin_ridge_mlp",
+            "model": model,
+            **({"monotone_constraints": mono_vecs_per_target} if mono_vecs_per_target is not None else {}),
+            "metrics": metrics,
+            "backend": "numpy_ridge_mlp",
+        }
 
     if model_id == "tabicl_v2":
         from tabicl import TabICLRegressor  # type: ignore[import-not-found]
@@ -5336,10 +5443,11 @@ def _prepare_torch_sequence_dataset(
             start_pos = (eff_lb - 1) if use_unpadded_only else 0
             for pos in range(start_pos, seg_len - max_h):
                 fut = np.array([seg[pos + h, :n_targets] for h in horizons], dtype=np.float64)
-                if not np.all(np.isfinite(fut)):
-                    continue
                 if s_med_h is not None and s_sc_h is not None:
                     fut = (fut - s_med_h[None, :]) / s_sc_h[None, :]
+                base_w = _compute_origin_baseline(seg_y_work, pos, horizons, eff_season, use_seasonal)
+                if not np.any(np.isfinite(fut) & np.isfinite(base_w)):
+                    continue
                 tail_start = max(0, pos - eff_lb + 1)
                 raw_y = seg_y_work[tail_start : pos + 1]
                 if raw_y.shape[0] < eff_lb:
@@ -5357,7 +5465,6 @@ def _prepare_torch_sequence_dataset(
                     h_fw_local.append(raw_fw)
                 elif nan_fut_win is not None:
                     h_fw_local.append(nan_fut_win)
-                base_w = _compute_origin_baseline(seg_y_work, pos, horizons, eff_season, use_seasonal)
                 h_yb_local.append(base_w)
                 h_yf_local.append(fut)
                 h_is_tr_local.append((r_start + pos + max_h) < lim_h)
@@ -5365,17 +5472,32 @@ def _prepare_torch_sequence_dataset(
         if h_yw_local:
             arr_yf = np.asarray(h_yf_local, dtype=np.float32)
             arr_yb = np.asarray(h_yb_local, dtype=np.float32)
+            arr_ym = (np.isfinite(arr_yf) & np.isfinite(arr_yb)).astype(np.float32)
             # Fit loss-normalization scale strictly on training windows when val_split_for_norm=True.
             if val_split_for_norm and any(h_is_tr_local):
                 tr_sel_h = np.asarray(h_is_tr_local, dtype=bool)
                 ref_yf = arr_yf[tr_sel_h]
                 ref_yb = arr_yb[tr_sel_h]
+                ref_ym = arr_ym[tr_sel_h]
             else:
                 ref_yf = arr_yf
                 ref_yb = arr_yb
-            h_base_rmse = np.sqrt(np.mean((ref_yf - ref_yb) ** 2, axis=0))
-            h_tstd = np.std(ref_yf, axis=(0, 1))[None, :]
+                ref_ym = arr_ym
+            ref_ok = ref_ym > 0.5
+            h_base_rmse = np.ones((len(horizons), n_targets), dtype=np.float64)
+            h_tstd = np.ones((len(horizons), n_targets), dtype=np.float64)
+            for hi in range(len(horizons)):
+                for ci in range(n_targets):
+                    ok_hc = ref_ok[:, hi, ci]
+                    if np.any(ok_hc):
+                        v_f = ref_yf[ok_hc, hi, ci].astype(np.float64)
+                        v_b = ref_yb[ok_hc, hi, ci].astype(np.float64)
+                        rmse_hc = float(np.sqrt(np.mean((v_f - v_b) ** 2)))
+                        std_hc = float(np.std(v_f))
+                        h_base_rmse[hi, ci] = rmse_hc if math.isfinite(rmse_hc) else 1.0
+                        h_tstd[hi, ci] = std_hc if math.isfinite(std_hc) else 1.0
             h_scale = np.maximum(h_base_rmse, np.maximum(0.1 * h_tstd, 1e-8)).astype(np.float32)
+            h_scale = np.where(np.isfinite(h_scale) & (h_scale > 1e-8), h_scale, 1.0).astype(np.float32)
             y_wins.extend(h_yw_local)
             if n_exog > 0:
                 ex_wins.extend(h_ew_local)
@@ -5394,6 +5516,7 @@ def _prepare_torch_sequence_dataset(
     ew = np.asarray(ex_wins, dtype=np.float32) if n_exog > 0 else np.zeros((len(y_wins), eff_lb, 0), dtype=np.float32)
     yf = np.asarray(y_futs, dtype=np.float32)
     yb = np.asarray(y_bases, dtype=np.float32)
+    ym = (np.isfinite(yf) & np.isfinite(yb)).astype(np.float32)
     sw = np.concatenate(win_scales, axis=0).astype(np.float32)
 
     has_future = len(fut_wins) == len(y_wins) and len(fut_wins) > 0
@@ -5448,6 +5571,7 @@ def _prepare_torch_sequence_dataset(
         "fw": fw,
         "yf": yf,
         "yb": yb,
+        "ym": ym,
         "sw": sw,
     }
 
@@ -5622,8 +5746,10 @@ def _fit_sequence_estimator(
     fw = ds["fw"]
     yf = ds["yf"]
     yb = ds["yb"]
+    ym = ds["ym"]
     sw = ds["sw"]
-    y_target = (yf - yb) if predict_residuals else yf
+    raw_y_target = (yf - yb) if predict_residuals else yf
+    y_target = np.where(ym > 0.5, raw_y_target, 0.0).astype(np.float32)
 
     # Compile per-target action_policy / control_mask directly into _FutureConditionedSeqNet monotonicity/masking.
     seq_policy_compiled_ok = False
@@ -5777,8 +5903,9 @@ def _fit_sequence_estimator(
         eff_fut_cols = ds["future_columns"]
         action_fut_indices = list(ds.get("action_future_indices") or ())
         use_seasonal = ds["use_seasonal"]
-        yw, ew, fw, yf, yb, sw = ds["yw"], ds["ew"], ds["fw"], ds["yf"], ds["yb"], ds["sw"]
-        y_target = (yf - yb) if predict_residuals else yf
+        yw, ew, fw, yf, yb, ym, sw = ds["yw"], ds["ew"], ds["fw"], ds["yf"], ds["yb"], ds["ym"], ds["sw"]
+        raw_y_target = (yf - yb) if predict_residuals else yf
+        y_target = np.where(ym > 0.5, raw_y_target, 0.0).astype(np.float32)
         fw, fut_med, fut_mean, fut_std, eff_fut_cols, n_fut, blinded_future_indices = _apply_control_blind_to_ds(
             fw, fut_med, fut_mean, fut_std, eff_fut_cols, int(ds["n_fut"]), action_fut_indices
         )
@@ -5813,9 +5940,12 @@ def _fit_sequence_estimator(
         ]
         return full_net, opt_obj, c_params
 
-    def _norm_mse(pred_t: Any, target_t: Any, scale_t: Any) -> Any:
+    def _norm_mse(pred_t: Any, target_t: Any, scale_t: Any, mask_t: Any | None = None) -> Any:
         diff = (pred_t - target_t) / scale_t
-        return torch.mean(diff * diff)
+        sq = diff * diff
+        if mask_t is None:
+            return torch.mean(sq)
+        return (sq * mask_t).sum() / torch.clamp(mask_t.sum(), min=1.0)
 
     def _counterfactual_penalty(net_obj: Any, y_b: Any, e_b: Any, f_b: Any, s_b: Any) -> Any:
         if not cf_constrained_cols or not hasattr(net_obj, "future_delta"):
@@ -5850,6 +5980,7 @@ def _fit_sequence_estimator(
         eff_fmed, eff_fmean, eff_fstd = fut_med, fut_mean, fut_std
         eff_use_seas = use_seasonal
 
+        has_sparse_mask = not bool(np.all(ym > 0.5))
         if use_es:
             tr_sel = np.asarray(tr_idx_list, dtype=np.int64)
             va_sel = np.asarray(va_idx_list, dtype=np.int64)
@@ -5857,19 +5988,22 @@ def _fit_sequence_estimator(
             et_w = torch.tensor(ew[tr_sel], dtype=torch.float32, device=dev)
             ft_w = torch.tensor(fw[tr_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
             yt_f = torch.tensor(y_target[tr_sel], dtype=torch.float32, device=dev)
+            yt_m = torch.tensor(ym[tr_sel], dtype=torch.float32, device=dev) if has_sparse_mask else None
             yt_s = torch.tensor(sw[tr_sel], dtype=torch.float32, device=dev)
             yv_w = torch.tensor(yw[va_sel], dtype=torch.float32, device=dev)
             ev_w = torch.tensor(ew[va_sel], dtype=torch.float32, device=dev)
             fv_w = torch.tensor(fw[va_sel], dtype=torch.float32, device=dev) if n_fut > 0 else None
             yv_f = torch.tensor(y_target[va_sel], dtype=torch.float32, device=dev)
+            yv_m = torch.tensor(ym[va_sel], dtype=torch.float32, device=dev) if has_sparse_mask else None
             yv_s = torch.tensor(sw[va_sel], dtype=torch.float32, device=dev)
         else:
             yt_w = torch.tensor(yw, dtype=torch.float32, device=dev)
             et_w = torch.tensor(ew, dtype=torch.float32, device=dev)
             ft_w = torch.tensor(fw, dtype=torch.float32, device=dev) if n_fut > 0 else None
             yt_f = torch.tensor(y_target, dtype=torch.float32, device=dev)
+            yt_m = torch.tensor(ym, dtype=torch.float32, device=dev) if has_sparse_mask else None
             yt_s = torch.tensor(sw, dtype=torch.float32, device=dev)
-            yv_w = ev_w = fv_w = yv_f = yv_s = None
+            yv_w = ev_w = fv_w = yv_f = yv_m = yv_s = None
 
         use_two_stage = bool(eff_two_stage and n_fut > 0 and epochs >= 2)
         stage1_epochs = max(1, round(0.30 * epochs)) if use_two_stage else 0
@@ -5912,7 +6046,7 @@ def _fit_sequence_estimator(
             for s in range(0, yt_w.shape[0], bs):
                 idx = perm[s : s + bs]
                 pred = net(yt_w[idx], et_w[idx], ft_w[idx]) if ft_w is not None else net(yt_w[idx], et_w[idx])
-                loss = _norm_mse(pred, yt_f[idx], yt_s[idx])
+                loss = _norm_mse(pred, yt_f[idx], yt_s[idx], yt_m[idx] if yt_m is not None else None)
                 if mono_parsed is not None and ft_w is not None and getattr(net, "control_head_active", True):
                     if cf_weight > 0.0 and cf_constrained_cols:
                         loss = loss + cf_weight * _counterfactual_penalty(
@@ -5947,7 +6081,7 @@ def _fit_sequence_estimator(
                 net.eval()
                 with torch.no_grad():
                     val_pred = net(yv_w, ev_w, fv_w) if fv_w is not None else net(yv_w, ev_w)
-                    val_loss = float(_norm_mse(val_pred, yv_f, yv_s).item())
+                    val_loss = float(_norm_mse(val_pred, yv_f, yv_s, yv_m).item())
                 if math.isfinite(val_loss) and val_loss + 1e-6 < best_val:
                     best_val = val_loss
                     best_epoch = epochs_ran
@@ -5986,12 +6120,16 @@ def _fit_sequence_estimator(
                         list(ds_full.get("action_future_indices") or ()),
                     )
                     if nf_full == n_fut:
-                        ytgt_full = (ds_full["yf"] - ds_full["yb"]) if predict_residuals else ds_full["yf"]
+                        ym_full = ds_full["ym"]
+                        has_sparse_full = not bool(np.all(ym_full > 0.5))
+                        raw_ytgt_full = (ds_full["yf"] - ds_full["yb"]) if predict_residuals else ds_full["yf"]
+                        ytgt_full = np.where(ym_full > 0.5, raw_ytgt_full, 0.0).astype(np.float32)
                         net_full, opt_full, ctrl_full = _build_net_and_opt(dev, ds_full["train_target_std"])
                         yw_ft = torch.tensor(ds_full["yw"], dtype=torch.float32, device=dev)
                         ew_ft = torch.tensor(ds_full["ew"], dtype=torch.float32, device=dev)
                         fw_ft = torch.tensor(fw_full, dtype=torch.float32, device=dev) if n_fut > 0 else None
                         yf_ft = torch.tensor(ytgt_full, dtype=torch.float32, device=dev)
+                        ym_ft = torch.tensor(ym_full, dtype=torch.float32, device=dev) if has_sparse_full else None
                         sw_ft = torch.tensor(ds_full["sw"], dtype=torch.float32, device=dev)
                         bs_full = min(bs, _resolve_torch_seq_batch_size(int(yw_ft.shape[0]), dev.type, config))
                         if use_two_stage:
@@ -6019,7 +6157,12 @@ def _fit_sequence_estimator(
                                     if fw_ft is not None
                                     else net_full(yw_ft[idx_f], ew_ft[idx_f])
                                 )
-                                l_f = _norm_mse(p_f, yf_ft[idx_f], sw_ft[idx_f])
+                                l_f = _norm_mse(
+                                    p_f,
+                                    yf_ft[idx_f],
+                                    sw_ft[idx_f],
+                                    ym_ft[idx_f] if ym_ft is not None else None,
+                                )
                                 if mono_parsed is not None and fw_ft is not None and getattr(
                                     net_full, "control_head_active", True
                                 ):
@@ -6416,6 +6559,261 @@ def _predict_sequence_entry(
     raise ValueError(f"unknown sequence handle kind {kind!r}")
 
 
+def _compute_tabular_policy_enforced(
+    config: Mapping[str, Any],
+    saved_cfg_in: Mapping[str, Any],
+    saved_metrics_in: Mapping[str, Any],
+    *,
+    entry_obj: Mapping[str, Any] | None = None,
+    is_constant: bool = False,
+    n_input_features: int | None = None,
+) -> bool:
+    """Honest all-target verification that requested tabular ``action_policy``/``control_mask`` compiled.
+
+    Requires:
+    1. For masked/``control_mask`` rules: verified compiled masking (``is_constant``, non-empty
+       ``per_target_masked_indices``, column-dropping ``kept_cols``, or zero-containing
+       ``input_mask`` / ``per_target_input_masks``) — never tautologically trusting request config.
+    2. For signed (``positive``/``negative``) rules: EVERY target with a signed rule in
+       ``action_policy`` compiled non-zero monotonicity (``all``, NOT ``any``).
+    """
+
+    norm_pol_t, norm_cm_t = _tabular_features.normalize_action_policy(
+        config.get("action_policy"), config.get("control_mask")
+    )
+    if not norm_pol_t and not norm_cm_t:
+        return False
+
+    def _str_list(raw: Any) -> list[str]:
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            return [str(t) for t in raw if str(t).strip()]
+        return []
+
+    oh_names = (
+        _str_list(saved_cfg_in.get("target_onehot_names"))
+        or _str_list(config.get("target_onehot_names"))
+        or _str_list(saved_cfg_in.get("shared_targets"))
+        or _str_list(config.get("shared_targets"))
+    )
+    known_targets = (
+        oh_names
+        or _str_list(saved_cfg_in.get("trained_targets"))
+        or _str_list(config.get("trained_targets"))
+    )
+    wildcard_signed = any(
+        mode in ("positive", "negative")
+        for mode in (norm_pol_t.get("*") or {}).values()
+    )
+    explicit_signed_targets = [
+        str(t)
+        for t, t_map in norm_pol_t.items()
+        if str(t) != "*" and any(mode in ("positive", "negative") for mode in t_map.values())
+    ]
+    if wildcard_signed and known_targets:
+        required_signed_targets = list(dict.fromkeys([*known_targets, *explicit_signed_targets]))
+    elif explicit_signed_targets:
+        required_signed_targets = list(dict.fromkeys(explicit_signed_targets))
+    elif wildcard_signed:
+        required_signed_targets = ["*"]
+    else:
+        required_signed_targets = []
+
+    explicit_pol_masked_targets = [
+        str(t)
+        for t, t_map in norm_pol_t.items()
+        if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
+    ]
+    has_signed_pol = bool(required_signed_targets)
+    has_masked_pol = bool(norm_cm_t) or bool(explicit_pol_masked_targets) or any(
+        mode == "masked" for mode in (norm_pol_t.get("*") or {}).values()
+    )
+    if not has_signed_pol and not has_masked_pol:
+        return False
+
+    def _has_zero_mask(arr_obj: Any) -> bool:
+        if arr_obj is None:
+            return False
+        try:
+            arr = np.asarray(arr_obj, dtype=np.float64)
+            return bool(arr.size > 0 and np.any(arr <= 0.5))
+        except (TypeError, ValueError):
+            return False
+
+    arch_c = saved_cfg_in.get("arch_cfg") if isinstance(saved_cfg_in.get("arch_cfg"), Mapping) else None
+    col_archs = (
+        saved_cfg_in.get("col_arch_cfgs")
+        if isinstance(saved_cfg_in.get("col_arch_cfgs"), Sequence)
+        and not isinstance(saved_cfg_in.get("col_arch_cfgs"), (str, bytes))
+        else None
+    )
+
+    if has_masked_pol:
+        pt_masked_raw = saved_cfg_in.get("per_target_masked_indices")
+        if not isinstance(pt_masked_raw, Mapping):
+            pt_masked_raw = config.get("per_target_masked_indices")
+        has_pt_masked = False
+        if isinstance(pt_masked_raw, Mapping):
+            if explicit_pol_masked_targets:
+                has_pt_masked = all(
+                    isinstance(pt_masked_raw.get(t), Sequence)
+                    and not isinstance(pt_masked_raw.get(t), (str, bytes))
+                    and len(pt_masked_raw[t]) > 0
+                    for t in explicit_pol_masked_targets
+                )
+            else:
+                has_pt_masked = any(
+                    isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) > 0
+                    for v in pt_masked_raw.values()
+                )
+        kept_cols_raw = saved_cfg_in.get("kept_cols")
+        if kept_cols_raw is None and isinstance(entry_obj, Mapping):
+            kept_cols_raw = entry_obj.get("kept_cols")
+        has_kept_cols_mask = False
+        if (
+            isinstance(kept_cols_raw, Sequence)
+            and not isinstance(kept_cols_raw, (str, bytes))
+            and len(kept_cols_raw) > 0
+        ):
+            if n_input_features is not None and n_input_features > 0:
+                has_kept_cols_mask = any(
+                    isinstance(kc, Sequence)
+                    and not isinstance(kc, (str, bytes))
+                    and len(kc) < n_input_features
+                    for kc in kept_cols_raw
+                )
+            else:
+                has_kept_cols_mask = True
+        has_compiled_input_mask = (
+            _has_zero_mask(saved_cfg_in.get("input_mask"))
+            or _has_zero_mask(saved_cfg_in.get("per_target_input_masks"))
+            or (
+                arch_c is not None
+                and (
+                    _has_zero_mask(arch_c.get("input_mask"))
+                    or _has_zero_mask(arch_c.get("per_target_input_masks"))
+                )
+            )
+            or (
+                col_archs is not None
+                and any(
+                    isinstance(ac, Mapping)
+                    and (
+                        _has_zero_mask(ac.get("input_mask"))
+                        or _has_zero_mask(ac.get("per_target_input_masks"))
+                    )
+                    for ac in col_archs
+                )
+            )
+        )
+        if not (is_constant or has_pt_masked or has_kept_cols_mask or has_compiled_input_mask):
+            return False
+
+    if not has_signed_pol:
+        return True
+
+    def _nz_2d_rows(raw_arr: Any) -> list[bool] | None:
+        if raw_arr is None:
+            return None
+        try:
+            arr = np.asarray(raw_arr, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if arr.size == 0:
+            return []
+        if arr.ndim == 1:
+            return [bool(np.any(arr != 0.0))]
+        if arr.ndim == 2:
+            return [bool(np.any(arr[i, :] != 0.0)) for i in range(arr.shape[0])]
+        return None
+
+    def _nz_monotone_signs(raw_arr: Any) -> list[bool] | None:
+        if raw_arr is None:
+            return None
+        try:
+            arr = np.asarray(raw_arr, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if arr.size == 0:
+            return []
+        if arr.ndim == 1:
+            return [bool(np.any(arr != 0.0))]
+        if arr.ndim == 2:
+            # _fit_pytorch_tabm stores monotone_signs as (in_features, n_outputs).
+            return [bool(np.any(arr[:, k] != 0.0)) for k in range(arr.shape[1])]
+        return None
+
+    def _check_per_output_mono(per_out_flags: list[bool], names: list[str]) -> bool:
+        if not per_out_flags:
+            return False
+        if len(per_out_flags) == 1:
+            if len(explicit_signed_targets) > 1:
+                return False
+            return bool(per_out_flags[0])
+        if len(names) == len(per_out_flags):
+            for t_req in required_signed_targets:
+                if t_req == "*":
+                    if not all(per_out_flags):
+                        return False
+                elif t_req not in names or not per_out_flags[names.index(t_req)]:
+                    return False
+            return True
+        if wildcard_signed or len(explicit_signed_targets) == len(per_out_flags):
+            return all(per_out_flags)
+        return len(per_out_flags) >= len(required_signed_targets) and (
+            sum(1 for flag in per_out_flags if flag) >= len(required_signed_targets)
+        )
+
+    # Check structured compiled monotonicity evidence first (authoritative per-target proof).
+    if arch_c is not None:
+        if arch_c.get("per_target_monotone_signs") is not None:
+            pt_flags = _nz_2d_rows(arch_c.get("per_target_monotone_signs"))
+            return bool(pt_flags is not None and _check_per_output_mono(pt_flags, oh_names))
+        if arch_c.get("monotone_signs") is not None:
+            ms_flags = _nz_monotone_signs(arch_c.get("monotone_signs"))
+            return bool(ms_flags is not None and _check_per_output_mono(ms_flags, known_targets))
+
+    if col_archs is not None and len(col_archs) > 0:
+        col_flags: list[bool] = []
+        for ac in col_archs:
+            if not isinstance(ac, Mapping):
+                col_flags.append(False)
+                continue
+            ms_f = _nz_monotone_signs(ac.get("monotone_signs"))
+            pt_f = _nz_2d_rows(ac.get("per_target_monotone_signs"))
+            col_flags.append(bool((ms_f and any(ms_f)) or (pt_f and any(pt_f))))
+        return _check_per_output_mono(col_flags, known_targets)
+
+    raw_mcons = (entry_obj or {}).get("monotone_constraints")
+    if raw_mcons is not None:
+        mcon_flags = [
+            bool(any(float(v) != 0.0 for v in (mvec or ())))
+            for mvec in raw_mcons
+        ]
+        return _check_per_output_mono(mcon_flags, known_targets)
+
+    # Scalar metric fallback ONLY when no structured per-target monotonicity payload exists.
+    has_scalar_applied = bool(saved_metrics_in.get("action_monotonicity_applied")) or bool(
+        (entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied")
+    )
+    if not has_scalar_applied:
+        return False
+    if len(explicit_signed_targets) <= 1:
+        return True
+    raw_pt_cfg = config.get("per_target_monotone_signs")
+    if isinstance(raw_pt_cfg, Mapping):
+        return all(
+            isinstance(raw_pt_cfg.get(t), Mapping)
+            and any(float(v) != 0.0 for v in raw_pt_cfg[t].values())
+            for t in explicit_signed_targets
+        )
+    raw_am = config.get("action_monotonicity")
+    if raw_am is not None:
+        am_flags = _nz_monotone_signs(raw_am)
+        if am_flags is not None:
+            return _check_per_output_mono(am_flags, known_targets)
+    return False
+
+
 def _save_standalone_artifact(
     trainer: str,
     kind: str,
@@ -6761,53 +7159,8 @@ def _save_standalone_artifact(
     if "X_train" not in arrays or "y_train" not in arrays:
         raise ValueError("tabular standalone training requires 'X_train' and 'y_train' arrays")
 
-    def _compute_tabular_policy_enforced(
-        saved_cfg_in: Mapping[str, Any],
-        saved_metrics_in: Mapping[str, Any],
-        *,
-        entry_obj: Mapping[str, Any] | None = None,
-        is_constant: bool = False,
-    ) -> bool:
-        norm_pol_t, norm_cm_t = _tabular_features.normalize_action_policy(
-            config.get("action_policy"), config.get("control_mask")
-        )
-        if not norm_pol_t and not norm_cm_t:
-            return False
-        has_signed_pol = any(
-            mode in ("positive", "negative")
-            for t_map in norm_pol_t.values()
-            for mode in t_map.values()
-        )
-        has_mono_applied = (
-            bool(saved_metrics_in.get("action_monotonicity_applied"))
-            or bool((entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied"))
-            or any(
-                v != 0
-                for mvec in ((entry_obj or {}).get("monotone_constraints") or ())
-                for v in (mvec or ())
-            )
-        )
-        arch_c = saved_cfg_in.get("arch_cfg")
-        if isinstance(arch_c, Mapping) and (
-            arch_c.get("monotone_signs") is not None or arch_c.get("per_target_monotone_signs") is not None
-        ):
-            has_mono_applied = True
-        col_archs = saved_cfg_in.get("col_arch_cfgs")
-        if isinstance(col_archs, Sequence) and any(
-            isinstance(ac, Mapping)
-            and (ac.get("monotone_signs") is not None or ac.get("per_target_monotone_signs") is not None)
-            for ac in col_archs
-        ):
-            has_mono_applied = True
-        if has_signed_pol:
-            return bool(has_mono_applied)
-        return bool(
-            is_constant
-            or config.get("per_target_masked_indices")
-            or saved_cfg_in.get("kept_cols") is not None
-            or config.get("control_mask")
-            or config.get("action_policy")
-        )
+    x_train_raw = np.asarray(arrays["X_train"])
+    n_tab_input_features = int(x_train_raw.shape[1]) if x_train_raw.ndim >= 2 else 1
 
     def _stamp_tabular_result(
         res_obj: dict[str, Any],
@@ -6818,7 +7171,12 @@ def _save_standalone_artifact(
         cfg_m = dict(res_obj.get("config") or {})
         met_m = dict(res_obj.get("metrics") or {})
         enf = _compute_tabular_policy_enforced(
-            cfg_m, met_m, entry_obj=entry_obj, is_constant=is_constant
+            config,
+            cfg_m,
+            met_m,
+            entry_obj=entry_obj,
+            is_constant=is_constant,
+            n_input_features=n_tab_input_features,
         )
         cfg_m["action_policy_enforced"] = enf
         met_m["action_policy_enforced"] = enf

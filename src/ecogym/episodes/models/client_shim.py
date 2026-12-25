@@ -1467,6 +1467,14 @@ def predict_artifact(
         fps_arr = np.asarray(out["stage_fps"], dtype=np.uint8)
         fc_arr = np.asarray(out["stage_forecasts"], dtype=np.float64)
         sc_key = str(scache_meta.get("cache_key") or "")
+        raw_cstart = scache_meta.get("chunk_start")
+        raw_cend = scache_meta.get("chunk_end")
+        chunk_bounds: tuple[int, int] | None = None
+        if raw_cstart is not None and raw_cend is not None:
+            chunk_bounds = (int(raw_cstart), int(raw_cend))
+            c_suffix = f"#{{chunk_bounds[0]}}:{{chunk_bounds[1]}}"
+            if sc_key and not sc_key.endswith(c_suffix):
+                sc_key = f"{{sc_key}}{{c_suffix}}"
         sc_targets = [str(t) for t in (scache_meta.get("targets") or ())]
         sc_fp_len = max(1, int(scache_meta.get("fp_len") or 1))
         if (
@@ -1480,12 +1488,16 @@ def predict_artifact(
                 fps_arr[i].tobytes(): fc_arr[i] for i in range(int(fps_arr.shape[0]))
             }}
             _STAGE_DENSE_CACHE.pop(sc_key, None)
-            _STAGE_DENSE_CACHE[sc_key] = {{
+            cache_entry: dict[str, Any] = {{
                 "ctx_sig": cache_ctx_sig,
                 "fp_len": sc_fp_len,
                 "targets": sc_targets,
                 "lookup": lookup_map,
             }}
+            if chunk_bounds is not None:
+                cache_entry["chunk_start"] = chunk_bounds[0]
+                cache_entry["chunk_end"] = chunk_bounds[1]
+            _STAGE_DENSE_CACHE[sc_key] = cache_entry
             while len(_STAGE_DENSE_CACHE) > _STAGE_DENSE_CACHE_MAX:
                 oldest_k = next(iter(_STAGE_DENSE_CACHE))
                 _STAGE_DENSE_CACHE.pop(oldest_k, None)
@@ -1811,10 +1823,11 @@ def load_artifact_tensors(digest: str, *, filename: str | None = None) -> dict[s
     return out
 
 
-def list_available() -> dict[str, Any]:
+def list_available(*, include_unsafe: bool = False) -> dict[str, Any]:
     """Return allowed pretrained models, trainers, and verified artifacts for this session."""
 
-    result, _ = _dispatch("list_available", {{}}, None)
+    payload: dict[str, Any] = {{"include_unsafe": True}} if include_unsafe else {{}}
+    result, _ = _dispatch("list_available", payload, None)
     return result
 
 
