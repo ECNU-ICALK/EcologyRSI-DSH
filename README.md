@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,223 OK](https://img.shields.io/badge/tests-2%2C223%20OK-2ea44f)
+![Tests: 2,242 OK](https://img.shields.io/badge/tests-2%2C242%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计门控下实现双闭环递归自我改进（RSI）。
@@ -97,7 +97,7 @@ Mode B 由三层安全隔离栈支撑：
 | 生态领域 | 步长与预测目标 | 未来控制 / 强迫与核心机制 | 反事实探针与物理诊断 | 数据获取 |
 | --- | --- | --- | --- | --- |
 | **温室气候** `greenhouse` | `1h` · 气温、VPD/湿度、CO₂（`1/6/24h`） | 4 原子控制设定值 + 6h 3D 天气预报；区分常规/人工覆盖分层 | 5 项探针/任务；湿空气热力学（`psychrometrics@1`） | 手动下载 AGC 2018/2019 |
-| **微藻微宇宙** `microcosm` | `1d` · B1 5 种 / B2 4 种微藻丰度（`1/2/3d`） | 25× 脉冲稀释 + 温/光/氮磷；100% 未知组合外推（OOD）+ **`@2` 物理孔零交集** | 16(B1) / 14(B2) 项探针；未接种结构零（`ecology@1`） | **已内嵌（~804 KB），零下载即跑** |
+| **微藻微宇宙** `microcosm` | `1d` · Block 1 为 5 种、Block 2 为 4 种活跃微藻（`1/2/3d`） | 25× 脉冲稀释 + 温/光/氮磷；100% 未知组合外推（OOD）+ **`@2` 物理孔零交集** | 16(B1) / 14(B2) 项探针；未接种结构零（`ecology@1`） | **已内嵌（~804 KB），零下载即跑** |
 | **淡水水域** `aquatics` | `1h`（USGS 10 站）/`1d`（NEON 10 站）· 水温、溶氧、径流/叶绿素 | 上游大坝下泄 + ERA5 / 真实 NOAA GEFS 预报；NEON 支持稀疏逐格准入 | 4(USGS) / 3(NEON) 项探针；亨利定律（`water_physics@1`） | 一键 `fetch.py` |
 | **水文水库** `hydrology` | `1d` · 入库径流 + 库容（`1/3/7d`，ResOpsUS 10 座水库） | 人工下泄决策 + 7 天气象预报（严禁泄露未来入库），检验防洪混杂因果 | 3 项探针（含下泄对入库中性探针）；水量平衡（`water_balance@1`） | 一键 `fetch.py` |
 | **生物反应器** `bioreactor` | `1h` · 溶氧、氨氮、硝态氮（`1/6/24h`，Jena WWTP） | 原子曝气供气控制（进水流量仅历史可见）；多域套件**原生 LODO 零样本留出域** | 3 项硝化计量单调探针；氮素守恒（`nitrification@1`） | 一键 `fetch.py` |
@@ -110,7 +110,7 @@ Mode B 由三层安全隔离栈支撑：
 
 ### 三重防泄漏隔离与门控
 
-- **时间 5 段 + 强制隔离带**：序列依次切分为 `calibration_fit` / `calibration_uq`（仅这两段对智能体可见）‖ 隔离带（`24h` / `3d` / `7d`）‖ `model_selection`（进化期间仅宿主裁判可见）‖ 隔离带 ‖ `validation` → `final_test`（SQLite `exposures` 原子锁封存，须先完成 `validation` 才可解锁 `final_test`）。
+- **时间 5 段 + 全边界强制隔离带**：序列依次切分为 `calibration_fit` ‖ `calibration_uq`（仅前两段对智能体可见）‖ `model_selection`（进化期间仅宿主裁判可见）‖ `validation` ‖ `final_test`，相邻 4 处边界全部强制插入隔离带（`24h` / `3d` / `7d`）；封存期由 SQLite `exposures` 原子锁管控，须先完成 `validation` 才可解锁 `final_test`。
 - **任务留出与原生 LODO 跨领域留出**：进化仅在 `train` 任务上迭代，未见 `holdout` 任务与多域套件中的原生零样本未见域（如 `bioreactor`）仅用于最终一次性检验。
 - **`@2` 物理单元严格零交集**：相比早期 `@1` 兼容协议，4 个微宇宙 `@2` 套件通过 `src/ecogym/task/isolation.py` 强制校验训练/留出及开发/封存物理培养孔零交集，阻断跨运行与 Mode B 工件走私。完整 14 份数据集、19 个套件名单与门控公式见 [**docs/datasets-and-suites.md**](docs/datasets-and-suites.md)。
 
@@ -164,8 +164,8 @@ Mode B 由三层安全隔离栈支撑：
 <summary>展开查看实验法医附录：精确运行 ID、逐代轨迹、探针口径演进与完整报告链接</summary>
 
 - **v2 微宇宙 `@2`（4 路 10/10 代完结）**：V21 Mode A（`evo:66985e3d65dc`，`0.1797 → 0.2948`，G6b 采纳 `0.2940`，4 次采纳，探针 `94.1%`）；V23 Mode A（`evo:f2f8c2284af7`，`0.2240 → 0.2895`，G9b 采纳 `0.2887`，4 次采纳，探针 `99.2%`）；V21 Mode B（`evo:8e104ef1a536`，`0.2277 → 0.2803`，G7a 采纳，探针 `95.3%`）；V23 Mode B（`evo:018380aca2b2`，`0.1868 → 0.2738`，G9a 采纳 `0.2735`，融合 `dlinear_revin` + `timexer_revin` 双 CUDA 序列制品与 OOF 门控，探针 `100.0%`，净胜同轮无制品兄弟候选 G9b `0.2680` 达 `+0.0055`）。
-- **v2 跨领域 `@1` 轨迹与审计**：V16-Final Mode A（`evo:5c57fd1ed636`，停于第 9 代，`0.2809 → 0.3420`，G3a 采纳 `+0.0695` vs seed，8/8 胜，探针 `92.5%`，G7a 候选 `0.3442`/`95.0%`，见 [v16-4runs-live-audit-2026-12-18.md](reports/v16-4runs-live-audit-2026-12-18.md)）；V21 Mode B（`evo:c70344731012`，停于第 6 代，`0.2619 → 0.3065`，G4a 有效采纳 `+0.0416`，GH `0.1908`/`95.0%`、MC `0.4221`/`91.1%`；G5a `0.3002` 系在任超时欠复本假阳性，已由 Manski 最坏洁净任务复核回放拦截）；历史对照 V15 无硬门控（`evo:3ea29ec3b82d`）探针仅 `65.2%`；V23 Mode A 运行中（`evo:35569f83f15f`）G4a 达 `0.2914`/`90.4%`（CI 跨 0 未采纳）。
-- **v1 自进化代表运行**：温室 V14 Mode B（`evo:96b307eb56ea`，`0.1372 → 0.2542`，采纳 `e580097c8d21` 融合 `chronos3_cov`，第 7 代全 8 任务恢复实测 `0.2542`）、V14 Mode A（`evo:94d45c01d94b`，`0.1419 → 0.2109`，超 V4 `evo:f517a068ef03` 的 `0.2067`）、Local 4-Run 封存 `validation`（10 隔间 `0.093 → 0.175`）；微宇宙 V9 Mode A（`evo:34c1dafba48d`，`0.3878 → 0.4923`，纯模板 `0.4938`，G8 候选 `0.4947`）、V14 Mode B（`evo:0139a044b0f2`，`0.3321 → 0.4573`，G2 引入 `tabpfn_v2`）、V8（`evo:0ecf11c10dd9`）G3a `0.4256` 因 95% 下限 `-0.00080` 被统计门控拦截。
+- **v2 跨领域 `@1` 轨迹与审计**：V16-Final Mode A（`evo:5c57fd1ed636`，停于第 9 代，`0.2809 → 0.3420`，G3a 采纳 `+0.0695`（相对当轮复评在任 `0.2726`，8/8 胜），探针 `92.5%`，G7a 候选 `0.3442`/`95.0%`，见 [v16-4runs-live-audit-2026-12-18.md](reports/v16-4runs-live-audit-2026-12-18.md)）；V21 Mode B（`evo:c70344731012`，停于第 6 代，`0.2619 → 0.3065`，G4a 有效采纳 `+0.0416`，GH `0.1908`/`95.0%`、MC `0.4221`/`91.1%`；G5a `0.3002` 系在任超时欠复本假阳性，已由 Manski 最坏洁净任务复核回放拦截）；历史对照 V15 无硬门控（`evo:3ea29ec3b82d`，`0.2361 → 0.2925`，探针仅 `65.2%`）；V23 Mode A 运行中（`evo:35569f83f15f`）G4a 达 `0.2914`/`90.4%`（CI 跨 0 未采纳）。
+- **v1 自进化代表运行与校准对照**：温室 V14 Mode B（`evo:96b307eb56ea`，`0.1372 → 0.2542`，采纳 `e580097c8d21` 融合 `chronos3_cov`，第 7 代全 8 任务恢复实测 `0.2542`）、V14 Mode A（`evo:94d45c01d94b`，`0.1419 → 0.2109`，超早期 Colab V3→V4 `evo:f517a068ef03` G4a/G7a 采纳 `0.2067`）、Local 4-Run 封存 `validation`（10 隔间 `0.093 → 0.175`）；微宇宙 V9 Mode A（`evo:34c1dafba48d`，`0.3878 → 0.4923`，纯模板 `0.4938`，G8 候选 `0.4947`）、V14 Mode B（`evo:0139a044b0f2`，`0.3321 → 0.4573`，G2 引入 `tabpfn_v2`）、V8 门控校准（`evo:0ecf11c10dd9`，`0.3581` 经 G2a 采纳升至 `0.4033`，G3a `0.4256` 因 95% 下限 `-0.00080` 被统计门控拦截）；v1 跨领域套件 `ecology.cross_domain@1` 含 `8 训练（4 温室 + 4 微宇宙）/ 6 留出`。
 - **探针口径演进与完整报告**：`2026-12-16` 外部基线（`7a967e6`）为全时距严格探针（温室 `Online_Control_Ridge` `0.3226 / 67%`、`TiRex2_Multivar` `0.3135 / 51%`、`TabM_Control` `0.2549 / 65%`；微宇宙 `Pooled_ET_Residual` `0.4530 / 34%`、`ExtraTrees_Online` `0.4461 / 42%`、`Pooled_Ridge` `0.3530 / 70%`）；主干随后放宽跨时距聚合并对微宇宙恒定处理实行历史同步扰动——现行 `HEAD` 下温室断层依然稳固（`Chronos3 ≤53%`、`TabM ≤71%`），微宇宙 `@1` 探针整体上移（`past_only` `30% → 70.0%`，稀释项仍 `0%`），温室 `ventilation_to_temp` 设 `min_abs_delta = 0.0` 使 `past_only` 录得 `38%–40%`。详单见 [v1 BENCHMARK_SUMMARY.md](benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md)、[v2 BENCHMARK_SUMMARY.md](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)、[v9-v14 审计](reports/v9-v14-evolution-audit-2026-12-15.md) 与 [Colab 交付复盘](reports/colab-evolution-review-and-delivery-2026-12-11.md)。
 
 </details>
@@ -286,7 +286,7 @@ src/ecogym/                          # 严格 11 层自底向上依赖（tests/e
 | [**完整版本变更日志（CHANGELOG）**](CHANGELOG.md) | 全版本迭代与问题修复明细；各领域机理文档位于 `src/ecogym/domains/*/knowledge*.md` |
 
 ```bash
-make test                                              # 运行全量单元测试（2,223 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（2,242 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验
