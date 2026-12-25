@@ -54,7 +54,16 @@ from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
 from ..protocol.baselines import baseline_values
 from ..protocol.origins import blocks, eligible, eligible_cells
-from ..protocol.partitions import SEALED_STAGES, Partitions
+from ..protocol.partitions import (
+    SEALED_STAGES,
+    EpisodeEligibility,
+    Partitions,
+    episode_eligibility,
+    leftmost_cut,
+    min_sparse_healthy_fit,
+    min_sparse_uq_eligible,
+    rightmost_cut,
+)
 from ..protocol.views import SealedAccess, open_stage
 from ..solvers.base import Genome
 from .agent import Cancelled
@@ -465,7 +474,14 @@ def predictor_spec(bench: Bench) -> dict[str, Any]:
 def _calibration_pre_split(
     bench: Bench, rows: np.ndarray, times: np.ndarray, in_fit: np.ndarray,
 ) -> tuple[int, int] | None:
-    """Compute ``(fit_last, pre_start)`` in ``calibration_fit``, snapping episodic wells to whole-well bounds."""
+    """Compute ``(fit_last, pre_start)`` in ``calibration_fit``, snapping episodic wells to whole-well bounds.
+
+    Under sparse-sensor protocols (``protocol.min_history_finite is not None``), when the default
+    ``PRE_FIT_SHARE`` cut yields fewer than ``PRE_MIN_BLOCKS`` eligible blocks or fewer than
+    ``min_sparse_uq_eligible(task)`` eligible origins, searches leftward inside ``calibration_fit``
+    (respecting ``min_fit_origins``, healthy fit retention, and ``embargo``) to carve a valid
+    ``calibration_pre`` fold whenever visible history permits.
+    """
 
     min_fit_rows = max(30, bench.task.history_steps + bench.task.max_horizon)
     min_pre_rows = bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS)
@@ -474,9 +490,9 @@ def _calibration_pre_split(
     # Prefer explicit Frame.segment_id boundaries when available so calibration_fit_prefix and
     # calibration_pre never slice through the middle of a contiguous segment.
     raw_seg = getattr(bench.frame, "segment_id", None)
+    seg_runs: list[tuple[int, int]] = []
     if raw_seg is not None and in_fit.size >= min_fit_rows + min_pre_rows:
         seg = np.asarray(raw_seg[rows][in_fit], dtype=np.int64)
-        seg_runs: list[tuple[int, int]] = []
         s_start: int | None = None
         prev_val: int | None = None
         for idx, sval in enumerate(seg.tolist()):
@@ -494,6 +510,8 @@ def _calibration_pre_split(
                 prev_val = None
         if s_start is not None:
             seg_runs.append((s_start, int(seg.size) - 1))
+
+    def _default_split() -> tuple[int, int] | None:
         if len(seg_runs) >= 2:
             target_k = max(1, min(len(seg_runs) - 1, math.floor(len(seg_runs) * PRE_FIT_SHARE + 0.5)))
             candidates = sorted(range(1, len(seg_runs)), key=lambda k: (abs(k - target_k), -k))
@@ -509,54 +527,178 @@ def _calibration_pre_split(
                 if prefix_rows >= min_fit_rows and pre_rows >= min_pre_rows:
                     return fit_last_c, pre_start_c
 
-    # Fallback when segment_id is absent: detect episodic segment-structured series separated by all-NaN gaps.
-    target_names = [name for name in bench.task.target_names if name in bench.frame.columns]
-    if raw_seg is None and target_names and in_fit.size >= min_fit_rows + min_pre_rows:
-        target_mat = np.column_stack([bench.frame.columns[name][rows][in_fit] for name in target_names])
-        any_fin = np.any(np.isfinite(target_mat), axis=1)
-        runs: list[tuple[int, int]] = []
-        gaps: list[int] = []
-        r_start: int | None = None
-        for idx, ok in enumerate(any_fin):
-            if ok:
-                if r_start is None:
-                    if runs:
-                        gaps.append(idx - runs[-1][1] - 1)
-                    r_start = idx
-            elif r_start is not None:
-                runs.append((r_start, idx - 1))
-                r_start = None
-        if r_start is not None:
-            runs.append((r_start, int(any_fin.size) - 1))
-        if len(runs) >= 4 and len(gaps) >= 3:
-            run_lens = [b - a + 1 for a, b in runs]
-            if float(np.median(gaps)) >= 2.0 and float(np.median(run_lens)) <= 30.0:
-                target_k = max(1, min(len(runs) - 1, math.floor(len(runs) * PRE_FIT_SHARE + 0.5)))
-                candidates = sorted(
-                    range(1, len(runs)),
-                    key=lambda k: (abs(k - target_k), -k),
-                )
-                for k in candidates:
-                    end_idx = runs[k - 1][1]
-                    next_start_idx = runs[k][0]
-                    fit_last_c = int(times[in_fit[end_idx]])
-                    pre_start_c = int(times[in_fit[next_start_idx]])
-                    if pre_start_c < fit_last_c + embargo:
-                        continue
-                    prefix_rows = end_idx + 1
-                    pre_rows = int(np.count_nonzero(times[in_fit] >= pre_start_c))
-                    if prefix_rows >= min_fit_rows and pre_rows >= min_pre_rows:
-                        return fit_last_c, pre_start_c
+        # Fallback when segment_id is absent: detect episodic segment-structured series separated by all-NaN gaps.
+        target_names = [name for name in bench.task.target_names if name in bench.frame.columns]
+        if raw_seg is None and target_names and in_fit.size >= min_fit_rows + min_pre_rows:
+            target_mat = np.column_stack([bench.frame.columns[name][rows][in_fit] for name in target_names])
+            any_fin = np.any(np.isfinite(target_mat), axis=1)
+            runs: list[tuple[int, int]] = []
+            gaps: list[int] = []
+            r_start: int | None = None
+            for idx, ok in enumerate(any_fin):
+                if ok:
+                    if r_start is None:
+                        if runs:
+                            gaps.append(idx - runs[-1][1] - 1)
+                        r_start = idx
+                elif r_start is not None:
+                    runs.append((r_start, idx - 1))
+                    r_start = None
+            if r_start is not None:
+                runs.append((r_start, int(any_fin.size) - 1))
+            if len(runs) >= 4 and len(gaps) >= 3:
+                run_lens = [b - a + 1 for a, b in runs]
+                if float(np.median(gaps)) >= 2.0 and float(np.median(run_lens)) <= 30.0:
+                    target_k = max(1, min(len(runs) - 1, math.floor(len(runs) * PRE_FIT_SHARE + 0.5)))
+                    candidates = sorted(
+                        range(1, len(runs)),
+                        key=lambda k: (abs(k - target_k), -k),
+                    )
+                    for k in candidates:
+                        end_idx = runs[k - 1][1]
+                        next_start_idx = runs[k][0]
+                        fit_last_c = int(times[in_fit[end_idx]])
+                        pre_start_c = int(times[in_fit[next_start_idx]])
+                        if pre_start_c < fit_last_c + embargo:
+                            continue
+                        prefix_rows = end_idx + 1
+                        pre_rows = int(np.count_nonzero(times[in_fit] >= pre_start_c))
+                        if prefix_rows >= min_fit_rows and pre_rows >= min_pre_rows:
+                            return fit_last_c, pre_start_c
 
-    cut = int(in_fit.size * PRE_FIT_SHARE)
-    if cut < min_fit_rows:
-        return None
-    fit_last = int(times[in_fit[cut - 1]])
-    pre_start = fit_last + embargo
-    in_pre = in_fit[times[in_fit] >= pre_start]
-    if in_pre.size < min_pre_rows:
-        return None
-    return fit_last, pre_start
+        cut = int(in_fit.size * PRE_FIT_SHARE)
+        if cut < min_fit_rows:
+            return None
+        fit_last = int(times[in_fit[cut - 1]])
+        pre_start = fit_last + embargo
+        in_pre = in_fit[times[in_fit] >= pre_start]
+        if in_pre.size < min_pre_rows:
+            return None
+        return fit_last, pre_start
+
+    default_split = _default_split()
+    protocol = bench.task.protocol
+    if protocol.min_history_finite is None or in_fit.size < min_fit_rows + min_pre_rows:
+        return default_split
+
+    episode = episode_of(bench)
+    min_uq_eligible = min_sparse_uq_eligible(bench.task)
+    fit_start_time = int(times[in_fit[0]])
+    fit_end_time = int(times[in_fit[-1]]) + 1
+    empty_elig = EpisodeEligibility(0, {t: 0 for t in bench.task.target_names}, 0)
+
+    def _pre_stats_for(pre_start_t: int) -> tuple[int, EpisodeEligibility]:
+        in_pre_c = in_fit[times[in_fit] >= pre_start_t]
+        if in_pre_c.size < min_pre_rows:
+            return 0, empty_elig
+        stats = episode_eligibility(
+            bench.frame, episode, int(times[in_pre_c[0]]), fit_end_time, bench.task
+        )
+        return int(in_pre_c.size), stats
+
+    def _prefix_stats_for(fit_last_t: int) -> EpisodeEligibility:
+        return episode_eligibility(bench.frame, episode, fit_start_time, fit_last_t + 1, bench.task)
+
+    def_pre = empty_elig
+    if default_split is not None:
+        _def_fit_last, def_pre_start = default_split
+        _, def_pre = _pre_stats_for(def_pre_start)
+        if def_pre.blocks >= PRE_MIN_BLOCKS and def_pre.union >= min_uq_eligible:
+            return default_split
+
+    # Leftward search inside calibration_fit respecting min_fit_origins, healthy prefix retention & embargo.
+    reach = bench.task.history_steps + bench.task.max_horizon
+    min_origins_cut = int(protocol.min_fit_origins) + reach - 1
+    min_cut = max(min_fit_rows, min_origins_cut)
+    total_fit_stats = episode_eligibility(bench.frame, episode, fit_start_time, fit_end_time, bench.task)
+    min_healthy_fit = min_sparse_healthy_fit(total_fit_stats.union)
+
+    if len(seg_runs) >= 2:
+        target_k = max(1, min(len(seg_runs) - 1, math.floor(len(seg_runs) * PRE_FIT_SHARE + 0.5)))
+        best_seg: tuple[int, int] | None = None
+        best_seg_u = def_pre.union if def_pre.blocks >= PRE_MIN_BLOCKS else 0
+        for k in range(target_k - 1, 0, -1):
+            end_idx = seg_runs[k - 1][1]
+            next_start_idx = seg_runs[k][0]
+            if end_idx + 1 < min_cut:
+                break
+            fit_last_c = int(times[in_fit[end_idx]])
+            pre_start_c = int(times[in_fit[next_start_idx]])
+            if pre_start_c < fit_last_c + embargo:
+                continue
+            if _prefix_stats_for(fit_last_c).union < min_healthy_fit:
+                break
+            pre_rows_c, pre_stats_c = _pre_stats_for(pre_start_c)
+            if pre_rows_c < min_pre_rows or pre_stats_c.blocks < PRE_MIN_BLOCKS:
+                continue
+            if pre_stats_c.union >= min_uq_eligible:
+                return fit_last_c, pre_start_c
+            if pre_stats_c.union > best_seg_u:
+                best_seg_u = pre_stats_c.union
+                best_seg = (fit_last_c, pre_start_c)
+        return best_seg if best_seg is not None else default_split
+
+    default_cut = int(in_fit.size * PRE_FIT_SHARE)
+    max_cut = min(default_cut - 1 if default_split is not None else default_cut, int(in_fit.size) - min_pre_rows)
+    if min_cut > max_cut:
+        return default_split
+
+    pre_cache: dict[int, tuple[int, EpisodeEligibility]] = {}
+    prefix_cache: dict[int, EpisodeEligibility] = {}
+
+    def _pre_at(cand_cut: int) -> tuple[int, EpisodeEligibility]:
+        val = pre_cache.get(cand_cut)
+        if val is None:
+            fit_last_c = int(times[in_fit[cand_cut - 1]])
+            val = _pre_stats_for(fit_last_c + embargo)
+            pre_cache[cand_cut] = val
+        return val
+
+    def _prefix_at(cand_cut: int) -> EpisodeEligibility:
+        val = prefix_cache.get(cand_cut)
+        if val is None:
+            fit_last_c = int(times[in_fit[cand_cut - 1]])
+            val = _prefix_stats_for(fit_last_c)
+            prefix_cache[cand_cut] = val
+        return val
+
+    def _fit_ok(cand_cut: int) -> bool:
+        return _prefix_at(cand_cut).union >= min_healthy_fit
+
+    def _pre_meets_target(cand_cut: int) -> bool:
+        pre_rows_c, pre_stats_c = _pre_at(cand_cut)
+        return (
+            pre_rows_c >= min_pre_rows
+            and pre_stats_c.blocks >= PRE_MIN_BLOCKS
+            and pre_stats_c.union >= min_uq_eligible
+        )
+
+    c_right = rightmost_cut(min_cut, max_cut, _pre_meets_target)
+    if c_right is not None and _fit_ok(c_right):
+        fit_last_c = int(times[in_fit[c_right - 1]])
+        return fit_last_c, fit_last_c + embargo
+
+    # Bounded partial-improvement fallback when min_uq_eligible cannot be met without starving fit prefix.
+    c_fit_floor = leftmost_cut(min_cut, max_cut, _fit_ok)
+    if c_fit_floor is not None:
+        best_rows, best_pre = _pre_at(c_fit_floor)
+        def_union = def_pre.union if (default_split is not None and def_pre.blocks >= PRE_MIN_BLOCKS) else 0
+        if best_rows >= min_pre_rows and best_pre.blocks >= PRE_MIN_BLOCKS and best_pre.union > def_union:
+            target_u = min(min_uq_eligible, best_pre.union)
+            c_best = rightmost_cut(
+                c_fit_floor,
+                max_cut,
+                lambda c: (
+                    _pre_at(c)[0] >= min_pre_rows
+                    and _pre_at(c)[1].blocks >= PRE_MIN_BLOCKS
+                    and _pre_at(c)[1].union >= target_u
+                ),
+            )
+            if c_best is not None:
+                fit_last_c = int(times[in_fit[c_best - 1]])
+                return fit_last_c, fit_last_c + embargo
+
+    return default_split
 
 
 def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | None:
