@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 2 · Mode A vs Mode B 双模式能力对比</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    html, body {
+      width: 1460px;
+      height: 895px;
+    }
+
+    .body-wrap {
+      flex: 1;
+      padding: 14px 22px 15px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      background: #FFFFFF;
+      min-height: 0;
+    }
+
+    .columns {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 0.85fr 1.40fr;
+      gap: 16px;
+      min-height: 0;
+    }
+
+    /* Mode A Column */
+    .mode-panel {
+      border-radius: 14px;
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      position: relative;
+      min-width: 0;
+    }
+
+    .mode-a {
+      background: linear-gradient(180deg, #F0FDFA 0%, #F8FAFC 100%);
+      border: 1.8px solid #0F766E;
+    }
+
+    .mode-b {
+      background: linear-gradient(180deg, #EEF2FF 0%, #F8FAFF 100%);
+      border: 1.8px solid #4338CA;
+    }
+
+    .mode-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 9px;
+      border-bottom: 1.5px solid rgba(15, 23, 42, 0.08);
+    }
+
+    .mode-title {
+      font-size: 16.5px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .mode-sub {
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      margin-top: 2px;
+    }
+
+    /* Mode A Vertical Cards */
+    .a-stack {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 9px;
+    }
+
+    .a-card {
+      background: #FFFFFF;
+      border: 1px solid #99F6E4;
+      border-left: 4px solid #0D9488;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .a-card-hd {
+      font-size: 13.8px;
+      font-weight: 700;
+      color: #0F766E;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .a-card-bd {
+      font-size: 12.6px;
+      color: #334155;
+      line-height: 1.42;
+    }
+
+    .a-highlight {
+      background: #CCFBF1;
+      border: 1px solid #5EEAD4;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .a-hl-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: #0F766E;
+    }
+
+    .a-hl-text {
+      font-size: 12.4px;
+      color: #134E4A;
+      line-height: 1.4;
+    }
+
+    .down-arrow-row {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      height: 12px;
+      margin: -4px 0;
+    }
+
+    /* Mode B 3-Layer Isolation Stack */
+    .b-stack {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .layer-box {
+      background: #FFFFFF;
+      border: 1.4px solid #C7D2FE;
+      border-radius: 11px;
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: relative;
+    }
+
+    .layer-box.l1 { border-left: 4.5px solid #D97706; }
+    .layer-box.l2 { border-left: 4.5px solid #0F766E; }
+    .layer-box.l3 { border-left: 4.5px solid #4338CA; }
+
+    .layer-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .layer-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .layer-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 5px;
+      color: #FFFFFF;
+    }
+
+    .sub-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 9px;
+    }
+
+    .sub-tile {
+      background: #F8FAFC;
+      border: 1px solid #E2E8F0;
+      border-radius: 8px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .sub-tile.amber { background: #FFFBEB; border-color: #FDE68A; }
+    .sub-tile.teal { background: #F0FDFA; border-color: #99F6E4; }
+    .sub-tile.indigo { background: #EEF2FF; border-color: #C7D2FE; }
+    .sub-tile.rose { background: #FFF1F2; border-color: #FECDD3; }
+
+    .tile-hd {
+      font-size: 12.6px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .tile-bd {
+      font-size: 12px;
+      color: #334155;
+      line-height: 1.36;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 2px;
+    }
+
+    .mini-chip {
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+      font-weight: 700;
+      padding: 1.5px 5.5px;
+      border-radius: 4px;
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      color: #1E293B;
+    }
+
+    .mini-chip.safe {
+      background: #ECFDF5;
+      border-color: #A7F3D0;
+      color: #047857;
+    }
+
+    .mini-chip.ban {
+      background: #FFF1F2;
+      border-color: #FECDD3;
+      color: #BE123C;
+      text-decoration: line-through;
+    }
+
+    .layer-connector {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      height: 16px;
+      margin: -3px 0;
+    }
+
+    .conn-pill {
+      font-size: 11.2px;
+      font-weight: 700;
+      color: #4338CA;
+      background: #E0E7FF;
+      border: 1px solid #C7D2FE;
+      padding: 1px 10px;
+      border-radius: 999px;
+    }
+
+    /* Bottom Synergy Strip */
+    .synergy-strip {
+      background: linear-gradient(90deg, #F0FDFA 0%, #ECFDF5 48%, #EEF2FF 100%);
+      border: 1.5px solid #0D9488;
+      border-radius: 12px;
+      padding: 10px 18px;
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+
+    .syn-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: #0F766E;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+
+    .syn-flow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      font-size: 12.8px;
+      font-weight: 600;
+      color: #0F172A;
+    }
+
+    .syn-box {
+      padding: 5px 11px;
+      border-radius: 8px;
+      background: #FFFFFF;
+      border: 1.2px solid #CBD5E1;
+      white-space: nowrap;
+    }
+
+    .syn-box.a { border-color: #0D9488; color: #0F766E; }
+    .syn-box.b { border-color: #4F46E5; color: #4338CA; }
+    .syn-box.out { border-color: #059669; background: #047857; color: #FFFFFF; font-weight: 700; }
+
+    .syn-note {
+      font-size: 12px;
+      color: #475569;
+      text-align: right;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="page-frame">
+    <div class="canvas-card">
+      <div class="top-accent"></div>
+
+      <!-- Header -->
+      <div class="fig-header">
+        <div class="fig-header-left">
+          <div class="fig-kicker-row">
+            <span class="kicker">FIG 2 · DUAL-MODE CAPABILITY</span>
+            <span class="kicker-sub">Mode A (Pure CPU) × Mode B (--model-tools · Zero-Predownload Autonomous GPU)</span>
+          </div>
+          <div class="fig-title" style="font-size:20.5px;">双模式能力对比：Mode A（纯 CPU 机理/特征/树模板）× Mode B（零预下载自主 GPU 建模）</div>
+          <div class="fig-subtitle">从无卡轻量极速进化到自主拉取开源底座与编译因果神经网络，统一沉淀入可 diff 版本化 Harness</div>
+        </div>
+        <div class="fig-legend">
+          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>Mode A · 纯 CPU 默认</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>Mode B · 自主 GPU 栈</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#D97706"></span>安全获取与离线隔离</span>
+        </div>
+      </div>
+
+      <div class="body-wrap">
+        <div class="columns">
+          <!-- LEFT COLUMN: MODE A -->
+          <div class="mode-panel mode-a">
+            <div class="mode-head">
+              <div>
+                <div class="mode-title" style="color:#0F766E;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+                  Mode A · 纯 CPU Harness 进化
+                </div>
+                <div class="mode-sub">默认模式（零 GPU 依赖）· 高并发极速迭代与强机理基线</div>
+              </div>
+              <span class="badge badge-teal mono">CPU-Only</span>
+            </div>
+
+            <div class="a-stack">
+              <div class="a-card">
+                <div class="a-card-hd">
+                  <span>① 文件化 Harness 与共享工具进化</span>
+                  <span class="badge badge-slate mono">template/ + ecotk/</span>
+                </div>
+                <div class="a-card-bd">
+                  同步进化工作说明、技能、因果预测模板 <span class="code-chip">predictor.py</span> 与 <span class="code-chip">ecotk/</span>（<span class="mono">features</span> 特征、<span class="mono">backtest</span> 回测、<span class="mono">models</span> 技能对齐融合与探针保序校准）。
+                </div>
+              </div>
+
+              <div class="down-arrow-row">
+                <svg width="24" height="14" viewBox="0 0 24 14"><path d="M12 0 L12 10 M7 6 L12 12 L17 6" stroke="#0D9488" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+
+              <div class="a-card">
+                <div class="a-card-hd">
+                  <span>② 机理残差 × 多步特征 × 轻量树集成</span>
+                  <span class="badge badge-teal">强可解释</span>
+                </div>
+                <div class="a-card-bd">
+                  • <b>物理/生态机理锚点</b>：热力学、脉冲稀释衰减、水量/硝化守恒<br/>
+                  • <b>多尺度时序特征</b>：滞后项、昼夜周期、控制差分与残差校正<br/>
+                  • <b>轻量 CPU 模型</b>：在线流式 EWMA / Ridge / ExtraTrees 等异质集成
+                </div>
+              </div>
+
+              <div class="down-arrow-row">
+                <svg width="24" height="14" viewBox="0 0 24 14"><path d="M12 0 L12 10 M7 6 L12 12 L17 6" stroke="#0D9488" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+
+              <div class="a-card">
+                <div class="a-card-hd">
+                  <span>③ 极低开销隔离管道与高并发快筛</span>
+                  <span class="badge badge-slate mono">causal_stream/2</span>
+                </div>
+                <div class="a-card-bd">
+                  仅依赖隔离科学计算 venv（<span class="mono">numpy/scipy/sklearn/statsmodels</span>），无显存调度瓶颈，支持 C32 高并发快速推进 10+ 代束搜索与接力赛马。
+                </div>
+              </div>
+
+              <div class="a-highlight">
+                <div class="a-hl-title">典型适用场景 &amp; 实证表现</div>
+                <div class="a-hl-text">
+                  • <b>适用</b>：个人笔记本、纯 CPU 服务器、强因果基线快速构建与可解释机理发现<br/>
+                  • <b>实证</b>：v1 微宇宙 <b>0.4923 登顶总榜 #1</b>；v2 <span class="mono">@2</span> 物理孔隔离 <b>0.2948</b>（4/4 全胜专家，探针 94.1%–99.2%，违约 0.00%）
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: MODE B (3-LAYER ISOLATION STACK) -->
+          <div class="mode-panel mode-b">
+            <div class="mode-head">
+              <div>
+                <div class="mode-title" style="color:#4338CA;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#4338CA" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  Mode B · 零预下载自主 GPU 神经 / 混合建模
+                </div>
+                <div class="mode-sub">启用 <span class="code-chip">--model-tools</span> · 三层严格隔离栈（动态获取 → 宿主模型代理 → 因果编译与自定义训练）</div>
+              </div>
+              <span class="badge badge-indigo mono">GPU · 3-Layer Stack</span>
+            </div>
+
+            <div class="b-stack">
+              <!-- LAYER 1 -->
+              <div class="layer-box l1">
+                <div class="layer-hd">
+                  <div class="layer-title">
+                    <span class="layer-tag" style="background:#D97706;">L1</span>
+                    按需动态获取层（<span class="mono">acquire.py</span>）
+                  </div>
+                  <span class="badge badge-amber">零预下载 · 主机侧受控拉取</span>
+                </div>
+                <div class="sub-grid-2">
+                  <div class="sub-tile amber">
+                    <div class="tile-hd"><span>受控 PyPI 依赖安装</span><span class="mono" style="font-size:11px; color:#B45309;">ABI 保护</span></div>
+                    <div class="tile-bd">PEP-508 校验 + 严格锁定 <span class="mono">torch / numpy / onnxruntime</span> C/CUDA ABI 与 semver 护栏，杜绝依赖破坏。</div>
+                  </div>
+                  <div class="sub-tile amber">
+                    <div class="tile-hd"><span>受控 HuggingFace 权重拉取</span><span class="mono" style="font-size:11px; color:#B45309;">HF_HUB_OFFLINE=1</span></div>
+                    <div class="tile-bd">仅主机侧下载（单仓 ≤6GB / 总量 ≤12GB，<span class="mono">HF_TOKEN</span> 不入沙箱），推理沙箱全程断网离线复用。</div>
+                  </div>
+                </div>
+                <div class="chip-row">
+                  <span style="font-size:11.5px; font-weight:700; color:#64748B; margin-right:2px;">13 底座 + 2 适配器:</span>
+                  <span class="mini-chip">Chronos-2/3</span>
+                  <span class="mini-chip">TimesFM-2.5</span>
+                  <span class="mini-chip">TiRex-2</span>
+                  <span class="mini-chip">TabPFNv2</span>
+                  <span class="mini-chip">TabICLv2</span>
+                  <span class="mini-chip">NeuralForecast</span>
+                  <span class="mini-chip">Granite-TTM</span>
+                </div>
+              </div>
+
+              <div class="layer-connector">
+                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+                <span class="conn-pill">本地验证缓存 → 宿主独立 model-python 常驻进程</span>
+                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+              </div>
+
+              <!-- LAYER 2 -->
+              <div class="layer-box l2">
+                <div class="layer-hd">
+                  <div class="layer-title">
+                    <span class="layer-tag" style="background:#0F766E;">L2</span>
+                    宿主隔离模型代理层（<span class="mono">ModelBroker</span> + <span class="mono">worker_main</span> + <span class="mono">ecogym_models</span>）
+                  </div>
+                  <span class="badge badge-teal mono">Zero-Pickle 安全工件</span>
+                </div>
+                <div class="sub-grid-2">
+                  <div class="sub-tile teal">
+                    <div class="tile-hd"><span>双通路安全隔离通信</span><span class="mono" style="font-size:11px; color:#0F766E;">双向零越权</span></div>
+                    <div class="tile-bd">
+                      • <b>Agent 沙箱</b>：127.0.0.1 Bearer HTTP（<span class="mono">0600</span> 鉴权）<br/>
+                      • <b>裁判沙箱</b>：零依赖 <span class="mono">ecogym_models</span> shim + <span class="mono">causal_stream/3</span> 反向 RPC（<span class="mono">_ecogym_ipc/*.npz</span>，≤64KB 内联）
+                    </div>
+                  </div>
+                  <div class="sub-tile">
+                    <div class="tile-hd"><span>无 Pickle 工件库（<span class="mono">artifacts.py</span>）</span><span class="badge badge-emerald" style="font-size:10.5px;">可跨机打包</span></div>
+                    <div class="tile-bd">仅允许安全数值格式与图模型，严禁反序列化执行任意代码：</div>
+                    <div class="chip-row">
+                      <span class="mini-chip safe">.safetensors</span>
+                      <span class="mini-chip safe">.cbm/.ubj/.lgb</span>
+                      <span class="mini-chip safe">.onnx/.npz</span>
+                      <span class="mini-chip ban">.pkl/.pt/.joblib</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="layer-connector">
+                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+                <span class="conn-pill">GPU/CPU 并发调度 + 因果预测缓存</span>
+                <svg width="16" height="14" viewBox="0 0 16 14"><path d="M8 0 L8 10 M4 6 L8 12 L12 6" stroke="#4F46E5" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+              </div>
+
+              <!-- LAYER 3 -->
+              <div class="layer-box l3">
+                <div class="layer-hd">
+                  <div class="layer-title">
+                    <span class="layer-tag" style="background:#4338CA;">L3</span>
+                    双轨建模与因果结构编译层
+                  </div>
+                  <span class="badge badge-indigo">内置 12 训练器 + 自定义沙箱架构</span>
+                </div>
+                <div class="sub-grid-2">
+                  <div class="sub-tile indigo">
+                    <div class="tile-hd"><span>Track 1 · 12 种内置表格 / 序列训练器</span></div>
+                    <div class="tile-bd">
+                      • <b>表格 (6)</b>：<span class="mono">LightGBM · XGBoost · CatBoost · TabM · RealMLP · Ridge-MLP</span><br/>
+                      • <b>序列 / SciML (6)</b>：<span class="mono">PatchTST · DLinear · iTransformer · TimeXer · MiRNN · NSM-UDE</span><br/>
+                      • <b>因果编译</b>：<span class="mono">action_policy</span> 编译为 <span class="mono">softplus</span> 单调权重 + 精确 <span class="mono">0.0</span> 中性掩码 + 按列气象强迫 + 稀疏掩码训练
+                    </div>
+                  </div>
+                  <div class="sub-tile indigo">
+                    <div class="tile-hd"><span>Track 2 · <span class="mono">sandbox_py</span> 独立进程自定义模型</span></div>
+                    <div class="tile-bd">
+                      • 智能体自主编写自定义 PyTorch/混合架构（<span class="mono">model_def.py</span>）<br/>
+                      • 注册前强制 <b>干跑策略检验</b>（<span class="mono">contract_dry_run</span> + <span class="mono">action_policy_enforced</span>）<br/>
+                      • <span class="mono">fit()</span> 阶段缓存批量 OOF（512 分块）与因果 <span class="mono">stage_dense</span> 预热提速
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Synergy Strip -->
+        <div class="synergy-strip">
+          <div class="syn-title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.3"><path d="M17 2.1l4 4-4 4"/><path d="M3 12.2v-2a4 4 0 0 1 4-4h12.8"/><path d="M7 21.9l-4-4 4-4"/><path d="M21 11.8v2a4 4 0 0 1-4 4H4.2"/></svg>
+            双模式协同闭环
+          </div>
+          <div class="syn-flow">
+            <span class="syn-box a">Mode A 机理锚点 + 领域特征</span>
+            <span style="font-weight:900; color:#0F766E;">＋</span>
+            <span class="syn-box b">Mode B 因果神经 / 预训练残差制品</span>
+            <span style="font-weight:900; color:#4338CA;">→</span>
+            <span class="syn-box out">OOF 门控融合 → 同一版本化 Harness &amp; 零泄漏因果裁判</span>
+          </div>
+          <div class="syn-note">
+            已实证：v2 <span class="mono">@2</span> 首纳双 CUDA 制品<br/>
+            保持 <b>100.0% 探针 / 0.00% 违约</b>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 1 · EcologyRSI-DSH 全局架构</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    html, body {
+      width: 1460px;
+      height: 900px;
+    }
+
+    .body-stage {
+      flex: 1;
+      position: relative;
+      padding: 16px 22px 46px 22px;
+      display: grid;
+      grid-template-columns: 304px 44px 1fr;
+      grid-template-rows: 1fr;
+      background: #FFFFFF;
+      min-height: 0;
+    }
+
+    /* Overlay SVG strictly for clean gutter arrows */
+    #connector-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 20;
+    }
+
+    /* Left Column: Harness Anatomy */
+    .harness-col {
+      background: linear-gradient(180deg, #F8FAFC 0%, #F0FDFA 100%);
+      border: 1.5px solid #0F766E;
+      border-radius: 13px;
+      padding: 14px 14px 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      position: relative;
+      z-index: 2;
+      box-shadow: 0 2px 8px rgba(15, 118, 110, 0.06);
+    }
+
+    .col-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #CCFBF1;
+    }
+
+    .col-title {
+      font-size: 14.5px;
+      font-weight: 800;
+      color: var(--teal-strong);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .file-card {
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      border-left: 3.5px solid #0D9488;
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .file-card.optional {
+      border-left-color: #4F46E5;
+      border-style: dashed;
+      border-left-style: solid;
+      background: #F8FAFF;
+    }
+
+    .file-name {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    .file-desc {
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      line-height: 1.32;
+    }
+
+    .harness-footer {
+      margin-top: auto;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #CCFBF1;
+      border: 1px solid #99F6E4;
+      font-size: 12px;
+      font-weight: 600;
+      color: #0F766E;
+      line-height: 1.35;
+      text-align: center;
+    }
+
+    /* Right Side: Dual-Loop Architecture */
+    .right-arena {
+      grid-column: 3;
+      display: grid;
+      grid-template-rows: 342px 44px 1fr;
+      height: 100%;
+      position: relative;
+      z-index: 2;
+      min-width: 0;
+    }
+
+    /* Top Row: Sandbox Inner Loop + Leakage Wall + Host Judge */
+    .top-row {
+      display: grid;
+      grid-template-columns: 1.24fr 64px 0.96fr;
+      height: 100%;
+    }
+
+    .zone-box {
+      border-radius: 13px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      position: relative;
+    }
+
+    .zone-sandbox {
+      background: #FFFDF7;
+      border: 2px dashed #D97706;
+      box-shadow: 0 2px 8px rgba(217, 119, 6, 0.06);
+    }
+
+    .zone-judge {
+      background: #F6FEFC;
+      border: 1.8px solid #0F766E;
+      box-shadow: 0 2px 8px rgba(15, 118, 110, 0.07);
+    }
+
+    .zone-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .zone-title {
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .inner-card {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 8px;
+      padding: 8px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .inner-card.amber-soft {
+      background: #FEF3C7;
+      border-color: #FDE68A;
+    }
+
+    .inner-card.teal-soft {
+      background: #CCFBF1;
+      border-color: #99F6E4;
+    }
+
+    .inner-card.indigo-soft {
+      background: #EEF2FF;
+      border: 1px dashed #818CF8;
+    }
+
+    .card-hd {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .card-bd {
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      line-height: 1.36;
+    }
+
+    .bridge-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: auto;
+    }
+
+    /* Leakage Wall Column */
+    .wall-gutter {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .wall-line {
+      position: absolute;
+      top: 10px;
+      bottom: 10px;
+      left: 50%;
+      width: 0;
+      border-left: 2.5px dashed #E11D48;
+      transform: translateX(-50%);
+    }
+
+    .wall-pill {
+      position: relative;
+      z-index: 3;
+      background: #FFF1F2;
+      border: 1.5px solid #E11D48;
+      color: #BE123C;
+      font-size: 11.5px;
+      font-weight: 800;
+      padding: 6px 5px;
+      border-radius: 7px;
+      writing-mode: vertical-rl;
+      letter-spacing: 0.12em;
+      margin-top: 66px;
+    }
+
+    /* Bottom Row: Outer Meta-Evolver + Adoption Gate + Independent Verify & Outputs */
+    .bottom-row {
+      grid-row: 3;
+      display: grid;
+      grid-template-columns: 1.55fr 40px 0.85fr;
+      height: 100%;
+    }
+
+    .zone-evolver {
+      background: #F8F9FF;
+      border: 1.8px solid #4338CA;
+      border-radius: 13px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 2px 8px rgba(67, 56, 202, 0.06);
+    }
+
+    .evolver-split {
+      display: grid;
+      grid-template-columns: 1.24fr 0.88fr;
+      gap: 12px;
+      flex: 1;
+    }
+
+    .engine-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      justify-content: space-between;
+    }
+
+    .engine-item {
+      background: #FFFFFF;
+      border: 1px solid #C7D2FE;
+      border-left: 3.5px solid #4338CA;
+      border-radius: 8px;
+      padding: 7px 10px;
+    }
+
+    .engine-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--indigo-strong);
+      margin-bottom: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .engine-desc {
+      font-size: 12.2px;
+      color: var(--ink-secondary);
+      line-height: 1.32;
+    }
+
+    .gate-box {
+      background: #ECFDF5;
+      border: 1.8px solid #059669;
+      border-radius: 10px;
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .gate-title {
+      font-size: 14px;
+      font-weight: 800;
+      color: #047857;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-bottom: 5px;
+      border-bottom: 1px solid #A7F3D0;
+    }
+
+    .gate-check {
+      font-size: 12.4px;
+      color: #0F172A;
+      line-height: 1.35;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
+    .chk-icon {
+      color: #059669;
+      font-weight: 900;
+      flex-shrink: 0;
+    }
+
+    .gate-adopt-tag {
+      margin-top: auto;
+      background: #047857;
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 8px;
+      border-radius: 7px;
+      text-align: center;
+    }
+
+    /* Right Bottom: Independent Verify + Outputs */
+    .zone-outputs {
+      grid-column: 3;
+      background: #F8FAFC;
+      border: 1.5px solid #94A3B8;
+      border-radius: 13px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .verify-card {
+      background: #FFF1F2;
+      border: 1.5px solid #FDA4AF;
+      border-radius: 9px;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .verify-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #BE123C;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .verify-list {
+      font-size: 12.2px;
+      color: #334155;
+      line-height: 1.38;
+    }
+
+    .asset-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+      justify-content: space-between;
+    }
+
+    .asset-pill {
+      background: #FFFFFF;
+      border: 1px solid #CBD5E1;
+      border-radius: 8px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .asset-hd {
+      font-size: 12.8px;
+      font-weight: 700;
+      color: #0F172A;
+    }
+
+    .asset-sub {
+      font-size: 12px;
+      color: #475569;
+    }
+
+    /* Bottom Feedback Return Lane Banner */
+    .feedback-footnote {
+      position: absolute;
+      bottom: 4px;
+      left: 24px;
+      right: 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: #64748B;
+      z-index: 5;
+    }
+  </style>
+</head>
+<body>
+  <div class="page-frame">
+    <div class="canvas-card">
+      <div class="top-accent"></div>
+
+      <!-- Header -->
+      <div class="fig-header">
+        <div class="fig-header-left">
+          <div class="fig-kicker-row">
+            <span class="kicker">FIG 1 · GLOBAL ARCHITECTURE</span>
+            <span class="kicker-sub">EcologyRSI-DSH (ecogym v0.6) · 冻结权重双闭环自进化与零泄漏信任边界</span>
+          </div>
+          <div class="fig-title">全局架构：冻结权重双闭环 Harness 自进化与零泄漏隔离边界</div>
+          <div class="fig-subtitle">冻结 LLM 参数权重，持续进化内容寻址的文件化 Harness；OS 级无网沙箱与宿主确定性零 LLM 裁判严格物理隔离</div>
+        </div>
+        <div class="fig-legend">
+          <span class="legend-pill"><span class="legend-dot" style="background:#D97706"></span>OS 无网解题沙箱</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>宿主零 LLM 裁判</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>外循环元进化</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#BE123C"></span>零泄漏 / 封存边界</span>
+        </div>
+      </div>
+
+      <!-- Stage -->
+      <div class="body-stage" id="stage">
+        <svg id="connector-layer"></svg>
+
+        <!-- Left Column: Harness Asset Anatomy -->
+        <div class="harness-col" id="box-harness">
+          <div class="col-header">
+            <div class="col-title">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+              在任 Harness 资产
+            </div>
+            <span class="badge badge-teal mono">v<sub>t</sub> · SHA-256</span>
+          </div>
+
+          <div class="file-card">
+            <div class="file-name"><span>harness.toml</span><span class="badge badge-slate">清单</span></div>
+            <div class="file-desc">版本元数据、父代谱系指针与运行配置</div>
+          </div>
+
+          <div class="file-card">
+            <div class="file-name"><span>instructions.md</span><span class="badge badge-slate">规范</span></div>
+            <div class="file-desc">研究智能体工作策略、诊断流程与约束</div>
+          </div>
+
+          <div class="file-card">
+            <div class="file-name"><span>skills/*/SKILL.md</span><span class="badge badge-slate">3 技能</span></div>
+            <div class="file-desc">预测实验、时序特征与方法提炼技能库</div>
+          </div>
+
+          <div class="file-card">
+            <div class="file-name"><span>template/predictor.py</span><span class="badge badge-teal">+ ecotk/</span></div>
+            <div class="file-desc">因果预测模板与共享库（回测/特征/混合）</div>
+          </div>
+
+          <div class="file-card">
+            <div class="file-name"><span>memory/lessons.md</span><span class="badge badge-slate">经验</span></div>
+            <div class="file-desc">跨代验证沉淀的结构化机理认知与避坑教训</div>
+          </div>
+
+          <div class="file-card optional">
+            <div class="file-name"><span>template/model_tools.json</span><span class="badge badge-indigo">Mode B</span></div>
+            <div class="file-desc">可选：自主 GPU 训练与安全工件注册配置</div>
+          </div>
+
+          <div class="harness-footer" style="font-size:11.6px;">
+            内容寻址存档 · 逐行可 <span class="mono">diff</span> · 只读挂载沙箱
+          </div>
+        </div>
+
+        <!-- Right Arena -->
+        <div class="right-arena">
+          <!-- Top Row: Inner Loop Sandbox + Wall + Host Judge -->
+          <div class="top-row">
+            <!-- Zone 1: Inner Loop Sandbox -->
+            <div class="zone-box zone-sandbox" id="box-sandbox">
+              <div class="zone-header">
+                <div class="zone-title" style="color:#B45309;">
+                  <span class="step-num" style="background:#D97706;">1</span>
+                  内循环解题沙箱（OS 隔离 · 无外网）
+                </div>
+                <span class="badge badge-amber mono">sandbox-exec / bwrap</span>
+              </div>
+
+              <div class="inner-card amber-soft">
+                <div class="card-hd">
+                  <span>可见数据范围（严格限定本地期）</span>
+                  <span class="mono" style="font-size:11.5px; color:#92400E;">禁止访问隐藏 / 封存期</span>
+                </div>
+                <div class="card-bd">
+                  仅挂载 <span class="code-chip">calibration_fit</span> + <span class="code-chip">calibration_uq</span>、数据剖析 <span class="code-chip">profile.md</span> 与起点基线 <span class="code-chip">start_eval.json</span>
+                </div>
+              </div>
+
+              <div class="inner-card">
+                <div class="card-hd">
+                  <span>冻结权重研究智能体 &amp; 局部防过拟合门控</span>
+                  <span class="badge badge-slate mono">walk_forward/1</span>
+                </div>
+                <div class="card-bd">
+                  自主迭代 <span class="code-chip">predictor.py</span> → 须过 <b>100% 覆盖</b>、阶梯替换门槛、<b>3 子窗一致</b>、早折 <span class="code-chip">calibration_pre</span> 非退化与本地探针棘轮，方提交候选（或结构化 <span class="code-chip">keep_start</span>）
+                </div>
+              </div>
+
+              <div class="bridge-grid">
+                <div class="inner-card" style="background:#FFFBEB; border-color:#FCD34D;">
+                  <div class="card-hd" style="font-size:12.5px; color:#92400E;">宿主回环 LLM 网关</div>
+                  <div class="card-bd" style="font-size:11.8px;">
+                    真密钥留宿主绝不入沙箱 · 缓存加权计费 + FIFO AIMD 429 限流
+                  </div>
+                </div>
+                <div class="inner-card indigo-soft">
+                  <div class="card-hd" style="font-size:12.5px; color:#4338CA;">Mode B GPU 代理（可选）</div>
+                  <div class="card-bd" style="font-size:11.8px;">
+                    Loopback Bearer + 离线缓存 · 隔离调用 GPU 训练与推理
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Leakage Wall Gutter -->
+            <div class="wall-gutter">
+              <div class="wall-line"></div>
+              <div class="wall-pill">零泄漏信任边界</div>
+            </div>
+
+            <!-- Zone 2: Host Deterministic Judge -->
+            <div class="zone-box zone-judge" id="box-judge">
+              <div class="zone-header">
+                <div class="zone-title" style="color:#0F766E;">
+                  <span class="step-num" style="background:#0F766E;">2</span>
+                  宿主确定性裁判（零 LLM）
+                </div>
+                <span class="badge badge-teal mono">causal_stream/2|3</span>
+              </div>
+
+              <div class="inner-card teal-soft">
+                <div class="card-hd">
+                  <span>独占隐藏评测期</span>
+                  <span class="mono" style="font-size:11.5px; color:#0F766E;">Agent 不可见</span>
+                </div>
+                <div class="card-bd">
+                  仅宿主进程读取 <span class="code-chip">model_selection</span>，杜绝模型自评与任何未来信息泄漏
+                </div>
+              </div>
+
+              <div class="inner-card">
+                <div class="card-hd">
+                  <span>逐时间步因果流式推演</span>
+                  <span class="badge badge-slate">无网子进程</span>
+                </div>
+                <div class="card-bd">
+                  单步管道喂入当前状态 + 未来已知控制 <span class="code-chip">known_future</span>；Mode B 经反向 RPC 调用安全工件推理
+                </div>
+              </div>
+
+              <div class="inner-card" style="margin-top:auto; border-left:3.5px solid #0F766E;">
+                <div class="card-hd">
+                  <span>确定性双轴客观打分</span>
+                </div>
+                <div class="card-bd">
+                  • 有界对称技能 <span class="mono" style="font-weight:700; color:#0F766E;">skill ∈ [-1, 1]</span> &amp; 覆盖惩罚<br/>
+                  • <b>v2 反事实干预探针</b>（方向 ±1 / 中性 0）+ <b>裁剪前物理违约检查</b>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bottom Row: Outer Meta-Evolver + Gate | Independent Verify + 3 Outputs -->
+          <div class="bottom-row">
+            <!-- Zone 3 & 4: Outer Evolver + Adoption Gate -->
+            <div class="zone-evolver" id="box-evolver">
+              <div class="zone-header">
+                <div class="zone-title" style="color:#4338CA;">
+                  <span class="step-num" style="background:#4338CA;">3</span>
+                  外循环元进化（Meta-Evolver）&amp;
+                  <span class="step-num" style="background:#059669;">4</span>
+                  统计物理门控
+                </div>
+                <span class="badge badge-indigo">束搜索 × 接力赛马 × 可验证经验</span>
+              </div>
+
+              <div class="evolver-split">
+                <!-- Left: 3 Meta-Evolver Engines -->
+                <div class="engine-stack">
+                  <div class="engine-item">
+                    <div class="engine-title">
+                      <span>Data Atlas · 零 LLM 数据图谱</span>
+                      <span class="mono" style="font-size:11px; color:#6366F1;">Thresholdout</span>
+                    </div>
+                    <div class="engine-desc">确定性分组剖析 + 双折残差探针（防过拟合符号确认），为评审提供客观病灶</div>
+                  </div>
+
+                  <div class="engine-item">
+                    <div class="engine-title">
+                      <span>VEEL · 可验证进化经验库</span>
+                      <span class="mono" style="font-size:11px; color:#6366F1;">6 类裁决</span>
+                    </div>
+                    <div class="engine-desc">假设归因、谱系追踪、宿主账本防幻觉验真与 7 维机制覆盖审计</div>
+                  </div>
+
+                  <div class="engine-item">
+                    <div class="engine-title">
+                      <span>Top-K 正交束搜索 × 多阶段接力</span>
+                      <span class="mono" style="font-size:11px; color:#6366F1;">Beam × Relay</span>
+                    </div>
+                    <div class="engine-desc">正交机制轴分工 + 分层小批快筛赛马 + 强模板自动快速通道与帕累托岛屿</div>
+                  </div>
+                </div>
+
+                <!-- Right: Adoption Gate -->
+                <div class="gate-box" id="box-gate">
+                  <div class="gate-title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#047857" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+                    采纳硬门控（全过方替换）
+                  </div>
+                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>物理与因果底线</b>：裁剪前违约 ≤ 5%；v2 探针与主动控制通道硬达标</span></div>
+                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>成对统计显著</b>：增益 &gt; 0.005 且 95% CI 严正（Wilcoxon / Bonferroni）</span></div>
+                  <div class="gate-check"><span class="chk-icon">✓</span><span><b>防单点崩溃</b>：任意单任务回退 &gt; 0.03 一票否决</span></div>
+                  <div class="gate-adopt-tag">通过 → 正式晋升 Harness v<sub>t+1</sub></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Zone 5: Independent Verification & 3 Reusable Outputs -->
+            <div class="zone-outputs" id="box-outputs">
+              <div class="verify-card">
+                <div class="verify-title">
+                  <span>⑤ 进化结束后 · 一次性独立验收</span>
+                  <span class="badge badge-rose">原子锁</span>
+                </div>
+                <div class="verify-list">
+                  • <b>Holdout / LODO</b>：未见任务与零样本跨领域泛化<br/>
+                  • <b>Sealed</b>：<span class="mono">validation → final_test</span> 一次性验真
+                </div>
+              </div>
+
+              <div style="font-size:12.5px; font-weight:700; color:#334155; display:flex; align-items:center; justify-content:space-between;">
+                <span>3 类可复用持久资产产出</span>
+                <span class="mono" style="font-size:11px; color:#64748B;">ecogym export / verify</span>
+              </div>
+
+              <div class="asset-stack">
+                <div class="asset-pill" style="border-left:3.5px solid #0F766E;">
+                  <div class="asset-hd">① 版本化可迁移 Harness</div>
+                  <div class="asset-sub">跨任务复用 · <span class="mono">harness diff / bundle</span></div>
+                </div>
+                <div class="asset-pill" style="border-left:3.5px solid #4338CA;">
+                  <div class="asset-hd">② 带客观标注多轮轨迹</div>
+                  <div class="asset-sub">脱敏 SFT &amp; 偏好对（严格排除留出）</div>
+                </div>
+                <div class="asset-pill" style="border-left:3.5px solid #475569;">
+                  <div class="asset-hd">③ SHA-256 哈希链审计账本</div>
+                  <div class="asset-sub">SQLite WAL · 随时中断续跑与防篡改验真</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const stage = document.getElementById('stage');
+      const svg = document.getElementById('connector-layer');
+      const sRect = stage.getBoundingClientRect();
+      svg.setAttribute('viewBox', `0 0 ${sRect.width} ${sRect.height}`);
+
+      const rel = (id) => {
+        const r = document.getElementById(id).getBoundingClientRect();
+        return {
+          l: r.left - sRect.left,
+          r: r.right - sRect.left,
+          t: r.top - sRect.top,
+          b: r.bottom - sRect.top,
+          cx: (r.left + r.right) / 2 - sRect.left,
+          cy: (r.top + r.bottom) / 2 - sRect.top,
+          w: r.width,
+          h: r.height
+        };
+      };
+
+      const h = rel('box-harness');
+      const sb = rel('box-sandbox');
+      const jd = rel('box-judge');
+      const ev = rel('box-evolver');
+      const gt = rel('box-gate');
+      const out = rel('box-outputs');
+
+      const defs = `
+        <defs>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0F766E" />
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706" />
+          </marker>
+          <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4338CA" />
+          </marker>
+          <marker id="arr-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#047857" />
+          </marker>
+          <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569" />
+          </marker>
+        </defs>
+      `;
+
+      const pill = (x, y, text, bg, border, fg) => {
+        const w = Math.max(text.length * 10.5 + 16, 62);
+        return `
+          <g>
+            <rect x="${x - w/2}" y="${y - 11}" width="${w}" height="22" rx="11" fill="${bg}" stroke="${border}" stroke-width="1.2"/>
+            <text x="${x}" y="${y + 4}" text-anchor="middle" font-family="PingFang SC, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="${fg}">${text}</text>
+          </g>
+        `;
+      };
+
+      const paths = [];
+
+      // 1. Harness -> Sandbox (mount read-only)
+      const y1 = sb.t + 108;
+      paths.push(`<path d="M ${h.r} ${y1} L ${sb.l - 2} ${y1}" stroke="#0F766E" stroke-width="2.4" fill="none" marker-end="url(#arr-teal)"/>`);
+      paths.push(pill((h.r + sb.l)/2, y1 - 19, "挂载", "#F0FDFA", "#99F6E4", "#0F766E"));
+
+      // 2. Sandbox -> Judge (submit causal predictor across leakage wall)
+      const y2 = sb.t + 70;
+      paths.push(`<path d="M ${sb.r} ${y2} L ${jd.l - 2} ${y2}" stroke="#D97706" stroke-width="2.4" fill="none" marker-end="url(#arr-amber)"/>`);
+      paths.push(pill((sb.r + jd.l)/2, y2 - 20, "提交程序", "#FFFBEB", "#FDE68A", "#B45309"));
+
+      // 3. Judge -> Outer Evolver (deterministic score + probes + diagnostics, routed cleanly down the middle gutter)
+      const midY = (sb.b + ev.t) / 2;
+      const startX3 = jd.cx - 40;
+      const targetX3 = ev.l + ev.w * 0.48;
+      paths.push(`
+        <path d="M ${startX3} ${jd.b} L ${startX3} ${midY - 8} Q ${startX3} ${midY} ${startX3 - 8} ${midY} L ${targetX3 + 8} ${midY} Q ${targetX3} ${midY} ${targetX3} ${midY + 8} L ${targetX3} ${ev.t - 2}"
+          stroke="#0F766E" stroke-width="2.4" fill="none" marker-end="url(#arr-teal)"/>
+      `);
+      paths.push(pill((startX3 + targetX3)/2, midY, "隐藏期得分 · 探针 · 违约分诊", "#F0FDFA", "#99F6E4", "#0F766E"));
+
+      // 4. Outer Evolver -> Sandbox (candidate harness re-evaluation upward arrow in left part of horizontal gutter)
+      const upX = sb.cx - 25;
+      paths.push(`
+        <path d="M ${upX} ${ev.t} L ${upX} ${sb.b + 2}"
+          stroke="#4338CA" stroke-width="2.2" stroke-dasharray="6 4" fill="none" marker-end="url(#arr-indigo)"/>
+      `);
+      paths.push(pill(upX, midY, "正交候选复评", "#EEF2FF", "#C7D2FE", "#4338CA"));
+
+      // 5. Adoption Gate -> Harness v_{t+1} (clean bottom-gutter return feedback arrow!)
+      const retY = ev.b + 22;
+      const gx = gt.cx;
+      const hx = h.cx;
+      paths.push(`
+        <path d="M ${gx} ${gt.b + 12} L ${gx} ${retY - 7} Q ${gx} ${retY} ${gx - 7} ${retY} L ${hx + 7} ${retY} Q ${hx} ${retY} ${hx} ${retY - 7} L ${hx} ${h.b + 2}"
+          stroke="#047857" stroke-width="2.6" fill="none" marker-end="url(#arr-emerald)"/>
+      `);
+      // Connector tick from gate box bottom into evolver border
+      paths.push(`<line x1="${gx}" y1="${gt.b}" x2="${gx}" y2="${gt.b + 12}" stroke="#047857" stroke-width="2.6"/>`);
+      const rx = (gx + hx) / 2;
+      paths.push(`
+        <g>
+          <rect x="${rx - 148}" y="${retY - 12}" width="296" height="24" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
+          <text x="${rx}" y="${retY + 4}" text-anchor="middle" font-family="PingFang SC, -apple-system, sans-serif" font-size="12" font-weight="800" fill="#047857">采纳替换 → 升级下一代 Harness v<tspan baseline-shift="sub" font-size="9">t+1</tspan></text>
+        </g>
+      `);
+
+      // 6. Evolver/Gate -> Independent Verification & Outputs (dashed horizontal arrow)
+      const y6 = ev.cy - 24;
+      paths.push(`
+        <path d="M ${ev.r} ${y6} L ${out.l - 2} ${y6}"
+          stroke="#475569" stroke-width="2.2" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-slate)"/>
+      `);
+      paths.push(pill((ev.r + out.l)/2, y6 - 20, "终局", "#F1F5F9", "#CBD5E1", "#334155"));
+
+      svg.innerHTML = defs + paths.join('\n');
+    });
+  </script>
+</body>
+</html>

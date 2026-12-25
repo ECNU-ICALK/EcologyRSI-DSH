@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 4 · 核心实验证据：打破“高精度 × 强因果”断层</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    html, body {
+      width: 1460px;
+      height: 870px;
+    }
+
+    .body-grid {
+      flex: 1;
+      padding: 14px 22px 15px 22px;
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 15px;
+      background: #FFFFFF;
+      min-height: 0;
+    }
+
+    .panel {
+      background: #FAFBFD;
+      border: 1.4px solid #CBD5E1;
+      border-radius: 13px;
+      padding: 12px 14px 11px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 0;
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .panel.left-hero {
+      border-color: #0F766E;
+      background: linear-gradient(180deg, #FBFEFD 0%, #FFFFFF 100%);
+    }
+
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 0;
+      min-width: 0;
+    }
+
+    svg.chart-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #E2E8F0;
+    }
+
+    .panel-h-title {
+      font-size: 14.8px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      line-height: 1.22;
+    }
+
+    .panel-h-sub {
+      font-size: 11.8px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    .panel-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 5px;
+      color: #FFFFFF;
+      flex-shrink: 0;
+    }
+
+    /* Sub-group block inside Left Panel */
+    .sub-block {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 10px;
+      padding: 9px 11px 8px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .sub-block-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 2px;
+    }
+
+    .sub-block-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: #0F172A;
+    }
+
+    .sub-block-note {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #64748B;
+    }
+
+    .left-footnote {
+      font-size: 11.4px;
+      color: #475569;
+      line-height: 1.38;
+      background: #F1F5F9;
+      border-radius: 8px;
+      padding: 7px 10px;
+      margin-top: auto;
+    }
+
+    /* Right Top Scatter Container */
+    .scatter-wrap {
+      flex: 1;
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 10px;
+      padding: 4px 6px 2px 6px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    /* Right Bottom v1 SOTA Container */
+    .v1-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .v1-card {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 9px;
+      padding: 8px 10px 6px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .v1-card-hd {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: #0F172A;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .sealed-strip {
+      background: linear-gradient(90deg, #ECFDF5 0%, #D1FAE5 100%);
+      border: 1.3px solid #059669;
+      border-radius: 9px;
+      padding: 7px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .sealed-left {
+      font-size: 12.2px;
+      font-weight: 700;
+      color: #065F46;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sealed-metric {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 800;
+      color: #047857;
+      background: #FFFFFF;
+      padding: 2.5px 9px;
+      border-radius: 999px;
+      border: 1px solid #6EE7B7;
+      white-space: nowrap;
+    }
+
+    svg text {
+      font-family: 'PingFang SC', -apple-system, 'SF Pro Display', sans-serif;
+    }
+
+    svg .num {
+      font-family: 'SF Mono', 'Menlo', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="page-frame">
+    <div class="canvas-card">
+      <div class="top-accent"></div>
+
+      <!-- Header -->
+      <div class="fig-header">
+        <div class="fig-header-left">
+          <div class="fig-kicker-row">
+            <span class="kicker">FIG 4 · EXPERIMENTAL EVIDENCE</span>
+            <span class="kicker-sub">严格分协议与分套件口径展示 · 全部数值核验自 README 与 BENCHMARK_SUMMARY.md</span>
+          </div>
+          <div class="fig-title">核心实验证据：打破“高精度 × 强因果”断层（严格分口径展示）</div>
+          <div class="fig-subtitle" style="font-size:13px;">左：HEAD 硬门控下 v2 自进化突破 · 右上：Dec 16 严格口径 118 项 v2 外部基线断层 · 右下：v1 四轨外部 SOTA 与封存验证</div>
+        </div>
+        <div class="fig-legend">
+          <span class="legend-pill"><span class="legend-dot" style="background:#0F766E"></span>Mode A 纯 CPU 进化</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>Mode B GPU 进化 / 基础模型</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#059669"></span>目标区 / 封存验真</span>
+        </div>
+      </div>
+
+      <div class="body-grid">
+        <!-- LEFT PANEL: v2 SELF-EVOLUTION BREAKTHROUGH (HEAD) -->
+        <div class="panel left-hero">
+          <div class="panel-head">
+            <div>
+              <div class="panel-h-title">
+                <span class="panel-tag" style="background:#0F766E;">A</span>
+                v2 可控世界模型自进化突破（HEAD 同口径）
+              </div>
+              <div class="panel-h-sub">隐藏期 <span class="mono">model_selection</span> · 开启反事实探针与物理违约硬门控 · 独立 <span class="mono">seed</span> 起步</div>
+            </div>
+            <span class="badge badge-teal">探针 ≥92.5% · 4/4 &amp; 8/8 全胜专家</span>
+          </div>
+
+          <!-- Sub-chart A1: Microcosm @2 -->
+          <div class="sub-block">
+            <div class="sub-block-hd">
+              <span class="sub-block-title">① 微宇宙物理孔严格零交集（<span class="mono">microcosm.control.world_model@2</span> · 4 训任务）</span>
+              <span class="sub-block-note">4 路 10/10 代完结</span>
+            </div>
+            <svg id="svg-a1" class="chart-svg" viewBox="0 0 690 232"></svg>
+          </div>
+
+          <!-- Sub-chart A2: Cross-domain @1 -->
+          <div class="sub-block">
+            <div class="sub-block-hd">
+              <span class="sub-block-title">② 跨领域双域控制（<span class="mono">ecology.control.cross_domain@1</span> · 4 温室 + 4 微宇宙）</span>
+              <span class="sub-block-note">8 训任务联合进化</span>
+            </div>
+            <svg id="svg-a2" class="chart-svg" viewBox="0 0 690 200"></svg>
+          </div>
+
+          <div class="left-footnote">
+            <b>口径说明</b>：○ 白心圆点为第 0 代 <span class="mono">seed</span> 起点，竖虚线为手工控制专家线；* 现行 HEAD 口径对微宇宙恒定因子实行历史同步扰动使 Past-Only 探针抬升，但其核心稀释控制探针仍为 <b>0%</b>。所有 v2 进化成绩目前为 <span class="mono">model_selection</span> 隐藏期结果（留出与封存独立验收待执行）。
+          </div>
+        </div>
+
+        <!-- RIGHT COLUMN: TWO STACKED PANELS -->
+        <div class="right-col">
+          <!-- RIGHT TOP: PANEL B - v2 EXTERNAL BASELINES CAUSALITY GAP -->
+          <div class="panel" style="flex: 1.12;">
+            <div class="panel-head">
+              <div>
+                <div class="panel-h-title">
+                  <span class="panel-tag" style="background:#BE123C;">B</span>
+                  v2 外部基线“精度–因果”断层（118 项 · Dec 16 @1 严格口径）
+                </div>
+                <div class="panel-h-sub">纯观测模型被动技能达 0.38–0.47，但严格全时距探针仅 34%–67%（独立口径 · 不与左图混排）</div>
+              </div>
+              <span class="badge badge-rose">目标区为空白</span>
+            </div>
+            <div class="scatter-wrap">
+              <svg id="svg-b" class="chart-svg" viewBox="0 0 610 278"></svg>
+            </div>
+          </div>
+
+          <!-- RIGHT BOTTOM: PANEL C - v1 SOTA + SEALED VALIDATION -->
+          <div class="panel" style="flex: 0.96;">
+            <div class="panel-head">
+              <div>
+                <div class="panel-h-title">
+                  <span class="panel-tag" style="background:#4338CA;">C</span>
+                  v1 双域自进化挑战 4 轨外部 SOTA &amp; 封存期泛化验证
+                </div>
+                <div class="panel-h-sub">对比 118 项零泄漏外部基线（Colab T4 Gate 3 · 8 训练任务同口径）</div>
+              </div>
+              <span class="badge badge-emerald">微宇宙 #1 · 封存翻倍</span>
+            </div>
+
+            <div class="v1-grid">
+              <div class="v1-card">
+                <div class="v1-card-hd">
+                  <span>微宇宙 v1（<span class="mono">community@1</span>）</span>
+                  <span class="badge badge-emerald" style="font-size:10.5px;">CPU 进化 #1</span>
+                </div>
+                <svg id="svg-c1" class="chart-svg" viewBox="0 0 296 150"></svg>
+              </div>
+
+              <div class="v1-card">
+                <div class="v1-card-hd">
+                  <span>温室 v1（<span class="mono">wide.climate@2</span>）</span>
+                  <span class="badge badge-indigo" style="font-size:10.5px;">GPU 逼近榜首</span>
+                </div>
+                <svg id="svg-c2" class="chart-svg" viewBox="0 0 296 150"></svg>
+              </div>
+            </div>
+
+            <div class="sealed-strip">
+              <div class="sealed-left">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#047857" stroke-width="2.4"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                <span>独立封存期 <span class="mono">validation</span>（温室 10 隔间 · 全程不可见）：纯 CPU 长期版连续 3 轮 95% CI 严正 &gt; 0</span>
+              </div>
+              <span class="sealed-metric">0.093 → 0.175 (+0.082)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      // Helper to render Left Panel horizontal comparison charts with seed dots + probe/diag pill badges
+      function renderV2BarChart(svgId, rows, expertVal, maxX) {
+        const svg = document.getElementById(svgId);
+        const labelW = 188;
+        const barX0 = 194;
+        const barW = 248;
+        const probeX = 532;
+        const diagX = 612;
+        const topPad = 23;
+        const rowH = 31;
+
+        const sx = (v) => barX0 + (v / maxX) * barW;
+        let out = '';
+
+        // Column headers
+        out += `<text x="${barX0}" y="14" font-size="11" font-weight="700" fill="#64748B">预测技能 Skill (model_selection)</text>`;
+        out += `<text x="${probeX + 35}" y="14" text-anchor="middle" font-size="11" font-weight="700" fill="#0F766E">反事实探针</text>`;
+        out += `<text x="${diagX + 36}" y="14" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">裁剪前违约</text>`;
+
+        // Gridlines
+        const ticks = [0, 0.10, 0.20, 0.30, 0.40].filter((t) => t <= maxX + 0.001);
+        const bottomY = topPad + rows.length * rowH + 2;
+        ticks.forEach((t) => {
+          const x = sx(t);
+          out += `<line x1="${x}" y1="${topPad - 3}" x2="${x}" y2="${bottomY}" stroke="#E2E8F0" stroke-width="1"/>`;
+          out += `<text x="${x}" y="${bottomY + 13}" text-anchor="middle" class="num" font-size="10.5" fill="#64748B">${t.toFixed(2)}</text>`;
+        });
+
+        // Expert reference dashed line
+        const exX = sx(expertVal);
+        out += `<line x1="${exX}" y1="${topPad - 5}" x2="${exX}" y2="${bottomY}" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+
+        rows.forEach((r, idx) => {
+          const y = topPad + idx * rowH;
+          const cy = y + 13;
+          const bw = Math.max((r.val / maxX) * barW, 2);
+
+          // Subtle highlight row background for evolved rows
+          if (r.highlight) {
+            out += `<rect x="0" y="${y + 1}" width="688" height="${rowH - 3}" rx="6" fill="${r.rowBg || '#F0FDFA'}" opacity="0.58"/>`;
+          }
+
+          // Label
+          out += `<text x="${labelW}" y="${cy + 4}" text-anchor="end" font-size="12" font-weight="${r.bold ? '700' : '600'}" fill="${r.labelColor || '#1E293B'}">${r.label}</text>`;
+
+          // Bar track background
+          out += `<rect x="${barX0}" y="${y + 4.5}" width="${barW}" height="17" rx="4" fill="#F1F5F9"/>`;
+
+          // Actual value bar
+          if (r.outlined) {
+            out += `<rect x="${barX0}" y="${y + 4.5}" width="${bw}" height="17" rx="4" fill="${r.fill}" stroke="${r.stroke}" stroke-width="1.5"/>`;
+          } else {
+            out += `<rect x="${barX0}" y="${y + 4.5}" width="${bw}" height="17" rx="4" fill="${r.fill}"/>`;
+          }
+
+          // Optional seed starting dot + gold connector segment
+          if (r.seed != null) {
+            const xSeed = sx(r.seed);
+            const xEnd = barX0 + bw;
+            out += `<line x1="${xSeed}" y1="${cy}" x2="${xEnd - 3}" y2="${cy}" stroke="#FDE68A" stroke-width="2.4" stroke-linecap="round"/>`;
+            out += `<circle cx="${xSeed}" cy="${cy}" r="4.1" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8"/>`;
+          }
+
+          // Numeric value right of bar
+          out += `<text x="${barX0 + bw + 6}" y="${cy + 4}" class="num" font-size="11.8" font-weight="800" fill="${r.valColor || '#0F172A'}">${r.val.toFixed(4)}</text>`;
+
+          // Delta tag cleanly positioned after value
+          if (r.delta) {
+            out += `<text x="${barX0 + bw + 56}" y="${cy + 3.5}" class="num" font-size="10.4" font-weight="700" fill="#059669">${r.delta}</text>`;
+          }
+
+          // Probe pill
+          out += `<rect x="${probeX}" y="${y + 3.5}" width="70" height="19" rx="9.5" fill="${r.probeBg}" stroke="${r.probeBorder}" stroke-width="1.1"/>`;
+          out += `<text x="${probeX + 35}" y="${cy + 3.8}" text-anchor="middle" class="num" font-size="11" font-weight="800" fill="${r.probeFg}">${r.probe}</text>`;
+
+          // Diag pill
+          out += `<rect x="${diagX}" y="${y + 3.5}" width="72" height="19" rx="9.5" fill="${r.diagBg}" stroke="${r.diagBorder}" stroke-width="1.1"/>`;
+          out += `<text x="${diagX + 36}" y="${cy + 3.8}" text-anchor="middle" class="num" font-size="10.6" font-weight="700" fill="${r.diagFg}">${r.diag}</text>`;
+        });
+
+        svg.innerHTML = out;
+      }
+
+      // Render A1: Microcosm @2
+      renderV2BarChart('svg-a1', [
+        {
+          label: '纯历史对照 (Past-Only)', val: 0.1229, fill: '#94A3B8',
+          probe: '70.1%*', probeBg: '#F1F5F9', probeBorder: '#CBD5E1', probeFg: '#475569',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: '手工控制专家 (Expert)', val: 0.2391, fill: '#CCFBF1', stroke: '#0D9488', outlined: true, bold: true, labelColor: '#0F766E', valColor: '#0F766E',
+          probe: '100.0%', probeBg: '#CCFBF1', probeBorder: '#5EEAD4', probeFg: '#0F766E',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode B · GPU (双CUDA制品)', val: 0.2738, seed: 0.1868, delta: '+0.035', fill: '#4338CA', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
+          probe: '100.0%', probeBg: '#D1FAE5', probeBorder: '#34D399', probeFg: '#047857',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode B · GPU (高分完结)', val: 0.2803, seed: 0.2277, delta: '+0.041', fill: '#6366F1', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
+          probe: '95.3%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode A · CPU (高因果)', val: 0.2895, seed: 0.2240, delta: '+0.050', fill: '#0D9488', bold: true, highlight: true, rowBg: '#F0FDFA', labelColor: '#0F766E', valColor: '#0F766E',
+          probe: '99.2%', probeBg: '#D1FAE5', probeBorder: '#34D399', probeFg: '#047857',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode A · CPU (精度峰值)', val: 0.2948, seed: 0.1797, delta: '+0.056', fill: '#0F766E', bold: true, highlight: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46',
+          probe: '94.1%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        }
+      ], 0.2391, 0.38);
+
+      // Render A2: Cross-domain @1
+      renderV2BarChart('svg-a2', [
+        {
+          label: '纯历史对照 (Past-Only)', val: 0.1833, fill: '#94A3B8',
+          probe: '55.0%*', probeBg: '#F1F5F9', probeBorder: '#CBD5E1', probeFg: '#475569',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: '早期无硬门控对照 (V15)', val: 0.2925, seed: 0.2361, fill: '#F59E0B', labelColor: '#92400E', valColor: '#92400E',
+          probe: '65.2%', probeBg: '#FFE4E6', probeBorder: '#FDA4AF', probeFg: '#BE123C',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: '双域手工专家 (Expert)', val: 0.2878, fill: '#CCFBF1', stroke: '#0D9488', outlined: true, bold: true, labelColor: '#0F766E', valColor: '#0F766E',
+          probe: '100.0%', probeBg: '#CCFBF1', probeBorder: '#5EEAD4', probeFg: '#0F766E',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode B · GPU (8/8 全胜)', val: 0.3065, seed: 0.2619, delta: '+0.019', fill: '#4338CA', bold: true, highlight: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3',
+          probe: '93.0%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
+          diag: '0.00%', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        },
+        {
+          label: 'Mode A · CPU (8/8 全胜)', val: 0.3420, seed: 0.2809, delta: '+0.054', fill: '#0F766E', bold: true, highlight: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46',
+          probe: '92.5%', probeBg: '#D1FAE5', probeBorder: '#6EE7B7', probeFg: '#047857',
+          diag: '≤5% 达标', diagBg: '#ECFDF5', diagBorder: '#A7F3D0', diagFg: '#047857'
+        }
+      ], 0.2878, 0.40);
+
+      // Render B: v2 External Baselines Scatter Plot (118 runs · Dec 16 @1 strict)
+      (function renderScatterB() {
+        const svg = document.getElementById('svg-b');
+        const padL = 52, padR = 16, padT = 16, padB = 42;
+        const W = 610, H = 278;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const xMin = 0.12, xMax = 0.51;
+        const yMin = 18, yMax = 109;
+
+        const sx = (v) => padL + ((v - xMin) / (xMax - xMin)) * plotW;
+        const sy = (v) => padT + ((yMax - v) / (yMax - yMin)) * plotH;
+
+        let out = '';
+
+        // Shaded Target Zone (Upper Right: skill >= 0.365, probe >= 86%)
+        const tzX = sx(0.37), tzY = sy(107), tzW = sx(0.505) - tzX, tzH = sy(85) - tzY;
+        out += `<rect x="${tzX}" y="${tzY}" width="${tzW}" height="${tzH}" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.5" stroke-dasharray="5 3"/>`;
+        out += `<text x="${tzX + tzW/2}" y="${tzY + 19}" text-anchor="middle" font-size="11.5" font-weight="800" fill="#047857">目标区：高精度 × 强因果</text>`;
+        out += `<text x="${tzX + tzW/2}" y="${tzY + 35}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">（全部纯外部基线为空白）</text>`;
+
+        // Shaded Caution Zone (Lower Right: skill >= 0.295, probe <= 74%)
+        const czX = sx(0.295), czY = sy(74), czW = sx(0.505) - czX, czH = sy(20) - czY;
+        out += `<rect x="${czX}" y="${czY}" width="${czW}" height="${czH}" rx="8" fill="#FFF1F2" stroke="#FDA4AF" stroke-width="1.2" opacity="0.88"/>`;
+        // Place Caution Zone title cleanly at the empty bottom strip (y=24%) so zero points collide!
+        out += `<rect x="${czX + 12}" y="${sy(27.5)}" width="${czW - 24}" height="18" rx="9" fill="#FFE4E6" stroke="#FDA4AF" stroke-width="1"/>`;
+        out += `<text x="${czX + czW/2}" y="${sy(27.5) + 12.5}" text-anchor="middle" font-size="10.8" font-weight="800" fill="#BE123C">高分假懂区：纯观测模型反事实探针仅 34%–70%</text>`;
+
+        // Gridlines
+        [0.15, 0.25, 0.35, 0.45].forEach((tx) => {
+          const x = sx(tx);
+          out += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="#E2E8F0" stroke-width="1"/>`;
+          out += `<text x="${x}" y="${padT + plotH + 15}" text-anchor="middle" class="num" font-size="10.8" fill="#64748B">${tx.toFixed(2)}</text>`;
+        });
+        [30, 50, 70, 90, 100].forEach((ty) => {
+          const y = sy(ty);
+          out += `<line x1="${padL}" y1="${y}" x2="${padL + plotW}" y2="${y}" stroke="${ty === 90 ? '#6EE7B7' : '#E2E8F0'}" stroke-width="${ty === 90 ? '1.3' : '1'}" ${ty === 90 ? 'stroke-dasharray="4 3"' : ''}/>`;
+          out += `<text x="${padL - 7}" y="${y + 4}" text-anchor="end" class="num" font-size="10.5" fill="#64748B">${ty}%</text>`;
+        });
+
+        // Axes frame
+        out += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#94A3B8" stroke-width="1.3"/>`;
+        out += `<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="#94A3B8" stroke-width="1.3"/>`;
+
+        // Axis titles
+        out += `<text x="${padL + plotW/2}" y="${H - 4}" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">被动预测技能 Skill（全任务均分）</text>`;
+        out += `<text x="14" y="${padT + plotH/2}" text-anchor="middle" transform="rotate(-90 14 ${padT + plotH/2})" font-size="11.5" font-weight="700" fill="#334155">反事实探针通过率</text>`;
+
+        // Data points (100% verified from results_v2_control/BENCHMARK_SUMMARY.md)
+        const pts = [
+          // Greenhouse (circle)
+          { x: 0.4239, y: 47, shape: 'c', col: '#4338CA', label: 'Chronos-3 (0.42/47%)', dx: -6, dy: -10, anchor: 'middle', bold: true },
+          { x: 0.3726, y: 41, shape: 'c', col: '#4F46E5', label: 'Chronos-2 (41%)', dx: -9, dy: 4, anchor: 'end' },
+          { x: 0.3226, y: 67, shape: 'c', col: '#D97706', label: 'Online Ridge (67%)', dx: -9, dy: -6, anchor: 'end' },
+          { x: 0.3135, y: 51, shape: 'c', col: '#6366F1', label: 'TiRex-2', dx: -10, dy: 4, anchor: 'end' },
+          { x: 0.2549, y: 65, shape: 'c', col: '#D97706', label: 'TabM', dx: -9, dy: 4, anchor: 'end' },
+          { x: 0.2359, y: 100, shape: 'c', col: '#0F766E', label: '温室专家 (100%)', dx: -4, dy: -10, anchor: 'middle', bold: true },
+          { x: 0.1515, y: 39, shape: 'c', col: '#64748B', label: '温室 Past-Only', dx: 6, dy: -9, anchor: 'start' },
+
+          // Microcosm (diamond)
+          { x: 0.4725, y: 58, shape: 'd', col: '#4338CA', label: 'TabPFNv2 (0.47/58%)', dx: 4, dy: -12, anchor: 'end', bold: true },
+          { x: 0.4530, y: 34, shape: 'd', col: '#D97706', label: 'ET 静态 (34%)', dx: -10, dy: 3, anchor: 'end' },
+          { x: 0.4461, y: 42, shape: 'd', col: '#D97706', label: 'ET 在线', dx: 10, dy: 4, anchor: 'start' },
+          { x: 0.3530, y: 70, shape: 'd', col: '#D97706', label: 'Pooled Ridge (70%)', dx: 10, dy: -3, anchor: 'start' },
+          { x: 0.3452, y: 98, shape: 'd', col: '#0D9488', label: 'NSM-UDE (98%)', dx: -11, dy: 11, anchor: 'end' },
+          { x: 0.3443, y: 100, shape: 'd', col: '#0F766E', label: '微宇宙专家 (100%)', dx: -6, dy: -10, anchor: 'end', bold: true },
+          { x: 0.2095, y: 30, shape: 'd', col: '#64748B', label: '微宇宙 Past-Only', dx: 9, dy: 4, anchor: 'start' }
+        ];
+
+        pts.forEach((p) => {
+          const px = sx(p.x), py = sy(p.y);
+          if (p.shape === 'c') {
+            out += `<circle cx="${px}" cy="${py}" r="5.5" fill="${p.col}" stroke="#FFFFFF" stroke-width="1.6"/>`;
+          } else {
+            out += `<polygon points="${px},${py-6.5} ${px+6.5},${py} ${px},${py+6.5} ${px-6.5},${py}" fill="${p.col}" stroke="#FFFFFF" stroke-width="1.5"/>`;
+          }
+          out += `<text x="${px + p.dx}" y="${py + p.dy}" text-anchor="${p.anchor}" font-size="10.4" font-weight="${p.bold ? '800' : '600'}" fill="${p.bold ? '#0F172A' : '#334155'}">${p.label}</text>`;
+        });
+
+        // Clean Legend top-left inside empty space (no duplicate glyphs!)
+        out += `<rect x="${padL + 6}" y="${padT + 28}" width="132" height="58" rx="6" fill="#FFFFFF" fill-opacity="0.94" stroke="#E2E8F0" stroke-width="1"/>`;
+        out += `<circle cx="${padL + 17}" cy="${padT + 42}" r="4.2" fill="#4338CA"/><text x="${padL + 27}" y="${padT + 45.5}" font-size="10.2" font-weight="600" fill="#334155">温室 v2 (@1)</text>`;
+        out += `<polygon points="${padL+17},${padT+53} ${padL+21.5},${padT+57.5} ${padL+17},${padT+62} ${padL+12.5},${padT+57.5}" fill="#4338CA"/><text x="${padL + 27}" y="${padT + 61}" font-size="10.2" font-weight="600" fill="#334155">微宇宙 v2 (@1)</text>`;
+        out += `<rect x="${padL + 13}" y="${padT + 70}" width="8" height="8" rx="2" fill="#4338CA"/><text x="${padL + 24}" y="${padT + 77.5}" font-size="9.8" fill="#475569">基础</text>`;
+        out += `<rect x="${padL + 50}" y="${padT + 70}" width="8" height="8" rx="2" fill="#D97706"/><text x="${padL + 61}" y="${padT + 77.5}" font-size="9.8" fill="#475569">树/ML</text>`;
+        out += `<rect x="${padL + 95}" y="${padT + 70}" width="8" height="8" rx="2" fill="#0F766E"/><text x="${padL + 106}" y="${padT + 77.5}" font-size="9.8" fill="#475569">机理</text>`;
+
+        svg.innerHTML = out;
+      })();
+
+      // Render C1 & C2: Compact v1 SOTA horizontal bars
+      function renderMiniV1(svgId, rows, maxX, expertVal) {
+        const svg = document.getElementById(svgId);
+        const labelW = 122;
+        const barX0 = 127;
+        const barW = 112;
+        const topPad = 8;
+        const rowH = 26;
+        const sx = (v) => barX0 + (v / maxX) * barW;
+        let out = '';
+
+        // Expert vertical dashed line
+        const exX = sx(expertVal);
+        out += `<line x1="${exX}" y1="${topPad - 2}" x2="${exX}" y2="${topPad + rows.length * rowH}" stroke="#94A3B8" stroke-width="1.3" stroke-dasharray="3 3"/>`;
+
+        rows.forEach((r, idx) => {
+          const y = topPad + idx * rowH;
+          const cy = y + 11;
+          const bw = Math.max((r.val / maxX) * barW, 2);
+
+          if (r.star) {
+            out += `<rect x="0" y="${y}" width="294" height="${rowH - 3}" rx="5" fill="${r.rowBg || '#ECFDF5'}" opacity="0.75"/>`;
+          }
+
+          out += `<text x="${labelW}" y="${cy + 3.5}" text-anchor="end" font-size="11.2" font-weight="${r.bold ? '800' : '600'}" fill="${r.labelColor || '#334155'}">${r.label}</text>`;
+          out += `<rect x="${barX0}" y="${y + 4}" width="${barW}" height="14" rx="3.5" fill="#F1F5F9"/>`;
+          out += `<rect x="${barX0}" y="${y + 4}" width="${bw}" height="14" rx="3.5" fill="${r.fill}"/>`;
+
+          if (r.seed != null) {
+            const xS = sx(r.seed);
+            out += `<line x1="${xS}" y1="${cy}" x2="${barX0 + bw - 2}" y2="${cy}" stroke="#FDE68A" stroke-width="2"/>`;
+            out += `<circle cx="${xS}" cy="${cy}" r="3.4" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.5"/>`;
+          }
+
+          out += `<text x="${barX0 + bw + 5}" y="${cy + 3.5}" class="num" font-size="11.2" font-weight="800" fill="${r.valColor || '#0F172A'}">${r.val.toFixed(4)}</text>`;
+        });
+
+        // Axis baseline labels
+        const by = topPad + rows.length * rowH + 11;
+        out += `<text x="${barX0}" y="${by}" class="num" font-size="10" fill="#64748B">0.0</text>`;
+        out += `<text x="${barX0 + barW}" y="${by}" text-anchor="end" class="num" font-size="10" fill="#64748B">${maxX.toFixed(2)}</text>`;
+
+        svg.innerHTML = out;
+      }
+
+      renderMiniV1('svg-c1', [
+        { label: '★ Mode A CPU 进化', val: 0.4923, seed: 0.3878, fill: '#0F766E', bold: true, star: true, rowBg: '#ECFDF5', labelColor: '#065F46', valColor: '#065F46' },
+        { label: 'TabPFNv2 (GPU #1)', val: 0.4859, fill: '#6366F1' },
+        { label: 'ExtraTrees 在线', val: 0.4799, fill: '#94A3B8' },
+        { label: 'Mode B GPU (2代)', val: 0.4573, seed: 0.3321, fill: '#4338CA', bold: true, labelColor: '#3730A3', valColor: '#3730A3' },
+        { label: '手工专家 (Expert)', val: 0.4055, fill: '#CBD5E1' }
+      ], 0.55, 0.4055);
+
+      renderMiniV1('svg-c2', [
+        { label: 'Chronos-3 Cov (#1)', val: 0.2690, fill: '#6366F1' },
+        { label: '★ Mode B GPU 进化', val: 0.2542, seed: 0.1372, fill: '#4338CA', bold: true, star: true, rowBg: '#EEF2FF', labelColor: '#3730A3', valColor: '#3730A3' },
+        { label: 'Chronos-3 Univar', val: 0.2315, fill: '#A5B4FC' },
+        { label: 'Mode A CPU 长期版', val: 0.2180, fill: '#0D9488', bold: true, labelColor: '#0F766E', valColor: '#0F766E' },
+        { label: '手工专家 (Expert)', val: 0.1464, fill: '#CBD5E1' }
+      ], 0.30, 0.1464);
+    });
+  </script>
+</body>
+</html>

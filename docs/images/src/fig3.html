@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 3 · 5 大真实生态领域 × 三重防泄漏协议与三层门控</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    html, body {
+      width: 1460px;
+      height: 875px;
+    }
+
+    .body-wrap {
+      flex: 1;
+      padding: 14px 22px 15px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: #FFFFFF;
+      min-height: 0;
+    }
+
+    /* Section Header Bar */
+    .band-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: -6px;
+    }
+
+    .band-label {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .band-bar {
+      width: 4px;
+      height: 15px;
+      border-radius: 2px;
+      background: #0F766E;
+    }
+
+    /* Top Band: 5 Domain Cards */
+    .domains-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 11px;
+    }
+
+    .domain-card {
+      background: #FFFFFF;
+      border: 1.4px solid #CBD5E1;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 1px 5px rgba(15, 23, 42, 0.04);
+    }
+
+    .domain-card.featured-teal { border-color: #0D9488; background: #FAFFFE; }
+    .domain-card.featured-lodo { border-color: #E11D48; background: #FFFDFD; }
+
+    .domain-top {
+      height: 4px;
+      width: 100%;
+    }
+
+    .domain-body {
+      padding: 10px 11px 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+
+    .domain-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .domain-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .domain-name {
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      line-height: 1.18;
+    }
+
+    .domain-en {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink-muted);
+    }
+
+    .domain-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .meta-tag {
+      font-family: var(--font-mono);
+      font-size: 10.8px;
+      font-weight: 700;
+      padding: 1.5px 6px;
+      border-radius: 4px;
+      background: #F1F5F9;
+      color: #334155;
+      border: 1px solid #E2E8F0;
+    }
+
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.8px;
+      line-height: 1.32;
+      color: #334155;
+      flex: 1;
+    }
+
+    .kv-row {
+      display: flex;
+      gap: 4px;
+    }
+
+    .kv-k {
+      font-weight: 700;
+      color: #0F172A;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .domain-foot {
+      margin-top: auto;
+      padding: 4.5px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      text-align: center;
+      line-height: 1.25;
+    }
+
+    /* Bottom Band: Protocol (Left) + 3-Layer Gate Funnel (Right) */
+    .bottom-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.58fr 1fr;
+      gap: 16px;
+      min-height: 0;
+    }
+
+    .panel-box {
+      border-radius: 13px;
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .panel-protocol {
+      background: #F8FAFC;
+      border: 1.5px solid #CBD5E1;
+    }
+
+    .panel-funnel {
+      background: linear-gradient(180deg, #FAFBFD 0%, #ECFDF5 100%);
+      border: 1.5px solid #0D9488;
+    }
+
+    .panel-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .panel-title {
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    /* 5-Stage Timeline Box */
+    .timeline-card {
+      background: #FFFFFF;
+      border: 1.2px solid #CBD5E1;
+      border-radius: 10px;
+      padding: 10px 12px 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .tl-subhd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.2px;
+      font-weight: 700;
+      color: #334155;
+    }
+
+    /* Visibility Brackets */
+    .tl-brackets {
+      display: grid;
+      grid-template-columns: 1fr 22px 1fr 30px 1.05fr 30px 0.92fr 22px 0.92fr;
+      align-items: end;
+      gap: 0;
+      margin-bottom: -2px;
+    }
+
+    .bracket-box {
+      font-size: 11px;
+      font-weight: 800;
+      text-align: center;
+      padding: 2.5px 6px;
+      border-radius: 5px;
+      margin-bottom: 4px;
+      position: relative;
+    }
+
+    .bracket-amber {
+      grid-column: 1 / 4;
+      background: #FEF3C7;
+      color: #B45309;
+      border: 1px solid #FCD34D;
+    }
+
+    .bracket-teal {
+      grid-column: 5 / 6;
+      background: #CCFBF1;
+      color: #0F766E;
+      border: 1px solid #5EEAD4;
+    }
+
+    .bracket-rose {
+      grid-column: 7 / 10;
+      background: #FFE4E6;
+      color: #BE123C;
+      border: 1px solid #FDA4AF;
+    }
+
+    .tl-track {
+      display: grid;
+      grid-template-columns: 1fr 22px 1fr 30px 1.05fr 30px 0.92fr 22px 0.92fr;
+      align-items: stretch;
+      height: 62px;
+    }
+
+    .stage-seg {
+      border-radius: 8px;
+      padding: 6px 7px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      gap: 2px;
+    }
+
+    .stage-seg.vis {
+      background: #FFFBEB;
+      border: 1.5px solid #D97706;
+    }
+
+    .stage-seg.judge {
+      background: #F0FDFA;
+      border: 1.8px solid #0F766E;
+    }
+
+    .stage-seg.sealed {
+      background: #FFF1F2;
+      border: 1.5px solid #E11D48;
+    }
+
+    .seg-code {
+      font-family: var(--font-mono);
+      font-size: 11.2px;
+      font-weight: 800;
+      color: #0F172A;
+    }
+
+    .seg-zh {
+      font-size: 11.2px;
+      font-weight: 600;
+      color: #475569;
+    }
+
+    .embargo-gap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .embargo-bar {
+      width: 12px;
+      height: 44px;
+      border-radius: 3px;
+      background: repeating-linear-gradient(
+        -45deg,
+        #FEF3C7,
+        #FEF3C7 3px,
+        #F59E0B 3px,
+        #F59E0B 5px
+      );
+      border: 1px solid #D97706;
+    }
+
+    .wall-gap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .wall-sep {
+      width: 0;
+      height: 58px;
+      border-left: 2.5px dashed #E11D48;
+    }
+
+    .wall-badge-mini {
+      position: absolute;
+      background: #BE123C;
+      color: #FFFFFF;
+      font-size: 9.5px;
+      font-weight: 800;
+      padding: 1.5px 4px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+
+    .tl-caption {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: #475569;
+      padding-top: 2px;
+    }
+
+    /* Two Spatial Isolation Cards */
+    .iso-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .iso-card {
+      background: #FFFFFF;
+      border: 1.3px solid #CBD5E1;
+      border-radius: 10px;
+      padding: 9px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .iso-hd {
+      font-size: 13px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .iso-bd {
+      font-size: 12px;
+      color: #334155;
+      line-height: 1.4;
+    }
+
+    /* Right Panel: 3-Layer Progressive Gate Funnel */
+    .funnel-stack {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .funnel-tier {
+      border-radius: 10px;
+      padding: 9px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      background: #FFFFFF;
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+    }
+
+    .tier-1 {
+      width: 100%;
+      border: 1.6px solid #E11D48;
+      border-left: 5px solid #BE123C;
+    }
+
+    .tier-2 {
+      width: 93%;
+      border: 1.6px solid #0D9488;
+      border-left: 5px solid #0F766E;
+    }
+
+    .tier-3 {
+      width: 86%;
+      border: 1.6px solid #4F46E5;
+      border-left: 5px solid #4338CA;
+    }
+
+    .tier-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .tier-title {
+      font-size: 13.5px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tier-bd {
+      font-size: 12px;
+      color: #334155;
+      line-height: 1.35;
+    }
+
+    .funnel-arrow {
+      height: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: -3px 0;
+    }
+
+    .funnel-pass {
+      width: 78%;
+      background: linear-gradient(90deg, #047857 0%, #059669 100%);
+      color: #FFFFFF;
+      border-radius: 999px;
+      padding: 8px 14px;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 800;
+      box-shadow: 0 2px 8px rgba(4, 120, 87, 0.22);
+    }
+  </style>
+</head>
+<body>
+  <div class="page-frame">
+    <div class="canvas-card">
+      <div class="top-accent"></div>
+
+      <!-- Header -->
+      <div class="fig-header">
+        <div class="fig-header-left">
+          <div class="fig-kicker-row">
+            <span class="kicker">FIG 3 · DOMAINS &amp; ANTI-LEAKAGE PROTOCOL</span>
+            <span class="kicker-sub">5 Ecological Domains · 14 Datasets · 19 Suites (13 v2 Control) · Zero Domain Hardcoding</span>
+          </div>
+          <div class="fig-title">5 大真实生态领域 × 三重防泄漏评测协议与三层递进门控</div>
+          <div class="fig-subtitle">统一可控世界模型范式（历史状态 + 未来已知控制 / 强迫 → 未来多时距状态），以物理底线、因果探针与成对统计联合把关</div>
+        </div>
+        <div class="fig-legend">
+          <span class="legend-pill"><span class="legend-dot" style="background:#059669"></span>内置零下载</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#4338CA"></span>稀疏传感准入</span>
+          <span class="legend-pill"><span class="legend-dot" style="background:#BE123C"></span>原生 LODO 留出 / 封存锁</span>
+        </div>
+      </div>
+
+      <div class="body-wrap">
+        <!-- TOP BAND: 5 ECOLOGICAL DOMAINS -->
+        <div class="band-label-row">
+          <div class="band-label"><span class="band-bar"></span>上部：5 大真实生态领域（框架零硬编码，由 <span class="code-chip">test_layers.py</span> 强校验）</div>
+          <span style="font-size:12px; color:#64748B;">所有 v2 套件强制开启 <span class="mono">require_probes=True</span> 与裁剪前物理违约检查</span>
+        </div>
+
+        <div class="domains-grid">
+          <!-- 1. Greenhouse -->
+          <div class="domain-card">
+            <div class="domain-top" style="background:#0D9488;"></div>
+            <div class="domain-body">
+              <div class="domain-head">
+                <div class="domain-icon" style="background:#CCFBF1;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M5 20V11l7-7 7 7v9"/><path d="M9 20v-6h6v6"/><path d="M12 4v10"/></svg>
+                </div>
+                <div>
+                  <div class="domain-name">温室气候控制</div>
+                  <div class="domain-en">Greenhouse · AGC</div>
+                </div>
+              </div>
+              <div class="domain-meta">
+                <span class="meta-tag">步长 1h</span>
+                <span class="meta-tag">1/6/24h</span>
+                <span class="meta-tag">10 隔间</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row"><span class="kv-k">目标：</span><span>气温 <span class="mono">T</span> · <span class="mono">VPD</span> · <span class="mono">CO₂</span></span></div>
+                <div class="kv-row"><span class="kv-k">控制：</span><span>4 原子设定值 + 3D NWP 天气</span></div>
+                <div class="kv-row"><span class="kv-k">探针：</span><span><b>5 项/任务</b>（暖气→T/VPD +1 · CO₂→T 中性 0）</span></div>
+                <div class="kv-row"><span class="kv-k">诊断：</span><span>湿空气热力学 <span class="mono">psychrometrics</span></span></div>
+              </div>
+              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">AGC 2018/2019 · 含 Stale-Schedule 压测</div>
+            </div>
+          </div>
+
+          <!-- 2. Microcosm -->
+          <div class="domain-card featured-teal">
+            <div class="domain-top" style="background:#059669;"></div>
+            <div class="domain-body">
+              <div class="domain-head">
+                <div class="domain-icon" style="background:#D1FAE5;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#047857" stroke-width="2.1"><circle cx="12" cy="12" r="9"/><circle cx="9.5" cy="10" r="2"/><circle cx="15" cy="11" r="1.7"/><circle cx="11.5" cy="15.2" r="1.8"/></svg>
+                </div>
+                <div>
+                  <div class="domain-name">微藻微宇宙</div>
+                  <div class="domain-en">Microcosm · 内置</div>
+                </div>
+              </div>
+              <div class="domain-meta">
+                <span class="meta-tag">步长 1d</span>
+                <span class="meta-tag">1/2/3d</span>
+                <span class="meta-tag">5/4 活跃种</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row"><span class="kv-k">目标：</span><span>多微藻种群密度（含未接种零）</span></div>
+                <div class="kv-row"><span class="kv-k">控制：</span><span>25× 脉冲稀释 + 温/光/N/P</span></div>
+                <div class="kv-row"><span class="kv-k">探针：</span><span><b>16 (B1) / 14 (B2)</b>（稀释 -1 · 零接种 0 · N/P +1）</span></div>
+                <div class="kv-row"><span class="kv-k">诊断：</span><span>非负与零接种守恒 <span class="mono">ecology@1</span></span></div>
+              </div>
+              <div class="domain-foot" style="background:#D1FAE5; color:#047857;">★ 仓库内置（零下载）· @2 物理孔隔离</div>
+            </div>
+          </div>
+
+          <!-- 3. Aquatics -->
+          <div class="domain-card">
+            <div class="domain-top" style="background:#0284C7;"></div>
+            <div class="domain-body">
+              <div class="domain-head">
+                <div class="domain-icon" style="background:#E0F2FE;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#0369A1" stroke-width="2.1" stroke-linecap="round"><path d="M2 8c2-2 4-2 6 0s4 2 6 0 4-2 6 0"/><path d="M2 14c2-2 4-2 6 0s4 2 6 0 4-2 6 0"/><path d="M2 20c2-2 4-2 6 0s4 2 6 0 4-2 6 0"/></svg>
+                </div>
+                <div>
+                  <div class="domain-name">河流湖泊水生态</div>
+                  <div class="domain-en">Aquatics · USGS/NEON</div>
+                </div>
+              </div>
+              <div class="domain-meta">
+                <span class="meta-tag">1h / 1d</span>
+                <span class="meta-tag">10+10 站</span>
+                <span class="meta-tag">min_hist=4</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row"><span class="kv-k">目标：</span><span>水温 · 溶氧 <span class="mono">DO</span> · 径流 / <span class="mono">Chl-a</span></span></div>
+                <div class="kv-row"><span class="kv-k">控制：</span><span>上游泄流 + ERA5 / NOAA GEFS</span></div>
+                <div class="kv-row"><span class="kv-k">探针：</span><span><b>4 (USGS) / 3 (NEON)</b>（气温→DO -1）</span></div>
+                <div class="kv-row"><span class="kv-k">诊断：</span><span>亨利定律 <span class="mono">DO ≤ 1.8·DO_sat</span></span></div>
+              </div>
+              <div class="domain-foot" style="background:#E0E7FF; color:#4338CA;">一键 fetch · 稀疏传感器按目标准入</div>
+            </div>
+          </div>
+
+          <!-- 4. Hydrology -->
+          <div class="domain-card">
+            <div class="domain-top" style="background:#4F46E5;"></div>
+            <div class="domain-body">
+              <div class="domain-head">
+                <div class="domain-icon" style="background:#E0E7FF;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#4338CA" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19h18"/><path d="M5 19V7l4 2v10"/><path d="M9 12h10v7"/><path d="M12 15c1.5-1.2 3-1.2 4.5 0"/></svg>
+                </div>
+                <div>
+                  <div class="domain-name">水库水文调控</div>
+                  <div class="domain-en">Hydrology · ResOpsUS</div>
+                </div>
+              </div>
+              <div class="domain-meta">
+                <span class="meta-tag">步长 1d</span>
+                <span class="meta-tag">1/3/7d</span>
+                <span class="meta-tag">10 水库</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row"><span class="kv-k">目标：</span><span>入库径流 <span class="mono">Inflow</span> · 库容 <span class="mono">Storage</span></span></div>
+                <div class="kv-row"><span class="kv-k">控制：</span><span>人工下泄 <span class="mono">Outflow</span> + 7d NWP</span></div>
+                <div class="kv-row"><span class="kv-k">探针：</span><span><b>3 项/任务</b>（下泄→库容 -1 · <span style="white-space:nowrap;">入库中性 0</span>）</span></div>
+                <div class="kv-row"><span class="kv-k">诊断：</span><span>水量质量守恒 <span class="mono">water_balance</span></span></div>
+              </div>
+              <div class="domain-foot" style="background:#F1F5F9; color:#334155;">一键 fetch · 严禁泄未来入库防混杂</div>
+            </div>
+          </div>
+
+          <!-- 5. Bioreactor -->
+          <div class="domain-card featured-lodo">
+            <div class="domain-top" style="background:#E11D48;"></div>
+            <div class="domain-body">
+              <div class="domain-head">
+                <div class="domain-icon" style="background:#FFE4E6;">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#BE123C" stroke-width="2.1" stroke-linecap="round"><rect x="6" y="4" width="12" height="16" rx="3"/><line x1="6" y1="11" x2="18" y2="11"/><circle cx="10" cy="15.5" r="1"/><circle cx="14" cy="14" r="1"/><circle cx="12" cy="17.2" r="0.9"/></svg>
+                </div>
+                <div>
+                  <div class="domain-name">污水生物反应器</div>
+                  <div class="domain-en">Bioreactor · Jena WWTP</div>
+                </div>
+              </div>
+              <div class="domain-meta">
+                <span class="meta-tag">步长 1h</span>
+                <span class="meta-tag">1/6/24h</span>
+                <span class="meta-tag">市政反应池</span>
+              </div>
+              <div class="kv-list">
+                <div class="kv-row"><span class="kv-k">目标：</span><span>溶氧 <span class="mono">DO</span> · 氨氮 <span class="mono">NH₄</span> · 硝态氮 <span class="mono">NO₃</span></span></div>
+                <div class="kv-row"><span class="kv-k">控制：</span><span>曝气风量 <span class="mono">Aeration</span>（进水仅历史）</span></div>
+                <div class="kv-row"><span class="kv-k">探针：</span><span><b>3 项/任务</b>（曝气→DO/NO₃ +1 · <span style="white-space:nowrap;">NH₄ -1</span>）</span></div>
+                <div class="kv-row"><span class="kv-k">诊断：</span><span>硝化计量与边界 <span class="mono">nitrification</span></span></div>
+              </div>
+              <div class="domain-foot" style="background:#FFE4E6; color:#BE123C;">★ 原生 LODO 零样本跨领域留出域</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- BOTTOM BAND: TRIPLE ANTI-LEAKAGE + 3-LAYER GATES -->
+        <div class="bottom-grid">
+          <!-- LEFT: TRIPLE ANTI-LEAKAGE PROTOCOL -->
+          <div class="panel-box panel-protocol">
+            <div class="panel-hd">
+              <div class="panel-title">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#BE123C" stroke-width="2.2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                三重防泄漏评测协议（时间 × 任务/LODO × 物理单元）
+              </div>
+              <span class="badge badge-rose">全链路零泄漏强校验</span>
+            </div>
+
+            <!-- Dimension 1: 5-Stage Temporal Timeline -->
+            <div class="timeline-card">
+              <div class="tl-subhd">
+                <span>维度 ① · 5 段因果时间切分轴（全局日历对齐 + 段间强制隔离带 Embargo）</span>
+                <span class="mono" style="font-size:11px; color:#B45309;">Embargo: 24h(小时) / 3d(微宇宙) / 7d(日尺度)</span>
+              </div>
+
+              <!-- Visibility Brackets -->
+              <div class="tl-brackets">
+                <div class="bracket-box bracket-amber">Agent 沙箱可见（本地探索 + walk_forward/1）</div>
+                <div class="bracket-box bracket-teal">仅宿主零 LLM 裁判可见</div>
+                <div class="bracket-box bracket-rose">🔒 原子封存（进化全程严禁触碰）</div>
+              </div>
+
+              <!-- 5 Stages + Embargo Gaps + Trust Walls -->
+              <div class="tl-track">
+                <div class="stage-seg vis">
+                  <div class="seg-code">① calibration_fit</div>
+                  <div class="seg-zh">本地拟合训练</div>
+                </div>
+
+                <div class="embargo-gap" title="Embargo">
+                  <div class="embargo-bar"></div>
+                </div>
+
+                <div class="stage-seg vis">
+                  <div class="seg-code">② calibration_uq</div>
+                  <div class="seg-zh">本地检验 / UQ</div>
+                </div>
+
+                <div class="wall-gap">
+                  <div class="wall-sep"></div>
+                  <span class="wall-badge-mini">防线</span>
+                </div>
+
+                <div class="stage-seg judge">
+                  <div class="seg-code">③ model_selection</div>
+                  <div class="seg-zh">隐藏进化打分期</div>
+                </div>
+
+                <div class="wall-gap">
+                  <div class="wall-sep"></div>
+                  <span class="wall-badge-mini">封存</span>
+                </div>
+
+                <div class="stage-seg sealed">
+                  <div class="seg-code">④ validation</div>
+                  <div class="seg-zh">一次封存验证</div>
+                </div>
+
+                <div class="embargo-gap">
+                  <div class="embargo-bar"></div>
+                </div>
+
+                <div class="stage-seg sealed">
+                  <div class="seg-code">⑤ final_test</div>
+                  <div class="seg-zh">val 后单次终测</div>
+                </div>
+              </div>
+
+              <div class="tl-caption">
+                <span><span style="display:inline-block; width:10px; height:10px; background:#F59E0B; border-radius:2px; vertical-align:-1px; margin-right:4px;"></span>斜纹带 = 强制隔离带 Embargo（阻断滞后/预测窗跨段泄漏）</span>
+                <span>SQLite <span class="mono">exposures</span> 原子锁保证 <span class="mono">validation → final_test</span> 严格顺序且不可复刷</span>
+              </div>
+            </div>
+
+            <!-- Dimensions 2 & 3 -->
+            <div class="iso-grid">
+              <div class="iso-card" style="border-left:4px solid #4338CA;">
+                <div class="iso-hd" style="color:#4338CA;">
+                  <span>维度 ② · 任务与原生 LODO 跨领域留出</span>
+                  <span class="badge badge-indigo">Train ⊥ Holdout</span>
+                </div>
+                <div class="iso-bd">
+                  严格划分 <span class="mono">train</span> 与未见 <span class="mono">holdout</span>（微宇宙含 100% 未知物种组合 OOD）；4/5 域联合套件将 <b>Bioreactor 设为零样本原生 LODO 留出域</b>，仅在独立验收期首次曝光。
+                </div>
+              </div>
+
+              <div class="iso-card" style="border-left:4px solid #0F766E;">
+                <div class="iso-hd" style="color:#0F766E;">
+                  <span>维度 ③ · <span class="mono">@2</span> 物理孔/单元严格零交集</span>
+                  <span class="badge badge-teal mono">task/isolation.py</span>
+                </div>
+                <div class="iso-bd">
+                  全部 4 个 <span class="mono">@2</span> 套件与 <span class="mono">verify.py</span> 账本审计强制校验：训练/留出及开发/封存物理孔零交集，阻断跨运行复用与 Mode B 制品走私。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT: 3-LAYER PROGRESSIVE GATE FUNNEL -->
+          <div class="panel-box panel-funnel">
+            <div class="panel-hd">
+              <div class="panel-title" style="color:#0F766E;">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2.2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+                三层递进采纳门控漏斗
+              </div>
+              <span class="badge badge-teal mono">GatePolicy</span>
+            </div>
+
+            <div class="funnel-stack">
+              <div class="funnel-tier tier-1">
+                <div class="tier-hd">
+                  <div class="tier-title" style="color:#BE123C;">
+                    <span class="step-num" style="background:#BE123C; width:20px; height:20px; font-size:11px;">1</span>
+                    底线门控 · 物理不变量与覆盖
+                  </div>
+                  <span class="badge badge-rose mono">Pre-Clip ≤ 5%</span>
+                </div>
+                <div class="tier-bd">
+                  在<b>裁剪到合法范围之前</b>检验热力学、亨利定律、水量守恒与未接种结构零；违约率 ≤ 5% 且有效预测覆盖率 100%。
+                </div>
+              </div>
+
+              <div class="funnel-arrow">
+                <svg width="20" height="13" viewBox="0 0 20 13"><path d="M10 0 L10 9 M5 5.5 L10 11 L15 5.5" stroke="#64748B" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+              </div>
+
+              <div class="funnel-tier tier-2">
+                <div class="tier-hd">
+                  <div class="tier-title" style="color:#0F766E;">
+                    <span class="step-num" style="background:#0F766E; width:20px; height:20px; font-size:11px;">2</span>
+                    因果门控 · 反事实探针分通道考核
+                  </div>
+                  <span class="badge badge-teal mono">≥70% → 棘轮 90%</span>
+                </div>
+                <div class="tier-bd">
+                  v2 套件强制检验<b>主动控制方向探针（±1）</b>与<b>无关中性通道（0）</b>独立达标（单组下限 ≥ 50%），防止靠忽略控制“刷中性分”。
+                </div>
+              </div>
+
+              <div class="funnel-arrow">
+                <svg width="20" height="13" viewBox="0 0 20 13"><path d="M10 0 L10 9 M5 5.5 L10 11 L15 5.5" stroke="#64748B" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+              </div>
+
+              <div class="funnel-tier tier-3">
+                <div class="tier-hd">
+                  <div class="tier-title" style="color:#4338CA;">
+                    <span class="step-num" style="background:#4338CA; width:20px; height:20px; font-size:11px;">3</span>
+                    精度门控 · 成对统计显著与防崩溃
+                  </div>
+                  <span class="badge badge-indigo mono">95% CI &gt; 0</span>
+                </div>
+                <div class="tier-bd">
+                  均值增益 &gt; 0.005、配对 95% 置信下界严正（Wilcoxon / Student-t / 分层块自助 + Bonferroni 多候选校正）且<b>无单任务回退 &gt; 0.03</b>。
+                </div>
+              </div>
+
+              <div class="funnel-arrow">
+                <svg width="20" height="13" viewBox="0 0 20 13"><path d="M10 0 L10 9 M5 5.5 L10 11 L15 5.5" stroke="#059669" stroke-width="2.2" fill="none" stroke-linecap="round"/></svg>
+              </div>
+
+              <div class="funnel-pass">
+                ✓ 全部通过 → 正式采纳晋升下一代 Harness
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
