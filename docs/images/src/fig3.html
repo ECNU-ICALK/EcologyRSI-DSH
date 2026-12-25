@@ -6,15 +6,15 @@
   <link rel="stylesheet" href="common.css" />
   <style>
     .slide {
-      width: 1380px;
-      height: 760px;
+      width: 1200px;
+      height: 696px;
       padding: 10px;
-      gap: 10px;
+      gap: 9px;
     }
 
     /* Top Band: 5 Vintage Botanical Atlas Cards */
     .top-band {
-      height: 286px;
+      height: 280px;
       gap: 8px;
       flex-shrink: 0;
     }
@@ -22,50 +22,52 @@
     .top-hdr-row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
     }
 
     .atlas-grid {
       flex: 1;
       display: grid;
       grid-template-columns: repeat(5, 1fr);
-      gap: 9px;
+      gap: 7px;
     }
 
     .atlas-card {
       background: var(--white);
-      border-radius: 11px;
+      border-radius: 10px;
       border: 2px solid;
       display: flex;
       flex-direction: column;
       overflow: hidden;
+      min-width: 0;
     }
 
     .atlas-hdr {
-      height: 33px;
-      padding: 0 9px;
+      height: 35px;
+      padding: 0 8px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       color: var(--white);
       font-family: var(--font-serif);
-      font-size: 15.5px;
+      font-size: 17px;
       font-weight: 700;
     }
 
     .atlas-hdr .freq {
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 13.5px;
       font-weight: 700;
       padding: 1.5px 5.5px;
       border-radius: 4px;
       background: rgba(255, 255, 255, 0.22);
       color: var(--white);
+      white-space: nowrap;
     }
 
     .atlas-body {
       flex: 1;
-      padding: 7px 8px 8px 8px;
+      padding: 7px 7px 7px 7px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -75,14 +77,14 @@
     .atlas-top-row {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
     }
 
     .medallion {
-      width: 54px;
-      height: 54px;
+      width: 46px;
+      height: 46px;
       border-radius: 50%;
-      border: 1.8px solid;
+      border: 1.9px solid;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -91,14 +93,14 @@
 
     .atlas-src {
       font-family: var(--font-serif);
-      font-size: 13px;
+      font-size: 15px;
       font-weight: 700;
       color: var(--ink);
-      line-height: 1.22;
+      line-height: 1.18;
     }
 
     .atlas-src .sub {
-      font-size: 12px;
+      font-size: 13.8px;
       font-style: italic;
       font-weight: 400;
       color: var(--slate);
@@ -107,15 +109,15 @@
     .kv-list {
       display: flex;
       flex-direction: column;
-      gap: 4.5px;
-      font-size: 13px;
-      line-height: 1.24;
+      gap: 4px;
+      font-size: 14.2px;
+      line-height: 1.22;
       color: var(--ink);
     }
 
     .kv-row {
       display: flex;
-      gap: 4px;
+      gap: 3px;
       white-space: nowrap;
       overflow: hidden;
     }
@@ -128,34 +130,35 @@
 
     .atlas-foot {
       text-align: center;
-      padding: 3.5px 6px;
+      padding: 3.5px 3px;
       border-radius: 5px;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 13.5px;
       font-weight: 700;
-      border: 1.4px solid;
+      border: 1.5px solid;
+      white-space: nowrap;
     }
 
     /* Bottom Row */
     .bot-row {
       flex: 1;
       display: flex;
-      gap: 10px;
+      gap: 9px;
       min-height: 0;
     }
 
     /* Bottom-Left: Triple Anti-Leakage Protocol */
     .panel-leak {
-      width: 845px;
+      width: 734px;
       flex-shrink: 0;
-      gap: 8px;
+      gap: 7px;
     }
 
     .dim1-card {
       background: var(--paper);
-      border: 1.8px solid var(--navy-border);
+      border: 1.9px solid var(--navy-border);
       border-radius: 10px;
-      padding: 8px 10px 6px 10px;
+      padding: 7px 9px 6px 9px;
       display: flex;
       flex-direction: column;
       gap: 3px;
@@ -165,14 +168,14 @@
       flex: 1;
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 9px;
+      gap: 8px;
     }
 
     .dim-card {
       background: var(--white);
       border-radius: 10px;
-      border: 1.8px solid;
-      padding: 9px 10px;
+      border: 1.9px solid;
+      padding: 8px 9px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -181,7 +184,7 @@
     /* Bottom-Right: 3-Tier Adoption Funnel */
     .panel-funnel {
       flex: 1;
-      gap: 8px;
+      gap: 7px;
     }
 
     .funnel-wrap {
@@ -195,7 +198,7 @@
       background: var(--gold-bg);
       border: 2px solid var(--gold-border);
       border-radius: 10px;
-      padding: 8px 11px;
+      padding: 7px 10px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -209,9 +212,9 @@
   <!-- TOP BAND (a): 5 ECOLOGICAL DOMAINS VINTAGE ATLAS -->
   <div class="stage stage-paper top-band">
     <div class="top-hdr-row">
-      <div class="banner banner-pine" style="flex:1;">(a) 5 Ecological Domains · 14 Datasets · 19 Suites <span class="sec">(Zero Core Hardcoding)</span></div>
-      <span class="stamp stamp-gold" style="height:40px; padding:0 11px;">5 DOMAINS</span>
-      <span class="stamp stamp-pass" style="height:40px; padding:0 11px;">13 v2 CONTROL</span>
+      <div class="banner banner-pine" style="flex:1; font-size:20px;">(a) 5 Ecological Domains · 14 Datasets · 19 Suites <span class="sec" style="font-size:15.5px;">(Zero Core Hardcoding)</span></div>
+      <span class="stamp stamp-gold" style="height:44px; padding:0 10px;">5 DOMAINS</span>
+      <span class="stamp stamp-pass" style="height:44px; padding:0 10px;">13 V2 CONTROL</span>
     </div>
 
     <div class="atlas-grid">
@@ -225,18 +228,18 @@
         <div class="atlas-body">
           <div class="atlas-top-row">
             <div class="medallion" style="background: var(--dom-gh-bg); border-color: var(--dom-gh-bd);">
-              <svg width="36" height="36" viewBox="0 0 38 38" fill="none">
-                <path d="M5 18L19 7L33 18V32H5V18Z" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
-                <path d="M19 7V32M12 13V32M26 13V32" stroke="#256B4E" stroke-width="1.1" opacity="0.55"/>
-                <path d="M19 30V21M19 25C15 25 14 21 18 20.5M19 24C23 23.5 24 20 20 19.5" stroke="#184A35" stroke-width="1.8" stroke-linecap="round"/>
+              <svg width="31" height="31" viewBox="0 0 38 38" fill="none">
+                <path d="M5 18L19 7L33 18V32H5V18Z" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.9" stroke-linejoin="round"/>
+                <path d="M19 7V32M12 13V32M26 13V32" stroke="#256B4E" stroke-width="1.2" opacity="0.55"/>
+                <path d="M19 30V21M19 25C15 25 14 21 18 20.5M19 24C23 23.5 24 20 20 19.5" stroke="#184A35" stroke-width="2" stroke-linecap="round"/>
               </svg>
             </div>
-            <div class="atlas-src">AGC 2018 / 2019<div class="sub">10 Compartments</div></div>
+            <div class="atlas-src">AGC 2018/2019<div class="sub">10 Compartments</div></div>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">Targets:</span><span><span class="mono">T, VPD, CO₂</span> (1/6/24h)</span></div>
-            <div class="kv-row"><span class="kv-k">Control:</span><span>4 Setpoints + 6h NWP</span></div>
-            <div class="kv-row"><span class="kv-k">Checks:</span><span>5 probes · Psychrometrics</span></div>
+            <div class="kv-row"><span class="kv-k">Tgt:</span><span><span class="mono">T, VPD, CO₂</span> (1/6/24h)</span></div>
+            <div class="kv-row"><span class="kv-k">Ctrl:</span><span>4 Setpoints + 6h NWP</span></div>
+            <div class="kv-row"><span class="kv-k">Chk:</span><span>5 probes · Psychro.</span></div>
           </div>
           <div class="atlas-foot" style="background:var(--dom-gh-bg); border-color:var(--dom-gh-bd); color:var(--dom-gh-bd);">Regular / Override</div>
         </div>
@@ -251,23 +254,23 @@
         <div class="atlas-body">
           <div class="atlas-top-row">
             <div class="medallion" style="background: var(--dom-mc-bg); border-color: var(--dom-mc-bd);">
-              <svg width="36" height="36" viewBox="0 0 38 38" fill="none">
-                <path d="M15 6H23V13L30 28C30.8 29.8 29.5 32 27.5 32H10.5C8.5 32 7.2 29.8 8 28L15 13V6Z" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
+              <svg width="31" height="31" viewBox="0 0 38 38" fill="none">
+                <path d="M15 6H23V13L30 28C30.8 29.8 29.5 32 27.5 32H10.5C8.5 32 7.2 29.8 8 28L15 13V6Z" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.9" stroke-linejoin="round"/>
                 <path d="M10.5 24H27.5L29.2 28.5C29.6 29.7 28.7 31 27.4 31H10.6C9.3 31 8.4 29.7 8.8 28.5L10.5 24Z" fill="#B5C97B"/>
-                <circle cx="15" cy="27.5" r="1.8" fill="#485224"/>
-                <circle cx="21" cy="26.5" r="2.1" fill="#256B4E"/>
-                <circle cx="24" cy="29" r="1.4" fill="#485224"/>
-                <line x1="13" y1="6" x2="25" y2="6" stroke="#1E2A26" stroke-width="2" stroke-linecap="round"/>
+                <circle cx="15" cy="27.5" r="1.9" fill="#485224"/>
+                <circle cx="21" cy="26.5" r="2.2" fill="#256B4E"/>
+                <circle cx="24" cy="29" r="1.5" fill="#485224"/>
+                <line x1="13" y1="6" x2="25" y2="6" stroke="#1E2A26" stroke-width="2.1" stroke-linecap="round"/>
               </svg>
             </div>
             <div class="atlas-src">Algae B1 &amp; B2<div class="sub">Bundled Lab Wells</div></div>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">Targets:</span><span><span class="mono">5 / 4</span> Algae (1/2/3d)</span></div>
-            <div class="kv-row"><span class="kv-k">Control:</span><span>25× Dilution + T/L/N/P</span></div>
-            <div class="kv-row"><span class="kv-k">Checks:</span><span>16/14 probes · Zero-spp</span></div>
+            <div class="kv-row"><span class="kv-k">Tgt:</span><span><span class="mono">5/4</span> Algae (1/2/3d)</span></div>
+            <div class="kv-row"><span class="kv-k">Ctrl:</span><span>25× Dilut. + T/L/N/P</span></div>
+            <div class="kv-row"><span class="kv-k">Chk:</span><span>16/14 probes · Zero-spp</span></div>
           </div>
-          <div class="atlas-foot" style="background:var(--gold-bg); border-color:var(--gold-border); color:var(--gold-text);">★ BUNDLED · @2 DISJOINT</div>
+          <div class="atlas-foot" style="background:var(--gold-bg); border-color:var(--gold-border); color:var(--gold-text); letter-spacing:-0.45px;">★ BUNDLED · @2 DISJOINT</div>
         </div>
       </div>
 
@@ -280,21 +283,20 @@
         <div class="atlas-body">
           <div class="atlas-top-row">
             <div class="medallion" style="background: var(--dom-aq-bg); border-color: var(--dom-aq-bd);">
-              <svg width="36" height="36" viewBox="0 0 38 38" fill="none">
-                <circle cx="28" cy="10" r="4" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.4"/>
-                <path d="M5 22C8 19 11 19 14 22C17 25 20 25 23 22C26 19 29 19 33 22V31H5V22Z" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.6" stroke-linejoin="round"/>
-                <path d="M7 27C10 25 13 25 16 27C19 29 22 29 25 27C28 25 30 25 32 27" stroke="#193954" stroke-width="1.5" stroke-linecap="round"/>
-                <!-- Sensor buoy -->
-                <rect x="13" y="13" width="6" height="8" rx="2" fill="#F8C8CB" stroke="#1E2A26" stroke-width="1.5"/>
-                <line x1="16" y1="8" x2="16" y2="13" stroke="#1E2A26" stroke-width="1.5"/>
+              <svg width="31" height="31" viewBox="0 0 38 38" fill="none">
+                <circle cx="28" cy="10" r="4" fill="#FDE88A" stroke="#1E2A26" stroke-width="1.5"/>
+                <path d="M5 22C8 19 11 19 14 22C17 25 20 25 23 22C26 19 29 19 33 22V31H5V22Z" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="M7 27C10 25 13 25 16 27C19 29 22 29 25 27C28 25 30 25 32 27" stroke="#193954" stroke-width="1.6" stroke-linecap="round"/>
+                <rect x="13" y="13" width="6" height="8" rx="2" fill="#F8C8CB" stroke="#1E2A26" stroke-width="1.6"/>
+                <line x1="16" y1="8" x2="16" y2="13" stroke="#1E2A26" stroke-width="1.6"/>
               </svg>
             </div>
             <div class="atlas-src">USGS &amp; NEON<div class="sub">Rivers &amp; Lakes</div></div>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">Targets:</span><span><span class="mono">T, DO, Q</span> / <span class="mono">Chl-a</span></span></div>
-            <div class="kv-row"><span class="kv-k">Control:</span><span>Dam Flow + ERA5/GEFS</span></div>
-            <div class="kv-row"><span class="kv-k">Checks:</span><span>4/3 probes · Henry's law</span></div>
+            <div class="kv-row"><span class="kv-k">Tgt:</span><span><span class="mono">T, DO, Q</span> / <span class="mono">Chl-a</span></span></div>
+            <div class="kv-row"><span class="kv-k">Ctrl:</span><span>Dam Flow + ERA5/GEFS</span></div>
+            <div class="kv-row"><span class="kv-k">Chk:</span><span>4/3 probes · Henry's</span></div>
           </div>
           <div class="atlas-foot" style="background:var(--dom-aq-bg); border-color:var(--dom-aq-bd); color:var(--dom-aq-bd);">SPARSE PER-CELL</div>
         </div>
@@ -309,20 +311,20 @@
         <div class="atlas-body">
           <div class="atlas-top-row">
             <div class="medallion" style="background: var(--dom-hy-bg); border-color: var(--dom-hy-bd);">
-              <svg width="36" height="36" viewBox="0 0 38 38" fill="none">
-                <rect x="5" y="16" width="12" height="15" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.5"/>
-                <polygon points="15,9 23,9 26,31 14,31" fill="#E8D8AE" stroke="#1E2A26" stroke-width="1.7" stroke-linejoin="round"/>
-                <path d="M24 22C27 22 28 26 33 27V31H25" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.5" stroke-linejoin="round"/>
-                <line x1="17" y1="15" x2="22" y2="15" stroke="#7D3F1E" stroke-width="1.5"/>
-                <line x1="17" y1="21" x2="23" y2="21" stroke="#7D3F1E" stroke-width="1.5"/>
+              <svg width="31" height="31" viewBox="0 0 38 38" fill="none">
+                <rect x="5" y="16" width="12" height="15" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.6"/>
+                <polygon points="15,9 23,9 26,31 14,31" fill="#E8D8AE" stroke="#1E2A26" stroke-width="1.9" stroke-linejoin="round"/>
+                <path d="M24 22C27 22 28 26 33 27V31H25" fill="#9BC3E6" stroke="#1E2A26" stroke-width="1.6" stroke-linejoin="round"/>
+                <line x1="17" y1="15" x2="22" y2="15" stroke="#7D3F1E" stroke-width="1.6"/>
+                <line x1="17" y1="21" x2="23" y2="21" stroke="#7D3F1E" stroke-width="1.6"/>
               </svg>
             </div>
             <div class="atlas-src">ResOpsUS<div class="sub">US Reservoirs</div></div>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">Targets:</span><span><span class="mono">Inflow, Stor</span> (1/3/7d)</span></div>
-            <div class="kv-row"><span class="kv-k">Control:</span><span>Outflow + 7d NWP</span></div>
-            <div class="kv-row"><span class="kv-k">Checks:</span><span>3 probes · Mass balance</span></div>
+            <div class="kv-row"><span class="kv-k">Tgt:</span><span><span class="mono">Inflow, Stor</span> (1/3/7d)</span></div>
+            <div class="kv-row"><span class="kv-k">Ctrl:</span><span>Outflow + 7d NWP</span></div>
+            <div class="kv-row"><span class="kv-k">Chk:</span><span>3 probes · Mass bal.</span></div>
           </div>
           <div class="atlas-foot" style="background:var(--dom-hy-bg); border-color:var(--dom-hy-bd); color:var(--dom-hy-bd);">NO FUTURE INFLOW</div>
         </div>
@@ -337,21 +339,21 @@
         <div class="atlas-body">
           <div class="atlas-top-row">
             <div class="medallion" style="background: var(--dom-br-bg); border-color: var(--dom-br-bd);">
-              <svg width="36" height="36" viewBox="0 0 38 38" fill="none">
-                <rect x="10" y="9" width="18" height="22" rx="4" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
+              <svg width="31" height="31" viewBox="0 0 38 38" fill="none">
+                <rect x="10" y="9" width="18" height="22" rx="4" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.9"/>
                 <rect x="11" y="18" width="16" height="12" rx="2" fill="#E5D5E2"/>
-                <circle cx="16" cy="25" r="1.7" fill="#FFFFFF" stroke="#52304C" stroke-width="1.2"/>
-                <circle cx="21" cy="22" r="2" fill="#FFFFFF" stroke="#52304C" stroke-width="1.2"/>
-                <circle cx="19" cy="15" r="1.4" fill="#7A4C72"/>
-                <path d="M14 9V6H24V9M7 15H10M28 24H32" stroke="#1E2A26" stroke-width="1.7" stroke-linecap="round"/>
+                <circle cx="16" cy="25" r="1.8" fill="#FFFFFF" stroke="#52304C" stroke-width="1.3"/>
+                <circle cx="21" cy="22" r="2.1" fill="#FFFFFF" stroke="#52304C" stroke-width="1.3"/>
+                <circle cx="19" cy="15" r="1.5" fill="#7A4C72"/>
+                <path d="M14 9V6H24V9M7 15H10M28 24H32" stroke="#1E2A26" stroke-width="1.8" stroke-linecap="round"/>
               </svg>
             </div>
             <div class="atlas-src">Jena WWTP<div class="sub">Municipal Plant</div></div>
           </div>
           <div class="kv-list">
-            <div class="kv-row"><span class="kv-k">Targets:</span><span><span class="mono">DO, NH₄, NO₃</span> (1/6/24h)</span></div>
-            <div class="kv-row"><span class="kv-k">Control:</span><span>Aeration (Past Inflow)</span></div>
-            <div class="kv-row"><span class="kv-k">Checks:</span><span>3 probes · Nitrification</span></div>
+            <div class="kv-row"><span class="kv-k">Tgt:</span><span><span class="mono">DO, NH₄, NO₃</span> (1/6/24h)</span></div>
+            <div class="kv-row"><span class="kv-k">Ctrl:</span><span>Aeration (Past Inf.)</span></div>
+            <div class="kv-row"><span class="kv-k">Chk:</span><span>3 probes · Nitrif.</span></div>
           </div>
           <div class="atlas-foot" style="background:var(--rose-bg); border-color:var(--rose-border); color:var(--rose-text);">★ NATIVE LODO</div>
         </div>
@@ -365,16 +367,16 @@
 
     <!-- BOTTOM-LEFT: TRIPLE ANTI-LEAKAGE PROTOCOL -->
     <div class="stage stage-navy panel-leak">
-      <div class="banner banner-navy">(b) Triple Anti-Leakage Protocol <span class="sec">(Time × LODO × Physical Unit)</span></div>
+      <div class="banner banner-navy" style="font-size:19.8px;">(b) Triple Anti-Leakage Protocol <span class="sec" style="font-size:15.2px;">(Time × LODO × Physical Unit)</span></div>
 
       <!-- Dim 1: 5-Stage Causal Time Split SVG -->
       <div class="dim1-card">
         <div style="display:flex; align-items:center; justify-content:space-between;">
-          <div class="card-title" style="font-size:15.5px; color:var(--navy-text);">Dim 1 · 5-Stage Causal Split &amp; 4 Embargo Boundaries</div>
+          <div class="card-title" style="font-size:17px; color:var(--navy-text);">Dim 1 · 5-Stage Causal Split &amp; 4 Embargo Boundaries</div>
           <span class="chip chip-navy">ZERO FUTURE LEAK</span>
         </div>
 
-        <svg width="800" height="162" viewBox="0 0 800 162" style="display:block; margin:0 auto;">
+        <svg width="690" height="162" viewBox="0 0 690 162" style="display:block; margin:0 auto;">
           <defs>
             <pattern id="embargoHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
               <rect width="8" height="8" fill="#FEF3BE"/>
@@ -383,65 +385,65 @@
           </defs>
 
           <!-- Top Wall Labels -->
-          <rect x="260" y="3" width="122" height="22" rx="4" fill="#FFFFFF" stroke="#B8323B" stroke-width="1.6"/>
-          <text x="321" y="18" text-anchor="middle" font-family="Menlo, monospace" font-size="11" font-weight="700" fill="#A6262F">TRUST WALL</text>
+          <rect x="206" y="2" width="118" height="23" rx="4" fill="#FFFFFF" stroke="#B8323B" stroke-width="1.8"/>
+          <text x="265" y="18.5" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" font-weight="700" fill="#A6262F">TRUST WALL</text>
 
-          <rect x="448" y="3" width="126" height="22" rx="4" fill="#FFFFFF" stroke="#7A3642" stroke-width="1.6"/>
-          <text x="511" y="18" text-anchor="middle" font-family="Menlo, monospace" font-size="11" font-weight="700" fill="#6E202C">ATOMIC SEAL</text>
+          <rect x="384" y="2" width="124" height="23" rx="4" fill="#FFFFFF" stroke="#7A3642" stroke-width="1.8"/>
+          <text x="446" y="18.5" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" font-weight="700" fill="#6E202C">ATOMIC SEAL</text>
 
           <!-- Stage 1: cal_fit -->
-          <rect x="6" y="34" width="136" height="62" rx="8" fill="#FBF5E6" stroke="#8C7E55" stroke-width="2"/>
-          <text x="74" y="60" text-anchor="middle" font-family="Menlo, monospace" font-size="14" font-weight="700" fill="#4F4523">cal_fit</text>
-          <text x="74" y="80" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#6E6339">Agent Fit</text>
+          <rect x="4" y="34" width="110" height="60" rx="8" fill="#FBF5E6" stroke="#8C7E55" stroke-width="2"/>
+          <text x="59" y="59" text-anchor="middle" font-family="Menlo, monospace" font-size="15.2" font-weight="700" fill="#4F4523">cal_fit</text>
+          <text x="59" y="79" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.8" fill="#6E6339">Agent Fit</text>
 
           <!-- Embargo 1 -->
-          <rect x="146" y="36" width="24" height="58" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.3"/>
+          <rect x="118" y="36" width="18" height="56" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.4"/>
 
           <!-- Stage 2: cal_uq -->
-          <rect x="174" y="34" width="128" height="62" rx="8" fill="#F3E9CB" stroke="#8C7E55" stroke-width="2"/>
-          <text x="238" y="60" text-anchor="middle" font-family="Menlo, monospace" font-size="14" font-weight="700" fill="#4F4523">cal_uq</text>
-          <text x="238" y="80" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#6E6339">Agent UQ</text>
+          <rect x="140" y="34" width="108" height="60" rx="8" fill="#F3E9CB" stroke="#8C7E55" stroke-width="2"/>
+          <text x="194" y="59" text-anchor="middle" font-family="Menlo, monospace" font-size="15.2" font-weight="700" fill="#4F4523">cal_uq</text>
+          <text x="194" y="79" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.8" fill="#6E6339">Agent UQ</text>
 
           <!-- Embargo 2 + Trust Wall -->
-          <rect x="307" y="36" width="28" height="58" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.3"/>
-          <line x1="321" y1="25" x2="321" y2="112" stroke="#B8323B" stroke-width="2.6" stroke-dasharray="5 3.5"/>
+          <rect x="253" y="36" width="24" height="56" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.4"/>
+          <line x1="265" y1="25" x2="265" y2="108" stroke="#B8323B" stroke-width="2.6" stroke-dasharray="5 3.5"/>
 
           <!-- Stage 3: model_selection -->
-          <rect x="340" y="34" width="152" height="62" rx="8" fill="#D0E3F5" stroke="#1F4E79" stroke-width="2.2"/>
-          <text x="416" y="60" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" font-weight="700" fill="#183D61">model_selection</text>
-          <text x="416" y="80" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#1F4E79">Judge Hidden Dev</text>
+          <rect x="281" y="34" width="148" height="60" rx="8" fill="#D0E3F5" stroke="#1F4E79" stroke-width="2.2"/>
+          <text x="355" y="59" text-anchor="middle" font-family="Menlo, monospace" font-size="14" font-weight="700" fill="#183D61">model_selection</text>
+          <text x="355" y="79" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.8" fill="#1F4E79">Judge Hidden Dev</text>
 
           <!-- Embargo 3 + Atomic Seal Wall -->
-          <rect x="497" y="36" width="28" height="58" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.3"/>
-          <line x1="511" y1="25" x2="511" y2="112" stroke="#7A3642" stroke-width="2.6" stroke-dasharray="5 3.5"/>
+          <rect x="434" y="36" width="24" height="56" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.4"/>
+          <line x1="446" y1="25" x2="446" y2="108" stroke="#7A3642" stroke-width="2.6" stroke-dasharray="5 3.5"/>
 
           <!-- Stage 4: validation -->
-          <rect x="530" y="34" width="118" height="62" rx="8" fill="#F8E4E7" stroke="#9D4B55" stroke-width="2"/>
-          <text x="589" y="60" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" font-weight="700" fill="#6E202C">validation</text>
-          <text x="589" y="80" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#7A3642">1-Shot Sealed</text>
+          <rect x="462" y="34" width="102" height="60" rx="8" fill="#F8E4E7" stroke="#9D4B55" stroke-width="2"/>
+          <text x="513" y="59" text-anchor="middle" font-family="Menlo, monospace" font-size="14.2" font-weight="700" fill="#6E202C">validation</text>
+          <text x="513" y="79" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#7A3642">1-Shot Seal</text>
 
           <!-- Embargo 4 -->
-          <rect x="652" y="36" width="24" height="58" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.3"/>
+          <rect x="568" y="36" width="18" height="56" rx="3" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.4"/>
 
           <!-- Stage 5: final_test -->
-          <rect x="680" y="34" width="114" height="62" rx="8" fill="#F1CFD4" stroke="#7A3642" stroke-width="2.2"/>
-          <text x="737" y="60" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" font-weight="700" fill="#6E202C">final_test</text>
-          <text x="737" y="80" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.5" fill="#6E202C">Final Lock</text>
+          <rect x="590" y="34" width="96" height="60" rx="8" fill="#F1CFD4" stroke="#7A3642" stroke-width="2.2"/>
+          <text x="638" y="59" text-anchor="middle" font-family="Menlo, monospace" font-size="14.2" font-weight="700" fill="#6E202C">final_test</text>
+          <text x="638" y="79" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#6E202C">Final Lock</text>
 
           <!-- Bottom Scope Brackets -->
-          <path d="M8 103V111H300V103" fill="none" stroke="#6E6339" stroke-width="1.7"/>
-          <text x="154" y="128" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#4F4523">Agent Visible (Sandbox)</text>
+          <path d="M6 101V109H246V101" fill="none" stroke="#6E6339" stroke-width="1.8"/>
+          <text x="126" y="126" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#4F4523">Agent Visible (Sandbox)</text>
 
-          <path d="M342 103V111H490V103" fill="none" stroke="#1F4E79" stroke-width="1.7"/>
-          <text x="416" y="128" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#183D61">Host Judge Only</text>
+          <path d="M283 101V109H427V101" fill="none" stroke="#1F4E79" stroke-width="1.8"/>
+          <text x="355" y="126" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#183D61">Host Judge Only</text>
 
-          <path d="M532 103V111H792V103" fill="none" stroke="#7A3642" stroke-width="1.7"/>
-          <text x="662" y="128" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13" fill="#6E202C">Sealed Holdout (Atomic Consume)</text>
+          <path d="M464 101V109H684V101" fill="none" stroke="#7A3642" stroke-width="1.8"/>
+          <text x="574" y="126" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#6E202C">Sealed Holdout (Atomic)</text>
 
           <!-- Legend Strip -->
-          <rect x="6" y="139" width="788" height="21" rx="5" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.1"/>
-          <rect x="18" y="143" width="22" height="13" rx="2" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.2"/>
-          <text x="48" y="153.5" font-family="Georgia, serif" font-size="12.2" fill="#1E2A26"><tspan font-weight="700">4 Embargo Gaps</tspan> (≥ max horizon: <tspan font-family="Menlo, monospace" font-weight="700" font-size="11.5">24h / 3d / 7d</tspan>) · Blocks all boundary autocorrelation</text>
+          <rect x="4" y="136" width="682" height="24" rx="5" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.2"/>
+          <rect x="14" y="141" width="22" height="14" rx="2" fill="url(#embargoHatch)" stroke="#8E6A1A" stroke-width="1.3"/>
+          <text x="44" y="153" font-family="Georgia, serif" font-size="13.8" fill="#1E2A26"><tspan font-weight="700">4 Embargo Gaps</tspan> (≥ max horizon: <tspan font-family="Menlo, monospace" font-weight="700" font-size="13.5">24h / 3d / 7d</tspan>) · Blocks boundary autocorr.</text>
         </svg>
       </div>
 
@@ -450,23 +452,22 @@
         <!-- Dim 2 -->
         <div class="dim-card" style="border-color: var(--pine-border);">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;">
-            <div class="card-title" style="font-size:15.5px; color:var(--pine-text);">Dim 2 · Task &amp; Native LODO</div>
+            <div class="card-title" style="font-size:16.8px; color:var(--pine-text);">Dim 2 · Task &amp; LODO</div>
             <span class="chip chip-pine">ZERO-SHOT</span>
           </div>
-          <div style="display:flex; align-items:center; gap:10px; flex:1;">
-            <!-- Hand-inked Domain Partition SVG -->
-            <svg width="52" height="52" viewBox="0 0 54 54" fill="none" style="flex-shrink:0;">
-              <rect x="5" y="7" width="20" height="40" rx="5" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.7"/>
-              <rect x="29" y="7" width="20" height="40" rx="5" fill="#F8E4E7" stroke="#1E2A26" stroke-width="1.7" stroke-dasharray="3.5 2.5"/>
-              <line x1="27" y1="3" x2="27" y2="51" stroke="#B8323B" stroke-width="1.8" stroke-dasharray="4 3"/>
-              <circle cx="15" cy="20" r="3" fill="#1C542F"/>
-              <circle cx="15" cy="33" r="3" fill="#1C542F"/>
-              <path d="M36 24L42 30M42 24L36 30" stroke="#9D4B55" stroke-width="2" stroke-linecap="round"/>
+          <div style="display:flex; align-items:center; gap:8px; flex:1;">
+            <svg width="44" height="44" viewBox="0 0 54 54" fill="none" style="flex-shrink:0;">
+              <rect x="5" y="7" width="20" height="40" rx="5" fill="#E1F1E4" stroke="#1E2A26" stroke-width="1.9"/>
+              <rect x="29" y="7" width="20" height="40" rx="5" fill="#F8E4E7" stroke="#1E2A26" stroke-width="1.9" stroke-dasharray="3.5 2.5"/>
+              <line x1="27" y1="3" x2="27" y2="51" stroke="#B8323B" stroke-width="2" stroke-dasharray="4 3"/>
+              <circle cx="15" cy="20" r="3.2" fill="#1C542F"/>
+              <circle cx="15" cy="33" r="3.2" fill="#1C542F"/>
+              <path d="M36 24L42 30M42 24L36 30" stroke="#9D4B55" stroke-width="2.2" stroke-linecap="round"/>
             </svg>
-            <ul class="bullets" style="font-size:13.5px;">
-              <li><span class="mono">Train ⊥ Holdout</span> unseen sites</li>
-              <li>Unseen Bioreactor native <b>LODO</b></li>
-              <li>Zero-shot transfer verification</li>
+            <ul class="bullets" style="font-size:15px; gap:4px;">
+              <li><span class="mono">Train ⊥ Holdout</span> sites</li>
+              <li>Unseen Bioreactor <b>LODO</b></li>
+              <li>Zero-shot transfer check</li>
             </ul>
           </div>
         </div>
@@ -474,23 +475,22 @@
         <!-- Dim 3 -->
         <div class="dim-card" style="border-color: var(--plum-border);">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;">
-            <div class="card-title" style="font-size:15.5px; color:var(--plum-text);">Dim 3 · @2 Physical-Well Disjoint</div>
+            <div class="card-title" style="font-size:16.8px; color:var(--plum-text);">Dim 3 · @2 Well Disjoint</div>
             <span class="chip chip-plum">ISOLATED</span>
           </div>
-          <div style="display:flex; align-items:center; gap:10px; flex:1;">
-            <!-- Hand-inked 6-Well Microplate Disjoint SVG -->
-            <svg width="52" height="52" viewBox="0 0 54 54" fill="none" style="flex-shrink:0;">
-              <rect x="4" y="10" width="46" height="34" rx="5" fill="#FDFBF5" stroke="#1E2A26" stroke-width="1.7"/>
-              <circle cx="14" cy="21" r="5" fill="#ECF0DC" stroke="#485224" stroke-width="1.5"/>
-              <circle cx="14" cy="34" r="5" fill="#ECF0DC" stroke="#485224" stroke-width="1.5"/>
-              <line x1="27" y1="8" x2="27" y2="46" stroke="#7A4C72" stroke-width="2" stroke-dasharray="4 2.5"/>
-              <circle cx="39" cy="21" r="5" fill="#EFE0EC" stroke="#52304C" stroke-width="1.5"/>
-              <circle cx="39" cy="34" r="5" fill="#EFE0EC" stroke="#52304C" stroke-width="1.5"/>
+          <div style="display:flex; align-items:center; gap:8px; flex:1;">
+            <svg width="44" height="44" viewBox="0 0 54 54" fill="none" style="flex-shrink:0;">
+              <rect x="4" y="10" width="46" height="34" rx="5" fill="#FDFBF5" stroke="#1E2A26" stroke-width="1.9"/>
+              <circle cx="14" cy="21" r="5.2" fill="#ECF0DC" stroke="#485224" stroke-width="1.6"/>
+              <circle cx="14" cy="34" r="5.2" fill="#ECF0DC" stroke="#485224" stroke-width="1.6"/>
+              <line x1="27" y1="8" x2="27" y2="46" stroke="#7A4C72" stroke-width="2.2" stroke-dasharray="4 2.5"/>
+              <circle cx="39" cy="21" r="5.2" fill="#EFE0EC" stroke="#52304C" stroke-width="1.6"/>
+              <circle cx="39" cy="34" r="5.2" fill="#EFE0EC" stroke="#52304C" stroke-width="1.6"/>
             </svg>
-            <ul class="bullets" style="font-size:13.5px;">
+            <ul class="bullets" style="font-size:14.8px; gap:4px;">
               <li><span class="mono">isolation.py + verify.py</span></li>
               <li>Zero physical well overlap</li>
-              <li>Blocks pooled artifact smuggling</li>
+              <li>Blocks pooled smuggling</li>
             </ul>
           </div>
         </div>
@@ -499,62 +499,61 @@
 
     <!-- BOTTOM-RIGHT: 3-TIER ADOPTION FUNNEL -->
     <div class="stage stage-cream panel-funnel">
-      <div class="banner banner-cream">(c) 3-Tier Adoption Funnel <span class="sec">(GatePolicy)</span></div>
+      <div class="banner banner-cream" style="font-size:19.5px;">(c) 3-Tier Adoption Funnel <span class="sec" style="font-size:15px;">(GatePolicy)</span></div>
 
       <div class="funnel-wrap">
-        <!-- SciEnv Tapered Funnel SVG (matching dataset_statistics.png Panel a!) -->
-        <svg width="481" height="314" viewBox="0 0 481 314" style="display:block; margin:0 auto;">
+        <svg width="414" height="256" viewBox="0 0 414 256" style="display:block; margin:0 auto;">
           <!-- TRAPEZOID 1: Physics Floor -->
-          <polygon points="6,8 326,8 304,76 28,76" fill="#EFE4C6" stroke="#6E6339" stroke-width="2.1" stroke-linejoin="round"/>
-          <text x="166" y="35" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="15.5" fill="#3D3418">1. Pre-Clip Physics Floor</text>
-          <text x="166" y="57" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#4F4523">Diag Viol ≤ 5% · 100% Cov</text>
+          <polygon points="4,4 270,4 256,64 18,64" fill="#EFE4C6" stroke="#6E6339" stroke-width="2.1" stroke-linejoin="round"/>
+          <text x="137" y="28" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="16.5" fill="#3D3418">1. Pre-Clip Physics Floor</text>
+          <text x="137" y="50" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4F4523">Diag Viol ≤ 5% · 100% Cov</text>
           <!-- Reject Arrow 1 -->
-          <line x1="316" y1="42" x2="345" y2="42" stroke="#B8323B" stroke-width="2" stroke-dasharray="4 3"/>
-          <polygon points="352,42 344,37.5 344,46.5" fill="#B8323B"/>
-          <rect x="355" y="22" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.7" stroke-dasharray="4 3"/>
-          <text x="415.5" y="46.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="12.8" fill="#7A3642">✕ Viol / Missing</text>
+          <line x1="264" y1="34" x2="281" y2="34" stroke="#B8323B" stroke-width="2.1" stroke-dasharray="4 3"/>
+          <polygon points="288,34 280,29.5 280,38.5" fill="#B8323B"/>
+          <rect x="291" y="14" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.8" stroke-dasharray="4 3"/>
+          <text x="351.5" y="39" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.6" fill="#7A3642">✕ Viol / Missing</text>
 
           <!-- Down Arrow 1 -->
-          <line x1="166" y1="78" x2="166" y2="98" stroke="#B8323B" stroke-width="2.2"/>
-          <polygon points="166,104 161.5,96 170.5,96" fill="#B8323B"/>
+          <line x1="137" y1="66" x2="137" y2="80" stroke="#B8323B" stroke-width="2.3"/>
+          <polygon points="137,86 132.5,78 141.5,78" fill="#B8323B"/>
 
           <!-- TRAPEZOID 2: Causal Probes -->
-          <polygon points="30,106 302,106 280,174 52,174" fill="#D5E6F6" stroke="#2A5885" stroke-width="2.1" stroke-linejoin="round"/>
-          <text x="166" y="133" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="15.5" fill="#183D61">2. Causal Probes Gate</text>
-          <text x="166" y="155" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="12.5" fill="#1F4E79">≥ 70% → Ratchet 90%</text>
+          <polygon points="18,88 256,88 242,148 32,148" fill="#D5E6F6" stroke="#2A5885" stroke-width="2.1" stroke-linejoin="round"/>
+          <text x="137" y="112" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="16.5" fill="#183D61">2. Causal Probes Gate</text>
+          <text x="137" y="134" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#1F4E79">≥ 70% → Ratchet 90%</text>
           <!-- Reject Arrow 2 -->
-          <line x1="292" y1="140" x2="345" y2="140" stroke="#B8323B" stroke-width="2" stroke-dasharray="4 3"/>
-          <polygon points="352,140 344,135.5 344,144.5" fill="#B8323B"/>
-          <rect x="355" y="120" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.7" stroke-dasharray="4 3"/>
-          <text x="415.5" y="144.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="12.8" fill="#7A3642">✕ Spurious ML</text>
+          <line x1="250" y1="118" x2="281" y2="118" stroke="#B8323B" stroke-width="2.1" stroke-dasharray="4 3"/>
+          <polygon points="288,118 280,113.5 280,122.5" fill="#B8323B"/>
+          <rect x="291" y="98" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.8" stroke-dasharray="4 3"/>
+          <text x="351.5" y="123" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.6" fill="#7A3642">✕ Spurious ML</text>
 
           <!-- Down Arrow 2 -->
-          <line x1="166" y1="176" x2="166" y2="196" stroke="#B8323B" stroke-width="2.2"/>
-          <polygon points="166,202 161.5,194 170.5,194" fill="#B8323B"/>
+          <line x1="137" y1="150" x2="137" y2="164" stroke="#B8323B" stroke-width="2.3"/>
+          <polygon points="137,170 132.5,162 141.5,162" fill="#B8323B"/>
 
           <!-- TRAPEZOID 3: Paired Statistical Lift -->
-          <polygon points="54,204 278,204 260,272 72,272" fill="#D7EDDC" stroke="#1B4D2B" stroke-width="2.1" stroke-linejoin="round"/>
-          <text x="166" y="231" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="15.5" fill="#154023">3. Paired Stats</text>
-          <text x="166" y="253" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.6" fill="#1B4D2B">95% CI &gt; 0 · Drop ≤ 0.03</text>
+          <polygon points="28,172 246,172 236,226 38,226" fill="#D7EDDC" stroke="#1B4D2B" stroke-width="2.1" stroke-linejoin="round"/>
+          <text x="137" y="195" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="16.5" fill="#154023">3. Paired Stats</text>
+          <text x="137" y="216" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#1B4D2B">95% CI&gt;0 · Drop≤0.03</text>
           <!-- Reject Arrow 3 -->
-          <line x1="270" y1="238" x2="345" y2="238" stroke="#B8323B" stroke-width="2" stroke-dasharray="4 3"/>
-          <polygon points="352,238 344,233.5 344,242.5" fill="#B8323B"/>
-          <rect x="355" y="218" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.7" stroke-dasharray="4 3"/>
-          <text x="415.5" y="242.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="12.8" fill="#7A3642">✕ Noise / Drop</text>
+          <line x1="242" y1="199" x2="281" y2="199" stroke="#B8323B" stroke-width="2.1" stroke-dasharray="4 3"/>
+          <polygon points="288,199 280,194.5 280,203.5" fill="#B8323B"/>
+          <rect x="291" y="179" width="121" height="40" rx="7" fill="#F8E4E7" stroke="#9D4B55" stroke-width="1.8" stroke-dasharray="4 3"/>
+          <text x="351.5" y="204" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.6" fill="#7A3642">✕ Noise / Drop</text>
 
           <!-- Down Arrow 3 into Promote Bar -->
-          <line x1="166" y1="274" x2="166" y2="303" stroke="#1B4D2B" stroke-width="2.5"/>
-          <polygon points="166,311 160.5,301 171.5,301" fill="#1B4D2B"/>
-          <text x="182" y="298" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13" fill="#154023">all 3 tiers passed</text>
+          <line x1="137" y1="228" x2="137" y2="246" stroke="#1B4D2B" stroke-width="2.6"/>
+          <polygon points="137,254 131.5,244 142.5,244" fill="#1B4D2B"/>
+          <text x="153" y="246" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="14.2" fill="#154023">all 3 tiers passed</text>
         </svg>
 
         <!-- Bottom Butter-Gold Promote Bar -->
         <div class="promote-bar">
           <div>
-            <div style="font-size:16.5px; font-weight:700; color:var(--gold-text);">✓ Promote Harness <span class="math">v<sub>t+1</sub></span></div>
-            <div style="font-size:12.8px; font-style:italic; color:#5C430C;">Write immutable SHA-256 SQLite ledger</div>
+            <div style="font-size:17.8px; font-weight:700; color:var(--gold-text); line-height:1.15;">✓ Promote Harness <span class="math">v<sub>t+1</sub></span></div>
+            <div style="font-size:14px; font-style:italic; color:#5C430C; margin-top:2px;">Immutable SHA-256 SQLite ledger</div>
           </div>
-          <span class="stamp stamp-pass" style="font-size:13.5px; padding:5px 12px;">ADOPTED</span>
+          <span class="stamp stamp-pass" style="font-size:15px; padding:5px 12px;">ADOPTED</span>
         </div>
       </div>
     </div>

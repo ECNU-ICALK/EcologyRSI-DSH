@@ -4,6 +4,7 @@ set -euo pipefail
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCALE="${SCALE:-2.5}"
 
 if [[ ! -x "$CHROME" ]]; then
   echo "ERROR: Google Chrome not found at $CHROME" >&2
@@ -18,11 +19,11 @@ render_one() {
   local src_path="$SCRIPT_DIR/$html_name"
   local out_path="$OUT_DIR/$out_name"
 
-  echo "Rendering $out_name (${width}x${height} @2x)..."
+  echo "Rendering $out_name (${width}x${height} @${SCALE}x)..."
   "$CHROME" \
     --headless=new \
     --disable-gpu \
-    --force-device-scale-factor=2 \
+    --force-device-scale-factor="${SCALE}" \
     --hide-scrollbars \
     --virtual-time-budget=2000 \
     --window-size="${width},${height}" \
@@ -30,10 +31,10 @@ render_one() {
     "file://${src_path}" >/dev/null 2>&1
 }
 
-render_one "fig1.html" "fig1-system-architecture.png" 1400 800
-render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1380 760
-render_one "fig3.html" "fig3-domains-and-protocol.png" 1380 760
-render_one "fig4.html" "fig4-results-story.png" 1400 840
+render_one "fig1.html" "fig1-system-architecture.png" 1200 696
+render_one "fig2.html" "fig2-mode-a-vs-mode-b.png" 1200 696
+render_one "fig3.html" "fig3-domains-and-protocol.png" 1200 696
+render_one "fig4.html" "fig4-results-story.png" 1200 800
 
 /usr/bin/python3 - "$OUT_DIR" <<'PY'
 import os, sys

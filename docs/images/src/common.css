@@ -3,6 +3,8 @@
  * Palette & primitives faithfully matched to SciEnv_Paper/ppt_figures/pptx_editorial.py
  * Rules: ZERO box-shadow, solid #FFFFFF outer canvas, razor-thin 10px margin,
  *        Georgia serif + Menlo monospace, dashed outer stages + solid HERO stage.
+ * Typography upgraded for crisp GitHub-column (~850px) legibility:
+ *   Banners 20–21.5px · Card Titles 18–19px · Body 15–16.5px · Floor 13.5–14px
  * ============================================================================ */
 
 :root {
@@ -117,8 +119,8 @@ html, body {
 
 /* Stage Containers */
 .stage {
-  border-radius: 14px;
-  padding: 9px 10px 10px 10px;
+  border-radius: 13px;
+  padding: 8px 9px 9px 9px;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -126,12 +128,12 @@ html, body {
 
 .stage-cream {
   background: var(--cream-bg);
-  border: 2px dashed var(--cream-border);
+  border: 2.2px dashed var(--cream-border);
 }
 
 .stage-pine {
   background: var(--pine-bg);
-  border: 2px dashed var(--pine-border);
+  border: 2.2px dashed var(--pine-border);
 }
 
 .stage-pine-hero {
@@ -141,7 +143,7 @@ html, body {
 
 .stage-navy {
   background: var(--navy-bg);
-  border: 2px dashed var(--navy-border);
+  border: 2.2px dashed var(--navy-border);
 }
 
 .stage-navy-hero {
@@ -151,33 +153,34 @@ html, body {
 
 .stage-rose {
   background: var(--rose-bg);
-  border: 2px dashed var(--rose-border);
+  border: 2.2px dashed var(--rose-border);
 }
 
 .stage-paper {
   background: var(--paper-warm);
-  border: 2px dashed var(--cream-border);
+  border: 2.2px dashed var(--cream-border);
 }
 
 /* Solid Rounded Stage Banners */
 .banner {
-  height: 40px;
+  height: 44px;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 0 12px;
+  padding: 0 10px;
   color: var(--white);
   font-family: var(--font-serif);
-  font-size: 19px;
+  font-size: 20.5px;
   font-weight: 700;
-  letter-spacing: 0.1px;
+  letter-spacing: 0px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .banner .sec {
-  font-size: 15.5px;
+  font-size: 16px;
   font-weight: 400;
   font-style: italic;
   color: #E7EFE9;
@@ -192,7 +195,7 @@ html, body {
 /* Editorial Cards (Zero Shadows) */
 .card {
   background: var(--white);
-  border: 1.8px solid var(--ink);
+  border: 1.9px solid var(--ink);
   border-radius: 10px;
   padding: 8px 10px;
 }
@@ -208,7 +211,7 @@ html, body {
   background: var(--gold-bg);
   border: 2px solid var(--gold-border);
   border-radius: 10px;
-  padding: 8px 10px;
+  padding: 9px 10px;
   color: var(--gold-text);
 }
 
@@ -216,7 +219,7 @@ html, body {
   background: var(--pine-header);
   border: 2px solid #13381E;
   border-radius: 10px;
-  padding: 10px 12px;
+  padding: 10px 10px;
   color: var(--white);
 }
 
@@ -225,13 +228,13 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 3px 9px;
+  padding: 3.5px 9px;
   border-radius: 5px;
   border: 2px solid;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 13.8px;
   font-weight: 700;
-  letter-spacing: 0.45px;
+  letter-spacing: 0.35px;
   line-height: 1.1;
   text-transform: uppercase;
   white-space: nowrap;
@@ -248,13 +251,13 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 2.5px 8px;
+  padding: 3px 8px;
   border-radius: 5px;
   font-family: var(--font-mono);
-  font-size: 11.8px;
+  font-size: 13.5px;
   font-weight: 700;
-  letter-spacing: 0.35px;
-  line-height: 1.15;
+  letter-spacing: 0.2px;
+  line-height: 1.12;
   text-transform: uppercase;
   color: var(--white);
   white-space: nowrap;
@@ -270,16 +273,16 @@ html, body {
 /* Micro-copy Helpers */
 .card-title {
   font-family: var(--font-serif);
-  font-size: 17px;
+  font-size: 18.5px;
   font-weight: 700;
   color: var(--ink);
-  line-height: 1.18;
+  line-height: 1.15;
 }
 
 .mono {
   font-family: var(--font-mono);
   font-weight: 700;
-  font-size: 0.91em;
+  font-size: 0.92em;
 }
 
 .math {
@@ -290,16 +293,16 @@ html, body {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 3.5px;
+  gap: 4.5px;
   font-family: var(--font-serif);
-  font-size: 14px;
-  line-height: 1.26;
+  font-size: 15.5px;
+  line-height: 1.24;
   color: var(--ink);
 }
 
 .bullets li {
   position: relative;
-  padding-left: 11px;
+  padding-left: 12px;
 }
 
 .bullets li::before {
@@ -315,9 +318,9 @@ html, body {
   font-family: var(--font-serif);
   font-style: italic;
   font-weight: 700;
-  font-size: 13.5px;
+  font-size: 14.8px;
   color: var(--coral-text);
-  line-height: 1.1;
+  line-height: 1.08;
   text-align: center;
 }
 
@@ -338,15 +341,15 @@ html, body {
 }
 
 .seal {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
-  border: 1.6px solid;
+  border: 1.8px solid;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 800;
   line-height: 1;
 }
@@ -357,7 +360,7 @@ html, body {
 
 .seal-lbl {
   font-family: var(--font-serif);
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 700;
   color: var(--ink);
   text-align: center;
@@ -367,7 +370,7 @@ html, body {
 /* Inline Plot Frame (matching task_analysis.png) */
 .plot-frame {
   background: var(--paper);
-  border: 1.4px solid var(--taupe);
+  border: 1.5px solid var(--taupe);
   border-radius: 8px;
   flex: 1;
   display: flex;
