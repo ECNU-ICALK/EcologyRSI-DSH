@@ -3119,7 +3119,7 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
     )
     if run_dev and run_dev not in run_devs:
         run_devs = sorted({*run_devs, run_dev})
-    cell_elig = evaluation.stage.cell_eligible
+    cell_elig = getattr(evaluation.stage, "cell_eligible", None)
     if cell_elig is not None:
         elig_count = int(np.count_nonzero(cell_elig))
         coverage = (

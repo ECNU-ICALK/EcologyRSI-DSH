@@ -766,7 +766,7 @@ def _pair_block_sums(evaluation: Evaluation, cluster_ids: np.ndarray | None = No
         stage.baseline - stage.observed,
         cluster_ids,
         stage.scales,
-        cell_eligible=stage.cell_eligible,
+        cell_eligible=getattr(stage, "cell_eligible", None),
     )
 
 

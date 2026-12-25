@@ -1563,9 +1563,11 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
         )
         self.assertTrue(ch_ind)
         self.assertEqual(schema["action_future_slots"], 4)
+        self.assertEqual(schema["env_future_slots"], 4)
         self.assertEqual(schema["trained_max_horizon"], 24)
         for f_arr in payload["futures"]:
-            self.assertEqual(f_arr.shape[1:], (24, 14))
+            # V29 preserves per-column environment future slots (4 action + 4 env + 2 other = 10 slots × 2 = 20)
+            self.assertEqual(f_arr.shape[1:], (24, 20))
 
         # Partition A (1h, horizons=[1, 6, 24]) and Partition B (1d, horizons=[1, 2, 3])
         ds_a = worker_main._prepare_torch_sequence_dataset(
@@ -1599,9 +1601,9 @@ class TestModeBSequence3DFutureAndTabularActionSlots(unittest.TestCase):
             extra_segment_ids=payload["segment_ids"][4:5],
         )
         for ds in (ds_a, ds_b):
-            self.assertEqual(ds["n_fut"], 14)
+            self.assertEqual(ds["n_fut"], 20)
             self.assertEqual(ds["action_future_indices"], [0, 1, 2, 3, 4, 5, 6, 7])
-            self.assertEqual(ds["fw"].shape[1:], (3, 14))
+            self.assertEqual(ds["fw"].shape[1:], (3, 20))
             self.assertTrue(np.all(np.isfinite(ds["fw"])))
             self.assertTrue(np.all(np.isfinite(ds["yw"])))
 

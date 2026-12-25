@@ -5777,7 +5777,9 @@ class ModelBroker:
             "per_target_masked_indices",
             "per_target_monotone_signs",
         ):
-            if _pk not in eff_config and _pk in eff_fschema and eff_fschema[_pk]:
+            if _pk not in eff_config and _pk in eff_fschema and (
+                eff_fschema[_pk] or isinstance(eff_fschema[_pk], bool)
+            ):
                 eff_config[_pk] = jsonable(eff_fschema[_pk])
         feature_schema = eff_fschema
 

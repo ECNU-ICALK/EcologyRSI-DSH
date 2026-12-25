@@ -73,7 +73,8 @@ class Evaluation:
     def sums(self, subset: np.ndarray | None = None) -> BlockSums:
         index = slice(None) if subset is None else subset
         stage = self.stage
-        cell_elig = stage.cell_eligible[:, index] if stage.cell_eligible is not None else None
+        raw_cell_elig = getattr(stage, "cell_eligible", None)
+        cell_elig = raw_cell_elig[:, index] if raw_cell_elig is not None else None
         return block_sums(
             self.errors[:, index],
             stage.baseline[:, index] - stage.observed[:, index],
@@ -88,7 +89,7 @@ class Evaluation:
     def horizon_scores(self, subset: np.ndarray | None = None) -> dict[int, float]:
         """Weighted mean cell objective grouped by forecast horizon."""
 
-        sparse = self.stage.cell_eligible is not None
+        sparse = getattr(self.stage, "cell_eligible", None) is not None
         sums: dict[int, tuple[float, float]] = {}
         for cell, row, weight in zip(self.stage.cells, self.cells(subset), self.stage.weights, strict=True):
             if sparse and (int(row["eligible"]) <= 0 or not math.isfinite(float(row["objective"]))):
@@ -104,15 +105,16 @@ class Evaluation:
         stage = self.stage
         rows = []
         objectives = cell_objectives(self.sums(subset).total())[:, 0]
+        stage_cell_elig = getattr(stage, "cell_eligible", None)
         for position, cell in enumerate(stage.cells):
             error = self.errors[position, index]
             base = (stage.baseline[position, index] - stage.observed[position, index])
-            if stage.cell_eligible is None:
+            if stage_cell_elig is None:
                 eligible_count = int(error.shape[0])
                 forecast = np.isfinite(error)
                 obj_val = float(objectives[position])
             else:
-                elig_mask = stage.cell_eligible[position, index] & np.isfinite(base)
+                elig_mask = stage_cell_elig[position, index] & np.isfinite(base)
                 eligible_count = int(elig_mask.sum())
                 forecast = elig_mask & np.isfinite(error)
                 obj_val = float(objectives[position]) if eligible_count > 0 else float("nan")

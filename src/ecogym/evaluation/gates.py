@@ -87,9 +87,10 @@ def _paired_cell_sums(candidate: Evaluation, incumbent: Evaluation, subset: np.n
     a = candidate.errors[:, subset] / scales
     b = incumbent.errors[:, subset] / scales
     both = np.isfinite(a) & np.isfinite(b)
-    if stage.cell_eligible is not None:
+    stage_cell_elig = getattr(stage, "cell_eligible", None)
+    if stage_cell_elig is not None:
         base_ok = np.isfinite(stage.baseline[:, subset] - stage.observed[:, subset])
-        both &= stage.cell_eligible[:, subset] & base_ok
+        both &= stage_cell_elig[:, subset] & base_ok
     position = np.searchsorted(blocks, stage.blocks[subset])
     shape = (len(stage.cells), blocks.size)
     n, sse_a, sse_b = np.zeros(shape), np.zeros(shape), np.zeros(shape)
@@ -130,7 +131,7 @@ def compare(
         total = n[position].sum()
         if total <= 0:
             nan = float("nan")
-            if stage.cell_eligible is not None and cell_elig_totals[position] <= 0:
+            if getattr(stage, "cell_eligible", None) is not None and cell_elig_totals[position] <= 0:
                 verdicts.append(CellVerdict(cell.key, 0, nan, nan, nan, None, None, nan, True, "no_eligible_origins"))
             else:
                 verdicts.append(CellVerdict(cell.key, 0, nan, nan, nan, None, None, nan, False, "no_paired_forecasts"))

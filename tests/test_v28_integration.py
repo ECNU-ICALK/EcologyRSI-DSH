@@ -1493,7 +1493,7 @@ class TestV28CriticFindingsRegressions(unittest.TestCase):
                 ).start()
                 gw._started_at = t0
                 gw.answered = 5
-                gw.llm_wait_seconds = 460.0
+                gw.llm_wait_seconds = 1000.0
                 gw.budget_hint_callback = _make_budget_hint_callback(
                     tools_stub,  # type: ignore[arg-type]
                     base_budget=1800.0,
@@ -1515,7 +1515,7 @@ class TestV28CriticFindingsRegressions(unittest.TestCase):
                         headers={"Authorization": "Bearer tok1", "Content-Type": "application/json"},
                     )
                     with (
-                        mock.patch.object(clock, "now", return_value=t0 + 500.0),
+                        mock.patch.object(clock, "now", return_value=t0 + 1100.0),
                         urllib.request.urlopen(req, timeout=5) as resp,
                     ):
                         resp.read()
@@ -1536,7 +1536,7 @@ class TestV28CriticFindingsRegressions(unittest.TestCase):
                 ).start()
                 gw2._started_at = t0
                 gw2.answered = 5
-                gw2.llm_wait_seconds = 460.0
+                gw2.llm_wait_seconds = 1000.0
                 try:
                     no_tool_req = urllib.request.Request(
                         f"{gw2.base_url}/chat/completions",
@@ -1550,7 +1550,7 @@ class TestV28CriticFindingsRegressions(unittest.TestCase):
                         headers={"Authorization": "Bearer tok2", "Content-Type": "application/json"},
                     )
                     with (
-                        mock.patch.object(clock, "now", return_value=t0 + 500.0),
+                        mock.patch.object(clock, "now", return_value=t0 + 1100.0),
                         urllib.request.urlopen(no_tool_req, timeout=5) as resp,
                     ):
                         resp.read()
@@ -1568,7 +1568,7 @@ class TestV28CriticFindingsRegressions(unittest.TestCase):
                         headers={"Authorization": "Bearer tok2", "Content-Type": "application/json"},
                     )
                     with (
-                        mock.patch.object(clock, "now", return_value=t0 + 510.0),
+                        mock.patch.object(clock, "now", return_value=t0 + 1110.0),
                         urllib.request.urlopen(tool_req, timeout=5) as resp,
                     ):
                         resp.read()

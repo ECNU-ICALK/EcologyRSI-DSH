@@ -381,11 +381,12 @@ class P1EfficiencyAndBaselineTests(unittest.TestCase):
                 evo_c16 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=16), lp)
                 evo_c8 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=8), lp)
                 evo_off = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=32, gen0_auto_repeats=False), lp)
-            # V20: K<=8 tasks with concurrency > 4 and concurrency >= K scale Gen 0 baseline to R=4
+            # V29 [P1-2]: Scale Gen 0 baseline to R=4 only when concurrency >= 2 * n_tasks (<= 2 waves);
+            # c=8, K=8 stays at base repeats=2 instead of burning 4 sequential waves (~2h).
             self.assertEqual(evo_c32._gen0_repeats(), 4)
             self.assertEqual(evo_c24._gen0_repeats(), 4)
             self.assertEqual(evo_c16._gen0_repeats(), 4)
-            self.assertEqual(evo_c8._gen0_repeats(), 4)
+            self.assertEqual(evo_c8._gen0_repeats(), 2)
             self.assertEqual(evo_off._gen0_repeats(), 2)
 
             # Small-concurrency (<= 4) with 2 tasks stays untouched at repeats=2
@@ -1179,9 +1180,11 @@ class P01BootstrapAndGraduationTests(unittest.TestCase):
 
     def test_bootstrap_2step_no_progress_and_below_half_exit(self) -> None:
         # Subtest 1: 2 consecutive steps with gain < 0.010 -> early exit "no_progress"
+        # Subtest 2 (V29 [P1-1]): below_half_agent_baseline only aborts early when ALSO plateaued
+        # (gain < BOOTSTRAP_PLATEAU_MIN_GAIN=0.010); mid-climb runs continue to max_steps.
         for label, step_scores, expected_reason in (
             ("no_progress", (0.004, 0.007), "no_progress"),
-            ("below_half", (0.10, 0.15), "below_half_agent_baseline"),
+            ("below_half", (0.10, 0.104), "below_half_agent_baseline"),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 evo, run_id, tasks, stage = self._build_cold_start_run(tmp, generations=1, bootstrap_max_steps=3)

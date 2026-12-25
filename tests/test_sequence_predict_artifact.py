@@ -268,28 +268,34 @@ class SequencePredictArtifactTests(unittest.TestCase):
         it1 = _make_run4_microcosm_prefix_item("microcosm.b1.control@2", seed=11)
         it2 = _make_run4_microcosm_prefix_item("microcosm.b2.control@2", seed=22)
 
-        payload, ci, schema = sf.build_sequence_train_payload([it1, it2])
+        # Explicit channel_independent=True preserves CI layout (V29 auto-selects multivariate when omitted)
+        payload, ci, schema = sf.build_sequence_train_payload(
+            [it1, it2], feature_schema={"channel_independent": True}
+        )
         self.assertTrue(ci)
         self.assertTrue(schema["channel_independent"])
         self.assertTrue(schema["role_semantic_future"])
         self.assertEqual(schema["future_tensor_mode"], "horizon_3d")
         self.assertEqual(schema["action_future_slots"], 1)
+        self.assertEqual(schema["env_future_slots"], 6)
         self.assertEqual(schema["shared_exog"], list(RUN4_SHARED_EXOG))
-        self.assertEqual(schema["expected_input_cols"], 29)
-        self.assertEqual(len(schema["future_columns"]), 8)
+        # V29 per-column env slots: 1 target + 16 shared_exog + (1 action + 6 env + 2 other)*3 = 44
+        self.assertEqual(schema["expected_input_cols"], 44)
+        # 9 future slots (1 action + 6 env + 2 other) * 2 (step + path) = 18
+        self.assertEqual(len(schema["future_columns"]), 18)
         self.assertEqual(schema["trained_max_horizon"], 3)
         self.assertEqual(payload["spec"]["targets"], ["y"])
-        # 2 tasks * 5 targets = 10 channel-independent histories, each width 29 (1 + 16 + 12)
+        # 2 tasks * 5 targets = 10 channel-independent histories, each width 44
         self.assertEqual(len(payload["histories"]), 10)
-        self.assertEqual(payload["histories"][0].shape[1], 29)
-        self.assertEqual(payload["futures"][0].shape[2], 8)
+        self.assertEqual(payload["histories"][0].shape[1], 44)
+        self.assertEqual(payload["futures"][0].shape[2], 18)
 
         # Verify evolver._prepare_standalone_train_data produces identical payload & schema
         ev_payload, ev_ci, ev_schema = evolver_mod.EvolverTools._prepare_standalone_train_data(
-            [it1, it2], is_sequence=True, feature_schema={}
+            [it1, it2], is_sequence=True, feature_schema={"channel_independent": True}
         )
         self.assertEqual(ev_ci, ci)
-        self.assertEqual(ev_schema["expected_input_cols"], 29)
+        self.assertEqual(ev_schema["expected_input_cols"], 44)
         self.assertEqual(len(ev_payload["histories"]), 10)
         np.testing.assert_allclose(ev_payload["histories"][0], payload["histories"][0], equal_nan=True)
         np.testing.assert_allclose(ev_payload["futures"][0], payload["futures"][0], equal_nan=True)
@@ -303,7 +309,9 @@ class SequencePredictArtifactTests(unittest.TestCase):
 
         it1 = _make_run4_microcosm_prefix_item("microcosm.b1.control@2", n_wells=6, seed=101)
         it2 = _make_run4_microcosm_prefix_item("microcosm.b2.control@2", n_wells=6, seed=202)
-        payload, ci, fschema = sf.build_sequence_train_payload([it1, it2])
+        payload, ci, fschema = sf.build_sequence_train_payload(
+            [it1, it2], feature_schema={"channel_independent": True}
+        )
         self.assertTrue(ci)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,8 +334,8 @@ class SequencePredictArtifactTests(unittest.TestCase):
                 )
                 cfg = art["config"]
                 self.assertEqual(cfg["n_targets"], 1)
-                self.assertEqual(cfg["n_exog"], 28)
-                self.assertEqual(cfg["n_fut"], 8)
+                self.assertEqual(cfg["n_exog"], 43)
+                self.assertEqual(cfg["n_fut"], 18)
                 self.assertEqual(cfg["targets"], ["y"])
                 self.assertEqual(cfg["horizons"], [1, 2, 3])
                 digest = art["digest"]
@@ -452,7 +460,7 @@ class SequencePredictArtifactTests(unittest.TestCase):
                 np.testing.assert_array_equal(pred_3d[0, :, 1], [0.0, 0.0, 0.0])
                 self.assertGreater(float(pred_3d[1, 0, 1]), 0.5)
 
-                # 9) Backward compatibility: pre-built 29-col matrix + 8-col future with targets=["y"]
+                # 9) Backward compatibility: pre-built 44-col matrix + 18-col future with targets=["y"]
                 prep_ref = sf.featurize_sequence_inference(
                     hist_2d,
                     future=fut_no_dil,
@@ -463,14 +471,14 @@ class SequencePredictArtifactTests(unittest.TestCase):
                     segment_id=seg_2d,
                     trained_targets=["y"],
                     trained_horizons=[1, 2, 3],
-                    expected_input_cols=29,
-                    expected_n_fut=8,
+                    expected_input_cols=44,
+                    expected_n_fut=18,
                     lookback=9,
                 )
                 prebuilt_mat = prep_ref["model_histories"][0][0]
                 prebuilt_fut = prep_ref["model_futures"][0]
-                self.assertEqual(prebuilt_mat.shape[1], 29)
-                self.assertEqual(prebuilt_fut.shape, (3, 8))
+                self.assertEqual(prebuilt_mat.shape[1], 44)
+                self.assertEqual(prebuilt_fut.shape, (3, 18))
                 fc_prebuilt, _ = broker.predict_artifact(
                     digest,
                     {"history_tail": prebuilt_mat, "future": prebuilt_fut, "segment_id": prep_ref["model_segments"][0]},
@@ -599,14 +607,14 @@ class SequencePredictArtifactTests(unittest.TestCase):
             # B) Cross-domain role_semantic_exog + role_semantic_future + control_blind=True
             cb_payload, cb_ci, cb_schema = sf.build_sequence_train_payload(
                 [it1],
-                feature_schema={"role_semantic_exog": True, "control_blind": True},
+                feature_schema={"channel_independent": True, "role_semantic_exog": True, "control_blind": True},
             )
             self.assertTrue(cb_ci)
             self.assertTrue(cb_schema["role_semantic_exog"])
             self.assertTrue(cb_schema["role_semantic_future"])
             self.assertTrue(cb_schema["control_blind"])
-            # 1 target + 4 role_exog + 12 role_future_series = 17
-            self.assertEqual(cb_schema["expected_input_cols"], 17)
+            # V29: 1 target + 4 role_exog + 8 non-action future slots * 3 summaries (action stripped) = 29
+            self.assertEqual(cb_schema["expected_input_cols"], 29)
             cb_arrays: dict[str, np.ndarray] = {}
             for i, h_i in enumerate(cb_payload["histories"]):
                 cb_arrays[f"history_{i}"] = h_i
@@ -1174,7 +1182,9 @@ class SequencePredictArtifactTests(unittest.TestCase):
         it_hourly["step"] = "1h"
         it_hourly["spec"] = {**it_hourly["spec"], "step": "1h", "horizons": [1, 2], "season_steps": 1}
 
-        payload, ci, fschema = sf.build_sequence_train_payload([it_daily, it_hourly])
+        payload, ci, fschema = sf.build_sequence_train_payload(
+            [it_daily, it_hourly], feature_schema={"channel_independent": True}
+        )
         self.assertTrue(ci)
         train_arrays: dict[str, np.ndarray] = {}
         for i, h_i in enumerate(payload["histories"]):

@@ -863,8 +863,12 @@ def _is_provider_starved(ep: Mapping[str, Any] | None) -> bool:
                 return True
         tps = finite_float(ep.get("streaming_tokens_per_sec", stats.get("streaming_tokens_per_sec")))
         uncomp_excess = _provider_starved_uncompensated_excess_wait(ep)
+        healthy_high_tps = tps is not None and tps >= 20.0
+        slow_calls_ok = (raw_slow is None) or (slow_calls >= 3)
         if (
-            uncomp_excess is not None
+            not healthy_high_tps
+            and slow_calls_ok
+            and uncomp_excess is not None
             and uncomp_excess >= 0.30 * budget_s
             and (low_progress or (tps is not None and tps < 20.0))
         ):

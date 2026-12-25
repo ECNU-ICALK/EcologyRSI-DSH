@@ -3328,6 +3328,11 @@ def _horizon_aliasing_findings(
             p_first = pred_arr[ci_first]
             p_last = pred_arr[ci_last]
             fin = np.isfinite(p_first) & np.isfinite(p_last)
+            stage_cell_elig = getattr(stage, "cell_eligible", None)
+            if stage_cell_elig is not None and stage_cell_elig.shape == pred_arr.shape:
+                fin &= np.asarray(stage_cell_elig[ci_first], dtype=bool) & np.asarray(
+                    stage_cell_elig[ci_last], dtype=bool
+                )
             if int(fin.sum()) < 4:
                 continue
             obs_f = obs_arr[ci_first]
@@ -10992,7 +10997,7 @@ class EvolverTools:
                         if task_origins is None and t_id in bench_by_id_insp:
                             with contextlib.suppress(Exception):
                                 sz_t = getattr(bench_by_id_insp[t_id].stage(LOCAL_STAGE), "size", None)
-                                if isinstance(sz_t, int) and not isinstance(sz_t, bool):
+                                if isinstance(sz_t, int) and not isinstance(sz_t, bool) and int(sz_t) > 0:
                                     task_origins = int(sz_t)
                         ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
                         inc_sc = finite_float(ref_t.get("score")) if isinstance(ref_t, Mapping) else None
@@ -11033,13 +11038,14 @@ class EvolverTools:
                             raw_cn = cell.get("n")
                             if not (isinstance(raw_cn, int) and not isinstance(raw_cn, bool)):
                                 raw_cn = cell.get("eligible")
-                            cell_n: int | None = (
+                            explicit_cell_n = (
                                 int(raw_cn)
                                 if isinstance(raw_cn, int) and not isinstance(raw_cn, bool)
-                                else task_origins
+                                else None
                             )
-                            if cell_n == 0:
+                            if explicit_cell_n == 0:
                                 continue
+                            cell_n: int | None = explicit_cell_n if explicit_cell_n is not None else task_origins
                             raw_c_val = cell.get("skill")
                             c_val = finite_float(raw_c_val)
                             raw_rmse = cell.get("rmse")
@@ -13526,7 +13532,11 @@ class EvolverTools:
         # V29 [P2-1]: Detect silent no-op screen thrashing when distinct template_digest variants produce
         # identical predictions or identical per-task scores (both within-batch and across calls in session).
         noop_scope_key = tuple(sorted(b.task.id for b in active_benches))
-        noop_hist = self._screen_noop_history.setdefault(noop_scope_key, [])
+        screen_noop_hist = getattr(self, "_screen_noop_history", None)
+        if not isinstance(screen_noop_hist, dict):
+            screen_noop_hist = {}
+            self._screen_noop_history = screen_noop_hist
+        noop_hist = screen_noop_hist.setdefault(noop_scope_key, [])
         noop_warn_variants: list[dict[str, Any]] = []
         for item in results:
             if item.get("status") != "ok":
@@ -21036,6 +21046,8 @@ class EvolverTools:
                     else dict(f_schema)
                 )
                 resolved_schema["control_blind"] = eff_control_blind
+                if isinstance(resolved_schema.get("channel_independent"), bool):
+                    channel_independent = bool(resolved_schema["channel_independent"])
                 device_used = _normalize_device_used(
                     manifest.get("device_used")
                     or (manifest.get("metrics") or {}).get("device_used")

@@ -1438,7 +1438,8 @@ class TestV29OuterLoopFixes(unittest.TestCase):
         self.assertTrue(tla_nested["tool_loop_aborted"])
         self.assertEqual(tla_nested["uncompensated_excess_slow_wait_seconds"], 45.2)
 
-        # 2. Genuine uncompensated slow-throttle timeout (>= 0.30*budget + low_progress or tps < 20) -> starved=True
+        # 2. Genuine uncompensated slow-throttle timeout (>= 0.30*budget + unknown tps low_progress OR tps < 20)
+        #    -> starved=True (matches runner._is_slow_stream_provider_starved Contract #4 parity!)
         slow_starved_low_prog = {
             "status": "timeout",
             "exit_code": 1,
@@ -1448,12 +1449,14 @@ class TestV29OuterLoopFixes(unittest.TestCase):
             "excess_slow_wait_seconds": 700.0,
             "slow_wait_compensated_seconds": 100.0,
             "uncompensated_excess_slow_wait_seconds": 600.0,  # 33.3% >= 30%
-            "streaming_tokens_per_sec": 35.0,
         }
         self.assertTrue(_is_provider_starved(slow_starved_low_prog))
         hf_starved = _episode_health_fields(slow_starved_low_prog, budget_seconds=1800.0)
         self.assertTrue(hf_starved["provider_starved"])
         self.assertEqual(hf_starved["uncompensated_excess_slow_wait_seconds"], 600.0)
+
+        # Healthy >= 20 tok/s stream stays provider_starved=False even when low_progress (Contract #4 parity)
+        self.assertFalse(_is_provider_starved({**slow_starved_low_prog, "streaming_tokens_per_sec": 35.0}))
 
         slow_starved_low_tps = {
             "status": "timeout",
