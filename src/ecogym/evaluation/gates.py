@@ -889,12 +889,21 @@ def evaluate_candidate_gates(
             4,
         )
         unknown_auto_floor = round(min(required_rate, AUTO_MIN_GROUP_PROBE_FLOOR), 4)
+        screen_jitter = eff_jitter_tol if (eff_mode == "screen" and eff_jitter_tol > 0.0) else 0.0
+
+        def _apply_screen_jitter(unjittered: float) -> float:
+            val = round(max(0.0, unjittered), 4)
+            if screen_jitter <= 0.0:
+                return val
+            floor = min(AUTO_MIN_GROUP_PROBE_FLOOR, val)
+            return round(max(floor, val - screen_jitter), 4)
+
         if explicit_group_floor is not None:
-            base_exp = round(explicit_group_floor, 4)
+            base_exp = _apply_screen_jitter(explicit_group_floor)
             for gname in group_rates:
                 inc_g = inc_group_rates.get(gname)
                 req_group_rates[gname] = (
-                    round(max(0.0, min(base_exp, inc_g - eff_tol)), 4)
+                    _apply_screen_jitter(max(0.0, min(explicit_group_floor, inc_g - eff_tol)))
                     if inc_g is not None
                     else base_exp
                 )
@@ -911,18 +920,24 @@ def evaluate_candidate_gates(
 
         # Active-control directional non-regression & explicit floor (closing single-group hole when
         # inc_ac_agg is None, e.g. under naive-seed escape) so invariance probes cannot mask active-control
-        # degradation or collapse.
+        # degradation or collapse. In screen mode with screen_jitter_tol > 0, apply the same bounded
+        # jitter tolerance (clamped at min(AUTO_MIN_GROUP_PROBE_FLOOR, unjittered)) while keeping
+        # outer/relay/bootstrap strictly unjittered.
+        unjittered_ac_rate: float | None = None
         if active_ctrl_agg is not None:
             if inc_ac_agg is not None:
-                required_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
+                unjittered_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
+                required_ac_rate = _apply_screen_jitter(unjittered_ac_rate)
             else:
                 required_ac_rate = base_auto_floor
         for gname in group_ac_rates:
             inc_g_ac = inc_group_ac_rates.get(gname)
             if inc_g_ac is not None:
-                req_group_ac_rates[gname] = round(max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet)), 4)
+                req_group_ac_rates[gname] = _apply_screen_jitter(
+                    max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet))
+                )
             elif explicit_group_floor is not None:
-                req_group_ac_rates[gname] = round(explicit_group_floor, 4)
+                req_group_ac_rates[gname] = _apply_screen_jitter(explicit_group_floor)
             elif len(group_ac_rates) >= 2:
                 req_group_ac_rates[gname] = unknown_auto_floor
 
@@ -952,6 +967,16 @@ def evaluate_candidate_gates(
                 or active_ctrl_agg is None
                 or (active_ctrl_agg + _RATE_EPS) >= required_ac_rate
             )
+            if (
+                eff_mode == "screen"
+                and overall_ac_ok
+                and unjittered_ac_rate is not None
+                and active_ctrl_agg is not None
+                and (active_ctrl_agg + _RATE_EPS) < unjittered_ac_rate
+            ):
+                warnings.append(
+                    f"screen_ac_probe_below_outer_target:{active_ctrl_agg:.4f}<{unjittered_ac_rate:.4f}"
+                )
             failing_groups: dict[str, tuple[float, float]] = {}
             for gname, g_rate in group_rates.items():
                 g_req = req_group_rates.get(gname)

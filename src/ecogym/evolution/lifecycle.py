@@ -81,6 +81,7 @@ class ModelHealth:
         self.recovery_required_probes = max(1, int(recovery_required_probes))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._confirm_lock = threading.Lock()
         self._up = threading.Event()
         self._up.set()
         self._probing = False
@@ -94,6 +95,7 @@ class ModelHealth:
         self._last_probe_at: float = 0.0
         self._next_probe_at: float = 0.0
         self._outage_outcomes: dict[int, tuple[str, str]] = {}
+        self._outage_gave_up: tuple[int, tuple[str, bool]] | None = None
         self._gates: list[weakref.ref[ServiceGate]] = []
 
     def attach_gate(self, gate: ServiceGate) -> None:
@@ -122,6 +124,30 @@ class ModelHealth:
                         picked = obj
             self._gates = alive
             return picked
+
+    def _gave_up_reason(self) -> tuple[str, bool] | None:
+        with self._lock:
+            alive: list[weakref.ref[ServiceGate]] = []
+            gave_up: tuple[str, bool] | None = None
+            for ref in self._gates:
+                obj = ref()
+                if obj is not None:
+                    alive.append(ref)
+                    if gave_up is None and obj._gave_up is not None:
+                        gave_up = obj._gave_up
+            self._gates = alive
+            if gave_up is not None:
+                return gave_up
+            if self._outage_gave_up is not None and self._outage_gave_up[0] == self._outage_id:
+                return self._outage_gave_up[1]
+            return None
+
+    def note_gate_gave_up(self, outage_id: int, gave_up: tuple[str, bool]) -> None:
+        with self._cond:
+            if outage_id == self._outage_id:
+                self._outage_gave_up = (outage_id, gave_up)
+            self._epoch += 1
+            self._cond.notify_all()
 
     @property
     def consecutive_ok_probes(self) -> int:
@@ -170,6 +196,7 @@ class ModelHealth:
                 self._probe_seq = 0
                 self._consecutive_ok = 0
                 self._consecutive_fail = 1
+                self._outage_gave_up = None
                 self._status = "down"
                 self._note = note
                 now = time.monotonic()
@@ -181,17 +208,45 @@ class ModelHealth:
 
     def record_probe(self, state: str, note: str) -> None:
         with self._cond:
-            self._status = state
+            now = time.monotonic()
             self._note = note
-            self._last_probe_at = time.monotonic()
-            if state in ("ok", "refused"):
+            self._last_probe_at = now
+            if state == "refused":
+                self._status = "refused"
                 self._consecutive_ok = 0
                 self._consecutive_fail = 0
                 if not self._up.is_set() and self._outage_id > 0:
-                    self._outage_outcomes[self._outage_id] = (state, note)
+                    self._outage_outcomes[self._outage_id] = ("refused", note)
                     if len(self._outage_outcomes) > 32:
                         self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                self._outage_gave_up = None
                 self._up.set()
+            elif state == "ok":
+                if self._up.is_set():
+                    self._status = "ok"
+                    self._consecutive_ok = 0
+                    self._consecutive_fail = 0
+                else:
+                    # Respect RECOVERY_REQUIRED_PROBES hysteresis even for out-of-band ok probes while down.
+                    self._consecutive_ok += 1
+                    self._consecutive_fail = 0
+                    if self._consecutive_ok >= self.recovery_required_probes:
+                        self._status = "ok"
+                        self._consecutive_ok = 0
+                        if self._outage_id > 0:
+                            self._outage_outcomes[self._outage_id] = ("ok", note)
+                            if len(self._outage_outcomes) > 32:
+                                self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                        self._outage_gave_up = None
+                        self._up.set()
+                    else:
+                        self._status = "recovering"
+                        confirm_delay = min(PROBE_EVERY, RECOVERY_CONFIRM_DELAY)
+                        self._next_probe_at = now + confirm_delay
+            else:
+                self._status = state
+                self._consecutive_ok = 0
+                self._consecutive_fail += 1
             self._epoch += 1
             self._cond.notify_all()
 
@@ -222,6 +277,7 @@ class ModelHealth:
                 self._outage_outcomes[outage_id] = ("refused", note)
                 if len(self._outage_outcomes) > 32:
                     self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                self._outage_gave_up = None
                 self._up.set()
             elif state == "ok":
                 self._consecutive_ok += 1
@@ -232,6 +288,7 @@ class ModelHealth:
                     self._outage_outcomes[outage_id] = ("ok", note)
                     if len(self._outage_outcomes) > 32:
                         self._outage_outcomes.pop(min(self._outage_outcomes), None)
+                    self._outage_gave_up = None
                     self._up.set()
                 else:
                     # Hysteresis: require consecutive successful probes before lifting the circuit breaker.
@@ -254,17 +311,22 @@ class ModelHealth:
         """Pause caller cleanly while this model health circuit breaker is open.
 
         If an active ``ServiceGate`` is attached, delegates to ``gate.wait(cancel)`` so single-flight
-        recovery probing runs even when all outer worker threads are inside episodes."""
+        recovery probing runs even when all outer worker threads are inside episodes. If all attached
+        gates have already given up (no prober remains), raises ``ServiceDown`` promptly instead of
+        spinning indefinitely."""
 
         if self._up.is_set():
-            return
-        gate = self._active_gate()
-        if gate is not None:
-            gate.wait(cancel)
             return
         while True:
             if cancel is not None and cancel.is_set():
                 raise Cancelled("the session was cancelled")
+            gate = self._active_gate()
+            if gate is not None:
+                gate.wait(cancel)
+                return
+            gave_up = self._gave_up_reason()
+            if gave_up is not None:
+                raise ServiceDown(gave_up[0], outage=gave_up[1])
             with self._cond:
                 if self._up.is_set():
                     if self._status == "refused":
@@ -390,6 +452,8 @@ class ServiceGate:
                 }
         if payload is not None:
             self.log("outage_ended", payload)
+        if gave_up is not None:
+            self._health.note_gate_gave_up(outage_id, gave_up)
 
     def _sync_probes(self, outage_id: int, probe_seq: int) -> None:
         with self._lock:
@@ -406,15 +470,20 @@ class ServiceGate:
         if not is_up:
             self._start_local_outage(outage_id, probe_seq, error=error, probe=note)
             return True
-        state, probe_note = providers.answers(self.ref)
-        if state == "refused":
-            self._health.record_probe("refused", probe_note)
-            raise self._refused(probe_note)
-        if state == "ok":
-            self._health.record_probe("ok", probe_note)
-            return False
-        outage_id = self._health.mark_down(probe_note)
-        _, _, probe_seq, _, _, _ = self._health.snapshot()
+        with self._health._confirm_lock:
+            is_up, outage_id, probe_seq, _epoch, _status, note = self._health.snapshot()
+            if not is_up:
+                self._start_local_outage(outage_id, probe_seq, error=error, probe=note)
+                return True
+            state, probe_note = providers.answers(self.ref)
+            if state == "refused":
+                self._health.record_probe("refused", probe_note)
+                raise self._refused(probe_note)
+            if state == "ok":
+                self._health.record_probe("ok", probe_note)
+                return False
+            outage_id = self._health.mark_down(probe_note)
+            _, _, probe_seq, _, _, _ = self._health.snapshot()
         self._start_local_outage(outage_id, probe_seq, error=error, probe=probe_note)
         return True
 

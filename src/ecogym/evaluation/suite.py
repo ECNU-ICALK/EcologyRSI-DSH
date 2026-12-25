@@ -103,6 +103,7 @@ class TaskPair:
     incumbent_probe_pass_rate: float | None = None
     active_control_pass_rate: float | None = None
     active_control_total: int | None = None
+    incumbent_active_control_pass_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +143,10 @@ class ProbeGateVerdict:
     required_group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
     group_probe_pass_rates: dict[str, float] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    incumbent_active_control_pass_rate: float | None = None
+    required_active_control_pass_rate: float | None = None
+    group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
+    required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -170,6 +175,10 @@ class SuiteDecision:
     required_probe_pass_rate: float | None = None
     active_control_pass_rate: float | None = None
     min_group_probe_pass_rate: float | None = None
+    incumbent_active_control_pass_rate: float | None = None
+    required_active_control_pass_rate: float | None = None
+    group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
+    required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -310,6 +319,10 @@ def evaluate_probe_gate(
         required_group_probe_pass_rates=dict(verdict.required_group_probe_pass_rates),
         group_probe_pass_rates=dict(verdict.group_probe_pass_rates),
         warnings=tuple(verdict.warnings),
+        incumbent_active_control_pass_rate=verdict.incumbent_active_control_pass_rate,
+        required_active_control_pass_rate=verdict.required_active_control_pass_rate,
+        group_active_control_pass_rates=dict(verdict.group_active_control_pass_rates),
+        required_group_active_control_pass_rates=dict(verdict.required_group_active_control_pass_rates),
     )
 
 
@@ -949,8 +962,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     horizon_gains: dict[int, list[float]] = {}
     unit_horizon_gains: dict[tuple[str, int], list[float]] = {}
     step_units: set[str] = set()
-    diagnostic_violations: dict[str, float] = {}
-    diagnostic_errors: dict[str, str] = {}
+    cand_diags: dict[str, dict[str, Any]] = {}
+    inc_diags: dict[str, dict[str, Any]] = {}
     for pair, c_ids in zip(pairs, pair_clusters, strict=True):
         blocks = _pair_block_sums(pair.candidate[0], c_ids).blocks
         counts = iid_counts(blocks.size, resamples, {"suite": seed, "group": pair.group or pair.task,
@@ -1006,22 +1019,18 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         )
         p_status = str(pair.probe_status).strip().lower() if pair.probe_status else None
         d_status = str(pair.diagnostic_status).strip().lower() if pair.diagnostic_status else None
-        max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
-        if max_diag_vr is not None:
-            if d_rate is not None and d_rate > max_diag_vr:
-                diagnostic_violations[pair.task] = d_rate
-            elif d_status in ("missing", "error"):
-                diagnostic_errors[pair.task] = d_status
-            elif d_status == "skipped_empty":
-                cand_empty = bool(pair.candidate) and all(ev.stage.size == 0 for ev in pair.candidate)
-                inc_empty = bool(pair.incumbent) and all(ev.stage.size == 0 for ev in pair.incumbent)
-                if not cand_empty:
-                    diagnostic_errors[pair.task] = "skipped_empty_nonempty_stage"
-                elif not inc_empty:
-                    diagnostic_errors[pair.task] = "skipped_empty_incumbent_nonempty"
-            elif d_rate is None and d_status != "not_declared":
-                # Fail closed when diagnostic computation failed or was omitted on a gated suite.
-                diagnostic_errors[pair.task] = "missing"
+        cand_empty = bool(pair.candidate) and all(ev.stage.size == 0 for ev in pair.candidate)
+        inc_empty = bool(pair.incumbent) and all(ev.stage.size == 0 for ev in pair.incumbent)
+        cand_diags[pair.task] = {
+            "violation_rate": d_rate,
+            "diagnostic_status": d_status,
+            "stage_origins": 0 if cand_empty else max((int(ev.stage.size) for ev in pair.candidate), default=1),
+        }
+        inc_diags[pair.task] = {
+            "violation_rate": None,
+            "diagnostic_status": "skipped_empty" if inc_empty else "ok",
+            "stage_origins": 0 if inc_empty else max((int(ev.stage.size) for ev in pair.incumbent), default=1),
+        }
         verdicts.append(TaskVerdict(
             pair.task, point_c, point_i, delta, (low, high),
             (len(pair.candidate), len(pair.incumbent)), passed, reason,
@@ -1115,15 +1124,20 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         horizons = {horizon: float(np.mean(values)) for horizon, values in sorted(horizon_gains.items())}
         degraded = [str(horizon) for horizon, cap in gates.max_horizon_loss
                     if horizon not in horizons or horizons[horizon] < -cap]
-    probe_verdict = evaluate_probe_gate(
+    gate_policy = GatePolicy.from_suite_gates(gates)
+    gate_verdict = evaluate_candidate_gates(
         pairs,
-        gates,
+        cand_diags,
+        gate_policy,
+        incumbent_diagnostics=inc_diags,
         incumbent_is_naive_template=incumbent_is_naive_template,
+        mode="outer",
     )
-    probe_failures = dict(probe_verdict.probe_failures)
-    max_diag_vr = getattr(gates, "max_diagnostic_violation_rate", None)
-    probe_blocked = not probe_verdict.passed
-    diag_blocked = bool(max_diag_vr is not None and (diagnostic_violations or diagnostic_errors))
+    probe_failures = dict(gate_verdict.probe_failures)
+    diagnostic_violations = dict(gate_verdict.diagnostic_violations)
+    diagnostic_errors = dict(gate_verdict.diagnostic_errors)
+    probe_blocked = not gate_verdict.probe_passed
+    diag_blocked = not gate_verdict.diag_passed
     holm_sig = (
         _holm_significant_positive_tasks(
             verdicts, task_ordered_draws, alpha=task_tail, total_tests=pareto_tests
@@ -1136,56 +1150,12 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         idx in holm_sig and math.isfinite(verdicts[idx].delta) and verdicts[idx].delta >= gates.min_delta
         for idx in range(len(verdicts))
     )
-    if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
-        adopted, reason = False, "nonfinite_score"
-    elif probe_blocked:
-        adopted, reason = False, probe_verdict.reason
-    elif diag_blocked:
-        if diagnostic_violations:
-            bad_diag = sorted(set(diagnostic_violations) | set(diagnostic_errors))
-            adopted, reason = False, "diagnostic_violation_above_cap:" + ",".join(bad_diag)
-        else:
-            adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
-    elif delta <= gates.min_delta:
-        pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
-        suite_wide_plateau = (
-            interval[0] > 0.0
-            and all(
-                math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
-                for verdict in verdicts
-            )
-        )
-        strict_tie_pareto = (
-            (has_credible_task_gain and interval[0] >= 0.0) or has_substantial_task_gain
-        ) and all(
-            math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE
-            for verdict in verdicts
-        )
-        if (
-            deterministic
-            and not failed
-            and not degraded
-            and delta > pareto_floor
-            and (suite_wide_plateau or strict_tie_pareto)
-        ):
-            adopted, reason = True, "pareto_improvement"
-        else:
-            adopted, reason = False, "below_practical_delta"
-    elif interval[0] <= 0.0:
-        if (deterministic and not failed and not degraded and has_credible_task_gain
-                and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)):
-            adopted, reason = True, "pareto_improvement"
-        else:
-            adopted, reason = False, "interval_crosses_zero"
-    elif failed:
-        adopted, reason = False, "task_regression:" + ",".join(failed)
-    elif degraded:
-        adopted, reason = False, "horizon_regression:" + ",".join(degraded)
-    elif basis == "stratified_bootstrap":
-        better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
-        req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
+    better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
+    req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
+    regressed_groups: list[str] = []
+    uncapped_task_losses: list[str] = []
+    if basis == "stratified_bootstrap":
         group_tol = min(STRATIFIED_GROUP_TOL, gates.task_cap) if gates.task_cap > 0.0 else STRATIFIED_GROUP_TOL
-        regressed_groups: list[str] = []
         for grp, vals in sorted(group_gains.items()):
             if len(vals) < 2:
                 continue
@@ -1204,6 +1174,67 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             verdict.task for verdict in verdicts
             if math.isfinite(verdict.delta) and -verdict.delta > gates.task_cap
         ]
+    stratified_safety_ok = (basis != "stratified_bootstrap") or (
+        not uncapped_task_losses and not regressed_groups
+    )
+    stratified_breadth_ok = stratified_safety_ok and (
+        basis != "stratified_bootstrap" or better_count >= req_better
+    )
+    if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
+        adopted, reason = False, "nonfinite_score"
+    elif probe_blocked:
+        adopted, reason = False, gate_verdict.probe_reason
+    elif diag_blocked:
+        if diagnostic_violations:
+            bad_diag = sorted(set(diagnostic_violations) | set(diagnostic_errors))
+            adopted, reason = False, "diagnostic_violation_above_cap:" + ",".join(bad_diag)
+        else:
+            adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
+    elif delta <= gates.min_delta:
+        pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
+        suite_wide_plateau = (
+            interval[0] > 0.0
+            and stratified_breadth_ok
+            and all(
+                math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
+                for verdict in verdicts
+            )
+        )
+        strict_tie_pareto = (
+            stratified_safety_ok
+            and ((has_credible_task_gain and interval[0] >= 0.0) or has_substantial_task_gain)
+            and all(
+                math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE
+                for verdict in verdicts
+            )
+        )
+        if (
+            deterministic
+            and not failed
+            and not degraded
+            and delta > pareto_floor
+            and (suite_wide_plateau or strict_tie_pareto)
+        ):
+            adopted, reason = True, "pareto_improvement"
+        else:
+            adopted, reason = False, "below_practical_delta"
+    elif interval[0] <= 0.0:
+        if (
+            deterministic
+            and not failed
+            and not degraded
+            and stratified_safety_ok
+            and has_credible_task_gain
+            and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)
+        ):
+            adopted, reason = True, "pareto_improvement"
+        else:
+            adopted, reason = False, "interval_crosses_zero"
+    elif failed:
+        adopted, reason = False, "task_regression:" + ",".join(failed)
+    elif degraded:
+        adopted, reason = False, "horizon_regression:" + ",".join(degraded)
+    elif basis == "stratified_bootstrap":
         if uncapped_task_losses:
             adopted, reason = False, "task_regression:" + ",".join(uncapped_task_losses)
         elif regressed_groups:
@@ -1230,11 +1261,15 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         interval_target=interval_target, groups=groups, horizons=horizons,
         probe_failures=probe_failures, diagnostic_violations=diagnostic_violations,
         diagnostic_errors=diagnostic_errors,
-        probe_pass_rate=probe_verdict.candidate_pass_rate,
-        incumbent_probe_pass_rate=probe_verdict.incumbent_pass_rate,
-        required_probe_pass_rate=probe_verdict.required_pass_rate,
-        active_control_pass_rate=probe_verdict.active_control_pass_rate,
-        min_group_probe_pass_rate=probe_verdict.min_group_probe_pass_rate,
+        probe_pass_rate=gate_verdict.probe_pass_rate,
+        incumbent_probe_pass_rate=gate_verdict.incumbent_probe_pass_rate,
+        required_probe_pass_rate=gate_verdict.required_probe_pass_rate,
+        active_control_pass_rate=gate_verdict.active_control_pass_rate,
+        min_group_probe_pass_rate=gate_verdict.min_group_probe_pass_rate,
+        incumbent_active_control_pass_rate=gate_verdict.incumbent_active_control_pass_rate,
+        required_active_control_pass_rate=gate_verdict.required_active_control_pass_rate,
+        group_active_control_pass_rates=dict(gate_verdict.group_active_control_pass_rates),
+        required_group_active_control_pass_rates=dict(gate_verdict.required_group_active_control_pass_rates),
     )
 
 

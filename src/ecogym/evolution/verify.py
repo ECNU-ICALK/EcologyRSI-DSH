@@ -90,12 +90,14 @@ from ..episodes.models import (
     scan_harness_model_tools,
     verify_artifact,
 )
+from ..episodes.outcome import classify_episode_outcome
 from ..episodes.providers import canonical
 from ..episodes.runner import EpisodeConfig, run_episode
 from ..episodes.sandbox import discover_runtime, ecogym_home, scratch_root
 from ..episodes.tools import ToolError, snapshot
 from ..episodes.trajectory import ProgramMismatch, extract_submission
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
+from ..evaluation.gates import extract_active_control_info
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.probes import evaluate_diagnostics as _evaluate_raw_diagnostics
 from ..evaluation.suite import TaskPair, compare_suite, summarize_diagnostics
@@ -109,7 +111,7 @@ from ..task.spec import task_spec
 from ..task.suite import suite_spec
 from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
-from .loop import EvolveConfig
+from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig
 
 HOLDOUT = "holdout"
 SEALED = "sealed"
@@ -490,12 +492,117 @@ def _prediction_intact(entry: dict[str, Any]) -> bool:
         return False
 
 
+def _holdout_outcome_payload(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a folded episode record or ``run_episode`` return dict for ``classify_episode_outcome``."""
+
+    finished = record.get("finished")
+    if isinstance(finished, Mapping):
+        payload: dict[str, Any] = {
+            **finished,
+            "status": record.get("status") or finished.get("status"),
+            "scored": record.get("scored"),
+        }
+        if "budget_seconds" not in payload and isinstance(record.get("minutes"), (int, float)):
+            mins = float(record["minutes"])
+            if np.isfinite(mins) and mins > 0.0:
+                payload["budget_seconds"] = mins * 60.0
+        return payload
+    return dict(record)
+
+
+def _holdout_episode_infra_valid(
+    record: Mapping[str, Any],
+    *,
+    budget_seconds: float | None = None,
+) -> bool:
+    """Return True iff a holdout episode record passes ex-ante ``classify_episode_outcome().infra_valid``."""
+
+    payload = _holdout_outcome_payload(record)
+    eff_budget = budget_seconds
+    if eff_budget is None and isinstance(record.get("minutes"), (int, float)):
+        mins = float(record["minutes"])
+        if np.isfinite(mins) and mins > 0.0:
+            eff_budget = mins * 60.0
+    outcome = classify_episode_outcome(
+        payload,
+        scored=payload.get("scored") if isinstance(payload.get("scored"), Mapping) else None,
+        budget_seconds=eff_budget,
+    )
+    return bool(outcome.infra_valid)
+
+
+def _seed_is_naive_template(view: Mapping[str, Any] | None) -> bool:
+    """Return True iff the run's starting seed harness is a cold-start naive template (not a warm-start champion)."""
+
+    if not isinstance(view, Mapping):
+        return False
+    seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+    seed_dig = str(seed_obj.get("digest") or "").strip()
+    if not seed_dig:
+        return False
+
+    def _smoke_mean(smoke_obj: Any) -> float | None:
+        if not isinstance(smoke_obj, Mapping):
+            return None
+        tasks_map = smoke_obj.get("tasks")
+        if isinstance(tasks_map, Mapping):
+            vals = [
+                v
+                for item in tasks_map.values()
+                if isinstance(item, Mapping) and (v := _finite_float(item.get("score"))) is not None
+            ]
+            if vals:
+                return float(sum(vals) / len(vals))
+        return _finite_float(smoke_obj.get("score"))
+
+    if (seed_sm := _smoke_mean(seed_obj.get("smoke"))) is not None:
+        return seed_sm <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+    for st in reversed(view.get("bootstrap_steps") or ()):
+        if isinstance(st, Mapping) and (tpl_sc := _finite_float(st.get("inc_tpl_score"))) is not None:
+            return tpl_sc <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+    for round_ in reversed(view.get("rounds") or ()):
+        if not isinstance(round_, Mapping) or not round_.get("finished"):
+            continue
+        tattr = round_.get("template_attribution")
+        arms = (tattr or {}).get("arms") if isinstance(tattr, Mapping) else None
+        if isinstance(arms, Mapping):
+            for adata in arms.values():
+                if not isinstance(adata, Mapping) or adata.get("harness") != seed_dig:
+                    continue
+                tmap = adata.get("tasks")
+                if isinstance(tmap, Mapping):
+                    t_vals = [
+                        sc
+                        for tdata in tmap.values()
+                        if isinstance(tdata, Mapping)
+                        and isinstance(tdata.get("template"), Mapping)
+                        and tdata["template"].get("status") in ("ok", "drift")
+                        and (sc := _finite_float(tdata["template"].get("score"))) is not None
+                    ]
+                    if t_vals:
+                        return (sum(t_vals) / len(t_vals)) <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+        ft_vals = [
+            sc
+            for ep in (round_.get("episodes") or ())
+            if isinstance(ep, Mapping)
+            and ep.get("harness") == seed_dig
+            and ep.get("fast_track")
+            and ep.get("status") in SCORED_STATUSES
+            and score_usable(ep.get("score_status"), ep.get("score_rejudged"))
+            and (sc := _finite_float(ep.get("score"))) is not None
+        ]
+        if ft_vals:
+            return (sum(ft_vals) / len(ft_vals)) <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+    return True
+
+
 def _holdout_record(ledger: Ledger, episode: str | None, harness: str, task: str,
                     expected: dict[str, Any]) -> dict[str, Any] | None:
     record = _episode(ledger, episode)
     scored = (record or {}).get("scored") or {}
     if (record is not None and record["status"] in SCORED_STATUSES
             and score_usable(scored.get("status"), scored.get("rejudged"))
+            and _holdout_episode_infra_valid(record)
             and record["task_id"] == task
             and (record.get("harness") or {}).get("digest") == harness
             and record["context"].get("role") == HOLDOUT and _ran_under(conditions_of(record), expected)):
@@ -897,6 +1004,7 @@ def _compare(
     allow_unverified_gates: bool = False,
     scope: str | None = None,
     allow_mixed_scope: bool = False,
+    incumbent_is_naive_template: bool = False,
 ) -> dict[str, Any] | None:
     """``labels[0]`` against ``labels[1]`` on the tasks both have, by the suite's gates; each task's programs are
     the replicates of its version.
@@ -961,6 +1069,9 @@ def _compare(
             active_control_total = None
 
         inc_probe_pass_rate = _finite_float(ip.get("probe_pass_rate")) if isinstance(ip, Mapping) else None
+        _, _, inc_active_control_pass_rate = (
+            extract_active_control_info(ip) if isinstance(ip, Mapping) else (None, None, None)
+        )
 
         if isinstance(cd, Mapping):
             diag_rate = _finite_float(cd.get("diagnostic_violation_rate"))
@@ -986,6 +1097,7 @@ def _compare(
                 incumbent_probe_pass_rate=inc_probe_pass_rate,
                 active_control_pass_rate=active_control_pass_rate,
                 active_control_total=active_control_total,
+                incumbent_active_control_pass_rate=inc_active_control_pass_rate,
                 diagnostic_violation_rate=diag_rate,
                 diagnostic_status=str(diag_status) if diag_status is not None else None,
             )
@@ -1001,7 +1113,12 @@ def _compare(
     else:
         eff_gates = gates
 
-    decision = compare_suite(pairs, eff_gates, seed).to_dict()
+    decision = compare_suite(
+        pairs,
+        eff_gates,
+        seed,
+        incumbent_is_naive_template=incumbent_is_naive_template,
+    ).to_dict()
     if gates_waived:
         decision["gates_waived"] = gates_waived
     if scope == "mixed":
@@ -1484,6 +1601,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     if record["status"] in SCORED_STATUSES
                     and score_usable((record.get("scored") or {}).get("status"),
                                      (record.get("scored") or {}).get("rejudged"))
+                    and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
                     and _ran_under(conditions_of(record), conditions)]
             if done:
                 done_entries = [_entry(record, reused=True) for record in done]
@@ -1520,6 +1638,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 done = [record for record in tried if record["status"] in SCORED_STATUSES
                         and score_usable((record.get("scored") or {}).get("status"),
                                          (record.get("scored") or {}).get("rejudged"))
+                        and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
                         and _ran_under(conditions_of(record), conditions)]
                 if done:  # another verification finished it meanwhile
                     done_entries = [_entry(record, reused=True) for record in done]
@@ -1527,9 +1646,15 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     return label, task.id, (intact[-1] if intact else done_entries[-1])
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
-                        if record["status"] not in RETRYABLE
-                        and score_usable((record.get("scored") or {}).get("status"),
-                                         (record.get("scored") or {}).get("rejudged"))
+                        if (
+                            record["status"] == "running"
+                            or (
+                                record["status"] not in RETRYABLE
+                                and score_usable((record.get("scored") or {}).get("status"),
+                                                 (record.get("scored") or {}).get("rejudged"))
+                                and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
+                            )
+                        )
                         and _age(record["updated_at"]) < stale]
                 if live or (not tried and claim is not None and _age(claim["at"]) < CLAIM_GRACE):
                     raise PermissionError(f"{label} {harness[:12]} on {task.id} is being verified elsewhere "
@@ -1573,14 +1698,24 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                          "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False}
                 continue
             scored = result.get("scored") or {}
+            ep_outcome = classify_episode_outcome(
+                result,
+                scored=scored if isinstance(scored, Mapping) else None,
+                budget_seconds=float(config.minutes) * 60.0,
+            )
             entry = {"episode": result["episode"], "task": task.id, "status": result["status"],
                      "score": result.get("score"), "interval": scored.get("interval"),
                      "predictions": result.get("predictions"),
                      "predictions_digest": scored.get("predictions_digest"),
                      "judge_protocol": scored.get("judge_protocol"),
                      "score_status": scored.get("status"),
-                     "score_rejudged": bool(scored.get("rejudged")), "reused": False}
-            if result["status"] != "infra_failed":
+                     "score_rejudged": bool(scored.get("rejudged")), "reused": False,
+                     **(
+                         {"infra_valid": False, "infra_invalid_reason": ep_outcome.invalid_reason}
+                         if not ep_outcome.infra_valid
+                         else {}
+                     )}
+            if ep_outcome.infra_valid:
                 break
         return label, task.id, entry
 
@@ -1601,6 +1736,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         for label, by_task in results.items():
             for task_id, entry in by_task.items():
                 if (entry["status"] in SCORED_STATUSES
+                        and entry.get("infra_valid", True)
                         and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
                         and entry.get("predictions")):
                     try:
@@ -1611,7 +1747,21 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     else:
                         evaluations.setdefault(label, {})[task_id] = (evaluation,)
                 else:
-                    missing.append({"version": label, "task": task_id, "reason": "unscored_episode"})
+                    miss_reason = (
+                        "infra_invalid_episode"
+                        if entry["status"] in SCORED_STATUSES and not entry.get("infra_valid", True)
+                        else "unscored_episode"
+                    )
+                    missing.append({
+                        "version": label,
+                        "task": task_id,
+                        "reason": miss_reason,
+                        **(
+                            {"detail": entry["infra_invalid_reason"]}
+                            if miss_reason == "infra_invalid_episode" and entry.get("infra_invalid_reason")
+                            else {}
+                        ),
+                    })
         diagnostic_probes = _collect_holdout_diagnostic_probes(
             ledger_path,
             results,
@@ -1635,9 +1785,32 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                        for label, tasks_ in evaluations.items() for task in tasks_
                        if results[label][task].get("judge_protocol") != expected_protocol)
     holdout_diagnostics = _collect_stage_diagnostics(evaluations, benches)
-    holdout_probes = (
+    raw_holdout_probes = (
         diagnostic_probes.get("by_version") if isinstance(diagnostic_probes, Mapping) else None
     )
+    holdout_probes: dict[str, dict[str, Mapping[str, Any]]] | None = None
+    if isinstance(raw_holdout_probes, Mapping):
+        non_blocking_diag = (
+            bool(diagnostic_probes.get("non_blocking"))
+            if isinstance(diagnostic_probes, Mapping)
+            else False
+        )
+        holdout_probes = {}
+        for ver_label, per_t in raw_holdout_probes.items():
+            if not isinstance(per_t, Mapping):
+                continue
+            mapped: dict[str, Mapping[str, Any]] = {}
+            for tid, psum in per_t.items():
+                if (
+                    non_blocking_diag
+                    and isinstance(psum, Mapping)
+                    and str(psum.get("probe_status") or "").strip().lower() == "skipped_unavailable"
+                ):
+                    mapped[tid] = {**psum, "probe_status": "skipped_inactive"}
+                elif isinstance(psum, Mapping):
+                    mapped[tid] = psum
+            holdout_probes[str(ver_label)] = mapped
+    seed_is_naive = _seed_is_naive_template(view)
     body = {"tasks": [task.id for task in tasks],
             "versions": {label: {"digest": harness, "episodes": results[label]} for label, harness in version_list},
             "judge_protocol": next(iter(protocols)) if len(protocols) == 1 else None,
@@ -1651,6 +1824,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 diagnostics_by_version=holdout_diagnostics,
                 benches=benches,
                 allow_unverified_gates=allow_unverified_gates,
+                incumbent_is_naive_template=seed_is_naive,
             ),
             "missing": missing, "complete": not missing,
             "status": verification_status(missing, complete=not missing)}
@@ -1713,10 +1887,36 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     mt_cond = canonical_model_tools_conditions(config)
     train = [task.id for task in suite.tasks("train")]
     frozen = _frozen_validation(ledger, view["run_id"], protocol=expected_protocol) if stage == "validation" else {}
+    version_list = versions(view)
+    trained_by_ver = {harness: latest_programs(view, harness) for _, harness in version_list}
+    fast_by_ver = {harness: latest_fast_track(view, harness) for _, harness in version_list}
+    # When any version (e.g. fast-track-adopted final) resolves to template_direct on a train task,
+    # pair the other unfrozen version (e.g. seed) as template_direct on that same train task so every
+    # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks.
+    paired_direct_train: set[str] = set()
+    if stage == "validation":
+        for label, harness in version_list:
+            trained = trained_by_ver[harness]
+            fast_tracked = fast_by_ver[harness]
+            for task in train:
+                episodes = frozen.get((harness, task), trained.get(task, []))
+                if (
+                    not episodes
+                    and task in fast_tracked
+                    and _template_direct_look(
+                        label,
+                        harness,
+                        task,
+                        expected_digest=fast_tracked[task].get("program_digest"),
+                        model_tools=mt_cond,
+                    )
+                    is not None
+                ):
+                    paired_direct_train.add(task)
     wanted, direct_looks, missing = [], [], []
-    for label, harness in versions(view):
-        trained = latest_programs(view, harness)
-        fast_tracked = latest_fast_track(view, harness)
+    for label, harness in version_list:
+        trained = trained_by_ver[harness]
+        fast_tracked = fast_by_ver[harness]
         for task in [*train, *(task.id for task in suite.tasks("holdout"))]:
             if stage == "final_test":
                 result = ((validation.get("versions") or {}).get(label, {}).get("tasks") or {}).get(task)
@@ -1737,6 +1937,17 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                         continue
                 episodes, reason = program_episodes(result), "awaiting_validation"
             elif task in train:
+                if task in paired_direct_train and (harness, task) not in frozen:
+                    direct = _template_direct_look(
+                        label,
+                        harness,
+                        task,
+                        expected_digest=(fast_tracked.get(task) or {}).get("program_digest"),
+                        model_tools=mt_cond,
+                    )
+                    if direct is not None:
+                        direct_looks.append(direct)
+                        continue
                 episodes, reason = frozen.get((harness, task), trained.get(task, [])), "no_program"
                 if not episodes and task in fast_tracked:
                     direct = _template_direct_look(
@@ -1872,11 +2083,14 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         raise PermissionError("complete the full validation plan before final_test "
                                               "(ecogym evolve verify RUN --sealed validation)")
                 looks, missing = sealed_plan(ledger, view, suite, stage)
-                has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
-                has_non_template = any(look.mode != TEMPLATE_DIRECT for look in looks)
-                if has_template_direct and has_non_template and not allow_mixed_scope:
+                modes_by_task: dict[str, set[str]] = {}
+                for look in looks:
+                    modes_by_task.setdefault(look.task, set()).add(look.mode)
+                mixed_tasks = sorted(tid for tid, modes in modes_by_task.items() if len(modes) > 1)
+                if mixed_tasks and not allow_mixed_scope:
                     raise ValueError(
-                        "refusing mixed sealed verification scope (template_direct vs episodes); "
+                        "refusing mixed sealed verification scope (template_direct vs episodes) "
+                        f"on task(s) {', '.join(mixed_tasks)}; "
                         "pass allow_mixed_scope=True to explicitly allow cross-scale comparison"
                     )
                 recorded = view["verification"]["sealed"].get(stage)
@@ -1898,7 +2112,7 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
             results = {label: results.get(label, {}) for label, _ in versions(view)}
             has_template_direct = any(look.mode == TEMPLATE_DIRECT for look in looks)
             has_non_template = any(look.mode != TEMPLATE_DIRECT for look in looks)
-            if has_template_direct and has_non_template:
+            if mixed_tasks:
                 scope = "mixed"
                 mode_meta: dict[str, Any] = {
                     "mode": "mixed",
@@ -1908,6 +2122,9 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                         "results are not directly comparable on the same evaluation scale"
                     ),
                 }
+            elif has_template_direct and has_non_template:
+                scope = "hybrid_paired"
+                mode_meta = {"mode": "hybrid_paired"}
             elif has_template_direct:
                 scope = TEMPLATE_DIRECT
                 mode_meta = {"mode": TEMPLATE_DIRECT}
@@ -1920,6 +2137,7 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                 eval_from_spec=getattr(suite.gates, "max_diagnostic_violation_rate", None) is not None,
             )
             recorded_probes = _recorded_scored_probes(view, looks)
+            seed_is_naive = _seed_is_naive_template(view)
             with Ledger(ledger_path) as ledger:
                 body = {"stage": stage, "suite": suite.digest,
                         "tasks": [task.id for task in [*suite.tasks("train"), *suite.tasks("holdout")]],
@@ -1938,6 +2156,7 @@ def verify_sealed(ledger_path: Path, run_id: str, stage: str, *,
                             allow_unverified_gates=allow_unverified_gates,
                             scope=scope,
                             allow_mixed_scope=allow_mixed_scope,
+                            incumbent_is_naive_template=seed_is_naive,
                         ),
                         "missing": missing, "complete": not missing,
                         "status": verification_status(missing, complete=not missing),
