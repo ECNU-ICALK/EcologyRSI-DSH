@@ -1090,6 +1090,77 @@ class TestV32WS4O16PlaybookCooldownAndModeBScopes(unittest.TestCase):
         summary_md = playbook.render_evolve_experience_summary(pb)
         self.assertNotIn("`linear_ridge`", summary_md)
 
+        # Once adopted on trunk in G4 and followed by a post-adopt micro-step in G5,
+        # cooldown clears cleanly (not stuck in provisional/cooldown_active)!
+        rounds_adopted = [
+            *rounds,
+            {
+                "generation": 4,
+                "finished": True,
+                "incumbent": "d_seed",
+                "incumbent_after": "d_g4a",
+                "adopted": "a",
+                "episodes": [],
+                "candidates": [
+                    {
+                        "name": "a",
+                        "digest": "d_g4a",
+                        "parent": "d_seed",
+                        "status": "adopted",
+                        "proposal": "---\nmechanism_tags: [linear_ridge]\n---\n# adopted\n",
+                        "changes": [{"path": "template/predictor.py", "patch": "+w = 4\n"}],
+                        "decision": {
+                            "adopted": True,
+                            "delta": 0.015,
+                            "interval": [0.008, 0.022],
+                            "reason": "adopted",
+                            "tasks": [
+                                {"task": f"t{i}", "incumbent": 0.20, "candidate": 0.215, "delta": 0.015}
+                                for i in range(4)
+                            ],
+                        },
+                    }
+                ],
+            },
+            {
+                "generation": 5,
+                "finished": True,
+                "incumbent": "d_g4a",
+                "episodes": [],
+                "candidates": [
+                    {
+                        "name": "a",
+                        "digest": "d_g5a",
+                        "parent": "d_g4a",
+                        "status": "not_adopted",
+                        "proposal": "---\nmechanism_tags: [linear_ridge]\n---\n# post adopt micro\n",
+                        "changes": [{"path": "template/predictor.py", "patch": "+w = 5\n"}],
+                        "decision": {
+                            "adopted": False,
+                            "delta": 0.0035,
+                            "interval": [0.001, 0.006],
+                            "reason": "below_practical_delta",
+                            "tasks": [
+                                {"task": f"t{i}", "incumbent": 0.215, "candidate": 0.2185, "delta": 0.0035}
+                                for i in range(4)
+                            ],
+                        },
+                    }
+                ],
+            },
+        ]
+        view_adopted = {
+            "run_id": "evo:o16_cool",
+            "seed": {"digest": "d_seed", "name": "seed"},
+            "incumbent": "d_g4a",
+            "adoptions": [{"generation": 4, "name": "a", "digest": "d_g4a"}],
+            "rounds": rounds_adopted,
+        }
+        pb_adopted = playbook.build_experience_playbook(view_adopted)
+        entry_adopted = {e["mechanism_id"]: e for e in pb_adopted["entries"]}["linear_ridge"]
+        self.assertEqual(entry_adopted["status"], "confirmed")
+        self.assertFalse(entry_adopted.get("cooldown_active"))
+
     def test_o16_experience_mode_b_scopes_isolated_to_negative_evidence_refs(self) -> None:
         view = {
             "run_id": "evo:o16_mb",

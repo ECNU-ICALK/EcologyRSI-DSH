@@ -850,6 +850,7 @@ def _synthesize_deterministic_entries(
             entries.append(entry_obj)
             continue
 
+        active_cooldown = cooldown_suppressed > 0 and not adopted_on_trunk
         if adopted_on_trunk and post_adopt_failures == 0 and not has_dim_split and post_adopt_micro == 0:
             status = "absorbed_in_incumbent"
             category = "confirmed_mechanism"
@@ -895,7 +896,7 @@ def _synthesize_deterministic_entries(
             category = "dead_end"
             condition = f"累计负向/空改 {harmful + noops} 次、零正向兑现"
             guidance = "已证伪或无效方向；如确需重探，必须在提案 falsification 中写明打破了哪条旧边界条件。"
-        elif helpful >= 2 and len(supporting_gens) >= 2 and harmful == 0 and cooldown_suppressed == 0:
+        elif helpful >= 2 and len(supporting_gens) >= 2 and harmful == 0 and not active_cooldown:
             status = "confirmed"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
             condition = (
@@ -907,7 +908,7 @@ def _synthesize_deterministic_entries(
         elif helpful >= 1 and harmful == 0:
             status = "provisional"
             category = "harness_ops" if mech_id == "harness_workflow_prose" else "confirmed_mechanism"
-            if cooldown_suppressed > 0:
+            if active_cooldown:
                 condition = (
                     f"连续 {MECHANISM_UNADOPTED_COOLDOWN_ROUNDS}+ 代未采纳，已触发冷却"
                     f"（已抑制 {cooldown_suppressed} 次未采纳正向累计）"
@@ -959,7 +960,7 @@ def _synthesize_deterministic_entries(
             "source": "inherited" if inherited else "deterministic",
             **(
                 {"cooldown_suppressed": cooldown_suppressed, "cooldown_active": True}
-                if cooldown_suppressed > 0 and not adopted_on_trunk
+                if active_cooldown
                 else {}
             ),
         }
