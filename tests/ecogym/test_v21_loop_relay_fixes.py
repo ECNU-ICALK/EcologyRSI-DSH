@@ -30,10 +30,10 @@ from ecogym.evaluation.harness import Evaluation
 from ecogym.evolution import loop as loop_mod
 from ecogym.evolution.loop import (
     _MODEL_CORE_RUNTIME_PACKAGES,
-    AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR,
     BOOTSTRAP_EARLY_PLATEAU_MAX_GROUP_DEFICIT,
     STOCHASTIC_INCUMBENT_MIN_POOL_REPS,
     STOCHASTIC_INCUMBENT_REUSE_MAX_AGE,
+    WEAK_START_THRESHOLD,
     Evolution,
     EvolveConfig,
     EvolverSettings,
@@ -337,22 +337,22 @@ class TestV21AutoFastTrackDoubleDeadlock(unittest.TestCase):
         self.assertFalse(_fast_track_eligible_candidates([]))
 
     def test_auto_fast_track_triggers_on_low_ucb_or_nonpositive_voi_without_60pct_keep_gate(self) -> None:
-        self.assertAlmostEqual(AUTO_FAST_TRACK_NONPOSITIVE_TPL_FLOOR, 0.15, places=6)
+        self.assertAlmostEqual(WEAK_START_THRESHOLD, 0.05, places=6)
 
-        # 1) Exact Run #3 profile: keep = 3/8 (37.5% < 60%), EP-TPL = -0.0006, eff_ucb < 0.005 -> TRIGGERS!
+        # 1) Exact Run #3 profile: keep = 3/8 (37.5% < 60%), EP-TPL = -0.0006, boot_ucb < 0.005 -> TRIGGERS!
         v_run3_ucb = self._voi_view([-0.0006, -0.0004, -0.0008, -0.0006], kept=3, total=8, tpl=0.238)
         ok_ucb, reason_ucb = _auto_fast_track_status(v_run3_ucb, min_delta=0.005)
         self.assertTrue(ok_ucb, reason_ucb)
         self.assertIn("UCB", reason_ucb)
 
-        # 2) Low keep (25%) + cross-task noise pushes UCB >= 0.005, YET mean_over <= 0.0 & tpl >= 0.15 -> TRIGGERS!
+        # 2) Low keep (25%) + cross-task noise pushes UCB >= 0.005, YET mean_over <= 0.0 & tpl > 0.05 -> TRIGGERS!
         v_run3_nonpos = self._voi_view([+0.015, -0.010, -0.004, -0.003], kept=2, total=8, tpl=0.228)
         ok_np, reason_np = _auto_fast_track_status(v_run3_nonpos, min_delta=0.005)
         self.assertTrue(ok_np, reason_np)
-        self.assertIn("≤ 0", reason_np)
+        self.assertTrue(("低增益饱和" in reason_np) or ("UCB" in reason_np), reason_np)
 
-        # 3) Weak template (< 0.15) with high-variance noisy non-positive mean (eff_ucb >= min_delta) -> stays False
-        v_weak_noisy = self._voi_view([+0.025, -0.020, -0.003, -0.003], kept=2, total=8, tpl=0.08)
+        # 3) Naive template (<= WEAK_START_THRESHOLD=0.05) stays False even with non-positive mean!
+        v_weak_noisy = self._voi_view([+0.025, -0.020, -0.003, -0.003], kept=2, total=8, tpl=0.03)
         self.assertFalse(_auto_fast_track_status(v_weak_noisy, min_delta=0.005)[0])
 
         # 4) Genuine positive agent upside (mean_over > 0 and eff_ucb >= min_delta) -> stays False!
@@ -1000,10 +1000,11 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
             "probes": {"probe_status": "failed", "probe_pass_rate": 0.40},
         }
         self.assertTrue(_episode_healthy_for_reuse(run2_zero, peers=[run2_zero, healthy_peer]))
-        run2_zero_degenerate = {**run2_zero, "status": "timeout", "exit_code": 124}
+        run2_zero_degenerate = {**run2_zero, "status": "timeout", "exit_code": 124, "scored_start": True}
         self.assertFalse(_episode_healthy_for_reuse(run2_zero_degenerate, peers=[run2_zero_degenerate, healthy_peer]))
 
-        # 3) Exact Run #4 ep:5deb550d (score=-0.1897 < -0.15, peer=+0.2193 > 0.05, spread=0.409 > 0.35) -> REJECTED!
+        # 3) V30 Invariant 1 (Strict Ex-Ante Validity): cleanly finished negative-score episodes (exit_code=0,
+        #    local_evaluations >= 1) are retained symmetrically on both arms (no hidden-score left-tail pruning!).
         run4_neg = {
             "episode": "ep:5deb550d",
             "task": "b1",
@@ -1015,7 +1016,7 @@ class TestV21IncumbentTopUpTimeoutGuardReuseFilterAndRelaySD(unittest.TestCase):
             "score": -0.1897,
             "probes": {"probe_status": "passed", "probe_pass_rate": 0.85},
         }
-        self.assertFalse(_episode_healthy_for_reuse(run4_neg, peers=[run4_neg, healthy_peer]))
+        self.assertTrue(_episode_healthy_for_reuse(run4_neg, peers=[run4_neg, healthy_peer]))
 
         # 4) Legitimate non-crash boundaries remain healthy!
         # Non-naive 0.0 with good probes and scored_start=False -> KEPT

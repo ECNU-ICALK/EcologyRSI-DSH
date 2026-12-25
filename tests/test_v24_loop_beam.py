@@ -83,8 +83,10 @@ class TestTask1ProviderStarvedRetryCeiling(unittest.TestCase):
     def test_is_provider_starved_detects_top_level_nested_and_excess_wait(self) -> None:
         self.assertTrue(_is_provider_starved({"provider_starved": True}))
         self.assertTrue(_is_provider_starved({"stats": {"provider_starved": True}}))
-        self.assertTrue(_is_provider_starved({"excess_slow_wait_seconds": 300.0}))
-        self.assertTrue(_is_provider_starved({"stats": {"excess_slow_wait_seconds": 412.5}}))
+        # V30 unified outcome.py: legacy fallback without slow_call_count uses 600s (or 300s with >=4 slow calls)
+        self.assertTrue(_is_provider_starved({"excess_slow_wait_seconds": 600.0}))
+        self.assertTrue(_is_provider_starved({"stats": {"excess_slow_wait_seconds": 612.5}}))
+        self.assertTrue(_is_provider_starved({"excess_slow_wait_seconds": 300.0, "slow_call_count": 4}))
         self.assertFalse(_is_provider_starved({"excess_slow_wait_seconds": 299.9}))
         self.assertFalse(_is_provider_starved({"provider_starved": False, "stats": {"provider_starved": False}}))
         self.assertFalse(_is_provider_starved({"excess_slow_wait_seconds": True}))
@@ -110,16 +112,25 @@ class TestTask1ProviderStarvedRetryCeiling(unittest.TestCase):
         self.assertTrue(
             _should_retry_degenerate_episode(starved_no_rc, scored, budget_seconds=1800.0, score=0.1101)
         )
-        # Never retry finished episodes or timeouts with real submissions (like ep:3806a8552db6)
+        # Never retry cleanly finished work or non-starved timeouts with accepted submissions (like ep:3806a8552db6)
         self.assertFalse(
             _should_retry_degenerate_episode(
-                {**starved_ep, "status": "finished"}, scored, budget_seconds=1800.0, score=0.25
+                {**starved_ep, "status": "finished", "exit_code": 0, "local_evaluations": 1},
+                scored,
+                budget_seconds=1800.0,
+                score=0.25,
             )
         )
         self.assertFalse(
             _should_retry_degenerate_episode(
-                {**starved_ep, "local_evaluations": 1, "submissions": 1},
-                scored,
+                {
+                    **starved_ep,
+                    "local_evaluations": 1,
+                    "submissions": 1,
+                    "accepted_submissions": 1,
+                    "stats": {"provider_starved": False},
+                },
+                {"start": False, "auto_ratchet": False, "auto_workspace_ratchet": False},
                 budget_seconds=1800.0,
                 score=0.2648,
             )
@@ -265,7 +276,7 @@ class TestTask1ProviderStarvedRetryCeiling(unittest.TestCase):
             self.assertEqual(entry["episode"], "ep:p1")
             self.assertEqual(entry["degenerate_reruns"], 1)
 
-        # 3) Provider-starved via excess_slow_wait_seconds >= 300.0 defensively bounded at min(2, retries)
+        # 3) Provider-starved via legacy excess_slow_wait_seconds >= 600.0 defensively bounded at min(2, retries)
         with tempfile.TemporaryDirectory() as tmp:
             evo, task, snap = self._make_evo_for_episode(tmp, retries=5)
             harness = _fake_harness("g4a", "dig_g4a")
@@ -274,7 +285,7 @@ class TestTask1ProviderStarvedRetryCeiling(unittest.TestCase):
             def fake_always_starved(cfg, ledger_path, **kwargs):
                 calls_cap.append(cfg.context["attempt"])
                 return self._ep_result(
-                    f"ep:s{len(calls_cap)}", status="timeout", score=0.1101, excess_wait=450.0
+                    f"ep:s{len(calls_cap)}", status="timeout", score=0.1101, excess_wait=650.0
                 )
 
             with (
@@ -500,6 +511,8 @@ class TestTask2UnderReplicatedTimeoutIncumbentGate(unittest.TestCase):
                     "score": inc_sc,
                     "local_evaluations": 1,
                     "submissions": 1,
+                    "accepted_submissions": 1,
+                    "scored_start": False,
                     "predictions": f"{tid}_i_0.npz",
                     "predictions_digest": f"pd_i_{tid}_0",
                     "score_status": "ok",

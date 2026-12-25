@@ -1140,8 +1140,14 @@ class TestTask5RelayRefreshAndEdgeCases(unittest.TestCase):
         self.assertNotIn("provider_starved", health)
         self.assertEqual(health["excess_slow_wait_seconds"], 450.0)
 
-        # Timeout episode with >= 300s excess wait STILL returns True
-        timeout_slow = {**finished_slow, "status": "timeout", "exit_code": 1}
+        # Timeout episode with >= 600s legacy excess wait (and without explicit provider_starved=False) returns True
+        timeout_slow = {
+            "status": "timeout",
+            "exit_code": 1,
+            "local_evaluations": 3,
+            "submissions": 1,
+            "stats": {"excess_slow_wait_seconds": 650.0},
+        }
         self.assertTrue(_is_provider_starved(timeout_slow))
         self.assertTrue(_episode_health_fields(timeout_slow, budget_seconds=1800.0).get("provider_starved"))
 

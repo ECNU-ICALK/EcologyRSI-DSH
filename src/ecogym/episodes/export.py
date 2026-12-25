@@ -382,7 +382,11 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                     counts["notes"] += 1
                 scored_status = (record.get("scored") or {}).get("status")
                 judge_ok = meta["score_usable"] and scored_status in (None, "ok")
-                good = meta["status"] in ("finished", "timeout") and validation is None and judge_ok
+                good = (
+                    meta["status"] in ("finished", "timeout", "tool_loop_aborted")
+                    and validation is None
+                    and judge_ok
+                )
                 submission = _scored_submission(record)
                 local_score = ((submission or {}).get("local") or {}).get("score")
                 start_score = ((record.get("start") or {}).get("local") or {}).get("score")
@@ -414,7 +418,11 @@ def export(ledger_path: Path, target: Path, *, min_score: float | None = 0.0, in
                     skip(f"independent validation evolver ({validation})")
                     continue
                 proposed = any(item.get("status") == "proposed" for item in body.get("candidates", []))
-                passes = validation is None and body.get("status") in ("finished", "timeout") and proposed
+                passes = (
+                    validation is None
+                    and body.get("status") in ("finished", "timeout", "tool_loop_aborted")
+                    and proposed
+                )
             if not calls.is_file():
                 skip("no model-call log")
                 continue

@@ -893,8 +893,9 @@ class RelayProbeAwareTests(unittest.TestCase):
                 "kept_start": True, "probes": {"probe_pass_rate": 0.85, "probe_status": "passed"},
             })
         )
-        # Outlier/non-positive score or probe error still excluded even with auto_workspace_ratchet
-        self.assertFalse(
+        # V30 strict ex-ante validity: workspace-ratcheted TLA recovery does NOT condition on hidden score Y or
+        # hidden probe outcomes, while ex-ante score_status="error" or status="infra_failed" remains excluded!
+        self.assertTrue(
             relay._entry_kept_start({
                 "status": "timeout", "exit_code": 1, "tool_loop_aborted": True,
                 "auto_workspace_ratchet": True, "score": -0.10, "kept_start": True,
@@ -904,7 +905,7 @@ class RelayProbeAwareTests(unittest.TestCase):
             relay._entry_kept_start({
                 "status": "timeout", "exit_code": 1, "tool_loop_aborted": True,
                 "auto_workspace_ratchet": True, "score": 0.25, "kept_start": True,
-                "probes": {"probe_status": "error"},
+                "score_status": "timeout", "score_rejudged": False,
             })
         )
 

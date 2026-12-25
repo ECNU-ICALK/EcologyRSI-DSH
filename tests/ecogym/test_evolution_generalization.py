@@ -1286,18 +1286,22 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
             evo.benches[bench.task.id] = bench
             calls: list[int] = []
 
-            def fake_nonzero(config, *args, **kwargs):
+            # Under V30 closed retry<->reuse partition (Pillar 1.1):
+            # - Timeout with scored.start=True & accepted_submissions=0 retries (zero dead zone!).
+            # - Timeout with an accepted submission (scored.start=False) or kept_start=True does NOT retry!
+            def fake_accepted_timeout(config, *args, **kwargs):
                 _ = (args, kwargs)
                 calls.append(config.context["attempt"])
                 return {
-                    "episode": "ep:nonzero",
+                    "episode": "ep:accepted_to",
                     "status": "timeout",
                     "exit_code": 1,
                     "score": 0.25,
                     "predictions": None,
-                    "scored": {"start": True, "auto_workspace_ratchet": False, "auto_ratchet": False},
+                    "scored": {"start": False, "auto_workspace_ratchet": False, "auto_ratchet": False},
                     "local_evaluations": 1,
-                    "submissions": 0,
+                    "submissions": 1,
+                    "accepted_submissions": 1,
                     "tool_loop_aborted": False,
                     "token_budget_refused": False,
                     "tokens": 1000,
@@ -1306,7 +1310,7 @@ class TestLoopVOIFastTrackAndTimeoutRetries(unittest.TestCase):
                 }
 
             with (
-                patch("ecogym.evolution.loop.run_episode", side_effect=fake_nonzero),
+                patch("ecogym.evolution.loop.run_episode", side_effect=fake_accepted_timeout),
                 patch.object(evo, "_gate", return_value=None),
             ):
                 entry_no = evo._episode(

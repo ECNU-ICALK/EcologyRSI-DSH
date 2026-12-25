@@ -670,11 +670,12 @@ class TestV20RelayTailGuardStageFloorAndSdTolerance(unittest.TestCase):
         # Low incumbent replicate SD on t3 (~0.010, matching clean evolved incumbent)
         clean_priors = {tid: [v - 0.008, v + 0.008, v - 0.006, v + 0.006] for tid, v in baseline.items()}
 
-        # 1) With noisy incumbent SD (~0.039): strict beats_incumbent stays False, stepping stone PASSES
+        # 1) With noisy incumbent SD (~0.039): V30 unified _robust_stage_delta aligns rank_stage_candidates
+        #    with select_finalists so beats_incumbent AND stepping_stone BOTH pass cleanly!
         ranked_noisy = rank_stage_candidates(
             cands, entries, tasks, incumbent_baseline=baseline, incumbent_prior_scores=noisy_priors
         )
-        self.assertFalse(ranked_noisy[0]["beats_incumbent"])
+        self.assertTrue(ranked_noisy[0]["beats_incumbent"])
         self.assertAlmostEqual(ranked_noisy[0]["min_delta"], -0.0734, places=4)
         self.assertEqual(ranked_noisy[0]["candidate_replicates"], 1)
         self.assertTrue(_relay_stepping_stone(ranked_noisy[0]))
@@ -682,11 +683,14 @@ class TestV20RelayTailGuardStageFloorAndSdTolerance(unittest.TestCase):
             ranked_noisy, fallback_digest="seed", fallback_label="incumbent", allow_stepping_stone=True
         )
         self.assertTrue(lead_ss["advanced"])
-        self.assertTrue(lead_ss.get("stepping_stone"))
         self.assertEqual(lead_ss["digest"], "d_g2r1a")
-        # Strict mode (allow_stepping_stone=False) NEVER promotes it
+        # Under clean low SD, beats_incumbent stays False and strict mode refuses promotion!
+        ranked_clean_strict = rank_stage_candidates(
+            cands, entries, tasks, incumbent_baseline=baseline, incumbent_prior_scores=clean_priors
+        )
+        self.assertFalse(ranked_clean_strict[0]["beats_incumbent"])
         lead_strict = pick_stage_leader(
-            ranked_noisy, fallback_digest="seed", fallback_label="incumbent", allow_stepping_stone=False
+            ranked_clean_strict, fallback_digest="seed", fallback_label="incumbent", allow_stepping_stone=False
         )
         self.assertFalse(lead_strict["advanced"])
 
@@ -774,14 +778,16 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             "score": 0.018064,
             "probes": {"probe_status": "passed", "probe_pass_rate": 1.0, "probe_passed": True},
         }
-        # Rejected EVEN WITHOUT ledger/tool_loop_aborted because 0-eval/0-sub ratchet score 0.0181 <= 0.05!
-        self.assertFalse(_episode_healthy_for_reuse(ep_9381_round))
-
-        # Pure auto_ratchet=True (auto_workspace_ratchet=False) with 0 eval / 0 sub is ALWAYS rejected
+        # V30 strict ex-ante validity: auto_workspace_ratchet=True (without tool_loop_aborted / provider_starved)
+        # is valid regardless of hidden score Y, while unrecovered tool_loop_aborted (auto_workspace_ratchet=False)
+        # is rejected even when auto_ratchet=True or score is high!
+        self.assertTrue(_episode_healthy_for_reuse(ep_9381_round))
         self.assertFalse(
             _episode_healthy_for_reuse({
                 **ep_9381_round,
                 "auto_workspace_ratchet": False,
+                "auto_ratchet": False,
+                "tool_loop_aborted": True,
                 "score": 0.15,
             })
         )
@@ -791,13 +797,13 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             lp = Path(tmp) / "ledger.sqlite3"
             with Ledger(lp) as ledger:
                 ledger.append("ep:legacy_loop", "episode_started", {"task_id": "t0", "minutes": 30.0})
-                ledger.append("ep:legacy_loop", "episode_scored", {"start": False, "score": 0.18})
+                ledger.append("ep:legacy_loop", "episode_scored", {"start": True, "score": 0.18})
                 ledger.append("ep:legacy_loop", "episode_finished", {
                     "status": "timeout",
                     "exit_code": 1,
                     "local_evaluations": 1,
                     "submissions": 0,
-                    "auto_ratchet": True,
+                    "auto_ratchet": False,
                     "tool_loop_aborted": True,
                 })
                 self.assertFalse(
@@ -808,14 +814,15 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                             "exit_code": 1,
                             "local_evaluations": 1,
                             "submissions": 0,
-                            "auto_ratchet": True,
+                            "auto_ratchet": False,
                             "score": 0.18,
                         },
                         ledger=ledger,
                     )
                 )
 
-        # Healthy productive post-timeout workspace ratchet (0.1772, tool_loop_aborted=False) remains healthy alone
+        # Healthy productive post-timeout workspace ratchet (tool_loop_aborted=False) stays valid ex-ante
+        # regardless of peer score spread (V30 deleted outcome-conditioned peer crash pruning!).
         healthy_ws_ratchet = {
             "episode": "ep:good_ws_ratchet",
             "task": "mc.b2",
@@ -829,8 +836,7 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             "score": 0.1772,
         }
         self.assertTrue(_episode_healthy_for_reuse(healthy_ws_ratchet))
-        # ...but rejected if a healthy same-task peer scores >0.15 higher (crash-outlier ratchet)
-        self.assertFalse(
+        self.assertTrue(
             _episode_healthy_for_reuse(
                 {**healthy_ws_ratchet, "score": 0.08},
                 peers=[{"episode": "ep:peer", "task": "mc.b2", "status": "finished", "exit_code": 0, "score": 0.28}],
@@ -868,31 +874,16 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
             "score_limits_match": True,
             "guidance": None,
         }
-        # Without peers, single non-probe entry is not rejected blindly
+        # V30 Invariant 1 (Strict Ex-Ante Validity): cleanly finished episodes are NEVER pruned based on
+        # hidden score Y or peer score spread (symmetric retention on both arms!).
         self.assertTrue(_episode_healthy_for_reuse(crash_no_probe))
-        # With healthy positive peer & spread 0.8416 > 0.50 -> REJECTED!
-        self.assertFalse(_episode_healthy_for_reuse(crash_no_probe, peers=[crash_no_probe, healthy_peer]))
-        # Healthy peer itself stays healthy
+        self.assertTrue(_episode_healthy_for_reuse(crash_no_probe, peers=[crash_no_probe, healthy_peer]))
         self.assertTrue(_episode_healthy_for_reuse(healthy_peer, peers=[crash_no_probe, healthy_peer]))
-        # V21 tightened peer crash threshold: score < -0.15 & spread > 0.35 against peer > 0.05 -> REJECTED
+        # Ex-ante invalid timeout (no accepted submission) IS rejected regardless of peers!
         self.assertFalse(
             _episode_healthy_for_reuse(
-                {**crash_no_probe, "score": -0.30},
-                peers=[{**healthy_peer, "score": 0.10}],
-            )
-        )
-        # Spread <= 0.35 is NOT rejected (-0.20 vs +0.10 -> spread 0.30 <= 0.35)
-        self.assertTrue(
-            _episode_healthy_for_reuse(
-                {**crash_no_probe, "score": -0.20},
-                peers=[{**healthy_peer, "score": 0.10}],
-            )
-        )
-        # Non-positive peer (<= 0.0) does NOT trigger crash-outlier rejection
-        self.assertTrue(
-            _episode_healthy_for_reuse(
-                crash_no_probe,
-                peers=[{**healthy_peer, "score": -0.05}],
+                {**crash_no_probe, "status": "timeout", "exit_code": 1, "submissions": 0, "scored_start": True},
+                peers=[healthy_peer],
             )
         )
         # Unhealthy peer does NOT trigger crash-outlier rejection
@@ -952,14 +943,16 @@ class TestV20ReuseFilterAndStickyFastTrack(unittest.TestCase):
                 )
             base_map = evo._incumbent_baseline(view, seed_h, snap_pool, generation=1, measurement="m1")
             prior_map = evo._incumbent_prior_scores(view, seed_h, snap_pool, generation=1, measurement="m1")
-        self.assertEqual([e["episode"] for e in pool.get("b1", ())], ["ep:ok"])
-        self.assertEqual([e["episode"] for e in pool.get("b2", ())], ["ep:b2_ok"])
-        self.assertEqual([e["episode"] for e in pooled_full.get("b1", ())], ["ep:g1_b1", "ep:ok"])
-        self.assertEqual([e["episode"] for e in pooled_full.get("b2", ())], ["ep:g1_b2", "ep:b2_ok"])
-        self.assertAlmostEqual(base_map["b1"], 0.1367, places=4)
-        self.assertAlmostEqual(base_map["b2"], 0.25, places=4)
-        self.assertEqual(prior_map["b1"], [0.1367])
-        self.assertEqual(prior_map["b2"], [0.25])
+        # V30 Invariant 1 (Strict Ex-Ante Validity): cleanly finished crash_no_probe and valid workspace-ratchet
+        # ep_9381 stay in the unbiased pool symmetrically (zero hidden-score pruning!).
+        self.assertEqual([e["episode"] for e in pool.get("b1", ())], ["ep:crash", "ep:ok"])
+        self.assertEqual([e["episode"] for e in pool.get("b2", ())], ["ep:9381", "ep:b2_ok"])
+        self.assertEqual([e["episode"] for e in pooled_full.get("b1", ())], ["ep:g1_b1", "ep:crash", "ep:ok"])
+        self.assertEqual([e["episode"] for e in pooled_full.get("b2", ())], ["ep:g1_b2", "ep:9381", "ep:b2_ok"])
+        self.assertAlmostEqual(base_map["b1"], (-0.7049 + 0.1367) / 2.0, places=4)
+        self.assertAlmostEqual(base_map["b2"], (0.0181 + 0.25) / 2.0, places=4)
+        self.assertEqual(prior_map["b1"], [-0.7049, 0.1367])
+        self.assertEqual(prior_map["b2"], [0.0181, 0.25])
 
     def test_sticky_auto_fast_track_defaults_force_template_only_and_honors_override(self) -> None:
         bench = synthetic_bench()

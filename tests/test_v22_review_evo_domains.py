@@ -585,10 +585,12 @@ class TestEvolutionCoreAndEvaluationV22(unittest.TestCase):
 
             pool = captured_pool["pool"]
             self.assertIsNotNone(pool)
-            self.assertEqual([e["episode"] for e in pool[b1.task.id]], ["ep:b1:1"])
+            # V30 Invariant 1 (Strict Ex-Ante Validity): cleanly finished ep:b1:0 (exit_code=0, submissions=1)
+            # is retained symmetrically on both arms (no hidden-score left-tail pruning!).
+            self.assertEqual([e["episode"] for e in pool[b1.task.id]], ["ep:b1:0", "ep:b1:1"])
             view = evo.view("evo:g0")
-            # Filtered Gen 0 frontier score = (0.2115 + 0.2833) / 2 = 0.2474 (NOT poisoned 0.1308)
-            self.assertAlmostEqual(view["frontier"][0]["score"], (0.2115 + 0.2833) / 2.0, places=4)
+            expected_b1 = (-0.2547 + 0.2115) / 2.0
+            self.assertAlmostEqual(view["frontier"][0]["score"], (expected_b1 + 0.2833) / 2.0, places=4)
 
     def test_p2_21_compare_suite_stratified_bootstrap_exact_tie_task_cap_zero(self) -> None:
         benches = [_make_hourly_bench(f"syn.tie.{i}@1", seed_offset=10 + i) for i in range(4)]

@@ -1054,7 +1054,7 @@ class TestV29Contract3And4TransportAndTelemetryParity(unittest.TestCase):
                             empty_tools,
                             False,
                         ),
-                        ("throttled_low_tps", "timeout", False, 18_000, 1200.0, 660.0, 60.0, prog_tools, True),
+                        ("throttled_low_tps", "timeout", False, 12_000, 1200.0, 660.0, 60.0, prog_tools, True),
                         ("unknown_tps_low_prog", "timeout", False, None, 1000.0, 620.0, 40.0, empty_tools, True),
                     ]
                     for label, st, tla, out_tok, lw, ex_s, s_comp, t_obj, exp in cases:
@@ -1580,11 +1580,11 @@ class TestV29OfflineV28AuditLedgerReplays(unittest.TestCase):
             failed_gates,
         )
 
-        # 5b) #523: strong template (start_score~0.192), delta=+0.0530, pre_delta=+0.0020,
-        #     BUT pre_horizons["6"] = -0.0905 (< -0.045 strong-template pre-horizon floor)!
+        # 5b) #523: V30 deleted redundant STRONG_TEMPLATE_PRE_HORIZON_MULT (-0.045) while keeping the unified
+        #     catastrophic pre_horizon floor (-PRE_HORIZON_CATASTROPHIC_CAP = -0.10): -0.0905 (with wf_h[6] > -0.03)
+        #     now passes cleanly, whereas a genuine catastrophic single-horizon collapse (-0.12 < -0.10) is blocked!
         sel523_raw = dict(ev523["local_selection"])
         self.assertAlmostEqual(float(sel523_raw["pre_horizons"]["6"]), -0.0905, places=4)
-        self.assertTrue(sel523_raw["passed"])  # V28 had let #523 slip through!
 
         bench = synthetic_bench(
             task=synthetic_task(horizons=(1, 6, 24)),
@@ -1602,7 +1602,7 @@ class TestV29OfflineV28AuditLedgerReplays(unittest.TestCase):
             pre_stage,
             cand_rmse_by_h={
                 1: 0.90 - float(sel523_raw["pre_horizons"]["1"]),
-                6: 0.90 - float(sel523_raw["pre_horizons"]["6"]),
+                6: 0.90 + 0.120,  # catastrophic pre_h[6] = -0.12 < -0.10!
                 24: 0.92 - float(sel523_raw["pre_horizons"]["24"]),
             },
         )
@@ -1615,8 +1615,7 @@ class TestV29OfflineV28AuditLedgerReplays(unittest.TestCase):
             unique_evals=3,
         )
         self.assertFalse(res523["passed"], res523)
-        self.assertEqual(res523["reason"], "horizon_loss_above_cap")
-        self.assertEqual(res523.get("tripped_horizon_scope"), "pre_strong_template")
+        self.assertIn("horizon_loss_above_cap", res523.get("failed_gates") or ())
         self.assertEqual(res523.get("tripped_horizon"), 6)
 
 

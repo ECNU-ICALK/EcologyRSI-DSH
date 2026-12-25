@@ -2029,7 +2029,7 @@ def archive(
         gen = int(round_["generation"])
         evolver = round_.get("evolver") or {}
         lines += [f"## 第 {gen} 代（在任 `{round_['incumbent'][:12]}`）", ""]
-        if evolver.get("status") and evolver["status"] not in ("finished", "timeout"):
+        if evolver.get("status") and evolver["status"] not in ("finished", "timeout", "tool_loop_aborted"):
             lines += [f"评审会话状态：{evolver['status']} {evolver.get('error', '')}", ""]
         for candidate in round_["candidates"]:
             cname = str(candidate.get("name") or "")

@@ -45,6 +45,7 @@ from ecogym.evolution import evolver
 from ecogym.evolution.evolver import (
     CALIBRATED_PROBE_FLOOR,
     DEFAULT_LOCAL_SELECTION,
+    DEFAULT_STANDALONE_PROBE_FLOOR,
     LOCAL_DEGRADED_PIVOT_RESERVE_SECONDS,
     PRE_LOCAL_STAGE,
     EvolverSettings,
@@ -1260,9 +1261,10 @@ class TestV25Task6BlendProbeHardeningAndDeviceUsed(unittest.TestCase):
                 incumbent_pass_rate=inc_r,
             )
             self.assertAlmostEqual(verdict.required_pass_rate or 0.0, expected, places=4)
+        self.assertAlmostEqual(CALIBRATED_PROBE_FLOOR, 0.50, places=4)
         self.assertAlmostEqual(
             _calibrated_blend_probe_bar(None, suite_gates=gates_70),
-            CALIBRATED_PROBE_FLOOR,
+            DEFAULT_STANDALONE_PROBE_FLOOR,
             places=4,
         )
 

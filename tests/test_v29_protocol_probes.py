@@ -218,11 +218,12 @@ class TestV29PerTargetSparseEligibilityAndScoring(unittest.TestCase):
             wt_row = cell_by_key[f"water_temperature@{h}"]
             chla_row = cell_by_key[f"chlorophyll_a@{h}"]
             do_row = cell_by_key[f"dissolved_oxygen@{h}"]
-            self.assertEqual(wt_row["eligible"], uq.size)
-            self.assertEqual(wt_row["n"], uq.size)
+            # V30 per-cell sparse eligibility retains valid short-horizon tail origins (h=1: 116, h=3: 114, h=7: 110)
+            self.assertEqual(wt_row["eligible"], uq.size - (h - 1))
+            self.assertEqual(wt_row["n"], wt_row["eligible"])
             self.assertAlmostEqual(wt_row["objective"], 0.0, places=10)
-            self.assertEqual(chla_row["eligible"], uq.size)
-            self.assertEqual(chla_row["n"], uq.size)
+            self.assertEqual(chla_row["eligible"], uq.size - (h - 1))
+            self.assertEqual(chla_row["n"], chla_row["eligible"])
             self.assertAlmostEqual(chla_row["objective"], 0.0, places=10)
             self.assertEqual(do_row["eligible"], 0)
             self.assertEqual(do_row["n"], 0)
@@ -371,9 +372,11 @@ class TestV29PartitionMinimumUqFloor(unittest.TestCase):
         # Specifically: keep [405, 420) finite for 15 days -> lag0+3 history = idx 408..412 -> 5 origins;
         # keep [407, 420) finite (13 days) -> idx 410..412 -> exactly 3 origins (TOMB-like)!
         # keep [408, 420) finite (12 days) -> idx 411..412 -> exactly 2 origins (BLWA-like)!
+        # Under V30 per-cell eligibility, 12d/13d tails recover short-horizon h=1/h=3 origins (8 and 9 origins,
+        # still < MIN_SPARSE_UQ_ELIGIBLE=10) and are still rescued to >= 10 by the partition guard!
         for label, outage_end, expected_unfixed in (
-            ("BLWA_n2", 408, 2),
-            ("TOMB_n3", 407, 3),
+            ("BLWA_n2", 408, 8),
+            ("TOMB_n3", 407, 9),
         ):
             with self.subTest(case=label):
                 frame = _build_neon_frame(

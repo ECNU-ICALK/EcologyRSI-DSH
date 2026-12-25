@@ -239,6 +239,7 @@ def is_provider_starved(
     has_throttle_field = ("throttle_excess_seconds" in stats) or ("throttle_excess_seconds" in nested)
     throttle_excess = max(0.0, _lookup_float(stats, nested, "throttle_excess_seconds") or 0.0)
     throttle_comp = max(0.0, _lookup_float(stats, nested, "throttle_compensated_seconds") or 0.0)
+    throttle_measured = (ref_tps is not None) or (throttle_excess > 0.0) or (throttle_comp > 0.0)
 
     llm_wait = max(0.0, _lookup_float(stats, nested, "llm_wait_seconds") or 0.0)
     active_stream_s = max(0.0, llm_wait - stall_wait)
@@ -303,8 +304,8 @@ def is_provider_starved(
             if tps is None and (low_progress or throttle_excess > 0.0):
                 return True
 
-        # 3. Legacy uncompensated excess slow wait when explicit throttle_excess_seconds is absent
-        if not has_throttle_field:
+        # 3. Legacy uncompensated excess slow wait when active throttling was not calibrated/measured
+        if not throttle_measured:
             uncomp_excess = _lookup_float(stats, nested, "uncompensated_excess_slow_wait_seconds")
             if uncomp_excess is None:
                 raw_excess = _lookup_float(stats, nested, "excess_slow_wait_seconds")
@@ -474,7 +475,7 @@ def classify_episode_outcome(
         and uncomp_lost > UNCOMPENSATED_LOST_BUDGET_SHARE * eff_budget
     ):
         invalid_reason = "uncompensated_lost_seconds"
-    elif tool_loop_aborted and not auto_ws_ratchet:
+    elif tool_loop_aborted and not auto_ws_ratchet and not has_accepted:
         invalid_reason = "tool_loop_aborted"
     elif (status == "timeout" or exit_code not in (0, None)) and not has_accepted and not kept_start:
         invalid_reason = (

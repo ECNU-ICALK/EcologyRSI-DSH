@@ -607,20 +607,23 @@ def _calibration_pre_split(
             return default_split
 
     # Leftward search inside calibration_fit respecting min_fit_origins, healthy prefix retention & embargo.
+    # On shorter sparse series where default_cut is already below min_origins_cut, fall back to min_fit_rows
+    # (still strictly gated by _fit_ok / min_healthy_fit) instead of aborting leftward search prematurely.
     reach = bench.task.history_steps + bench.task.max_horizon
     min_origins_cut = int(protocol.min_fit_origins) + reach - 1
-    min_cut = max(min_fit_rows, min_origins_cut)
     total_fit_stats = episode_eligibility(bench.frame, episode, fit_start_time, fit_end_time, bench.task)
     min_healthy_fit = min_sparse_healthy_fit(total_fit_stats.union)
 
     if len(seg_runs) >= 2:
         target_k = max(1, min(len(seg_runs) - 1, math.floor(len(seg_runs) * PRE_FIT_SHARE + 0.5)))
+        seg_def_rows = seg_runs[target_k - 1][1] + 1
+        seg_min_cut = max(min_fit_rows, min_origins_cut) if seg_def_rows >= min_origins_cut else min_fit_rows
         best_seg: tuple[int, int] | None = None
         best_seg_u = def_pre.union if def_pre.blocks >= PRE_MIN_BLOCKS else 0
         for k in range(target_k - 1, 0, -1):
             end_idx = seg_runs[k - 1][1]
             next_start_idx = seg_runs[k][0]
-            if end_idx + 1 < min_cut:
+            if end_idx + 1 < seg_min_cut:
                 break
             fit_last_c = int(times[in_fit[end_idx]])
             pre_start_c = int(times[in_fit[next_start_idx]])
@@ -640,6 +643,7 @@ def _calibration_pre_split(
 
     default_cut = int(in_fit.size * PRE_FIT_SHARE)
     max_cut = min(default_cut - 1 if default_split is not None else default_cut, int(in_fit.size) - min_pre_rows)
+    min_cut = max(min_fit_rows, min_origins_cut) if default_cut >= min_origins_cut else min_fit_rows
     if min_cut > max_cut:
         return default_split
 

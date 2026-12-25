@@ -576,23 +576,25 @@ class TestP02SparseSondeOriginsAndPartitions(unittest.TestCase):
         )
 
         # 1) Legacy None preserves strict contiguous cross-target conjunction bit-for-bit;
-        #    full-history per-target conjunction matches legacy_mask bit-for-bit.
+        #    under V30 per-cell sparse eligibility (min_history_finite=14), origins with finite h=1/h=3 survive
+        #    even when h=7 is offline, so full_per_tgt["y1"] & full_per_tgt["y2"] is a superset of legacy_mask.
         legacy_mask = eligible(origins, base_task)
         full_hist_task = replace(base_task, protocol=replace(base_task.protocol, min_history_finite=14))
         full_per_tgt = eligible_per_target(origins, full_hist_task)
-        np.testing.assert_array_equal(legacy_mask, full_per_tgt["y1"] & full_per_tgt["y2"])
+        self.assertTrue(np.all(legacy_mask <= (full_per_tgt["y1"] & full_per_tgt["y2"])))
         # Under legacy contiguous 14/14, gaps at 10 & 15 kill every origin from 0..28!
         self.assertFalse(np.any(legacy_mask[:29]))
 
-        # 2) Sparse min_history_finite=4 (V29 per-target eligibility):
+        # 2) Sparse min_history_finite=4 (V30 per-cell eligibility):
         sparse_task = replace(base_task, protocol=replace(base_task.protocol, min_history_finite=4))
         sparse_per_tgt = eligible_per_target(origins, sparse_task)
         sparse_mask = eligible(origins, sparse_task)
         np.testing.assert_array_equal(sparse_mask, sparse_per_tgt["y1"] | sparse_per_tgt["y2"])
         # First 3 rows (idx 0, 1, 2) can have at most 1, 2, 3 readable steps inside partition -> MUST be ineligible!
         self.assertFalse(np.any(sparse_mask[:3]))
-        # idx 3: y1[10] is NaN so y1 is ineligible, while y2 has finite lags 0..3 and labels 4, 6, 10 -> y2 eligible!
-        self.assertFalse(bool(sparse_per_tgt["y1"][3]))
+        # idx 3: y1[10] (h=7) is NaN, while h=1 (y1[4]) and h=3 (y1[6]) are finite -> under V30 per-cell
+        # eligibility, y1 is retained for h=1/h=3 and y2 is eligible for all horizons!
+        self.assertTrue(bool(sparse_per_tgt["y1"][3]))
         self.assertTrue(bool(sparse_per_tgt["y2"][3]))
         self.assertTrue(bool(sparse_mask[3]))
         # idx 4 has lags 0..4 finite (count=5 >= 4) AND labels at 5, 7, 11 all finite -> BOTH targets ELIGIBLE!
@@ -618,8 +620,10 @@ class TestP02SparseSondeOriginsAndPartitions(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(chosen_tgt.past(tgt, 0))))
             counts = sum(np.isfinite(chosen_tgt.past(tgt, k)).astype(int) for k in range(14))
             self.assertTrue(np.all(counts >= 4))
+            any_h_finite = np.zeros(chosen_tgt.size, dtype=bool)
             for h in (1, 3, 7):
-                self.assertTrue(np.all(np.isfinite(chosen_tgt.label(tgt, h))))
+                any_h_finite |= np.isfinite(chosen_tgt.label(tgt, h))
+            self.assertTrue(np.all(any_h_finite))
 
         # 3) Exact threshold test: 3 finite values in 14d window -> ineligible; 4 finite -> eligible
         y_thresh = np.full(n, np.nan, dtype=np.float64)

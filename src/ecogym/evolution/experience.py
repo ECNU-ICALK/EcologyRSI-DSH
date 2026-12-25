@@ -3409,7 +3409,7 @@ def _ingest_container_hidden_scores(
         if not isinstance(ep, Mapping):
             continue
         st = str(ep.get("status") or "")
-        if st and st not in ("finished", "timeout"):
+        if st and st not in ("finished", "timeout", "tool_loop_aborted"):
             continue
         if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
             continue

@@ -319,11 +319,11 @@ class ZeroEvalTimeoutRetryTests(unittest.TestCase):
             self.assertEqual(retry_entry.get("degenerate_reruns"), 1)
 
             cases = [
-                # Agent actually performed 1 local evaluation before timing out
-                {"status": "timeout", "exit_code": 1, "local_evaluations": 1, "submissions": 0, "score": 0.0,
-                 "scored": {"start": True}},
-                # Clean finished exit_code=0
-                {"status": "finished", "exit_code": 0, "local_evaluations": 0, "submissions": 0, "score": 0.0,
+                # Timeout WITH an accepted submission (scored.start=False) does NOT retry
+                {"status": "timeout", "exit_code": 1, "local_evaluations": 1, "submissions": 1,
+                 "accepted_submissions": 1, "score": 0.12, "scored": {"start": False}},
+                # Clean finished exit_code=0 with local evaluation (or kept_start) does NOT retry
+                {"status": "finished", "exit_code": 0, "local_evaluations": 1, "submissions": 0, "score": 0.0,
                  "scored": {"start": True}},
                 # Workspace ratchet already picked up an edit
                 {"status": "timeout", "exit_code": 1, "local_evaluations": 0, "submissions": 0, "score": 0.0,

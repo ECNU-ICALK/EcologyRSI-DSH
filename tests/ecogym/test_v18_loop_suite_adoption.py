@@ -461,22 +461,28 @@ class TestP0OutlierAwareIncumbentReuse(unittest.TestCase):
             "score": 0.136745,
             "probes": {"probe_status": "passed", "probe_pass_rate": 1.0, "probe_passed": True},
         }
-        # Reuse anchor health rejects catastrophic probe-failing crash
-        self.assertFalse(_episode_healthy_for_reuse(run4_crash))
+        # V30 Invariant 1 (Strict Ex-Ante Validity): cleanly finished episodes (exit_code=0, local_evaluations >= 1)
+        # are NEVER pruned based on hidden score Y or hidden probe pass rate (eliminates one-arm selection bias).
+        # Ex-ante infra failures (timeout without accepted submission) are filtered symmetrically instead!
+        self.assertTrue(_episode_healthy_for_reuse(run4_crash))
         self.assertTrue(_episode_healthy_for_reuse(healthy_rep))
 
-        # Mild negative score or negative score with good probes is NOT misclassified as crash anchor
-        self.assertTrue(_episode_healthy_for_reuse({**run4_crash, "score": -0.10}))
-        self.assertTrue(_episode_healthy_for_reuse({
-            **run4_crash, "probes": {"probe_status": "passed", "probe_pass_rate": 0.80},
-        }))
-
-        # V26 symmetry fix: _filter_degenerate_arm_entries symmetrically censors catastrophic probe-failing crash
-        # outliers when a healthy replicate remains, while never emptying an all-crashed arm or dropping mild negatives.
-        kept = _filter_degenerate_arm_entries([run4_crash, healthy_rep])
-        self.assertEqual([e["episode"] for e in kept], [healthy_rep["episode"]])
-        self.assertEqual(len(_filter_degenerate_arm_entries([run4_crash, {**run4_crash, "episode": "ep:c2"}])), 2)
-        self.assertEqual(len(_filter_degenerate_arm_entries([{**run4_crash, "score": -0.10}, healthy_rep])), 2)
+        timeout_crash = {
+            "episode": "ep:timeout_crash",
+            "status": "timeout",
+            "exit_code": 1,
+            "submissions": 1,
+            "accepted_submissions": 0,
+            "scored_start": True,
+            "local_evaluations": 2,
+            "score": 0.0,
+        }
+        self.assertFalse(_episode_healthy_for_reuse(timeout_crash))
+        kept_clean = _filter_degenerate_arm_entries([run4_crash, healthy_rep])
+        self.assertEqual([e["episode"] for e in kept_clean], [run4_crash["episode"], healthy_rep["episode"]])
+        kept_ex_ante = _filter_degenerate_arm_entries([timeout_crash, healthy_rep])
+        self.assertEqual([e["episode"] for e in kept_ex_ante], [healthy_rep["episode"]])
+        self.assertEqual(len(_filter_degenerate_arm_entries([timeout_crash, {**timeout_crash, "episode": "ep:c2"}])), 2)
 
     def test_unstable_task_triggers_targeted_per_task_refresh_with_and_without_probes(self) -> None:
         for mode in ("with_probe_crash", "without_probes_extreme_spread", "moderate_spread_gt_025"):

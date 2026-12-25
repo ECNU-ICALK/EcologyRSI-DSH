@@ -128,15 +128,38 @@ class TestV11EpisodeHealthGate(unittest.TestCase):
         }
         self.assertTrue(_episode_healthy_for_reuse(clean_kept))
 
-        # Non-zero timeout exit WITH local progress (local_evaluations > 0) -> ALLOW
+        # Non-zero timeout exit WITH an accepted submission -> ALLOW; without accepted submission -> REJECT
         timeout_progress = {
             "episode": "ep:timeout_ok",
+            "scored_start": False,
             **_episode_health_fields(
-                {"exit_code": -15, "local_evaluations": 3, "submissions": 1, "lost_seconds": 100.0},
+                {
+                    "exit_code": -15,
+                    "local_evaluations": 3,
+                    "submissions": 1,
+                    "accepted_submissions": 1,
+                    "lost_seconds": 100.0,
+                },
                 budget_seconds=1800.0,
             ),
         }
         self.assertTrue(_episode_healthy_for_reuse(timeout_progress))
+        timeout_rejected_sub = {
+            "episode": "ep:timeout_rej",
+            "status": "timeout",
+            "scored_start": True,
+            **_episode_health_fields(
+                {
+                    "exit_code": -15,
+                    "local_evaluations": 3,
+                    "submissions": 1,
+                    "accepted_submissions": 0,
+                    "lost_seconds": 100.0,
+                },
+                budget_seconds=1800.0,
+            ),
+        }
+        self.assertFalse(_episode_healthy_for_reuse(timeout_rejected_sub))
 
         # >25% uncompensated lost/stalled seconds -> REJECT (500 > 0.25 * 1800 = 450)
         stalled_heavy = {

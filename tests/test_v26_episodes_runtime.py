@@ -285,7 +285,7 @@ class TestV26SessionTelemetryAndStateMachine(unittest.TestCase):
                 "tool_loop",
                 1,
                 {"tool_loop_aborted": True, "tool_loop_reason": "stagnant polling for 8 turns"},
-                "timeout",
+                "tool_loop_aborted",
                 "tool_loop_aborted",
             ),
             ("token_budget", 1, {"token_budget_refused": True}, "timeout", "token_budget_exhausted"),

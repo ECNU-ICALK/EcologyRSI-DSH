@@ -3608,8 +3608,34 @@ class ModelBroker:
                 or norm_pol
                 or norm_cm
             )
+            control_blind = _opt_bool(
+                metrics.get("control_blind")
+                if "control_blind" in metrics
+                else (
+                    cfg.get("control_blind")
+                    if "control_blind" in cfg
+                    else (
+                        fschema.get("control_blind")
+                        if "control_blind" in fschema
+                        else item.get("control_blind")
+                    )
+                )
+            )
+            blend_probe_safe = _opt_bool(
+                metrics.get("blend_probe_safe") if "blend_probe_safe" in metrics else item.get("blend_probe_safe")
+            )
+            standalone_action_probes_na = bool(
+                metrics.get("standalone_action_probes_na")
+                if "standalone_action_probes_na" in metrics
+                else item.get("standalone_action_probes_na")
+            )
+            control_blind_blend_safe = (
+                standalone_action_probes_na
+                and bool(control_blind)
+                and blend_probe_safe is True
+            )
             safe_for_inference = not (
-                (probe_passed is False)
+                (probe_passed is False and not control_blind_blend_safe)
                 or (has_action_policy and action_policy_enforced is False)
             )
             if not include_unsafe and not safe_for_inference:
@@ -3653,6 +3679,8 @@ class ModelBroker:
                 **({"device_used": item["device_used"]} if item.get("device_used") else {}),
                 "probe_pass_rate": probe_pass_rate,
                 "probe_passed": probe_passed,
+                "control_blind": control_blind,
+                "blend_probe_safe": blend_probe_safe,
                 "action_policy_enforced": action_policy_enforced,
                 "standalone_uq_mean": standalone_uq_mean,
                 "blend_uq_gain": blend_uq_gain,

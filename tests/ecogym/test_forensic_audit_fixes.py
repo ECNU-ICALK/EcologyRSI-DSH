@@ -46,7 +46,7 @@ from ecogym.evolution.loop import (
     EvolveConfig,
     Snapshot,
 )
-from ecogym.evolution.relay import TAIL_TOLERANCE, select_finalists
+from ecogym.evolution.relay import select_finalists
 from ecogym.harness import seed
 from ecogym.kernel import clock
 
@@ -1107,10 +1107,13 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
                 ],
             },
         ]
+        # V30 Pillar 1.2: eliminated anchor self-cancellation, so carried leader d_r1a keeps its unshifted
+        # pooled multi-stage location across S1+S2 (above single-stage runner-up d_r2a), while S2 H2H champion
+        # d_r2b (+0.090) cleanly wins #1!
         all4 = select_finalists(stages, limit=4)
-        self.assertEqual([item["digest"] for item in all4], ["d_r2b", "d_r2a", "d_r1a", "d_r1b"])
+        self.assertEqual([item["digest"] for item in all4], ["d_r2b", "d_r1a", "d_r2a", "d_r1b"])
         top2 = select_finalists(stages, limit=2)
-        self.assertEqual([item["digest"] for item in top2], ["d_r2b", "d_r2a"])
+        self.assertEqual([item["digest"] for item in top2], ["d_r2b", "d_r1a"])
         self.assertTrue(all4[0]["relay_origin"]["h2h_champion"])
         self.assertGreater(
             all4[1]["relay_origin"]["calibrated_delta"],
@@ -1173,13 +1176,14 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
                 ],
             },
         ]
+        # V30 Pillar 1.2: Stage 3 H2H champion d3b wins #1; carried leader d2a keeps its unshifted pooled
+        # S2+S3 location (0.075, no self-cancellation down to 0.05!) ahead of d3a (0.06) and earlier-stage d1a/d1b.
         ranked = select_finalists(stages, limit=5)
-        self.assertEqual([item["digest"] for item in ranked], ["d3b", "d3a", "d2a", "d1a", "d1b"])
+        self.assertEqual([item["digest"] for item in ranked], ["d3b", "d2a", "d3a", "d1a", "d1b"])
 
-        # Tail penalty uses 0.5x raw min(per_task) for modest dips (<= 2*task_cap), preventing headroom amplification:
-        # incumbent = 0.6 (headroom = 0.4): task deltas [+0.04 (+0.10 norm), +0.04 (+0.10 norm), -0.02 (-0.05 norm)]
-        # Walsh averages of [0.10, 0.10, -0.05]: [-0.05, 0.025, 0.025, 0.10, 0.10, 0.10] -> hl_norm = 0.0625
-        # Raw 0.5x tail_penalty = 0.5 * max(0, 0.02 - TAIL_TOLERANCE) = 0.00975 -> robust_norm_delta = 0.05275
+        # V30 unified _robust_stage_delta uses noise-calibrated deadzone 0.25*task_cap = 0.0075 (shared with
+        # rank_stage_candidates) and 0.5x raw tail penalty up to 2*task_cap:
+        # hl_norm = 0.0625, worst_loss = 0.02 - 0.0075 = 0.0125 -> tail_penalty = 0.00625 -> 0.05625
         tail_stage = [{
             "stage": 1,
             "candidates": [{"name": "r1a", "label": "g1r1a", "digest": "dt", "behavior": "bt"}],
@@ -1194,7 +1198,7 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
             }],
         }]
         out = select_finalists(tail_stage, limit=1)
-        expected_robust = round(0.0625 - 0.5 * (0.02 - TAIL_TOLERANCE), 6)
+        expected_robust = round(0.0625 - 0.5 * (0.02 - 0.25 * 0.03), 6)
         self.assertAlmostEqual(out[0]["relay_origin"]["robust_norm_delta"], expected_robust, places=5)
 
     def test_relay_duplicate_behavior_same_stage_merges_without_overwriting(self):
@@ -1246,10 +1250,11 @@ class P04RelayAnchorCalibrationTests(unittest.TestCase):
                 ],
             },
         ]
-        # Merged b1a on Stage 2 has mean (0.08 + 0.04) / 2 = 0.06, so r2_other (0.07) beats b1a (0.06)!
+        # Merged b1a on Stage 2 has mean (0.08 + 0.04) / 2 = 0.06, so r2_other (0.07) wins Stage 2 H2H #1;
+        # under V30 (no self-cancellation!), b1a's unshifted pooled 4-task HL across S1 (0.10) + S2 (0.06) is 0.08!
         ranked = select_finalists(stages, limit=2)
         self.assertEqual([item["digest"] for item in ranked], ["d2o", "d2dup"])
-        self.assertAlmostEqual(ranked[1]["relay_origin"]["calibrated_delta"], 0.06, places=4)
+        self.assertAlmostEqual(ranked[1]["relay_origin"]["calibrated_delta"], 0.08, places=4)
 
 
 class P11TemplateOnlyAndFollowUpTests(unittest.TestCase):

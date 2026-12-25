@@ -36,8 +36,6 @@ import numpy as np
 
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.tools import (
-    NEGATIVE_PRE_PROBE_MIN_GAIN,
-    NEGATIVE_PRE_PROBE_SOFT_FLOOR,
     PRE_HORIZON_CATASTROPHIC_CAP,
     PROBE_REPAIR_MIN_GAIN,
     PROBE_REPAIR_SKILL_TOL,
@@ -676,18 +674,18 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
     def test_negative_pre_start_probe_relaxation_replay_ep_8d62(self) -> None:
         """Run #1 ep:8d6261b3efa8 tomato replay: start=+0.1129, pre_start=-0.0642 -> -0.1016, probes 33% -> 100%."""
 
-        self.assertAlmostEqual(NEGATIVE_PRE_PROBE_MIN_GAIN, 0.40, places=4)
-        self.assertAlmostEqual(NEGATIVE_PRE_PROBE_SOFT_FLOOR, -0.05, places=4)
+        # V30 collapsed ad-hoc negative_pre_probe_relaxed into the unified disjoint "probe_repair" regime
+        # with bounded pre_floor = -PROBE_REPAIR_SKILL_TOL (-0.015).
         s_uq = _make_wf_block_eval([1.0 - 0.1129] * 10, stage_name="calibration_uq")
         c_uq = _make_wf_block_eval([1.0 - 0.1315] * 10, stage_name="calibration_uq")  # uq_delta = +0.0186
         s_pre = _make_wf_block_eval([1.0642] * 10, stage_name="calibration_pre")  # pre_start = -0.0642 < 0
-        c_pre = _make_wf_block_eval([1.1016] * 10, stage_name="calibration_pre")  # pre_score = -0.1016 (delta=-0.0374)
+        c_pre = _make_wf_block_eval([1.0762] * 10, stage_name="calibration_pre")  # pre_delta = -0.012 >= -0.015
+        c_pre_deep_v21 = _make_wf_block_eval([1.1016] * 10, stage_name="calibration_pre")  # pre_delta = -0.0374
 
         start_probes = {"status": "failed", "evaluated": 3, "passed": 1, "pass_rate": 0.3333, "all_passed": False}
         cand_probes_100 = {"status": "passed", "evaluated": 3, "passed": 3, "pass_rate": 1.0, "all_passed": True}
 
-        # 1) Exact ep:8d62 replay: pre_start < 0, uq_delta > 0, probe_gain=+0.6667 >= 0.40, pre_delta=-0.0374 >= -0.05
-        #    AND wf_delta=-0.0094 >= -0.015 (probe-repair tolerance) -> PASSES!
+        # 1) Probe repair (33% -> 100%, +66.7pp) with pre_delta=-0.012 >= -0.015 -> PASSES in probe_repair regime!
         res = walk_forward_selection(
             c_uq,
             s_uq,
@@ -699,9 +697,22 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
             min_probe_pass_rate=0.70,
         )
         self.assertTrue(res["passed"], res)
-        self.assertTrue(res.get("negative_pre_probe_relaxed"), res)
-        self.assertAlmostEqual(res["effective_pre_floor"], NEGATIVE_PRE_PROBE_SOFT_FLOOR, places=6)
-        self.assertTrue(res.get("probe_fix_unblocked"), res)
+        self.assertEqual(res.get("pre_regime"), "probe_repair", res)
+        self.assertAlmostEqual(res["effective_pre_floor"], -PROBE_REPAIR_SKILL_TOL, places=6)
+
+        # 1b) Deeper pre_delta=-0.0374 < -0.015 is cleanly blocked (ad-hoc -0.05 negative_pre_probe override deleted)
+        res_v21 = walk_forward_selection(
+            c_uq,
+            s_uq,
+            candidate_pre=c_pre_deep_v21,
+            start_pre=s_pre,
+            candidate_probes=cand_probes_100,
+            start_probes=start_probes,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+        )
+        self.assertFalse(res_v21["passed"], res_v21)
+        self.assertEqual(res_v21["reason"], "pre_fold_regression")
 
         # 2) pre_delta < -0.05 (-0.060) -> STILL BLOCKED (bounded at -0.05)!
         c_pre_deep = _make_wf_block_eval([1.1242] * 10, stage_name="calibration_pre")
@@ -718,14 +729,16 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_deep["passed"], res_deep)
         self.assertEqual(res_deep["reason"], "pre_fold_regression")
 
-        # 3) probe_gain < +0.40 (50% -> 80% = +0.30) -> NOT relaxed, STILL BLOCKED!
-        start_50 = {"status": "failed", "evaluated": 10, "passed": 5, "pass_rate": 0.50, "all_passed": False}
-        cand_80 = {"status": "failed", "evaluated": 10, "passed": 8, "pass_rate": 0.80, "all_passed": False}
+        # 3) probe_gain < +0.15 (60% -> 70% = +0.10) on positive pre_start -> NOT in probe_repair regime, BLOCKED!
+        s_pre_std = _make_wf_block_eval([0.95] * 10, stage_name="calibration_pre")
+        c_pre_std = _make_wf_block_eval([0.962] * 10, stage_name="calibration_pre")  # pre_delta = -0.012
+        start_50 = {"status": "failed", "evaluated": 10, "passed": 6, "pass_rate": 0.60, "all_passed": False}
+        cand_80 = {"status": "passed", "evaluated": 10, "passed": 7, "pass_rate": 0.70, "all_passed": False}
         res_low_gain = walk_forward_selection(
             c_uq,
             s_uq,
-            candidate_pre=c_pre,
-            start_pre=s_pre,
+            candidate_pre=c_pre_std,
+            start_pre=s_pre_std,
             candidate_probes=cand_80,
             start_probes=start_50,
             require_probes=True,
@@ -734,14 +747,14 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_low_gain["passed"], res_low_gain)
         self.assertEqual(res_low_gain["reason"], "pre_fold_regression")
 
-        # 4) Candidate still fails probes (10% -> 55% < 70%) despite +0.45 gain -> STILL BLOCKED!
+        # 4) Candidate still fails probes on positive pre_start (10% -> 55% < 70%) -> STILL BLOCKED!
         start_10 = {"status": "failed", "evaluated": 20, "passed": 2, "pass_rate": 0.10, "all_passed": False}
         cand_55 = {"status": "failed", "evaluated": 20, "passed": 11, "pass_rate": 0.55, "all_passed": False}
         res_fail_p = walk_forward_selection(
             c_uq,
             s_uq,
-            candidate_pre=c_pre,
-            start_pre=s_pre,
+            candidate_pre=c_pre_std,
+            start_pre=s_pre_std,
             candidate_probes=cand_55,
             start_probes=start_10,
             require_probes=True,
@@ -750,8 +763,8 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_fail_p["passed"], res_fail_p)
         self.assertEqual(res_fail_p["reason"], "pre_fold_regression")
 
-        # 5) uq_delta <= 0 -> NOT relaxed, STILL BLOCKED!
-        c_uq_flat = _make_wf_block_eval([1.0 - 0.1129] * 10, stage_name="calibration_uq")
+        # 5) uq_delta below -PROBE_REPAIR_SKILL_TOL (-0.025) -> STILL BLOCKED!
+        c_uq_flat = _make_wf_block_eval([1.0 - 0.085] * 10, stage_name="calibration_uq")
         res_flat = walk_forward_selection(
             c_uq_flat,
             s_uq,
@@ -763,9 +776,9 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
             min_probe_pass_rate=0.70,
         )
         self.assertFalse(res_flat["passed"], res_flat)
-        self.assertEqual(res_flat["reason"], "pre_fold_regression")
+        self.assertIn(res_flat["reason"], ("overall_gain_below_margin", "pre_fold_regression"))
 
-        # 6) Positive pre_start (+0.05 -> +0.0126, same -0.0374 drop) -> NOT relaxed, STILL BLOCKED!
+        # 6) Positive pre_start (+0.05) with deep pre drop (-0.0374 < -0.015) -> STILL BLOCKED!
         s_pre_pos = _make_wf_block_eval([0.95] * 10, stage_name="calibration_pre")
         c_pre_pos = _make_wf_block_eval([0.9874] * 10, stage_name="calibration_pre")
         res_pos = walk_forward_selection(
@@ -781,7 +794,7 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_pos["passed"], res_pos)
         self.assertEqual(res_pos["reason"], "pre_fold_regression")
 
-        # 7) End-to-end EpisodeTools._selection() fetches uncached probes for negative pre_start replay (ep:8d62)!
+        # 7) End-to-end EpisodeTools._selection() fetches uncached probes for probe_repair pre-floor regime!
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bench = synthetic_bench(
@@ -821,7 +834,7 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
             run_probes_mock.assert_called_once()
             self.assertTrue(accepted)
             self.assertTrue(sel["passed"], sel)
-            self.assertTrue(sel.get("negative_pre_probe_relaxed"), sel)
+            self.assertEqual(sel.get("pre_regime"), "probe_repair", sel)
 
     def test_strong_start_probe_repair_skill_tolerance_direct_and_end_to_end(self) -> None:
         self.assertAlmostEqual(PROBE_REPAIR_MIN_GAIN, 0.15, places=4)

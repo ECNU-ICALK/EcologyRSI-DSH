@@ -39,15 +39,14 @@ from ecogym.episodes.agent import SESSION_TELEMETRY_KEYS, Session, run_agent, se
 from ecogym.episodes.gateway import (
     EARLY_PACING_LLM_WAIT_SHARE,
     EARLY_PACING_MAX_REMAINING_SHARE,
-    EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE,
     UPSTREAM_RATE_LIMIT_MIN_INFLIGHT,
     Gateway,
     _limiter_for,
     _UpstreamLimiter,
 )
 from ecogym.episodes.judge import Limits
+from ecogym.episodes.outcome import PROVIDER_STARVED_FALLBACK_MIN_TPS
 from ecogym.episodes.runner import (
-    SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC,
     SLOW_STARVE_UNCOMP_EXCESS_SHARE,
     EpisodeConfig,
     _gateway_telemetry,
@@ -59,8 +58,8 @@ from ecogym.episodes.runner import (
 from ecogym.episodes.sandbox import Runtime
 from ecogym.episodes.tools import (
     LOCAL_PROBE_SAMPLE_SIZE,
+    PRE_HORIZON_CATASTROPHIC_CAP,
     STRONG_TEMPLATE_HORIZON_CAP,
-    STRONG_TEMPLATE_PRE_HORIZON_MULT,
     WALK_FORWARD_SELECTION,
     EpisodeTools,
     apply_probe_non_regression_guard,
@@ -478,14 +477,12 @@ class TestV29IndependentGateAccumulationAndProbeSampleSize(unittest.TestCase):
 
 class TestV29StrongTemplatePreHorizonFloor(unittest.TestCase):
     def test_gh1_mode_b_523_strong_template_blocks_single_horizon_pre_collapse_and_preserves_naive(self) -> None:
-        """gh1_mode_b #523 replay: pre_horizons[6] = -0.0905 must be blocked at -max(0.03, 1.5*task_cap) = -0.045!"""
+        """V30 deleted redundant STRONG_TEMPLATE_PRE_HORIZON_MULT; catastrophic pre_h < -0.10 still hard-blocks."""
 
         horizons = (1, 6, 24)
         # Strong template start: uq start = 0.1921 (err = 0.8079), pre start = 0.0945 (err = 0.9055)
         s_uq = _make_block_eval([0.8079] * 8, stage_name="calibration_uq", horizons=horizons)
         s_pre = _make_block_eval([0.9055] * 8, stage_name="calibration_pre", horizons=horizons)
-        # Candidate matches #523: uq_h = {1: +0.0866, 6: +0.0323, 24: +0.0400},
-        # pre_h = {1: -0.0126, 6: -0.0905, 24: +0.1092} (pre_delta = +0.0020, wf_h[6] = -0.0291 > -0.03).
         c_uq = _make_block_eval(
             [0.8079] * 8,
             stage_name="calibration_uq",
@@ -496,27 +493,26 @@ class TestV29StrongTemplatePreHorizonFloor(unittest.TestCase):
                 24: [0.8079 - 0.0400] * 8,
             },
         )
-        c_pre_523 = _make_block_eval(
+        # Catastrophic single-horizon pre collapse (-0.12 < -PRE_HORIZON_CATASTROPHIC_CAP=-0.10) is blocked!
+        c_pre_cat = _make_block_eval(
             [0.9055] * 8,
             stage_name="calibration_pre",
             horizons=horizons,
             horizon_errors={
-                1: [0.9055 + 0.0126] * 8,
-                6: [0.9055 + 0.0905] * 8,
-                24: [0.9055 - 0.1092] * 8,
+                1: [0.9055 - 0.010] * 8,
+                6: [0.9055 + 0.120] * 8,
+                24: [0.9055 - 0.120] * 8,
             },
         )
         probes_100 = {"status": "passed", "evaluated": 5, "passed": 5, "pass_rate": 1.0, "all_passed": True}
 
-        expected_cap = round(
-            max(STRONG_TEMPLATE_HORIZON_CAP, STRONG_TEMPLATE_PRE_HORIZON_MULT * STRONG_TEMPLATE_HORIZON_CAP), 4
-        )
-        self.assertAlmostEqual(expected_cap, 0.045, places=4)
+        self.assertAlmostEqual(PRE_HORIZON_CATASTROPHIC_CAP, 0.10, places=4)
+        self.assertAlmostEqual(STRONG_TEMPLATE_HORIZON_CAP, 0.03, places=4)
 
         blocked = walk_forward_selection(
             c_uq,
             s_uq,
-            candidate_pre=c_pre_523,
+            candidate_pre=c_pre_cat,
             start_pre=s_pre,
             candidate_probes=probes_100,
             start_probes=probes_100,
@@ -526,10 +522,7 @@ class TestV29StrongTemplatePreHorizonFloor(unittest.TestCase):
         self.assertFalse(blocked["passed"], blocked)
         self.assertEqual(blocked["reason"], "horizon_loss_above_cap")
         self.assertEqual(blocked["tripped_horizon"], 6)
-        self.assertEqual(blocked["tripped_horizon_scope"], "pre_strong_template")
-        self.assertAlmostEqual(blocked["tripped_horizon_cap"], 0.045, places=4)
-        self.assertAlmostEqual(blocked["strong_template_pre_horizon_floor"], -0.045, places=4)
-        self.assertLess(blocked["tripped_horizon_delta"], -0.085)
+        self.assertLess(blocked["tripped_horizon_delta"], -0.03)
 
         # Mild pre_h[6] = -0.030 (within -0.045 floor) on the exact same strong template PASSES cleanly!
         c_pre_mild = _make_block_eval(
@@ -615,23 +608,37 @@ class TestV29UpstreamLimiterAimd429(unittest.TestCase):
             self.assertEqual(lim.limit, expected_limit)
             self.assertGreater(lim.next_dispatch_at, t_val)  # fallback backoff pacing applied when retry_after omitted
 
-        # Gradual additive recovery on sustained 200 streaks after recover_cooldown
-        t_rec = 130.0  # 130 - 109 = 21 >= recover_cooldown (15s)
-        for i in range(5):
-            lim.inflight = 1
-            lim.release(ok=True, now=t_rec + i)
-        self.assertEqual(lim.limit, 1)  # 5 ok not yet 6
+        # V30 TCP slow-start recovery below min_inflight (4): 2 consecutive 200s per +1 step after 10s cooldown
+        t_rec = 130.0  # 130 - 109 = 21 >= min(15, 10)
+        lim.inflight = 1
+        lim.release(ok=True, now=t_rec)
+        self.assertEqual(lim.limit, 1)  # 1 ok not yet 2
         self.assertEqual(lim.consecutive_429, 0)
         lim.inflight = 1
-        lim.release(ok=True, now=t_rec + 5.0)
-        self.assertEqual(lim.limit, 2)  # +1 additive step on 6th consecutive 200!
+        lim.release(ok=True, now=t_rec + 1.0)
+        self.assertEqual(lim.limit, 2)  # +1 slow-start step on 2nd consecutive 200!
 
-        # Next +1 requires another recover_cooldown + 6 consecutive 200s
-        t_rec2 = t_rec + 5.0 + 16.0
-        for i in range(6):
+        # Next +1 below min_inflight requires slow-start cooldown (10s) + 2 consecutive 200s
+        t_rec2 = t_rec + 1.0 + 11.0
+        for i in range(2):
             lim.inflight = 1
             lim.release(ok=True, now=t_rec2 + i)
         self.assertEqual(lim.limit, 3)
+
+        # Once limit reaches min_inflight (4), normal AIMD requires 6 consecutive 200s + 15s recover_cooldown!
+        t_rec3 = t_rec2 + 1.0 + 11.0
+        for i in range(2):
+            lim.inflight = 1
+            lim.release(ok=True, now=t_rec3 + i)
+        self.assertEqual(lim.limit, 4)
+        t_rec4 = t_rec3 + 1.0 + 16.0
+        for i in range(5):
+            lim.inflight = 1
+            lim.release(ok=True, now=t_rec4 + i)
+        self.assertEqual(lim.limit, 4)
+        lim.inflight = 1
+        lim.release(ok=True, now=t_rec4 + 5.0)
+        self.assertEqual(lim.limit, 5)
 
     def test_real_loopback_429_without_retry_after_shrinks_limit_and_sets_jittered_backoff(self) -> None:
         class NoHeader429(http.server.BaseHTTPRequestHandler):
@@ -677,7 +684,6 @@ class TestV29UpstreamLimiterAimd429(unittest.TestCase):
 class TestV29EarlyPacingHintGating(unittest.TestCase):
     def test_pacing_hint_silent_at_20pct_and_40pct_elapsed_and_fires_once_at_60pct(self) -> None:
         self.assertAlmostEqual(EARLY_PACING_LLM_WAIT_SHARE, 0.85, places=4)
-        self.assertAlmostEqual(EARLY_PACING_MIN_BUDGET_ELAPSED_SHARE, 0.35, places=4)
         self.assertAlmostEqual(EARLY_PACING_MAX_REMAINING_SHARE, 0.45, places=4)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -744,7 +750,7 @@ class TestV29EarlyPacingHintGating(unittest.TestCase):
 class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
     def test_uncompensated_slow_throttle_starvation_vs_healthy_40_tps_stream(self) -> None:
         self.assertAlmostEqual(SLOW_STARVE_UNCOMP_EXCESS_SHARE, 0.30, places=4)
-        self.assertAlmostEqual(SLOW_STARVE_HEALTHY_THROUGHPUT_TOK_PER_SEC, 20.0, places=4)
+        self.assertAlmostEqual(PROVIDER_STARVED_FALLBACK_MIN_TPS, 12.0, places=4)
 
         empty_tools = SimpleNamespace(
             evaluations=0, submissions=[], kept_start=None, final=lambda: None, best_passing_eval=lambda: None,
@@ -795,7 +801,8 @@ class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
         self.assertAlmostEqual(telem_h["streaming_tokens_per_sec"], 40.0, places=2)
         self.assertAlmostEqual(telem_h["uncompensated_excess_slow_wait_seconds"], 760.0, places=1)
 
-        # 3) Throttled 15 tok/s stream with uncompensated_excess_slow_wait = 600s >= 0.30*1800 (540s) -> STARVED!
+        # 3) Throttled 15 tok/s stream relative to calibrated 40 tok/s baseline (< 0.65 * 40 = 26 tok/s)
+        #    with uncompensated_excess_slow_wait = 600s >= 0.30*1800 (540s) -> STARVED!
         throttled_15tps = SimpleNamespace(
             status="timeout",
             exit_code=-9,
@@ -806,11 +813,14 @@ class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
             answered_calls=12,
             slow_call_count=6,
             excess_slow_wait_seconds=660.0,
-            slow_wait_compensated_seconds=60.0,  # uncompensated = 600.0 >= 540.0
+            slow_wait_compensated_seconds=0.0,
             llm_wait_seconds=1200.0,
             ttfb_excess_seconds=0.0,
             stream_pause_seconds=0.0,
-            output_tokens=18_000,  # 18_000 / 1200 = 15.0 tok/s (< 20.0, >= 12.0!)
+            output_tokens=18_000,  # 18_000 / 1200 = 15.0 tok/s (< 0.65 * 40.0 = 26.0!)
+            baseline_stream_tps=40.0,
+            throttle_excess_seconds=660.0,
+            throttle_compensated_seconds=60.0,  # uncompensated = 600.0 >= 540.0
         )
         starved_t, telem_t = _is_slow_stream_provider_starved(throttled_15tps, progressed_tools, 1800.0)
         self.assertTrue(starved_t, telem_t)
@@ -820,14 +830,15 @@ class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
         self.assertIsNotNone(diag_t)
         self.assertIn("uncompensated_slow=600s", diag_t or "")
 
-        # 4) Same 15 tok/s stream when slow_wait compensation brings uncompensated below 0.30*budget -> NOT starved!
+        # 4) Same 15 tok/s stream when throttle compensation brings uncompensated below 0.15*budget -> NOT starved!
         compensated_15tps = SimpleNamespace(**{
             **throttled_15tps.__dict__,
-            "slow_wait_compensated_seconds": 180.0,  # uncompensated = 660 - 180 = 480 < 540
+            "slow_wait_compensated_seconds": 0.0,
+            "throttle_compensated_seconds": 500.0,  # uncompensated = 160 < 270 (0.15 * 1800)
         })
         starved_c, telem_c = _is_slow_stream_provider_starved(compensated_15tps, progressed_tools, 1800.0)
         self.assertFalse(starved_c, telem_c)
-        self.assertAlmostEqual(telem_c["uncompensated_excess_slow_wait_seconds"], 480.0, places=1)
+        self.assertAlmostEqual(telem_c["uncompensated_excess_slow_wait_seconds"], 160.0, places=1)
 
         # 5) Unknown tps (no output_tokens) + low_progress + uncompensated >= 0.30*budget -> STARVED!
         low_prog_uncomp = SimpleNamespace(
@@ -897,7 +908,7 @@ class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
                     trajectory=traj,
                     runtime=rt,
                 )
-            self.assertEqual(sess.status, "timeout")
+            self.assertEqual(sess.status, "tool_loop_aborted")
             self.assertEqual(sess.termination_reason, "tool_loop_aborted")
             self.assertTrue(sess.tool_loop_aborted)
             self.assertIn("no-op", sess.tool_loop_reason)
@@ -996,7 +1007,7 @@ class TestV29SlowThrottleStarvationAndToolLoopAborted(unittest.TestCase):
                 res = run_episode(EpisodeConfig(task="synthetic", minutes=30.0), ledger_path, bench=bench)
             fake_gw.close()
 
-            self.assertEqual(res["status"], "timeout")
+            self.assertEqual(res["status"], "tool_loop_aborted")
             self.assertEqual(res["termination_reason"], "tool_loop_aborted")
             self.assertTrue(res["tool_loop_aborted"])
             self.assertFalse(res["provider_starved"])
