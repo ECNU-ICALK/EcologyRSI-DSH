@@ -40,13 +40,14 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
+      gap: 8px;
       flex-shrink: 0;
+      overflow: hidden;
     }
 
     .sealed-title {
       font-family: var(--font-serif);
-      font-size: 14.5px;
+      font-size: 14.3px;
       font-weight: 700;
       color: var(--gold-text);
       line-height: 1.15;
@@ -55,12 +56,19 @@
 
     .sealed-num {
       font-family: var(--font-mono);
-      font-size: 13.6px;
+      font-size: 13.5px;
       font-weight: 700;
       color: #4A3306;
       margin-top: 3px;
       white-space: nowrap;
-      letter-spacing: -0.2px;
+      letter-spacing: -0.45px;
+    }
+
+    .val-halo {
+      paint-order: stroke;
+      stroke: #FDFBF5;
+      stroke-width: 4.5px;
+      stroke-linejoin: round;
     }
   </style>
 </head>
@@ -89,29 +97,29 @@
         <!-- Row 1: Past-Only 0.1455 (w=98.9 -> 246.9) -->
         <text x="142" y="40" text-anchor="end" font-family="Georgia, serif" font-size="14.5" fill="#4A5550">Past-Only</text>
         <path d="M148,27 H242.9 Q246.9,27 246.9,31 V39 Q246.9,43 242.9,43 H148 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.4"/>
-        <text x="252" y="40" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#4A5550">0.146</text>
+        <text x="252" y="40" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#4A5550">0.146</text>
 
         <!-- Row 2: Gen-0 Seed 0.1469 (w=99.9 -> 247.9) -->
         <text x="142" y="62" text-anchor="end" font-family="Georgia, serif" font-size="14.5" fill="#4A5550">Gen-0 Seed</text>
         <path d="M148,49 H243.9 Q247.9,49 247.9,53 V61 Q247.9,65 243.9,65 H148 Z" fill="#D9CCA2" stroke="#6E6339" stroke-width="1.4"/>
-        <text x="253" y="62" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#4F4523">0.147</text>
+        <text x="253" y="62" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#4F4523">0.147</text>
 
         <!-- Row 3: Expert 0.2321 (w=157.8 -> 305.8) -->
         <text x="142" y="84" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.5" fill="#785715">Expert (Eq.)</text>
         <path d="M148,71 H301.8 Q305.8,71 305.8,75 V83 Q305.8,87 301.8,87 H148 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.5"/>
-        <text x="311" y="84" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#785715">0.232</text>
+        <text x="311" y="84" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#785715">0.232</text>
 
         <!-- Row 4: Mode B (CUDA TimeXer) 0.2297 (w=156.2 -> 304.2) -->
         <text x="142" y="106" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.5" fill="#183D61">Mode B (TimeXer)</text>
         <path d="M148,93 H300.2 Q304.2,93 304.2,97 V105 Q304.2,109 300.2,109 H148 Z" fill="#27537A" stroke="#183D61" stroke-width="1.6"/>
-        <text x="310" y="106" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">0.230</text>
+        <text x="310" y="106" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">0.230</text>
         <rect x="358" y="92" width="108" height="18" rx="4" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.3"/>
         <text x="412" y="105.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">100% · CUDA</text>
 
         <!-- Row 5: Mode A (CPU G2) 0.2495 (w=169.7 -> 317.7) HERO -->
         <text x="142" y="129" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.6" fill="#154023">Mode A (CPU G2)</text>
         <path d="M148,115 H313.7 Q317.7,115 317.7,119 V128 Q317.7,132 313.7,132 H148 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.8"/>
-        <text x="323" y="129" font-family="Menlo, monospace" font-weight="700" font-size="14.5" fill="#154023">0.250</text>
+        <text x="323" y="129" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14.5" fill="#154023">0.250</text>
         <rect x="372" y="114.5" width="178" height="19" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
         <text x="461" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">100% · Beats Expert</text>
 
@@ -146,24 +154,24 @@
         <!-- Row 2: Naive 0.000 -->
         <text x="138" y="220" text-anchor="end" font-family="Georgia, serif" font-size="14.2" fill="#4A5550">Naive</text>
         <rect x="253.5" y="208" width="5" height="15" rx="2" fill="#707872"/>
-        <text x="264" y="220" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.000</text>
+        <text x="264" y="220" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.000</text>
 
         <!-- Row 3: Gen-0 Seed +0.0524 (w=40.9 -> x=256..296.9) -->
         <text x="138" y="239" text-anchor="end" font-family="Georgia, serif" font-size="14.2" fill="#4A5550">Gen-0 Seed</text>
         <path d="M256,227 H292.9 Q296.9,227 296.9,231 V238 Q296.9,242 292.9,242 H256 Z" fill="#D9CCA2" stroke="#6E6339" stroke-width="1.4"/>
-        <text x="303" y="239" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4F4523">+0.052</text>
+        <text x="303" y="239" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4F4523">+0.052</text>
 
         <!-- Row 4: Mode A (G2 S1*) +0.0826 (w=64.4 -> x=256..320.4) -->
         <text x="138" y="258" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#1B4D2B">Mode A (G2 S1*)</text>
         <path d="M256,246 H316.4 Q320.4,246 320.4,250 V257 Q320.4,261 316.4,261 H256 Z" fill="#469666" stroke="#1B4D2B" stroke-width="1.5" stroke-dasharray="4 2"/>
-        <text x="326" y="258" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">+0.083</text>
+        <text x="326" y="258" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">+0.083</text>
         <rect x="383" y="245.5" width="66" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.2"/>
         <text x="416" y="258.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">75% S1</text>
 
         <!-- Row 5: Mode B (G1 Adopted) +0.0954 (w=74.4 -> x=256..330.4) HERO -->
         <text x="138" y="278" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.3" fill="#183D61">Mode B (G1 Ad.)</text>
         <path d="M256,265 H326.4 Q330.4,265 330.4,269 V277 Q330.4,281 326.4,281 H256 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.8"/>
-        <text x="336" y="278" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">+0.095</text>
+        <text x="336" y="278" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">+0.095</text>
         <rect x="394" y="264.5" width="154" height="18.5" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.4"/>
         <text x="471" y="278" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">89.6% · 7/8 &gt; Exp</text>
 
@@ -200,9 +208,9 @@
           <line x1="501.0" y1="16" x2="501.0" y2="246"/> <!-- 0.50 -->
         </g>
 
-        <!-- Warm Blush Caution Zone (High Skill / Low Causality 34-70%) — cleanly encloses Online Ridge & clears Past-Only (GH)! -->
-        <rect x="195" y="101" width="353" height="139" rx="8" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.7" stroke-dasharray="5 3.5"/>
-        <text x="371.5" y="233" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#9E252E">Caution: High Skill, Low Causality (34–70%)</text>
+        <!-- Warm Blush Caution Zone (High Skill / Low Causality 34-70%) — cleanly encloses Online Ridge (~10px inner margin) & clears Past-Only (GH)! -->
+        <rect x="180" y="101" width="368" height="139" rx="8" fill="#FDF1F2" stroke="#C23A43" stroke-width="1.7" stroke-dasharray="5 3.5"/>
+        <text x="364" y="233" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-weight="700" font-size="13.5" fill="#9E252E">Caution: High Skill, Low Causality (34–70%)</text>
 
         <!-- UNOCCUPIED TARGET ZONE (Top-Right Pine Dashed Box) -->
         <rect x="330" y="9" width="220" height="87" rx="8" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="2" stroke-dasharray="6 3.5"/>
@@ -271,12 +279,12 @@
         <text x="340" y="194.5" text-anchor="end" font-family="Georgia, serif" font-size="13.5" fill="#183D61">Chronos-2</text>
 
         <!-- 4. Past-Only Landmarks -->
-        <!-- Past-Only GH (0.152, 39%) -> (91.9, 195.2) -->
+        <!-- Past-Only GH (0.152, 39%) -> (91.9, 195.2), label placed cleanly above dot in open space -->
         <circle cx="91.9" cy="195.2" r="5" fill="#A6A093" stroke="#1E2A26" stroke-width="1.4"/>
-        <text x="99" y="199" font-family="Georgia, serif" font-style="italic" font-size="13.5" letter-spacing="-0.3" fill="#5A635D">Past-Only (GH)</text>
+        <text x="72" y="182" class="val-halo" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#5A635D">Past-Only (GH)</text>
         <!-- Past-Only MC (0.210, 30%) -> (160.1, 219.2) -->
         <circle cx="160.1" cy="219.2" r="5" fill="#A6A093" stroke="#1E2A26" stroke-width="1.4"/>
-        <text x="151" y="224" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#5A635D">Past (MC)</text>
+        <text x="151" y="224" class="val-halo" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#5A635D">Past (MC)</text>
 
         <!-- Spines -->
         <line x1="66" y1="16" x2="66" y2="246" stroke="#1E2A26" stroke-width="2"/>
@@ -337,18 +345,18 @@
         <!-- 1. Past-Only 0.1229 (w=87.3 -> 232.3) -->
         <text x="139" y="35" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#4A5550">Past-Only</text>
         <path d="M145,23 H228.3 Q232.3,23 232.3,27 V34 Q232.3,38 228.3,38 H145 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.4"/>
-        <text x="238" y="35" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.123</text>
+        <text x="238" y="35" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.123</text>
 
         <!-- 2. Expert 0.2391 (w=169.8 -> 314.8) -->
         <text x="139" y="55" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#785715">Expert (Eq.)</text>
         <path d="M145,43 H310.8 Q314.8,43 314.8,47 V54 Q314.8,58 310.8,58 H145 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.4"/>
-        <text x="321" y="55" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.239</text>
+        <text x="321" y="55" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.239</text>
 
         <!-- 3. Mode B (2xCUDA) 0.2738 (w=194.4 -> 339.4), seed 0.1868 (277.6) -->
         <text x="139" y="75" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#183D61">Mode B (2×CUDA)</text>
         <path d="M145,63 H335.4 Q339.4,63 339.4,67 V74 Q339.4,78 335.4,78 H145 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.5"/>
         <circle cx="277.6" cy="70.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="345" y="75" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.274</text>
+        <text x="345" y="75" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.274</text>
         <rect x="394" y="62.5" width="52" height="16.5" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.2"/>
         <text x="420" y="75" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">100%</text>
 
@@ -356,7 +364,7 @@
         <text x="139" y="95" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#183D61">Mode B (V21)</text>
         <path d="M145,83 H340.0 Q344.0,83 344.0,87 V94 Q344.0,98 340.0,98 H145 Z" fill="#46739C" stroke="#183D61" stroke-width="1.5"/>
         <circle cx="306.7" cy="90.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="350" y="95" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.280</text>
+        <text x="350" y="95" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.280</text>
         <rect x="399" y="82.5" width="56" height="16.5" rx="3.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.2"/>
         <text x="427" y="95" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">95.3%</text>
 
@@ -364,7 +372,7 @@
         <text x="139" y="115" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#154023">Mode A (V23)</text>
         <path d="M145,103 H346.5 Q350.5,103 350.5,107 V114 Q350.5,118 346.5,118 H145 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.5"/>
         <circle cx="304.0" cy="110.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="356" y="115" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">0.290</text>
+        <text x="356" y="115" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">0.290</text>
         <rect x="405" y="102.5" width="56" height="16.5" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.2"/>
         <text x="433" y="115" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">99.2%</text>
 
@@ -372,7 +380,7 @@
         <text x="139" y="136" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#154023">Mode A (V21)</text>
         <path d="M145,123 H350.3 Q354.3,123 354.3,127 V135 Q354.3,139 350.3,139 H145 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.7"/>
         <circle cx="272.6" cy="131" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="360" y="136" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#154023">0.295</text>
+        <text x="360" y="136" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#154023">0.295</text>
         <rect x="410" y="122.5" width="118" height="17" rx="3.5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.3"/>
         <text x="469" y="135.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">94.1% · Peak</text>
 
@@ -388,18 +396,18 @@
         <!-- 1. Past-Only 0.1833 (w=130.1 -> 275.1) -->
         <text x="139" y="182" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#4A5550">Past-Only</text>
         <path d="M145,170 H271.1 Q275.1,170 275.1,174 V181 Q275.1,185 271.1,185 H145 Z" fill="#C4BCA9" stroke="#5A5344" stroke-width="1.4"/>
-        <text x="281" y="182" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.183</text>
+        <text x="281" y="182" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.183</text>
 
         <!-- 2. Expert 0.2878 (w=204.3 -> 349.3) -->
         <text x="139" y="202" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#785715">Expert (Eq.)</text>
         <path d="M145,190 H345.3 Q349.3,190 349.3,194 V201 Q349.3,205 345.3,205 H145 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.4"/>
-        <text x="355" y="202" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.288</text>
+        <text x="355" y="202" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.288</text>
 
         <!-- 3. Ungated V15 0.2925 (w=207.7 -> 352.7), seed 0.2361 (312.6) -->
         <text x="139" y="222" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="14" fill="#9E252E">Ungated V15</text>
         <path d="M145,210 H348.7 Q352.7,210 352.7,214 V221 Q352.7,225 348.7,225 H145 Z" fill="#E5989F" stroke="#9D4B55" stroke-width="1.5" stroke-dasharray="4 2"/>
         <circle cx="312.6" cy="217.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="358" y="222" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#9E252E">0.293</text>
+        <text x="358" y="222" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#9E252E">0.293</text>
         <rect x="407" y="209.5" width="96" height="17" rx="3.5" fill="#F8E4E7" stroke="#B8323B" stroke-width="1.4"/>
         <text x="455" y="222.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#A6262F">65% ✕ FAIL</text>
 
@@ -407,7 +415,7 @@
         <text x="139" y="242" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#183D61">Mode B (V21)</text>
         <path d="M145,230 H358.6 Q362.6,230 362.6,234 V241 Q362.6,245 358.6,245 H145 Z" fill="#27537A" stroke="#183D61" stroke-width="1.5"/>
         <circle cx="330.9" cy="237.5" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="368" y="242" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.307</text>
+        <text x="368" y="242" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.307</text>
         <rect x="417" y="229.5" width="56" height="16.5" rx="3.5" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.2"/>
         <text x="445" y="242" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">93.0%</text>
 
@@ -415,12 +423,13 @@
         <text x="139" y="263" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#154023">Mode A (V16)</text>
         <path d="M145,250 H383.8 Q387.8,250 387.8,254 V262 Q387.8,266 383.8,266 H145 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.7"/>
         <circle cx="344.4" cy="258" r="4.2" fill="#FFFFFF" stroke="#1E2A26" stroke-width="1.7"/>
-        <text x="394" y="263" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#154023">0.342</text>
+        <text x="394" y="263" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#154023">0.342</text>
         <rect x="444" y="249.5" width="108" height="17" rx="3.5" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.3"/>
         <text x="498" y="262.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">92.5% · 8/8</text>
 
-        <!-- Spines & Ticks -->
-        <line x1="145" y1="21" x2="145" y2="274" stroke="#1E2A26" stroke-width="1.9"/>
+        <!-- Split Spines & Ticks (never crossing Section 2 heading!) -->
+        <line x1="145" y1="21"  x2="145" y2="144" stroke="#1E2A26" stroke-width="1.9"/>
+        <line x1="145" y1="168" x2="145" y2="274" stroke="#1E2A26" stroke-width="1.9"/>
         <line x1="145" y1="274" x2="404" y2="274" stroke="#1E2A26" stroke-width="1.6"/>
         <text x="145" y="288" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.00</text>
         <text x="216" y="288" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
@@ -467,22 +476,22 @@
         <!-- 1. Expert 0.4055 (w=162.2 -> 288.2) -->
         <text x="120" y="37" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#785715">Expert (Eq.)</text>
         <path d="M126,24 H284.2 Q288.2,24 288.2,28 V36 Q288.2,40 284.2,40 H126 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.4"/>
-        <text x="294" y="37" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.406</text>
+        <text x="294" y="37" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.406</text>
 
         <!-- 2. ET Online 0.4799 (w=192.0 -> 318.0) -->
         <text x="120" y="59" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#7D3F1E">ET Online</text>
         <path d="M126,46 H314.0 Q318.0,46 318.0,50 V58 Q318.0,62 314.0,62 H126 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
-        <text x="324" y="59" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#7D3F1E">0.480</text>
+        <text x="324" y="59" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#7D3F1E">0.480</text>
 
         <!-- 3. TabPFNv2 0.4859 (w=194.4 -> 320.4) -->
         <text x="120" y="81" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#183D61">TabPFNv2</text>
         <path d="M126,68 H316.4 Q320.4,68 320.4,72 V80 Q320.4,84 316.4,84 H126 Z" fill="#3E6891" stroke="#183D61" stroke-width="1.5"/>
-        <text x="326" y="81" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.486</text>
+        <text x="326" y="81" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#183D61">0.486</text>
 
         <!-- 4. Mode A (CPU) 0.4923 (w=196.9 -> 322.9) HERO #1 -->
         <text x="120" y="104" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#154023">Mode A (CPU)</text>
         <path d="M126,90 H318.9 Q322.9,90 322.9,94 V103 Q322.9,107 318.9,107 H126 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.8"/>
-        <text x="329" y="103" font-family="Menlo, monospace" font-weight="700" font-size="14.5" fill="#154023">0.492</text>
+        <text x="329" y="103" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14.5" fill="#154023">0.492</text>
         <rect x="380" y="90" width="154" height="18" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
         <text x="457" y="103.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">#1 OVERALL SOTA</text>
 
@@ -495,26 +504,26 @@
         <!-- 1. Expert 0.1464 (w=58.6 -> 184.6) -->
         <text x="120" y="156" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#785715">Expert (Eq.)</text>
         <path d="M126,143 H180.6 Q184.6,143 184.6,147 V155 Q184.6,159 180.6,159 H126 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.4"/>
-        <text x="191" y="156" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.146</text>
+        <text x="191" y="156" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#785715">0.146</text>
 
         <!-- 2. Mode A (CPU) 0.2180 (w=87.2 -> 213.2) -->
         <text x="120" y="178" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14" fill="#154023">Mode A (CPU)</text>
         <path d="M126,165 H209.2 Q213.2,165 213.2,169 V177 Q213.2,181 209.2,181 H126 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.5"/>
-        <text x="219" y="178" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">0.218</text>
+        <text x="219" y="178" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#154023">0.218</text>
         <rect x="267" y="164.5" width="149" height="17.5" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.3"/>
         <text x="341.5" y="177.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.25" fill="#154023">#1 CPU (ho 0.216)</text>
 
         <!-- 3. Mode B (GPU) 0.2542 (w=101.7 -> 227.7) HERO -->
         <text x="120" y="200" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="14.2" fill="#183D61">Mode B (GPU)</text>
         <path d="M126,187 H223.7 Q227.7,187 227.7,191 V199 Q227.7,203 223.7,203 H126 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.7"/>
-        <text x="234" y="200" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">0.254</text>
+        <text x="234" y="200" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="14" fill="#183D61">0.254</text>
         <rect x="282" y="186.5" width="142" height="17.5" rx="4" fill="#E5EFF9" stroke="#2A5885" stroke-width="1.4"/>
         <text x="353" y="199.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" letter-spacing="-0.25" fill="#183D61">Chronos-3 Fusion</text>
 
         <!-- 4. Chronos-3 Cov 0.2690 (w=107.6 -> 233.6) -->
         <text x="120" y="222" text-anchor="end" font-family="Georgia, serif" font-size="14" fill="#4A5550">Chronos-3 Cov</text>
         <path d="M126,209 H229.6 Q233.6,209 233.6,213 V221 Q233.6,225 229.6,225 H126 Z" fill="#6F869B" stroke="#3C4E5E" stroke-width="1.4"/>
-        <text x="240" y="222" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.269</text>
+        <text x="240" y="222" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.8" fill="#4A5550">0.269</text>
         <rect x="288" y="208.5" width="96" height="17.5" rx="4" fill="#F3E9CB" stroke="#8C7E55" stroke-width="1.2"/>
         <text x="336" y="221.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">Track I FM</text>
 
@@ -527,8 +536,9 @@
         <text x="493" y="220.5" text-anchor="middle" font-family="Georgia, serif" font-size="13.5" fill="#183D61">GH: B +0.108</text>
         <text x="493" y="237.5" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="13.5" fill="#5A635D">vs Expert</text>
 
-        <!-- Spines & Ticks -->
-        <line x1="126" y1="21" x2="126" y2="230" stroke="#1E2A26" stroke-width="1.9"/>
+        <!-- Split Spines & Ticks (never crossing Section 2 heading!) -->
+        <line x1="126" y1="21"  x2="126" y2="112" stroke="#1E2A26" stroke-width="1.9"/>
+        <line x1="126" y1="141" x2="126" y2="230" stroke="#1E2A26" stroke-width="1.9"/>
         <line x1="126" y1="230" x2="346" y2="230" stroke="#1E2A26" stroke-width="1.6"/>
         <text x="126" y="246" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.0</text>
         <text x="166" y="246" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.1</text>
@@ -541,11 +551,14 @@
 
     <!-- Bottom Butter-Gold Sealed Callout Bar -->
     <div class="sealed-bar">
-      <div>
+      <div style="min-width:0;">
         <div class="sealed-title">Sealed Future Validation (10 Greenhouse · Unseen Future)</div>
-        <div class="sealed-num">0.093→0.175 (+0.082 · +88% rel · 9/10 sites · CI&gt;0)</div>
+        <div class="sealed-num">0.093 → 0.175 (+0.082 · +88% rel · 9/10 sites · CI &gt; 0)</div>
       </div>
-      <span class="stamp stamp-pass" style="font-size:13.8px; padding:5px 8px;">SEALED PASS</span>
+      <div class="stamp stamp-pass" style="font-size:13.8px; padding:4px 9px; flex-direction:column; line-height:1.15; flex-shrink:0;">
+        <span>SEALED</span>
+        <span>PASS</span>
+      </div>
     </div>
   </div>
 
