@@ -104,10 +104,24 @@ def _canonical_control_mask(raw: Any) -> dict[str, list[str]]:
     return out
 
 
+_STAGE_CACHE_ALLOWED_REQ_KEYS = frozenset({{
+    "history_tail",
+    "history",
+    "values",
+    "payload",
+    "future",
+    "future_covariates",
+    "segment_id",
+    "time",
+    "_ecogym_inferred_time",
+}})
+
+
 def _origin_fingerprint(
     hist_tail: np.ndarray,
     fut_2d: np.ndarray | None,
     seg_tail: np.ndarray | None,
+    time_tail: np.ndarray | None = None,
 ) -> bytes:
     h = hashlib.blake2b(digest_size=16)
     arr_h = np.ascontiguousarray(hist_tail, dtype=np.float64)
@@ -136,7 +150,30 @@ def _origin_fingerprint(
         h.update(arr_s.tobytes())
     else:
         h.update(b"S0")
+    if time_tail is not None:
+        arr_t = np.ascontiguousarray(time_tail, dtype=np.int64).reshape(-1)
+        h.update(b"T")
+        h.update(str(arr_t.shape).encode("ascii"))
+        h.update(arr_t.tobytes())
     return h.digest()
+
+
+def _tsfm_history_fp(arr: np.ndarray, context_length: int) -> str:
+    mat = np.asarray(arr, dtype=np.float64)
+    if mat.ndim == 1:
+        mat = mat[:, None]
+    eff_ctx = max(1, int(context_length))
+    if mat.shape[0] > eff_ctx:
+        mat = mat[-eff_ctx:]
+    mat = np.ascontiguousarray(mat, dtype=np.float64)
+    if np.isnan(mat).any():
+        mat = mat.copy()
+        mat[np.isnan(mat)] = np.nan
+    h = hashlib.blake2b(digest_size=16)
+    h.update(b"TSFMH")
+    h.update(str(mat.shape).encode("ascii"))
+    h.update(mat.tobytes())
+    return h.hexdigest()
 
 
 def _stage_cache_context_sig(
@@ -148,6 +185,7 @@ def _stage_cache_context_sig(
     ctrl_mask: Mapping[str, Sequence[str]],
     has_future: bool,
     has_segment: bool,
+    has_time: bool = False,
 ) -> str:
     spec_sig = ""
     if isinstance(spec, Mapping) and spec:
@@ -165,6 +203,7 @@ def _stage_cache_context_sig(
             "ctrl_mask": {{str(k): list(v) for k, v in ctrl_mask.items()}},
             "has_future": bool(has_future),
             "has_segment": bool(has_segment),
+            "has_time": bool(has_time),
         }},
         sort_keys=True,
         separators=(",", ":"),
@@ -984,6 +1023,15 @@ def forecast_tsfm(
             raw_payload["use_known_future"] = bool(use_known_future)
         if isinstance(spec, dict) and spec:
             raw_payload["spec"] = dict(spec)
+        if history is not None:
+            try:
+                raw_hmat, _ = _to_numeric_matrix_with_cols(history, spec)
+                if raw_hmat.ndim == 2 and raw_hmat.shape[0] > 0:
+                    raw_payload["raw_history_len"] = int(raw_hmat.shape[0])
+                    raw_payload["raw_history_fp"] = _tsfm_history_fp(raw_hmat, int(context_length))
+                    raw_payload["allow_raw_fallback"] = True
+            except Exception:
+                pass
         raw_arrays: dict[str, np.ndarray] | None = None
         if future is not None and (use_known_future is None or bool(use_known_future)):
             fcov_mat, fcov_cols = _to_future_array_with_cols(future, requested_columns=req_fcols)
@@ -996,7 +1044,8 @@ def forecast_tsfm(
                         future_to_past_col_map, dtype=np.int32
                     ).reshape(-1)
         result, _ = _dispatch("forecast_tsfm", raw_payload, raw_arrays)
-        return _restore_forecasts(result["forecasts"])
+        if not result.get("raw_history_mismatch"):
+            return _restore_forecasts(result["forecasts"])
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
     arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
@@ -1397,7 +1446,12 @@ def predict_artifact(
     sub_hist_cache: np.ndarray | None = None
     sub_fut_cache: np.ndarray | None = None
     sub_seg_cache: np.ndarray | None = None
-    if _is_judge_mode() and "X_test" not in arrays:
+    sub_time_cache: np.ndarray | None = None
+    if (
+        _is_judge_mode()
+        and "X_test" not in arrays
+        and all(str(k) in _STAGE_CACHE_ALLOWED_REQ_KEYS for k in arrays)
+    ):
         for _hk in ("history_tail", "history", "values", "payload"):
             cand_h = arrays.get(_hk)
             if isinstance(cand_h, np.ndarray) and cand_h.ndim == 2 and cand_h.shape[0] > 0:
@@ -1408,6 +1462,16 @@ def predict_artifact(
             if sub_fut_cache is None:
                 sub_fut_cache = arrays.get("future_covariates")
             sub_seg_cache = arrays.get("segment_id")
+            raw_tc = arrays.get("time")
+            if raw_tc is None:
+                raw_tc = arrays.get("_ecogym_inferred_time")
+            if raw_tc is not None:
+                tc_arr = np.asarray(raw_tc, dtype=np.int64).reshape(-1)
+                if tc_arr.shape[0] == int(sub_hist_cache.shape[0]):
+                    sub_time_cache = tc_arr
+                else:
+                    sub_hist_cache = None
+        if sub_hist_cache is not None:
             cache_ctx_sig = _stage_cache_context_sig(
                 str(digest),
                 spec,
@@ -1417,18 +1481,25 @@ def predict_artifact(
                 eff_ctrl_mask,
                 sub_fut_cache is not None,
                 sub_seg_cache is not None,
+                sub_time_cache is not None,
             )
             for c_key in reversed(list(_STAGE_DENSE_CACHE.keys())):
                 entry = _STAGE_DENSE_CACHE.get(c_key)
                 if entry is None or entry.get("ctx_sig") != cache_ctx_sig:
                     continue
-                use_len = min(int(sub_hist_cache.shape[0]), int(entry["fp_len"]))
+                if bool(entry.get("has_time", False)) != (sub_time_cache is not None):
+                    continue
+                ent_fp_len = int(entry["fp_len"])
+                if bool(entry.get("exact_tail", False)) and int(sub_hist_cache.shape[0]) > ent_fp_len:
+                    continue
+                use_len = min(int(sub_hist_cache.shape[0]), ent_fp_len)
                 seg_sl = (
                     sub_seg_cache[-use_len:]
                     if (sub_seg_cache is not None and int(sub_seg_cache.shape[0]) >= use_len)
                     else sub_seg_cache
                 )
-                fp = _origin_fingerprint(sub_hist_cache[-use_len:], sub_fut_cache, seg_sl)
+                time_sl = sub_time_cache[-use_len:] if sub_time_cache is not None else None
+                fp = _origin_fingerprint(sub_hist_cache[-use_len:], sub_fut_cache, seg_sl, time_sl)
                 row_fc = entry["lookup"].get(fp)
                 if row_fc is not None:
                     _STAGE_DENSE_CACHE.pop(c_key, None)
@@ -1491,6 +1562,8 @@ def predict_artifact(
             cache_entry: dict[str, Any] = {{
                 "ctx_sig": cache_ctx_sig,
                 "fp_len": sc_fp_len,
+                "exact_tail": bool(scache_meta.get("exact_tail", False)),
+                "has_time": bool(scache_meta.get("has_time", False)),
                 "targets": sc_targets,
                 "lookup": lookup_map,
             }}
