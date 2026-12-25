@@ -426,6 +426,27 @@ class TestV32WS2ModeBModels(unittest.TestCase):
             np.testing.assert_allclose(out_u0["forecasts"][1], out_base["forecasts"][1], atol=1e-9)
             self.assertGreater(float(np.max(np.abs(out_u1["forecasts"][1] - out_base["forecasts"][1]))), 1000.0)
 
+            # Name-mapped stitching when len(spec["targets"]) > len(onnx_output_targets)
+            spec_superset = {**spec, "targets": ["y_missing", "y0", "y1"]}
+            cm_sup = {"y_missing": [], "y0": ["u0"], "y1": ["u1"]}
+            out_sup_base, meta_sup = wm._predict_from_artifact(
+                Path("fake.onnx"), {}, {"history_tail": hist, "future": fut_base},
+                device="cpu", spec=spec_superset, future_columns=["u0", "u1", "temp"], control_mask=cm_sup,
+            )
+            out_sup_u1, _ = wm._predict_from_artifact(
+                Path("fake.onnx"), {}, {"history_tail": hist, "future": fut_pert_u1},
+                device="cpu", spec=spec_superset, future_columns=["u0", "u1", "temp"], control_mask=cm_sup,
+            )
+            out_sup_u0, _ = wm._predict_from_artifact(
+                Path("fake.onnx"), {}, {"history_tail": hist, "future": fut_pert_u0},
+                device="cpu", spec=spec_superset, future_columns=["u0", "u1", "temp"], control_mask=cm_sup,
+            )
+            self.assertEqual(meta_sup["targets"], ["y0", "y1"])
+            np.testing.assert_allclose(out_sup_base["forecasts"][0], [15.0, 16.0], atol=1e-9)
+            np.testing.assert_allclose(out_sup_u1["forecasts"][0], out_sup_base["forecasts"][0], atol=1e-9)
+            np.testing.assert_allclose(out_sup_base["forecasts"][1], [410.0, 412.0], atol=1e-9)
+            np.testing.assert_allclose(out_sup_u0["forecasts"][1], out_sup_base["forecasts"][1], atol=1e-9)
+
             # Fail closed when future_columns is missing for named allowed control_mask
             with self.assertRaises(ValueError):
                 wm._predict_from_artifact(

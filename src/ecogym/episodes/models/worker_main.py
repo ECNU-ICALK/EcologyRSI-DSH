@@ -9183,7 +9183,7 @@ def _predict_from_artifact(
                 if isinstance(e, Mapping) and e.get("name")
             ]
 
-        onnx_cm_groups: list[tuple[tuple[str, ...], bool, list[int] | None]] = [((), False, None)]
+        onnx_cm_groups: list[tuple[tuple[str, ...], bool, list[str] | None]] = [((), False, None)]
         if control_mask and has_fut_arrays_onnx:
             _, norm_cm_onnx = _tabular_features.normalize_action_policy(None, control_mask)
             if norm_cm_onnx:
@@ -9221,8 +9221,8 @@ def _predict_from_artifact(
                                 "per-target control_mask requires spec['targets'] for onnx artifact inference"
                             )
                     else:
-                        mg_onnx: dict[tuple[str, ...], list[int]] = {}
-                        for ti_o, t_o in enumerate(req_targets_onnx):
+                        mg_onnx: dict[tuple[str, ...], list[str]] = {}
+                        for t_o in req_targets_onnx:
                             if t_o in norm_cm_onnx:
                                 allowed_o = set(norm_cm_onnx[t_o])
                                 dis_o = tuple(sorted(c for c in action_cols_onnx if c not in allowed_o))
@@ -9231,7 +9231,7 @@ def _predict_from_artifact(
                                 dis_o = tuple(sorted(c for c in action_cols_onnx if c not in allowed_o))
                             else:
                                 dis_o = ()
-                            mg_onnx.setdefault(dis_o, []).append(ti_o)
+                            mg_onnx.setdefault(dis_o, []).append(t_o)
                         if len(mg_onnx) == 1:
                             only_dis_o = next(iter(mg_onnx))
                             onnx_cm_groups = [(only_dis_o, False, None)]
@@ -9241,7 +9241,7 @@ def _predict_from_artifact(
                                     "per-target control_mask fan-out requires forecast output "
                                     "for onnx artifact inference"
                                 )
-                            onnx_cm_groups = [(dis_o, False, t_idxs) for dis_o, t_idxs in mg_onnx.items()]
+                            onnx_cm_groups = [(dis_o, False, t_names) for dis_o, t_names in mg_onnx.items()]
 
         def _run_onnx_once(
             extra_mask_cols: Sequence[str],
@@ -9308,13 +9308,15 @@ def _predict_from_artifact(
                 comb_fc: np.ndarray | None = None
                 out_targets = []
                 out_horizons = []
-                for dis_g, mall_g, t_idxs_g in onnx_cm_groups:
+                for dis_g, mall_g, t_names_g in onnx_cm_groups:
                     pred_g, _ = _run_onnx_once(dis_g, mask_all_future=mall_g)
                     fc_g, out_targets, out_horizons = _to_seq_fc(pred_g)
                     if comb_fc is None:
                         comb_fc = fc_g.copy()
-                    for ti_g in (t_idxs_g or ()):
-                        if ti_g < comb_fc.shape[0] and ti_g < fc_g.shape[0]:
+                    t_idx_map = {str(t): i for i, t in enumerate(out_targets)}
+                    for tn_g in (t_names_g or ()):
+                        ti_g = t_idx_map.get(tn_g)
+                        if ti_g is not None and ti_g < comb_fc.shape[0] and ti_g < fc_g.shape[0]:
                             comb_fc[ti_g] = fc_g[ti_g]
                 assert comb_fc is not None
                 fc = comb_fc
