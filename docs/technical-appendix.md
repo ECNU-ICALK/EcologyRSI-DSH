@@ -1,0 +1,458 @@
+# EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
+
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V30 主干合入，共 `2,242` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> [← 返回主 README](../README.md)
+
+## 目录索引
+
+- [附录 A 双闭环自进化完整工程与算法细节](#附录-a-双闭环自进化完整工程与算法细节)
+  - [A1 Harness 文件规范与内容寻址](#a1-harness-文件规范与内容寻址)
+  - [A2 操作系统沙箱与流式裁判协议](#a2-操作系统沙箱与流式裁判协议)
+  - [A3 内循环 walk_forward/1 守卫、AIMD 429 网关与事前归类](#a3-内循环-walk_forward1-守卫aimd-429-网关与事前归类)
+  - [A4 外循环 Meta-Evolver：Atlas、VEEL、正交束搜索、接力赛马与帕累托](#a4-外循环-meta-evolveratlasveel正交束搜索接力赛马与帕累托)
+- [附录 B Mode B 自主 GPU 建模与因果序列编译详解](#附录-b-mode-b-自主-gpu-建模与因果序列编译详解)
+  - [B1 零预下载动态安全获取协议（acquire.py）](#b1-零预下载动态安全获取协议acquirepy)
+  - [B2 ModelBroker 隔离代理与无 Pickle 工件规范](#b2-modelbroker-隔离代理与无-pickle-工件规范)
+  - [B3 完整模型目录：12 主动训练器、2 框架适配器与 13 预训练规格](#b3-完整模型目录12-主动训练器2-框架适配器与-13-预训练规格)
+  - [B4 编译因果序列网络与 action_policy 数学公式](#b4-编译因果序列网络与-action_policy-数学公式)
+  - [B5 sandbox_py 沙箱自定义模型与 512 分块 OOF 加速](#b5-sandbox_py-沙箱自定义模型与-512-分块-oof-加速)
+- [附录 C 5 域 14 数据集 19 套件与三重防泄漏协议细则](#附录-c-5-域-14-数据集-19-套件与三重防泄漏协议细则)
+  - [C1 5 大生态领域、14 份数据集、8 内置求解器与 6 诊断器](#c1-5-大生态领域14-份数据集8-内置求解器与-6-诊断器)
+  - [C2 全部 19 个内置任务套件总表](#c2-全部-19-个内置任务套件总表)
+  - [C3 三重防泄漏隔离与野外稀疏传感器逐格准入（V29+V30）](#c3-三重防泄漏隔离与野外稀疏传感器逐格准入v29v30)
+  - [C4 评分公式、反事实探针、裁剪前诊断与成对统计检验矩阵](#c4-评分公式反事实探针裁剪前诊断与成对统计检验矩阵)
+- [附录 D 全量最新实验法医账本与逐代逐任务对比](#附录-d-全量最新实验法医账本与逐代逐任务对比)
+  - [D1 2026-12-25 最新 4 路 V28 实时进化 10.5h 法医账本](#d1-2026-12-25-最新-4-路-v28-实时进化-105h-法医账本)
+  - [D2 微宇宙 @2 物理孔隔离（4 路 10/10 代完结）](#d2-微宇宙-2-物理孔隔离4-路-1010-代完结)
+  - [D3 跨领域 @1 全量进化记录与探针门控消融](#d3-跨领域-1-全量进化记录与探针门控消融)
+  - [D4 v1 四轨外部 SOTA 榜单与封存未来期验证](#d4-v1-四轨外部-sota-榜单与封存未来期验证)
+  - [D5 反事实探针口径演进史与审计报告索引](#d5-反事实探针口径演进史与审计报告索引)
+- [附录 E 完整 20 项 CLI 命令环境变量与工程边界](#附录-e-完整-20-项-cli-命令环境变量与工程边界)
+  - [E1 全部 20 项 CLI 顶层命令与子命令](#e1-全部-20-项-cli-顶层命令与子命令)
+  - [E2 evolve run 核心参数与全部环境变量](#e2-evolve-run-核心参数与全部环境变量)
+  - [E3 Colab 云端笔记本清单与 DSH 服务接口](#e3-colab-云端笔记本清单与-dsh-服务接口)
+  - [E4 当前工程边界与后续演进](#e4-当前工程边界与后续演进)
+
+---
+
+## 附录 A 双闭环自进化完整工程与算法细节
+
+### A1 Harness 文件规范与内容寻址
+
+`ecogym` 将大语言模型权重保持冻结，进化对象是纯文件构成的 **Harness 资产包**（起点位于 [`src/ecogym/harness/seed/`](../src/ecogym/harness/seed/)），通过规范 JSON 与目录内容 SHA-256 哈希唯一寻址，并写入追加式 SQLite WAL 账本（`$ECOGYM_HOME/ledger.sqlite3`，权限 `0600`）。
+
+| 层级 | 文件路径（相对 Harness 根） | 职责与演化范围 |
+| --- | --- | --- |
+| **① 声明配置** | `harness.toml` | 声明版本元数据、工具开关、超时与策略标识 |
+| **② 行为规范** | `instructions.md` | 研究智能体工作流程、实验纪律、防过拟合准则与领域无关建模原则 |
+| **③ 可复用技能** | `skills/forecast-experiments/SKILL.md`<br>`skills/time-series-features/SKILL.md`<br>`skills/research-to-method/SKILL.md` | 分别覆盖因果实验设计、时序/控制特征工程、从文献/经验提取结构化方法 |
+| **④ 因果代码模板** | `template/predictor.py` | 实现统一因果接口 `fit(...)` / `predict(...)`（及可选批量预测），在沙箱内外按完全一致的协议运行 |
+| **⑤ 共享工具箱** | `template/ecotk/backtest.py`<br>`template/ecotk/features.py`<br>`template/ecotk/models.py` | 跨任务共享的前滚验证、特征构造与模型融合原语；V30 新增技能对齐权重优化 `select_skill_blend_weights` 与探针符号不变残差校准 `calibrate_artifact_residuals` |
+| **⑥ 验真经验库** | `memory/lessons.md` | 经宿主隐藏期结果交叉校验后沉淀的规律与反模式（受 VEEL 账本引用防幻觉审查） |
+| **⑦ Mode B 清单（可选）** | `template/model_tools.json` | 遵循 `ecogym.model-tools/1` 规范，声明受控外部模型工具与独立训练工件（附内容哈希与安全策略），支持 `ecogym harness bundle` / `import` 跨机迁移 |
+
+> **关键防漂移约束**：纯文档外壳改动（仅改动 `instructions.md` 或 `memory/lessons.md` 且行数 `≤ TRIVIAL_DOC_SHELL_MAX_LINES = 10`）与补丁超过 `PATCH_LIMIT = 60,000` 字符的变更会被外循环直接拦截；单次进化运行中，所有候选版本均可经 `ecogym harness diff <A> <B>` 逐行审查。
+
+### A2 操作系统沙箱与流式裁判协议
+
+所有智能体探索与程序评测均在操作系统级隔离沙箱内执行（[`src/ecogym/episodes/sandbox.py`](../src/ecogym/episodes/sandbox.py)、[`judge.py`](../src/ecogym/episodes/judge.py)）：
+
+1. **三平台隔离后端**：
+   - **macOS**：`sandbox-exec`（Seatbelt 配置文件），禁止外网出站、屏蔽宿主数据目录与密钥路径，仅放行任务工作目录、临时目录与宿主回环网关。
+   - **Linux 桌面/服务器**：`bwrap --unshare-net`（Bubblewrap 独立网络命名空间 + 只读系统绑定挂载）。
+   - **容器环境（如 Google Colab）**：当嵌套命名空间受限时，降级为无特权 `setpriv` 用户隔离后端（`UserIsolationBackend`），同样剥离敏感环境变量与宿主密钥。
+2. **宿主确定性流式裁判（零 LLM）**：
+   - **Mode A · `causal_stream/2`**：宿主先向沙箱子进程传入 `t < stage_start` 的全部历史与 `fit` 调用，随后按时间顺序逐个起点（origin）流式发送截至当前时刻的观测与当步 `known_future`，收集预测并当场计算对称 RMSE 技能、反事实干预响应与裁剪前物理诊断。
+   - **Mode B · `causal_stream/3` 反向 RPC**：在保持裁判子进程**完全断网**的前提下，子进程内的零依赖 `ecogym_models` 垫片通过反向流式通道向宿主 `ModelBroker` 发起受控推理请求；小负载（`≤ INLINE_IPC_MAX_BYTES = 65,536` 字节）走内联快路径，大张量经沙箱共享目录 `_ecogym_ipc/*.npz` 交换（单文件上限 `64 MB`、解压上限 `128 MB`、最多 `256` 个 zip 项，强制 `allow_pickle=False`）。
+
+### A3 内循环 `walk_forward/1` 守卫、AIMD 429 网关与事前归类
+
+#### 1. `walk_forward/1` 本地选择守卫（[`src/ecogym/episodes/tools.py`](../src/ecogym/episodes/tools.py)）
+
+每个智能体回合仅可见 `calibration_fit` 与 `calibration_uq`，提交新方案替换初始模板时必须同时通过以下 6 道本地防过拟合守卫：
+
+- **100% 有效覆盖**：所有合格 `(origin, target, horizon)` 计分格预测均须有限值，缺测直接拒收。
+- **自适应成对标准误替换门槛（Paired-SE Ladder）**：使用 `PAIRED_SE_RESAMPLES = 250` 次块自助法估计候选与起点模板的成对标准误 `SE`，结合基础余量 `MIN_REPLACE_MARGIN = 0.008` 与剩余提升空间缩放（`HEADROOM_MARGIN_SCALE = 0.048`）；前 `LADDER_FREE_EVALS = 3` 次检验免费，超出后叠加对数/阶梯惩罚（`LADDER_STEP_PENALTY = 0.0025`，上限 `LADDER_MAX_PENALTY = 0.015`，系数 `SE_LADDER_C0 = 0.85`、`SE_LADDER_C1 = 0.30`），防止多次试错刷爆本地验证集。
+- **三子窗一致性守卫**：将 `calibration_uq` 切为 `WINDOW_COUNT = 3` 个连续时间子窗，单子窗最大允许回撤 `WALK_FORWARD_WINDOW_LOSS_CAP = 0.025`（且受 `SE_WINDOW_Z = 2.0` 约束），任一时距不得触发灾难性回撤（`WALK_FORWARD_HORIZON_CAP = 0.05`，上限 `0.06`）。
+- **早折 `calibration_pre` 非退化底线**：同步在早折 `calibration_pre` 检验模型迁移稳定性，基准回撤上限 `PRE_MAX_LOSS_CAP = 0.025`（小样本块最多放宽 `2.0×`），且对强模板施加更严格软底线（`STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005`、`STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20`）。
+- **强模板覆写与收缩护栏**：当起点模板已强（`score ≥ STRONG_TEMPLATE_SCORE_FLOOR = 0.15` 且本地探针 `≥ 0.90`）时，收紧单时距容忍度（`STRONG_TEMPLATE_HORIZON_CAP = 0.03`）并要求 `blend_opportunity` 收缩检验超过 `BLEND_SHRINKAGE_TOL = 0.001`；若无法安全超越，引导调用结构化 `keep_start(reason)` 保留原模板。
+- **本地反事实探针非退化棘轮**：在最多 `LOCAL_PROBE_SAMPLE_SIZE = 24` 个本地起点上检验探针（总预算上限 `210s`，单次拟合 `≤ 150s`），分别追踪主动控制探针 `active_control_pass_rate`（非退化容忍 `LOCAL_ACTIVE_CONTROL_NONREG_TOL = 0.02`）与中性不变探针，并支持在修复缺陷探针时（增益 `≥ PROBE_REPAIR_MIN_GAIN = 0.15`）给予小幅技能容差（`PROBE_REPAIR_SKILL_TOL = 0.015`）。
+
+#### 2. 宿主回环 LLM 网关与 AIMD 流控（[`src/ecogym/episodes/gateway.py`](../src/ecogym/episodes/gateway.py)）
+
+- **密钥隔离与成本加权计量**：API 密钥（如 `DEEPSEEK_API_KEY`）仅驻留宿主进程内存中，由本地回环 HTTP 网关注入上游请求头，永不写入沙箱环境或日志；Token 计量对命中的提示词缓存按 `CACHE_WEIGHT = 0.1` 折算真实成本。
+- **FIFO AIMD 并发流控（`_UpstreamLimiter`）**：默认并发窗口 `UPSTREAM_MAX_INFLIGHT = 16`（下限 `UPSTREAM_MIN_INFLIGHT = 4`，触发限流时最低可降至 `UPSTREAM_RATE_LIMIT_MIN_INFLIGHT = 1`）；一旦遇到 `OVERLOAD_STATUSES = (429, 500, 502, 503, 504)`，立即执行乘性降载并进入 `UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS = 20s` 冷却期，随后平滑慢启动恢复。
+- **清醒时间预算与三级解耦补偿**：采用进程清醒时钟（`kernel/clock.py`）排除休眠干扰，并维护跨全运行的流式吞吐蓄水池（`THROUGHPUT_RESERVOIR_MAX = 2000`，参考范围 `10–120 tok/s`），将三类外部抖动独立补偿：
+  1. 慢响应等待补偿（触发 `SLOW_CALL_THRESHOLD_SECONDS = 90s`，上限 `SLOW_WAIT_COMPENSATION_MAX_SECONDS = 240s`，占比 `≤ 20%`）；
+  2. 活跃流式限速补偿（低于基准速率 `THROTTLE_TRIGGER_RATIO = 0.75` 时触发，上限 `THROTTLE_COMPENSATION_MAX_SECONDS = 900s`，占比 `≤ 50%`）；
+  3. 硬停顿（Stream Pause `≥ 30s`）补偿（上限 `STALL_COMPENSATION_MAX_SECONDS = 900s`，占比 `≤ 50%`），配合每 `30s` 一次 SSE 心跳保活，防止网络代理断连。
+
+#### 3. 事前结果归类（[`src/ecogym/episodes/outcome.py`](../src/ecogym/episodes/outcome.py)）
+
+`classify_episode_outcome()` 与 `is_provider_starved()` **严格仅使用事前可观测运行态特征**（调用次数、活跃流式速率比 `< 0.65`、硬停顿占比 `≥ 20%`、未补偿损失预算占比 `≥ 25%`、底层基础设施状态 `interrupted/infra_failed/error/crashed`），**零依赖隐藏期分数 `Y`**，避免事后按分数剔除劣质回合引入选择偏差。
+
+### A4 外循环 Meta-Evolver：Atlas、VEEL、正交束搜索、接力赛马与帕累托
+
+| 核心模块 | 源码位置 | 关键机制与参数 |
+| --- | --- | --- |
+| **零 LLM 数据图谱（Data Atlas）** | [`evolution/atlas.py`](../src/ecogym/evolution/atlas.py) | 确定性按域/任务分组画像 + **Thresholdout 双折残差探测**（仅在早折 `calibration_pre` 排序候选信号，在 `calibration_uq` 仅消耗 1-bit 符号确认）+ 文本脱敏 `sanitize_discovery_text`，为评审智能体提供无幻觉数据先验。 |
+| **可验证经验库（VEEL）** | [`evolution/experience.py`](../src/ecogym/evolution/experience.py)<br>[`evolution/playbook.py`](../src/ecogym/evolution/playbook.py) | 基于账本哈希对每次候选变更给出 **6 类客观裁定**：`CONFIRMED_WIN`、`CONFIRMED_MICRO_STEP`、`TRADE_OFF_SPECIALIST`、`INEFFECTIVE_NOOP`、`LOCAL_TO_HIDDEN_ILLUSION`、`CONFIRMED_REGRESSION`（另含 `INCONCLUSIVE_NOISE`）。自动维护谱系链 `lineage_chain.md`（最多 16 跳）、试验日志 `trial_journal.md`（最多 24 行）、宿主校验的增量打法手册 `experience_bank.md`（最多 36 条，6 类标签含 `engineering_ops` 免责项，7 种受控操作 `ADD/SUPPORT/REFINE_CONDITION/REFUTE/MERGE/MARK_ABSORBED/DEPRECATE`，强制核验账本引用杜绝编造经验）以及 **7 维机理覆盖审计**。 |
+| **Top-K 正交束搜索** | [`evolution/beam.py`](../src/ecogym/evolution/beam.py) | `--beam-width 1..4`（最大 `MAX_BEAM_WIDTH = 4`）通过 `assign_beam_branch_charters()` 为并行分支分配正交机理探索章程，固定总候选预算 `sum(quotas) == C`；各分支每次调用 `screen_templates` 即实时写入 `sibling_screens` / `evidence/sibling_screens.md`，阻断不同分支重复试错。 |
+| **多阶段接力赛马** | [`evolution/relay.py`](../src/ecogym/evolution/relay.py) | `--relay-stages 1..3`（每阶段最少 `MIN_STAGE_MINUTES = 35` 分钟评审预算）。`select_stage_tasks()` 按基线难度蛇形均衡抽取分层小批（2 阶段首段占比 `56%`，多阶段 `42%`），晋级领跑者进入后续复核；`effective_relay_finalists()` 根据套件任务数动态限制决赛席位，保护 Bonferroni 校正后的符号秩检验统计功效。 |
+| **3 生态位帕累托档案** | [`evolution/pareto.py`](../src/ecogym/evolution/pareto.py) | 以仿射不变行为距离 `behavior_distance`（阈值 `BEHAVIOR_DIST_MIN = 0.015`）维护 3 生态位岛屿；支持停滞支系淘汰（连续 `CLADE_STAGNANT_CHILDREN = 2` 子代增益 `< 0.001`、满 `3` 子代触发）与跨分支互补交叉配对（`HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.002`）。 |
+| **冷启动与自动快通** | [`evolution/loop.py`](../src/ecogym/evolution/loop.py) | `--bootstrap-max-steps 3` 在弱起点（`< 0.05`）上先做确定性模板冷启动；开启 `--auto-fast-track` 后，当 `≥ 85%`（接力下 `≥ 75%`）智能体回合保留起点模板时自动切换至确定性模板快筛，每 `VOI_REPROBE_INTERVAL = 4` 代或连续 `FAST_TRACK_STALL_RESET = 3` 代停滞及**最后一代**自动回归完整智能体回合（`agent_episode`）。确定性快筛支持 Holm-Bonferroni FWER 控制的 `pareto_improvement`（`PARETO_MIN_DELTA = 0.001`，容忍平手 `0.0005`）。 |
+
+---
+
+## 附录 B Mode B 自主 GPU 建模与因果序列编译详解
+
+### B1 零预下载动态安全获取协议（`acquire.py`）
+
+Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自主训练（`--model-training`），并默认**关闭预装基础模型**（`--no-pretrained-models`），实现“零预下载冷启动 + 宿主管控按需拉取”（[`src/ecogym/episodes/models/acquire.py`](../src/ecogym/episodes/models/acquire.py)）：
+
+- **PyPI 安全安装守卫**：
+  - 仅接受合规 PEP-508 包名（单次上限 `MAX_PACKAGES_PER_CALL = 8`），严禁任何 VCS/URL/本地路径语法（`://`, `git+`, `hg+`, `svn+`, `bzr+`, `..`, `/`, `\`, `@`）及 Shell 元字符；保护 `ecogym` 本体不可被覆盖。
+  - **C/CUDA ABI 精确锁版本**：安装新包时自动生成约束文件，将 `torch`、`numpy`、`onnxruntime` 精确锁定在当前运行时版本，并为 `scipy>=1.10,<2.0`、`scikit-learn>=1.5,<2.0`、`safetensors>=0.4,<1.0` 施加范围护栏，防止第三方依赖升级破坏 CUDA ABI。
+  - 安装后自动执行 `45s` 导入冒烟验证（`IMPORT_SMOKE_TIMEOUT_SECONDS = 45.0`），并登记至 `ecogym.acquired-resources/1` 清单。
+- **HuggingFace 宿主单侧拉取与沙箱离线推理**：
+  - 仅宿主进程允许联网下载模型快照，单仓配额 `DEFAULT_MAX_ACQUIRED_REPO_GB = 6.0 GB`、全局配额 `DEFAULT_MAX_ACQUIRED_TOTAL_GB = 12.0 GB`（可通过环境变量覆写）。
+  - 宿主在启动沙箱或子进程前自动剥离所有密钥及 `HF_TOKEN` / `HUGGING_FACE_HUB_TOKEN` / `HF_TOKEN_PATH`；推理期强制注入 `HF_HUB_OFFLINE=1`，彻底断网运行。
+
+### B2 `ModelBroker` 隔离代理与无 Pickle 工件规范
+
+1. **双通道隔离架构（[`broker.py`](../src/ecogym/episodes/models/broker.py)、[`client_shim.py`](../src/ecogym/episodes/models/client_shim.py)）**：
+   - 宿主启动常驻 `model-python` 工作进程（`~/.ecogym/runtime/model-python`），统一托管 GPU/CPU 并发调度器（`governor.py`）、因果推理缓存（`cache.py`）与工件 LRU（`_ARTIFACT_LRU_MAX = 16`）。
+   - **智能体侧**：通过绑定 `127.0.0.1:0` 的回环 HTTP 服务通信，认证令牌写入权限 `0600` 的临时文件（`ECOGYM_MODEL_BROKER_AUTH_FILE`），单请求体上限 `64 MB`，默认 RPC 超时 `300s`。
+   - **裁判侧**：断网沙箱导入零依赖 `ecogym_models` 垫片，通过 `causal_stream/3` 反向 RPC 经由宿主转发至 `ModelBroker`，严格禁止跨阶段或封存期（`validation`/`final_test`）污染缓存。
+2. **严禁 Pickle 工件库（[`artifacts.py`](../src/ecogym/episodes/models/artifacts.py)）**：
+   - 规范版本 `ecogym.model-artifact/1`（打包规范 `ecogym.harness-bundle/1`），跨任务预训练工件仅允许在 `MAX_STAGE_STANDALONE = "calibration_fit_prefix"` 前缀数据上拟合，杜绝泄漏任何验证期或隐藏期样本。
+   - **绝对禁止的权重后缀**：`.pkl`、`.pickle`、`.pt`、`.pth`、`.ckpt`、`.joblib`、`.dill`、`.bin`。
+   - **唯一允许的权重后缀**：`.safetensors`（头部上限 `64 MB`）、`.cbm`（CatBoost）、`.ubj`（XGBoost）、`.lgb`（LightGBM）、`.onnx`、`.npz`（加载强制 `allow_pickle=False`）。
+
+### B3 完整模型目录：12 主动训练器、2 框架适配器与 13 预训练规格
+
+源码定义见 [`src/ecogym/episodes/models/catalog.py`](../src/ecogym/episodes/models/catalog.py)。
+
+#### 1. 12 种内置主动训练器（`TRAINER_CATALOG`）
+
+| 家族 | 训练器 ID | 状态 | 核心定位与适用场景 |
+| --- | --- | --- | --- |
+| **表格 GBDT（3）** | `lightgbm`、`xgboost`、`catboost` | 活跃 | 非线性表格残差、交互特征与多步直接预测，分别落盘为 `.lgb` / `.ubj` / `.cbm` |
+| **深度表格与 MLP（3）** | `tabm`、`realmlp`、`builtin_ridge_mlp` | 活跃 | 批量集成深度表格网络与岭回归-MLP 混合器，落盘 `.safetensors` |
+| **深度序列（4）** | `patchtst_revin`、`dlinear_revin`、`itransformer_revin`、`timexer_revin` | 活跃 | RevIN 归一化序列主干 + `_FutureConditionedSeqNet` 编译因果控制头，落盘 `.safetensors` |
+| **科学机器学习（2）** | `mirnn_masked`、`nsm_ude_pulse` | 活跃 | 掩码递归与脉冲神经微分/机理混合模型，适配微宇宙与间歇强迫 |
+| *（占位未启用）* | `chronos_lora` | `supported=False` | 保留接口占位，当前默认关闭 |
+
+#### 2. 2 种动态获取框架适配器（`ACQUIRED_FRAMEWORK_ADAPTERS`）
+
+| 适配器 ID | PyPI 包 / 模块 | 支持模型 | 推理契约 |
+| --- | --- | --- | --- |
+| `neuralforecast` | `neuralforecast` | `TiDE`、`NBEATSx` | 经 `sandbox_py` `model_def.py` + 批量 `stage_dense` / `predict_batch` 预热 |
+| `granite_tsfm` | `granite-tsfm`（`tsfm_public`） | `TinyTimeMixer` | 经 `sandbox_py` `model_def.py` + 批量 `stage_dense` / `predict_batch` 预热 |
+
+#### 3. 13 项预训练模型规格（`MODEL_CATALOG`，默认关闭、可按需获取或 `--pretrained-models` 启用）
+
+| 分组 | 模型 ID | 上游仓库（`repo_id`） | 说明与硬件前提 |
+| --- | --- | --- | --- |
+| **时序基础模型 TSFM（10）** | `chronos3_cov` / `chronos3_univar` | `amazon/chronos-3-small` | 因果 Top-K 过去/未来协变量（默认 `max_covariates=10`）或单变量 |
+| | `chronos2_cov` / `chronos2_univar` | `amazon/chronos-2` | 支持原生 `NaN` 与因果协变量 |
+| | `chronos_bolt` / `_base` / `_mini` / `_tiny` | `amazon/chronos-bolt-{small,base,mini,tiny}` | 轻量 T5 分位数单变量高速推理 |
+| | `timesfm25` | `google/timesfm-2.5-200m-pytorch` | Google TimesFM 2.5 PyTorch 权重 |
+| | `tirex2` | `NX-AI/TiRex-2` | 多变量基础模型，要求 NVIDIA CUDA `sm >= 8.0`（如 L4 / A100） |
+| **表格基础模型 TabFM（3）** | `tabicl_v2` | `jingang/TabICL` | 表格上下文学习基础模型 |
+| | `tabpfn_v2` | 内置包默认权重 | 表格先验拟合网络 v2 |
+| | `tabpfn_25` | `Prior-Labs/tabpfn_2_5` | HuggingFace 受限权重（`gated=True`） |
+
+### B4 编译因果序列网络与 `action_policy` 数学公式
+
+源码位于 [`src/ecogym/episodes/models/sequence_features.py`](../src/ecogym/episodes/models/sequence_features.py)（`compile_sequence_action_policy`）与 [`src/ecogym/episodes/models/worker_main.py`](../src/ecogym/episodes/models/worker_main.py)（`_FutureConditionedSeqNet`）。
+
+1. **逐目标因果策略编译**：
+   - 将未来槽位按物理语义划分为最多 `MAX_ACTION_FUTURE_SLOTS = 6` 个控制槽与 `MAX_ENV_FUTURE_SLOTS = 8` 个环境强迫槽（`SEQUENCE_FEATURE_VERSION = 2`）。
+   - `compile_sequence_action_policy()` 将每个 `(未来通道 j, 预测目标 k)` 的领域策略编译为符号矩阵 `M ∈ {-1, 0, +1, None}^{n_fut × n_targets}`（分别代表单调递减、精确中性屏蔽、单调递增、自由学习），同时返回诚实标志 `action_policy_enforced`——若为通道独立单头（`targets == ["y"]`）且不同物理目标策略冲突，或开启了 `control_blind`，则如实返回 `False`，绝不虚报已强制执行。
+2. **`_FutureConditionedSeqNet` 结构级因果前向公式**：
+   - 屏蔽盲视未来通道并构造步级与区间均值联合特征：
+     ```text
+     eff_fut = fut_w ⊙ _fut_blind_mask
+     fut_in  = concat([eff_fut, mean_h(eff_fut)], dim = -1)      # 维度 2 * n_fut
+     ```
+   - 经 `softplus` 构造符号受控线性权重矩阵 `W_eff`（带符号条目初始化为 `-2.0`，`softplus(-2.0) ≈ 0.127`；无关中性通道由 `_mono_zero` 精确置 `0.0`）：
+     ```text
+     W_signed = where(_mono_constrained, _mono_sign ⊙ softplus(W_raw), W_raw)
+     W_eff    = where(_mono_zero, 0.0, W_signed)
+     ```
+   - 正值上下文增益门控 `ctx_gain`（仅依赖历史外生特征 `ex_h` 的末步与均值，门控末层零初始化并加偏置 `0.54132485 = ln(e - 1)` 使初始增益恒为 `1.0`，再裁剪至 `[0.1, 4.0]`，严格为正从而**永不翻转单调符号**）：
+     ```text
+     ctx_gain = clamp(softplus(ctrl_ctx_gate([ex_h[:, -1], mean_t(ex_h)]) + 0.54132485), 0.1, 4.0)
+     ```
+   - 最终预测由 RevIN 序列主干与未来控制增量相加得到（受约束通道仅允许走 `W_eff` 线性跳过通路，非约束通道可额外走 `fut_head` SiLU 残差通路）：
+     ```text
+     Δ_fut = linear(fut_in, W_eff) ⊙ y_scale ⊙ ctx_gain
+             [ + fut_head(fut_in ⊙ _fut_head_col_mask) ⊙ fut_scale ⊙ y_std ⊙ ctx_gain ]
+     y_hat = base_net(y_h, ex_h) + Δ_fut
+     ```
+   - **V30 稀疏安全多变量掩码训练**：针对野外传感器（如 NEON 湖泊）局部缺测目标，训练损失仅对有限观测掩码位置回传，防止 `NaN` 污染梯度或迫使丢弃完整样本。
+
+### B5 `sandbox_py` 沙箱自定义模型与 512 分块 OOF 加速
+
+- **Track-2 自定义推理沙箱（`_SandboxedInferenceWorker`）**：智能体可编写独立 `model_def.py`（上限 `MAX_MODEL_DEF_BYTES = 1 MB`）并配 `trainer_source.py`（上限 `1 MB`），以 `inference_track="sandbox_py"` 在独立无外网受限子进程中执行，支持引入动态获取的 `neuralforecast` / `granite-tsfm` / `pygam` 或自定义 PyTorch 混合架构。
+- **注册前契约干跑（`contract_dry_run`）**：任意自定义工件在登记前，宿主自动在隔离进程中实跑前向推理并核验输出形状、有限性、无外部副作用与 `action_policy_enforced` 真实性。
+- **缓存分块折外推理（OOF）与因果预热**：裁判与模板 `fit()` 阶段支持通过 `predict_artifact_prefix_oof()`、`predict_artifact_batch()` 与 `_run_stage_dense` / `predict_stage_dense` 进行批量因果预热，按 `_STAGE_ARTIFACT_CHUNK_ORIGINS = 512` 个起点分块送入 GPU，显著消除逐起点 RPC 往返延迟（实测 V28 温室 `timexer_revin` CUDA 回合平均仅 `17.94s/ep`）。
+
+---
+
+## 附录 C 5 域 14 数据集 19 套件与三重防泄漏协议细则
+
+### C1 5 大生态领域、14 份数据集、8 内置求解器与 6 诊断器
+
+> 框架核心层严格**零领域/列名硬编码**（由 `tests/ecogym/test_layers.py` 强制校验 11 层单向依赖）。
+
+| 领域 (`src/ecogym/domains/`) | 数据集（14 份） | 任务（15 项）· 目标 × 时距（格数） | `known_future` 语义与分层 | 反事实探针与裁剪前诊断 | 获取方式 |
+| --- | --- | --- | --- | --- | --- |
+| **温室气候** `greenhouse` | v1: `agc_cucumber_2018`, `agc_tomato_2019`<br>v2: `agc_cucumber_2018_v2`, `agc_tomato_2019_v2` | v1: `*.climate@1`（T/RH/CO₂ × `1,6,24h` = 9）<br>v2: `*.control_climate@1`（T/VPD/CO₂ × `1,6,24h` = 9；`hist=48h, embargo=24h`） | 4 原子设定值 `action`（暖气/通风/湿差/有效CO₂）+ 4 通道 3D NWP；`override_flag` 分层 | **5 项/任务**：`heating→temp(+1)`, `heating→vpd(+1)`, `vent→temp(+1, min_abs=0)`, `co2→co2(+1)`, `co2→temp_neutral(0)`；诊断 `greenhouse.psychrometrics@1`（`0≤VPD≤e_s(T)`、反推 RH `[0,100]`） | 手动下载 AGC 2018/2019 至 `$ECOGYM_DATA_ROOT/greenhouse/` |
+| **微藻微宇宙** `microcosm` | v1: `microcosm_algae_b1_2026`, `b2_2026`<br>v2 `@1`: `*_v2`<br>v2 `@2`: `*_v2_disjoint` | v1: `b1.community@1`（5×3=15）、`b2.community@1`（4×3=12）<br>v2: `b1.control@{1,2}`（15）、`b2.control@{1,2}`（12）；`hist=2d, embargo=3d` | 25× 脉冲 `dilution_event` + 温/光/光色/氮磷 `environment`；`dilution_shock_flag` 分层 | **16 项(B1) / 14 项(B2)**：稀释 `-1`、未接种零不变 `0`、磷 `+1`、氮 `+1`(B2)、遮光 ND `-1`、升温 `-1`(B1)；诊断 `microcosm.ecology@1`（`[0,8]`、未接种 `|raw|≤1e-6`） | **已内嵌仓库（~804 KB），零下载即跑** |
+| **淡水水域** `aquatics` | `usgs_river_hourly`（1h, 10 站）<br>`neon_aquatics_daily`（1d, 10 站） | `usgs.river@1`（T/DO/log1pQ × `1,6,24h` = 9）<br>`neon.lakes@1`（T/DO/chla × `1,3,7d` = 9，`min_history_finite=4`）<br>`neon.thermal_do@1`（2×3=6） | USGS: 上游大坝下泄 `action` + ERA5 3D NWP（`storm_flow_flag`）；NEON: 真实 NOAA GEFS 3D NWP（`aquatic_event_flag`） | USGS **4 项**（气温→水温 `+1`/DO `-1`、降水/下泄→径流 `+1`）；NEON **3 项**（气温→水温 `+1`/DO `-1`、太阳辐射→叶绿素 `+1`）；诊断 `aquatics.water_physics@1`（非负 + 亨利定律 `DO ≤ 1.8·DO_sat(T)`） | `python -m ecogym.domains.aquatics.fetch --dataset all --include-gefs` |
+| **水文水库** `hydrology` | `resopsus_reservoir_daily`（1d, 10 水库） | `resopsus.reservoir@1`（入库流量/库容 × `1,3,7d` = 6；`hist=14d, embargo=7d`） | 人工下泄 `outflow_m3s`（严禁泄露未来入库）+ 7d 3D NWP；`high_release_flag` 分层 | **3 项**：`outflow→storage(-1)`、`outflow→inflow_neutral(0)`（防防洪混杂）、`nwp_precip→inflow(+1)`；诊断 `hydrology.water_balance@1`（非负 + 水量平衡残差） | `python -m ecogym.domains.hydrology.fetch` |
+| **生物反应器** `bioreactor` | `jena_wwtp_hourly`（1h UTC, Jena WWTP） | `jena.aeration@1`（DO/氨氮/硝态氮 × `1,6,24h` = 9；`hist=48h, embargo=24h`） | 原子曝气 `aeration_airflow`（进水流量仅历史可见）；`aeration_override_flag` 分层；**原生 LODO 零样本留出域** | **3 项**：`aeration→do(+1)`、`aeration→nh4(-1)`、`aeration→no3(+1)`（硝化计量 vs PID 混杂）；诊断 `bioreactor.nitrification@1`（区间、`DO≤15`、无机氮守恒） | `python -m ecogym.domains.bioreactor.fetch` |
+
+- **8 类内置求解器**：`greenhouse.diurnal_profile@1`、`greenhouse.control_profile@1`、`microcosm.community_growth@1`、`microcosm.control_growth@1`、`aquatics.hydro_thermal@1`、`hydrology.reservoir_balance@1`、`bioreactor.aeration_control@1`、`recipe_ridge@1`。
+- **6 类物理诊断器**：上述 5 个领域专属裁剪前物理诊断 + 通用区间诊断 `bounds@1`。
+
+### C2 全部 19 个内置任务套件总表
+
+完整逐任务 ID 与样本规模另见 [`docs/datasets-and-suites.md`](datasets-and-suites.md)。
+
+| 类别 | 套件 ID | 训 / 留 | 隔离与协议特性 | 检验方式与门控（95% CI） |
+| --- | --- | :---: | --- | --- |
+| **v2 物理孔隔离 `@2`（4）** | `microcosm.control.world_model@2` | `4 / 2` | 内嵌零下载；物理孔严格零交集 | `t` · 探针≥0.7 · 诊断≤5% · `isolation.py` |
+| | `ecology.control.cross_domain@2` | `8 / 4` | 温室 + 微宇宙 `@2` 双域联合 | `signed_rank` · 探针 · 诊断≤5% · 零交集 |
+| | `ecology.world_model.4domain@2` | `8 / 10` | 4 域训练 + 2 原生 LODO 未见域（`bioreactor`, `usgs`） | `signed_rank` · 探针 · 诊断≤5% · 零交集 |
+| | `ecology.world_model.5domain@2` | `10 / 11` | 5 域旗舰 + 原生 LODO 未见域（`bioreactor`） | `signed_rank` · 探针 · 诊断≤5% · 零交集 |
+| **v2 标准控制 `@1`（9）** | `greenhouse.control.climate@1` | `8 / 2` | AGC 2018+2019 温室可控世界模型 | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `greenhouse.control.compact@1` | `4 / 2` | 温室 4 隔间快速迭代版 | `t` · 探针≥0.7 · 诊断≤5% |
+| | `aquatics.usgs.hourly@1` | `8 / 2` | USGS 1h 河流 + 大坝下泄 + ERA5 | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `aquatics.neon.daily@1` | `8 / 2` | NEON 1d 稀疏传感器湖泊 + 真实 NOAA GEFS | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `hydrology.resopsus.control@1` | `8 / 2` | ResOpsUS 1d 水库下泄与水量平衡 | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `microcosm.control.world_model@1` | `4 / 2` | 微宇宙 `@1` 历史兼容协议 | `t` · 探针≥0.7 · 诊断≤5% |
+| | `ecology.control.cross_domain@1` | `8 / 4` | 温室 + 微宇宙 `@1` 双域兼容协议 | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `ecology.world_model.4domain@1` | `8 / 10` | 4 域 + 2 LODO（`@1` 兼容） | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| | `ecology.world_model.5domain@1` | `10 / 11` | 5 域 + 1 LODO（`@1` 兼容） | `signed_rank` · 探针≥0.7 · 诊断≤5% |
+| **v1 纯预测（6）** | `greenhouse.wide.climate@2` / `@1` | `8 / 2` | SHA-256 金标准锁定（`@2` 符号秩 / `@1` t） | `signed_rank` / `t`（`require_probes=False`） |
+| | `greenhouse.climate@1` | `4 / 6` | 温室轻量 4 训 / 6 留 | `t` |
+| | `microcosm.community@1` | `8 / 4` | 内嵌零下载；微藻群落 v1 推荐 | `signed_rank` |
+| | `ecology.cross_domain@1` | `8 / 6` | 8 训练（4 温室 + 4 微宇宙）/ 6 留出 | `signed_rank` |
+| | `ecology.all@1` | `16 / 6` | 全 v1 任务合并 | `signed_rank` |
+
+### C3 三重防泄漏隔离与野外稀疏传感器逐格准入（V29+V30）
+
+1. **维度 1 · 五段因果时间切分 + 全 4 处边界隔离带**（[`protocol/partitions.py`](../src/ecogym/protocol/partitions.py)）：
+   - 按统一数据日历依次划分为 `calibration_fit` ‖ `calibration_uq` ‖ `model_selection` ‖ `validation` ‖ `final_test`，全部 4 处相邻边界均插入隔离带（小时级 `24h`、微宇宙 `3d`、日尺度 `7d`）。
+   - 智能体仅可见前两段；隐藏期 `model_selection` 仅宿主裁判可见；封存期 `validation` 与 `final_test` 由 SQLite `exposures` 表原子锁管控，**必须先完成 `validation` 方可解锁 `final_test`**。
+2. **维度 2 · 任务留出与原生 LODO 零样本未见域**：进化全程仅使用 `train` 集合，未见站点/隔间与多域套件中的未见生态域（如 `bioreactor`）仅在进化结束后一次性执行 `ecogym evolve verify --holdout`。
+3. **维度 3 · `@2` 物理单元严格零交集**（[`task/isolation.py`](../src/ecogym/task/isolation.py)）：`check_suite_physical_isolation()` 在套件加载与 `verify.py` 验收时双重校验训练/留出、开发/封存及 OOD 校准/选择期的物理培养孔 ID 严格零交集，阻断跨运行及 Mode B 跨任务制品的实体走私。
+4. **野外稀疏传感器逐目标/逐格独立准入（V29+V30）**（[`protocol/origins.py`](../src/ecogym/protocol/origins.py)、[`evaluation/scoring.py`](../src/ecogym/evaluation/scoring.py)）：
+   - 当任务声明 `protocol.min_history_finite`（如 `aquatics.neon.lakes@1` 设为 `4`）时，`eligible_cells()` / `eligible_per_target()` 对每个 `(target, horizon)` 独立判定有效起点，不因单一缺测通道（例如叶绿素传感器离线）丢弃同期正常的水温与溶氧数据；`objective()` 仅在活跃计分格上重归一化权重。
+   - `_guard_sparse_calibration_split()` 通过单调二分搜索（`leftmost_cut` / `rightmost_cut`）仅在 `calibration_fit | calibration_uq` 内部微调分割点，确保校准两折均具备足够有限样本，**绝不移动 `model_selection` 或封存期边界**。
+
+### C4 评分公式、反事实探针、裁剪前诊断与成对统计检验矩阵
+
+1. **有界对称 RMSE 技能与覆盖罚分**（[`evaluation/scoring.py`](../src/ecogym/evaluation/scoring.py)）：
+   ```text
+   skill_c = (RMSE_base,c - RMSE_model,c) / max(RMSE_model,c, RMSE_base,c)  ∈ [-1, 1]
+   score_c = q_c * skill_c + (1 - q_c) * (-1.0)    # q_c ∈ [0, 1] 为该计分格有限预测覆盖率
+   ```
+   采用可加性块汇总结构 `BlockSums` 实现高效块重采样；总分为所有活跃计分格的加权均值。
+2. **反事实探针与裁剪前物理诊断硬门控**（[`evaluation/probes.py`](../src/ecogym/evaluation/probes.py)、[`evaluation/gates.py`](../src/ecogym/evaluation/gates.py)）：
+   - 支持有向干预（`expected_sign ∈ {+1, -1}`）与无关通道中性不变（`expected_sign = 0`）两类探针；对回合内恒定的处理变量（如微宇宙温/光/氮磷）实施历史同步扰动。
+   - 单一真源 `GatePolicy` / `evaluate_candidate_gates()` 强制 fail-closed：v2 套件要求裁剪前物理违约率 `≤ 5%`、总体探针通过率达标（基准 `≥ 70%`，随在任表现自适应棘轮上移并封顶于 `CALIBRATED_PROBE_RATCHET_CAP = 0.90`），同时单独校验主动控制探针 `active_control_pass_rate` 与多域每组保底通过率（`AUTO_MIN_GROUP_PROBE_FLOOR = 0.50`），杜绝以“全静态预测刷高不变探针”或“牺牲某一领域换取均分”的投机行为。
+3. **外循环成对统计采纳检验矩阵**（[`evaluation/suite.py`](../src/ecogym/evaluation/suite.py)）：
+
+| 套件任务数 `K` / 配置 | 选用检验方法 | 置信区间与多重检验校正 | 采纳硬条件 |
+| --- | --- | --- | --- |
+| `K ≥ 8`（默认推荐） | `tasks_signed_rank` | 精确 Wilcoxon 符号秩 / Hodges-Lehmann Walsh 均值 95% CI | `delta > 0.005`（或确定性快通下 Holm-Bonferroni FWER `pareto_improvement` ≥ `0.001`）、Bonferroni 校正后单侧 95% 下界 `> 0`、任意单任务可信退化 `≤ task_cap (0.03)` |
+| 显式声明 `t` 检验 | `tasks_t` | 成对 Student-t 95% CI | 同上 + 探针与物理诊断门控全部通过 |
+| `3 ≤ K ≤ 7`（无 t 声明） | `stratified_bootstrap` | 预枢轴固定任务分层复本 + 块自助法 | 同上 |
+| `K < 3` | `bootstrap` | 多层级日块自助法 | 同上 |
+
+---
+
+## 附录 D 全量最新实验法医账本与逐代逐任务对比
+
+> **严格分口径声明**：以下五大区块严格按数据集版本、协议版本（`@1` vs `@2`）、探针口径（`2026-12-16` 全时距严格口径 vs 现行 `HEAD/V28`）与评测阶段（`model_selection` 隐藏期 vs `holdout` vs 封存 `validation`）隔离汇报，**不做跨口径混比**。
+
+### D1 2026-12-25 最新 4 路 V28 实时进化 10.5h 法医账本
+
+> **快照时刻**：`2026-12-25 04:24–04:26 UTC`（从 Google Drive 只读拉取，零干扰运行中 Colab 实例）。  
+> **统一运行配置**：`generations=10`, `candidates=2`, `repeats=2`, `beam_width=2`, `relay_stages=2`, `minutes=30.0`, `evolver_minutes=75.0`, `concurrency=8`, `model=token-plan/Sage-S2.1-Flash-Data`, `bootstrap_max_steps=3`, `auto_fast_track=true`, `reuse_incumbent=true`（已完成轮次均为完整 `agent_episode` 尺度，`fast_evaluations=0`）。  
+> **独立验收状态**：4 路均处于 `running` 状态（第 2–3 代 / 共 10 代），**`exposures = 0`（尚未运行留出 `holdout` 或封存 `validation` 验收）**。
+
+#### 1. 四路实时总表
+
+| 别名 | Run ID | 套件（训/留） | 模式 / 硬件 | 运行进度（已跑） | 回合完成/启动 | 采纳 | Gen 0 Seed | 最佳采纳（代 · 摘要） | 固定模板 | HL Δ [95% CI]（胜/负/平） | 探针 / 主动探针 | 裁剪前违约 | Mode B GPU / 动态获取 |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- |
+| **`gh1_mode_a`** | `evo:dc2ff283ce91` | `greenhouse.control.climate@1` (`8/2`) | Mode A · CPU C8 | 2/10 完，**G3 S1** 在跑（`10.51h`） | `115/123` | **2** | `0.1469` | **`0.2495`**（G2 `fb526f06`） | **`0.2332`** | `+0.0352` `[+0.0200, +0.0523]` (**8/0/0**) | **`100.0%` / `100.0%`** | **`0.00%`** | N/A（纯 CPU） |
+| **`gh1_mode_b`** | `evo:c8203f893e4d` | `greenhouse.control.climate@1` (`8/2`) | Mode B · L4 GPU C8 | 2/10 完，**G3** 训练中（`10.52h`） | `113/113` | **2** | `0.1501` | **`0.2297`**（G2 `fe5a17db`） | `0.2268` | `+0.0124` `[+0.0044, +0.0212]` (**8/0/0**) | **`100.0%` / `100.0%`** | **`0.00%`** | **训练 4 个 CUDA 工件；采纳池化 `timexer_revin` (`ce6bf3e6`)，15/16 计分回合实调 CUDA（均 `17.94s/ep`）** |
+| **`lake1_mode_b`** | `evo:2064fb04d669` | `aquatics.neon.daily@1` (`8/2`) | Mode B · L4 GPU C8 | 2/10 完，**G3 S2** 在跑（`10.51h`） | `112/120` | **1** | `+0.0524` | **`+0.0954`**（G1 `e3451dbe`） | `+0.0596` *(G2 `+0.0807`)* | `+0.0431` `[+0.0088, +0.0825]` (**6/2/0**) | **`89.6%` / `89.6%`** *(G2 `91.7%`; G3 S1 `100%`)* | **`0.00%`** | **实时从 PyPI 动态安装 `neuralforecast 3.4.1` 与 `pygam 0.12.0`；训练 1 个 `dlinear_revin` (`3d0f2503`，被 OOF 门控拦截）** |
+| **`lake1_mode_a`** | `evo:8fa803a97dbb` | `aquatics.neon.daily@1` (`8/2`) | Mode A · CPU C8 | 1/10 完，**G2 S2** 在跑（`10.51h`） | `79/87` | **0** | `+0.0407` *(G1 池化 `0.0651`)* | 暂未采纳 *(G1 `+0.0589`; G2 S1 `+0.0826` 4/4)* | `0.0000` *(G1 `+0.0123`)* | G1 `-0.0062` `[-0.0327, +0.0322]` (2/6/0) | G0 `66.7%` · G1 `79.2%` · G2 S1 `75.0%` | **`0.00%`** | N/A（纯 CPU） |
+
+> **关键进展与在跑领跑候选**：
+> - `gh1_mode_a` 逐代轨迹：`0.1469`（G0）→ `0.2122`（G1 `e581626a`，HL `+0.0653`，CI `[+0.0426, +0.0948]`，8/8 胜，探针 `97.5%`）→ **`0.2495`**（G2 `fb526f06`，自主发现物理链式跨目标 VPD 饱和水汽压修正层，8/8 胜，`100.0%` 探针）；G3 S1 在跑候选 `r1c` 已达 `0.2849`、`r1b` 达 `0.2800`（同 2 任务在任 `0.2605`）。
+> - `gh1_mode_b` 逐代轨迹：`0.1501`（G0）→ `0.2231`（G1 `c7de14f0`，HL `+0.0705`，8/8 胜，`100.0%` 探针）→ **`0.2297`**（G2 `fe5a17db`，首次在温室采纳自主训练的 CUDA 池化 `timexer_revin` 序列工件 `ce6bf3e6`，编译 `v28_action_policy` 符号控制头，`blend_uq=0.3003`、`+0.0155`、`blend_probe=100%`）；G3 刚完成第 4 个 CUDA 工件 `pooled_hybrid_resid`（`33a01596`，`custom:train_pooled_hybrid.py`，`sandbox_py`）。
+> - `lake1_mode_b` 逐代轨迹：`+0.0524`（G0）→ **`+0.0954`**（G1 `e3451dbe`，自主发现同单位强迫松弛 + 亨利定律溶氧饱和耦合 + 对数 AR 辐射响应，探针 `62.5% → 89.6%`）；G2 决赛 `7966f2d4` 得 `+0.0869`（CI 跨 0 未采纳，但固定模板跃升至 **`+0.0807`**、探针 **`91.7%`** [7/8 站 3/3 满通]）；G3 S1 领跑 `r1a`（`5db561a5`，4 站子集）达 **`+0.0995`**（**4/4 全胜**，HL `+0.0159`，**`100.0%` [3/3] 主动探针**，`0.00%` 违约）。
+> - `lake1_mode_a` G2 S1 领跑 `r1a`（`22b82efc`，4 站子集）达 **`+0.0826`**（**4/4 全胜**，HL `+0.0312`，探针 `75.0%`，`0.00%` 违约）。
+
+#### 2. 温室控制 v2（`greenhouse.control.climate@1`）8 隔间逐任务明细
+
+| 温室隔间 | `past_only` | `expert_eq` | `gh1_mode_a` G0 | `gh1_mode_a` G2 (`fb526f06`) | Δ vs `expert_eq` | `gh1_mode_b` G0 | `gh1_mode_b` G2 (`fe5a17db`, CUDA) | Δ vs `expert_eq` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2018 `AiCU` | `0.1324` | `0.2092` | `0.1771` | **`0.2123`** | `+0.0031` | `0.1424` | **`0.2239`** | `+0.0147` |
+| 2018 `DeepGreens` | `0.1603` | `0.2301` | `0.1790` | **`0.2380`** | `+0.0079` | `0.1613` | **`0.2781`** | `+0.0480` |
+| 2018 `Croperators` | `0.1435` | `0.2541` | `0.1779` | **`0.2953`** | `+0.0412` | `0.2114` | **`0.2799`** | `+0.0258` |
+| 2018 `iGrow` | `0.0981` | `0.1427` | `0.0695` | **`0.1817`** | `+0.0390` | `0.1050` | `0.1369` | `-0.0058` |
+| 2019 `AICU` | `0.1472` | `0.2188` | `0.1346` | **`0.2354`** | `+0.0167` | `0.0724` | `0.2131` | `-0.0057` |
+| 2019 `Digilog` | `0.1356` | `0.2510` | `0.1285` | `0.2462` | `-0.0048` | `0.1108` | `0.1916` | `-0.0593` |
+| 2019 `IUACAAS` | `0.1840` | `0.1890` | `0.0958` | `0.1820` | `-0.0070` | `0.0826` | **`0.1980`** | `+0.0090` |
+| 2019 `TheAutomators` | `0.1626` | `0.3619` | `0.2132` | **`0.4048`** | `+0.0429` | `0.3149` | `0.3159` | `-0.0460` |
+| **8 训均值** | **`0.1455`** | **`0.2321`** | **`0.1469`** | **`0.2495`** | **`+0.0174` (6/8)** | **`0.1501`** | **`0.2297`** | **`-0.0024` (4/8)** |
+
+> **温室同套件外部 v2 SOTA 对照（`2026-12-16` `@1` 旧严格探针归档，严格分口径参考）**：
+> `Chronos3_Small_FutureCov` 训练 `0.4154` / 全 10 隔间 `0.4239`（探针仅 **`47%`**）；`Chronos2_FutureCov` `0.3678` / `0.3726`（**`41%`**）；`Online_Control_Ridge` `0.3172` / `0.3226`（**`67%`**）；`TiRex2_Multivar` `0.3007` / `0.3135`（**`51%`**）；`TimesFM25_XReg_Future` `0.3123` / `0.3000`（**`53%`**）；`Online_ExtraTrees` / `Online_CatBoost` `0.2876` / `0.2814`（**`41%` / `53%`**）；`TabM_Control` 训练 **`0.2498`** / 全 `0.2549`（**`65%`**）；`Control_Ridge` 训练 `0.2505`（**`67%`**）；静态树 `ExtraTrees` `0.2336` / `CatBoost` `0.2288` / `XGBoost` `0.2214` / `LightGBM` `0.2160`（**`45%–57%`**）；而无因果编译的外部深度序列模型 `TimeXer_RevIN_Future` 仅 `0.1078`（探针 `24%`）、`DLinear_RevIN_Exog` `-0.0023`（探针 `35%`、违约 `1.10%`）——对比之下，本项目 Mode A G2（`0.2495`）在仅 2 代内追平 `TabM` 训练分并全胜静态树，Mode B G2（`0.2297`）通过编译因果 `timexer_revin` 将深度序列从 `0.1078 / 24%` 抬升至 `0.2297 / 100.0%` 且 `0.00%` 违约！
+
+#### 3. NEON 淡水湖泊 v2（`aquatics.neon.daily@1`）8 站点逐任务明细
+
+> **诚实口径说明**：下表中 `expert_equal_history = -0.0669`（`expert = -0.1160`、`past_only_expert = -0.1885`、`recipe_seed = -0.2317`）系从 V28 实时运行账本提取的同运行时基线（当时为 V30 之前线性 `chla` + 180 天日历配置，致 `TOMB/BLWA/CRAM` 受拖累）；V30 提交 `87917e1` 随后已为 `aquatics` 专家补齐 `log1p_targets = ["chlorophyll_a"]` 与 300 天日历守卫。该套件全部 3 项探针均为有向物理探针（`air_temp→water_temp (+)`、`air_temp→DO (-)`、`solar→chla (+)`）。
+
+| NEON 站点 | `past_only` (V28) | `expert_eq` (V28 运行时) | `lake1_mode_b` G0 | `lake1_mode_b` G1 (`e3451dbe`) | Δ vs `expert_eq` | G1 探针 | `lake1_mode_a` G0 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `NEON_BARC` | `-0.0474` | `+0.0589` | `+0.1242` | **`+0.1664`** | `+0.1075` | `83.3%` *(G2 `100%`)* | `+0.1225` |
+| `NEON_SUGG` | `-0.2766` | `-0.0303` | `+0.0713` | **`+0.0587`** | `+0.0889` | `100.0%` | `+0.0818` |
+| `NEON_BLWA` | `-0.1089` | `-0.2639` | `-0.0609` | **`+0.0739`** | `+0.3378` | `100.0%` | `+0.0248` |
+| `NEON_FLNT` | `-0.2808` | `+0.1341` | `+0.1779` | **`+0.1904`** | `+0.0563` | `100.0%` | `+0.1166` |
+| `NEON_TOMB` | `-0.5900` | `-0.4361` | `+0.0192` | **`+0.1263`** | `+0.5625` | `100.0%` | `-0.1092` |
+| `NEON_CRAM` | `-0.2151` | `-0.1588` | `0.0000` | **`+0.0365`** | `+0.1953` | `100.0%` | `0.0000` |
+| `NEON_LIRO` | `-0.0139` | `+0.0717` | `0.0000` | `-0.0063` *(G2 `+0.0280`)* | `-0.0780` | `33.3%` | `0.0000` |
+| `NEON_PRPO` | `+0.0248` | `+0.0888` | `+0.0874` | **`+0.1176`** | `+0.0288` | `100.0%` | `+0.0889` |
+| **8 站均值** | **`-0.1885`** | **`-0.0669`** | **`+0.0524`** | **`+0.0954`** | **`+0.1624` (7/8)** | **`89.6%`** | **`+0.0407`** |
+
+### D2 微宇宙 `@2` 物理孔隔离（4 路 10/10 代完结）
+
+| 方法 / 运行 | Run ID 与进度 | 4 训 `skill` | Δ vs `expert_eq` | 反事实探针 | 裁剪前违约 | 法医备注 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **V21 Mode A（峰值 · CPU）** | `evo:66985e3d65dc`（10/10，4 采纳） | **`0.2948`** *(G6b 采纳 `0.2940`)* | **`+0.0557`** (4/4) | `94.1%` | **`0.00%`** | G0 `0.1797 → 0.2948`；机理锚 + 三族残差 |
+| **V23 Mode A（均衡 · CPU）** | `evo:f2f8c2284af7`（10/10，4 采纳） | **`0.2895`** *(G9b 采纳 `0.2887`)* | **`+0.0504`** (4/4) | **`99.2%`** | **`0.00%`** | G0 `0.2240 → 0.2895`；近满因果 + 大幅胜专家 |
+| **V21 Mode B（L4 GPU）** | `evo:8e104ef1a536`（10/10） | **`0.2803`** *(G7a 采纳)* | **`+0.0412`** (4/4) | `95.3%` | **`0.00%`** | G0 `0.2277 → 0.2803`；4/4 全胜专家 |
+| **V23 Mode B（双 CUDA 制品）** | `evo:018380aca2b2`（10/10） | **`0.2738`** *(G9a 采纳 `0.2735`)* | **`+0.0347`** (4/4) | **`100.0%`** | **`0.00%`** | G0 `0.1868 → 0.2738`；采纳 `dlinear_revin` + `timexer_revin` 双 CUDA 序列制品，净胜同轮无制品兄弟 G9b（`0.2680`）达 `+0.0055` |
+| `expert_equal_history` | 内置控制专家 | `0.2391` *(留出 `0.3142`)* | `0.0000` | `100.0%` | `0.00%` | `@2` 物理孔零交集基准 |
+| `past_only_expert` | 内置纯历史对照 | `0.1229` | `-0.1162` | `70.1%`（稀释 `0%`） | `0.00%` | 缺失 25× 脉冲稀释控制 |
+
+> **分口径参考（Dec 16 `@1` 非隔离微宇宙外部 v2 SOTA，不可与 `@2` 混比）**：`TabPFNv2_Pooled` 全 `0.4725`（训 `0.4857`/留 `0.4459`）但探针仅 **`58%`**；`Pooled_ET_Residual` `0.4530`（**`34%`**）；`ExtraTrees_Online` `0.4461`（**`42%`**）；`TabICLv2_Pooled` `0.4443`（**`63%`**）；`Pooled_Ridge` `0.3530`（`70%`）；`NSM_UDE_Pulse` `0.3452`（**`98%`**）；`expert_equal_history` `0.3443`（`100%`）；`past_only_expert_equal_history` `0.2095`（`30%` 旧严格探针）。
+
+### D3 跨领域 `@1` 全量进化记录与探针门控消融
+
+套件 `ecology.control.cross_domain@1`（8 训：4 温室 + 4 微宇宙 `@1`）。
+
+| 方法 / 运行 | Run ID 与状态 | 8 训 `skill` | Δ vs `expert_eq` | 反事实探针 | 裁剪前违约 | 法医备注 |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **V16-Final Mode A（CPU）** | `evo:5c57fd1ed636`（停于 G9） | **`0.3420`** *(G7a 候选 `0.3442`)* | **`+0.0542`** (8/8) | **`92.5%`** *(G7a `95.0%`)* | ≤5% 达标 | G0 `0.2809 → 0.3420`，G3a 采纳相对当轮在任 `0.2726` 净增 `+0.0695`（8/8 胜） |
+| **V26/V27 完结 Mode A（CPU）** | `evo:397683837e37`（10/10 完结，3 采纳） | **`0.3130`**（G9 采纳 `f61644c2`） | **`+0.0252`** | `92.4%` | **`0.00%`** | Dec 24 完整 10 代收官（G7 `0.3049` → G8 `0.3070` → G9 `0.3130`） |
+| **V21 Mode B（L4 GPU）** | `evo:c70344731012`（停于 G6） | **`0.3065`**（G4a 采纳） | **`+0.0187`** (8/8) | **`93.0%`** | **`0.00%`** | G0 `0.2619 → 0.3065`，8/8 胜（GH `0.1908`/`95.0%`，MC `0.4221`/`91.1%`；G5a `0.3002` 欠复本假阳性已被 Manski 洁净复核回放拦截） |
+| **V26 Mode B（L4 GPU）** | `evo:f36f6db6f74b`（8/10，1 采纳） | `0.2920`（G6 采纳 `4b795aca`） | `+0.0042` | **`98.0%`** | **`0.00%`** | 双域近满分因果保真 |
+| *V23 Mode A（参考）* | `evo:35569f83f15f` | *`0.2914`*（G4a，CI 跨 0 未采纳） | *`+0.0036`* | *`90.4%`* | *`0.00%`* | 验证严格 95% 统计拦截 |
+| *V15 无探针门控（消融对照）* | `evo:3ea29ec3b82d`（无硬门控） | *`0.2925`*（G0 `0.2361`） | *`+0.0047`* | ***`65.2%`*** | — | **关键消融**：关闭探针硬门控即出现相关性投机 |
+| `expert_equal_history` | 内置控制专家 | `0.2878` *(留出 `0.2936`)* | `0.0000` | `100.0%` | `0.00%` | GH `0.2273` / MC `0.3484` |
+| `past_only_expert` | 内置纯历史对照 | `0.1833` *(留出 `0.1762`)* | `-0.1045` | `55.0%` *(Dec 16 `32%`)* | `0.00%` | GH `0.1546` / MC `0.2120` |
+
+### D4 v1 四轨外部 SOTA 榜单与封存未来期验证
+
+118 项零泄漏四轨外部 SOTA 实测汇总（详见 [`v1 BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md)）：
+
+| 轨道 / 方法 | `microcosm.community@1`（8 训 / 4 留） | `greenhouse.wide.climate@2`（8 训 / 2 留 / 封存 `validation`） |
+| --- | --- | --- |
+| **Track IV · 本项目 Mode A（CPU）** | **V9 G7a `evo:34c1dafba48d`：`0.4923`**（总榜 #1，纯模板 `0.4938`，G8 候选 `0.4947`；G0 `0.3878`）<br>*门控校准 V8 `evo:0ecf11c10dd9`：`0.3581 → G2a 0.4033`，G3a `0.4256` 因 95% 下限 `-0.00080` 被拦截* | **Local 4-Run G9：`0.2180 / 0.2160` · 封存 10 隔间 `0.093 → 0.175 (+0.082)`**（CPU #1）<br>Colab V14 `evo:94d45c01d94b`：`0.2109`（G0 `0.1419`）<br>早期 Colab V3→V4 `evo:f517a068ef03`：G4a/G7a 采纳 `0.2067` |
+| **Track IV · 本项目 Mode B（GPU）** | **V14 G2 `evo:0139a044b0f2`（`tabpfn_v2+ET`）：`0.4573`**（G0 `0.3321`，未采纳 G6 `0.4662`） | **V14 G7 `evo:96b307eb56ea`（`chronos3_cov` 融合）：`0.2542`**（G0 `0.1372`，超越 `Chronos3_Univar` `0.2315`、`Chronos2_Cov` `0.2311` 及全部 Track II/III） |
+| **Track I · 预训练基础模型（GPU 零样本）** | `TabPFNv2_Pooled` `0.4859 / 0.4758`（留出 #1） | `Chronos3_Small_Covariates` **`0.2690 / 0.2928`** |
+| **Track III · R3 因果在线流式** | `ExtraTrees_Online` `0.4799 / 0.4692` · `CatBoost_Online` `0.4379 / 0.4757` | GPU `Online_Chronos2_BiasCal` `0.2306 / 0.2587` · CPU `Online_EW4d_AdaptiveAR` `0.2034 / 0.2258` |
+| **Track II · R2 从零静态基线** | `Pooled_ET_Direct` `0.4788 / 0.4528` · `CatBoost_Huber` `0.4305 / 0.4664` | `EWMA_Diurnal_StaticAR` `0.1856 / 0.2177` |
+| **Built-in · 内置等历史专家** | `expert_equal_history` `0.4055 / 0.3937` | `expert_equal_history` `0.1464 / 0.1696` |
+
+### D5 反事实探针口径演进史与审计报告索引
+
+- **口径演进**：`2026-12-16` 外部 v2 基线（提交 `7a967e6`）采用全时距严格探针（温室 10 隔间共 `49` 项、微宇宙 `@1` 共 `90` 项）。此后主干在 `probes.py` 放宽了跨时距聚合并对微宇宙回合内恒定处理实行历史同步扰动；在现行 `HEAD` 口径下，温室精度–因果断层依然显著（`Chronos-3 ≤ 53%`、`TabM ≤ 71%` vs 本项目 **`100.0%`**），微宇宙 `@1` `past_only` 探针由 `30%` 升至 `70.0%`（但 25× 脉冲稀释项仍为 `0%`），温室 `ventilation_to_temp` 设 `min_abs_delta = 0.0` 使 `past_only` 录得 `38%–40%`。
+- **完整审计报告**：
+  - [`reports/v16-4runs-live-audit-2026-12-18.md`](../reports/v16-4runs-live-audit-2026-12-18.md)（[12-17 前序版](../reports/v16-4runs-live-audit-2026-12-17.md)）
+  - [`reports/v9-v14-evolution-audit-2026-12-15.md`](../reports/v9-v14-evolution-audit-2026-12-15.md)（[12-14 版](../reports/v9-v14-evolution-audit-2026-12-14.md)）
+  - [`reports/colab-evolution-review-and-delivery-2026-12-11.md`](../reports/colab-evolution-review-and-delivery-2026-12-11.md)
+  - 外部基准总览：[`benchmarks/external_baselines/README.md`](../benchmarks/external_baselines/README.md) · [`v1 榜单`](../benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) · [`v2 榜单`](../benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)
+
+---
+
+## 附录 E 完整 20 项 CLI 命令环境变量与工程边界
+
+### E1 全部 20 项 CLI 顶层命令与子命令
+
+入口点 `ecogym = ecogym.cli:main`（[`src/ecogym/cli.py`](../src/ecogym/cli.py)）：
+
+| 命令 | 子命令 | 核心用途 |
+| --- | --- | --- |
+| `list` | — | 列出可用任务与数据集状态 |
+| `describe` | — | 查看单个任务卡目标、时距、未来控制列与切分细节 |
+| `evaluate` | — | 在指定任务上评测内置求解器（`--preset expert` / `past_only_expert` 等） |
+| `run` | — | 运行一次托管预测/参数方法搜索实验 |
+| `runs` | — | 列出历史实验记录 |
+| `show` | — | 查看单次实验或记录详情 |
+| `replay` | — | 按账本记录确定性复现单次评测 |
+| `seal` | — | 执行封存期评测与原子曝光落账 |
+| `report` | — | 生成结构化实验评测报告 |
+| `verify` | — | 校验 SQLite 账本全链路 SHA-256 哈希链完整性 |
+| `serve` | — | 启动独立 JSON/SSE 后端服务（默认 `http://127.0.0.1:8850/`） |
+| `setup` | — | 初始化隔离科学计算运行时（`--with-models --profile core` 安装 Mode B ML/GPU 运行时） |
+| `dsh` | `install`, `uninstall`, `status`, `autostart`, `remote` | 安装/管理 `@ecogym/dsh-plugin` 侧栏插件及本地直连远程 Colab/Linux 面板 |
+| `episode` | `run`, `list`, `show` | 运行与查看单回合内循环智能体解题 |
+| `suites` | — | 列出全部 19 个内置任务套件及其训/留构成与门控规则 |
+| `models` | — | 查看模型路由、Mode B 训练器/预训练规格及当前环境可用性 |
+| `evolve` | `run`, `list`, `show`, `verify`, `finish`, `check-adoptions`, `register-method` | 启动/续跑双闭环自进化、独立留出与封存验收、采纳审计与方法注册 |
+| `harness` | `show`, `diff`, `bundle`, `import` | 检查 Harness 内容、逐行对比、打包（含 Mode B 工件）与跨机导入 |
+| `export` | — | 从客观隐藏期轨迹导出脱敏 SFT 对话线程与偏好对（自动排除留出任务） |
+| `expert` | `list`, `answer`, `note` | 查看并响应智能体发起的 `ask_expert` 人类专家问答与笔记 |
+
+### E2 `evolve run` 核心参数与全部环境变量
+
+- **`evolve run` 常用参数**：
+  - 进化规模与调度：`--suite`、`--harness seed|latest|<digest>`、`--generations`、`--candidates`、`--repeats`、`--gen0-auto-repeats`、`--concurrency`、`--resume evo:<id>`
+  - 探索与提速：`--beam-width 1..4`、`--relay-stages 1..3`（每阶段最少 `35` 分钟）、`--bootstrap-max-steps`、`--auto-fast-track`、`--reuse-incumbent`、`--method-research autonomous|internal|supplied`
+  - 预算与推理：`--minutes`（单回合清醒预算）、`--evolver-minutes`（评审预算）、`--episode-reasoning-effort off|low|high|max`
+  - Mode B 开关：`--model-tools`、`--model-acquire`（默认开）、`--model-training`（默认开）、`--pretrained-models`（默认关）、`--model-device auto|cuda|mps|cpu`
+- **全部常用环境变量**：
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `ECOGYM_HOME` | `~/.ecogym` | 账本、Harness 仓库、隔离运行时与缓存根目录 |
+| `ECOGYM_DATA_ROOT` | `~/.ecogym/data` | 外部下载数据集（AGC / USGS / NEON / ResOpsUS / Jena）存放目录 |
+| `DEEPSEEK_API_KEY` | — | 上游 LLM API 密钥（仅宿主回环网关读取，永不入沙箱） |
+| `ECOGYM_UPSTREAM_MAX_INFLIGHT` | `16` | AIMD 上游 LLM 最大并发在途请求数 |
+| `ECOGYM_MAX_JUDGES` | CPU 核数 | 宿主并行流式裁判进程上限 |
+| `ECOGYM_THREADS` | `1` | 单个沙箱/裁判进程 BLAS/OpenMP 线程数（防高并发超订） |
+| `ECOGYM_SCRATCH` | macOS `/private/tmp/ecogym`<br>Linux `/tmp/ecogym` | 沙箱临时工作区与 `_ecogym_ipc` 路径 |
+| `ECOGYM_ACQUIRED_MODELS_DIR` | `$ECOGYM_HOME/acquired_models` | Mode B 动态获取 HuggingFace 权重与清单目录 |
+| `ECOGYM_MAX_ACQUIRED_REPO_GB` / `_TOTAL_GB` | `6.0` / `12.0` | Mode B 单仓与全局动态下载体积上限 |
+| `ECOGYM_BASELINE_STREAM_TPS` | 自动自适应 | 可选覆写网关基准流式吐字速率（`tok/s`） |
+| `ECOGYM_MAX_GPU_JOBS` | 按显存自适应 | Mode B 并发 GPU 训练/推理槽位上限（Colab L4/A100 常用） |
+
+### E3 Colab 云端笔记本清单与 DSH 服务接口
+
+- **2 份全 5 域 19 套件主线笔记本（已同步至 V26–V29）**：
+  - Mode A 纯 CPU（24h Google Drive 持久化 + NEON 天气叠加）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
+  - Mode B 自主 GPU（L4/A100 零预下载 + `ECOGYM_MAX_GPU_JOBS` 显存缩放）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
+- **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
+- **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 `36+` 路由，覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
+
+### E4 当前工程边界与后续演进
+
+1. **单用户研究工作台定位**：后端服务默认仅监听 `127.0.0.1`，远程监控通过 `ecogym dsh remote <URL> --token <TOKEN>` 的 Bearer Token 代理完成，非多租户公网 SaaS。
+2. **v2 与 V28 实时运行的独立验收待执行**：包括 4 路 V28 在内的全部 v2 自进化成绩目前均来自 `model_selection` 隐藏期，待 10 代收官后统一执行 `ecogym evolve verify --holdout` 与 `--sealed validation` 核验未见站点/隔间及未来期泛化。
+3. **小幅平台期增益的统计功效**：在强模板平台期（单代净增益 `+0.005~+0.015`），建议优先使用 8+ 任务的 `tasks_signed_rank` 套件以获得充足统计功效；纯快通采纳版本在封存验收时按独立曝光键 `template_direct` 计分，如需验收完整智能体解题轨迹须经至少一代 `agent_episode`（默认末代自动回归）。
+4. **外部基线与 V30 校准同步**：118 项 v2 外部基线归档于 `2026-12-16` `@1` 旧探针口径，后续将使用已审计修复的基准脚本重跑 `@2` 物理孔隔离套件及淡水水域（含 V30 `87917e1` 校准后 `aquatics` 专家）、水文水库、生物反应器三个新领域。
+
+---
+
+[← 返回主 README](../README.md)
