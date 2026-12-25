@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 6 · External Baselines Leaderboards (4 Tracks · 7 Families · 236 Runs)</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    .slide {
+      width: 1200px;
+      height: 860px;
+      padding: 10px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .qpanel {
+      gap: 7px;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .qpanel .banner {
+      height: 41px;
+      font-size: 18px;
+      padding: 0 7px;
+      letter-spacing: -0.15px;
+    }
+
+    .qpanel .banner .sec {
+      font-size: 14.5px;
+      font-weight: 400;
+      font-style: italic;
+      color: #E7EFE9;
+    }
+
+    .val-halo {
+      paint-order: stroke;
+      stroke: #FDFBF5;
+      stroke-width: 4.5px;
+      stroke-linejoin: round;
+    }
+
+    .val-halo-pine {
+      paint-order: stroke;
+      stroke: #EAF5EC;
+      stroke-width: 4.5px;
+      stroke-linejoin: round;
+    }
+  </style>
+</head>
+<body>
+<div class="slide">
+
+  <!-- Shared SVG Marker Definitions -->
+  <svg width="0" height="0" style="position:absolute;">
+    <defs>
+      <!-- Crisp Gold Holdout Diamond (high contrast on both dark bars and cream paper) -->
+      <polygon id="ho-diamond"
+        points="0,-5.8 5.8,0 0,5.8 -5.8,0"
+        fill="#FDE88A" stroke="#1E2A26" stroke-width="1.75" stroke-linejoin="round"/>
+      <!-- Small Gold Star for Track IV Evolved Models -->
+      <polygon id="evo-star"
+        points="0,-6.2 1.65,-2.1 5.9,-1.9 2.55,0.85 3.65,5.0 0,2.6 -3.65,5.0 -2.55,0.85 -5.9,-1.9 -1.65,-2.1"
+        fill="#FDE88A" stroke="#154023" stroke-width="1.35" stroke-linejoin="round"/>
+    </defs>
+  </svg>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (a): GREENHOUSE CONTROL v2 · TOP EXTERNAL BASELINES (30 · @1)    -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-navy qpanel">
+    <div class="banner banner-navy">(a) Greenhouse Control v2 · External Baselines <span class="sec">(30 Models · @1)</span></div>
+    <div class="plot-frame">
+      <svg width="560" height="342" viewBox="0 0 560 342" style="display:block; width:100%; height:100%;">
+        <!-- Scale: 0.00 -> x=168, 0.45 -> x=438 (600 px/unit). 10 rows: y_top = 24 + i*23, h=16 -->
+        <!-- Top Column Headers -->
+        <text x="168" y="16" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">All-Task Skill <tspan font-weight="400" fill="#5A635D">(8 train + 2 holdout)</tspan></text>
+        <text x="519" y="16" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#7A3642">Probes</text>
+
+        <!-- Vertical Dashed Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="228" y1="21" x2="228" y2="252"/> <!-- 0.10 -->
+          <line x1="288" y1="21" x2="288" y2="252"/> <!-- 0.20 -->
+          <line x1="348" y1="21" x2="348" y2="252"/> <!-- 0.30 -->
+          <line x1="408" y1="21" x2="408" y2="252"/> <!-- 0.40 -->
+        </g>
+
+        <!-- Expert (Eq.) Vertical Dashed Reference Line: 0.2359 -> x=309.5 -->
+        <line x1="309.5" y1="21" x2="309.5" y2="252" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
+
+        <!-- Row 1: Chronos-3 FutureCov (0.4239 -> 422.3, 47%, Track I) -->
+        <text x="162" y="36.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">Chronos-3 FutureCov</text>
+        <path d="M168,24 H418.8 Q422.3,24 422.3,27.5 V36.5 Q422.3,40 418.8,40 H168 Z" fill="#1F4E79" stroke="#12324F" stroke-width="1.45"/>
+        <text x="428" y="36.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.424</text>
+        <rect x="486" y="23.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">47%</text>
+
+        <!-- Row 2: Chronos-2 FutureCov (0.3726 -> 391.6, 41%, Track I) -->
+        <text x="162" y="59.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">Chronos-2 FutureCov</text>
+        <path d="M168,47 H388.1 Q391.6,47 391.6,50.5 V59.5 Q391.6,63 388.1,63 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <text x="397.5" y="59.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.373</text>
+        <rect x="486" y="46.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="59.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">41%</text>
+
+        <!-- Row 3: Online Chronos-2 (0.3726 -> 391.6, 41%, Track III) -->
+        <text x="162" y="82.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online Chronos-2</text>
+        <path d="M168,70 H388.1 Q391.6,70 391.6,73.5 V82.5 Q391.6,86 388.1,86 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="397.5" y="82.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.373</text>
+        <rect x="486" y="69.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="82.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">41%</text>
+
+        <!-- Row 4: Online Control Ridge (0.3226 -> 361.6, 67%, Track III) -->
+        <text x="162" y="105.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online Control Ridge</text>
+        <path d="M168,93 H358.1 Q361.6,93 361.6,96.5 V105.5 Q361.6,109 358.1,109 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="367.5" y="105.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.323</text>
+        <rect x="486" y="92.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="105.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">67%</text>
+
+        <!-- Row 5: TiRex-2 Multivar (0.3135 -> 356.1, 51%, Track I) -->
+        <text x="162" y="128.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">TiRex-2 Multivar</text>
+        <path d="M168,116 H352.6 Q356.1,116 356.1,119.5 V128.5 Q356.1,132 352.6,132 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <text x="362" y="128.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.314</text>
+        <rect x="486" y="115.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">51%</text>
+
+        <!-- Row 6: TimesFM-2.5 XReg (0.3000 -> 348.0, 53%, Track I) -->
+        <text x="162" y="151.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">TimesFM-2.5 XReg</text>
+        <path d="M168,139 H344.5 Q348.0,139 348.0,142.5 V151.5 Q348.0,155 344.5,155 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <text x="354" y="151.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.300</text>
+        <rect x="486" y="138.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="151.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">53%</text>
+
+        <!-- Row 7: Online ExtraTrees (0.2882 -> 340.9, 41%, Track III) -->
+        <text x="162" y="174.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online ExtraTrees</text>
+        <path d="M168,162 H337.4 Q340.9,162 340.9,165.5 V174.5 Q340.9,178 337.4,178 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="347" y="174.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.288</text>
+        <rect x="486" y="161.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="174.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">41%</text>
+
+        <!-- Row 8: Online CatBoost (0.2860 -> 339.6, 53%, Track III) -->
+        <text x="162" y="197.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online CatBoost</text>
+        <path d="M168,185 H336.1 Q339.6,185 339.6,188.5 V197.5 Q339.6,201 336.1,201 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="345.5" y="197.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.286</text>
+        <rect x="486" y="184.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="197.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">53%</text>
+
+        <!-- Row 9: TabM Control (0.2549 -> 320.9, 65%, Track II) -->
+        <text x="162" y="220.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">TabM Control</text>
+        <path d="M168,208 H317.4 Q320.9,208 320.9,211.5 V220.5 Q320.9,224 317.4,224 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <text x="327" y="220.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.255</text>
+        <rect x="486" y="207.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="220.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">65%</text>
+
+        <!-- Row 10: Expert (Eq.) (0.2359 -> 309.5, 100%, Built-in) -->
+        <text x="162" y="243.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#785715">Expert (Eq.)</text>
+        <path d="M168,231 H306.0 Q309.5,231 309.5,234.5 V243.5 Q309.5,247 306.0,247 H168 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.5"/>
+        <text x="315.5" y="243.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#785715">0.236</text>
+        <rect x="486" y="230.5" width="66" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.5"/>
+        <text x="519" y="243.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">100%</text>
+
+        <!-- Spines & Ticks -->
+        <line x1="168" y1="21" x2="168" y2="252" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="168" y1="252" x2="444" y2="252" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="168" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.00</text>
+        <text x="228" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="288" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="348" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.30</text>
+        <text x="408" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.40</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="277" width="544" height="25" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.15"/>
+        <rect x="18" y="284.5" width="10" height="10" rx="2" fill="#1F4E79" stroke="#12324F" stroke-width="1.1"/>
+        <text x="33" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Track I FM</text>
+
+        <rect x="135" y="284.5" width="10" height="10" rx="2" fill="#B56035" stroke="#7D3F1E" stroke-width="1.1"/>
+        <text x="150" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#7D3F1E">Track III Online</text>
+
+        <rect x="292" y="284.5" width="10" height="10" rx="2" fill="#6B773C" stroke="#485224" stroke-width="1.1"/>
+        <text x="307" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#485224">Track II Scratch</text>
+
+        <rect x="448" y="284.5" width="10" height="10" rx="2" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.1"/>
+        <text x="463" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert Ref</text>
+
+        <!-- Bottom Takeaway Callout Strip -->
+        <rect x="8" y="307" width="544" height="28" rx="5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.45"/>
+        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">All 26 pure ML/FM <tspan font-family="Menlo, monospace" fill="#9E252E">&le;67%</tspan> probes · <tspan fill="#154023">V28 Evo (HEAD): <tspan font-family="Menlo, monospace">0.250 [100%]</tspan></tspan></text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (b): MICROCOSM CONTROL v2 · 7-FAMILY BASELINES (29 · @1)         -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-cream">(b) Microcosm Control v2 · 7-Family Baselines <span class="sec">(29 Models · @1)</span></div>
+    <div class="plot-frame">
+      <svg width="560" height="342" viewBox="0 0 560 342" style="display:block; width:100%; height:100%;">
+        <!-- Scale: 0.00 -> x=168, 0.50 -> x=438 (540 px/unit). 10 rows: y_top = 24 + i*23, h=16 -->
+        <!-- Top Column Headers -->
+        <text x="168" y="16" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#4F4523">All-Task Skill <tspan font-weight="400" fill="#5A635D">(4 train + 2 holdout)</tspan></text>
+        <text x="519" y="16" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#7A3642">Probes</text>
+
+        <!-- Vertical Dashed Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="222" y1="21" x2="222" y2="252"/> <!-- 0.10 -->
+          <line x1="276" y1="21" x2="276" y2="252"/> <!-- 0.20 -->
+          <line x1="330" y1="21" x2="330" y2="252"/> <!-- 0.30 -->
+          <line x1="384" y1="21" x2="384" y2="252"/> <!-- 0.40 -->
+          <line x1="438" y1="21" x2="438" y2="252"/> <!-- 0.50 -->
+        </g>
+
+        <!-- Expert (Eq.) Vertical Dashed Reference Line: 0.3443 -> x=353.9 -->
+        <line x1="353.9" y1="21" x2="353.9" y2="252" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
+
+        <!-- Row 1: TabPFNv2 Pooled (0.4725 -> 423.2, 58%, Track I) -->
+        <text x="162" y="36.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">TabPFNv2 Pooled</text>
+        <path d="M168,24 H419.7 Q423.2,24 423.2,27.5 V36.5 Q423.2,40 419.7,40 H168 Z" fill="#1F4E79" stroke="#12324F" stroke-width="1.45"/>
+        <text x="429" y="36.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.473</text>
+        <rect x="486" y="23.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">58%</text>
+
+        <!-- Row 2: Pooled ET Resid (0.4530 -> 412.6, 34%, Track II) -->
+        <text x="162" y="59.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">Pooled ET Resid</text>
+        <path d="M168,47 H409.1 Q412.6,47 412.6,50.5 V59.5 Q412.6,63 409.1,63 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <text x="418.5" y="59.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.453</text>
+        <rect x="486" y="46.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="59.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">34%</text>
+
+        <!-- Row 3: ExtraTrees Online (0.4461 -> 408.9, 42%, Track III) -->
+        <text x="162" y="82.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">ExtraTrees Online</text>
+        <path d="M168,70 H405.4 Q408.9,70 408.9,73.5 V82.5 Q408.9,86 405.4,86 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="415" y="82.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.446</text>
+        <rect x="486" y="69.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="82.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">42%</text>
+
+        <!-- Row 4: TabICLv2 Pooled (0.4443 -> 407.9, 63%, Track I) -->
+        <text x="162" y="105.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">TabICLv2 Pooled</text>
+        <path d="M168,93 H404.4 Q407.9,93 407.9,96.5 V105.5 Q407.9,109 404.4,109 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <text x="414" y="105.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.444</text>
+        <rect x="486" y="92.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="105.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">63%</text>
+
+        <!-- Row 5: RealMLP Pooled (0.4404 -> 405.8, 58%, Track II) -->
+        <text x="162" y="128.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">RealMLP Pooled</text>
+        <path d="M168,116 H402.3 Q405.8,116 405.8,119.5 V128.5 Q405.8,132 402.3,132 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <text x="412" y="128.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.440</text>
+        <rect x="486" y="115.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">58%</text>
+
+        <!-- Row 6: TabM Pooled (0.4295 -> 399.9, 66%, Track II) -->
+        <text x="162" y="151.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">TabM Pooled</text>
+        <path d="M168,139 H396.4 Q399.9,139 399.9,142.5 V151.5 Q399.9,155 396.4,155 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <text x="406" y="151.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.430</text>
+        <rect x="486" y="138.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="151.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">66%</text>
+
+        <!-- Row 7: EDM S-Map (0.4118 -> 390.4, 68%, Track II) -->
+        <text x="162" y="174.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">EDM S-Map</text>
+        <path d="M168,162 H386.9 Q390.4,162 390.4,165.5 V174.5 Q390.4,178 386.9,178 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <text x="396.5" y="174.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.412</text>
+        <rect x="486" y="161.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="174.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">68%</text>
+
+        <!-- Row 8: CatBoost Online (0.4075 -> 388.1, 64%, Track III) -->
+        <text x="162" y="197.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">CatBoost Online</text>
+        <path d="M168,185 H384.6 Q388.1,185 388.1,188.5 V197.5 Q388.1,201 384.6,201 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <text x="394" y="197.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.408</text>
+        <rect x="486" y="184.5" width="66" height="17" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.3"/>
+        <text x="519" y="197.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#9E252E">64%</text>
+
+        <!-- Row 9: NSM-UDE Pulse (0.3452 -> 354.4, 98%, SciML Plum!) -->
+        <text x="162" y="220.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#49334D">NSM-UDE Pulse</text>
+        <path d="M168,208 H350.9 Q354.4,208 354.4,211.5 V220.5 Q354.4,224 350.9,224 H168 Z" fill="#7A4C72" stroke="#49334D" stroke-width="1.5"/>
+        <text x="360.5" y="220.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#49334D">0.345</text>
+        <rect x="486" y="207.5" width="66" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.5"/>
+        <text x="519" y="220.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">98%</text>
+
+        <!-- Row 10: Expert (Eq.) (0.3443 -> 353.9, 100%, Built-in) -->
+        <text x="162" y="243.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#785715">Expert (Eq.)</text>
+        <path d="M168,231 H350.4 Q353.9,231 353.9,234.5 V243.5 Q353.9,247 350.4,247 H168 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.5"/>
+        <text x="360" y="243.6" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#785715">0.344</text>
+        <rect x="486" y="230.5" width="66" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.5"/>
+        <text x="519" y="243.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">100%</text>
+
+        <!-- Spines & Ticks -->
+        <line x1="168" y1="21" x2="168" y2="252" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="168" y1="252" x2="444" y2="252" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="168" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.00</text>
+        <text x="222" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="276" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="330" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.30</text>
+        <text x="384" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.40</text>
+        <text x="438" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.50</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="277" width="544" height="25" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.15"/>
+        <rect x="20" y="284.5" width="10" height="10" rx="2" fill="#1F4E79" stroke="#12324F" stroke-width="1.1"/>
+        <text x="34" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#183D61">Track I</text>
+
+        <rect x="116" y="284.5" width="10" height="10" rx="2" fill="#B56035" stroke="#7D3F1E" stroke-width="1.1"/>
+        <text x="130" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#7D3F1E">Track III</text>
+
+        <rect x="224" y="284.5" width="10" height="10" rx="2" fill="#6B773C" stroke="#485224" stroke-width="1.1"/>
+        <text x="238" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#485224">Track II</text>
+
+        <rect x="328" y="284.5" width="10" height="10" rx="2" fill="#7A4C72" stroke="#49334D" stroke-width="1.1"/>
+        <text x="342" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#49334D">SciML (II)</text>
+
+        <rect x="448" y="284.5" width="10" height="10" rx="2" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.1"/>
+        <text x="462" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert Ref</text>
+
+        <!-- Bottom Takeaway Callout Strip -->
+        <rect x="8" y="307" width="544" height="28" rx="5" fill="#F3E8EF" stroke="#7A4C72" stroke-width="1.45"/>
+        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#49334D">SciML: NSM-UDE <tspan font-family="Menlo, monospace" fill="#154023">98%</tspan> · gLV <tspan font-family="Menlo, monospace" fill="#154023">91%</tspan> · MAR1 <tspan font-family="Menlo, monospace" fill="#154023">90%</tspan> · MiRNN <tspan font-family="Menlo, monospace" fill="#154023">89%</tspan> <tspan font-family="Menlo, monospace" font-weight="700" fill="#49334D">(0% viol)</tspan></text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (c): GREENHOUSE v1 · 4-TRACK SOTA (30 · TRAIN vs HOLDOUT)        -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-cream qpanel">
+    <div class="banner banner-pine">(c) Greenhouse v1 · 4-Track SOTA <span class="sec">(30 Models · Train vs Holdout)</span></div>
+    <div class="plot-frame">
+      <svg width="560" height="342" viewBox="0 0 560 342" style="display:block; width:100%; height:100%;">
+        <!-- Scale: 0.00 -> x=168, 0.30 -> x=408 (800 px/unit). 10 rows: y_top = 24 + i*23, h=16 -->
+        <!-- Top Column Headers -->
+        <text x="285.1" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert <tspan font-family="Menlo, monospace">0.146</tspan></text>
+        <line x1="285.1" y1="18" x2="285.1" y2="21.5" stroke="#99721B" stroke-width="1.8"/>
+        <text x="441" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train</text>
+        <text x="511" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Holdout</text>
+
+        <!-- Subtle Pine Highlight Bands for Track IV Hero Rows (Rows 2 & 6) -->
+        <rect x="6" y="44.5" width="548" height="21" rx="3.5" fill="#EAF5EC"/>
+        <rect x="6" y="136.5" width="548" height="21" rx="3.5" fill="#EAF5EC"/>
+
+        <!-- Vertical Dashed Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="248" y1="21" x2="248" y2="252"/> <!-- 0.10 -->
+          <line x1="328" y1="21" x2="328" y2="252"/> <!-- 0.20 -->
+          <line x1="408" y1="21" x2="408" y2="252"/> <!-- 0.30 -->
+        </g>
+
+        <!-- Expert (Eq.) Vertical Dashed Reference Line: 0.1464 -> x=285.1 -->
+        <line x1="285.1" y1="21" x2="285.1" y2="252" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
+
+        <!-- Row 1: Chronos-3 Cov (Tr 0.2690->383.2, HO 0.2928->402.2, Track I) -->
+        <text x="162" y="36.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">Chronos-3 Cov</text>
+        <path d="M168,24 H379.7 Q383.2,24 383.2,27.5 V36.5 Q383.2,40 379.7,40 H168 Z" fill="#1F4E79" stroke="#12324F" stroke-width="1.45"/>
+        <line x1="383.2" y1="32" x2="402.2" y2="32" stroke="#1E2A26" stroke-width="1.9"/>
+        <use href="#ho-diamond" x="402.2" y="32"/>
+        <text x="462" y="36.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.269</text>
+        <rect x="468" y="23.5" width="86" height="17" rx="4" fill="#FEF3BE" stroke="#99721B" stroke-width="1.35"/>
+        <text x="511" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">0.293 #1</text>
+
+        <!-- Row 2: ★ Mode B Evo (V14) (Tr 0.2542->371.4, train-only, Track IV Hero Pine) -->
+        <use href="#evo-star" x="26" y="55"/>
+        <text x="162" y="59.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#154023">Mode B Evo (V14)</text>
+        <path d="M168,47 H367.9 Q371.4,47 371.4,50.5 V59.5 Q371.4,63 367.9,63 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.75"/>
+        <text x="462" y="59.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.254</text>
+        <rect x="468" y="46.5" width="86" height="17" rx="4" fill="#EFECE4" stroke="#9B9587" stroke-width="1.2" stroke-dasharray="3 2"/>
+        <text x="511" y="59.5" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" letter-spacing="-0.45" fill="#5A635D">train-only</text>
+
+        <!-- Row 3: Chronos-3 Univar (Tr 0.2315->353.2, HO 0.2437->363.0, Track I) -->
+        <text x="162" y="82.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">Chronos-3 Univar</text>
+        <path d="M168,70 H349.7 Q353.2,70 353.2,73.5 V82.5 Q353.2,86 349.7,86 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <line x1="353.2" y1="78" x2="363.0" y2="78" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="363.0" y="78"/>
+        <text x="462" y="82.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.232</text>
+        <rect x="468" y="69.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="82.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.244</text>
+
+        <!-- Row 4: Chronos-2 Cov (Tr 0.2311->352.9, HO 0.2592->375.4, Track I) -->
+        <text x="162" y="105.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">Chronos-2 Cov</text>
+        <path d="M168,93 H349.4 Q352.9,93 352.9,96.5 V105.5 Q352.9,109 349.4,109 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <line x1="352.9" y1="101" x2="375.4" y2="101" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="375.4" y="101"/>
+        <text x="462" y="105.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.231</text>
+        <rect x="468" y="92.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="105.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.259</text>
+
+        <!-- Row 5: Online Chronos-2 (Tr 0.2306->352.5, HO 0.2587->375.0, Track III) -->
+        <text x="162" y="128.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online Chronos-2</text>
+        <path d="M168,116 H349.0 Q352.5,116 352.5,119.5 V128.5 Q352.5,132 349.0,132 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <line x1="352.5" y1="124" x2="375.0" y2="124" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="375.0" y="124"/>
+        <text x="462" y="128.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.231</text>
+        <rect x="468" y="115.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.259</text>
+
+        <!-- Row 6: ★ Mode A Evo (G9) (Tr 0.2180->342.4, HO 0.2160->340.8, Track IV Hero Pine) -->
+        <use href="#evo-star" x="33" y="147"/>
+        <text x="162" y="151.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#154023">Mode A Evo (G9)</text>
+        <path d="M168,139 H338.9 Q342.4,139 342.4,142.5 V151.5 Q342.4,155 338.9,155 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.75"/>
+        <use href="#ho-diamond" x="340.8" y="147"/>
+        <text x="462" y="151.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.218</text>
+        <rect x="468" y="138.5" width="86" height="17" rx="4" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.35"/>
+        <text x="511" y="151.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.216</text>
+
+        <!-- Row 7: Chronos-Bolt Base (Tr 0.2143->339.4, HO 0.2316->353.3, Track I) -->
+        <text x="162" y="174.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">Chronos-Bolt Base</text>
+        <path d="M168,162 H335.9 Q339.4,162 339.4,165.5 V174.5 Q339.4,178 335.9,178 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <line x1="339.4" y1="170" x2="353.3" y2="170" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="353.3" y="170"/>
+        <text x="462" y="174.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.214</text>
+        <rect x="468" y="161.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="174.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.232</text>
+
+        <!-- Row 8: Online EW4d AR (Tr 0.2034->330.7, HO 0.2258->348.6, Track III) -->
+        <text x="162" y="197.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">Online EW4d AR</text>
+        <path d="M168,185 H327.2 Q330.7,185 330.7,188.5 V197.5 Q330.7,201 327.2,201 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <line x1="330.7" y1="193" x2="348.6" y2="193" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="348.6" y="193"/>
+        <text x="462" y="197.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.203</text>
+        <rect x="468" y="184.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="197.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.226</text>
+
+        <!-- Row 9: TimesFM-2.5 Univar (Tr 0.1995->327.6, HO 0.2129->338.3, Track I) -->
+        <text x="162" y="220.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">TimesFM-2.5 Univar</text>
+        <path d="M168,208 H324.1 Q327.6,208 327.6,211.5 V220.5 Q327.6,224 324.1,224 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <line x1="327.6" y1="216" x2="338.3" y2="216" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="338.3" y="216"/>
+        <text x="462" y="220.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.200</text>
+        <rect x="468" y="207.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="220.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.213</text>
+
+        <!-- Row 10: EWMA Diurnal (Tr 0.1856->316.5, HO 0.2177->342.2, Track II) -->
+        <text x="162" y="243.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">EWMA Diurnal</text>
+        <path d="M168,231 H313.0 Q316.5,231 316.5,234.5 V243.5 Q316.5,247 313.0,247 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <line x1="316.5" y1="239" x2="342.2" y2="239" stroke="#1E2A26" stroke-width="1.8"/>
+        <use href="#ho-diamond" x="342.2" y="239"/>
+        <text x="462" y="243.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.186</text>
+        <rect x="468" y="230.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="243.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.218</text>
+
+        <!-- Spines & Ticks -->
+        <line x1="168" y1="21" x2="168" y2="252" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="168" y1="252" x2="414" y2="252" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="168" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.00</text>
+        <text x="248" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="328" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="408" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.30</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="277" width="544" height="25" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.15"/>
+        <rect x="20" y="284.5" width="11" height="10" rx="2" fill="#1C542F" stroke="#0F2E19" stroke-width="1.1"/>
+        <use href="#evo-star" x="39" y="289.5" transform="translate(39,289.5) scale(0.85) translate(-39,-289.5)"/>
+        <text x="48" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Track IV (Ours)</text>
+
+        <rect x="190" y="284.5" width="11" height="10" rx="2" fill="#6F869B" stroke="#1E2A26" stroke-width="1.1"/>
+        <text x="206" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
+
+        <use href="#ho-diamond" x="303" y="289.5" transform="translate(303,289.5) scale(0.92) translate(-303,-289.5)"/>
+        <text x="314" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Holdout (2)</text>
+
+        <line x1="428" y1="283" x2="428" y2="296" stroke="#99721B" stroke-width="2" stroke-dasharray="3.5 2"/>
+        <text x="436" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert <tspan font-family="Menlo, monospace">0.146</tspan></text>
+
+        <!-- Bottom Takeaway Callout Strip -->
+        <rect x="8" y="307" width="544" height="28" rx="5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.45"/>
+        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Mode B <tspan font-family="Menlo, monospace">0.254</tspan> (#2 overall) · Mode A G9 <tspan font-family="Menlo, monospace">0.218</tspan> (#1 CPU · ho <tspan font-family="Menlo, monospace">0.216</tspan> &gt; Exp)</text>
+      </svg>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- PANEL (d): MICROCOSM v1 · 4-TRACK SOTA (29 · TRAIN vs HOLDOUT)         -->
+  <!-- ====================================================================== -->
+  <div class="stage stage-rose qpanel">
+    <div class="banner banner-rose">(d) Microcosm v1 · 4-Track SOTA <span class="sec">(29 Models · Train vs Holdout)</span></div>
+    <div class="plot-frame">
+      <svg width="560" height="342" viewBox="0 0 560 342" style="display:block; width:100%; height:100%;">
+        <!-- Scale: 0.00 -> x=168, 0.50 -> x=408 (480 px/unit). 10 rows: y_top = 24 + i*23, h=16 -->
+        <!-- Top Column Headers -->
+        <text x="357" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert <tspan font-family="Menlo, monospace">0.406</tspan></text>
+        <line x1="362.6" y1="18" x2="362.6" y2="21.5" stroke="#99721B" stroke-width="1.8"/>
+        <text x="441" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train</text>
+        <text x="511" y="15.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Holdout</text>
+
+        <!-- Subtle Pine Highlight Bands for Track IV Hero Rows (Rows 1 & 6) -->
+        <rect x="6" y="21.5" width="548" height="21" rx="3.5" fill="#EAF5EC"/>
+        <rect x="6" y="136.5" width="548" height="21" rx="3.5" fill="#EAF5EC"/>
+
+        <!-- Vertical Dashed Gridlines -->
+        <g stroke="#D8D2C2" stroke-width="1.1" stroke-dasharray="3.5 3">
+          <line x1="216" y1="21" x2="216" y2="252"/> <!-- 0.10 -->
+          <line x1="264" y1="21" x2="264" y2="252"/> <!-- 0.20 -->
+          <line x1="312" y1="21" x2="312" y2="252"/> <!-- 0.30 -->
+          <line x1="360" y1="21" x2="360" y2="252"/> <!-- 0.40 -->
+          <line x1="408" y1="21" x2="408" y2="252"/> <!-- 0.50 -->
+        </g>
+
+        <!-- Expert (Eq.) Vertical Dashed Reference Line: 0.4055 -> x=362.6 -->
+        <line x1="362.6" y1="21" x2="362.6" y2="252" stroke="#99721B" stroke-width="1.8" stroke-dasharray="4.5 3"/>
+
+        <!-- Row 1: ★ Mode A Evo (V9) (Tr 0.4923->404.3, #1 OVERALL, Track IV Hero Pine) -->
+        <use href="#evo-star" x="33" y="32"/>
+        <text x="162" y="36.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#154023">Mode A Evo (V9)</text>
+        <path d="M168,24 H400.8 Q404.3,24 404.3,27.5 V36.5 Q404.3,40 400.8,40 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.8"/>
+        <text x="462" y="36.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.492</text>
+        <rect x="468" y="23.5" width="86" height="17" rx="4" fill="#FDE88A" stroke="#8E6A1A" stroke-width="1.5"/>
+        <text x="511" y="36.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">#1 (tr)</text>
+
+        <!-- Row 2: TabPFNv2 Pooled (Tr 0.4859->401.2, HO 0.4758->396.4, #1 HO, Track I) -->
+        <text x="162" y="59.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#183D61">TabPFNv2 Pooled</text>
+        <path d="M168,47 H397.7 Q401.2,47 401.2,50.5 V59.5 Q401.2,63 397.7,63 H168 Z" fill="#1F4E79" stroke="#12324F" stroke-width="1.45"/>
+        <use href="#ho-diamond" x="396.4" y="55"/>
+        <text x="462" y="59.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.486</text>
+        <rect x="468" y="46.5" width="86" height="17" rx="4" fill="#FEF3BE" stroke="#99721B" stroke-width="1.35"/>
+        <text x="511" y="59.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">0.476 #1</text>
+
+        <!-- Row 3: ExtraTrees Online (Tr 0.4799->398.4, HO 0.4692->393.2, Track III) -->
+        <text x="162" y="82.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">ExtraTrees Online</text>
+        <path d="M168,70 H394.9 Q398.4,70 398.4,73.5 V82.5 Q398.4,86 394.9,86 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="393.2" y="78"/>
+        <text x="462" y="82.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.480</text>
+        <rect x="468" y="69.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="82.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.469</text>
+
+        <!-- Row 4: Pooled ET Direct (Tr 0.4788->397.8, HO 0.4528->385.3, Track II) -->
+        <text x="162" y="105.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">Pooled ET Direct</text>
+        <path d="M168,93 H394.3 Q397.8,93 397.8,96.5 V105.5 Q397.8,109 394.3,109 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="385.3" y="101"/>
+        <text x="462" y="105.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.479</text>
+        <rect x="468" y="92.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="105.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.453</text>
+
+        <!-- Row 5: TabICLv2 Online (Tr 0.4711->394.1, HO 0.4256->372.3, Track III) -->
+        <text x="162" y="128.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#7D3F1E">TabICLv2 Online</text>
+        <path d="M168,116 H390.6 Q394.1,116 394.1,119.5 V128.5 Q394.1,132 390.6,132 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="372.3" y="124"/>
+        <text x="462" y="128.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.471</text>
+        <rect x="468" y="115.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.426</text>
+
+        <!-- Row 6: ★ Mode B Evo (V14) (Tr 0.4573->387.5, train-only, Track IV Hero Pine) -->
+        <use href="#evo-star" x="26" y="147"/>
+        <text x="162" y="151.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#154023">Mode B Evo (V14)</text>
+        <path d="M168,139 H384.0 Q387.5,139 387.5,142.5 V151.5 Q387.5,155 384.0,155 H168 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.75"/>
+        <text x="462" y="151.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#154023">0.457</text>
+        <rect x="468" y="138.5" width="86" height="17" rx="4" fill="#EFECE4" stroke="#9B9587" stroke-width="1.2" stroke-dasharray="3 2"/>
+        <text x="511" y="151.5" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" letter-spacing="-0.45" fill="#5A635D">train-only</text>
+
+        <!-- Row 7: TabICLv2 Pooled (Tr 0.4480->383.0, HO 0.4273->373.1, Track I) -->
+        <text x="162" y="174.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#183D61">TabICLv2 Pooled</text>
+        <path d="M168,162 H379.5 Q383.0,162 383.0,165.5 V174.5 Q383.0,178 379.5,178 H168 Z" fill="#2A5885" stroke="#183D61" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="373.1" y="170"/>
+        <text x="462" y="174.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#183D61">0.448</text>
+        <rect x="468" y="161.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="174.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.427</text>
+
+        <!-- Row 8: MDR S-Map EN (Tr 0.4407->379.5, HO 0.4128->366.1, Track II) -->
+        <text x="162" y="197.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">MDR S-Map EN</text>
+        <path d="M168,185 H376.0 Q379.5,185 379.5,188.5 V197.5 Q379.5,201 376.0,201 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="366.1" y="193"/>
+        <text x="462" y="197.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.441</text>
+        <rect x="468" y="184.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="197.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.413</text>
+
+        <!-- Row 9: CatBoost Online (Tr 0.4379->378.2, HO 0.4757->396.3, #2 HO, Track III) -->
+        <text x="162" y="220.6" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.6" fill="#7D3F1E">CatBoost Online</text>
+        <path d="M168,208 H374.7 Q378.2,208 378.2,211.5 V220.5 Q378.2,224 374.7,224 H168 Z" fill="#B56035" stroke="#7D3F1E" stroke-width="1.45"/>
+        <line x1="378.2" y1="216" x2="396.3" y2="216" stroke="#1E2A26" stroke-width="1.9"/>
+        <use href="#ho-diamond" x="396.3" y="216"/>
+        <text x="462" y="220.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#7D3F1E">0.438</text>
+        <rect x="468" y="207.5" width="86" height="17" rx="4" fill="#FEF3BE" stroke="#99721B" stroke-width="1.35"/>
+        <text x="511" y="220.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#3D2B07">0.476 #2</text>
+
+        <!-- Row 10: RealMLP Pooled (Tr 0.4329->375.8, HO 0.4227->370.9, Track II) -->
+        <text x="162" y="243.6" text-anchor="end" font-family="Georgia, serif" font-size="13.6" fill="#485224">RealMLP Pooled</text>
+        <path d="M168,231 H372.3 Q375.8,231 375.8,234.5 V243.5 Q375.8,247 372.3,247 H168 Z" fill="#6B773C" stroke="#485224" stroke-width="1.4"/>
+        <use href="#ho-diamond" x="370.9" y="239"/>
+        <text x="462" y="243.6" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#485224">0.433</text>
+        <rect x="468" y="230.5" width="86" height="17" rx="4" fill="#FBF5E6" stroke="#C5B58B" stroke-width="1.15"/>
+        <text x="511" y="243.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="13.5" fill="#4F4523">0.423</text>
+
+        <!-- Spines & Ticks -->
+        <line x1="168" y1="21" x2="168" y2="252" stroke="#1E2A26" stroke-width="2"/>
+        <line x1="168" y1="252" x2="414" y2="252" stroke="#1E2A26" stroke-width="1.6"/>
+        <text x="168" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.00</text>
+        <text x="216" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.10</text>
+        <text x="264" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.20</text>
+        <text x="312" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.30</text>
+        <text x="360" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.40</text>
+        <text x="408" y="268" text-anchor="middle" font-family="Menlo, monospace" font-size="13.5" fill="#4A5550">0.50</text>
+
+        <!-- Bottom Legend Strip -->
+        <rect x="8" y="277" width="544" height="25" rx="4" fill="#FBF5E6" stroke="#D8CBB8" stroke-width="1.15"/>
+        <rect x="20" y="284.5" width="11" height="10" rx="2" fill="#1C542F" stroke="#0F2E19" stroke-width="1.1"/>
+        <use href="#evo-star" x="39" y="289.5" transform="translate(39,289.5) scale(0.85) translate(-39,-289.5)"/>
+        <text x="48" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#154023">Track IV (Ours)</text>
+
+        <rect x="190" y="284.5" width="11" height="10" rx="2" fill="#6F869B" stroke="#1E2A26" stroke-width="1.1"/>
+        <text x="206" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Train (8)</text>
+
+        <use href="#ho-diamond" x="303" y="289.5" transform="translate(303,289.5) scale(0.92) translate(-303,-289.5)"/>
+        <text x="314" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#1E2A26">Holdout (4)</text>
+
+        <line x1="428" y1="283" x2="428" y2="296" stroke="#99721B" stroke-width="2" stroke-dasharray="3.5 2"/>
+        <text x="436" y="294" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#785715">Expert <tspan font-family="Menlo, monospace">0.406</tspan></text>
+
+        <!-- Bottom Takeaway Callout Strip -->
+        <rect x="8" y="307" width="544" height="28" rx="5" fill="#FEF3BE" stroke="#8E6A1A" stroke-width="1.45"/>
+        <text x="280" y="325.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.5" fill="#3D2B07">Mode A V9 <tspan font-family="Menlo, monospace" fill="#154023">0.492</tspan> beats all 29 baselines (tr) · TabPFNv2 &amp; CatBoost <tspan font-family="Menlo, monospace">0.476</tspan> HO</text>
+      </svg>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
