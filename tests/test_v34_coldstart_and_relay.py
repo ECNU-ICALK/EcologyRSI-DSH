@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from ecogym.evaluation.gates import is_probe_record_feasible
 from ecogym.evaluation.harness import Evaluation
 from ecogym.evaluation.suite import SuiteGates
 from ecogym.evolution.loop import (
@@ -33,7 +34,6 @@ from ecogym.evolution.loop import (
     _select_cold_start_drafts,
 )
 from ecogym.evolution.relay import (
-    _incumbent_episode_probe_feasible,
     pick_stage_leader,
     rank_stage_candidates,
     select_finalists,
@@ -497,7 +497,7 @@ class TestV34ColdStartSteppingStoneFastTrackAndWaves(unittest.TestCase):
         self.assertIsNotNone(grad_ok)
         assert grad_ok is not None
         self.assertEqual(grad_ok["digest"], "cand_s1")
-        self.assertTrue(grad_ok.get("cold_start_stepping_stone"))
+        self.assertNotIn("cold_start_stepping_stone", grad_ok)
         self.assertTrue(view_ok["bootstrap_graduated"])
         self.assertEqual(view_ok["bootstrap_exit_reason"], "cold_start_stepping_stone")
 
@@ -759,30 +759,38 @@ class TestV34ColdStartSteppingStoneFastTrackAndWaves(unittest.TestCase):
 
 
 class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
-    """Fix 3: Symmetric incumbent probe feasibility in Relay ranking."""
+    """Fix 3 (upgraded in V35 Spec C): Symmetric calibrated lexicographic feasibility in Relay ranking."""
 
     def test_incumbent_episode_probe_feasible_helper(self) -> None:
-        self.assertTrue(_incumbent_episode_probe_feasible(None, required_probe_pass_rate=0.70))
+        self.assertTrue(is_probe_record_feasible(None, required_probe_pass_rate=0.70))
         self.assertTrue(
-            _incumbent_episode_probe_feasible(
+            is_probe_record_feasible(
                 {"probe_pass_rate": 1.0, "probe_passed": True, "probe_status": "passed"},
                 required_probe_pass_rate=0.70,
             )
         )
-        self.assertFalse(
-            _incumbent_episode_probe_feasible(
+        # Calibrated mode: 0.80 >= 0.70 is FEASIBLE even though summarize_probes() sets probe_passed=False!
+        self.assertTrue(
+            is_probe_record_feasible(
                 {"probe_pass_rate": 0.80, "probe_passed": False, "probe_status": "failed"},
                 required_probe_pass_rate=0.70,
             )
         )
+        # Strict mode (None or 1.0): 0.80 < 1.0 is INFEASIBLE
         self.assertFalse(
-            _incumbent_episode_probe_feasible(
+            is_probe_record_feasible(
+                {"probe_pass_rate": 0.80, "probe_passed": False, "probe_status": "failed"},
+                required_probe_pass_rate=None,
+            )
+        )
+        self.assertFalse(
+            is_probe_record_feasible(
                 {"probe_pass_rate": 0.60, "probe_passed": True, "probe_status": "passed"},
                 required_probe_pass_rate=0.70,
             )
         )
         self.assertFalse(
-            _incumbent_episode_probe_feasible(
+            is_probe_record_feasible(
                 {
                     "probe_pass_rate": 0.80,
                     "probe_passed": True,
@@ -794,9 +802,9 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
         )
 
     def test_gh1_replay_excludes_probe_failing_seed_draws_for_compliant_candidate(self) -> None:
-        # GH1 evo:ee72871018ed Stage-1 exact pathology:
-        # Task t_dg has seed r0=0.1684 (probe=1.00 OK) and r1=0.2281 (probe=0.80 FAIL, raw mean=0.19825).
-        # Task t_dig has seed r0=0.2311 (probe=0.60 FAIL) and r1=0.2403 (probe=1.00 OK).
+        # Calibrated 0.70 protocol bar: incumbent mean probe rate across the 4 tasks is 0.925 >= 0.70,
+        # so BOTH incumbent and candidate are protocol-feasible and compared on RAW undiscounted scores
+        # (restoring Relay<->Outer alignment and eliminating asymmetric episode cherry-picking).
         tasks = [synthetic_task(id=tid, dataset="g0") for tid in ("t_dg", "t_ig", "t_dig", "t_iu")]
         cands = [{"name": "r1b", "label": "g1r1b", "digest": "d_r1b", "behavior": "b_r1b"}]
 
@@ -834,26 +842,20 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
             ),
         ]
 
-        # (A) Contemporary entries path
+        # (A) Contemporary entries path: raw undiscounted incumbent baseline preserved symmetrically
         ranked_contemp = rank_stage_candidates(
             cands, [*inc_eps, *cand_eps], tasks,
             required_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05, incumbent_is_naive_template=True,
         )
         row = ranked_contemp[0]
         self.assertTrue(row["feasible"])
-        self.assertFalse(row["incumbent_probe_feasible"])
-        self.assertEqual(set(row["incumbent_probe_infeasible_tasks"]), {"t_dg", "t_dig"})
-        self.assertEqual(row["incumbent_probe_excluded_episodes"], 2)
+        self.assertTrue(row["incumbent_probe_feasible"])
         td_by_task = {td["task"]: td for td in row["task_deltas"]}
-        # t_dg excluded illegal r1=0.2281 -> legal inc=0.1684 -> r1b (0.1731) WINS (+0.0047)!
-        self.assertAlmostEqual(td_by_task["t_dg"]["incumbent"], 0.1684, places=4)
-        self.assertAlmostEqual(td_by_task["t_dg"]["incumbent_raw"], 0.19825, places=4)
-        self.assertGreater(td_by_task["t_dg"]["delta"], 0.0)
-        self.assertEqual(td_by_task["t_dg"]["incumbent_probe_excluded_episodes"], 1)
-        self.assertTrue(td_by_task["t_dg"]["incumbent_probe_infeasible"])
-        self.assertTrue(row["beats_incumbent"])
+        self.assertAlmostEqual(td_by_task["t_dg"]["incumbent"], 0.19825, places=4)
+        self.assertNotIn("incumbent_probe_excluded_episodes", td_by_task["t_dg"])
+        self.assertNotIn("incumbent_probe_discounted", td_by_task["t_dg"])
 
-        # (B) Prior-entries path (same exact exclusion when Gen-0 episodes are reused via prior entries!)
+        # (B) Prior-entries path matches contemporary raw baseline identically!
         prior_by_task: dict[str, list[dict]] = {}
         for ep in inc_eps:
             prior_by_task.setdefault(ep["task"], []).append(ep)
@@ -865,11 +867,14 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
             required_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05, incumbent_is_naive_template=True,
         )
         td_prior = {td["task"]: td for td in ranked_prior[0]["task_deltas"]}
-        self.assertAlmostEqual(td_prior["t_dg"]["incumbent"], 0.1684, places=4)
-        self.assertGreater(td_prior["t_dg"]["delta"], 0.0)
-        self.assertTrue(ranked_prior[0]["beats_incumbent"])
+        self.assertAlmostEqual(td_prior["t_dg"]["incumbent"], 0.19825, places=4)
+        self.assertAlmostEqual(ranked_prior[0]["mean_delta"], row["mean_delta"], places=6)
 
     def test_all_infeasible_incumbent_task_discounts_positive_and_blocks_bad_cands(self) -> None:
+        # Symmetric lexicographic (feasibility-first) dominance WITHOUT multiplicative score discounting:
+        # Incumbent violates calibrated 0.70 bar (0.60 < 0.70) while scoring 0.23.
+        # Compliant non-collapsing c_clean (0.18) strictly dominates infeasible incumbent on RAW scores;
+        # c_dirty (0.60, infeasible) and c_collapsed (0.02, catastrophic drop -0.21) both lose!
         tasks = [synthetic_task(id=f"t{i}", dataset="g0") for i in range(4)]
         cands = [
             {"name": "c_clean", "label": "clean", "digest": "d_clean", "behavior": "b_clean"},
@@ -880,10 +885,8 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
         p_60 = {"probe_pass_rate": 0.60, "probe_passed": False, "probe_status": "failed"}
         d_ok = {"violation_rate": 0.0, "diagnostic_status": "ok"}
 
-        # Every incumbent draw violates probes (0.60 < 0.70) while scoring 0.23
         entries = [
             *[_make_ep(f"inc:{t.id}", t.id, 0.23, role="incumbent", probes=p_60, diagnostics=d_ok) for t in tasks],
-            # c_clean: 1.00-compliant, solid +0.18 -> beats discounted illegal incumbent (0.23 * 0.60 = 0.138)!
             *[
                 _make_ep(
                     f"cl:{t.id}", t.id, 0.18, harness="d_clean", role="candidate",
@@ -891,7 +894,6 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
                 )
                 for t in tasks
             ],
-            # c_dirty: illegal probe 0.60, higher raw score 0.26 -> infeasible, gets NO discount, ranked below c_clean!
             *[
                 _make_ep(
                     f"dt:{t.id}", t.id, 0.26, harness="d_dirty", role="candidate",
@@ -899,7 +901,6 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
                 )
                 for t in tasks
             ],
-            # c_collapsed: 1.00-compliant BUT collapsed score 0.02 -> STILL loses to discounted 0.138!
             *[
                 _make_ep(
                     f"co:{t.id}", t.id, 0.02, harness="d_coll", role="candidate",
@@ -913,18 +914,20 @@ class TestV34ProbeAsymmetricRelayRanking(unittest.TestCase):
             required_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05, incumbent_is_naive_template=True,
         )
         by_name = {r["name"]: r for r in ranked}
-        # Constraint-first + symmetric discounting ranks c_clean #1!
+        # Lexicographic dominance ranks c_clean #1 while preserving RAW undiscounted incumbent_mean=0.23!
         self.assertEqual(ranked[0]["name"], "c_clean")
         self.assertTrue(by_name["c_clean"]["feasible"])
         self.assertTrue(by_name["c_clean"]["beats_incumbent"])
-        self.assertAlmostEqual(by_name["c_clean"]["incumbent_mean"], 0.23 * 0.60, places=4)
-        self.assertTrue(by_name["c_clean"]["task_deltas"][0]["incumbent_probe_discounted"])
+        self.assertTrue(by_name["c_clean"].get("feasibility_dominates_incumbent"))
+        self.assertAlmostEqual(by_name["c_clean"]["incumbent_mean"], 0.23, places=6)
+        self.assertAlmostEqual(by_name["c_clean"]["mean_delta"], -0.05, places=6)
+        self.assertNotIn("incumbent_probe_discounted", by_name["c_clean"]["task_deltas"][0])
 
-        # c_dirty is infeasible and does NOT receive incumbent discounting
+        # c_dirty is infeasible and ranked below feasible candidates
         self.assertFalse(by_name["c_dirty"]["feasible"])
-        self.assertAlmostEqual(by_name["c_dirty"]["incumbent_mean"], 0.23, places=4)
+        self.assertAlmostEqual(by_name["c_dirty"]["incumbent_mean"], 0.23, places=6)
 
-        # c_collapsed STILL loses even against discounted incumbent
+        # c_collapsed fails non-collapsing check (-0.21 catastrophic drop) -> does NOT beat incumbent!
         self.assertTrue(by_name["c_collapsed"]["feasible"])
         self.assertFalse(by_name["c_collapsed"]["beats_incumbent"])
         self.assertLess(by_name["c_collapsed"]["mean_delta"], 0.0)
