@@ -321,6 +321,7 @@ BOOTSTRAP_PROBE_RANK_PENALTY = 0.25  # probe-deficit weight when ranking top boo
 BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE = 0.85  # min bh_score / inc_agent_score for unified bootstrap graduation
 BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR = 0.05  # apply agent-share floor when inc_agent_score > 0.05
 BOOTSTRAP_MAX_STEPS_MIN_TASK_SCORE = -0.05  # block bootstrap graduation on catastrophic negative task score
+BOOTSTRAP_STEPPING_STONE_MIN_SCORE = 0.10  # min absolute & over-seed score for naive-seed stepping-stone graduation
 BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT = 0.12  # max allowed group deficit vs group_inc_agent at max_steps/2-step stall
 BOOTSTRAP_EARLY_PLATEAU_MAX_GROUP_DEFICIT = 0.07  # stricter group-deficit cap for early (< max_steps) plateau exit
 MAX_INCUMBENT_TIMEOUT_REPLACEMENTS_PER_ROUND = 2  # cap on targeted pre-compare incumbent replacement episodes per round
@@ -1329,6 +1330,72 @@ def _bootstrap_max_steps_graduation_reason(
         max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
         reason_prefix="max_steps",
     )
+
+
+def _bootstrap_cold_start_stepping_stone_eligible(
+    cand: Mapping[str, Any] | None,
+    *,
+    inc_tpl_score: float,
+    inc_agent_score: float,
+    group_inc_agent: Mapping[str, float] | None = None,
+    max_group_deficit: float = BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+) -> bool:
+    """Whether a bootstrap candidate qualifies for variance-reduction cold-start stepping-stone graduation.
+
+    Applies ONLY when incumbent is a naive ``seed`` template (``inc_tpl_score <= COLD_START_NAIVE_LOCAL_SCORE``).
+    Requires ALL hard gates passed with full probes (100% when probes exist), zero diagnostic violations/errors,
+    strictly positive score on every task (zero task regressions at or below 0), substantial lift above naive
+    seed (``det_score >= max(0.10, inc_tpl_score + 0.10)``), ``det_score >= 0.85 * inc_agent_score``, and
+    healthy domain-group balance. Escapes the high-variance naive ``seed`` stochastic MDE trap safely.
+    """
+
+    if (
+        cand is None
+        or not is_finite(inc_tpl_score)
+        or float(inc_tpl_score) > COLD_START_NAIVE_LOCAL_SCORE + 1e-12
+    ):
+        return False
+    if not cand.get("hard_gates_passed"):
+        return False
+    if not cand.get("probe_passed"):
+        return False
+    pr = finite_float(cand.get("probe_pass_rate"))
+    if pr is not None and pr < 1.0 - 1e-9:
+        return False
+    if not cand.get("diag_passed"):
+        return False
+    if cand.get("diagnostic_violations") or cand.get("diagnostic_errors"):
+        return False
+    det_score = finite_float(cand.get("det_score"))
+    if det_score is None or det_score <= float(inc_tpl_score):
+        return False
+    min_abs = max(
+        BOOTSTRAP_STEPPING_STONE_MIN_SCORE,
+        float(inc_tpl_score) + BOOTSTRAP_STEPPING_STONE_MIN_SCORE,
+    )
+    if det_score < min_abs - 1e-12:
+        return False
+    if (
+        inc_agent_score > BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR
+        and det_score < BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE * float(inc_agent_score) - 1e-12
+    ):
+        return False
+    raw_tasks = cand.get("task_scores")
+    if not isinstance(raw_tasks, Mapping) or not raw_tasks:
+        return False
+    for raw_v in raw_tasks.values():
+        tv = finite_float(raw_v)
+        if tv is None or tv <= 0.0:
+            return False
+    ok_gate, _ = _bootstrap_graduation_gate(
+        cand,
+        inc_tpl_score=inc_tpl_score,
+        inc_agent_score=inc_agent_score,
+        group_inc_agent=group_inc_agent,
+        max_group_deficit=max_group_deficit,
+        reason_prefix="max_steps",
+    )
+    return bool(ok_gate)
 
 
 def _select_bootstrap_frontier(
@@ -2537,6 +2604,174 @@ def _harnesses_have_identical_agent_shell(
     return True
 
 
+def _extract_draft_score_provenance(
+    raw: Mapping[str, Any],
+    *,
+    source: str | None = None,
+) -> dict[str, Any]:
+    """Strictly separate local ``calibration_uq`` smoke scores from outer ``model_selection`` scores.
+
+    Never populates ``local_smoke_score`` / ``local_score`` from hidden ``model_selection`` metrics
+    (``det_score``, ``outer_score``, ``task_deltas``, or compare-rejected ``mean_score``). Computes
+    signed ``local_to_outer_gap`` (``outer - local``) and per-task ``local_to_outer_task_gaps``
+    whenever both stages are present so local-to-hidden collapses are surfaced explicitly.
+    """
+
+    eff_source = str(source or raw.get("source") or "").strip().lower()
+    raw_outer_stage = str(raw.get("outer_stage") or "").strip() or None
+    raw_score_source = str(raw.get("score_source") or "").strip().lower()
+
+    # 1. Local plane: strictly calibration_uq
+    local_task_scores: dict[str, float] = {}
+    raw_lts = raw.get("local_task_scores")
+    if isinstance(raw_lts, Mapping):
+        for tid, sv_raw in raw_lts.items():
+            if (sv := finite_float(sv_raw)) is not None:
+                local_task_scores[str(tid)] = round(float(sv), 6)
+
+    smoke = raw.get("smoke")
+    smoke_mean: float | None = None
+    if isinstance(smoke, Mapping):
+        smoke_tasks = smoke.get("tasks")
+        if isinstance(smoke_tasks, Mapping) and smoke_tasks:
+            vals: list[float] = []
+            for tid, item in smoke_tasks.items():
+                if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None:
+                    local_task_scores.setdefault(str(tid), round(float(v), 6))
+                    vals.append(float(v))
+            if len(vals) == len(smoke_tasks):
+                smoke_mean = sum(vals) / len(vals)
+        if smoke_mean is None:
+            smoke_mean = finite_float(smoke.get("score"))
+
+    local_smoke_score = finite_float(raw.get("local_smoke_score"))
+    if local_smoke_score is None and smoke_mean is not None:
+        local_smoke_score = smoke_mean
+
+    # 2. Outer plane: hidden model_selection (det_score, relay task_deltas, compare_rejected)
+    outer_task_scores: dict[str, float] = {}
+    raw_ots = raw.get("outer_task_scores")
+    if isinstance(raw_ots, Mapping):
+        for tid, sv_raw in raw_ots.items():
+            if (sv := finite_float(sv_raw)) is not None:
+                outer_task_scores[str(tid)] = round(float(sv), 6)
+
+    has_outer_signal = bool(
+        raw_outer_stage == SCORED_STAGE
+        or raw_score_source in (SCORED_STAGE, f"calibration_uq_and_{SCORED_STAGE}")
+        or finite_float(raw.get("outer_score")) is not None
+        or finite_float(raw.get("det_score")) is not None
+        or bool(outer_task_scores)
+        or (
+            isinstance(raw.get("task_deltas"), Sequence)
+            and not isinstance(raw.get("task_deltas"), (str, bytes))
+        )
+        or eff_source in ("bootstrap", "relay", "compare_rejected")
+    )
+
+    if has_outer_signal:
+        raw_ts = raw.get("task_scores")
+        if isinstance(raw_ts, Mapping):
+            for tid, sv_raw in raw_ts.items():
+                if (sv := finite_float(sv_raw)) is not None:
+                    outer_task_scores.setdefault(str(tid), round(float(sv), 6))
+        td_list = raw.get("task_deltas")
+        if isinstance(td_list, Sequence) and not isinstance(td_list, (str, bytes)):
+            for td in td_list:
+                if isinstance(td, Mapping):
+                    tid = str(td.get("task") or "")
+                    if tid and (sv := finite_float(td.get("candidate"))) is not None:
+                        outer_task_scores.setdefault(tid, round(float(sv), 6))
+
+    raw_td = raw.get("task_diagnostics")
+    if isinstance(raw_td, Mapping):
+        for tid_raw, td_val in raw_td.items():
+            if not isinstance(td_val, Mapping):
+                continue
+            tid = str(tid_raw)
+            if (lv := finite_float(td_val.get("local_smoke_score"))) is not None:
+                local_task_scores.setdefault(tid, round(float(lv), 6))
+            if (ov := finite_float(td_val.get("outer_score"))) is not None:
+                outer_task_scores.setdefault(tid, round(float(ov), 6))
+            sv = finite_float(td_val.get("score"))
+            if sv is not None:
+                sc_stage = str(td_val.get("score_stage") or td_val.get("outer_stage") or "").strip()
+                if sc_stage == SCORED_STAGE or (has_outer_signal and sc_stage != "calibration_uq"):
+                    outer_task_scores.setdefault(tid, round(float(sv), 6))
+                elif not has_outer_signal:
+                    local_task_scores.setdefault(tid, round(float(sv), 6))
+
+    outer_score = finite_float(raw.get("outer_score"))
+    if outer_score is None:
+        outer_score = finite_float(raw.get("det_score"))
+    if outer_score is None and has_outer_signal:
+        outer_score = finite_float(raw.get("mean_score"))
+    if outer_score is None and outer_task_scores:
+        outer_score = sum(outer_task_scores.values()) / len(outer_task_scores)
+
+    # Only accept raw["local_score"] as local calibration_uq when it is NOT solely an outer-only record
+    # without local evidence.
+    if local_smoke_score is None:
+        raw_ls = finite_float(raw.get("local_score"))
+        if raw_ls is not None and raw_score_source != SCORED_STAGE:
+            local_smoke_score = raw_ls
+        elif local_task_scores:
+            local_smoke_score = sum(local_task_scores.values()) / len(local_task_scores)
+
+    outer_stage: str | None = None
+    if outer_score is not None or outer_task_scores:
+        outer_stage = raw_outer_stage or SCORED_STAGE
+
+    outer_eval_scale: str | None = str(raw.get("outer_eval_scale") or "").strip() or None
+    if (
+        outer_eval_scale is None
+        and outer_stage is not None
+        and (finite_float(raw.get("det_score")) is not None or eff_source == "bootstrap")
+    ):
+        outer_eval_scale = "template_only"
+
+    local_to_outer_gap: float | None = None
+    if local_smoke_score is not None and outer_score is not None:
+        local_to_outer_gap = round(float(outer_score) - float(local_smoke_score), 6)
+
+    local_to_outer_task_gaps: dict[str, float] = {}
+    collapse_tasks: list[str] = []
+    for tid in sorted(set(local_task_scores) & set(outer_task_scores)):
+        gap = round(float(outer_task_scores[tid]) - float(local_task_scores[tid]), 6)
+        local_to_outer_task_gaps[tid] = gap
+        if (local_task_scores[tid] >= 0.05 and outer_task_scores[tid] <= 0.02 and gap <= -0.08) or gap <= -0.10:
+            collapse_tasks.append(tid)
+
+    if local_smoke_score is not None and outer_score is not None:
+        score_source: str | None = f"calibration_uq_and_{outer_stage or SCORED_STAGE}"
+    elif outer_score is not None:
+        score_source = outer_stage or SCORED_STAGE
+    elif local_smoke_score is not None:
+        score_source = "calibration_uq"
+    else:
+        score_source = None
+
+    rank_score = outer_score if outer_score is not None else local_smoke_score
+    if rank_score is None:
+        rank_score = finite_float(raw.get("mean_score"))
+    if rank_score is None:
+        rank_score = finite_float(raw.get("score"))
+
+    return {
+        "local_smoke_score": round(float(local_smoke_score), 6) if local_smoke_score is not None else None,
+        "local_task_scores": local_task_scores,
+        "outer_score": round(float(outer_score), 6) if outer_score is not None else None,
+        "outer_task_scores": outer_task_scores,
+        "outer_stage": outer_stage,
+        "outer_eval_scale": outer_eval_scale,
+        "local_to_outer_gap": local_to_outer_gap,
+        "local_to_outer_task_gaps": local_to_outer_task_gaps,
+        "collapse_tasks": collapse_tasks,
+        "score_source": score_source,
+        "rank_score": round(float(rank_score), 6) if rank_score is not None else None,
+    }
+
+
 def _select_cold_start_drafts(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -2547,10 +2782,12 @@ def _select_cold_start_drafts(
     """Pick up to ``max_drafts`` distinct non-crashing full-coverage cold-start drafts for quarantine.
 
     Slot 0 selects the highest-ranked draft (preferring gate-passing relay/bootstrap candidates, then highest
-    positive local/det score with minimal probe/diagnostic deficit). Additional slots (when ``max_drafts > 1``)
+    positive outer/local score with minimal probe/diagnostic deficit). Additional slots (when ``max_drafts > 1``)
     preserve beam diversity by preferring distinct templates with complementary per-domain/per-task strengths or
     distinct blocker profiles so cold-start beam width does not collapse ``2 -> 1`` back to ``[seed]``.
-    Returned drafts are strictly quarantined and non-adoptable.
+    Strictly separates ``local_smoke_score``/``local_task_scores`` (``calibration_uq``) from
+    ``outer_score``/``outer_task_scores`` (``model_selection``) and never mislabels outer scores as
+    ``local_score``. Returned drafts are strictly quarantined and non-adoptable.
     """
 
     limit = max(1, int(max_drafts))
@@ -2578,40 +2815,12 @@ def _select_cold_start_drafts(
             continue
         if raw.get("coverage_complete") is False:
             continue
-        task_score_map: dict[str, float] = {}
-        raw_td = raw.get("task_diagnostics")
-        if isinstance(raw_td, Mapping):
-            for tid, td_val in raw_td.items():
-                if isinstance(td_val, Mapping) and (sv := finite_float(td_val.get("score"))) is not None:
-                    task_score_map[str(tid)] = float(sv)
-        raw_ts = raw.get("task_scores")
-        if isinstance(raw_ts, Mapping):
-            for tid, sv_raw in raw_ts.items():
-                if (sv := finite_float(sv_raw)) is not None:
-                    task_score_map.setdefault(str(tid), float(sv))
-        score = finite_float(raw.get("local_score"))
-        if score is None:
-            score = finite_float(raw.get("det_score"))
-        if score is None:
-            score = finite_float(raw.get("mean_score"))
-        if score is None:
-            score = finite_float(raw.get("score"))
-        if score is None:
-            smoke = raw.get("smoke")
-            if isinstance(smoke, Mapping):
-                tasks_map = smoke.get("tasks")
-                if isinstance(tasks_map, Mapping) and tasks_map:
-                    vals = []
-                    for tid, item in tasks_map.items():
-                        if isinstance(item, Mapping) and (v := finite_float(item.get("score"))) is not None:
-                            vals.append(float(v))
-                            task_score_map.setdefault(str(tid), float(v))
-                    if len(vals) == len(tasks_map):
-                        score = sum(vals) / len(vals)
-                if score is None:
-                    score = finite_float(smoke.get("score"))
+
+        prov = _extract_draft_score_provenance(raw)
+        score = prov["rank_score"]
         if score is None or score <= QUARANTINE_DRAFT_MIN_SCORE:
             continue
+        task_score_map: dict[str, float] = dict(prov["outer_task_scores"] or prov["local_task_scores"])
 
         pr = finite_float(raw.get("probe_pass_rate"))
         d_vr = finite_float(raw.get("max_diagnostic_violation_rate"))
@@ -2679,7 +2888,16 @@ def _select_cold_start_drafts(
         blocker_set = frozenset(str(b) for b in (raw.get("blockers") or ()) if str(b))
         item = {
             **dict(raw),
-            "local_score": round(float(score), 6),
+            "local_score": prov["local_smoke_score"],
+            "local_smoke_score": prov["local_smoke_score"],
+            "local_task_scores": dict(prov["local_task_scores"]),
+            "outer_score": prov["outer_score"],
+            "outer_task_scores": dict(prov["outer_task_scores"]),
+            "outer_stage": prov["outer_stage"],
+            **({"outer_eval_scale": prov["outer_eval_scale"]} if prov["outer_eval_scale"] else {}),
+            "local_to_outer_gap": prov["local_to_outer_gap"],
+            "local_to_outer_task_gaps": dict(prov["local_to_outer_task_gaps"]),
+            **({"score_source": prov["score_source"]} if prov["score_source"] else {}),
             "probe_pass_rate": round(float(pr), 4) if pr is not None else None,
             "max_diagnostic_violation_rate": round(float(d_vr), 6) if d_vr is not None else None,
             "gate_passed_relay": gate_passed,
@@ -3622,12 +3840,31 @@ class Evolution:
                 if str(p):
                     blockers.append(str(p))
 
+        prov = _extract_draft_score_provenance(draft, source=source)
         task_diags: dict[str, Any] = {}
-        if isinstance(draft.get("task_diagnostics"), Mapping):
-            task_diags = dict(draft["task_diagnostics"])
-        elif isinstance(draft.get("task_scores"), Mapping):
-            for tid, sc in draft["task_scores"].items():
-                task_diags[str(tid)] = {"score": sc}
+        raw_td = draft.get("task_diagnostics")
+        if isinstance(raw_td, Mapping):
+            for tid_raw, td_val in raw_td.items():
+                if isinstance(td_val, Mapping):
+                    task_diags[str(tid_raw)] = dict(td_val)
+        all_tids = sorted(set(task_diags) | set(prov["local_task_scores"]) | set(prov["outer_task_scores"]))
+        for tid in all_tids:
+            entry_td = dict(task_diags.get(tid) or {})
+            l_sc = prov["local_task_scores"].get(tid)
+            o_sc = prov["outer_task_scores"].get(tid)
+            if l_sc is not None:
+                entry_td["local_smoke_score"] = l_sc
+            if o_sc is not None:
+                entry_td["outer_score"] = o_sc
+                entry_td["outer_stage"] = prov["outer_stage"] or SCORED_STAGE
+                entry_td["score"] = o_sc
+                entry_td["score_stage"] = prov["outer_stage"] or SCORED_STAGE
+            elif l_sc is not None:
+                entry_td["score"] = l_sc
+                entry_td["score_stage"] = "calibration_uq"
+            if tid in prov["local_to_outer_task_gaps"]:
+                entry_td["local_to_outer_gap"] = prov["local_to_outer_task_gaps"][tid]
+            task_diags[tid] = entry_td
 
         tpl_dig = str(draft.get("template_digest") or _safe_template_digest(harness_obj) or "")
         record: dict[str, Any] = {
@@ -3642,7 +3879,16 @@ class Evolution:
             "digest": str(draft.get("digest") or ""),
             "draft_dir": str(draft_dir),
             "template_dir": str(template_dir),
-            "local_score": finite_float(draft.get("local_score")),
+            "local_score": prov["local_smoke_score"],
+            "local_smoke_score": prov["local_smoke_score"],
+            "local_task_scores": dict(prov["local_task_scores"]),
+            "outer_score": prov["outer_score"],
+            "outer_task_scores": dict(prov["outer_task_scores"]),
+            "outer_stage": prov["outer_stage"],
+            **({"outer_eval_scale": prov["outer_eval_scale"]} if prov["outer_eval_scale"] else {}),
+            "local_to_outer_gap": prov["local_to_outer_gap"],
+            "local_to_outer_task_gaps": dict(prov["local_to_outer_task_gaps"]),
+            **({"score_source": prov["score_source"]} if prov["score_source"] else {}),
             "probe_pass_rate": finite_float(draft.get("probe_pass_rate")),
             "max_diagnostic_violation_rate": finite_float(draft.get("max_diagnostic_violation_rate")),
             "blockers": blockers,
@@ -3659,12 +3905,21 @@ class Evolution:
             (draft_dir / "draft.json").write_text(
                 json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        sc_txt = f"{record['local_score']:+.4f}" if record["local_score"] is not None else "n/a"
+        local_txt = (
+            f"{record['local_smoke_score']:+.4f}" if record["local_smoke_score"] is not None else "n/a"
+        )
+        outer_txt = f"{record['outer_score']:+.4f}" if record["outer_score"] is not None else "n/a"
+        gap_txt = (
+            f", local_to_outer_gap={record['local_to_outer_gap']:+.4f}"
+            if record["local_to_outer_gap"] is not None
+            else ""
+        )
         pr_txt = f"{record['probe_pass_rate']:.1%}" if record["probe_pass_rate"] is not None else "n/a"
         blk_txt = "; ".join(blockers[:4]) if blockers else "not_promoted"
         summary_text = (
             f"Quarantined cold-start draft {record['base_ref']} (source={source}, "
-            f"score={sc_txt}, probe={pr_txt}, blockers={blk_txt}; non-adoptable until repaired via "
+            f"local_smoke(calibration_uq)={local_txt}, outer({record['outer_stage'] or 'none'})={outer_txt}"
+            f"{gap_txt}, probe={pr_txt}, blockers={blk_txt}; non-adoptable until repaired via "
             f"reset_candidate(base='{record['base_ref']}'))"
         )
         self._log(run_id, "evolver_note", {
@@ -3679,13 +3934,14 @@ class Evolution:
 
     @staticmethod
     def _relay_stage_draft_candidates(relay_stages: Sequence[Any]) -> list[dict[str, Any]]:
-        """Extract cold-start draft candidate records from completed relay stages."""
+        """Extract cold-start draft candidate records from completed relay stages with strict stage provenance."""
 
         draft_candidates: list[dict[str, Any]] = []
         for st in relay_stages:
             if not isinstance(st, Mapping):
                 continue
             st_tasks = list(st.get("tasks") or ())
+            st_eval_scale = "template_only" if st.get("fast_track") else "agent_episode"
             by_name = {
                 str(c.get("name") or ""): c
                 for c in (st.get("candidates") or ())
@@ -3699,17 +3955,23 @@ class Evolution:
                 merged_d: dict[str, Any] = {**dict(cmeta), **dict(row)}
                 merged_d["name"] = cname or str(cmeta.get("name") or "")
                 merged_d.setdefault("digest", cmeta.get("digest"))
+                merged_d.setdefault("source", "relay")
                 td_list = row.get("task_deltas") or ()
                 if st_tasks:
                     merged_d["coverage_complete"] = len(td_list) >= len(st_tasks)
-                if merged_d.get("local_score") is None:
-                    cand_vals = [
-                        sc
-                        for td in td_list
-                        if isinstance(td, Mapping) and (sc := finite_float(td.get("candidate"))) is not None
-                    ]
-                    if cand_vals:
-                        merged_d["local_score"] = sum(cand_vals) / len(cand_vals)
+                outer_tmap: dict[str, float] = {}
+                for td in td_list:
+                    if (
+                        isinstance(td, Mapping)
+                        and td.get("task")
+                        and (sc := finite_float(td.get("candidate"))) is not None
+                    ):
+                        outer_tmap[str(td["task"])] = round(float(sc), 6)
+                if outer_tmap:
+                    merged_d["outer_task_scores"] = outer_tmap
+                    merged_d["outer_score"] = round(sum(outer_tmap.values()) / len(outer_tmap), 6)
+                    merged_d["outer_stage"] = SCORED_STAGE
+                    merged_d["outer_eval_scale"] = st_eval_scale
                 if row.get("feasible") is True or (
                     row.get("probe_feasible") is True and row.get("diag_feasible") is True
                 ):
@@ -3727,17 +3989,34 @@ class Evolution:
             "## 隔离冷启动草稿（Quarantined Cold-Start Drafts，不可直接采纳）",
             "- 以下草稿来自前序无采纳轮次（严格隔离、未进入正式对照门禁），可用 "
             "`reset_candidate(name, base=\"draft:<id>\", scope=\"template\")` 接续修复阻塞项，"
-            "避免从零重造基础模板：",
+            "避免从零重造基础模板（严格区分本地 `calibration_uq` 与隐藏 `model_selection` 评分）：",
         ]
         for item in drafts[-3:]:
+            prov = _extract_draft_score_provenance(item)
             base_ref = str(item.get("base_ref") or f"draft:{item.get('draft_id', '')}")
-            sc = finite_float(item.get("local_score"))
+            l_sc = prov["local_smoke_score"]
+            o_sc = prov["outer_score"]
+            o_stg = prov["outer_stage"] or SCORED_STAGE
             pr = finite_float(item.get("probe_pass_rate"))
-            sc_txt = f"{sc:+.4f}" if sc is not None else "n/a"
+            l_txt = f"{l_sc:+.4f}" if l_sc is not None else "n/a"
+            o_txt = f"{o_sc:+.4f}" if o_sc is not None else "n/a"
             pr_txt = f"{pr:.1%}" if pr is not None else "n/a"
             blks = ", ".join(str(b) for b in (item.get("blockers") or ())[:3]) or "待修复门禁/复核"
             tag = "（接力门禁已通过）" if item.get("gate_passed_relay") else ""
-            lines.append(f"  - `{base_ref}`{tag}: score={sc_txt}, probe={pr_txt}, blockers={blks}")
+            gap_parts: list[str] = []
+            if prov["local_to_outer_gap"] is not None:
+                gap_parts.append(f"gap={prov['local_to_outer_gap']:+.4f}")
+            if prov["collapse_tasks"]:
+                c_details = ", ".join(
+                    f"{tid}: local {prov['local_task_scores'][tid]:+.3f}->{o_stg} {prov['outer_task_scores'][tid]:+.3f}"
+                    for tid in prov["collapse_tasks"][:3]
+                )
+                gap_parts.append(f"ALERT_COLLAPSE({c_details})")
+            gap_suffix = f", {'; '.join(gap_parts)}" if gap_parts else ""
+            lines.append(
+                f"  - `{base_ref}`{tag}: local(calibration_uq)={l_txt}, "
+                f"outer({o_stg})={o_txt}{gap_suffix}, probe={pr_txt}, blockers={blks}"
+            )
         return "\n".join(lines) + "\n"
 
     def view(self, run_id: str) -> dict[str, Any]:
@@ -4492,17 +4771,30 @@ class Evolution:
             yield ledger
 
     def _gen0_repeats(self) -> int:
-        """Gen 0 replicate count: auto-scale to 4 ONLY when ``concurrency >= 2 * n_tasks`` (<= 2 waves)
-        so moderate-concurrency runs (e.g. C=8 on K=8) do not spend 4 waves (~2h) on naive seed Gen 0."""
+        """Wave-aligned Gen 0 replicate count preserving minimum statistical power (``>= 2``).
+
+        When ``gen0_auto_repeats`` is enabled and ``concurrency > 4`` with ``concurrency >= 2 * n_tasks``:
+        - Never reduces below explicit ``config.repeats``.
+        - Fits into 1 wave whenever ``concurrency >= 3 * n_tasks`` (``min(4, concurrency // n_tasks)``),
+          so e.g. ``4 tasks × concurrency=12`` runs ``12`` eps (``repeats=3``, 1 full wave) instead of
+          ``16`` eps (2 waves with 8/12 idle slots).
+        - When ``2 * n_tasks <= concurrency < 3 * n_tasks``: uses ``4`` only when ``4 * n_tasks`` fills
+          exact full waves (``(4 * n_tasks) % concurrency == 0``, e.g. ``K=4, C=8`` or ``K=8, C=16``) for
+          ``n_tasks <= 8``; otherwise returns ``max(base_repeats, max(2, concurrency // n_tasks))``.
+        """
 
         base_repeats = self.config.repeats
         n_tasks = len(self.tasks)
         if not getattr(self.config, "gen0_auto_repeats", True) or n_tasks <= 0:
             return base_repeats
-        if self.config.concurrency > 4 and self.config.concurrency >= 2 * n_tasks:
-            if n_tasks <= 8:
+        conc = self.config.concurrency
+        if conc > 4 and conc >= 2 * n_tasks:
+            one_wave = conc // n_tasks
+            if one_wave >= 3:
+                return max(base_repeats, min(4, one_wave))
+            if n_tasks <= 8 and (4 * n_tasks) % conc == 0:
                 return max(base_repeats, 4)
-            return max(base_repeats, min(4, self.config.concurrency // n_tasks))
+            return max(base_repeats, max(2, one_wave))
         return base_repeats
 
     def _max_incumbent_pool_reps(self) -> int:
@@ -4512,17 +4804,23 @@ class Evolution:
         return max(8, repeats * 4)
 
     def _effective_incumbent_min_pool_reps(self) -> int:
-        """Concurrency-aware minimum unbiased incumbent pool replicates per task.
+        """Wave-aligned concurrency-aware minimum unbiased incumbent pool replicates per task.
 
-        Returns ``max(repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)`` (4) when ``concurrency >= 2 * len(tasks)``,
-        else ``max(2, repeats)`` so lower-concurrency runs avoid extra serial incumbent top-up waves.
+        Matches ``_gen0_repeats`` wave geometry when ``concurrency >= 2 * len(tasks)`` (e.g. ``3`` for
+        ``4 tasks × concurrency=12`` so 1-wave Gen 0 baselines reuse cleanly without triggering an extra
+        top-up wave, ``4`` for ``K=4, C=8`` / ``K=8, C=16`` / ``C >= 4 * K``), else ``max(2, repeats)``.
         """
 
         repeats = max(1, int(getattr(getattr(self, "config", None), "repeats", 2) or 2))
         conc = max(1, int(getattr(getattr(self, "config", None), "concurrency", 4) or 4))
         n_tasks = max(1, len(getattr(self, "tasks", ()) or ()))
         if conc >= 2 * n_tasks:
-            return max(repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+            one_wave = conc // n_tasks
+            if one_wave >= 3:
+                return max(repeats, min(STOCHASTIC_INCUMBENT_MIN_POOL_REPS, one_wave))
+            if n_tasks <= 8 and (4 * n_tasks) % conc == 0:
+                return max(repeats, STOCHASTIC_INCUMBENT_MIN_POOL_REPS)
+            return max(repeats, max(2, one_wave))
         return max(2, repeats)
 
     def _round_relay_incumbent_entries(
@@ -7260,19 +7558,50 @@ class Evolution:
                         exit_reason = max_reason
                         graduated_cand = dict(max_cand)
                     else:
-                        graduated = False
-                        if (
-                            max_score is not None
-                            and inc_tpl_score < max_score < inc_agent_score
-                            and max_reason in ("max_steps_hard_gates_passed", "max_steps_below_agent_baseline")
-                        ):
-                            exit_reason = "single_step_stepping_stone"
+                        ss_cand = next(
+                            (
+                                dict(c)
+                                for c in hard_frontier
+                                if _bootstrap_cold_start_stepping_stone_eligible(
+                                    c,
+                                    inc_tpl_score=inc_tpl_score,
+                                    inc_agent_score=inc_agent_score,
+                                    group_inc_agent=group_inc_agent,
+                                    max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+                                )
+                            ),
+                            None,
+                        )
+                        if ss_cand is not None:
+                            graduated = True
+                            exit_reason = "cold_start_stepping_stone"
+                            graduated_cand = {**ss_cand, "cold_start_stepping_stone": True}
                         else:
-                            exit_reason = max_reason
+                            graduated = False
+                            if (
+                                max_score is not None
+                                and inc_tpl_score < max_score < inc_agent_score
+                                and max_reason in ("max_steps_hard_gates_passed", "max_steps_below_agent_baseline")
+                            ):
+                                exit_reason = "single_step_stepping_stone"
+                            else:
+                                exit_reason = max_reason
                 elif max_ok and max_cand is not None:
                     graduated = True
                     exit_reason = max_reason
                     graduated_cand = dict(max_cand)
+                    if (
+                        max_score is not None
+                        and max_score < inc_agent_score
+                        and _bootstrap_cold_start_stepping_stone_eligible(
+                            max_cand,
+                            inc_tpl_score=inc_tpl_score,
+                            inc_agent_score=inc_agent_score,
+                            group_inc_agent=group_inc_agent,
+                            max_group_deficit=BOOTSTRAP_MAX_STEPS_MAX_GROUP_DEFICIT,
+                        )
+                    ):
+                        graduated_cand["cold_start_stepping_stone"] = True
                 else:
                     graduated = False
                     exit_reason = max_reason
@@ -8386,11 +8715,18 @@ class Evolution:
                     probe_ok = (not p_fails) and not reason_str.startswith("probe_")
                     diag_ok = (not d_viols) and (not d_errs) and not reason_str.startswith("diagnostic_")
                     task_diags: dict[str, Any] = {}
+                    outer_tscores: dict[str, float] = {}
                     for t in t_rows:
                         tid = str(t.get("task") or "")
                         if tid:
+                            cand_t_sc = finite_float(t.get("candidate"))
+                            if cand_t_sc is not None:
+                                outer_tscores[tid] = round(float(cand_t_sc), 6)
                             task_diags[tid] = {
                                 "score": t.get("candidate"),
+                                "outer_score": t.get("candidate"),
+                                "outer_stage": SCORED_STAGE,
+                                "score_stage": SCORED_STAGE,
                                 "delta": t.get("delta"),
                                 **(
                                     {"probe_pass_rate": t["probe_pass_rate"]}
@@ -8414,9 +8750,14 @@ class Evolution:
                         "label": f"g{generation}{cname}" if cname else f"g{generation}",
                         "digest": str(rec.get("digest") or cmeta.get("digest") or ""),
                         "harness": cmeta.get("harness"),
+                        "smoke": cmeta.get("smoke"),
                         "missing": missing_list,
                         "coverage_complete": (not missing_list) and len(t_rows) >= len(self.tasks),
-                        "local_score": mean_sc,
+                        "outer_score": round(float(mean_sc), 6) if mean_sc is not None else None,
+                        "outer_task_scores": outer_tscores,
+                        "outer_stage": SCORED_STAGE,
+                        "outer_eval_scale": "template_only" if fast_tracked else "agent_episode",
+                        "source": "compare_rejected",
                         "probe_pass_rate": p_rate,
                         "probe_passed": probe_ok,
                         "max_diagnostic_violation_rate": max_dv,
@@ -9284,7 +9625,7 @@ class Evolution:
                     pool[tid] = list(cur_vals)
         return pool
 
-    def _incumbent_prior_scores(
+    def _incumbent_prior_entries(
         self,
         view: Mapping[str, Any],
         incumbent: Harness,
@@ -9293,9 +9634,8 @@ class Evolution:
         generation: int,
         measurement: str | None = None,
         max_pool_age: int | None = None,
-    ) -> dict[str, list[float]]:
-        """Collect unbiased prior ``role=="incumbent"`` scores (both full-round and relay refresh episodes)
-        newest-first up to ``_max_incumbent_pool_reps()``, bounding drift via ``INCUMBENT_POOL_MAX_AGE_GENS``."""
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Collect unbiased prior ``role=="incumbent"`` episode entries (including probe metadata) newest-first."""
 
         max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
@@ -9338,7 +9678,7 @@ class Evolution:
             matching_peer_eps.extend(relay_eps)
         if not candidate_hist:
             return {}
-        out: dict[str, list[float]] = {}
+        out: dict[str, list[dict[str, Any]]] = {}
         recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
         peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
@@ -9391,7 +9731,7 @@ class Evolution:
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
                         or entry.get("judge_protocol") not in (None, self._judge_protocol())
                         or not _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
-                        or (score := finite_float(entry.get("score"))) is None
+                        or finite_float(entry.get("score")) is None
                     ):
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
@@ -9405,10 +9745,37 @@ class Evolution:
                         if ep_id in seen_eps:
                             continue
                         seen_eps.add(ep_id)
-                    out.setdefault(tid, []).append(score)
+                    out.setdefault(tid, []).append(dict(entry))
                     if not is_stale_pool_round:
                         recent_counts[tid] = recent_counts.get(tid, 0) + 1
         return out
+
+    def _incumbent_prior_scores(
+        self,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+        snapshot: Snapshot,
+        *,
+        generation: int,
+        measurement: str | None = None,
+        max_pool_age: int | None = None,
+    ) -> dict[str, list[float]]:
+        """Collect unbiased prior ``role=="incumbent"`` scores (both full-round and relay refresh episodes)
+        newest-first up to ``_max_incumbent_pool_reps()``, bounding drift via ``INCUMBENT_POOL_MAX_AGE_GENS``."""
+
+        entries_map = self._incumbent_prior_entries(
+            view,
+            incumbent,
+            snapshot,
+            generation=generation,
+            measurement=measurement,
+            max_pool_age=max_pool_age,
+        )
+        return {
+            tid: [float(sc) for e in eps if (sc := finite_float(e.get("score"))) is not None]
+            for tid, eps in entries_map.items()
+            if eps
+        }
 
     def _gen0_balance_scores(
         self,
@@ -10696,7 +11063,8 @@ class Evolution:
                 "draft_ref": base_ref,
                 "draft_id": draft_id,
                 "draft_blockers": list(draft.get("blockers") or ()),
-                "draft_local_score": finite_float(draft.get("local_score")),
+                "draft_local_score": finite_float(draft.get("local_smoke_score", draft.get("local_score"))),
+                "draft_outer_score": finite_float(draft.get("outer_score")),
                 "draft_probe_pass_rate": finite_float(draft.get("probe_pass_rate")),
                 "quarantined": True,
                 "adoptable": False,
@@ -11793,9 +12161,14 @@ class Evolution:
         baseline = self._incumbent_baseline(
             view, incumbent, snapshot, generation=generation, measurement=measurement
         )
-        prior_inc_scores = self._incumbent_prior_scores(
+        prior_inc_entries = self._incumbent_prior_entries(
             view, incumbent, snapshot, generation=generation, measurement=measurement
         )
+        prior_inc_scores = {
+            tid: [float(sc) for e in eps if (sc := finite_float(e.get("score"))) is not None]
+            for tid, eps in prior_inc_entries.items()
+            if eps
+        }
         difficulty = self._task_difficulty(view, incumbent, baseline)
         balance_scores = self._gen0_balance_scores(view, baseline, prior_inc_scores)
         current_round = (self.view(run_id).get("rounds") or [{}])[-1]
@@ -12051,6 +12424,7 @@ class Evolution:
                     stage_found, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
+                    incumbent_prior_entries=prior_inc_entries or None,
                     incumbent_template_scores=inc_tpl_scores or None,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
@@ -14150,8 +14524,11 @@ def _recent_template_attribution_voi(
                 "n": len(c_overs),
                 "n_episodes": c_eff_eps,
                 "mean_tpl": sum(c_tpls) / len(c_tpls),
+                "min_tpl": min(c_tpls),
                 "mean_over": sum(c_overs) / len(c_overs),
                 "median_over": c_med,
+                "huber_over": _huber_location(c_overs),
+                "boot_ucb": _paired_bootstrap_ucb95(c_overs),
                 "max_over": max(c_overs),
                 "ep_overs": list(c_overs),
                 "group_voi": _group_task_overs(c_task_over_map),
@@ -14161,7 +14538,25 @@ def _recent_template_attribution_voi(
                 "template_only": c_tpl_only,
                 "modified_template": bool(c_tpl_only or c_modified_tpl),
             }
-            if best_cand_sat is None or cand_summary["mean_tpl"] > best_cand_sat["mean_tpl"]:
+            cand_is_sat = (
+                cand_summary["min_tpl"] > 0.0
+                and cand_summary["mean_over"] <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER
+            )
+            cand_sat_rank = (1 if cand_is_sat else 0, round(cand_summary["mean_tpl"], 6))
+            best_sat_rank = (
+                (
+                    1
+                    if (
+                        best_cand_sat["min_tpl"] > 0.0
+                        and best_cand_sat["mean_over"] <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER
+                    )
+                    else 0,
+                    round(best_cand_sat["mean_tpl"], 6),
+                )
+                if best_cand_sat is not None
+                else (-1, -math.inf)
+            )
+            if best_cand_sat is None or cand_sat_rank > best_sat_rank:
                 best_cand_sat = cand_summary
 
         ft_rounds, ft_gain, _last_agent_gen, _last_tattr = _fast_track_drift_since_last_agent_voi(view)
@@ -14544,6 +14939,58 @@ def _auto_fast_track_status(
                 f"强候选模板（固定分 {float(cand_sat['mean_tpl']):+.4f}）留存率 {float(cand_sat['keep_rate']):.0%}"
                 f" 且相对模板净增 {float(cand_sat['mean_over']):+.4f} ≤ {cand_over_tol:+.4f}，"
                 f"模板前沿内循环已饱和{runtime_guard}",
+            )
+        # Rule 3c: Cold-start naive-seed escape via empirical candidate-arm saturation.
+        # Breaks the catch-22 where naive seed (mean_tpl <= 0.05) has huge incumbent mean_over (+0.20)
+        # while a strong, all-positive candidate template (mean_tpl >= max(0.10, 0.85 * inc_agent_score))
+        # empirically proves inner-loop agents add <= threshold over the candidate template.
+        inc_agent_est = mean_tpl + mean_over
+        cand_min_tpl = finite_float(cand_sat.get("min_tpl")) if isinstance(cand_sat, Mapping) else None
+        cand_huber_over = (
+            finite_float(cand_sat.get("huber_over"))
+            if isinstance(cand_sat, Mapping)
+            else None
+        )
+        cand_boot_ucb = (
+            finite_float(cand_sat.get("boot_ucb"))
+            if isinstance(cand_sat, Mapping)
+            else None
+        )
+        cold_cand_over_cap = 0.50 * float(min_delta)
+        cold_cand_sat_share = (
+            sum(1 for x in cand_overs_seq if float(x) <= cold_cand_over_cap + 1e-12) / len(cand_overs_seq)
+            if isinstance(cand_overs_seq, Sequence) and cand_overs_seq
+            else cand_sat_share
+        )
+        cold_tpl_floor = max(
+            BOOTSTRAP_STEPPING_STONE_MIN_SCORE,
+            mean_tpl + BOOTSTRAP_STEPPING_STONE_MIN_SCORE,
+            BOOTSTRAP_MAX_STEPS_MIN_AGENT_SHARE * inc_agent_est
+            if inc_agent_est > BOOTSTRAP_MAX_STEPS_AGENT_BASELINE_FLOOR
+            else 0.0,
+        )
+        if (
+            not non_naive_tpl
+            and isinstance(cand_sat, Mapping)
+            and bool(cand_sat.get("template_only") or cand_sat.get("modified_template"))
+            and not _any_domain_has_positive_voi(cand_sat.get("group_voi"), float(min_delta))
+            and int(cand_sat.get("n") or 0) >= 4
+            and int(cand_sat.get("n_episodes") or 0) >= max(1, int(min_episodes))
+            and float(cand_sat.get("mean_tpl") or 0.0) >= cold_tpl_floor - 1e-12
+            and (cand_min_tpl is None or cand_min_tpl > 0.0)
+            and float(cand_sat.get("keep_rate") or 0.0) >= AUTO_FAST_TRACK_MIN_KEEP - 1e-9
+            and float(cand_sat.get("mean_over") or 0.0) <= cold_cand_over_cap + 1e-12
+            and float(cand_sat.get("median_over") or 0.0) <= cold_cand_over_cap + 1e-12
+            and (cand_huber_over is None or cand_huber_over <= cold_cand_over_cap + 1e-12)
+            and (cand_boot_ucb is None or cand_boot_ucb < float(min_delta))
+            and cold_cand_sat_share >= AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE - 1e-9
+            and float(cand_sat.get("max_over") or 0.0) < eff_task_cap
+        ):
+            return (
+                True,
+                f"朴素在任冷启动脱困：候选强模板（固定分 {float(cand_sat['mean_tpl']):+.4f}）"
+                f"回合实证相对模板净增 {float(cand_sat['mean_over']):+.4f} ≤ {cold_cand_over_cap:+.4f}"
+                f"（留存率 {float(cand_sat['keep_rate']):.0%}），切换至模板前沿确定性快速通道{runtime_guard}",
             )
         return False, ""
     # Small-sample / missing-attribution fallback (not sufficient on final generation when require_voi_evidence=True)

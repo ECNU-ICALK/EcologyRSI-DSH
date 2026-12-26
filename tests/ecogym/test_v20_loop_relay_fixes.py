@@ -102,12 +102,11 @@ class TestV20Gen0AutoRepeats(unittest.TestCase):
                 return Evolution(cfg, lp)
 
     def test_c8_scales_to_4_on_k8_and_k4(self) -> None:
-        # V29 [P1-2]: Requires concurrency >= 2 * n_tasks (<= 2 waves) to auto-scale Gen 0 to R=4;
-        # c=8 on K=8 stays at base repeats=2, while c=8 on K=4 and c>=16 on K=8 scale to R=4.
+        # V34 wave alignment: C=24 on K=8 fits 3 reps in 1 full wave (24 eps, 0 idle) instead of 32 eps (2 waves).
         self.assertEqual(self._make_evo(8, repeats=2, concurrency=8)._gen0_repeats(), 2)
         self.assertEqual(self._make_evo(4, repeats=2, concurrency=8)._gen0_repeats(), 4)
         self.assertEqual(self._make_evo(8, repeats=2, concurrency=16)._gen0_repeats(), 4)
-        self.assertEqual(self._make_evo(8, repeats=2, concurrency=24)._gen0_repeats(), 4)
+        self.assertEqual(self._make_evo(8, repeats=2, concurrency=24)._gen0_repeats(), 3)
         self.assertEqual(self._make_evo(8, repeats=2, concurrency=32)._gen0_repeats(), 4)
 
     def test_honors_explicit_repeats_above_4_and_respects_guards(self) -> None:

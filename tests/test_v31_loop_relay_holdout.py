@@ -904,9 +904,9 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
             return grad, final_view, step_evs
 
     def test_bootstrap_single_step_weak_becomes_stepping_stone_and_strong_solo_graduates(self) -> None:
-        # (i) max_steps == 1 with 0.85 * inc_agent_score (0.2125 < 0.25) -> stepping stone, NOT solo graduation!
+        # (i) max_steps == 1 below 0.85 * inc_agent_score (0.18 < 0.2125) -> stepping stone, NOT solo graduation!
         grad_weak, view_weak, evs_weak = self._run_bootstrap_scenario(
-            max_steps=1, step_scores=[0.2125], inc_agent_score=0.25, inc_tpl_score=0.0,
+            max_steps=1, step_scores=[0.18], inc_agent_score=0.25, inc_tpl_score=0.0,
         )
         self.assertIsNone(grad_weak)
         self.assertEqual(len(evs_weak), 1)
@@ -920,7 +920,19 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
         self.assertEqual(len(view_weak["bootstrap_frontier"]), 1)
         self.assertEqual(view_weak["bootstrap_frontier"][0]["digest"], "cand_s1")
 
-        # (ii) max_steps == 1 with max_score >= inc_agent_score (0.255 >= 0.25) -> solo-graduates cleanly!
+        # (ii) V34: max_steps == 1 at 0.85 * inc_agent_score (0.2125) with all hard gates & all tasks > 0
+        #      graduates as variance-reduction cold_start_stepping_stone!
+        grad_ss, view_ss, evs_ss = self._run_bootstrap_scenario(
+            max_steps=1, step_scores=[0.2125], inc_agent_score=0.25, inc_tpl_score=0.0,
+        )
+        self.assertIsNotNone(grad_ss)
+        self.assertEqual(grad_ss["digest"], "cand_s1")
+        self.assertTrue(grad_ss.get("cold_start_stepping_stone"))
+        self.assertTrue(evs_ss[0]["graduated"])
+        self.assertEqual(evs_ss[0]["exit_reason"], "cold_start_stepping_stone")
+        self.assertTrue(view_ss["bootstrap_graduated"])
+
+        # (iii) max_steps == 1 with max_score >= inc_agent_score (0.255 >= 0.25) -> solo-graduates cleanly!
         grad_strong, view_strong, evs_strong = self._run_bootstrap_scenario(
             max_steps=1, step_scores=[0.255], inc_agent_score=0.25, inc_tpl_score=0.0,
         )
@@ -962,7 +974,8 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
             e12_8 = _build_evo(tmp, concurrency=12, n_tasks=8, repeats=2)
             e4_8_r3 = _build_evo(tmp, concurrency=4, n_tasks=8, repeats=3)
             self.assertEqual(e16_8._effective_incumbent_min_pool_reps(), 4)
-            self.assertEqual(e12_4._effective_incumbent_min_pool_reps(), 4)
+            # V34 wave alignment: C=12 on K=4 fits 3 reps in 1 full wave (12 eps, 0 idle) matching _gen0_repeats().
+            self.assertEqual(e12_4._effective_incumbent_min_pool_reps(), 3)
             self.assertEqual(e8_8._effective_incumbent_min_pool_reps(), 2)
             self.assertEqual(e12_8._effective_incumbent_min_pool_reps(), 2)
             self.assertEqual(e4_8_r3._effective_incumbent_min_pool_reps(), 3)

@@ -43,7 +43,14 @@ TARBALL_TOP_FILES: tuple[str, ...] = (
 )
 TARBALL_TOP_DIRS: tuple[str, ...] = ("src",)
 
+DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS = 3
+MIN_COLAB_BOOTSTRAP_MAX_STEPS = 2
+
 EXPECTED_SRC_SHA_RE = re.compile(r'^(EXPECTED_SRC_SHA\s*=\s*")([0-9a-fA-F]*)(")$', re.MULTILINE)
+BOOTSTRAP_MAX_STEPS_RE = re.compile(
+    r'^(\s*"bootstrap_max_steps"\s*:\s*)(\d+)(\s*,?\s*(?:#.*)?)$',
+    re.MULTILINE,
+)
 DRIVE_PERSIST_ASSIGN_RE = re.compile(
     r'^(DRIVE_PERSIST_DIR\s*=\s*Path\("/content/drive/MyDrive/EcologyRSI_Colab_Persist/)([^"]+)("\))$',
     re.MULTILINE,
@@ -95,7 +102,7 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 _V31_BANNER_SUMMARY = (
     "基于全历史逐版本审计与 V31/V32 闭环加固完成最终可交付基线——"
     "V31 六大搜索力恢复与去官僚化重构（单调无棘轮探针门控、移除 ~32+ Goodhart 前置硬拦截并落地跨代功能克隆去重"
-    "与零搭便车双循环协同、SE 校准内循环与 10/24 两层内联探针、去处方化提示词、`boot=1`/`MIN_STAGE_MINUTES=20`/"
+    "与零搭便车双循环协同、SE 校准内循环与 10/24 两层内联探针、去处方化提示词、`boot=3`/`MIN_STAGE_MINUTES=20`/"
     "`10.5h` 自动留出验证、`apply_sign_preserving_blend` 与预训练激活）+"
     "V32 50+ 项高把握根因修复（同口径 `active_stream_seconds` 防误杀健康长上下文回合、线程隔离 `_ToolLoopBreaker`、"
     "`ecotk/backtest.py` 逐格稀疏准入、Mode B Chronos 中位数/日出零保护/因果动作掩码/ONNX 与 `sandbox_py` 分组扇出/"
@@ -369,8 +376,15 @@ def _update_template_notebook(
         out_lines.append(new_banner_line)
     _set_cell_source_text(c0, "".join(out_lines))
 
-    # 2. Update every EXPECTED_SRC_SHA assignment across code cells
+    # 2. Update every EXPECTED_SRC_SHA assignment and restore bootstrap_max_steps default >= 2 (default 3)
     sha_updates = 0
+
+    def _upgrade_boot_steps(m: re.Match[str]) -> str:
+        cur = int(m.group(2))
+        if cur < MIN_COLAB_BOOTSTRAP_MAX_STEPS:
+            return f"{m.group(1)}{DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS}{m.group(3)}"
+        return m.group(0)
+
     for cell in updated["cells"]:
         if cell.get("cell_type") != "code":
             continue
@@ -378,6 +392,8 @@ def _update_template_notebook(
         new_text, n_sub = EXPECTED_SRC_SHA_RE.subn(rf"\g<1>{src_sha}\g<3>", text)
         if n_sub:
             sha_updates += n_sub
+        new_text = BOOTSTRAP_MAX_STEPS_RE.sub(_upgrade_boot_steps, new_text)
+        if new_text != text:
             _set_cell_source_text(cell, new_text)
     if sha_updates < 2:
         raise ValueError(f"Expected >= 2 EXPECTED_SRC_SHA assignments in template, updated {sha_updates}")
@@ -634,9 +650,15 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
         errors.append(f"{nb_path}:cell4: failed to extract static _BASE_EVOLVE_CFG/DOMAIN_EVOLVE_CFGS ({exc})")
         return errors
 
-    if base_cfg.get("bootstrap_max_steps") != 1:
+    base_boot = base_cfg.get("bootstrap_max_steps")
+    if (
+        not isinstance(base_boot, int)
+        or isinstance(base_boot, bool)
+        or base_boot < MIN_COLAB_BOOTSTRAP_MAX_STEPS
+    ):
         errors.append(
-            f"{nb_path}:cell4: expected bootstrap_max_steps == 1, got {base_cfg.get('bootstrap_max_steps')!r}"
+            f"{nb_path}:cell4: expected bootstrap_max_steps >= {MIN_COLAB_BOOTSTRAP_MAX_STEPS} "
+            f"(default {DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS}), got {base_boot!r}"
         )
 
     expected_conc = 8 if is_mode_b else 12
@@ -683,8 +705,16 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
             errors.append(
                 f"{nb_path}:cell4: {sid} expected evolver_minutes={expected_ev_min}, got {cfg.get('evolver_minutes')!r}"
             )
-        if cfg.get("bootstrap_max_steps") != 1:
-            errors.append(f"{nb_path}:cell4: {sid} expected bootstrap_max_steps=1")
+        cfg_boot = cfg.get("bootstrap_max_steps")
+        if (
+            not isinstance(cfg_boot, int)
+            or isinstance(cfg_boot, bool)
+            or cfg_boot < MIN_COLAB_BOOTSTRAP_MAX_STEPS
+        ):
+            errors.append(
+                f"{nb_path}:cell4: {sid} expected bootstrap_max_steps >= {MIN_COLAB_BOOTSTRAP_MAX_STEPS} "
+                f"(default {DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS}), got {cfg_boot!r}"
+            )
         if cfg.get("model_pretrained_enabled") is not is_mode_b:
             errors.append(
                 f"{nb_path}:cell4: {sid} expected model_pretrained_enabled={is_mode_b}, "

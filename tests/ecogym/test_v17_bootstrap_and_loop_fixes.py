@@ -401,10 +401,9 @@ class P1EfficiencyAndBaselineTests(unittest.TestCase):
                 evo_c16 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=16), lp)
                 evo_c8 = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=8), lp)
                 evo_off = Evolution(EvolveConfig(suite="s8", repeats=2, concurrency=32, gen0_auto_repeats=False), lp)
-            # V29 [P1-2]: Scale Gen 0 baseline to R=4 only when concurrency >= 2 * n_tasks (<= 2 waves);
-            # c=8, K=8 stays at base repeats=2 instead of burning 4 sequential waves (~2h).
+            # V34 wave alignment: C=24 on K=8 fits 3 reps in 1 full wave (24 eps, 0 idle) instead of 32 eps (2 waves).
             self.assertEqual(evo_c32._gen0_repeats(), 4)
-            self.assertEqual(evo_c24._gen0_repeats(), 4)
+            self.assertEqual(evo_c24._gen0_repeats(), 3)
             self.assertEqual(evo_c16._gen0_repeats(), 4)
             self.assertEqual(evo_c8._gen0_repeats(), 2)
             self.assertEqual(evo_off._gen0_repeats(), 2)
