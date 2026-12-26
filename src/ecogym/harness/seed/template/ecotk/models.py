@@ -65,6 +65,257 @@ class Ridge:
         return self.intercept + Z @ self.coef
 
 
+def solve_projected_ridge(
+    Z: np.ndarray,
+    y: np.ndarray,
+    alpha: float = 1.0,
+    *,
+    lower: np.ndarray | Sequence[float] | None = None,
+    upper: np.ndarray | Sequence[float] | None = None,
+    sample_weight: np.ndarray | Sequence[float] | None = None,
+    max_iter: int = 200,
+    tol: float = 1e-10,
+) -> tuple[float, np.ndarray]:
+    """Solve box-constrained ridge ``min sum_i w_i (y_i - b0 - Z_i b)^2 + alpha ||b||^2`` s.t. ``lower <= b <= upper``.
+
+    Precomputes the ``(p, p)`` Gram matrix once in vectorized NumPy and runs cyclic coordinate descent in
+    ``O(p^2)`` per sweep (independent of sample count ``N``), with an instant 0-iteration fast path when
+    the unconstrained ridge solution already satisfies all box bounds.
+    """
+
+    Z_arr = np.asarray(Z, dtype=np.float64)
+    if Z_arr.ndim == 1:
+        Z_arr = Z_arr.reshape(-1, 1)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    rows, width = Z_arr.shape
+    if rows == 0 or y_arr.size != rows:
+        raise ValueError(f"invalid projected ridge shapes: Z={Z_arr.shape}, y={y_arr.shape}")
+
+    if sample_weight is not None:
+        w = np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+        if w.size != rows:
+            raise ValueError(f"sample_weight length {w.size} != rows {rows}")
+        w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+        w_sum = float(np.sum(w))
+        if w_sum <= 0.0:
+            raise ValueError("sample_weight has no positive finite weights")
+        b0 = float(np.sum(w * y_arr) / w_sum)
+    else:
+        w = None
+        b0 = float(np.mean(y_arr))
+
+    if width == 0:
+        return b0, np.zeros(0, dtype=np.float64)
+
+    lo = (
+        np.full(width, -np.inf, dtype=np.float64)
+        if lower is None
+        else np.asarray(lower, dtype=np.float64).reshape(width)
+    )
+    hi = (
+        np.full(width, np.inf, dtype=np.float64)
+        if upper is None
+        else np.asarray(upper, dtype=np.float64).reshape(width)
+    )
+    if np.any(lo > hi):
+        raise ValueError("projected ridge lower bound exceeds upper bound")
+
+    centered_y = y_arr - b0
+    if w is not None:
+        Zw = Z_arr * w[:, None]
+        gram = Zw.T @ Z_arr
+        rhs = Zw.T @ centered_y
+    else:
+        gram = Z_arr.T @ Z_arr
+        rhs = Z_arr.T @ centered_y
+
+    reg = max(float(alpha), 1e-12) if math.isfinite(float(alpha)) else 1.0
+    diag_idx = np.arange(width)
+    gram[diag_idx, diag_idx] += reg
+
+    try:
+        unconstrained = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        unconstrained = np.zeros(width, dtype=np.float64)
+    beta = np.clip(unconstrained, lo, hi)
+
+    if np.all(np.isfinite(beta)) and np.all((unconstrained >= lo) & (unconstrained <= hi)):
+        return b0, beta
+
+    diag = np.diag(gram)
+    n_iter = max(1, int(max_iter))
+    tol_f = max(0.0, float(tol))
+    for _ in range(n_iter):
+        max_change = 0.0
+        for j in range(width):
+            denom = float(diag[j])
+            if denom <= 0.0:
+                continue
+            old = float(beta[j])
+            residual_j = float(rhs[j] - float(np.dot(gram[j], beta)) + denom * old)
+            new = residual_j / denom
+            if new < lo[j]:
+                new = float(lo[j])
+            elif new > hi[j]:
+                new = float(hi[j])
+            beta[j] = new
+            diff = abs(new - old)
+            if diff > max_change:
+                max_change = diff
+        if max_change <= tol_f:
+            break
+
+    beta = np.where(np.isfinite(beta), beta, 0.0)
+    return b0, beta
+
+
+class ProjectedRidge:
+    """Standardized box- and sign-constrained Ridge regression with O(p) streaming inference.
+
+    Enforces physical monotonicity via ``signs`` (``+1`` => ``coef >= prior_min[j]``,
+    ``-1`` => ``coef <= -prior_min[j]``, ``0`` => unconstrained) and/or explicit ``lower`` / ``upper``
+    bounds in standardized feature space. Constant columns receive zero weight and missing features
+    are causally imputed with fit-time column medians.
+    """
+
+    CONSTANT_EPS = 1e-12
+
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        *,
+        signs: Sequence[int] | None = None,
+        lower: Sequence[float] | None = None,
+        upper: Sequence[float] | None = None,
+        prior_min: Sequence[float] | None = None,
+        max_iter: int = 200,
+        tol: float = 1e-10,
+    ):
+        self.alpha = float(alpha)
+        self.signs = tuple(int(s) for s in signs) if signs is not None else None
+        self.lower = tuple(float(v) for v in lower) if lower is not None else None
+        self.upper = tuple(float(v) for v in upper) if upper is not None else None
+        self.prior_min = tuple(float(v) for v in prior_min) if prior_min is not None else None
+        self.max_iter = int(max_iter)
+        self.tol = float(tol)
+        self.mean: np.ndarray | None = None
+        self.scale: np.ndarray | None = None
+        self.coef: np.ndarray | None = None
+        self.fill: np.ndarray | None = None
+        self.active: np.ndarray | None = None
+        self.intercept: float = 0.0
+
+    def _to_2d(self, X) -> np.ndarray:
+        arr = np.asarray(X, dtype=np.float64)
+        return arr.reshape(-1, 1) if arr.ndim == 1 else arr
+
+    def _resolve_bounds(
+        self,
+        cols: int,
+        *,
+        signs: Sequence[int] | None,
+        lower: Sequence[float] | None,
+        upper: Sequence[float] | None,
+        prior_min: Sequence[float] | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        lo = np.full(cols, -np.inf, dtype=np.float64)
+        hi = np.full(cols, np.inf, dtype=np.float64)
+        eff_lo = lower if lower is not None else self.lower
+        eff_hi = upper if upper is not None else self.upper
+        if eff_lo is not None:
+            lo = np.maximum(lo, np.asarray(eff_lo, dtype=np.float64).reshape(cols))
+        if eff_hi is not None:
+            hi = np.minimum(hi, np.asarray(eff_hi, dtype=np.float64).reshape(cols))
+        eff_signs = signs if signs is not None else self.signs
+        eff_pm = prior_min if prior_min is not None else self.prior_min
+        pm_arr = (
+            np.maximum(0.0, np.asarray(eff_pm, dtype=np.float64).reshape(cols))
+            if eff_pm is not None
+            else np.zeros(cols, dtype=np.float64)
+        )
+        if eff_signs is not None:
+            s_arr = np.asarray(eff_signs, dtype=np.int64).reshape(cols)
+            for j in range(cols):
+                if s_arr[j] > 0:
+                    lo[j] = max(lo[j], float(pm_arr[j]))
+                elif s_arr[j] < 0:
+                    hi[j] = min(hi[j], -float(pm_arr[j]))
+        return lo, hi
+
+    def fit(
+        self,
+        X,
+        y,
+        *,
+        signs: Sequence[int] | None = None,
+        lower: Sequence[float] | None = None,
+        upper: Sequence[float] | None = None,
+        prior_min: Sequence[float] | None = None,
+        sample_weight: Sequence[float] | np.ndarray | None = None,
+    ) -> ProjectedRidge:
+        X_arr = self._to_2d(X)
+        y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+        ok = np.isfinite(y_arr)
+        w_arr: np.ndarray | None = None
+        if sample_weight is not None:
+            w_raw = np.asarray(sample_weight, dtype=np.float64).reshape(-1)
+            ok = ok & np.isfinite(w_raw) & (w_raw > 0.0)
+            w_arr = w_raw[ok]
+        X_arr, y_arr = X_arr[ok], y_arr[ok]
+        if len(y_arr) < 2 or (self.alpha <= 0.0 and len(y_arr) < X_arr.shape[1] + 2):
+            raise ValueError(f"only {len(y_arr)} finite target rows for {X_arr.shape[1]} features")
+        cols = int(X_arr.shape[1])
+        self.fill = np.zeros(cols, dtype=np.float64)
+        X_clean = X_arr.copy()
+        for j in range(cols):
+            finite = np.isfinite(X_clean[:, j])
+            if np.any(finite):
+                self.fill[j] = float(np.median(X_clean[finite, j]))
+            X_clean[~finite, j] = self.fill[j]
+        self.mean = X_clean.mean(axis=0)
+        raw_scale = X_clean.std(axis=0)
+        self.active = raw_scale > self.CONSTANT_EPS
+        self.scale = np.where(self.active, raw_scale, 1.0)
+        Z = np.where(self.active, (X_clean - self.mean) / self.scale, 0.0)
+        lo, hi = self._resolve_bounds(cols, signs=signs, lower=lower, upper=upper, prior_min=prior_min)
+        lo = np.where(self.active, lo, 0.0)
+        hi = np.where(self.active, hi, 0.0)
+        b0, beta = solve_projected_ridge(
+            Z,
+            y_arr,
+            alpha=self.alpha,
+            lower=lo,
+            upper=hi,
+            sample_weight=w_arr,
+            max_iter=self.max_iter,
+            tol=self.tol,
+        )
+        self.intercept = float(b0)
+        self.coef = np.where(self.active, beta, 0.0)
+        return self
+
+    def predict(self, X) -> np.ndarray:
+        if self.coef is None or self.mean is None or self.scale is None or self.fill is None or self.active is None:
+            raise RuntimeError("ProjectedRidge must be fitted before predict()")
+        X_arr = self._to_2d(X).copy()
+        for j in range(X_arr.shape[1]):
+            bad = ~np.isfinite(X_arr[:, j])
+            if np.any(bad):
+                X_arr[bad, j] = self.fill[j]
+        Z = np.where(self.active, (X_arr - self.mean) / self.scale, 0.0)
+        return self.intercept + Z @ self.coef
+
+    def predict_one(self, x: Sequence[float] | np.ndarray) -> float:
+        """O(p) single-origin scalar prediction without 2D matrix copies."""
+
+        if self.coef is None or self.mean is None or self.scale is None or self.fill is None or self.active is None:
+            raise RuntimeError("ProjectedRidge must be fitted before predict_one()")
+        vec = np.asarray(x, dtype=np.float64).reshape(-1)
+        clean = np.where(np.isfinite(vec), vec, self.fill)
+        z = np.where(self.active, (clean - self.mean) / self.scale, 0.0)
+        return float(self.intercept + float(np.dot(z, self.coef)))
+
+
 def _flatten_cell_map(raw: Mapping) -> dict[tuple[str, int], np.ndarray]:
     """Normalize ``{(target, horizon): 1D array}`` or ``{target: {horizon: 1D array}}``."""
 
@@ -352,8 +603,10 @@ def apply_sign_preserving_blend(
 
 
 __all__ = [
+    "ProjectedRidge",
     "Ridge",
     "apply_sign_preserving_blend",
     "calibrate_artifact_residuals",
     "select_skill_blend_weights",
+    "solve_projected_ridge",
 ]
