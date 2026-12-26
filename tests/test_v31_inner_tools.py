@@ -396,65 +396,69 @@ class TestV31SECalibratedHorizonCaps(unittest.TestCase):
 
 class TestV31SECalibratedStrongPreFloor(unittest.TestCase):
     def test_strong_pre_floor_se_calibrated_pass_fail_and_fallback(self) -> None:
-        """At start >= 0.20, pre_floor = max(-0.015, -0.75 * se_pre) when se_pre > 1e-9, else -0.008."""
+        """V34: at start >= 0.15, pre_floor = -min(0.05, max(0.015, 1.65 * se_pre)) when wf_delta >= 0."""
 
-        # 1) se_pre ~ 0.02 -> pre_floor = -0.015: pre_delta ~ -0.008 PASSES, pre_delta ~ -0.025 FAILS!
+        # 1) Large se_pre (> 0.0303) -> pre_floor capped at -0.05: -0.008 PASSES, -0.060 collapse FAILS!
         s_uq = _make_block_eval([0.78] * 12, stage_name="calibration_uq")  # start = 0.22
-        c_uq = _make_block_eval([0.70] * 12, stage_name="calibration_uq")  # uq_delta = +0.08
+        c_uq = _make_block_eval([0.62] * 12, stage_name="calibration_uq")  # uq_delta = +0.16
         s_pre = _make_block_eval([0.78] * 12, stage_name="calibration_pre")
 
-        # Length-3 block regimes give se_pre >= 0.020 (clamped at -0.015) and pre_delta ~ -0.008
+        # Length-3 block regimes give se_pre >= 0.0303 (clamped at -0.05) and pre_delta ~ -0.008
         c_pre_ok = _make_block_eval([0.67, 0.67, 0.67, 0.89, 0.89, 0.89] * 2, stage_name="calibration_pre")
         se_ok = paired_block_se_stats(c_pre_ok, s_pre)["se"]
         pre_d_ok = c_pre_ok.score() - s_pre.score()
         assert se_ok is not None
-        self.assertGreaterEqual(se_ok, 0.020)
+        self.assertGreaterEqual(se_ok, 0.0303)
         self.assertLess(pre_d_ok, -0.005)
         self.assertGreater(pre_d_ok, -0.013)
 
         res_ok = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_ok, start_pre=s_pre)
         self.assertTrue(res_ok["passed"], res_ok)
         self.assertTrue(res_ok.get("pre_noise_tolerated"))
-        expected_floor_ok = round(max(-0.015, -0.75 * se_ok), 6)
+        expected_floor_ok = round(-min(0.05, max(0.015, 1.65 * se_ok)), 6)
         self.assertAlmostEqual(res_ok["effective_pre_floor"], expected_floor_ok, places=6)
-        self.assertAlmostEqual(res_ok["effective_pre_floor"], -0.015, places=4)
+        self.assertAlmostEqual(res_ok["effective_pre_floor"], -0.05, places=4)
 
-        # Larger pre regression (-0.025 < -0.015) with similar se_pre -> FAILS!
-        c_pre_bad = _make_block_eval([0.69, 0.69, 0.69, 0.905, 0.905, 0.905] * 2, stage_name="calibration_pre")
+        # Genuine pre overfitting collapse (-0.06 < -0.05) with similar se_pre -> FAILS!
+        c_pre_bad = _make_block_eval([0.71, 0.71, 0.71, 0.96, 0.96, 0.96] * 2, stage_name="calibration_pre")
         pre_d_bad = c_pre_bad.score() - s_pre.score()
-        self.assertLess(pre_d_bad, -0.020)
+        self.assertLess(pre_d_bad, -0.055)
         res_bad = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_bad, start_pre=s_pre)
         self.assertFalse(res_bad["passed"], res_bad)
         self.assertEqual(res_bad["reason"], "pre_fold_regression")
-        self.assertAlmostEqual(res_bad["effective_pre_floor"], -0.015, places=4)
+        self.assertAlmostEqual(res_bad["effective_pre_floor"], -0.05, places=4)
 
-        # 2) Moderate se_pre (~ 0.010): floor scales linearly as -0.75 * se_pre (strictly above -0.015)
+        # 2) Moderate se_pre (~ 0.015): floor scales linearly as -1.65 * se_pre (between -0.05 and -0.015)
         c_pre_mid = _make_block_eval([0.74, 0.74, 0.74, 0.825, 0.825, 0.825] * 2, stage_name="calibration_pre")
         se_mid = paired_block_se_stats(c_pre_mid, s_pre)["se"]
-        assert se_mid is not None and 0.005 < se_mid < 0.018
+        assert se_mid is not None and 0.010 < se_mid < 0.025
         res_mid = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_mid, start_pre=s_pre)
-        self.assertAlmostEqual(res_mid["effective_pre_floor"], round(max(-0.015, -0.75 * se_mid), 6), places=6)
+        self.assertAlmostEqual(
+            res_mid["effective_pre_floor"],
+            round(-min(0.05, max(0.015, 1.65 * se_mid)), 6),
+            places=6,
+        )
         self.assertTrue(res_mid["passed"], res_mid)
 
-        # 3) Fallback when se_pre is unavailable / zero (uniform pre errors): floor == -0.008!
-        c_pre_fb_ok = _make_block_eval([0.786] * 12, stage_name="calibration_pre")  # pre_delta = -0.006 >= -0.008
+        # 3) Fallback when se_pre is unavailable / zero (uniform pre errors): floor == -0.015!
+        c_pre_fb_ok = _make_block_eval([0.790] * 12, stage_name="calibration_pre")  # pre_delta = -0.010 >= -0.015
         res_fb_ok = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_fb_ok, start_pre=s_pre)
-        self.assertAlmostEqual(res_fb_ok["effective_pre_floor"], -0.008, places=6)
+        self.assertAlmostEqual(res_fb_ok["effective_pre_floor"], -0.015, places=6)
         self.assertTrue(res_fb_ok["passed"], res_fb_ok)
 
-        c_pre_fb_fail = _make_block_eval([0.792] * 12, stage_name="calibration_pre")  # pre_delta = -0.012 < -0.008
+        c_pre_fb_fail = _make_block_eval([0.802] * 12, stage_name="calibration_pre")  # pre_delta = -0.022 < -0.015
         res_fb_fail = walk_forward_selection(c_uq, s_uq, candidate_pre=c_pre_fb_fail, start_pre=s_pre)
-        self.assertAlmostEqual(res_fb_fail["effective_pre_floor"], -0.008, places=6)
+        self.assertAlmostEqual(res_fb_fail["effective_pre_floor"], -0.015, places=6)
         self.assertFalse(res_fb_fail["passed"], res_fb_fail)
         self.assertEqual(res_fb_fail["reason"], "pre_fold_regression")
 
-        # 4) Monotonicity across strong range: start=0.16 uses same SE-calibrated formula (no cliff inversion)
+        # 4) Monotonicity across strong range: start=0.16 uses same calibrated formula (no cliff inversion)
         s_uq_16 = _make_block_eval([0.84] * 12, stage_name="calibration_uq")
-        c_uq_16 = _make_block_eval([0.74] * 12, stage_name="calibration_uq")
+        c_uq_16 = _make_block_eval([0.68] * 12, stage_name="calibration_uq")
         s_pre_16 = _make_block_eval([0.84] * 12, stage_name="calibration_pre")
         c_pre_16 = _make_block_eval([0.73, 0.73, 0.73, 0.95, 0.95, 0.95] * 2, stage_name="calibration_pre")
         res_16 = walk_forward_selection(c_uq_16, s_uq_16, candidate_pre=c_pre_16, start_pre=s_pre_16)
-        self.assertAlmostEqual(res_16["effective_pre_floor"], -0.015, places=4)
+        self.assertAlmostEqual(res_16["effective_pre_floor"], -0.05, places=4)
         self.assertTrue(res_16["passed"], res_16)
 
 

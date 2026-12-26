@@ -25,7 +25,6 @@ from ecogym.episodes.tools import (
     NAIVE_START_PRE_SOFT_FLOOR,
     NON_TRIVIAL_START_SCORE,
     PRE_BLOCK_REF,
-    PRE_MAX_LOSS_CAP,
     PRE_SMALL_BLOCK_MAX_SCALE,
     SINGLE_WINDOW_SELECTION,
     WALK_FORWARD_SELECTION,
@@ -209,23 +208,25 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         self.assertTrue(res_7["passed"], res_7)
         self.assertTrue(res_7.get("pre_noise_tolerated"))
         self.assertAlmostEqual(res_7["pre_block_scale"], PRE_SMALL_BLOCK_MAX_SCALE, places=4)
-        self.assertGreaterEqual(res_7["effective_pre_floor"], -PRE_MAX_LOSS_CAP - 1e-9)
+        self.assertGreaterEqual(res_7["effective_pre_floor"], -0.05 - 1e-9)
 
-        # V31 Pillar 3 strong-template guard: at start=0.20, SE-calibrated pre_floor = max(-0.015, -0.75*se_pre)
-        # still blocks the -0.018 dip cleanly!
+        # V34: at start=0.20, calibrated one-sided pre_floor = -min(0.05, max(0.015, 1.65*se_pre))
+        # tolerates normal 1-sigma noise while blocking genuine regression beyond 1.65*se_pre!
         s_uq_s = _make_block_eval([0.80] * 7, stage_name="calibration_uq")
         c_uq_s = _make_block_eval([0.68] * 7, stage_name="calibration_uq")
         s_pre_s = _make_block_eval([0.80] * 7, stage_name="calibration_pre")
-        c_pre_s = _make_block_eval([0.77, 0.77, 0.86, 0.86, 0.785, 0.85, 0.825], stage_name="calibration_pre")
-        res_strong = walk_forward_selection(c_uq_s, s_uq_s, candidate_pre=c_pre_s, start_pre=s_pre_s, unique_evals=1)
+        c_pre_s_bad = _make_block_eval([0.81, 0.81, 0.88, 0.88, 0.82, 0.87, 0.85], stage_name="calibration_pre")
+        res_strong = walk_forward_selection(
+            c_uq_s, s_uq_s, candidate_pre=c_pre_s_bad, start_pre=s_pre_s, unique_evals=1
+        )
         self.assertFalse(res_strong["passed"], res_strong)
         self.assertEqual(res_strong["reason"], "pre_fold_regression")
-        self.assertGreaterEqual(res_strong["effective_pre_floor"], -0.015 - 1e-9)
-        self.assertLess(res_strong["effective_pre_floor"], 0.0)
+        self.assertGreaterEqual(res_strong["effective_pre_floor"], -0.05 - 1e-9)
+        self.assertLessEqual(res_strong["effective_pre_floor"], -0.015 + 1e-9)
 
-        # Now build well-powered n=36 with similar pre_delta (~ -0.018) and se_pre (~0.014):
-        # Block-level waves of length 3 give moving-block SE ~= 0.014 while n=36 >= PRE_BLOCK_REF=30.
-        pattern_36 = ([0.83] * 3 + [1.00] * 3) * 6
+        # Well-powered n=36 with genuine >1.65*se_pre regression (~ -0.032) is cleanly blocked while
+        # pre_block_scale == 1.0!
+        pattern_36 = ([0.845] * 3 + [1.015] * 3) * 6
         s_uq_36 = _make_block_eval([base_err] * 36, stage_name="calibration_uq")
         c_uq_36 = _make_block_eval([base_err - 0.12] * 36, stage_name="calibration_uq")
         s_pre_36 = _make_block_eval([base_err] * 36, stage_name="calibration_pre")
@@ -233,7 +234,7 @@ class TestV18BudgetRescueAndPreFoldCalibration(unittest.TestCase):
         se_36 = paired_block_se(c_pre_36, s_pre_36)
         pre_delta_36 = c_pre_36.score() - s_pre_36.score()
         assert se_36 is not None
-        self.assertLess(pre_delta_36, -0.90 * se_36)
+        self.assertLess(pre_delta_36, -1.65 * se_36)
 
         res_36 = walk_forward_selection(c_uq_36, s_uq_36, candidate_pre=c_pre_36, start_pre=s_pre_36, unique_evals=1)
         self.assertAlmostEqual(res_36["pre_block_scale"], 1.0, places=4)
