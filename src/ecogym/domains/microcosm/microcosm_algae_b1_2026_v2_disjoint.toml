@@ -2,7 +2,7 @@
 # Eight factorial treatments (25/35 degC x White L0/9ND x P 1%/100% WC), 21 communities, 12 days,
 # with a scheduled ~25x serial dilution transfer between Day 6 and Day 7.
 # Densities are log10(1 + raw_yolo_count) from the 5-class YOLO segmentation model (all 5 species active).
-# Builds three equal-length 104-well physically well-disjoint episodes (B1_POOLED, B1_OOD_A, B1_OOD_B) with ONE
+# Builds three equal-length 96-well physically well-disjoint episodes (B1_POOLED, B1_OOD_A, B1_OOD_B) with ONE
 # atomic daily action column (dilution_event) and known-future experimental treatments (environment).
 id = "microcosm_algae_b1_2026_v2_disjoint"
 title = "Microalgae microcosm 2026, Block 1 (@2 physically disjoint control world model: Temperature x Light x Phosphorus)"

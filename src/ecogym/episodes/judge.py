@@ -54,6 +54,7 @@ from ..evaluation.gates import objective_interval
 from ..evaluation.harness import Bench, Evaluation, StageData
 from ..protocol.baselines import baseline_values
 from ..protocol.origins import blocks, eligible, eligible_cells
+from ..protocol.panel_cv import PanelPreSplit, select_panel_pre_split
 from ..protocol.partitions import (
     SEALED_STAGES,
     EpisodeEligibility,
@@ -64,7 +65,7 @@ from ..protocol.partitions import (
     min_sparse_uq_eligible,
     rightmost_cut,
 )
-from ..protocol.views import SealedAccess, open_stage
+from ..protocol.views import Origins, SealedAccess, open_stage
 from ..solvers.base import Genome
 from .agent import Cancelled
 from .governor import SlotCancelled, judge_governor
@@ -706,10 +707,13 @@ def _calibration_pre_split(
 
 
 def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | None:
-    """Causal pre-check fold carved from the second portion of calibration_fit, fitted on the earlier prefix.
+    """Causal pre-check fold carved from ``calibration_fit``, fitted on its disjoint prefix.
 
-    Returns ``((start, end), StageData)`` when ``calibration_fit`` has enough history rows and calendar blocks
-    after an embargo gap; ``None`` on short synthetic or minimal-history tasks.
+    On segmented panel tasks (``frame.segment_id is not None`` with ``>= 4`` distinct
+    non-negative segments in ``calibration_fit``), uses grouped stratified panel-CV
+    (``select_panel_pre_split``) so both folds balance active targets and covariates
+    invariantly to raw segment order. Otherwise uses chronological splitting after an
+    embargo gap. Returns ``((start, end), StageData)`` or ``None`` when insufficient.
     """
 
     episode = episode_of(bench)
@@ -717,22 +721,59 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
     rows = bench.frame.episode_rows(episode)
     times = bench.frame.time[rows]
     in_fit = np.flatnonzero((times >= fit_start) & (times < fit_end))
-    split = _calibration_pre_split(bench, rows, times, in_fit)
-    if split is None:
-        return None
-    _fit_last, pre_start = split
-    in_pre = in_fit[times[in_fit] >= pre_start]
-    if in_pre.size < bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS):
-        return None
-    interval = (int(times[in_pre[0]]), int(times[in_pre[-1]]) + 1)
+    min_pre_rows = bench.task.max_horizon + max(12, bench.task.block_steps * PRE_MIN_BLOCKS)
+
+    panel_split = select_panel_pre_split(bench.frame, episode, in_fit, bench.task)
+    if panel_split is not None:
+        in_pre_count = int(np.count_nonzero(panel_split.pre_origin_mask))
+        if in_pre_count < min_pre_rows:
+            return None
+        pre_times = times[panel_split.pre_origin_mask]
+        interval = (int(pre_times[0]), int(pre_times[-1]) + 1)
+    else:
+        split = _calibration_pre_split(bench, rows, times, in_fit)
+        if split is None:
+            return None
+        _fit_last, pre_start = split
+        in_pre = in_fit[times[in_fit] >= pre_start]
+        if in_pre.size < min_pre_rows:
+            return None
+        interval = (int(times[in_pre[0]]), int(times[in_pre[-1]]) + 1)
+
     with _PRE_STAGE_LOCK:
         if PRE_LOCAL_STAGE in bench._stages:
             return interval, bench._stages[PRE_LOCAL_STAGE]
-        intervals = {**bench.partitions.intervals, PRE_LOCAL_STAGE: {episode: interval}}
-        stage_rows = {**bench.partitions.rows, PRE_LOCAL_STAGE: {episode: int(in_pre.size)}}
-        parts = Partitions(bench.task.id, intervals, stage_rows, bench.partitions.calendar, bench.partitions.evidence,
-                           "pre")
-        opened = open_stage(bench.frame, parts, bench.task, PRE_LOCAL_STAGE)
+        if panel_split is not None:
+            frame_pre_mask = np.zeros(len(bench.frame), dtype=bool)
+            frame_pre_mask[rows] = panel_split.pre_origin_mask
+            if bench.task.history_scope == "partition":
+                history_mask = frame_pre_mask
+            else:
+                history_mask = np.zeros(len(bench.frame), dtype=bool)
+                history_mask[rows] = panel_split.fit_prefix_origin_mask | panel_split.pre_origin_mask
+            opened = Origins(
+                bench.frame,
+                np.flatnonzero(frame_pre_mask),
+                stage=PRE_LOCAL_STAGE,
+                history=history_mask,
+                labels=frame_pre_mask,
+                future_region=frame_pre_mask,
+                known_future_roles=bench.task.known_future_roles,
+                target_names=bench.task.target_names,
+                strata_column=bench.task.strata_column,
+            )
+        else:
+            intervals = {**bench.partitions.intervals, PRE_LOCAL_STAGE: {episode: interval}}
+            stage_rows = {**bench.partitions.rows, PRE_LOCAL_STAGE: {episode: int(in_pre.size)}}
+            parts = Partitions(
+                bench.task.id,
+                intervals,
+                stage_rows,
+                bench.partitions.calendar,
+                bench.partitions.evidence,
+                "pre",
+            )
+            opened = open_stage(bench.frame, parts, bench.task, PRE_LOCAL_STAGE)
         if bench.task.protocol.min_history_finite is not None:
             raw_cell_elig = eligible_cells(opened, bench.task)
             mask = np.any(raw_cell_elig, axis=0) if raw_cell_elig.shape[0] > 0 else np.ones(opened.size, dtype=bool)
@@ -781,9 +822,11 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
 def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
     """Extract the zero-leakage ``calibration_fit_prefix`` training data for standalone models.
 
-    Strictly limits rows to ``times <= fit_last`` (earlier than ``calibration_pre`` and its embargo gap),
-    falling back to full ``calibration_fit`` ONLY when ``calibration_pre_stage(bench)`` is ``None``.
-    Never exposes ``calibration_pre``, ``calibration_uq``, ``model_selection``, ``validation``, or ``final_test``.
+    Strictly limits rows to the disjoint ``fit_prefix`` fold (grouped panel-CV segments on
+    segmented panel tasks, or ``times <= fit_last`` before ``calibration_pre`` and its embargo
+    gap on continuous series), falling back to full ``calibration_fit`` ONLY when
+    ``calibration_pre_stage(bench)`` is ``None``. Never exposes ``calibration_pre``,
+    ``calibration_uq``, ``model_selection``, ``validation``, or ``final_test``.
     """
 
     episode = episode_of(bench)
@@ -792,16 +835,26 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
     times = bench.frame.time[rows]
     in_fit = np.flatnonzero((times >= fit_start) & (times < fit_end))
     pre_built = calibration_pre_stage(bench)
+    panel_split: PanelPreSplit | None = None
     if pre_built is not None and in_fit.size > 0:
         pre_interval, _ = pre_built
-        split = _calibration_pre_split(bench, rows, times, in_fit)
-        if split is not None:
-            fit_last = split[0]
+        panel_split = select_panel_pre_split(bench.frame, episode, in_fit, bench.task)
+        if panel_split is not None:
+            keep = (
+                panel_split.fit_prefix_mask
+                & (times >= fit_start)
+                & (times < fit_end)
+                & (~panel_split.pre_mask)
+            )
         else:
-            cut = max(1, int(in_fit.size * PRE_FIT_SHARE))
-            fit_last = int(times[in_fit[cut - 1]])
-        cutoff = min(fit_last, int(pre_interval[0]) - int(bench.task.protocol.embargo))
-        keep = (times >= fit_start) & (times <= cutoff)
+            split = _calibration_pre_split(bench, rows, times, in_fit)
+            if split is not None:
+                fit_last = split[0]
+            else:
+                cut = max(1, int(in_fit.size * PRE_FIT_SHARE))
+                fit_last = int(times[in_fit[cut - 1]])
+            cutoff = min(fit_last, int(pre_interval[0]) - int(bench.task.protocol.embargo))
+            keep = (times >= fit_start) & (times <= cutoff)
         pre_start: int | None = int(pre_interval[0])
         has_pre = True
     else:
@@ -838,7 +891,10 @@ def calibration_fit_prefix_data(bench: Bench) -> dict[str, Any]:
     }
     fcols = future_columns(bench)
     if fcols:
-        boundary_end = int(selected_times[-1]) + 1 if selected_times.size else int(fit_start)
+        if panel_split is not None:
+            boundary_end = int(fit_end)
+        else:
+            boundary_end = int(selected_times[-1]) + 1 if selected_times.size else int(fit_start)
         result["future_columns"] = fcols
         result["fit_future"] = extract_future_tensor(bench, episode, keep, boundary_end, fcols)
     raw_seg = getattr(bench.frame, "segment_id", None)
@@ -879,20 +935,32 @@ def _coerce_segment_id(raw: Any) -> np.ndarray:
 
 def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None) -> tuple[Stream, StageData]:
     episode = episode_of(bench)
+    rows = bench.frame.episode_rows(episode)
+    times = bench.frame.time[rows]
+    panel_split: PanelPreSplit | None = None
     if stage == PRE_LOCAL_STAGE:
         built = calibration_pre_stage(bench)
         if built is None:
             raise ValueError(f"{bench.task.id}: {PRE_LOCAL_STAGE} has insufficient calibration_fit history")
         (start, end), data = built
+        fit_start, fit_end = bench.partitions.intervals["calibration_fit"][episode]
+        in_fit = np.flatnonzero((times >= fit_start) & (times < fit_end))
+        panel_split = select_panel_pre_split(bench.frame, episode, in_fit, bench.task)
     else:
         data = bench.stage(stage, sealed=sealed)  # raises for a sealed stage without access
         start, end = bench.partitions.intervals[stage][episode]
-    rows = bench.frame.episode_rows(episode)
-    times = bench.frame.time[rows]
     columns = visible_columns(bench)
     values = np.column_stack([bench.frame.columns[name][rows] for name in columns])
-    before = times < start
-    inside = (times >= start) & (times < end)
+    if panel_split is not None:
+        before = panel_split.fit_prefix_mask
+        inside = panel_split.pre_mask
+        fit_boundary_end = int(bench.partitions.intervals["calibration_fit"][episode][1])
+        stage_boundary_end = fit_boundary_end
+    else:
+        before = times < start
+        inside = (times >= start) & (times < end)
+        fit_boundary_end = start
+        stage_boundary_end = end
     stream_time = times[inside]
     ask = np.searchsorted(stream_time, data.time)
     if ask.size and (ask.max() >= stream_time.size or np.any(stream_time[ask] != data.time)):
@@ -901,8 +969,8 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
     fit_future: np.ndarray | None = None
     stage_future: np.ndarray | None = None
     if fcols:
-        fit_future = extract_future_tensor(bench, episode, before, start, fcols)
-        stage_future = extract_future_tensor(bench, episode, inside, end, fcols)
+        fit_future = extract_future_tensor(bench, episode, before, fit_boundary_end, fcols)
+        stage_future = extract_future_tensor(bench, episode, inside, stage_boundary_end, fcols)
     raw_seg = getattr(bench.frame, "segment_id", None)
     fit_segment_id: np.ndarray | None = None
     stage_segment_id: np.ndarray | None = None
