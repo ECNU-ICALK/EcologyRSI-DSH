@@ -277,6 +277,19 @@ def validation_use(record: dict[str, Any], holdout_tasks: frozenset[str] = froze
     return None
 
 
+def _is_accepted_submission_record(item: Any) -> bool:
+    """True iff a submission record passed local selection (matching ``runner.py`` and ``outcome.py``)."""
+
+    if not isinstance(item, dict):
+        return False
+    sel = item.get("local_selection")
+    if isinstance(sel, dict) and "passed" in sel:
+        return bool(sel.get("passed"))
+    if "replaces_start" in item and item.get("replaces_start") is not None:
+        return bool(item.get("replaces_start"))
+    return bool(item.get("accepted"))
+
+
 def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
     scored, finished = record.get("scored") or {}, record.get("finished") or {}
     references = scored.get("references") or {}
@@ -304,7 +317,7 @@ def _episode_meta(record: dict[str, Any]) -> dict[str, Any]:
         ),
         "tokens": finished.get("tokens"), "seconds": finished.get("seconds"),
         "submissions": len(record["submissions"]),
-        "accepted_submissions": sum(1 for item in record["submissions"] if item.get("accepted")),
+        "accepted_submissions": sum(1 for item in record["submissions"] if _is_accepted_submission_record(item)),
         # None: no submission was scored; the judge scored the starting program (start), an auto-ratcheted
         # passing local evaluation (auto_ratchet), a post-timeout workspace snapshot (auto_workspace_ratchet),
         # or a legacy snapshot of submission/ (auto)

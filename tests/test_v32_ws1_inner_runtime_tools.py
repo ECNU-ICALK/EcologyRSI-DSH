@@ -1015,7 +1015,8 @@ class TestV32WS1ProbeGuardAndTwoTierParity(unittest.TestCase):
             self.assertNotIn("零额外耗时", notice_probed or "")
             self.assertIn("24", notice_probed or "")
 
-        # Case 5B: min_probe_pass_rate=None, target_probe_bar=None, start=0.25, uq_delta=+0.002, probes 0.70 -> 0.90
+        # Case 5B: strict mode (min_probe_pass_rate=None, target_probe_bar=None, calibrated_bar_active=False),
+        # start=0.25, uq_delta=+0.002, probes repair 0.70 -> 1.00 (meets strict 1.0 parity with outer gate).
         with tempfile.TemporaryDirectory() as tmp:
             s_uq = _make_block_eval([0.75] * 10, stage_name=LOCAL_STAGE)
             c_uq = _make_block_eval([0.748] * 10, stage_name=LOCAL_STAGE)  # +0.002 (< 0.003 margin)
@@ -1051,7 +1052,7 @@ class TestV32WS1ProbeGuardAndTwoTierParity(unittest.TestCase):
 
             def fake_run_probes_b(_b: Any, _p: Path, _rt: Any, *, sample_size: int = 24, **_kw: Any) -> dict[str, Any]:
                 probe_sizes_b.append(int(sample_size))
-                return _make_probe_summary(sample_size=int(sample_size), passed=9, total=10)
+                return _make_probe_summary(sample_size=int(sample_size), passed=10, total=10)
 
             with (
                 mock.patch.object(tools_mod, "calibration_pre_stage", return_value=None),

@@ -83,16 +83,21 @@ from .judge import (
     save_predictions,
 )
 from .mcp import ToolError
-from .outcome import is_provider_starved
+from .outcome import (
+    PROVIDER_STARVED_COMBINED_LOSS_SHARE,
+    classify_episode_outcome,
+    combined_provider_loss,
+    is_provider_starved,
+)
 from .sandbox import discover_runtime, ecogym_home, scratch_root
 from .tools import (
     DEFAULT_LOCAL_SELECTION,
-    KEEP_START_ZERO_EVAL_FLOOR,
     LADDER_FREE_EVALS,
     NON_TRIVIAL_START_SCORE,
     REPLACE_MARGIN,
     EpisodeTools,
     StartCache,
+    keep_start_zero_eval_floor,
     selection_rule_text,
     snapshot,
     starting_program,
@@ -136,7 +141,7 @@ SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC = 12.0  # fallback degraded throughput th
 SLOW_STARVE_UNCOMP_EXCESS_SHARE = 0.30  # uncompensated stall + throttle delay share of budget for starvation
 SLOW_STARVE_MIN_THROUGHPUT_CALLS = 3  # minimum answered/slow calls before throughput starvation triggers
 SLOW_STARVE_MIN_STREAM_WAIT_SECONDS = 180.0  # minimum active streaming wait before judging throughput starvation
-COMBINED_PROVIDER_LOSS_SHARE = 0.45  # unified uncompensated hard-stall + slow-stall/throttle delay share on timeout
+COMBINED_PROVIDER_LOSS_SHARE = PROVIDER_STARVED_COMBINED_LOSS_SHARE  # SSoT alias from episodes.outcome
 EARLY_SSE_DEGENERATE_BUDGET_SHARE = 0.50  # early termination share for zero-progress provider SSE repetition abort
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
 STRONG_START_KEEP_SCORE = 0.08  # starting template threshold for zero-eval stuck guard
@@ -233,14 +238,7 @@ def _weak_start_floor(max_ref_local: float | None = None) -> float:
 
 
 def _keep_start_strong_floor(max_ref_local: float | None = None) -> float:
-    if (
-        max_ref_local is not None
-        and isinstance(max_ref_local, (int, float))
-        and not isinstance(max_ref_local, bool)
-        and math.isfinite(float(max_ref_local))
-    ):
-        return max(KEEP_START_ZERO_EVAL_FLOOR, float(max_ref_local))
-    return KEEP_START_ZERO_EVAL_FLOOR
+    return keep_start_zero_eval_floor(max_ref_local)
 
 
 def _strong_start_early_exit_floor(max_ref_local: float | None = None) -> float:
@@ -697,8 +695,10 @@ def _is_slow_stream_provider_starved(
     budget: float,
     *,
     gateway: Any | None = None,
+    has_passing_override: bool | None = None,
+    status_override: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Delegate HTTP-200 slow-streaming / throttle starvation detection to canonical ``episodes.outcome``."""
+    """Delegate HTTP-200 slow-streaming / throttle / combined starvation detection to canonical ``episodes.outcome``."""
 
     telem = _gateway_telemetry(session, gateway)
     raw_answered = getattr(gateway, "answered", None) if gateway is not None else None
@@ -713,12 +713,15 @@ def _is_slow_stream_provider_starved(
         raw_tot = getattr(session, "tokens", None)
     total_tokens = int(raw_tot) if isinstance(raw_tot, int) and not isinstance(raw_tot, bool) else 0
 
-    final_fn = getattr(tools, "final", None)
-    has_passing_sub = (
-        (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
-    )
-    best_passing_fn = getattr(tools, "best_passing_eval", None)
-    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+    if has_passing_override is not None:
+        has_passing = bool(has_passing_override)
+    else:
+        final_fn = getattr(tools, "final", None)
+        has_passing_sub = (
+            (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
+        )
+        best_passing_fn = getattr(tools, "best_passing_eval", None)
+        has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
 
     has_split_telem = bool(
         gateway is not None
@@ -734,9 +737,15 @@ def _is_slow_stream_provider_starved(
         or float(telem.get("throttle_excess_seconds") or 0.0) > 0.0
     )
 
+    extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
+    hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
+    lost = max(
+        float(getattr(session, "stalled_seconds", 0.0) or 0.0),
+        float(getattr(session, "lost_seconds", 0.0) or 0.0),
+    )
     payload: dict[str, Any] = {
         **telem,
-        "status": getattr(session, "status", None),
+        "status": status_override if status_override is not None else getattr(session, "status", None),
         "tool_loop_aborted": bool(
             getattr(session, "tool_loop_aborted", False)
             or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
@@ -744,6 +753,10 @@ def _is_slow_stream_provider_starved(
         "termination_reason": str(getattr(session, "termination_reason", "") or ""),
         "answered_calls": answered_calls,
         "tokens": total_tokens,
+        "stalled_seconds": float(getattr(session, "stalled_seconds", 0.0) or 0.0),
+        "lost_seconds": lost,
+        "extended_seconds": extended,
+        "hard_stall_compensated_seconds": hard_comp,
         "local_evaluations": int(getattr(tools, "evaluations", 0) or 0),
         "submissions": len(getattr(tools, "submissions", ()) or ()),
         "accepted_submissions": _accepted_submissions_count(tools),
@@ -810,42 +823,46 @@ def _is_combined_provider_starved(
     *,
     gateway: Any | None = None,
     telem: Mapping[str, Any] | None = None,
+    has_passing_override: bool | None = None,
 ) -> tuple[bool, float, float, float]:
-    """Detect timeout without passing submission under combined uncompensated hard-stall + slow-stall/throttle
-    delay (closing the silo crack where neither individual channel crosses its standalone threshold)."""
+    """Delegate combined uncompensated hard-stall + slow-stream/throttle delay check to ``outcome.py`` SSoT."""
 
-    if budget <= 0.0 or getattr(session, "status", None) != "timeout":
-        return False, 0.0, 0.0, 0.0
-    if bool(
-        getattr(session, "tool_loop_aborted", False)
-        or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
-        or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
-    ):
-        return False, 0.0, 0.0, 0.0
-    final_fn = getattr(tools, "final", None)
-    has_passing_sub = (
-        (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
-    )
-    best_passing_fn = getattr(tools, "best_passing_eval", None)
-    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
-    if has_passing:
-        return False, 0.0, 0.0, 0.0
+    if has_passing_override is not None:
+        has_passing = bool(has_passing_override)
+    else:
+        final_fn = getattr(tools, "final", None)
+        has_passing_sub = (
+            (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
+        )
+        best_passing_fn = getattr(tools, "best_passing_eval", None)
+        has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
     lost = max(
         float(getattr(session, "stalled_seconds", 0.0) or 0.0),
         float(getattr(session, "lost_seconds", 0.0) or 0.0),
     )
-    uncomp_hard = max(0.0, lost - hard_comp)
     resolved_telem = telem if telem is not None else _gateway_telemetry(session, gateway)
-    uncomp_slow = _uncompensated_provider_slow_delay(resolved_telem)
-    combined = uncomp_hard + uncomp_slow
-    starved = bool(
-        uncomp_hard > 0.0
-        and uncomp_slow > 0.0
-        and combined >= COMBINED_PROVIDER_LOSS_SHARE * budget
+    payload: dict[str, Any] = {
+        **resolved_telem,
+        "status": getattr(session, "status", None),
+        "tool_loop_aborted": bool(
+            getattr(session, "tool_loop_aborted", False)
+            or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
+        ),
+        "termination_reason": str(getattr(session, "termination_reason", "") or ""),
+        "stalled_seconds": float(getattr(session, "stalled_seconds", 0.0) or 0.0),
+        "lost_seconds": lost,
+        "extended_seconds": extended,
+        "hard_stall_compensated_seconds": hard_comp,
+        "has_passing": has_passing,
+    }
+    return combined_provider_loss(
+        payload,
+        budget_seconds=budget,
+        has_passing_override=has_passing,
     )
-    return starved, uncomp_hard, uncomp_slow, combined
 
 
 def _provider_starved(
@@ -855,6 +872,7 @@ def _provider_starved(
     *,
     gateway: Any | None = None,
     workspace_edited: bool = False,
+    has_passing_override: bool | None = None,
 ) -> str | None:
     """Return a stall diagnostic when uncompensated hard provider stalls, transport/SSL outage bursts,
     queueing, provider SSE repetition aborts, or slow-streaming starvation invalidated an episode."""
@@ -882,13 +900,17 @@ def _provider_starved(
                     f"starved the episode {ending} before any local evaluation or submission")
         return (f"provider stalls ({session.stalled_seconds:.0f} of {budget:.0f} seconds) "
                 f"starved the episode {ending} before any local evaluation or submission")
-    final_fn = getattr(tools, "final", None)
-    has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
-    best_passing_fn = getattr(tools, "best_passing_eval", None)
-    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
-    # Auto-ratchet runs ONLY on wall_timeout; for finished/crashed episodes without a passing submission,
-    # un-submitted local evals are never scored.
-    has_scored_passing = has_passing if session.status == "timeout" else has_passing_sub
+    if has_passing_override is not None:
+        has_passing = bool(has_passing_override)
+        has_scored_passing = bool(has_passing_override)
+    else:
+        final_fn = getattr(tools, "final", None)
+        has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
+        best_passing_fn = getattr(tools, "best_passing_eval", None)
+        has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+        # Auto-ratchet runs ONLY on wall_timeout; for finished/crashed episodes without a passing submission,
+        # un-submitted local evals are never scored.
+        has_scored_passing = has_passing if session.status == "timeout" else has_passing_sub
     if (session.status == "timeout" and not has_passing
             and uncompensated >= NO_SUBMISSION_TIMEOUT_STALL_SHARE * budget
             and lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
@@ -927,7 +949,13 @@ def _provider_starved(
                 f"upstream transport/SSL outage crashed the episode ({failed_calls} failed calls, "
                 f"lost {lost:.0f}s, error={upstream_error[:160]}) without a passing submission"
             )
-    slow_starved, telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
+    slow_starved, telem = _is_slow_stream_provider_starved(
+        session,
+        tools,
+        budget,
+        gateway=gateway,
+        has_passing_override=has_passing,
+    )
     tool_loop_aborted = bool(
         getattr(session, "tool_loop_aborted", False)
         or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
@@ -939,26 +967,66 @@ def _provider_starved(
         and len(tools.submissions) == 0
         and getattr(tools, "kept_start", None) is None
     )
-    if not tool_loop_aborted and zero_eval_zero_sub:
-        sse_deg = _resolve_sse_degenerate_aborts(session, gateway, telem, tool_loop_aborted=False)
-        if sse_deg >= 1:
-            last_was_sse_deg = bool(telem.get("last_chat_was_sse_degenerate"))
-            elapsed_s = float(getattr(session, "seconds", 0.0) or 0.0)
-            early_exit = budget > 0.0 and 0.0 < elapsed_s < EARLY_SSE_DEGENERATE_BUDGET_SHARE * budget
-            non_finished = str(getattr(session, "status", "") or "").strip().lower() != "finished"
-            if (
-                last_was_sse_deg
-                or (sse_deg >= 2 and not workspace_edited)
-                or (non_finished and not workspace_edited)
-                or (early_exit and not workspace_edited)
-            ):
-                return (
-                    f"provider SSE repetition abort ({sse_deg} degenerate stream abort(s), "
-                    f"status={session.status}, elapsed={elapsed_s:.0f}s of {budget:.0f}s budget) "
-                    "terminated the episode before any local evaluation or submission"
-                )
+    sse_deg = _resolve_sse_degenerate_aborts(session, gateway, telem, tool_loop_aborted=tool_loop_aborted)
+    last_was_sse_deg = bool(telem.get("last_chat_was_sse_degenerate"))
+    sse_graceful_stops = int(telem.get("sse_degenerate_graceful_stops") or 0)
+    elapsed_s = float(getattr(session, "seconds", 0.0) or 0.0)
+    if not tool_loop_aborted and zero_eval_zero_sub and sse_deg >= 1:
+        early_exit = budget > 0.0 and 0.0 < elapsed_s < EARLY_SSE_DEGENERATE_BUDGET_SHARE * budget
+        non_finished = str(getattr(session, "status", "") or "").strip().lower() != "finished"
+        if (
+            last_was_sse_deg
+            or (sse_deg >= 2 and not workspace_edited)
+            or (non_finished and not workspace_edited)
+            or (early_exit and not workspace_edited)
+        ):
+            return (
+                f"provider SSE repetition abort ({sse_deg} degenerate stream abort(s), "
+                f"status={session.status}, elapsed={elapsed_s:.0f}s of {budget:.0f}s budget) "
+                "terminated the episode before any local evaluation or submission"
+            )
+    if (
+        not tool_loop_aborted
+        and not zero_eval_zero_sub
+        and not has_scored_passing
+        and getattr(tools, "kept_start", None) is None
+        and sse_deg >= 1
+        and last_was_sse_deg
+        and sse_graceful_stops >= 1
+        and str(getattr(session, "status", "") or "").strip().lower() == "finished"
+    ):
+        # Exploratory non-passing evaluate_local occurred, then the session exited cleanly (code 0) via
+        # SSE graceful stop with starvation or <CONTINUE_SHARE (35%) time remaining (blocking follow-up rescue).
+        timeout_starved, _ = _is_slow_stream_provider_starved(
+            session,
+            tools,
+            budget,
+            gateway=gateway,
+            has_passing_override=False,
+            status_override="timeout",
+        )
+        uncomp_slow_sse = _uncompensated_provider_slow_delay(telem)
+        late_no_followup = budget > 0.0 and elapsed_s >= (1.0 - CONTINUE_SHARE) * budget
+        had_starvation = bool(
+            timeout_starved
+            or uncompensated >= ZERO_PROGRESS_STALL_SHARE * budget
+            or uncomp_slow_sse >= 0.15 * budget
+            or (late_no_followup and (sse_deg >= 2 or uncompensated > 0.0 or uncomp_slow_sse > 0.0))
+        )
+        if had_starvation:
+            return (
+                f"provider SSE repetition abort ({sse_deg} degenerate stream abort(s), "
+                f"{sse_graceful_stops} graceful stop(s), status={session.status}, "
+                f"elapsed={elapsed_s:.0f}s of {budget:.0f}s budget) "
+                "terminated the episode with no passing submission"
+            )
     combined_starved, uncomp_hard, uncomp_slow, combined_loss = _is_combined_provider_starved(
-        session, tools, budget, gateway=gateway, telem=telem
+        session,
+        tools,
+        budget,
+        gateway=gateway,
+        telem=telem,
+        has_passing_override=has_passing,
     )
     if combined_starved and (
         combined_loss > STALL_SHARE * budget
@@ -1412,8 +1480,18 @@ def _make_budget_hint_callback(
     midpoint_window = BUDGET_HINT_MIDPOINT_ZERO_EVAL_SHARE * budget
     lock = threading.Lock()
     state = {"warn": False, "urgent": False, "midpoint_zero_eval": False, "token_warn": False}
+    last_prev_state: list[dict[str, bool] | None] = [None]
+
+    def _rollback() -> None:
+        with lock:
+            prev = last_prev_state[0]
+            if prev is not None:
+                state.update(prev)
+                last_prev_state[0] = None
 
     def _hint() -> str | None:
+        with lock:
+            last_prev_state[0] = None
         if budget <= 0.0:
             return None
         now_awake = clock.now()
@@ -1432,11 +1510,13 @@ def _make_budget_hint_callback(
         tier: str | None = None
         with lock:
             if left <= urgent_window and not state["urgent"]:
+                last_prev_state[0] = dict(state)
                 state["urgent"] = True
                 state["warn"] = True
                 state["midpoint_zero_eval"] = True
                 tier = "urgent"
             elif left <= warn_window and not state["warn"]:
+                last_prev_state[0] = dict(state)
                 state["warn"] = True
                 state["midpoint_zero_eval"] = True
                 tier = "warn"
@@ -1452,8 +1532,7 @@ def _make_budget_hint_callback(
                 if callable(consume_fn):
                     early = consume_fn(now_awake, base_budget=budget)
                     if early:
-                        with lock:
-                            state["midpoint_zero_eval"] = True
+                        # Never suppress the 50% zero-eval midpoint checkpoint when early pacing fires.
                         return str(early)
             mins = left / 60.0
             has_sub = tools.final() is not None
@@ -1465,6 +1544,7 @@ def _make_budget_hint_callback(
                     emit_tok = False
                     with lock:
                         if not state["token_warn"]:
+                            last_prev_state[0] = dict(state)
                             state["token_warn"] = True
                             if evals == 0:
                                 state["midpoint_zero_eval"] = True
@@ -1490,6 +1570,7 @@ def _make_budget_hint_callback(
                 emit_mid = False
                 with lock:
                     if not state["midpoint_zero_eval"]:
+                        last_prev_state[0] = dict(state)
                         state["midpoint_zero_eval"] = True
                         emit_mid = True
                 if emit_mid:
@@ -1508,19 +1589,23 @@ def _make_budget_hint_callback(
                         and math.isfinite(float(raw_s))
                         else None
                     )
-                    eff_ref = _resolve_max_ref_local(tools, max_ref_local)
-                    weak_floor = _weak_start_floor(eff_ref)
-                    weak_start = (
-                        not isinstance(start_info, dict)
-                        or not start_info.get("healthy")
-                        or start_s is None
-                        or start_s < weak_floor
-                    )
-                    if weak_start:
+                    can_keep_fn = getattr(tools, "can_zero_eval_keep_start", None)
+                    if callable(can_keep_fn):
+                        can_zero_eval_keep = bool(can_keep_fn())
+                    else:
+                        eff_ref = _resolve_max_ref_local(tools, max_ref_local)
+                        keep_floor = _keep_start_strong_floor(eff_ref)
+                        can_zero_eval_keep = bool(
+                            isinstance(start_info, dict)
+                            and start_info.get("healthy")
+                            and start_s is not None
+                            and start_s >= keep_floor - 1e-12
+                        )
+                    if not can_zero_eval_keep:
                         return (
                             f"[ecogym 中段检查点 · 已过半程，剩 {mins:.1f} 分钟{tok_clause}] "
                             f"当前仍为 0 次 evaluate_local（前 {eff_free} 次不同代码检验免费、无 Ladder 抬升），"
-                            "且起始模板为朴素/弱基线。"
+                            "且起始模板为朴素/弱基线（未达到 0-eval keep_start 门槛）。"
                             "请立即停止纯离线 bash 循环，先将第一版干净有效模型提交给 "
                             "mcp__ecogym__evaluate_local 实测，"
                             "通过替换门槛后立刻 mcp__ecogym__submit 锁定保底里程碑，再继续增量迭代。"
@@ -1562,6 +1647,7 @@ def _make_budget_hint_callback(
             "mcp__ecogym__evaluate_local 确认，通过替换门槛后立即 mcp__ecogym__submit 锁定。"
         )
 
+    _hint.rollback = _rollback  # type: ignore[attr-defined]
     return _hint
 
 
@@ -1955,23 +2041,6 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 raise selection_error
             status = session.status
             budget = base_budget
-            slow_starved, gw_telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
-            combined_starved, _uh, _us, _cl = _is_combined_provider_starved(
-                session, tools, budget, gateway=gateway, telem=gw_telem
-            )
-            stalled_note = (
-                _provider_starved(
-                    session,
-                    tools,
-                    budget,
-                    gateway=gateway,
-                    workspace_edited=workspace_submission_edited,
-                )
-                if status != "infra_failed"
-                else None
-            )
-            if stalled_note is not None:
-                status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
             tool_loop_aborted_flag = bool(
                 getattr(session, "tool_loop_aborted", False)
                 or getattr(gateway, "tool_loop_aborted", False)
@@ -1985,13 +2054,131 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 if tool_loop_aborted_flag
                 else str(getattr(session, "termination_reason", "") or status)
             )
+            # Determine whether wall-timeout auto-ratchet should run BEFORE final starvation classification,
+            # so winning workspace ratchets are never poisoned as provider_starved and failed n=24 ratchet
+            # downgrades properly recompute starvation (strictly post-ratchet outcome.py SSoT!).
+            extended_s = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
+            hard_comp_s = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended_s)
+            lost_s = max(
+                float(getattr(session, "stalled_seconds", 0.0) or 0.0),
+                float(getattr(session, "lost_seconds", 0.0) or 0.0),
+            )
+            uncomp_hard_s = max(0.0, lost_s - hard_comp_s)
+            catastrophic_hard_stall = bool(status != "infra_failed" and uncomp_hard_s > STALL_SHARE * budget)
+            term_reason = str(getattr(session, "termination_reason", "") or "").strip().lower()
+            is_wall_timeout = (
+                status == "timeout"
+                and not catastrophic_hard_stall
+                and not tool_loop_aborted_flag
+                and not bool(getattr(session, "token_budget_refused", False))
+                and term_reason in ("", "wall_timeout")
+            )
+            allow_auto_ratchet = bool(
+                is_wall_timeout
+                and tools.final() is None
+                and getattr(tools, "kept_start", None) is None
+            )
+            if allow_auto_ratchet:
+                final = _final_program(tools, root, programs, allow_ratchet=True)
+                if (
+                    final is not None
+                    and final.get("auto_ratchet")
+                    and not final.get("auto_workspace_ratchet")
+                    and getattr(tools, "require_probes", False)
+                ):
+                    upgrade_fn = getattr(tools, "upgrade_ratchet_eval", None)
+                    if callable(upgrade_fn):
+                        try:
+                            upgraded = upgrade_fn(final, cancel=cancel)
+                        except Cancelled:
+                            raise
+                        except Exception:
+                            upgraded = None
+                        if upgraded is not None:
+                            final = upgraded
+                        else:
+                            final = _final_program(tools, root, programs, allow_ratchet=False)
+            if allow_auto_ratchet and pending_workspace is not None:
+                ws_digest, ws_dir = pending_workspace
+                try:
+                    ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
+                except Cancelled:
+                    raise
+                except Exception:
+                    ws_cand = None
+                if ws_cand is not None:
+                    prefer_ws = (
+                        final is None
+                        or final.get("start")
+                        or final.get("auto")
+                    )
+                    if not prefer_ws:
+                        select_fn = getattr(tools, "_select_best_passing", None)
+                        if callable(select_fn):
+                            try:
+                                prefer_ws = (
+                                    select_fn([final, ws_cand], prefer_last_single_window=False) is ws_cand
+                                )
+                            except TypeError:
+                                prefer_ws = select_fn([final, ws_cand]) is ws_cand
+                        else:
+                            prefer_ws = tools._rank_key(ws_cand) > tools._rank_key(final)
+                    if prefer_ws:
+                        final = ws_cand
+
+            # Strictly post-ratchet provider starvation & outcome.py SSoT classification!
+            has_passing_final = bool(
+                final is not None
+                and not final.get("start")
+                and not final.get("auto")
+            )
+            auto_ratchet_final = bool(final.get("auto_ratchet")) if final is not None else False
+            auto_ws_ratchet_final = bool(final.get("auto_workspace_ratchet")) if final is not None else False
+            gw_telem = _gateway_telemetry(session, gateway)
+            stalled_note = (
+                _provider_starved(
+                    session,
+                    tools,
+                    budget,
+                    gateway=gateway,
+                    workspace_edited=workspace_submission_edited,
+                    has_passing_override=has_passing_final,
+                )
+                if status != "infra_failed"
+                else None
+            )
+            if stalled_note is not None:
+                status = "infra_failed"  # the provider, not the harness: stalls invalidated this episode
+            accepted_submissions = _accepted_submissions_count(tools)
+            post_outcome_input: dict[str, Any] = {
+                **session.to_dict(),
+                **session_telemetry_dict(session),
+                **gw_telem,
+                "status": status,
+                "termination_reason": eff_term_reason,
+                "tool_loop_aborted": tool_loop_aborted_flag,
+                "local_evaluations": tools.evaluations,
+                "submissions": len(tools.submissions),
+                "accepted_submissions": accepted_submissions,
+                "auto_ratchet": auto_ratchet_final,
+                "auto_workspace_ratchet": auto_ws_ratchet_final,
+                "has_passing": has_passing_final,
+                "kept_start": bool(tools.kept_start is not None and not has_passing_final),
+                "hard_stall_compensated_seconds": hard_comp_s,
+                "lost_seconds": lost_s,
+                "budget_seconds": budget,
+            }
+            post_outcome = classify_episode_outcome(
+                post_outcome_input,
+                budget_seconds=budget,
+                baseline_stream_tps=gw_telem.get("baseline_stream_tps"),
+            )
             provider_starved_flag = (
                 False
                 if tool_loop_aborted_flag
                 else bool(
                     stalled_note is not None
-                    or slow_starved
-                    or combined_starved
+                    or post_outcome.provider_starved
                     or (
                         status == "infra_failed"
                         and not bool(getattr(session, "mcp_tools_missing", False))
@@ -1999,7 +2186,6 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     )
                 )
             )
-            accepted_submissions = _accepted_submissions_count(tools)
             stats_payload = {
                 "provider_starved": provider_starved_flag,
                 "tool_loop_aborted": tool_loop_aborted_flag,
@@ -2024,8 +2210,10 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "pacing_hints_emitted": gw_telem["pacing_hints_emitted"],
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
                 "sse_degenerate_aborts": gw_telem["sse_degenerate_aborts"],
+                "main_sse_degenerate_aborts": gw_telem["main_sse_degenerate_aborts"],
                 "sse_degenerate_retries": gw_telem["sse_degenerate_retries"],
                 "sse_degenerate_graceful_stops": gw_telem["sse_degenerate_graceful_stops"],
+                "last_chat_was_sse_degenerate": gw_telem["last_chat_was_sse_degenerate"],
                 **(
                     {"baseline_stream_tps": gw_telem["baseline_stream_tps"]}
                     if "baseline_stream_tps" in gw_telem
@@ -2083,67 +2271,6 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 events("episode_finished", finished)
                 finished_logged = True
                 return {"episode": episode_id, **finished, "scored": {}, "predictions": None}
-            # Invoke auto-ratchet ONLY on actual wall_timeout (never on crashed, tool_loop_aborted,
-            # token_budget_exhausted, or clean finish / explicit keep_start()).
-            term_reason = str(getattr(session, "termination_reason", "") or "").strip().lower()
-            is_wall_timeout = (
-                status == "timeout"
-                and not bool(getattr(session, "tool_loop_aborted", False))
-                and not bool(getattr(session, "token_budget_refused", False))
-                and term_reason in ("", "wall_timeout")
-            )
-            allow_auto_ratchet = bool(
-                is_wall_timeout
-                and tools.final() is None
-                and getattr(tools, "kept_start", None) is None
-            )
-            if allow_auto_ratchet:
-                final = _final_program(tools, root, programs, allow_ratchet=True)
-                if (
-                    final is not None
-                    and final.get("auto_ratchet")
-                    and not final.get("auto_workspace_ratchet")
-                    and getattr(tools, "require_probes", False)
-                ):
-                    upgrade_fn = getattr(tools, "upgrade_ratchet_eval", None)
-                    if callable(upgrade_fn):
-                        try:
-                            upgraded = upgrade_fn(final, cancel=cancel)
-                        except Cancelled:
-                            raise
-                        except Exception:
-                            upgraded = None
-                        if upgraded is not None:
-                            final = upgraded
-                        else:
-                            final = _final_program(tools, root, programs, allow_ratchet=False)
-            if allow_auto_ratchet and pending_workspace is not None:
-                ws_digest, ws_dir = pending_workspace
-                try:
-                    ws_cand = tools.evaluate_ratchet_snapshot(ws_dir, ws_digest, cancel=cancel)
-                except Cancelled:
-                    raise
-                except Exception:
-                    ws_cand = None
-                if ws_cand is not None:
-                    prefer_ws = (
-                        final is None
-                        or final.get("start")
-                        or final.get("auto")
-                    )
-                    if not prefer_ws:
-                        select_fn = getattr(tools, "_select_best_passing", None)
-                        if callable(select_fn):
-                            try:
-                                prefer_ws = (
-                                    select_fn([final, ws_cand], prefer_last_single_window=False) is ws_cand
-                                )
-                            except TypeError:
-                                prefer_ws = select_fn([final, ws_cand]) is ws_cand
-                        else:
-                            prefer_ws = tools._rank_key(ws_cand) > tools._rank_key(final)
-                    if prefer_ws:
-                        final = ws_cand
             if final is not None:
                 if not session.trajectory["files"].get("workspace.tar.gz"):
                     raise RuntimeError("the selected program could not be archived")

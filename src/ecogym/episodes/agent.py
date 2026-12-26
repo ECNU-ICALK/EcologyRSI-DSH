@@ -121,12 +121,20 @@ class Session:
     # may miss what they did (0 normally; see run_agent)
     unsettled: int = 0
     degenerate_aborts: int = 0  # SSE streams or tool-call loops terminated due to degenerate model repetition
+    sse_degenerate_aborts: int = 0  # provider SSE token-repetition aborts only (disjoint from tool-loop aborts)
+    main_sse_degenerate_aborts: int = 0  # SSE repetition aborts on main/default conversation thread
+    sse_degenerate_retries: int = 0  # bounded turn-level SSE recovery hints injected on retry
+    sse_degenerate_graceful_stops: int = 0  # consecutive SSE repetition hits ended via finish_reason="length"
+    last_chat_was_sse_degenerate: bool = False  # True iff latest main/default chat call hit SSE repetition loop
     token_budget_refused: bool = False  # True when gateway refused calls due to session token budget exhaustion
     tool_loop_aborted: bool = False  # True when cross-turn repetitive/no-op tool-call breaker tripped
     tool_loop_reason: str = ""  # Exact rule/cause reported by gateway tool-loop breaker when tripped
     mcp_tools_missing: bool = False  # True when turn-1 gateway preflight saw zero required mcp__ecogym__* tools
     termination_reason: str = ""  # finished|wall_timeout|token_budget_exhausted|tool_loop_aborted|mcp_tools_missing|...
     budget_hints_emitted: int = 0  # budget-pacing tool hints injected by gateway
+    zero_eval_checkpoints_emitted: int = 0  # mid-episode zero-eval checkpoint hints injected by gateway
+    token_budget_hints_emitted: int = 0  # metered token-budget warning hints injected by gateway
+    pacing_hints_emitted: int = 0  # early LLM-wait pacing hints injected by gateway
     noop_hints_emitted: int = 0  # repetitive/no-op loop warning hints injected by gateway
     slow_call_count: int = 0  # upstream LLM HTTP calls exceeding slow-call or TTFB thresholds
     excess_slow_wait_seconds: float = 0.0  # excess LLM HTTP wait seconds above baseline across slow calls
@@ -165,11 +173,19 @@ SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
     "baseline_stream_tps",
     "throttle_cap_saturated",
     "degenerate_aborts",
+    "sse_degenerate_aborts",
+    "main_sse_degenerate_aborts",
+    "sse_degenerate_retries",
+    "sse_degenerate_graceful_stops",
+    "last_chat_was_sse_degenerate",
     "token_budget_refused",
     "tool_loop_aborted",
     "tool_loop_reason",
     "mcp_tools_missing",
     "budget_hints_emitted",
+    "zero_eval_checkpoints_emitted",
+    "token_budget_hints_emitted",
+    "pacing_hints_emitted",
     "noop_hints_emitted",
     "slow_call_count",
     "excess_slow_wait_seconds",
@@ -205,11 +221,19 @@ _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
     "baseline_stream_tps": None,
     "throttle_cap_saturated": False,
     "degenerate_aborts": 0,
+    "sse_degenerate_aborts": 0,
+    "main_sse_degenerate_aborts": 0,
+    "sse_degenerate_retries": 0,
+    "sse_degenerate_graceful_stops": 0,
+    "last_chat_was_sse_degenerate": False,
     "token_budget_refused": False,
     "tool_loop_aborted": False,
     "tool_loop_reason": "",
     "mcp_tools_missing": False,
     "budget_hints_emitted": 0,
+    "zero_eval_checkpoints_emitted": 0,
+    "token_budget_hints_emitted": 0,
+    "pacing_hints_emitted": 0,
     "noop_hints_emitted": 0,
     "slow_call_count": 0,
     "excess_slow_wait_seconds": 0.0,
@@ -1092,12 +1116,20 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       throttle_cap_saturated=throttle_cap_saturated,
                       unsettled=unsettled,
                       degenerate_aborts=gateway.degenerate_aborts,
+                      sse_degenerate_aborts=int(getattr(gateway, "sse_degenerate_aborts", 0) or 0),
+                      main_sse_degenerate_aborts=int(getattr(gateway, "main_sse_degenerate_aborts", 0) or 0),
+                      sse_degenerate_retries=int(getattr(gateway, "sse_degenerate_retries", 0) or 0),
+                      sse_degenerate_graceful_stops=int(getattr(gateway, "sse_degenerate_graceful_stops", 0) or 0),
+                      last_chat_was_sse_degenerate=bool(getattr(gateway, "last_chat_was_sse_degenerate", False)),
                       token_budget_refused=budget_refused,
                       tool_loop_aborted=tool_loop_aborted,
                       tool_loop_reason=tool_loop_reason,
                       mcp_tools_missing=mcp_tools_missing,
                       termination_reason=termination_reason,
                       budget_hints_emitted=int(getattr(gateway, "budget_hints_emitted", 0) or 0),
+                      zero_eval_checkpoints_emitted=int(getattr(gateway, "zero_eval_checkpoints_emitted", 0) or 0),
+                      token_budget_hints_emitted=int(getattr(gateway, "token_budget_hints_emitted", 0) or 0),
+                      pacing_hints_emitted=int(getattr(gateway, "pacing_hints_emitted", 0) or 0),
                       noop_hints_emitted=int(getattr(gateway, "noop_hints_emitted", 0) or 0),
                       slow_call_count=int(getattr(gateway, "slow_call_count", 0) or 0),
                       excess_slow_wait_seconds=round(

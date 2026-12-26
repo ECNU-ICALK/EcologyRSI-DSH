@@ -1324,11 +1324,47 @@ def _normalize_thread_content(content: Any) -> str:
     return ""
 
 
-def _conversation_thread_key(request: Any) -> str:
-    """Stable per-conversation key derived from system prompt(s) + first user message digest.
+def _conversation_system_key(request: Any) -> str | None:
+    """Compaction-resilient thread identity derived from system prompt(s) + declared tool schema.
 
-    Isolates concurrent subagent threads from the main agent's ``_ToolLoopBreaker`` state while
-    preserving ``"__default__"`` for synthetic requests lacking ``messages``.
+    Stable when the agent host compacts conversation history (replacing ``first_user`` while keeping
+    the system prompt and tool set intact), yet cleanly distinguishes spawned subagents (different
+    system prompt) and depth-limited forked subagents (different tool set lacking spawn/fork).
+    """
+
+    if not isinstance(request, dict):
+        return None
+    sys_parts: list[str] = []
+    top_sys = request.get("system")
+    if top_sys is not None:
+        norm_top = _normalize_thread_content(top_sys).strip()
+        if norm_top:
+            sys_parts.append(norm_top)
+    raw_msgs = request.get("messages")
+    if isinstance(raw_msgs, list):
+        for msg in raw_msgs:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role in ("system", "developer"):
+                norm = _normalize_thread_content(msg.get("content")).strip()
+                if norm:
+                    sys_parts.append(norm)
+    if not sys_parts:
+        return None
+    tool_names = sorted(set(_extract_request_tool_names(request)))
+    if not tool_names:
+        return None
+    payload = json.dumps({"system": sys_parts, "tools": tool_names}, sort_keys=True, ensure_ascii=False)
+    return "sys:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _conversation_thread_key(request: Any) -> str:
+    """Stable per-conversation key derived from system prompt(s), first user message, and declared tools.
+
+    Isolates concurrent subagent threads (including depth-1 forked subagents sharing system + first_user
+    with a reduced tool schema) from the main agent's ``_ToolLoopBreaker`` state while preserving
+    ``"__default__"`` for synthetic requests lacking ``messages``.
     """
 
     if not isinstance(request, dict):
@@ -1355,7 +1391,11 @@ def _conversation_thread_key(request: Any) -> str:
                 break
     if not sys_parts and not first_user:
         return "__default__"
-    payload = json.dumps({"system": sys_parts, "first_user": first_user}, sort_keys=True, ensure_ascii=False)
+    tool_names = sorted(set(_extract_request_tool_names(request)))
+    payload_obj: dict[str, Any] = {"system": sys_parts, "first_user": first_user}
+    if tool_names:
+        payload_obj["tools"] = tool_names
+    payload = json.dumps(payload_obj, sort_keys=True, ensure_ascii=False)
     return "thread:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
@@ -1667,40 +1707,45 @@ class _ToolLoopBreaker:
             return None
 
         # Rule 0b: cumulative consecutive polling bash wall-clock (>= poll_wall_seconds, default 180s)
-        # + independent poll_turn_threshold (default 8), resetting whenever trailing tool output changes!
+        # + independent poll_turn_threshold (default 8), resetting whenever trailing poll output changes!
         elapsed_poll = 0.0
         if all_poll:
             ts = clock.now() if now is None else float(now)
             out_hash = _extract_trailing_tool_output_hash(request)
-            output_changed = bool(
-                self._poll_streak_start is not None
-                and out_hash is not None
-                and self._last_poll_output_hash is not None
-                and out_hash != self._last_poll_output_hash
-            )
-            if self._poll_streak_start is None or output_changed:
+            if self._poll_streak_start is None:
+                # Turn 1 of a poll streak: ``request`` carries the preceding NON-poll turn's output,
+                # never this poll's output (which has not executed yet). Leave ``_last_poll_output_hash``
+                # unset so Turn 2 records Poll 1's real output without a spurious reset.
+                self._poll_streak_start = ts
+                self._poll_streak_count = 1
+                self._last_poll_output_hash = None
+            else:
+                output_changed = bool(
+                    out_hash is not None
+                    and self._last_poll_output_hash is not None
+                    and out_hash != self._last_poll_output_hash
+                )
                 if output_changed:
                     self._history.clear()
                     self._reset_noop_hint()
-                self._poll_streak_start = ts
-                self._poll_streak_count = 1
-                if out_hash is not None:
+                    self._poll_streak_start = ts
+                    self._poll_streak_count = 1
                     self._last_poll_output_hash = out_hash
-            else:
-                self._poll_streak_count += 1
-                if out_hash is not None:
-                    self._last_poll_output_hash = out_hash
-                elapsed_poll = ts - self._poll_streak_start
-                if elapsed_poll >= self.poll_wall_seconds:
-                    return (
-                        f"degenerate polling tool-call loop ({elapsed_poll:.0f}s >= "
-                        f"{self.poll_wall_seconds:.0f}s across {self._poll_streak_count} consecutive polling turns)"
-                    )
-                if self._poll_streak_count >= self.poll_turn_threshold:
-                    return (
-                        f"degenerate polling tool-call loop ({self._poll_streak_count} consecutive stagnant "
-                        f"polling turns >= {self.poll_turn_threshold})"
-                    )
+                else:
+                    self._poll_streak_count += 1
+                    if out_hash is not None:
+                        self._last_poll_output_hash = out_hash
+                    elapsed_poll = ts - self._poll_streak_start
+                    if elapsed_poll >= self.poll_wall_seconds:
+                        return (
+                            f"degenerate polling tool-call loop ({elapsed_poll:.0f}s >= "
+                            f"{self.poll_wall_seconds:.0f}s across {self._poll_streak_count} consecutive polling turns)"
+                        )
+                    if self._poll_streak_count >= self.poll_turn_threshold:
+                        return (
+                            f"degenerate polling tool-call loop ({self._poll_streak_count} consecutive stagnant "
+                            f"polling turns >= {self.poll_turn_threshold})"
+                        )
         else:
             self._reset_poll()
 
@@ -2557,6 +2602,7 @@ class Gateway:
         }
         self._tool_loop_breaker = _ToolLoopBreaker(**self._tool_loop_breaker_kwargs)
         self._main_thread_key: str | None = None
+        self._main_system_key: str | None = None
         self._thread_loop_breakers: dict[str, _ToolLoopBreaker] = {}
         self._aborted_thread_reasons: dict[str, str] = {}
         self.last_failure = ""  # status and provider message of the latest failed call, for the session record
@@ -2590,6 +2636,7 @@ class Gateway:
         self.last_chat_was_sse_degenerate = False  # True iff latest main/default chat call hit SSE repetition loop
         self._degenerate_streak = 0  # consecutive main-thread calls hitting degenerate loops (2nd+ graceful-stops)
         self._thread_degenerate_streaks: dict[str, int] = {}
+        self._thread_sse_degenerate_retries: dict[str, int] = {}
         self._thread_pending_sse_recovery: dict[str, str] = {}
         self._thread_sse_turn_fp: dict[str, str] = {}
         self._thread_sse_last_graceful: dict[str, bool] = {}
@@ -3259,17 +3306,29 @@ class Gateway:
     def _thread_breaker_for_locked(
         self, request: Any, *, register_main: bool = True
     ) -> tuple[str, _ToolLoopBreaker, bool]:
-        """Resolve ``(thread_key, breaker, is_main_thread)`` under ``self._lock``."""
+        """Resolve ``(thread_key, breaker, is_main_thread)`` under ``self._lock``.
+
+        Resilient to context compaction: once the main thread registers a non-empty system/tool key
+        (``_main_system_key``), subsequent requests carrying the identical system prompt and tool schema
+        resolve to the main thread even after context compaction replaces ``first_user``.
+        """
 
         thread_key = _conversation_thread_key(request)
         if thread_key == "__default__":
             return thread_key, self._tool_loop_breaker, True
+        sys_key = _conversation_system_key(request)
         if self._main_thread_key is None and register_main:
             self._main_thread_key = thread_key
+            self._main_system_key = sys_key
             self._thread_loop_breakers[thread_key] = self._tool_loop_breaker
             return thread_key, self._tool_loop_breaker, True
-        if thread_key == self._main_thread_key:
-            return thread_key, self._tool_loop_breaker, True
+        if self._main_system_key is not None and sys_key is not None:
+            is_main = sys_key == self._main_system_key
+        else:
+            is_main = thread_key == self._main_thread_key
+        if is_main:
+            canonical_main = self._main_thread_key or thread_key
+            return canonical_main, self._tool_loop_breaker, True
         breaker = self._thread_loop_breakers.get(thread_key)
         if breaker is None:
             breaker = self._thread_loop_breakers[thread_key] = _ToolLoopBreaker(
@@ -3287,9 +3346,11 @@ class Gateway:
             self._thread_loop_breakers.clear()
             self._aborted_thread_reasons.clear()
             self._main_thread_key = None
+            self._main_system_key = None
             self._degenerate_streak = 0
             self.last_chat_was_sse_degenerate = False
             self._thread_degenerate_streaks.clear()
+            self._thread_sse_degenerate_retries.clear()
             self._thread_pending_sse_recovery.clear()
             self._thread_sse_turn_fp.clear()
             self._thread_sse_last_graceful.clear()
@@ -3301,6 +3362,7 @@ class Gateway:
             self._degenerate_streak = 0
             self.last_chat_was_sse_degenerate = False
             self._thread_degenerate_streaks.clear()
+            self._thread_sse_degenerate_retries.clear()
             self._thread_pending_sse_recovery.clear()
             self._thread_sse_turn_fp.clear()
             self._thread_sse_last_graceful.clear()
@@ -3315,11 +3377,11 @@ class Gateway:
     def subagent_loop_refusal(self, request: Any) -> str | None:
         """Return abort reason iff ``request`` belongs to an isolated subagent thread that tripped its loop breaker."""
 
-        thread_key = _conversation_thread_key(request)
         with self._lock:
-            if thread_key == "__default__" or thread_key == self._main_thread_key:
+            t_key, _breaker, is_main = self._thread_breaker_for_locked(request, register_main=False)
+            if is_main:
                 return None
-            return self._aborted_thread_reasons.get(thread_key)
+            return self._aborted_thread_reasons.get(t_key)
 
     def consume_pending_tool_loop_hint(self, request: Any = None) -> str | None:
         """Consume any pending single-turn corrective no-op hint scheduled for ``request``'s conversation thread."""
@@ -3406,7 +3468,8 @@ class Gateway:
                     self._thread_degenerate_streaks[sse_t_key] = new_streak
                     self._thread_sse_turn_fp[sse_t_key] = _sse_turn_fingerprint(entry.get("request"))
                     self._thread_sse_last_graceful[sse_t_key] = is_graceful
-                    if not is_graceful and self.sse_degenerate_retries < MAX_SSE_DEGENERATE_RECOVERY_RETRIES:
+                    t_retries = self._thread_sse_degenerate_retries.get(sse_t_key, 0)
+                    if not is_graceful and t_retries < MAX_SSE_DEGENERATE_RECOVERY_RETRIES:
                         self._thread_pending_sse_recovery[sse_t_key] = _SSE_DEGENERATE_RECOVERY_HINT
                     else:
                         self._thread_pending_sse_recovery.pop(sse_t_key, None)
@@ -3541,26 +3604,27 @@ class Gateway:
                         )
                         self.excess_slow_wait_seconds += excess_delta
                         entry["slow_call"] = True
-                    t_key, t_breaker, is_main_thread = self._thread_breaker_for_locked(
-                        entry.get("request"), register_main=True
-                    )
-                    loop_hit = t_breaker.observe(
-                        entry.get("reply"),
-                        request=entry.get("request"),
-                        now=ended if ended is not None else began,
-                    )
-                    if loop_hit is not None:
-                        if is_main_thread:
-                            if not self.tool_loop_aborted:
-                                self.tool_loop_aborted = True
-                                self.tool_loop_reason = loop_hit
-                                self.degenerate_aborts += 1
-                                entry["tool_loop_aborted"] = loop_hit
-                        else:
-                            self._aborted_thread_reasons[t_key] = loop_hit
-                            entry["subagent_tool_loop_aborted"] = loop_hit
-                    elif t_breaker.pending_hint is not None:
-                        entry["noop_hint_scheduled"] = True
+                    if not entry.get("degenerate_graceful_stop"):
+                        t_key, t_breaker, is_main_thread = self._thread_breaker_for_locked(
+                            entry.get("request"), register_main=True
+                        )
+                        loop_hit = t_breaker.observe(
+                            entry.get("reply"),
+                            request=entry.get("request"),
+                            now=ended if ended is not None else began,
+                        )
+                        if loop_hit is not None:
+                            if is_main_thread:
+                                if not self.tool_loop_aborted:
+                                    self.tool_loop_aborted = True
+                                    self.tool_loop_reason = loop_hit
+                                    self.degenerate_aborts += 1
+                                    entry["tool_loop_aborted"] = loop_hit
+                            else:
+                                self._aborted_thread_reasons[t_key] = loop_hit
+                                entry["subagent_tool_loop_aborted"] = loop_hit
+                        elif t_breaker.pending_hint is not None:
+                            entry["noop_hint_scheduled"] = True
                     queued = float(entry.get("queued_seconds") or 0.0)
                     if queued >= 0.5:
                         q_stop = (min(ended, began + queued) if (ended is not None and ended > began)
@@ -3573,6 +3637,9 @@ class Gateway:
                     self.last_failure = f"429: {str(detail).strip()[:400]}"
                 elif entry.get("subagent_tool_loop_aborted"):
                     # Isolated subagent loop refusal: never pollutes main-agent failure/stall telemetry.
+                    pass
+                elif entry.get("degenerate_loop") and not sse_is_main:
+                    # Isolated subagent SSE repetition abort: never pollutes main-agent failed/failing/stalled_seconds.
                     pass
                 elif entry.get("queue_timeout"):
                     # Local limiter queue wait hit max_wait before deadline: retryable 429; count wait as queued_spans
@@ -3893,6 +3960,12 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         patched_request = patched
                         entry["sse_degenerate_retry_injected"] = True
                         with gateway._lock:
+                            rec_t_key, _rec_br, _rec_main = gateway._thread_breaker_for_locked(
+                                entry["request"], register_main=True
+                            )
+                            gateway._thread_sse_degenerate_retries[rec_t_key] = (
+                                gateway._thread_sse_degenerate_retries.get(rec_t_key, 0) + 1
+                            )
                             gateway.sse_degenerate_retries += 1
                 pending_hint = gateway.consume_pending_tool_loop_hint(patched_request)
                 if pending_hint is not None:
@@ -3932,8 +4005,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                         gateway.zero_eval_checkpoints_emitted += 1
                                     elif is_token_warn:
                                         gateway.token_budget_hints_emitted += 1
-                        elif is_early_pacing:
-                            gateway.rollback_early_pacing_hint()
+                        else:
+                            if is_early_pacing:
+                                gateway.rollback_early_pacing_hint()
+                            else:
+                                rollback_cb = getattr(budget_cb, "rollback", None)
+                                if callable(rollback_cb):
+                                    with contextlib.suppress(Exception):
+                                        rollback_cb()
                 elif not callable(budget_cb):
                     early_pacing = gateway.peek_early_pacing_hint(awake)
                     if early_pacing is not None:
