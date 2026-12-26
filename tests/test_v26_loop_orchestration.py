@@ -1645,7 +1645,11 @@ class TestColdStartProtectionAndQuarantinedDrafts(unittest.TestCase):
             self.assertEqual(rec["source"], "compare_rejected")
             self.assertEqual(rec["run_id"], run_id)
             self.assertEqual(rec["digest"], "cand_probe77")
-            self.assertAlmostEqual(rec["local_score"], 0.35, places=3)
+            # V34: compare_rejected outer model_selection score is NEVER mislabeled as local_score!
+            self.assertIsNone(rec["local_score"])
+            self.assertIsNone(rec["local_smoke_score"])
+            self.assertAlmostEqual(rec["outer_score"], 0.35, places=3)
+            self.assertEqual(rec["outer_stage"], "model_selection")
             self.assertAlmostEqual(rec["probe_pass_rate"], 0.65, places=3)
             self.assertTrue(any("probe" in b for b in rec["blockers"]))
             self.assertTrue(rec["quarantined"])

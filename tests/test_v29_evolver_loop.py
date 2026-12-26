@@ -1100,9 +1100,9 @@ class TestV29OuterLoopFixes(unittest.TestCase):
             # Key V29 fix: C=8 on K=8 MUST stay repeats=2 (2 waves, not 4 waves / 2h!)
             self.assertEqual(self._make_evo(8, repeats=2, concurrency=8, tmp=tmp)._gen0_repeats(), 2)
             self.assertEqual(self._make_evo(8, repeats=2, concurrency=12, tmp=tmp)._gen0_repeats(), 2)
-            # C >= 2 * K (<= 2 waves) scales cleanly to 4!
+            # V34 wave alignment: C=24 on K=8 fits 3 reps in 1 full wave (24 eps, 0 idle) instead of 32 eps (2 waves).
             self.assertEqual(self._make_evo(8, repeats=2, concurrency=16, tmp=tmp)._gen0_repeats(), 4)
-            self.assertEqual(self._make_evo(8, repeats=2, concurrency=24, tmp=tmp)._gen0_repeats(), 4)
+            self.assertEqual(self._make_evo(8, repeats=2, concurrency=24, tmp=tmp)._gen0_repeats(), 3)
             self.assertEqual(self._make_evo(8, repeats=2, concurrency=32, tmp=tmp)._gen0_repeats(), 4)
             self.assertEqual(self._make_evo(4, repeats=2, concurrency=8, tmp=tmp)._gen0_repeats(), 4)
             # Guards preserved
