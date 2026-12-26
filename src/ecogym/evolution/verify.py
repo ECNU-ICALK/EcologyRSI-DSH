@@ -115,6 +115,7 @@ from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
 from .lifecycle import _booted_at, _pid_alive
 from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig
+from .records import is_zvp_compute_skip, source_incumbent_episode_id
 
 HOLDOUT = "holdout"
 SEALED = "sealed"
@@ -271,9 +272,64 @@ def _template_direct_look(label: str, harness: str, task: str, *, expected_diges
                 program_digests={slot: actual}, bench_identity=None, mode=TEMPLATE_DIRECT)
 
 
+def _inherited_zvp_episodes(
+    view: Mapping[str, Any], *, until: int | None = None
+) -> dict[tuple[str, str], set[str]]:
+    """Map ``(harness_digest, task_id)`` -> real underlying ledger episode IDs inherited via ``zvp_compute_skip``."""
+
+    allowed: dict[tuple[str, str], set[str]] = {}
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping) or not round_.get("finished"):
+            continue
+        if until is not None and int(round_.get("generation") or 0) > until:
+            continue
+        for entry in round_.get("episodes") or ():
+            if not isinstance(entry, Mapping) or not is_zvp_compute_skip(entry):
+                continue
+            if (
+                entry.get("status") not in SCORED_STATUSES
+                or not score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+            ):
+                continue
+            harness = str(entry.get("harness") or "").strip()
+            task_id = str(entry.get("task") or "").strip()
+            src_ep = source_incumbent_episode_id(entry)
+            if harness and task_id and src_ep and not src_ep.startswith("zvp:"):
+                allowed.setdefault((harness, task_id), set()).add(src_ep)
+    return allowed
+
+
+def _latest_zvp_templates(
+    view: Mapping[str, Any], harness: str, *, until: int | None = None
+) -> dict[str, dict[str, Any]]:
+    """Task -> latest usable ``zvp_compute_skip`` entry lacking a real ledger episode (template fallback)."""
+
+    found: dict[str, dict[str, Any]] = {}
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping) or not round_.get("finished"):
+            continue
+        if until is not None and int(round_.get("generation") or 0) > until:
+            continue
+        for entry in round_.get("episodes") or ():
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("harness") == harness
+                and is_zvp_compute_skip(entry)
+                and entry.get("status") in SCORED_STATUSES
+                and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                and not source_incumbent_episode_id(entry)
+            ):
+                found[str(entry["task"])] = dict(entry)
+    return found
+
+
 def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = None) -> dict[str, list[str]]:
     """Task -> every scored episode of a version in the latest finished round (up to generation ``until``) in
-    which it has any on that task: the replicates the comparisons of that round used, not one of them."""
+    which it has any on that task: the replicates the comparisons of that round used, not one of them.
+
+    Cleanly resolves ``zvp_compute_skip`` entries to their underlying real ``source_incumbent_episode``
+    ledger IDs (never returning fabricated ``"zvp:..."`` IDs that break ledger lookups).
+    """
 
     found: dict[str, list[str]] = {}
     for round_ in view["rounds"]:  # in order: a later round replaces an earlier one, task by task
@@ -283,16 +339,34 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
         is_inc_refresh = bool(plan.get("incumbent_refresh_repeats"))
         refresh_tasks = plan.get("incumbent_refresh_tasks")
         here: dict[str, list[str]] = {}
+        zvp_here: dict[str, list[str]] = {}
         inc_only_tasks: set[str] = set()
         for entry in round_["episodes"]:
-            # a fast-track entry judged the template without an agent: no episode record holds its program
-            if (entry.get("harness") == harness and entry.get("status") in SCORED_STATUSES
-                    and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                    and entry.get("episode") and not entry.get("fast_track")):
-                tid = entry["task"]
-                here.setdefault(tid, []).append(entry["episode"])
+            if (
+                entry.get("harness") != harness
+                or entry.get("status") not in SCORED_STATUSES
+                or not score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                or entry.get("fast_track")
+            ):
+                continue
+            tid = entry["task"]
+            if is_zvp_compute_skip(entry):
+                src_ep = source_incumbent_episode_id(entry)
+                if src_ep and not src_ep.startswith("zvp:"):
+                    bucket = zvp_here.setdefault(tid, [])
+                    if src_ep not in bucket:
+                        bucket.append(src_ep)
+                continue
+            ep_id = entry.get("episode")
+            if ep_id and not str(ep_id).startswith("zvp:"):
+                bucket = here.setdefault(tid, [])
+                if ep_id not in bucket:
+                    bucket.append(ep_id)
                 if entry.get("role") == "incumbent":
                     inc_only_tasks.add(tid)
+        for tid, zvp_eps in zvp_here.items():
+            if tid not in here and zvp_eps:
+                here[tid] = zvp_eps
         for tid, eps in here.items():
             task_refreshed = is_inc_refresh or (
                 isinstance(refresh_tasks, Mapping) and tid in refresh_tasks
@@ -310,8 +384,12 @@ def latest_programs(view: dict[str, Any], harness: str, *, until: int | None = N
     return found
 
 
-def _looks(ledger: Ledger, wanted: Sequence[tuple[str, str, str, Sequence[str]]]
-           ) -> tuple[list[Look], list[dict[str, Any]]]:
+def _looks(
+    ledger: Ledger,
+    wanted: Sequence[tuple[str, str, str, Sequence[str]]],
+    *,
+    inherited_episodes: Mapping[tuple[str, str], set[str] | frozenset[str] | Sequence[str]] | None = None,
+) -> tuple[list[Look], list[dict[str, Any]]]:
     """Resolve the planned episode identities. A missing record or mixed conditions leave a gap."""
 
     looks, missing = [], []
@@ -319,12 +397,15 @@ def _looks(ledger: Ledger, wanted: Sequence[tuple[str, str, str, Sequence[str]]]
         if len(set(episodes)) != len(episodes):
             missing.append({"version": label, "task": task, "reason": "duplicate_episode", "episodes": list(episodes)})
             continue
+        allowed_inherited = inherited_episodes.get((harness, task), ()) if inherited_episodes is not None else ()
         records = [_episode(ledger, episode) for episode in episodes]
         if any(record is None or record["status"] not in SCORED_STATUSES
                or not score_usable((record.get("scored") or {}).get("status"),
                                    (record.get("scored") or {}).get("rejudged"))
                or record["task_id"] != task
-               or (record.get("harness") or {}).get("digest") != harness for record in records):
+               or ((record.get("harness") or {}).get("digest") != harness
+                   and ep_id not in allowed_inherited)
+               for ep_id, record in zip(episodes, records, strict=True)):
             missing.append({"version": label, "task": task, "reason": "episode_record_unavailable",
                             "episodes": list(episodes)})
             continue
@@ -957,15 +1038,33 @@ def _recorded_scored_probes(
             ):
                 found = dict(hp)
 
-        # 2) Exact episode matches in finished rounds (newest first).
+        # 2) Exact episode matches in finished rounds (newest first), matching harness first so
+        #    ZVP compute-skip entries resolve the candidate's own probes rather than incumbent's.
         if found is None and look.episodes:
             ep_set = set(look.episodes)
             for rnd in reversed(finished_rounds):
+                matched_own = [
+                    entry["probes"]
+                    for entry in (rnd.get("episodes") or ())
+                    if isinstance(entry, Mapping)
+                    and entry.get("task") == look.task
+                    and entry.get("harness") == look.harness
+                    and (
+                        entry.get("episode") in ep_set
+                        or (is_zvp_compute_skip(entry) and source_incumbent_episode_id(entry) in ep_set)
+                    )
+                    and isinstance(entry.get("probes"), Mapping)
+                ]
+                if matched_own:
+                    found = _aggregate_probe_summaries(matched_own)
+                    if found is not None:
+                        break
                 matched = [
                     entry["probes"]
                     for entry in (rnd.get("episodes") or ())
                     if isinstance(entry, Mapping)
                     and entry.get("task") == look.task
+                    and not entry.get("harness")
                     and entry.get("episode") in ep_set
                     and isinstance(entry.get("probes"), Mapping)
                 ]
@@ -1038,6 +1137,7 @@ def _compare(
     cand_probes = (probes_by_version or {}).get(after) or {}
     inc_probes = (probes_by_version or {}).get(before) or {}
     cand_diags = diag_map.get(after) or {}
+    inc_diags = diag_map.get(before) or {}
 
     pairs: list[TaskPair] = []
     for task in tasks:
@@ -1048,6 +1148,7 @@ def _compare(
         cp = cand_probes.get(task)
         ip = inc_probes.get(task)
         cd = cand_diags.get(task)
+        inc_d = inc_diags.get(task)
 
         if isinstance(cp, Mapping):
             probe_passed = cp.get("probe_passed")
@@ -1087,6 +1188,17 @@ def _compare(
             diag_rate = None
             diag_status = "not_declared" if not declares_diag else None
 
+        if isinstance(inc_d, Mapping):
+            inc_diag_rate = _finite_float(inc_d.get("diagnostic_violation_rate"))
+            if inc_diag_rate is None:
+                inc_diag_rate = _finite_float(inc_d.get("violation_rate"))
+            inc_diag_status = inc_d.get("diagnostic_status")
+            if inc_diag_status is None and inc_diag_rate is not None:
+                inc_diag_status = "ok"
+        else:
+            inc_diag_rate = None
+            inc_diag_status = "not_declared" if not declares_diag else None
+
         pairs.append(
             TaskPair(
                 task,
@@ -1103,6 +1215,8 @@ def _compare(
                 incumbent_active_control_pass_rate=inc_active_control_pass_rate,
                 diagnostic_violation_rate=diag_rate,
                 diagnostic_status=str(diag_status) if diag_status is not None else None,
+                incumbent_diagnostic_violation_rate=inc_diag_rate,
+                incumbent_diagnostic_status=str(inc_diag_status) if inc_diag_status is not None else None,
             )
         )
 
@@ -1931,6 +2045,8 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     version_list = versions(view)
     trained_by_ver = {harness: latest_programs(view, harness) for _, harness in version_list}
     fast_by_ver = {harness: latest_fast_track(view, harness) for _, harness in version_list}
+    zvp_tpl_by_ver = {harness: _latest_zvp_templates(view, harness) for _, harness in version_list}
+    inherited_zvp = _inherited_zvp_episodes(view)
     # When any version (e.g. fast-track-adopted final) resolves to template_direct on a train task,
     # pair the other unfrozen version (e.g. seed) as template_direct on that same train task so every
     # train task keeps apples-to-apples scale parity alongside episode-backed holdout tasks.
@@ -1939,16 +2055,18 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
         for label, harness in version_list:
             trained = trained_by_ver[harness]
             fast_tracked = fast_by_ver[harness]
+            zvp_tpls = zvp_tpl_by_ver[harness]
             for task in train:
                 episodes = frozen.get((harness, task), trained.get(task, []))
+                tpl_entry = fast_tracked.get(task) or zvp_tpls.get(task)
                 if (
                     not episodes
-                    and task in fast_tracked
+                    and tpl_entry is not None
                     and _template_direct_look(
                         label,
                         harness,
                         task,
-                        expected_digest=fast_tracked[task].get("program_digest"),
+                        expected_digest=tpl_entry.get("program_digest"),
                         model_tools=mt_cond,
                     )
                     is not None
@@ -1958,6 +2076,7 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
     for label, harness in version_list:
         trained = trained_by_ver[harness]
         fast_tracked = fast_by_ver[harness]
+        zvp_tpls = zvp_tpl_by_ver[harness]
         for task in [*train, *(task.id for task in suite.tasks("holdout"))]:
             if stage == "final_test":
                 result = ((validation.get("versions") or {}).get(label, {}).get("tasks") or {}).get(task)
@@ -1978,21 +2097,22 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                         continue
                 episodes, reason = program_episodes(result), "awaiting_validation"
             elif task in train:
+                tpl_entry = fast_tracked.get(task) or zvp_tpls.get(task)
                 if task in paired_direct_train and (harness, task) not in frozen:
                     direct = _template_direct_look(
                         label,
                         harness,
                         task,
-                        expected_digest=(fast_tracked.get(task) or {}).get("program_digest"),
+                        expected_digest=(tpl_entry or {}).get("program_digest"),
                         model_tools=mt_cond,
                     )
                     if direct is not None:
                         direct_looks.append(direct)
                         continue
                 episodes, reason = frozen.get((harness, task), trained.get(task, [])), "no_program"
-                if not episodes and task in fast_tracked:
+                if not episodes and tpl_entry is not None:
                     direct = _template_direct_look(
-                        label, harness, task, expected_digest=fast_tracked[task].get("program_digest"),
+                        label, harness, task, expected_digest=tpl_entry.get("program_digest"),
                         model_tools=mt_cond,
                     )
                     if direct is not None:
@@ -2010,7 +2130,7 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                 wanted.append((label, harness, task, episodes))
             else:
                 missing.append({"version": label, "task": task, "reason": reason})
-    looks, unresolved = _looks(ledger, wanted)
+    looks, unresolved = _looks(ledger, wanted, inherited_episodes=inherited_zvp)
     looks = [*looks, *direct_looks]
     if stage == "validation":  # final_test takes the programs validation judged
         looks, replaced = _first_looks(ledger, looks, stage)
@@ -2493,12 +2613,28 @@ def adoption_sources(view: dict[str, Any], generation: int) -> tuple[str, str, d
     adopted = round_["incumbent_after"]
     parent = round_["incumbent"]
     mine: dict[str, list[str]] = {}
+    mine_zvp: dict[str, list[str]] = {}
     for entry in round_["episodes"]:
         if (entry.get("role") == "candidate" and entry.get("candidate") == round_["adopted"]
                 and entry.get("status") in SCORED_STATUSES
                 and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                and entry.get("episode") and not entry.get("fast_track")):
-            mine.setdefault(entry["task"], []).append(entry["episode"])
+                and not entry.get("fast_track")):
+            tid = entry["task"]
+            if is_zvp_compute_skip(entry):
+                src_ep = source_incumbent_episode_id(entry)
+                if src_ep and not src_ep.startswith("zvp:"):
+                    bucket = mine_zvp.setdefault(tid, [])
+                    if src_ep not in bucket:
+                        bucket.append(src_ep)
+                continue
+            ep_id = entry.get("episode")
+            if ep_id and not str(ep_id).startswith("zvp:"):
+                bucket = mine.setdefault(tid, [])
+                if ep_id not in bucket:
+                    bucket.append(ep_id)
+    for tid, zvp_eps in mine_zvp.items():
+        if tid not in mine and zvp_eps:
+            mine[tid] = zvp_eps
     return parent, adopted, latest_programs(view, parent, until=generation), mine
 
 
@@ -2551,10 +2687,15 @@ def check_adoptions(ledger_path: Path, run_id: str, *, generations: list[int] | 
             body: dict[str, Any] = {"generation": generation, "digest": adopted, "parent": parent,
                                     "stage": ADOPTION_STAGE, "tasks": tasks}
             try:
+                inherited_zvp = _inherited_zvp_episodes(view, until=generation)
                 with Ledger(ledger_path) as ledger:
-                    looks, unresolved = _looks(ledger, [(label, harness, task, side[task]) for task in tasks
-                                                        for label, harness, side in (("parent", parent, theirs),
-                                                                                     ("adopted", adopted, mine))])
+                    looks, unresolved = _looks(
+                        ledger,
+                        [(label, harness, task, side[task]) for task in tasks
+                         for label, harness, side in (("parent", parent, theirs),
+                                                      ("adopted", adopted, mine))],
+                        inherited_episodes=inherited_zvp,
+                    )
                     looks, replaced = _first_looks(ledger, looks, ADOPTION_STAGE)
                 short = _short(looks, set(train), config.repeats, replaced)
                 missing.extend(short)

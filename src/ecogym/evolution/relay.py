@@ -16,7 +16,12 @@ from typing import Any
 
 from ..episodes.judge import score_usable
 from ..episodes.outcome import classify_episode_outcome
-from ..evaluation.gates import GatePolicy, evaluate_candidate_gates
+from ..evaluation.gates import (
+    GatePolicy,
+    evaluate_candidate_gates,
+    evaluate_protocol_feasibility,
+    lexicographic_dominates_infeasible,
+)
 from ..evaluation.suite import signed_rank_critical
 from ..kernel.canonical import finite_float, is_finite
 from ..task.spec import TaskSpec
@@ -831,14 +836,20 @@ def _evaluate_relay_constraints(
     has_matched_inc_probes = bool(eff_inc_probes) and bool(task_probes) and any(
         tid in eff_inc_probes for tid in task_probes
     )
+    strict_probe_bar = req_probe is not None and req_probe >= 1.0 - 1e-9
     use_probe_override = (
         req_probe
-        if (not has_matched_inc_probes or (req_probe is not None and req_probe >= 1.0 - 1e-9))
+        if (not strict_probe_bar and not has_matched_inc_probes)
         else None
+    )
+    policy_min_probe = (
+        None
+        if strict_probe_bar
+        else (req_probe if req_probe is not None else (req_group if req_group is not None else None))
     )
     policy = GatePolicy(
         require_probes=probe_active,
-        min_probe_pass_rate=req_probe if req_probe is not None else (req_group if req_group is not None else None),
+        min_probe_pass_rate=policy_min_probe,
         min_group_probe_rate=req_group,
         max_diagnostic_violation_rate=max_diag,
     )
@@ -877,39 +888,6 @@ def _evaluate_relay_constraints(
     }
 
 
-def _incumbent_episode_probe_feasible(
-    probe_rec: Mapping[str, Any] | None,
-    *,
-    required_probe_pass_rate: float | None = None,
-) -> bool:
-    """True when an incumbent episode/task probe record is probe-feasible (or probe metadata is absent)."""
-
-    if not isinstance(probe_rec, Mapping):
-        return True
-    st = str(probe_rec.get("probe_status") or "").strip().lower()
-    if st in ("skipped_inactive", "not_declared"):
-        return True
-    if st in ("error", "missing", "failed"):
-        return False
-    if probe_rec.get("probe_passed") is False:
-        return False
-    rate = _finite_unit_rate(probe_rec.get("probe_pass_rate"))
-    if rate is not None:
-        if required_probe_pass_rate is not None and rate + 1e-9 < required_probe_pass_rate:
-            return False
-        if rate < 1.0 - 1e-9 and probe_rec.get("probe_passed") is not True:
-            return False
-    ac_tot = probe_rec.get("active_control_total")
-    ac_rate = _finite_unit_rate(probe_rec.get("active_control_pass_rate"))
-    return not (
-        isinstance(ac_tot, int)
-        and not isinstance(ac_tot, bool)
-        and ac_tot > 0
-        and ac_rate is not None
-        and ac_rate <= 1e-9
-    )
-
-
 def rank_stage_candidates(
     candidates: Sequence[Mapping[str, Any]],
     entries: Sequence[Mapping[str, Any]],
@@ -931,18 +909,18 @@ def rank_stage_candidates(
     probe_target: float | None = None,
     diag_cap: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Score and rank one relay stage's candidates by paired delta against the incumbent on ``tasks``.
+    """Score and rank one relay stage's candidates by symmetric lexicographic (feasibility-first) dominance.
 
     When ``required_probe_pass_rate`` (alias ``probe_target``), ``max_diagnostic_violation_rate``
     (alias ``diag_cap``), or ``min_group_probe_rate`` is provided, evaluates probe and diagnostic
-    feasibility symmetrically for both candidates and incumbent via ``evaluation.gates.evaluate_candidate_gates``:
-    - Ranks constraint-first (``feasible`` strictly ahead of infeasible).
-    - Flags probe-infeasible incumbent episodes/tasks and excludes probe-failing incumbent draws (or
-      discounts positive scores on fully probe-infeasible incumbent tasks by their compliance rate) when
-      comparing against probe-feasible candidates with strictly higher task probe compliance, so an
-      illegal probe-violating incumbent draw cannot outrank or veto a compliant candidate.
+    feasibility symmetrically for BOTH incumbent and candidates via ``evaluation.gates``:
+    1. A protocol-feasible, non-collapsing candidate strictly dominates a protocol-infeasible incumbent
+       (matching Outer ``compare_suite()`` identically, without score discounting or episode cherry-picking);
+    2. When both incumbent and candidate are feasible (or both infeasible), ranks strictly by raw
+       undiscounted scores, guaranteeing pairwise transitivity and exact Relay↔Outer alignment.
     """
 
+    del incumbent_template_scores
     practical_delta = _coalesce_min_delta(min_delta)
     eff_cap = _coalesce_task_cap(task_cap)
     eff_req_probe = _finite_unit_rate(
@@ -967,7 +945,6 @@ def rank_stage_candidates(
     )
 
     inc_scores: dict[str, list[float]] = {}
-    inc_draws: dict[str, list[tuple[float, dict[str, Any] | None, bool]]] = {}
     inc_seen_ep_ids: dict[str, set[str]] = {}
     inc_ep_probes: dict[str, list[dict[str, Any]]] = {}
     inc_ep_diags: dict[str, list[dict[str, Any]]] = {}
@@ -992,12 +969,6 @@ def rank_stage_candidates(
             inc_p = _extract_entry_probe(entry)
             if inc_p is not None:
                 inc_ep_probes.setdefault(task_id, []).append(inc_p)
-            ep_p_ok = (
-                _incumbent_episode_probe_feasible(inc_p, required_probe_pass_rate=eff_req_probe)
-                if probe_constraints_active
-                else True
-            )
-            inc_draws.setdefault(task_id, []).append((score, inc_p, ep_p_ok))
             inc_d = _extract_entry_diag(entry)
             if inc_d is not None:
                 inc_ep_diags.setdefault(task_id, []).append(inc_d)
@@ -1026,16 +997,9 @@ def rank_stage_candidates(
                     continue
                 if ep_id:
                     seen_ids.add(ep_id)
-                sc_p = float(entry["score"])
                 inc_p = _extract_entry_probe(entry)
                 if inc_p is not None:
                     inc_ep_probes.setdefault(task_id, []).append(inc_p)
-                ep_p_ok = (
-                    _incumbent_episode_probe_feasible(inc_p, required_probe_pass_rate=eff_req_probe)
-                    if probe_constraints_active
-                    else True
-                )
-                inc_draws.setdefault(task_id, []).append((sc_p, inc_p, ep_p_ok))
                 inc_d = _extract_entry_diag(entry)
                 if inc_d is not None:
                     inc_ep_diags.setdefault(task_id, []).append(inc_d)
@@ -1064,38 +1028,51 @@ def rank_stage_candidates(
             if merged_id is not None:
                 resolved_inc_diags[task_id] = merged_id
 
-    # Symmetric stage-level incumbent probe feasibility evaluation against the same protocol thresholds
+    # Symmetric stage-level incumbent protocol feasibility against the exact same GatePolicy bar.
     inc_stage_probes = {tid: resolved_inc_probes[tid] for tid in task_ids if tid in resolved_inc_probes}
     inc_stage_diags = {tid: resolved_inc_diags[tid] for tid in task_ids if tid in resolved_inc_diags}
-    if probe_constraints_active and inc_stage_probes:
-        inc_c_meta = _evaluate_relay_constraints(
-            task_probes=inc_stage_probes,
-            agg_probe=None,
-            task_diags=inc_stage_diags,
-            agg_diag=None,
-            required_probe_pass_rate=eff_req_probe,
-            max_diagnostic_violation_rate=eff_diag_cap,
-            task_groups=eff_task_groups or None,
+    strict_probe_bar = eff_req_probe is not None and eff_req_probe >= 1.0 - 1e-9
+    stage_proto_policy = GatePolicy(
+        require_probes=probe_constraints_active,
+        min_probe_pass_rate=(
+            None
+            if strict_probe_bar
+            else (eff_req_probe if eff_req_probe is not None else eff_group_floor)
+        ),
+        min_group_probe_rate=eff_group_floor,
+        max_diagnostic_violation_rate=eff_diag_cap,
+    )
+    inc_infeasible_tasks: list[str] = []
+    if constraints_active and (
+        (probe_constraints_active and inc_stage_probes)
+        or (eff_diag_cap is not None and inc_stage_diags)
+    ):
+        inc_proto_policy = GatePolicy(
+            require_probes=bool(probe_constraints_active and inc_stage_probes),
+            min_probe_pass_rate=stage_proto_policy.min_probe_pass_rate,
             min_group_probe_rate=eff_group_floor,
-            incumbent_probes=None,
-            incumbent_diagnostics=None,
-            incumbent_is_naive_template=False,
+            max_diagnostic_violation_rate=eff_diag_cap,
         )
-        inc_suite_probe_feasible = bool(inc_c_meta["probe_feasible"])
-        inc_suite_probe_rate = inc_c_meta["probe_pass_rate"]
+        inc_proto_v = evaluate_protocol_feasibility(
+            inc_stage_probes if (probe_constraints_active and inc_stage_probes) else None,
+            inc_stage_diags if inc_stage_diags else None,
+            inc_proto_policy,
+            task_groups=eff_task_groups or None,
+            mode="relay",
+        )
+        inc_suite_probe_feasible = bool(inc_proto_v.probe_passed)
+        inc_suite_feasible = bool(inc_proto_v.ok)
+        inc_suite_probe_rate = inc_proto_v.probe_pass_rate
+        if not inc_suite_probe_feasible:
+            inc_infeasible_tasks = sorted(inc_proto_v.probe_failures)
     else:
         inc_suite_probe_feasible = True
+        inc_suite_feasible = True
         inc_suite_probe_rate = None
 
+    # Raw undiscounted incumbent baseline per task (identical across all candidates for transitivity).
     inc_mean_by_task: dict[str, tuple[float, bool]] = {}
     inc_sd_by_task: dict[str, float] = {}
-    inc_legal_mean_by_task: dict[str, float] = {}
-    inc_legal_sd_by_task: dict[str, float] = {}
-    inc_excluded_count_by_task: dict[str, int] = {}
-    inc_all_infeasible_by_task: dict[str, bool] = {}
-    inc_discounted_mean_by_task: dict[str, float] = {}
-    inc_infeasible_tasks: list[str] = []
-
     for task_id in task_ids:
         contemporary = inc_scores.get(task_id)
         prior_vals = [
@@ -1134,54 +1111,6 @@ def rank_stage_candidates(
             sd_mean = sum(unified_pool) / len(unified_pool)
             sd_var = sum((x - sd_mean) ** 2 for x in unified_pool) / (len(unified_pool) - 1)
             inc_sd_by_task[task_id] = math.sqrt(max(0.0, sd_var))
-
-        if probe_constraints_active and inc_val_task is not None:
-            draws = inc_draws.get(task_id) or []
-            if draws:
-                feas_scores = [sc for sc, _pr, ok in draws if ok]
-                infeas_draws = [(sc, pr) for sc, pr, ok in draws if not ok]
-                excl_n = len(infeas_draws)
-                if excl_n > 0:
-                    inc_excluded_count_by_task[task_id] = excl_n
-                    inc_infeasible_tasks.append(task_id)
-                    if feas_scores:
-                        inc_legal_mean_by_task[task_id] = sum(feas_scores) / len(feas_scores)
-                        if len(feas_scores) >= 2:
-                            lm = inc_legal_mean_by_task[task_id]
-                            lv = sum((x - lm) ** 2 for x in feas_scores) / (len(feas_scores) - 1)
-                            inc_legal_sd_by_task[task_id] = math.sqrt(max(0.0, lv))
-                    else:
-                        inc_all_infeasible_by_task[task_id] = True
-                        task_ip = resolved_inc_probes.get(task_id)
-                        ip_rate = (
-                            _finite_unit_rate(task_ip.get("probe_pass_rate"))
-                            if isinstance(task_ip, Mapping)
-                            else None
-                        )
-                        if ip_rate is None:
-                            merged_inf = _merge_task_probe_records([pr for _, pr in infeas_draws if pr is not None])
-                            ip_rate = (
-                                _finite_unit_rate(merged_inf.get("probe_pass_rate"))
-                                if isinstance(merged_inf, Mapping)
-                                else 0.0
-                            )
-                        eff_factor = max(0.0, min(1.0, ip_rate if ip_rate is not None else 0.0))
-                        inc_discounted_mean_by_task[task_id] = (
-                            inc_val_task * eff_factor if inc_val_task > 0.0 else inc_val_task
-                        )
-            else:
-                # No per-episode breakdown; check task-level incumbent_probes symmetrically
-                task_ip = resolved_inc_probes.get(task_id)
-                if isinstance(task_ip, Mapping) and not _incumbent_episode_probe_feasible(
-                    task_ip, required_probe_pass_rate=eff_req_probe
-                ):
-                    inc_all_infeasible_by_task[task_id] = True
-                    inc_infeasible_tasks.append(task_id)
-                    ip_rate = _finite_unit_rate(task_ip.get("probe_pass_rate"))
-                    eff_factor = max(0.0, min(1.0, ip_rate if ip_rate is not None else 0.0))
-                    inc_discounted_mean_by_task[task_id] = (
-                        inc_val_task * eff_factor if inc_val_task > 0.0 else inc_val_task
-                    )
 
     ranked: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -1224,7 +1153,38 @@ def rank_stage_candidates(
             incumbent_is_naive_template=incumbent_is_naive_template,
         )
 
-        excluded_eps_total = 0
+        # Protocol-floor feasibility check for symmetric feasible-dominates-infeasible rule.
+        # An infeasible incumbent must NEVER impose a non-regression ratchet above the symmetric
+        # protocol floor to veto a candidate that satisfies evaluate_protocol_feasibility.
+        cand_protocol_feasible = bool(c_meta["feasible"])
+        if constraints_active and not inc_suite_feasible:
+            cand_proto_probes: dict[str, Mapping[str, Any]] | None = (
+                dict(resolved_task_probes)
+                if resolved_task_probes
+                else ({"__aggregate__": fb_agg_probe} if fb_agg_probe is not None else None)
+            )
+            cand_proto_diags: dict[str, Mapping[str, Any]] | None = (
+                dict(resolved_task_diags)
+                if resolved_task_diags
+                else ({"__aggregate__": fb_agg_diag} if fb_agg_diag is not None else None)
+            )
+            if probe_constraints_active and not cand_proto_probes:
+                cand_protocol_feasible = False
+            else:
+                cand_proto_v = evaluate_protocol_feasibility(
+                    cand_proto_probes,
+                    cand_proto_diags,
+                    stage_proto_policy,
+                    task_groups=(eff_task_groups or None) if resolved_task_probes else None,
+                    mode="relay",
+                )
+                cand_protocol_feasible = bool(cand_proto_v.ok)
+                if cand_protocol_feasible and not c_meta["feasible"]:
+                    c_meta["probe_feasible"] = True
+                    c_meta["diag_feasible"] = True
+                    c_meta["feasible"] = True
+                    c_meta["probe_deficit"] = 0.0
+
         for task_id in task_ids:
             values = cand_scores.get((name, task_id))
             if not values:
@@ -1235,49 +1195,13 @@ def rank_stage_candidates(
             inc_ref = inc_mean_by_task.get(task_id)
             task_sd = inc_sd_by_task.get(task_id)
             if inc_ref is not None:
-                raw_inc_val, from_prior = inc_ref
-                inc_val = raw_inc_val
+                inc_val, from_prior = inc_ref
                 inc_tp_rec = resolved_inc_probes.get(task_id)
                 inc_tp_rate = (
                     _finite_unit_rate(inc_tp_rec.get("probe_pass_rate"))
                     if isinstance(inc_tp_rec, Mapping)
                     else None
                 )
-                cand_tp = resolved_task_probes.get(task_id)
-                cand_tp_rate = (
-                    _finite_unit_rate(cand_tp.get("probe_pass_rate"))
-                    if isinstance(cand_tp, Mapping)
-                    else None
-                )
-                cand_tp_ok = (
-                    _incumbent_episode_probe_feasible(cand_tp, required_probe_pass_rate=eff_req_probe)
-                    if cand_tp is not None
-                    else False
-                )
-                cand_beats_inc_probes = bool(
-                    probe_constraints_active
-                    and c_meta["feasible"]
-                    and cand_tp is not None
-                    and cand_tp_ok
-                    and (
-                        inc_tp_rate is None
-                        or (cand_tp_rate is not None and cand_tp_rate > inc_tp_rate + 1e-9)
-                    )
-                )
-                inc_task_excl = inc_excluded_count_by_task.get(task_id, 0)
-                inc_task_all_infeas = bool(inc_all_infeasible_by_task.get(task_id))
-                used_legal_excl = False
-                used_discount = False
-                if cand_beats_inc_probes and task_id in inc_legal_mean_by_task:
-                    inc_val = inc_legal_mean_by_task[task_id]
-                    task_sd = inc_legal_sd_by_task.get(task_id, task_sd)
-                    excluded_eps_total += inc_task_excl
-                    used_legal_excl = True
-                elif cand_beats_inc_probes and inc_task_all_infeas and task_id in inc_discounted_mean_by_task:
-                    inc_val = inc_discounted_mean_by_task[task_id]
-                    excluded_eps_total += inc_task_excl
-                    used_discount = True
-
                 delta = cand_mean - inc_val
                 paired_deltas.append(delta)
                 inc_means.append(inc_val)
@@ -1293,13 +1217,7 @@ def rank_stage_candidates(
                     "incumbent_from_prior": from_prior,
                     "candidate_replicates": len(values),
                 }
-                if used_legal_excl or used_discount:
-                    td_item["incumbent_raw"] = round(raw_inc_val, 6)
-                if used_legal_excl:
-                    td_item["incumbent_probe_excluded_episodes"] = inc_task_excl
-                if used_discount:
-                    td_item["incumbent_probe_discounted"] = True
-                if inc_task_excl > 0 or inc_task_all_infeas:
+                if task_id in inc_infeasible_tasks:
                     td_item["incumbent_probe_infeasible"] = True
                 if inc_tp_rate is not None:
                     td_item["incumbent_probe_pass_rate"] = inc_tp_rate
@@ -1326,6 +1244,7 @@ def rank_stage_candidates(
         mean_delta = sum(paired_deltas) / paired if paired else None
         hl_delta = _hodges_lehmann(paired_deltas)
         mean_score = sum(raw_means) / len(raw_means) if raw_means else None
+        min_raw_score = min(raw_means) if raw_means else None
         incumbent_mean = sum(inc_means) / len(inc_means) if inc_means else None
         min_task_delta = min(paired_deltas) if paired_deltas else None
         min_delta_task_sd = inc_sd_by_task.get(worst_task_id) if worst_task_id is not None else None
@@ -1339,7 +1258,7 @@ def rank_stage_candidates(
             worst_task_sd=min_delta_task_sd,
         )
         win_rate = better / paired if paired else 0.0
-        beats = _relay_beats_incumbent(
+        score_beats = _relay_beats_incumbent(
             paired=paired,
             better=better,
             mean_delta=mean_delta,
@@ -1353,6 +1272,21 @@ def rank_stage_candidates(
             candidate_replicates=worst_task_reps,
             worst_task_kept_start=worst_task_ks,
         )
+        has_min_paired = paired >= (_min_paired_tasks(len(task_ids)) if task_ids else 1)
+        feas_dominates = bool(
+            constraints_active
+            and has_min_paired
+            and lexicographic_dominates_infeasible(
+                candidate_feasible=cand_protocol_feasible,
+                incumbent_feasible=inc_suite_feasible,
+                candidate_mean_score=mean_score,
+                min_task_delta=min_task_delta,
+                min_task_score=min_raw_score,
+                task_cap=eff_cap,
+                diag_ok=bool(c_meta["diag_feasible"]),
+            )
+        )
+        beats = bool(score_beats or feas_dominates)
         row_out: dict[str, Any] = {
             "name": name,
             "label": str(candidate.get("label") or name),
@@ -1371,6 +1305,7 @@ def rank_stage_candidates(
             "min_delta": round(min_task_delta, 6) if min_task_delta is not None else None,
             "win_rate": round(win_rate, 4),
             "beats_incumbent": beats,
+            **({"feasibility_dominates_incumbent": True} if feas_dominates else {}),
             "probe_pass_rate": c_meta["probe_pass_rate"],
             "probe_feasible": c_meta["probe_feasible"],
             "probe_deficit": c_meta["probe_deficit"],
@@ -1378,14 +1313,14 @@ def rank_stage_candidates(
             "feasible": c_meta["feasible"],
             "task_deltas": task_deltas,
         }
+        if constraints_active:
+            row_out["incumbent_feasible"] = inc_suite_feasible
         if probe_constraints_active:
-            row_out["incumbent_probe_feasible"] = bool(inc_suite_probe_feasible and not inc_infeasible_tasks)
+            row_out["incumbent_probe_feasible"] = inc_suite_probe_feasible
             if inc_suite_probe_rate is not None:
                 row_out["incumbent_probe_pass_rate"] = inc_suite_probe_rate
             if inc_infeasible_tasks:
                 row_out["incumbent_probe_infeasible_tasks"] = list(inc_infeasible_tasks)
-            if excluded_eps_total > 0:
-                row_out["incumbent_probe_excluded_episodes"] = excluded_eps_total
         if c_meta["active_control_pass_rate"] is not None:
             row_out["active_control_pass_rate"] = c_meta["active_control_pass_rate"]
         if c_meta["min_group_probe_pass_rate"] is not None:
@@ -1415,9 +1350,11 @@ def rank_stage_candidates(
         full_cov = total > 0 and paired >= total
         if constraints_active:
             is_feas = bool(row.get("feasible", True))
-            feas_healthy = is_feas and _is_feasible_non_tail_vetoed(row, task_cap=eff_cap)
+            feas_dom = bool(row.get("feasibility_dominates_incumbent"))
+            feas_healthy = is_feas and (feas_dom or _is_feasible_non_tail_vetoed(row, task_cap=eff_cap))
             return (
                 paired > 0,
+                feas_dom,
                 feas_healthy,
                 is_feas,
                 bool(row["beats_incumbent"]),
@@ -3161,8 +3098,95 @@ def select_finalists(
         if bucket["raw_scores"]:
             raw_means = [sum(vals) / len(vals) for vals in bucket["raw_scores"].values()]
             mean_score: float | None = sum(raw_means) / len(raw_means)
+            min_raw_score: float | None = min(raw_means) if raw_means else None
         else:
             mean_score = float(fb["mean_score"]) if is_finite(fb.get("mean_score")) else None
+            min_raw_score = None
+        # Symmetric lexicographic dominance in finalist selection (identical to rank_stage_candidates & Outer):
+        # evaluate incumbent and candidate identically on the candidate's tested tasks against GatePolicy.
+        # An infeasible incumbent must NEVER impose a non-regression ratchet above the symmetric protocol
+        # floor to veto a protocol-feasible finalist.
+        feas_dominates = False
+        if explicit_constraints and paired > 0:
+            fin_probe_active = eff_req_probe is not None or eff_group_floor is not None
+            fin_strict_bar = eff_req_probe is not None and eff_req_probe >= 1.0 - 1e-9
+            fin_proto_policy = GatePolicy(
+                require_probes=fin_probe_active,
+                min_probe_pass_rate=(
+                    None
+                    if fin_strict_bar
+                    else (eff_req_probe if eff_req_probe is not None else eff_group_floor)
+                ),
+                min_group_probe_rate=eff_group_floor,
+                max_diagnostic_violation_rate=eff_diag_cap,
+            )
+            tested_tids = set(bucket["task_deltas"]) or set(merged_tp)
+            fin_inc_p = {
+                tid: resolved_final_inc_probes[tid]
+                for tid in tested_tids
+                if tid in resolved_final_inc_probes
+            }
+            fin_inc_d = {
+                tid: resolved_final_inc_diags[tid]
+                for tid in tested_tids
+                if tid in resolved_final_inc_diags
+            }
+            if (fin_probe_active and fin_inc_p) or (eff_diag_cap is not None and fin_inc_d):
+                fin_inc_policy = GatePolicy(
+                    require_probes=bool(fin_probe_active and fin_inc_p),
+                    min_probe_pass_rate=fin_proto_policy.min_probe_pass_rate,
+                    min_group_probe_rate=eff_group_floor,
+                    max_diagnostic_violation_rate=eff_diag_cap,
+                )
+                fin_inc_v = evaluate_protocol_feasibility(
+                    fin_inc_p if (fin_probe_active and fin_inc_p) else None,
+                    fin_inc_d if fin_inc_d else None,
+                    fin_inc_policy,
+                    task_groups=eff_final_groups,
+                    mode="relay",
+                )
+                if not fin_inc_v.ok:
+                    cand_fin_probes: dict[str, Mapping[str, Any]] | None = (
+                        dict(merged_tp)
+                        if merged_tp
+                        else ({"__aggregate__": merged_ap} if merged_ap is not None else None)
+                    )
+                    cand_fin_diags: dict[str, Mapping[str, Any]] | None = (
+                        dict(merged_td)
+                        if merged_td
+                        else ({"__aggregate__": merged_ad} if merged_ad is not None else None)
+                    )
+                    cand_proto_ok = False
+                    if not (fin_probe_active and not cand_fin_probes):
+                        fin_cand_v = evaluate_protocol_feasibility(
+                            cand_fin_probes,
+                            cand_fin_diags,
+                            fin_proto_policy,
+                            task_groups=eff_final_groups if merged_tp else None,
+                            mode="relay",
+                        )
+                        cand_proto_ok = bool(fin_cand_v.ok)
+                    if cand_proto_ok:
+                        is_feasible = True
+                        probe_deficit = 0.0
+                        c_meta["probe_feasible"] = True
+                        c_meta["diag_feasible"] = True
+                        c_meta["feasible"] = True
+                        c_meta["probe_deficit"] = 0.0
+                    min_req_p = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
+                    if paired >= min_req_p:
+                        feas_dominates = lexicographic_dominates_infeasible(
+                            candidate_feasible=cand_proto_ok,
+                            incumbent_feasible=False,
+                            candidate_mean_score=mean_score,
+                            min_task_delta=min_merged,
+                            min_task_score=min_raw_score,
+                            task_cap=eff_cap,
+                            diag_ok=bool(c_meta["diag_feasible"]),
+                        )
+        elif not explicit_constraints and is_feasible and bool(fb.get("feasibility_dominates_incumbent")):
+            feas_dominates = True
+        beats = bool(beats or feas_dominates)
         cand_loc_map = stage_loc_scores.get(key) or stage_scores.get(key) or {}
         own_tail_penalty = 0.0
         if bucket["task_deltas"] and robust_norm_delta is not None:
@@ -3227,7 +3251,9 @@ def select_finalists(
             "min_delta": min_merged,
         }
         feas_healthy = is_feasible and (
-            paired <= 0 or _is_feasible_non_tail_vetoed(cand_row_health, task_cap=eff_cap)
+            paired <= 0
+            or feas_dominates
+            or _is_feasible_non_tail_vetoed(cand_row_health, task_cap=eff_cap)
         )
         stage_means_seen = [
             stage_outcomes[(key, s)][3]
@@ -3237,6 +3263,7 @@ def select_finalists(
         all_stages_nonpositive = bool(stage_means_seen) and all(float(m) <= 0.0 for m in stage_means_seen)
         if constraints_active:
             score_key: tuple[Any, ...] = (
+                feas_dominates,
                 feas_healthy,
                 is_feasible,
                 bool(is_feasible and beats),
@@ -3295,6 +3322,7 @@ def select_finalists(
             "paired": paired,
             "total_tasks": total_tasks,
             "beats_incumbent": beats,
+            **({"feasibility_dominates_incumbent": True} if feas_dominates else {}),
             "probe_pass_rate": c_meta["probe_pass_rate"],
             "probe_feasible": c_meta["probe_feasible"],
             "probe_deficit": c_meta["probe_deficit"],
@@ -3331,7 +3359,10 @@ def select_finalists(
         if ro["paired"] <= 0:
             viable.append(item)
             continue
-        if all_nonpos or not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0):
+        is_feas_dom = bool(ro.get("feasibility_dominates_incumbent"))
+        if not is_feas_dom and (
+            all_nonpos or not (ro["beats_incumbent"] and ro["mean_delta"] is not None and ro["mean_delta"] > 0.0)
+        ):
             if constraints_active and bool(ro.get("feasible")):
                 cand_row_view = {
                     "digest": item.get("digest"),

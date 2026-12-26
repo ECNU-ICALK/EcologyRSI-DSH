@@ -36,6 +36,8 @@ CALIBRATED_PROBE_FLOOR = 0.50  # minimum pass-rate floor when incumbent is below
 CALIBRATED_PROBE_RATCHET_CAP = 0.90  # ceiling on calibrated non-regression ratchet so >90% anchors don't lock out wins
 AUTO_MIN_GROUP_PROBE_FLOOR = 0.50  # automatic per-group floor on multi-group suites to prevent domain collapse
 AUTO_MIN_GROUP_PROBE_SLACK = 0.20  # max slack below required overall pass rate for per-group floor
+LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT = 3.5  # max single-task drop (x task_cap) for feasible-beats-infeasible dominance
+LEXICOGRAPHIC_MIN_TASK_FLOOR = -0.05  # min per-task score floor for feasible-beats-infeasible dominance
 _RATE_EPS = 1e-9
 
 
@@ -1481,11 +1483,148 @@ def check_local_collapse(
     )
 
 
+def is_probe_record_feasible(
+    probe_rec: Mapping[str, Any] | None,
+    *,
+    required_probe_pass_rate: float | None = None,
+    required_active_control_pass_rate: float | None = None,
+) -> bool:
+    """Canonical calibrated/strict probe feasibility predicate for a single task or episode probe summary.
+
+    In calibrated mode (``0.0 <= required_probe_pass_rate < 1.0``), judges strictly against
+    ``required_probe_pass_rate`` and active-control non-collapse rather than rejecting records solely
+    because ``summarize_probes()`` emitted ``probe_passed=False`` / ``probe_status="failed"`` when
+    fewer than 100% of probes passed (e.g. ``15/16 = 93.75%`` or ``7/8 = 87.5%`` vs ``0.70`` bar).
+    """
+
+    if not isinstance(probe_rec, Mapping):
+        return True
+    st = str(probe_rec.get("probe_status") or probe_rec.get("status") or "").strip().lower()
+    if st in ("skipped_inactive", "not_declared"):
+        return True
+    if st in ("error", "missing", "skipped_unavailable", "skipped_early_exit"):
+        return False
+    _ac_passed, ac_total, ac_rate = _extract_active_control_info(probe_rec)
+    if ac_total is not None and ac_total > 0 and (ac_rate is None or ac_rate <= _RATE_EPS):
+        return False
+    if ac_total is None and _breakdown_has_active_control_probes(probe_rec):
+        return False
+
+    rate = _finite_rate(probe_rec.get("probe_pass_rate"))
+    if rate is None:
+        rate = _finite_rate(probe_rec.get("pass_rate"))
+    if rate is None:
+        ev_n = _finite_float(probe_rec.get("evaluated"))
+        pass_n = _finite_float(probe_rec.get("passed_count"))
+        if pass_n is None:
+            pass_n = _finite_float(probe_rec.get("passed"))
+        if ev_n is not None and pass_n is not None and ev_n > 0.0:
+            rate = max(0.0, min(1.0, pass_n / ev_n))
+
+    req_rate = _finite_rate(required_probe_pass_rate)
+    strict = req_rate is None or req_rate >= 1.0 - _RATE_EPS
+    if strict:
+        if st == "failed" or probe_rec.get("probe_passed") is False:
+            return False
+        if probe_rec.get("failed_probes"):
+            return False
+        if rate is not None:
+            if rate < 1.0 - _RATE_EPS:
+                return False
+        elif probe_rec.get("probe_passed") is not True:
+            return False
+    else:
+        assert req_rate is not None
+        if rate is not None:
+            if rate + _RATE_EPS < req_rate:
+                return False
+        elif probe_rec.get("probe_passed") is not True:
+            return False
+
+    req_ac = _finite_rate(required_active_control_pass_rate)
+    return not (req_ac is not None and ac_rate is not None and ac_rate + _RATE_EPS < req_ac)
+
+
+def evaluate_protocol_feasibility(
+    task_probes: Mapping[str, Mapping[str, Any] | None] | Sequence[Any] | None,
+    task_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | Sequence[Any] | None,
+    policy: GatePolicy,
+    *,
+    task_groups: Mapping[str, str] | None = None,
+    incumbent_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    mode: str = "outer",
+) -> CandidateValidityVerdict:
+    """Evaluate any arm (incumbent or candidate) symmetrically against ``policy``'s protocol floor.
+
+    Uses ``evaluate_candidate_gates`` with no incumbent ratchet so incumbent and candidate arms are
+    classified feasible/infeasible under the exact same protocol probe, active-control, group-floor,
+    and diagnostic constraints.
+    """
+
+    return evaluate_candidate_gates(
+        task_probes,
+        task_diagnostics,
+        policy,
+        task_groups=task_groups,
+        incumbent_probes=None,
+        incumbent_pass_rate=None,
+        incumbent_active_control_pass_rate=None,
+        incumbent_group_active_control_rates=None,
+        incumbent_diagnostics=incumbent_diagnostics,
+        incumbent_is_naive_template=True,
+        mode=mode,
+        screen_jitter_tol=0.0,
+    )
+
+
+def lexicographic_dominates_infeasible(
+    *,
+    candidate_feasible: bool,
+    incumbent_feasible: bool,
+    candidate_mean_score: float | None,
+    min_task_delta: float | None = None,
+    min_task_score: float | None = None,
+    task_cap: float = 0.03,
+    diag_ok: bool = True,
+    catastrophic_drop_mult: float = LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT,
+    min_task_floor: float = LEXICOGRAPHIC_MIN_TASK_FLOOR,
+) -> bool:
+    """Symmetric lexicographic (feasibility-first) dominance shared identically by Relay and Outer gates.
+
+    A protocol-feasible, diagnostic-clean candidate strictly dominates a protocol-infeasible incumbent
+    iff the candidate is non-collapsing:
+    - ``candidate_mean_score > 0.0`` (strictly above naive baseline);
+    - no catastrophic single-task drop (``min_task_delta >= -max(3.5 * task_cap, 0.06)``);
+    - no severe collapse below naive baseline on any task (``min_task_score >= -0.05``).
+    When both arms are feasible (or both infeasible), returns ``False`` so comparison proceeds strictly
+    on raw undiscounted scores.
+    """
+
+    if not (bool(candidate_feasible) and not bool(incumbent_feasible) and bool(diag_ok)):
+        return False
+    cand_mean = _finite_float(candidate_mean_score)
+    if cand_mean is None or cand_mean <= 0.0:
+        return False
+    if min_task_score is not None:
+        min_sc = _finite_float(min_task_score)
+        if min_sc is None or min_sc < float(min_task_floor) - _RATE_EPS:
+            return False
+    if min_task_delta is not None:
+        min_d = _finite_float(min_task_delta)
+        eff_cap = max(0.0, _finite_float(task_cap) or 0.0)
+        catastrophic_cap = max(float(catastrophic_drop_mult) * eff_cap, 0.06)
+        if min_d is None or min_d < -catastrophic_cap - _RATE_EPS:
+            return False
+    return True
+
+
 __all__ = [
     "AUTO_MIN_GROUP_PROBE_FLOOR",
     "AUTO_MIN_GROUP_PROBE_SLACK",
     "CALIBRATED_PROBE_FLOOR",
     "CALIBRATED_PROBE_RATCHET_CAP",
+    "LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT",
+    "LEXICOGRAPHIC_MIN_TASK_FLOOR",
     "CandidateValidityVerdict",
     "CellVerdict",
     "Decision",
@@ -1494,6 +1633,9 @@ __all__ = [
     "check_local_collapse",
     "compare",
     "evaluate_candidate_gates",
+    "evaluate_protocol_feasibility",
     "extract_active_control_info",
+    "is_probe_record_feasible",
+    "lexicographic_dominates_infeasible",
     "objective_interval",
 ]

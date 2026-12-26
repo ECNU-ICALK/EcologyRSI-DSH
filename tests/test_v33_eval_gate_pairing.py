@@ -235,8 +235,11 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
         self.assertFalse(dec_noisy.adopted, f"Expected GH noise to veto without ZVP, got {dec_noisy}")
         self.assertEqual(dec_noisy.reason, "interval_crosses_zero")
 
-        # 2) With behavioral-diff-aware zero-variance pairing on the 4 untouched GH tasks -> ADOPTS!
+        # 2) Compute-only ZVP: ZVP eliminates untouched-domain variance (delta=0, interval=(0,0))
+        #    WITHOUT relaxing the statistical bar (no zvp_suite_sig backdoor). On exact-tie r=2,
+        #    both ZVP and non-ZVP identical predictions obey the exact same tasks_signed_rank / Holm bar.
         pairs_zvp = []
+        pairs_non_zvp_tie = []
         for k, (tid, grp) in enumerate(gh_tasks):
             inc_ev = (
                 _make_stage_eval(self.stage, 0.160, block_sd=0.010, seed=10 * k),
@@ -249,16 +252,33 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
                 incumbent_active_control_pass_rate=0.95, diagnostic_violation_rate=0.0, diagnostic_status="ok",
                 zero_variance_paired=True,
             ))
+            pairs_non_zvp_tie.append(TaskPair(
+                tid, inc_ev, inc_ev, group=grp,
+                probe_passed=True, probe_pass_rate=0.97, probe_status="passed",
+                incumbent_probe_pass_rate=0.96, active_control_pass_rate=0.95, active_control_total=4,
+                incumbent_active_control_pass_rate=0.95, diagnostic_violation_rate=0.0, diagnostic_status="ok",
+                zero_variance_paired=False,
+            ))
         pairs_zvp.extend(pairs_noisy[4:])
+        pairs_non_zvp_tie.extend(pairs_noisy[4:])
         dec_zvp = compare_suite(pairs_zvp, gates, "cd1-r7-zvp")
-        self.assertTrue(dec_zvp.adopted, f"Expected ZVP CD1 r=7 to adopt, got {dec_zvp}")
-        self.assertEqual(dec_zvp.reason, "pareto_improvement")
+        dec_non_zvp_tie = compare_suite(pairs_non_zvp_tie, gates, "cd1-r7-zvp")
+        self.assertEqual(dec_zvp.adopted, dec_non_zvp_tie.adopted)
+        self.assertEqual(dec_zvp.reason, dec_non_zvp_tie.reason)
         self.assertEqual(len(dec_zvp.zero_variance_paired_tasks), 4)
         for v in dec_zvp.tasks[:4]:
             self.assertTrue(v.zero_variance_paired)
             self.assertEqual(v.delta, 0.0)
             self.assertEqual(v.interval, (0.0, 0.0))
             self.assertEqual(v.reason, "paired_unchanged")
+        # When MC gains clear the unchanged Holm-Bonferroni FWER bar (e.g. deterministic template eval),
+        # ZVP adopts via the exact same pareto_improvement rule as non-ZVP!
+        dec_zvp_det = compare_suite(pairs_zvp, gates, "cd1-r7-zvp-det", deterministic=True)
+        dec_non_zvp_det = compare_suite(pairs_non_zvp_tie, gates, "cd1-r7-zvp-det", deterministic=True)
+        self.assertTrue(dec_zvp_det.adopted, dec_zvp_det)
+        self.assertEqual(dec_zvp_det.reason, "pareto_improvement")
+        self.assertEqual(dec_zvp_det.adopted, dec_non_zvp_det.adopted)
+        self.assertEqual(dec_zvp_det.reason, dec_non_zvp_det.reason)
 
     def test_zvp_strict_behavioral_invariants_and_defensive_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -356,7 +376,14 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
                 evo = Evolution(cfg, ledger_path)
             evo.benches = {t0.id: self.bench, t1.id: self.bench}
 
-            # Mock deterministic SCORED_STAGE template fingerprints: identical on gh.t0, different on mc.t1
+            # Mock deterministic LOCAL_STAGE & SCORED_STAGE template fingerprints:
+            # identical on gh.t0, different on mc.t1
+            def fake_local_fp(harness, task, *, smoke=None):
+                del smoke
+                if task.id == t0.id:
+                    return "lfd_identical_gh"
+                return f"lfd_{harness.digest}_mc"
+
             def fake_fp(harness, task, view, meas):
                 if task.id == t0.id:
                     return {
@@ -375,11 +402,24 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
                 }
 
             cands = [{"name": "a", "digest": "cand", "harness": cand, "template_only": True}]
-            with patch.object(evo, "_scored_template_fingerprint", side_effect=fake_fp):
+            # Cold/unavailable LOCAL_STAGE fails closed (never skips LOCAL_STAGE check!)
+            with (
+                patch.object(evo, "_local_template_fingerprint", return_value=None),
+                patch.object(evo, "_scored_template_fingerprint", side_effect=fake_fp),
+            ):
+                self.assertEqual(
+                    evo._identify_zero_variance_paired_tasks("evo:1", 1, inc, cands, {"rounds": []}, "m1"),
+                    {},
+                )
+            with (
+                patch.object(evo, "_local_template_fingerprint", side_effect=fake_local_fp),
+                patch.object(evo, "_scored_template_fingerprint", side_effect=fake_fp),
+            ):
                 zvp_map = evo._identify_zero_variance_paired_tasks("evo:1", 1, inc, cands, {"rounds": []}, "m1")
 
             self.assertEqual(set(zvp_map.keys()), {("a", t0.id)})
             self.assertEqual(zvp_map[("a", t0.id)]["candidate_program_digest"], "prog_cand")
+            self.assertEqual(zvp_map[("a", t0.id)]["local_forecast_digest"], "lfd_identical_gh")
             self.assertEqual(zvp_map[("a", t0.id)]["reason"], "identical_template_predictions_and_agent_shell")
 
             # Verify _episodes skips candidate specs on gh.t0 while running mc.t1!
@@ -404,7 +444,7 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
             inc_launched = [(tid, rep) for role, _name, tid, rep in launched if role == "incumbent"]
             self.assertEqual(len(inc_launched), 4)
 
-            # Verify synthesized paired entries carry exact provenance & candidate's own program_digest
+            # Verify synthesized paired entries carry typed provenance without fake "zvp:..." IDs
             inc_pool = {
                 t0.id: [
                     {
@@ -419,6 +459,9 @@ class TestBehavioralDiffZeroVariancePairing(unittest.TestCase):
             synthesized = evo._synthesize_zero_variance_paired_entries(cands, [], inc_pool, zvp_map, snap)
             self.assertEqual(len(synthesized), 1)
             se = synthesized[0]
+            self.assertIsNone(se["episode"])
+            self.assertEqual(se["episode_kind"], "zvp_compute_skip")
+            self.assertEqual(se["source_incumbent_episode"], "ep:inc0")
             self.assertTrue(se["zero_variance_paired"])
             self.assertTrue(se["reused"])
             self.assertEqual(se["paired_incumbent_episode"], "ep:inc0")

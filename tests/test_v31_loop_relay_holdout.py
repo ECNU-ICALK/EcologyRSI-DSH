@@ -927,7 +927,7 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
         )
         self.assertIsNotNone(grad_ss)
         self.assertEqual(grad_ss["digest"], "cand_s1")
-        self.assertTrue(grad_ss.get("cold_start_stepping_stone"))
+        self.assertNotIn("cold_start_stepping_stone", grad_ss)
         self.assertTrue(evs_ss[0]["graduated"])
         self.assertEqual(evs_ss[0]["exit_reason"], "cold_start_stepping_stone")
         self.assertTrue(view_ss["bootstrap_graduated"])
