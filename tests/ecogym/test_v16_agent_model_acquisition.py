@@ -313,8 +313,9 @@ class DownloadModelWeightsTests(unittest.TestCase):
             download_calls: list[dict] = []
 
             def fake_info(repo_id, *, revision, allow_patterns, ignore_patterns, model_python):
-                del repo_id, revision, allow_patterns, ignore_patterns, model_python
-                return {"sha": "deadbeef1234", "estimated_bytes": 1024, "files_count": 2}
+                del repo_id, allow_patterns, ignore_patterns, model_python
+                sha = "v21cafebabe9" if revision == "v2.1" else "deadbeef1234"
+                return {"sha": sha, "estimated_bytes": 1024, "files_count": 2}
 
             def fake_download(repo_id, *, revision, local_dir, allow_patterns, ignore_patterns, model_python):
                 download_calls.append({"repo_id": repo_id, "revision": revision, "local_dir": local_dir})

@@ -99,17 +99,536 @@ _REPO_COMPANION_FRAMEWORKS: tuple[tuple[str, str, str], ...] = (
     ("salesforce/moirai", "uni2ts", "uni2ts"),
     ("autonlab/moment", "momentfm", "momentfm"),
 )
+
+EXECUTION_BRIDGE_KINDS: tuple[str, ...] = (
+    "builtin_pretrained",
+    "builtin_tabular",
+    "builtin_sequence",
+    "sandbox_worker_callable",
+    "unbridged_model_python",
+)
+
+# Canonical PyPI package -> execution contract metadata.
+_PACKAGE_EXECUTION_CONTRACTS: dict[str, dict[str, Any]] = {
+    "chronos-forecasting": {
+        "bridge_kind": "builtin_pretrained",
+        "family": "tsfm_foundation",
+        "model_ids": (
+            "chronos2_cov",
+            "chronos2_univar",
+            "chronos3_cov",
+            "chronos3_univar",
+            "chronos_bolt",
+            "chronos_bolt_base",
+            "chronos_bolt_mini",
+            "chronos_bolt_tiny",
+        ),
+        "import_module": "chronos",
+        "ecogym_models_api": "ecogym_models.forecast_tsfm(model_id, ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "timesfm": {
+        "bridge_kind": "builtin_pretrained",
+        "family": "tsfm_foundation",
+        "model_ids": ("timesfm25",),
+        "import_module": "timesfm",
+        "ecogym_models_api": "ecogym_models.forecast_tsfm('timesfm25', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "tirex-2": {
+        "bridge_kind": "builtin_pretrained",
+        "family": "tsfm_foundation",
+        "model_ids": ("tirex2",),
+        "import_module": "tirex2",
+        "ecogym_models_api": "ecogym_models.forecast_tsfm('tirex2', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "tabicl": {
+        "bridge_kind": "builtin_pretrained",
+        "family": "tabfm_foundation",
+        "model_ids": ("tabicl_v2",),
+        "import_module": "tabicl",
+        "ecogym_models_api": "ecogym_models.fit_tabular('tabicl_v2', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "tabpfn": {
+        "bridge_kind": "builtin_pretrained",
+        "family": "tabfm_foundation",
+        "model_ids": ("tabpfn_v2", "tabpfn_25"),
+        "import_module": "tabpfn",
+        "ecogym_models_api": "ecogym_models.fit_tabular('tabpfn_v2', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "lightgbm": {
+        "bridge_kind": "builtin_tabular",
+        "family": "gbdt",
+        "model_ids": ("lightgbm",),
+        "import_module": "lightgbm",
+        "ecogym_models_api": "ecogym_models.fit_tabular('lightgbm', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "xgboost": {
+        "bridge_kind": "builtin_tabular",
+        "family": "gbdt",
+        "model_ids": ("xgboost",),
+        "import_module": "xgboost",
+        "ecogym_models_api": "ecogym_models.fit_tabular('xgboost', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "catboost": {
+        "bridge_kind": "builtin_tabular",
+        "family": "gbdt",
+        "model_ids": ("catboost",),
+        "import_module": "catboost",
+        "ecogym_models_api": "ecogym_models.fit_tabular('catboost', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "pytabkit": {
+        "bridge_kind": "builtin_tabular",
+        "family": "deep_tabular",
+        "model_ids": ("tabm", "realmlp"),
+        "import_module": "pytabkit",
+        "ecogym_models_api": "ecogym_models.fit_tabular('tabm'|'realmlp', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "torch": {
+        "bridge_kind": "builtin_sequence",
+        "family": "deep_ts",
+        "model_ids": (
+            "dlinear_revin",
+            "patchtst_revin",
+            "itransformer_revin",
+            "timexer_revin",
+            "mirnn_masked",
+            "nsm_ude_pulse",
+        ),
+        "import_module": "torch",
+        "ecogym_models_api": "ecogym_models.predict_artifact(digest, ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+    "torchdiffeq": {
+        "bridge_kind": "builtin_sequence",
+        "family": "sciml_neural",
+        "model_ids": ("nsm_ude_pulse",),
+        "import_module": "torchdiffeq",
+        "ecogym_models_api": "ecogym_models.predict_artifact(digest, ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+    },
+}
+
+_SANDBOX_WORKER_PACKAGES: dict[str, dict[str, Any]] = {
+    "granite-tsfm": {"family": "tsfm_foundation", "import_module": "tsfm_public"},
+    "uni2ts": {"family": "tsfm_foundation", "import_module": "uni2ts"},
+    "momentfm": {"family": "tsfm_foundation", "import_module": "momentfm"},
+    "einops": {"family": "custom_model", "import_module": "einops"},
+    "huggingface-hub": {"family": "custom_model", "import_module": "huggingface_hub"},
+    "safetensors": {"family": "custom_model", "import_module": "safetensors"},
+    "onnx": {"family": "custom_model", "import_module": "onnx"},
+    "onnxruntime": {"family": "custom_model", "import_module": "onnxruntime"},
+    "transformers": {"family": "custom_model", "import_module": "transformers"},
+    "accelerate": {"family": "custom_model", "import_module": "accelerate"},
+    "peft": {"family": "custom_model", "import_module": "peft"},
+    "pytorch-lightning": {"family": "custom_model", "import_module": "pytorch_lightning"},
+    "lightning": {"family": "custom_model", "import_module": "lightning"},
+    "scipy": {"family": "custom_model", "import_module": "scipy"},
+    "scikit-learn": {"family": "custom_model", "import_module": "sklearn"},
+    "pandas": {"family": "custom_model", "import_module": "pandas"},
+    "numpy": {"family": "custom_model", "import_module": "numpy"},
+}
+
+# Canonical HuggingFace repo rules -> pretrained / worker execution contract metadata.
+_WEIGHT_EXECUTION_CONTRACTS: tuple[tuple[str, dict[str, Any]], ...] = (
+    (
+        "amazon/chronos-3-small",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos3_cov", "chronos3_univar"),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos3_cov'|'chronos3_univar', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_v3",
+        },
+    ),
+    (
+        "amazon/chronos-2",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos2_cov", "chronos2_univar"),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos2_cov'|'chronos2_univar', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_v2",
+        },
+    ),
+    (
+        "amazon/chronos-bolt-small",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos_bolt",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": False,
+            "supports_past_covariates": False,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_bolt",
+        },
+    ),
+    (
+        "amazon/chronos-bolt-base",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos_bolt_base",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_base', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": False,
+            "supports_past_covariates": False,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_bolt",
+        },
+    ),
+    (
+        "amazon/chronos-bolt-mini",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos_bolt_mini",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_mini', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": False,
+            "supports_past_covariates": False,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_bolt",
+        },
+    ),
+    (
+        "amazon/chronos-bolt-tiny",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("chronos_bolt_tiny",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_tiny', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": False,
+            "supports_past_covariates": False,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "chronos",
+            "companion_package": "chronos-forecasting",
+            "loader_kind": "chronos_bolt",
+        },
+    ),
+    (
+        "google/timesfm-2.5-200m-pytorch",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("timesfm25",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('timesfm25', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "timesfm",
+            "companion_package": "timesfm[torch]",
+            "loader_kind": "timesfm25",
+        },
+    ),
+    (
+        "nx-ai/tirex-2",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tsfm_foundation",
+            "model_ids": ("tirex2",),
+            "ecogym_models_api": "ecogym_models.forecast_tsfm('tirex2', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": True,
+            "min_cuda_sm": (8, 0),
+            "companion_module": "tirex2",
+            "companion_package": "tirex-2",
+            "loader_kind": "tirex2",
+        },
+    ),
+    (
+        "jingang/tabicl",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tabfm_foundation",
+            "model_ids": ("tabicl_v2",),
+            "ecogym_models_api": "ecogym_models.fit_tabular('tabicl_v2', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "tabicl",
+            "companion_package": "tabicl",
+            "loader_kind": "tabicl",
+        },
+    ),
+    (
+        "prior-labs/tabpfn_2_5",
+        {
+            "match": "exact",
+            "bridge_kind": "builtin_pretrained",
+            "family": "tabfm_foundation",
+            "model_ids": ("tabpfn_25",),
+            "ecogym_models_api": "ecogym_models.fit_tabular('tabpfn_25', ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "tabpfn",
+            "companion_package": "tabpfn",
+            "loader_kind": "tabpfn",
+        },
+    ),
+    (
+        "ibm-granite/granite-timeseries",
+        {
+            "match": "prefix",
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tsfm_foundation",
+            "model_ids": (),
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "tsfm_public",
+            "companion_package": "granite-tsfm",
+            "loader_kind": "granite_ttm",
+        },
+    ),
+    (
+        "ibm/ttm",
+        {
+            "match": "prefix",
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tsfm_foundation",
+            "model_ids": (),
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "tsfm_public",
+            "companion_package": "granite-tsfm",
+            "loader_kind": "granite_ttm",
+        },
+    ),
+    (
+        "salesforce/moirai",
+        {
+            "match": "prefix",
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tsfm_foundation",
+            "model_ids": (),
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "uni2ts",
+            "companion_package": "uni2ts",
+            "loader_kind": "uni2ts",
+        },
+    ),
+    (
+        "autonlab/moment",
+        {
+            "match": "prefix",
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tsfm_foundation",
+            "model_ids": (),
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": False,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "momentfm",
+            "companion_package": "momentfm",
+            "loader_kind": "momentfm",
+        },
+    ),
+)
+
+_MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
+    ".safetensors",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".onnx",
+    ".msgpack",
+    ".h5",
+    ".gguf",
+    ".ot",
+    ".npz",
+    ".joblib",
+    ".pkl",
+})
+
 _COMPANION_IMPORT_PROBE_SCRIPT = (
-    "import importlib, importlib.util, json, sys\n"
-    "mod = sys.argv[1]\n"
-    "if importlib.util.find_spec(mod) is None:\n"
-    "    print(json.dumps({'importable': False, 'error': f'ModuleNotFoundError: No module named {mod!r}'}))\n"
-    "else:\n"
+    "import importlib, importlib.metadata as im, importlib.util, json, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "mod = str(cfg.get('module') or '')\n"
+    "loader_kind = str(cfg.get('loader_kind') or '')\n"
+    "out = {\n"
+    "    'importable': False, 'version': None, 'error': None,\n"
+    "    'loader_matched': False, 'loader_symbol': None, 'xreg_available': None,\n"
+    "    'device': 'cpu', 'cuda_available': False, 'cuda_sm': None,\n"
+    "}\n"
+    "if importlib.util.find_spec('torch') is not None:\n"
     "    try:\n"
-    "        importlib.import_module(mod)\n"
-    "        print(json.dumps({'importable': True}))\n"
-    "    except Exception as exc:\n"
-    "        print(json.dumps({'importable': False, 'error': f'{type(exc).__name__}: {exc}'[:240]}))\n"
+    "        import torch\n"
+    "        if torch.cuda.is_available():\n"
+    "            out['cuda_available'] = True\n"
+    "            out['device'] = 'cuda'\n"
+    "            try:\n"
+    "                sm_maj, sm_min = torch.cuda.get_device_capability(0)\n"
+    "                out['cuda_sm'] = [int(sm_maj), int(sm_min)]\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "        elif (\n"
+    "            hasattr(torch, 'backends')\n"
+    "            and hasattr(torch.backends, 'mps')\n"
+    "            and torch.backends.mps.is_available()\n"
+    "        ):\n"
+    "            out['device'] = 'mps'\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "if not mod:\n"
+    "    print(json.dumps(out))\n"
+    "    raise SystemExit(0)\n"
+    "if importlib.util.find_spec(mod) is None:\n"
+    "    out['error'] = f'ModuleNotFoundError: No module named {mod!r}'\n"
+    "    print(json.dumps(out))\n"
+    "    raise SystemExit(0)\n"
+    "try:\n"
+    "    m = importlib.import_module(mod)\n"
+    "    out['importable'] = True\n"
+    "    pkg_hint = str(cfg.get('package') or mod).split('[', 1)[0]\n"
+    "    for dn in (pkg_hint, mod, mod.replace('_', '-')):\n"
+    "        try:\n"
+    "            out['version'] = im.version(dn)\n"
+    "            break\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    if loader_kind in ('chronos_v2', 'chronos_v3', 'chronos_bolt'):\n"
+    "        for sym in ('BaseChronosPipeline', 'Chronos2Pipeline', 'ChronosBoltPipeline'):\n"
+    "            if hasattr(m, sym):\n"
+    "                out['loader_matched'] = True\n"
+    "                out['loader_symbol'] = sym\n"
+    "                break\n"
+    "        if loader_kind == 'chronos_bolt' and hasattr(m, 'ChronosBoltPipeline'):\n"
+    "            out['loader_symbol'] = 'ChronosBoltPipeline'\n"
+    "        elif loader_kind == 'chronos_v2' and hasattr(m, 'Chronos2Pipeline'):\n"
+    "            out['loader_symbol'] = 'Chronos2Pipeline'\n"
+    "    elif loader_kind == 'timesfm25':\n"
+    "        cls = getattr(m, 'TimesFM_2p5_200M_torch', None)\n"
+    "        if cls is not None:\n"
+    "            out['loader_matched'] = True\n"
+    "            out['loader_symbol'] = 'TimesFM_2p5_200M_torch'\n"
+    "            out['xreg_available'] = callable(getattr(cls, 'forecast_with_covariates', None))\n"
+    "    elif loader_kind == 'tirex2':\n"
+    "        if callable(getattr(m, 'load_model', None)) and hasattr(m, 'TimeseriesType'):\n"
+    "            out['loader_matched'] = True\n"
+    "            out['loader_symbol'] = 'load_model'\n"
+    "    elif loader_kind == 'tabicl':\n"
+    "        if hasattr(m, 'TabICLRegressor'):\n"
+    "            out['loader_matched'] = True\n"
+    "            out['loader_symbol'] = 'TabICLRegressor'\n"
+    "    elif loader_kind == 'tabpfn':\n"
+    "        if hasattr(m, 'TabPFNRegressor'):\n"
+    "            out['loader_matched'] = True\n"
+    "            out['loader_symbol'] = 'TabPFNRegressor'\n"
+    "    elif loader_kind == 'granite_ttm':\n"
+    "        out['loader_matched'] = True\n"
+    "        out['loader_symbol'] = 'tsfm_public'\n"
+    "    else:\n"
+    "        out['loader_matched'] = True\n"
+    "        out['loader_symbol'] = mod\n"
+    "except Exception as exc:\n"
+    "    out['importable'] = False\n"
+    "    out['error'] = f'{type(exc).__name__}: {exc}'[:240]\n"
+    "print(json.dumps(out))\n"
 )
 _DOWNLOAD_META_FILENAME = ".ecogym_download_meta.json"
 
@@ -368,6 +887,190 @@ def _call_optional_kwargs(fn: Any, *args: Any, optional_kwargs: Mapping[str, Any
 
 def _model_registry_key(clean_repo: str, clean_rev: str | None) -> str:
     return f"{clean_repo}@{clean_rev}" if clean_rev is not None else clean_repo
+
+
+def canonical_model_key(repo_id: str, resolved_revision: str | None = None) -> str:
+    """Return canonical HuggingFace cache/registry key ``repo_id@resolved_revision`` (or ``repo_id``)."""
+
+    clean_repo = validate_repo_id(repo_id)
+    clean_rev = validate_revision(resolved_revision)
+    return f"{clean_repo}@{clean_rev}" if clean_rev is not None else clean_repo
+
+
+def _pattern_signature(entry: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    allow = tuple(str(p) for p in (entry.get("allow_patterns") or ()))
+    ignore = tuple(str(p) for p in (entry.get("ignore_patterns") or ()))
+    return allow, ignore
+
+
+def _entry_resolved_revision(entry: Mapping[str, Any]) -> str:
+    resolved = str(entry.get("resolved_revision") or "").strip()
+    if resolved:
+        return resolved
+    rev = str(entry.get("revision") or "").strip()
+    return "" if rev.lower() in ("", "main", "master", "default") else rev
+
+
+def _entry_revision_aliases(entry: Mapping[str, Any]) -> list[str]:
+    aliases: list[str] = []
+    seen: set[str] = set()
+    raw_candidates: list[Any] = [
+        *(entry.get("revision_aliases") or ()),
+        entry.get("requested_revision"),
+        entry.get("revision"),
+        entry.get("resolved_revision"),
+    ]
+    for item in raw_candidates:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            aliases.append(s)
+    return aliases
+
+
+def classify_package_execution_contract(
+    package_spec: str,
+    *,
+    sandbox_py_intended: bool = False,
+) -> dict[str, Any]:
+    """Classify a PyPI package spec into its verified Mode B runtime execution contract.
+
+    Explicitly reports whether ``template/predictor.py`` (core Python sandbox) can invoke the
+    package through ``ecogym_models`` and via which exact API/family, vs requiring a custom
+    ``sandbox_py`` trainer + ``model_def.py`` artifact.
+    """
+
+    clean_spec = validate_package_spec(package_spec)
+    norm_name = _extract_pkg_name(clean_spec)
+    builtin = _PACKAGE_EXECUTION_CONTRACTS.get(norm_name)
+    if builtin is not None:
+        return {
+            "package": norm_name,
+            "spec": clean_spec,
+            "bridge_kind": str(builtin["bridge_kind"]),
+            "family": str(builtin["family"]),
+            "model_ids": list(builtin["model_ids"]),
+            "import_module": str(builtin["import_module"]),
+            "ecogym_models_api": str(builtin["ecogym_models_api"]),
+            "predictor_invocable": bool(builtin["predictor_invocable"]),
+            "sandbox_worker_invocable": bool(builtin["sandbox_worker_invocable"]),
+            "requires_sandbox_py_wrapper": False,
+            "sandbox_py_declared": bool(sandbox_py_intended),
+            "warning": None,
+        }
+
+    worker_meta = _SANDBOX_WORKER_PACKAGES.get(norm_name)
+    if worker_meta is not None:
+        return {
+            "package": norm_name,
+            "spec": clean_spec,
+            "bridge_kind": "sandbox_worker_callable",
+            "family": str(worker_meta["family"]),
+            "model_ids": [],
+            "import_module": str(worker_meta["import_module"]),
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "requires_sandbox_py_wrapper": True,
+            "sandbox_py_declared": bool(sandbox_py_intended),
+            "warning": (
+                f"Package {norm_name!r} installs into isolated model-python only: template/predictor.py "
+                "cannot import it directly. Invoke it via a custom sandbox_py trainer + model_def.py "
+                "artifact and call ecogym_models.predict_artifact(digest, ...)."
+            ),
+        }
+
+    return {
+        "package": norm_name,
+        "spec": clean_spec,
+        "bridge_kind": "unbridged_model_python",
+        "family": "unbridged",
+        "model_ids": [],
+        "import_module": norm_name.replace("-", "_"),
+        "ecogym_models_api": None,
+        "predictor_invocable": False,
+        "sandbox_worker_invocable": True,
+        "requires_sandbox_py_wrapper": True,
+        "sandbox_py_declared": bool(sandbox_py_intended),
+        "warning": (
+            f"Unbridged package {norm_name!r}: installs into isolated model-python with NO built-in "
+            "ecogym_models bridge and is unreachable from template/predictor.py. Only install if you "
+            "will explicitly invoke it inside a sandbox_py custom trainer + model_def.py artifact."
+        ),
+    }
+
+
+def classify_weight_execution_contract(repo_id: str) -> dict[str, Any]:
+    """Classify a HuggingFace ``owner/repo`` into its verified Mode B execution contract."""
+
+    clean_repo = validate_repo_id(repo_id)
+    low = clean_repo.lower()
+    for pattern, meta in _WEIGHT_EXECUTION_CONTRACTS:
+        matched = (low == pattern) if meta.get("match") == "exact" else low.startswith(pattern)
+        if matched:
+            mids = list(meta.get("model_ids") or ())
+            return {
+                "repo_id": clean_repo,
+                "bridge_kind": str(meta["bridge_kind"]),
+                "family": str(meta["family"]),
+                "model_ids": mids,
+                "primary_model_id": mids[0] if mids else None,
+                "ecogym_models_api": meta.get("ecogym_models_api"),
+                "predictor_invocable": bool(meta.get("predictor_invocable", False)),
+                "sandbox_worker_invocable": bool(meta.get("sandbox_worker_invocable", True)),
+                "supports_known_future_covariates": meta.get("supports_known_future_covariates"),
+                "supports_past_covariates": meta.get("supports_past_covariates"),
+                "cuda_only": bool(meta.get("cuda_only", False)),
+                "min_cuda_sm": list(meta["min_cuda_sm"]) if meta.get("min_cuda_sm") is not None else None,
+                "companion_module": meta.get("companion_module"),
+                "companion_package": meta.get("companion_package"),
+                "loader_kind": meta.get("loader_kind"),
+            }
+
+    companion = _companion_framework_for_repo(clean_repo)
+    if companion is not None:
+        mod_name, pip_hint = companion
+        return {
+            "repo_id": clean_repo,
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tsfm_foundation",
+            "model_ids": [],
+            "primary_model_id": None,
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "supports_known_future_covariates": None,
+            "supports_past_covariates": None,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": mod_name,
+            "companion_package": pip_hint,
+            "loader_kind": mod_name,
+        }
+
+    return {
+        "repo_id": clean_repo,
+        "bridge_kind": "unbridged_model_python",
+        "family": "unbridged",
+        "model_ids": [],
+        "primary_model_id": None,
+        "ecogym_models_api": None,
+        "predictor_invocable": False,
+        "sandbox_worker_invocable": True,
+        "supports_known_future_covariates": None,
+        "supports_past_covariates": None,
+        "cuda_only": False,
+        "min_cuda_sm": None,
+        "companion_module": None,
+        "companion_package": None,
+        "loader_kind": None,
+    }
 
 
 def acquired_models_root() -> Path:
@@ -671,15 +1374,110 @@ class AcquiredResourceRegistry:
                 with contextlib.suppress(OSError):
                     tmp.unlink()
 
+    def _reconcile_models_map(self, models: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """Canonically deduplicate split registry entries sharing ``(repo_id, resolved_revision, patterns)`` or path."""
+
+        acq_root = self.root.expanduser()
+        has_root = acq_root.is_dir() and not acq_root.is_symlink()
+        groups: dict[tuple[Any, ...], list[tuple[str, dict[str, Any], bool, bool]]] = {}
+        passthrough: dict[str, dict[str, Any]] = {}
+
+        for raw_key in sorted(models):
+            raw_entry = models.get(raw_key)
+            if not isinstance(raw_entry, dict):
+                continue
+            entry = copy.deepcopy(raw_entry)
+            raw_repo = str(entry.get("repo_id") or "").strip()
+            if not raw_repo:
+                passthrough[str(raw_key)] = entry
+                continue
+            try:
+                clean_repo = validate_repo_id(raw_repo)
+            except ValueError:
+                passthrough[str(raw_key)] = entry
+                continue
+            entry["repo_id"] = clean_repo
+            resolved_rev = _entry_resolved_revision(entry)
+            if resolved_rev and not entry.get("resolved_revision"):
+                entry["resolved_revision"] = resolved_rev
+            entry["canonical_key"] = canonical_model_key(clean_repo, resolved_rev or None)
+            aliases = _entry_revision_aliases(entry)
+            if aliases:
+                entry["revision_aliases"] = aliases
+            verified_dir = _resolve_verified_model_dir(acq_root, entry) if has_root else None
+            is_verified = verified_dir is not None
+            dir_exists = is_verified or self._entry_dir_exists(entry)
+            pat_sig = _pattern_signature(entry)
+            if resolved_rev:
+                group_key: tuple[Any, ...] = ("rev", clean_repo.lower(), resolved_rev, pat_sig)
+            elif verified_dir is not None:
+                group_key = ("dir", clean_repo.lower(), str(verified_dir), pat_sig)
+            else:
+                group_key = ("key", clean_repo.lower(), str(raw_key).lower(), pat_sig)
+            groups.setdefault(group_key, []).append((str(raw_key), entry, is_verified, dir_exists))
+
+        reconciled: dict[str, dict[str, Any]] = dict(passthrough)
+        for items in groups.values():
+            # Rank: verified on-disk dir first, then existing dir, then unpinned key, then richest metadata.
+            def _rank(item: tuple[str, dict[str, Any], bool, bool]) -> tuple[int, int, int, int, str]:
+                k_str, ent, is_ver, exists = item
+                is_unpinned_key = 1 if ("@" not in k_str and k_str.lower() == ent["repo_id"].lower()) else 0
+                has_resolved = 1 if bool(_entry_resolved_revision(ent)) else 0
+                dl_ts = str(ent.get("downloaded_at") or "")
+                return (1 if is_ver else 0, 1 if exists else 0, is_unpinned_key, has_resolved, dl_ts)
+
+            winner_key, winner, _w_ver, _w_ex = max(items, key=_rank)
+            merged = copy.deepcopy(winner)
+            all_aliases: list[str] = []
+            seen_aliases: set[str] = set()
+            has_unpinned_alias = False
+            for k_str, ent, _iv, _ex in items:
+                if "@" not in k_str and k_str.lower() == merged["repo_id"].lower():
+                    has_unpinned_alias = True
+                if not str(ent.get("requested_revision") or "").strip():
+                    has_unpinned_alias = True
+                for al in _entry_revision_aliases(ent):
+                    if al not in seen_aliases:
+                        seen_aliases.add(al)
+                        all_aliases.append(al)
+                if not merged.get("reason") and ent.get("reason"):
+                    merged["reason"] = str(ent["reason"])
+                if not merged.get("execution_contract") and isinstance(ent.get("execution_contract"), Mapping):
+                    merged["execution_contract"] = copy.deepcopy(dict(ent["execution_contract"]))
+                if not merged.get("capability_probe") and isinstance(ent.get("capability_probe"), Mapping):
+                    merged["capability_probe"] = copy.deepcopy(dict(ent["capability_probe"]))
+            if all_aliases:
+                merged["revision_aliases"] = all_aliases
+            # Keep unpinned repo_id key when an unpinned acquisition exists so unpinned lookups & existing
+            # snapshots preserve backward compatibility while eliminating duplicate repo@sha keys.
+            final_key = merged["repo_id"] if has_unpinned_alias else winner_key
+            if has_unpinned_alias:
+                merged["requested_revision"] = ""
+            reconciled[final_key] = merged
+        return reconciled
+
+    def reconcile_models(self) -> dict[str, dict[str, Any]]:
+        """Reconcile and persist canonically deduplicated model entries in ``registry.json``."""
+
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+            before = state["models"]
+            after = self._reconcile_models_map(before)
+            if after != before:
+                state["models"] = after
+                self._write_locked(state)
+        return copy.deepcopy(after)
+
     def snapshot(self) -> dict[str, Any]:
         with _REGISTRY_LOCK:
             state = self._read_locked()
+            models = self._reconcile_models_map(state["models"])
         return {
             "schema": state["schema"],
             "root": str(self.root),
             "updated_at": state["updated_at"],
             "packages": state["packages"],
-            "models": state["models"],
+            "models": models,
         }
 
     def list_packages(self) -> list[dict[str, Any]]:
@@ -691,7 +1489,7 @@ class AcquiredResourceRegistry:
     def list_models(self) -> list[dict[str, Any]]:
         with _REGISTRY_LOCK:
             state = self._read_locked()
-        models = state["models"]
+            models = self._reconcile_models_map(state["models"])
         return [copy.deepcopy(models[k]) for k in sorted(models) if isinstance(models[k], dict)]
 
     def _entry_dir_exists(self, entry: Mapping[str, Any]) -> bool:
@@ -728,10 +1526,11 @@ class AcquiredResourceRegistry:
 
     def get_model(self, repo_id: str, *, revision: str | None = None) -> dict[str, Any] | None:
         clean_repo = validate_repo_id(repo_id)
+        clean_repo_low = clean_repo.lower()
         clean_rev = validate_revision(revision)
         with _REGISTRY_LOCK:
             state = self._read_locked()
-        models = state["models"]
+            models = self._reconcile_models_map(state["models"])
         candidates: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
         if clean_rev is not None:
@@ -740,13 +1539,20 @@ class AcquiredResourceRegistry:
             if isinstance(exact, dict):
                 candidates.append(exact)
                 seen_keys.add(exact_key)
+            canon_target = canonical_model_key(clean_repo, clean_rev).lower()
             for key in sorted(models):
                 if key in seen_keys:
                     continue
                 entry = models.get(key)
-                if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
+                if not isinstance(entry, dict) or str(entry.get("repo_id") or "").lower() != clean_repo_low:
                     continue
-                if entry.get("revision") == clean_rev or entry.get("resolved_revision") == clean_rev:
+                aliases = _entry_revision_aliases(entry)
+                if (
+                    entry.get("revision") == clean_rev
+                    or entry.get("resolved_revision") == clean_rev
+                    or clean_rev in aliases
+                    or str(entry.get("canonical_key") or "").lower() == canon_target
+                ):
                     candidates.append(entry)
                     seen_keys.add(key)
             return self._pick_best_model_entry(candidates)
@@ -759,7 +1565,7 @@ class AcquiredResourceRegistry:
             if key in seen_keys:
                 continue
             entry = models.get(key)
-            if isinstance(entry, dict) and entry.get("repo_id") == clean_repo:
+            if isinstance(entry, dict) and str(entry.get("repo_id") or "").lower() == clean_repo_low:
                 candidates.append(entry)
                 seen_keys.add(key)
         return self._pick_best_model_entry(candidates)
@@ -773,11 +1579,12 @@ class AcquiredResourceRegistry:
         reason: str = "",
         model_python: Path | str | None = None,
         installed_at: str | None = None,
+        execution_contract: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         norm_name = _normalize_pkg_name(str(name).strip())
         if not norm_name:
             raise ValueError("package name must be non-empty")
-        entry = {
+        entry: dict[str, Any] = {
             "name": norm_name,
             "spec": str(spec or norm_name),
             "version": str(version or ""),
@@ -785,6 +1592,8 @@ class AcquiredResourceRegistry:
             "model_python": str(model_python) if model_python is not None else "",
             "installed_at": installed_at or datetime.now(UTC).isoformat(),
         }
+        if isinstance(execution_contract, Mapping):
+            entry["execution_contract"] = copy.deepcopy(dict(execution_contract))
         with _REGISTRY_LOCK:
             state = self._read_locked()
             state["packages"][norm_name] = entry
@@ -818,11 +1627,15 @@ class AcquiredResourceRegistry:
         allow_patterns: Sequence[str] | None = None,
         ignore_patterns: Sequence[str] | None = None,
         downloaded_at: str | None = None,
+        execution_contract: Mapping[str, Any] | None = None,
+        capability_probe: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_repo = validate_repo_id(repo_id)
         clean_rev = validate_revision(revision)
         clean_resolved = validate_revision(resolved_revision) if resolved_revision else None
+        eff_resolved = clean_resolved or clean_rev or ""
         reg_key = _model_registry_key(clean_repo, clean_rev)
+        canon_key = canonical_model_key(clean_repo, eff_resolved or None)
         size_i = max(0, int(size_bytes))
         resolved_lp = Path(local_path).expanduser().resolve()
         resolved_root = self.root.expanduser().resolve()
@@ -832,9 +1645,10 @@ class AcquiredResourceRegistry:
             rel_path = _target_dir_name(clean_repo, clean_rev)
         entry: dict[str, Any] = {
             "repo_id": clean_repo,
+            "canonical_key": canon_key,
             "requested_revision": clean_rev or "",
             "revision": clean_rev or clean_resolved or "main",
-            "resolved_revision": clean_resolved or clean_rev or "",
+            "resolved_revision": eff_resolved,
             "local_path": str(resolved_lp),
             "rel_path": rel_path,
             "size_bytes": size_i,
@@ -847,9 +1661,61 @@ class AcquiredResourceRegistry:
             entry["allow_patterns"] = list(allow_patterns)
         if ignore_patterns:
             entry["ignore_patterns"] = list(ignore_patterns)
+        if isinstance(execution_contract, Mapping):
+            entry["execution_contract"] = copy.deepcopy(dict(execution_contract))
+        if isinstance(capability_probe, Mapping):
+            entry["capability_probe"] = copy.deepcopy(dict(capability_probe))
+        aliases = _entry_revision_aliases(entry)
+        if aliases:
+            entry["revision_aliases"] = aliases
+
+        new_pat_sig = _pattern_signature(entry)
         with _REGISTRY_LOCK:
             state = self._read_locked()
-            state["models"][reg_key] = entry
+            models = self._reconcile_models_map(state["models"])
+            merged_aliases: list[str] = list(aliases)
+            seen_al: set[str] = set(merged_aliases)
+            target_key = reg_key
+            has_unpinned = clean_rev is None
+            keys_to_drop: list[str] = []
+            for k_old, old_ent in list(models.items()):
+                if not isinstance(old_ent, dict):
+                    continue
+                if str(old_ent.get("repo_id") or "").lower() != clean_repo.lower():
+                    continue
+                if _pattern_signature(old_ent) != new_pat_sig:
+                    continue
+                old_resolved = _entry_resolved_revision(old_ent)
+                same_rev = bool(eff_resolved and old_resolved and old_resolved == eff_resolved)
+                same_path = False
+                old_lp_s = str(old_ent.get("local_path") or "").strip()
+                if old_lp_s:
+                    with contextlib.suppress(OSError, RuntimeError):
+                        same_path = Path(old_lp_s).expanduser().resolve() == resolved_lp
+                if not (same_rev or same_path or k_old == reg_key):
+                    continue
+                if "@" not in k_old and k_old.lower() == clean_repo.lower():
+                    has_unpinned = True
+                if not str(old_ent.get("requested_revision") or "").strip():
+                    has_unpinned = True
+                for al in _entry_revision_aliases(old_ent):
+                    if al not in seen_al:
+                        seen_al.add(al)
+                        merged_aliases.append(al)
+                if not entry.get("execution_contract") and isinstance(old_ent.get("execution_contract"), Mapping):
+                    entry["execution_contract"] = copy.deepcopy(dict(old_ent["execution_contract"]))
+                if not entry.get("capability_probe") and isinstance(old_ent.get("capability_probe"), Mapping):
+                    entry["capability_probe"] = copy.deepcopy(dict(old_ent["capability_probe"]))
+                keys_to_drop.append(k_old)
+            for k_drop in keys_to_drop:
+                models.pop(k_drop, None)
+            if has_unpinned:
+                target_key = clean_repo
+                entry["requested_revision"] = ""
+            if merged_aliases:
+                entry["revision_aliases"] = merged_aliases
+            models[target_key] = entry
+            state["models"] = models
             self._write_locked(state)
         return copy.deepcopy(entry)
 
@@ -1134,6 +2000,50 @@ def smoke_check_installed_packages(
     }
 
 
+def _summarize_package_contracts(
+    contracts: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize execution bridge status across a batch of installed packages."""
+
+    items = list(contracts.values())
+    bridge_kinds = sorted({str(c.get("bridge_kind") or "unbridged_model_python") for c in items})
+    predictor_invocable_pkgs = [str(c["package"]) for c in items if bool(c.get("predictor_invocable"))]
+    sandbox_only_pkgs = [
+        str(c["package"])
+        for c in items
+        if not bool(c.get("predictor_invocable")) and str(c.get("bridge_kind")) == "sandbox_worker_callable"
+    ]
+    unbridged_pkgs = [
+        str(c["package"]) for c in items if str(c.get("bridge_kind")) == "unbridged_model_python"
+    ]
+    model_ids: list[str] = []
+    apis: list[str] = []
+    for c in items:
+        for mid in c.get("model_ids") or ():
+            sm = str(mid)
+            if sm and sm not in model_ids:
+                model_ids.append(sm)
+        api = str(c.get("ecogym_models_api") or "").strip()
+        if api and api not in apis:
+            apis.append(api)
+    primary_kind = bridge_kinds[0] if len(bridge_kinds) == 1 else (
+        "unbridged_model_python" if unbridged_pkgs else (bridge_kinds[0] if bridge_kinds else "unbridged_model_python")
+    )
+    warnings_list = [str(c["warning"]) for c in items if c.get("warning")]
+    return {
+        "bridge_kind": primary_kind,
+        "bridge_kinds": bridge_kinds,
+        "predictor_invocable": bool(predictor_invocable_pkgs) and not unbridged_pkgs and not sandbox_only_pkgs,
+        "predictor_invocable_packages": predictor_invocable_pkgs,
+        "sandbox_worker_only_packages": sandbox_only_pkgs,
+        "unbridged_packages": unbridged_pkgs,
+        "model_ids": model_ids,
+        "ecogym_models_apis": apis,
+        "packages": {k: copy.deepcopy(dict(v)) for k, v in contracts.items()},
+        "bridge_warning": " ".join(warnings_list) if warnings_list else None,
+    }
+
+
 def install_model_package(
     packages: Sequence[str],
     *,
@@ -1145,6 +2055,8 @@ def install_model_package(
     cancel: threading.Event | None = None,
     verify_import: bool = True,
     smoke_timeout: float = IMPORT_SMOKE_TIMEOUT_SECONDS,
+    allow_unbridged: bool | None = None,
+    sandbox_py_intended: bool = False,
 ) -> dict[str, Any]:
     """Install Agent-chosen PyPI packages into ``model_python`` on the HOST with strict PEP 508 validation.
 
@@ -1152,6 +2064,11 @@ def install_model_package(
     all already-installed core runtime packages (``torch``, ``numpy``, ``scipy``, ``scikit-learn``,
     ``onnxruntime``, ``safetensors``) in a temporary constraints file so transitive deps never
     silently break CUDA wheels or binary ABI mid-run. Recycles warm broker workers on success.
+
+    Classifies every package with a verified Mode B execution contract (``bridge_kind``,
+    ``predictor_invocable``, ``ecogym_models_api``). When ``allow_unbridged=False`` and
+    ``sandbox_py_intended=False``, rejects ``unbridged_model_python`` packages before running pip;
+    otherwise warn-gates them with an explicit ``bridge_warning``.
     """
 
     t0 = time.monotonic()
@@ -1172,6 +2089,38 @@ def install_model_package(
             validated_specs.append(clean)
 
     clean_reason = str(reason or "").strip()
+    reason_mentions_sandbox_py = any(
+        tok in clean_reason.lower() for tok in ("sandbox_py", "model_def.py", "custom_trainer", "custom trainer")
+    )
+    eff_sandbox_py = bool(sandbox_py_intended or reason_mentions_sandbox_py)
+    pkg_contracts: dict[str, dict[str, Any]] = {}
+    for spec_s in validated_specs:
+        contract_i = classify_package_execution_contract(spec_s, sandbox_py_intended=eff_sandbox_py)
+        pkg_contracts[contract_i["package"]] = contract_i
+    contract_summary = _summarize_package_contracts(pkg_contracts)
+    unbridged_names = list(contract_summary["unbridged_packages"])
+
+    if allow_unbridged is False and unbridged_names and not eff_sandbox_py:
+        return {
+            "ok": False,
+            "packages": validated_specs,
+            "installed_versions": {},
+            "protected_torch": None,
+            "protected_packages": {},
+            "execution_contract": contract_summary,
+            "package_contracts": pkg_contracts,
+            "unbridged_packages": unbridged_names,
+            "rejected_unbridged": unbridged_names,
+            "elapsed_seconds": round(time.monotonic() - t0, 3),
+            "reason": clean_reason,
+            "error": (
+                f"Rejected unbridged model-python package(s) {', '.join(unbridged_names)}: "
+                "template/predictor.py runs in isolated core Python and cannot import arbitrary "
+                "model-python packages without an ecogym_models bridge. Pass sandbox_py_intended=True "
+                "(or declare sandbox_py/model_def.py usage) only if building a custom sandbox_py trainer."
+            ),
+        }
+
     if model_python is None:
         resolved_py: Path | None = None
         with contextlib.suppress(Exception):
@@ -1185,6 +2134,9 @@ def install_model_package(
                 "installed_versions": {},
                 "protected_torch": None,
                 "protected_packages": {},
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": "model_python runtime not found; run `ecogym setup --with-models` or pass model_python",
@@ -1199,6 +2151,9 @@ def install_model_package(
             "installed_versions": {},
             "protected_torch": None,
             "protected_packages": {},
+            "execution_contract": contract_summary,
+            "package_contracts": pkg_contracts,
+            "unbridged_packages": unbridged_names,
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
             "error": f"model_python not found or not executable: {py_path}",
@@ -1219,6 +2174,9 @@ def install_model_package(
             "installed_versions": {},
             "protected_torch": None,
             "protected_packages": {},
+            "execution_contract": contract_summary,
+            "package_contracts": pkg_contracts,
+            "unbridged_packages": unbridged_names,
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
             "error": err_msg,
@@ -1278,6 +2236,9 @@ def install_model_package(
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
                 "protected_constraints": dict(protected_constraints),
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installer failed to start: {exc}",
@@ -1291,6 +2252,9 @@ def install_model_package(
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
                 "protected_constraints": dict(protected_constraints),
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": "package installation cancelled",
@@ -1303,6 +2267,9 @@ def install_model_package(
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
                 "protected_constraints": dict(protected_constraints),
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installation timed out after {float(timeout):.1f}s",
@@ -1374,6 +2341,10 @@ def install_model_package(
                 if succeeded_specs:
                     _safe_chmod_venv_prefix(py_path)
                     reg = AcquiredResourceRegistry(root=root)
+                    succ_contracts = {
+                        n: pkg_contracts[n] for n in succeeded_names if n in pkg_contracts
+                    }
+                    succ_summary = _summarize_package_contracts(succ_contracts)
                     for spec_str, pkg_name in zip(succeeded_specs, succeeded_names, strict=True):
                         reg.record_package(
                             pkg_name,
@@ -1381,6 +2352,7 @@ def install_model_package(
                             version=str(installed_versions_fb.get(pkg_name) or ""),
                             reason=clean_reason,
                             model_python=py_path,
+                            execution_contract=pkg_contracts.get(pkg_name),
                         )
                     with contextlib.suppress(Exception):
                         from .catalog import invalidate_capability_cache
@@ -1391,6 +2363,14 @@ def install_model_package(
 
                         recycle_global_broker_workers()
                     fail_summary = "; ".join(f"{k}: {v[:200]}" for k, v in failed_packages.items())
+                    fb_warn = (
+                        f"Atomic multi-package install failed; per-package fallback installed "
+                        f"{len(succeeded_specs)}/{len(validated_specs)} package(s) "
+                        f"({', '.join(succeeded_specs)})."
+                        + (f" Conflicting/failed package(s): {fail_summary}" if fail_summary else "")
+                    )
+                    if succ_summary.get("bridge_warning") and not eff_sandbox_py:
+                        fb_warn = f"{fb_warn} {succ_summary['bridge_warning']}"
                     return {
                         "ok": True,
                         "partial": bool(failed_packages),
@@ -1402,13 +2382,16 @@ def install_model_package(
                         "protected_torch": protected_torch,
                         "protected_packages": dict(protected_packages),
                         "protected_constraints": dict(protected_constraints),
-                        **({"import_smoke": smoke_results_fb} if smoke_results_fb else {}),
-                        "warning": (
-                            f"Atomic multi-package install failed; per-package fallback installed "
-                            f"{len(succeeded_specs)}/{len(validated_specs)} package(s) "
-                            f"({', '.join(succeeded_specs)})."
-                            + (f" Conflicting/failed package(s): {fail_summary}" if fail_summary else "")
+                        "execution_contract": succ_summary,
+                        "package_contracts": succ_contracts,
+                        "unbridged_packages": list(succ_summary["unbridged_packages"]),
+                        **(
+                            {"bridge_warning": succ_summary["bridge_warning"]}
+                            if succ_summary.get("bridge_warning")
+                            else {}
                         ),
+                        **({"import_smoke": smoke_results_fb} if smoke_results_fb else {}),
+                        "warning": fb_warn,
                         "elapsed_seconds": round(time.monotonic() - t0, 3),
                         "reason": clean_reason,
                     }
@@ -1422,6 +2405,9 @@ def install_model_package(
                     "protected_torch": protected_torch,
                     "protected_packages": dict(protected_packages),
                     "protected_constraints": dict(protected_constraints),
+                    "execution_contract": contract_summary,
+                    "package_contracts": pkg_contracts,
+                    "unbridged_packages": unbridged_names,
                     "elapsed_seconds": round(time.monotonic() - t0, 3),
                     "reason": clean_reason,
                     "error": (
@@ -1438,6 +2424,9 @@ def install_model_package(
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
                 "protected_constraints": dict(protected_constraints),
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": f"package installation failed (code {proc.returncode}): {batch_err_tail}",
@@ -1455,6 +2444,9 @@ def install_model_package(
                 "installed_versions": {},
                 "protected_torch": protected_torch,
                 "protected_packages": dict(protected_packages),
+                "execution_contract": contract_summary,
+                "package_contracts": pkg_contracts,
+                "unbridged_packages": unbridged_names,
                 "elapsed_seconds": round(time.monotonic() - t0, 3),
                 "reason": clean_reason,
                 "error": (
@@ -1480,6 +2472,9 @@ def install_model_package(
                     "installed_versions": installed_versions,
                     "protected_torch": protected_torch,
                     "protected_packages": dict(protected_packages),
+                    "execution_contract": contract_summary,
+                    "package_contracts": pkg_contracts,
+                    "unbridged_packages": unbridged_names,
                     "import_smoke": import_smoke,
                     "elapsed_seconds": round(time.monotonic() - t0, 3),
                     "reason": clean_reason,
@@ -1494,6 +2489,7 @@ def install_model_package(
                 version=str(installed_versions.get(pkg_name) or ""),
                 reason=clean_reason,
                 model_python=py_path,
+                execution_contract=pkg_contracts.get(pkg_name),
             )
 
         with contextlib.suppress(Exception):
@@ -1506,6 +2502,7 @@ def install_model_package(
 
             recycle_global_broker_workers()
 
+        bridge_warn = contract_summary.get("bridge_warning")
         return {
             "ok": True,
             "packages": validated_specs,
@@ -1513,6 +2510,11 @@ def install_model_package(
             "protected_torch": protected_torch,
             "protected_packages": dict(protected_packages),
             "protected_constraints": dict(protected_constraints),
+            "execution_contract": contract_summary,
+            "package_contracts": pkg_contracts,
+            "unbridged_packages": unbridged_names,
+            **({"bridge_warning": bridge_warn} if bridge_warn else {}),
+            **({"warning": bridge_warn} if (bridge_warn and unbridged_names and not eff_sandbox_py) else {}),
             **({"import_smoke": import_smoke} if import_smoke is not None else {}),
             "elapsed_seconds": round(time.monotonic() - t0, 3),
             "reason": clean_reason,
@@ -1817,6 +2819,236 @@ def _companion_framework_for_repo(repo_id: str) -> tuple[str, str] | None:
     return None
 
 
+def _inspect_local_weight_snapshot(local_dir: Path) -> dict[str, Any]:
+    """Fast local inspection of downloaded weight files and optional ``config.json``."""
+
+    weight_files: list[str] = []
+    has_config_json = False
+    config_model_type: str | None = None
+    if local_dir.is_dir() and not local_dir.is_symlink():
+        root_res = local_dir.resolve()
+        for dirpath, dirnames, filenames in os.walk(root_res, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()]
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fpath = base / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                    continue
+                rel_name = fpath.relative_to(root_res).as_posix()
+                if fname == "config.json" and not has_config_json:
+                    has_config_json = True
+                    with contextlib.suppress(OSError, ValueError):
+                        cfg_obj = json.loads(fpath.read_text(encoding="utf-8"))
+                        if isinstance(cfg_obj, dict):
+                            mt = cfg_obj.get("model_type")
+                            if isinstance(mt, str) and mt.strip():
+                                config_model_type = mt.strip()
+                            elif isinstance(cfg_obj.get("architectures"), list) and cfg_obj["architectures"]:
+                                config_model_type = str(cfg_obj["architectures"][0]).strip() or None
+                if Path(fname.lower()).suffix in _MODEL_WEIGHT_EXTS:
+                    weight_files.append(rel_name)
+    return {
+        "has_weight_files": bool(weight_files),
+        "weight_files_count": len(weight_files),
+        "weight_files_sample": weight_files[:5],
+        "has_config_json": has_config_json,
+        "config_model_type": config_model_type,
+    }
+
+
+def probe_acquired_weights_contract(
+    repo_id: str,
+    local_dir: Path | str,
+    *,
+    model_python: Path | str | None = None,
+    timeout: float = 15.0,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Run a fast post-acquire capability/smoke contract check for locally cached weights.
+
+    Checks local weight files, execution bridge classification, companion framework loader symbol,
+    known-future covariate support (including TimesFM XReg availability), and CUDA/device compatibility
+    without performing any network access.
+    """
+
+    contract = classify_weight_execution_contract(repo_id)
+    dir_path = Path(local_dir).expanduser()
+    disk_info = _inspect_local_weight_snapshot(dir_path)
+
+    mod_name = contract.get("companion_module")
+    pip_hint = contract.get("companion_package")
+    loader_kind = contract.get("loader_kind") or ""
+    companion_importable: bool | None = None
+    companion_version: str | None = None
+    companion_error: str | None = None
+    loader_matched: bool = False
+    loader_symbol: str | None = None
+    xreg_available: bool | None = None
+    device: str = "cpu"
+    cuda_available: bool = False
+    cuda_sm: list[int] | None = None
+
+    if mod_name:
+        py_exe = _resolve_hf_subprocess_python(model_python)
+        if py_exe is None:
+            in_host = mod_name in sys.modules and sys.modules[mod_name] is not None
+            if not in_host:
+                with contextlib.suppress(ImportError, ValueError):
+                    in_host = importlib.util.find_spec(mod_name) is not None
+            companion_importable = bool(in_host)
+            loader_matched = bool(in_host)
+            loader_symbol = mod_name if in_host else None
+            if not in_host:
+                companion_error = f"ModuleNotFoundError: No module named {mod_name!r}"
+        else:
+            clean_env = {
+                k: v
+                for k, v in sanitize_subprocess_env(os.environ, allow_hf_token=False).items()
+                if k not in ("PYTHONPATH", "PYTHONHOME")
+            }
+            clean_env["HF_HUB_OFFLINE"] = "1"
+            clean_env["TRANSFORMERS_OFFLINE"] = "1"
+            probe_payload = json.dumps({
+                "module": mod_name,
+                "package": pip_hint or mod_name,
+                "loader_kind": loader_kind,
+            })
+            parsed: dict[str, Any] | None = None
+            with contextlib.suppress(OSError):
+                proc, timed_out, cancelled = _run_subprocess_bounded(
+                    [str(py_exe), "-I", "-B", "-c", _COMPANION_IMPORT_PROBE_SCRIPT, probe_payload],
+                    timeout=max(2.0, float(timeout)),
+                    cancel=cancel,
+                    env=clean_env,
+                )
+                if not cancelled and not timed_out and proc is not None:
+                    raw_out = (proc.stdout or "").strip()
+                    if raw_out:
+                        with contextlib.suppress(ValueError):
+                            obj = json.loads(raw_out.splitlines()[-1])
+                            if isinstance(obj, dict):
+                                parsed = obj
+            if parsed is not None:
+                companion_importable = bool(parsed.get("importable", False))
+                companion_version = str(parsed["version"]) if parsed.get("version") else None
+                companion_error = str(parsed["error"])[:240] if parsed.get("error") else None
+                loader_matched = (
+                    bool(parsed["loader_matched"])
+                    if "loader_matched" in parsed
+                    else bool(companion_importable)
+                )
+                loader_symbol = str(parsed["loader_symbol"]) if parsed.get("loader_symbol") else None
+                if parsed.get("xreg_available") is not None:
+                    xreg_available = bool(parsed["xreg_available"])
+                device = str(parsed.get("device") or "cpu")
+                cuda_available = bool(parsed.get("cuda_available", False))
+                raw_sm = parsed.get("cuda_sm")
+                if isinstance(raw_sm, list) and len(raw_sm) == 2:
+                    cuda_sm = [int(raw_sm[0]), int(raw_sm[1])]
+
+    eff_known_future_cov = contract.get("supports_known_future_covariates")
+    if loader_kind == "timesfm25" and xreg_available is not None:
+        eff_known_future_cov = bool(xreg_available)
+
+    device_compatible = True
+    device_reason: str | None = None
+    if contract.get("cuda_only"):
+        if mod_name and companion_importable is not None and not cuda_available:
+            device_compatible = False
+            device_reason = "cuda_required"
+        elif contract.get("min_cuda_sm") and cuda_sm is not None:
+            req_sm = tuple(int(v) for v in contract["min_cuda_sm"])
+            if tuple(cuda_sm) < req_sm:
+                device_compatible = False
+                device_reason = f"cuda_sm_below_{req_sm[0]}_{req_sm[1]}"
+
+    blocking_reasons: list[str] = []
+    if not disk_info["has_weight_files"]:
+        blocking_reasons.append("no_weight_files_in_snapshot")
+    if contract["bridge_kind"] != "builtin_pretrained":
+        blocking_reasons.append(f"bridge_kind={contract['bridge_kind']}:requires_sandbox_py")
+    if mod_name and companion_importable is False:
+        blocking_reasons.append(f"companion_missing:{pip_hint or mod_name}")
+    elif mod_name and companion_importable is True and not loader_matched:
+        blocking_reasons.append(f"loader_mismatch:{loader_kind or mod_name}")
+    if not device_compatible and device_reason:
+        blocking_reasons.append(device_reason)
+
+    invocable_now = bool(
+        disk_info["has_weight_files"]
+        and contract["bridge_kind"] == "builtin_pretrained"
+        and (companion_importable is True)
+        and loader_matched
+        and device_compatible
+    )
+
+    warning_parts: list[str] = []
+    if mod_name and companion_importable is False:
+        detail = companion_error or f"module {mod_name!r} not importable"
+        warning_parts.append(
+            f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {contract['repo_id']!r} "
+            f"is not importable in model_python ({detail}). "
+            f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
+            "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
+        )
+    elif mod_name and companion_importable is True and not loader_matched:
+        warning_parts.append(
+            f"Companion framework {mod_name!r} is installed, but expected loader for {contract['repo_id']!r} "
+            f"({loader_kind}) was not found."
+        )
+    if not device_compatible and device_reason:
+        warning_parts.append(
+            f"Device compatibility check failed for {contract['repo_id']!r}: {device_reason} "
+            f"(detected device={device}, cuda_sm={cuda_sm})."
+        )
+    if contract["bridge_kind"] == "unbridged_model_python":
+        warning_parts.append(
+            f"Weights {contract['repo_id']!r} have no built-in ecogym_models pretrained bridge "
+            "(bridge_kind='unbridged_model_python'); template/predictor.py cannot call them directly "
+            "without a custom sandbox_py trainer + model_def.py artifact."
+        )
+    elif contract["bridge_kind"] == "builtin_pretrained" and eff_known_future_cov is False:
+        warning_parts.append(
+            f"Pretrained weights {contract['repo_id']!r} ({', '.join(contract['model_ids'])}) are univariate-only "
+            "(supports_known_future_covariates=False): use as an observational base/residual member alongside "
+            "a separate causal control head rather than expecting covariate/action probe sensitivity."
+        )
+
+    return {
+        "repo_id": contract["repo_id"],
+        "bridge_kind": contract["bridge_kind"],
+        "family": contract["family"],
+        "model_ids": list(contract["model_ids"]),
+        "primary_model_id": contract["primary_model_id"],
+        "ecogym_models_api": contract["ecogym_models_api"],
+        "predictor_invocable": bool(contract["predictor_invocable"]),
+        "invocable_now": invocable_now,
+        "supports_known_future_covariates": eff_known_future_cov,
+        "supports_past_covariates": contract.get("supports_past_covariates"),
+        "xreg_available": xreg_available,
+        "companion_module": mod_name,
+        "companion_package": pip_hint,
+        "companion_importable": companion_importable,
+        "companion_version": companion_version,
+        "companion_error": companion_error,
+        "loader_matched": loader_matched,
+        "loader_symbol": loader_symbol,
+        "device": device,
+        "cuda_available": cuda_available,
+        "cuda_sm": cuda_sm,
+        "device_compatible": device_compatible,
+        "blocking_reasons": blocking_reasons,
+        **disk_info,
+        "warning": " ".join(warning_parts) if warning_parts else None,
+    }
+
+
 def _check_companion_framework_warning(
     repo_id: str,
     *,
@@ -1830,57 +3062,127 @@ def _check_companion_framework_warning(
     if companion is None:
         return None
     mod_name, pip_hint = companion
-    py_exe = _resolve_hf_subprocess_python(model_python)
-    if py_exe is None:
-        # No isolated model_python found: fall back to host find_spec without blocking or crashing.
-        in_host = mod_name in sys.modules and sys.modules[mod_name] is not None
-        if not in_host:
-            with contextlib.suppress(ImportError, ValueError):
-                in_host = importlib.util.find_spec(mod_name) is not None
-        if in_host:
-            return None
+    probe = probe_acquired_weights_contract(
+        repo_id,
+        Path("."),
+        model_python=model_python,
+        timeout=timeout,
+        cancel=cancel,
+    )
+    if probe.get("companion_importable") is False:
+        detail = str(probe.get("companion_error") or f"module {mod_name!r} not importable")[:240]
         return (
             f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {repo_id!r} "
-            "is not currently importable (model_python runtime not found or package not installed). "
-            f"Weights are cached offline, but loading this checkpoint requires installing {pip_hint!r} "
-            "or reading the safetensors weights with custom PyTorch code."
+            f"is not importable in model_python ({detail}). "
+            f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
+            "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
         )
+    return None
 
-    clean_env = {
-        k: v
-        for k, v in sanitize_subprocess_env(os.environ, allow_hf_token=False).items()
-        if k not in ("PYTHONPATH", "PYTHONHOME")
-    }
-    clean_env["HF_HUB_OFFLINE"] = "1"
-    clean_env["TRANSFORMERS_OFFLINE"] = "1"
-    try:
-        proc, timed_out, cancelled = _run_subprocess_bounded(
-            [str(py_exe), "-I", "-B", "-c", _COMPANION_IMPORT_PROBE_SCRIPT, mod_name],
-            timeout=max(2.0, float(timeout)),
-            cancel=cancel,
-            env=clean_env,
-        )
-    except OSError:
-        return None
-    if cancelled or timed_out or proc is None:
-        return None
-    raw_out = (proc.stdout or "").strip()
-    if not raw_out:
-        return None
-    parsed: dict[str, Any] | None = None
-    with contextlib.suppress(ValueError):
-        obj = json.loads(raw_out.splitlines()[-1])
-        if isinstance(obj, dict):
-            parsed = obj
-    if parsed is None or parsed.get("importable") is True:
-        return None
-    detail = str(parsed.get("error") or f"module {mod_name!r} not importable")[:240]
-    return (
-        f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {repo_id!r} "
-        f"is not importable in model_python ({detail}). "
-        f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
-        "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
-    )
+
+def _find_canonical_cached_snapshot(
+    dest_root: Path,
+    reg: AcquiredResourceRegistry,
+    *,
+    clean_repo: str,
+    clean_rev: str | None,
+    remote_sha: str | None,
+    resolved_rev: str | None,
+    clean_allow: list[str] | None,
+    clean_ignore: list[str] | None,
+    preferred_dir: Path,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Find any verified local snapshot matching ``(repo_id, resolved_revision)`` and glob patterns."""
+
+    resolved_root = dest_root.resolve()
+    clean_repo_low = clean_repo.lower()
+    slug_low = clean_repo.replace("/", "__").lower()
+
+    # Collect candidate (dir_path, reg_entry_hint) pairs in deterministic priority order:
+    # 1) exact target_dir, 2) registry entries for clean_repo, 3) on-disk <owner>__<repo>* directories.
+    cand_pairs: list[tuple[Path, dict[str, Any] | None]] = []
+    seen_dirs: set[Path] = set()
+
+    def _add_candidate(dpath: Path, reg_hint: dict[str, Any] | None = None) -> None:
+        if not dpath.is_dir() or dpath.is_symlink():
+            return
+        try:
+            dres = dpath.resolve()
+            if not dres.is_relative_to(resolved_root) or dres == resolved_root:
+                return
+        except (OSError, RuntimeError):
+            return
+        if dres in seen_dirs:
+            return
+        seen_dirs.add(dres)
+        cand_pairs.append((dres, reg_hint))
+
+    reg_entries = [
+        e for e in reg.list_models() if str(e.get("repo_id") or "").lower() == clean_repo_low
+    ]
+    reg_by_dir: dict[Path, dict[str, Any]] = {}
+    for ent in reg_entries:
+        vdir = _resolve_verified_model_dir(dest_root, ent)
+        if vdir is not None:
+            reg_by_dir.setdefault(vdir, ent)
+
+    if preferred_dir.is_dir() and not preferred_dir.is_symlink():
+        with contextlib.suppress(OSError, RuntimeError):
+            _add_candidate(preferred_dir, reg_by_dir.get(preferred_dir.resolve()))
+    for ent in reg_entries:
+        vdir = _resolve_verified_model_dir(dest_root, ent)
+        if vdir is not None:
+            _add_candidate(vdir, ent)
+    with contextlib.suppress(OSError):
+        for child in sorted(dest_root.iterdir(), key=lambda p: p.name):
+            cname_low = child.name.lower()
+            if cname_low == slug_low or cname_low.startswith(slug_low + "@"):
+                reg_h = reg_by_dir.get(child.resolve()) if child.is_dir() and not child.is_symlink() else None
+                _add_candidate(child, reg_h)
+
+    for cand_dir, reg_hint in cand_pairs:
+        meta = _read_download_meta(cand_dir)
+        cached_meta = dict(reg_hint or {})
+        if isinstance(meta, dict):
+            cached_meta.update(meta)
+        if not cached_meta:
+            continue
+        meta_repo = str(cached_meta.get("repo_id") or "").strip()
+        if meta_repo.lower() != clean_repo_low:
+            continue
+        cached_allow = cached_meta.get("allow_patterns") or None
+        cached_ignore = cached_meta.get("ignore_patterns") or None
+        if (cached_allow != clean_allow) or (cached_ignore != clean_ignore):
+            continue
+
+        cached_resolved = str(cached_meta.get("resolved_revision") or "").strip() or None
+        cached_rev = cached_resolved or (str(cached_meta.get("revision") or "").strip() or None)
+        cached_aliases = set(_entry_revision_aliases(cached_meta))
+
+        if remote_sha is not None:
+            rev_match = (cached_resolved == remote_sha) or (
+                cached_resolved is None and cached_rev == remote_sha
+            )
+        elif clean_rev is None:
+            # Offline / metadata unavailable and caller did not pin a revision -> reuse verified local snapshot.
+            rev_match = True
+        else:
+            rev_match = (
+                (cached_resolved == clean_rev)
+                or (cached_rev == clean_rev)
+                or (resolved_rev is not None and cached_rev == resolved_rev)
+                or (clean_rev in cached_aliases)
+            )
+        if not rev_match:
+            continue
+        try:
+            _verify_no_escaping_symlinks(cand_dir)
+        except ValueError:
+            continue
+        _sb, fcnt = _tree_stats(cand_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME}))
+        if fcnt > 0:
+            return cand_dir, cached_meta
+    return None
 
 
 def _target_dir_name(repo_id: str, revision: str | None) -> str:
@@ -1941,9 +3243,10 @@ def download_model_weights(
     """Download Agent-chosen HuggingFace model weights on the HOST into a read-only offline directory.
 
     Serialized process-wide via ``_DOWNLOAD_LOCK`` for race-free quota enforcement and atomic swaps.
-    Enforces strict ``repo_id`` / ``revision`` / glob validation, per-repo and fresh post-download
-    total disk quotas, symlink-escape rejection on the downloaded tree, and ``a+rX`` permissions so
-    sandboxed training/inference can load weights offline via ``ECOGYM_ACQUIRED_MODELS_DIR``.
+    Enforces strict ``repo_id`` / ``revision`` / glob validation, canonical ``(repo_id, resolved_revision)``
+    cache reuse with alias reconciliation, per-repo and fresh post-download total disk quotas,
+    symlink-escape rejection on the downloaded tree, ``a+rX`` permissions, and a fast post-acquire
+    execution/capability contract probe.
     """
 
     clean_repo = validate_repo_id(repo_id)
@@ -1951,6 +3254,7 @@ def download_model_weights(
     clean_allow = validate_glob_patterns(allow_patterns, label="allow_patterns")
     clean_ignore = validate_glob_patterns(ignore_patterns, label="ignore_patterns")
     clean_reason = str(reason or "").strip()
+    weight_contract = classify_weight_execution_contract(clean_repo)
 
     eff_max_repo_gb = _resolve_quota_gb(max_repo_gb, MAX_ACQUIRED_REPO_GB_ENV, DEFAULT_MAX_ACQUIRED_REPO_GB)
     eff_max_total_gb = _resolve_quota_gb(max_total_gb, MAX_ACQUIRED_TOTAL_GB_ENV, DEFAULT_MAX_ACQUIRED_TOTAL_GB)
@@ -1982,6 +3286,7 @@ def download_model_weights(
         return {
             "ok": False,
             "repo_id": clean_repo,
+            "canonical_key": canonical_model_key(clean_repo, clean_rev),
             "revision": clean_rev or "main",
             "resolved_revision": clean_rev or "",
             "local_path": "",
@@ -1989,6 +3294,7 @@ def download_model_weights(
             "size_mb": 0.0,
             "files_count": 0,
             "cached": False,
+            "execution_contract": weight_contract,
             "reason": clean_reason,
             "error": err_msg,
         }
@@ -2009,6 +3315,7 @@ def download_model_weights(
             return {
                 "ok": False,
                 "repo_id": clean_repo,
+                "canonical_key": canonical_model_key(clean_repo, clean_rev),
                 "revision": clean_rev or "main",
                 "resolved_revision": clean_rev or "",
                 "local_path": "",
@@ -2016,81 +3323,74 @@ def download_model_weights(
                 "size_mb": 0.0,
                 "files_count": 0,
                 "cached": False,
+                "execution_contract": weight_contract,
                 "reason": clean_reason,
                 "error": "huggingface_hub download cancelled",
             }
         remote_sha = validate_revision(info.get("sha")) if (info and info.get("sha")) else None
         resolved_rev = remote_sha or clean_rev
 
-        # Reuse existing cached directory if same (repo_id, resolved_revision) and patterns match.
-        if target_dir.is_dir() and not target_dir.is_symlink():
-            meta = _read_download_meta(target_dir)
-            reg_entry = reg.get_model(clean_repo, revision=clean_rev)
-            reg_matches_target = False
-            if reg_entry is not None:
-                rel_p = str(reg_entry.get("rel_path") or "").strip()
-                if rel_p and not rel_p.startswith(("/", "\\")) and ".." not in Path(rel_p).parts:
-                    with contextlib.suppress(OSError, RuntimeError):
-                        reg_matches_target = (resolved_root / rel_p).resolve() == target_dir.resolve()
-                if not reg_matches_target:
-                    with contextlib.suppress(OSError, RuntimeError):
-                        reg_matches_target = (
-                            Path(str(reg_entry.get("local_path", ""))).resolve() == target_dir.resolve()
-                        )
-            cached_meta = meta or (reg_entry if reg_matches_target else None)
-            if cached_meta is not None and cached_meta.get("repo_id") == clean_repo:
-                cached_allow = cached_meta.get("allow_patterns") or None
-                cached_ignore = cached_meta.get("ignore_patterns") or None
-                cached_resolved = str(cached_meta.get("resolved_revision") or "").strip() or None
-                cached_rev = cached_resolved or (str(cached_meta.get("revision") or "").strip() or None)
-                patterns_match = (cached_allow == clean_allow) and (cached_ignore == clean_ignore)
-                if remote_sha is not None:
-                    rev_match = cached_rev == remote_sha
-                else:
-                    rev_match = (
-                        (resolved_rev is None)
-                        or (cached_rev == resolved_rev)
-                        or (clean_rev is not None and cached_meta.get("revision") == clean_rev)
-                    )
-                if patterns_match and rev_match:
-                    _verify_no_escaping_symlinks(target_dir)
-                    size_bytes, files_count = _tree_stats(
-                        target_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME})
-                    )
-                    if files_count > 0:
-                        _chmod_readable_tree(target_dir)
-                        eff_resolved_rev = remote_sha or cached_resolved or resolved_rev or ""
-                        recorded = reg.record_model(
-                            clean_repo,
-                            local_path=target_dir,
-                            revision=clean_rev,
-                            resolved_revision=eff_resolved_rev,
-                            size_bytes=size_bytes,
-                            files_count=files_count,
-                            reason=clean_reason or str(cached_meta.get("reason") or ""),
-                            allow_patterns=clean_allow,
-                            ignore_patterns=clean_ignore,
-                        )
-                        companion_warn = _check_companion_framework_warning(
-                            clean_repo,
-                            model_python=model_python,
-                            timeout=min(15.0, max(2.0, deadline - time.monotonic())),
-                            cancel=cancel,
-                        )
-                        return {
-                            "ok": True,
-                            "repo_id": clean_repo,
-                            "revision": recorded["revision"],
-                            "resolved_revision": recorded["resolved_revision"],
-                            "local_path": recorded["local_path"],
-                            "rel_path": recorded["rel_path"],
-                            "size_bytes": size_bytes,
-                            "size_mb": recorded["size_mb"],
-                            "files_count": files_count,
-                            "cached": True,
-                            "reason": clean_reason,
-                            **({"warning": companion_warn} if companion_warn else {}),
-                        }
+        # Canonical cache lookup: reuse ANY verified local snapshot matching (repo_id, resolved_revision)
+        # and glob patterns across both unpinned and pinned directories, reconciling aliases cleanly.
+        cached_hit = _find_canonical_cached_snapshot(
+            dest_root,
+            reg,
+            clean_repo=clean_repo,
+            clean_rev=clean_rev,
+            remote_sha=remote_sha,
+            resolved_rev=resolved_rev,
+            clean_allow=clean_allow,
+            clean_ignore=clean_ignore,
+            preferred_dir=target_dir,
+        )
+        if cached_hit is not None:
+            matched_dir, cached_meta = cached_hit
+            size_bytes, files_count = _tree_stats(
+                matched_dir, exclude_names=frozenset({_DOWNLOAD_META_FILENAME})
+            )
+            _chmod_readable_tree(matched_dir)
+            cached_resolved = str(cached_meta.get("resolved_revision") or "").strip() or None
+            eff_resolved_rev = remote_sha or cached_resolved or resolved_rev or ""
+            cap_probe = probe_acquired_weights_contract(
+                clean_repo,
+                matched_dir,
+                model_python=model_python,
+                timeout=min(15.0, max(2.0, deadline - time.monotonic())),
+                cancel=cancel,
+            )
+            recorded = reg.record_model(
+                clean_repo,
+                local_path=matched_dir,
+                revision=clean_rev,
+                resolved_revision=eff_resolved_rev,
+                size_bytes=size_bytes,
+                files_count=files_count,
+                reason=clean_reason or str(cached_meta.get("reason") or ""),
+                allow_patterns=clean_allow,
+                ignore_patterns=clean_ignore,
+                execution_contract=weight_contract,
+                capability_probe=cap_probe,
+            )
+            probe_warn = cap_probe.get("warning")
+            is_unbridged = weight_contract.get("bridge_kind") == "unbridged_model_python"
+            return {
+                "ok": True,
+                "repo_id": clean_repo,
+                "canonical_key": recorded["canonical_key"],
+                "revision": recorded["revision"],
+                "resolved_revision": recorded["resolved_revision"],
+                "local_path": recorded["local_path"],
+                "rel_path": recorded["rel_path"],
+                "size_bytes": size_bytes,
+                "size_mb": recorded["size_mb"],
+                "files_count": files_count,
+                "cached": True,
+                "execution_contract": weight_contract,
+                "capability_probe": cap_probe,
+                "reason": clean_reason,
+                **({"warning": probe_warn} if (probe_warn and not is_unbridged) else {}),
+                **({"bridge_warning": probe_warn} if (probe_warn and is_unbridged) else {}),
+            }
 
         # Disk quota pre-check before starting any download.
         current_total_bytes, _ = _tree_stats(
@@ -2101,6 +3401,7 @@ def download_model_weights(
             return {
                 "ok": False,
                 "repo_id": clean_repo,
+                "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                 "revision": clean_rev or resolved_rev or "main",
                 "resolved_revision": resolved_rev or "",
                 "local_path": "",
@@ -2108,6 +3409,7 @@ def download_model_weights(
                 "size_mb": 0.0,
                 "files_count": 0,
                 "cached": False,
+                "execution_contract": weight_contract,
                 "reason": clean_reason,
                 "error": (
                     f"acquired models total disk quota exceeded "
@@ -2121,6 +3423,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2128,6 +3431,7 @@ def download_model_weights(
                     "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
                     "files_count": 0,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": (
                         f"repo {clean_repo!r} estimated size ({estimated_bytes / (1024**3):.2f} GiB) "
@@ -2138,6 +3442,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2145,6 +3450,7 @@ def download_model_weights(
                     "size_mb": round(int(estimated_bytes) / (1024 * 1024), 2),
                     "files_count": 0,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": (
                         f"downloading {clean_repo!r} ({estimated_bytes / (1024**3):.2f} GiB) would exceed "
@@ -2170,6 +3476,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2177,6 +3484,7 @@ def download_model_weights(
                     "size_mb": 0.0,
                     "files_count": 0,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": err_msg,
                 }
@@ -2190,6 +3498,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2197,6 +3506,7 @@ def download_model_weights(
                     "size_mb": 0.0,
                     "files_count": 0,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": (
                         f"downloaded repo {clean_repo!r} yielded 0 files "
@@ -2207,6 +3517,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2214,6 +3525,7 @@ def download_model_weights(
                     "size_mb": round(size_bytes / (1024 * 1024), 2),
                     "files_count": files_count,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": (
                         f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) "
@@ -2228,6 +3540,7 @@ def download_model_weights(
                 return {
                     "ok": False,
                     "repo_id": clean_repo,
+                    "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                     "revision": clean_rev or resolved_rev or "main",
                     "resolved_revision": resolved_rev or "",
                     "local_path": "",
@@ -2235,6 +3548,7 @@ def download_model_weights(
                     "size_mb": round(size_bytes / (1024 * 1024), 2),
                     "files_count": files_count,
                     "cached": False,
+                    "execution_contract": weight_contract,
                     "reason": clean_reason,
                     "error": (
                         f"downloaded repo {clean_repo!r} ({size_bytes / (1024**3):.2f} GiB) exceeds "
@@ -2246,6 +3560,7 @@ def download_model_weights(
             downloaded_at = datetime.now(UTC).isoformat()
             meta_payload = {
                 "repo_id": clean_repo,
+                "canonical_key": canonical_model_key(clean_repo, resolved_rev),
                 "requested_revision": clean_rev or "",
                 "revision": clean_rev or resolved_rev or "main",
                 "resolved_revision": resolved_rev or "",
@@ -2267,6 +3582,13 @@ def download_model_weights(
                 os.chmod(dest_root, stat.S_IMODE(dest_root.stat().st_mode) | 0o555)
             _chmod_readable_tree(target_dir)
 
+            cap_probe = probe_acquired_weights_contract(
+                clean_repo,
+                target_dir,
+                model_python=model_python,
+                timeout=min(15.0, max(2.0, deadline - time.monotonic())),
+                cancel=cancel,
+            )
             recorded = reg.record_model(
                 clean_repo,
                 local_path=target_dir,
@@ -2278,20 +3600,19 @@ def download_model_weights(
                 allow_patterns=clean_allow,
                 ignore_patterns=clean_ignore,
                 downloaded_at=downloaded_at,
+                execution_contract=weight_contract,
+                capability_probe=cap_probe,
             )
             with contextlib.suppress(Exception):
                 from .catalog import invalidate_capability_cache
 
                 invalidate_capability_cache()
-            companion_warn = _check_companion_framework_warning(
-                clean_repo,
-                model_python=model_python,
-                timeout=min(15.0, max(2.0, deadline - time.monotonic())),
-                cancel=cancel,
-            )
+            probe_warn = cap_probe.get("warning")
+            is_unbridged = weight_contract.get("bridge_kind") == "unbridged_model_python"
             return {
                 "ok": True,
                 "repo_id": clean_repo,
+                "canonical_key": recorded["canonical_key"],
                 "revision": recorded["revision"],
                 "resolved_revision": recorded["resolved_revision"],
                 "local_path": recorded["local_path"],
@@ -2300,8 +3621,11 @@ def download_model_weights(
                 "size_mb": recorded["size_mb"],
                 "files_count": files_count,
                 "cached": False,
+                "execution_contract": weight_contract,
+                "capability_probe": cap_probe,
                 "reason": clean_reason,
-                **({"warning": companion_warn} if companion_warn else {}),
+                **({"warning": probe_warn} if (probe_warn and not is_unbridged) else {}),
+                **({"bridge_warning": probe_warn} if (probe_warn and is_unbridged) else {}),
             }
         finally:
             if staging_dir is not None and staging_dir.exists():
@@ -2315,6 +3639,7 @@ __all__ = [
     "ACQUIRED_REGISTRY_SCHEMA",
     "DEFAULT_MAX_ACQUIRED_REPO_GB",
     "DEFAULT_MAX_ACQUIRED_TOTAL_GB",
+    "EXECUTION_BRIDGE_KINDS",
     "IMPORT_SMOKE_TIMEOUT_SECONDS",
     "MAX_ACQUIRED_REPO_GB_ENV",
     "MAX_ACQUIRED_TOTAL_GB_ENV",
@@ -2323,8 +3648,12 @@ __all__ = [
     "AcquiredResourceRegistry",
     "acquired_models_root",
     "acquired_repo_ids",
+    "canonical_model_key",
+    "classify_package_execution_contract",
+    "classify_weight_execution_contract",
     "download_model_weights",
     "install_model_package",
+    "probe_acquired_weights_contract",
     "sanitize_subprocess_env",
     "smoke_check_installed_packages",
     "validate_glob_patterns",
