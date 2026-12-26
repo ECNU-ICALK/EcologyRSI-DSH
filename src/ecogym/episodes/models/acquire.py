@@ -1434,7 +1434,7 @@ class AcquiredResourceRegistry:
             for k_str, ent, _iv, _ex in items:
                 if "@" not in k_str and k_str.lower() == merged["repo_id"].lower():
                     has_unpinned_alias = True
-                if not str(ent.get("requested_revision") or "").strip():
+                if "requested_revision" in ent and not str(ent.get("requested_revision") or "").strip():
                     has_unpinned_alias = True
                 for al in _entry_revision_aliases(ent):
                     if al not in seen_aliases:

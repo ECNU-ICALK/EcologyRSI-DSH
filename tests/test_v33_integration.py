@@ -122,6 +122,36 @@ class TestV33CrossClusterAcquireEvolverWiring(unittest.TestCase):
         self.assertEqual(mod_row["acquire_execution_contract"]["bridge_kind"], "builtin_pretrained")
         self.assertIn("仅单变量", mod_row["bridge_badge"])
 
+    def test_legacy_pinned_registry_entry_preserves_pinned_key_and_omits_blank_requested_revision(self) -> None:
+        import json
+
+        from ecogym.episodes.models.acquire import AcquiredResourceRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            acq_dir = Path(tmp) / "acquired_models"
+            acq_dir.mkdir()
+            (acq_dir / "registry.json").write_text(
+                json.dumps({
+                    "schema": "ecogym.acquired-resources/1",
+                    "packages": {},
+                    "models": {
+                        "org/legacy-pinned@v1": {
+                            "repo_id": "org/legacy-pinned",
+                            "revision": "v1",
+                            "local_path": str(acq_dir / "org__legacy-pinned@v1"),
+                            "reason": "pinned legacy",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            reg = AcquiredResourceRegistry(acq_dir)
+            snap = reg.snapshot()
+            self.assertIn("org/legacy-pinned@v1", snap["models"])
+            entry = snap["models"]["org/legacy-pinned@v1"]
+            self.assertEqual(entry["revision"], "v1")
+            self.assertNotIn("requested_revision", entry)
+
 
 class TestV33CrossClusterBrokerFeatureSchemaThreading(unittest.TestCase):
     """Cluster 2 (sequence_features/worker_main) <-> broker.py <-> Cluster 3 (evolver.py)."""
