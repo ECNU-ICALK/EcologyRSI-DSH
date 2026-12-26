@@ -38,6 +38,7 @@ from .scoring import skill
 
 _EPOCH = np.datetime64("1899-12-30T00:00:00")
 _SIGN_EPS = 1e-9
+_PAST_MISSING_HINT_THRESHOLD = 0.25
 DEFAULT_LOCAL_PROBE_SAMPLE_SIZE = 24
 
 DiagnosticFn = Callable[[Evaluation, Mapping[str, Any], np.ndarray | None], dict[str, Any]]
@@ -920,6 +921,22 @@ def _probe_horizon_valid_mask(
     return valid & changed
 
 
+def _sparse_past_diagnostic_hint(
+    past_col: str,
+    column: str,
+    past_missing_share: float | None,
+) -> str | None:
+    """Return a concise actionable hint when valid probe origins frequently lack ``past(t)``."""
+
+    if past_missing_share is None or past_missing_share < _PAST_MISSING_HINT_THRESHOLD:
+        return None
+    return (
+        f"Sparse past sensor: past({past_col}, t) is NaN on {past_missing_share:.1%} of valid "
+        f"probe origins while future_known({column}, t+h) is finite; avoid raw future(t+h)-past(t) "
+        f"without forward-fill/median imputation or direct future-level anchoring."
+    )
+
+
 def _evaluate_probe_deltas(
     dy: np.ndarray,
     *,
@@ -928,11 +945,16 @@ def _evaluate_probe_deltas(
     min_abs_delta: float | None,
     max_abs_delta: float | None,
     eligible_count: int,
+    zero_floor_origin_values: np.ndarray | None = None,
+    zero_floor_base_values: np.ndarray | None = None,
+    zero_floor_value: float = 0.0,
+    zero_floor_eps: float = _SIGN_EPS,
 ) -> dict[str, Any]:
     n = int(dy.size)
+    use_zero_floor = zero_floor_origin_values is not None and expected_sign in (-1, 1)
     if n == 0:
         nan = float("nan")
-        return {
+        empty: dict[str, Any] = {
             "n": 0,
             "eligible": int(eligible_count),
             "mean_delta": nan,
@@ -946,6 +968,18 @@ def _evaluate_probe_deltas(
             "passed": False,
             "reason": "no_valid_origins",
         }
+        if use_zero_floor:
+            empty.update({
+                "origin_active_n": 0,
+                "active_n": 0,
+                "active_compliance_rate": nan,
+                "active_mean_delta": nan,
+                "active_median_delta": nan,
+                "zero_floor_n": 0,
+                "zero_floor_violations": 0,
+                "zero_floor_non_increasing_rate": nan,
+            })
+        return empty
 
     mean_d = float(np.mean(dy))
     med_d = float(np.median(dy))
@@ -978,6 +1012,90 @@ def _evaluate_probe_deltas(
         non_viol_mask = ok_mask
     else:
         raise ValueError(f"expected_sign must be -1, 0, or 1, got {expected_sign}")
+
+    if use_zero_floor:
+        assert zero_floor_origin_values is not None
+        s0 = np.asarray(zero_floor_origin_values, dtype=np.float64)
+        if s0.shape != dy.shape:
+            raise ValueError(f"zero_floor_origin_values shape {s0.shape} != dy shape {dy.shape}")
+        eps = max(float(zero_floor_eps), 0.0)
+        origin_floor_mask = np.isfinite(s0) & (s0 <= float(zero_floor_value) + eps)
+        origin_active_n = int(np.count_nonzero(~origin_floor_mask))
+        # On depletion probes (expected_sign == -1) over a nonnegative state, an unperturbed
+        # prediction already saturated at the lower floor (y_base <= zero_floor_value) cannot
+        # physically decrease below the floor either; still require dy <= +eps (100%) on it.
+        if expected_sign == -1 and zero_floor_base_values is not None:
+            yb = np.asarray(zero_floor_base_values, dtype=np.float64)
+            if yb.shape != dy.shape:
+                raise ValueError(f"zero_floor_base_values shape {yb.shape} != dy shape {dy.shape}")
+            base_floor_mask = np.isfinite(yb) & (yb <= float(zero_floor_value) + eps)
+            floor_mask = origin_floor_mask | base_floor_mask
+        else:
+            floor_mask = origin_floor_mask
+        active_mask = ~floor_mask
+        active_n = int(np.count_nonzero(active_mask))
+        floor_n = int(np.count_nonzero(floor_mask))
+
+        if active_n > 0:
+            active_compliance = float(np.mean(ok_mask[active_mask]))
+            active_strict = float(np.mean(strict_mask[active_mask]))
+            active_mean_d = float(np.mean(dy[active_mask]))
+            active_med_d = float(np.median(dy[active_mask]))
+            active_passed = active_compliance >= min_compliance
+        else:
+            active_compliance = float("nan")
+            active_strict = float("nan")
+            active_mean_d = float("nan")
+            active_med_d = float("nan")
+            # Anti-cheat guard: if origins actually had y0 > floor (origin_active_n > 0) yet the
+            # model saturated 100% of base forecasts at the floor, fail instead of waiving strict check.
+            active_passed = origin_active_n == 0
+
+        if floor_n > 0:
+            floor_ok = (dy[floor_mask] <= eps) if expected_sign == -1 else (dy[floor_mask] >= -eps)
+            floor_violations = int(np.count_nonzero(~floor_ok))
+            floor_rate = float(np.mean(floor_ok))
+            floor_passed = floor_violations == 0
+        else:
+            floor_violations = 0
+            floor_rate = 1.0
+            floor_passed = True
+
+        passed = bool(active_passed and floor_passed)
+        compliance = active_compliance if active_n > 0 else (0.0 if origin_active_n > 0 else floor_rate)
+        if passed:
+            reason = "ok"
+        elif not floor_passed and not active_passed:
+            reason = "zero_floor_violation_and_below_min_compliance"
+        elif not floor_passed:
+            reason = "zero_floor_violation"
+        elif active_n == 0 and origin_active_n > 0:
+            reason = "all_active_predictions_at_zero_floor"
+        else:
+            reason = "below_min_compliance"
+
+        return {
+            "n": n,
+            "eligible": int(eligible_count),
+            "mean_delta": mean_d,
+            "median_delta": med_d,
+            "p10_delta": p10_d,
+            "p90_delta": p90_d,
+            "mean_abs_delta": mean_abs,
+            "compliance_rate": compliance,
+            "strict_sign_rate": active_strict if active_n > 0 else float(np.mean(strict_mask)),
+            "non_violating_rate": float(np.mean(non_viol_mask)),
+            "origin_active_n": origin_active_n,
+            "active_n": active_n,
+            "active_compliance_rate": active_compliance,
+            "active_mean_delta": active_mean_d,
+            "active_median_delta": active_med_d,
+            "zero_floor_n": floor_n,
+            "zero_floor_violations": floor_violations,
+            "zero_floor_non_increasing_rate": floor_rate,
+            "passed": passed,
+            "reason": reason,
+        }
 
     compliance = float(np.mean(ok_mask))
     passed = compliance >= min_compliance
@@ -1088,6 +1206,10 @@ def run_counterfactual_probe(
             allowed_h = None
         interval_check = allowed_h is not None
         cond_col = raw_spec.get("condition_column")
+        raw_zf_col = raw_spec.get("zero_floor_origin_col")
+        zero_floor_col = str(raw_zf_col).strip() if raw_zf_col else None
+        zero_floor_val = float(raw_spec.get("zero_floor_value", 0.0))
+        zero_floor_eps = float(raw_spec.get("zero_floor_eps", _SIGN_EPS))
 
         base_entry: dict[str, Any] = {
             "name": name,
@@ -1102,6 +1224,8 @@ def run_counterfactual_probe(
         }
         if cond_col:
             base_entry["condition_column"] = str(cond_col)
+        if zero_floor_col:
+            base_entry["zero_floor_origin_col"] = zero_floor_col
 
         if target not in task.target_names:
             planned.append({
@@ -1152,9 +1276,11 @@ def run_counterfactual_probe(
                     })
                     continue
 
-        # Evaluate optional origin condition filter before sampling.
+        # Evaluate optional origin condition filter and zero-floor column readability before sampling.
         try:
             cond_mask = _probe_condition_mask(base_origins, raw_spec)
+            if zero_floor_col:
+                _ = base_origins.past(zero_floor_col, 0)
         except (KeyError, LeakageError) as exc:
             planned.append({
                 "skipped": {
@@ -1265,6 +1391,9 @@ def run_counterfactual_probe(
             "min_abs_delta": min_abs_delta,
             "max_abs_delta": max_abs_delta,
             "interval_check": interval_check,
+            "zero_floor_col": zero_floor_col,
+            "zero_floor_val": zero_floor_val,
+            "zero_floor_eps": zero_floor_eps,
             "base_entry": base_entry,
             "work_idx": work_idx,
             "work_origins": work_origins,
@@ -1326,6 +1455,9 @@ def run_counterfactual_probe(
         min_abs_delta = plan["min_abs_delta"]
         max_abs_delta = plan["max_abs_delta"]
         interval_check = plan["interval_check"]
+        zero_floor_col = plan["zero_floor_col"]
+        zero_floor_val = plan["zero_floor_val"]
+        zero_floor_eps = plan["zero_floor_eps"]
         base_entry = plan["base_entry"]
         work_idx = plan["work_idx"]
         work_origins = plan["work_origins"]
@@ -1337,23 +1469,43 @@ def run_counterfactual_probe(
         base_preds = {k: v[base_pos] for k, v in base_union_preds.items()}
         pert_preds = {k: v[pert_pos] for k, v in pert_group_preds[pert_key].items()}
 
+        zf_lag0 = work_origins.past(zero_floor_col, 0) if zero_floor_col else None
+        past_col = task.future_pairings.get(column, column)
+        past_lag0: np.ndarray | None = None
+        if past_col in work_origins._frame.columns:
+            try:
+                past_lag0 = work_origins.past(past_col, 0)
+            except (KeyError, LeakageError):
+                past_lag0 = None
+
         horizon_reports: dict[int, dict[str, Any]] = {}
         all_dy: list[np.ndarray] = []
+        all_zf: list[np.ndarray] = []
+        all_yb: list[np.ndarray] = []
         active_verdicts: list[bool] = []
+        total_valid_pert = 0
+        total_past_missing = 0
         for h in probe_horizons:
             cell_key = f"{target}@{h}"
             if cell_key not in base_preds:
                 continue
             y_base = base_preds[cell_key]
             y_pert = pert_preds[cell_key]
-            valid = (
-                _probe_horizon_valid_mask(
-                    work_origins, perturbed_origins, column, h, delta, interval_check=interval_check
-                )
-                & np.isfinite(y_base)
-                & np.isfinite(y_pert)
+            valid_pert = _probe_horizon_valid_mask(
+                work_origins, perturbed_origins, column, h, delta, interval_check=interval_check
             )
+            n_valid_pert = int(np.count_nonzero(valid_pert))
+            if past_lag0 is not None and n_valid_pert > 0:
+                n_past_miss = int(np.count_nonzero(~np.isfinite(past_lag0[valid_pert])))
+                h_past_missing_share: float | None = float(n_past_miss) / float(n_valid_pert)
+                total_valid_pert += n_valid_pert
+                total_past_missing += n_past_miss
+            else:
+                h_past_missing_share = None
+            valid = valid_pert & np.isfinite(y_base) & np.isfinite(y_pert)
             dy = y_pert[valid] - y_base[valid]
+            zf_h = zf_lag0[valid] if zf_lag0 is not None else None
+            yb_h = y_base[valid] if zf_lag0 is not None else None
             h_rep = _evaluate_probe_deltas(
                 dy,
                 expected_sign=expected_sign,
@@ -1361,13 +1513,31 @@ def run_counterfactual_probe(
                 min_abs_delta=min_abs_delta,
                 max_abs_delta=max_abs_delta,
                 eligible_count=work_origins.size,
+                zero_floor_origin_values=zf_h,
+                zero_floor_base_values=yb_h,
+                zero_floor_value=zero_floor_val,
+                zero_floor_eps=zero_floor_eps,
             )
+            h_rep["past_missing_share"] = h_past_missing_share
             horizon_reports[h] = h_rep
             if dy.size > 0:
                 all_dy.append(dy)
+                if zf_h is not None:
+                    all_zf.append(zf_h)
+                    assert yb_h is not None
+                    all_yb.append(yb_h)
                 active_verdicts.append(bool(h_rep["passed"]))
 
+        past_missing_share: float | None = (
+            float(total_past_missing) / float(total_valid_pert)
+            if (past_lag0 is not None and total_valid_pert > 0)
+            else None
+        )
+        sparse_past_hint = _sparse_past_diagnostic_hint(past_col, column, past_missing_share)
+
         combined_dy = np.concatenate(all_dy) if all_dy else np.empty(0, dtype=np.float64)
+        combined_zf = np.concatenate(all_zf) if (zf_lag0 is not None and all_zf) else None
+        combined_yb = np.concatenate(all_yb) if (zf_lag0 is not None and all_yb) else None
         overall_stats = _evaluate_probe_deltas(
             combined_dy,
             expected_sign=expected_sign,
@@ -1375,12 +1545,18 @@ def run_counterfactual_probe(
             min_abs_delta=min_abs_delta,
             max_abs_delta=max_abs_delta,
             eligible_count=work_origins.size * len(horizon_reports),
+            zero_floor_origin_values=combined_zf,
+            zero_floor_base_values=combined_yb,
+            zero_floor_value=zero_floor_val,
+            zero_floor_eps=zero_floor_eps,
         )
         if not active_verdicts:
             skipped_count += 1
             results.append({
                 **base_entry,
                 **overall_stats,
+                "past_missing_share": past_missing_share,
+                **({"diagnostic_hint": sparse_past_hint} if sparse_past_hint is not None else {}),
                 "n_total": 0,
                 "status": "skipped_no_valid_origins",
                 "passed": None,
@@ -1389,26 +1565,59 @@ def run_counterfactual_probe(
             })
             continue
 
+        if (
+            zero_floor_col is not None
+            and expected_sign != 0
+            and int(overall_stats.get("origin_active_n", 0)) == 0
+            and int(overall_stats.get("zero_floor_violations", 0)) == 0
+        ):
+            skipped_count += 1
+            results.append({
+                **base_entry,
+                **overall_stats,
+                "past_missing_share": past_missing_share,
+                **({"diagnostic_hint": sparse_past_hint} if sparse_past_hint is not None else {}),
+                "n_total": int(combined_dy.size),
+                "status": "skipped_no_valid_origins",
+                "passed": None,
+                "reason": "no active origins above zero floor",
+                "horizons": horizon_reports,
+            })
+            continue
+
         if expected_sign == 0:
             probe_passed = all(active_verdicts)
             bad_h = [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
         else:
-            opp_or_weak_h = [
-                str(h)
-                for h, rep in sorted(horizon_reports.items())
-                if rep["n"] > 0
-                and (
-                    expected_sign * float(rep["median_delta"]) < -_SIGN_EPS
-                    or expected_sign * float(rep["mean_delta"]) < -_SIGN_EPS
+            opp_or_weak_h = []
+            for h, rep in sorted(horizon_reports.items()):
+                if rep["n"] <= 0:
+                    continue
+                if zero_floor_col is not None:
+                    if int(rep.get("zero_floor_violations", 0)) > 0:
+                        opp_or_weak_h.append(str(h))
+                        continue
+                    if int(rep.get("active_n", 0)) == 0:
+                        if int(rep.get("origin_active_n", 0)) > 0:
+                            opp_or_weak_h.append(str(h))
+                        continue
+                    h_med = float(rep["active_median_delta"])
+                    h_mean = float(rep["active_mean_delta"])
+                else:
+                    h_med = float(rep["median_delta"])
+                    h_mean = float(rep["mean_delta"])
+                if (
+                    expected_sign * h_med < -_SIGN_EPS
+                    or expected_sign * h_mean < -_SIGN_EPS
                     or (
                         not rep["passed"]
                         and (
                             float(rep["compliance_rate"]) <= min(0.5, min_compliance)
-                            or expected_sign * float(rep["mean_delta"]) <= _SIGN_EPS
+                            or expected_sign * h_mean <= _SIGN_EPS
                         )
                     )
-                )
-            ]
+                ):
+                    opp_or_weak_h.append(str(h))
             probe_passed = bool(overall_stats["passed"]) and not opp_or_weak_h
             bad_h = (
                 opp_or_weak_h
@@ -1423,7 +1632,20 @@ def run_counterfactual_probe(
             failed_count += 1
             failed_names.append(name)
             status = "failed"
-            reason = ("failed_horizons:" + ",".join(bad_h)) if bad_h else "below_min_compliance"
+            if zero_floor_col is not None and int(overall_stats.get("zero_floor_violations", 0)) > 0:
+                reason = (
+                    f"zero_floor_violation:horizons:{','.join(bad_h)}"
+                    if bad_h
+                    else "zero_floor_violation"
+                )
+            elif (
+                zero_floor_col is not None
+                and int(overall_stats.get("active_n", 0)) == 0
+                and int(overall_stats.get("origin_active_n", 0)) > 0
+            ):
+                reason = "all_active_predictions_at_zero_floor"
+            else:
+                reason = ("failed_horizons:" + ",".join(bad_h)) if bad_h else "below_min_compliance"
 
         if expected_sign != 0:
             active_control_total += 1
@@ -1438,9 +1660,18 @@ def run_counterfactual_probe(
             else:
                 invariance_failed += 1
 
+        comp_val = float(overall_stats["compliance_rate"])
+        is_marginal = probe_passed and (
+            (math.isfinite(comp_val) and comp_val < min(1.0, min_compliance + 0.05))
+            or any(rep["n"] > 0 and not rep["passed"] for rep in horizon_reports.values())
+        )
+        hint = sparse_past_hint if ((not probe_passed) or is_marginal) else None
+
         results.append({
             **base_entry,
             **overall_stats,
+            "past_missing_share": past_missing_share,
+            **({"diagnostic_hint": hint} if hint is not None else {}),
             "n_total": int(combined_dy.size),
             "status": status,
             "passed": bool(probe_passed),

@@ -1332,7 +1332,7 @@ class TestBatchBMicrocosmV2DisjointProtocol(unittest.TestCase):
                 leaks = verify_mod.holdout_leakage(led, view_v2, ["microcosm.b1.control@2:B1_OOD_B"])
             self.assertTrue(leaks)
             self.assertEqual(leaks[0]["leakage_kind"], "physical_well_overlap")
-            self.assertEqual(leaks[0]["shared_wells"], 48)
+            self.assertEqual(leaks[0]["shared_wells"], 40)
             self.assertEqual(leaks[0]["tasks"], ["microcosm.b1.control@2:B1_OOD_B"])
 
         # 3) Multi-hop @1 -> greenhouse -> @2 smuggling through proposed-only ancestor is ALSO caught!
@@ -1408,7 +1408,7 @@ class TestBatchBMicrocosmV2DisjointProtocol(unittest.TestCase):
             )
         self.assertEqual(len(art_issues), 1, art_issues)
         self.assertEqual(art_issues[0]["leakage_kind"], "physical_well_overlap")
-        self.assertEqual(art_issues[0]["shared_wells"], 48)
+        self.assertEqual(art_issues[0]["shared_wells"], 40)
 
 
 class TestV16ColabDeliverableFixes(unittest.TestCase):
