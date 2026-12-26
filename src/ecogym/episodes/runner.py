@@ -136,6 +136,8 @@ SLOW_STARVE_MIN_THROUGHPUT_TOK_PER_SEC = 12.0  # fallback degraded throughput th
 SLOW_STARVE_UNCOMP_EXCESS_SHARE = 0.30  # uncompensated stall + throttle delay share of budget for starvation
 SLOW_STARVE_MIN_THROUGHPUT_CALLS = 3  # minimum answered/slow calls before throughput starvation triggers
 SLOW_STARVE_MIN_STREAM_WAIT_SECONDS = 180.0  # minimum active streaming wait before judging throughput starvation
+COMBINED_PROVIDER_LOSS_SHARE = 0.45  # unified uncompensated hard-stall + slow-stall/throttle delay share on timeout
+EARLY_SSE_DEGENERATE_BUDGET_SHARE = 0.50  # early termination share for zero-progress provider SSE repetition abort
 WEAK_START_THRESHOLD = 0.05  # starting template local score below this is treated as a naive/weak baseline
 STRONG_START_KEEP_SCORE = 0.08  # starting template threshold for zero-eval stuck guard
 STRONG_START_KEEP_ELAPSED_SHARE = 0.45  # fallback work threshold if agent did not log a note or local eval
@@ -555,10 +557,28 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
             raw_sat = bool(getattr(session, "throttle_cap_saturated", False))
     throttle_cap_saturated = bool(raw_sat)
 
+    raw_last_sse = gw_dict.get("last_chat_was_sse_degenerate")
+    if raw_last_sse is None:
+        for src in (gateway, session):
+            if src is None:
+                continue
+            cand_flag = getattr(src, "last_chat_was_sse_degenerate", None)
+            if isinstance(cand_flag, bool):
+                raw_last_sse = cand_flag
+                break
+    last_chat_was_sse_degenerate = bool(raw_last_sse)
+
     return {
         "budget_hints_emitted": _int_metric("budget_hints_emitted"),
+        "zero_eval_checkpoints_emitted": _int_metric("zero_eval_checkpoints_emitted"),
+        "token_budget_hints_emitted": _int_metric("token_budget_hints_emitted"),
         "pacing_hints_emitted": _int_metric("pacing_hints_emitted"),
         "noop_hints_emitted": _int_metric("noop_hints_emitted"),
+        "sse_degenerate_aborts": _int_metric("sse_degenerate_aborts"),
+        "main_sse_degenerate_aborts": _int_metric("main_sse_degenerate_aborts"),
+        "sse_degenerate_retries": _int_metric("sse_degenerate_retries"),
+        "sse_degenerate_graceful_stops": _int_metric("sse_degenerate_graceful_stops"),
+        "last_chat_was_sse_degenerate": last_chat_was_sse_degenerate,
         "slow_call_count": _int_metric("slow_call_count"),
         "excess_slow_wait_seconds": excess_slow,
         "uncompensated_excess_slow_wait_seconds": uncomp_excess_slow,
@@ -742,6 +762,92 @@ def _is_slow_stream_provider_starved(
     return starved, telem
 
 
+def _resolve_sse_degenerate_aborts(
+    session: Any,
+    gateway: Any | None,
+    telem: Mapping[str, Any],
+    *,
+    tool_loop_aborted: bool,
+) -> int:
+    """Resolve provider SSE token-repetition abort count cleanly isolated from ``_ToolLoopBreaker`` aborts."""
+
+    if gateway is not None:
+        raw_main = getattr(gateway, "main_sse_degenerate_aborts", None)
+        if isinstance(raw_main, int) and not isinstance(raw_main, bool):
+            return max(0, raw_main)
+        raw_sse = getattr(gateway, "sse_degenerate_aborts", None)
+        if isinstance(raw_sse, int) and not isinstance(raw_sse, bool):
+            return max(0, raw_sse)
+    for key in ("main_sse_degenerate_aborts", "sse_degenerate_aborts"):
+        val = telem.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    raw_sess_sse = getattr(session, "sse_degenerate_aborts", None)
+    if isinstance(raw_sess_sse, int) and not isinstance(raw_sess_sse, bool):
+        return max(0, raw_sess_sse)
+    # Legacy/stub fallback when only ``session.degenerate_aborts`` is present: strictly exclude tool_loop_aborted.
+    if tool_loop_aborted:
+        return 0
+    raw_deg = getattr(session, "degenerate_aborts", 0)
+    return max(0, int(raw_deg)) if isinstance(raw_deg, int) and not isinstance(raw_deg, bool) else 0
+
+
+def _uncompensated_provider_slow_delay(telem: Mapping[str, Any]) -> float:
+    """Uncompensated true provider slow-stream delay (TTFB excess + intra-stream pauses + calibrated
+    active SSE throttling, minus slow-wait & throttle compensations; strictly 0.0 for healthy thinking)."""
+
+    stall_wait = float(telem.get("ttfb_excess_seconds") or 0.0) + float(telem.get("stream_pause_seconds") or 0.0)
+    throttle_excess = float(telem.get("throttle_excess_seconds") or 0.0)
+    slow_comp = float(telem.get("slow_wait_compensated_seconds") or 0.0)
+    throttle_comp = float(telem.get("throttle_compensated_seconds") or 0.0)
+    return max(0.0, (stall_wait + throttle_excess) - (slow_comp + throttle_comp))
+
+
+def _is_combined_provider_starved(
+    session: Any,
+    tools: Any,
+    budget: float,
+    *,
+    gateway: Any | None = None,
+    telem: Mapping[str, Any] | None = None,
+) -> tuple[bool, float, float, float]:
+    """Detect timeout without passing submission under combined uncompensated hard-stall + slow-stall/throttle
+    delay (closing the silo crack where neither individual channel crosses its standalone threshold)."""
+
+    if budget <= 0.0 or getattr(session, "status", None) != "timeout":
+        return False, 0.0, 0.0, 0.0
+    if bool(
+        getattr(session, "tool_loop_aborted", False)
+        or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
+        or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
+    ):
+        return False, 0.0, 0.0, 0.0
+    final_fn = getattr(tools, "final", None)
+    has_passing_sub = (
+        (final_fn() is not None) if callable(final_fn) else (len(getattr(tools, "submissions", ()) or ()) > 0)
+    )
+    best_passing_fn = getattr(tools, "best_passing_eval", None)
+    has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+    if has_passing:
+        return False, 0.0, 0.0, 0.0
+    extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
+    hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
+    lost = max(
+        float(getattr(session, "stalled_seconds", 0.0) or 0.0),
+        float(getattr(session, "lost_seconds", 0.0) or 0.0),
+    )
+    uncomp_hard = max(0.0, lost - hard_comp)
+    resolved_telem = telem if telem is not None else _gateway_telemetry(session, gateway)
+    uncomp_slow = _uncompensated_provider_slow_delay(resolved_telem)
+    combined = uncomp_hard + uncomp_slow
+    starved = bool(
+        uncomp_hard > 0.0
+        and uncomp_slow > 0.0
+        and combined >= COMBINED_PROVIDER_LOSS_SHARE * budget
+    )
+    return starved, uncomp_hard, uncomp_slow, combined
+
+
 def _provider_starved(
     session: Session,
     tools: EpisodeTools,
@@ -751,7 +857,7 @@ def _provider_starved(
     workspace_edited: bool = False,
 ) -> str | None:
     """Return a stall diagnostic when uncompensated hard provider stalls, transport/SSL outage bursts,
-    queueing, or zero-progress HTTP-200 slow-streaming starvation invalidated an episode."""
+    queueing, provider SSE repetition aborts, or slow-streaming starvation invalidated an episode."""
 
     extended = max(0.0, float(getattr(session, "extended_seconds", 0.0) or 0.0))
     hard_comp = _resolved_hard_stall_compensated(session, gateway=gateway, extended=extended)
@@ -822,11 +928,50 @@ def _provider_starved(
                 f"lost {lost:.0f}s, error={upstream_error[:160]}) without a passing submission"
             )
     slow_starved, telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
-    if (
-        slow_starved
-        and tools.evaluations == 0
+    tool_loop_aborted = bool(
+        getattr(session, "tool_loop_aborted", False)
+        or (gateway is not None and getattr(gateway, "tool_loop_aborted", False))
+        or str(getattr(session, "status", "") or "").strip().lower() == "tool_loop_aborted"
+        or str(getattr(session, "termination_reason", "") or "").strip().lower() == "tool_loop_aborted"
+    )
+    zero_eval_zero_sub = (
+        tools.evaluations == 0
         and len(tools.submissions) == 0
         and getattr(tools, "kept_start", None) is None
+    )
+    if not tool_loop_aborted and zero_eval_zero_sub:
+        sse_deg = _resolve_sse_degenerate_aborts(session, gateway, telem, tool_loop_aborted=False)
+        if sse_deg >= 1:
+            last_was_sse_deg = bool(telem.get("last_chat_was_sse_degenerate"))
+            elapsed_s = float(getattr(session, "seconds", 0.0) or 0.0)
+            early_exit = budget > 0.0 and 0.0 < elapsed_s < EARLY_SSE_DEGENERATE_BUDGET_SHARE * budget
+            non_finished = str(getattr(session, "status", "") or "").strip().lower() != "finished"
+            if (
+                last_was_sse_deg
+                or sse_deg >= 2
+                or (non_finished and not workspace_edited)
+                or (early_exit and not workspace_edited)
+            ):
+                return (
+                    f"provider SSE repetition abort ({sse_deg} degenerate stream abort(s), "
+                    f"status={session.status}, elapsed={elapsed_s:.0f}s of {budget:.0f}s budget) "
+                    "terminated the episode before any local evaluation or submission"
+                )
+    combined_starved, uncomp_hard, uncomp_slow, combined_loss = _is_combined_provider_starved(
+        session, tools, budget, gateway=gateway, telem=telem
+    )
+    if combined_starved and (
+        combined_loss > STALL_SHARE * budget
+        or (zero_eval_zero_sub and not workspace_edited)
+    ):
+        return (
+            f"combined uncompensated provider stalls and slow-stream delay "
+            f"({combined_loss:.0f}s of {budget:.0f}s budget: hard={uncomp_hard:.0f}s, "
+            f"slow_stall={uncomp_slow:.0f}s) starved the episode to timeout without a passing submission"
+        )
+    if (
+        slow_starved
+        and zero_eval_zero_sub
         and not workspace_edited
     ):
         slow_calls = int(telem["slow_call_count"])
@@ -950,7 +1095,9 @@ def _is_substantive_workspace_edit(start_dir: Path | None, ws_dir: Path) -> bool
 def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
                deadline_fn: Callable[[], float | None] | None = None,
                provider_stalled_fn: Callable[[], bool] | None = None,
-               max_ref_local: float | None = None):
+               max_ref_local: float | None = None,
+               sse_degenerate_fn: Callable[[], bool] | None = None,
+               on_sse_recovery_reset: Callable[[], None] | None = None):
     """Prompts for follow-up sessions: agents tend to stop early, so the rest of the time would go unused.
 
     A follow-up is a fresh DSH session in the same workspace: it sees the files, the submissions (task_info)
@@ -1168,6 +1315,20 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             if (final_sub is None and healthy_non_weak_start)
             else ""
         )
+        sse_recovered_exit = bool(callable(sse_degenerate_fn) and sse_degenerate_fn())
+        if sse_recovered_exit and callable(on_sse_recovery_reset):
+            with contextlib.suppress(Exception):
+                on_sse_recovery_reset()
+        prior_reply_block = (
+            [
+                "",
+                "注意：上一段会话因上游流式输出陷入复读循环而被网关截断退出（已自动清理复读上下文，避免污染本段对话）。"
+                "工作区文件与已有进展均完整保留，请先快速检查 `submission/` 与 `notes/` 的当前状态，"
+                "然后直接推进模型构建、调用 `evaluate_local` 验证并通过门槛后 `submit` 锁定。",
+            ]
+            if sse_recovered_exit
+            else ["", "上一段会话的最终回复（节选）：", "", reply.strip()[-2500:] or "（没有）"]
+        )
         return "\n".join([
             f"这是同一个回合的第 {n + 1} 段会话。上一段会话已经结束，但这个回合真实还剩 {left / 60:.1f} 分钟"
             f"（共 {minutes:g} 分钟，以工具返回的 minutes_left 为准，勿凭步数猜时间）。"
@@ -1178,16 +1339,53 @@ def _follow_up(tools: EpisodeTools, *, deadline: float, minutes: float,
             f"{keep_start_guidance}"
             f"{selection_rule_text(tools.selection_policy)}"
             "严禁使用 `sleep` 轮询后台任务；截止前留出时间用 note 记录关键数字并写中文最终回复。",
-            "", "上一段会话的最终回复（节选）：", "", reply.strip()[-2500:] or "（没有）",
+            *prior_reply_block,
         ])
 
     return ask
 
 
+BUDGET_HINT_MIDPOINT_ZERO_EVAL_SHARE = 0.50
+BUDGET_HINT_TOKEN_WARN_SHARE = 0.25
 BUDGET_HINT_WARN_SHARE = 0.25
 BUDGET_HINT_WARN_MAX_SECONDS = 360.0
 BUDGET_HINT_URGENT_SHARE = 0.10
 BUDGET_HINT_URGENT_MAX_SECONDS = 120.0
+
+
+def _token_budget_status(tools: Any, gateway: Any | None) -> tuple[int, int] | None:
+    """Return ``(tokens_left, token_budget)`` on the metered budget when available, else None."""
+
+    if gateway is not None:
+        tb = getattr(gateway, "token_budget", None)
+        met = getattr(gateway, "metered", None)
+        if (
+            isinstance(tb, int)
+            and not isinstance(tb, bool)
+            and tb > 0
+            and isinstance(met, int)
+            and not isinstance(met, bool)
+            and met >= 0
+        ):
+            return max(0, tb - met), tb
+    usage_fn = getattr(tools, "usage", None)
+    if callable(usage_fn):
+        with contextlib.suppress(Exception):
+            u = usage_fn()
+            if isinstance(u, Mapping):
+                used = u.get("tokens_used")
+                left = u.get("tokens_left")
+                if (
+                    isinstance(used, int)
+                    and not isinstance(used, bool)
+                    and isinstance(left, int)
+                    and not isinstance(left, bool)
+                    and used >= 0
+                    and left >= 0
+                    and (used + left) > 0
+                ):
+                    return left, used + left
+    return None
 
 
 def _make_budget_hint_callback(
@@ -1197,18 +1395,23 @@ def _make_budget_hint_callback(
     deadline_fn: Callable[[], float | None] | None = None,
     fallback_deadline: Callable[[], float] | None = None,
     gateway: Any | None = None,
+    max_ref_local: float | None = None,
 ) -> Callable[[], str | None]:
-    """One-shot budget & early LLM-wait pacing hints injected into trailing non-MCP tool turns.
+    """One-shot budget, mid-episode zero-eval checkpoint, token-budget, and early LLM-wait pacing hints
+    injected into trailing non-MCP tool turns.
 
-    Fires at most once for early high LLM-wait pacing (``llm_wait / elapsed > 0.85``), at most once at
-    ``<= 25%`` (capped at 6 min), and at most once at ``<= 10%`` (capped at 2 min).
+    Fires at most once for early high LLM-wait pacing (``llm_wait / elapsed > 0.85``), at most once for
+    a mid-episode zero-eval checkpoint (``< 50%`` wall remaining with ``0`` ``evaluate_local`` calls and
+    no submission/``keep_start``), at most once when remaining metered token budget hits ``<= 25%``, at
+    most once at ``<= 25%`` wall (capped at 6 min), and at most once at ``<= 10%`` wall (capped at 2 min).
     """
 
     budget = max(0.0, float(base_budget))
     warn_window = min(BUDGET_HINT_WARN_MAX_SECONDS, BUDGET_HINT_WARN_SHARE * budget)
     urgent_window = min(BUDGET_HINT_URGENT_MAX_SECONDS, BUDGET_HINT_URGENT_SHARE * budget)
+    midpoint_window = BUDGET_HINT_MIDPOINT_ZERO_EVAL_SHARE * budget
     lock = threading.Lock()
-    state = {"warn": False, "urgent": False}
+    state = {"warn": False, "urgent": False, "midpoint_zero_eval": False, "token_warn": False}
 
     def _hint() -> str | None:
         if budget <= 0.0:
@@ -1231,17 +1434,105 @@ def _make_budget_hint_callback(
             if left <= urgent_window and not state["urgent"]:
                 state["urgent"] = True
                 state["warn"] = True
+                state["midpoint_zero_eval"] = True
                 tier = "urgent"
             elif left <= warn_window and not state["warn"]:
                 state["warn"] = True
+                state["midpoint_zero_eval"] = True
                 tier = "warn"
+        tok_status = _token_budget_status(tools, gateway)
+        tok_clause = ""
+        if tok_status is not None:
+            tok_left, tok_total = tok_status
+            tok_pct = 100.0 * float(tok_left) / float(tok_total)
+            tok_clause = f"、Token 余量 {tok_pct:.0f}%"
         if tier is None:
             if gateway is not None:
                 consume_fn = getattr(gateway, "consume_early_pacing_hint", None)
                 if callable(consume_fn):
                     early = consume_fn(now_awake, base_budget=budget)
                     if early:
+                        with lock:
+                            state["midpoint_zero_eval"] = True
                         return str(early)
+            mins = left / 60.0
+            has_sub = tools.final() is not None
+            evals = int(getattr(tools, "evaluations", 0) or 0)
+            kept_start = getattr(tools, "kept_start", None) is not None
+            if tok_status is not None:
+                tok_left, tok_total = tok_status
+                if tok_left <= BUDGET_HINT_TOKEN_WARN_SHARE * float(tok_total):
+                    emit_tok = False
+                    with lock:
+                        if not state["token_warn"]:
+                            state["token_warn"] = True
+                            if evals == 0:
+                                state["midpoint_zero_eval"] = True
+                            emit_tok = True
+                    if emit_tok:
+                        tok_pct = 100.0 * float(tok_left) / float(tok_total)
+                        if has_sub:
+                            return (
+                                f"[ecogym Token 预算提醒 · 剩余 {tok_pct:.0f}%，墙钟剩 {mins:.1f} 分钟] "
+                                f"已锁定合格提交（{tools.scored_text()}）。"
+                                "耗尽 Token 预算会立即终止会话，"
+                                "请尽快收尾并调用 mcp__ecogym__note 记录要点与输出中文最终回复。"
+                            )
+                        return (
+                            f"[ecogym Token 预算提醒 · 剩余 {tok_pct:.0f}%，墙钟剩 {mins:.1f} 分钟] "
+                            f"当前尚无合格提交（已做 {evals} 次 evaluate_local）；"
+                            "注意：耗尽 Token 预算会立即拒绝调用且不触发自动兜底。"
+                            "请立即停止长篇离线 bash 探索，尽快将最佳改动调用 mcp__ecogym__evaluate_local 验证，"
+                            "通过替换门槛后立刻 mcp__ecogym__submit 锁定"
+                            "（或确认无法超越有效起始模板时调用 mcp__ecogym__keep_start）。"
+                        )
+            if left < midpoint_window and evals == 0 and not has_sub and not kept_start:
+                emit_mid = False
+                with lock:
+                    if not state["midpoint_zero_eval"]:
+                        state["midpoint_zero_eval"] = True
+                        emit_mid = True
+                if emit_mid:
+                    free_fn = getattr(tools, "_ladder_free_evals", None)
+                    eff_free = int(free_fn()) if callable(free_fn) else LADDER_FREE_EVALS
+                    start_info = getattr(tools, "start", None)
+                    raw_s = (
+                        ((start_info or {}).get("local") or {}).get("score")
+                        if isinstance(start_info, dict)
+                        else None
+                    )
+                    start_s = (
+                        float(raw_s)
+                        if isinstance(raw_s, (int, float))
+                        and not isinstance(raw_s, bool)
+                        and math.isfinite(float(raw_s))
+                        else None
+                    )
+                    eff_ref = _resolve_max_ref_local(tools, max_ref_local)
+                    weak_floor = _weak_start_floor(eff_ref)
+                    weak_start = (
+                        not isinstance(start_info, dict)
+                        or not start_info.get("healthy")
+                        or start_s is None
+                        or start_s < weak_floor
+                    )
+                    if weak_start:
+                        return (
+                            f"[ecogym 中段检查点 · 已过半程，剩 {mins:.1f} 分钟{tok_clause}] "
+                            f"当前仍为 0 次 evaluate_local（前 {eff_free} 次不同代码检验免费、无 Ladder 抬升），"
+                            "且起始模板为朴素/弱基线。"
+                            "请立即停止纯离线 bash 循环，先将第一版干净有效模型提交给 "
+                            "mcp__ecogym__evaluate_local 实测，"
+                            "通过替换门槛后立刻 mcp__ecogym__submit 锁定保底里程碑，再继续增量迭代。"
+                        )
+                    return (
+                        f"[ecogym 中段检查点 · 已过半程，剩 {mins:.1f} 分钟{tok_clause}] "
+                        f"当前仍为 0 次 evaluate_local（前 {eff_free} 次不同代码检验免费、无 Ladder 抬升；"
+                        f"起始模板本地 {start_s:+.4f}）。"
+                        "避免整回合纯跑 bash 却零次检验：请立即将最有把握的改动调用 mcp__ecogym__evaluate_local "
+                        "核验真实双折与反事实探针；若多窗离线实验已充分证实难以超越当前强起始模板，"
+                        "可直接调用 mcp__ecogym__keep_start(reason) 干净收尾，勿继续空转。"
+                    )
             return None
         mins = left / 60.0
         has_sub = tools.final() is not None
@@ -1249,22 +1540,24 @@ def _make_budget_hint_callback(
             scored_txt = tools.scored_text()
             if tier == "urgent":
                 return (
-                    f"[ecogym 预算提醒 · 仅剩 {mins:.1f} 分钟] 已锁定合格提交（{scored_txt}）。"
+                    f"[ecogym 预算提醒 · 仅剩 {mins:.1f} 分钟{tok_clause}] 已锁定合格提交（{scored_txt}）。"
                     "请立即停止新的 bash 探索，尽快调用 mcp__ecogym__note 记录关键发现并输出中文最终回复。"
                 )
             return (
-                f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟] 已锁定合格提交（{scored_txt}）。"
+                f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟{tok_clause}] 已锁定合格提交（{scored_txt}）。"
                 "请以本提示与 MCP 工具 minutes_left 为准（勿凭步数猜测时间），控制后续实验规模并留出收尾时间。"
             )
         evals = int(getattr(tools, "evaluations", 0) or 0)
         if tier == "urgent":
             return (
-                f"[ecogym 预算告急 · 仅剩 {mins:.1f} 分钟] 当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）！"
+                f"[ecogym 预算告急 · 仅剩 {mins:.1f} 分钟{tok_clause}] "
+                f"当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）！"
                 "请立即停止 bash 循环，立刻将已验证最佳改动调用 mcp__ecogym__evaluate_local 确认并在通过替换门槛后"
                 "立即 mcp__ecogym__submit 锁定，然后用 mcp__ecogym__note 收尾并输出中文最终回复。"
             )
         return (
-            f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟] 当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）。"
+            f"[ecogym 预算提醒 · 剩 {mins:.1f} 分钟{tok_clause}] "
+            f"当前尚无已锁定的合格提交（已做 {evals} 次 evaluate_local）。"
             "请以本提示与 MCP 工具 minutes_left 为准（勿凭步数猜测时间）：尽快将最有把握的候选调用 "
             "mcp__ecogym__evaluate_local 确认，通过替换门槛后立即 mcp__ecogym__submit 锁定。"
         )
@@ -1545,6 +1838,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             deadline_fn=deadline_fn,
             fallback_deadline=lambda: deadline,
             gateway=gateway,
+            max_ref_local=max_ref_local,
         )
 
         logged = []
@@ -1649,13 +1943,22 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                 follow_up=_follow_up(tools, deadline=deadline, minutes=config.minutes,
                                                      deadline_fn=deadline_fn,
                                                      provider_stalled_fn=_provider_stalling,
-                                                     max_ref_local=max_ref_local),
+                                                     max_ref_local=max_ref_local,
+                                                     sse_degenerate_fn=lambda: bool(
+                                                         getattr(gateway, "last_chat_was_sse_degenerate", False)
+                                                     ),
+                                                     on_sse_recovery_reset=getattr(
+                                                         gateway, "reset_sse_degenerate_state", None
+                                                     )),
                                 on_close=close_tools, programs=programs, **model_extra)
             if selection_error is not None:
                 raise selection_error
             status = session.status
             budget = base_budget
             slow_starved, gw_telem = _is_slow_stream_provider_starved(session, tools, budget, gateway=gateway)
+            combined_starved, _uh, _us, _cl = _is_combined_provider_starved(
+                session, tools, budget, gateway=gateway, telem=gw_telem
+            )
             stalled_note = (
                 _provider_starved(
                     session,
@@ -1688,6 +1991,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 else bool(
                     stalled_note is not None
                     or slow_starved
+                    or combined_starved
                     or (
                         status == "infra_failed"
                         and not bool(getattr(session, "mcp_tools_missing", False))
@@ -1715,8 +2019,13 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "throttle_compensated_seconds": gw_telem["throttle_compensated_seconds"],
                 "throttle_cap_saturated": gw_telem["throttle_cap_saturated"],
                 "budget_hints_emitted": gw_telem["budget_hints_emitted"],
+                "zero_eval_checkpoints_emitted": gw_telem["zero_eval_checkpoints_emitted"],
+                "token_budget_hints_emitted": gw_telem["token_budget_hints_emitted"],
                 "pacing_hints_emitted": gw_telem["pacing_hints_emitted"],
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
+                "sse_degenerate_aborts": gw_telem["sse_degenerate_aborts"],
+                "sse_degenerate_retries": gw_telem["sse_degenerate_retries"],
+                "sse_degenerate_graceful_stops": gw_telem["sse_degenerate_graceful_stops"],
                 **(
                     {"baseline_stream_tps": gw_telem["baseline_stream_tps"]}
                     if "baseline_stream_tps" in gw_telem
@@ -1731,11 +2040,14 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             }
             if status == "infra_failed":
                 infra_dev, infra_devs = _collect_episode_model_devices(tools=tools)
-                infra_term = (
-                    "infra_starved"
-                    if stalled_note is not None
-                    else (session.termination_reason or "infra_starved")
-                )
+                if stalled_note is not None:
+                    infra_term = (
+                        "infra_degenerate_stream"
+                        if stalled_note.startswith("provider SSE repetition abort")
+                        else "infra_starved"
+                    )
+                else:
+                    infra_term = session.termination_reason or "infra_starved"
                 infra_stats = {
                     **stats_payload,
                     "termination_reason": infra_term,
@@ -1953,7 +2265,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 ep_model_ctx.release_http_session()
 
 
-__all__ = ["CRASHED_TRANSPORT_FAILED_CALLS", "EVENT_KINDS", "NO_SUBMISSION_HARD_STALL_SHARE",
+__all__ = ["BUDGET_HINT_MIDPOINT_ZERO_EVAL_SHARE", "BUDGET_HINT_TOKEN_WARN_SHARE",
+           "COMBINED_PROVIDER_LOSS_SHARE", "CRASHED_TRANSPORT_FAILED_CALLS",
+           "EARLY_SSE_DEGENERATE_BUDGET_SHARE", "EVENT_KINDS", "NO_SUBMISSION_HARD_STALL_SHARE",
            "NO_SUBMISSION_OUTAGE_FAILED_CALLS", "NO_SUBMISSION_OUTAGE_LOST_SHARE",
            "NO_SUBMISSION_TIMEOUT_LOST_SHARE", "NO_SUBMISSION_TIMEOUT_STALL_SHARE",
            "PREDICTIONS", "PROMPT", "SESSION_TELEMETRY_KEYS", "SLOW_STARVE_BUDGET_SHARE",
