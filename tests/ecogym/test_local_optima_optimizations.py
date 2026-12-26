@@ -1109,12 +1109,18 @@ class P02ScreeningCascadeAndNoveltyGatesTests(unittest.TestCase):
                 self.assertTrue(any("prior-g1a" in w for w in r_prior["warnings"]))
 
                 # 2) V31 Pillar 2: paradigm_switch_slots err_corr >= 0.992 emits non-blocking advisory warning
-                #    (and non-template instruction co-evolution is never blocked by template-only clonal gate!)
+                #    (and substantive non-template instruction co-evolution is never blocked by clonal gate;
+                #    cosmetic 1-line comment edits are now structurally blocked by V33 clonal-twin integrity!)
                 (root / "work" / "candidates" / "b" / "template" / "predictor.py").write_text(
                     "MODE = 'b_clone'\nunique_b_feature = 42\n", encoding="utf-8"
                 )
                 (root / "work" / "candidates" / "b" / "instructions.md").write_text(
-                    "Use walk_forward/1 multi-window validation.\n# cosmetic edit\n", encoding="utf-8"
+                    "Use walk_forward/1 multi-window validation.\n"
+                    + "".join(
+                        f"- Workflow directive {i}: run orthogonal residual check #{i} before submit.\n"
+                        for i in range(18)
+                    ),
+                    encoding="utf-8",
                 )
                 r_ps = tools.check_candidate("b")
                 self.assertTrue(r_ps["ok"], r_ps["problems"])
