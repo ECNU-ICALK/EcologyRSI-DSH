@@ -112,6 +112,12 @@ OUTAGE_REPORT_COOLDOWN_SECONDS = 15.0  # debounce per-gateway outage failure rep
 EARLY_PACING_LLM_WAIT_SHARE = 0.85  # emit early pacing hint once llm_wait / elapsed exceeds 85%
 EARLY_PACING_MAX_REMAINING_SHARE = 0.45  # require <45% of session budget remaining (genuine deadline pressure)
 EARLY_PACING_MIN_CALLS = 3  # minimum answered LLM calls before emitting early pacing hint
+MAX_SSE_DEGENERATE_RECOVERY_RETRIES = 2  # bounded turn-level SSE repetition retry recovery nudges per session
+_SSE_DEGENERATE_RECOVERY_HINT = (
+    "[ecogym stream-recovery] Your previous response stream entered a token repetition loop and was cut "
+    "by the gateway. Do NOT repeat phrases or restate prior reasoning; emit a concise next action or "
+    "direct tool call immediately."
+)
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
 LOCAL_QUEUE_MAX_WAIT = 120.0  # bound local limiter wait so calls return retryable 429 before client 300s disconnects
@@ -1189,6 +1195,8 @@ def _inject_tool_hint(request: Any, hint: str) -> dict[str, Any] | None:
                     break
             if injected:
                 new_last = {**last, "content": new_blocks}
+            else:
+                new_last = {**last, "content": [*new_blocks, {"type": "text", "text": f"\n\n{hint}"}]}
         elif isinstance(content, str):
             new_last = {**last, "content": f"{content}\n\n{hint}" if content else hint}
     if new_last is None:
@@ -1351,6 +1359,22 @@ def _conversation_thread_key(request: Any) -> str:
     return "thread:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
+def _sse_turn_fingerprint(request: Any) -> str:
+    """Stable fingerprint of the current turn (message count + trailing message) to distinguish
+    same-turn retries after an SSE repetition abort from brand-new subsequent turns."""
+
+    if not isinstance(request, dict):
+        return ""
+    raw_msgs = request.get("messages")
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return ""
+    last = raw_msgs[-1]
+    role = str(last.get("role") or "") if isinstance(last, dict) else ""
+    body = _normalize_thread_content(last.get("content")) if isinstance(last, dict) else str(last)
+    payload = f"{len(raw_msgs)}:{role}:{body[-512:]}"
+    return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
 class _ToolLoopBreaker:
     """Detects runaway repetitive / no-op / polling / action-error tool-call loops across consecutive turns.
 
@@ -1386,7 +1410,10 @@ class _ToolLoopBreaker:
         self._last_poll_output_hash: str | None = None
         self._error_streak_sig: tuple[str, str] | None = None
         self._error_streak_count: int = 0
+        self._error_hint_emitted_for_sig: tuple[str, str] | None = None
+        self._edit_osc_hint_emitted: bool = False
         self._pending_hint: str | None = None
+        self._pending_hint_kind: str = ""
         self._hint_emitted_for_streak: bool = False
 
     def reset(self) -> None:
@@ -1395,6 +1422,7 @@ class _ToolLoopBreaker:
         self._reset_poll()
         self._reset_error()
         self._reset_noop_hint()
+        self._edit_osc_hint_emitted = False
 
     @property
     def pending_hint(self) -> str | None:
@@ -1403,6 +1431,7 @@ class _ToolLoopBreaker:
     def consume_hint(self) -> str | None:
         hint = self._pending_hint
         self._pending_hint = None
+        self._pending_hint_kind = ""
         return hint
 
     @staticmethod
@@ -1501,12 +1530,39 @@ class _ToolLoopBreaker:
             )
         return None
 
+    def _maybe_schedule_edit_oscillation_hint(self) -> None:
+        warn_cycles = self.edit_oscillation_cycles - 1
+        if warn_cycles < 2 or self._edit_osc_hint_emitted:
+            return
+        span = 2 * warn_cycles
+        if len(self._edit_history) < span:
+            return
+        recent = list(self._edit_history)[-span:]
+        a, b = recent[0], recent[1]
+        if all(recent[idx] == (a if idx % 2 == 0 else b) for idx in range(span)):
+            self._edit_osc_hint_emitted = True
+            self._pending_hint = (
+                f"[ecogym notice] You repeated the same edit oscillation cycle {warn_cycles} consecutive times. "
+                "Stop toggling identical edits — try a genuinely different change, run mcp__ecogym__evaluate_local, "
+                "or call mcp__ecogym__keep_start if no improvement beats the baseline; "
+                "another identical edit cycle will abort the session."
+            )
+            self._pending_hint_kind = "edit_osc"
+        else:
+            self._edit_osc_hint_emitted = False
+
     def _reset_error(self) -> None:
         self._error_streak_sig = None
         self._error_streak_count = 0
+        self._error_hint_emitted_for_sig = None
+        if self._pending_hint_kind == "error":
+            self._pending_hint = None
+            self._pending_hint_kind = ""
 
     def _reset_noop_hint(self) -> None:
-        self._pending_hint = None
+        if self._pending_hint_kind in ("", "noop", "poll", "repeat"):
+            self._pending_hint = None
+            self._pending_hint_kind = ""
         self._hint_emitted_for_streak = False
 
     def _observe_request_outcomes(
@@ -1540,6 +1596,19 @@ class _ToolLoopBreaker:
                 f"degenerate repeated action-error loop ({pair[0][:80]!r} failed identically "
                 f"{self._error_streak_count} consecutive turns)"
             )
+        if (
+            self.error_repeat_threshold >= 3
+            and self._error_streak_count == self.error_repeat_threshold - 1
+            and (next_action_sig is None or next_action_sig == pair[0])
+            and self._error_hint_emitted_for_sig != pair
+        ):
+            self._error_hint_emitted_for_sig = pair
+            self._pending_hint = (
+                f"[ecogym notice] The same tool call ({pair[0][:80]!r}) failed identically "
+                f"{self._error_streak_count} consecutive times. Change the arguments, path, or approach "
+                "on your next turn; repeating the exact same failing call again will abort the session."
+            )
+            self._pending_hint_kind = "error"
         return None
 
     def observe(self, reply: Any, *, request: Any = None, now: float | None = None) -> str | None:
@@ -1580,11 +1649,16 @@ class _ToolLoopBreaker:
 
         if has_milestone:
             self._edit_history.clear()
+            self._edit_osc_hint_emitted = False
+            if self._pending_hint_kind == "edit_osc":
+                self._pending_hint = None
+                self._pending_hint_kind = ""
         elif edit_sigs:
             self._edit_history.append("|".join(edit_sigs))
             osc_hit = self._detect_edit_oscillation()
             if osc_hit is not None:
                 return osc_hit
+            self._maybe_schedule_edit_oscillation_hint()
 
         if any_progress:
             self._history.clear()
@@ -1683,6 +1757,7 @@ class _ToolLoopBreaker:
                         "Do not repeat no-op bash calls — invoke the intended MCP tool (mcp__ecogym__*) "
                         "or run substantive work directly; a 3rd consecutive no-op turn will abort the session."
                     )
+                self._pending_hint_kind = "noop"
         elif all_poll:
             near_poll_cap = (
                 self._poll_streak_count >= self.poll_turn_threshold - 1
@@ -1695,6 +1770,15 @@ class _ToolLoopBreaker:
                     f"({elapsed_poll:.0f}s without output change). Wait foreground or run substantive work "
                     "directly; continued stagnant polling will abort the session."
                 )
+                self._pending_hint_kind = "poll"
+        elif self.repeat_threshold >= 4 and streak == self.repeat_threshold - 1 and not self._hint_emitted_for_streak:
+            self._hint_emitted_for_streak = True
+            self._pending_hint = (
+                f"[ecogym notice] You repeated the exact same tool call ({turn_sig[:80]!r}) "
+                f"{streak} consecutive times. Run mcp__ecogym__evaluate_local, edit code, or switch to a "
+                "different command on your next turn; one more identical call will abort the session."
+            )
+            self._pending_hint_kind = "repeat"
         else:
             self._reset_noop_hint()
 
@@ -2440,6 +2524,8 @@ class Gateway:
         self.noop_hints_emitted = 0
         self.budget_hint_callback: Callable[[], str | None] | None = budget_hint_callback
         self.budget_hints_emitted = 0
+        self.zero_eval_checkpoints_emitted = 0
+        self.token_budget_hints_emitted = 0
         self.pacing_hints_emitted = 0
         self._early_pacing_hint_emitted = False
         self._started_at: float = clock.now()
@@ -2496,8 +2582,17 @@ class Gateway:
         self._calls_started = 0
         self.unsettled = 0  # calls still running when close gave up waiting (the session's numbers may miss them)
         self.late = 0  # calls recorded after the session was sealed: counted here only, never logged
-        self.degenerate_aborts = 0  # SSE streams terminated due to degenerate repetition loops
-        self._degenerate_streak = 0  # consecutive calls hitting degenerate loops (2nd+ terminates gracefully)
+        self.degenerate_aborts = 0  # SSE streams or tool-call loops terminated due to degenerate repetition
+        self.sse_degenerate_aborts = 0  # provider SSE token-repetition aborts only (disjoint from tool-loop aborts)
+        self.main_sse_degenerate_aborts = 0  # SSE repetition aborts on main/default conversation thread
+        self.sse_degenerate_retries = 0  # bounded turn-level SSE recovery hints injected on retry
+        self.sse_degenerate_graceful_stops = 0  # consecutive SSE repetition hits ended via finish_reason="length"
+        self.last_chat_was_sse_degenerate = False  # True iff latest main/default chat call hit SSE repetition loop
+        self._degenerate_streak = 0  # consecutive main-thread calls hitting degenerate loops (2nd+ graceful-stops)
+        self._thread_degenerate_streaks: dict[str, int] = {}
+        self._thread_pending_sse_recovery: dict[str, str] = {}
+        self._thread_sse_turn_fp: dict[str, str] = {}
+        self._thread_sse_last_graceful: dict[str, bool] = {}
         self._search_http_200 = 0  # answered HTTP 200 calls on SEARCH_PATH in this session
         self._search_auth_failed = 0  # HTTP 401/403 auth failures on SEARCH_PATH in this session
 
@@ -2872,9 +2967,16 @@ class Gateway:
                 "rolling_hard_failures": int(rolling_fails),
                 "refused_calls": int(self.refused),
                 "degenerate_aborts": int(self.degenerate_aborts),
+                "sse_degenerate_aborts": int(self.sse_degenerate_aborts),
+                "main_sse_degenerate_aborts": int(self.main_sse_degenerate_aborts),
+                "sse_degenerate_retries": int(self.sse_degenerate_retries),
+                "sse_degenerate_graceful_stops": int(self.sse_degenerate_graceful_stops),
+                "last_chat_was_sse_degenerate": bool(self.last_chat_was_sse_degenerate),
                 "tool_loop_aborted": bool(self.tool_loop_aborted),
                 "tool_loop_reason": str(self.tool_loop_reason or ""),
                 "budget_hints_emitted": int(self.budget_hints_emitted),
+                "zero_eval_checkpoints_emitted": int(self.zero_eval_checkpoints_emitted),
+                "token_budget_hints_emitted": int(self.token_budget_hints_emitted),
                 "pacing_hints_emitted": int(self.pacing_hints_emitted),
                 "noop_hints_emitted": int(self.noop_hints_emitted),
                 "slow_call_count": int(self.slow_call_count),
@@ -3176,7 +3278,7 @@ class Gateway:
         return thread_key, breaker, False
 
     def reset_tool_loop_breakers(self) -> None:
-        """Reset all per-thread loop-breaker state (called between fresh continuations)."""
+        """Reset all per-thread loop-breaker and SSE repetition-streak state (called between fresh continuations)."""
 
         with self._lock:
             self._tool_loop_breaker.reset()
@@ -3185,6 +3287,30 @@ class Gateway:
             self._thread_loop_breakers.clear()
             self._aborted_thread_reasons.clear()
             self._main_thread_key = None
+            self._degenerate_streak = 0
+            self.last_chat_was_sse_degenerate = False
+            self._thread_degenerate_streaks.clear()
+            self._thread_pending_sse_recovery.clear()
+            self._thread_sse_turn_fp.clear()
+            self._thread_sse_last_graceful.clear()
+
+    def reset_sse_degenerate_state(self) -> None:
+        """Reset per-thread SSE repetition streaks/hints (e.g. before a clean continuation recovery session)."""
+
+        with self._lock:
+            self._degenerate_streak = 0
+            self.last_chat_was_sse_degenerate = False
+            self._thread_degenerate_streaks.clear()
+            self._thread_pending_sse_recovery.clear()
+            self._thread_sse_turn_fp.clear()
+            self._thread_sse_last_graceful.clear()
+
+    def consume_pending_sse_recovery_hint(self, request: Any = None) -> str | None:
+        """Consume any pending one-shot turn-level SSE repetition recovery hint for ``request``'s thread."""
+
+        with self._lock:
+            t_key, _breaker, _is_main = self._thread_breaker_for_locked(request, register_main=True)
+            return self._thread_pending_sse_recovery.pop(t_key, None)
 
     def subagent_loop_refusal(self, request: Any) -> str | None:
         """Return abort reason iff ``request`` belongs to an isolated subagent thread that tripped its loop breaker."""
@@ -3267,11 +3393,34 @@ class Gateway:
                     self._search_auth_failed += 1
             else:
                 valid_reply = _is_valid_model_reply(entry, content_type=content_type)
+                sse_t_key, _sse_breaker, sse_is_main = self._thread_breaker_for_locked(
+                    entry.get("request"), register_main=True
+                )
                 if entry.get("degenerate_loop"):
                     self.degenerate_aborts += 1
-                    self._degenerate_streak += 1
+                    self.sse_degenerate_aborts += 1
+                    is_graceful = bool(entry.get("degenerate_graceful_stop"))
+                    if is_graceful:
+                        self.sse_degenerate_graceful_stops += 1
+                    new_streak = self._thread_degenerate_streaks.get(sse_t_key, 0) + 1
+                    self._thread_degenerate_streaks[sse_t_key] = new_streak
+                    self._thread_sse_turn_fp[sse_t_key] = _sse_turn_fingerprint(entry.get("request"))
+                    self._thread_sse_last_graceful[sse_t_key] = is_graceful
+                    if not is_graceful and self.sse_degenerate_retries < MAX_SSE_DEGENERATE_RECOVERY_RETRIES:
+                        self._thread_pending_sse_recovery[sse_t_key] = _SSE_DEGENERATE_RECOVERY_HINT
+                    else:
+                        self._thread_pending_sse_recovery.pop(sse_t_key, None)
+                    if sse_is_main:
+                        self.main_sse_degenerate_aborts += 1
+                        self._degenerate_streak = new_streak
+                        self.last_chat_was_sse_degenerate = True
                 elif valid_reply:
-                    self._degenerate_streak = 0
+                    self._thread_degenerate_streaks[sse_t_key] = 0
+                    self._thread_sse_last_graceful[sse_t_key] = False
+                    self._thread_pending_sse_recovery.pop(sse_t_key, None)
+                    if sse_is_main:
+                        self._degenerate_streak = 0
+                        self.last_chat_was_sse_degenerate = False
                 # an empty/invalid 200 is no answer: a provider coming back from an outage sent those, and sessions
                 # whose only "answers" were empty/keepalive/HTML/garbage would otherwise count as having run
                 raw_up = entry.get("upstream_seconds")
@@ -3737,6 +3886,14 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     self._json(429, f"session quota exhausted: subagent tool-call loop aborted ({sub_loop_reason})")
                     return
                 patched_request = entry["request"]
+                sse_recovery_hint = gateway.consume_pending_sse_recovery_hint(patched_request)
+                if sse_recovery_hint is not None:
+                    patched = _inject_tool_hint(patched_request, sse_recovery_hint)
+                    if patched is not None:
+                        patched_request = patched
+                        entry["sse_degenerate_retry_injected"] = True
+                        with gateway._lock:
+                            gateway.sse_degenerate_retries += 1
                 pending_hint = gateway.consume_pending_tool_loop_hint(patched_request)
                 if pending_hint is not None:
                     patched = _inject_tool_hint(patched_request, pending_hint)
@@ -3756,6 +3913,8 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                             budget_hint = raw_hint.strip()
                     if budget_hint is not None:
                         is_early_pacing = budget_hint.startswith("[ecogym 节奏提示")
+                        is_zero_eval_cp = budget_hint.startswith("[ecogym 中段检查点")
+                        is_token_warn = budget_hint.startswith("[ecogym Token 预算提醒")
                         patched = _inject_tool_hint(patched_request, budget_hint)
                         if patched is not None:
                             patched_request = patched
@@ -3763,8 +3922,16 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 entry["pacing_hint_injected"] = budget_hint
                             else:
                                 entry["budget_hint_injected"] = budget_hint
+                                if is_zero_eval_cp:
+                                    entry["zero_eval_checkpoint_injected"] = budget_hint
+                                elif is_token_warn:
+                                    entry["token_budget_hint_injected"] = budget_hint
                                 with gateway._lock:
                                     gateway.budget_hints_emitted += 1
+                                    if is_zero_eval_cp:
+                                        gateway.zero_eval_checkpoints_emitted += 1
+                                    elif is_token_warn:
+                                        gateway.token_budget_hints_emitted += 1
                         elif is_early_pacing:
                             gateway.rollback_early_pacing_hint()
                 elif not callable(budget_cb):
@@ -4226,8 +4393,25 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         loop_reason = breaker.feed(chunk)
                         if loop_reason is not None:
                             entry["degenerate_loop"] = True
+                            sse_turn_fp = _sse_turn_fingerprint(entry.get("request"))
                             with gateway._lock:
-                                repeat_hit = gateway._degenerate_streak >= 1
+                                sse_t_key, _tb, sse_is_main = gateway._thread_breaker_for_locked(
+                                    entry.get("request"), register_main=True
+                                )
+                                prev_fp = gateway._thread_sse_turn_fp.get(sse_t_key)
+                                if (
+                                    prev_fp is not None
+                                    and prev_fp != sse_turn_fp
+                                    and gateway._thread_sse_last_graceful.get(sse_t_key)
+                                ):
+                                    gateway._thread_degenerate_streaks[sse_t_key] = 0
+                                    gateway._thread_sse_last_graceful[sse_t_key] = False
+                                    if sse_is_main:
+                                        gateway._degenerate_streak = 0
+                                t_streak = gateway._thread_degenerate_streaks.get(sse_t_key, 0)
+                                if sse_is_main:
+                                    t_streak = max(t_streak, gateway._degenerate_streak)
+                                repeat_hit = t_streak >= 1
                             if repeat_hit:
                                 # Consecutive repetition on retry: end SSE cleanly as length-truncated so DSH
                                 # advances instead of re-sending the identical prompt into another loop.
@@ -4393,7 +4577,7 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
-           "EARLY_PACING_MIN_CALLS", "LOCAL_QUEUE_MAX_WAIT",
+           "EARLY_PACING_MIN_CALLS", "LOCAL_QUEUE_MAX_WAIT", "MAX_SSE_DEGENERATE_RECOVERY_RETRIES",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
            "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",

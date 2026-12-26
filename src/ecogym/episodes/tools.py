@@ -5480,10 +5480,74 @@ class EpisodeTools:
                 hook_error = error
         return warnings[:HOOK_MAX_WARNINGS], hook_error
 
+    def _zero_eval_checkpoint_notice(self) -> str | None:
+        """Mid-episode checkpoint when >50% of wall budget is spent with 0 local evaluations."""
+
+        if self.final() is not None or self.kept_start is not None or self.evaluations > 0:
+            return None
+        if not self.budget_minutes or self.budget_minutes <= 0:
+            return None
+        budget_s = float(self.budget_minutes) * 60.0
+        left = self._current_deadline() - clock.now()
+        rescue_win = min(RESCUE_MAX_SECONDS, RESCUE_SHARE * budget_s)
+        if left <= rescue_win or left >= 0.50 * budget_s:
+            return None
+        free_evals = self._ladder_free_evals()
+        has_valid_start = self._has_nontrivial_start()
+        start_score = self._start_local_score()
+        if has_valid_start and start_score is not None:
+            return (
+                f"[中段检查点 · 已过半程，剩 {left / 60:.1f} 分钟] 仍未调用过 evaluate_local"
+                f"（前 {free_evals} 次不同代码检验免费、无 Ladder 抬升；起始模板本地 {start_score:+.4f}）。"
+                "请立即将最有把握的改动调用 evaluate_local 核验真实双折与反事实探针；"
+                "若多窗离线实验已充分证实无法超越当前强起始模板，可直接调用 keep_start(reason) 干净收尾。"
+            )
+        return (
+            f"[中段检查点 · 已过半程，剩 {left / 60:.1f} 分钟] 仍未调用过 evaluate_local"
+            f"（前 {free_evals} 次不同代码检验免费、无 Ladder 抬升），且起始模板为朴素/弱基线。"
+            "请停止纯离线 bash 探索，立即将第一版干净有效模型提交给 evaluate_local 检验，"
+            "通过替换门槛后立刻 submit 锁定保底里程碑。"
+        )
+
+    def _token_budget_notice(self) -> str | None:
+        """Surface metered token-budget pressure once remaining tokens drop to <=25%."""
+
+        usage = self.usage()
+        if not isinstance(usage, Mapping):
+            return None
+        used = usage.get("tokens_used")
+        left = usage.get("tokens_left")
+        if (
+            not isinstance(used, int)
+            or isinstance(used, bool)
+            or not isinstance(left, int)
+            or isinstance(left, bool)
+            or used < 0
+            or left < 0
+            or (used + left) <= 0
+        ):
+            return None
+        total = used + left
+        ratio_left = float(left) / float(total)
+        if ratio_left > 0.25:
+            return None
+        if self.final() is not None:
+            return (
+                f"[Token 预算提醒 · 剩余 {ratio_left:.0%}，剩 {self._minutes_left():.1f} 分钟] "
+                f"已锁定合格提交（{self.scored_text()}），耗尽 Token 将立即终止，请尽快收尾写 note 与最终回复。"
+            )
+        return (
+            f"[Token 预算提醒 · 剩余 {ratio_left:.0%}，剩 {self._minutes_left():.1f} 分钟] "
+            f"尚无合格提交（已做 {self.evaluations} 次 evaluate_local）；耗尽 Token 将立即拒绝调用且不触发自动兜底，"
+            "请尽快调用 evaluate_local 并 submit 锁定（或调用 keep_start 干净收尾）。"
+        )
+
     def task_info(self) -> dict[str, Any]:
         best, final = self.best_local(), self.final()
         rescue = self._pacing_notice()
         wrap_up = self._wrap_up_notice()
+        zero_eval_cp = None if rescue else self._zero_eval_checkpoint_notice()
+        token_warn = self._token_budget_notice()
         unique_evals = len(self._unique_eval_digests)
         return {
             "minutes_left": self._minutes_left(),
@@ -5503,6 +5567,8 @@ class EpisodeTools:
             **({"se_uq_paired": round(self.last_se_uq_paired, 6)} if self.last_se_uq_paired is not None else {}),
             **({"budget_rescue": rescue} if rescue else {}),
             **({"wrap_up_notice": wrap_up} if wrap_up else {}),
+            **({"zero_eval_checkpoint": zero_eval_cp} if zero_eval_cp else {}),
+            **({"token_budget_warning": token_warn} if token_warn else {}),
         }
 
     def evaluate_local(self) -> dict[str, Any]:
@@ -6074,8 +6140,12 @@ class EpisodeTools:
         self._record(self.notes, record)
         self.event("episode_note", record)
         rescue = self._pacing_notice()
+        zero_eval_cp = None if rescue else self._zero_eval_checkpoint_notice()
+        token_warn = self._token_budget_notice()
         return {"recorded": len(self.notes), "minutes_left": self._minutes_left(),
-                **({"budget_rescue": rescue} if rescue else {})}
+                **({"budget_rescue": rescue} if rescue else {}),
+                **({"zero_eval_checkpoint": zero_eval_cp} if zero_eval_cp else {}),
+                **({"token_budget_warning": token_warn} if token_warn else {})}
 
     def ask_expert(self, question: str, context: str = "") -> dict[str, Any]:
         record = {"question": str(question)[:4000], "context": str(context)[:4000], "at": time.time()}
