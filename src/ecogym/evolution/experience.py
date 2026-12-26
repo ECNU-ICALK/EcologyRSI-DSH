@@ -5459,20 +5459,37 @@ def build_experience_artifacts(
     has_screens = bool(view.get("screens"))
     has_artifacts = bool(view.get("model_artifacts"))
     dead_ends_raw = playbook_dead_ends(playbook)
-    # Attach explicit Mode B failure scopes strictly from each dead-end entry's own negative evidence_refs
-    # so neutral/winning trainers under the same coarse Mode B tag are never cross-contaminated.
+    # Attach explicit Mode B failure scopes strictly from negative attribution records (full history,
+    # never truncated by playbook.py's refs[-6:] display window) so neutral/winning trainers under the
+    # same coarse Mode B tag never cross-contaminate and >6 later trials never evict earlier failure scopes.
     neg_ref_verdicts = frozenset({
         VERDICT_CONFIRMED_REGRESSION,
         VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
         VERDICT_INEFFECTIVE_NOOP,
     })
     records_by_ref_key: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
+    negative_mode_b_records: list[tuple[set[str], Mapping[str, Any]]] = []
     for rec in records:
         rec_scopes = rec.get("mode_b_scopes")
         if not isinstance(rec_scopes, list) or not rec_scopes:
             continue
         r_key = (int(rec.get("generation") or 0), str(rec.get("label") or rec.get("name") or ""))
         records_by_ref_key.setdefault(r_key, []).append(rec)
+        if (
+            rec.get("early_pruned")
+            or rec.get("timeout_contaminated")
+            or str(rec.get("reason") or "") == "pruned_after_replicate_0"
+        ):
+            continue
+        rec_verdict = str(rec.get("verdict") or "")
+        if rec_verdict in neg_ref_verdicts:
+            rec_tags = {
+                str(t)
+                for t in (*(rec.get("mechanism_tags") or ()), *(rec.get("model_families") or ()))
+                if str(t)
+            }
+            if rec_tags:
+                negative_mode_b_records.append((rec_tags, rec))
     scoped_dead_ends: list[dict[str, Any]] = []
     for item in dead_ends_raw:
         entry_copy = dict(item)
@@ -5483,6 +5500,20 @@ def build_experience_artifacts(
         if mb_hits:
             mb_hit_set = set(mb_hits)
             collected: list[dict[str, Any]] = []
+
+            def _ingest_rec_scopes(rec_obj: Mapping[str, Any], _dst: list[dict[str, Any]] = collected) -> None:
+                for sc in rec_obj.get("mode_b_scopes") or ():
+                    if isinstance(sc, Mapping):
+                        sc_dict = dict(sc)
+                        if sc_dict not in _dst:
+                            _dst.append(sc_dict)
+
+            # 1) Full-history scan over negative records matching this entry's Mode B mechanism tags
+            for rec_tags, rec in negative_mode_b_records:
+                if rec_tags & mb_hit_set:
+                    _ingest_rec_scopes(rec)
+
+            # 2) Also include any negative evidence_refs directly referenced by custom/inherited entries
             for ref in entry_copy.get("evidence_refs") or ():
                 if not isinstance(ref, Mapping):
                     continue
@@ -5505,11 +5536,7 @@ def build_experience_artifacts(
                     }
                     if rec_tags and not (rec_tags & mb_hit_set):
                         continue
-                    for sc in rec.get("mode_b_scopes") or ():
-                        if isinstance(sc, Mapping):
-                            sc_dict = dict(sc)
-                            if sc_dict not in collected:
-                                collected.append(sc_dict)
+                    _ingest_rec_scopes(rec)
             entry_copy["scoped_mode_b_only"] = True
             entry_copy["mode_b_scopes"] = collected
         scoped_dead_ends.append(entry_copy)

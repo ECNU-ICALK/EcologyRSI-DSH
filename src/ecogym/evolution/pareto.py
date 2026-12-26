@@ -40,6 +40,30 @@ from .fold import (
 HorizonKey = int | str
 
 
+def is_disqualified_elite_decision(
+    reason: str,
+    decision: Mapping[str, Any],
+    *,
+    passed: bool = False,
+) -> bool:
+    """Single source of truth for gate-disqualified candidates shared by ``beam.py`` and ``pareto.py``."""
+
+    r = str(reason or "").strip()
+    if (
+        r.startswith("missing_tasks")
+        or r == "pruned_after_replicate_0"
+        or r.startswith("probe_gate_failed")
+        or r == "probe_failed"
+        or r.startswith("diagnostic_")
+        or r.startswith("under_replicated_timeout")
+    ):
+        return True
+    return bool(
+        not passed
+        and (decision.get("probe_passed") is False or decision.get("diagnostic_passed") is False)
+    )
+
+
 def _completed_rounds(view: Mapping[str, Any], *, include_gen0: bool = True) -> list[dict[str, Any]]:
     """Canonical finished rounds via ``fold.finished_rounds`` (tolerating legacy fixtures omitting ``finished``)."""
 
@@ -2921,14 +2945,8 @@ def extract_points(
         if not isinstance(decision, dict) or candidate.get("missing"):
             continue
         dec_reason = str(decision.get("reason") or "").strip()
-        if (
-            dec_reason == "pruned_after_replicate_0"
-            or dec_reason.startswith("missing_tasks")
-            or dec_reason.startswith("probe_gate_failed")
-            or dec_reason == "probe_failed"
-            or dec_reason.startswith("diagnostic_")
-            or dec_reason.startswith("under_replicated_timeout")
-        ):
+        cand_passed = bool(decision.get("adopted")) or candidate.get("status") in ("adopted", "passed")
+        if is_disqualified_elite_decision(dec_reason, decision, passed=cand_passed):
             continue
         raw_delta = finite_float(decision.get("delta"))
         if raw_delta is None:
@@ -2937,7 +2955,7 @@ def extract_points(
         # Collect absolute scores from abs_by_digest (scale-pure when eval_scale/by_scale exist)
         # and/or decision["tasks"] candidate fields (only when decision scale matches inc_scale).
         cand_abs_entry = (abs_by_digest or {}).get(digest_id) or {}
-        inc_scale = str((incumbent_abs or {}).get("eval_scale") or "")
+        inc_scale = str((incumbent_abs or {}).get("eval_scale") or "").strip()
         cand_by_scale = (
             cand_abs_entry.get("by_scale")
             if isinstance(cand_abs_entry.get("by_scale"), Mapping)
@@ -2970,41 +2988,21 @@ def extract_points(
             else:
                 raw_cand_scale = ""
         tasks_list = decision.get("tasks") or []
-        decision_scale_mismatch = bool(
-            inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
-            and raw_cand_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
-            and raw_cand_scale != inc_scale
-        )
-        if (
-            not decision_scale_mismatch
+        has_ambiguous_dual_scale = bool(
+            not raw_cand_scale
             and inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
             and cand_by_scale is not None
-            and tasks_list
+            and (sc_view_map.get("tasks") or sc_view_map.get("score") is not None)
             and (other_view_map.get("tasks") or other_view_map.get("score") is not None)
-        ):
-            dec_cand_scores = {
-                str(it["task"]): cv
-                for it in tasks_list
-                if isinstance(it, Mapping)
-                and it.get("task")
-                and (cv := finite_float(it.get("candidate"))) is not None
-            }
-            sc_tasks_map = sc_view_map.get("tasks") if isinstance(sc_view_map.get("tasks"), Mapping) else {}
-            other_tasks_map = other_view_map.get("tasks") if isinstance(other_view_map.get("tasks"), Mapping) else {}
-            if dec_cand_scores:
-                dec_mean_c = sum(dec_cand_scores.values()) / len(dec_cand_scores)
-                sc_sc_val = finite_float(sc_view_map.get("score"))
-                other_sc_val = finite_float(other_view_map.get("score"))
-                shared_sc = [t for t in dec_cand_scores if finite_float(sc_tasks_map.get(t)) is not None]
-                shared_oth = [t for t in dec_cand_scores if finite_float(other_tasks_map.get(t)) is not None]
-                if shared_sc and shared_oth:
-                    err_sc = max(abs(dec_cand_scores[t] - float(sc_tasks_map[t])) for t in shared_sc)
-                    err_oth = max(abs(dec_cand_scores[t] - float(other_tasks_map[t])) for t in shared_oth)
-                    if err_oth <= 1e-4 and err_sc > 1e-3:
-                        decision_scale_mismatch = True
-                elif sc_sc_val is not None and other_sc_val is not None:
-                    if abs(dec_mean_c - other_sc_val) <= 1e-4 and abs(dec_mean_c - sc_sc_val) > 1e-3:
-                        decision_scale_mismatch = True
+        )
+        decision_scale_mismatch = bool(
+            (
+                inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+                and raw_cand_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+                and raw_cand_scale != inc_scale
+            )
+            or has_ambiguous_dual_scale
+        )
 
         same_parent = (parent is None or cand_parent == parent) and not decision_scale_mismatch
         abs_tasks: dict[str, float] = {

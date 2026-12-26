@@ -65,7 +65,7 @@ from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
 from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
-from .ancestry import _PROVENANCE_EVENT_KINDS, _candidate_upstream_digests
+from .ancestry import provenance_runs
 from .atlas import is_diurnal_cycle
 from .ensemble import EVERY
 from .experience import build_experience_artifacts, episode_note_veracity_badge
@@ -2546,186 +2546,35 @@ def _collect_run_provenance_digests(other: Mapping[str, Any]) -> list[str]:
     return digests
 
 
-def _build_provenance_index(ledger: Ledger) -> tuple[
-    dict[str, set[str]],
-    dict[tuple[str, str], set[str]],
-    dict[str, str],
-    dict[str, str],
-]:
-    """Single-pass multi-run provenance DAG index equivalent to ``ancestry.provenance_runs()``."""
+class _CachedProvenanceLedger:
+    """Single-pass read-through cache adapter over ``Ledger`` for ``ancestry.provenance_runs()``.
 
-    producers: dict[str, set[str]] = {}
-    parents_in_run: dict[tuple[str, str], set[str]] = {}
-    run_seed_digest: dict[str, str] = {}
-    run_from_run: dict[str, str] = {}
+    Ensures ``related_runs()`` delegates 100% of provenance DAG construction to ``ancestry.provenance_runs``
+    (single source of truth for holdout/Mode-A isolation) while scanning the SQLite ledger at most once.
+    """
 
-    run_ids = ledger.runs(first="evolve_started")
-    if not run_ids:
-        return producers, parents_in_run, run_seed_digest, run_from_run
-    grouped = ledger.events_by_runs(run_ids, kinds=_PROVENANCE_EVENT_KINDS)
+    def __init__(self, ledger: Ledger) -> None:
+        self._ledger = ledger
+        self._runs_cache: dict[str | None, list[str]] = {}
+        self._events_cache: dict[tuple[tuple[str, ...], tuple[str, ...] | None], dict[str, list[Any]]] = {}
 
-    def _register_candidate(
-        cand: Mapping[str, Any],
+    def runs(self, first: str | None = None) -> list[str]:
+        if first not in self._runs_cache:
+            self._runs_cache[first] = list(self._ledger.runs(first=first))
+        return self._runs_cache[first]
+
+    def events_by_runs(
+        self,
+        run_ids: Iterable[str],
         *,
-        run_id: str,
-        seed_digest: str,
-        round_inc: str,
-    ) -> None:
-        dig = str(cand.get("digest") or "").strip()
-        if not dig or dig == seed_digest:
-            return
-        producers.setdefault(dig, set()).add(run_id)
-        upstream = _candidate_upstream_digests(cand, round_incumbent=round_inc)
-        if upstream:
-            parents_in_run.setdefault((run_id, dig), set()).update(upstream)
-
-    for run_id, events in grouped.items():
-        seed_digest = ""
-        current_incumbent = ""
-        incumbent_by_gen: dict[int, str] = {}
-
-        for event in events:
-            body = event.body
-            kind = event.kind
-            if kind == "evolve_started":
-                seed = body.get("seed") if isinstance(body.get("seed"), Mapping) else {}
-                seed_digest = str(seed.get("digest") or "").strip()
-                current_incumbent = seed_digest
-                if seed_digest:
-                    run_seed_digest[run_id] = seed_digest
-                from_run = str(seed.get("from_run") or "").strip()
-                if from_run:
-                    run_from_run[run_id] = from_run
-            elif kind == "round_started":
-                inc = str(body.get("incumbent") or "").strip()
-                if inc:
-                    current_incumbent = inc
-                    raw_gen = body.get("generation")
-                    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool):
-                        incumbent_by_gen[raw_gen] = inc
-            elif kind == "round_planned":
-                inc = str(body.get("incumbent") or current_incumbent or "").strip()
-                if inc:
-                    current_incumbent = inc
-                    raw_gen = body.get("generation")
-                    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool):
-                        incumbent_by_gen[raw_gen] = inc
-                for cand in body.get("candidates") or ():
-                    if isinstance(cand, Mapping):
-                        _register_candidate(cand, run_id=run_id, seed_digest=seed_digest, round_inc=inc)
-            elif kind == "bootstrap_step_started":
-                inc = str(body.get("incumbent") or current_incumbent or "").strip()
-                if inc:
-                    current_incumbent = inc
-            elif kind == "bootstrap_step_finished":
-                inc = current_incumbent or seed_digest
-                for seq_key in ("candidates", "frontier"):
-                    for cand in body.get(seq_key) or ():
-                        if isinstance(cand, Mapping):
-                            _register_candidate(cand, run_id=run_id, seed_digest=seed_digest, round_inc=inc)
-                grad = body.get("graduated_candidate")
-                if isinstance(grad, Mapping):
-                    _register_candidate(grad, run_id=run_id, seed_digest=seed_digest, round_inc=inc)
-            elif kind == "relay_stage_planned":
-                starting = str(body.get("starting") or current_incumbent or "").strip()
-                for cand in body.get("candidates") or ():
-                    if isinstance(cand, Mapping):
-                        _register_candidate(
-                            cand,
-                            run_id=run_id,
-                            seed_digest=seed_digest,
-                            round_inc=starting or current_incumbent,
-                        )
-            elif kind in ("candidate_proposed", "candidate_rejected"):
-                raw_gen = body.get("generation")
-                round_inc = (
-                    incumbent_by_gen.get(raw_gen, current_incumbent)
-                    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
-                    else current_incumbent
-                )
-                _register_candidate(body, run_id=run_id, seed_digest=seed_digest, round_inc=round_inc)
-            elif kind == "harness_adopted":
-                dig = str(body.get("digest") or "").strip()
-                if dig and dig != seed_digest:
-                    producers.setdefault(dig, set()).add(run_id)
-                    raw_gen = body.get("generation")
-                    round_inc = (
-                        incumbent_by_gen.get(raw_gen, current_incumbent)
-                        if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
-                        else current_incumbent
-                    )
-                    for parent_dig in (round_inc, seed_digest):
-                        if parent_dig and parent_dig != dig:
-                            parents_in_run.setdefault((run_id, dig), set()).add(parent_dig)
-            elif kind == "round_finished":
-                inc_after = str(body.get("incumbent") or "").strip()
-                raw_gen = body.get("generation")
-                prev_inc = (
-                    incumbent_by_gen.get(raw_gen, current_incumbent)
-                    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
-                    else current_incumbent
-                )
-                if inc_after:
-                    if inc_after != seed_digest and inc_after != prev_inc:
-                        producers.setdefault(inc_after, set()).add(run_id)
-                        for parent_dig in (prev_inc, seed_digest):
-                            if parent_dig and parent_dig != inc_after:
-                                parents_in_run.setdefault((run_id, inc_after), set()).add(parent_dig)
-                    current_incumbent = inc_after
-            elif kind == "evolve_finished":
-                fin = str(body.get("final") or "").strip()
-                if fin and fin != seed_digest:
-                    producers.setdefault(fin, set()).add(run_id)
-                    for parent_dig in (current_incumbent, seed_digest):
-                        if parent_dig and parent_dig != fin:
-                            parents_in_run.setdefault((run_id, fin), set()).add(parent_dig)
-    return producers, parents_in_run, run_seed_digest, run_from_run
-
-
-def _query_provenance_index(
-    index: tuple[
-        dict[str, set[str]],
-        dict[tuple[str, str], set[str]],
-        dict[str, str],
-        dict[str, str],
-    ],
-    digest: str,
-) -> set[str]:
-    start_digest = str(digest or "").strip()
-    if not start_digest:
-        return set()
-    producers, parents_in_run, run_seed_digest, run_from_run = index
-    found: set[str] = set()
-    seen_digests: set[str] = {start_digest}
-    seen_runs: set[str] = set()
-    digest_queue: collections.deque[str] = collections.deque([start_digest])
-    run_queue: collections.deque[str] = collections.deque()
-
-    while digest_queue or run_queue:
-        while digest_queue:
-            cur_dig = digest_queue.popleft()
-            for rid in sorted(producers.get(cur_dig, ())):
-                found.add(rid)
-                if rid not in seen_runs:
-                    seen_runs.add(rid)
-                    run_queue.append(rid)
-                for p_dig in sorted(parents_in_run.get((rid, cur_dig), ())):
-                    if p_dig not in seen_digests:
-                        seen_digests.add(p_dig)
-                        digest_queue.append(p_dig)
-        while run_queue:
-            cur_run = run_queue.popleft()
-            from_run = run_from_run.get(cur_run, "")
-            if from_run:
-                found.add(from_run)
-                if from_run not in seen_runs:
-                    seen_runs.add(from_run)
-                    run_queue.append(from_run)
-            s_dig = run_seed_digest.get(cur_run, "")
-            if s_dig and s_dig not in seen_digests:
-                seen_digests.add(s_dig)
-                digest_queue.append(s_dig)
-    return found
+        kinds: Iterable[str] | None = None,
+    ) -> dict[str, list[Any]]:
+        r_key = tuple(run_ids)
+        k_key = tuple(kinds) if kinds is not None else None
+        cache_key = (r_key, k_key)
+        if cache_key not in self._events_cache:
+            self._events_cache[cache_key] = self._ledger.events_by_runs(r_key, kinds=kinds)
+        return self._events_cache[cache_key]
 
 
 def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2733,7 +2582,7 @@ def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
     allowed training tasks and isolation boundaries, folded, newest first.
 
     Blocks both direct and multi-hop transitive holdout, Mode B -> Mode A, and external ``method_research``
-    leakage by verifying every ancestor run discovered via the single-pass multi-run provenance DAG and
+    leakage by verifying every ancestor run discovered via ``ancestry.provenance_runs()`` and
     ``seed.from_run``.
     """
 
@@ -2747,20 +2596,12 @@ def related_runs(ledger: Ledger, view: dict[str, Any]) -> list[dict[str, Any]]:
 
     header_cache: dict[str, Mapping[str, Any] | None] = {}
     allowed_cache: dict[str, bool] = {}
-    prov_index: tuple[
-        dict[str, set[str]],
-        dict[tuple[str, str], set[str]],
-        dict[str, str],
-        dict[str, str],
-    ] | None = None
+    cached_prov_ledger = _CachedProvenanceLedger(ledger)
     prov_cache: dict[str, set[str]] = {}
 
     def _provenance_for_digest(dig: str, exclude_run: str) -> set[str]:
-        nonlocal prov_index
         if dig not in prov_cache:
-            if prov_index is None:
-                prov_index = _build_provenance_index(ledger)
-            prov_cache[dig] = _query_provenance_index(prov_index, dig)
+            prov_cache[dig] = provenance_runs(cached_prov_ledger, dig)  # type: ignore[arg-type]
         found_runs = prov_cache[dig]
         return found_runs - {exclude_run} if exclude_run in found_runs else found_runs
 

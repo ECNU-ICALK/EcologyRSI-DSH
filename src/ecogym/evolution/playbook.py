@@ -639,21 +639,42 @@ def _synthesize_deterministic_entries(
             raw_recs,
             key=lambda r: (int(r.get("generation") or 0), str(r.get("label") or r.get("name") or "")),
         )
-        # Track per-generation adoption outcomes for V27 P1-2a unadopted mechanism cooldown.
+        # Track per-generation adoption & positive outcomes for unadopted mechanism cooldown.
+        # Only consecutive prior unadopted POSITIVE generations trigger cooldown (never regressions/noops,
+        # and never once the mechanism is adopted on the incumbent trunk).
+        will_adopt_on_trunk = any(
+            bool(rec.get("adopted")) and str(rec.get("digest") or "") in trunk_digests
+            for rec in recs
+        )
         by_gen_adopted: dict[int, bool] = {}
+        by_gen_positive: dict[int, bool] = {}
         for rec in recs:
             g_r = int(rec.get("generation") or 0)
             by_gen_adopted[g_r] = bool(by_gen_adopted.get(g_r, False) or bool(rec.get("adopted")))
-        sorted_gen_outcomes = sorted(by_gen_adopted.items())
+            is_pos_r = str(rec.get("verdict") or "") in _POSITIVE_VERDICTS
+            by_gen_positive[g_r] = bool(by_gen_positive.get(g_r, False) or is_pos_r)
+        sorted_gen_outcomes = [
+            (g_r, by_gen_adopted[g_r], by_gen_positive[g_r]) for g_r in sorted(by_gen_adopted)
+        ]
 
         def _in_unadopted_cooldown_at(
             gen_now: int,
-            _outcomes: Sequence[tuple[int, bool]] = sorted_gen_outcomes,
+            _outcomes: Sequence[tuple[int, bool, bool]] = sorted_gen_outcomes,
+            _adopted_trunk: bool = will_adopt_on_trunk,
         ) -> bool:
-            prior_hist = [adopted_flag for g_prev, adopted_flag in _outcomes if g_prev < gen_now]
-            if len(prior_hist) < MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:
+            if _adopted_trunk:
                 return False
-            return all(not flag for flag in prior_hist[-MECHANISM_UNADOPTED_COOLDOWN_ROUNDS:])
+            streak = 0
+            for g_prev, adopted_flag, pos_flag in _outcomes:
+                if g_prev >= gen_now:
+                    break
+                if adopted_flag:
+                    streak = 0
+                elif pos_flag:
+                    streak += 1
+                else:
+                    streak = 0
+            return streak >= MECHANISM_UNADOPTED_COOLDOWN_ROUNDS
 
         helpful = harmful = neutral = l2h_hits = l2h_total = illusions = refutable_illusions = 0
         sig_refutable_illusions = 0
@@ -689,7 +710,12 @@ def _synthesize_deterministic_entries(
                 if (ld > 0 and cmp_hd > 0) or (ld < 0 and cmp_hd < 0):
                     l2h_hits += 1
             if verdict in _POSITIVE_VERDICTS:
-                if not rec.get("adopted") and _in_unadopted_cooldown_at(gen):
+                if (
+                    not rec.get("adopted")
+                    and not adopted_on_trunk
+                    and not will_adopt_on_trunk
+                    and _in_unadopted_cooldown_at(gen)
+                ):
                     neutral += 1
                     cooldown_suppressed += 1
                     recent_outcomes.append("cooldown")

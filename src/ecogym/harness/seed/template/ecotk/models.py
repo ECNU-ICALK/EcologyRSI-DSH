@@ -557,9 +557,10 @@ def apply_sign_preserving_blend(
       expected direction but never pull against it.
     - **Case B (``reference_pred is not None`` and ``isfinite(reference_pred)``):**
       Let ``base_resp = s * (base - ref)`` and ``blend_resp = s * (raw - ref)``. Wherever
-      ``base_resp > 0`` and ``blend_resp < ratio * base_resp`` (with finite ``min_response_ratio``
+      ``base_resp >= 0`` and ``blend_resp < ratio * base_resp`` (with finite ``min_response_ratio``
       clamped to ``[0.0, 1.0]``, defaulting to ``0.5`` when non-finite), clamps to
-      ``ref + s * (ratio * base_resp)``. Non-finite entries of ``reference_pred`` fall back cleanly
+      ``ref + s * (ratio * base_resp)`` (continuous at ``base_resp == 0.0``, where wrong-sign pulls
+      clamp cleanly back to ``ref == base``). Non-finite entries of ``reference_pred`` fall back cleanly
       to Case A and never emit ``NaN``.
 
     Neutral-invariance precondition:
@@ -614,7 +615,7 @@ def apply_sign_preserving_blend(
     blend_resp = s_b * (raw_safe - ref_safe)
     floor = ref_safe + s_b * (ratio * base_resp)
 
-    case_b_clamp = mask_b & ref_fin & (base_resp > 0.0) & (blend_resp < ratio * base_resp)
+    case_b_clamp = mask_b & ref_fin & (base_resp >= 0.0) & (blend_resp < ratio * base_resp)
     case_a_clamp = mask_b & (~ref_fin) & (s_b * (raw_safe - base_safe) < 0.0)
     out = np.where(case_b_clamp, floor, np.where(case_a_clamp, base_b, raw_b))
     return np.asarray(out, dtype=np.float64)

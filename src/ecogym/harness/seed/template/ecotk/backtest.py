@@ -936,27 +936,88 @@ def _build_synthetic_smoke_fixture(
         act_sparse_past[drop_mask] = np.nan
 
     fcst_0_true = env_0 + 0.3 * rng.normal(size=min_rows)
+    fut_cols = (
+        list((spec or {}).get("known_future_columns") or ())
+        if isinstance(spec, dict) and (spec or {}).get("known_future_columns")
+        else (["act_0", "act_sparse", "fcst_0"] if with_future else [])
+    )
+    custom_spec = isinstance(spec, dict)
+    spec_role_map: dict[str, str] = {}
+    if custom_spec:
+        spec_role_map.update(_future_role_map(spec))
+        for col_entry in spec.get("columns") or ():
+            if isinstance(col_entry, dict) and col_entry.get("name"):
+                spec_role_map.setdefault(str(col_entry["name"]), str(col_entry.get("role") or "").strip().lower())
+    custom_action_cols = (
+        [c for c in fut_cols if spec_role_map.get(c) == "action"]
+        if custom_spec and with_future
+        else []
+    )
+    if custom_spec and with_future and fut_cols and not custom_action_cols:
+        custom_action_cols = list(fut_cols)
+
     data: dict[str, np.ndarray] = {
         "state_0": state_0,
         "env_0": env_0,
     }
-    if with_future:
+    if with_future and not custom_spec:
         data["act_0"] = act_0
         data["act_sparse"] = act_sparse_past
+
+    custom_fut_true: dict[str, np.ndarray] = {}
+    primary_driver = act_0 - 20.0
+    secondary_driver = act_sparse_true - 18.0
+    if custom_spec and with_future and fut_cols:
+        for idx_a, acol in enumerate(custom_action_cols):
+            if idx_a == 0:
+                a_true = act_0.copy()
+                if len(custom_action_cols) == 1 and with_sparse_past:
+                    a_past = a_true.copy()
+                    a_past[rng.random(min_rows) < 0.65] = np.nan
+                    data[acol] = a_past
+                else:
+                    data[acol] = a_true.copy()
+                custom_fut_true[acol] = a_true
+                primary_driver = a_true - float(np.mean(a_true))
+            elif idx_a == 1:
+                a_true = act_sparse_true.copy()
+                a_past = a_true.copy()
+                if with_sparse_past:
+                    a_past[rng.random(min_rows) < 0.65] = np.nan
+                data[acol] = a_past
+                custom_fut_true[acol] = a_true
+                secondary_driver = a_true - float(np.mean(a_true))
+            else:
+                a_true = (
+                    15.0
+                    + 2.0 * np.sin(phase + 0.4 * idx_a)
+                    + rng.choice([0.0, 0.0, 1.5, -1.5], size=min_rows)
+                )
+                data[acol] = a_true.copy()
+                custom_fut_true[acol] = a_true
+        for fcol in fut_cols:
+            if fcol in custom_fut_true:
+                continue
+            f_true = env_0 + 0.3 * rng.normal(size=min_rows)
+            custom_fut_true[fcol] = f_true
+            if fcol not in data:
+                data[fcol] = f_true.copy()
+        if len(custom_action_cols) == 1:
+            secondary_driver = np.zeros(min_rows, dtype=np.float64)
 
     for ti, tname in enumerate(eff_targets):
         base_wave = (15.0 + 3.0 * ti) + (2.0 + 0.4 * ti) * np.sin(phase + 0.3 * ti)
         y_vals = (
             base_wave
-            + 0.45 * (act_0 - 20.0)
-            + 0.35 * (act_sparse_true - 18.0)
+            + 0.45 * primary_driver
+            + 0.35 * secondary_driver
             + 0.25 * (env_0 - 12.0)
             + 0.25 * rng.normal(size=min_rows)
         )
         data[tname] = y_vals
 
     # Include any extra columns declared in a custom spec so predictors referencing them never KeyError.
-    if isinstance(spec, dict):
+    if custom_spec:
         for col_entry in spec.get("columns") or ():
             cname = str(col_entry.get("name") or "") if isinstance(col_entry, dict) else ""
             if cname and cname not in data:
@@ -973,11 +1034,6 @@ def _build_synthetic_smoke_fixture(
         history.iloc[mid:barrier_end] = np.nan
         history.attrs["segment_id"] = seg_id.copy()
 
-    fut_cols = (
-        list((spec or {}).get("known_future_columns") or ())
-        if isinstance(spec, dict) and (spec or {}).get("known_future_columns")
-        else (["act_0", "act_sparse", "fcst_0"] if with_future else [])
-    )
     fut_obj: dict | None = None
     if with_future and fut_cols:
         f_vals = np.full((min_rows, max_h, len(fut_cols)), np.nan, dtype=np.float64)
@@ -985,6 +1041,7 @@ def _build_synthetic_smoke_fixture(
             "act_0": act_0,
             "act_sparse": act_sparse_true,
             "fcst_0": fcst_0_true,
+            **custom_fut_true,
         }
         for c_idx, col in enumerate(fut_cols):
             arr_c = src_map.get(col)
@@ -1143,6 +1200,8 @@ def synthetic_smoke(
     sparse_delta_max = 0.0
     if with_future and fut_obj is not None and min_cov > 0.0:
         try:
+            import copy as _copy
+
             fit_mask = history.index < start_ts
             fit_idx = np.flatnonzero(fit_mask)
             fit_hist = history[fit_mask].copy()
@@ -1150,32 +1209,127 @@ def synthetic_smoke(
                 fit_hist.attrs["segment_id"] = seg_id[fit_idx].copy()
             fcols = list(fut_obj["columns"])
             fvals = np.asarray(fut_obj["values"], dtype=np.float64)
-            fit_fut = {col: fvals[fit_idx, :, ci].copy() for ci, col in enumerate(fcols)}
-            pred_probe = predictor_class(eff_spec)
-            fit_mode = _future_dispatch_mode(pred_probe.fit, 1)
-            _invoke_with_future(pred_probe.fit, fit_mode, (fit_hist,), fit_fut)
-            f_mode = _future_dispatch_mode(pred_probe.forecast, 1)
-
-            eval_positions = np.flatnonzero(history.index >= start_ts)
-            probe_pos = int(eval_positions[0]) if eval_positions.size else (len(history) - 1)
-            if "act_sparse" in history.columns:
-                nan_eval = [
-                    int(p) for p in eval_positions
-                    if p < len(history) - max(eff_spec["horizons"], default=1)
-                    and not np.isfinite(history["act_sparse"].iloc[int(p)])
-                ]
-                if nan_eval:
-                    probe_pos = nan_eval[0]
-            prefix = history.iloc[: probe_pos + 1].copy()
-            if seg_id is not None:
-                prefix.attrs["segment_id"] = seg_id[: probe_pos + 1].copy()
             step_td = _parse_step(eff_spec.get("step"), history.index)
             if pd.isna(step_td) or step_td <= pd.Timedelta(0):
                 step_td = pd.Timedelta(hours=1)
-            ts_p = history.index[probe_pos]
-            f_idx = pd.DatetimeIndex([ts_p + step_td * k for k in range(1, fvals.shape[1] + 1)], name="time")
-            base_fut_df = pd.DataFrame(fvals[probe_pos].copy(), index=f_idx, columns=fcols)
-            base_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), base_fut_df)
+            max_h_f = int(fvals.shape[1])
+            # Causally mask fit_fut entries reaching >= start_ts or crossing segments (zero eval leakage into fit()).
+            fit_tensor = fvals[fit_idx].copy()
+            for fi_idx, pos in enumerate(fit_idx):
+                pos_int = int(pos)
+                ts_f = history.index[pos_int]
+                for h_step in range(1, max_h_f + 1):
+                    tgt_pos = pos_int + h_step
+                    if (
+                        ts_f + step_td * h_step >= start_ts
+                        or tgt_pos >= len(history)
+                        or (seg_id is not None and not _same_segment(seg_id, pos_int, tgt_pos))
+                    ):
+                        fit_tensor[fi_idx, h_step - 1, :] = np.nan
+            fit_fut = {col: fit_tensor[:, :, ci].copy() for ci, col in enumerate(fcols)}
+
+            pred_probe = predictor_class(eff_spec)
+            fit_mode = _future_dispatch_mode(pred_probe.fit, 1)
+            if seg_id is not None and fit_idx.size:
+                with contextlib.suppress(AttributeError, TypeError):
+                    pred_probe.current_segment_id = int(seg_id[int(fit_idx[-1])])
+            _invoke_with_future(pred_probe.fit, fit_mode, (fit_hist,), fit_fut)
+            has_step = callable(getattr(pred_probe, "forecast_step", None))
+            f_mode = (
+                _future_dispatch_mode(pred_probe.forecast_step, 2)
+                if has_step
+                else _future_dispatch_mode(pred_probe.forecast, 1)
+            )
+
+            role_map_p = _future_role_map(eff_spec)
+            for col_entry in eff_spec.get("columns") or ():
+                if isinstance(col_entry, dict) and col_entry.get("name"):
+                    role_map_p.setdefault(str(col_entry["name"]), str(col_entry.get("role") or "").strip().lower())
+            action_fut_cols = [c for c in fcols if role_map_p.get(c) == "action"]
+            probe_fut_cols = action_fut_cols if action_fut_cols else list(fcols)
+
+            eval_positions = np.flatnonzero(history.index >= start_ts)
+            valid_eval_positions = [
+                int(p)
+                for p in eval_positions
+                if p < len(history) - max(eff_spec["horizons"], default=1)
+                and (seg_id is None or int(seg_id[int(p)]) >= 0)
+            ]
+            probe_pos = (
+                valid_eval_positions[0]
+                if valid_eval_positions
+                else (int(eval_positions[0]) if eval_positions.size else (len(history) - 1))
+            )
+            sparse_probe_cols = [
+                c for c in probe_fut_cols if c in history.columns
+            ]
+            if "act_sparse" in sparse_probe_cols:
+                sparse_probe_cols.remove("act_sparse")
+                sparse_probe_cols.insert(0, "act_sparse")
+            for sp_col in sparse_probe_cols:
+                sp_ci = fcols.index(sp_col)
+                nan_eval = [
+                    p
+                    for p in valid_eval_positions
+                    if not np.isfinite(history[sp_col].iloc[p])
+                    and bool(np.any(np.isfinite(fvals[p, :, sp_ci])))
+                ]
+                if nan_eval:
+                    probe_pos = nan_eval[0]
+                    break
+
+            def _make_step_fut_df(pos_i: int) -> pd.DataFrame:
+                ts_i = history.index[pos_i]
+                step_vals = fvals[pos_i].copy()
+                for h_step in range(1, max_h_f + 1):
+                    if (
+                        ts_i + step_td * h_step >= end_ts
+                        or pos_i + h_step >= len(history)
+                        or (seg_id is not None and not _same_segment(seg_id, pos_i, pos_i + h_step))
+                    ):
+                        step_vals[h_step - 1, :] = np.nan
+                f_idx_i = pd.DatetimeIndex([ts_i + step_td * k for k in range(1, max_h_f + 1)], name="time")
+                return pd.DataFrame(step_vals, index=f_idx_i, columns=fcols)
+
+            if has_step:
+                for prev_p in eval_positions:
+                    prev_int = int(prev_p)
+                    if prev_int >= probe_pos:
+                        break
+                    if seg_id is not None:
+                        with contextlib.suppress(AttributeError, TypeError):
+                            pred_probe.current_segment_id = int(seg_id[prev_int])
+                    _invoke_with_future(
+                        pred_probe.forecast_step,
+                        f_mode,
+                        (history.index[prev_int], history.iloc[prev_int].to_dict()),
+                        _make_step_fut_df(prev_int),
+                    )
+                if seg_id is not None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        pred_probe.current_segment_id = int(seg_id[probe_pos])
+
+                def _invoke_probe_at(fut_df_arg: pd.DataFrame):
+                    try:
+                        clone = _copy.deepcopy(pred_probe)
+                    except Exception:
+                        clone = pred_probe
+                    return _invoke_with_future(
+                        clone.forecast_step,
+                        f_mode,
+                        (history.index[probe_pos], history.iloc[probe_pos].to_dict()),
+                        fut_df_arg,
+                    )
+            else:
+                prefix = history.iloc[: probe_pos + 1].copy()
+                if seg_id is not None:
+                    prefix.attrs["segment_id"] = seg_id[: probe_pos + 1].copy()
+
+                def _invoke_probe_at(fut_df_arg: pd.DataFrame):
+                    return _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), fut_df_arg)
+
+            base_fut_df = _make_step_fut_df(probe_pos)
+            base_out = _invoke_probe_at(base_fut_df)
 
             def _max_output_diff(out_a, out_b) -> float:
                 if not isinstance(out_a, dict) or not isinstance(out_b, dict):
@@ -1191,16 +1345,19 @@ def synthetic_smoke(
                             best = max(best, abs(fa - fb))
                 return best
 
-            if "act_0" in base_fut_df.columns:
+            for col in probe_fut_cols:
+                if col not in base_fut_df.columns:
+                    continue
                 pert_df = base_fut_df.copy()
-                pert_df["act_0"] = pert_df["act_0"] + 3.0
-                pert_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), pert_df)
-                action_delta_max = _max_output_diff(base_out, pert_out)
-            if "act_sparse" in base_fut_df.columns:
-                pert_sp = base_fut_df.copy()
-                pert_sp["act_sparse"] = pert_sp["act_sparse"] + 3.0
-                pert_sp_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), pert_sp)
-                sparse_delta_max = _max_output_diff(base_out, pert_sp_out)
+                pert_df[col] = pert_df[col] + 3.0
+                pert_out = _invoke_probe_at(pert_df)
+                diff_val = _max_output_diff(base_out, pert_out)
+                action_delta_max = max(action_delta_max, diff_val)
+                is_sparse_origin = (
+                    col in history.columns and not np.isfinite(history[col].iloc[probe_pos])
+                )
+                if is_sparse_origin or col == "act_sparse":
+                    sparse_delta_max = max(sparse_delta_max, diff_val)
         except Exception as exc:
             warnings.append(f"counterfactual_probe_error: {type(exc).__name__}: {exc}")
 

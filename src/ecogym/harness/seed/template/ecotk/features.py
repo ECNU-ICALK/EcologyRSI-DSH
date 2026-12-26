@@ -102,14 +102,26 @@ def safe_past_series(
     n = int(arr.size)
     out = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
+        if segment_id is not None:
+            seg_raw = np.asarray(segment_id, dtype=np.int64).reshape(-1)
+            if seg_raw.size != 0:
+                raise ValueError(f"segment_id length {seg_raw.size} != values length 0")
         return out
     lag_i = max(0, int(lag))
     fill_age = max(0, int(max_fill_age))
     seg: np.ndarray | None = None
+    run_id: np.ndarray | None = None
     if segment_id is not None:
         seg_raw = np.asarray(segment_id, dtype=np.int64).reshape(-1)
-        if seg_raw.size == n:
-            seg = seg_raw
+        if seg_raw.size != n:
+            raise ValueError(f"segment_id length {seg_raw.size} != values length {n}")
+        seg = seg_raw
+        # Contiguous segment run IDs enforce intervening -1 barriers and repeated segment IDs
+        # identically to streaming safe_past_value().
+        run_change = np.empty(n, dtype=bool)
+        run_change[0] = False
+        run_change[1:] = seg[1:] != seg[:-1]
+        run_id = np.cumsum(run_change, dtype=np.int64)
     for age in range(fill_age + 1):
         shift = lag_i + age
         if shift >= n:
@@ -120,10 +132,9 @@ def safe_past_series(
         if not np.any(need):
             break
         ok = need & np.isfinite(src)
-        if seg is not None:
-            src_seg = seg[: n - shift]
+        if seg is not None and run_id is not None:
             dst_seg = seg[shift:]
-            ok = ok & (dst_seg >= 0) & (src_seg == dst_seg)
+            ok = ok & (dst_seg >= 0) & (run_id[: n - shift] == run_id[shift:])
         if np.any(ok):
             dst[ok] = src[ok]
     if fallback is not None and math.isfinite(float(fallback)):
@@ -148,6 +159,10 @@ def safe_past_value(
     n = len(values)
     fb = float(fallback) if (fallback is not None and math.isfinite(float(fallback))) else float("nan")
     if n == 0:
+        if segment_id is not None:
+            seg_raw = np.asarray(segment_id, dtype=np.int64).reshape(-1)
+            if seg_raw.size != 0:
+                raise ValueError(f"segment_id length {seg_raw.size} != values length 0")
         return fb
     lag_i = max(0, int(lag))
     fill_age = max(0, int(max_fill_age))
@@ -156,11 +171,17 @@ def safe_past_value(
     cur_seg: int | None = None
     if segment_id is not None:
         seg_raw = np.asarray(segment_id, dtype=np.int64).reshape(-1)
-        if seg_raw.size == n:
-            seg = seg_raw
-            cur_seg = int(seg[cur_idx])
-            if cur_seg < 0:
-                return fb
+        if seg_raw.size != n:
+            raise ValueError(f"segment_id length {seg_raw.size} != values length {n}")
+        seg = seg_raw
+        cur_seg = int(seg[cur_idx])
+        if cur_seg < 0:
+            return fb
+        if cur_idx - lag_i < 0:
+            return fb
+        # Verify no segment boundary or -1 barrier intervenes between cur_idx and cur_idx - lag_i.
+        if lag_i > 0 and not bool(np.all(seg[cur_idx - lag_i : cur_idx + 1] == cur_seg)):
+            return fb
     is_series = pd is not None and isinstance(values, pd.Series)
     raw_arr = values.to_numpy(dtype=np.float64, copy=False) if is_series else np.asarray(values, dtype=np.float64)
     for age in range(fill_age + 1):
