@@ -10,6 +10,8 @@ audits enforce:
 2. Zero intersection between development and sealed (validation / final_test) physical units.
 3. Optional OOD treatment/stratum separation between ``calibration_fit + calibration_uq``
    and ``model_selection`` when a domain pack supplies a treatment-extractor callback.
+4. Zero intra-side visible-to-scored leakage across all ordered task pairs ``(A, B)``
+   within ``train`` and within ``holdout``: ``(fit(A) | uq(A)) & model_selection(B) == empty``.
 """
 
 from __future__ import annotations
@@ -146,6 +148,7 @@ def check_suite_physical_isolation(
         ("train", train_refs, strict_train_dev, all_train_dev),
         ("holdout", holdout_refs, strict_holdout_dev, all_holdout_dev),
     ):
+        side_tasks: list[tuple[str, bool, set[tuple[Any, PhysicalUnit]], set[tuple[Any, PhysicalUnit]]]] = []
         for ref in refs:
             try:
                 spec = task_spec(ref)
@@ -171,16 +174,20 @@ def check_suite_physical_isolation(
                     )
                 continue
             pool = _pool_key(reg)
-            dev_raw = set().union(
+            vis_raw = set().union(
                 stages.get("calibration_fit", set()),
                 stages.get("calibration_uq", set()),
-                stages.get("model_selection", set()),
             )
+            ms_raw = set(stages.get("model_selection", set()))
+            dev_raw = set().union(vis_raw, ms_raw)
             sealed_raw = set().union(stages.get("validation", set()), stages.get("final_test", set()))
+            vis_ns = {(pool, unit) for unit in vis_raw}
+            ms_ns = {(pool, unit) for unit in ms_raw}
             dev_ns = {(pool, unit) for unit in dev_raw}
             sealed_ns = {(pool, unit) for unit in sealed_raw}
             all_dev_acc.update(dev_ns)
             all_sealed.update(sealed_ns)
+            side_tasks.append((ref, bool(reg.strict_disjoint), vis_ns, ms_ns))
             if not reg.strict_disjoint:
                 continue
             strict_dev_acc.update(dev_ns)
@@ -199,6 +206,19 @@ def check_suite_physical_isolation(
                             f"{prefix}{ref} ({side}) OOD calibration_fit+calibration_uq overlaps "
                             f"model_selection treatments {overlap_t}"
                         )
+
+        # Check #4: zero intra-side visible (calibration_fit | calibration_uq) -> scored (model_selection) leakage
+        # across every ordered task pair (A, B) within train and within holdout for strict_disjoint suites.
+        for ref_a, strict_a, vis_a, _ms_a in side_tasks:
+            for ref_b, strict_b, _vis_b, ms_b in side_tasks:
+                if not (strict_a or strict_b):
+                    continue
+                intra_overlap = vis_a & ms_b
+                if intra_overlap:
+                    violations.append(
+                        f"{prefix}{ref_a} ({side}) visible calibration_fit+calibration_uq overlaps "
+                        f"{ref_b} ({side}) model_selection on {len(intra_overlap)} physical units (must be 0)"
+                    )
 
     cross_overlap = (strict_train_dev & all_holdout_dev) | (all_train_dev & strict_holdout_dev)
     if cross_overlap:

@@ -15,6 +15,8 @@ codecs, alias matching) reproduces the v0.10.33 loader bit for bit.
 from __future__ import annotations
 
 import csv
+import hashlib
+import inspect
 import math
 import re
 from collections import Counter, defaultdict
@@ -22,9 +24,11 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from statistics import fmean
+from typing import Any
 
 import numpy as np
 
+from ..kernel.canonical import digest
 from .frame import Frame
 from .spec import DatasetSpec, TableSpec, parse_step_seconds
 
@@ -254,12 +258,21 @@ def load_csv_tables(spec: DatasetSpec, root: Path) -> Frame:
 
 
 SourceFiles = Callable[[DatasetSpec, Path], list[Path]]
+LoaderRevision = str | Callable[[DatasetSpec], Any]
 LOADERS: dict[str, Loader] = {"csv_tables": load_csv_tables}
 SOURCE_FILES: dict[str, SourceFiles] = {}
+LOADER_REVISIONS: dict[str, LoaderRevision] = {}
+_SOURCE_FILE_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
 
 
-def register_loader(name: str, loader: Loader, *, files: SourceFiles | None = None) -> Loader:
-    """Register a dataset loader (and optional source-file lister for cache keys)."""
+def register_loader(
+    name: str,
+    loader: Loader,
+    *,
+    files: SourceFiles | None = None,
+    revision: LoaderRevision | None = None,
+) -> Loader:
+    """Register a dataset loader, optional source-file lister, and optional cache revision."""
 
     existing = LOADERS.get(name)
     if existing is not None and existing is not loader:
@@ -267,7 +280,53 @@ def register_loader(name: str, loader: Loader, *, files: SourceFiles | None = No
     LOADERS[name] = loader
     if files is not None:
         SOURCE_FILES[name] = files
+    if revision is not None:
+        LOADER_REVISIONS[name] = revision
     return loader
+
+
+def _loader_code_digest(loader: Loader | None) -> str:
+    """Content digest of ``loader``'s source file (or bytecode) for automatic cache invalidation."""
+
+    if loader is None:
+        return "missing"
+    try:
+        src_file = inspect.getsourcefile(loader)
+    except TypeError:
+        src_file = None
+    if src_file:
+        path = Path(src_file)
+        try:
+            st = path.stat()
+            cache_key = (str(path), int(st.st_size), int(st.st_mtime_ns))
+            cached = _SOURCE_FILE_DIGEST_CACHE.get(cache_key)
+            if cached is None:
+                cached = hashlib.sha256(path.read_bytes()).hexdigest()
+                _SOURCE_FILE_DIGEST_CACHE[cache_key] = cached
+            return f"file:{cached}"
+        except OSError:
+            pass
+    code = getattr(loader, "__code__", None)
+    if code is not None:
+        sha = hashlib.sha256()
+        sha.update(code.co_code)
+        sha.update(repr(code.co_consts).encode("utf-8", errors="replace"))
+        sha.update(repr(code.co_names).encode("utf-8", errors="replace"))
+        return f"code:{sha.hexdigest()}"
+    return f"qual:{type(loader).__module__}.{type(loader).__qualname__}"
+
+
+def loader_fingerprint(spec: DatasetSpec) -> str:
+    """Deterministic fingerprint of the registered loader's code and revision/split config."""
+
+    loader = LOADERS.get(spec.loader)
+    raw_rev = LOADER_REVISIONS.get(spec.loader)
+    resolved_rev: Any = raw_rev(spec) if callable(raw_rev) else raw_rev
+    return digest({
+        "name": spec.loader,
+        "revision": resolved_rev,
+        "code": _loader_code_digest(loader),
+    })
 
 
 def source_files(spec: DatasetSpec, root: Path) -> list[Path]:
@@ -285,4 +344,15 @@ def source_files(spec: DatasetSpec, root: Path) -> list[Path]:
     return sorted(set(files))
 
 
-__all__ = ["LOADERS", "SOURCE_FILES", "Loader", "SourceFiles", "load_csv_tables", "register_loader", "source_files"]
+__all__ = [
+    "LOADERS",
+    "LOADER_REVISIONS",
+    "SOURCE_FILES",
+    "Loader",
+    "LoaderRevision",
+    "SourceFiles",
+    "load_csv_tables",
+    "loader_fingerprint",
+    "register_loader",
+    "source_files",
+]

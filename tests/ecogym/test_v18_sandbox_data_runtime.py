@@ -32,7 +32,14 @@ from ecogym.episodes import gateway as gateway_mod
 from ecogym.episodes import sandbox as sbx
 from ecogym.episodes.agent import AgentSpec, run_agent
 from ecogym.episodes.gateway import Gateway, _ToolLoopBreaker
-from ecogym.episodes.judge import Stream, build_joint_future_probe_scenario, calibration_pre_stage, stage_stream
+from ecogym.episodes.judge import (
+    PRE_LOCAL_STAGE,
+    Stream,
+    build_joint_future_probe_scenario,
+    calibration_fit_prefix_data,
+    calibration_pre_stage,
+    stage_stream,
+)
 from ecogym.episodes.mcp import Tool
 from ecogym.evaluation.harness import Bench
 from ecogym.evolution.loop import _should_retry_degenerate_episode
@@ -360,7 +367,8 @@ class TestV18MicrocosmWellInterleaving(unittest.TestCase):
                         self.assertEqual({s for _, c in fit[-tail_k:] for s in comm_sp[c] if s in active_sp}, active_sp)
                         self.assertEqual({c for _, c in fit[-tail_k:]}, fit_comms)
 
-        # 3) Real-frame verification on fresh cache: calibration_pre_stage pre_fit & pre_test see ALL species!
+        # 3) Real-frame verification on fresh cache: grouped panel-CV calibration_pre_stage fit_prefix & pre
+        #    see ALL species and match calibration_fit_prefix_data cleanly!
         with tempfile.TemporaryDirectory() as tmp_cache, patch.dict(os.environ, {"ECOGYM_CACHE_DIR": tmp_cache}):
             for task_ref in (
                 "microcosm.b2.control@1",
@@ -376,10 +384,17 @@ class TestV18MicrocosmWellInterleaving(unittest.TestCase):
                     pre = calibration_pre_stage(bench)
                     self.assertIsNotNone(pre)
                     assert pre is not None
-                    (pre_start, _pre_end), _pre_data = pre
+                    pre_stream, _pre_data = stage_stream(bench, PRE_LOCAL_STAGE)
+                    pf_data = calibration_fit_prefix_data(bench)
+                    np.testing.assert_array_equal(pf_data["segment_id"], pre_stream.fit_segment_id)
+                    self.assertTrue(
+                        bool(np.all(np.diff(np.concatenate([pre_stream.fit_time, pre_stream.time])) > 0)),
+                        f"{task_ref}: concatenated PRE_LOCAL_STAGE stream times not strictly monotonic",
+                    )
                     fit_mask = bench.partitions.mask(frame, "calibration_fit") & frame.present
-                    prefix_mask = fit_mask & (frame.time < pre_start)
-                    suffix_mask = fit_mask & (frame.time >= pre_start)
+                    prefix_mask = fit_mask & np.isin(frame.time, pf_data["time"])
+                    pre_mask = fit_mask & np.isin(frame.time, pre_stream.time)
+                    self.assertFalse(bool(np.any(prefix_mask & pre_mask)))
                     inoc_cols = [c for c in frame.columns if c.startswith("inoc_")]
                     for icol in inoc_cols:
                         self.assertGreater(
@@ -388,9 +403,9 @@ class TestV18MicrocosmWellInterleaving(unittest.TestCase):
                             f"{task_ref}: pre_fit prefix has 0 inoculated rows for {icol}",
                         )
                         self.assertGreater(
-                            int(np.count_nonzero(frame.columns[icol][suffix_mask] > 0.0)),
+                            int(np.count_nonzero(frame.columns[icol][pre_mask] > 0.0)),
                             0,
-                            f"{task_ref}: pre_test suffix has 0 inoculated rows for {icol}",
+                            f"{task_ref}: pre_test fold has 0 inoculated rows for {icol}",
                         )
 
         # 4) Strict train/holdout/sealed physical well disjointness remains 100% intact.

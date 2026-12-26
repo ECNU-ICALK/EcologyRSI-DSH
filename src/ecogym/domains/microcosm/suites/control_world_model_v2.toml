@@ -9,12 +9,15 @@ id = "microcosm.control.world_model@2"
 title = "微宇宙控制世界模型 v2（物理孔严格零交集 + 净 OOD 泛化）：两批次、六任务"
 repeats = 2
 notes = """
-Microcosm @2 physically well-disjoint Control World Model standalone suite.
-Training (4): B1_POOLED, B1_OOD_A (Block 1 train community pool {1,12,13,18,19,10}),
-B2_POOLED, B2_OOD_A (Block 2 train community pool {1,12,4,17,8,20}).
-Holdout (2): B1_OOD_B (Block 1 holdout community pool {4,6,14,8,17,2}),
-B2_OOD_B (Block 2 holdout community pool {6,11,5,7,14,18}).
-Physical (block, env_id, community) zero intersection between train and holdout dev pools;
+Microcosm @2 physically well-disjoint Control World Model standalone suite (96 B1 / 192 B2 wells/episode).
+Training (4): B1_POOLED, B1_OOD_A (Block 1 train community pool {1,2,9,10,12,13,18,19,21}:
+POOLED fit={1,12,13,21}, uq={2,19}, ms={9,10,18}; OOD_A fit={12,13,21}, uq={2,19}),
+B2_POOLED, B2_OOD_A (Block 2 train community pool {1,6,8,12,14,18,20,21}:
+POOLED fit={8,12,21}, uq={1,20}, ms={6,14,18}; OOD_A fit={8,12,18}, uq={1,20}).
+Holdout (2): B1_OOD_B (Block 1 holdout community pool {4,6,8,14,17}: fit={6,8,14}, uq={4,17}),
+B2_OOD_B (Block 2 holdout community pool {4,5,7,11,17}: fit={5,7,11}, uq={4,17}).
+Physical (block, env_id, community) zero intersection between train and holdout dev pools
+AND zero intra-train/intra-holdout visible(fit|uq) -> model_selection overlap;
 OOD calibration_fit + calibration_uq contain zero model_selection unseen treatments;
 sealed validation/final_test pools preserved verbatim.
 """

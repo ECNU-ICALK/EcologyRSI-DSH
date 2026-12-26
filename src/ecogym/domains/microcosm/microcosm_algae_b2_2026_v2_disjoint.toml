@@ -3,7 +3,7 @@
 # (community 3 S3 monoculture excluded because S3 GOLLO did not grow in Block 2), 12 days,
 # with a scheduled ~25x serial dilution transfer between Day 6 and Day 7.
 # Densities are log10(1 + cells_per_ml) (volume-converted, 4-class YOLO model: S1, S2, S4, S5).
-# Builds three equal-length 208-well physically well-disjoint episodes (B2_POOLED, B2_OOD_A, B2_OOD_B) with ONE
+# Builds three equal-length 192-well physically well-disjoint episodes (B2_POOLED, B2_OOD_A, B2_OOD_B) with ONE
 # atomic daily action column (dilution_event) and known-future experimental treatments (environment).
 id = "microcosm_algae_b2_2026_v2_disjoint"
 title = "Microalgae microcosm 2026, Block 2 (@2 physically disjoint control world model: Light Color x N x P & Light Intensity)"

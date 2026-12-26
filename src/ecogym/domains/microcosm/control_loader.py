@@ -301,7 +301,23 @@ def load_microcosm_control_panel(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-register_loader("microcosm_control_panel", load_microcosm_control_panel, files=microcosm_source_files)
+def _microcosm_control_revision(spec: DatasetSpec) -> dict[str, object]:
+    cfg = _control_block_config(spec)
+    return {
+        "revision": "microcosm_control_panel/2",
+        "episodes": [
+            [ep_name, [[int(e), int(c)] for e, c in pairs]]
+            for ep_name, pairs in cfg["episodes"]
+        ],
+    }
+
+
+register_loader(
+    "microcosm_control_panel",
+    load_microcosm_control_panel,
+    files=microcosm_source_files,
+    revision=_microcosm_control_revision,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -314,14 +330,19 @@ register_loader("microcosm_control_panel", load_microcosm_control_panel, files=m
 #     * Train pool (9 comms): pooled fit=(1,12,13,21), uq=(2,19), ms=(9,10,18) — strictly
 #       community-disjoint across fit/uq/ms so calibration_uq mirrors unseen-community
 #       generalization and every species spans >= 2 wide positive inoc_frac levels in fit.
-#       OOD_A fit=(12,13,21) draws strictly from the pooled fit pool (0 overlap with
-#       B1_POOLED.ms), while B1_POOLED.fit puts all unseen envs on comm 1 (not in OOD_A),
-#       yielding 0 cross-task calibration_fit -> model_selection well overlap in BOTH directions.
+#       OOD_A fit=(12,13,21) and uq=(2,19) use only E_seen; B1_POOLED.fit puts E_unseen
+#       only on comm 1 (not in OOD_A), B1_POOLED.uq uses only E_seen (full-rank Res III),
+#       and B1_POOLED.ms uses comms (9,10,18) disjoint from OOD_A -> ZERO bidirectional
+#       intra-train (fit | uq) -> model_selection well overlap!
 #     * Holdout pool (5 comms): fit=(6,8,14), uq=(4,17) -> B1_OOD_B (0 overlap with train).
 #   - Block 2 (@2): 192 wells/episode = 24 fit + 16 uq + 40 ms + 64 val + 48 final_test
-#     * Train pool (8 comms): pooled fit=(8,12,18), uq=(1,20), ms=(6,14,21) — strictly
-#       community-disjoint across fit/uq/ms; every species spans {0.0, 0.25, 0.50} inoc_frac
+#     * Train pool (8 comms): pooled fit=(8,12,21), uq=(1,20), ms=(6,14,18) — strictly
+#       community-disjoint across fit/uq/ms; every species spans {0.0, 0.2, 0.5} inoc_frac
 #       and all 16 environments including ND={0, 3, 6, 9} endpoints in calibration_fit.
+#       OOD_A fit=(8,12,18) and uq=(1,20) use only E_seen; B2_POOLED.fit puts E_unseen
+#       only on comm 21 (not in OOD_A), B2_POOLED.uq uses only E_seen (full-rank 7/7),
+#       and B2_POOLED.ms puts E_seen only on comms (6,14) disjoint from OOD_A -> ZERO
+#       bidirectional intra-train (fit | uq) -> model_selection well overlap!
 #     * Holdout pool (5 comms): fit=(5,7,11), uq=(4,17) -> B2_OOD_B (0 overlap with train).
 # Every OOD episode keeps calibration_fit + calibration_uq strictly inside E_seen
 # and model_selection strictly inside E_unseen (0 treatment overlap).
@@ -343,10 +364,10 @@ B1_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
     *B1_V2_HOLDOUT_UQ_COMMUNITIES,
 )
 
-B2_V2_POOLED_FIT_COMMUNITIES: tuple[int, ...] = (8, 12, 18)
+B2_V2_POOLED_FIT_COMMUNITIES: tuple[int, ...] = (8, 12, 21)
 B2_V2_POOLED_UQ_COMMUNITIES: tuple[int, ...] = (1, 20)
-B2_V2_POOLED_MS_COMMUNITIES: tuple[int, ...] = (6, 14, 21)
-B2_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = B2_V2_POOLED_FIT_COMMUNITIES
+B2_V2_POOLED_MS_COMMUNITIES: tuple[int, ...] = (6, 14, 18)
+B2_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (8, 12, 18)
 B2_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = B2_V2_POOLED_UQ_COMMUNITIES
 B2_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
     *B2_V2_POOLED_FIT_COMMUNITIES,
@@ -442,7 +463,7 @@ CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
                     ),
                     uq_assignments=(
                         (B1_V2_POOLED_UQ_COMMUNITIES[0], B1_OOD_A_SEEN),
-                        (B1_V2_POOLED_UQ_COMMUNITIES[1], B1_OOD_A_UNSEEN),
+                        (B1_V2_POOLED_UQ_COMMUNITIES[1], B1_OOD_A_SEEN),
                     ),
                     ms_assignments=(
                         (B1_V2_POOLED_MS_COMMUNITIES[0], (*B1_OOD_A_SEEN, *B1_OOD_A_UNSEEN[:2])),
@@ -494,12 +515,12 @@ CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
                     ),
                     uq_assignments=(
                         (B2_V2_POOLED_UQ_COMMUNITIES[0], B2_OOD_A_SEEN),
-                        (B2_V2_POOLED_UQ_COMMUNITIES[1], B2_OOD_A_UNSEEN),
+                        (B2_V2_POOLED_UQ_COMMUNITIES[1], B2_OOD_A_SEEN),
                     ),
                     ms_assignments=(
-                        (B2_V2_POOLED_MS_COMMUNITIES[0], (*B2_OOD_A_SEEN, *B2_OOD_A_UNSEEN[:5])),
-                        (B2_V2_POOLED_MS_COMMUNITIES[1], (*B2_OOD_A_UNSEEN, *B2_OOD_A_SEEN[:5])),
-                        (B2_V2_POOLED_MS_COMMUNITIES[2], (*B2_OOD_A_SEEN, *B2_OOD_A_UNSEEN[2:])),
+                        (B2_V2_POOLED_MS_COMMUNITIES[0], B2_ALL_ENVS),
+                        (B2_V2_POOLED_MS_COMMUNITIES[1], B2_ALL_ENVS),
+                        (B2_V2_POOLED_MS_COMMUNITIES[2], B2_OOD_A_UNSEEN),
                     ),
                     sealed_communities=B2_SEALED_COMMUNITIES,
                     all_envs=B2_ALL_ENVS,
@@ -555,20 +576,25 @@ def load_microcosm_control_panel_v2(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-def _microcosm_control_v2_source_files(spec: DatasetSpec, root: Path) -> list[Path]:
-    """Source files for @2 disjoint microcosm loader (invalidates pre-V34 cached frames)."""
+def _microcosm_control_v2_revision(spec: DatasetSpec) -> dict[str, object]:
+    """Config-derived cache revision for @2 disjoint microcosm loader."""
 
-    files = microcosm_source_files(spec, root)
-    readme = root / "README.md"
-    if readme.is_file():
-        files.append(readme)
-    return files
+    cfg = _control_block_config_v2(spec)
+    return {
+        "revision": "microcosm_control_panel_v2/3",
+        "stage_well_counts": list(cfg["stage_well_counts"]),
+        "episodes": [
+            [ep_name, [[int(e), int(c)] for e, c in pairs]]
+            for ep_name, pairs in cfg["episodes"]
+        ],
+    }
 
 
 register_loader(
     "microcosm_control_panel_v2",
     load_microcosm_control_panel_v2,
-    files=_microcosm_control_v2_source_files,
+    files=microcosm_source_files,
+    revision=_microcosm_control_v2_revision,
 )
 
 
@@ -726,31 +752,41 @@ def check_microcosm_suite_physical_isolation(
     sealed_all: set[tuple[int, int, int]] = set()
 
     for side, refs, dev_acc in (("train", train_refs, train_dev), ("holdout", holdout_refs, holdout_dev)):
+        side_tasks: list[tuple[str, bool, set[tuple[int, int, int]], set[tuple[int, int, int]]]] = []
         for ref in refs:
             resolved = _resolve_task_stage_wells(ref)
             if resolved is None:
                 continue
-            _ds, ep, stages = resolved
-            dev_wells = set().union(
-                stages["calibration_fit"],
-                stages["calibration_uq"],
-                stages["model_selection"],
-            )
+            ds_id, ep, stages = resolved
+            vis_wells = set().union(stages["calibration_fit"], stages["calibration_uq"])
+            ms_wells = set(stages["model_selection"])
+            dev_wells = set().union(vis_wells, ms_wells)
             sealed_wells = set().union(stages["validation"], stages["final_test"])
             dev_acc.update(dev_wells)
             sealed_all.update(sealed_wells)
+            side_tasks.append((ref, ds_id in DISJOINT_MICROCOSM_DATASETS, vis_wells, ms_wells))
             if dev_wells & sealed_wells:
                 violations.append(
                     f"{prefix}{ref} ({side}) overlaps {len(dev_wells & sealed_wells)} physical dev/sealed wells"
                 )
             if "_OOD_" in ep:
-                cal_envs = {e for (_b, e, _c) in (stages["calibration_fit"] | stages["calibration_uq"])}
-                ms_envs = {e for (_b, e, _c) in stages["model_selection"]}
+                cal_envs = {e for (_b, e, _c) in vis_wells}
+                ms_envs = {e for (_b, e, _c) in ms_wells}
                 env_overlap = sorted(cal_envs & ms_envs)
                 if env_overlap:
                     violations.append(
                         f"{prefix}{ref} ({side}) OOD calibration_fit+calibration_uq overlaps "
                         f"model_selection treatments {env_overlap}"
+                    )
+        for ref_a, strict_a, vis_a, _ms_a in side_tasks:
+            for ref_b, strict_b, _vis_b, ms_b in side_tasks:
+                if not (strict_a or strict_b):
+                    continue
+                intra_overlap = vis_a & ms_b
+                if intra_overlap:
+                    violations.append(
+                        f"{prefix}{ref_a} ({side}) visible calibration_fit+calibration_uq overlaps "
+                        f"{ref_b} ({side}) model_selection on {len(intra_overlap)} physical wells (must be 0)"
                     )
 
     cross_overlap = train_dev & holdout_dev

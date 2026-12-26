@@ -3,8 +3,9 @@
 Domain packs register their dataset specs here. Source files live under a
 data root: ``$ECOGYM_DATA_ROOT`` if set, otherwise ``~/.ecogym/data``.
 Parsed frames are cached as ``.npz`` under ``$ECOGYM_CACHE_DIR`` (default
-``~/.cache/ecogym``), keyed by the spec digest, the loader version and the
-size and modification time of every source file.
+``~/.cache/ecogym``), keyed by the spec digest, the loader version, the
+registered loader revision/code fingerprint, and the size and modification
+time of every source file.
 """
 
 from __future__ import annotations
@@ -17,10 +18,10 @@ import numpy as np
 
 from ..kernel.canonical import digest
 from .frame import Frame, _frame_digest, _readonly
-from .loaders import LOADERS, source_files
+from .loaders import LOADERS, loader_fingerprint, source_files
 from .spec import ColumnSpec, DatasetSpec, load_dataset_spec
 
-LOADER_VERSION = "ecogym.loaders/5"
+LOADER_VERSION = "ecogym.loaders/6"
 _SPECS: dict[str, DatasetSpec] = {}
 
 
@@ -72,7 +73,12 @@ def _cache_key(spec: DatasetSpec, directory: Path) -> str:
     for path in source_files(spec, directory):
         stat = path.stat()
         files.append([str(path.relative_to(directory)), stat.st_size, stat.st_mtime_ns])
-    return digest({"spec": spec.digest, "loader": LOADER_VERSION, "files": files})
+    return digest({
+        "spec": spec.digest,
+        "loader": LOADER_VERSION,
+        "loader_fingerprint": loader_fingerprint(spec),
+        "files": files,
+    })
 
 
 def _save(frame: Frame, path: Path) -> None:

@@ -52,6 +52,8 @@ from ecogym.domains.microcosm.loader import (
     SLOT_DAYS,
 )
 from ecogym.episodes.judge import (
+    PRE_LOCAL_STAGE,
+    calibration_fit_prefix_data,
     calibration_pre_stage,
     future_columns,
     stage_stream,
@@ -323,14 +325,18 @@ class MicrocosmV2DataAndSplitInvariantsTests(unittest.TestCase):
                     self.assertEqual(fit_envs & ms_envs, set(), f"{ref} OOD treatment overlap between fit and ms!")
                     self.assertEqual(len(fit_envs | ms_envs), 2 * exp_half)
 
-                # Community-outer, env-inner ordering ensures calibration_pre_stage sees ALL training envs!
+                # Grouped stratified panel-CV ensures both fit_prefix and calibration_pre see ALL training envs!
                 pre = calibration_pre_stage(bench)
                 self.assertIsNotNone(pre)
                 assert pre is not None
-                (pre_start, _pre_end), pre_data = pre
+                (_pre_start, _pre_end), pre_data = pre
                 self.assertGreater(pre_data.size, 0)
-                prefix_mask = fit_mask & (frame.time < pre_start)
+                pre_stream, _ = stage_stream(bench, PRE_LOCAL_STAGE)
+                pf_data = calibration_fit_prefix_data(bench)
+                prefix_mask = fit_mask & np.isin(frame.time, pf_data["time"])
+                pre_fold_mask = fit_mask & np.isin(frame.time, pre_stream.time)
                 self.assertEqual(_env_set(prefix_mask), fit_envs, f"{ref} calibration_fit prefix missed training envs")
+                self.assertEqual(_env_set(pre_fold_mask), fit_envs, f"{ref} calibration_pre fold missed training envs")
 
                 # Verify Block 1 & Block 2 OOD env sets are exact complements and well uniqueness holds
                 self.assertEqual(set(B1_OOD_A_SEEN) & set(B1_OOD_A_UNSEEN), set())
