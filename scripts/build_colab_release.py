@@ -466,7 +466,7 @@ def _write_notebook(path: Path, nb: dict[str, Any]) -> None:
 
 
 def validate_notebook_ast(nb_path: Path) -> list[str]:
-    """Verify every code cell in ``nb_path`` parses cleanly with ``ast.parse``."""
+    """Verify every code cell (and any embedded ``python -c`` string literal) parses cleanly with ``ast.parse``."""
 
     errors: list[str] = []
     try:
@@ -478,9 +478,31 @@ def validate_notebook_ast(nb_path: Path) -> list[str]:
             continue
         src = _cell_source_text(cell)
         try:
-            ast.parse(src, filename=f"{nb_path.name}:cell{idx}")
+            tree = ast.parse(src, filename=f"{nb_path.name}:cell{idx}")
         except SyntaxError as exc:
             errors.append(f"{nb_path}:cell{idx}: SyntaxError at line {exc.lineno}: {exc.msg}")
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.List, ast.Tuple)) or len(node.elts) < 3:
+                continue
+            for pos in range(1, len(node.elts) - 1):
+                flag_el = node.elts[pos]
+                code_el = node.elts[pos + 1]
+                if (
+                    isinstance(flag_el, ast.Constant)
+                    and flag_el.value == "-c"
+                    and isinstance(code_el, ast.Constant)
+                    and isinstance(code_el.value, str)
+                ):
+                    prev_seg = ast.get_source_segment(src, node.elts[pos - 1]) or ""
+                    if "python" in prev_seg.lower() or "sys.executable" in prev_seg.lower():
+                        try:
+                            ast.parse(code_el.value, filename=f"{nb_path.name}:cell{idx}:python-c")
+                        except SyntaxError as exc:
+                            errors.append(
+                                f"{nb_path}:cell{idx}: embedded python -c SyntaxError at line "
+                                f"{exc.lineno}: {exc.msg}"
+                            )
     return errors
 
 

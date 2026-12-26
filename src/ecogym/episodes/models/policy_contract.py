@@ -334,15 +334,32 @@ def build_tabular_policy_proof(
     else:
         required_signed_targets = []
 
-    explicit_masked_targets = [
-        str(t)
-        for t, t_map in norm_pol.items()
-        if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
-    ]
-    has_signed_pol = bool(required_signed_targets)
-    has_masked_pol = bool(norm_cm) or bool(explicit_masked_targets) or any(
+    wildcard_masked = ("*" in norm_cm) or any(
         mode == "masked" for mode in (norm_pol.get("*") or {}).values()
     )
+    explicit_masked_targets = list(
+        dict.fromkeys(
+            [
+                *(str(t) for t in norm_cm if str(t) != "*"),
+                *(
+                    str(t)
+                    for t, t_map in norm_pol.items()
+                    if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
+                ),
+            ]
+        )
+    )
+    if wildcard_masked and known_targets:
+        required_masked_targets = list(dict.fromkeys([*known_targets, *explicit_masked_targets]))
+    elif explicit_masked_targets:
+        required_masked_targets = list(dict.fromkeys(explicit_masked_targets))
+    elif wildcard_masked:
+        required_masked_targets = ["*"]
+    else:
+        required_masked_targets = []
+
+    has_signed_pol = bool(required_signed_targets)
+    has_masked_pol = bool(required_masked_targets)
     if not has_signed_pol and not has_masked_pol:
         return CompiledPolicyProof(
             enforced=False,
@@ -351,6 +368,19 @@ def build_tabular_policy_proof(
             mechanism="none",
             n_input_features=n_input_features,
         )
+
+    raw_req_pt_masked = request_config.get("per_target_masked_indices")
+    req_pt_masked: dict[str, set[int]] = {}
+    if isinstance(raw_req_pt_masked, Mapping):
+        for tk, cols_v in raw_req_pt_masked.items():
+            if isinstance(cols_v, Sequence) and not isinstance(cols_v, (str, bytes)):
+                req_pt_masked[str(tk)] = {int(c) for c in cols_v}
+
+    def _required_masked_indices_for(target_name: str) -> set[int]:
+        out_set = set(req_pt_masked.get(target_name) or ())
+        if "*" in req_pt_masked:
+            out_set |= req_pt_masked["*"]
+        return out_set
 
     ent = entry_obj if isinstance(entry_obj, Mapping) else {}
     ekind = str(ent.get("kind") or trainer or "")
@@ -371,66 +401,197 @@ def build_tabular_policy_proof(
     elif isinstance(ent.get("col_arch_cfgs"), Sequence) and not isinstance(ent.get("col_arch_cfgs"), (str, bytes)):
         col_archs = [ac if isinstance(ac, Mapping) else None for ac in ent["col_arch_cfgs"]]
 
+    is_pooled_onehot = bool(
+        len(oh_names) >= 2
+        or (
+            isinstance(request_config.get("target_onehot_indices"), Sequence)
+            and not isinstance(request_config.get("target_onehot_indices"), (str, bytes))
+            and len(request_config.get("target_onehot_indices") or ()) >= 2
+        )
+    )
+    is_pooled_onehot_non_tabm = bool(
+        ekind in ("lightgbm", "xgboost", "catboost", "sk_multi", "builtin_ridge_mlp")
+        and is_pooled_onehot
+    )
+
     kept_cols_raw = ent.get("kept_cols")
     kept_cols_dropped = 0
     has_kept_cols_mask = False
+    kc_per_out_flags: list[bool] | None = None
+    kc_masked_targets: list[str] = []
     if isinstance(kept_cols_raw, Sequence) and not isinstance(kept_cols_raw, (str, bytes)) and len(kept_cols_raw) > 0:
-        if n_input_features is not None and n_input_features > 0:
-            drops = [
-                max(0, int(n_input_features) - len(kc))
-                for kc in kept_cols_raw
-                if isinstance(kc, Sequence) and not isinstance(kc, (str, bytes))
-            ]
-            kept_cols_dropped = sum(drops)
-            has_kept_cols_mask = any(d > 0 for d in drops)
-        else:
-            has_kept_cols_mask = True
+        kc_seqs = [
+            [int(c) for c in kc]
+            for kc in kept_cols_raw
+            if isinstance(kc, Sequence) and not isinstance(kc, (str, bytes))
+        ]
+        if kc_seqs:
+            if n_input_features is not None and n_input_features > 0:
+                kept_cols_dropped = sum(max(0, int(n_input_features) - len(kc)) for kc in kc_seqs)
+            if len(kc_seqs) == 1:
+                kept_set_0 = set(kc_seqs[0])
+                dropped_0 = bool(
+                    n_input_features is not None and n_input_features > 0 and len(kc_seqs[0]) < n_input_features
+                )
+                if is_pooled_onehot or len(explicit_masked_targets) >= 2:
+                    # Single-output pooled model drops identical columns for every target row:
+                    # only certify if per_target_masked_indices is provided and EVERY required target's
+                    # masked indices are non-empty and strictly absent from kept_cols[0].
+                    targets_to_verify = [t for t in required_masked_targets if t != "*"] or list(known_targets)
+                    if req_pt_masked and targets_to_verify:
+                        ok_targets: list[str] = []
+                        all_ok = True
+                        for t_req in targets_to_verify:
+                            req_idx = _required_masked_indices_for(t_req)
+                            if req_idx and req_idx.isdisjoint(kept_set_0) and (
+                                n_input_features is None or dropped_0
+                            ):
+                                ok_targets.append(t_req)
+                            else:
+                                all_ok = False
+                        kc_masked_targets = ok_targets
+                        has_kept_cols_mask = all_ok
+                    else:
+                        has_kept_cols_mask = False
+                else:
+                    t_single = (
+                        explicit_masked_targets[0]
+                        if len(explicit_masked_targets) == 1
+                        else (known_targets[0] if len(known_targets) == 1 else "*")
+                    )
+                    req_idx = _required_masked_indices_for(t_single)
+                    if req_idx:
+                        ok_0 = req_idx.isdisjoint(kept_set_0) and (n_input_features is None or dropped_0)
+                    else:
+                        # Fail closed when n_input_features is unknown and no required indices can be verified.
+                        ok_0 = dropped_0
+                    has_kept_cols_mask = ok_0
+                    if ok_0:
+                        kc_masked_targets = [t_single] if t_single != "*" else list(known_targets or ["*"])
+            else:
+                kc_flags: list[bool] = []
+                for idx, kc_i in enumerate(kc_seqs):
+                    kept_set_i = set(kc_i)
+                    dropped_i = bool(
+                        n_input_features is not None and n_input_features > 0 and len(kc_i) < n_input_features
+                    )
+                    t_i = known_targets[idx] if idx < len(known_targets) else ""
+                    req_idx_i = _required_masked_indices_for(t_i) if t_i else set()
+                    if req_idx_i:
+                        ok_i = req_idx_i.isdisjoint(kept_set_i) and (n_input_features is None or dropped_i)
+                    else:
+                        ok_i = dropped_i
+                    kc_flags.append(ok_i)
+                    if ok_i and t_i:
+                        kc_masked_targets.append(t_i)
+                kc_per_out_flags = kc_flags
+                has_kept_cols_mask = _check_per_output_flags(
+                    kc_flags,
+                    known_targets,
+                    required_masked_targets,
+                    wildcard_required=wildcard_masked,
+                    explicit_targets=explicit_masked_targets,
+                )
 
     mask_zeros = 0
-    compiled_masked_targets: list[str] = []
+    compiled_masked_targets: list[str] = list(kc_masked_targets)
     pt_mask_satisfies = False
+    col_mask_flags: list[bool] | None = None
     if arch_c is not None:
-        z_static = _count_zero_mask_entries(arch_c.get("input_mask"))
-        z_pt = _count_zero_mask_entries(arch_c.get("per_target_input_masks"))
+        raw_static = arch_c.get("input_mask")
+        raw_pt = arch_c.get("per_target_input_masks")
+        z_static = _count_zero_mask_entries(raw_static)
+        z_pt = _count_zero_mask_entries(raw_pt)
         mask_zeros += z_static + z_pt
-        if z_static > 0:
-            pt_mask_satisfies = True
-            compiled_masked_targets.extend(known_targets or ["*"])
-        elif z_pt > 0:
-            row_flags = _row_zero_flags(arch_c.get("per_target_input_masks"))
-            if row_flags is not None:
-                if oh_names and len(oh_names) == len(row_flags):
-                    compiled_masked_targets.extend(t for t, fl in zip(oh_names, row_flags, strict=True) if fl)
-                    if explicit_masked_targets:
-                        pt_mask_satisfies = all(t in compiled_masked_targets for t in explicit_masked_targets)
-                    else:
-                        pt_mask_satisfies = any(row_flags)
+        if z_pt > 0:
+            try:
+                pt_arr: np.ndarray | None = np.asarray(raw_pt, dtype=np.float64)
+            except (TypeError, ValueError):
+                pt_arr = None
+            if pt_arr is not None and pt_arr.ndim == 2 and pt_arr.size > 0:
+                if z_static > 0 and raw_static is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        st_arr = np.asarray(raw_static, dtype=np.float64).reshape(-1)
+                        if st_arr.shape[0] == pt_arr.shape[1]:
+                            pt_arr = np.minimum(pt_arr, st_arr[None, :])
+                row_flags = [bool(np.any(pt_arr[i, :] <= 0.5)) for i in range(pt_arr.shape[0])]
+                names_for_pt = oh_names if (oh_names and len(oh_names) == len(row_flags)) else known_targets
+                if names_for_pt and len(names_for_pt) == len(row_flags):
+                    compiled_masked_targets.extend(
+                        t for t, fl in zip(names_for_pt, row_flags, strict=True) if fl
+                    )
+                pt_mask_satisfies = _check_per_output_flags(
+                    row_flags,
+                    names_for_pt,
+                    required_masked_targets,
+                    wildcard_required=wildcard_masked,
+                    explicit_targets=explicit_masked_targets,
+                )
+        elif z_static > 0:
+            if is_pooled_onehot or len(explicit_masked_targets) >= 2:
+                st_arr = np.asarray(raw_static, dtype=np.float64).reshape(-1)
+                zero_idx_set = {int(j) for j in range(st_arr.shape[0]) if st_arr[j] <= 0.5}
+                targets_to_verify = [t for t in required_masked_targets if t != "*"] or list(known_targets)
+                if req_pt_masked and targets_to_verify:
+                    ok_targets_st = [
+                        t
+                        for t in targets_to_verify
+                        if _required_masked_indices_for(t) and _required_masked_indices_for(t).issubset(zero_idx_set)
+                    ]
+                    compiled_masked_targets.extend(ok_targets_st)
+                    pt_mask_satisfies = len(ok_targets_st) == len(targets_to_verify)
+                elif wildcard_masked and not explicit_masked_targets:
+                    pt_mask_satisfies = True
+                    compiled_masked_targets.extend(known_targets or ["*"])
                 else:
-                    pt_mask_satisfies = any(row_flags)
-    if col_archs is not None:
+                    pt_mask_satisfies = False
+            else:
+                pt_mask_satisfies = True
+                compiled_masked_targets.extend(known_targets or ["*"])
+
+    if col_archs is not None and len(col_archs) > 0:
+        cm_flags: list[bool] = []
         for idx, ac in enumerate(col_archs):
             if not isinstance(ac, Mapping):
+                cm_flags.append(False)
                 continue
-            z_c = _count_zero_mask_entries(ac.get("input_mask")) + _count_zero_mask_entries(
-                ac.get("per_target_input_masks")
-            )
-            mask_zeros += z_c
-            if z_c > 0:
-                pt_mask_satisfies = True
-                if idx < len(known_targets):
-                    compiled_masked_targets.append(known_targets[idx])
+            z_s = _count_zero_mask_entries(ac.get("input_mask"))
+            z_p = _count_zero_mask_entries(ac.get("per_target_input_masks"))
+            mask_zeros += z_s + z_p
+            ok_c = z_s > 0
+            if not ok_c and z_p > 0:
+                rf_c = _row_zero_flags(ac.get("per_target_input_masks"))
+                ok_c = bool(rf_c and all(rf_c))
+            cm_flags.append(ok_c)
+            if ok_c and idx < len(known_targets):
+                compiled_masked_targets.append(known_targets[idx])
+        col_mask_flags = cm_flags
+        pt_mask_satisfies = pt_mask_satisfies or _check_per_output_flags(
+            cm_flags,
+            known_targets,
+            required_masked_targets,
+            wildcard_required=wildcard_masked,
+            explicit_targets=explicit_masked_targets,
+        )
 
-    # Pooled multi-target one-hot GBDT check: single-output GBDT without per-row masking cannot satisfy
-    # per-target masking unless columns were actually dropped via kept_cols (or output is constant).
-    is_pooled_onehot_non_tabm = bool(
-        ekind in ("lightgbm", "xgboost", "catboost", "sk_multi", "builtin_ridge_mlp")
-        and isinstance(request_config.get("target_onehot_indices"), Sequence)
-        and len(request_config.get("target_onehot_indices") or ()) >= 2
+    combined_per_out_satisfies = False
+    if (
+        kc_per_out_flags is not None
+        and col_mask_flags is not None
+        and len(kc_per_out_flags) == len(col_mask_flags)
+    ):
+        combined_flags = [a or b for a, b in zip(kc_per_out_flags, col_mask_flags, strict=True)]
+        combined_per_out_satisfies = _check_per_output_flags(
+            combined_flags,
+            known_targets,
+            required_masked_targets,
+            wildcard_required=wildcard_masked,
+            explicit_targets=explicit_masked_targets,
+        )
+
+    masked_compiled = bool(
+        is_constant or has_kept_cols_mask or pt_mask_satisfies or combined_per_out_satisfies
     )
-
-    masked_compiled = bool(is_constant or has_kept_cols_mask or pt_mask_satisfies)
-    if has_kept_cols_mask and not compiled_masked_targets:
-        compiled_masked_targets = list(known_targets or ["*"])
     if is_constant and not compiled_masked_targets:
         compiled_masked_targets = list(known_targets or ["*"])
 

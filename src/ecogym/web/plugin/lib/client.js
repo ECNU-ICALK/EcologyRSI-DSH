@@ -1292,7 +1292,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 `采纳 ${run.adoptions ?? 0} 次`, `${run.episodes ?? 0} 个回合${run.fast_evaluations ? ` · ${run.fast_evaluations} 次直评` : ""}`, run.tokens ? `${tokens(run.tokens)} token` : null, when(run.started_at)].filter(Boolean).join(" · ")),
               h(GainTags, { verified: run.verified, style: { marginTop: "4px" } })),
             h("span", { className: "eg-row-side" }, h(Tag, { tone }, text), run.ended_early ? h(Tag, { title: "停下后就此结束，剩下的代没有运行" }, "提前结束") : null,
-              (run.verifying || (run.status === "finished" && run.active && run.config?.auto_verify_on_finish !== false)) ? h(Tag, { tone: "info" }, "验证中") : null));
+              (run.verifying || (run.status === "finished" && run.active && run.auto_verify_on_finish !== false && run.config?.auto_verify_on_finish !== false)) ? h(Tag, { tone: "info" }, "验证中") : null));
         })));
     }
 

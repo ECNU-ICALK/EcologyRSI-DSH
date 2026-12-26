@@ -217,6 +217,96 @@ class TestV35C4CompiledPolicyProof(unittest.TestCase):
             self.assertEqual(proof["mechanism"], "column_drop")
             self.assertEqual(proof["kept_cols_dropped_count"], 1)
 
+    def test_partial_global_and_unknown_n_features_masks_never_overcertify(self) -> None:
+        # (a) Multi-output partial kept_cols: T1 dropped 1 col, T2 dropped 0 cols -> MUST be False!
+        req_a = {
+            "action_policy": {"T1": {"a1": "masked"}, "T2": {"a2": "masked"}},
+            "trained_targets": ["T1", "T2"],
+        }
+        entry_a = {"kind": "sk_multi", "kept_cols": [[0, 1], [0, 1, 2]]}
+        proof_a = pc.build_tabular_policy_proof(req_a, trainer="lightgbm", entry_obj=entry_a, n_input_features=3)
+        self.assertIs(proof_a.enforced, False)
+        self.assertEqual(proof_a.compiled_masked_targets, ("T1",))
+        self.assertFalse(
+            wm._compute_tabular_policy_enforced(req_a, {"kept_cols": [[0, 1], [0, 1, 2]]}, {}, n_input_features=3)
+        )
+
+        # (b) Pooled one-hot non-TabM partial global drop (end-to-end _save_standalone_artifact):
+        # col 0 dropped globally via input_mask=[0,1,1,1,1], leaving T1 col 1 and T2 col 2 LIVE -> MUST be False!
+        rng = np.random.default_rng(31)
+        x_b = rng.normal(size=(60, 5))
+        x_b[:, 3] = (np.arange(60) % 2 == 0).astype(float)
+        x_b[:, 4] = (np.arange(60) % 2 == 1).astype(float)
+        y_b = rng.normal(size=60)
+        req_b = {
+            "target_onehot_names": ["T1", "T2"],
+            "target_onehot_indices": [3, 4],
+            "action_policy": {"*": {"a0": "masked"}, "T1": {"a1": "masked"}, "T2": {"a2": "masked"}},
+            "per_target_masked_indices": {"T1": [0, 1], "T2": [0, 2]},
+            "input_mask": [0.0, 1.0, 1.0, 1.0, 1.0],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            res_b = wm._save_standalone_artifact(
+                "builtin_ridge_mlp",
+                "tabular_regressor",
+                {"X_train": x_b, "y_train": y_b},
+                Path(tmp) / "pooled_partial_global",
+                device="cpu",
+                config=req_b,
+                seed=5,
+            )
+            self.assertIs(res_b["action_policy_enforced"], False, res_b)
+            self.assertIs(res_b["compiled_policy_proof"]["enforced"], False, res_b)
+            self.assertEqual(res_b["compiled_policy_proof"]["compiled_masked_targets"], [])
+
+        # (c) n_input_features=None with 0-drop kept_cols -> MUST fail closed!
+        req_c = {"action_policy": {"T1": {"a1": "masked"}}, "trained_targets": ["T1"]}
+        proof_c = pc.build_tabular_policy_proof(
+            req_c, trainer="lightgbm", entry_obj={"kind": "lightgbm", "kept_cols": [[0, 1, 2]]}, n_input_features=None
+        )
+        self.assertIs(proof_c.enforced, False)
+        self.assertFalse(
+            wm._compute_tabular_policy_enforced(req_c, {"kept_cols": [[0, 1, 2]]}, {}, n_input_features=None)
+        )
+
+        # (d1) Partial pytorch_tabm_multi col_archs: only T1 has zero mask, T2 is all ones -> MUST be False!
+        entry_d1 = {
+            "kind": "pytorch_tabm_multi",
+            "models": [
+                {"arch_cfg": {"input_mask": [0.0, 1.0, 1.0]}},
+                {"arch_cfg": {"input_mask": [1.0, 1.0, 1.0]}},
+            ],
+        }
+        proof_d1 = pc.build_tabular_policy_proof(req_a, trainer="tabm", entry_obj=entry_d1, n_input_features=3)
+        self.assertIs(proof_d1.enforced, False)
+        self.assertEqual(proof_d1.compiled_masked_targets, ("T1",))
+        self.assertFalse(
+            wm._compute_tabular_policy_enforced(
+                req_a,
+                {"col_arch_cfgs": [{"input_mask": [0.0, 1.0, 1.0]}, {"input_mask": [1.0, 1.0, 1.0]}]},
+                {},
+                n_input_features=3,
+            )
+        )
+
+        # (d2) Wildcard "*" per_target_input_masks where row 1 has no zeros -> MUST be False!
+        req_d2 = {"action_policy": {"*": {"a1": "masked"}}, "target_onehot_names": ["T1", "T2"]}
+        entry_d2 = {
+            "kind": "pytorch_tabm",
+            "arch_cfg": {"per_target_input_masks": [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0]]},
+        }
+        proof_d2 = pc.build_tabular_policy_proof(req_d2, trainer="tabm", entry_obj=entry_d2, n_input_features=3)
+        self.assertIs(proof_d2.enforced, False)
+        self.assertEqual(proof_d2.compiled_masked_targets, ("T1",))
+        self.assertFalse(
+            wm._compute_tabular_policy_enforced(
+                req_d2,
+                {"arch_cfg": {"per_target_input_masks": [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0]]}},
+                {},
+                n_input_features=3,
+            )
+        )
+
 
 class TestV35ProbeAutoInferenceRemoved(unittest.TestCase):
     """RC-2.3: spec['probes'] auto-inference is strictly deleted; only explicit action_policy is honored."""
@@ -846,6 +936,47 @@ class TestV35H15M7ClientShimAcquireCatalogSSoT(unittest.TestCase):
             self.assertGreaterEqual(m_inv.call_count, 1)
             self.assertGreaterEqual(m_rec.call_count, 1)
 
+            # Per-package fallback failed verify_import MUST also remove pre-existing stale registry record!
+            reg.record_package(
+                "flakypkg",
+                spec="flakypkg==1.0.0",
+                version="1.0.0",
+                reason="seed prior record",
+                model_python=fake_py,
+            )
+            self.assertTrue(any(p["name"] == "flakypkg" for p in reg.list_packages()))
+
+            call_idx = {"n": 0}
+
+            def _fake_subproc(*_a: Any, **_k: Any) -> tuple[subprocess.CompletedProcess[str], bool, bool]:
+                call_idx["n"] += 1
+                if call_idx["n"] == 1:
+                    # Batch install fails -> triggers per-package fallback!
+                    return subprocess.CompletedProcess(["pip"], 1, "", "conflict"), False, False
+                return subprocess.CompletedProcess(["pip"], 0, "ok", ""), False, False
+
+            with (
+                mock.patch.object(acq, "_run_subprocess_bounded", side_effect=_fake_subproc),
+                mock.patch.object(acq, "_probe_dist_versions", return_value={"flakypkg": "2.0.0"}),
+                mock.patch.object(
+                    acq,
+                    "smoke_check_installed_packages",
+                    return_value={"status": "failed", "failed": ["flakypkg"], "error": "ImportError: broken"},
+                ),
+                mock.patch("ecogym.episodes.models.catalog.invalidate_capability_cache") as m_inv2,
+                mock.patch("ecogym.episodes.models.broker.recycle_global_broker_workers") as m_rec2,
+            ):
+                res_fb = acq.install_model_package(
+                    ["flakypkg==2.0.0", "otherpkg==1.0.0"],
+                    model_python=fake_py,
+                    protect_torch=False,
+                    root=root,
+                )
+            self.assertFalse(res_fb["ok"])
+            self.assertFalse(any(p["name"] == "flakypkg" for p in reg.list_packages()))
+            self.assertGreaterEqual(m_inv2.call_count, 1)
+            self.assertGreaterEqual(m_rec2.call_count, 1)
+
 
 class TestV35H16M10ServiceDurabilityLeaseAndColab(unittest.TestCase):
     """H16 & M10: Durable verify_failed across Service restart, RunWriterLease CAS, seed-only resumable, Colab SSoT."""
@@ -1028,6 +1159,164 @@ class TestV35H16M10ServiceDurabilityLeaseAndColab(unittest.TestCase):
         self.assertEqual(rel.validate_core_purity(REPO_ROOT), [])
         self.assertEqual(rel.validate_colab_contracts(REPO_ROOT / rel.MODE_A_TEMPLATE, is_mode_b=False), [])
         self.assertEqual(rel.validate_colab_contracts(REPO_ROOT / rel.MODE_B_TEMPLATE, is_mode_b=True), [])
+        self.assertEqual(rel.validate_notebook_ast(REPO_ROOT / rel.MODE_B_TEMPLATE), [])
+
+        # Execute the embedded Cell 2 ABI probe script live and assert rc == 0 + valid JSON output!
+        import ast
+        import json
+
+        nb_b = json.loads((REPO_ROOT / rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
+        cell2_src = "".join(nb_b["cells"][2]["source"])
+        tree = ast.parse(cell2_src)
+        probe_snippets: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.List) and len(node.elts) >= 3:
+                for pos in range(1, len(node.elts) - 1):
+                    f_el, c_el = node.elts[pos], node.elts[pos + 1]
+                    if (
+                        isinstance(f_el, ast.Constant)
+                        and f_el.value == "-c"
+                        and isinstance(c_el, ast.Constant)
+                        and isinstance(c_el.value, str)
+                        and "importlib.metadata" in c_el.value
+                    ):
+                        probe_snippets.append(c_el.value)
+        self.assertEqual(len(probe_snippets), 1, "Expected exactly 1 Cell 2 ABI probe snippet")
+        probe_res = subprocess.run(
+            [sys.executable, "-c", probe_snippets[0]],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(probe_res.returncode, 0, probe_res.stderr)
+        parsed_vers = json.loads(probe_res.stdout.strip().splitlines()[-1])
+        self.assertIsInstance(parsed_vers, dict)
+        self.assertIn("numpy", parsed_vers)
+
+    def test_summary_and_client_js_list_view_honor_auto_verify_on_finish(self) -> None:
+        from ecogym.evolution.fold import summary as evo_summary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "ledger.sqlite3"
+            with Ledger(ledger_path) as ledger:
+                ledger.append(
+                    "evo:av_off",
+                    "evolve_started",
+                    {
+                        "label": "no auto verify",
+                        "suite": {"id": "demo.suite@1", "title": "Demo", "train_tasks": 1, "holdout_tasks": 1},
+                        "seed": {"digest": "a" * 64, "name": "seed"},
+                        "config": EvolveConfig(
+                            suite="demo.suite@1", generations=1, auto_verify_on_finish=False
+                        ).to_dict(),
+                    },
+                )
+                ledger.append("evo:av_off", "evolve_finished", {"incumbent": "a" * 64, "ended_early": False})
+                sum_off = evo_summary(evo_fold(ledger.events("evo:av_off")))
+            self.assertIs(sum_off["auto_verify_on_finish"], False)
+
+        # Verify client.js EvolutionList suppresses "验证中" when auto_verify_on_finish === false
+        # and keeps "验证中" when auto_verify_on_finish === true or omitted.
+        import json
+        import shutil
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node binary required")
+        client_js = (REPO_ROOT / "src" / "ecogym" / "web" / "plugin" / "lib" / "client.js").resolve()
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const Fragment = Symbol("Fragment");
+const h = (type, props, ...children) => ({
+  type, props: props || {},
+  children: children.flat(Infinity).filter((c) => c != null && c !== false),
+});
+let mockRuns = [];
+const React = {
+  Fragment,
+  Component: class {},
+  createElement: h,
+  useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+  useEffect: () => {},
+  useCallback: (fn) => fn,
+  useMemo: (fn) => fn(),
+  useRef: (v) => ({ current: v }),
+};
+let loadedDef = null;
+const ls = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+const sandbox = {
+  window: {
+    __ModuleLoader__: { load: (def) => { loadedDef = def; } },
+    location: { search: "", pathname: "/", origin: "http://127.0.0.1:8765" },
+    history: { pushState: () => {}, replaceState: () => {} },
+    addEventListener: () => {}, removeEventListener: () => {}, localStorage: ls,
+  },
+  document: {
+    hidden: false,
+    createElement: () => ({ style: {}, dataset: {}, setAttribute: () => {}, appendChild: () => {}, textContent: "" }),
+    head: { appendChild: () => {}, append: () => {} },
+    getElementById: () => null, querySelector: () => null, title: "",
+    addEventListener: () => {}, removeEventListener: () => {},
+  },
+  localStorage: ls, URL, URLSearchParams,
+  fetch: async () => ({
+    ok: true, status: 200, headers: { get: () => "application/json" },
+    json: async () => ({}), text: async () => "{}",
+  }),
+  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+  Date, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, RegExp, Promise, Error, Intl, Symbol,
+  __getMockRuns: () => mockRuns,
+};
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox.window;
+let instr = src.replace(
+  "function useResource(path, { interval = 0, enabled = true } = {}) {",
+  "function useResource(path, { interval = 0, enabled = true } = {}) {\n"
+    + "if (path === Api.evolutions) return { data: __getMockRuns(), error: null, reload: () => {} };"
+);
+instr = instr.replace(
+  "return module.exports;",
+  "exports.__test = { EvolutionList }; return module.exports;"
+);
+vm.runInNewContext(instr, sandbox);
+const { EvolutionList } = loadedDef.factory((id) => (id === "react" ? React : {})).__test;
+const expand = (node) => {
+  if (node == null || typeof node === "boolean") return null;
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(expand).filter((x) => x !== null);
+  if (typeof node.type === "function") return expand(node.type({ ...(node.props || {}), children: node.children }));
+  return {
+    type: typeof node.type === "symbol" ? "Fragment" : node.type,
+    props: node.props || {},
+    children: (node.children || []).map(expand).filter((x) => x !== null),
+  };
+};
+const renderText = (node) => {
+  if (node == null) return "";
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(renderText).join(" ");
+  return (node.children || []).map(renderText).join(" ");
+};
+const checkRun = (av) => {
+  const row = {
+    run_id: "evo:list_av", status: "finished", active: true, verifying: false,
+    suite: { id: "demo.suite@1" }, verified: {},
+  };
+  if (av !== undefined) row.auto_verify_on_finish = av;
+  mockRuns = [row];
+  return renderText(expand(EvolutionList({ go: () => {} }))).includes("验证中");
+};
+process.stdout.write(JSON.stringify({ off: checkRun(false), on: checkRun(true), omitted: checkRun(undefined) }));
+"""
+        proc = subprocess.run([node, "-e", harness, str(client_js)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertFalse(out["off"], out)
+        self.assertTrue(out["on"], out)
+        self.assertTrue(out["omitted"], out)
 
 
 if __name__ == "__main__":

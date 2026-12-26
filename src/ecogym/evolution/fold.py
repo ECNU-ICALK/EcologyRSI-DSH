@@ -986,6 +986,7 @@ def summary(
                      **({"last_failure": dict(v_last_fail)} if isinstance(v_last_fail, Mapping) else {})},
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
+        "auto_verify_on_finish": bool(view["config"].get("auto_verify_on_finish", True)),
         "error": summary_error,
         **({"verify_error_type": verify_error_type} if verify_error_type else {}),
         **boot_meta,

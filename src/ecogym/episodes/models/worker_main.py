@@ -7394,7 +7394,9 @@ def _compute_tabular_policy_enforced(
             return bool(proof.enforced)
 
     # Legacy synthetic direct-call path (no compiled_policy_proof and no fitted estimator object):
-    # strip any top-level mask keys echoed verbatim from request `config` before validating compiled evidence.
+    # strip any top-level mask keys echoed verbatim from request `config` and delegate structured
+    # compiled evidence (`kept_cols`, `arch_cfg`, `col_arch_cfgs`, `monotone_constraints`) to the
+    # single-source-of-truth `build_tabular_policy_proof`.
     def _non_echoed(key: str) -> Any:
         val = saved_cfg_in.get(key)
         if val is None:
@@ -7409,219 +7411,106 @@ def _compute_tabular_policy_enforced(
     if not norm_pol_t and not norm_cm_t:
         return False
 
-    def _str_list(raw: Any) -> list[str]:
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-            return [str(t) for t in raw if str(t).strip()]
-        return []
+    merged_req_cfg: dict[str, Any] = dict(config)
+    for k_meta in ("target_onehot_names", "shared_targets", "trained_targets", "target_onehot_indices"):
+        if k_meta not in merged_req_cfg and saved_cfg_in.get(k_meta) is not None:
+            merged_req_cfg[k_meta] = saved_cfg_in[k_meta]
 
-    oh_names = (
-        _str_list(saved_cfg_in.get("target_onehot_names"))
-        or _str_list(config.get("target_onehot_names"))
-        or _str_list(saved_cfg_in.get("shared_targets"))
-        or _str_list(config.get("shared_targets"))
-    )
-    known_targets = (
-        oh_names
-        or _str_list(saved_cfg_in.get("trained_targets"))
-        or _str_list(config.get("trained_targets"))
-    )
-    wildcard_signed = any(
-        mode in ("positive", "negative")
-        for mode in (norm_pol_t.get("*") or {}).values()
-    )
-    explicit_signed_targets = [
-        str(t)
-        for t, t_map in norm_pol_t.items()
-        if str(t) != "*" and any(mode in ("positive", "negative") for mode in t_map.values())
-    ]
-    if wildcard_signed and known_targets:
-        required_signed_targets = list(dict.fromkeys([*known_targets, *explicit_signed_targets]))
-    elif explicit_signed_targets:
-        required_signed_targets = list(dict.fromkeys(explicit_signed_targets))
-    elif wildcard_signed:
-        required_signed_targets = ["*"]
-    else:
-        required_signed_targets = []
+    arch_c_raw = saved_cfg_in.get("arch_cfg")
+    synth_arch: dict[str, Any] = dict(arch_c_raw) if isinstance(arch_c_raw, Mapping) else {}
+    for mask_k in ("input_mask", "per_target_input_masks"):
+        ne_val = _non_echoed(mask_k)
+        if ne_val is not None and mask_k not in synth_arch:
+            synth_arch[mask_k] = ne_val
 
-    explicit_pol_masked_targets = [
-        str(t)
-        for t, t_map in norm_pol_t.items()
-        if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
-    ]
-    has_signed_pol = bool(required_signed_targets)
-    has_masked_pol = bool(norm_cm_t) or bool(explicit_pol_masked_targets) or any(
-        mode == "masked" for mode in (norm_pol_t.get("*") or {}).values()
+    legacy_entry: dict[str, Any] = {}
+    kept_cols_val = saved_cfg_in.get("kept_cols")
+    if kept_cols_val is None and isinstance(entry_obj, Mapping):
+        kept_cols_val = entry_obj.get("kept_cols")
+    if kept_cols_val is not None:
+        legacy_entry["kept_cols"] = kept_cols_val
+    if synth_arch:
+        legacy_entry["arch_cfg"] = synth_arch
+    if isinstance(saved_cfg_in.get("col_arch_cfgs"), Sequence) and not isinstance(
+        saved_cfg_in.get("col_arch_cfgs"), (str, bytes)
+    ):
+        legacy_entry["col_arch_cfgs"] = saved_cfg_in["col_arch_cfgs"]
+    mcons_val = saved_cfg_in.get("monotone_constraints")
+    if mcons_val is None and isinstance(entry_obj, Mapping):
+        mcons_val = entry_obj.get("monotone_constraints")
+    if mcons_val is not None:
+        legacy_entry["monotone_constraints"] = mcons_val
+
+    proof = _policy_contract.build_tabular_policy_proof(
+        merged_req_cfg,
+        trainer=str(saved_cfg_in.get("trainer") or config.get("trainer") or ""),
+        entry_obj=legacy_entry,
+        is_constant=is_constant,
+        n_input_features=n_input_features,
     )
-    if not has_signed_pol and not has_masked_pol:
+    if not proof.policy_requested:
         return False
+    if proof.enforced:
+        return True
 
-    def _has_zero_mask(arr_obj: Any) -> bool:
-        if arr_obj is None:
-            return False
-        try:
-            arr = np.asarray(arr_obj, dtype=np.float64)
-            return bool(arr.size > 0 and np.any(arr <= 0.5))
-        except (TypeError, ValueError):
-            return False
-
-    arch_c = saved_cfg_in.get("arch_cfg") if isinstance(saved_cfg_in.get("arch_cfg"), Mapping) else None
-    col_archs = (
-        saved_cfg_in.get("col_arch_cfgs")
-        if isinstance(saved_cfg_in.get("col_arch_cfgs"), Sequence)
-        and not isinstance(saved_cfg_in.get("col_arch_cfgs"), (str, bytes))
-        else None
-    )
-
-    if has_masked_pol:
+    masked_ok = (not proof.masked_policy_requested) or proof.masked_policy_compiled
+    if not masked_ok and "kept_cols" not in legacy_entry:
+        # Backward-compat synthetic unit test path: non-echoed per_target_masked_indices in saved_cfg_in
+        # (never when echoed from config, and never overriding a failing kept_cols check).
         pt_masked_raw = _non_echoed("per_target_masked_indices")
-        if not isinstance(pt_masked_raw, Mapping) and isinstance(entry_obj, Mapping):
-            pt_masked_raw = entry_obj.get("per_target_masked_indices")
-        has_pt_masked = False
         if isinstance(pt_masked_raw, Mapping):
+            explicit_pol_masked_targets = list(
+                dict.fromkeys(
+                    [
+                        *(str(t) for t in norm_cm_t if str(t) != "*"),
+                        *(
+                            str(t)
+                            for t, t_map in norm_pol_t.items()
+                            if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
+                        ),
+                    ]
+                )
+            )
             if explicit_pol_masked_targets:
-                has_pt_masked = all(
+                masked_ok = all(
                     isinstance(pt_masked_raw.get(t), Sequence)
                     and not isinstance(pt_masked_raw.get(t), (str, bytes))
                     and len(pt_masked_raw[t]) > 0
                     for t in explicit_pol_masked_targets
                 )
             else:
-                has_pt_masked = any(
+                masked_ok = any(
                     isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) > 0
                     for v in pt_masked_raw.values()
                 )
-        kept_cols_raw = saved_cfg_in.get("kept_cols")
-        if kept_cols_raw is None and isinstance(entry_obj, Mapping):
-            kept_cols_raw = entry_obj.get("kept_cols")
-        has_kept_cols_mask = False
-        if (
-            isinstance(kept_cols_raw, Sequence)
-            and not isinstance(kept_cols_raw, (str, bytes))
-            and len(kept_cols_raw) > 0
-        ):
-            if n_input_features is not None and n_input_features > 0:
-                has_kept_cols_mask = any(
-                    isinstance(kc, Sequence)
-                    and not isinstance(kc, (str, bytes))
-                    and len(kc) < n_input_features
-                    for kc in kept_cols_raw
-                )
-            else:
-                has_kept_cols_mask = True
-        has_compiled_input_mask = (
-            _has_zero_mask(_non_echoed("input_mask"))
-            or _has_zero_mask(_non_echoed("per_target_input_masks"))
-            or (
-                arch_c is not None
-                and (
-                    _has_zero_mask(arch_c.get("input_mask"))
-                    or _has_zero_mask(arch_c.get("per_target_input_masks"))
-                )
-            )
-            or (
-                col_archs is not None
-                and any(
-                    isinstance(ac, Mapping)
-                    and (
-                        _has_zero_mask(ac.get("input_mask"))
-                        or _has_zero_mask(ac.get("per_target_input_masks"))
-                    )
-                    for ac in col_archs
-                )
-            )
-        )
-        if not (is_constant or has_pt_masked or has_kept_cols_mask or has_compiled_input_mask):
-            return False
+    if not masked_ok:
+        return False
 
-    if not has_signed_pol:
+    signed_ok = (not proof.signed_policy_requested) or proof.signed_policy_compiled
+    if signed_ok:
         return True
 
-    def _nz_2d_rows(raw_arr: Any) -> list[bool] | None:
-        if raw_arr is None:
-            return None
-        try:
-            arr = np.asarray(raw_arr, dtype=np.float64)
-        except (TypeError, ValueError):
-            return None
-        if arr.size == 0:
-            return []
-        if arr.ndim == 1:
-            return [bool(np.any(arr != 0.0))]
-        if arr.ndim == 2:
-            return [bool(np.any(arr[i, :] != 0.0)) for i in range(arr.shape[0])]
-        return None
-
-    def _nz_monotone_signs(raw_arr: Any) -> list[bool] | None:
-        if raw_arr is None:
-            return None
-        try:
-            arr = np.asarray(raw_arr, dtype=np.float64)
-        except (TypeError, ValueError):
-            return None
-        if arr.size == 0:
-            return []
-        if arr.ndim == 1:
-            return [bool(np.any(arr != 0.0))]
-        if arr.ndim == 2:
-            # _fit_pytorch_tabm stores monotone_signs as (in_features, n_outputs).
-            return [bool(np.any(arr[:, k] != 0.0)) for k in range(arr.shape[1])]
-        return None
-
-    def _check_per_output_mono(per_out_flags: list[bool], names: list[str]) -> bool:
-        if not per_out_flags:
-            return False
-        if len(per_out_flags) == 1:
-            if len(explicit_signed_targets) > 1:
-                return False
-            return bool(per_out_flags[0])
-        if len(names) == len(per_out_flags):
-            for t_req in required_signed_targets:
-                if t_req == "*":
-                    if not all(per_out_flags):
-                        return False
-                elif t_req not in names or not per_out_flags[names.index(t_req)]:
-                    return False
-            return True
-        if wildcard_signed or len(explicit_signed_targets) == len(per_out_flags):
-            return all(per_out_flags)
-        return len(per_out_flags) >= len(required_signed_targets) and (
-            sum(1 for flag in per_out_flags if flag) >= len(required_signed_targets)
-        )
-
-    # Check structured compiled monotonicity evidence first (authoritative per-target proof).
-    if arch_c is not None:
-        if arch_c.get("per_target_monotone_signs") is not None:
-            pt_flags = _nz_2d_rows(arch_c.get("per_target_monotone_signs"))
-            return bool(pt_flags is not None and _check_per_output_mono(pt_flags, oh_names))
-        if arch_c.get("monotone_signs") is not None:
-            ms_flags = _nz_monotone_signs(arch_c.get("monotone_signs"))
-            return bool(ms_flags is not None and _check_per_output_mono(ms_flags, known_targets))
-
-    if col_archs is not None and len(col_archs) > 0:
-        col_flags: list[bool] = []
-        for ac in col_archs:
-            if not isinstance(ac, Mapping):
-                col_flags.append(False)
-                continue
-            ms_f = _nz_monotone_signs(ac.get("monotone_signs"))
-            pt_f = _nz_2d_rows(ac.get("per_target_monotone_signs"))
-            col_flags.append(bool((ms_f and any(ms_f)) or (pt_f and any(pt_f))))
-        return _check_per_output_mono(col_flags, known_targets)
-
-    raw_mcons = (entry_obj or {}).get("monotone_constraints")
-    if raw_mcons is not None:
-        mcon_flags = [
-            bool(any(float(v) != 0.0 for v in (mvec or ())))
-            for mvec in raw_mcons
-        ]
-        return _check_per_output_mono(mcon_flags, known_targets)
-
     # Scalar metric fallback ONLY when no structured per-target monotonicity payload exists.
-    has_scalar_applied = bool(saved_metrics_in.get("action_monotonicity_applied")) or bool(
-        (entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied")
+    has_structured_mono = bool(
+        (
+            synth_arch
+            and (
+                synth_arch.get("per_target_monotone_signs") is not None
+                or synth_arch.get("monotone_signs") is not None
+            )
+        )
+        or legacy_entry.get("col_arch_cfgs")
+        or legacy_entry.get("monotone_constraints") is not None
     )
-    if not has_scalar_applied:
+    if has_structured_mono:
         return False
+    if not bool(saved_metrics_in.get("action_monotonicity_applied")):
+        return False
+    explicit_signed_targets = [
+        str(t)
+        for t, t_map in norm_pol_t.items()
+        if str(t) != "*" and any(mode in ("positive", "negative") for mode in t_map.values())
+    ]
     if len(explicit_signed_targets) <= 1:
         return True
     raw_pt_cfg = config.get("per_target_monotone_signs")
@@ -7631,11 +7520,6 @@ def _compute_tabular_policy_enforced(
             and any(float(v) != 0.0 for v in raw_pt_cfg[t].values())
             for t in explicit_signed_targets
         )
-    raw_am = config.get("action_monotonicity")
-    if raw_am is not None:
-        am_flags = _nz_monotone_signs(raw_am)
-        if am_flags is not None:
-            return _check_per_output_mono(am_flags, known_targets)
     return False
 
 

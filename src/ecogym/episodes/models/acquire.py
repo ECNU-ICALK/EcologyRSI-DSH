@@ -1957,6 +1957,8 @@ def install_model_package(
                         smoke_results_fb[single_spec] = sm_i
                         if sm_i.get("status") == "failed":
                             with contextlib.suppress(Exception):
+                                AcquiredResourceRegistry(root=root).remove_package(pkg_name_i)
+                            with contextlib.suppress(Exception):
                                 from .catalog import invalidate_capability_cache
 
                                 invalidate_capability_cache()
