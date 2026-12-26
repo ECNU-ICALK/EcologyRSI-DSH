@@ -315,11 +315,89 @@ class TestV35InnerOuterProbeParity(unittest.TestCase):
         self.assertAlmostEqual(inner_strict["required_probe_pass_rate"], 1.0, places=4)
         self.assertIsNotNone(warn)
 
-        # Contrast: calibrated mode (min_probe_pass_rate=0.70) accepts 1.0 -> 0.90!
+        # Strict mode Site A: start_pr=0.0 -> cand_pr=0.50 (ac=2/5) MUST fail with required=1.0!
+        start_0 = _make_probe_summary(passed=0, total=10, ac_passed=0, ac_total=5)
+        cand_50 = _make_probe_summary(passed=5, total=10, ac_passed=2, ac_total=5)
+        outer_0_to_50 = evaluate_probe_gate(
+            {
+                "local": {
+                    "probe_status": "failed",
+                    "probe_pass_rate": 0.50,
+                    "probe_passed": False,
+                    "active_control_total": 5,
+                    "active_control_passed": 2,
+                    "active_control_pass_rate": 0.40,
+                }
+            },
+            SimpleNamespace(require_probes=True, min_probe_pass_rate=None, probe_regression_tol=0.15),
+            incumbent_pass_rate=0.0,
+        )
+        self.assertFalse(outer_0_to_50.passed)
+        self.assertEqual(outer_0_to_50.mode, "strict")
+        self.assertAlmostEqual(outer_0_to_50.required_pass_rate or 0.0, 1.0, places=4)
+
+        inner_0_to_50, warn_0 = apply_probe_non_regression_guard(
+            sel, cand_50, start_0, require_probes=True, min_probe_pass_rate=None
+        )
+        self.assertFalse(inner_0_to_50["passed"], inner_0_to_50)
+        self.assertAlmostEqual(inner_0_to_50["required_probe_pass_rate"], 1.0, places=4)
+        self.assertIsNotNone(warn_0)
+
+        # Strict mode Site B: start_pr=0.50 -> cand_pr=0.70 (ac=4/5) MUST NOT downgrade strict mode to required=0.5!
+        start_50 = _make_probe_summary(passed=5, total=10, ac_passed=2, ac_total=5)
+        cand_70 = _make_probe_summary(passed=7, total=10, ac_passed=4, ac_total=5)
+        outer_50_to_70 = evaluate_probe_gate(
+            {
+                "local": {
+                    "probe_status": "failed",
+                    "probe_pass_rate": 0.70,
+                    "probe_passed": False,
+                    "active_control_total": 5,
+                    "active_control_passed": 4,
+                    "active_control_pass_rate": 0.80,
+                }
+            },
+            SimpleNamespace(require_probes=True, min_probe_pass_rate=None, probe_regression_tol=0.15),
+            incumbent_pass_rate=0.50,
+        )
+        self.assertFalse(outer_50_to_70.passed)
+        self.assertEqual(outer_50_to_70.mode, "strict")
+        self.assertAlmostEqual(outer_50_to_70.required_pass_rate or 0.0, 1.0, places=4)
+
+        inner_50_to_70, warn_50 = apply_probe_non_regression_guard(
+            sel, cand_70, start_50, require_probes=True, min_probe_pass_rate=None
+        )
+        self.assertFalse(inner_50_to_70["passed"], inner_50_to_70)
+        self.assertAlmostEqual(inner_50_to_70["required_probe_pass_rate"], 1.0, places=4)
+        self.assertIsNotNone(warn_50)
+
+        # Strict mode: start_pr=0.0 + skipped_low_budget candidate MUST fail closed!
+        cand_low_b = _make_probe_summary(passed=0, total=10, status="skipped_low_budget")
+        inner_low_b, warn_lb = apply_probe_non_regression_guard(
+            sel, cand_low_b, start_0, require_probes=True, min_probe_pass_rate=None
+        )
+        self.assertFalse(inner_low_b["passed"], inner_low_b)
+        self.assertEqual(inner_low_b["reason"], "probe_unverified_low_budget")
+        self.assertIsNotNone(warn_lb)
+
+        # Contrast: strict mode accepts 0.0 -> 1.0, and calibrated mode (0.70) accepts 1.0 -> 0.90 & 0.40 -> 0.45!
+        cand_100 = _make_probe_summary(passed=10, total=10, ac_passed=5, ac_total=5)
+        inner_0_to_100, _ = apply_probe_non_regression_guard(
+            sel, cand_100, start_0, require_probes=True, min_probe_pass_rate=None
+        )
+        self.assertTrue(inner_0_to_100["passed"], inner_0_to_100)
+
         inner_cal, _ = apply_probe_non_regression_guard(
             sel, cand_90, start_p, require_probes=True, min_probe_pass_rate=0.70
         )
         self.assertTrue(inner_cal["passed"], inner_cal)
+
+        start_40 = _make_probe_summary(passed=4, total=10, ac_passed=2, ac_total=5)
+        cand_45 = _make_probe_summary(passed=9, total=20, ac_passed=3, ac_total=5)
+        inner_cal_imp, _ = apply_probe_non_regression_guard(
+            sel, cand_45, start_40, require_probes=True, min_probe_pass_rate=0.70
+        )
+        self.assertTrue(inner_cal_imp["passed"], inner_cal_imp)
 
     def test_calibrated_active_control_ratchet_cap_matches_outer_gate(self) -> None:
         self.assertAlmostEqual(CALIBRATED_PROBE_RATCHET_CAP, 0.90, places=4)
@@ -402,8 +480,12 @@ class TestV35InnerOuterProbeParity(unittest.TestCase):
                     sel, cand_zero_ac, start_p, require_probes=True, min_probe_pass_rate=min_rate
                 )
                 self.assertFalse(out["passed"], (label, out))
-                self.assertEqual(out["reason"], "probe_zero_task_collapse", (label, out))
-                self.assertIn("probe_zero_task_collapse", out["failed_gates"])
+                self.assertIn("probe_zero_task_collapse", out["failed_gates"], (label, out))
+                if label == "start_zero_strict":
+                    self.assertIn("probe_below_required_floor", out["failed_gates"], (label, out))
+                    self.assertAlmostEqual(out["required_probe_pass_rate"], 1.0, places=4)
+                else:
+                    self.assertEqual(out["reason"], "probe_zero_task_collapse", (label, out))
                 self.assertIsNotNone(warn)
 
     def test_observed_sign_from_probe_prefers_active_median_delta(self) -> None:
@@ -660,6 +742,76 @@ class TestV35WalkForwardAndLocalCacheIntegrity(unittest.TestCase):
             min_probe_pass_rate=0.70,
         )
         self.assertFalse(res_unbounded["passed"], res_unbounded)
+
+    def test_selection_start_pre_broken_branch_forwards_has_task_probes(self) -> None:
+        base_bench = synthetic_bench(frame=synthetic_frame(days=40))
+        probed_task = replace(
+            synthetic_task(id="syn.v35_start_pre_broken@1"),
+            probes=(SimpleNamespace(name="u_to_y", column="u", target="y", delta=1.0, expected_sign=1),),
+        )
+        bench = Bench(probed_task, base_bench.frame, optimization=list(base_bench.frame.episode_ids))
+        s_uq = _make_block_eval([0.80] * 12, stage_name=LOCAL_STAGE)
+        c_uq = _make_block_eval([0.70] * 12, stage_name=LOCAL_STAGE)
+        c_pre = _make_block_eval([0.70] * 12, stage_name=PRE_LOCAL_STAGE)
+        s_rep = {
+            "stage": LOCAL_STAGE,
+            "status": "ok",
+            "origins": s_uq.stage.size,
+            "score": s_uq.score(),
+            "interval": [s_uq.score() - 0.01, s_uq.score() + 0.01],
+            "coverage": 1.0,
+            "cells": [],
+            "fit_seconds": 0.1,
+            "seconds": 0.2,
+            "errors": [],
+            "stderr": "",
+        }
+        c_pre_rep = {**s_rep, "stage": PRE_LOCAL_STAGE, "score": c_pre.score(), "origins": c_pre.stage.size}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ep"
+            prog = Path(tmp) / "cand"
+            prog.mkdir(parents=True)
+            (prog / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            tools = EpisodeTools(
+                bench=bench,
+                root=root,
+                runtime=None,
+                limits=Limits(),
+                deadline=clock.now() + 600.0,
+                usage=dict,
+                event=lambda *_: None,
+                start={
+                    "digest": "s_dig",
+                    "program": str(prog),
+                    "healthy": True,
+                    "pre_unhealthy": True,
+                    "local": tools_mod._summary(s_rep),
+                    "report": s_rep,
+                    "evaluation": s_uq,
+                },
+                programs=Path(tmp) / "progs",
+                selection_policy=WALK_FORWARD_SELECTION,
+            )
+            seen_has_task_probes: list[bool] = []
+            orig_wf = tools_mod.walk_forward_selection
+
+            def spy_wf(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                if not kwargs.get("_two_fold_prelim"):
+                    seen_has_task_probes.append(bool(kwargs.get("has_task_probes", False)))
+                return orig_wf(*args, **kwargs)
+
+            with (
+                mock.patch.object(tools_mod, "calibration_pre_stage", return_value=((0, 10), c_pre.stage)),
+                mock.patch.object(tools_mod.EpisodeTools, "_start_pre_evaluation", return_value=None),
+                mock.patch.object(tools_mod.EpisodeTools, "_judge_stage", return_value=(c_pre_rep, c_pre, None)),
+                mock.patch.object(tools_mod, "walk_forward_selection", side_effect=spy_wf),
+            ):
+                ok, sel = tools._selection(
+                    s_rep, c_uq, tools_mod._summary(s_rep), program=prog, digest="c_dig"
+                )
+            self.assertTrue(ok)
+            self.assertTrue(sel["start_pre_unhealthy"])
+            self.assertEqual(seen_has_task_probes, [True])
 
 
 # ---------------------------------------------------------------------------
@@ -1018,12 +1170,17 @@ class TestV35PostRatchetOutcomeAndCheckpoints(unittest.TestCase):
                 self.assertIsNotNone(hint)
                 self.assertNotIn("可直接调用 mcp__ecogym__keep_start", hint or "")
 
-                # Rollback restores state["midpoint_zero_eval"] if injection fails!
-                self.assertIsNone(cb())
+                # Same-turn rollback restores state["midpoint_zero_eval"] when injection fails!
                 cb.rollback()  # type: ignore[attr-defined]
                 hint_retry = cb()
                 self.assertIsNotNone(hint_retry)
                 self.assertIn("[ecogym 中段检查点", hint_retry or "")
+
+                # Once Turn 2 runs (returning None or early_pacing), stale rollback state MUST be cleared
+                # so a subsequent rollback NEVER re-arms Turn 1's already-delivered midpoint hint!
+                self.assertIsNone(cb())
+                cb.rollback()  # type: ignore[attr-defined]
+                self.assertIsNone(cb())
 
             # Early pacing hint firing BEFORE midpoint MUST NOT suppress the 50% zero-eval checkpoint!
             fake_gw = SimpleNamespace(
@@ -1104,6 +1261,78 @@ class TestV35PostRatchetOutcomeAndCheckpoints(unittest.TestCase):
                 _post_raw(gw_rb.port, "/deepseek/v1/chat/completions", bash_turn, "tok")
                 self.assertEqual(gw_rb.zero_eval_checkpoints_emitted, 1)
                 self.assertIn("[ecogym 中段检查点", received_gw[1]["messages"][-1]["content"])
+
+            # End-to-end Gateway regression: Turn 1 midpoint succeeds -> Turn 2 early_pacing fails injection ->
+            # rollback MUST roll back ONLY early_pacing, NEVER re-arming Turn 1's already-delivered midpoint!
+            received_ep: list[dict[str, Any]] = []
+
+            class OkUpEp(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *_args: object) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    received_ep.append(json.loads(raw.decode("utf-8")))
+                    data = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            srv_ep = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkUpEp)
+            threading.Thread(target=srv_ep.serve_forever, daemon=True).start()
+            self.addCleanup(srv_ep.server_close)
+            self.addCleanup(srv_ep.shutdown)
+            gw_ep = Gateway(
+                key="k",
+                token="tok",
+                log_path=Path(tmp) / "gw_ep_rb.jsonl",
+                upstream=f"http://127.0.0.1:{srv_ep.server_address[1]}",
+                deadline=dl,
+            ).start()
+            self.addCleanup(gw_ep.close)
+            gw_ep.budget_hint_callback = _make_budget_hint_callback(
+                tools_mid, base_budget=budget, deadline_fn=lambda: dl, gateway=gw_ep
+            )
+            ep_calls = [0]
+
+            def _fail_second_inject(req: Any, hint_txt: str) -> Any:
+                ep_calls[0] += 1
+                if ep_calls[0] == 2:
+                    return None
+                return orig_inject(req, hint_txt)
+
+            # Turn 1: early pacing not yet active -> midpoint fires and succeeds
+            with (
+                mock.patch.object(gateway_mod, "_inject_tool_hint", side_effect=_fail_second_inject),
+                mock.patch.object(gateway_mod.clock, "now", return_value=dl - 800.0),
+                mock.patch.object(runner_mod.clock, "now", return_value=dl - 800.0),
+            ):
+                _post_raw(gw_ep.port, "/deepseek/v1/chat/completions", bash_turn, "tok")
+                self.assertEqual(gw_ep.zero_eval_checkpoints_emitted, 1)
+                self.assertIn("[ecogym 中段检查点", received_ep[0]["messages"][-1]["content"])
+
+                # Turn 2: simulate high LLM-wait so early_pacing fires, but _inject_tool_hint fails (returns None)
+                gw_ep._started_at = dl - 800.0 - 400.0
+                gw_ep.llm_wait_seconds = 380.0
+                gw_ep.answered = 3
+                _post_raw(gw_ep.port, "/deepseek/v1/chat/completions", bash_turn, "tok")
+                self.assertEqual(gw_ep.pacing_hints_emitted, 0)
+                self.assertEqual(gw_ep.zero_eval_checkpoints_emitted, 1)
+
+                # Turn 3: early_pacing retries and succeeds; midpoint MUST NOT fire a second time!
+                _post_raw(gw_ep.port, "/deepseek/v1/chat/completions", bash_turn, "tok")
+                self.assertEqual(gw_ep.pacing_hints_emitted, 1)
+                self.assertEqual(gw_ep.zero_eval_checkpoints_emitted, 1)
+                self.assertIn("[ecogym 节奏提示", received_ep[2]["messages"][-1]["content"])
+
+                # Turn 4: nothing else fires (midpoint stays delivered!)
+                _post_raw(gw_ep.port, "/deepseek/v1/chat/completions", bash_turn, "tok")
+                self.assertEqual(gw_ep.zero_eval_checkpoints_emitted, 1)
+                self.assertNotIn("[ecogym 中段检查点", received_ep[3]["messages"][-1]["content"])
 
 
 # ---------------------------------------------------------------------------
@@ -1304,12 +1533,53 @@ class TestV35GatewayIsolationTelemetryWorkspaceExport(unittest.TestCase):
                 self.assertEqual(gw.main_sse_degenerate_aborts, 1)
                 self.assertTrue(gw.last_chat_was_sse_degenerate)
 
-                # Forked depth-1 subagent (missing spawn tool) stays cleanly isolated as subagent
+                # Forked depth-1 subagent inheriting IDENTICAL system AND first_user while stripping spawn
+                # MUST stay cleanly isolated (is_main=False, distinct breaker != gw._tool_loop_breaker)!
+                req_fork_same_user = {
+                    "model": "m",
+                    "tools": sub_fork_tools,
+                    "messages": [
+                        {"role": "system", "content": "main sys"},
+                        {"role": "user", "content": "Original task"},
+                    ],
+                }
                 with gw._lock:
-                    _tk, _br, is_main_fork = gw._thread_breaker_for_locked(req_fork_sub, register_main=False)
+                    _tk, br_fork, is_main_fork = gw._thread_breaker_for_locked(req_fork_sub, register_main=False)
+                    _tk2, br_fork_same, is_main_fork_same = gw._thread_breaker_for_locked(
+                        req_fork_same_user, register_main=False
+                    )
                 self.assertFalse(is_main_fork)
+                self.assertIsNot(br_fork, gw._tool_loop_breaker)
+                self.assertFalse(is_main_fork_same)
+                self.assertIsNot(br_fork_same, gw._tool_loop_breaker)
             finally:
                 gw.close()
+
+            # Tool-less same-system subagent isolation: without declared tools, _conversation_system_key is None
+            # so two conversations sharing system with different first_user stay cleanly isolated!
+            gw_notools = Gateway(key=None, token="tok", log_path=Path(tmp) / "gw_notools.jsonl")
+            try:
+                req_main_nt = {
+                    "model": "m",
+                    "messages": [{"role": "system", "content": "shared sys"}, {"role": "user", "content": "main task"}],
+                }
+                req_sub_nt = {
+                    "model": "m",
+                    "messages": [
+                        {"role": "system", "content": "shared sys"},
+                        {"role": "user", "content": "subagent task"},
+                    ],
+                }
+                with gw_notools._lock:
+                    tk_m, br_m, is_m = gw_notools._thread_breaker_for_locked(req_main_nt, register_main=True)
+                    tk_s, br_s, is_s = gw_notools._thread_breaker_for_locked(req_sub_nt, register_main=False)
+                self.assertTrue(is_m)
+                self.assertIs(br_m, gw_notools._tool_loop_breaker)
+                self.assertFalse(is_s)
+                self.assertNotEqual(tk_m, tk_s)
+                self.assertIsNot(br_s, gw_notools._tool_loop_breaker)
+            finally:
+                gw_notools.close()
 
     def test_tool_loop_breaker_turn2_poll_no_off_by_one_reset(self) -> None:
         breaker = _ToolLoopBreaker(poll_wall_seconds=180.0, poll_turn_threshold=8)

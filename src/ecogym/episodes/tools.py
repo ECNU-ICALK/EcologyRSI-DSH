@@ -1220,7 +1220,8 @@ def apply_probe_non_regression_guard(
             recovering_start
             or start_pr is None
             or start_pr > 0.0
-            or (min_probe_pass_rate is not None and float(min_probe_pass_rate) > 0.0)
+            or min_probe_pass_rate is None
+            or float(min_probe_pass_rate) > 0.0
         )
         and cand_status == "skipped_low_budget"
     ):
@@ -1422,10 +1423,6 @@ def apply_probe_non_regression_guard(
 
     if cand_pr is None or start_pr is None:
         return selection, None
-    if start_pr <= 0.0 and eff_min_rate is None:
-        if require_probes and cand_ac_zero_collapse:
-            return _zero_collapse_block(selection, required_rate=1.0)
-        return selection, None
     drop = start_pr - cand_pr
     start_entry = _to_suite_probe_entry(start_probes)
     verdict = evaluate_probe_gate(
@@ -1441,16 +1438,17 @@ def apply_probe_non_regression_guard(
     # Never clamp the relative non-regression bar downward to ``min_probe_pass_rate - small_sample_tol``:
     # ``min_probe_pass_rate`` is a cold-start absolute survival floor, NOT an upper cap on non-regression
     # for high-compliance evolved templates.
-    # Avoid floor inversion ONLY when ``start_pr`` itself is below ``eff_required`` and the candidate strictly
-    # improves probes with zero probe errors AND passes all non-overall-floor checks (never wiping out
-    # 0% active-control collapse or active-control regression).
+    # Avoid floor inversion ONLY in calibrated mode (``eff_min_rate is not None``) when ``start_pr`` itself
+    # is below ``eff_required`` and the candidate strictly improves probes with zero probe errors AND passes
+    # all non-overall-floor checks (never downgrading strict mode ``None`` or wiping out 0% AC collapse).
     has_cand_error = bool(
         verdict.probe_errors
         or cand_status == "error"
         or (isinstance(candidate_probes, Mapping) and candidate_probes.get("error"))
     )
     if (
-        eff_required is not None
+        eff_min_rate is not None
+        and eff_required is not None
         and start_pr + 1e-9 < eff_required
         and cand_pr > start_pr + 1e-9
         and not has_cand_error
@@ -5675,6 +5673,7 @@ class EpisodeTools:
                         unique_evals=unique_evals,
                         candidate_probes=cand_probes,
                         start_probes=start_probes,
+                        has_task_probes=has_task_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
                         target_probe_bar=self.target_probe_bar,
                     )

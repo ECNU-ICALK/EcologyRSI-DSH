@@ -1353,15 +1353,18 @@ def _conversation_system_key(request: Any) -> str | None:
     if not sys_parts:
         return None
     tool_names = sorted(set(_extract_request_tool_names(request)))
+    if not tool_names:
+        return None
     payload = json.dumps({"system": sys_parts, "tools": tool_names}, sort_keys=True, ensure_ascii=False)
     return "sys:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _conversation_thread_key(request: Any) -> str:
-    """Stable per-conversation key derived from system prompt(s) + first user message digest.
+    """Stable per-conversation key derived from system prompt(s), first user message, and declared tools.
 
-    Isolates concurrent subagent threads from the main agent's ``_ToolLoopBreaker`` state while
-    preserving ``"__default__"`` for synthetic requests lacking ``messages``.
+    Isolates concurrent subagent threads (including depth-1 forked subagents sharing system + first_user
+    with a reduced tool schema) from the main agent's ``_ToolLoopBreaker`` state while preserving
+    ``"__default__"`` for synthetic requests lacking ``messages``.
     """
 
     if not isinstance(request, dict):
@@ -1388,7 +1391,11 @@ def _conversation_thread_key(request: Any) -> str:
                 break
     if not sys_parts and not first_user:
         return "__default__"
-    payload = json.dumps({"system": sys_parts, "first_user": first_user}, sort_keys=True, ensure_ascii=False)
+    tool_names = sorted(set(_extract_request_tool_names(request)))
+    payload_obj: dict[str, Any] = {"system": sys_parts, "first_user": first_user}
+    if tool_names:
+        payload_obj["tools"] = tool_names
+    payload = json.dumps(payload_obj, sort_keys=True, ensure_ascii=False)
     return "thread:" + hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
@@ -3315,9 +3322,11 @@ class Gateway:
             self._main_system_key = sys_key
             self._thread_loop_breakers[thread_key] = self._tool_loop_breaker
             return thread_key, self._tool_loop_breaker, True
-        if thread_key == self._main_thread_key or (
-            self._main_system_key is not None and sys_key == self._main_system_key
-        ):
+        if self._main_system_key is not None and sys_key is not None:
+            is_main = sys_key == self._main_system_key
+        else:
+            is_main = thread_key == self._main_thread_key
+        if is_main:
             canonical_main = self._main_thread_key or thread_key
             return canonical_main, self._tool_loop_breaker, True
         breaker = self._thread_loop_breakers.get(thread_key)
@@ -3999,10 +4008,11 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         else:
                             if is_early_pacing:
                                 gateway.rollback_early_pacing_hint()
-                            rollback_cb = getattr(budget_cb, "rollback", None)
-                            if callable(rollback_cb):
-                                with contextlib.suppress(Exception):
-                                    rollback_cb()
+                            else:
+                                rollback_cb = getattr(budget_cb, "rollback", None)
+                                if callable(rollback_cb):
+                                    with contextlib.suppress(Exception):
+                                        rollback_cb()
                 elif not callable(budget_cb):
                     early_pacing = gateway.peek_early_pacing_hint(awake)
                     if early_pacing is not None:

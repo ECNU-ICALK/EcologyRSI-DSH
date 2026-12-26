@@ -1490,6 +1490,8 @@ def _make_budget_hint_callback(
                 last_prev_state[0] = None
 
     def _hint() -> str | None:
+        with lock:
+            last_prev_state[0] = None
         if budget <= 0.0:
             return None
         now_awake = clock.now()
