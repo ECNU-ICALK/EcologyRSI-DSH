@@ -26,6 +26,7 @@ from ..episodes.judge import score_usable
 from ..kernel.canonical import finite_float
 from .experience import candidate_judge_timeout_info
 from .fold import EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE, SCORED_STATUSES, round_eval_scale
+from .pareto import is_disqualified_elite_decision
 from .playbook import DIMENSION_LABELS, canonical_exploration_dimension
 
 MAX_BEAM_WIDTH = 4
@@ -391,10 +392,14 @@ def _demoted_incumbent_stats(
 
 
 def _incumbent_score_from_episodes(
-    episodes: Sequence[Mapping[str, Any]], incumbent_digest: str
+    episodes: Sequence[Mapping[str, Any]],
+    incumbent_digest: str,
+    *,
+    eval_scale: str = "",
 ) -> float | None:
-    """Mean per-task usable score of ``incumbent_digest`` from a round's episodes."""
+    """Mean per-task usable score of ``incumbent_digest`` from a round's episodes on ``eval_scale``."""
 
+    want_scale = _normalize_eval_scale(eval_scale)
     by_task: dict[str, list[float]] = {}
     for ep in episodes:
         if not isinstance(ep, Mapping) or ep.get("harness") != incumbent_digest:
@@ -404,6 +409,12 @@ def _incumbent_score_from_episodes(
             continue
         if not score_usable(ep.get("score_status"), ep.get("score_rejudged")):
             continue
+        if want_scale:
+            ep_scale = _normalize_eval_scale(ep.get("eval_scale"))
+            if not ep_scale and ep.get("fast_track") is not None:
+                ep_scale = EVAL_SCALE_TEMPLATE if bool(ep.get("fast_track")) else EVAL_SCALE_EPISODE
+            if ep_scale and ep_scale != want_scale:
+                continue
         task_id = str(ep.get("task") or "")
         if task_id:
             by_task.setdefault(task_id, []).append(score)
@@ -496,21 +507,53 @@ def _infer_round_eval_scale(
     return ""
 
 
+def _candidate_eval_scale(
+    cand: Mapping[str, Any],
+    round_episodes: Sequence[Mapping[str, Any]],
+    *,
+    fallback_scale: str = "",
+) -> str:
+    """Infer an individual candidate's canonical ``eval_scale`` so mixed rounds never cross-stamp scales."""
+
+    dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else {}
+    explicit = _normalize_eval_scale(cand.get("eval_scale") or dec.get("eval_scale"))
+    if explicit:
+        return explicit
+    if cand.get("fast_track") is not None:
+        return EVAL_SCALE_TEMPLATE if bool(cand.get("fast_track")) else EVAL_SCALE_EPISODE
+    if dec.get("fast_track") is not None:
+        return EVAL_SCALE_TEMPLATE if bool(dec.get("fast_track")) else EVAL_SCALE_EPISODE
+    cand_dig = str(cand.get("digest") or "")
+    cand_name = str(cand.get("name") or "")
+    matched_eps = [
+        ep
+        for ep in round_episodes
+        if isinstance(ep, Mapping)
+        and (
+            (cand_dig and str(ep.get("harness") or "") == cand_dig)
+            or (cand_name and str(ep.get("candidate") or "") == cand_name)
+        )
+        and (
+            (ep.get("status") in SCORED_STATUSES and score_usable(ep.get("score_status"), ep.get("score_rejudged")))
+            or ep.get("fast_track") is not None
+            or _normalize_eval_scale(ep.get("eval_scale"))
+        )
+    ]
+    if matched_eps:
+        ep_scales = []
+        for ep in matched_eps:
+            esc = _normalize_eval_scale(ep.get("eval_scale"))
+            if not esc and ep.get("fast_track") is not None:
+                esc = EVAL_SCALE_TEMPLATE if bool(ep.get("fast_track")) else EVAL_SCALE_EPISODE
+            if esc:
+                ep_scales.append(esc)
+        if ep_scales:
+            return EVAL_SCALE_TEMPLATE if all(s == EVAL_SCALE_TEMPLATE for s in ep_scales) else EVAL_SCALE_EPISODE
+    return _normalize_eval_scale(fallback_scale)
+
+
 def _is_disqualified_elite_decision(reason: str, decision: Mapping[str, Any], *, passed: bool) -> bool:
-    r = str(reason or "").strip()
-    if (
-        r.startswith("missing_tasks")
-        or r == "pruned_after_replicate_0"
-        or r.startswith("probe_gate_failed")
-        or r == "probe_failed"
-        or r.startswith("diagnostic_")
-        or r.startswith("under_replicated_timeout")
-    ):
-        return True
-    return bool(
-        not passed
-        and (decision.get("probe_passed") is False or decision.get("diagnostic_passed") is False)
-    )
+    return is_disqualified_elite_decision(reason, decision, passed=passed)
 
 
 def _member_key(item: Mapping[str, Any]) -> str:
@@ -523,12 +566,20 @@ def _elite_rank_key(
     *,
     active_scale: str = "",
 ) -> tuple[Any, ...]:
-    """Deterministic ranking key for non-incumbent elite candidates (higher is better)."""
+    """Deterministic ranking key for non-incumbent elite candidates (higher is better).
+
+    Prioritizes same-scale measured gain over incompatible-scale prior deltas so cross-scale
+    deltas are never compared directly against active-scale ``score - incumbent_score``.
+    """
 
     score = _same_scale_score(item, active_scale)
     delta = finite_float(item.get("delta"))
-    # Prefer direct comparable same-scale suite score when both incumbent and member have it;
-    # fall back to paired delta across incompatible scales.
+    item_scale = _normalize_eval_scale(item.get("eval_scale"))
+    is_same_scale = bool(
+        (score is not None and incumbent_score is not None)
+        or (active_scale and item_scale == active_scale)
+        or (not active_scale)
+    )
     if score is not None and incumbent_score is not None:
         effective_gain = score - incumbent_score
     elif delta is not None:
@@ -539,6 +590,7 @@ def _elite_rank_key(
     min_delta = finite_float(item.get("min_task_delta"))
     return (
         effective_gain > 0.0,
+        is_same_scale,
         round(effective_gain, 6),
         bool(item.get("passed")),
         round(score, 6) if score is not None else float("-inf"),
@@ -581,7 +633,9 @@ def select_top_k_frontier(
     )
     inc_score = incumbent_score
     if inc_score is None:
-        inc_score = _incumbent_score_from_episodes(round_episodes, incumbent_digest)
+        inc_score = _incumbent_score_from_episodes(
+            round_episodes, incumbent_digest, eval_scale=active_scale
+        )
     prev_inc = next((item for item in prev_frontier if item.get("digest") == incumbent_digest), None)
     if inc_score is None and prev_inc is not None:
         inc_score = _same_scale_score(prev_inc, active_scale)
@@ -626,9 +680,9 @@ def select_top_k_frontier(
         ) > _elite_rank_key(existing, inc_score, active_scale=active_scale):
             pool_by_key[key] = candidate_item
 
-    # Track prior frontier same-scale scores by digest so non-incumbent elite branches can climb iteratively
-    # without subtracting scores across incompatible evaluation scales.
-    prev_scores: dict[str, float] = {}
+    # Track prior frontier scores by (digest, eval_scale) so mixed rounds never subtract across scales.
+    prev_scores_by_scale: dict[tuple[str, str], float] = {}
+    prev_scores_untyped: dict[str, float] = {}
     prev_inc_digest = ""
     for idx_p, item in enumerate(prev_frontier):
         p_dig = str(item.get("digest") or "")
@@ -636,9 +690,14 @@ def select_top_k_frontier(
             continue
         if idx_p == 0 or item.get("role") == "incumbent":
             prev_inc_digest = p_dig
+        for sc_k, sc_v in _entry_scores_by_scale(item).items():
+            prev_scores_by_scale[(p_dig, sc_k)] = sc_v
         p_sc = _same_scale_score(item, active_scale)
         if p_sc is not None:
-            prev_scores[p_dig] = p_sc
+            if active_scale:
+                prev_scores_by_scale.setdefault((p_dig, active_scale), p_sc)
+            else:
+                prev_scores_untyped[p_dig] = p_sc
 
     # When a new incumbent is adopted in this round, capture its per-horizon deltas against the old incumbent so
     # retained elites and sibling candidates can be re-anchored onto the new incumbent's horizon baseline.
@@ -653,12 +712,14 @@ def select_top_k_frontier(
     adopted_decision: Mapping[str, Any] | None = None
     adopted_inc_h: dict[str, float] = {}
     adopted_win_delta: float | None = None
+    adopted_scale: str = active_scale
     if incumbent_changed:
         for cand in round_candidates:
             if str(cand.get("digest") or "") == incumbent_digest and isinstance(cand.get("decision"), Mapping):
                 adopted_decision = cand["decision"]
                 adopted_inc_h = _extract_horizon_deltas(adopted_decision)
                 adopted_win_delta = finite_float(adopted_decision.get("delta"))
+                adopted_scale = _candidate_eval_scale(cand, round_episodes, fallback_scale=active_scale)
                 break
 
     # Retain eligible prior elites (always re-anchored on same-scale scores or paired delta; never subtract
@@ -709,7 +770,13 @@ def select_top_k_frontier(
                 if active_scale:
                     entry_scale = active_scale
                     item_scores_by_scale[active_scale] = round(score, 6)
-            elif incumbent_changed and prior_delta is not None and adopted_win_delta is not None:
+            elif (
+                incumbent_changed
+                and prior_delta is not None
+                and adopted_win_delta is not None
+                and (not adopted_scale or not item_own_scale or item_own_scale == adopted_scale)
+            ):
+                # Never subtract an agent_episode win delta from a template_direct prior delta (or vice versa).
                 rel_delta = prior_delta - adopted_win_delta
             else:
                 rel_delta = prior_delta
@@ -771,34 +838,51 @@ def select_top_k_frontier(
         if contaminated:
             continue
         mean_score, win_rate, min_task_delta = _candidate_score(decision)
+        cand_scale = _candidate_eval_scale(cand, round_episodes, fallback_scale=active_scale)
+        same_scale_as_inc = bool(
+            not active_scale or not cand_scale or cand_scale == active_scale
+        )
         base_obj = cand.get("base") if isinstance(cand.get("base"), Mapping) else {}
         beam_parent = str(cand.get("beam_parent") or base_obj.get("digest") or "")
+        parent_prev_score = (
+            prev_scores_by_scale.get((beam_parent, cand_scale))
+            if cand_scale
+            else prev_scores_untyped.get(beam_parent)
+        )
         is_non_inc_branch = bool(
             beam_parent
             and beam_parent != incumbent_digest
             and beam_parent != prev_inc_digest
-            and beam_parent in prev_scores
+            and parent_prev_score is not None
         )
         parent_gain = (
-            round(mean_score - prev_scores[beam_parent], 6)
-            if (is_non_inc_branch and mean_score is not None)
+            round(mean_score - parent_prev_score, 6)
+            if (is_non_inc_branch and mean_score is not None and parent_prev_score is not None)
             else None
         )
         improved_over_branch_parent = bool(parent_gain is not None and parent_gain > 0.0)
         if not passed and delta <= 0.0 and not improved_over_branch_parent:
             continue
-        # Express candidate's score directly on the same round's scale relative to post-round incumbent
-        rel_delta = (mean_score - inc_score) if (mean_score is not None and inc_score is not None) else delta
+        # Express candidate's score on the same scale relative to post-round incumbent; never subtract cross-scale.
+        rel_delta = (
+            (mean_score - inc_score)
+            if (same_scale_as_inc and mean_score is not None and inc_score is not None)
+            else delta
+        )
         if round(rel_delta, 6) < -ELITE_LAG_TOLERANCE:
             continue
         cand_h = _extract_horizon_deltas(decision)
         if incumbent_changed:
-            cand_h = _reanchor_horizon_deltas(cand_h, adopted_inc_h) if (cand_h and adopted_inc_h) else {}
+            cand_h = (
+                _reanchor_horizon_deltas(cand_h, adopted_inc_h)
+                if (cand_h and adopted_inc_h and (not adopted_scale or not cand_scale or cand_scale == adopted_scale))
+                else {}
+            )
         if _is_strictly_horizon_dominated(cand_h, rel_delta):
             continue
         cand_scores_by_scale: dict[str, float] = {}
-        if active_scale and mean_score is not None:
-            cand_scores_by_scale[active_scale] = round(mean_score, 6)
+        if cand_scale and mean_score is not None:
+            cand_scores_by_scale[cand_scale] = round(mean_score, 6)
         entry: dict[str, Any] = {
             "digest": dig,
             "behavior": str(cand.get("behavior") or dig),
@@ -810,7 +894,7 @@ def select_top_k_frontier(
             "generation": int(generation),
             "role": "elite",
             "passed": passed,
-            **({"eval_scale": active_scale} if active_scale else {}),
+            **({"eval_scale": cand_scale} if cand_scale else {}),
             **({"scores_by_scale": cand_scores_by_scale} if cand_scores_by_scale else {}),
         }
         if cand_h:

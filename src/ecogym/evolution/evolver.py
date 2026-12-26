@@ -190,6 +190,45 @@ from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteGates, SuiteSpec
 from .ancestry import resolve_candidate_origin
 from .atlas import build_data_atlas, sanitize_discovery_text
+from .diff_policy import (
+    BUILTIN_ECOTK_FILES as _BUILTIN_ECOTK_FILES,
+)
+from .diff_policy import (
+    COLD_START_NAIVE_LOCAL_SCORE,
+    COLD_START_PIVOT_MIN_CHARS,
+    COLD_START_PIVOT_MIN_LINES,
+    HARD_OVERLAP_EDITS,
+    TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH,
+    DiffClassification,
+    classify_candidate_diff,
+    compute_overlap_score,
+    dead_end_satisfies_cold_start_pivot,
+    edit_overlap,
+    is_stock_builtin_ecotk_file,
+    is_template_overlap_eligible,
+    net_ecotk_scaffold_overlap,
+    restore_missing_stock_ecotk,
+    template_term_problems,
+    template_uses_ecotk,
+)
+from .diff_policy import (
+    canonical_py_source_signature as _canonical_py_source_signature,
+)
+from .diff_policy import (
+    extract_non_template_shell as _extract_non_template_shell,
+)
+from .diff_policy import (
+    has_substantive_non_template_diff as _has_substantive_non_template_diff,
+)
+from .diff_policy import (
+    is_substantive_cold_start_pivot_edit as _is_substantive_cold_start_pivot_edit,
+)
+from .diff_policy import (
+    prior_cold_start_template_lost_to_seed as _prior_cold_start_template_lost_to_seed,
+)
+from .diff_policy import (
+    prose_line_diff_metrics as _prose_line_diff_metrics,  # noqa: F401
+)
 from .discovery import (
     discover_methods,
     include_discovery,
@@ -220,7 +259,7 @@ from .experience import (
     strip_hypothesis_frontmatter,
     summarize_screen_batch,
 )
-from .fold import round_eval_scale
+from .fold import EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE, round_eval_scale
 from .pareto import (
     _MODE_B_RUNTIME_FAMILIES,
     HorizonKey,
@@ -586,6 +625,21 @@ def _estimate_shrinkage_discounted_holdout_gain(
     return round(lg * max(0.0, 1.0 - ts), 6)
 
 
+_CONTRACT_VERSION_NUM_RE = re.compile(r"^v(\d+)(?:$|[_.\-])", re.IGNORECASE)
+
+
+def _proof_enforced_flag(container: Mapping[str, Any]) -> bool | None:
+    """Read ``compiled_policy_proof['enforced']`` first (WS-5 SSoT), falling back to ``action_policy_enforced``."""
+
+    proof = container.get("compiled_policy_proof")
+    if isinstance(proof, Mapping) and isinstance(proof.get("enforced"), bool):
+        return proof["enforced"]
+    raw_enf = container.get("action_policy_enforced")
+    if isinstance(raw_enf, bool):
+        return raw_enf
+    return None
+
+
 def _is_action_policy_enforced(
     manifest: Mapping[str, Any] | None,
     *,
@@ -604,11 +658,11 @@ def _is_action_policy_enforced(
     cfg = mf.get("config") if isinstance(mf.get("config"), Mapping) else {}
     tout = train_out if isinstance(train_out, Mapping) else {}
 
-    # 1. Explicit manifest/trainer verdict is authoritative (Contract #1).
+    # 1. CompiledPolicyProof['enforced'] (and explicit action_policy_enforced fallback) is authoritative.
     for container in (mf, tout, metrics, fs, cfg):
-        raw_enf = container.get("action_policy_enforced")
-        if isinstance(raw_enf, bool):
-            return raw_enf
+        flag = _proof_enforced_flag(container)
+        if flag is not None:
+            return flag
 
     has_pol = bool(
         eff_action_policy
@@ -645,13 +699,14 @@ def _classify_artifact_contract(art: Mapping[str, Any]) -> str:
     fs = art.get("feature_schema") if isinstance(art.get("feature_schema"), Mapping) else {}
     cfg = art.get("config") if isinstance(art.get("config"), Mapping) else {}
     for container in (art, metrics, fs, cfg):
-        raw_enf = container.get("action_policy_enforced")
-        if isinstance(raw_enf, bool):
-            return "current" if raw_enf else "legacy"
+        flag = _proof_enforced_flag(container)
+        if flag is not None:
+            return "current" if flag else "legacy"
     cv = str(art.get("contract_version") or metrics.get("contract_version") or "").strip().lower()
     if "unenforced" in cv or "no_action_policy" in cv or "unconstrained" in cv:
         return "legacy"
-    if cv.startswith(("v27", "v28", "v29", "v30", "action_policy")):
+    m_cv = _CONTRACT_VERSION_NUM_RE.match(cv)
+    if (m_cv and int(m_cv.group(1)) >= 27) or cv.startswith("action_policy"):
         return "current"
     if isinstance(art.get("action_policy"), Mapping) and art["action_policy"]:
         return "current"
@@ -837,14 +892,13 @@ def _unused_acquired_packages_for_sandbox_py(
             imported_mods.update(_ast_imported_top_modules(src))
 
         if imported_mods:
-            imported_compact = {m.replace("-", "") for m in imported_mods}
             for p_key in pkgs_map:
-                first_tok = p_key.split("-", 1)[0]
-                if (
-                    p_key in imported_mods
-                    or p_key.replace("-", "") in imported_compact
-                    or (len(first_tok) >= 4 and first_tok in imported_mods)
-                ):
+                # Exact normalized package/alias matching only (never first-token prefix splitting,
+                # so `import torch` never falsely marks `torch-geometric` as used, while
+                # `scikit-learn` -> `sklearn` resolves cleanly via `_package_import_aliases`).
+                pkg_alias_keys = {_norm_pkg_key(a) for a in _package_import_aliases(p_key)}
+                pkg_alias_keys.discard("")
+                if pkg_alias_keys & imported_mods:
                     used_pkgs.add(p_key)
 
         # Structured provenance fallback when source files are unavailable (or explicit manifest declaration).
@@ -2257,12 +2311,7 @@ BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS = frozenset({
     "mirnn_masked",
     "nsm_ude_pulse",
 })
-_BUILTIN_ECOTK_FILES = frozenset({"__init__.py", "backtest.py", "features.py", "models.py"})
 _STOCK_SEED_TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "harness" / "seed" / "template"
-TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH: dict[str, int] = {
-    "memory/lessons.md": 40,
-    "instructions.md": 15,
-}
 QUADRATIC_BLOCK_RATIO_THRESHOLD = 4.0  # confirmed severe O(T^2) ratio threshold for check_candidate hard gate
 QUADRATIC_BLOCK_MS_LONG_THRESHOLD = 20.0  # confirmed severe O(T^2) 512-row median latency floor (ms)
 PROBE_MIN_SESSION_REMAINING_SECONDS = 300.0
@@ -2402,14 +2451,10 @@ HARD_DEAD_END_OVERLAP = 0.60  # intra-run dead-end edit overlap upgraded to hard
 VARIANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$")
 ARCHIVE_LIMIT = 24  # earlier candidates copied into the evolver's archive/
 SIMILAR_EDITS = 0.5  # two candidates sharing this share of their added lines get a warning
-HARD_OVERLAP_EDITS = 0.65  # share at or above which twin candidates are rejected to protect Bonferroni power
-COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this marks a naive cold-start template (Gen 1+)
 STDERR_TAIL_MAX_CHARS = 600  # bounded per-task stderr snippet surfaced even when status == "ok"
 SILENT_FALLBACK_SKILL_EPS = 1e-3  # near-zero skill threshold for silent fallback heuristics
 SILENT_FALLBACK_BASELINE_SHARE = 0.95  # fraction of baseline-identical predictions flagging silent fallback
 DRAFT_LOCAL_TO_OUTER_COLLAPSE_GAP = -0.10  # task/overall outer - local gap flagging hidden generalization collapse
-COLD_START_PIVOT_MIN_LINES = 8  # distinct normalized prose lines required for substantive cold-start pivot
-COLD_START_PIVOT_MIN_CHARS = 300  # distinct non-whitespace chars required for substantive cold-start pivot
 _STDERR_EXCEPTION_RE = re.compile(
     r"\b(?:Traceback|ValueError|TypeError|KeyError|IndexError|AttributeError|RuntimeError|"
     r"ZeroDivisionError|AssertionError|FloatingPointError|LinAlgError|Exception|Warning)\b|"
@@ -2504,292 +2549,6 @@ def non_template_shell_digest(harness: Harness) -> str:
         sha.update(f"\n{rel}\n{len(data)}\n".encode())
         sha.update(data)
     return sha.hexdigest()
-
-
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_MD_HR_RE = re.compile(r"^\s*[-*_=]{3,}\s*$")
-_MD_LEAD_DECOR_RE = re.compile(r"^\s*(?:[#>*+-]+\s+|\d+[.)]\s+)+")
-_MD_INLINE_DECOR_RE = re.compile(r"[`*_~]+")
-_PROSE_COMMENT_LINE_RE = re.compile(
-    r"^\s*(?://|<!--|#\s*(?:cosmetic|note|todo|fixme|changelog|comment)\b)",
-    re.IGNORECASE,
-)
-SUBSTANTIVE_INSTRUCTIONS_MIN_CHARS = 600
-SUBSTANTIVE_MEMORY_MIN_CHARS = 1200
-SUBSTANTIVE_HOOK_MD_MIN_CHARS = 16
-SUBSTANTIVE_SKILL_MIN_LINES = 2
-SUBSTANTIVE_SKILL_MIN_CHARS = 60
-
-
-def _extract_non_template_shell(root: Path, agent: Any, *, pinned: bool = False) -> dict[str, Any]:
-    """Capture canonical non-``template/`` strategy files and effective ``[agent]`` options for sibling diffing."""
-
-    raw_agent = asdict(agent) if is_dataclass(agent) else (dict(agent) if isinstance(agent, Mapping) else {})
-    eff_agent = {k: v for k, v in raw_agent.items() if not (pinned and k == "model")}
-    files: dict[str, str] = {}
-    if root.is_dir():
-        for relative in content_files(root):
-            rel = relative.as_posix()
-            if rel == "harness.toml" or rel.startswith("template/"):
-                continue
-            fpath = root / relative
-            try:
-                files[rel] = fpath.read_bytes().decode("utf-8", "replace")
-            except OSError:
-                continue
-    return {"agent": eff_agent, "files": files}
-
-
-def _strip_ast_docstrings(tree: ast.AST) -> ast.AST:
-    """Remove module/class/function docstring Expr nodes so docstring-only churn compares equal."""
-
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if (
-            isinstance(body, list)
-            and body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            body.pop(0)
-    return tree
-
-
-def _canonical_py_source_signature(text: str) -> str:
-    """Canonical structural signature of a Python hook/script ignoring comments, docstrings, and whitespace."""
-
-    try:
-        tree = ast.parse(text)
-        _strip_ast_docstrings(tree)
-        return ast.dump(tree, include_attributes=False)
-    except SyntaxError:
-        cleaned = [
-            " ".join(line.split())
-            for line in text.splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
-        return "\n".join(cleaned)
-
-
-def _normalize_strategy_prose_lines(text: str) -> list[str]:
-    """Normalize markdown/prose lines stripping comments, blank lines, and cosmetic formatting."""
-
-    no_html = _HTML_COMMENT_RE.sub("\n", text)
-    out: list[str] = []
-    for raw in no_html.splitlines():
-        stripped = raw.strip()
-        if not stripped or _MD_HR_RE.match(stripped) or _PROSE_COMMENT_LINE_RE.match(stripped):
-            continue
-        cleaned = _MD_LEAD_DECOR_RE.sub("", stripped)
-        cleaned = _MD_INLINE_DECOR_RE.sub("", cleaned)
-        cleaned = " ".join(cleaned.split()).strip(" \t.,;:!?()[]{}\"'").lower()
-        if cleaned:
-            out.append(cleaned)
-    return out
-
-
-def _prose_line_diff_metrics(text_a: str, text_b: str) -> tuple[int, int]:
-    """Return ``(distinct_changed_norm_lines, changed_nonws_chars)`` between two prose documents."""
-
-    lines_a = _normalize_strategy_prose_lines(text_a)
-    lines_b = _normalize_strategy_prose_lines(text_b)
-    if lines_a == lines_b:
-        return 0, 0
-    matcher = difflib.SequenceMatcher(a=lines_a, b=lines_b, autojunk=False)
-    changed_distinct: set[str] = set()
-    changed_chars = 0
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        seg_a = lines_a[i1:i2]
-        seg_b = lines_b[j1:j2]
-        # Ignore lines that merely moved or were duplicated verbatim across both sides
-        set_a = set(seg_a)
-        set_b = set(seg_b)
-        diff_lines = (set_a - set_b) | (set_b - set_a)
-        for line in diff_lines:
-            if line not in changed_distinct:
-                changed_distinct.add(line)
-                changed_chars += len(line.replace(" ", ""))
-    return len(changed_distinct), changed_chars
-
-
-def _has_substantive_non_template_diff(
-    shell_a: Mapping[str, Any] | None,
-    shell_b: Mapping[str, Any] | None,
-) -> bool:
-    """True iff two candidates differ by a substantive non-template strategy change.
-
-    Whitespace, blank lines, HTML/code comments, markdown formatting churn, and trivial prose/changelog
-    tweaks (within ``TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH``) return ``False`` so clonal template twins cannot
-    bypass duplicate/clonal rejection by changing a few lines in ``instructions.md`` or ``memory/lessons.md``.
-    """
-
-    if not isinstance(shell_a, Mapping) or not isinstance(shell_b, Mapping):
-        return False
-    if (shell_a.get("agent") or {}) != (shell_b.get("agent") or {}):
-        return True
-    files_a = shell_a.get("files") if isinstance(shell_a.get("files"), Mapping) else {}
-    files_b = shell_b.get("files") if isinstance(shell_b.get("files"), Mapping) else {}
-    all_paths = sorted(set(files_a) | set(files_b))
-    instr_max_lines = int(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH.get("instructions.md", 15))
-    mem_max_lines = int(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH.get("memory/lessons.md", 40))
-    mem_changed_lines = 0
-    mem_changed_chars = 0
-    for rel in all_paths:
-        txt_a = str(files_a.get(rel) or "")
-        txt_b = str(files_b.get(rel) or "")
-        if txt_a == txt_b:
-            continue
-        if rel.endswith(".py"):
-            if _canonical_py_source_signature(txt_a) != _canonical_py_source_signature(txt_b):
-                return True
-            continue
-        n_lines, n_chars = _prose_line_diff_metrics(txt_a, txt_b)
-        if n_lines == 0 and n_chars == 0:
-            continue
-        if rel.startswith("hooks/"):
-            if n_lines >= 1 and n_chars >= SUBSTANTIVE_HOOK_MD_MIN_CHARS:
-                return True
-            continue
-        if rel.startswith("skills/"):
-            if n_lines >= SUBSTANTIVE_SKILL_MIN_LINES or n_chars >= SUBSTANTIVE_SKILL_MIN_CHARS:
-                return True
-            continue
-        if rel == "instructions.md":
-            if n_lines > instr_max_lines or n_chars >= SUBSTANTIVE_INSTRUCTIONS_MIN_CHARS:
-                return True
-            continue
-        if rel.startswith("memory/"):
-            mem_changed_lines += n_lines
-            mem_changed_chars += n_chars
-            continue
-        if n_lines >= SUBSTANTIVE_SKILL_MIN_LINES or n_chars >= SUBSTANTIVE_SKILL_MIN_CHARS:
-            return True
-    return bool(mem_changed_lines > mem_max_lines and mem_changed_chars >= SUBSTANTIVE_MEMORY_MIN_CHARS)
-
-
-def _is_substantive_cold_start_pivot_edit(
-    inc_shell: Mapping[str, Any] | None,
-    cand_shell: Mapping[str, Any] | None,
-    *,
-    template_ecotk_changed: bool = False,
-) -> bool:
-    """True iff a cold-start non-template (or ecotk-helper) pivot contains genuine workflow/knowledge distillation.
-
-    Rejects zero-substance prose churn (comments, whitespace, formatting, repeated stub lines, trivial 1-5 line
-    edits, or bare ``[agent]`` option tweaks without substantive knowledge/workflow/toolbox content).
-    """
-
-    if not isinstance(inc_shell, Mapping) or not isinstance(cand_shell, Mapping):
-        return False
-    files_a = inc_shell.get("files") if isinstance(inc_shell.get("files"), Mapping) else {}
-    files_b = cand_shell.get("files") if isinstance(cand_shell.get("files"), Mapping) else {}
-    all_paths = sorted(set(files_a) | set(files_b))
-    total_prose_lines = 0
-    total_prose_chars = 0
-    for rel in all_paths:
-        txt_a = str(files_a.get(rel) or "")
-        txt_b = str(files_b.get(rel) or "")
-        if txt_a == txt_b:
-            continue
-        if rel.endswith(".py"):
-            if _canonical_py_source_signature(txt_a) != _canonical_py_source_signature(txt_b):
-                return True
-            continue
-        n_lines, n_chars = _prose_line_diff_metrics(txt_a, txt_b)
-        if n_lines == 0 and n_chars == 0:
-            continue
-        if rel.startswith("hooks/") and n_lines >= 1 and n_chars >= SUBSTANTIVE_HOOK_MD_MIN_CHARS:
-            return True
-        if rel.startswith("skills/") and (
-            n_lines >= SUBSTANTIVE_SKILL_MIN_LINES or n_chars >= SUBSTANTIVE_SKILL_MIN_CHARS
-        ):
-            return True
-        total_prose_lines += n_lines
-        total_prose_chars += n_chars
-    if total_prose_lines >= COLD_START_PIVOT_MIN_LINES and total_prose_chars >= COLD_START_PIVOT_MIN_CHARS:
-        return True
-    return bool(template_ecotk_changed and total_prose_lines >= 4 and total_prose_chars >= 120)
-
-
-def _prior_cold_start_template_lost_to_seed(
-    view: Mapping[str, Any] | None,
-    incumbent: Harness | None,
-    *,
-    seed_digest: str = "",
-) -> bool:
-    """True when incumbent is cold-start/seed and a prior template candidate lost in outer episodes."""
-
-    if not isinstance(view, Mapping) or incumbent is None:
-        return False
-    eff_seed = str(seed_digest or ((view.get("seed") or {}).get("digest") or "")).strip()
-    inc_is_seed = (
-        (bool(eff_seed) and incumbent.digest == eff_seed)
-        or str(getattr(incumbent, "name", "") or "").strip().lower() == "seed"
-    )
-    if not inc_is_seed:
-        return False
-
-    def _cand_changed_template(cand: Mapping[str, Any]) -> bool:
-        if cand.get("template_only"):
-            return True
-        if any(
-            isinstance(ch, Mapping) and str(ch.get("path") or "").startswith("template/")
-            for ch in (cand.get("changes") or ())
-        ):
-            return True
-        sm = cand.get("smoke")
-        if isinstance(sm, Mapping):
-            sc = finite_float(sm.get("suite_score"))
-            if sc is None:
-                sc = finite_float(sm.get("score"))
-            if sc is not None and sc > COLD_START_NAIVE_LOCAL_SCORE:
-                return True
-        return False
-
-    for rd in view.get("rounds") or ():
-        if not isinstance(rd, Mapping):
-            continue
-        for st in rd.get("relay_stages") or ():
-            if not isinstance(st, Mapping):
-                continue
-            cands_by_name = {
-                str(c.get("name") or ""): c
-                for c in (st.get("candidates") or ())
-                if isinstance(c, Mapping) and c.get("name")
-            }
-            cands_by_dig = {
-                str(c.get("digest") or ""): c
-                for c in (st.get("candidates") or ())
-                if isinstance(c, Mapping) and c.get("digest")
-            }
-            for rk in st.get("ranking") or ():
-                if not isinstance(rk, Mapping):
-                    continue
-                md = finite_float(rk.get("mean_delta"))
-                if md is None or md >= 0.0:
-                    continue
-                matched = cands_by_name.get(str(rk.get("name") or "")) or cands_by_dig.get(
-                    str(rk.get("digest") or "")
-                )
-                if matched is not None and _cand_changed_template(matched):
-                    return True
-        if not rd.get("finished"):
-            continue
-        if str(round_eval_scale(rd) or "").strip().lower() == "template_only":
-            continue
-        for cand in rd.get("candidates") or ():
-            if not isinstance(cand, Mapping):
-                continue
-            dec = cand.get("decision")
-            if not isinstance(dec, Mapping) or dec.get("adopted"):
-                continue
-            delta = finite_float(dec.get("delta"))
-            if delta is not None and delta < 0.0 and _cand_changed_template(cand):
-                return True
-    return False
 
 
 def copy_tree(source: Path, target: Path) -> None:
@@ -3349,17 +3108,9 @@ def target_stem_hardcoding_problems(
 
 
 def _is_stock_builtin_ecotk_file(rel: Path, py_path: Path) -> bool:
-    """True iff ``rel`` is a builtin ``ecotk/<name>`` file byte-identical to ``_STOCK_SEED_TEMPLATE_DIR``."""
+    """True iff ``rel`` is a builtin ``ecotk/<name>`` matching current or historical stock seed digests."""
 
-    if not (len(rel.parts) == 2 and rel.parts[0] == "ecotk" and py_path.name in _BUILTIN_ECOTK_FILES):
-        return False
-    stock_path = _STOCK_SEED_TEMPLATE_DIR / "ecotk" / py_path.name
-    if not stock_path.is_file() or stock_path.is_symlink():
-        return False
-    try:
-        return py_path.read_bytes() == stock_path.read_bytes()
-    except OSError:
-        return False
+    return is_stock_builtin_ecotk_file(rel, py_path, stock_template_dir=_STOCK_SEED_TEMPLATE_DIR)
 
 
 def _template_user_python_modules(tpl_dir: Path) -> list[tuple[str, Path, int]]:
@@ -4359,8 +4110,8 @@ def _select_persisted_bootstrap_frontier(
             bool(it.get("hard_gates_passed")),
             bool(it.get("probe_passed")),
             bool(it.get("_from_frontier")),
-            _entry_score(it) or -1e9,
-            finite_float(it.get("probe_pass_rate")) or -1.0,
+            es if (es := _entry_score(it)) is not None else -1e9,
+            pr if (pr := finite_float(it.get("probe_pass_rate"))) is not None else -1.0,
         ),
         reverse=True,
     )
@@ -4390,7 +4141,10 @@ def _select_persisted_bootstrap_frontier(
     if probe_cands:
         best_probe = max(
             probe_cands,
-            key=lambda it: (finite_float(it.get("probe_pass_rate")) or -1.0, _entry_score(it) or -1e9),
+            key=lambda it: (
+                pr if (pr := finite_float(it.get("probe_pass_rate"))) is not None else -1.0,
+                es if (es := _entry_score(it)) is not None else -1e9,
+            ),
         )
         _take(best_probe)
 
@@ -4749,12 +4503,6 @@ def edit_lines(root: Path, base: Path) -> set[str]:
             if line.startswith("+") and not line.startswith("+++") and line[1:].strip():
                 found.add(f"{key}:{line[1:].strip()}")
     return found
-
-
-def edit_overlap(first: set[str], second: set[str]) -> float:
-    """Share of added or changed lines two candidates have in common (Jaccard); 0 when either has none."""
-
-    return len(first & second) / len(first | second) if first and second else 0.0
 
 
 def _template_content_lines(root: Path) -> set[str]:
@@ -5132,10 +4880,21 @@ def dead_ends(
                         grp_scores.setdefault(grp, []).append(sc)
                     if grp_scores:
                         old_min_group_local = min(sum(vs) / len(vs) for vs in grp_scores.values() if vs)
+                cand_eval_scale = str(
+                    candidate.get("eval_scale") or decision.get("eval_scale") or ""
+                ).strip().lower()
+                if cand_eval_scale not in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE):
+                    if candidate.get("fast_track") is True or decision.get("fast_track") is True:
+                        cand_eval_scale = EVAL_SCALE_TEMPLATE
+                    elif candidate.get("fast_track") is False or decision.get("fast_track") is False:
+                        cand_eval_scale = EVAL_SCALE_EPISODE
+                    else:
+                        cand_eval_scale = str(round_eval_scale(round_) or "").strip().lower()
                 found.append({
                     "label": version_label(view["run_id"], round_["generation"], candidate["name"], current=current),
                     **({"digest": cand_digest} if cand_digest else {}),
                     "same_run": is_same_run,
+                    **({"eval_scale": cand_eval_scale} if cand_eval_scale else {}),
                     "delta": delta,
                     "reason": str(decision.get("reason") or ""),
                     **({"above_min_delta": True} if above_min_delta else {}),
@@ -5695,70 +5454,14 @@ def _restore_missing_stock_ecotk(
     *,
     preserve_incumbent_backtest: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Restore any missing stock ``template/ecotk/`` files (``__init__.py``, ``features.py``, ``models.py``,
-    ``backtest.py``, etc.) into ``dst_tpl``, preferring ``incumbent_root/template/ecotk`` then stock seed.
+    """Restore missing builtin ``template/ecotk/`` files strictly from ``_BUILTIN_ECOTK_FILES``."""
 
-    Also upgrades ``ecotk/backtest.py`` when ``preserve_incumbent_backtest`` is True or when the target
-    ``backtest.py`` lacks causal ``local_fit_end`` support. Never overwrites other existing draft files.
-    Returns ``(upgraded_backtest, sorted_restored_rel_paths)``.
-    """
-
-    dst_ecotk = dst_tpl / "ecotk"
-    inc_ecotk = (incumbent_root / "template" / "ecotk") if incumbent_root is not None else None
-    stock_ecotk = _STOCK_SEED_TEMPLATE_DIR / "ecotk"
-    sources: list[Path] = []
-    if inc_ecotk is not None and inc_ecotk.is_dir() and not inc_ecotk.is_symlink():
-        sources.append(inc_ecotk)
-    if (
-        stock_ecotk.is_dir()
-        and not stock_ecotk.is_symlink()
-        and (not sources or stock_ecotk.resolve() != sources[0].resolve())
-    ):
-        sources.append(stock_ecotk)
-
-    restored: list[str] = []
-    upgraded_backtest = False
-
-    for src_dir in sources:
-        for src_file in sorted(src_dir.rglob("*.py")):
-            if (
-                not src_file.is_file()
-                or src_file.is_symlink()
-                or src_file.name.startswith(".")
-                or "__pycache__" in src_file.parts
-            ):
-                continue
-            rel = src_file.relative_to(src_dir)
-            dst_file = dst_ecotk / rel
-            rel_posix = f"ecotk/{rel.as_posix()}"
-            if not dst_file.is_file():
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src_file, dst_file)
-                if rel_posix not in restored:
-                    restored.append(rel_posix)
-                if rel.as_posix() == "backtest.py":
-                    upgraded_backtest = True
-
-    # Upgrade stale backtest.py lacking local_fit_end (or when preserve_incumbent_backtest is requested)
-    best_bt: Path | None = None
-    for src_dir in sources:
-        cand_bt = src_dir / "backtest.py"
-        if cand_bt.is_file() and not cand_bt.is_symlink():
-            best_bt = cand_bt
-            break
-    dst_bt = dst_ecotk / "backtest.py"
-    if best_bt is not None and dst_bt.is_file():
-        best_bt_text = _read_text(best_bt, 400_000)
-        dst_bt_text = _read_text(dst_bt, 400_000)
-        if (preserve_incumbent_backtest and best_bt_text != dst_bt_text) or (
-            "local_fit_end" in best_bt_text and "local_fit_end" not in dst_bt_text
-        ):
-            shutil.copyfile(best_bt, dst_bt)
-            upgraded_backtest = True
-            if "ecotk/backtest.py" not in restored:
-                restored.append("ecotk/backtest.py")
-
-    return upgraded_backtest, sorted(restored)
+    return restore_missing_stock_ecotk(
+        dst_tpl,
+        incumbent_root=incumbent_root,
+        stock_template_dir=_STOCK_SEED_TEMPLATE_DIR,
+        preserve_incumbent_backtest=preserve_incumbent_backtest,
+    )
 
 
 def _transplant_template(
@@ -5768,9 +5471,12 @@ def _transplant_template(
     *,
     preserve_incumbent_backtest: bool = False,
 ) -> bool:
-    """Fork ``incumbent`` into ``target``, replacing only ``template/`` with ``source``'s template while keeping
-    ``incumbent``'s ``ecotk/backtest.py`` (and restoring missing stock ``ecotk/`` files) when
-    ``preserve_incumbent_backtest`` is True or when ``source`` lacks causal ``local_fit_end``."""
+    """Fork ``incumbent`` into ``target``, replacing only ``template/`` with ``source``'s template.
+
+    Restores missing builtin ``ecotk/`` files and upgrades ``ecotk/backtest.py`` when
+    ``preserve_incumbent_backtest`` is True OR when the transplanted template uses ``ecotk``
+    (contains ``template/ecotk/`` or imports ``ecotk``) and lacks a complete/up-to-date stock ``ecotk/``.
+    """
 
     src_template = source.root / "template"
     if src_template.is_symlink() or not src_template.is_dir():
@@ -5785,16 +5491,14 @@ def _transplant_template(
             preserve_incumbent_backtest=True,
         )
         return upgraded_backtest
-    upgraded_backtest = False
-    inc_bt = incumbent.root / "template" / "ecotk" / "backtest.py"
-    src_bt = target / "template" / "ecotk" / "backtest.py"
-    if inc_bt.is_file() and src_bt.is_file():
-        inc_bt_text = _read_text(inc_bt, 400_000)
-        src_bt_text = _read_text(src_bt, 400_000)
-        if "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text:
-            shutil.copyfile(inc_bt, src_bt)
-            upgraded_backtest = True
-    return upgraded_backtest
+    if template_uses_ecotk(target / "template"):
+        upgraded_backtest, _ = _restore_missing_stock_ecotk(
+            target / "template",
+            incumbent_root=incumbent.root,
+            preserve_incumbent_backtest=False,
+        )
+        return upgraded_backtest
+    return False
 
 
 _ROLE_BUCKETS: tuple[str, ...] = ("action", "environment", "state", "other")
@@ -8205,6 +7909,13 @@ _DIST_TO_CATALOG_IMPORT_ALIASES: dict[str, tuple[str, ...]] = {
     "lightgbm": ("lightgbm",),
     "xgboost": ("xgboost",),
     "torchdiffeq": ("torchdiffeq",),
+    "scikit-learn": ("sklearn",),
+    "torch-geometric": ("torch_geometric",),
+    "pytorch-lightning": ("pytorch_lightning", "lightning"),
+    "pillow": ("pil",),
+    "pyyaml": ("yaml",),
+    "beautifulsoup4": ("bs4",),
+    "opencv-python": ("cv2",),
 }
 
 
@@ -8342,9 +8053,13 @@ def _classify_acquired_resource_bridges(
             short_badge = "⚠ 无内置桥接（仅 `model-python` 沙箱；禁 `predictor.py` 导入）"
 
         acq_pkg_contract = (
-            dict(pkg["execution_contract"])
-            if isinstance(pkg.get("execution_contract"), Mapping)
-            else None
+            dict(pkg["acquire_execution_contract"])
+            if isinstance(pkg.get("acquire_execution_contract"), Mapping)
+            else (
+                dict(pkg["execution_contract"])
+                if isinstance(pkg.get("execution_contract"), Mapping)
+                else None
+            )
         )
         pkg_rows.append({
             **pkg,
@@ -8353,6 +8068,7 @@ def _classify_acquired_resource_bridges(
             "bridged_model_ids": bridged_ids,
             **({"acquire_execution_contract": acq_pkg_contract} if acq_pkg_contract is not None else {}),
             "execution_contract": contract,
+            "execution_contract_summary": contract,
             "bridge_badge": short_badge,
         })
 
@@ -8362,6 +8078,17 @@ def _classify_acquired_resource_bridges(
     for mod in raw_models:
         repo_id = str(mod.get("repo_id") or "").strip()
         cat_ids = _catalog_pretrained_ids_for_repo(repo_id)
+        cap_probe = mod.get("capability_probe") if isinstance(mod.get("capability_probe"), Mapping) else None
+        probe_companion_ok = bool(
+            cap_probe is not None
+            and (
+                cap_probe.get("companion_importable") is True
+                or (
+                    cap_probe.get("invocable_now") is True
+                    and cap_probe.get("companion_importable") is not False
+                )
+            )
+        )
         unlocked_ids: list[str] = []
         missing_dep_pkgs: list[str] = []
         for mid in cat_ids:
@@ -8371,10 +8098,25 @@ def _classify_acquired_resource_bridges(
                 for r in spec.requires_packages
                 if str(r).strip().lower() not in ("torch", "numpy", "scipy")
             ]
-            # If packages snapshot is populated, check companion package availability; also trust model_context.
-            has_pkg = (not non_core_req) or all(r in acquired_pkg_aliases for r in non_core_req)
+            ctx_available = False
+            if model_context is not None:
+                with contextlib.suppress(Exception):
+                    caps = getattr(model_context, "capabilities", None)
+                    if isinstance(caps, Mapping):
+                        cap_m = caps.get(mid)
+                        if isinstance(cap_m, Mapping) and cap_m.get("available") is True:
+                            ctx_available = True
+            # Never assume missing packages are installed merely because raw_pkgs is empty!
+            # Require either no non-core deps, acquired companion packages, explicit capability_probe
+            # confirmation, or pre-installed model_context capability confirmation.
+            has_pkg = (
+                (not non_core_req)
+                or all(r in acquired_pkg_aliases for r in non_core_req)
+                or probe_companion_ok
+                or ctx_available
+            )
             if _is_pretrained_allowed(mid):
-                if has_pkg or not raw_pkgs:
+                if has_pkg:
                     unlocked_ids.append(mid)
                 else:
                     for r in non_core_req:
@@ -8418,11 +8160,14 @@ def _classify_acquired_resource_bridges(
             short_badge = "⚠ 无内置适配器（须自定义 `model-python` 脚本离线加载）"
 
         acq_mod_contract = (
-            dict(mod["execution_contract"])
-            if isinstance(mod.get("execution_contract"), Mapping)
-            else None
+            dict(mod["acquire_execution_contract"])
+            if isinstance(mod.get("acquire_execution_contract"), Mapping)
+            else (
+                dict(mod["execution_contract"])
+                if isinstance(mod.get("execution_contract"), Mapping)
+                else None
+            )
         )
-        cap_probe = mod.get("capability_probe") if isinstance(mod.get("capability_probe"), Mapping) else None
         if cap_probe is not None:
             probe_notes: list[str] = []
             if cap_probe.get("device_compatible") is False:
@@ -8441,6 +8186,7 @@ def _classify_acquired_resource_bridges(
             "unlocked_model_ids": unlocked_ids,
             **({"acquire_execution_contract": acq_mod_contract} if acq_mod_contract is not None else {}),
             "execution_contract": contract,
+            "execution_contract_summary": contract,
             "bridge_badge": short_badge,
         })
 
@@ -8475,6 +8221,7 @@ def _attach_acquire_bridge_metadata(
         res["acquire_execution_contract"] = dict(existing_contract)
     if contract_text:
         res["execution_contract"] = str(contract_text)
+        res["execution_contract_summary"] = str(contract_text)
     warn_parts: list[str] = []
     if bridge_warning_text and str(bridge_warning_text).strip():
         warn_parts.append(str(bridge_warning_text).strip())
@@ -9742,8 +9489,23 @@ class EvolverTools:
         self._checked_non_template_shells.pop(name, None)
         self._cold_start_prose_pivot_slots.discard(name)
 
+    def _clear_collect_inspection_state(self) -> None:
+        """Reset all transient per-collection candidate inspection caches in one place."""
+
+        self._scalar_only.clear()
+        self._template_sigs.clear()
+        self._template_digests.clear()
+        self._template_means.clear()
+        self._checked_template_digests.clear()
+        self._checked_template_families.clear()
+        self._checked_template_sigs.clear()
+        self._checked_template_means.clear()
+        self._checked_non_template_shells.clear()
+        self._cold_start_prose_pivot_slots.clear()
+        self.checks.clear()
+
     def _cold_start_empirical_pivot_eligible(self) -> bool:
-        """True when Relay Stage >= 2 or prior empirical cold-start template loss unlocks 1 prose/toolbox pivot slot."""
+        """True when Relay Stage >= 2 or a same-run outer ``agent_episode`` template loss unlocks 1 pivot slot."""
 
         if bool(getattr(self, "force_template_only", False)):
             return False
@@ -9754,21 +9516,7 @@ class EvolverTools:
             return True
         if bool(getattr(self, "_prior_cold_start_template_lost", False)):
             return True
-        for item in self.dead_ends:
-            if not isinstance(item, Mapping):
-                continue
-            delta = finite_float(item.get("delta"))
-            if delta is None or delta >= 0.0:
-                continue
-            loc_m = finite_float(item.get("local_mean"))
-            has_tpl_edit = bool(
-                (loc_m is not None and loc_m > COLD_START_NAIVE_LOCAL_SCORE)
-                or item.get("template_digest")
-                or any(str(ln).startswith("template/") for ln in (item.get("lines") or ()))
-            )
-            if has_tpl_edit:
-                return True
-        return False
+        return any(dead_end_satisfies_cold_start_pivot(item) for item in self.dead_ends)
 
     def _evaluate_cold_start_pivot_gate(
         self,
@@ -10862,10 +10610,12 @@ class EvolverTools:
                     for td in prev_diag.values()
                     if isinstance(td, Mapping) and td.get("status") == "ok" and td.get("score") is not None
                 )
+                prev_ls = finite_float(prev.get("local_score"))
+                prev_pr = finite_float(prev.get("probe_pass_rate"))
                 prev_rank = (
                     prev_ok,
-                    finite_float(prev.get("local_score")) or -1e9,
-                    finite_float(prev.get("probe_pass_rate")) or -1.0,
+                    prev_ls if prev_ls is not None else -1e9,
+                    prev_pr if prev_pr is not None else -1.0,
                 )
                 if rank <= prev_rank:
                     return prev
@@ -11041,9 +10791,9 @@ class EvolverTools:
                 continue
             with contextlib.suppress(OSError, HarnessError):
                 tdig = template_digest(v_tpl)
+                v_reps = self._any_cached_template_reports(tdig) or {}
                 v_mean = finite_float(self._template_means.get(cname))
                 if v_mean is None:
-                    v_reps = self._any_cached_template_reports(tdig) or {}
                     ok_sc = [
                         sc
                         for r in v_reps.values()
@@ -11053,17 +10803,47 @@ class EvolverTools:
                         and (sc := finite_float(r.get("score"))) is not None
                     ]
                     v_mean = (sum(ok_sc) / len(ok_sc)) if ok_sc else 0.0
-                rank = (2, 1, len(self._all_benches()), float(v_mean), 1.0)
+                chk_c = self.checks.get(cname) if isinstance(self.checks.get(cname), Mapping) else {}
+                chk_smoke = chk_c.get("smoke") if isinstance(chk_c.get("smoke"), Mapping) else {}
+                v_pr = (
+                    finite_float((chk_smoke.get("probes") or {}).get("pass_rate"))
+                    if isinstance(chk_smoke.get("probes"), Mapping)
+                    else None
+                )
+                v_vr = (
+                    finite_float((chk_smoke.get("diagnostics") or {}).get("max_violation_rate"))
+                    if isinstance(chk_smoke.get("diagnostics"), Mapping)
+                    else None
+                )
+                v_task_diag: dict[str, dict[str, Any]] = {}
+                for tid_v, r_v in sorted(v_reps.items()):
+                    if not isinstance(r_v, Mapping):
+                        continue
+                    sc_v = finite_float(r_v.get("score"))
+                    v_task_diag[str(tid_v)] = {
+                        "status": str(r_v.get("status") or "ok"),
+                        "score": round(sc_v, 6) if sc_v is not None else None,
+                    }
+                is_prose_pivot_val = bool(chk_c.get("cold_start_prose_pivot"))
+                # Avoid ranking a 0.0-score cold-start prose pivot above genuinely positive full-scope templates.
+                val_tier = 1 if (is_prose_pivot_val and float(v_mean) <= COLD_START_NAIVE_LOCAL_SCORE) else 2
+                rank = (
+                    val_tier,
+                    1,
+                    len(self._all_benches()),
+                    float(v_mean),
+                    v_pr if v_pr is not None else 1.0,
+                )
                 pool.append((
                     rank,
                     {
                         "candidate_name": cname,
                         "template_digest": tdig,
                         "local_score": round(float(v_mean), 6),
-                        "probe_pass_rate": None,
-                        "max_diagnostic_violation_rate": None,
+                        "probe_pass_rate": round(v_pr, 4) if v_pr is not None else None,
+                        "max_diagnostic_violation_rate": round(v_vr, 6) if v_vr is not None else None,
                         "blockers": [],
-                        "task_diagnostics": {},
+                        "task_diagnostics": v_task_diag,
                         "salvaged_from": "validated_candidate",
                     },
                     v_tpl,
@@ -11120,12 +10900,14 @@ class EvolverTools:
                 if isinstance(td, Mapping) and td.get("status") == "ok" and td.get("score") is not None
             )
             prev_full = 1 if prev_ok >= len(self._all_benches()) else 0
+            prev_ls = finite_float(prev.get("local_score"))
+            prev_pr = finite_float(prev.get("probe_pass_rate"))
             prev_rank = (
                 prev_no_blk,
                 prev_full,
                 prev_ok,
-                finite_float(prev.get("local_score")) or -1e9,
-                finite_float(prev.get("probe_pass_rate")) or -1.0,
+                prev_ls if prev_ls is not None else -1e9,
+                prev_pr if prev_pr is not None else -1.0,
             )
             if best_rank <= prev_rank:
                 return prev
@@ -11559,68 +11341,23 @@ class EvolverTools:
         return self._infer_implicit_base(against_incumbent)
 
     def _net_ecotk_scaffold_overlap(self, first: set[str], second: set[str]) -> float | None:
-        """Overlap net of shared ``template/ecotk/`` helper scaffold while incumbent is naive ``seed``.
-
-        Returns ``None`` unless both candidates share substantial ``template/ecotk/`` scaffold lines
-        AND both contain substantial template edits outside that shared scaffold (so twin clones
-        that duplicate ``predictor.py`` or a whole ``ecotk/`` model module remain strictly blocked).
-        """
-
-        shared_ecotk = {ln for ln in (first & second) if ln.startswith("template/ecotk/")}
-        if len(shared_ecotk) < 15:
-            return None
-        first_net = first - shared_ecotk
-        second_net = second - shared_ecotk
-        if min(len(first_net), len(second_net)) < 10:
-            return None
-        if not any(ln.startswith("template/") for ln in first_net) or not any(
-            ln.startswith("template/") for ln in second_net
-        ):
-            return None
-        if len(first_net) / max(1, len(first)) < 0.15 or len(second_net) / max(1, len(second)) < 0.15:
-            return None
-        if not self._is_incumbent_naive_local():
-            return None
-        return edit_overlap(first_net, second_net)
+        return net_ecotk_scaffold_overlap(first, second, incumbent_is_naive=self._is_incumbent_naive_local())
 
     def _overlap_score(self, name: str, other: str,
                        edits: dict[str, tuple[set[str], set[str]]]) -> tuple[float, float | None]:
-        """Return (effective_overlap, own_overlap_if_same_base); skips unedited sibling directories.
-
-        When siblings share an explicit OR implicitly inferred archived stepping-stone base, measures
-        overlap relative to that shared archived base instead of diffing everything against 46L ``seed``.
-        While incumbent is naive, also discounts shared ``template/ecotk/`` utility scaffolding whenever
-        both candidates carry substantial independent template edits outside the shared scaffold.
-        """
+        """Return ``(effective_overlap, own_overlap_if_same_base)``; delegates math to ``diff_policy``."""
 
         mine = edits.get(name, (set(), set()))
         theirs = edits.get(other, (set(), set()))
-        if not mine[1] or not theirs[1]:  # sibling has not been modified from its starting base yet
-            return 0.0, None
         base = self._effective_overlap_base(name, mine[0])
         other_base = self._effective_overlap_base(other, theirs[0])
-        if base and other_base == base:
-            own = edit_overlap(mine[1], theirs[1])
-            net = self._net_ecotk_scaffold_overlap(mine[1], theirs[1])
-            eff = min(own, net) if net is not None else own
-            return eff, eff
-        raw = edit_overlap(mine[0], theirs[0])
-        eff = raw
-        if base != other_base:
-            # Distinct starting ancestors — including cold-start asymmetric pairs where base=None (incumbent seed)
-            # meets base=<archived> — share inherited scaffolding relative to the tiny seed template even when
-            # their incremental edits are orthogonal. Containment over incremental edits blocks true clones
-            # (where one copied the other's delta) while unblocking genuinely distinct incremental edits.
-            mine_tpl = any(line.startswith("template/") for line in mine[1])
-            their_tpl = any(line.startswith("template/") for line in theirs[1])
-            if mine_tpl and their_tpl:
-                denom = min(len(mine[1]), len(theirs[1]))
-                inc_containment = (len(mine[1] & theirs[1]) / denom) if denom > 0 else 0.0
-                eff = min(eff, inc_containment)
-        net = self._net_ecotk_scaffold_overlap(mine[0], theirs[0])
-        if net is not None:
-            eff = min(eff, net)
-        return eff, None
+        return compute_overlap_score(
+            mine,
+            theirs,
+            base=base,
+            other_base=other_base,
+            incumbent_is_naive=self._is_incumbent_naive_local(),
+        )
 
     def _template_overlap_eligible(
         self,
@@ -11628,37 +11365,16 @@ class EvolverTools:
         other: str,
         edits: Mapping[str, tuple[set[str], set[str]]] | None,
     ) -> bool:
-        """True only when both candidates modified ``template/`` and non-template cloning does not dominate overlap."""
+        """True only when both candidates modified ``template/`` and non-template cloning does not dominate."""
 
         if edits is None:
             return True
-        mine = edits.get(name)
-        theirs = edits.get(other)
-        if not mine or not theirs:
-            return False
         base = self.bases.get(name)
-        if base and self.bases.get(other) == base:
-            mine_lines, their_lines = mine[1], theirs[1]
-        else:
-            mine_lines, their_lines = mine[0], theirs[0]
-        mine_tpl = {line for line in mine_lines if line.startswith("template/")}
-        their_tpl = {line for line in their_lines if line.startswith("template/")}
-        if not mine_tpl or not their_tpl:
-            return False
-        mine_non = {
-            line for line in mine_lines
-            if not line.startswith("template/") and not line.startswith("harness.toml:")
-        }
-        their_non = {
-            line for line in their_lines
-            if not line.startswith("template/") and not line.startswith("harness.toml:")
-        }
-        if mine_non and their_non:
-            non_shared = len(mine_non & their_non)
-            tpl_shared = len(mine_tpl & their_tpl)
-            if edit_overlap(mine_non, their_non) >= HARD_OVERLAP_EDITS and non_shared >= tpl_shared:
-                return False
-        return True
+        return is_template_overlap_eligible(
+            edits.get(name),
+            edits.get(other),
+            same_base=bool(base and self.bases.get(other) == base),
+        )
 
     def _functional_orthogonality(
         self,
@@ -11800,141 +11516,16 @@ class EvolverTools:
         edits: Mapping[str, tuple[set[str], set[str]]] | None,
         use_collected: bool = False,
     ) -> bool:
-        """Downgrade textual scaffolding overlap to a soft warning while starting from a naive template.
+        """Retired dead overlap-exemption stack (no longer invoked by ``similar()`` or ``collect()``)."""
 
-        Whenever both candidates start from a naive template (local mean <= ``COLD_START_NAIVE_LOCAL_SCORE``,
-        including Gen 2+ after 0 prior template adoptions), two genuinely different strong baselines (e.g., pure
-        exogenous Ridge vs exogenous Ridge+HistGBDT) necessarily share most of their data/exogenous-alignment/refit
-        scaffolding relative to the tiny naive seed template, inflating line overlap above ``HARD_OVERLAP_EDITS``.
-        Identical predictions (``sig``), identical template trees, near-clonal siblings (``err_corr >=
-        CLONAL_SIBLING_ERR_CORR`` with narrow score gap), strong starting bases (incumbent or Stage-1 leader > 0.05),
-        and non-template prose clones remain strictly hard-rejected.
-        """
-
-        if not self._template_overlap_eligible(name, other, edits):
-            return False
-        if use_collected:
-            with self._lock:
-                my_dig = self._checked_template_digests.get(name)
-                other_dig = self._checked_template_digests.get(other)
-                my_sig = self._checked_template_sigs.get(name)
-                other_sig = self._checked_template_sigs.get(other)
-        else:
-            my_tpl = self.work / "candidates" / name / "template"
-            other_tpl = self.work / "candidates" / other / "template"
-            try:
-                my_dig = template_digest(my_tpl) if (my_tpl / "predictor.py").is_file() else None
-                other_dig = template_digest(other_tpl) if (other_tpl / "predictor.py").is_file() else None
-            except (OSError, ValueError):
-                my_dig = other_dig = None
-            with self._lock:
-                my_sig = (
-                    self._checked_template_sigs.get(name)
-                    if my_dig and self._checked_template_digests.get(name) == my_dig
-                    else None
-                )
-                other_sig = (
-                    self._checked_template_sigs.get(other)
-                    if other_dig and self._checked_template_digests.get(other) == other_dig
-                    else None
-                )
-            if my_sig is None:
-                my_sig = self._cached_template_sig(my_dig)
-            if other_sig is None:
-                other_sig = self._cached_template_sig(other_dig)
-        if not my_dig or not other_dig or my_dig == other_dig:
-            return False
-        if my_sig is not None and other_sig is not None and my_sig == other_sig:
-            return False
-        all_benches = self._all_benches()
-        my_evals = self._get_cached_evals(LOCAL_STAGE, my_dig, all_benches, allow_subset=not use_collected)
-        if my_evals is None:
-            return False
-        other_evals = self._get_cached_evals(LOCAL_STAGE, other_dig, all_benches, allow_subset=not use_collected)
-        if other_evals is None:
-            return False
-        common_tasks = sorted(set(my_evals) & set(other_evals))
-        if not common_tasks:
-            return False
-        corr = multi_task_error_correlation(my_evals, other_evals)
-        if corr is not None and corr >= CLONAL_SIBLING_ERR_CORR:
-            my_reps = self._cached_template_reports(my_dig) or {}
-            other_reps = self._cached_template_reports(other_dig) or {}
-            my_scores: list[float] = []
-            other_scores: list[float] = []
-            for tid in common_tasks:
-                mr = my_reps.get(tid)
-                or_ = other_reps.get(tid)
-                mv = mr.get("score") if isinstance(mr, Mapping) and mr.get("status") == "ok" else None
-                ov = or_.get("score") if isinstance(or_, Mapping) and or_.get("status") == "ok" else None
-                both_rep_scores = (
-                    isinstance(mv, (int, float))
-                    and not isinstance(mv, bool)
-                    and math.isfinite(float(mv))
-                    and isinstance(ov, (int, float))
-                    and not isinstance(ov, bool)
-                    and math.isfinite(float(ov))
-                )
-                if both_rep_scores:
-                    m_val, o_val = float(mv), float(ov)
-                else:
-                    m_val, o_val = float(my_evals[tid].score()), float(other_evals[tid].score())
-                if math.isfinite(m_val) and math.isfinite(o_val):
-                    my_scores.append(m_val)
-                    other_scores.append(o_val)
-            my_mean = (sum(my_scores) / len(my_scores)) if my_scores else None
-            other_mean = (sum(other_scores) / len(other_scores)) if other_scores else None
-            if (
-                my_mean is None
-                or other_mean is None
-                or abs(my_mean - other_mean) < CLONAL_SIBLING_SCORE_GAP
-            ):
-                return False
-        # Cold-start asymmetric bases (base=None on naive incumbent vs base=<archived> strong template):
-        # allow scaffolding overlap when verified prediction-error correlation is genuinely distinct (< 0.985).
-        base_name = self.bases.get(name)
-        base_other = self.bases.get(other)
-        if bool(base_name) != bool(base_other) and self.smoke is not None and self.incumbent is not None:
-            try:
-                inc_mean_val = self._reports_mean_score(self.incumbent_smoke())
-            except Cancelled:
-                raise
-            except Exception:
-                inc_mean_val = None
-            if (
-                inc_mean_val is not None
-                and inc_mean_val <= COLD_START_NAIVE_LOCAL_SCORE
-                and corr is not None
-                and corr < FAMILY_ORTHOGONAL_ERR_CORR
-            ):
-                return True
-        checked_inc = False
+        del edits, use_collected
         for cand in (name, other):
             base = self.bases.get(cand)
-            if base:
-                if base not in self.archived:
-                    return False
-                try:
-                    ref_mean = self._reports_mean_score(self._archive_smoke(base))
-                except Cancelled:
-                    raise
-                except Exception:
-                    return False
-            else:
-                if checked_inc:
-                    continue
-                if self.smoke is None or self.incumbent is None:
-                    return False
-                try:
-                    ref_mean = self._reports_mean_score(self.incumbent_smoke())
-                except Cancelled:
-                    raise
-                except Exception:
-                    return False
-                checked_inc = True
-            if ref_mean is None or ref_mean > COLD_START_NAIVE_LOCAL_SCORE:
-                return False
-        return True
+            if base and base in self.archived:
+                self._archive_smoke(base)
+            elif not base and self.smoke is not None and self.incumbent is not None:
+                self.incumbent_smoke()
+        return False
 
     def similar(
         self,
@@ -11943,7 +11534,7 @@ class EvolverTools:
         *,
         use_collected: bool = False,
     ) -> list[str]:
-        """Warnings for the candidates of this round whose edits mostly coincide with ``name``'s."""
+        """Advisory warnings for candidates whose edits mostly coincide with ``name``'s (zero extra smoke runs)."""
 
         found = []
         for other in self.names:
@@ -11969,8 +11560,13 @@ class EvolverTools:
                             f"{other} 尚未检查评估，暂放行；请随后调用 check_candidate({other!r}) 核验误差相关性。"
                         )
                     continue
-                if self._cold_start_template_relaxation(
-                    name, other, edits=edits, use_collected=use_collected
+                if (
+                    self._incumbent_smoke is not None
+                    and not self.bases.get(name)
+                    and not self.bases.get(other)
+                    and self._template_overlap_eligible(name, other, edits)
+                    and (inc_m := self._reports_mean_score(self._incumbent_smoke)) is not None
+                    and inc_m <= COLD_START_NAIVE_LOCAL_SCORE
                 ):
                     found.append(
                         f"冷启动放行提醒：候选 {name} 与 {other} 共享较多模板骨架代码（行重叠 {share:.0%}），"
@@ -11996,14 +11592,235 @@ class EvolverTools:
         *,
         use_collected: bool = False,
     ) -> list[str]:
-        """V31: raw sibling line-overlap checks are demoted to advisory warnings via ``similar()``.
-
-        Exact prediction duplicates (``sig == twin_sig``) and true prediction clones
-        (``_clonal_sibling_problem``) remain hard-blocking.
-        """
+        """Retired hard overlap blocker (always empty; functional twins are enforced directly)."""
 
         del name, edits, use_collected
         return []
+
+    def _validate_template_model_tools(
+        self,
+        target_dir: Path,
+        *,
+        all_benches: Sequence[Bench],
+    ) -> tuple[list[str], list[str], dict[str, Any]]:
+        """Shared Mode A / Mode B ``model_tools.json`` + artifact validator for ``_inspect`` & ``screen_templates``."""
+
+        mt_problems: list[str] = []
+        mt_warnings: list[str] = []
+        mt_scan = scan_harness_model_tools(target_dir)
+        if not self._model_tools_enabled():
+            if mt_scan.get("has_manifest") or mt_scan.get("imports_ecogym_models"):
+                mt_problems.append(
+                    "当前为纯 Harness 模式（Mode A，model_tools_enabled=False），"
+                    "禁止在候选 Harness 中包含 template/model_tools.json 或导入 ecogym_models；"
+                    "请移除模型工具依赖或开启模型工具模式后再提交。"
+                )
+            return mt_problems, mt_warnings, mt_scan
+
+        allowed_models = self._allowed_model_ids()
+        train_task_ids = [b.task.id for b in all_benches]
+        art_store = self._artifact_store()
+        if mt_scan.get("has_manifest"):
+            if mt_scan.get("manifest_error"):
+                mt_problems.append(f"template/model_tools.json 格式错误：{mt_scan['manifest_error']}")
+            else:
+                manifest_probs = validate_model_tools_manifest(
+                    mt_scan["manifest"],
+                    allowed_models=allowed_models,
+                    require_artifacts=True,
+                    allowed_tasks=train_task_ids,
+                    require_prefix_stage=True,
+                    store=art_store,
+                )
+                mt_problems.extend(f"template/model_tools.json 校验失败：{p}" for p in manifest_probs)
+                for art_entry in (mt_scan["manifest"] or {}).get("artifacts") or ():
+                    if not isinstance(art_entry, Mapping):
+                        continue
+                    art_dig = str(art_entry.get("digest") or "").strip()
+                    if not art_dig:
+                        continue
+                    art_meta = art_store.get(art_dig)
+                    fs = (art_meta or {}).get("feature_schema") if isinstance(art_meta, Mapping) else None
+                    if isinstance(fs, Mapping) and (
+                        bool(fs.get("column_specific"))
+                        or (
+                            isinstance(fs.get("columns"), list)
+                            and len(fs["columns"]) > 0
+                            and not bool(fs.get("channel_independent"))
+                            and not bool(fs.get("column_agnostic"))
+                        )
+                        or (
+                            isinstance(fs.get("feature_names"), list)
+                            and len(fs["feature_names"]) > 0
+                            and not bool(fs.get("channel_independent"))
+                            and not bool(fs.get("column_agnostic"))
+                        )
+                    ):
+                        mt_warnings.append(
+                            f"跨任务泛化提醒：制品 `{art_dig[:12]}` 的 feature_schema 包含特定列结构，"
+                            "若留出任务列集合不同可能无法直接复用；跨任务独立训练模型建议改用列无关/角色投影特征或"
+                            "通道独立时序输入，依赖特定列集的模型请优先使用 ecogym_models.fit_tabular / "
+                            "fit_sequence 按任务因果现训。"
+                        )
+        for mid in mt_scan.get("code_referenced_models") or ():
+            if mid not in allowed_models:
+                mt_problems.append(
+                    f"模板代码直接调用了未启用的模型工具 `{mid}`（请检查 enabled_models 白名单及预训练/训练开关）。"
+                )
+        for art_dig in mt_scan.get("code_referenced_artifacts") or ():
+            try:
+                art_store.verify(art_dig, allowed_tasks=train_task_ids, require_prefix_stage=True)
+            except ArtifactError as exc:
+                mt_problems.append(f"模板代码引用的模型制品 `{art_dig[:12]}` 校验失败：{exc}")
+        return mt_problems, mt_warnings, mt_scan
+
+    def _validate_template_runtime_and_quadratic_blockers(
+        self,
+        reports: Mapping[str, Mapping[str, Any]],
+        *,
+        skip_timeout_task: str = "",
+    ) -> tuple[list[str], list[str]]:
+        """Shared runtime-cap and O(T²) quadratic-probe hard blockers for ``_inspect`` and ``screen_templates``."""
+
+        blockers: list[str] = []
+        timeout_tasks: list[str] = []
+        slowest_task, slowest_sec = "", 0.0
+        mode_b = self._model_tools_enabled()
+        for t_id, t_rep in reports.items():
+            if not isinstance(t_rep, Mapping):
+                continue
+            if mode_b:
+                py_sec = finite_float(t_rep.get("python_seconds"))
+                if py_sec is None:
+                    tot_sec = finite_float(t_rep.get("seconds")) or 0.0
+                    mt_sec = finite_float(t_rep.get("model_tool_seconds")) or 0.0
+                    py_sec = max(0.0, tot_sec - mt_sec)
+                sec_val: float | None = py_sec
+            else:
+                raw_sec = t_rep.get("seconds")
+                sec_val = float(raw_sec) if isinstance(raw_sec, (int, float)) else None
+            if sec_val is not None and sec_val > slowest_sec:
+                slowest_sec = sec_val
+                slowest_task = t_id
+            if t_id != skip_timeout_task and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
+                timeout_tasks.append(t_id)
+        if mode_b:
+            effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
+            hard_cap = min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
+        else:
+            effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
+            hard_cap = (
+                min(
+                    TEMPLATE_HARD_MAX_LOCAL_SECONDS,
+                    effective_local_total,
+                    0.50 * float(self.limits.total_seconds),
+                )
+                if float(self.limits.total_seconds) >= 60.0
+                else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
+            )
+        if slowest_sec >= hard_cap:
+            metric_name = "纯 Python 耗时（扣除模型工具耗时）" if mode_b else "耗时"
+            blockers.append(
+                f"模板本地检验耗时严重超限：单任务 `{slowest_task}` {metric_name} {slowest_sec:.1f}s"
+                f"（≥ 硬上限 {hard_cap:.0f}s），在更长的隐藏期和高并发下极易触发裁判超时扣分并拖慢内循环。"
+                "请先消除 O(T²) 逐起点全量重算（改为增量更新）或降低重拟合频率后再提交。"
+            )
+        if timeout_tasks:
+            shown_to = "、".join(f"`{t}`" for t in timeout_tasks[:3])
+            blockers.append(
+                f"模板在本地检验期触发裁判超时（{shown_to}）："
+                "短本地窗口已超时，在更长的隐藏期和高并发下极易再次超时扣分。"
+                "请先消除 O(T²) 逐起点重算或降低单次拟合/预测开销后再提交。"
+            )
+        severe_quad_tasks: list[str] = []
+        for t_id, t_rep in sorted(reports.items()):
+            if not isinstance(t_rep, Mapping):
+                continue
+            qp = t_rep.get("quadratic_probe")
+            if not isinstance(qp, Mapping) or not bool(qp.get("is_quadratic")):
+                continue
+            ratio_q = finite_float(qp.get("ratio"))
+            ms_long_q = finite_float(qp.get("ms_long"))
+            if (
+                ratio_q is not None
+                and ms_long_q is not None
+                and ratio_q >= QUADRATIC_BLOCK_RATIO_THRESHOLD - 1e-9
+                and ms_long_q >= QUADRATIC_BLOCK_MS_LONG_THRESHOLD - 1e-9
+            ):
+                severe_quad_tasks.append(f"`{t_id}`({ratio_q:.1f}×, {ms_long_q:.1f}ms@512)")
+        min_quad_tasks = 2 if len(reports) >= 2 else 1
+        if len(severe_quad_tasks) >= min_quad_tasks:
+            blockers.append(
+                f"模板触发严重 O(T²) 推理复杂度硬拦截（{len(severe_quad_tasks)}/{len(reports)} 个任务："
+                f"{'、'.join(severe_quad_tasks[:4])}；阈值 ratio ≥ {QUADRATIC_BLOCK_RATIO_THRESHOLD:.1f}× "
+                f"且 512 行中位耗时 ≥ {QUADRATIC_BLOCK_MS_LONG_THRESHOLD:.0f}ms）："
+                "长历史隐藏期会导致单回合裁判耗时暴涨并超时；"
+                "请将单步推理改为截取最大滞后窗口或 O(1) 增量更新后再提交。"
+            )
+        return blockers, timeout_tasks
+
+    @staticmethod
+    def _collect_diagnostic_errors(
+        reports: Mapping[str, Mapping[str, Any]],
+        reference: Mapping[str, Mapping[str, Any]],
+        diag_benches: Sequence[Bench],
+    ) -> tuple[dict[str, str], list[str]]:
+        """Shared fail-closed diagnostic error collector used by ``_inspect`` and ``screen_templates``."""
+
+        diag_errors: dict[str, str] = {}
+        diag_skipped_empty: list[str] = []
+        for b in diag_benches:
+            tid_b = b.task.id
+            t_rep_b = reports.get(tid_b) if isinstance(reports.get(tid_b), Mapping) else None
+            if t_rep_b is None:
+                continue
+            t_st = str(t_rep_b.get("status") or "ok")
+            if t_st not in ("ok", "skipped_empty"):
+                continue
+            d_rep_b = t_rep_b.get("diagnostics")
+            ref_b = reference.get(tid_b) if isinstance(reference.get(tid_b), Mapping) else None
+            cand_origins = _report_stage_origins(t_rep_b, bench=b)
+            inc_origins = _report_stage_origins(ref_b, bench=b)
+            cand_is_empty = (
+                (cand_origins == 0)
+                if cand_origins is not None
+                else (
+                    bool(t_rep_b.get("skipped_empty"))
+                    or (
+                        isinstance(d_rep_b, Mapping)
+                        and isinstance(d_rep_b.get("stage_origins"), int)
+                        and not isinstance(d_rep_b.get("stage_origins"), bool)
+                        and int(d_rep_b["stage_origins"]) == 0
+                    )
+                )
+            )
+            inc_is_empty = (
+                (inc_origins == 0)
+                if inc_origins is not None
+                else (
+                    isinstance(ref_b, Mapping)
+                    and isinstance(ref_b.get("diagnostics"), Mapping)
+                    and str(ref_b["diagnostics"].get("diagnostic_status") or "").strip().lower()
+                    == "skipped_empty"
+                )
+            )
+            if not isinstance(d_rep_b, Mapping):
+                if cand_is_empty and inc_is_empty:
+                    diag_skipped_empty.append(tid_b)
+                    continue
+                diag_errors[tid_b] = "missing"
+                continue
+            d_st = str(d_rep_b.get("diagnostic_status") or "").strip().lower()
+            d_vr = finite_float(d_rep_b.get("violation_rate"))
+            if d_st == "skipped_empty":
+                if cand_is_empty and inc_is_empty:
+                    diag_skipped_empty.append(tid_b)
+                    continue
+                diag_errors[tid_b] = "skipped_empty_nonzero_stage"
+                continue
+            if d_st in ("error", "missing") or d_vr is None:
+                diag_errors[tid_b] = d_st or "missing"
+        return diag_errors, diag_skipped_empty
 
     def inspect(self, name: str) -> tuple[dict[str, Any], Path | None]:
         """Check one candidate; the result and the normalized copy (None when it cannot be loaded)."""
@@ -12279,71 +12096,10 @@ class EvolverTools:
         problems.extend(template_scratch_file_problems(staging))
         problems.extend(target_stem_hardcoding_problems(staging, [b.task for b in self._all_benches()]))
         problems.extend(hook_problems(staging, self.runtime))
-        model_tools_warnings: list[str] = []
-        mt_scan = scan_harness_model_tools(staging)
-        if not self._model_tools_enabled():
-            if mt_scan.get("has_manifest") or mt_scan.get("imports_ecogym_models"):
-                problems.append(
-                    "当前为纯 Harness 模式（Mode A，model_tools_enabled=False），"
-                    "禁止在候选 Harness 中包含 template/model_tools.json 或导入 ecogym_models；"
-                    "请移除模型工具依赖或开启模型工具模式后再提交。"
-                )
-        else:
-            allowed_models = self._allowed_model_ids()
-            train_task_ids = [b.task.id for b in self._all_benches()]
-            art_store = self._artifact_store()
-            if mt_scan.get("has_manifest"):
-                if mt_scan.get("manifest_error"):
-                    problems.append(f"template/model_tools.json 格式错误：{mt_scan['manifest_error']}")
-                else:
-                    manifest_probs = validate_model_tools_manifest(
-                        mt_scan["manifest"],
-                        allowed_models=allowed_models,
-                        require_artifacts=True,
-                        allowed_tasks=train_task_ids,
-                        require_prefix_stage=True,
-                        store=art_store,
-                    )
-                    problems.extend(f"template/model_tools.json 校验失败：{p}" for p in manifest_probs)
-                    for art_entry in (mt_scan["manifest"] or {}).get("artifacts") or ():
-                        if not isinstance(art_entry, Mapping):
-                            continue
-                        art_dig = str(art_entry.get("digest") or "").strip()
-                        if not art_dig:
-                            continue
-                        art_meta = art_store.get(art_dig)
-                        fs = (art_meta or {}).get("feature_schema") if isinstance(art_meta, Mapping) else None
-                        if isinstance(fs, Mapping) and (
-                            bool(fs.get("column_specific"))
-                            or (
-                                isinstance(fs.get("columns"), list)
-                                and len(fs["columns"]) > 0
-                                and not bool(fs.get("channel_independent"))
-                                and not bool(fs.get("column_agnostic"))
-                            )
-                            or (
-                                isinstance(fs.get("feature_names"), list)
-                                and len(fs["feature_names"]) > 0
-                                and not bool(fs.get("channel_independent"))
-                                and not bool(fs.get("column_agnostic"))
-                            )
-                        ):
-                            model_tools_warnings.append(
-                                f"跨任务泛化提醒：制品 `{art_dig[:12]}` 的 feature_schema 包含特定列结构，"
-                                "若留出任务列集合不同可能无法直接复用；跨任务独立训练模型建议改用列无关/角色投影特征或"
-                                "通道独立时序输入，依赖特定列集的模型请优先使用 ecogym_models.fit_tabular / "
-                                "fit_sequence 按任务因果现训。"
-                            )
-            for mid in mt_scan.get("code_referenced_models") or ():
-                if mid not in allowed_models:
-                    problems.append(
-                        f"模板代码直接调用了未启用的模型工具 `{mid}`（请检查 enabled_models 白名单及预训练/训练开关）。"
-                    )
-            for art_dig in mt_scan.get("code_referenced_artifacts") or ():
-                try:
-                    art_store.verify(art_dig, allowed_tasks=train_task_ids, require_prefix_stage=True)
-                except ArtifactError as exc:
-                    problems.append(f"模板代码引用的模型制品 `{art_dig[:12]}` 校验失败：{exc}")
+        mt_problems, model_tools_warnings, mt_scan = self._validate_template_model_tools(
+            staging, all_benches=self._all_benches()
+        )
+        problems.extend(mt_problems)
         if (not self.pinned and harness.agent.model != self.incumbent.agent.model
                 and (problem := self.model_problem(harness.agent.model))):
             problems.append(problem)
@@ -12370,39 +12126,30 @@ class EvolverTools:
             *instruction_warnings(staging, local_selection=self.local_selection),
             *model_tools_warnings,
         ]
-        template_changed = any(item["path"].startswith("template/") for item in changes)
-        non_template_paths = [
-            str(item["path"])
-            for item in changes
-            if not item["path"].startswith("template/") and item["path"] != "harness.toml"
-        ]
-        cand_agent_dict = asdict(harness.agent)
-        inc_agent_dict = asdict(self.incumbent.agent)
-        agent_changed = cand_agent_dict != inc_agent_dict
-        effective_agent_changed = any(
-            cand_agent_dict.get(k) != inc_agent_dict.get(k)
-            for k in (set(cand_agent_dict) | set(inc_agent_dict))
-            if not (self.pinned and k == "model")
-        )
-        non_template_changed = bool(non_template_paths) or effective_agent_changed
-        bounded_lessons_only_ok = bool(
-            non_template_changed
-            and self._is_bounded_doc_shell_edit(
+        diff_cls: DiffClassification = classify_candidate_diff(
+            changes=changes,
+            incumbent_root=self.incumbent.root,
+            incumbent_agent=self.incumbent.agent,
+            candidate_root=staging,
+            candidate_agent=harness.agent,
+            pinned=self.pinned,
+            is_bounded_doc_fn=lambda caps: self._is_bounded_doc_shell_edit(
                 changes,
                 staging=staging,
-                effective_agent_changed=effective_agent_changed,
-                max_lines_by_path={"memory/lessons.md": TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH["memory/lessons.md"]},
-            )
+                effective_agent_changed=any(
+                    asdict(harness.agent).get(k) != asdict(self.incumbent.agent).get(k)
+                    for k in (set(asdict(harness.agent)) | set(asdict(self.incumbent.agent)))
+                    if not (self.pinned and k == "model")
+                ),
+                max_lines_by_path=caps,
+            ),
         )
-        trivial_doc_edit_ok = bool(
-            non_template_changed
-            and self._is_bounded_doc_shell_edit(
-                changes,
-                staging=staging,
-                effective_agent_changed=effective_agent_changed,
-                max_lines_by_path=TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH,
-            )
-        )
+        template_changed = diff_cls.template_changed
+        non_template_paths = list(diff_cls.non_template_paths)
+        effective_agent_changed = diff_cls.effective_agent_changed
+        non_template_changed = diff_cls.non_template_changed
+        bounded_lessons_only_ok = diff_cls.bounded_lessons_only_ok
+        trivial_doc_edit_ok = diff_cls.trivial_doc_edit_ok
         if bool(getattr(self, "force_template_only", False)) and changes and not untouched_seeded:
             if not template_changed:
                 problems.append(
@@ -12432,10 +12179,7 @@ class EvolverTools:
                 shutil.copyfile(inc_bt, ref_template / "ecotk" / "backtest.py")
         else:
             ref_template = baseline / "template"
-        effective_non_template_changed = non_template_changed and not (
-            trivial_doc_edit_ok
-            and (bool(getattr(self, "fast_track_active", False)) or bool(getattr(self, "force_template_only", False)))
-        )
+        effective_non_template_changed = diff_cls.effective_non_template_changed
         scalar_only = (
             template_changed
             and not effective_non_template_changed
@@ -12465,7 +12209,7 @@ class EvolverTools:
         checked_tpl_families: frozenset[str] = frozenset()
         checked_tpl_sig: tuple[str, ...] | None = None
         checked_tpl_mean: float | None = None
-        checked_shell = _extract_non_template_shell(staging, harness.agent, pinned=self.pinned)
+        checked_shell = diff_cls.candidate_shell
         executed_reports: dict[str, dict[str, Any]] | None = None
         shell_digest = non_template_shell_digest(harness)
         origin_label = f"g{self.generation}{self.stage_prefix}{name}"
@@ -12601,75 +12345,10 @@ class EvolverTools:
                     warnings.extend(proj_rt.get("warnings") or ())
                 timeout_tasks: list[str] = []
                 if predictor_code_changed:
-                    slowest_task, slowest_sec = "", 0.0
-                    mode_b = self._model_tools_enabled()
-                    for t_id, t_rep in reports.items():
-                        if mode_b:
-                            py_sec = finite_float(t_rep.get("python_seconds"))
-                            if py_sec is None:
-                                tot_sec = finite_float(t_rep.get("seconds")) or 0.0
-                                mt_sec = finite_float(t_rep.get("model_tool_seconds")) or 0.0
-                                py_sec = max(0.0, tot_sec - mt_sec)
-                            sec_val: float | None = py_sec
-                        else:
-                            raw_sec = t_rep.get("seconds")
-                            sec_val = float(raw_sec) if isinstance(raw_sec, (int, float)) else None
-                        if sec_val is not None and sec_val > slowest_sec:
-                            slowest_sec = sec_val
-                            slowest_task = t_id
-                        if t_id != self.smoke.task.id and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
-                            timeout_tasks.append(t_id)
-                    if mode_b:
-                        effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
-                        hard_cap = min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
-                    else:
-                        effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
-                        hard_cap = (
-                            min(
-                                TEMPLATE_HARD_MAX_LOCAL_SECONDS,
-                                effective_local_total,
-                                0.50 * float(self.limits.total_seconds),
-                            )
-                            if float(self.limits.total_seconds) >= 60.0
-                            else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
-                        )
-                    if slowest_sec >= hard_cap:
-                        metric_name = "纯 Python 耗时（扣除模型工具耗时）" if mode_b else "耗时"
-                        problems.append(
-                            f"模板本地检验耗时严重超限：单任务 `{slowest_task}` {metric_name} {slowest_sec:.1f}s"
-                            f"（≥ 硬上限 {hard_cap:.0f}s），在更长的隐藏期和高并发下极易触发裁判超时扣分并拖慢内循环。"
-                            "请先消除 O(T²) 逐起点全量重算（改为增量更新）或降低重拟合频率后再提交。"
-                        )
-                    if timeout_tasks:
-                        shown_to = "、".join(f"`{t}`" for t in timeout_tasks[:3])
-                        problems.append(
-                            f"模板在本地检验期触发裁判超时（{shown_to}）："
-                            "短本地窗口已超时，在更长的隐藏期和高并发下极易再次超时扣分。"
-                            "请先消除 O(T²) 逐起点重算或降低单次拟合/预测开销后再提交。"
-                        )
-                    severe_quad_tasks: list[str] = []
-                    for t_id, t_rep in sorted(reports.items()):
-                        qp = t_rep.get("quadratic_probe")
-                        if not isinstance(qp, Mapping) or not bool(qp.get("is_quadratic")):
-                            continue
-                        ratio_q = finite_float(qp.get("ratio"))
-                        ms_long_q = finite_float(qp.get("ms_long"))
-                        if (
-                            ratio_q is not None
-                            and ms_long_q is not None
-                            and ratio_q >= QUADRATIC_BLOCK_RATIO_THRESHOLD - 1e-9
-                            and ms_long_q >= QUADRATIC_BLOCK_MS_LONG_THRESHOLD - 1e-9
-                        ):
-                            severe_quad_tasks.append(f"`{t_id}`({ratio_q:.1f}×, {ms_long_q:.1f}ms@512)")
-                    min_quad_tasks = 2 if len(reports) >= 2 else 1
-                    if len(severe_quad_tasks) >= min_quad_tasks:
-                        problems.append(
-                            f"模板触发严重 O(T²) 推理复杂度硬拦截（{len(severe_quad_tasks)}/{len(reports)} 个任务："
-                            f"{'、'.join(severe_quad_tasks[:4])}；阈值 ratio ≥ {QUADRATIC_BLOCK_RATIO_THRESHOLD:.1f}× "
-                            f"且 512 行中位耗时 ≥ {QUADRATIC_BLOCK_MS_LONG_THRESHOLD:.0f}ms）："
-                            "长历史隐藏期会导致单回合裁判耗时暴涨并超时；"
-                            "请将单步推理改为截取最大滞后窗口或 O(1) 增量更新后再提交。"
-                        )
+                    rt_blockers, timeout_tasks = self._validate_template_runtime_and_quadratic_blockers(
+                        reports, skip_timeout_task=self.smoke.task.id
+                    )
+                    problems.extend(rt_blockers)
                 reference = self.incumbent_smoke()
                 timeout_task_set = set(timeout_tasks)
                 unhealthy_blocking: list[str] = []
@@ -12683,11 +12362,7 @@ class EvolverTools:
                     if t_status == "ok" and t_cov >= 1.0 - 1e-12:
                         continue
                     ref_t = reference.get(t_id) if isinstance(reference.get(t_id), Mapping) else None
-                    if (
-                        t_id in skipped_empty_set
-                        and t_status == "ok"
-                        and _is_empty_stage_report(ref_t, bench=bench_by_id_insp.get(t_id))
-                    ):
+                    if t_id in skipped_empty_set and t_status == "ok":
                         continue
                     ref_status = str(ref_t.get("status") or "") if ref_t is not None else ""
                     ref_cov_f = finite_float(ref_t.get("coverage")) if ref_t is not None else None
@@ -12910,7 +12585,22 @@ class EvolverTools:
                     cand_task_probes = {
                         b.task.id: reports.get(b.task.id, {}).get("probes")
                         for b in probe_benches
+                        if b.task.id not in skipped_empty_set
                     }
+                    probe_bench_by_id = {b.task.id: b for b in probe_benches}
+
+                    def _ref_probe_sample_ok(tid_r: str, p_r: Any) -> bool:
+                        psz = _probe_sample_size_of(p_r)
+                        if psz is None:
+                            return True
+                        st_o = _report_stage_origins(reference.get(tid_r), bench=probe_bench_by_id.get(tid_r))
+                        req_sz = (
+                            min(FULL_PROBE_SAMPLE_SIZE, int(st_o))
+                            if (st_o is not None and st_o > 0)
+                            else FULL_PROBE_SAMPLE_SIZE
+                        )
+                        return psz >= req_sz
+
                     ref_probes = {
                         tid: reference[tid]["probes"]
                         for tid in cand_task_probes
@@ -12918,12 +12608,10 @@ class EvolverTools:
                         and reference[tid].get("probes") is not None
                         and not _is_transient_probe_summary(reference[tid].get("probes"))
                         and str(reference[tid]["probes"].get("probe_scope") or "").strip().lower() != "fast_subset"
-                        and (
-                            (psz := _probe_sample_size_of(reference[tid].get("probes"))) is None
-                            or psz >= FULL_PROBE_SAMPLE_SIZE
-                        )
+                        and _ref_probe_sample_ok(tid, reference[tid].get("probes"))
                     }
-                    missing_ref_benches = [b for b in probe_benches if b.task.id not in ref_probes]
+                    active_probe_benches = [b for b in probe_benches if b.task.id not in skipped_empty_set]
+                    missing_ref_benches = [b for b in active_probe_benches if b.task.id not in ref_probes]
                     if missing_ref_benches:
                         fetched_ref = (
                             self._incumbent_probe_summaries()
@@ -12942,28 +12630,33 @@ class EvolverTools:
                         if suite_ok_scores
                         else None
                     )
-                    probe_verdict = self._evaluate_screen_probe_gate(
-                        cand_task_probes,
-                        ref_probes=ref_probes,
-                        ref_reports=reference,
-                        cand_mean_score=cand_mean_for_probe,
-                        task_groups=self._task_group_map(probe_benches),
+                    probe_verdict = (
+                        self._evaluate_screen_probe_gate(
+                            cand_task_probes,
+                            ref_probes=ref_probes,
+                            ref_reports=reference,
+                            cand_mean_score=cand_mean_for_probe,
+                            task_groups=self._task_group_map(active_probe_benches),
+                        )
+                        if cand_task_probes
+                        else None
                     )
-                    actual_inc_tpl_r, actual_inc_ep_r = _actual_incumbent_probe_rates(
-                        ref_probes,
-                        getattr(self, "incumbent_episode_probe_rate", None),
-                    )
-                    probe_gate_dict = (
-                        probe_verdict.to_dict()
-                        if hasattr(probe_verdict, "to_dict")
-                        else dict(probe_verdict)
-                    )
-                    if actual_inc_tpl_r is not None:
-                        probe_gate_dict["actual_incumbent_template_pass_rate"] = actual_inc_tpl_r
-                    if actual_inc_ep_r is not None:
-                        probe_gate_dict["actual_incumbent_episode_pass_rate"] = actual_inc_ep_r
-                    smoke["probe_gate"] = probe_gate_dict
-                    if not probe_verdict.passed:
+                    if probe_verdict is not None:
+                        actual_inc_tpl_r, actual_inc_ep_r = _actual_incumbent_probe_rates(
+                            ref_probes,
+                            getattr(self, "incumbent_episode_probe_rate", None),
+                        )
+                        probe_gate_dict = (
+                            probe_verdict.to_dict()
+                            if hasattr(probe_verdict, "to_dict")
+                            else dict(probe_verdict)
+                        )
+                        if actual_inc_tpl_r is not None:
+                            probe_gate_dict["actual_incumbent_template_pass_rate"] = actual_inc_tpl_r
+                        if actual_inc_ep_r is not None:
+                            probe_gate_dict["actual_incumbent_episode_pass_rate"] = actual_inc_ep_r
+                        smoke["probe_gate"] = probe_gate_dict
+                    if probe_verdict is not None and not probe_verdict.passed:
                         bad_map = probe_verdict.probe_errors or probe_verdict.probe_failures
                         bad_tasks = ", ".join(
                             f"{tid}({','.join(names) or 'failed'})"
@@ -12979,7 +12672,7 @@ class EvolverTools:
                             f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
                             "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
                         )
-                    else:
+                    elif probe_verdict is not None:
                         inc_ep_rate = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
                         probe_tol = finite_float(getattr(self.suite_gates, "probe_regression_tol", 0.02))
                         if probe_tol is None:
@@ -13086,56 +12779,11 @@ class EvolverTools:
                     getattr(getattr(self, "suite_gates", None), "max_diagnostic_violation_rate", None)
                 )
                 diag_benches = [b for b in all_benches if getattr(b.task, "diagnostics", None)]
-                diag_errors: dict[str, str] = {}
-                diag_skipped_empty: list[str] = []
-                if cap_vr is not None and diag_benches:
-                    for b in diag_benches:
-                        tid_b = b.task.id
-                        t_rep_b = reports.get(tid_b) if isinstance(reports.get(tid_b), Mapping) else None
-                        if t_rep_b is None or t_rep_b.get("status") != "ok":
-                            continue
-                        d_rep_b = t_rep_b.get("diagnostics")
-                        ref_b = reference.get(tid_b) if isinstance(reference.get(tid_b), Mapping) else None
-                        cand_origins = _report_stage_origins(t_rep_b, bench=b)
-                        inc_origins = _report_stage_origins(ref_b, bench=b)
-                        cand_is_empty = (
-                            (cand_origins == 0)
-                            if cand_origins is not None
-                            else (
-                                isinstance(d_rep_b, Mapping)
-                                and isinstance(d_rep_b.get("stage_origins"), int)
-                                and not isinstance(d_rep_b.get("stage_origins"), bool)
-                                and int(d_rep_b["stage_origins"]) == 0
-                            )
-                        )
-                        inc_is_empty = (
-                            (inc_origins == 0)
-                            if inc_origins is not None
-                            else (
-                                isinstance(ref_b, Mapping)
-                                and isinstance(ref_b.get("diagnostics"), Mapping)
-                                and str(ref_b["diagnostics"].get("diagnostic_status") or "").strip().lower()
-                                == "skipped_empty"
-                            )
-                        )
-                        if not isinstance(d_rep_b, Mapping):
-                            if cand_is_empty and inc_is_empty:
-                                diag_skipped_empty.append(tid_b)
-                                continue
-                            diag_errors[tid_b] = "missing"
-                            continue
-                        d_st = str(d_rep_b.get("diagnostic_status") or "").strip().lower()
-                        d_vr = finite_float(d_rep_b.get("violation_rate"))
-                        if d_st == "skipped_empty":
-                            # Contract #1: skip "skipped_empty" ONLY when stage_origins == 0 on both candidate
-                            # and incumbent; stay strictly fail-closed whenever stage_origins > 0!
-                            if cand_is_empty and inc_is_empty:
-                                diag_skipped_empty.append(tid_b)
-                                continue
-                            diag_errors[tid_b] = "skipped_empty_nonzero_stage"
-                            continue
-                        if d_st in ("error", "missing") or d_vr is None:
-                            diag_errors[tid_b] = d_st or "missing"
+                diag_errors, diag_skipped_empty = (
+                    self._collect_diagnostic_errors(reports, reference, diag_benches)
+                    if (cap_vr is not None and diag_benches)
+                    else ({}, [])
+                )
                 if diag_agg is not None:
                     if diag_errors:
                         diag_agg = {**diag_agg, "passed": False, "error_tasks": dict(sorted(diag_errors.items()))}
@@ -13416,7 +13064,7 @@ class EvolverTools:
                         and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
                         and self.incumbent is not None
                         and (self.pinned or harness.agent.model == self.incumbent.agent.model)
-                        and (effective_non_template_changed or ecotk_only_tpl_edit)
+                        and (non_template_changed or ecotk_only_tpl_edit)
                     )
                     if is_cold_start_noop_pivot_candidate:
                         assert inc_mean is not None
@@ -13431,7 +13079,7 @@ class EvolverTools:
                             cold_start_prose_pivot = True
                             warnings.extend(pivot_warns)
                         else:
-                            if not effective_non_template_changed:
+                            if not non_template_changed:
                                 is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = (
                                     _verified_runtime_speedup(reports, reference, task_ids)
                                 )
@@ -13447,7 +13095,7 @@ class EvolverTools:
                                     "需靠释放的内循环试错时间或叠加模型/护栏改动才能跨过终审采纳门槛。"
                                 )
                             else:
-                                if effective_non_template_changed:
+                                if non_template_changed:
                                     cold_start_prose_only = not problems
                                     problems.extend(pivot_probs)
                                 else:
@@ -13484,14 +13132,11 @@ class EvolverTools:
                     arch_sig = _template_signature(arch_reports, task_ids)
                     if sig == arch_sig:
                         arch_tpl_edited = any(line.startswith("template/") for line in edit_pair[1])
+                        arch_shell = _extract_non_template_shell(arch_obj.root, arch_obj.agent, pinned=self.pinned)
                         arch_other_edited = (
                             effective_non_template_changed
                             if base_scope == "template"
-                            else (
-                                any(not item["path"].startswith("template/") and item["path"] != "harness.toml"
-                                    for item in diff(arch_obj.root, staging))
-                                or harness.agent != arch_obj.agent
-                            )
+                            else _has_substantive_non_template_diff(arch_shell, checked_shell)
                         )
                         if name in self.clean_slate_slots:
                             if not problems:
@@ -13771,15 +13416,23 @@ class EvolverTools:
         *,
         cand_tpl_digest: str | None = None,
         smoke_tasks: dict[str, dict[str, Any]] | None = None,
+        max_error_retries: int = 1,
+        retry_errors: bool = False,
     ) -> dict[str, Any]:
         """Ensure every probe-bearing suite task has a verified full-sample counterfactual probe summary.
 
-        Automatically upgrades any omitted (``probes is None``), ``fast_subset``-tagged, or
-        fast-screen-sampled (``sample_size <= FAST_SCREEN_PROBE_SAMPLE_SIZE`` when the stage supports more
-        origins) probe task by running deterministic ``run_program_counterfactual_probes(...,
-        sample_size=FULL_PROBE_SAMPLE_SIZE)`` across those tasks (reusing cached base evaluations when
-        available) so no candidate can exit the evolver with unverified tasks hidden behind ``scope="fast"``.
+        Explicitly separates execution state (``ok | error | skipped_budget | subset | missing``)
+        from retry policy (bounded retries for missing/budget/subset and transient infra errors;
+        terminal explicit ``probe_status='error'`` preserved fail-closed) and gate verdict
+        (``full_suite_verified``). Caps expected full sample size by ``stage_origins`` on short tasks.
         """
+
+        _TRANSIENT_ERR_MARKERS = (
+            "probe_sandbox_unavailable",
+            "probe_budget_expired",
+            "probe_timeout",
+            "probe_error_timeouterror",
+        )
 
         def _expected_full_sample_size(b: Bench, rep_b: Mapping[str, Any] | None) -> int:
             st_origins = _report_stage_origins(rep_b, bench=b)
@@ -13787,30 +13440,47 @@ class EvolverTools:
                 return min(FULL_PROBE_SAMPLE_SIZE, int(st_origins))
             return FULL_PROBE_SAMPLE_SIZE
 
-        def _needs_upgrade(b: Bench, rep_b: Mapping[str, Any] | None, p_obj: Any) -> bool:
+        def _classify_state(b: Bench, rep_b: Mapping[str, Any] | None, p_obj: Any) -> tuple[str, bool]:
+            """Return ``(execution_state, is_retryable)``."""
+
+            if isinstance(rep_b, Mapping) and _is_empty_stage_report(rep_b, bench=b):
+                return "skipped_empty", False
             if not isinstance(p_obj, Mapping) or not p_obj:
-                return True
+                return "missing", True
             p_status = str(p_obj.get("probe_status") or p_obj.get("status") or "").strip().lower()
-            if p_status in ("missing", "skipped_early_exit", "skipped_low_budget") or (
+            failed_list = [str(x).strip().lower() for x in (p_obj.get("failed_probes") or ())]
+            if p_status == "missing" or (
                 not p_status and p_obj.get("probe_passed") is None and p_obj.get("probe_pass_rate") is None
             ):
-                return True
+                return "missing", True
+            if p_status in ("skipped_early_exit", "skipped_low_budget") or "probe_budget_expired" in failed_list:
+                return "skipped_budget", True
+            if p_status == "error":
+                is_transient_err = bool(
+                    retry_errors
+                    or p_obj.get("transient") is True
+                    or p_obj.get("retryable") is True
+                    or any(any(m in reason for m in _TRANSIENT_ERR_MARKERS) for reason in failed_list)
+                )
+                return "error", is_transient_err
             if str(p_obj.get("probe_scope") or "").strip().lower() == "fast_subset":
-                return True
+                return "subset", True
             psz = _probe_sample_size_of(p_obj)
             exp_full = _expected_full_sample_size(b, rep_b)
-            return (
-                psz is not None
-                and psz <= FAST_SCREEN_PROBE_SAMPLE_SIZE
-                and psz < exp_full
-            )
+            if psz is not None and psz <= FAST_SCREEN_PROBE_SAMPLE_SIZE and psz < exp_full:
+                return "subset", True
+            return "ok", False
 
         upgrade_benches: list[Bench] = []
+        initial_states: dict[str, str] = {}
         for b in probe_benches:
             rep_b = reports.get(b.task.id)
             if not isinstance(rep_b, Mapping) or rep_b.get("status") != "ok":
+                initial_states[b.task.id] = "error"
                 continue
-            if _needs_upgrade(b, rep_b, rep_b.get("probes")):
+            st_p, retryable_p = _classify_state(b, rep_b, rep_b.get("probes"))
+            initial_states[b.task.id] = st_p
+            if retryable_p:
                 upgrade_benches.append(b)
 
         upgraded_tasks: list[str] = []
@@ -13840,32 +13510,41 @@ class EvolverTools:
                 else {}
             )
             cancel = self._judge_cancel or self.cancel
+            err_attempts_cap = max(1, int(max_error_retries))
 
             def _run_upgrade(bench_i: Bench) -> tuple[str, dict[str, Any] | None]:
-                try:
-                    psum = run_program_counterfactual_probes(
-                        bench_i,
-                        template,
-                        LOCAL_STAGE,
-                        self.runtime,
-                        limits=local_limits,
-                        base_evaluation=cached_ev_map.get(bench_i.task.id),
-                        sample_size=FULL_PROBE_SAMPLE_SIZE,
-                        cancel=cancel,
-                        model_context=self.model_context if self._model_tools_enabled() else None,
-                    )
-                except Cancelled:
-                    raise
-                except SandboxUnavailable:
-                    psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
-                except Exception as exc:
-                    psum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
-                if isinstance(psum, Mapping) and not _is_transient_probe_summary(psum):
-                    psum = {
-                        **psum,
-                        "sample_size": max(FULL_PROBE_SAMPLE_SIZE, _probe_sample_size_of(psum) or 0),
-                        "probe_scope": "full",
-                    }
+                attempts = err_attempts_cap if initial_states.get(bench_i.task.id) == "error" else 1
+                psum: dict[str, Any] | None = None
+                for _attempt in range(attempts):
+                    try:
+                        psum = run_program_counterfactual_probes(
+                            bench_i,
+                            template,
+                            LOCAL_STAGE,
+                            self.runtime,
+                            limits=local_limits,
+                            base_evaluation=cached_ev_map.get(bench_i.task.id),
+                            sample_size=FULL_PROBE_SAMPLE_SIZE,
+                            cancel=cancel,
+                            model_context=self.model_context if self._model_tools_enabled() else None,
+                        )
+                    except Cancelled:
+                        raise
+                    except SandboxUnavailable:
+                        psum = probe_failure_summary(bench_i, "probe_sandbox_unavailable")
+                    except Exception as exc:
+                        psum = probe_failure_summary(bench_i, f"probe_error_{type(exc).__name__}")
+                    if isinstance(psum, Mapping) and not _is_transient_probe_summary(psum):
+                        actual_sz = _probe_sample_size_of(psum)
+                        exp_sz = _expected_full_sample_size(bench_i, reports.get(bench_i.task.id))
+                        # Preserve true sample_size on short tasks (< FULL_PROBE_SAMPLE_SIZE); never fabricate 32!
+                        eff_sz = actual_sz if actual_sz is not None else exp_sz
+                        psum = {
+                            **psum,
+                            "sample_size": eff_sz,
+                            "probe_scope": "full",
+                        }
+                        break
                 return bench_i.task.id, psum
 
             p_workers = max(1, min(len(upgrade_benches), int(getattr(self, "workers", 1) or 1)))
@@ -13906,16 +13585,20 @@ class EvolverTools:
 
         verified_tasks: list[str] = []
         unverified_tasks: list[str] = []
+        skipped_empty_probe_tasks: list[str] = []
+        task_states: dict[str, str] = {}
         for b in probe_benches:
             rep_b = reports.get(b.task.id)
             p_obj = rep_b.get("probes") if isinstance(rep_b, Mapping) else None
-            if (
-                isinstance(rep_b, Mapping)
-                and rep_b.get("status") == "ok"
-                and b.task.id not in failed_upgrade_tasks
-                and not _is_transient_probe_summary(p_obj)
-                and not _needs_upgrade(b, rep_b, p_obj)
-            ):
+            if not isinstance(rep_b, Mapping) or rep_b.get("status") != "ok":
+                task_states[b.task.id] = "error"
+                unverified_tasks.append(b.task.id)
+                continue
+            final_st, _ = _classify_state(b, rep_b, p_obj)
+            task_states[b.task.id] = final_st
+            if final_st == "skipped_empty":
+                skipped_empty_probe_tasks.append(b.task.id)
+            elif final_st == "ok" and b.task.id not in failed_upgrade_tasks:
                 verified_tasks.append(b.task.id)
             else:
                 unverified_tasks.append(b.task.id)
@@ -13923,10 +13606,16 @@ class EvolverTools:
         return {
             "full_suite_verified": len(unverified_tasks) == 0,
             "evaluated_tasks": len(verified_tasks),
-            "total_probe_tasks": len(probe_benches),
+            "total_probe_tasks": len(probe_benches) - len(skipped_empty_probe_tasks),
             "verified_tasks": verified_tasks,
             "unverified_tasks": unverified_tasks,
+            **(
+                {"skipped_empty_tasks": skipped_empty_probe_tasks}
+                if skipped_empty_probe_tasks
+                else {}
+            ),
             "upgraded_tasks": sorted(set(upgraded_tasks)),
+            "task_states": task_states,
             "sample_size": FULL_PROBE_SAMPLE_SIZE,
         }
 
@@ -14142,8 +13831,16 @@ class EvolverTools:
                     rep_b = result_known.get(b.task.id, {})
                     if rep_b.get("status") != "ok":
                         continue
+                    if _is_empty_stage_report(rep_b, bench=b):
+                        continue
                     existing_p = rep_b.get("probes")
                     existing_sz = _probe_sample_size_of(existing_p)
+                    st_orig_b = _report_stage_origins(rep_b, bench=b)
+                    req_sz_b = (
+                        min(eff_probe_sample_size, int(st_orig_b))
+                        if (st_orig_b is not None and st_orig_b > 0)
+                        else eff_probe_sample_size
+                    )
                     if (
                         "probes" not in rep_b
                         or _is_transient_probe_summary(existing_p)
@@ -14152,7 +13849,7 @@ class EvolverTools:
                             and isinstance(existing_p, Mapping)
                             and str(existing_p.get("probe_scope") or "").strip().lower() == "fast_subset"
                         )
-                        or (existing_sz is not None and existing_sz < eff_probe_sample_size)
+                        or (existing_sz is not None and existing_sz < req_sz_b)
                     ):
                         missing_probe_benches.append(b)
                 if missing_probe_benches:
@@ -15282,22 +14979,29 @@ class EvolverTools:
         suite_gates = getattr(self, "suite_gates", None)
         if suite_gates is not None and bool(getattr(suite_gates, "require_probes", False)):
             ref_sample = screen_probe_sample_size
+            target_probe_benches = [
+                b
+                for b in (active_benches if scope_norm == "fast" else self._all_benches())
+                if getattr(b.task, "probes", None)
+            ]
+            target_probe_by_id = {b.task.id: b for b in target_probe_benches}
+
+            def _screen_ref_sample_ok(tid_r: str, rep_r: Mapping[str, Any]) -> bool:
+                psz = _probe_sample_size_of(rep_r.get("probes"))
+                if psz is None:
+                    return True
+                st_o = _report_stage_origins(rep_r, bench=target_probe_by_id.get(tid_r))
+                req_s = min(ref_sample, int(st_o)) if (st_o is not None and st_o > 0) else ref_sample
+                return psz >= req_s
+
             ref_probes_screen = {
                 tid: rep["probes"]
                 for tid, rep in reference.items()
                 if isinstance(rep, Mapping)
                 and rep.get("probes") is not None
                 and not _is_transient_probe_summary(rep.get("probes"))
-                and (
-                    (psz := _probe_sample_size_of(rep.get("probes"))) is None
-                    or psz >= ref_sample
-                )
+                and _screen_ref_sample_ok(tid, rep)
             }
-            target_probe_benches = [
-                b
-                for b in (active_benches if scope_norm == "fast" else self._all_benches())
-                if getattr(b.task, "probes", None)
-            ]
             missing_screen_ref_benches = [b for b in target_probe_benches if b.task.id not in ref_probes_screen]
             if missing_screen_ref_benches:
                 probe_left = self._current_deadline() - clock.now()
@@ -15325,11 +15029,16 @@ class EvolverTools:
             for item in results:
                 if item.get("status") != "ok":
                     continue
+                if not target_probe_benches:
+                    continue
                 t_map = item.get("tasks") or {}
+                # Parity with _inspect(): pass ALL probe-bearing tasks fail-closed (never drop probes is None!).
                 cand_p = {
-                    tid: t_entry["probes"]
-                    for tid, t_entry in t_map.items()
-                    if isinstance(t_entry, Mapping) and t_entry.get("probes") is not None
+                    b.task.id: (t_map.get(b.task.id) or {}).get("probes")
+                    if isinstance(t_map.get(b.task.id), Mapping)
+                    else None
+                    for b in target_probe_benches
+                    if not (isinstance(t_map.get(b.task.id), Mapping) and t_map[b.task.id].get("skipped_empty"))
                 }
                 if not cand_p:
                     continue
@@ -15466,13 +15175,30 @@ class EvolverTools:
                 )
                 item["local_smoke_degraded_advisory"] = deg_msg
         screen_cap_vr = finite_float(getattr(suite_gates, "max_diagnostic_violation_rate", None))
+        screen_diag_benches = [b for b in active_benches if getattr(b.task, "diagnostics", None)]
         if screen_cap_vr is not None:
             for item in results:
                 if item.get("status") != "ok":
                     continue
                 diag = item.get("diagnostics")
                 max_vr = finite_float(diag.get("max_violation_rate")) if isinstance(diag, Mapping) else None
-                if max_vr is not None and max_vr > screen_cap_vr + 1e-9:
+                t_map_d = item.get("tasks") if isinstance(item.get("tasks"), Mapping) else {}
+                diag_errs_s, _ = (
+                    self._collect_diagnostic_errors(t_map_d, reference, screen_diag_benches)
+                    if screen_diag_benches
+                    else ({}, [])
+                )
+                if diag_errs_s:
+                    err_desc_s = "、".join(f"`{tid}` ({st})" for tid, st in sorted(diag_errs_s.items())[:4])
+                    item["diagnostic_warning"] = (
+                        f"⚠ 模板诊断门控未通过：已声明诊断的任务未能完成有效诊断检查（{err_desc_s}）；"
+                        "直接提交将被 check_candidate 按 fail-closed 拦截，请先修复诊断异常。"
+                    )
+                    if isinstance(diag, dict):
+                        diag["passed"] = False
+                        diag["error_tasks"] = dict(sorted(diag_errs_s.items()))
+                    diag_warn_variants.append(f"{item['name']}(diag_error)")
+                elif max_vr is not None and max_vr > screen_cap_vr + 1e-9:
                     bad_d = sorted(
                         (
                             (tid, float(r))
@@ -15779,16 +15505,33 @@ class EvolverTools:
                     _add_warn(item["probe_subset_warning"])
                 else:
                     t_map_pv = item.get("tasks") or {}
-                    verified_p_cnt = sum(
-                        1
+                    skipped_empty_pv = set(item.get("skipped_empty_tasks") or ())
+                    active_full_p_ids = [
+                        tid_p
                         for tid_p in all_probe_task_ids
-                        if isinstance((t_map_pv.get(tid_p) or {}).get("probes"), Mapping)
-                        and not _is_transient_probe_summary((t_map_pv.get(tid_p) or {}).get("probes"))
-                    )
+                        if tid_p not in skipped_empty_pv
+                        and not bool((t_map_pv.get(tid_p) or {}).get("skipped_empty"))
+                        and str((t_map_pv.get(tid_p) or {}).get("status") or "").strip().lower() != "skipped_empty"
+                    ]
+                    unverified_full_p = [
+                        tid_p
+                        for tid_p in active_full_p_ids
+                        if not (
+                            isinstance((t_map_pv.get(tid_p) or {}).get("probes"), Mapping)
+                            and not _is_transient_probe_summary((t_map_pv.get(tid_p) or {}).get("probes"))
+                        )
+                    ]
+                    verified_p_cnt = len(active_full_p_ids) - len(unverified_full_p)
                     item["probe_scope"] = "full"
-                    item["full_probe_verified"] = verified_p_cnt == len(all_probe_task_ids)
+                    item["full_probe_verified"] = len(unverified_full_p) == 0
                     item["probe_tasks_evaluated"] = verified_p_cnt
-                    item["probe_tasks_total"] = len(all_probe_task_ids)
+                    item["probe_tasks_total"] = len(active_full_p_ids)
+                    if unverified_full_p:
+                        unv_prev = "、".join(f"`{t}`" for t in unverified_full_p[:4])
+                        _add_blocker(
+                            f"全套件反事实探针验证未完成（fail-closed）：以下带探针任务缺失有效全量探针结果：{unv_prev}；"
+                            "直接提交将被 check_candidate 拦截。"
+                        )
 
             if item.get("zero_cell_warning"):
                 _add_blocker(str(item["zero_cell_warning"]))
@@ -15797,6 +15540,11 @@ class EvolverTools:
                 zero_cell_warn_variants.append(f"{vname}({zc_tag})")
             if vdir is not None and vdir.is_dir():
                 static_hits: list[str] = []
+                for tp in template_term_problems(
+                    vdir, self.forbidden, rel_prefix=f"variants/{vname}"
+                ):
+                    _add_blocker(tp)
+                    static_hits.append("禁词/任务名泄露")
                 scratch_probs = _template_scratch_file_problems_in_template(
                     vdir, rel_prefix=f"variants/{vname}"
                 )
@@ -15809,6 +15557,14 @@ class EvolverTools:
                 for hp in hardcode_probs:
                     _add_blocker(hp)
                     static_hits.append("目标词干硬编码")
+                mt_probs_s, mt_warns_s, _ = self._validate_template_model_tools(
+                    vdir, all_benches=all_benches
+                )
+                for mp in mt_probs_s:
+                    _add_blocker(mp)
+                    static_hits.append("model_tools校验")
+                for mw in mt_warns_s:
+                    _add_warn(mw)
                 mono_block, mono_warn = _template_monolith_check(
                     vdir,
                     ref_predictor_text=inc_pred_text,
@@ -15827,6 +15583,9 @@ class EvolverTools:
                 "collapse_warning",
                 "diagnostic_warning",
                 "projected_hidden_runtime_blocker",
+                "runtime_cap_blocker",
+                "quadratic_probe_blocker",
+                "horizon_aliasing_blocker",
             ):
                 if item.get(blk_key):
                     _add_blocker(str(item[blk_key]))
@@ -16109,19 +15868,23 @@ class EvolverTools:
                 def _snap_rank(it: Mapping[str, Any]) -> tuple[int, float, float]:
                     has_blockers = 0 if not it.get("check_candidate_blockers") else 1
                     wf_v = finite_float(it.get("walk_forward_gain"))
-                    mean_v = finite_float(it.get("mean")) or -1e9
+                    mean_raw = finite_float(it.get("mean"))
+                    mean_v = mean_raw if mean_raw is not None else -1e9
+                    gain_raw = finite_float(it.get("gain"))
                     primary = mean_v
-                    tie = wf_v if wf_v is not None else (finite_float(it.get("gain")) or -1e9)
+                    tie = wf_v if wf_v is not None else (gain_raw if gain_raw is not None else -1e9)
                     return (-has_blockers, primary, tie)
 
                 top_var = max(full_ok_candidates, key=_snap_rank)
                 top_rank = _snap_rank(top_var)
                 prev_meta = getattr(self, "_best_screened_meta", None)
+                prev_m = finite_float(prev_meta.get("mean")) if isinstance(prev_meta, Mapping) else None
+                prev_t = finite_float(prev_meta.get("tie_gain")) if isinstance(prev_meta, Mapping) else None
                 prev_rank = (
                     (
                         -int(bool(prev_meta.get("has_blockers"))),
-                        finite_float(prev_meta.get("mean")) or -1e9,
-                        finite_float(prev_meta.get("tie_gain")) or -1e9,
+                        prev_m if prev_m is not None else -1e9,
+                        prev_t if prev_t is not None else -1e9,
                     )
                     if isinstance(prev_meta, Mapping)
                     else None
@@ -16640,11 +16403,39 @@ class EvolverTools:
                 res["projected_hidden_runtime_blocker"] = proj_rt["blockers"][0]
             elif proj_rt.get("warnings"):
                 res["projected_hidden_runtime_warning"] = proj_rt["warnings"][0]
+            rt_blks_s, _ = self._validate_template_runtime_and_quadratic_blockers(reports)
+            for r_blk in rt_blks_s:
+                if "O(T²)" in r_blk and "quadratic_probe_blocker" not in res:
+                    res["quadratic_probe_blocker"] = r_blk
+                elif "runtime_cap_blocker" not in res:
+                    res["runtime_cap_blocker"] = r_blk
         cand_evals = (
             self._get_cached_evals(LOCAL_STAGE, cand_dig, active)
             if (res.get("status") == "ok" and cand_dig)
             else None
         )
+        if res.get("status") == "ok" and cand_evals:
+            var_is_non_naive = any(
+                isinstance(r, Mapping)
+                and r.get("status") == "ok"
+                and (
+                    ((sc_r := finite_float(r.get("score"))) is not None and sc_r > 0.01)
+                    or any(
+                        (sk_c := finite_float(c.get("skill"))) is not None and abs(sk_c) > 0.01
+                        for c in (r.get("cells") or ())
+                        if isinstance(c, Mapping)
+                    )
+                )
+                for r in reports.values()
+            )
+            if var_is_non_naive:
+                alias_hits_s = _horizon_aliasing_findings(cand_evals, inc_evals_map=inc_evals)
+                if alias_hits_s:
+                    res["horizon_aliasing_blocker"] = (
+                        f"模板触发多时距预测混叠（Horizon Aliasing）硬拦截（{'、'.join(alias_hits_s[:4])}）："
+                        "在非恒定评估窗口上 h_min 与 h_max 预报数值完全相同（max|Δ| ≤ 1e-12）；"
+                        "请为各时距隔离独立模型权重后再提交。"
+                    )
         if res.get("status") == "ok":
             silent_fb_sc = _detect_silent_fallback_signals(
                 reports,
@@ -16720,7 +16511,6 @@ class EvolverTools:
             is_empty_stage = (
                 report.get("status") == "ok"
                 and _is_empty_stage_report(report, bench=bench_t)
-                and _is_empty_stage_report(ref_task, bench=bench_t)
             )
             if is_empty_stage:
                 skipped_empty_tasks.append(task)
@@ -17490,7 +17280,7 @@ class EvolverTools:
             key=lambda r: (
                 0 if not r.get("has_blockers") else 1,
                 0 if r.get("is_full_scope") else 1,
-                -(finite_float(r.get("local_score")) or -1e9),
+                -(ls if (ls := finite_float(r.get("local_score"))) is not None else -1e9),
             ),
         )[:4]:
             snap_p = Path(str(srec.get("snapshot_dir") or ""))
@@ -17543,15 +17333,24 @@ class EvolverTools:
                 continue
             if _smoke_reports_have_diag_or_probe_error(w_reps):
                 continue
+            non_empty_active = [
+                b
+                for b in active_benches
+                if not (
+                    isinstance(w_reps.get(b.task.id), Mapping)
+                    and w_reps[b.task.id].get("status") == "ok"
+                    and _is_empty_stage_report(w_reps[b.task.id], bench=b)
+                )
+            ]
             ok_scs = [
                 sc
-                for b in active_benches
+                for b in non_empty_active
                 if isinstance(w_reps.get(b.task.id), Mapping)
                 and w_reps[b.task.id].get("status") == "ok"
                 and float(w_reps[b.task.id].get("coverage") or 0.0) >= 0.999
                 and (sc := finite_float(w_reps[b.task.id].get("score"))) is not None
             ]
-            if len(ok_scs) != len(active_benches):
+            if not non_empty_active or len(ok_scs) != len(non_empty_active):
                 continue
             mean_sc = float(sum(ok_scs) / len(ok_scs))
             if mean_sc <= COLD_START_NAIVE_LOCAL_SCORE:
@@ -21194,58 +20993,49 @@ class EvolverTools:
                                         )
                                         pre_g_cur = finite_float(blend_info.get("blend_pre_gain"))
                                         uq_g_cur = finite_float(blend_info.get("blend_uq_gain"))
-                                        # V27 P1-1: Even when probes pass at unconstrained bw (e.g. control_blind=True
-                                        # w=0.50), check if bw suffers pre/uq sign inversion and a strictly smaller
-                                        # probe-safe weight on the grid improves blend_uq_gain!
+                                        # Strictly non-peeking causal step-down on pre/uq sign inversion:
+                                        # NEVER scan/maximize calibration_uq gain across grid weights;
+                                        # apply fixed geometric shrinkage w_geom = max{w in grid : 0 < w <= 0.5*bw}.
                                         sign_inverted = bool(
                                             pre_g_cur is not None
                                             and pre_g_cur > 0.0
                                             and uq_g_cur is not None
                                             and uq_g_cur < 0.0
                                         )
-                                        curve_has_better_small = False
-                                        if sign_inverted and isinstance(blend_info.get("blend_weight_curve"), list):
-                                            for crow in blend_info["blend_weight_curve"]:
-                                                if not isinstance(crow, Mapping):
-                                                    continue
-                                                cw = finite_float(crow.get("w"))
-                                                cuq = finite_float(crow.get("uq_gain"))
-                                                if (
-                                                    cw is not None
-                                                    and 0.0 < cw < bw - 1e-9
-                                                    and cuq is not None
-                                                    and cuq > uq_g_cur + 1e-4
-                                                ):
-                                                    curve_has_better_small = True
-                                                    break
+                                        geom_target_w = max(
+                                            (w for w in BLEND_WEIGHT_GRID if 0.0 < w <= 0.5 * bw + 1e-9),
+                                            default=None,
+                                        )
                                         need_sign_inv_stepdown = bool(
                                             unconstrained_safe
                                             and sign_inverted
-                                            and (
-                                                curve_has_better_small
-                                                or not isinstance(blend_info.get("blend_weight_curve"), list)
-                                            )
+                                            and geom_target_w is not None
+                                            and geom_target_w < bw - 1e-9
                                         )
                                         if unconstrained_safe and not need_sign_inv_stepdown:
                                             res["blend_probe_safe"] = True
                                         else:
-                                            # Probe-safe & sign-inversion-safe blend_w step-down search over smaller
-                                            # positive weights in BLEND_WEIGHT_GRID.
+                                            # Non-peeking probe-safe & fixed geometric step-down search over smaller
+                                            # positive weights in BLEND_WEIGHT_GRID (never peeking at step_uq_g!).
                                             res["blend_probe_safe"] = bool(unconstrained_safe)
-                                            smaller_weights = [
-                                                w
-                                                for w in sorted(BLEND_WEIGHT_GRID, reverse=True)
-                                                if 0.0 < w < bw - 1e-9
-                                            ]
+                                            if need_sign_inv_stepdown and geom_target_w is not None:
+                                                smaller_weights = [
+                                                    w
+                                                    for w in sorted(BLEND_WEIGHT_GRID, reverse=True)
+                                                    if 0.0 < w <= geom_target_w + 1e-9
+                                                ]
+                                            else:
+                                                smaller_weights = [
+                                                    w
+                                                    for w in sorted(BLEND_WEIGHT_GRID, reverse=True)
+                                                    if 0.0 < w < bw - 1e-9
+                                                ]
                                             can_fix_w = _accepts_kwarg(self._compute_causal_blend, "fixed_weight")
                                             chosen_safe: (
                                                 tuple[float, dict[str, Any], dict[str, Any], float] | None
                                             ) = None
                                             best_safe_fallback: (
                                                 tuple[float, dict[str, Any], dict[str, Any], float] | None
-                                            ) = None
-                                            best_sign_inv: (
-                                                tuple[float, float, dict[str, Any], dict[str, Any], float] | None
                                             ) = None
                                             if (
                                                 smaller_weights
@@ -21281,26 +21071,12 @@ class EvolverTools:
                                                     if not step_blend:
                                                         step_blend = {"blend_w": w_step}
                                                     step_pre_g = finite_float(step_blend.get("blend_pre_gain"))
-                                                    step_uq_g = finite_float(step_blend.get("blend_uq_gain"))
                                                     cand_tuple = (w_step, step_blend, step_probe_agg, step_pr)
                                                     if need_sign_inv_stepdown:
-                                                        if (
-                                                            step_uq_g is not None
-                                                            and uq_g_cur is not None
-                                                            and step_uq_g > uq_g_cur + 1e-4
-                                                            and (
-                                                                best_sign_inv is None
-                                                                or step_uq_g > best_sign_inv[0] + 1e-12
-                                                            )
-                                                        ):
-                                                            best_sign_inv = (
-                                                                step_uq_g,
-                                                                w_step,
-                                                                step_blend,
-                                                                step_probe_agg,
-                                                                step_pr,
-                                                            )
-                                                        continue
+                                                        # Deterministic fixed geometric step-down: take first
+                                                        # probe-safe weight at/below 0.5*bw without inspecting uq_gain.
+                                                        chosen_safe = cand_tuple
+                                                        break
                                                     if best_safe_fallback is None:
                                                         best_safe_fallback = cand_tuple
                                                     else:
@@ -21312,22 +21088,10 @@ class EvolverTools:
                                                             and (prev_pre is None or step_pre_g > prev_pre + 1e-12)
                                                         ):
                                                             best_safe_fallback = cand_tuple
-                                                    has_pos_gain = (
-                                                        (step_pre_g is not None and step_pre_g > 0.0)
-                                                        or (
-                                                            step_pre_g is None
-                                                            and step_uq_g is not None
-                                                            and step_uq_g > 0.0
-                                                        )
-                                                    )
-                                                    if has_pos_gain:
+                                                    if step_pre_g is not None and step_pre_g > 0.0:
                                                         chosen_safe = cand_tuple
                                                         break
-                                            if need_sign_inv_stepdown:
-                                                if best_sign_inv is not None:
-                                                    _, w_si, sb_si, sp_si, spr_si = best_sign_inv
-                                                    chosen_safe = (w_si, sb_si, sp_si, spr_si)
-                                            elif chosen_safe is None:
+                                            if chosen_safe is None:
                                                 chosen_safe = best_safe_fallback
                                             if chosen_safe is not None:
                                                 w_safe, safe_blend, safe_probe_agg, safe_pr = chosen_safe
@@ -21365,61 +21129,50 @@ class EvolverTools:
                                 finally:
                                     step_timer.cancel()
                         else:
-                            # Non-probe suite fallback: still allow safe smaller-weight step-down when
-                            # unconstrained bw suffers pre/uq sign inversion and a smaller weight improves uq_gain.
+                            # Non-probe suite fallback: strictly non-peeking fixed geometric step-down
+                            # (0.5 * bw on BLEND_WEIGHT_GRID) without scanning calibration_uq gains.
                             pre_g_np = finite_float(blend_info.get("blend_pre_gain"))
                             uq_g_np = finite_float(blend_info.get("blend_uq_gain"))
-                            curve_np = blend_info.get("blend_weight_curve")
+                            geom_np_w = max(
+                                (w for w in BLEND_WEIGHT_GRID if 0.0 < w <= 0.5 * bw + 1e-9),
+                                default=None,
+                            )
                             if (
                                 pre_g_np is not None
                                 and pre_g_np > 0.0
                                 and uq_g_np is not None
                                 and uq_g_np < 0.0
-                                and isinstance(curve_np, list)
+                                and geom_np_w is not None
+                                and geom_np_w < bw - 1e-9
+                                and _accepts_kwarg(self._compute_causal_blend, "fixed_weight")
                             ):
-                                best_si_w: float | None = None
-                                best_si_uq = uq_g_np
-                                for crow in curve_np:
-                                    if not isinstance(crow, Mapping):
-                                        continue
-                                    cw = finite_float(crow.get("w"))
-                                    cuq = finite_float(crow.get("uq_gain"))
-                                    if (
-                                        cw is not None
-                                        and 0.0 < cw < bw - 1e-9
-                                        and cuq is not None
-                                        and cuq > best_si_uq + 1e-4
-                                    ):
-                                        best_si_uq = cuq
-                                        best_si_w = cw
-                                if best_si_w is not None and _accepts_kwarg(self._compute_causal_blend, "fixed_weight"):
-                                    safe_np_blend = self._compute_causal_blend(
-                                        cand_dig,
-                                        active_benches=active_benches,
-                                        pre_benches=pre_benches,
-                                        task_groups=task_groups,
-                                        ref_tpl_digest=blend_ref_tpl_dig,
-                                        fixed_weight=best_si_w,
-                                    )
-                                    if safe_np_blend:
-                                        res["unconstrained_blend_w"] = bw
-                                        res["unconstrained_blend_pre_gain"] = blend_info["blend_pre_gain"]
-                                        res["unconstrained_blend_uq_gain"] = blend_info["blend_uq_gain"]
-                                        res["blend_stepdown_reason"] = "pre_uq_sign_inversion"
-                                        for stale_k in _BLEND_METRIC_KEYS:
-                                            if stale_k not in safe_np_blend:
-                                                res.pop(stale_k, None)
-                                        res.update(safe_np_blend)
-                                        res["blend_w"] = best_si_w
-                                        if has_non_inc_blend_ref:
-                                            for bk, fk in _FRONTIER_BLEND_KEY_PAIRS:
-                                                if bk == "blend_w":
-                                                    res[fk] = best_si_w
-                                                elif bk in safe_np_blend:
-                                                    res[fk] = safe_np_blend[bk]
-                                                else:
-                                                    res.pop(fk, None)
-                                        _eval_blend_diagnostics_at_w(best_si_w)
+                                safe_np_blend = self._compute_causal_blend(
+                                    cand_dig,
+                                    active_benches=active_benches,
+                                    pre_benches=pre_benches,
+                                    task_groups=task_groups,
+                                    ref_tpl_digest=blend_ref_tpl_dig,
+                                    fixed_weight=geom_np_w,
+                                )
+                                if safe_np_blend:
+                                    res["unconstrained_blend_w"] = bw
+                                    res["unconstrained_blend_pre_gain"] = blend_info["blend_pre_gain"]
+                                    res["unconstrained_blend_uq_gain"] = blend_info["blend_uq_gain"]
+                                    res["blend_stepdown_reason"] = "pre_uq_sign_inversion"
+                                    for stale_k in _BLEND_METRIC_KEYS:
+                                        if stale_k not in safe_np_blend:
+                                            res.pop(stale_k, None)
+                                    res.update(safe_np_blend)
+                                    res["blend_w"] = geom_np_w
+                                    if has_non_inc_blend_ref:
+                                        for bk, fk in _FRONTIER_BLEND_KEY_PAIRS:
+                                            if bk == "blend_w":
+                                                res[fk] = geom_np_w
+                                            elif bk in safe_np_blend:
+                                                res[fk] = safe_np_blend[bk]
+                                            else:
+                                                res.pop(fk, None)
+                                    _eval_blend_diagnostics_at_w(geom_np_w)
             if timed_out_uq or (budget_event is not None and budget_event.is_set()):
                 if completed_uq and "mean" not in res:
                     task_map = res.get("tasks") or {}
@@ -21478,10 +21231,27 @@ class EvolverTools:
             if getattr(getattr(self, "suite_gates", None), "require_probes", False):
                 all_p_ids = [b.task.id for b in all_benches if getattr(b.task, "probes", None)]
                 if all_p_ids:
+                    bench_by_id_p = {b.task.id: b for b in all_benches}
                     active_p_set = {b.task.id for b in active_benches}
                     omitted_p = [tid for tid in all_p_ids if tid not in active_p_set]
+
+                    def _uq_probe_verified(tid: str) -> bool:
+                        rep_u = uq_reports.get(tid)
+                        if isinstance(rep_u, Mapping) and _is_empty_stage_report(
+                            rep_u, bench=bench_by_id_p.get(tid)
+                        ):
+                            return True
+                        p_u = rep_u.get("probes") if isinstance(rep_u, Mapping) else None
+                        return isinstance(p_u, Mapping) and not _is_transient_probe_summary(p_u)
+
+                    all_probes_ok = (
+                        bool(eff_run_probes)
+                        and not omitted_p
+                        and not bool(res.get("budget_capped"))
+                        and all(_uq_probe_verified(tid) for tid in all_p_ids)
+                    )
                     res["probe_scope"] = "fast_subset" if omitted_p else "full"
-                    res["full_probe_verified"] = bool(eff_run_probes and not omitted_p)
+                    res["full_probe_verified"] = all_probes_ok
                     if omitted_p:
                         res["omitted_probe_tasks"] = omitted_p
             return res
@@ -22965,6 +22735,9 @@ class EvolverTools:
                                 reg.remove_package(m_dist.group(1))
             else:
                 unlocked_ids: list[str] = []
+                installed_pkg_aliases: set[str] = set()
+                for spec_s in list(res.get("packages") or clean_pkgs):
+                    installed_pkg_aliases |= _package_import_aliases(str(spec_s))
                 with contextlib.suppress(Exception):
                     from ..episodes.models.catalog import catalog_ids_for_repo
 
@@ -22975,11 +22748,16 @@ class EvolverTools:
                     )
                     for r_id in sorted(acq_repos):
                         for c_mid in catalog_ids_for_repo(r_id):
-                            if (
-                                c_mid in MODEL_CATALOG
-                                and self.model_context.is_model_allowed(c_mid, category="pretrained")
-                                and c_mid not in unlocked_ids
-                            ):
+                            if c_mid not in MODEL_CATALOG or c_mid in unlocked_ids:
+                                continue
+                            spec_m = MODEL_CATALOG[c_mid]
+                            req_m = {
+                                str(r).strip().lower()
+                                for r in (*spec_m.requires_packages, *spec_m.optional_packages)
+                            } - {"torch", "numpy", "scipy"}
+                            if not req_m or not (installed_pkg_aliases & req_m):
+                                continue
+                            if self.model_context.is_model_allowed(c_mid, category="pretrained"):
                                 unlocked_ids.append(c_mid)
                 if unlocked_ids:
                     res["unlocked_model_ids"] = unlocked_ids
@@ -24753,15 +24531,7 @@ class EvolverTools:
             if self._model_tools_enabled()
             else COLLECT_INSPECT_TIMEOUT_SECONDS
         )
-        self._scalar_only.clear()  # recompute from final directories so stale interactive checks never poison siblings
-        self._template_sigs.clear()
-        self._template_digests.clear()
-        self._template_means.clear()
-        self._checked_template_digests.clear()
-        self._checked_template_families.clear()
-        self._checked_template_sigs.clear()
-        self._checked_template_means.clear()
-        self._checked_non_template_shells.clear()
+        self._clear_collect_inspection_state()
 
         use_internal_inspect = (
             type(self).inspect is EvolverTools.inspect and "inspect" not in self.__dict__
@@ -24885,22 +24655,9 @@ class EvolverTools:
         for result in found:
             name = result["name"]
             if not result["ok"] or name not in edits:
-                if (
-                    result.get("cold_start_prose_only")
-                    and result.get("status") == "invalid"
-                    and name in self._edits
-                    and accepted_names
-                ):
-                    prior_edits = {prev: edits[prev] for prev in accepted_names if prev in edits}
-                    hard_overlap = (
-                        self.overlap_problems(name, {**prior_edits, name: self._edits[name]}, use_collected=True)
-                        if prior_edits else []
-                    )
-                    if hard_overlap:
-                        result["status"] = "duplicate"
-                        result["problems"] = [*result.get("problems", []), *hard_overlap]
                 continue
-            # Defense-in-depth: never let a template-edited candidate exit collect() with unverified probes
+            # Defense-in-depth (fail-closed): never let a template-edited candidate exit collect()
+            # unless full_probe_verified is explicitly True.
             smoke_c = result.get("smoke")
             tpl_edited_c = any(
                 str(ch.get("path") or "").startswith("template/")
@@ -24911,8 +24668,7 @@ class EvolverTools:
                 require_probes_collect
                 and probe_benches_collect
                 and tpl_edited_c
-                and isinstance(smoke_c, dict)
-                and smoke_c.get("full_probe_verified") is False
+                and (not isinstance(smoke_c, Mapping) or smoke_c.get("full_probe_verified") is not True)
             ):
                 result["ok"] = False
                 result["status"] = "invalid"
@@ -24955,17 +24711,6 @@ class EvolverTools:
                 result["status"] = "duplicate"
                 result["template_only"] = False
                 result["problems"] = [*result.get("problems", []), clonal_msg]
-                continue
-            prior_edits = {prev: edits[prev] for prev in accepted_names}
-            hard_overlap = (
-                self.overlap_problems(name, {**prior_edits, name: edits[name]}, use_collected=True)
-                if prior_edits else []
-            )
-            if hard_overlap:
-                result["ok"] = False
-                result["status"] = "duplicate"
-                result["template_only"] = False
-                result["problems"] = [*result.get("problems", []), *hard_overlap]
                 continue
             if result.get("cold_start_prose_pivot") and accepted_cold_start_pivot is not None:
                 result["ok"] = False

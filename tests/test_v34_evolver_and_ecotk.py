@@ -1271,12 +1271,13 @@ class TestV34StockEcotkPhysicsAndPurity(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
-        # 3) Control knowledge & seed skill docs cover phase alignment & sparse-past missingness
+        # 3) Control knowledge doc preserves physical principles without coupling to stock ecotk symbol names
         gh_doc = GREENHOUSE_KNOWLEDGE_CONTROL.read_text(encoding="utf-8")
         self.assertIn("heating_setpoint", gh_doc)
         self.assertIn("past_missing_share", gh_doc)
-        self.assertIn("phase_aligned_control_delta", gh_doc)
+        self.assertIn("a(t + h) - a(t + h - season_steps)", gh_doc)
         self.assertIn("season_steps", gh_doc)
+        self.assertNotIn("ecotk.", gh_doc)
 
         skill_doc = SEED_FEATURES_SKILL.read_text(encoding="utf-8")
         self.assertIn("a(t+h) - a(t+h-P)", skill_doc)
