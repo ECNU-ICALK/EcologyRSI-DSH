@@ -1095,6 +1095,14 @@ def cmd_evolve_show(args: argparse.Namespace) -> int:
             )
             partial = f" (incomplete: {_missing(body.get('missing'))})" if body.get("complete") is False else ""
             print(f"\nverified on {name}: {means}{gain}{partial}")
+    v_failures = verification.get("failures") or {}
+    if isinstance(v_failures, dict):
+        for fkey, frec in v_failures.items():
+            if isinstance(frec, dict):
+                print(
+                    f"\nverification failed on {fkey}: "
+                    f"{frec.get('error_type') or 'Error'}: {str(frec.get('message') or frec.get('error') or '')[:240]}"
+                )
     with Ledger(args.ledger) as ledger:
         spent = spent_by(ledger, view)
     print(f"\nspent: {spent['tokens']:,} tokens ({spent['metered_tokens']:,} metered) on "

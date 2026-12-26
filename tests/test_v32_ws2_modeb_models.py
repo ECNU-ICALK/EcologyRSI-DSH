@@ -273,10 +273,10 @@ class TestV32WS2ModeBModels(unittest.TestCase):
                 )
                 np.testing.assert_allclose(fc_mf0, fc_mf_fut, atol=1e-10)
 
-                # action_policy={"y0": {"u1": "masked"}} + spec["probes"] expected_sign=0.0 on (y1, u0)
+                # Explicit per-target action_policy in params + spec["action_policy"] (probes never inferred)
                 spec_probe = {
                     **spec,
-                    "probes": [{"target": "y1", "column": "u0", "expected_sign": 0.0}],
+                    "action_policy": {"y1": {"u0": "masked"}},
                 }
                 ap_params = {"action_policy": {"y0": {"u1": "masked"}}, "batch_size": 2}
                 fc_ap0, _ = wm._run_tsfm_batch(

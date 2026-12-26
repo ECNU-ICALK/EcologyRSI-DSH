@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Automated deterministic source release, Colab notebook sync, and core-purity verifier (V31 Pillar 5 & 6).
+"""Automated deterministic source release, Colab notebook sync, and core-purity verifier.
 
 Usage:
-  python scripts/build_colab_release.py --release v31
+  python scripts/build_colab_release.py --release v35
   python scripts/build_colab_release.py --check
 """
 
@@ -21,16 +21,35 @@ import subprocess
 import sys
 import tarfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-DEFAULT_RELEASE = "v31"
+
+def _default_bootstrap_max_steps_from_core() -> int:
+    """Derive Colab default ``bootstrap_max_steps`` directly from ``EvolveConfig`` SSoT."""
+
+    try:
+        src_dir = str(REPO_ROOT / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from ecogym.evolution.loop import EvolveConfig
+
+        for fld in fields(EvolveConfig):
+            if fld.name == "bootstrap_max_steps":
+                return max(2, int(fld.default))
+    except Exception:
+        pass
+    return 3
+
+
+DEFAULT_RELEASE = "v35"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
+DEFAULT_NOTEBOOKS_DIR_REL = f"dist/{DEFAULT_RELEASE}_notebooks"
 V31_NOTEBOOKS_DIR_REL = "dist/v31_notebooks"
 
 # Minimal reproducible build inputs needed for `uv pip install -e /opt/ecogym/repo` in Colab.
@@ -43,14 +62,10 @@ TARBALL_TOP_FILES: tuple[str, ...] = (
 )
 TARBALL_TOP_DIRS: tuple[str, ...] = ("src",)
 
-DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS = 3
+DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS = _default_bootstrap_max_steps_from_core()
 MIN_COLAB_BOOTSTRAP_MAX_STEPS = 2
 
 EXPECTED_SRC_SHA_RE = re.compile(r'^(EXPECTED_SRC_SHA\s*=\s*")([0-9a-fA-F]*)(")$', re.MULTILINE)
-BOOTSTRAP_MAX_STEPS_RE = re.compile(
-    r'^(\s*"bootstrap_max_steps"\s*:\s*)(\d+)(\s*,?\s*(?:#.*)?)$',
-    re.MULTILINE,
-)
 DRIVE_PERSIST_ASSIGN_RE = re.compile(
     r'^(DRIVE_PERSIST_DIR\s*=\s*Path\("/content/drive/MyDrive/EcologyRSI_Colab_Persist/)([^"]+)("\))$',
     re.MULTILINE,
@@ -99,18 +114,22 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
     "prophet",
 )
 
-_V31_BANNER_SUMMARY = (
-    "基于全历史逐版本审计与 V31/V32 闭环加固完成最终可交付基线——"
-    "V31 六大搜索力恢复与去官僚化重构（单调无棘轮探针门控、移除 ~32+ Goodhart 前置硬拦截并落地跨代功能克隆去重"
-    "与零搭便车双循环协同、SE 校准内循环与 10/24 两层内联探针、去处方化提示词、`boot=3`/`MIN_STAGE_MINUTES=20`/"
-    "`10.5h` 自动留出验证、`apply_sign_preserving_blend` 与预训练激活）+"
-    "V32 50+ 项高把握根因修复（同口径 `active_stream_seconds` 防误杀健康长上下文回合、线程隔离 `_ToolLoopBreaker`、"
-    "`ecotk/backtest.py` 逐格稀疏准入、Mode B Chronos 中位数/日出零保护/因果动作掩码/ONNX 与 `sandbox_py` 分组扇出/"
-    "`stage_dense` 缓存守卫与防 OOM 分块验证、外循环 `TaskPair.incumbent_active_control_pass_rate` 单一门控真源与"
-    "小 K 单调性/接力子集探针/混合封存配对、`evolver.py` 复活局部→留出衰减校准与 Track-2 熔断、`beam.py` 同尺度精英与"
-    " 7 轴统一分类、`playbook.py` 确定性机制冷却、`Service` 锁外续跑/波次留出预留真源/混合封存接口与"
-    "跨 VM 中断留出自动补验）。"
+_RELEASE_BANNER_SUMMARY = (
+    "基于 V31–V35 全链路第一性原理架构根治完成最终可交付基线——"
+    "Mode B 引入与请求配置完全解耦的 `policy_contract.CompiledPolicyProof`"
+    "（杜绝未掩码多目标 GBDT 误判为策略已编译）、移除 `spec['probes']` 评估探针符号自动注入、"
+    "`TabMNet` 单调头排除 AdamW 权重衰减膨胀（改为对 `softplus(w)` 施加 L2）并消除双头叠射、"
+    "`timesfm25` XReg 严格按单起点计算协变量方差并经统一 `_resolve_tsfm_action_policy` fail-closed 过滤、"
+    "统一内建序列与 ONNX 按目标名 `control_mask` 扇出与多输入名识别、"
+    "补齐 `fit_tabular`/`fit_sequence` GPU 显存回收与 `_SESSIONS` CPU 卸载、"
+    "`client_shim` 对齐 V33 `revision_aliases` 及跨模块统一 Chronos-3/TiRex-2/TabICL/TabPFN 能力探针真源；"
+    "持久化 `verify_failed` 账本事件（跨 VM 抢占重启保留 `LeakageError` 守卫）、"
+    "`Service.close()` 引入 `RunWriterLease` CAS 防覆写终态 `stop_reason`、"
+    "修正零采纳运行 `Service.resumable()` 单臂预留，以及 Colab Mode B GPU 显式预设"
+    "（核心库默认 `model_pretrained_enabled=False`，Colab GPU 模板显式预设 `True`）、"
+    "Cell 2 CUDA `torch`/`onnxruntime` ABI 约束钉住与 Cell 3 版本感知 `replay_code`。"
 )
+_V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
 
 @dataclass(frozen=True)
@@ -123,7 +142,7 @@ class ReleaseVariant:
     evo_label_template: str
 
 
-V31_VARIANTS: tuple[ReleaseVariant, ...] = (
+RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
     ReleaseVariant(
         slug="GH1_ModeA_CPU_C12",
         template_rel=MODE_A_TEMPLATE,
@@ -215,12 +234,11 @@ V31_VARIANTS: tuple[ReleaseVariant, ...] = (
         ),
     ),
 )
+V31_VARIANTS = RELEASE_VARIANTS
 
 
 def _notebooks_dir_rel(release_tag: str) -> str:
     tag = release_tag.lower()
-    if tag == DEFAULT_RELEASE:
-        return V31_NOTEBOOKS_DIR_REL
     return f"dist/{tag}_notebooks"
 
 
@@ -350,18 +368,18 @@ def _update_template_notebook(
         c0_lines[0] = re.sub(r"^(# EcologyRSI-DSH )V\d+", rf"\1{release_upper}", c0_lines[0])
 
     new_banner_line = (
-        f"  - **最新交付基线（{release_upper} Commit `{git_sha}` · SHA256 `{sha12}`）**：{_V31_BANNER_SUMMARY}\n"
+        f"  - **最新交付基线（{release_upper} Commit `{git_sha}` · SHA256 `{sha12}`）**：{_RELEASE_BANNER_SUMMARY}\n"
     )
     out_lines: list[str] = []
     inserted = False
     for line in c0_lines:
-        # Remove any previous V30 banner line so repeated runs are idempotent
+        # Remove any previous banner line for the same release tag so repeated runs are idempotent.
         if f"最新交付基线（{release_upper} Commit `" in line or f"**{release_upper} 交付基线（Commit `" in line:
             if not inserted:
                 out_lines.append(new_banner_line)
                 inserted = True
             continue
-        # Demote prior "最新交付基线（V28 Commit ..." to "V28 交付基线（Commit ..."
+        # Demote prior "最新交付基线（Vxx Commit ..." to "Vxx 交付基线（Commit ..."
         m_prev = re.match(r"^(\s*-\s+\*\*)最新交付基线（(V\d+)\s+(Commit\s+`[^`]+`[^）]*)）(\*\*：.*)$", line)
         if m_prev:
             if not inserted:
@@ -376,15 +394,8 @@ def _update_template_notebook(
         out_lines.append(new_banner_line)
     _set_cell_source_text(c0, "".join(out_lines))
 
-    # 2. Update every EXPECTED_SRC_SHA assignment and restore bootstrap_max_steps default >= 2 (default 3)
+    # 2. Update every EXPECTED_SRC_SHA assignment (configs live in templates & are validated, never regex-mutated).
     sha_updates = 0
-
-    def _upgrade_boot_steps(m: re.Match[str]) -> str:
-        cur = int(m.group(2))
-        if cur < MIN_COLAB_BOOTSTRAP_MAX_STEPS:
-            return f"{m.group(1)}{DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS}{m.group(3)}"
-        return m.group(0)
-
     for cell in updated["cells"]:
         if cell.get("cell_type") != "code":
             continue
@@ -392,7 +403,6 @@ def _update_template_notebook(
         new_text, n_sub = EXPECTED_SRC_SHA_RE.subn(rf"\g<1>{src_sha}\g<3>", text)
         if n_sub:
             sha_updates += n_sub
-        new_text = BOOTSTRAP_MAX_STEPS_RE.sub(_upgrade_boot_steps, new_text)
         if new_text != text:
             _set_cell_source_text(cell, new_text)
     if sha_updates < 2:
@@ -595,8 +605,8 @@ def _has_best_effort_chronos_install(cell2_src: str) -> bool:
     return False
 
 
-def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
-    """Verify V31 Pillar 5 & 6 Colab contracts: configurable 10.5h deadline, defaults, and Mode B chronos/isolation."""
+def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
+    """Verify Colab execution contracts: 10.5h deadline, defaults, durable verify guard & Mode B ABI/replay."""
 
     errors: list[str] = []
     try:
@@ -643,6 +653,10 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
         errors.append(
             f"{nb_path}:cell4: interrupted holdout recovery must send AUTO_VERIFY_HOLDOUT with '\"force\": True'"
         )
+    if "LeakageError" not in c4_src or "failures" not in c4_src:
+        errors.append(
+            f"{nb_path}:cell4: holdout recovery guard must inspect durable verified.failures / LeakageError"
+        )
 
     try:
         base_cfg, domain_cfgs = _extract_cell4_static_configs(c4_src)
@@ -669,6 +683,14 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
             errors.append(
                 f"{nb_path}:cell2: Mode B must include best-effort non-fatal (try + check=False) "
                 "chronos-forecasting install in MODEL_VENV"
+            )
+        if "-c" not in c2_src or "onnxruntime" not in c2_src:
+            errors.append(
+                f"{nb_path}:cell2: Mode B optional installs must pin CUDA torch/onnxruntime ABI via constraints (-c)"
+            )
+        if "version_satisfies_spec" not in c3_src:
+            errors.append(
+                f"{nb_path}:cell3: Mode B replay_code must verify installed versions via version_satisfies_spec"
             )
         if "snapshot_download" in c2_src or "snapshot_download" in c3_src or "snapshot_download" in c4_src:
             errors.append(f"{nb_path}: Mode B must not pre-download weights via snapshot_download")
@@ -721,6 +743,9 @@ def validate_v31_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]
                 f"got {cfg.get('model_pretrained_enabled')!r}"
             )
     return errors
+
+
+validate_v31_colab_contracts = validate_colab_contracts
 
 
 def _extract_expected_shas(nb_path: Path) -> list[str]:

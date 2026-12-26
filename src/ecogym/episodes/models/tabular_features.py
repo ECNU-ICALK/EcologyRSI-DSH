@@ -331,7 +331,11 @@ def normalize_action_policy(
 def infer_action_policy_from_specs(
     specs: Sequence[Mapping[str, Any] | None],
 ) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
-    """Infer neutral/explicit per-target ``action_policy`` and ``control_mask`` from task specs."""
+    """Extract explicit agent-authored per-target ``action_policy`` and ``control_mask`` from task specs.
+
+    Evaluation ``spec["probes"]`` definitions are strictly ignored so causal constraints never leak
+    from evaluation probes into model weights.
+    """
 
     inferred_policy: dict[str, dict[str, str]] = {}
     inferred_mask: dict[str, list[str]] = {}
@@ -350,24 +354,6 @@ def infer_action_policy_from_specs(
                     if col not in merged:
                         merged.append(col)
                 inferred_mask[t_name] = merged
-        raw_probes = spec.get("probes")
-        if isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
-            for probe in raw_probes:
-                if not isinstance(probe, Mapping):
-                    continue
-                p_tgt = str(probe.get("target") or "").strip()
-                p_col = str(probe.get("column") or "").strip()
-                if not p_tgt or not p_col:
-                    continue
-                raw_sign = probe.get("expected_sign")
-                if raw_sign is None or isinstance(raw_sign, bool):
-                    continue
-                try:
-                    sgn = float(raw_sign)
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(sgn) and sgn == 0.0:
-                    inferred_policy.setdefault(p_tgt, {}).setdefault(p_col, "masked")
     return inferred_policy, inferred_mask
 
 

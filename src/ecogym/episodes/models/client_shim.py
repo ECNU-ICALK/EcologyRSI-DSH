@@ -2000,11 +2000,25 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
 
     fallback_path = ""
     saw_escaping_local = False
+    clean_repo_low = clean_repo.lower()
     for entry in state.get("models") or []:
-        if not isinstance(entry, dict) or entry.get("repo_id") != clean_repo:
+        if not isinstance(entry, dict) or str(entry.get("repo_id") or "").strip().lower() != clean_repo_low:
             continue
-        if clean_rev and entry.get("revision") != clean_rev and entry.get("resolved_revision") != clean_rev:
-            continue
+        if clean_rev:
+            raw_aliases = entry.get("revision_aliases")
+            rev_aliases = (
+                {{str(a).strip() for a in raw_aliases if str(a).strip()}}
+                if isinstance(raw_aliases, (list, tuple))
+                else set()
+            )
+            entry_revs = {{
+                str(entry.get("revision") or "").strip(),
+                str(entry.get("resolved_revision") or "").strip(),
+                str(entry.get("requested_revision") or "").strip(),
+                *rev_aliases,
+            }}
+            if clean_rev not in entry_revs:
+                continue
         resolved_candidate = ""
         rel_path = str(entry.get("rel_path") or "").strip()
         if rel_path and acq_root is not None:

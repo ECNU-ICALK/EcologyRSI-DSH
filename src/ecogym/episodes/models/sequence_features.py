@@ -63,15 +63,6 @@ _SEQUENCE_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset({
 })
 
 _SAFE_CONTROL_BLIND_ROLES: frozenset[str] = frozenset({"environment", "calendar", "forecast"})
-_PROBE_CONDITION_KEYS: tuple[str, ...] = (
-    "condition_column",
-    "condition_eq",
-    "condition_gt",
-    "condition_lt",
-    "condition_ge",
-    "condition_le",
-    "condition_in",
-)
 _STEP_STR_RE = re.compile(
     r"^(?:pt)?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)$",
     re.IGNORECASE,
@@ -232,22 +223,17 @@ def infer_sequence_sign_policy_from_specs(
     *,
     include_signed_probes: bool = True,
 ) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
-    """Infer per-(target, covariate) causal sign policies from task specs cleanly.
+    """Extract explicit agent-authored per-(target, covariate) causal sign policies from task specs.
 
-    Reads explicit ``action_policy`` / ``control_mask`` / ``covariate_signs`` / ``monotone_policy``
-    and task-declared ``probes``:
-    - Unconditional ``expected_sign == 0`` probes -> ``"masked"`` (exact zero sensitivity).
-    - Conditional ``expected_sign == 0`` probes (with ``condition_column``/``condition_eq``/etc.,
-      e.g. uninoculated invariance) do NOT unconditionally mask active controls.
-    - Consistent signed ``expected_sign > 0`` / ``< 0`` probes (covering BOTH action and per-column
-      environment covariates) -> ``"positive"`` / ``"negative"`` unless contradicted across tasks.
-    - Explicit ``action_policy`` entries always take precedence over probe-inferred signs.
+    Reads strictly explicit ``action_policy`` / ``control_mask`` / ``covariate_signs`` /
+    ``monotone_policy`` declarations. Evaluation ``spec["probes"]`` definitions are NEVER
+    inspected or auto-compiled into model weights (preventing evaluation-oracle leakage).
+    The ``include_signed_probes`` parameter is retained solely for call-site backward compatibility.
     """
 
+    del include_signed_probes
     explicit_pol: dict[str, dict[str, str]] = {}
     inferred_mask: dict[str, list[str]] = {}
-    probe_signs: dict[tuple[str, str], set[int]] = {}
-    uncond_zeros: set[tuple[str, str]] = set()
 
     for spec in specs:
         if not isinstance(spec, Mapping):
@@ -281,49 +267,7 @@ def infer_sequence_sign_policy_from_specs(
                     for cname, mode in a_map.items():
                         explicit_pol.setdefault(t_name, {}).setdefault(cname, mode)
 
-        raw_probes = spec.get("probes")
-        if isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
-            for probe in raw_probes:
-                if not isinstance(probe, Mapping):
-                    continue
-                p_tgt = str(probe.get("target") or "").strip()
-                p_col = str(
-                    probe.get("column") or probe.get("action_column") or probe.get("covariate") or ""
-                ).strip()
-                if not p_tgt or not p_col:
-                    continue
-                raw_sign = probe.get("expected_sign")
-                if raw_sign is None or isinstance(raw_sign, bool):
-                    continue
-                try:
-                    sgn = float(raw_sign)
-                except (TypeError, ValueError):
-                    continue
-                if not math.isfinite(sgn):
-                    continue
-                has_condition = any(probe.get(ck) is not None for ck in _PROBE_CONDITION_KEYS)
-                pair = (p_tgt, p_col)
-                if sgn == 0.0:
-                    if not has_condition:
-                        uncond_zeros.add(pair)
-                        probe_signs.setdefault(pair, set()).add(0)
-                elif include_signed_probes:
-                    probe_signs.setdefault(pair, set()).add(1 if sgn > 0.0 else -1)
-
-    out_pol: dict[str, dict[str, str]] = {t: dict(m) for t, m in explicit_pol.items()}
-    for (p_tgt, p_col), sign_set in probe_signs.items():
-        if p_col in out_pol.get(p_tgt, {}):
-            continue
-        if len(sign_set) != 1:
-            continue
-        only_sgn = next(iter(sign_set))
-        if only_sgn == 0 and (p_tgt, p_col) in uncond_zeros:
-            out_pol.setdefault(p_tgt, {})[p_col] = "masked"
-        elif only_sgn > 0:
-            out_pol.setdefault(p_tgt, {})[p_col] = "positive"
-        elif only_sgn < 0:
-            out_pol.setdefault(p_tgt, {})[p_col] = "negative"
-    return out_pol, inferred_mask
+    return {t: dict(m) for t, m in explicit_pol.items()}, inferred_mask
 
 
 def build_future_channel_metadata(

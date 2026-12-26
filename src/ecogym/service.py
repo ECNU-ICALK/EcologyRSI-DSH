@@ -1185,7 +1185,13 @@ class Service:
         view["stale"] = not view["active"] and self._stale(view)
         with self._state_lock:
             recorded_error = self._errors.get(run_id)
-        view["error"] = view.get("error") or recorded_error
+        durable_verify_err = (
+            str(last_f.get("error") or "") or None
+            if isinstance((view.get("verification") or {}).get("last_failure"), Mapping)
+            and (last_f := (view.get("verification") or {}).get("last_failure"))
+            else None
+        )
+        view["error"] = view.get("error") or durable_verify_err or recorded_error
         view["task_references"] = references
         view["resume_plan"] = self.resume_plan(view)
         return view
@@ -1487,12 +1493,11 @@ class Service:
                     self._starting.discard(resume_token)
                     self._starting_done.notify_all()
             if closing:
-                with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
-                    ledger.append(run_id, "evolve_failed", {
-                        "error": "the service shut down before the resumed run thread started",
-                        "stopped": True,
-                        "reason": "shutdown",
-                    })
+                self._append_shutdown_failed_cas(
+                    run_id,
+                    error="the service shut down before the resumed run thread started",
+                    reason="shutdown",
+                )
                 raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "the service is shutting down")
         finally:
             with self._jobs:
@@ -1519,14 +1524,15 @@ class Service:
         except (KeyError, TypeError, ValueError):
             return None
         if cfg.deadline_unix is not None:
-            finished_gens = [
-                r for r in (view.get("rounds") or ())
-                if isinstance(r, Mapping) and r.get("finished")
-            ]
+            seed_dig = str(
+                ((view.get("seed") or {}) if isinstance(view.get("seed"), Mapping) else {}).get("digest") or ""
+            )
+            inc_dig = str(view.get("incumbent") or "")
+            has_adopted = bool(inc_dig and seed_dig and inc_dig != seed_dig) or bool(view.get("adoptions"))
             reserve = compute_holdout_verify_reserve_seconds(
                 cfg,
                 view,
-                assume_two_arms=bool(finished_gens),
+                assume_two_arms=has_adopted,
             )
             if float(cfg.deadline_unix) - time.time() <= reserve + AUTO_RESUME_DEADLINE_MARGIN_SECONDS:
                 return None
@@ -1713,8 +1719,23 @@ class Service:
                             allow_mixed_scope=allow_mixed_scope,
                         )
                 except Exception as error:
+                    err_type = type(error).__name__
+                    err_msg = str(error)
+                    err_text = f"verification failed: {err_type}: {err_msg}"
                     with self._state_lock:
-                        self._errors[run_id] = f"verification failed: {type(error).__name__}: {error}"
+                        self._errors[run_id] = err_text
+                    with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                        ledger.append(
+                            run_id,
+                            "verify_failed",
+                            {
+                                "kind": str(kind),
+                                "stage": str(stage) if stage else None,
+                                "error_type": err_type,
+                                "message": err_msg[:1000],
+                                "error": err_text[:1000],
+                            },
+                        )
                 finally:
                     with self._jobs:
                         if self._verifying.get(run_id) is threading.current_thread():
@@ -2256,12 +2277,74 @@ class Service:
             if pair else None,
         }
 
+    def _append_shutdown_failed_cas(
+        self,
+        run_id: str,
+        *,
+        error: str,
+        reason: str | None,
+        evolution: Any | None = None,
+    ) -> bool:
+        """Append ``evolve_failed`` under ``RunWriterLease`` CAS only if the run is not already terminal.
+
+        Never overwrites an already-terminal ``finished``, ``stopped`` (e.g. ``reason="user"``), or
+        ``failed`` state recorded by the run thread right before shutdown timeout.
+        """
+
+        from .evolution import fold as fold_evolution
+
+        payload = {
+            "error": str(error),
+            "stopped": True,
+            "reason": reason or "shutdown",
+        }
+
+        def _is_terminal(events: Sequence[Any]) -> bool:
+            if not events or events[0].kind != "evolve_started":
+                return True
+            return fold_evolution(events)["status"] in ("finished", "stopped", "failed")
+
+        lease_lock = getattr(evolution, "_lease_lock", None) if evolution is not None else None
+        active_lease = getattr(evolution, "_writer_lease", None) if evolution is not None else None
+        if active_lease is not None and getattr(active_lease, "active", False) and active_lease.run_id == run_id:
+            try:
+                with lease_lock if lease_lock is not None else contextlib.nullcontext():
+                    lease_now = getattr(evolution, "_writer_lease", None)
+                    if lease_now is not None and lease_now.active and lease_now.run_id == run_id:
+                        with Ledger(self.ledger_path) as ledger:
+                            events = ledger.events(run_id)
+                            if _is_terminal(events):
+                                return False
+                        lease_now.sync_tip()
+                        with Ledger(self.ledger_path) as ledger:
+                            if _is_terminal(ledger.events(run_id)):
+                                return False
+                        lease_now.append("evolve_failed", payload)
+                        return True
+            except LedgerConflict:
+                return False
+
+        try:
+            with Ledger(self.ledger_path) as ledger:
+                events = ledger.events(run_id)
+                if _is_terminal(events):
+                    return False
+                tip_seq = events[-1].seq
+                with ledger.writer_lease(run_id, after=tip_seq) as lease:
+                    events_now = ledger.events(run_id)
+                    if _is_terminal(events_now):
+                        return False
+                    lease.append("evolve_failed", payload)
+                    return True
+        except LedgerConflict:
+            return False
+
     def close(self, timeout: float = 30.0) -> bool:
         """Stop everything this service runs; True when every thread ended in time.
 
         Evolution runs end as stopped (resumable), holdout episodes as interrupted, a sealed verification
         keeps the tasks it finished. A run whose thread is still busy at the deadline is recorded as stopped
-        here, so the ledger never says running for a process that is about to exit.
+        under ``RunWriterLease`` CAS only if it has not already reached a terminal state.
         """
 
         self._closing.set()
@@ -2295,27 +2378,14 @@ class Service:
             still_starting = bool(self._starting)
         busy = [run_id for run_id, thread in threads.items() if thread.is_alive()]
         if busy:
-            from .evolution import fold as fold_evolution
-
             for run_id in busy:
                 if run_id in evolutions:
-                    with Ledger(self.ledger_path) as ledger:
-                        events = ledger.events(run_id)
-                        if (
-                            events
-                            and events[0].kind == "evolve_started"
-                            and fold_evolution(events)["status"] == "finished"
-                        ):
-                            continue
-                        ledger.append(
-                            run_id,
-                            "evolve_failed",
-                            {
-                                "error": "the service stopped while a step was still running",
-                                "stopped": True,
-                                "reason": evolutions[run_id].stop_reason,
-                            },
-                        )
+                    self._append_shutdown_failed_cas(
+                        run_id,
+                        error="the service stopped while a step was still running",
+                        reason=evolutions[run_id].stop_reason,
+                        evolution=evolutions[run_id],
+                    )
         try:
             from .episodes.models import shutdown_model_broker
 

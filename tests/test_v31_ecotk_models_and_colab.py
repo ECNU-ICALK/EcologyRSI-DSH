@@ -245,7 +245,8 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
         cls.rel = _load_module("_test_v31_build_colab_release_2", RELEASE_SCRIPT_PATH)
 
     def test_release_module_v31_defaults_and_variants(self) -> None:
-        self.assertEqual(self.rel.DEFAULT_RELEASE, "v31")
+        self.assertEqual(self.rel.DEFAULT_RELEASE, "v35")
+        self.assertEqual(self.rel.DEFAULT_NOTEBOOKS_DIR_REL, "dist/v35_notebooks")
         self.assertEqual(self.rel.V31_NOTEBOOKS_DIR_REL, "dist/v31_notebooks")
         self.assertEqual(len(self.rel.V31_VARIANTS), 6)
         slugs = [v.slug for v in self.rel.V31_VARIANTS]
@@ -285,7 +286,7 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
         self.assertEqual(self.rel.check_release(REPO_ROOT, require_dist=has_dist), [])
 
-        # CLI --check works with zero extra flags (uses default --tag v31)
+        # CLI --check works with zero extra flags (uses default --tag v35)
         cli_cmd = [sys.executable, str(RELEASE_SCRIPT_PATH), "--check"]
         if not has_dist:
             cli_cmd.append("--allow-missing-dist")
@@ -293,7 +294,7 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         out_json = json.loads(proc.stdout)
         self.assertEqual(out_json["status"], "ok")
-        self.assertEqual(out_json["release"], "v31")
+        self.assertEqual(out_json["release"], self.rel.DEFAULT_RELEASE)
 
     def test_v31_contract_validator_catches_regressions(self) -> None:
         mode_b_orig = json.loads((REPO_ROOT / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
@@ -358,11 +359,13 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
             ecotk_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ECOTK_MODELS_PATH, ecotk_dst)
 
-            # Default build_release() -> v31 under dist/v31_notebooks/
+            # Default build_release() -> v35 under dist/v35_notebooks/
             info1 = self.rel.build_release(troot, git_sha="abc1234")
-            self.assertEqual(info1["release"], "v31")
+            self.assertEqual(info1["release"], self.rel.DEFAULT_RELEASE)
             self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
-            self.assertTrue(all(nb.startswith("dist/v31_notebooks/") for nb in info1["notebooks"]))
+            self.assertTrue(
+                all(nb.startswith(f"dist/{self.rel.DEFAULT_RELEASE}_notebooks/") for nb in info1["notebooks"])
+            )
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
             # Re-running build_release() is byte-for-byte idempotent
