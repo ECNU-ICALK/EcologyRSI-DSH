@@ -2105,12 +2105,8 @@ def _build_serve_exog_and_future_buckets(
             bucket = _tf.canonical_role_bucket(raw_role)
             if bucket not in fut_buckets:
                 bucket = role_buckets[-1]
-            if control_blind:
-                # Fail closed: mask declared action columns AND any undeclared future column whose role is unknown.
-                if bucket == "action":
-                    continue
-                if not raw_role and _tf.canonical_role_bucket(fcol) not in ("environment", "calendar", "forecast"):
-                    continue
+            if control_blind and not _is_safe_control_blind_future_col(fcol, raw_role):
+                continue
             past_name = pairings.get(fcol, fcol)
             past_ci_opt = hist_col_idx.get(past_name)
 

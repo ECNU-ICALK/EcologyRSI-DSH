@@ -1696,7 +1696,7 @@ class AcquiredResourceRegistry:
                     continue
                 if "@" not in k_old and k_old.lower() == clean_repo.lower():
                     has_unpinned = True
-                if not str(old_ent.get("requested_revision") or "").strip():
+                if "requested_revision" in old_ent and not str(old_ent.get("requested_revision") or "").strip():
                     has_unpinned = True
                 for al in _entry_revision_aliases(old_ent):
                     if al not in seen_al:

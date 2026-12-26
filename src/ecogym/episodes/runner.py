@@ -948,7 +948,7 @@ def _provider_starved(
             non_finished = str(getattr(session, "status", "") or "").strip().lower() != "finished"
             if (
                 last_was_sse_deg
-                or sse_deg >= 2
+                or (sse_deg >= 2 and not workspace_edited)
                 or (non_finished and not workspace_edited)
                 or (early_exit and not workspace_edited)
             ):

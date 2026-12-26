@@ -5537,6 +5537,9 @@ class Evolution:
                 elif resolved_prog is None:
                     psum = None if non_fatal_probe else probe_failure_summary(bench, "probe_program_unavailable")
                 else:
+                    probe_base_eval = (
+                        None if (entry.get("zero_variance_paired") and not entry.get("scored_start")) else ev
+                    )
                     try:
                         psum = run_program_counterfactual_probes(
                             bench,
@@ -5544,7 +5547,7 @@ class Evolution:
                             SCORED_STAGE,
                             runtime,
                             limits=self.config.limits,
-                            base_evaluation=ev,
+                            base_evaluation=probe_base_eval,
                             sample_size=32,
                             cancel=self.cancel,
                             model_context=model_context,
@@ -10617,12 +10620,16 @@ class Evolution:
             last_rd = rounds[-1]
             if (
                 isinstance(last_rd, Mapping)
+                and not isinstance(last_rd.get("generation"), bool)
                 and int(last_rd.get("generation", -1)) == int(generation)
                 and not last_rd.get("finished")
+                and str(last_rd.get("incumbent") or "") == incumbent.digest
             ):
                 for st in last_rd.get("relay_stages") or ():
                     if isinstance(st, Mapping):
-                        records.append(st)
+                        rec_st = dict(st)
+                        rec_st.setdefault("incumbent", incumbent.digest)
+                        records.append(rec_st)
         if isinstance(getattr(self, "ledger_path", None), Path) and self.ledger_path.is_file():
             with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
                 for ev in ledger.events(run_id):

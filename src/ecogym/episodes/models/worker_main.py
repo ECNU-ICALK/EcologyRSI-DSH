@@ -3196,10 +3196,14 @@ def _resolve_tabm_policy_spec(
             )
             out["per_target_monotone_signs"] = pt_signs
     else:
-        # Single-target fallback: fold single target's masked indices / monotone signs into static masks.
-        if out["input_mask"] is None and isinstance(raw_pt_masked_idx, Mapping) and len(raw_pt_masked_idx) == 1:
+        # Single-target fallback: merge single target's masked indices into any existing static input_mask.
+        if isinstance(raw_pt_masked_idx, Mapping) and len(raw_pt_masked_idx) == 1:
             only_cols = next(iter(raw_pt_masked_idx.values())) or ()
-            im = np.ones(in_features, dtype=np.float32)
+            im = (
+                out["input_mask"].copy()
+                if out["input_mask"] is not None
+                else np.ones(in_features, dtype=np.float32)
+            )
             any_z = False
             for col_j in only_cols:
                 cj = int(col_j)
@@ -3220,6 +3224,77 @@ def _resolve_tabm_policy_spec(
                         any_s = True
                 if any_s:
                     out["single_monotone_signs"] = sv_arr
+    return out
+
+
+def _remap_tabm_policy_config_for_kept_cols(
+    cfg: Mapping[str, Any],
+    kept_cols: Sequence[int],
+    orig_n_features: int,
+) -> dict[str, Any]:
+    """Remap feature-indexed TabM policy fields after slicing ``X[:, kept_cols]`` so indices stay aligned."""
+
+    out = dict(cfg)
+    kcols = [int(j) for j in kept_cols]
+    orig_to_new = {old_j: new_i for new_i, old_j in enumerate(kcols)}
+    new_n = len(kcols)
+
+    raw_im = out.get("input_mask")
+    if raw_im is not None:
+        arr_im = np.asarray(raw_im, dtype=np.float32).reshape(-1)
+        if arr_im.shape[0] == orig_n_features:
+            out["input_mask"] = arr_im[kcols].tolist()
+
+    raw_act = out.get("action_feature_indices")
+    if isinstance(raw_act, Sequence) and not isinstance(raw_act, (str, bytes)):
+        out["action_feature_indices"] = [
+            orig_to_new[int(i)] for i in raw_act if int(i) in orig_to_new
+        ]
+
+    raw_oh = out.get("target_onehot_indices")
+    if isinstance(raw_oh, (list, tuple)):
+        remapped_oh = [orig_to_new[int(i)] for i in raw_oh if int(i) in orig_to_new]
+        if len(remapped_oh) == len(raw_oh):
+            out["target_onehot_indices"] = remapped_oh
+        else:
+            out.pop("target_onehot_indices", None)
+
+    raw_pm = out.get("per_target_input_masks")
+    if raw_pm is not None:
+        arr_pm = np.asarray(raw_pm, dtype=np.float32)
+        if arr_pm.ndim == 2 and arr_pm.shape[1] == orig_n_features:
+            out["per_target_input_masks"] = arr_pm[:, kcols].tolist()
+        elif arr_pm.ndim == 2 and arr_pm.shape[1] != new_n:
+            out.pop("per_target_input_masks", None)
+
+    raw_pt_masked = out.get("per_target_masked_indices")
+    if isinstance(raw_pt_masked, Mapping):
+        remapped_pt_masked: dict[str, list[int]] = {}
+        for t_name, cols in raw_pt_masked.items():
+            if isinstance(cols, Sequence) and not isinstance(cols, (str, bytes)):
+                remapped_pt_masked[str(t_name)] = [
+                    orig_to_new[int(c)] for c in cols if int(c) in orig_to_new
+                ]
+        out["per_target_masked_indices"] = remapped_pt_masked
+
+    raw_pt_signs = out.get("per_target_monotone_signs")
+    if isinstance(raw_pt_signs, Mapping):
+        remapped_pt_signs: dict[str, dict[str, float]] = {}
+        for t_name, s_map in raw_pt_signs.items():
+            if isinstance(s_map, Mapping):
+                remapped_pt_signs[str(t_name)] = {
+                    str(orig_to_new[int(k_col)]): float(v_sgn)
+                    for k_col, v_sgn in s_map.items()
+                    if int(k_col) in orig_to_new
+                }
+        out["per_target_monotone_signs"] = remapped_pt_signs
+    elif raw_pt_signs is not None:
+        arr_ps = np.asarray(raw_pt_signs, dtype=np.float32)
+        if arr_ps.ndim == 2 and arr_ps.shape[1] == orig_n_features:
+            out["per_target_monotone_signs"] = arr_ps[:, kcols].tolist()
+        elif arr_ps.ndim == 2 and arr_ps.shape[1] != new_n:
+            out.pop("per_target_monotone_signs", None)
+
     return out
 
 
@@ -4758,6 +4833,7 @@ def _fit_tabular_estimator(
                         if fb_total_budget is not None
                         else dict(fb_cfg)
                     )
+                    sub_cfg = _remap_tabm_policy_config_for_kept_cols(sub_cfg, kcols, x.shape[1])
                     if mono_vecs_per_target is not None and any(v != 0 for v in mono_vecs_per_target[col]):
                         sub_cfg = {**sub_cfg, "monotone_signs": list(mono_vecs_per_target[col])}
                     fb_done += 1
@@ -7944,7 +8020,9 @@ def _save_standalone_artifact(
                     backend_name=f"pytorch_{trainer}:cpu",
                 )
             if kept_cols_tab[0] and all(kc == kept_cols_tab[0] for kc in kept_cols_tab):
-                one_pt_cfg = dict(pt_cfg)
+                one_pt_cfg = _remap_tabm_policy_config_for_kept_cols(
+                    pt_cfg, kept_cols_tab[0], x_prep.shape[1]
+                )
                 if mono_vecs_tab is not None and any(v != 0 for mv in mono_vecs_tab for v in mv):
                     one_pt_cfg["monotone_signs"] = np.asarray(mono_vecs_tab, dtype=np.int64).T.tolist()
                 entry = _fit_pytorch_tabm(
@@ -7975,6 +8053,7 @@ def _save_standalone_artifact(
                         if pt_total_budget is not None
                         else dict(pt_cfg)
                     )
+                    sub_cfg = _remap_tabm_policy_config_for_kept_cols(sub_cfg, kcols, x_prep.shape[1])
                     if mono_vecs_tab is not None and any(v != 0 for v in mono_vecs_tab[col]):
                         sub_cfg = {**sub_cfg, "monotone_signs": list(mono_vecs_tab[col])}
                     pt_done += 1

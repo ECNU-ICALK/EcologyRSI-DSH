@@ -3841,14 +3841,27 @@ def extract_relay_stage_checkpoints(
         if isinstance(stage_num_raw, bool) or not isinstance(stage_num_raw, int) or stage_num_raw < 1:
             continue
         rec_gen = src.get("generation", raw.get("generation"))
-        if rec_gen is not None and (isinstance(rec_gen, bool) or int(rec_gen) != int(generation)):
+        if rec_gen is not None:
+            if isinstance(rec_gen, bool):
+                continue
+            try:
+                if int(rec_gen) != int(generation):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        raw_fin = src.get("finished") if "finished" in src else raw.get("finished")
+        if raw_fin is False:
             continue
-        is_finished = bool(src.get("finished") or raw.get("finished") or isinstance(nested, Mapping))
+        is_finished = bool(raw_fin) if raw_fin is not None else isinstance(nested, Mapping)
         if not is_finished:
             continue
         rec_inc = str(src.get("incumbent") or raw.get("incumbent") or "")
-        if rec_inc and incumbent_digest and rec_inc != incumbent_digest:
-            continue
+        if incumbent_digest:
+            if rec_inc:
+                if rec_inc != incumbent_digest:
+                    continue
+            elif isinstance(nested, Mapping):
+                continue
         rec_meas = str(src.get("measurement") or raw.get("measurement") or "")
         rec_base = str(src.get("base_measurement") or raw.get("base_measurement") or "")
         if rec_meas:

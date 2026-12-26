@@ -12967,7 +12967,7 @@ class EvolverTools:
             return FULL_PROBE_SAMPLE_SIZE
 
         def _needs_upgrade(b: Bench, rep_b: Mapping[str, Any] | None, p_obj: Any) -> bool:
-            if p_obj is None or not isinstance(p_obj, Mapping) or not p_obj:
+            if _is_transient_probe_summary(p_obj):
                 return True
             if str(p_obj.get("probe_scope") or "").strip().lower() == "fast_subset":
                 return True
@@ -18130,7 +18130,7 @@ class EvolverTools:
             "    'sensor', 'observation', 'observations', 'internal', 'endogenous',\n"
             "    'population', 'composition', 'static',\n"
             "})\n\n"
-            "def _bucket(role):\n"
+            "def _canonical_role(role):\n"
             "    if role is None:\n"
             "        return 'other'\n"
             "    raw = str(role).strip().lower()\n"
@@ -18140,19 +18140,32 @@ class EvolverTools:
             "    if not tokens:\n"
             "        return 'other'\n"
             "    if tokens & _AUDIT_ROLE_TOKENS:\n"
-            "        return 'other'\n"
+            "        return 'audit'\n"
             "    if tokens & _TARGET_ROLE_TOKENS:\n"
-            "        return 'other'\n"
+            "        return 'target'\n"
             "    if tokens & _FORECAST_ROLE_TOKENS:\n"
-            "        return 'environment'\n"
+            "        return 'forecast'\n"
             "    if tokens & _ACTION_ROLE_TOKENS:\n"
             "        return 'action'\n"
             "    if tokens & _CALENDAR_ROLE_TOKENS:\n"
-            "        return 'other'\n"
+            "        return 'calendar'\n"
             "    if tokens & _ENVIRONMENT_ROLE_TOKENS:\n"
             "        return 'environment'\n"
             "    if tokens & _STATE_ROLE_TOKENS:\n"
             "        return 'state'\n"
+            "    return 'other'\n\n"
+            "_SAFE_CONTROL_BLIND_ROLES = frozenset({'environment', 'calendar', 'forecast'})\n\n"
+            "def _is_safe_control_blind_col(col_name, raw_role=''):\n"
+            "    r_str = str(raw_role or '').strip()\n"
+            "    if r_str:\n"
+            "        return _canonical_role(r_str) in _SAFE_CONTROL_BLIND_ROLES\n"
+            "    return _canonical_role(col_name) in _SAFE_CONTROL_BLIND_ROLES\n\n"
+            "def _bucket(role):\n"
+            "    canon = _canonical_role(role)\n"
+            "    if canon == 'forecast':\n"
+            "        return 'environment'\n"
+            "    if canon in ('action', 'environment', 'state'):\n"
+            "        return canon\n"
             "    return 'other'\n\n"
         )
         seg_extract_fn_src = (
@@ -18233,8 +18246,9 @@ class EvolverTools:
             "            pairings = dict(self.spec.get('future_pairings') or {})\n"
             "            fcols = list(self.spec.get('known_future_columns') or [])\n"
             "            for fc in fcols:\n"
-            "                b_key = _bucket(fut_roles.get(fc, ''))\n"
-            "                if CONTROL_BLIND and b_key == 'action':\n"
+            "                raw_fc_role = fut_roles.get(fc, '')\n"
+            "                b_key = _bucket(raw_fc_role)\n"
+            "                if CONTROL_BLIND and not _is_safe_control_blind_col(str(fc), raw_fc_role):\n"
             "                    continue\n"
             "                pcol = pairings.get(fc, fc)\n"
             "                p_stat = self._past_stats.get(pcol)\n"
@@ -18385,14 +18399,14 @@ class EvolverTools:
                 "        if hasattr(future, 'copy') and hasattr(future, 'columns'):\n"
                 "            out_f = future.copy()\n"
                 "            for fc in list(out_f.columns):\n"
-                "                if _bucket(froles.get(str(fc), '')) == 'action':\n"
+                "                if not _is_safe_control_blind_col(str(fc), froles.get(str(fc), '')):\n"
                 "                    arr = out_f[fc].to_numpy(dtype=np.float64, copy=True)\n"
                 "                    out_f[fc] = np.where(np.isfinite(arr), 0.0, arr)\n"
                 "            return out_f\n"
                 "        if isinstance(future, dict):\n"
                 "            out_f = dict(future)\n"
                 "            for fc in list(out_f.keys()):\n"
-                "                if _bucket(froles.get(str(fc), '')) == 'action':\n"
+                "                if not _is_safe_control_blind_col(str(fc), froles.get(str(fc), '')):\n"
                 "                    arr = np.asarray(out_f[fc], dtype=np.float64).copy()\n"
                 "                    out_f[fc] = np.where(np.isfinite(arr), 0.0, arr)\n"
                 "            return out_f\n"
@@ -22076,7 +22090,7 @@ class EvolverTools:
                         pkg_entries_for_bridge.append({"name": d_name, "spec": str(spec_s)})
                 b_info_pkg = _classify_acquired_resource_bridges(
                     {**acq_snap_pkg, "packages": pkg_entries_for_bridge},
-                    model_context=self.model_context,
+                    model_context=getattr(self, "model_context", None),
                 )
                 req_keys = {_norm_pkg_key(str(s)) for s in list(res.get("packages") or clean_pkgs)}
                 matched_rows = [
@@ -22239,11 +22253,13 @@ class EvolverTools:
                 self._cold_start_downloads_count += 1
             with contextlib.suppress(Exception):
                 invalidate_capability_cache()
+            mctx_w = getattr(self, "model_context", None)
             unlocked_ids = [
                 c_mid
                 for c_mid in catalog_ids_for_repo(str(res.get("repo_id") or clean_repo))
                 if c_mid in MODEL_CATALOG
-                and self.model_context.is_model_allowed(c_mid, category="pretrained")
+                and mctx_w is not None
+                and mctx_w.is_model_allowed(c_mid, category="pretrained")
             ]
             if unlocked_ids:
                 res["unlocked_model_ids"] = unlocked_ids
@@ -22263,7 +22279,7 @@ class EvolverTools:
                 mod_entries_w.append({"repo_id": eff_repo_id, "local_path": str(res.get("local_path") or "")})
             b_info_w = _classify_acquired_resource_bridges(
                 {**acq_snap_w, "models": mod_entries_w},
-                model_context=self.model_context,
+                model_context=mctx_w,
             )
             mod_row = next(
                 (
@@ -22659,7 +22675,9 @@ class EvolverTools:
                     step_matches = b_step.lower() == target_step_low
                     if not step_matches and target_step_sec is not None and callable(parse_sec_fn) and b_step:
                         b_sec = parse_sec_fn(b_step)
-                        step_matches = b_sec is not None and int(b_sec) == int(target_step_sec)
+                        step_matches = b_sec is not None and math.isclose(
+                            float(b_sec), float(target_step_sec), rel_tol=1e-6, abs_tol=1e-6
+                        )
                     if step_matches:
                         matched_benches.append(b)
                         if not applied_regime_step:
