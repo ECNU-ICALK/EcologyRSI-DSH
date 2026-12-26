@@ -730,9 +730,10 @@ class TestV21WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res_deep["passed"], res_deep)
         self.assertEqual(res_deep["reason"], "pre_fold_regression")
 
-        # 3) probe_gain < +0.15 (60% -> 70% = +0.10) on positive pre_start -> NOT in probe_repair regime, BLOCKED!
+        # 3) probe_gain < +0.15 (60% -> 70% = +0.10) on positive pre_start -> NOT in probe_repair regime,
+        #    and genuine -0.025 pre drop (< smooth standard floor -0.0187) is BLOCKED!
         s_pre_std = _make_wf_block_eval([0.95] * 10, stage_name="calibration_pre")
-        c_pre_std = _make_wf_block_eval([0.962] * 10, stage_name="calibration_pre")  # pre_delta = -0.012
+        c_pre_std = _make_wf_block_eval([0.975] * 10, stage_name="calibration_pre")  # pre_delta = -0.025
         start_50 = {"status": "failed", "evaluated": 10, "passed": 6, "pass_rate": 0.60, "all_passed": False}
         cand_80 = {"status": "passed", "evaluated": 10, "passed": 7, "pass_rate": 0.70, "all_passed": False}
         res_low_gain = walk_forward_selection(

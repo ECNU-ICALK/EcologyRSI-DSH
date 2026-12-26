@@ -706,8 +706,8 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         probes_bad = {"status": "ok", "evaluated": 8, "passed": 2, "pass_rate": 0.25, "all_passed": False}
 
         # 1) V30 collapsed 8 overlapping pre_floor mutations into 3 disjoint regimes (probe_repair / naive_start /
-        #    standard) and deleted the ad-hoc pre_asymmetry_relaxed override: positive standard starts enforce
-        #    the clean SE-based base_pre_floor (0.0 on zero-variance blocks), blocking pre_delta=-0.0158 while
+        #    standard) and deleted the ad-hoc pre_asymmetry_relaxed override; V34 calibrates the standard
+        #    zero-SE floor to -0.015 (on strong pre_start=0.232), still blocking pre_delta=-0.0158 while
         #    passing non-regressing pre_delta >= 0.0!
         res = walk_forward_selection(
             c_uq,
@@ -721,7 +721,7 @@ class TestV20WalkForwardInnerLoopFixes(unittest.TestCase):
         self.assertFalse(res["passed"], res)
         self.assertEqual(res.get("pre_regime"), "standard", res)
         self.assertEqual(res["reason"], "pre_fold_regression")
-        self.assertAlmostEqual(res["effective_pre_floor"], 0.0, places=6)
+        self.assertAlmostEqual(res["effective_pre_floor"], -0.015, places=6)
 
         c_pre_ok = _make_block_eval([0.768] * 10, stage_name="calibration_pre")
         res_ok = walk_forward_selection(

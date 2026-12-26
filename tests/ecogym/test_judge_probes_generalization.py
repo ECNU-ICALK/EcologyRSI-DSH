@@ -500,20 +500,31 @@ class PairedSEWalkForwardAndEarlyStopTests(unittest.TestCase):
         self.assertTrue(res_pre_tol["passed"], res_pre_tol)
         self.assertTrue(res_pre_tol.get("pre_noise_tolerated"))
 
+        # V34: calibrated one-sided pre_floor = -min(0.05, max(0.015, 1.65 * se_pre)) when wf_delta >= 0.
+        # A noisy z ~= -0.75 dip passes cleanly, whereas a genuine -0.045 regression (< -1.65 * se_pre) blocks!
         pre_noisy_dip_strong = _make_noisy_block_eval(
             self.pre_stage, block_gains=0.30 + 0.001 + dip_wave, name="p_dip"
         )
         cand_big_uq = _make_noisy_block_eval(
             self.uq_stage, block_gains=0.30 + 0.05 + rng.normal(0.0, 0.01, size=n_uq), name="cb_uq"
         )
-        res_strong_strict = walk_forward_selection(
+        res_strong_tol = walk_forward_selection(
             cand_big_uq, strong_uq, candidate_pre=pre_noisy_dip_strong, start_pre=strong_pre, unique_evals=1
+        )
+        self.assertTrue(res_strong_tol["passed"], res_strong_tol)
+        self.assertGreaterEqual(res_strong_tol["effective_pre_floor"], -0.05)
+        self.assertLessEqual(res_strong_tol["effective_pre_floor"], -0.015)
+
+        pre_real_drop_strong = _make_noisy_block_eval(
+            self.pre_stage, block_gains=0.30 - 0.035 + dip_wave, name="p_drop"
+        )
+        res_strong_strict = walk_forward_selection(
+            cand_big_uq, strong_uq, candidate_pre=pre_real_drop_strong, start_pre=strong_pre, unique_evals=1
         )
         self.assertFalse(res_strong_strict["passed"], res_strong_strict)
         self.assertEqual(res_strong_strict["reason"], "pre_fold_regression")
-        # V31 Pillar 3: SE-calibrated strong pre floor max(-0.015, -0.75 * se_pre) in [-0.015, 0.0]
-        self.assertGreaterEqual(res_strong_strict["effective_pre_floor"], -0.015)
-        self.assertLessEqual(res_strong_strict["effective_pre_floor"], 0.0)
+        self.assertGreaterEqual(res_strong_strict["effective_pre_floor"], -0.05)
+        self.assertLessEqual(res_strong_strict["effective_pre_floor"], -0.015)
 
         # 5) Scalar fallback effective_replace_margin has NO cliff at start=0.15
         m_below = effective_replace_margin(0.149, 6)

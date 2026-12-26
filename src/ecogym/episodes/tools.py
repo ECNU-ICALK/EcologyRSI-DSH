@@ -80,8 +80,17 @@ HEADROOM_MARGIN_SCALE = 0.048
 MIN_PRACTICAL_GAIN = 0.003  # minimum practical gain floor for paired-SE walk_forward/1 gating
 SE_LADDER_C0 = 0.70  # base paired-SE multiplier (V31 SE-calibrated)
 SE_LADDER_C1 = 0.30  # gentle logarithmic Ladder multiplier (calibrated in 0.25-0.35)
-SE_PRE_Z = 0.90  # pre-fold non-regression z-score (calibrated in 0.85-1.0)
-PRE_MAX_LOSS_CAP = 0.025  # hard drawdown cap on pre-fold noise tolerance (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
+SE_PRE_Z = 0.90  # legacy/negative-wf pre-fold z-score (retained for backward compatibility)
+STRONG_PRE_SE_Z = 1.65  # one-sided 95% z-score on pre-fold paired SE (replaces anti-conservative 0.75)
+STRONG_PRE_MIN_TOL = 0.015  # minimum practical one-sided pre-fold tolerance when wf_delta >= 0
+STRONG_PRE_MAX_CAP = 0.05  # hard drawdown cap on calibrated one-sided pre-fold tolerance
+PRE_MAX_LOSS_CAP = 0.025  # transition baseline pre-fold noise floor (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
+PRE_DEGENERATE_MIN_TARGET_UNITS = 6  # min active panels/segments per target before pre_fold is degenerate
+PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS = 4  # min active blocks per target on continuous series before degenerate
+PRE_DEGENERATE_MIN_TARGET_ORIGINS = 12  # min active non-degenerate origins per target in pre_fold
+PRE_DEGENERATE_WEIGHT_CAP = 0.25  # max pre-fold weight in walk_forward_delta when pre_fold is structurally degenerate
+PRE_DEGENERATE_MIN_WEIGHT = 0.05  # floor on non-zero degenerate pre-fold weight when active units > 0
+PRE_DEGENERATE_CATASTROPHIC_FLOOR = -0.25  # catastrophic collapse floor still enforced on degenerate pre_fold
 PRE_BLOCK_REF = 30  # well-powered block count reference (n >= 30 uses base SE_PRE_Z; small n scales by 1/sqrt(n))
 PRE_SMALL_BLOCK_MAX_SCALE = 2.0  # upper bound on small-block 1/sqrt(n) scaling of pre-fold tolerance
 NON_TRIVIAL_START_SCORE = 0.01  # minimum start local score to treat start as a non-naive (~0.0) fallback anchor
@@ -130,8 +139,9 @@ RECOVERY_SCORE_FLOOR = -0.05
 WALK_FORWARD_HORIZON_CAP = 0.05
 WALK_FORWARD_HORIZON_MAX_CAP = 0.06  # upper cap on SE-widened walk-forward per-horizon loss tolerance
 STRONG_TEMPLATE_SCORE_FLOOR = 0.15  # non-naive strong template threshold for tightened overwrite guards
-STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold for SE-calibrated pre floor & uq_delta > 0
-STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # high probe compliance floor paired with >STRONG_START_FLOOR
+STRONG_TEMPLATE_HORIZON_MIN_FLOOR = -0.02  # start template with any horizon below this is not genuinely strong
+STRONG_TEMPLATE_STRICT_PRE_FLOOR = 0.20  # strong template threshold for uq_delta > 0 enforcement
+STRONG_TEMPLATE_PROBE_FLOOR = 0.90  # legacy export retained for backward compatibility (no 0.05 cliff)
 STRONG_TEMPLATE_HORIZON_CAP = 0.03  # minimum SE-calibrated per-horizon regression cap when overwriting strong templates
 STRONG_TEMPLATE_PRE_SOFT_FLOOR = -0.005  # legacy export retained for backward compatibility
 BLEND_SHRINKAGE_TOL = 0.001  # minimum margin by which 50/50 blend must beat candidate to emit blend_opportunity tip
@@ -746,7 +756,8 @@ def selection_rule_text(policy: str) -> str:
             f"（前 {LADDER_FREE_EVALS} 次不同代码检验无额外 Ladder 抬升）、"
             f"3 个子窗口与各时距均无超出配对 SE 尺度的显著退化、"
             f"在拟合期内部留出的更早因果前滚折上不显著退化"
-            f"（pre_delta ≥ max(-{PRE_MAX_LOSS_CAP:g}, -{SE_PRE_Z:g}·SE_pre_paired)）。"
+            f"（双折非负时 pre_delta ≥ -min({STRONG_PRE_MAX_CAP:g}, max({STRONG_PRE_MIN_TOL:g}, "
+            f"{STRONG_PRE_SE_Z:g}·SE_pre_paired))；前滚折有效独立单元不足时自动降权并附带诊断）。"
             "满足条件的提交中双折均分最高者用于评分，没有通过则继续用起始程序；"
             "拟合期过短不足以切分前滚折时退回近期窗口检验；起始程序无效时可用通过完整性检验的提交恢复。"
         )
@@ -1605,6 +1616,202 @@ def _pre_invalid_diagnostics(pre_report: Mapping[str, Any] | None) -> dict[str, 
     }
 
 
+def _assess_pre_fold_degeneracy(
+    candidate_pre: Evaluation | None,
+    start_pre: Evaluation | None = None,
+) -> dict[str, Any]:
+    """Assess whether ``calibration_pre`` has too few effective active units per target.
+
+    On segmented panel datasets (e.g., Microcosm B1 with 12 fit wells -> ~1-2 active inoculated
+    wells per species in ``calibration_pre`` and ~2 in its fit prefix), chronological 55/45 splitting
+    breaks well-grouped OOF & multivariate regression for clean models. On continuous time series
+    (no ``segment_id``), flags degeneracy only when a target drops below ``PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS``
+    active calendar blocks or ``PRE_DEGENERATE_MIN_TARGET_ORIGINS`` active origins.
+    """
+
+    empty: dict[str, Any] = {
+        "degenerate": False,
+        "unit_kind": None,
+        "unit_threshold": PRE_DEGENERATE_MIN_TARGET_UNITS,
+        "min_target_units": None,
+        "min_target_origins": None,
+        "min_target_fit_prefix_units": None,
+        "effective_units": None,
+        "target_units": {},
+        "target_origins": {},
+        "reason": "",
+    }
+    stage = getattr(candidate_pre, "stage", None)
+    if stage is None:
+        stage = getattr(start_pre, "stage", None)
+    if stage is None:
+        return empty
+    cells = getattr(stage, "cells", None)
+    observed = getattr(stage, "observed", None)
+    baseline = getattr(stage, "baseline", None)
+    stage_blocks = getattr(stage, "blocks", None)
+    if (
+        not cells
+        or observed is None
+        or baseline is None
+        or stage_blocks is None
+    ):
+        return empty
+    try:
+        obs_arr = np.asarray(observed, dtype=np.float64)
+        base_arr = np.asarray(baseline, dtype=np.float64)
+        blk_arr = np.asarray(stage_blocks)
+    except (TypeError, ValueError):
+        return empty
+    if obs_arr.ndim != 2 or base_arr.shape != obs_arr.shape or obs_arr.shape[0] != len(cells):
+        return empty
+    n_orig = int(obs_arr.shape[1])
+    if n_orig == 0 or blk_arr.shape != (n_orig,):
+        return empty
+
+    raw_cell_elig = getattr(stage, "cell_eligible", None)
+    cell_elig_arr: np.ndarray | None = None
+    if raw_cell_elig is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            cand_ce = np.asarray(raw_cell_elig, dtype=bool)
+            if cand_ce.shape == obs_arr.shape:
+                cell_elig_arr = cand_ce
+
+    origins = getattr(stage, "origins", None)
+    frame = getattr(origins, "_frame", None)
+    rows = getattr(origins, "_rows", None)
+
+    pre_seg_arr: np.ndarray | None = None
+    raw_frame_seg = getattr(frame, "segment_id", None) if frame is not None else None
+    if raw_frame_seg is not None and rows is not None:
+        with contextlib.suppress(TypeError, ValueError, IndexError):
+            fseg = np.asarray(raw_frame_seg, dtype=np.int64)
+            r_idx = np.asarray(rows, dtype=np.int64)
+            if (
+                fseg.ndim == 1
+                and r_idx.shape == (n_orig,)
+                and r_idx.size > 0
+                and int(r_idx.min()) >= 0
+                and int(r_idx.max()) < fseg.shape[0]
+            ):
+                cand_seg = fseg[r_idx]
+                if np.any(cand_seg >= 0):
+                    pre_seg_arr = cand_seg
+    if pre_seg_arr is None:
+        direct_seg = getattr(stage, "segment_id", None)
+        if direct_seg is None and origins is not None:
+            direct_seg = getattr(origins, "segment_id", None)
+        if direct_seg is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cand_seg = np.asarray(direct_seg, dtype=np.int64)
+                if cand_seg.shape == (n_orig,) and np.any(cand_seg >= 0):
+                    pre_seg_arr = cand_seg
+
+    by_target: dict[str, list[int]] = {}
+    for ci, cell in enumerate(cells):
+        t_name = str(getattr(cell, "target", "") or "")
+        if t_name:
+            by_target.setdefault(t_name, []).append(ci)
+    if not by_target:
+        return empty
+
+    unit_kind = "segments" if pre_seg_arr is not None else "blocks"
+    unit_threshold = (
+        PRE_DEGENERATE_MIN_TARGET_UNITS
+        if unit_kind == "segments"
+        else PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS
+    )
+    target_units: dict[str, int] = {}
+    target_origins: dict[str, int] = {}
+    for t_name, idxs in by_target.items():
+        obs_t = obs_arr[idxs]
+        base_t = base_arr[idxs]
+        fin_t = np.isfinite(obs_t) & np.isfinite(base_t)
+        if cell_elig_arr is not None:
+            fin_t = fin_t & cell_elig_arr[idxs]
+        active_o = np.any(
+            fin_t & ((np.abs(base_t - obs_t) > 1e-12) | (np.abs(obs_t) > 1e-12)),
+            axis=0,
+        )
+        target_origins[t_name] = int(np.count_nonzero(active_o))
+        if pre_seg_arr is not None:
+            segs_t = pre_seg_arr[active_o]
+            segs_t = segs_t[segs_t >= 0]
+            target_units[t_name] = int(np.unique(segs_t).size) if segs_t.size > 0 else 0
+        else:
+            target_units[t_name] = int(np.unique(blk_arr[active_o]).size) if np.any(active_o) else 0
+
+    fit_prefix_units: dict[str, int] = {}
+    if (
+        pre_seg_arr is not None
+        and frame is not None
+        and rows is not None
+        and raw_frame_seg is not None
+        and hasattr(frame, "episode")
+        and hasattr(frame, "time")
+        and hasattr(frame, "columns")
+    ):
+        with contextlib.suppress(TypeError, ValueError, IndexError, KeyError):
+            fseg = np.asarray(raw_frame_seg, dtype=np.int64)
+            r_idx = np.asarray(rows, dtype=np.int64)
+            ep_arr = np.asarray(frame.episode)
+            time_arr = np.asarray(frame.time)
+            if (
+                fseg.ndim == 1
+                and ep_arr.shape == fseg.shape
+                and time_arr.shape == fseg.shape
+                and r_idx.size > 0
+            ):
+                ep_code = ep_arr[r_idx[0]]
+                pre_min_time = int(np.min(time_arr[r_idx]))
+                pf_mask = (ep_arr == ep_code) & (time_arr < pre_min_time) & (fseg >= 0)
+                if np.any(pf_mask):
+                    pf_segs_all = fseg[pf_mask]
+                    for t_name in by_target:
+                        if t_name in frame.columns:
+                            vals = np.asarray(frame.columns[t_name], dtype=np.float64)[pf_mask]
+                            nz = np.isfinite(vals) & (np.abs(vals) > 1e-12)
+                            fit_prefix_units[t_name] = (
+                                int(np.unique(pf_segs_all[nz]).size) if np.any(nz) else 0
+                            )
+
+    min_target_units = min(target_units.values())
+    min_target_origins = min(target_origins.values())
+    min_fit_prefix_units = min(fit_prefix_units.values()) if fit_prefix_units else None
+    effective_units = (
+        min(min_target_units, min_fit_prefix_units)
+        if min_fit_prefix_units is not None
+        else min_target_units
+    )
+
+    reasons: list[str] = []
+    if min_target_units < unit_threshold:
+        reasons.append(f"min_target_pre_{unit_kind}={min_target_units}<{unit_threshold}")
+    if (
+        unit_kind == "segments"
+        and min_fit_prefix_units is not None
+        and min_fit_prefix_units < PRE_DEGENERATE_MIN_TARGET_UNITS
+    ):
+        reasons.append(
+            f"min_target_fit_prefix_segments={min_fit_prefix_units}<{PRE_DEGENERATE_MIN_TARGET_UNITS}"
+        )
+    if min_target_origins < PRE_DEGENERATE_MIN_TARGET_ORIGINS:
+        reasons.append(f"min_target_pre_origins={min_target_origins}<{PRE_DEGENERATE_MIN_TARGET_ORIGINS}")
+
+    return {
+        "degenerate": bool(reasons),
+        "unit_kind": unit_kind,
+        "unit_threshold": unit_threshold,
+        "min_target_units": int(min_target_units),
+        "min_target_origins": int(min_target_origins),
+        "min_target_fit_prefix_units": int(min_fit_prefix_units) if min_fit_prefix_units is not None else None,
+        "effective_units": int(effective_units),
+        "target_units": target_units,
+        "target_origins": target_origins,
+        "reason": ", ".join(reasons),
+    }
+
+
 def walk_forward_selection(
     candidate: Evaluation,
     start: Evaluation,
@@ -1740,11 +1947,30 @@ def walk_forward_selection(
         else CALIBRATED_PROBE_FLOOR
     )
     eff_target_bar = _calibrated_target_probe_bar(min_probe_pass_rate, target_probe_bar)
-    # NEVER bypass Ladder penalty when start_pr already meets or exceeds the calibrated target_probe_bar!
+    # NEVER bypass Ladder penalty when start_pr already meets or exceeds the calibrated target_probe_bar
+    # unless an explicit active-control probe failure is strictly repaired with zero invariance regressions!
     start_below_target_bar = bool(
         start_pr_for_pre is not None and start_pr_for_pre + 1e-9 < eff_target_bar
     )
-    strong_start_probe_fix = bool(
+    start_ac_passed, _start_ac_total, start_ac_r = _extract_local_active_control(start_probes)
+    cand_ac_passed, _cand_ac_total, cand_ac_r = _extract_local_active_control(candidate_probes)
+    start_inv_info = _extract_local_invariance(start_probes)
+    cand_inv_info = _extract_local_invariance(candidate_probes)
+    inv_regressed_for_fix = bool(
+        (start_inv_info["passed_names"] & cand_inv_info["failed_names"])
+        or (
+            start_inv_info["pass_rate"] is not None
+            and cand_inv_info["pass_rate"] is not None
+            and start_inv_info["pass_rate"] > 0.0
+            and cand_inv_info["pass_rate"] + 1e-9 < start_inv_info["pass_rate"]
+        )
+    )
+    ac_probe_gain = (
+        (cand_ac_r - start_ac_r)
+        if (cand_ac_r is not None and start_ac_r is not None)
+        else None
+    )
+    base_strong_start_probe_fix = bool(
         math.isfinite(start_score)
         and start_score > STRONG_START_FLOOR
         and start_below_target_bar
@@ -1753,9 +1979,34 @@ def walk_forward_selection(
         and cand_pr_for_pre is not None
         and cand_pr_for_pre + 1e-9 >= min_req_for_pre
     )
+    active_control_probe_fix = bool(
+        math.isfinite(start_score)
+        and start_score > STRONG_START_FLOOR
+        and cand_ac_r is not None
+        and start_ac_r is not None
+        and start_ac_r + 1e-9 < 1.0
+        and ac_probe_gain is not None
+        and (
+            ac_probe_gain + 1e-9 >= PROBE_FIX_MIN_GAIN
+            or (
+                ac_probe_gain > 1e-9
+                and cand_ac_r >= 1.0 - 1e-9
+                and (
+                    start_ac_passed is None
+                    or cand_ac_passed is None
+                    or cand_ac_passed > start_ac_passed
+                )
+            )
+        )
+        and not inv_regressed_for_fix
+        and cand_pr_for_pre is not None
+        and (start_pr_for_pre is None or cand_pr_for_pre + 1e-9 >= start_pr_for_pre)
+        and cand_pr_for_pre + 1e-9 >= min_req_for_pre
+    )
+    strong_start_probe_fix = bool(base_strong_start_probe_fix or active_control_probe_fix)
     # Tier 1: hard-floor repair (start_pr < min_probe_pass_rate/0.50 -> tolerates -PROBE_REPAIR_SKILL_TOL)
     strong_start_probe_floor_repair = bool(
-        strong_start_probe_fix
+        base_strong_start_probe_fix
         and start_pr_for_pre is not None
         and start_pr_for_pre + 1e-9 < probe_repair_floor
         and cand_pr_for_pre is not None
@@ -1771,7 +2022,7 @@ def walk_forward_selection(
     )
     strong_start_probe_bar_repair = bool(
         calibrated_bar_active
-        and strong_start_probe_fix
+        and base_strong_start_probe_fix
         and start_pr_for_pre is not None
         and start_pr_for_pre + 1e-9 < eff_target_bar
         and cand_pr_for_pre is not None
@@ -1786,16 +2037,21 @@ def walk_forward_selection(
     repair_wf_tol = (
         PROBE_REPAIR_SKILL_TOL if strong_start_probe_floor_repair else PROBE_BAR_REPAIR_WF_TOL
     )
+    start_min_horizon = (
+        min(start_h.values())
+        if (start_h and all(math.isfinite(v) for v in start_h.values()))
+        else start_score
+    )
+    start_has_severe_neg_horizon = bool(
+        math.isfinite(start_min_horizon)
+        and start_min_horizon < STRONG_TEMPLATE_HORIZON_MIN_FLOOR - SCORE_TOLERANCE
+    )
+    # Require genuine template strength (start_score >= 0.15 AND no severely negative horizon);
+    # removes the discontinuous start_score > 0.05 + probe >= 0.90 cliff.
     is_strong_template_start = bool(
         math.isfinite(start_score)
-        and (
-            start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_SCORE_FLOOR
-            or (
-                start_score > STRONG_START_FLOOR
-                and start_pr_for_pre is not None
-                and start_pr_for_pre + 1e-9 >= STRONG_TEMPLATE_PROBE_FLOOR
-            )
-        )
+        and start_score + SCORE_TOLERANCE >= STRONG_TEMPLATE_SCORE_FLOOR
+        and not start_has_severe_neg_horizon
     )
     tighten_strong_template = bool(
         is_strong_template_start and not strong_start_probe_repair and not strong_start_probe_fix
@@ -1870,6 +2126,12 @@ def walk_forward_selection(
         "effective_horizon_loss_cap": eff_horizon_cap,
         "strong_template_guard": tighten_strong_template,
         **(
+            {"start_min_horizon": round(float(start_min_horizon), 4)}
+            if (start_h and math.isfinite(start_min_horizon))
+            else {}
+        ),
+        **({"start_has_severe_neg_horizon": True} if start_has_severe_neg_horizon else {}),
+        **(
             {
                 "blend50_uq_score": round(blend50_score, 4),
                 "blend50_uq_gap": round(cand_score - blend50_score, 4),
@@ -1894,12 +2156,16 @@ def walk_forward_selection(
     uq_probe_fix_bypass = False
     if math.isfinite(uq_delta):
         if uq_delta + SCORE_TOLERANCE < eff_margin:
-            if (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol) or (
-                strong_start_probe_fix
-                and (
-                    (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
-                    or (not two_fold_scale and uq_delta > SCORE_TOLERANCE)
+            if (
+                (strong_start_probe_repair and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol)
+                or (
+                    base_strong_start_probe_fix
+                    and (
+                        (two_fold_scale and uq_delta >= -SCORE_TOLERANCE)
+                        or (not two_fold_scale and uq_delta > SCORE_TOLERANCE)
+                    )
                 )
+                or (active_control_probe_fix and uq_delta > SCORE_TOLERANCE)
             ):
                 uq_probe_fix_bypass = True
             else:
@@ -1911,8 +2177,10 @@ def walk_forward_selection(
         ):
             _add_fail("overall_gain_below_margin")
 
-    if len(win_gains) >= WINDOW_COUNT and window_loss_exceeded:
+    has_uq_window_regression = bool(len(win_gains) >= WINDOW_COUNT and window_loss_exceeded)
+    if has_uq_window_regression:
         _add_fail("window_loss_above_cap")
+    has_uq_diag_regression = bool(has_uq_window_regression or uq_horizon_exceeded or uq_horizon_catastrophic)
 
     horizon_meta: dict[str, Any] = {}
     if two_fold_scale:
@@ -1953,14 +2221,27 @@ def walk_forward_selection(
             **(
                 {
                     "probe_fix_unblocked": True,
-                    "probe_gain": round(float(probe_gain), 4),
+                    **({"probe_gain": round(float(probe_gain), 4)} if probe_gain is not None else {}),
+                    **(
+                        {
+                            "active_control_probe_fix": True,
+                            "active_control_probe_gain": round(float(ac_probe_gain), 4),
+                        }
+                        if (active_control_probe_fix and ac_probe_gain is not None)
+                        else {}
+                    ),
                     **(
                         {"probe_repair_skill_tolerated": True}
                         if (strong_start_probe_repair and uq_delta <= SCORE_TOLERANCE)
                         else {}
                     ),
                 }
-                if (passed_p1 and uq_probe_fix_bypass and not _two_fold_prelim and probe_gain is not None)
+                if (
+                    passed_p1
+                    and uq_probe_fix_bypass
+                    and not _two_fold_prelim
+                    and (probe_gain is not None or ac_probe_gain is not None)
+                )
                 else {}
             ),
         }
@@ -1979,6 +2260,24 @@ def walk_forward_selection(
         }
         return invalid_res if _two_fold_prelim else _finalize(invalid_res)
 
+    pre_degen = _assess_pre_fold_degeneracy(candidate_pre, start_pre)
+    pre_fold_degenerate = bool(pre_degen["degenerate"])
+    if pre_fold_degenerate:
+        eff_units = int(pre_degen["effective_units"] or 0)
+        unit_ref = max(1, int(pre_degen["unit_threshold"] or PRE_DEGENERATE_MIN_TARGET_UNITS))
+        raw_pre_w = 0.5 * (float(eff_units) / float(unit_ref))
+        pre_weight = round(
+            min(
+                PRE_DEGENERATE_WEIGHT_CAP,
+                max(PRE_DEGENERATE_MIN_WEIGHT if eff_units > 0 else 0.0, raw_pre_w),
+            ),
+            4,
+        )
+        uq_weight = round(1.0 - pre_weight, 4)
+    else:
+        pre_weight = 0.5
+        uq_weight = 0.5
+
     pre_score = candidate_pre.score()
     pre_base = start_pre.score()
     pre_delta = pre_score - pre_base
@@ -1988,13 +2287,16 @@ def walk_forward_selection(
     pre_h_deltas = {str(h): round(val, 4) for h, val in pre_h_raw.items()}
     min_pre_h = min(pre_h_raw.values(), default=0.0) if all(math.isfinite(v) for v in pre_h_raw.values()) else math.nan
     shared_h = [h for h in start_h if h in cand_h and h in start_pre_h and h in cand_pre_h]
-    wf_h_raw = {h: 0.5 * ((cand_h[h] - start_h[h]) + (cand_pre_h[h] - start_pre_h[h])) for h in shared_h}
+    wf_h_raw = {
+        h: uq_weight * (cand_h[h] - start_h[h]) + pre_weight * (cand_pre_h[h] - start_pre_h[h])
+        for h in shared_h
+    }
     wf_h_deltas = {str(h): round(val, 4) for h, val in wf_h_raw.items()}
     min_wf_h = (
         min(wf_h_raw.values(), default=0.0) if all(math.isfinite(v) for v in wf_h_raw.values()) else math.nan
     )
-    wf_delta = 0.5 * (uq_delta + pre_delta)
-    wf_score = 0.5 * (cand_score + pre_score)
+    wf_delta = uq_weight * uq_delta + pre_weight * pre_delta
+    wf_score = uq_weight * cand_score + pre_weight * pre_score
 
     pre_se_stats = paired_block_se_stats(candidate_pre, start_pre)
     raw_se_pre = pre_se_stats["se"]
@@ -2005,11 +2307,11 @@ def walk_forward_selection(
     )
     se_pre = float(raw_se_pre) if has_pre_se else None
     if se_uq is not None and se_pre is not None:
-        se_wf: float | None = 0.5 * math.sqrt(se_uq**2 + se_pre**2)
+        se_wf: float | None = math.sqrt((uq_weight * se_uq) ** 2 + (pre_weight * se_pre) ** 2)
     elif se_uq is not None:
         se_wf = se_uq
     elif se_pre is not None:
-        se_wf = se_pre
+        se_wf = (pre_weight * se_pre) if pre_fold_degenerate else se_pre
     else:
         se_wf = None
 
@@ -2038,6 +2340,23 @@ def walk_forward_selection(
         if (has_pre_se and se_pre is not None)
         else WALK_FORWARD_PRE_FLOOR
     )
+
+    # Smooth strength factor tau in [0, 1] across (NAIVE_START_SCORE_THRESHOLD=0.05, STRONG_TEMPLATE_SCORE_FLOOR=0.15];
+    # uses max(start_score, pre_base) so strong pre-fold anchors aren't treated as naive, while dropping to 0.0
+    # whenever the start template has a severely negative/broken horizon.
+    eff_start_strength = (
+        max(start_score, pre_base)
+        if (math.isfinite(start_score) and math.isfinite(pre_base))
+        else start_score
+    )
+    if start_has_severe_neg_horizon or not math.isfinite(eff_start_strength):
+        strength_tau = 0.0
+    else:
+        strength_span = max(1e-9, STRONG_TEMPLATE_SCORE_FLOOR - NAIVE_START_SCORE_THRESHOLD)
+        strength_tau = max(0.0, min(1.0, (eff_start_strength - NAIVE_START_SCORE_THRESHOLD) / strength_span))
+    calibrated_min_tol = STRONG_PRE_MIN_TOL + (1.0 - strength_tau) * (PRE_MAX_LOSS_CAP - STRONG_PRE_MIN_TOL)
+    calibrated_se_tol = STRONG_PRE_SE_Z * float(se_pre) if (has_pre_se and se_pre is not None) else 0.0
+    calibrated_pre_floor = round(-min(STRONG_PRE_MAX_CAP, max(calibrated_min_tol, calibrated_se_tol)), 6)
 
     # Three mutually disjoint pre_floor regimes: "probe_repair" | "naive_start" | "standard".
     is_naive_start = bool(
@@ -2074,6 +2393,8 @@ def walk_forward_selection(
     naive_start_composite_relaxed = False
     naive_start_composite_score: float | None = None
     probe_repair_pre_relaxed = False
+    active_control_pre_relaxed = False
+    pre_fold_degenerate_relaxed = False
 
     if strong_start_probe_repair:
         pre_regime = "probe_repair"
@@ -2123,13 +2444,44 @@ def walk_forward_selection(
                 naive_start_composite_score = round(comp_score, 4)
     else:
         pre_regime = "standard"
-        if tighten_strong_template:
-            strong_pre_floor = (
-                max(-0.015, -0.75 * float(se_pre))
+        if math.isfinite(wf_delta) and wf_delta >= -SCORE_TOLERANCE:
+            # Statistically calibrated one-sided tolerance: -min(0.05, max(min_tol(tau), 1.65 * se_pre))
+            # where min_tol(tau) transitions smoothly from 0.025 at start=0.05 to 0.015 at start>=0.15.
+            pre_floor = calibrated_pre_floor
+        else:
+            # Negative two-fold wf_delta: keep tight pre_floor so true overfitting collapses are caught.
+            neg_wf_floor = (
+                max(-STRONG_PRE_MIN_TOL, -SE_PRE_Z * float(se_pre))
                 if (has_pre_se and se_pre is not None)
-                else -0.008
+                else WALK_FORWARD_PRE_FLOOR
             )
-            pre_floor = round(strong_pre_floor, 6)
+            pre_floor = round(neg_wf_floor, 6)
+        if (
+            active_control_probe_fix
+            and math.isfinite(uq_delta)
+            and uq_delta > SCORE_TOLERANCE
+            and not has_uq_diag_regression
+        ):
+            ac_fix_floor = round(-min(STRONG_PRE_MAX_CAP, max(PRE_MAX_LOSS_CAP, calibrated_se_tol)), 6)
+            if ac_fix_floor < pre_floor:
+                pre_floor = ac_fix_floor
+                active_control_pre_relaxed = True
+
+    if (
+        pre_fold_degenerate
+        and probes_ok_for_relax
+        and math.isfinite(uq_delta)
+        and uq_delta > SCORE_TOLERANCE
+        and not has_uq_diag_regression
+        and (
+            (math.isfinite(wf_delta) and wf_delta >= -SCORE_TOLERANCE)
+            or active_control_probe_fix
+            or strong_start_probe_repair
+        )
+        and pre_floor > PRE_DEGENERATE_CATASTROPHIC_FLOOR
+    ):
+        pre_floor = round(PRE_DEGENERATE_CATASTROPHIC_FLOOR, 6)
+        pre_fold_degenerate_relaxed = True
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -2140,7 +2492,7 @@ def walk_forward_selection(
         u_ok = isinstance(s_u, (int, float)) and math.isfinite(float(s_u)) and float(s_u) > 1e-9
         p_ok = isinstance(s_p, (int, float)) and math.isfinite(float(s_p)) and float(s_p) > 1e-9
         if u_ok and p_ok:
-            s_wf_h: float | None = 0.5 * math.sqrt(float(s_u) ** 2 + float(s_p) ** 2)
+            s_wf_h: float | None = math.sqrt((uq_weight * float(s_u)) ** 2 + (pre_weight * float(s_p)) ** 2)
         elif u_ok:
             s_wf_h = float(s_u)
         elif p_ok:
@@ -2163,6 +2515,11 @@ def walk_forward_selection(
         if math.isfinite(wf_h_val) and wf_h_val < -h_cap - SCORE_TOLERANCE:
             wf_tripped.append((h, wf_h_val, h_cap))
     selection_warnings: list[str] = []
+    if pre_fold_degenerate:
+        selection_warnings.append(
+            f"pre_fold_degenerate: {pre_degen['reason']} "
+            f"(downweighted pre_fold weight to {pre_weight:.4f}; relying primarily on calibration_uq + probes)"
+        )
     strong_uq_h_tripped: list[tuple[int, float, float]] = []
     if tighten_strong_template and uq_tripped:
         # V31: When two-fold wf_h >= -cap_h passes its SE-calibrated cap, record the single-fold UQ
@@ -2179,11 +2536,16 @@ def walk_forward_selection(
                 )
     wf_horizon_exceeded = bool(wf_tripped)
     pre_fold_explicitly_relaxed = bool(naive_start_pre_relaxed or naive_start_composite_relaxed)
+    pre_h_cat_cap = (
+        abs(PRE_DEGENERATE_CATASTROPHIC_FLOOR)
+        if pre_fold_degenerate_relaxed
+        else PRE_HORIZON_CATASTROPHIC_CAP
+    )
     pre_catastrophic_tripped: list[tuple[int, float, float]] = []
     if math.isfinite(pre_base) and pre_base >= 0.0 and not pre_fold_explicitly_relaxed:
         for h, pre_h_val in pre_h_raw.items():
-            if math.isfinite(pre_h_val) and pre_h_val < -PRE_HORIZON_CATASTROPHIC_CAP - SCORE_TOLERANCE:
-                pre_catastrophic_tripped.append((h, pre_h_val, PRE_HORIZON_CATASTROPHIC_CAP))
+            if math.isfinite(pre_h_val) and pre_h_val < -pre_h_cat_cap - SCORE_TOLERANCE:
+                pre_catastrophic_tripped.append((h, pre_h_val, pre_h_cat_cap))
     wf_h_caps_out = {str(h): cap for h, cap in wf_h_caps.items()}
     eff_wf_horizon_cap = round(max(wf_h_caps.values()), 4) if wf_h_caps else eff_horizon_cap
 
@@ -2245,19 +2607,40 @@ def walk_forward_selection(
             }
 
     probe_fix_unblocked = False
+    active_control_unblocked = bool(
+        active_control_probe_fix
+        and math.isfinite(uq_delta)
+        and uq_delta > SCORE_TOLERANCE
+        and not has_uq_diag_regression
+        and not wf_horizon_exceeded
+        and not pre_catastrophic_tripped
+        and math.isfinite(pre_delta)
+        and pre_delta + SCORE_TOLERANCE >= pre_floor
+        and (
+            pre_fold_degenerate
+            or (math.isfinite(wf_delta) and wf_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL)
+        )
+    )
     if math.isfinite(wf_delta) and wf_delta + SCORE_TOLERANCE < eff_wf_margin:
         if naive_start_composite_relaxed:
             pass
         elif (
-            strong_start_probe_repair
-            and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
-            and math.isfinite(uq_delta)
-            and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
-        ) or (
-            strong_start_probe_fix
-            and wf_delta > SCORE_TOLERANCE
-            and math.isfinite(uq_delta)
-            and uq_delta >= -SCORE_TOLERANCE
+            (
+                strong_start_probe_repair
+                and (
+                    wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
+                    or (pre_fold_degenerate and pre_delta + SCORE_TOLERANCE >= pre_floor)
+                )
+                and math.isfinite(uq_delta)
+                and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
+            )
+            or (
+                base_strong_start_probe_fix
+                and wf_delta > SCORE_TOLERANCE
+                and math.isfinite(uq_delta)
+                and uq_delta >= -SCORE_TOLERANCE
+            )
+            or active_control_unblocked
         ):
             probe_fix_unblocked = True
         else:
@@ -2269,6 +2652,37 @@ def walk_forward_selection(
         "effective_mean_margin": eff_wf_margin,
         "effective_pre_floor": pre_floor,
         "pre_regime": pre_regime,
+        "pre_fold_degenerate": pre_fold_degenerate,
+        **(
+            {"min_target_pre_units": pre_degen["min_target_units"]}
+            if pre_degen["min_target_units"] is not None
+            else {}
+        ),
+        **(
+            {"pre_unit_kind": pre_degen["unit_kind"]}
+            if pre_degen["unit_kind"] is not None
+            else {}
+        ),
+        **(
+            {
+                "pre_fold_weight": pre_weight,
+                "pre_fold_degenerate_reason": pre_degen["reason"],
+                "pre_target_units": dict(pre_degen["target_units"]),
+                **(
+                    {"min_target_pre_origins": pre_degen["min_target_origins"]}
+                    if pre_degen["min_target_origins"] is not None
+                    else {}
+                ),
+                **(
+                    {"min_target_fit_prefix_units": pre_degen["min_target_fit_prefix_units"]}
+                    if pre_degen["min_target_fit_prefix_units"] is not None
+                    else {}
+                ),
+            }
+            if pre_fold_degenerate
+            else {}
+        ),
+        **({"pre_fold_degenerate_relaxed": True} if (passed_all and pre_fold_degenerate_relaxed) else {}),
         "effective_horizon_loss_cap": eff_wf_horizon_cap,
         "wf_horizon_caps": wf_h_caps_out,
         "pre_score": round(pre_score, 4),
@@ -2304,7 +2718,15 @@ def walk_forward_selection(
         **(
             {
                 "probe_fix_unblocked": True,
-                "probe_gain": round(float(probe_gain), 4),
+                **({"probe_gain": round(float(probe_gain), 4)} if probe_gain is not None else {}),
+                **(
+                    {
+                        "active_control_probe_fix": True,
+                        "active_control_probe_gain": round(float(ac_probe_gain), 4),
+                    }
+                    if (active_control_probe_fix and ac_probe_gain is not None)
+                    else {}
+                ),
                 **(
                     {"probe_repair_skill_tolerated": True}
                     if (strong_start_probe_repair and (wf_delta <= SCORE_TOLERANCE or probe_repair_pre_relaxed))
@@ -2313,8 +2735,13 @@ def walk_forward_selection(
             }
             if (
                 passed_all
-                and (probe_fix_unblocked or uq_probe_fix_bypass or probe_repair_pre_relaxed)
-                and probe_gain is not None
+                and (
+                    probe_fix_unblocked
+                    or uq_probe_fix_bypass
+                    or probe_repair_pre_relaxed
+                    or active_control_pre_relaxed
+                )
+                and (probe_gain is not None or ac_probe_gain is not None)
             )
             else {}
         ),
@@ -4970,6 +5397,7 @@ class EpisodeTools:
                 else None
             )
             start_probes = self._cached_start_probes()
+            _, _, start_ac_rate = _extract_local_active_control(start_probes)
             probe_repair_floor = (
                 float(self.min_probe_pass_rate)
                 if (self.min_probe_pass_rate is not None and float(self.min_probe_pass_rate) > 0.0)
@@ -5031,7 +5459,12 @@ class EpisodeTools:
                         and sp_r <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
                         and (c_uq_v - s_uq_v) >= (-SCORE_TOLERANCE if two_fold_prelim else SCORE_TOLERANCE)
                     )
-                    if hint_triggers_upgrade or in_floor_band or in_bar_band or in_fix_band:
+                    in_ac_fix_band = (
+                        start_ac_rate is not None
+                        and start_ac_rate + 1e-9 < 1.0
+                        and (c_uq_v - s_uq_v) > SCORE_TOLERANCE
+                    )
+                    if hint_triggers_upgrade or in_floor_band or in_bar_band or in_fix_band or in_ac_fix_band:
                         return self._run_local_probes(
                             program,
                             digest,
@@ -5238,6 +5671,11 @@ class EpisodeTools:
                                     and sp_rate + 1e-9 < eff_target_bar
                                     and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
                                     and wf_val + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
+                                )
+                                or (
+                                    start_ac_rate is not None
+                                    and start_ac_rate + 1e-9 < 1.0
+                                    and (c_uq_val - s_uq_val) > SCORE_TOLERANCE
                                 )
                             )
                         )
@@ -6164,19 +6602,23 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
            "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
-           "PRE_BLOCK_REF", "PRE_MAX_LOSS_CAP",
+           "PRE_BLOCK_REF", "PRE_DEGENERATE_CATASTROPHIC_FLOOR", "PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS",
+           "PRE_DEGENERATE_MIN_TARGET_ORIGINS", "PRE_DEGENERATE_MIN_TARGET_UNITS",
+           "PRE_DEGENERATE_MIN_WEIGHT", "PRE_DEGENERATE_WEIGHT_CAP", "PRE_MAX_LOSS_CAP",
            "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",
            "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
-           "SINGLE_WINDOW_SELECTION", "STRONG_TEMPLATE_HORIZON_CAP",
+           "SINGLE_WINDOW_SELECTION", "STRONG_PRE_MAX_CAP", "STRONG_PRE_MIN_TOL", "STRONG_PRE_SE_Z",
+           "STRONG_TEMPLATE_HORIZON_CAP", "STRONG_TEMPLATE_HORIZON_MIN_FLOOR",
            "STRONG_TEMPLATE_PRE_SOFT_FLOOR",
            "STRONG_TEMPLATE_PROBE_FLOOR", "STRONG_TEMPLATE_SCORE_FLOOR", "STRONG_TEMPLATE_STRICT_PRE_FLOOR",
            "SUBMISSION_TIE_TOL", "UQ_CATASTROPHIC_HORIZON_MULT",
            "WALK_FORWARD_HORIZON_CAP", "WALK_FORWARD_MEAN_MARGIN",
            "WALK_FORWARD_PRE_FLOOR", "WALK_FORWARD_PROBE_DROP_CAP", "WALK_FORWARD_PROBE_WARN_DROP",
            "WALK_FORWARD_SELECTION", "WALK_FORWARD_WINDOW_LOSS_CAP",
-           "EpisodeTools", "StartCache", "_lookup_probe_cache", "_pre_invalid_diagnostics",
+           "EpisodeTools", "StartCache", "_assess_pre_fold_degeneracy", "_lookup_probe_cache",
+           "_pre_invalid_diagnostics",
            "aggregate_runtime_blackbox_warnings",
            "apply_probe_non_regression_guard",
            "build_probe_scenario", "builtin_submission_audit",

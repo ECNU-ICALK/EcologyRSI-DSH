@@ -555,32 +555,31 @@ class TestV17ToolsGatingFixes(unittest.TestCase):
         res_ok = tools_mod.walk_forward_selection(c_ok, s_lo, candidate_pre=c_ok, start_pre=s_lo, unique_evals=1)
         self.assertTrue(res_ok["passed"], res_ok)
 
-        # 3) On moderate start (< STRONG_TEMPLATE_SCORE_FLOOR=0.15), large se_pre caps pre_floor at
-        #    -PRE_MAX_LOSS_CAP (-0.025), rejecting -0.04 pre regression!
+        # 3) V34: calibrated one-sided pre_floor = -min(0.05, max(min_tol(tau), 1.65 * se_pre)) caps at
+        #    -STRONG_PRE_MAX_CAP (-0.05) on both moderate and strong starts, rejecting -0.06+ pre collapses!
         start_uq = _make_block_eval([0.90] * 12, stage_name="calibration_uq")
-        cand_uq = _make_block_eval([0.80] * 12, stage_name="calibration_uq")  # +0.10 uq gain
+        cand_uq = _make_block_eval([0.75] * 12, stage_name="calibration_uq")  # +0.15 uq gain
         start_pre = _make_block_eval([0.90] * 12, stage_name="calibration_pre")
-        # Wild pre swings give large se_pre (> 0.05) and mean pre_delta around -0.04 (< -0.025 cap)
-        cand_pre_bad = _make_block_eval([0.70, 0.70, 0.70, 1.12, 1.12, 1.12] * 2, stage_name="calibration_pre")
+        # Wild pre swings give large se_pre (> 0.05) and mean pre_delta around -0.065 (< -0.05 cap)
+        cand_pre_bad = _make_block_eval([0.72, 0.72, 0.72, 1.15, 1.15, 1.15] * 2, stage_name="calibration_pre")
         res_cap = tools_mod.walk_forward_selection(
             cand_uq, start_uq, candidate_pre=cand_pre_bad, start_pre=start_pre, unique_evals=1
         )
         self.assertIn("effective_pre_floor", res_cap)
-        self.assertGreaterEqual(res_cap["effective_pre_floor"], -tools_mod.PRE_MAX_LOSS_CAP - 1e-9)
-        self.assertEqual(res_cap["effective_pre_floor"], -tools_mod.PRE_MAX_LOSS_CAP)
+        self.assertGreaterEqual(res_cap["effective_pre_floor"], -tools_mod.STRONG_PRE_MAX_CAP - 1e-9)
+        self.assertEqual(res_cap["effective_pre_floor"], -tools_mod.STRONG_PRE_MAX_CAP)
         self.assertFalse(res_cap["passed"])
         self.assertEqual(res_cap["reason"], "pre_fold_regression")
 
-        # 3b) V31 Pillar 3 strong-template guard (start=0.50 >= 0.20) uses SE-calibrated pre_floor
-        #     max(-0.015, -0.75 * se_pre) -> -0.015 here, still blocking the -0.04 regression!
+        # 3b) Strong template (start=0.50 >= 0.20) uses the same -STRONG_PRE_MAX_CAP (-0.05) ceiling
         strong_uq = _make_block_eval([0.50] * 12, stage_name="calibration_uq")
-        strong_cand_uq = _make_block_eval([0.40] * 12, stage_name="calibration_uq")
+        strong_cand_uq = _make_block_eval([0.35] * 12, stage_name="calibration_uq")
         strong_pre = _make_block_eval([0.50] * 12, stage_name="calibration_pre")
-        strong_pre_bad = _make_block_eval([0.30, 0.30, 0.30, 0.72, 0.72, 0.72] * 2, stage_name="calibration_pre")
+        strong_pre_bad = _make_block_eval([0.32, 0.32, 0.32, 0.76, 0.76, 0.76] * 2, stage_name="calibration_pre")
         res_strong_cap = tools_mod.walk_forward_selection(
             strong_cand_uq, strong_uq, candidate_pre=strong_pre_bad, start_pre=strong_pre, unique_evals=1
         )
-        self.assertAlmostEqual(res_strong_cap["effective_pre_floor"], -0.015, places=6)
+        self.assertAlmostEqual(res_strong_cap["effective_pre_floor"], -tools_mod.STRONG_PRE_MAX_CAP, places=6)
         self.assertFalse(res_strong_cap["passed"])
         self.assertEqual(res_strong_cap["reason"], "pre_fold_regression")
 
