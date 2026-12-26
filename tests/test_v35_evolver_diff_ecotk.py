@@ -1420,5 +1420,193 @@ class TestH12M6L1StockEcotkAndDomainDecoupling(unittest.TestCase):
             self.assertNotIn(sym, txt)
 
 
+class TestAuditorReviewRegressions(unittest.TestCase):
+    def test_h9_stage2_10_line_pivot_with_noop_predictor_comment_and_stage1_prose_only(self) -> None:
+        b1 = _make_bench("s.t1@1", dataset="d1")
+        inc_naive = {b1.task.id: _ok_report(0.0, forecast_digest="fd_naive")}
+        # 10 distinct lines (~820 chars): satisfies COLD_START_PIVOT_MIN_LINES (8) & MIN_CHARS (300)
+        # while staying <= TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH["instructions.md"] (15).
+        distill_10 = "\n".join(
+            f"- Empirical workflow rule {i}: enforce causal split diagnostics and segment barrier checks step {i}."
+            for i in range(1, 11)
+        ) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Stage 2 + 10-line distillation + 1-line comment in predictor.py -> MUST PASS as cold_start_prose_pivot!
+            tools_s2 = _setup_tools(root / "s2", benches=[b1], names=("a",), relay_stage=2)
+            tools_s2._incumbent_smoke = inc_naive
+            cand_s2 = root / "s2" / "work" / "candidates" / "a"
+            (cand_s2 / "instructions.md").write_text(distill_10, encoding="utf-8")
+            (cand_s2 / "template" / "predictor.py").write_text(
+                (cand_s2 / "template" / "predictor.py").read_text(encoding="utf-8") + "# noop comment\n",
+                encoding="utf-8",
+            )
+            with patch.object(tools_s2, "_judge_template", return_value=inc_naive):
+                res_s2 = tools_s2.check_candidate("a")
+            self.assertTrue(res_s2["ok"], res_s2)
+            self.assertTrue(res_s2.get("cold_start_prose_pivot"), res_s2)
+
+            # Stage 1 + same 10-line distillation + 1-line comment in predictor.py -> BLOCKED with cold_start_prose_only
+            tools_s1 = _setup_tools(root / "s1", benches=[b1], names=("a",), relay_stage=1)
+            tools_s1._incumbent_smoke = inc_naive
+            cand_s1 = root / "s1" / "work" / "candidates" / "a"
+            (cand_s1 / "instructions.md").write_text(distill_10, encoding="utf-8")
+            (cand_s1 / "template" / "predictor.py").write_text(
+                (cand_s1 / "template" / "predictor.py").read_text(encoding="utf-8") + "# noop comment\n",
+                encoding="utf-8",
+            )
+            with patch.object(tools_s1, "_judge_template", return_value=inc_naive):
+                res_s1 = tools_s1.check_candidate("a")
+            self.assertFalse(res_s1["ok"], res_s1)
+            self.assertTrue(res_s1.get("cold_start_prose_only"), res_s1)
+
+            # Stage 2 + trivial 1-line prose + 1-line comment in predictor.py -> STILL BLOCKED (cold_start_prose_only)!
+            tools_triv = _setup_tools(root / "triv", benches=[b1], names=("a",), relay_stage=2)
+            tools_triv._incumbent_smoke = inc_naive
+            cand_t = root / "triv" / "work" / "candidates" / "a"
+            (cand_t / "instructions.md").write_text("Hello world\n", encoding="utf-8")
+            (cand_t / "template" / "predictor.py").write_text(
+                (cand_t / "template" / "predictor.py").read_text(encoding="utf-8") + "# noop comment\n",
+                encoding="utf-8",
+            )
+            with patch.object(tools_triv, "_judge_template", return_value=inc_naive):
+                res_triv = tools_triv.check_candidate("a")
+            self.assertFalse(res_triv["ok"], res_triv)
+            self.assertTrue(res_triv.get("cold_start_prose_only"), res_triv)
+
+    def test_m2_h11_skipped_empty_probe_task_exempted_across_all_verification_paths(self) -> None:
+        b_ok = _make_bench("s.ok@1", dataset="d1", with_probes=True, stage_origins=40)
+        b_emp = _make_bench("s.emp@1", dataset="d2", with_probes=True, stage_origins=0)
+        gates = SuiteGates(require_probes=True, min_probe_pass_rate=0.70)
+        valid_probe = {
+            "probe_pass_rate": 1.0,
+            "active_control_pass_rate": 1.0,
+            "probe_passed": True,
+            "probe_status": "passed",
+            "sample_size": 32,
+            "probe_scope": "full",
+        }
+        empty_rep = {
+            "status": "ok",
+            "score": None,
+            "coverage": 0.0,
+            "fit_seconds": 0.1,
+            "seconds": 0.1,
+            "errors": [],
+            "stderr": "",
+            "forecast_digest": "fd_emp",
+            "stage_origins": 0,
+            "cells": [{"target": "y0", "horizon": 1, "eligible": 0, "n": 0, "coverage": 0.0}],
+        }
+        inc_reps = {
+            b_ok.task.id: _ok_report(0.10, forecast_digest="inc_ok", probes=valid_probe, stage_origins=40),
+            b_emp.task.id: dict(empty_rep),
+        }
+        cand_reps = {
+            b_ok.task.id: _ok_report(0.25, forecast_digest="cand_ok", probes=valid_probe, stage_origins=40),
+            b_emp.task.id: dict(empty_rep),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = _setup_tools(root, benches=[b_ok, b_emp], names=("a",), suite_gates=gates)
+            var_dir = root / "work" / "variants" / "v_emp_ok"
+            copy_tree(tools.incumbent.root / "template", var_dir)
+            (var_dir / "predictor.py").write_text(
+                (var_dir / "predictor.py").read_text(encoding="utf-8") + "\nX = 1\n", encoding="utf-8"
+            )
+
+            # 1) screen_templates(scope="full"): full_probe_verified=True, zero fail-closed probe blocker!
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_reps),
+                patch.object(tools, "_judge_template", return_value=cand_reps),
+            ):
+                out = tools.screen_templates(["v_emp_ok"], scope="full")
+            item = out["variants"][0]
+            self.assertTrue(item.get("full_probe_verified"), item)
+            self.assertFalse(
+                any("全套件反事实探针验证未完成" in b for b in (item.get("check_candidate_blockers") or ())),
+                item.get("check_candidate_blockers"),
+            )
+
+            # 2) _ensure_full_suite_probes_verified + check_candidate + collect()
+            reps_copy = {k: dict(v) for k, v in cand_reps.items()}
+            with patch.object(
+                evolver,
+                "run_program_counterfactual_probes",
+                side_effect=AssertionError("must not run probes on skipped_empty task"),
+            ):
+                verif = tools._ensure_full_suite_probes_verified(
+                    var_dir, reps_copy, [b_ok, b_emp], cand_tpl_digest="d" * 64
+                )
+            self.assertTrue(verif["full_suite_verified"], verif)
+            self.assertEqual(verif["unverified_tasks"], [])
+            self.assertEqual(verif["task_states"][b_emp.task.id], "skipped_empty")
+            self.assertEqual(verif["task_states"][b_ok.task.id], "ok")
+
+            cand_a = root / "work" / "candidates" / "a"
+            (cand_a / "template" / "predictor.py").write_text(
+                (cand_a / "template" / "predictor.py").read_text(encoding="utf-8") + "\nA = 2\n", encoding="utf-8"
+            )
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_reps),
+                patch.object(tools, "_judge_template", return_value=cand_reps),
+                patch.object(evolver, "store", side_effect=lambda h: h),
+            ):
+                chk = tools.check_candidate("a")
+                self.assertTrue(chk["ok"], chk.get("problems"))
+                self.assertTrue(chk["smoke"].get("full_probe_verified"))
+                col = tools.collect()
+                self.assertTrue(col[0]["ok"], col[0].get("problems"))
+
+            # 3) _evaluate_probe_template: full_probe_verified=True with empty probe task!
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_reps),
+                patch.object(tools, "_judge_template", return_value=cand_reps),
+            ):
+                ev_res = tools._evaluate_probe_template(
+                    var_dir, label="artifact:emp_ok", scope="full", run_probes=True, evaluate_blend_gates=False
+                )
+            self.assertTrue(ev_res.get("full_probe_verified"), ev_res)
+
+    def test_h11_restore_missing_stock_ecotk_upgrades_stale_backtest_when_incumbent_also_stale(self) -> None:
+        stale_bt = "def run(*args, **kwargs):\n    return {'score': 0.0}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = _make_harness(root / "inc", name="inc")
+            (inc.root / "template" / "ecotk" / "backtest.py").write_text(stale_bt, encoding="utf-8")
+
+            # Case A: draft has stale backtest.py AND incumbent has stale backtest.py -> upgraded from stock!
+            for preserve in (False, True):
+                draft_tpl = root / f"draft_stale_{preserve}" / "template"
+                (draft_tpl / "ecotk").mkdir(parents=True)
+                (draft_tpl / "predictor.py").write_text("import ecotk\n", encoding="utf-8")
+                (draft_tpl / "ecotk" / "backtest.py").write_text(stale_bt, encoding="utf-8")
+                upgraded, restored = _restore_missing_stock_ecotk(
+                    draft_tpl, incumbent_root=inc.root, preserve_incumbent_backtest=preserve
+                )
+                self.assertTrue(upgraded)
+                self.assertIn("ecotk/backtest.py", restored)
+                self.assertIn(
+                    "local_fit_end",
+                    (draft_tpl / "ecotk" / "backtest.py").read_text(encoding="utf-8"),
+                )
+
+            # Case B: draft is missing backtest.py AND incumbent is stale -> restores modern stock backtest.py!
+            draft_miss = root / "draft_miss" / "template"
+            (draft_miss / "ecotk").mkdir(parents=True)
+            (draft_miss / "predictor.py").write_text("import ecotk\n", encoding="utf-8")
+            upgraded_m, restored_m = _restore_missing_stock_ecotk(
+                draft_miss, incumbent_root=inc.root, preserve_incumbent_backtest=False
+            )
+            self.assertTrue(upgraded_m)
+            self.assertIn("ecotk/backtest.py", restored_m)
+            self.assertIn(
+                "local_fit_end",
+                (draft_miss / "ecotk" / "backtest.py").read_text(encoding="utf-8"),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

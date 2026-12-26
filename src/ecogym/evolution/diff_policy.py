@@ -774,6 +774,25 @@ def restore_missing_stock_ecotk(
     restored: list[str] = []
     upgraded_backtest = False
 
+    # Prefer the first source backtest.py that supports ``local_fit_end`` (falling back to stock),
+    # so a stale incumbent backtest.py never prevents upgrading a stale/missing draft backtest.py.
+    best_bt: Path | None = None
+    for src_dir in sources:
+        cand_bt = src_dir / "backtest.py"
+        if (
+            cand_bt.is_file()
+            and not cand_bt.is_symlink()
+            and "local_fit_end" in _read_text_nofollow(cand_bt, 400_000)
+        ):
+            best_bt = cand_bt
+            break
+    if best_bt is None:
+        for src_dir in sources:
+            cand_bt = src_dir / "backtest.py"
+            if cand_bt.is_file() and not cand_bt.is_symlink():
+                best_bt = cand_bt
+                break
+
     # Restore non-__init__ builtin modules first so __init__.py compatibility check sees final modules.
     ordered_builtins = ("backtest.py", "features.py", "models.py", "__init__.py")
     for fname in ordered_builtins:
@@ -781,12 +800,13 @@ def restore_missing_stock_ecotk(
         rel_posix = f"ecotk/{fname}"
         if dst_file.is_file():
             continue
-        chosen_src: Path | None = None
-        for src_dir in sources:
-            cand = src_dir / fname
-            if cand.is_file() and not cand.is_symlink():
-                chosen_src = cand
-                break
+        chosen_src: Path | None = best_bt if fname == "backtest.py" else None
+        if chosen_src is None:
+            for src_dir in sources:
+                cand = src_dir / fname
+                if cand.is_file() and not cand.is_symlink():
+                    chosen_src = cand
+                    break
         if chosen_src is None:
             continue
         dst_file.parent.mkdir(parents=True, exist_ok=True)
@@ -805,12 +825,6 @@ def restore_missing_stock_ecotk(
             upgraded_backtest = True
 
     # Upgrade stale backtest.py lacking local_fit_end (or when preserve_incumbent_backtest is requested)
-    best_bt: Path | None = None
-    for src_dir in sources:
-        cand_bt = src_dir / "backtest.py"
-        if cand_bt.is_file() and not cand_bt.is_symlink():
-            best_bt = cand_bt
-            break
     dst_bt = dst_ecotk / "backtest.py"
     if best_bt is not None and dst_bt.is_file():
         best_bt_text = _read_text_nofollow(best_bt, 400_000)

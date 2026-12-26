@@ -12585,6 +12585,7 @@ class EvolverTools:
                     cand_task_probes = {
                         b.task.id: reports.get(b.task.id, {}).get("probes")
                         for b in probe_benches
+                        if b.task.id not in skipped_empty_set
                     }
                     probe_bench_by_id = {b.task.id: b for b in probe_benches}
 
@@ -12609,7 +12610,8 @@ class EvolverTools:
                         and str(reference[tid]["probes"].get("probe_scope") or "").strip().lower() != "fast_subset"
                         and _ref_probe_sample_ok(tid, reference[tid].get("probes"))
                     }
-                    missing_ref_benches = [b for b in probe_benches if b.task.id not in ref_probes]
+                    active_probe_benches = [b for b in probe_benches if b.task.id not in skipped_empty_set]
+                    missing_ref_benches = [b for b in active_probe_benches if b.task.id not in ref_probes]
                     if missing_ref_benches:
                         fetched_ref = (
                             self._incumbent_probe_summaries()
@@ -12628,28 +12630,33 @@ class EvolverTools:
                         if suite_ok_scores
                         else None
                     )
-                    probe_verdict = self._evaluate_screen_probe_gate(
-                        cand_task_probes,
-                        ref_probes=ref_probes,
-                        ref_reports=reference,
-                        cand_mean_score=cand_mean_for_probe,
-                        task_groups=self._task_group_map(probe_benches),
+                    probe_verdict = (
+                        self._evaluate_screen_probe_gate(
+                            cand_task_probes,
+                            ref_probes=ref_probes,
+                            ref_reports=reference,
+                            cand_mean_score=cand_mean_for_probe,
+                            task_groups=self._task_group_map(active_probe_benches),
+                        )
+                        if cand_task_probes
+                        else None
                     )
-                    actual_inc_tpl_r, actual_inc_ep_r = _actual_incumbent_probe_rates(
-                        ref_probes,
-                        getattr(self, "incumbent_episode_probe_rate", None),
-                    )
-                    probe_gate_dict = (
-                        probe_verdict.to_dict()
-                        if hasattr(probe_verdict, "to_dict")
-                        else dict(probe_verdict)
-                    )
-                    if actual_inc_tpl_r is not None:
-                        probe_gate_dict["actual_incumbent_template_pass_rate"] = actual_inc_tpl_r
-                    if actual_inc_ep_r is not None:
-                        probe_gate_dict["actual_incumbent_episode_pass_rate"] = actual_inc_ep_r
-                    smoke["probe_gate"] = probe_gate_dict
-                    if not probe_verdict.passed:
+                    if probe_verdict is not None:
+                        actual_inc_tpl_r, actual_inc_ep_r = _actual_incumbent_probe_rates(
+                            ref_probes,
+                            getattr(self, "incumbent_episode_probe_rate", None),
+                        )
+                        probe_gate_dict = (
+                            probe_verdict.to_dict()
+                            if hasattr(probe_verdict, "to_dict")
+                            else dict(probe_verdict)
+                        )
+                        if actual_inc_tpl_r is not None:
+                            probe_gate_dict["actual_incumbent_template_pass_rate"] = actual_inc_tpl_r
+                        if actual_inc_ep_r is not None:
+                            probe_gate_dict["actual_incumbent_episode_pass_rate"] = actual_inc_ep_r
+                        smoke["probe_gate"] = probe_gate_dict
+                    if probe_verdict is not None and not probe_verdict.passed:
                         bad_map = probe_verdict.probe_errors or probe_verdict.probe_failures
                         bad_tasks = ", ".join(
                             f"{tid}({','.join(names) or 'failed'})"
@@ -12665,7 +12672,7 @@ class EvolverTools:
                             f"反事实物理单调性探针门控未通过{rate_desc}：{bad_tasks or probe_verdict.reason}；"
                             "已提前拦截以避免在终审白耗数十回合预算，请先修复已知未来控制变量响应方向后再提交。"
                         )
-                    else:
+                    elif probe_verdict is not None:
                         inc_ep_rate = finite_float(getattr(self, "incumbent_episode_probe_rate", None))
                         probe_tol = finite_float(getattr(self.suite_gates, "probe_regression_tol", 0.02))
                         if probe_tol is None:
@@ -13057,7 +13064,7 @@ class EvolverTools:
                         and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
                         and self.incumbent is not None
                         and (self.pinned or harness.agent.model == self.incumbent.agent.model)
-                        and (effective_non_template_changed or ecotk_only_tpl_edit)
+                        and (non_template_changed or ecotk_only_tpl_edit)
                     )
                     if is_cold_start_noop_pivot_candidate:
                         assert inc_mean is not None
@@ -13436,6 +13443,8 @@ class EvolverTools:
         def _classify_state(b: Bench, rep_b: Mapping[str, Any] | None, p_obj: Any) -> tuple[str, bool]:
             """Return ``(execution_state, is_retryable)``."""
 
+            if isinstance(rep_b, Mapping) and _is_empty_stage_report(rep_b, bench=b):
+                return "skipped_empty", False
             if not isinstance(p_obj, Mapping) or not p_obj:
                 return "missing", True
             p_status = str(p_obj.get("probe_status") or p_obj.get("status") or "").strip().lower()
@@ -13576,6 +13585,7 @@ class EvolverTools:
 
         verified_tasks: list[str] = []
         unverified_tasks: list[str] = []
+        skipped_empty_probe_tasks: list[str] = []
         task_states: dict[str, str] = {}
         for b in probe_benches:
             rep_b = reports.get(b.task.id)
@@ -13586,7 +13596,9 @@ class EvolverTools:
                 continue
             final_st, _ = _classify_state(b, rep_b, p_obj)
             task_states[b.task.id] = final_st
-            if final_st == "ok" and b.task.id not in failed_upgrade_tasks:
+            if final_st == "skipped_empty":
+                skipped_empty_probe_tasks.append(b.task.id)
+            elif final_st == "ok" and b.task.id not in failed_upgrade_tasks:
                 verified_tasks.append(b.task.id)
             else:
                 unverified_tasks.append(b.task.id)
@@ -13594,9 +13606,14 @@ class EvolverTools:
         return {
             "full_suite_verified": len(unverified_tasks) == 0,
             "evaluated_tasks": len(verified_tasks),
-            "total_probe_tasks": len(probe_benches),
+            "total_probe_tasks": len(probe_benches) - len(skipped_empty_probe_tasks),
             "verified_tasks": verified_tasks,
             "unverified_tasks": unverified_tasks,
+            **(
+                {"skipped_empty_tasks": skipped_empty_probe_tasks}
+                if skipped_empty_probe_tasks
+                else {}
+            ),
             "upgraded_tasks": sorted(set(upgraded_tasks)),
             "task_states": task_states,
             "sample_size": FULL_PROBE_SAMPLE_SIZE,
@@ -13813,6 +13830,8 @@ class EvolverTools:
                         continue
                     rep_b = result_known.get(b.task.id, {})
                     if rep_b.get("status") != "ok":
+                        continue
+                    if _is_empty_stage_report(rep_b, bench=b):
                         continue
                     existing_p = rep_b.get("probes")
                     existing_sz = _probe_sample_size_of(existing_p)
@@ -15486,19 +15505,27 @@ class EvolverTools:
                     _add_warn(item["probe_subset_warning"])
                 else:
                     t_map_pv = item.get("tasks") or {}
-                    unverified_full_p = [
+                    skipped_empty_pv = set(item.get("skipped_empty_tasks") or ())
+                    active_full_p_ids = [
                         tid_p
                         for tid_p in all_probe_task_ids
+                        if tid_p not in skipped_empty_pv
+                        and not bool((t_map_pv.get(tid_p) or {}).get("skipped_empty"))
+                        and str((t_map_pv.get(tid_p) or {}).get("status") or "").strip().lower() != "skipped_empty"
+                    ]
+                    unverified_full_p = [
+                        tid_p
+                        for tid_p in active_full_p_ids
                         if not (
                             isinstance((t_map_pv.get(tid_p) or {}).get("probes"), Mapping)
                             and not _is_transient_probe_summary((t_map_pv.get(tid_p) or {}).get("probes"))
                         )
                     ]
-                    verified_p_cnt = len(all_probe_task_ids) - len(unverified_full_p)
+                    verified_p_cnt = len(active_full_p_ids) - len(unverified_full_p)
                     item["probe_scope"] = "full"
                     item["full_probe_verified"] = len(unverified_full_p) == 0
                     item["probe_tasks_evaluated"] = verified_p_cnt
-                    item["probe_tasks_total"] = len(all_probe_task_ids)
+                    item["probe_tasks_total"] = len(active_full_p_ids)
                     if unverified_full_p:
                         unv_prev = "、".join(f"`{t}`" for t in unverified_full_p[:4])
                         _add_blocker(
@@ -21204,17 +21231,24 @@ class EvolverTools:
             if getattr(getattr(self, "suite_gates", None), "require_probes", False):
                 all_p_ids = [b.task.id for b in all_benches if getattr(b.task, "probes", None)]
                 if all_p_ids:
+                    bench_by_id_p = {b.task.id: b for b in all_benches}
                     active_p_set = {b.task.id for b in active_benches}
                     omitted_p = [tid for tid in all_p_ids if tid not in active_p_set]
+
+                    def _uq_probe_verified(tid: str) -> bool:
+                        rep_u = uq_reports.get(tid)
+                        if isinstance(rep_u, Mapping) and _is_empty_stage_report(
+                            rep_u, bench=bench_by_id_p.get(tid)
+                        ):
+                            return True
+                        p_u = rep_u.get("probes") if isinstance(rep_u, Mapping) else None
+                        return isinstance(p_u, Mapping) and not _is_transient_probe_summary(p_u)
+
                     all_probes_ok = (
                         bool(eff_run_probes)
                         and not omitted_p
                         and not bool(res.get("budget_capped"))
-                        and all(
-                            isinstance((uq_reports.get(tid) or {}).get("probes"), Mapping)
-                            and not _is_transient_probe_summary((uq_reports.get(tid) or {}).get("probes"))
-                            for tid in all_p_ids
-                        )
+                        and all(_uq_probe_verified(tid) for tid in all_p_ids)
                     )
                     res["probe_scope"] = "fast_subset" if omitted_p else "full"
                     res["full_probe_verified"] = all_probes_ok
