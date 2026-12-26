@@ -194,6 +194,8 @@ def summarize_local_probes(
     skipped = int(summary.get("skipped") or 0)
     evaluated = passed + failed
     failed_items: list[dict[str, Any]] = []
+    probe_hints: list[dict[str, Any]] = []
+    seen_hint_keys: set[tuple[str, str]] = set()
     active_total = 0
     active_passed = 0
     inv_total = 0
@@ -225,6 +227,22 @@ def summarize_local_probes(
             active_total += 1
             if item_passed:
                 active_passed += 1
+        raw_pms = item.get("past_missing_share")
+        pms_val = (
+            round(float(raw_pms), 4)
+            if isinstance(raw_pms, (int, float)) and not isinstance(raw_pms, bool) and math.isfinite(float(raw_pms))
+            else None
+        )
+        raw_hint = str(item.get("diagnostic_hint") or "").strip()
+        if raw_hint:
+            h_key = (pname, raw_hint)
+            if h_key not in seen_hint_keys and len(probe_hints) < 6:
+                seen_hint_keys.add(h_key)
+                probe_hints.append({
+                    "probe": pname,
+                    **({"past_missing_share": pms_val} if pms_val is not None else {}),
+                    "diagnostic_hint": raw_hint[:320],
+                })
         if item_status != "failed":
             continue
         med = item.get("median_delta")
@@ -258,6 +276,10 @@ def summarize_local_probes(
                 else None
             ),
         }
+        if pms_val is not None:
+            entry["past_missing_share"] = pms_val
+        if raw_hint:
+            entry["diagnostic_hint"] = raw_hint[:320]
         if reason and reason != "ok":
             entry["reason"] = reason
         if failed_horizons:
@@ -274,6 +296,7 @@ def summarize_local_probes(
         "status": "skipped_inactive" if evaluated == 0 else ("passed" if failed == 0 else "failed"),
         "sample_size": int(sample_size),
         "failed_probes": failed_items[:12],
+        **({"probe_diagnostic_hints": probe_hints} if probe_hints else {}),
         **(
             {
                 "active_control_passed": active_passed,
@@ -6078,16 +6101,33 @@ class EpisodeTools:
                     extras.append("失败步 h=" + ",".join(str(x) for x in fh[:4]))
                 elif isinstance(fp.get("reason"), str) and fp["reason"] and fp["reason"] != "ok":
                     extras.append(str(fp["reason"]))
+                pms_fp = fp.get("past_missing_share")
+                if (
+                    isinstance(pms_fp, (int, float))
+                    and not isinstance(pms_fp, bool)
+                    and math.isfinite(float(pms_fp))
+                    and float(pms_fp) >= 0.25
+                ):
+                    extras.append(f"past缺失 {float(pms_fp):.0%}")
                 extra_txt = ("，" + " / ".join(extras)) if extras else ""
                 return f"{fp['relation']}（期望 {exp_txt}，实测 {obs_txt}{extra_txt}）"
 
             details = "；".join(
                 _fmt_failed_probe(fp) for fp in (local_probes.get("failed_probes") or ())[:3]
             )
+            first_hint = next(
+                (
+                    str(h.get("diagnostic_hint") or "").strip()
+                    for h in (local_probes.get("probe_diagnostic_hints") or ())
+                    if isinstance(h, Mapping) and str(h.get("diagnostic_hint") or "").strip()
+                ),
+                "",
+            )
+            hint_suffix = f" 诊断提示：{first_hint[:240]}" if first_hint else ""
             audit_warnings = [
                 *audit_warnings,
                 f"本地反事实探针通过 {local_probes.get('passed')}/{local_probes.get('evaluated')} ({pr_txt})，"
-                f"失败项：{details}。请检查已知未来控制特征与符号方向。",
+                f"失败项：{details}。请检查已知未来控制特征与符号方向。{hint_suffix}",
             ][:HOOK_MAX_WARNINGS]
         free_evals = self._ladder_free_evals()
         if unique_evals >= free_evals and self.selection_policy != SINGLE_WINDOW_SELECTION:

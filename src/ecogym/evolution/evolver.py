@@ -6652,10 +6652,16 @@ def _aggregate_probe_summaries(
     evaluated_tasks = 0
     failed_tasks: dict[str, list[str]] = {}
     error_tasks: dict[str, list[str]] = {}
+    diagnostic_hints: dict[str, list[dict[str, Any]]] = {}
     rates: list[float] = []
     for tid, psum in sorted(by_task.items()):
         if not isinstance(psum, Mapping):
             continue
+        raw_hints = psum.get("probe_diagnostic_hints")
+        if isinstance(raw_hints, Sequence) and not isinstance(raw_hints, (str, bytes)):
+            clean_hints = [dict(h) for h in raw_hints[:4] if isinstance(h, Mapping) and h.get("diagnostic_hint")]
+            if clean_hints:
+                diagnostic_hints[tid] = clean_hints
         status = str(psum.get("probe_status") or "").strip().lower()
         if status in ("error", "missing"):
             error_tasks[tid] = list(psum.get("failed_probes") or ()) or [f"probe_{status}"]
@@ -6695,6 +6701,7 @@ def _aggregate_probe_summaries(
         "probe_errors": probe_errors,
         **({"error_tasks": error_tasks} if error_tasks else {}),
         "failed_tasks": failed_tasks,
+        **({"diagnostic_hints": diagnostic_hints} if diagnostic_hints else {}),
     }
 
 

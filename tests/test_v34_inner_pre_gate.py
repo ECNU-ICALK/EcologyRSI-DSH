@@ -601,7 +601,8 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
         self.assertEqual(degen_sparse["min_target_units"], 2)
 
     def test_real_microcosm_and_greenhouse_pre_stage_degeneracy_classification(self) -> None:
-        """Verify real Benchmark datasets: Microcosm B1/B2@2 flagged degenerate; GH cucumber/tomato NOT degenerate."""
+        """Verify real Benchmark datasets under V34 splits: sparse Microcosm panels flagged degenerate;
+        redesigned B2_POOLED/B2_OOD_A (>=7 segments/species) and GH cucumber/tomato NOT degenerate."""
 
         data_root = Path("/Users/jiezhou/.ecologyrsi-dsh/data")
         if not data_root.is_dir():
@@ -609,7 +610,12 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
         from ecogym.domains import load_domains
 
         load_domains()
-        for tid in ("microcosm.b1.control@2", "microcosm.b1.control@2:B1_OOD_A", "microcosm.b2.control@2"):
+        for tid in (
+            "microcosm.b1.control@2",
+            "microcosm.b1.control@2:B1_OOD_A",
+            "microcosm.b1.control@2:B1_OOD_B",
+            "microcosm.b2.control@2:B2_OOD_B",
+        ):
             bench = Bench.open(tid, root=data_root)
             pre_built = calibration_pre_stage(bench)
             assert pre_built is not None
@@ -621,6 +627,20 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
             self.assertTrue(info["degenerate"], (tid, info))
             self.assertEqual(info["unit_kind"], "segments")
             self.assertLess(info["min_target_units"], PRE_DEGENERATE_MIN_TARGET_UNITS)
+
+        # V34 Cluster 1 redesigned B2_POOLED / B2_OOD_A now provide >= 7 active segments & >= 44 origins/species
+        for tid in ("microcosm.b2.control@2", "microcosm.b2.control@2:B2_OOD_A"):
+            bench = Bench.open(tid, root=data_root)
+            pre_built = calibration_pre_stage(bench)
+            assert pre_built is not None
+            _, pre_stage = pre_built
+            ev = Evaluation(
+                Genome("real"), pre_stage, pre_stage.baseline.copy(), np.zeros(len(pre_stage.cells), dtype=np.int64)
+            )
+            info = _assess_pre_fold_degeneracy(ev)
+            self.assertFalse(info["degenerate"], (tid, info))
+            self.assertEqual(info["unit_kind"], "segments")
+            self.assertGreaterEqual(info["min_target_units"], PRE_DEGENERATE_MIN_TARGET_UNITS)
 
         for tid in (
             "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",

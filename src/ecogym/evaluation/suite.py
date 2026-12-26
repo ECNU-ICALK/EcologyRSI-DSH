@@ -269,6 +269,35 @@ def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
             if inv_rate is not None
             else (None if inv_t_int <= 0 else round(float(inv_p_int) / float(inv_t_int), 4))
         )
+    if isinstance(report.get("probes"), Sequence) and not isinstance(report.get("probes"), (str, bytes)):
+        probe_hints: list[dict[str, Any]] = []
+        seen_hints: set[tuple[str, str]] = set()
+        for item in report["probes"]:
+            if not isinstance(item, Mapping):
+                continue
+            hint = str(item.get("diagnostic_hint") or "").strip()
+            if not hint:
+                continue
+            pname = str(item.get("name") or f"{item.get('column', '')}->{item.get('target', '')}")
+            hkey = (pname, hint)
+            if hkey in seen_hints or len(probe_hints) >= 6:
+                continue
+            seen_hints.add(hkey)
+            pms_raw = item.get("past_missing_share")
+            pms_v = (
+                round(float(pms_raw), 4)
+                if isinstance(pms_raw, (int, float))
+                and not isinstance(pms_raw, bool)
+                and math.isfinite(float(pms_raw))
+                else None
+            )
+            probe_hints.append({
+                "probe": pname,
+                **({"past_missing_share": pms_v} if pms_v is not None else {}),
+                "diagnostic_hint": hint[:320],
+            })
+        if probe_hints:
+            out["probe_diagnostic_hints"] = probe_hints
     return out
 
 
