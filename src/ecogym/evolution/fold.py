@@ -66,6 +66,7 @@ EVENT_KINDS = frozenset({
     "holdout_verified",
     "sealed_task",  # one task's sealed result, recorded as soon as it is judged
     "sealed_verified",
+    "verify_failed",  # durable verification failure (e.g. LeakageError) surviving VM restarts
     "adoption_checked",  # an adopted version against the one it replaced, on the training tasks' validation period
     "method_reference_checked",  # optional public-method reference on development, after round commit
     "template_attribution_checked",  # fixed vs episode-selected programs on development, after round commit
@@ -79,7 +80,7 @@ SCORED_STATUSES = (
     "timeout",
     "tool_loop_aborted",
 )  # agent ran; unrecovered tool_loop_aborted is retried/excluded via infra_valid
-AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "adoption_checked"})
+AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "verify_failed", "adoption_checked"})
 _EVOLVER_SIDE_FIELDS = {
     "evolver_note": "notes",
     "evolver_screen": "screens",
@@ -486,7 +487,14 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         elif event.kind == "expert_question":
             view["questions"].append({"id": f"{event.run_id}#{event.seq}", "at": event.at, **body})
         elif current is None:
-            if event.kind in ("evolve_finished", "evolve_failed", "holdout_verified", "sealed_task", "sealed_verified"):
+            if event.kind in (
+                "evolve_finished",
+                "evolve_failed",
+                "holdout_verified",
+                "sealed_task",
+                "sealed_verified",
+                "verify_failed",
+            ):
                 if event.kind in ("evolve_finished", "evolve_failed"):
                     waiting_by_model.clear()
                     current_bootstrap = None
@@ -733,6 +741,16 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         held = view["verification"].get("holdout")
         if not (event.body.get("complete") is False and held and held.get("complete") is not False):
             view["verification"]["holdout"] = {"at": event.at, **event.body}
+        if event.body.get("complete") is not False:
+            failures = view["verification"].get("failures")
+            if isinstance(failures, dict):
+                failures.pop("holdout", None)
+                last_f = view["verification"].get("last_failure")
+                if isinstance(last_f, Mapping) and last_f.get("kind") == "holdout":
+                    if failures:
+                        view["verification"]["last_failure"] = next(reversed(failures.values()))
+                    else:
+                        view["verification"].pop("last_failure", None)
     elif event.kind == "sealed_task":
         view["verification"].setdefault("sealed_tasks", []).append({"at": event.at, **event.body})
     elif event.kind == "sealed_verified":
@@ -740,6 +758,35 @@ def _closing(view: dict[str, Any], event: Event) -> None:
         held = view["verification"]["sealed"].get(stage)
         if not (event.body.get("complete") is False and held and held.get("complete") is not False):
             view["verification"]["sealed"][stage] = {"at": event.at, **event.body}
+        if event.body.get("complete") is not False:
+            failures = view["verification"].get("failures")
+            if isinstance(failures, dict):
+                failures.pop(stage, None)
+                last_f = view["verification"].get("last_failure")
+                if isinstance(last_f, Mapping) and last_f.get("kind") == "sealed" and last_f.get("stage") == stage:
+                    if failures:
+                        view["verification"]["last_failure"] = next(reversed(failures.values()))
+                    else:
+                        view["verification"].pop("last_failure", None)
+    elif event.kind == "verify_failed":
+        kind = str(event.body.get("kind") or "holdout")
+        stage = event.body.get("stage")
+        fail_key = str(stage) if (kind == "sealed" and stage) else kind
+        err_type = str(event.body.get("error_type") or "Error")
+        msg = str(event.body.get("message") or event.body.get("error") or "")
+        err_text = str(event.body.get("error") or f"verification failed: {err_type}: {msg}")
+        rec: dict[str, Any] = {
+            "at": event.at,
+            "kind": kind,
+            **({"stage": str(stage)} if stage else {}),
+            "error_type": err_type,
+            "message": msg,
+            "error": err_text,
+        }
+        failures = view["verification"].setdefault("failures", {})
+        failures.pop(fail_key, None)
+        failures[fail_key] = rec
+        view["verification"]["last_failure"] = rec
 
 
 def round_episodes(round_: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -906,6 +953,16 @@ def summary(
         if boot_steps_done or view.get("bootstrap_completed")
         else {}
     )
+    v_failures = view["verification"].get("failures")
+    v_last_fail = view["verification"].get("last_failure")
+    summary_error = (view.get("error") or "")[:300] or None
+    if summary_error is None and isinstance(v_last_fail, Mapping):
+        summary_error = str(v_last_fail.get("error") or "")[:300] or None
+    verify_error_type = (
+        str(v_last_fail.get("error_type") or "") or None
+        if isinstance(v_last_fail, Mapping)
+        else None
+    )
     return {
         "run_id": view["run_id"], "label": view.get("label", ""), "status": view["status"],
         "started_at": view["started_at"], "updated_at": view["updated_at"], "finished_at": view.get("finished_at"),
@@ -924,10 +981,14 @@ def summary(
                      "incomplete": sorted(stage for stage, body in [("holdout", view["verification"]["holdout"]),
                                                                     *view["verification"]["sealed"].items()]
                                           if body and body.get("complete") is False),
-                     "gains": verified_gains(view)},
+                     "gains": verified_gains(view),
+                     **({"failures": dict(v_failures)} if isinstance(v_failures, Mapping) and v_failures else {}),
+                     **({"last_failure": dict(v_last_fail)} if isinstance(v_last_fail, Mapping) else {})},
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
-        "error": (view.get("error") or "")[:300] or None,
+        "auto_verify_on_finish": bool(view["config"].get("auto_verify_on_finish", True)),
+        "error": summary_error,
+        **({"verify_error_type": verify_error_type} if verify_error_type else {}),
         **boot_meta,
         **timing,
         **extra,

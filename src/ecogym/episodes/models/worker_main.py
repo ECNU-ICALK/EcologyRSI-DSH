@@ -84,14 +84,16 @@ except ImportError:
                 return canonical_name
         return "other"
 
-# Import shared pure-numpy/stdlib tabular & sequence featurizers (works both inside ecogym and standalone model venvs).
+# Import shared pure-numpy/stdlib tabular, sequence & policy contract modules (works in ecogym & model venvs).
 try:
+    from ecogym.episodes.models import policy_contract as _policy_contract  # type: ignore[import-not-found]
     from ecogym.episodes.models import sequence_features as _sequence_features  # type: ignore[import-not-found]
     from ecogym.episodes.models import tabular_features as _tabular_features  # type: ignore[import-not-found]
 except ImportError:
     _worker_dir = str(Path(__file__).resolve().parent)
     if _worker_dir not in sys.path:
         sys.path.insert(0, _worker_dir)
+    import policy_contract as _policy_contract  # type: ignore[import-not-found]
     import sequence_features as _sequence_features  # type: ignore[import-not-found]
     import tabular_features as _tabular_features  # type: ignore[import-not-found]
 
@@ -262,11 +264,48 @@ def _evict_torch_artifact_lru(*, clear_all: bool = False) -> bool:
     return evicted
 
 
+def _offload_gpu_sessions_to_cpu() -> bool:
+    """Move any resident PyTorch session handles off GPU to CPU so VRAM is freed without losing handles."""
+
+    offloaded = False
+
+    def _offload_entry(ent: Any) -> bool:
+        if not isinstance(ent, dict):
+            return False
+        changed = False
+        dev = str(ent.get("device") or "cpu").strip().lower()
+        net = ent.get("net")
+        if net is not None and dev not in ("", "cpu") and hasattr(net, "to"):
+            with contextlib.suppress(Exception):
+                net.to("cpu")
+                ent["device"] = "cpu"
+                changed = True
+        sub_models = ent.get("models")
+        if isinstance(sub_models, list):
+            sub_changed = False
+            for sub in sub_models:
+                if _offload_entry(sub):
+                    sub_changed = True
+            if sub_changed:
+                ent["device"] = "cpu"
+                changed = True
+        return changed
+
+    for sess in list(_SESSIONS.values()):
+        if not isinstance(sess, Mapping):
+            continue
+        for entry in list(sess.values()):
+            if _offload_entry(entry):
+                offloaded = True
+    return offloaded
+
+
 def _release_model_cache(
     keep_prefix: str | None = None,
     *,
     keep_key: str | None = None,
     evict_torch_artifacts: bool = True,
+    offload_gpu_sessions: bool = True,
 ) -> None:
     for key in list(_MODEL_CACHE.keys()):
         if keep_key is not None:
@@ -281,6 +320,8 @@ def _release_model_cache(
         _ARTIFACT_MODEL_LRU.clear()
     elif evict_torch_artifacts:
         _evict_torch_artifact_lru()
+    if offload_gpu_sessions:
+        _offload_gpu_sessions_to_cpu()
     _clear_accelerator_cache()
 
 
@@ -2255,6 +2296,7 @@ def _apply_tsfm_nonneg_zero_guard(
     future_covariates: np.ndarray | None = None,
     future_to_past_col_map: Sequence[int] | None = None,
     params: Mapping[str, Any] | None = None,
+    xreg_used_mask: np.ndarray | None = None,
 ) -> None:
     """Pin identically-zero non-negative target segments to exact ``0.0`` to prevent TSFM drift."""
 
@@ -2324,7 +2366,11 @@ def _apply_tsfm_nonneg_zero_guard(
 
         past_tail_start = max(0, seq_len - (tail_win + 1))
         for i in range(n_items):
-            if active_ctrl_pairs and fcov_arr is not None:
+            if (
+                active_ctrl_pairs
+                and fcov_arr is not None
+                and (xreg_used_mask is None or bool(xreg_used_mask[i, ti]))
+            ):
                 has_newly_activated_ctrl = False
                 for ci, p_idx in active_ctrl_pairs:
                     f_ch = fcov_arr[i, :, ci]
@@ -2809,30 +2855,17 @@ def _run_tsfm_batch(
 
     if model_id == "timesfm25":
         model = _load_timesfm(device, max_context=seq_len, max_horizon=max_h)
-        control_blind_tsfm = bool(params.get("control_blind", False))
+        # Route strictly through shared _resolve_tsfm_action_policy (matching Chronos/TiRex-2):
+        # preserves safe weather/calendar covariates under control_blind while fail-closing actions
+        # and unnamed futures, and handles string mask_future_columns safely.
+        tfm_pol_ctx = _resolve_tsfm_action_policy(spec, params, n_cols=n_cols, targets=targets)
+        fut_col_names_tsfm: Sequence[str] = tfm_pol_ctx["fut_col_names"]
         want_xreg = (
             bool(params.get("use_covariates", True))
-            and not control_blind_tsfm
             and future_covariates is not None
             and future_covariates.ndim == 3
             and future_covariates.shape[2] > 0
         )
-        raw_fcols_tsfm = params.get("future_columns")
-        if not raw_fcols_tsfm and isinstance(spec, Mapping):
-            raw_fcols_tsfm = spec.get("known_future_columns")
-        fut_col_names_tsfm = [str(c) for c in (raw_fcols_tsfm or ())]
-        fut_roles_tsfm = _tabular_features.task_future_roles(spec)
-        sp_pol_t, sp_mask_t = _tabular_features.infer_action_policy_from_specs([spec])
-        eff_pol_tsfm, eff_mask_tsfm = _tabular_features._merge_action_policies(
-            sp_pol_t,
-            sp_mask_t,
-            params.get("action_policy"),
-            params.get("control_mask"),
-        )
-        raw_mask_fcols = params.get("mask_future_columns")
-        mask_fcols_tsfm: set[str] = {
-            str(c).strip() for c in (raw_mask_fcols or ()) if str(c).strip()
-        }
         xreg_mode = str(params.get("xreg_mode") or "xreg + timesfm")
         xreg_ridge = float(params.get("xreg_ridge", 1.0))
         has_xreg_method = callable(getattr(model, "forecast_with_covariates", None))
@@ -2840,42 +2873,39 @@ def _run_tsfm_batch(
         if want_xreg and not has_xreg_method:
             guard_info["xreg_fallback_reason"] = "forecast_with_covariates_unavailable"
 
+        xreg_used_mask = np.zeros((n_items, n_targets), dtype=bool)
         for ti in range(n_targets):
             win_imp, fallback = _impute_target_windows(ti)
-            items_arr = [win_imp[i] for i in range(n_items)]
             t_name = str(targets[ti]) if ti < len(targets) else f"target_{ti}"
-            fc_mat: np.ndarray | None = None
+            fc_mat = np.full((n_items, max_h), np.nan, dtype=np.float64)
+            univar_indices: list[int] = list(range(n_items))
 
             if want_xreg and has_xreg_method and future_covariates is not None:
                 n_fut_ch = int(future_covariates.shape[2])
                 n_past_ext = covariates.shape[2] if (covariates is not None and covariates.ndim == 3) else 0
+                masked_past_tfm, masked_fut_tfm, masked_fut_pol_tfm = _tsfm_channel_masks_for_target(
+                    t_name,
+                    n_cols=n_cols,
+                    n_fut_ch=n_fut_ch,
+                    f2p_map=f2p_map,
+                    policy_ctx=tfm_pol_ctx,
+                )
                 active_channels: list[tuple[int, str]] = []
                 for ci in range(n_fut_ch):
-                    fname = fut_col_names_tsfm[ci] if ci < len(fut_col_names_tsfm) else f"fut_{ci}"
-                    is_act = _tabular_features.canonical_role_bucket(fut_roles_tsfm.get(fname, "")) == "action"
-                    mode = _tabular_features.resolve_action_mode(
-                        t_name,
-                        fname,
-                        action_policy=eff_pol_tsfm,
-                        control_mask=eff_mask_tsfm,
-                        mask_future_columns=mask_fcols_tsfm,
-                        control_blind=control_blind_tsfm,
-                        is_action_col=is_act,
-                    )
-                    if mode == "masked":
+                    if ci in masked_fut_tfm:
                         continue
+                    fname = fut_col_names_tsfm[ci] if ci < len(fut_col_names_tsfm) else f"fut_{ci}"
                     active_channels.append((ci, fname))
 
                 if active_channels:
+                    # Strictly per-origin covariate variance check (zero cross-origin batch leakage):
+                    # origin i includes cov_key iff origin i's OWN finite sequence has std > 1e-8.
                     per_item_covs: list[dict[str, np.ndarray]] = [{} for _ in range(n_items)]
-                    live_cov_names: list[str] = []
                     for ci, fname in active_channels:
                         cov_key = f"cov_{ci}_{fname}"
                         p_idx = f2p_map[ci] if (f2p_map is not None and ci < len(f2p_map)) else -1
-                        seqs_ci: list[np.ndarray] = []
-                        any_var = False
                         for i in range(n_items):
-                            if 0 <= p_idx < n_cols and p_idx != ti:
+                            if 0 <= p_idx < n_cols and p_idx != ti and p_idx not in masked_past_tfm:
                                 c_med = (
                                     float(fit_medians[p_idx])
                                     if (fit_medians is not None and p_idx < fit_medians.size)
@@ -2883,7 +2913,7 @@ def _run_tsfm_batch(
                                 )
                                 cleaned_p = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
                                 p_ch = _causal_impute_1d(cleaned_p, c_med)
-                            elif covariates is not None and ci < n_past_ext:
+                            elif covariates is not None and ci < n_past_ext and ci not in masked_fut_pol_tfm:
                                 p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
                             else:
                                 f_raw_i = future_covariates[i, :max_h, ci]
@@ -2898,15 +2928,16 @@ def _run_tsfm_batch(
                                 and np.all(np.isfinite(full_cov))
                                 and float(np.std(full_cov)) > 1e-8
                             ):
-                                any_var = True
-                            seqs_ci.append(full_cov)
-                        if any_var and len(seqs_ci) == n_items:
-                            live_cov_names.append(cov_key)
-                            for i in range(n_items):
-                                per_item_covs[i][cov_key] = seqs_ci[i]
+                                per_item_covs[i][cov_key] = full_cov
 
-                    if live_cov_names:
-                        items_xreg = [(win_imp[i], per_item_covs[i]) for i in range(n_items)]
+                    sig_groups: dict[tuple[str, ...], list[int]] = {}
+                    for i in range(n_items):
+                        sig_i = tuple(sorted(per_item_covs[i].keys()))
+                        sig_groups.setdefault(sig_i, []).append(i)
+
+                    univar_indices = list(sig_groups.pop((), []))
+                    for group_sig, group_idxs in sig_groups.items():
+                        items_xreg = [(win_imp[i], per_item_covs[i]) for i in group_idxs]
 
                         def _run_chunk_tfm_xreg(
                             chunk_pairs: Sequence[tuple[np.ndarray, dict[str, np.ndarray]]], _bs: int
@@ -2923,40 +2954,52 @@ def _run_tsfm_batch(
                             safe_bs_x, max_diff_x = _enforce_cross_batch_independence(
                                 items_xreg, _run_chunk_tfm_xreg, batch_size
                             )
-                            _update_guard_info(safe_bs_x, max_diff_x, first=(ti == 0))
-                            fc_mat = np.vstack(
+                            _update_guard_info(
+                                safe_bs_x,
+                                max_diff_x,
+                                first=(ti == 0 and not guard_info.get("xreg_used")),
+                            )
+                            fc_grp = np.vstack(
                                 _run_batched_with_oom_backoff(items_xreg, _run_chunk_tfm_xreg, safe_bs_x)
                             )
+                            fc_mat[group_idxs] = fc_grp
+                            xreg_used_mask[group_idxs, ti] = True
                             guard_info["xreg_used"] = True
                             guard_info["xreg_covariates"] = max(
-                                int(guard_info.get("xreg_covariates", 0)), len(live_cov_names)
+                                int(guard_info.get("xreg_covariates", 0)), len(group_sig)
                             )
                         except Exception as exc:
                             guard_info["xreg_fallback_reason"] = f"{type(exc).__name__}: {str(exc)[:160]}"
-                            fc_mat = None
+                            univar_indices.extend(group_idxs)
 
-            if fc_mat is None:
+            if univar_indices:
+                univar_sorted = sorted(univar_indices)
+                univar_arrs = [win_imp[i] for i in univar_sorted]
+
                 def _run_chunk_tfm(chunk_arrs: Sequence[np.ndarray], _bs: int) -> np.ndarray:
                     raw_res = model.forecast(
                         horizon=max_h, inputs=[np.asarray(a, dtype=np.float32) for a in chunk_arrs]
                     )
                     return _extract_timesfm_point(raw_res, len(chunk_arrs), max_h)
 
-                safe_bs, max_diff = _enforce_cross_batch_independence(items_arr, _run_chunk_tfm, batch_size)
-                _update_guard_info(safe_bs, max_diff, first=(ti == 0))
-                fc_mat = np.vstack(_run_batched_with_oom_backoff(items_arr, _run_chunk_tfm, safe_bs))
+                safe_bs, max_diff = _enforce_cross_batch_independence(univar_arrs, _run_chunk_tfm, batch_size)
+                _update_guard_info(safe_bs, max_diff, first=(ti == 0 and not guard_info.get("xreg_used")))
+                fc_uni = np.vstack(_run_batched_with_oom_backoff(univar_arrs, _run_chunk_tfm, safe_bs))
+                fc_mat[univar_sorted] = fc_uni
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
+        xreg_actually_used = bool(guard_info.get("xreg_used", False))
         _apply_tsfm_nonneg_zero_guard(
             out_preds,
             windows,
             spec,
             targets,
             fit_lo=fit_lo,
-            future_covariates=(future_covariates if (want_xreg and has_xreg_method) else None),
-            future_to_past_col_map=(f2p_map if (want_xreg and has_xreg_method) else None),
-            params=(params if (want_xreg and has_xreg_method) else None),
+            future_covariates=(future_covariates if xreg_actually_used else None),
+            future_to_past_col_map=(f2p_map if xreg_actually_used else None),
+            params=(params if xreg_actually_used else None),
+            xreg_used_mask=(xreg_used_mask if xreg_actually_used else None),
         )
         return out_preds, guard_info
 
@@ -3295,6 +3338,16 @@ def _remap_tabm_policy_config_for_kept_cols(
         elif arr_ps.ndim == 2 and arr_ps.shape[1] != new_n:
             out.pop("per_target_monotone_signs", None)
 
+    raw_ms = out.get("monotone_signs")
+    if raw_ms is not None:
+        arr_ms = np.asarray(raw_ms, dtype=np.int64)
+        if arr_ms.ndim == 1 and arr_ms.shape[0] == orig_n_features:
+            out["monotone_signs"] = arr_ms[kcols].tolist()
+        elif arr_ms.ndim == 2 and arr_ms.shape[0] == orig_n_features:
+            out["monotone_signs"] = arr_ms[kcols, :].tolist()
+        elif arr_ms.ndim == 2 and arr_ms.shape[1] == orig_n_features:
+            out["monotone_signs"] = arr_ms[:, kcols].tolist()
+
     return out
 
 
@@ -3428,7 +3481,22 @@ def _build_pytorch_tabm_net(
                     persistent=False,
                 )
             self._has_pt_policy = pt_oh_idx is not None and pt_mlp_mask is not None
-            self._has_pt_monotone = self._has_pt_policy and pt_mono_sign is not None
+            eff_pt_mono = pt_mono_sign.copy() if pt_mono_sign is not None else None
+            self._has_monotone = mono_mat is not None
+            eff_mono_final: np.ndarray | None = None
+            if mono_mat is not None:
+                eff_mono = mono_mat
+                if static_mask is not None:
+                    eff_mono = np.where(static_mask[None, :] > 0.5, eff_mono, 0.0).astype(np.float32)
+                eff_mono_final = eff_mono
+                # Prevent double-firing mono_linear + pt_mono_weight on the same feature column(s).
+                if eff_pt_mono is not None:
+                    overlap_cols = np.any(eff_mono != 0.0, axis=0)
+                    if np.any(overlap_cols):
+                        eff_pt_mono[:, overlap_cols] = 0.0
+                        if not np.any(eff_pt_mono != 0.0):
+                            eff_pt_mono = None
+            self._has_pt_monotone = self._has_pt_policy and eff_pt_mono is not None
             if self._has_pt_policy:
                 assert pt_oh_idx is not None and pt_mlp_mask is not None
                 assert pt_oh_mean_arr is not None and pt_oh_std_arr is not None
@@ -3440,20 +3508,17 @@ def _build_pytorch_tabm_net(
                 self.register_buffer(
                     "_pt_fallback_mask", torch.tensor(fallback_mask, dtype=torch.float32), persistent=False
                 )
-                if pt_mono_sign is not None:
+                if eff_pt_mono is not None:
                     self.register_buffer(
-                        "_pt_mono_sign", torch.tensor(pt_mono_sign, dtype=torch.float32), persistent=False
+                        "_pt_mono_sign", torch.tensor(eff_pt_mono, dtype=torch.float32), persistent=False
                     )
                     self.register_buffer(
-                        "_pt_mono_mask", torch.tensor(pt_mono_sign != 0.0, dtype=torch.bool), persistent=False
+                        "_pt_mono_mask", torch.tensor(eff_pt_mono != 0.0, dtype=torch.bool), persistent=False
                     )
-                    init_pt_w = np.where(pt_mono_sign != 0.0, -2.0, 0.0).astype(np.float32)
+                    init_pt_w = np.where(eff_pt_mono != 0.0, -2.0, 0.0).astype(np.float32)
                     self.pt_mono_weight = nn.Parameter(torch.tensor(init_pt_w, dtype=torch.float32))
-            self._has_monotone = mono_mat is not None
-            if mono_mat is not None:
-                eff_mono = mono_mat
-                if static_mask is not None:
-                    eff_mono = np.where(static_mask[None, :] > 0.5, eff_mono, 0.0).astype(np.float32)
+            if eff_mono_final is not None:
+                eff_mono = eff_mono_final
                 cons_col = np.any(eff_mono != 0.0, axis=0)
                 mlp_mask = np.where(cons_col, 0.0, 1.0).astype(np.float32).reshape(1, in_features)
                 self.register_buffer("_mono_sign", torch.tensor(eff_mono, dtype=torch.float32), persistent=False)
@@ -3463,6 +3528,32 @@ def _build_pytorch_tabm_net(
                 with torch.no_grad():
                     init_w = np.where(eff_mono != 0.0, -2.0, 0.0).astype(np.float32)
                     self.mono_linear.weight.copy_(torch.tensor(init_w, dtype=torch.float32))
+
+        def effective_monotone_weights(self) -> list[Any]:
+            """Return constrained effective ``sign * softplus(w)`` tensors for L2 regularization."""
+
+            eff_list: list[Any] = []
+            if self._has_monotone:
+                m_mask = self._mono_mask.to(device=self.mono_linear.weight.device)
+                eff_w = torch.where(
+                    m_mask,
+                    self._mono_sign.to(
+                        device=self.mono_linear.weight.device, dtype=self.mono_linear.weight.dtype
+                    )
+                    * torch.nn.functional.softplus(self.mono_linear.weight),
+                    torch.zeros_like(self.mono_linear.weight),
+                )
+                eff_list.append(eff_w)
+            if self._has_pt_monotone:
+                pt_mask = self._pt_mono_mask.to(device=self.pt_mono_weight.device)
+                eff_pt = torch.where(
+                    pt_mask,
+                    self._pt_mono_sign.to(device=self.pt_mono_weight.device, dtype=self.pt_mono_weight.dtype)
+                    * torch.nn.functional.softplus(self.pt_mono_weight),
+                    torch.zeros_like(self.pt_mono_weight),
+                )
+                eff_list.append(eff_pt)
+            return eff_list
 
         def _resolve_target_selector(self, x: Any) -> tuple[Any, Any]:
             idx_t = self._oh_indices.to(device=x.device)
@@ -4018,6 +4109,38 @@ def _fit_pytorch_tabm(
             kw["oh_std"] = scaler_std[oh_idx].astype(np.float32)
         return kw
 
+    def _make_tabm_optimizer(net_obj: Any) -> Any:
+        # Exclude softplus-parameterized monotone heads from AdamW weight_decay so w=-2.0 is never
+        # pulled toward 0.0 (softplus(0)=ln(2)~=0.693, 5.5x inflation); apply L2 to softplus(w) instead.
+        mono_p = [
+            p
+            for nm, p in net_obj.named_parameters()
+            if nm in ("mono_linear.weight", "pt_mono_weight")
+        ]
+        other_p = [
+            p
+            for nm, p in net_obj.named_parameters()
+            if nm not in ("mono_linear.weight", "pt_mono_weight")
+        ]
+        pgs: list[dict[str, Any]] = []
+        if other_p:
+            pgs.append({"params": other_p, "weight_decay": weight_decay})
+        if mono_p:
+            pgs.append({"params": mono_p, "weight_decay": 0.0})
+        return torch.optim.AdamW(pgs, lr=lr)
+
+    def _tabm_mono_l2(net_obj: Any) -> Any | None:
+        if weight_decay <= 0.0 or not hasattr(net_obj, "effective_monotone_weights"):
+            return None
+        eff_ws = net_obj.effective_monotone_weights()
+        if not eff_ws:
+            return None
+        reg = None
+        for ew in eff_ws:
+            term = 0.5 * weight_decay * torch.mean(ew * ew)
+            reg = term if reg is None else (reg + term)
+        return reg
+
     def _run_tabm_on_device(eff_device: str, initial_bs: int | None = None) -> dict[str, Any]:
         dev = torch.device(eff_device)
         net = _build_pytorch_tabm_net(
@@ -4028,7 +4151,7 @@ def _fit_pytorch_tabm(
             n_blocks,
             **_tabm_net_kwargs(mean, std),
         ).to(dev)
-        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
+        opt = _make_tabm_optimizer(net)
         loss_fn = nn.SmoothL1Loss(beta=0.5)
 
         xt = torch.tensor(z_tr, dtype=torch.float32, device=dev)
@@ -4058,6 +4181,9 @@ def _fit_pytorch_tabm(
                 pred_k = net(xt[idx])
                 tgt_k = yt[idx].unsqueeze(1).expand_as(pred_k)
                 loss = loss_fn(pred_k, tgt_k)
+                mono_reg = _tabm_mono_l2(net)
+                if mono_reg is not None:
+                    loss = loss + mono_reg
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
@@ -4139,7 +4265,7 @@ def _fit_pytorch_tabm(
                     n_blocks,
                     **_tabm_net_kwargs(mean_full, std_full),
                 ).to(dev)
-                opt_full = torch.optim.AdamW(net_full.parameters(), lr=lr, weight_decay=weight_decay)
+                opt_full = _make_tabm_optimizer(net_full)
                 xt_full = torch.tensor(z_full, dtype=torch.float32, device=dev)
                 yt_full = torch.tensor(yn_full, dtype=torch.float32, device=dev)
                 bs_full = min(bs, _resolve_tabm_batch_size(n_rows, dev.type, config))
@@ -4161,6 +4287,9 @@ def _fit_pytorch_tabm(
                         pred_kf = net_full(xt_full[idx_f])
                         tgt_kf = yt_full[idx_f].unsqueeze(1).expand_as(pred_kf)
                         loss_f = loss_fn(pred_kf, tgt_kf)
+                        mono_reg_f = _tabm_mono_l2(net_full)
+                        if mono_reg_f is not None:
+                            loss_f = loss_f + mono_reg_f
                         opt_full.zero_grad(set_to_none=True)
                         loss_f.backward()
                         torch.nn.utils.clip_grad_norm_(net_full.parameters(), 2.0)
@@ -4836,6 +4965,7 @@ def _fit_tabular_estimator(
                     sub_cfg = _remap_tabm_policy_config_for_kept_cols(sub_cfg, kcols, x.shape[1])
                     if mono_vecs_per_target is not None and any(v != 0 for v in mono_vecs_per_target[col]):
                         sub_cfg = {**sub_cfg, "monotone_signs": list(mono_vecs_per_target[col])}
+                        sub_cfg.pop("per_target_monotone_signs", None)
                     fb_done += 1
                     sub_entry = _fit_pytorch_tabm(
                         x[:, kcols],
@@ -5578,29 +5708,8 @@ def _compute_origin_baseline(
     return out
 
 
-def parse_step_seconds(step: Any) -> float | None:
-    """Parse cadence spec (e.g. ``'1h'``, ``'60m'``, ``'1d'``, ``3600``) into canonical seconds."""
-
-    return _sequence_features.parse_step_seconds(step)
-
-
-def canonical_regime_key(
-    step: Any = "",
-    horizons: Sequence[int] = (),
-    *,
-    step_seconds: float | None = None,
-    is_seasonal: bool | None = None,
-    has_segments: bool | None = None,
-) -> str:
-    """Return canonical cadence/horizon regime grouping key for multi-scale partitioning."""
-
-    return _sequence_features.canonical_regime_key(
-        step,
-        horizons,
-        step_seconds=step_seconds,
-        is_seasonal=is_seasonal,
-        has_segments=has_segments,
-    )
+parse_step_seconds = _sequence_features.parse_step_seconds
+canonical_regime_key = _sequence_features.canonical_regime_key
 
 
 def detect_heterogeneous_regimes(
@@ -6246,7 +6355,7 @@ def _fit_sequence_estimator(
                 "(or pass allow_cross_cadence_pooling=True to explicitly override)."
             )
 
-    # Resolve & compile per-target action_policy / control_mask / task-declared signed probes.
+    # Resolve & compile explicit agent-authored per-target action_policy / control_mask (never evaluation probes).
     sp_pol_seq, sp_mask_seq = _sequence_features.infer_sequence_sign_policy_from_specs([spec])
     eff_seq_policy, eff_seq_cmask = _tabular_features._merge_action_policies(
         sp_pol_seq,
@@ -6323,15 +6432,24 @@ def _fit_sequence_estimator(
             segment_id=segment_id,
             extra_segment_ids=extra_segment_ids,
         )
-        if b_policy_enforced and int(model.n_fut) <= 0:
-            b_policy_enforced = False
+        b_proof = _policy_contract.build_sequence_policy_proof(
+            {"action_policy": eff_seq_policy, "control_mask": eff_seq_cmask},
+            trainer=trainer_id,
+            policy_requested=has_seq_policy,
+            compiled_ok=bool(b_policy_enforced),
+            n_fut=int(model.n_fut),
+            has_compiled_monotonicity=bool(b_mono is not None),
+            control_head_active=True,
+            targets=tgt_list,
+        )
         return {
             "kind": "builtin_seq",
             "model": model,
             "device": "cpu",
             "control_blind": eff_control_blind,
-            "action_policy_enforced": bool(b_policy_enforced),
-            "metrics": {**metrics, "action_policy_enforced": bool(b_policy_enforced)},
+            "action_policy_enforced": bool(b_proof.enforced),
+            "compiled_policy_proof": b_proof.to_dict(),
+            "metrics": {**metrics, "action_policy_enforced": bool(b_proof.enforced)},
             "backend": "numpy_seq_ridge_mlp",
         }
 
@@ -6365,11 +6483,32 @@ def _fit_sequence_estimator(
 
     ds = _build_ds(val_norm=want_es)
     max_h = max(horizons)
+
+    # Determine early-stopping split BEFORE compiling constraints/blinding so any small-series fallback
+    # to use_es=False rebuilds ds first and never leaves stale mono_parsed/arch_cfg/cf_constrained_cols.
+    tr_idx_list: list[int] = []
+    va_idx_list: list[int] = []
+    if want_es and len(ds["yw"]) >= 24:
+        for s_idx, e_idx in ds["hist_slices"]:
+            hn = e_idx - s_idx
+            if hn >= 8:
+                v_n = max(1, round(hn * 0.15))
+                emb = max_h if (hn - v_n - max_h) >= 4 else min(max_h, max(1, hn // 10))
+                tr_n = hn - v_n - emb
+                if tr_n >= 4:
+                    tr_idx_list.extend(range(s_idx, s_idx + tr_n))
+                    va_idx_list.extend(range(e_idx - v_n, e_idx))
+                    continue
+            tr_idx_list.extend(range(s_idx, e_idx))
+    use_es = len(tr_idx_list) >= 12 and len(va_idx_list) >= 4
+    if not use_es and want_es:
+        # Series too small for early stopping: rebuild scalers on full prefix before policy compilation.
+        ds = _build_ds(val_norm=False)
+
     eff_lb = int(ds["eff_lb"])
     n_exog = int(ds["n_exog"])
     n_fut = int(ds["n_fut"])
     per_series_standardized = bool(ds.get("per_series_standardized", False))
-    hist_slices = ds["hist_slices"]
     col_med = ds["col_med"]
     col_mean = ds["col_mean"]
     col_std = ds["col_std"]
@@ -6479,9 +6618,6 @@ def _fit_sequence_estimator(
         if (raw_mono is not None and n_fut > 0)
         else None
     )
-    action_policy_enforced = bool(
-        has_seq_policy and seq_policy_compiled_ok and n_fut > 0 and mono_parsed is not None
-    )
 
     use_local_scale_floor = bool(config.get("local_scale_floor", per_series_standardized))
     use_ctx_mod = bool(
@@ -6517,39 +6653,6 @@ def _fit_sequence_estimator(
         cf_constrained_cols = [
             j for j in range(n_fut) if j not in blinded_future_indices and bool(np.any(mono_cons_np[j, :]))
         ]
-
-    # Per-task / per-series tail 15% + temporal embargo split so early stopping validates fairly across all tasks.
-    tr_idx_list: list[int] = []
-    va_idx_list: list[int] = []
-    if want_es and len(yw) >= 24:
-        for s_idx, e_idx in hist_slices:
-            hn = e_idx - s_idx
-            if hn >= 8:
-                v_n = max(1, round(hn * 0.15))
-                emb = max_h if (hn - v_n - max_h) >= 4 else min(max_h, max(1, hn // 10))
-                tr_n = hn - v_n - emb
-                if tr_n >= 4:
-                    tr_idx_list.extend(range(s_idx, s_idx + tr_n))
-                    va_idx_list.extend(range(e_idx - v_n, e_idx))
-                    continue
-            tr_idx_list.extend(range(s_idx, e_idx))
-    use_es = len(tr_idx_list) >= 12 and len(va_idx_list) >= 4
-    if not use_es and want_es:
-        # Series too small for early stopping: rebuild scalers on full prefix so no tail rows are excluded.
-        ds = _build_ds(val_norm=False)
-        eff_lb = int(ds["eff_lb"])
-        col_med, col_mean, col_std = ds["col_med"], ds["col_mean"], ds["col_std"]
-        train_target_std = ds["train_target_std"]
-        fut_med, fut_mean, fut_std = ds["fut_med"], ds["fut_mean"], ds["fut_std"]
-        eff_fut_cols = ds["future_columns"]
-        action_fut_indices = list(ds.get("action_future_indices") or ())
-        use_seasonal = ds["use_seasonal"]
-        yw, ew, fw, yf, yb, ym, sw = ds["yw"], ds["ew"], ds["fw"], ds["yf"], ds["yb"], ds["ym"], ds["sw"]
-        raw_y_target = (yf - yb) if predict_residuals else yf
-        y_target = np.where(ym > 0.5, raw_y_target, 0.0).astype(np.float32)
-        fw, fut_med, fut_mean, fut_std, eff_fut_cols, n_fut, blinded_future_indices = _apply_control_blind_to_ds(
-            fw, fut_med, fut_mean, fut_std, eff_fut_cols, int(ds["n_fut"]), action_fut_indices
-        )
 
     def _build_net_and_opt(dev_obj: Any, tstd_vec: np.ndarray) -> tuple[Any, Any, list[Any]]:
         b_net = _build_torch_sequence_net(
@@ -6908,6 +7011,18 @@ def _fit_sequence_estimator(
         elif hasattr(net, "control_head_active"):
             net.control_head_active = True
         net.eval()
+        ctrl_head_active = bool(getattr(net, "control_head_active", True))
+        seq_proof = _policy_contract.build_sequence_policy_proof(
+            {"action_policy": eff_seq_policy, "control_mask": eff_seq_cmask},
+            trainer=trainer_id,
+            policy_requested=has_seq_policy,
+            compiled_ok=bool(seq_policy_compiled_ok),
+            n_fut=int(n_fut),
+            has_compiled_monotonicity=bool(mono_parsed is not None),
+            control_head_active=ctrl_head_active,
+            targets=targets or [f"t{i}" for i in range(n_targets)],
+            blinded_future_indices=blinded_future_indices,
+        )
         return {
             "kind": "torch_seq", "arch": trainer_id, "net": net, "device": eff_device,
             "targets": targets or [f"t{i}" for i in range(n_targets)], "horizons": horizons,
@@ -6916,8 +7031,9 @@ def _fit_sequence_estimator(
             "future_columns": eff_fut_cols,
             "action_future_indices": action_fut_indices,
             "control_blind": eff_control_blind,
-            "control_head_active": bool(getattr(net, "control_head_active", True)),
-            "action_policy_enforced": bool(action_policy_enforced and bool(getattr(net, "control_head_active", True))),
+            "control_head_active": ctrl_head_active,
+            "action_policy_enforced": bool(seq_proof.enforced),
+            "compiled_policy_proof": seq_proof.to_dict(),
             "blinded_future_indices": list(blinded_future_indices),
             "fut_med": eff_fmed, "fut_mean": eff_fmean, "fut_std": eff_fstd,
             "train_target_std": eff_tstd,
@@ -6940,9 +7056,7 @@ def _fit_sequence_estimator(
                     else {}
                 ),
                 **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),
-                "action_policy_enforced": bool(
-                    action_policy_enforced and bool(getattr(net, "control_head_active", True))
-                ),
+                "action_policy_enforced": bool(seq_proof.enforced),
                 **({"control_blind": 1.0} if eff_control_blind else {}),
             },
             "backend": f"{trainer_id}:{eff_device}",
@@ -7243,16 +7357,53 @@ def _compute_tabular_policy_enforced(
     entry_obj: Mapping[str, Any] | None = None,
     is_constant: bool = False,
     n_input_features: int | None = None,
+    compiled_policy_proof: _policy_contract.CompiledPolicyProof | Mapping[str, Any] | None = None,
 ) -> bool:
     """Honest all-target verification that requested tabular ``action_policy``/``control_mask`` compiled.
 
-    Requires:
-    1. For masked/``control_mask`` rules: verified compiled masking (``is_constant``, non-empty
-       ``per_target_masked_indices``, column-dropping ``kept_cols``, or zero-containing
-       ``input_mask`` / ``per_target_input_masks``) — never tautologically trusting request config.
-    2. For signed (``positive``/``negative``) rules: EVERY target with a signed rule in
-       ``action_policy`` compiled non-zero monotonicity (``all``, NOT ``any``).
+    Authoritative path (``compiled_policy_proof`` or fitted ``entry_obj``): inspects ONLY the
+    estimator-produced ``CompiledPolicyProof`` (strictly disjoint from request ``config``), so
+    echoed ``TrainRequest`` keys (e.g. ``per_target_masked_indices`` copied from ``feature_schema``
+    into ``broker.py:eff_config``) can NEVER falsely certify an unmasked pooled GBDT.
+
+    Legacy direct-call fallback (when neither ``compiled_policy_proof`` nor a fitted ``entry_obj``
+    is provided): explicitly rejects any masking keys echoed verbatim from request ``config``.
     """
+
+    if compiled_policy_proof is not None:
+        if isinstance(compiled_policy_proof, _policy_contract.CompiledPolicyProof):
+            return bool(compiled_policy_proof.enforced)
+        if isinstance(compiled_policy_proof, Mapping) and "enforced" in compiled_policy_proof:
+            return bool(compiled_policy_proof["enforced"])
+
+    if isinstance(entry_obj, Mapping):
+        ent_proof = entry_obj.get("compiled_policy_proof")
+        if isinstance(ent_proof, _policy_contract.CompiledPolicyProof):
+            return bool(ent_proof.enforced)
+        if isinstance(ent_proof, Mapping) and "enforced" in ent_proof:
+            return bool(ent_proof["enforced"])
+        # Real fitted estimator dict (has "kind" / "models" / "net" / "model"): build proof strictly from it!
+        if any(k in entry_obj for k in ("kind", "models", "net", "model", "arch_cfg")):
+            proof = _policy_contract.build_tabular_policy_proof(
+                config,
+                trainer=str(entry_obj.get("kind") or entry_obj.get("backend") or ""),
+                entry_obj=entry_obj,
+                is_constant=is_constant,
+                n_input_features=n_input_features,
+            )
+            return bool(proof.enforced)
+
+    # Legacy synthetic direct-call path (no compiled_policy_proof and no fitted estimator object):
+    # strip any top-level mask keys echoed verbatim from request `config` and delegate structured
+    # compiled evidence (`kept_cols`, `arch_cfg`, `col_arch_cfgs`, `monotone_constraints`) to the
+    # single-source-of-truth `build_tabular_policy_proof`.
+    def _non_echoed(key: str) -> Any:
+        val = saved_cfg_in.get(key)
+        if val is None:
+            return None
+        if key in config and config.get(key) == val:
+            return None
+        return val
 
     norm_pol_t, norm_cm_t = _tabular_features.normalize_action_policy(
         config.get("action_policy"), config.get("control_mask")
@@ -7260,219 +7411,106 @@ def _compute_tabular_policy_enforced(
     if not norm_pol_t and not norm_cm_t:
         return False
 
-    def _str_list(raw: Any) -> list[str]:
-        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-            return [str(t) for t in raw if str(t).strip()]
-        return []
+    merged_req_cfg: dict[str, Any] = dict(config)
+    for k_meta in ("target_onehot_names", "shared_targets", "trained_targets", "target_onehot_indices"):
+        if k_meta not in merged_req_cfg and saved_cfg_in.get(k_meta) is not None:
+            merged_req_cfg[k_meta] = saved_cfg_in[k_meta]
 
-    oh_names = (
-        _str_list(saved_cfg_in.get("target_onehot_names"))
-        or _str_list(config.get("target_onehot_names"))
-        or _str_list(saved_cfg_in.get("shared_targets"))
-        or _str_list(config.get("shared_targets"))
-    )
-    known_targets = (
-        oh_names
-        or _str_list(saved_cfg_in.get("trained_targets"))
-        or _str_list(config.get("trained_targets"))
-    )
-    wildcard_signed = any(
-        mode in ("positive", "negative")
-        for mode in (norm_pol_t.get("*") or {}).values()
-    )
-    explicit_signed_targets = [
-        str(t)
-        for t, t_map in norm_pol_t.items()
-        if str(t) != "*" and any(mode in ("positive", "negative") for mode in t_map.values())
-    ]
-    if wildcard_signed and known_targets:
-        required_signed_targets = list(dict.fromkeys([*known_targets, *explicit_signed_targets]))
-    elif explicit_signed_targets:
-        required_signed_targets = list(dict.fromkeys(explicit_signed_targets))
-    elif wildcard_signed:
-        required_signed_targets = ["*"]
-    else:
-        required_signed_targets = []
+    arch_c_raw = saved_cfg_in.get("arch_cfg")
+    synth_arch: dict[str, Any] = dict(arch_c_raw) if isinstance(arch_c_raw, Mapping) else {}
+    for mask_k in ("input_mask", "per_target_input_masks"):
+        ne_val = _non_echoed(mask_k)
+        if ne_val is not None and mask_k not in synth_arch:
+            synth_arch[mask_k] = ne_val
 
-    explicit_pol_masked_targets = [
-        str(t)
-        for t, t_map in norm_pol_t.items()
-        if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
-    ]
-    has_signed_pol = bool(required_signed_targets)
-    has_masked_pol = bool(norm_cm_t) or bool(explicit_pol_masked_targets) or any(
-        mode == "masked" for mode in (norm_pol_t.get("*") or {}).values()
+    legacy_entry: dict[str, Any] = {}
+    kept_cols_val = saved_cfg_in.get("kept_cols")
+    if kept_cols_val is None and isinstance(entry_obj, Mapping):
+        kept_cols_val = entry_obj.get("kept_cols")
+    if kept_cols_val is not None:
+        legacy_entry["kept_cols"] = kept_cols_val
+    if synth_arch:
+        legacy_entry["arch_cfg"] = synth_arch
+    if isinstance(saved_cfg_in.get("col_arch_cfgs"), Sequence) and not isinstance(
+        saved_cfg_in.get("col_arch_cfgs"), (str, bytes)
+    ):
+        legacy_entry["col_arch_cfgs"] = saved_cfg_in["col_arch_cfgs"]
+    mcons_val = saved_cfg_in.get("monotone_constraints")
+    if mcons_val is None and isinstance(entry_obj, Mapping):
+        mcons_val = entry_obj.get("monotone_constraints")
+    if mcons_val is not None:
+        legacy_entry["monotone_constraints"] = mcons_val
+
+    proof = _policy_contract.build_tabular_policy_proof(
+        merged_req_cfg,
+        trainer=str(saved_cfg_in.get("trainer") or config.get("trainer") or ""),
+        entry_obj=legacy_entry,
+        is_constant=is_constant,
+        n_input_features=n_input_features,
     )
-    if not has_signed_pol and not has_masked_pol:
+    if not proof.policy_requested:
         return False
+    if proof.enforced:
+        return True
 
-    def _has_zero_mask(arr_obj: Any) -> bool:
-        if arr_obj is None:
-            return False
-        try:
-            arr = np.asarray(arr_obj, dtype=np.float64)
-            return bool(arr.size > 0 and np.any(arr <= 0.5))
-        except (TypeError, ValueError):
-            return False
-
-    arch_c = saved_cfg_in.get("arch_cfg") if isinstance(saved_cfg_in.get("arch_cfg"), Mapping) else None
-    col_archs = (
-        saved_cfg_in.get("col_arch_cfgs")
-        if isinstance(saved_cfg_in.get("col_arch_cfgs"), Sequence)
-        and not isinstance(saved_cfg_in.get("col_arch_cfgs"), (str, bytes))
-        else None
-    )
-
-    if has_masked_pol:
-        pt_masked_raw = saved_cfg_in.get("per_target_masked_indices")
-        if not isinstance(pt_masked_raw, Mapping) and isinstance(entry_obj, Mapping):
-            pt_masked_raw = entry_obj.get("per_target_masked_indices")
-        has_pt_masked = False
+    masked_ok = (not proof.masked_policy_requested) or proof.masked_policy_compiled
+    if not masked_ok and "kept_cols" not in legacy_entry:
+        # Backward-compat synthetic unit test path: non-echoed per_target_masked_indices in saved_cfg_in
+        # (never when echoed from config, and never overriding a failing kept_cols check).
+        pt_masked_raw = _non_echoed("per_target_masked_indices")
         if isinstance(pt_masked_raw, Mapping):
+            explicit_pol_masked_targets = list(
+                dict.fromkeys(
+                    [
+                        *(str(t) for t in norm_cm_t if str(t) != "*"),
+                        *(
+                            str(t)
+                            for t, t_map in norm_pol_t.items()
+                            if str(t) != "*" and any(mode == "masked" for mode in t_map.values())
+                        ),
+                    ]
+                )
+            )
             if explicit_pol_masked_targets:
-                has_pt_masked = all(
+                masked_ok = all(
                     isinstance(pt_masked_raw.get(t), Sequence)
                     and not isinstance(pt_masked_raw.get(t), (str, bytes))
                     and len(pt_masked_raw[t]) > 0
                     for t in explicit_pol_masked_targets
                 )
             else:
-                has_pt_masked = any(
+                masked_ok = any(
                     isinstance(v, Sequence) and not isinstance(v, (str, bytes)) and len(v) > 0
                     for v in pt_masked_raw.values()
                 )
-        kept_cols_raw = saved_cfg_in.get("kept_cols")
-        if kept_cols_raw is None and isinstance(entry_obj, Mapping):
-            kept_cols_raw = entry_obj.get("kept_cols")
-        has_kept_cols_mask = False
-        if (
-            isinstance(kept_cols_raw, Sequence)
-            and not isinstance(kept_cols_raw, (str, bytes))
-            and len(kept_cols_raw) > 0
-        ):
-            if n_input_features is not None and n_input_features > 0:
-                has_kept_cols_mask = any(
-                    isinstance(kc, Sequence)
-                    and not isinstance(kc, (str, bytes))
-                    and len(kc) < n_input_features
-                    for kc in kept_cols_raw
-                )
-            else:
-                has_kept_cols_mask = True
-        has_compiled_input_mask = (
-            _has_zero_mask(saved_cfg_in.get("input_mask"))
-            or _has_zero_mask(saved_cfg_in.get("per_target_input_masks"))
-            or (
-                arch_c is not None
-                and (
-                    _has_zero_mask(arch_c.get("input_mask"))
-                    or _has_zero_mask(arch_c.get("per_target_input_masks"))
-                )
-            )
-            or (
-                col_archs is not None
-                and any(
-                    isinstance(ac, Mapping)
-                    and (
-                        _has_zero_mask(ac.get("input_mask"))
-                        or _has_zero_mask(ac.get("per_target_input_masks"))
-                    )
-                    for ac in col_archs
-                )
-            )
-        )
-        if not (is_constant or has_pt_masked or has_kept_cols_mask or has_compiled_input_mask):
-            return False
+    if not masked_ok:
+        return False
 
-    if not has_signed_pol:
+    signed_ok = (not proof.signed_policy_requested) or proof.signed_policy_compiled
+    if signed_ok:
         return True
 
-    def _nz_2d_rows(raw_arr: Any) -> list[bool] | None:
-        if raw_arr is None:
-            return None
-        try:
-            arr = np.asarray(raw_arr, dtype=np.float64)
-        except (TypeError, ValueError):
-            return None
-        if arr.size == 0:
-            return []
-        if arr.ndim == 1:
-            return [bool(np.any(arr != 0.0))]
-        if arr.ndim == 2:
-            return [bool(np.any(arr[i, :] != 0.0)) for i in range(arr.shape[0])]
-        return None
-
-    def _nz_monotone_signs(raw_arr: Any) -> list[bool] | None:
-        if raw_arr is None:
-            return None
-        try:
-            arr = np.asarray(raw_arr, dtype=np.float64)
-        except (TypeError, ValueError):
-            return None
-        if arr.size == 0:
-            return []
-        if arr.ndim == 1:
-            return [bool(np.any(arr != 0.0))]
-        if arr.ndim == 2:
-            # _fit_pytorch_tabm stores monotone_signs as (in_features, n_outputs).
-            return [bool(np.any(arr[:, k] != 0.0)) for k in range(arr.shape[1])]
-        return None
-
-    def _check_per_output_mono(per_out_flags: list[bool], names: list[str]) -> bool:
-        if not per_out_flags:
-            return False
-        if len(per_out_flags) == 1:
-            if len(explicit_signed_targets) > 1:
-                return False
-            return bool(per_out_flags[0])
-        if len(names) == len(per_out_flags):
-            for t_req in required_signed_targets:
-                if t_req == "*":
-                    if not all(per_out_flags):
-                        return False
-                elif t_req not in names or not per_out_flags[names.index(t_req)]:
-                    return False
-            return True
-        if wildcard_signed or len(explicit_signed_targets) == len(per_out_flags):
-            return all(per_out_flags)
-        return len(per_out_flags) >= len(required_signed_targets) and (
-            sum(1 for flag in per_out_flags if flag) >= len(required_signed_targets)
-        )
-
-    # Check structured compiled monotonicity evidence first (authoritative per-target proof).
-    if arch_c is not None:
-        if arch_c.get("per_target_monotone_signs") is not None:
-            pt_flags = _nz_2d_rows(arch_c.get("per_target_monotone_signs"))
-            return bool(pt_flags is not None and _check_per_output_mono(pt_flags, oh_names))
-        if arch_c.get("monotone_signs") is not None:
-            ms_flags = _nz_monotone_signs(arch_c.get("monotone_signs"))
-            return bool(ms_flags is not None and _check_per_output_mono(ms_flags, known_targets))
-
-    if col_archs is not None and len(col_archs) > 0:
-        col_flags: list[bool] = []
-        for ac in col_archs:
-            if not isinstance(ac, Mapping):
-                col_flags.append(False)
-                continue
-            ms_f = _nz_monotone_signs(ac.get("monotone_signs"))
-            pt_f = _nz_2d_rows(ac.get("per_target_monotone_signs"))
-            col_flags.append(bool((ms_f and any(ms_f)) or (pt_f and any(pt_f))))
-        return _check_per_output_mono(col_flags, known_targets)
-
-    raw_mcons = (entry_obj or {}).get("monotone_constraints")
-    if raw_mcons is not None:
-        mcon_flags = [
-            bool(any(float(v) != 0.0 for v in (mvec or ())))
-            for mvec in raw_mcons
-        ]
-        return _check_per_output_mono(mcon_flags, known_targets)
-
     # Scalar metric fallback ONLY when no structured per-target monotonicity payload exists.
-    has_scalar_applied = bool(saved_metrics_in.get("action_monotonicity_applied")) or bool(
-        (entry_obj or {}).get("metrics", {}).get("action_monotonicity_applied")
+    has_structured_mono = bool(
+        (
+            synth_arch
+            and (
+                synth_arch.get("per_target_monotone_signs") is not None
+                or synth_arch.get("monotone_signs") is not None
+            )
+        )
+        or legacy_entry.get("col_arch_cfgs")
+        or legacy_entry.get("monotone_constraints") is not None
     )
-    if not has_scalar_applied:
+    if has_structured_mono:
         return False
+    if not bool(saved_metrics_in.get("action_monotonicity_applied")):
+        return False
+    explicit_signed_targets = [
+        str(t)
+        for t, t_map in norm_pol_t.items()
+        if str(t) != "*" and any(mode in ("positive", "negative") for mode in t_map.values())
+    ]
     if len(explicit_signed_targets) <= 1:
         return True
     raw_pt_cfg = config.get("per_target_monotone_signs")
@@ -7482,11 +7520,6 @@ def _compute_tabular_policy_enforced(
             and any(float(v) != 0.0 for v in raw_pt_cfg[t].values())
             for t in explicit_signed_targets
         )
-    raw_am = config.get("action_monotonicity")
-    if raw_am is not None:
-        am_flags = _nz_monotone_signs(raw_am)
-        if am_flags is not None:
-            return _check_per_output_mono(am_flags, known_targets)
     return False
 
 
@@ -7620,6 +7653,7 @@ def _save_standalone_artifact(
                 )
             all_tensors: dict[str, np.ndarray] = {}
             parts_meta: list[dict[str, Any]] = []
+            part_proofs: list[_policy_contract.CompiledPolicyProof] = []
             val_losses: list[float] = []
             train_losses: list[float] = []
             total_windows = 0.0
@@ -7662,6 +7696,14 @@ def _save_standalone_artifact(
                     segment_id=p_segs[0] if p_has_seg else None,
                     extra_segment_ids=p_segs[1:] if (p_has_seg and len(p_segs) > 1) else None,
                 )
+                p_proof_obj = _policy_contract.CompiledPolicyProof.from_dict(p_entry.get("compiled_policy_proof"))
+                if p_proof_obj is None:
+                    p_proof_obj = _policy_contract.CompiledPolicyProof(
+                        enforced=bool(p_entry.get("action_policy_enforced", False)),
+                        policy_requested=bool(config.get("action_policy") or config.get("control_mask")),
+                        trainer=str(trainer),
+                    )
+                part_proofs.append(p_proof_obj)
                 pfx = f"part.{p_idx}."
                 part_kinds.add(str(p_entry["kind"]))
                 if p_entry["kind"] == "builtin_seq":
@@ -7747,9 +7789,17 @@ def _save_standalone_artifact(
             )
             union_horizons = sorted({int(h) for pm in parts_meta for h in pm["horizons"]})
             top_fut_cols = next((pm["future_columns"] for pm in parts_meta if pm.get("future_columns")), [])
-            parts_policy_enforced = bool(parts_meta) and all(
-                bool(pm.get("action_policy_enforced", False)) for pm in parts_meta
+            parts_proof = _policy_contract.build_sequence_policy_proof(
+                config,
+                trainer=trainer,
+                policy_requested=bool(config.get("action_policy") or config.get("control_mask")),
+                compiled_ok=True,
+                n_fut=0,
+                has_compiled_monotonicity=True,
+                partition_proofs=part_proofs,
             )
+            parts_policy_enforced = bool(parts_proof.enforced)
+            parts_proof_dict = parts_proof.to_dict()
             regime_summary = [
                 {
                     "regime_key": pm["regime_key"],
@@ -7787,6 +7837,7 @@ def _save_standalone_artifact(
                 "heterogeneous_regimes": len(distinct_regimes) > 1,
                 "device_used": actual_dev,
                 "action_policy_enforced": parts_policy_enforced,
+                "compiled_policy_proof": parts_proof_dict,
                 **(
                     {"val_norm_mse": avg_val_mse}
                     if (avg_val_mse is not None and math.isfinite(avg_val_mse))
@@ -7797,6 +7848,7 @@ def _save_standalone_artifact(
                 "weights_path": str(wpath), "weights_filename": wpath.name,
                 "config": saved_cfg, "metrics": saved_metrics,
                 "action_policy_enforced": parts_policy_enforced,
+                "compiled_policy_proof": parts_proof_dict,
                 "backend": f"{trainer}:{actual_dev}", "device_used": actual_dev,
             }
 
@@ -7839,7 +7891,16 @@ def _save_standalone_artifact(
             segment_id=seg_in,
             extra_segment_ids=extra_segs_in,
         )
-        seq_policy_enforced = bool(entry.get("action_policy_enforced", False))
+        seq_proof_dict = (
+            dict(entry["compiled_policy_proof"])
+            if isinstance(entry.get("compiled_policy_proof"), Mapping)
+            else _policy_contract.CompiledPolicyProof(
+                enforced=bool(entry.get("action_policy_enforced", False)),
+                policy_requested=bool(config.get("action_policy") or config.get("control_mask")),
+                trainer=str(trainer),
+            ).to_dict()
+        )
+        seq_policy_enforced = bool(seq_proof_dict["enforced"])
         if entry["kind"] == "builtin_seq":
             _save_safetensors(wpath, entry["model"].to_tensors(), metadata={"trainer": trainer, "kind": "builtin_seq"})
             saved_cfg = {
@@ -7897,10 +7958,12 @@ def _save_standalone_artifact(
         }
         saved_metrics.setdefault("device_used", actual_dev)
         saved_metrics["action_policy_enforced"] = seq_policy_enforced
+        saved_metrics["compiled_policy_proof"] = seq_proof_dict
         return {
             "weights_path": str(wpath), "weights_filename": wpath.name,
             "config": saved_cfg, "metrics": saved_metrics,
             "action_policy_enforced": seq_policy_enforced,
+            "compiled_policy_proof": seq_proof_dict,
             "backend": entry.get("backend", trainer), "device_used": actual_dev,
         }
 
@@ -7918,6 +7981,16 @@ def _save_standalone_artifact(
     ) -> dict[str, Any]:
         cfg_m = dict(res_obj.get("config") or {})
         met_m = dict(res_obj.get("metrics") or {})
+        # Build CompiledPolicyProof strictly from fitted estimator output (`entry_obj`/`is_constant`),
+        # NEVER from echoed request `config` keys.
+        proof = _policy_contract.build_tabular_policy_proof(
+            config,
+            trainer=str(trainer),
+            entry_obj=entry_obj,
+            is_constant=is_constant,
+            n_input_features=n_tab_input_features,
+        )
+        proof_dict = proof.to_dict()
         enf = _compute_tabular_policy_enforced(
             config,
             cfg_m,
@@ -7925,12 +7998,15 @@ def _save_standalone_artifact(
             entry_obj=entry_obj,
             is_constant=is_constant,
             n_input_features=n_tab_input_features,
+            compiled_policy_proof=proof,
         )
         cfg_m["action_policy_enforced"] = enf
         met_m["action_policy_enforced"] = enf
+        met_m["compiled_policy_proof"] = proof_dict
         res_obj["config"] = cfg_m
         res_obj["metrics"] = met_m
         res_obj["action_policy_enforced"] = enf
+        res_obj["compiled_policy_proof"] = proof_dict
         return res_obj
 
     def _save_constant_tabular(
@@ -8025,6 +8101,8 @@ def _save_standalone_artifact(
                 )
                 if mono_vecs_tab is not None and any(v != 0 for mv in mono_vecs_tab for v in mv):
                     one_pt_cfg["monotone_signs"] = np.asarray(mono_vecs_tab, dtype=np.int64).T.tolist()
+                    # Avoid double-firing mono_linear + pt_mono_weight when explicit monotone_signs is compiled.
+                    one_pt_cfg.pop("per_target_monotone_signs", None)
                 entry = _fit_pytorch_tabm(
                     x_prep[:, kept_cols_tab[0]],
                     y_prep[:, 0] if was_1d_tab else y_prep,
@@ -8056,6 +8134,7 @@ def _save_standalone_artifact(
                     sub_cfg = _remap_tabm_policy_config_for_kept_cols(sub_cfg, kcols, x_prep.shape[1])
                     if mono_vecs_tab is not None and any(v != 0 for v in mono_vecs_tab[col]):
                         sub_cfg = {**sub_cfg, "monotone_signs": list(mono_vecs_tab[col])}
+                        sub_cfg.pop("per_target_monotone_signs", None)
                     pt_done += 1
                     sub_entry = _fit_pytorch_tabm(
                         x_prep[:, kcols],
@@ -8082,6 +8161,7 @@ def _save_standalone_artifact(
             all_pt_cfg = dict(pt_cfg)
             if mono_vecs_tab is not None and any(v != 0 for mv in mono_vecs_tab for v in mv):
                 all_pt_cfg["monotone_signs"] = np.asarray(mono_vecs_tab, dtype=np.int64).T.tolist()
+                all_pt_cfg.pop("per_target_monotone_signs", None)
             entry = _fit_pytorch_tabm(
                 x_prep,
                 y_prep[:, 0] if was_1d_tab else y_prep,
@@ -9460,82 +9540,164 @@ def _predict_from_artifact(
             "device_used": tab_dev,
         }
 
+    def _plan_control_mask_fanout(
+        cm_raw: Mapping[str, Sequence[str]] | None,
+        *,
+        future_cols_in: Sequence[str],
+        trained_targets_in: Sequence[str],
+        require_forecast_for_fanout: bool,
+        kind_label: str,
+    ) -> list[tuple[tuple[str, ...], bool, list[str] | None]]:
+        """Shared fail-closed per-target control_mask planner for built-in sequence and ONNX artifacts."""
+
+        if not cm_raw:
+            return [((), False, None)]
+        _, norm_cm = _tabular_features.normalize_action_policy(None, cm_raw)
+        if not norm_cm:
+            return [((), False, None)]
+        req_targets = [str(t) for t in ((spec or {}).get("targets") or trained_targets_in or ())]
+        fcols_clean = [str(c) for c in future_cols_in if str(c).strip()]
+        if not fcols_clean:
+            all_empty_cm = all(len(v) == 0 for v in norm_cm.values())
+            covers_all_cm = ("*" in norm_cm) or (bool(req_targets) and all(t in norm_cm for t in req_targets))
+            if all_empty_cm and covers_all_cm:
+                return [((), True, None)]
+            raise ValueError(
+                f"control_mask requires known future_columns (or spec['known_future_columns']) "
+                f"for {kind_label} artifact inference"
+            )
+        froles = _tabular_features.task_future_roles(spec)
+        action_cols: list[str] = []
+        for fc_name in fcols_clean:
+            raw_r = froles.get(fc_name, "")
+            bucket = _tabular_features.canonical_role_bucket(raw_r)
+            if bucket == "action" or (
+                not raw_r
+                and _tabular_features.canonical_role_bucket(fc_name) not in _SAFE_TSFM_CONTROL_BLIND_BUCKETS
+            ):
+                action_cols.append(fc_name)
+        if not req_targets:
+            if "*" in norm_cm:
+                allowed_star = set(norm_cm["*"])
+                dis_star = tuple(sorted(c for c in action_cols if c not in allowed_star))
+                return [(dis_star, False, None)]
+            raise ValueError(
+                f"per-target control_mask requires spec['targets'] for {kind_label} artifact inference"
+            )
+        mg: dict[tuple[str, ...], list[str]] = {}
+        for t_name in req_targets:
+            if t_name in norm_cm:
+                allowed = set(norm_cm[t_name])
+                dis = tuple(sorted(c for c in action_cols if c not in allowed))
+            elif "*" in norm_cm:
+                allowed = set(norm_cm["*"])
+                dis = tuple(sorted(c for c in action_cols if c not in allowed))
+            else:
+                dis = ()
+            mg.setdefault(dis, []).append(t_name)
+        if len(mg) == 1:
+            only_dis = next(iter(mg))
+            return [(only_dis, False, None)]
+        if require_forecast_for_fanout:
+            raise ValueError(
+                f"per-target control_mask fan-out requires forecast output for {kind_label} artifact inference"
+            )
+        return [(dis, False, t_names) for dis, t_names in mg.items()]
+
+    def _mask_all_future_array(arr_in: np.ndarray) -> np.ndarray:
+        arr_out = np.asarray(arr_in).copy()
+        if np.issubdtype(arr_out.dtype, np.floating):
+            return np.where(np.isfinite(arr_out), 0.0, arr_out)
+        arr_out[...] = 0
+        return arr_out
+
     if kind in _BUILTIN_SEQUENCE_ARTIFACT_KINDS:
         masked_seq_fut = _mask_future_array_columns(fut_arr, eff_fut_cols, mask_future_columns)
         raw_hist_seq = _pick_seq_history()
-        if control_mask and masked_seq_fut is not None and eff_fut_cols:
-            _, norm_cm_seq = _tabular_features.normalize_action_policy(None, control_mask)
-            if norm_cm_seq:
-                froles_seq = _tabular_features.task_future_roles(spec)
-                action_cols_seq = [
-                    str(c)
-                    for c in eff_fut_cols
-                    if _tabular_features.canonical_role_bucket(froles_seq.get(str(c), "")) == "action"
-                ]
-                req_targets_seq = [str(t) for t in ((spec or {}).get("targets") or ())]
-                if action_cols_seq and req_targets_seq:
-                    mask_groups: dict[tuple[str, ...], list[int]] = {}
-                    for ti_s, t_s in enumerate(req_targets_seq):
-                        if t_s in norm_cm_seq:
-                            allowed_s = set(norm_cm_seq[t_s])
-                            disallowed = tuple(sorted(c for c in action_cols_seq if c not in allowed_s))
-                        elif "*" in norm_cm_seq:
-                            allowed_s = set(norm_cm_seq["*"])
-                            disallowed = tuple(sorted(c for c in action_cols_seq if c not in allowed_s))
-                        else:
-                            disallowed = ()
-                        mask_groups.setdefault(disallowed, []).append(ti_s)
-                    if len(mask_groups) == 1:
-                        only_mask = next(iter(mask_groups))
-                        masked_seq_fut = _mask_future_array_columns(masked_seq_fut, eff_fut_cols, only_mask)
-                    else:
-                        comb_arr: np.ndarray | None = None
-                        comb_meta: dict[str, Any] = {}
-                        is_single_fc = False
-                        for dis_cols, t_indices in mask_groups.items():
-                            sub_f = _mask_future_array_columns(masked_seq_fut, eff_fut_cols, dis_cols)
-                            sub_a, sub_m = _run_builtin_sequence_artifact(
-                                loaded,
-                                manifest,
-                                raw_hist_seq,
-                                fut_arr=sub_f,
-                                seg_arr=arrays.get("segment_id"),
-                                spec=spec,
-                                history_columns=history_columns,
-                                future_columns=eff_fut_cols,
-                                has_segments_override=has_segments_override,
-                                origin_valid_lengths=origin_valid_lengths,
-                            )
-                            comb_meta = sub_m
-                            if "forecasts" in sub_a:
-                                is_single_fc = True
-                                arr_g = np.asarray(sub_a["forecasts"], dtype=np.float64)
-                                if comb_arr is None:
-                                    comb_arr = arr_g.copy()
-                                for ti_s in t_indices:
-                                    if ti_s < comb_arr.shape[0] and ti_s < arr_g.shape[0]:
-                                        comb_arr[ti_s] = arr_g[ti_s]
-                            else:
-                                arr_g = np.asarray(sub_a["predictions"], dtype=np.float64)
-                                if comb_arr is None:
-                                    comb_arr = arr_g.copy()
-                                for ti_s in t_indices:
-                                    if ti_s < comb_arr.shape[2] and ti_s < arr_g.shape[2]:
-                                        comb_arr[:, :, ti_s] = arr_g[:, :, ti_s]
-                        assert comb_arr is not None
-                        return ({"forecasts": comb_arr} if is_single_fc else {"predictions": comb_arr}), comb_meta
-        return _run_builtin_sequence_artifact(
-            loaded,
-            manifest,
-            raw_hist_seq,
-            fut_arr=masked_seq_fut,
-            seg_arr=arrays.get("segment_id"),
-            spec=spec,
-            history_columns=history_columns,
-            future_columns=eff_fut_cols,
-            has_segments_override=has_segments_override,
-            origin_valid_lengths=origin_valid_lengths,
+        eff_fut_cols_seq = [str(c) for c in (eff_fut_cols or ())]
+        if not eff_fut_cols_seq and isinstance(spec, Mapping):
+            eff_fut_cols_seq = [
+                str(e["name"])
+                for e in (spec.get("known_future_specs") or ())
+                if isinstance(e, Mapping) and e.get("name")
+            ]
+        seq_tr_targets = list(loaded.get("trained_targets") or ())
+        if not seq_tr_targets and isinstance(manifest.get("config"), Mapping):
+            seq_tr_targets = [str(t) for t in (manifest["config"].get("targets") or ())]
+        seq_cm_groups = (
+            _plan_control_mask_fanout(
+                control_mask,
+                future_cols_in=eff_fut_cols_seq,
+                trained_targets_in=seq_tr_targets,
+                require_forecast_for_fanout=False,
+                kind_label="sequence",
+            )
+            if (control_mask and masked_seq_fut is not None)
+            else [((), False, None)]
         )
+        if len(seq_cm_groups) == 1:
+            dis_0, mall_0, _ = seq_cm_groups[0]
+            if masked_seq_fut is not None:
+                if mall_0:
+                    masked_seq_fut = _mask_all_future_array(masked_seq_fut)
+                elif dis_0:
+                    masked_seq_fut = _mask_future_array_columns(masked_seq_fut, eff_fut_cols_seq, dis_0)
+            return _run_builtin_sequence_artifact(
+                loaded,
+                manifest,
+                raw_hist_seq,
+                fut_arr=masked_seq_fut,
+                seg_arr=arrays.get("segment_id"),
+                spec=spec,
+                history_columns=history_columns,
+                future_columns=eff_fut_cols_seq or eff_fut_cols,
+                has_segments_override=has_segments_override,
+                origin_valid_lengths=origin_valid_lengths,
+            )
+        comb_arr: np.ndarray | None = None
+        comb_meta: dict[str, Any] = {}
+        is_single_fc = False
+        for dis_cols, mall_g, t_names_g in seq_cm_groups:
+            if masked_seq_fut is None:
+                sub_f = None
+            elif mall_g:
+                sub_f = _mask_all_future_array(masked_seq_fut)
+            else:
+                sub_f = _mask_future_array_columns(masked_seq_fut, eff_fut_cols_seq, dis_cols)
+            sub_a, sub_m = _run_builtin_sequence_artifact(
+                loaded,
+                manifest,
+                raw_hist_seq,
+                fut_arr=sub_f,
+                seg_arr=arrays.get("segment_id"),
+                spec=spec,
+                history_columns=history_columns,
+                future_columns=eff_fut_cols_seq or eff_fut_cols,
+                has_segments_override=has_segments_override,
+                origin_valid_lengths=origin_valid_lengths,
+            )
+            comb_meta = sub_m
+            sub_targets = [str(t) for t in (sub_m.get("targets") or ())]
+            t_idx_map = {t_nm: i for i, t_nm in enumerate(sub_targets)}
+            if "forecasts" in sub_a:
+                is_single_fc = True
+                arr_g = np.asarray(sub_a["forecasts"], dtype=np.float64)
+                if comb_arr is None:
+                    comb_arr = arr_g.copy()
+                for tn_g in (t_names_g or ()):
+                    ti_s = t_idx_map.get(tn_g)
+                    if ti_s is not None and ti_s < comb_arr.shape[0] and ti_s < arr_g.shape[0]:
+                        comb_arr[ti_s] = arr_g[ti_s]
+            else:
+                arr_g = np.asarray(sub_a["predictions"], dtype=np.float64)
+                if comb_arr is None:
+                    comb_arr = arr_g.copy()
+                for tn_g in (t_names_g or ()):
+                    ti_s = t_idx_map.get(tn_g)
+                    if ti_s is not None and ti_s < comb_arr.shape[2] and ti_s < arr_g.shape[2]:
+                        comb_arr[:, :, ti_s] = arr_g[:, :, ti_s]
+        assert comb_arr is not None
+        return ({"forecasts": comb_arr} if is_single_fc else {"predictions": comb_arr}), comb_meta
 
     if kind == "onnx":
         onnx_dev = _normalize_device_label(loaded.get("device_used")) or "cpu"
@@ -9561,8 +9723,33 @@ def _predict_from_artifact(
         )
         raw_fspecs = (spec or {}).get("known_future_specs") if isinstance(spec, Mapping) else None
         fspecs_seq = raw_fspecs if isinstance(raw_fspecs, Sequence) else None
-        fut_keys_onnx = ("future", "future_covariates", "future_known", "x_future", "known_future")
-        has_fut_arrays_onnx = any(k in arrays for k in fut_keys_onnx)
+
+        # Generalize ONNX future input detection beyond 5 hardcoded names: detect standard aliases,
+        # explicit manifest future_input_names, any array key or ONNX graph input name containing 'fut'.
+        _past_only_keys = frozenset({
+            "X_test", "history_tail", "history", "values", "x", "x_past", "past", "segment_id", "payload"
+        })
+        explicit_fut_names: set[str] = set()
+        for src_m in (onnx_cfg, onnx_fschema):
+            raw_fn = src_m.get("future_input_names")
+            if isinstance(raw_fn, str) and raw_fn.strip():
+                explicit_fut_names.add(raw_fn.strip())
+            elif isinstance(raw_fn, Sequence) and not isinstance(raw_fn, (str, bytes)):
+                explicit_fut_names.update(str(x).strip() for x in raw_fn if str(x).strip())
+        fut_keys_set: set[str] = set()
+        for k in arrays:
+            ks = str(k)
+            if ks in _past_only_keys:
+                continue
+            kl = ks.lower()
+            if ks in explicit_fut_names or "fut" in kl:
+                fut_keys_set.add(ks)
+        for inp_name, _inp_type, _inp_shape in loaded["inputs"]:
+            in_s = str(inp_name)
+            if in_s in arrays and in_s not in _past_only_keys and (in_s in explicit_fut_names or "fut" in in_s.lower()):
+                fut_keys_set.add(in_s)
+        fut_keys_onnx = tuple(sorted(fut_keys_set))
+        has_fut_arrays_onnx = bool(fut_keys_onnx)
         eff_fut_cols_onnx = [str(c) for c in (eff_fut_cols or ())]
         if not eff_fut_cols_onnx and isinstance(spec, Mapping):
             eff_fut_cols_onnx = [
@@ -9571,65 +9758,17 @@ def _predict_from_artifact(
                 if isinstance(e, Mapping) and e.get("name")
             ]
 
-        onnx_cm_groups: list[tuple[tuple[str, ...], bool, list[str] | None]] = [((), False, None)]
-        if control_mask and has_fut_arrays_onnx:
-            _, norm_cm_onnx = _tabular_features.normalize_action_policy(None, control_mask)
-            if norm_cm_onnx:
-                req_targets_onnx = [str(t) for t in ((spec or {}).get("targets") or tr_targets or ())]
-                if not eff_fut_cols_onnx:
-                    all_empty_cm = all(len(v) == 0 for v in norm_cm_onnx.values())
-                    covers_all_cm = ("*" in norm_cm_onnx) or (
-                        bool(req_targets_onnx) and all(t in norm_cm_onnx for t in req_targets_onnx)
-                    )
-                    if all_empty_cm and covers_all_cm:
-                        onnx_cm_groups = [((), True, None)]
-                    else:
-                        raise ValueError(
-                            "control_mask requires known future_columns (or spec['known_future_columns']) "
-                            "for onnx artifact inference"
-                        )
-                else:
-                    froles_onnx = _tabular_features.task_future_roles(spec)
-                    action_cols_onnx: list[str] = []
-                    for fc_o in eff_fut_cols_onnx:
-                        rr_o = froles_onnx.get(fc_o, "")
-                        b_o = _tabular_features.canonical_role_bucket(rr_o)
-                        if b_o == "action" or (
-                            not rr_o
-                            and _tabular_features.canonical_role_bucket(fc_o) not in _SAFE_TSFM_CONTROL_BLIND_BUCKETS
-                        ):
-                            action_cols_onnx.append(fc_o)
-                    if not req_targets_onnx:
-                        if "*" in norm_cm_onnx:
-                            allowed_star_o = set(norm_cm_onnx["*"])
-                            dis_star_o = tuple(sorted(c for c in action_cols_onnx if c not in allowed_star_o))
-                            onnx_cm_groups = [(dis_star_o, False, None)]
-                        else:
-                            raise ValueError(
-                                "per-target control_mask requires spec['targets'] for onnx artifact inference"
-                            )
-                    else:
-                        mg_onnx: dict[tuple[str, ...], list[str]] = {}
-                        for t_o in req_targets_onnx:
-                            if t_o in norm_cm_onnx:
-                                allowed_o = set(norm_cm_onnx[t_o])
-                                dis_o = tuple(sorted(c for c in action_cols_onnx if c not in allowed_o))
-                            elif "*" in norm_cm_onnx:
-                                allowed_o = set(norm_cm_onnx["*"])
-                                dis_o = tuple(sorted(c for c in action_cols_onnx if c not in allowed_o))
-                            else:
-                                dis_o = ()
-                            mg_onnx.setdefault(dis_o, []).append(t_o)
-                        if len(mg_onnx) == 1:
-                            only_dis_o = next(iter(mg_onnx))
-                            onnx_cm_groups = [(only_dis_o, False, None)]
-                        else:
-                            if not is_seq_forecast:
-                                raise ValueError(
-                                    "per-target control_mask fan-out requires forecast output "
-                                    "for onnx artifact inference"
-                                )
-                            onnx_cm_groups = [(dis_o, False, t_names) for dis_o, t_names in mg_onnx.items()]
+        onnx_cm_groups = (
+            _plan_control_mask_fanout(
+                control_mask,
+                future_cols_in=eff_fut_cols_onnx,
+                trained_targets_in=tr_targets,
+                require_forecast_for_fanout=not is_seq_forecast,
+                kind_label="onnx",
+            )
+            if (control_mask and has_fut_arrays_onnx)
+            else [((), False, None)]
+        )
 
         def _run_onnx_once(
             extra_mask_cols: Sequence[str],
@@ -9896,90 +10035,45 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             raise ValueError("probe_acquired_weights requires non-empty 'repo_id'")
         resolved_src = _resolve_acquired_hf_source(repo_id)
         local_hit = resolved_src != repo_id and Path(resolved_src).is_dir()
-        repo_low = repo_id.lower()
-        loader_matched = False
-        loader_symbol: str | None = None
-        cov_supported: bool | None = None
-        bridge_kind = "unbridged_model_python"
-        model_ids: list[str] = []
-        error_text: str | None = None
-        if repo_low == "amazon/chronos-2":
-            bridge_kind = "builtin_pretrained"
-            model_ids = ["chronos2_cov", "chronos2_univar"]
-            cov_supported = True
-            try:
-                import chronos as _cmod  # type: ignore[import-not-found]
-
-                for sym in ("Chronos2Pipeline", "BaseChronosPipeline"):
-                    if hasattr(_cmod, sym):
-                        loader_matched = True
-                        loader_symbol = sym
-                        break
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"[:240]
-        elif repo_low == "amazon/chronos-3-small":
-            bridge_kind = "builtin_pretrained"
-            model_ids = ["chronos3_cov", "chronos3_univar"]
-            cov_supported = True
-            try:
-                import chronos as _cmod  # type: ignore[import-not-found]
-
-                if hasattr(_cmod, "BaseChronosPipeline"):
-                    loader_matched = True
-                    loader_symbol = "BaseChronosPipeline"
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"[:240]
-        elif repo_low in {v.lower() for v in _CHRONOS_BOLT_REPOS.values()}:
-            bridge_kind = "builtin_pretrained"
-            model_ids = sorted(k for k, v in _CHRONOS_BOLT_REPOS.items() if v.lower() == repo_low)
-            cov_supported = False
-            try:
-                import chronos as _cmod  # type: ignore[import-not-found]
-
-                for sym in ("ChronosBoltPipeline", "BaseChronosPipeline"):
-                    if hasattr(_cmod, sym):
-                        loader_matched = True
-                        loader_symbol = sym
-                        break
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"[:240]
-        elif repo_low == "google/timesfm-2.5-200m-pytorch":
-            bridge_kind = "builtin_pretrained"
-            model_ids = ["timesfm25"]
-            try:
-                import timesfm as _tmod  # type: ignore[import-not-found]
-
-                cls = getattr(_tmod, "TimesFM_2p5_200M_torch", None)
-                if cls is not None:
-                    loader_matched = True
-                    loader_symbol = "TimesFM_2p5_200M_torch"
-                    cov_supported = callable(getattr(cls, "forecast_with_covariates", None))
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"[:240]
-        elif repo_low == "nx-ai/tirex-2":
-            bridge_kind = "builtin_pretrained"
-            model_ids = ["tirex2"]
-            cov_supported = True
-            try:
-                import tirex2 as _txmod  # type: ignore[import-not-found]
-
-                if callable(getattr(_txmod, "load_model", None)) and hasattr(_txmod, "TimeseriesType"):
-                    loader_matched = True
-                    loader_symbol = "load_model"
-            except Exception as exc:
-                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        contract = _policy_contract.classify_weight_contract(repo_id)
+        mod_name = contract.get("companion_module")
+        probe_res = (
+            _policy_contract.probe_companion_in_process(
+                mod_name,
+                package=contract.get("companion_package") or mod_name,
+                loader_kind=str(contract.get("loader_kind") or ""),
+            )
+            if mod_name
+            else _policy_contract.probe_hardware_in_process()
+        )
+        evaluated = _policy_contract.evaluate_weight_capability(
+            contract,
+            probe_res,
+            has_weight_files=local_hit,
+        )
+        err_text = evaluated.get("companion_error") or (
+            "; ".join(evaluated["blocking_reasons"])
+            if (not evaluated["invocable_now"] and evaluated["blocking_reasons"])
+            else None
+        )
         return {
-            "ok": bool(local_hit and bridge_kind == "builtin_pretrained" and loader_matched),
+            "ok": bool(local_hit and evaluated["invocable_now"]),
             "repo_id": repo_id,
             "local_found": local_hit,
             "resolved_source": resolved_src,
-            "bridge_kind": bridge_kind,
-            "model_ids": model_ids,
-            "loader_matched": loader_matched,
-            "loader_symbol": loader_symbol,
-            "supports_known_future_covariates": cov_supported,
-            "device": req_dev,
-            **({"error": error_text} if error_text else {}),
+            "bridge_kind": evaluated["bridge_kind"],
+            "model_ids": list(evaluated["model_ids"]),
+            "loader_matched": bool(evaluated["loader_matched"]),
+            "loader_symbol": evaluated["loader_symbol"],
+            "companion_version": evaluated["companion_version"],
+            "version_compatible": bool(evaluated["version_compatible"]),
+            "device_compatible": bool(evaluated["device_compatible"]),
+            "cuda_available": bool(evaluated["cuda_available"]),
+            "cuda_sm": evaluated["cuda_sm"],
+            "blocking_reasons": list(evaluated["blocking_reasons"]),
+            "supports_known_future_covariates": evaluated["supports_known_future_covariates"],
+            "device": str(evaluated.get("device") or req_dev),
+            **({"error": err_text} if err_text else {}),
         }
 
     if op == "close_session":
@@ -10031,8 +10125,18 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
     if op == "fit_tabular":
         arrays = _load_npz(msg["req_ipc"])
         sid = str(msg.get("session_id") or "default")
+        tab_model_id = str(msg["model_id"])
+        uses_gpu_tab = req_dev != "cpu" and tab_model_id not in (
+            "builtin_ridge_mlp", "lightgbm", "xgboost", "catboost"
+        )
+        if uses_gpu_tab and (
+            _MODEL_CACHE
+            or _SESSIONS
+            or any(isinstance(v, Mapping) and v.get("uses_torch") for v in _ARTIFACT_MODEL_LRU.values())
+        ):
+            _release_model_cache()
         entry = _fit_tabular_estimator(
-            str(msg["model_id"]), arrays["X_train"], arrays["y_train"],
+            tab_model_id, arrays["X_train"], arrays["y_train"],
             device=req_dev, config=msg.get("config") or {}, seed=int(msg.get("seed", 0)),
         )
         handle = f"tab_{uuid.uuid4().hex[:16]}"
@@ -10040,7 +10144,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         tab_dev = _entry_device_used(entry, default=req_dev) or "cpu"
         return {
             "handle": handle,
-            "backend": entry.get("backend", str(msg["model_id"])),
+            "backend": entry.get("backend", tab_model_id),
             "device": tab_dev,
             "device_used": tab_dev,
         }
@@ -10086,8 +10190,16 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
     if op == "fit_sequence":
         arrays = _load_npz(msg["req_ipc"])
         sid = str(msg.get("session_id") or "default")
+        seq_trainer_id = str(msg["trainer_id"])
+        uses_gpu_seq = req_dev != "cpu" and seq_trainer_id != "builtin_ridge_mlp"
+        if uses_gpu_seq and (
+            _MODEL_CACHE
+            or _SESSIONS
+            or any(isinstance(v, Mapping) and v.get("uses_torch") for v in _ARTIFACT_MODEL_LRU.values())
+        ):
+            _release_model_cache()
         entry = _fit_sequence_estimator(
-            str(msg["trainer_id"]),
+            seq_trainer_id,
             arrays["history"],
             msg.get("spec") or {},
             device=req_dev,
@@ -10102,7 +10214,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
         seq_dev = _entry_device_used(entry, default=("cpu" if entry.get("kind") == "builtin_seq" else req_dev)) or "cpu"
         return {
             "handle": handle,
-            "backend": entry.get("backend", str(msg["trainer_id"])),
+            "backend": entry.get("backend", seq_trainer_id),
             "device": seq_dev,
             "device_used": seq_dev,
         }
@@ -10140,7 +10252,9 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             "builtin_ridge_mlp", "lightgbm", "xgboost", "catboost"
         )
         if uses_gpu_train and (
-            _MODEL_CACHE or any(isinstance(v, Mapping) and v.get("uses_torch") for v in _ARTIFACT_MODEL_LRU.values())
+            _MODEL_CACHE
+            or _SESSIONS
+            or any(isinstance(v, Mapping) and v.get("uses_torch") for v in _ARTIFACT_MODEL_LRU.values())
         ):
             _release_model_cache()
         try:

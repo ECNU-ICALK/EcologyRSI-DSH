@@ -1292,7 +1292,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
                 `采纳 ${run.adoptions ?? 0} 次`, `${run.episodes ?? 0} 个回合${run.fast_evaluations ? ` · ${run.fast_evaluations} 次直评` : ""}`, run.tokens ? `${tokens(run.tokens)} token` : null, when(run.started_at)].filter(Boolean).join(" · ")),
               h(GainTags, { verified: run.verified, style: { marginTop: "4px" } })),
             h("span", { className: "eg-row-side" }, h(Tag, { tone }, text), run.ended_early ? h(Tag, { title: "停下后就此结束，剩下的代没有运行" }, "提前结束") : null,
-              (run.verifying || (run.status === "finished" && run.active)) ? h(Tag, { tone: "info" }, "验证中") : null));
+              (run.verifying || (run.status === "finished" && run.active && run.auto_verify_on_finish !== false && run.config?.auto_verify_on_finish !== false)) ? h(Tag, { tone: "info" }, "验证中") : null));
         })));
     }
 
@@ -1526,7 +1526,7 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
           h("div", { className: "eg-head-main" },
             h("div", { className: "eg-title-line" }, h("h1", null, view.label || view.run_id), h(Tag, { tone }, text),
               bootBadge,
-              (view.verifying || (view.status === "finished" && view.active)) ? h(Tag, { tone: "info" }, "验证进行中") : null),
+              (view.verifying || (view.status === "finished" && view.active && view.config?.auto_verify_on_finish !== false)) ? h(Tag, { tone: "info" }, "验证进行中") : null),
             h("div", { className: "eg-meta" },
               h("span", null, h("b", null, "任务组"), view.suite?.title || view.suite?.id),
               h("span", null, h("b", null, "起点 → 在任"), h(Mono, null, `${short(view.seed?.digest)} → ${short(view.incumbent)}`), ` ${versionAlias(view, view.incumbent)}`),
@@ -1983,33 +1983,56 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
     function Verification({ view, catalog, ask, act }) {
       const finished = view.status === "finished";
       const sealed = view.verification?.sealed || {};
+      const failures = view.verification?.failures || {};
       const count = view.suite?.holdout_tasks ?? 0;
-      const busy = Boolean(view.verifying || (finished && view.active));
+      const busy = Boolean(view.verifying || (finished && view.active && view.config?.auto_verify_on_finish !== false));
       const holdout = view.verification?.holdout;
       const unfinished = holdout ? (holdout.tasks || []).filter((task) => Object.values(holdout.versions || {})
         .some((version) => {
           const ep = version.episodes?.[task];
           return !SCORED.includes(ep?.status) || ep?.infra_valid === false || !scoreUsable(ep);
         })) : [];
-      const run = async (kind, stage) => {
-        const ok = await ask(kind === "holdout" && unfinished.length
-          ? { title: `补跑 ${unfinished.length} 个留出任务？`, text: "只重跑上次没有成绩的回合（服务故障或被中断）；已有成绩的回合直接复用。", confirm: "开始补跑" }
-          : kind === "holdout"
-            ? { title: `在 ${count} 个留出任务上验证？`, text: "起点版本和最终版本在每个留出任务上各运行一个回合（按这次运行的模型和回合预算）。同一版本在同样的模型和预算下，每个留出任务只运行一次，跨运行有效；模型或预算不同时重新运行。", confirm: "开始验证" }
-            : { title: `在封存时期 ${stage} 上评测？`, text: "把两个版本提交过的预测程序在更晚的封存时期上重新拟合、逐时刻预报。每个版本每个任务只评一次，已评完的任务立刻写入账本；中途中断后再评只补没有结果的任务。", confirm: "开始评测" });
-        if (ok) act("verify", { kind, stage }, "验证已开始，结果会显示在这里");
+      const run = async (kind, stage, opts = {}) => {
+        const force = Boolean(opts.force);
+        const allowMixed = Boolean(opts.allow_mixed_scope);
+        const ok = await ask(kind === "holdout" && force
+          ? { title: "强制接管并补跑留出验证？", text: "强制接管可能因上次进程中断残留的运行中留出声明，仅重跑尚未取得有效成绩的任务；已有有效成绩的任务直接复用。", confirm: "强制补跑" }
+          : kind === "holdout" && unfinished.length
+            ? { title: `补跑 ${unfinished.length} 个留出任务？`, text: "只重跑上次没有成绩的回合（服务故障或被中断）；已有成绩的回合直接复用。", confirm: "开始补跑" }
+            : kind === "holdout"
+              ? { title: `在 ${count} 个留出任务上验证？`, text: "起点版本和最终版本在每个留出任务上各运行一个回合（按这次运行的模型和回合预算）。同一版本在同样的模型和预算下，每个留出任务只运行一次，跨运行有效；模型或预算不同时重新运行。", confirm: "开始验证" }
+              : allowMixed
+                ? { title: `允许跨尺度在封存时期 ${stage} 上评测？`, text: "以 allow_mixed_scope=true 在封存时期上重判起点与最终版本的程序（用于混合评估尺度套件）。每个版本每个任务只评一次。", confirm: "允许跨尺度评测" }
+                : { title: `在封存时期 ${stage} 上评测？`, text: "把两个版本提交过的预测程序在更晚的封存时期上重新拟合、逐时刻预报。每个版本每个任务只评一次，已评完的任务立刻写入账本；中途中断后再评只补没有结果的任务。", confirm: "开始评测" });
+        if (ok) {
+          const payload = { kind, ...(stage ? { stage } : {}), ...(force ? { force: true } : {}), ...(allowMixed ? { allow_mixed_scope: true } : {}) };
+          act("verify", payload, "验证已开始，结果会显示在这里");
+        }
       };
+      const holdoutFail = failures.holdout;
+      const valFail = failures.validation;
+      const finalFail = failures.final_test;
       const rows = [
         { key: "holdout", label: `留出任务（${count} 个）`, body: view.verification?.holdout, field: "episodes",
+          failure: holdoutFail,
           hint: "起点和最终版本在进化中没见过的任务上各跑一个回合",
-          button: h(Button, { variant: "primary", disabled: !finished || busy || !count, onClick: () => run("holdout") }, "运行留出验证") },
+          button: h("span", { style: { display: "inline-flex", gap: "6px", flexWrap: "wrap" } },
+            h(Button, { variant: "primary", disabled: !finished || busy || !count, onClick: () => run("holdout") }, "运行留出验证"),
+            holdoutFail ? h(Button, { disabled: !finished || busy || !count, onClick: () => run("holdout", undefined, { force: true }) }, "强制接管重试") : null) },
         { key: "validation", label: "封存时期 validation", body: sealed.validation, field: "tasks",
+          failure: valFail,
           hint: "在更晚的封存时期上重判两个版本提交过的程序",
-          button: h(Button, { variant: "primary", disabled: !finished || busy, onClick: () => run("sealed", "validation") }, "评测 validation") },
+          button: h("span", { style: { display: "inline-flex", gap: "6px", flexWrap: "wrap" } },
+            h(Button, { variant: "primary", disabled: !finished || busy, onClick: () => run("sealed", "validation") }, "评测 validation"),
+            valFail ? h(Button, { disabled: !finished || busy, onClick: () => run("sealed", "validation", { allow_mixed_scope: true }) }, "允许跨尺度评测") : null) },
         { key: "final_test", label: "封存时期 final_test", body: sealed.final_test, field: "tasks",
+          failure: finalFail,
           hint: sealed.validation ? "最后一道检验，每个版本每个任务只评一次" : "须在 validation 之后",
-          button: h(Button, { variant: "primary", disabled: !finished || busy || !sealed.validation || sealed.validation.complete === false,
-            onClick: () => run("sealed", "final_test") }, "评测 final_test") },
+          button: h("span", { style: { display: "inline-flex", gap: "6px", flexWrap: "wrap" } },
+            h(Button, { variant: "primary", disabled: !finished || busy || !sealed.validation || sealed.validation.complete === false,
+              onClick: () => run("sealed", "final_test") }, "评测 final_test"),
+            finalFail ? h(Button, { disabled: !finished || busy || !sealed.validation || sealed.validation.complete === false,
+              onClick: () => run("sealed", "final_test", { allow_mixed_scope: true }) }, "允许跨尺度评测") : null) },
       ];
       const live = view.active || (view.status === "running" && !view.stale);
       return h(Card, { title: "独立验证", hint: finished ? "最终版本相对起点版本的提升，还要在进化中没见过的任务和更晚的时期上各验证一次。"
@@ -2020,7 +2043,11 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
       h(Table, { head: ["检验", ["起点", "num"], ["最终", "num"], ["最终 − 起点", "num"], "任务组区间与结论"] },
         rows.map((row) => {
           if (!row.body) {
-            return h("tr", { key: row.key }, h("td", null, row.label), h("td", { colSpan: 3, className: "eg-faint" }, row.hint), h("td", null, row.button));
+            return h("tr", { key: row.key }, h("td", null, row.label), h("td", { colSpan: 3, className: "eg-faint" },
+              row.hint,
+              row.failure ? h("div", { className: "eg-bad", style: { marginTop: "4px" } },
+                `上次失败（${row.failure.error_type || "Error"}）：${String(row.failure.message || row.failure.error || "").slice(0, 180)}`) : null),
+            h("td", null, row.button));
           }
           const decision = row.body.decision;
           const means = row.body.means || {};
@@ -2034,15 +2061,20 @@ button.eg-chip:hover{color:var(--dsw-alias-label-primary);outline:.5px solid var
               h("span", { className: decision.reason === "improved" ? "eg-good" : "" }, reasonText(catalog, decision.reason)))
               : h("span", { className: "eg-faint" }, Object.keys(row.body.versions || {}).length < 2 ? "只有一个版本（没有采纳过候选），没有可比较的对象" : "没有可比较的任务"),
               decision ? decisionBreakdown(decision) : null,
-              row.key === "holdout" ? h("div", { style: { marginTop: "6px" } },
+              row.failure ? h("div", { className: "eg-bad", style: { marginTop: "4px" } },
+                `上次失败（${row.failure.error_type || "Error"}）：${String(row.failure.message || row.failure.error || "").slice(0, 180)}`) : null,
+              row.key === "holdout" ? h("div", { style: { marginTop: "6px", display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
                 unfinished.length ? h("span", { className: "eg-bad" }, `${unfinished.length} 个任务没有可用成绩 `)
                   : row.body.complete === false && (row.body.missing || []).length
                     ? h("span", { className: "eg-bad" }, `缺 ${row.body.missing.length} 项：${missingText(row.body.missing)} `) : null,
                 h(Button, { disabled: busy || !finished, onClick: () => run("holdout") },
-                  unfinished.length || row.body.complete === false ? "补跑" : "核验并补跑")) : null,
-              row.key !== "holdout" && row.body.complete === false ? h("div", { style: { marginTop: "6px" } },
+                  unfinished.length || row.body.complete === false ? "补跑" : "核验并补跑"),
+                (unfinished.length || row.body.complete === false || row.failure)
+                  ? h(Button, { disabled: busy || !finished, onClick: () => run("holdout", undefined, { force: true }) }, "强制接管补跑") : null) : null,
+              row.key !== "holdout" && row.body.complete === false ? h("div", { style: { marginTop: "6px", display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" } },
                 h("span", { className: "eg-bad" }, `只评了计划的一部分，缺 ${(row.body.missing || []).length} 项：${missingText(row.body.missing)}。结论只代表评到的任务。 `),
-                h(Button, { disabled: busy || !finished, onClick: () => run("sealed", row.key) }, "补评")) : null));
+                h(Button, { disabled: busy || !finished, onClick: () => run("sealed", row.key) }, "补评"),
+                h(Button, { disabled: busy || !finished, onClick: () => run("sealed", row.key, { allow_mixed_scope: true }) }, "允许跨尺度补评")) : null));
         })),
       rows.filter((row) => row.body).map((row) => h(Details, { key: row.key, summary: `${row.label}：逐任务成绩` },
         h(VersionsTable, { body: row.body, field: row.field, catalog }))),

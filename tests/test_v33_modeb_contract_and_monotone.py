@@ -213,82 +213,22 @@ def _make_mc2_synthetic_item(
             {"name": "temperature_c", "role": "environment"},
             {"name": "neutral_ctrl", "role": "action"},
         ],
-        "probes": [
-            {
-                "name": "dilution_drop_a",
-                "target": "bio_a",
-                "column": "dilution_event",
-                "expected_sign": -1,
-                "condition_column": "inoc_a_frac",
-                "condition_gt": 0.0,
+        "action_policy": {
+            "bio_a": {
+                "dilution_event": "negative",
+                "phosphorus_wc_pct": "positive",
+                "nd_filter_level": "negative",
+                "temperature_c": "negative",
+                "neutral_ctrl": "masked",
             },
-            {
-                "name": "dilution_drop_b",
-                "target": "bio_b",
-                "column": "dilution_event",
-                "expected_sign": -1,
-                "condition_column": "inoc_b_frac",
-                "condition_gt": 0.0,
+            "bio_b": {
+                "dilution_event": "negative",
+                "phosphorus_wc_pct": "positive",
+                "nd_filter_level": "negative",
+                "temperature_c": "negative",
+                "neutral_ctrl": "masked",
             },
-            # Conditional zero-invariance probe MUST NOT override active dilution_event=-1!
-            {
-                "name": "uninoculated_a_invariance",
-                "target": "bio_a",
-                "column": "dilution_event",
-                "expected_sign": 0,
-                "condition_column": "inoc_a_frac",
-                "condition_eq": 0.0,
-            },
-            {
-                "name": "phosphorus_boost_a",
-                "target": "bio_a",
-                "column": "phosphorus_wc_pct",
-                "expected_sign": 1,
-            },
-            {
-                "name": "phosphorus_boost_b",
-                "target": "bio_b",
-                "column": "phosphorus_wc_pct",
-                "expected_sign": 1,
-            },
-            {
-                "name": "nd_filter_shade_a",
-                "target": "bio_a",
-                "column": "nd_filter_level",
-                "expected_sign": -1,
-            },
-            {
-                "name": "nd_filter_shade_b",
-                "target": "bio_b",
-                "column": "nd_filter_level",
-                "expected_sign": -1,
-            },
-            {
-                "name": "temp_stress_a",
-                "target": "bio_a",
-                "column": "temperature_c",
-                "expected_sign": -1,
-            },
-            {
-                "name": "temp_stress_b",
-                "target": "bio_b",
-                "column": "temperature_c",
-                "expected_sign": -1,
-            },
-            # Unconditional neutral probe -> masked (exact 0 sensitivity)
-            {
-                "name": "neutral_ctrl_zero_a",
-                "target": "bio_a",
-                "column": "neutral_ctrl",
-                "expected_sign": 0,
-            },
-            {
-                "name": "neutral_ctrl_zero_b",
-                "target": "bio_b",
-                "column": "neutral_ctrl",
-                "expected_sign": 0,
-            },
-        ],
+        },
     }
     return {
         "task_id": "ctrl_synth_v2",
@@ -625,13 +565,18 @@ class TestV33AcquisitionExecutionContract(unittest.TestCase):
         self.assertFalse(c_onnx["predictor_invocable"])
         self.assertTrue(c_onnx["requires_sandbox_py_wrapper"])
 
-        for unbridged_spec in ("GreenLight==2.0.7", "neuralforecast==3.4.1"):
-            c_unb = acq.classify_package_execution_contract(unbridged_spec)
-            self.assertEqual(c_unb["bridge_kind"], "unbridged_model_python")
-            self.assertFalse(c_unb["predictor_invocable"])
-            self.assertIsNone(c_unb["ecogym_models_api"])
-            self.assertTrue(c_unb["requires_sandbox_py_wrapper"])
-            self.assertTrue(c_unb["warning"])
+        c_nf = acq.classify_package_execution_contract("neuralforecast==3.4.1")
+        self.assertEqual(c_nf["bridge_kind"], "sandbox_worker_callable")
+        self.assertFalse(c_nf["predictor_invocable"])
+        self.assertTrue(c_nf["sandbox_worker_invocable"])
+        self.assertTrue(c_nf["requires_sandbox_py_wrapper"])
+
+        c_unb = acq.classify_package_execution_contract("GreenLight==2.0.7")
+        self.assertEqual(c_unb["bridge_kind"], "unbridged_model_python")
+        self.assertFalse(c_unb["predictor_invocable"])
+        self.assertIsNone(c_unb["ecogym_models_api"])
+        self.assertTrue(c_unb["requires_sandbox_py_wrapper"])
+        self.assertTrue(c_unb["warning"])
 
     def test_install_model_package_warn_gate_reject_gate_and_sandbox_py_opt_in(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -936,7 +881,7 @@ class TestV33PerColumnMonotonicityAndControlBlind(unittest.TestCase):
         item = _make_mc2_synthetic_item(n_rows=72, seed=5)
         spec = item["spec"]
 
-        # 1) Infer sign policy directly from MC2-style probes (conditional expected_sign=0 MUST NOT mask!)
+        # 1) Explicit agent-authored action_policy compiles cleanly; evaluation spec["probes"] MUST be ignored!
         inferred_pol, _inferred_mask = sf.infer_sequence_sign_policy_from_specs([spec])
         self.assertEqual(inferred_pol["bio_a"]["dilution_event"], "negative")
         self.assertEqual(inferred_pol["bio_b"]["dilution_event"], "negative")
@@ -945,14 +890,16 @@ class TestV33PerColumnMonotonicityAndControlBlind(unittest.TestCase):
         self.assertEqual(inferred_pol["bio_a"]["temperature_c"], "negative")
         self.assertEqual(inferred_pol["bio_a"]["neutral_ctrl"], "masked")
 
-        # Contradictory signs across two tasks are left unconstrained rather than mis-compiled.
-        spec_conflict = {
+        # Evaluation probes in spec["probes"] are strictly ignored (zero oracle leakage).
+        spec_probes_only = {
             "probes": [
                 {"target": "bio_a", "column": "temperature_c", "expected_sign": 1},
+                {"target": "bio_a", "column": "neutral_ctrl", "expected_sign": 0},
             ]
         }
-        pol_conf, _ = sf.infer_sequence_sign_policy_from_specs([spec, spec_conflict])
-        self.assertNotIn("temperature_c", pol_conf.get("bio_a", {}))
+        pol_from_probes, mask_from_probes = sf.infer_sequence_sign_policy_from_specs([spec_probes_only])
+        self.assertEqual(pol_from_probes, {})
+        self.assertEqual(mask_from_probes, {})
 
         # 2) build_sequence_train_payload emits exact per-column future_channel_metadata (multivariate)
         payload, used_ci, schema = sf.build_sequence_train_payload([item])
@@ -1266,28 +1213,22 @@ class TestV33PerColumnMonotonicityAndControlBlind(unittest.TestCase):
                     {"name": "temperature_c", "role": "environment"},
                     {"name": "neutral_ctrl", "role": "action"},
                 ],
-                "probes": [
-                    {
-                        "target": "bio_a", "column": "dilution_event",
-                        "expected_sign": -1, "condition_column": "inoc_a", "condition_gt": 0.0,
+                "action_policy": {
+                    "bio_a": {
+                        "dilution_event": "negative",
+                        "phosphorus_wc_pct": "positive",
+                        "nd_filter_level": "negative",
+                        "temperature_c": "negative",
+                        "neutral_ctrl": "masked",
                     },
-                    {
-                        "target": "bio_b", "column": "dilution_event",
-                        "expected_sign": -1, "condition_column": "inoc_b", "condition_gt": 0.0,
+                    "bio_b": {
+                        "dilution_event": "negative",
+                        "phosphorus_wc_pct": "positive",
+                        "nd_filter_level": "negative",
+                        "temperature_c": "negative",
+                        "neutral_ctrl": "masked",
                     },
-                    {
-                        "target": "bio_a", "column": "dilution_event",
-                        "expected_sign": 0, "condition_column": "inoc_a", "condition_eq": 0.0,
-                    },
-                    {"target": "bio_a", "column": "phosphorus_wc_pct", "expected_sign": 1},
-                    {"target": "bio_b", "column": "phosphorus_wc_pct", "expected_sign": 1},
-                    {"target": "bio_a", "column": "nd_filter_level", "expected_sign": -1},
-                    {"target": "bio_b", "column": "nd_filter_level", "expected_sign": -1},
-                    {"target": "bio_a", "column": "temperature_c", "expected_sign": -1},
-                    {"target": "bio_b", "column": "temperature_c", "expected_sign": -1},
-                    {"target": "bio_a", "column": "neutral_ctrl", "expected_sign": 0},
-                    {"target": "bio_b", "column": "neutral_ctrl", "expected_sign": 0},
-                ],
+                },
             }
 
             item = {

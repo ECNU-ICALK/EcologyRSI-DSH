@@ -48,6 +48,7 @@ from ...data.spec import canonical_role
 from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
+from . import policy_contract as _policy_contract
 from . import sequence_features as _sequence_features
 from . import tabular_features as _tabular_features
 from .acquire import sanitize_subprocess_env
@@ -102,7 +103,7 @@ def _trainer_code_version() -> str:
         return _TRAINER_CODE_VERSION_CACHE
     base = Path(__file__).resolve().parent
     sha = hashlib.sha256()
-    for fname in ("worker_main.py", "tabular_features.py", "sequence_features.py"):
+    for fname in ("worker_main.py", "tabular_features.py", "sequence_features.py", "policy_contract.py"):
         fpath = base / fname
         sha.update(f"{fname}\n".encode())
         try:
@@ -3615,15 +3616,8 @@ class ModelBroker:
             probe_passed = _opt_bool(
                 metrics.get("probe_passed") if "probe_passed" in metrics else item.get("probe_passed")
             )
-            action_policy_enforced = _opt_bool(
-                metrics.get("action_policy_enforced")
-                if "action_policy_enforced" in metrics
-                else (
-                    cfg.get("action_policy_enforced")
-                    if "action_policy_enforced" in cfg
-                    else item.get("action_policy_enforced")
-                )
-            )
+            compiled_policy_proof = _policy_contract.extract_compiled_policy_proof(item)
+            action_policy_enforced = _policy_contract.extract_compiled_policy_enforced(item)
             norm_pol, norm_cm = _tabular_features.normalize_action_policy(
                 cfg.get("action_policy") if cfg.get("action_policy") is not None else fschema.get("action_policy"),
                 cfg.get("control_mask") if cfg.get("control_mask") is not None else fschema.get("control_mask"),
@@ -3708,6 +3702,7 @@ class ModelBroker:
                 "control_blind": control_blind,
                 "blend_probe_safe": blend_probe_safe,
                 "action_policy_enforced": action_policy_enforced,
+                **({"compiled_policy_proof": compiled_policy_proof} if compiled_policy_proof is not None else {}),
                 "standalone_uq_mean": standalone_uq_mean,
                 "blend_uq_gain": blend_uq_gain,
                 "blend_w_hint": blend_w_hint,
@@ -6043,13 +6038,11 @@ class ModelBroker:
                             with eff_cache._lock:
                                 eff_cache._hits += 1
                     dedup_man = dict(verified_info["manifest"])
-                    dedup_enf = bool(
-                        (dedup_man.get("metrics") or {}).get(
-                            "action_policy_enforced",
-                            (dedup_man.get("config") or {}).get("action_policy_enforced", False),
-                        )
-                    )
+                    dedup_proof = _policy_contract.extract_compiled_policy_proof(dedup_man)
+                    dedup_enf = bool(_policy_contract.extract_compiled_policy_enforced(dedup_man))
                     dedup_man["action_policy_enforced"] = dedup_enf
+                    if dedup_proof is not None:
+                        dedup_man["compiled_policy_proof"] = dict(dedup_proof)
                     return dedup_man
                 except ArtifactError:
                     with self._gen_train_dedup_lock:
@@ -6065,15 +6058,21 @@ class ModelBroker:
             cached_metrics = dict(c_meta.get("metrics") or {})
             if cached_dev:
                 cached_metrics["device_used"] = cached_dev
-            cached_enf = bool(
-                c_meta.get(
-                    "action_policy_enforced",
-                    cached_cfg.get(
+            cached_proof = _policy_contract.extract_compiled_policy_proof(c_meta)
+            if cached_proof is not None:
+                cached_enf = bool(cached_proof["enforced"])
+                cached_metrics["compiled_policy_proof"] = dict(cached_proof)
+            else:
+                cached_enf = bool(
+                    c_meta.get(
                         "action_policy_enforced",
-                        cached_metrics.get("action_policy_enforced", False),
-                    ),
+                        cached_metrics.get(
+                            "action_policy_enforced",
+                            cached_cfg.get("action_policy_enforced", False),
+                        ),
+                    )
                 )
-            )
+            cached_cfg.pop("compiled_policy_proof", None)
             cached_cfg["action_policy_enforced"] = cached_enf
             cached_metrics["action_policy_enforced"] = cached_enf
             manifest = eff_artifacts.save(
@@ -6096,6 +6095,8 @@ class ModelBroker:
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
             manifest["action_policy_enforced"] = cached_enf
+            if cached_proof is not None:
+                manifest["compiled_policy_proof"] = dict(cached_proof)
             if run_tag:
                 with self._gen_train_dedup_lock:
                     self._gen_train_dedup[dedup_key] = manifest["digest"]
@@ -6124,15 +6125,21 @@ class ModelBroker:
             wf = res.get("weights_filename") or weights_path.name
             saved_cfg = dict(res.get("config") or eff_config)
             saved_metrics = dict(res.get("metrics") or {})
-            policy_enforced = bool(
-                res.get(
-                    "action_policy_enforced",
-                    saved_cfg.get(
+            proof_dict = _policy_contract.extract_compiled_policy_proof(res)
+            if proof_dict is not None:
+                policy_enforced = bool(proof_dict["enforced"])
+                saved_metrics["compiled_policy_proof"] = dict(proof_dict)
+            else:
+                policy_enforced = bool(
+                    res.get(
                         "action_policy_enforced",
-                        saved_metrics.get("action_policy_enforced", False),
-                    ),
+                        saved_metrics.get(
+                            "action_policy_enforced",
+                            saved_cfg.get("action_policy_enforced", False),
+                        ),
+                    )
                 )
-            )
+            saved_cfg.pop("compiled_policy_proof", None)
             saved_cfg["action_policy_enforced"] = policy_enforced
             saved_metrics["action_policy_enforced"] = policy_enforced
             resolved_dev = _extract_device_used(res) or resolved_cache_dev
@@ -6157,6 +6164,7 @@ class ModelBroker:
                     "config": saved_cfg,
                     "metrics": saved_metrics,
                     "action_policy_enforced": policy_enforced,
+                    **({"compiled_policy_proof": dict(proof_dict)} if proof_dict is not None else {}),
                     "backend": str(res.get("backend") or ""),
                     "trainer_code_version": code_ver,
                     **({"device_used": resolved_dev} if resolved_dev else {}),
@@ -6182,6 +6190,8 @@ class ModelBroker:
             )
             eff_artifacts.verify(manifest["digest"], require_prefix_stage=(max_stage == MAX_STAGE_STANDALONE))
             manifest["action_policy_enforced"] = policy_enforced
+            if proof_dict is not None:
+                manifest["compiled_policy_proof"] = dict(proof_dict)
             if run_tag:
                 with self._gen_train_dedup_lock:
                     self._gen_train_dedup[dedup_key] = manifest["digest"]

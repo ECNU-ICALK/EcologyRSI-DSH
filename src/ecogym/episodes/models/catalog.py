@@ -1402,6 +1402,35 @@ def _run_worker_smoke(py_exe: Path, model_id: str, device: str, spec: ModelToolS
         }
 
 
+def sandbox_worker_packages_from_catalog() -> dict[str, dict[str, str]]:
+    """Derive sandbox-worker-callable package metadata dynamically from ``ACQUIRED_FRAMEWORK_ADAPTERS``.
+
+    Single source of truth so ``acquire.py`` recognizes every catalog-advertised external framework
+    adapter without duplicating package names outside ``catalog.py``.
+    """
+
+    out: dict[str, dict[str, str]] = {}
+    for fw_id, meta in ACQUIRED_FRAMEWORK_ADAPTERS.items():
+        if not isinstance(meta, dict):
+            continue
+        pkg = re.sub(r"[-_.]+", "-", str(meta.get("package") or "").strip().lower())
+        imp = str(meta.get("import_module") or "").strip()
+        if not pkg or not imp:
+            continue
+        family = "tsfm_foundation" if "tsfm" in str(fw_id).lower() else "deep_ts"
+        out[pkg] = {"family": family, "import_module": imp}
+    return out
+
+
+try:
+    from . import acquire as _acquire_sync_mod
+
+    _acquire_sync_mod._SANDBOX_WORKER_PACKAGES.update(sandbox_worker_packages_from_catalog())
+    _acquire_sync_mod._CATALOG_SANDBOX_SYNCED[0] = True
+except Exception:
+    pass
+
+
 def catalog_ids_for_repo(repo_id: str) -> tuple[str, ...]:
     """Return supported catalog model IDs backed by HuggingFace ``repo_id`` (case-insensitive)."""
 
@@ -1434,5 +1463,6 @@ __all__ = [
     "model_runtime_packages",
     "probe_capabilities",
     "resolve_model_python",
+    "sandbox_worker_packages_from_catalog",
     "setup_model_runtime",
 ]

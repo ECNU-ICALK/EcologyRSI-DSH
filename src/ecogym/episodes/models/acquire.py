@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from ..sandbox import ecogym_home
+from . import policy_contract as _policy_contract
 
 ACQUIRED_MODELS_DIR_ENV = "ECOGYM_ACQUIRED_MODELS_DIR"
 MAX_ACQUIRED_REPO_GB_ENV = "ECOGYM_MAX_ACQUIRED_REPO_GB"
@@ -227,6 +228,7 @@ _PACKAGE_EXECUTION_CONTRACTS: dict[str, dict[str, Any]] = {
     },
 }
 
+_CATALOG_SANDBOX_SYNCED = [False]
 _SANDBOX_WORKER_PACKAGES: dict[str, dict[str, Any]] = {
     "granite-tsfm": {"family": "tsfm_foundation", "import_module": "tsfm_public"},
     "uni2ts": {"family": "tsfm_foundation", "import_module": "uni2ts"},
@@ -247,287 +249,8 @@ _SANDBOX_WORKER_PACKAGES: dict[str, dict[str, Any]] = {
     "numpy": {"family": "custom_model", "import_module": "numpy"},
 }
 
-# Canonical HuggingFace repo rules -> pretrained / worker execution contract metadata.
-_WEIGHT_EXECUTION_CONTRACTS: tuple[tuple[str, dict[str, Any]], ...] = (
-    (
-        "amazon/chronos-3-small",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos3_cov", "chronos3_univar"),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos3_cov'|'chronos3_univar', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_v3",
-        },
-    ),
-    (
-        "amazon/chronos-2",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos2_cov", "chronos2_univar"),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos2_cov'|'chronos2_univar', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_v2",
-        },
-    ),
-    (
-        "amazon/chronos-bolt-small",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos_bolt",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": False,
-            "supports_past_covariates": False,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_bolt",
-        },
-    ),
-    (
-        "amazon/chronos-bolt-base",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos_bolt_base",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_base', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": False,
-            "supports_past_covariates": False,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_bolt",
-        },
-    ),
-    (
-        "amazon/chronos-bolt-mini",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos_bolt_mini",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_mini', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": False,
-            "supports_past_covariates": False,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_bolt",
-        },
-    ),
-    (
-        "amazon/chronos-bolt-tiny",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("chronos_bolt_tiny",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('chronos_bolt_tiny', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": False,
-            "supports_past_covariates": False,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "chronos",
-            "companion_package": "chronos-forecasting",
-            "loader_kind": "chronos_bolt",
-        },
-    ),
-    (
-        "google/timesfm-2.5-200m-pytorch",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("timesfm25",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('timesfm25', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "timesfm",
-            "companion_package": "timesfm[torch]",
-            "loader_kind": "timesfm25",
-        },
-    ),
-    (
-        "nx-ai/tirex-2",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tsfm_foundation",
-            "model_ids": ("tirex2",),
-            "ecogym_models_api": "ecogym_models.forecast_tsfm('tirex2', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": True,
-            "min_cuda_sm": (8, 0),
-            "companion_module": "tirex2",
-            "companion_package": "tirex-2",
-            "loader_kind": "tirex2",
-        },
-    ),
-    (
-        "jingang/tabicl",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tabfm_foundation",
-            "model_ids": ("tabicl_v2",),
-            "ecogym_models_api": "ecogym_models.fit_tabular('tabicl_v2', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "tabicl",
-            "companion_package": "tabicl",
-            "loader_kind": "tabicl",
-        },
-    ),
-    (
-        "prior-labs/tabpfn_2_5",
-        {
-            "match": "exact",
-            "bridge_kind": "builtin_pretrained",
-            "family": "tabfm_foundation",
-            "model_ids": ("tabpfn_25",),
-            "ecogym_models_api": "ecogym_models.fit_tabular('tabpfn_25', ...)",
-            "predictor_invocable": True,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "tabpfn",
-            "companion_package": "tabpfn",
-            "loader_kind": "tabpfn",
-        },
-    ),
-    (
-        "ibm-granite/granite-timeseries",
-        {
-            "match": "prefix",
-            "bridge_kind": "sandbox_worker_callable",
-            "family": "tsfm_foundation",
-            "model_ids": (),
-            "ecogym_models_api": (
-                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
-                "ecogym_models.predict_artifact(digest, ...)"
-            ),
-            "predictor_invocable": False,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "tsfm_public",
-            "companion_package": "granite-tsfm",
-            "loader_kind": "granite_ttm",
-        },
-    ),
-    (
-        "ibm/ttm",
-        {
-            "match": "prefix",
-            "bridge_kind": "sandbox_worker_callable",
-            "family": "tsfm_foundation",
-            "model_ids": (),
-            "ecogym_models_api": (
-                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
-                "ecogym_models.predict_artifact(digest, ...)"
-            ),
-            "predictor_invocable": False,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "tsfm_public",
-            "companion_package": "granite-tsfm",
-            "loader_kind": "granite_ttm",
-        },
-    ),
-    (
-        "salesforce/moirai",
-        {
-            "match": "prefix",
-            "bridge_kind": "sandbox_worker_callable",
-            "family": "tsfm_foundation",
-            "model_ids": (),
-            "ecogym_models_api": (
-                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
-                "ecogym_models.predict_artifact(digest, ...)"
-            ),
-            "predictor_invocable": False,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": True,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "uni2ts",
-            "companion_package": "uni2ts",
-            "loader_kind": "uni2ts",
-        },
-    ),
-    (
-        "autonlab/moment",
-        {
-            "match": "prefix",
-            "bridge_kind": "sandbox_worker_callable",
-            "family": "tsfm_foundation",
-            "model_ids": (),
-            "ecogym_models_api": (
-                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
-                "ecogym_models.predict_artifact(digest, ...)"
-            ),
-            "predictor_invocable": False,
-            "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": False,
-            "supports_past_covariates": True,
-            "cuda_only": False,
-            "min_cuda_sm": None,
-            "companion_module": "momentfm",
-            "companion_package": "momentfm",
-            "loader_kind": "momentfm",
-        },
-    ),
-)
+# Canonical HuggingFace repo rules & companion probe script sourced from policy_contract SSoT.
+_WEIGHT_EXECUTION_CONTRACTS = _policy_contract.WEIGHT_EXECUTION_CONTRACTS
 
 _MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
     ".safetensors",
@@ -545,91 +268,7 @@ _MODEL_WEIGHT_EXTS: frozenset[str] = frozenset({
     ".pkl",
 })
 
-_COMPANION_IMPORT_PROBE_SCRIPT = (
-    "import importlib, importlib.metadata as im, importlib.util, json, sys\n"
-    "cfg = json.loads(sys.argv[1])\n"
-    "mod = str(cfg.get('module') or '')\n"
-    "loader_kind = str(cfg.get('loader_kind') or '')\n"
-    "out = {\n"
-    "    'importable': False, 'version': None, 'error': None,\n"
-    "    'loader_matched': False, 'loader_symbol': None, 'xreg_available': None,\n"
-    "    'device': 'cpu', 'cuda_available': False, 'cuda_sm': None,\n"
-    "}\n"
-    "if importlib.util.find_spec('torch') is not None:\n"
-    "    try:\n"
-    "        import torch\n"
-    "        if torch.cuda.is_available():\n"
-    "            out['cuda_available'] = True\n"
-    "            out['device'] = 'cuda'\n"
-    "            try:\n"
-    "                sm_maj, sm_min = torch.cuda.get_device_capability(0)\n"
-    "                out['cuda_sm'] = [int(sm_maj), int(sm_min)]\n"
-    "            except Exception:\n"
-    "                pass\n"
-    "        elif (\n"
-    "            hasattr(torch, 'backends')\n"
-    "            and hasattr(torch.backends, 'mps')\n"
-    "            and torch.backends.mps.is_available()\n"
-    "        ):\n"
-    "            out['device'] = 'mps'\n"
-    "    except Exception:\n"
-    "        pass\n"
-    "if not mod:\n"
-    "    print(json.dumps(out))\n"
-    "    raise SystemExit(0)\n"
-    "if importlib.util.find_spec(mod) is None:\n"
-    "    out['error'] = f'ModuleNotFoundError: No module named {mod!r}'\n"
-    "    print(json.dumps(out))\n"
-    "    raise SystemExit(0)\n"
-    "try:\n"
-    "    m = importlib.import_module(mod)\n"
-    "    out['importable'] = True\n"
-    "    pkg_hint = str(cfg.get('package') or mod).split('[', 1)[0]\n"
-    "    for dn in (pkg_hint, mod, mod.replace('_', '-')):\n"
-    "        try:\n"
-    "            out['version'] = im.version(dn)\n"
-    "            break\n"
-    "        except Exception:\n"
-    "            pass\n"
-    "    if loader_kind in ('chronos_v2', 'chronos_v3', 'chronos_bolt'):\n"
-    "        for sym in ('BaseChronosPipeline', 'Chronos2Pipeline', 'ChronosBoltPipeline'):\n"
-    "            if hasattr(m, sym):\n"
-    "                out['loader_matched'] = True\n"
-    "                out['loader_symbol'] = sym\n"
-    "                break\n"
-    "        if loader_kind == 'chronos_bolt' and hasattr(m, 'ChronosBoltPipeline'):\n"
-    "            out['loader_symbol'] = 'ChronosBoltPipeline'\n"
-    "        elif loader_kind == 'chronos_v2' and hasattr(m, 'Chronos2Pipeline'):\n"
-    "            out['loader_symbol'] = 'Chronos2Pipeline'\n"
-    "    elif loader_kind == 'timesfm25':\n"
-    "        cls = getattr(m, 'TimesFM_2p5_200M_torch', None)\n"
-    "        if cls is not None:\n"
-    "            out['loader_matched'] = True\n"
-    "            out['loader_symbol'] = 'TimesFM_2p5_200M_torch'\n"
-    "            out['xreg_available'] = callable(getattr(cls, 'forecast_with_covariates', None))\n"
-    "    elif loader_kind == 'tirex2':\n"
-    "        if callable(getattr(m, 'load_model', None)) and hasattr(m, 'TimeseriesType'):\n"
-    "            out['loader_matched'] = True\n"
-    "            out['loader_symbol'] = 'load_model'\n"
-    "    elif loader_kind == 'tabicl':\n"
-    "        if hasattr(m, 'TabICLRegressor'):\n"
-    "            out['loader_matched'] = True\n"
-    "            out['loader_symbol'] = 'TabICLRegressor'\n"
-    "    elif loader_kind == 'tabpfn':\n"
-    "        if hasattr(m, 'TabPFNRegressor'):\n"
-    "            out['loader_matched'] = True\n"
-    "            out['loader_symbol'] = 'TabPFNRegressor'\n"
-    "    elif loader_kind == 'granite_ttm':\n"
-    "        out['loader_matched'] = True\n"
-    "        out['loader_symbol'] = 'tsfm_public'\n"
-    "    else:\n"
-    "        out['loader_matched'] = True\n"
-    "        out['loader_symbol'] = mod\n"
-    "except Exception as exc:\n"
-    "    out['importable'] = False\n"
-    "    out['error'] = f'{type(exc).__name__}: {exc}'[:240]\n"
-    "print(json.dumps(out))\n"
-)
+_COMPANION_IMPORT_PROBE_SCRIPT = _policy_contract.COMPANION_IMPORT_PROBE_SCRIPT
 _DOWNLOAD_META_FILENAME = ".ecogym_download_meta.json"
 
 _FORBIDDEN_SPEC_SUBSTRINGS: tuple[str, ...] = (
@@ -928,6 +567,16 @@ def _entry_revision_aliases(entry: Mapping[str, Any]) -> list[str]:
     return aliases
 
 
+def _sandbox_worker_packages() -> dict[str, dict[str, Any]]:
+    if not _CATALOG_SANDBOX_SYNCED[0]:
+        with contextlib.suppress(Exception):
+            from .catalog import sandbox_worker_packages_from_catalog
+
+            _SANDBOX_WORKER_PACKAGES.update(sandbox_worker_packages_from_catalog())
+            _CATALOG_SANDBOX_SYNCED[0] = True
+    return _SANDBOX_WORKER_PACKAGES
+
+
 def classify_package_execution_contract(
     package_spec: str,
     *,
@@ -959,7 +608,7 @@ def classify_package_execution_contract(
             "warning": None,
         }
 
-    worker_meta = _SANDBOX_WORKER_PACKAGES.get(norm_name)
+    worker_meta = _sandbox_worker_packages().get(norm_name)
     if worker_meta is not None:
         return {
             "package": norm_name,
@@ -1007,70 +656,28 @@ def classify_weight_execution_contract(repo_id: str) -> dict[str, Any]:
     """Classify a HuggingFace ``owner/repo`` into its verified Mode B execution contract."""
 
     clean_repo = validate_repo_id(repo_id)
-    low = clean_repo.lower()
-    for pattern, meta in _WEIGHT_EXECUTION_CONTRACTS:
-        matched = (low == pattern) if meta.get("match") == "exact" else low.startswith(pattern)
-        if matched:
-            mids = list(meta.get("model_ids") or ())
-            return {
-                "repo_id": clean_repo,
-                "bridge_kind": str(meta["bridge_kind"]),
-                "family": str(meta["family"]),
-                "model_ids": mids,
-                "primary_model_id": mids[0] if mids else None,
-                "ecogym_models_api": meta.get("ecogym_models_api"),
-                "predictor_invocable": bool(meta.get("predictor_invocable", False)),
-                "sandbox_worker_invocable": bool(meta.get("sandbox_worker_invocable", True)),
-                "supports_known_future_covariates": meta.get("supports_known_future_covariates"),
-                "supports_past_covariates": meta.get("supports_past_covariates"),
-                "cuda_only": bool(meta.get("cuda_only", False)),
-                "min_cuda_sm": list(meta["min_cuda_sm"]) if meta.get("min_cuda_sm") is not None else None,
-                "companion_module": meta.get("companion_module"),
-                "companion_package": meta.get("companion_package"),
-                "loader_kind": meta.get("loader_kind"),
-            }
+    base = _policy_contract.classify_weight_contract(clean_repo)
+    if base["bridge_kind"] != "unbridged_model_python":
+        return base
 
     companion = _companion_framework_for_repo(clean_repo)
     if companion is not None:
         mod_name, pip_hint = companion
         return {
-            "repo_id": clean_repo,
+            **base,
             "bridge_kind": "sandbox_worker_callable",
             "family": "tsfm_foundation",
-            "model_ids": [],
-            "primary_model_id": None,
             "ecogym_models_api": (
                 "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
                 "ecogym_models.predict_artifact(digest, ...)"
             ),
-            "predictor_invocable": False,
             "sandbox_worker_invocable": True,
-            "supports_known_future_covariates": None,
-            "supports_past_covariates": None,
-            "cuda_only": False,
-            "min_cuda_sm": None,
             "companion_module": mod_name,
             "companion_package": pip_hint,
             "loader_kind": mod_name,
+            "warning": None,
         }
-
-    return {
-        "repo_id": clean_repo,
-        "bridge_kind": "unbridged_model_python",
-        "family": "unbridged",
-        "model_ids": [],
-        "primary_model_id": None,
-        "ecogym_models_api": None,
-        "predictor_invocable": False,
-        "sandbox_worker_invocable": True,
-        "supports_known_future_covariates": None,
-        "supports_past_covariates": None,
-        "cuda_only": False,
-        "min_cuda_sm": None,
-        "companion_module": None,
-        "companion_package": None,
-        "loader_kind": None,
-    }
+    return base
 
 
 def acquired_models_root() -> Path:
@@ -1417,15 +1024,24 @@ class AcquiredResourceRegistry:
             groups.setdefault(group_key, []).append((str(raw_key), entry, is_verified, dir_exists))
 
         reconciled: dict[str, dict[str, Any]] = dict(passthrough)
-        for items in groups.values():
-            # Rank: verified on-disk dir first, then existing dir, then unpinned key, then richest metadata.
-            def _rank(item: tuple[str, dict[str, Any], bool, bool]) -> tuple[int, int, int, int, str]:
-                k_str, ent, is_ver, exists = item
-                is_unpinned_key = 1 if ("@" not in k_str and k_str.lower() == ent["repo_id"].lower()) else 0
-                has_resolved = 1 if bool(_entry_resolved_revision(ent)) else 0
-                dl_ts = str(ent.get("downloaded_at") or "")
-                return (1 if is_ver else 0, 1 if exists else 0, is_unpinned_key, has_resolved, dl_ts)
 
+        def _rank(item: tuple[str, dict[str, Any], bool, bool]) -> tuple[int, int, int, int, str]:
+            k_str, ent, is_ver, exists = item
+            is_unpinned_key = 1 if ("@" not in k_str and k_str.lower() == ent["repo_id"].lower()) else 0
+            has_resolved = 1 if bool(_entry_resolved_revision(ent)) else 0
+            dl_ts = str(ent.get("downloaded_at") or "")
+            return (1 if is_ver else 0, 1 if exists else 0, is_unpinned_key, has_resolved, dl_ts)
+
+        def _group_priority(
+            g_pair: tuple[tuple[Any, ...], list[tuple[str, dict[str, Any], bool, bool]]],
+        ) -> tuple[Any, ...]:
+            g_key, g_items = g_pair
+            best = max(g_items, key=_rank)
+            # Full unfiltered snapshots (empty allow/ignore patterns) get priority for the bare repo_id key.
+            is_unfiltered = 1 if g_key[-1] == ((), ()) else 0
+            return (is_unfiltered, _rank(best))
+
+        for g_key, items in sorted(groups.items(), key=_group_priority, reverse=True):
             winner_key, winner, _w_ver, _w_ex = max(items, key=_rank)
             merged = copy.deepcopy(winner)
             all_aliases: list[str] = []
@@ -1448,11 +1064,24 @@ class AcquiredResourceRegistry:
                     merged["capability_probe"] = copy.deepcopy(dict(ent["capability_probe"]))
             if all_aliases:
                 merged["revision_aliases"] = all_aliases
-            # Keep unpinned repo_id key when an unpinned acquisition exists so unpinned lookups & existing
-            # snapshots preserve backward compatibility while eliminating duplicate repo@sha keys.
-            final_key = merged["repo_id"] if has_unpinned_alias else winner_key
-            if has_unpinned_alias:
-                merged["requested_revision"] = ""
+            # Keep unpinned repo_id key when an unpinned acquisition exists, while NEVER silently
+            # overwriting another distinct (repo_id, resolved_revision, pat_sig) group that already claimed it.
+            candidate_key = merged["repo_id"] if has_unpinned_alias else winner_key
+            if candidate_key in reconciled:
+                alt_keys = [winner_key, str(merged.get("canonical_key") or "")]
+                pat_hash = hashlib.sha256(repr(g_key[-1]).encode("utf-8")).hexdigest()[:8]
+                resolved_tag = _entry_resolved_revision(merged) or "unpinned"
+                alt_keys.append(f"{merged['repo_id']}@{resolved_tag[:16]}#{pat_hash}")
+                final_key = next((ak for ak in alt_keys if ak and ak not in reconciled), alt_keys[-1])
+                if final_key in reconciled:
+                    seq_i = 2
+                    while f"{final_key}_{seq_i}" in reconciled:
+                        seq_i += 1
+                    final_key = f"{final_key}_{seq_i}"
+            else:
+                final_key = candidate_key
+                if has_unpinned_alias:
+                    merged["requested_revision"] = ""
             reconciled[final_key] = merged
         return reconciled
 
@@ -2327,6 +1956,16 @@ def install_model_package(
                         )
                         smoke_results_fb[single_spec] = sm_i
                         if sm_i.get("status") == "failed":
+                            with contextlib.suppress(Exception):
+                                AcquiredResourceRegistry(root=root).remove_package(pkg_name_i)
+                            with contextlib.suppress(Exception):
+                                from .catalog import invalidate_capability_cache
+
+                                invalidate_capability_cache()
+                            with contextlib.suppress(Exception):
+                                from .broker import recycle_global_broker_workers
+
+                                recycle_global_broker_workers()
                             err_d = str(
                                 sm_i.get("error")
                                 or ", ".join(str(x) for x in (sm_i.get("failed") or ()))
@@ -2461,6 +2100,17 @@ def install_model_package(
                 py_path, validated_specs, timeout=float(smoke_timeout)
             )
             if import_smoke.get("status") == "failed":
+                reg_fail = AcquiredResourceRegistry(root=root)
+                for pkg_name in pkg_names:
+                    reg_fail.remove_package(pkg_name)
+                with contextlib.suppress(Exception):
+                    from .catalog import invalidate_capability_cache
+
+                    invalidate_capability_cache()
+                with contextlib.suppress(Exception):
+                    from .broker import recycle_global_broker_workers
+
+                    recycle_global_broker_workers()
                 err_detail = str(
                     import_smoke.get("error")
                     or ", ".join(str(x) for x in (import_smoke.get("failed") or ()))
@@ -2872,9 +2522,8 @@ def probe_acquired_weights_contract(
 ) -> dict[str, Any]:
     """Run a fast post-acquire capability/smoke contract check for locally cached weights.
 
-    Checks local weight files, execution bridge classification, companion framework loader symbol,
-    known-future covariate support (including TimesFM XReg availability), and CUDA/device compatibility
-    without performing any network access.
+    Delegates contract evaluation to ``policy_contract.evaluate_weight_capability`` (unified SSoT
+    shared with ``worker_main.py`` and ``catalog.py``) without performing any network access.
     """
 
     contract = classify_weight_execution_contract(repo_id)
@@ -2883,29 +2532,17 @@ def probe_acquired_weights_contract(
 
     mod_name = contract.get("companion_module")
     pip_hint = contract.get("companion_package")
-    loader_kind = contract.get("loader_kind") or ""
-    companion_importable: bool | None = None
-    companion_version: str | None = None
-    companion_error: str | None = None
-    loader_matched: bool = False
-    loader_symbol: str | None = None
-    xreg_available: bool | None = None
-    device: str = "cpu"
-    cuda_available: bool = False
-    cuda_sm: list[int] | None = None
+    loader_kind = str(contract.get("loader_kind") or "")
+    parsed: dict[str, Any] | None = None
 
     if mod_name:
         py_exe = _resolve_hf_subprocess_python(model_python)
         if py_exe is None:
-            in_host = mod_name in sys.modules and sys.modules[mod_name] is not None
-            if not in_host:
-                with contextlib.suppress(ImportError, ValueError):
-                    in_host = importlib.util.find_spec(mod_name) is not None
-            companion_importable = bool(in_host)
-            loader_matched = bool(in_host)
-            loader_symbol = mod_name if in_host else None
-            if not in_host:
-                companion_error = f"ModuleNotFoundError: No module named {mod_name!r}"
+            parsed = _policy_contract.probe_companion_in_process(
+                mod_name,
+                package=pip_hint or mod_name,
+                loader_kind=loader_kind,
+            )
         else:
             clean_env = {
                 k: v
@@ -2919,7 +2556,6 @@ def probe_acquired_weights_contract(
                 "package": pip_hint or mod_name,
                 "loader_kind": loader_kind,
             })
-            parsed: dict[str, Any] | None = None
             with contextlib.suppress(OSError):
                 proc, timed_out, cancelled = _run_subprocess_bounded(
                     [str(py_exe), "-I", "-B", "-c", _COMPANION_IMPORT_PROBE_SCRIPT, probe_payload],
@@ -2934,150 +2570,16 @@ def probe_acquired_weights_contract(
                             obj = json.loads(raw_out.splitlines()[-1])
                             if isinstance(obj, dict):
                                 parsed = obj
-            if parsed is not None:
-                companion_importable = bool(parsed.get("importable", False))
-                companion_version = str(parsed["version"]) if parsed.get("version") else None
-                companion_error = str(parsed["error"])[:240] if parsed.get("error") else None
-                loader_matched = (
-                    bool(parsed["loader_matched"])
-                    if "loader_matched" in parsed
-                    else bool(companion_importable)
-                )
-                loader_symbol = str(parsed["loader_symbol"]) if parsed.get("loader_symbol") else None
-                if parsed.get("xreg_available") is not None:
-                    xreg_available = bool(parsed["xreg_available"])
-                device = str(parsed.get("device") or "cpu")
-                cuda_available = bool(parsed.get("cuda_available", False))
-                raw_sm = parsed.get("cuda_sm")
-                if isinstance(raw_sm, list) and len(raw_sm) == 2:
-                    cuda_sm = [int(raw_sm[0]), int(raw_sm[1])]
 
-    eff_known_future_cov = contract.get("supports_known_future_covariates")
-    if loader_kind == "timesfm25" and xreg_available is not None:
-        eff_known_future_cov = bool(xreg_available)
-
-    device_compatible = True
-    device_reason: str | None = None
-    if contract.get("cuda_only"):
-        if mod_name and companion_importable is not None and not cuda_available:
-            device_compatible = False
-            device_reason = "cuda_required"
-        elif contract.get("min_cuda_sm") and cuda_sm is not None:
-            req_sm = tuple(int(v) for v in contract["min_cuda_sm"])
-            if tuple(cuda_sm) < req_sm:
-                device_compatible = False
-                device_reason = f"cuda_sm_below_{req_sm[0]}_{req_sm[1]}"
-
-    blocking_reasons: list[str] = []
-    if not disk_info["has_weight_files"]:
-        blocking_reasons.append("no_weight_files_in_snapshot")
-    if contract["bridge_kind"] != "builtin_pretrained":
-        blocking_reasons.append(f"bridge_kind={contract['bridge_kind']}:requires_sandbox_py")
-    if mod_name and companion_importable is False:
-        blocking_reasons.append(f"companion_missing:{pip_hint or mod_name}")
-    elif mod_name and companion_importable is True and not loader_matched:
-        blocking_reasons.append(f"loader_mismatch:{loader_kind or mod_name}")
-    if not device_compatible and device_reason:
-        blocking_reasons.append(device_reason)
-
-    invocable_now = bool(
-        disk_info["has_weight_files"]
-        and contract["bridge_kind"] == "builtin_pretrained"
-        and (companion_importable is True)
-        and loader_matched
-        and device_compatible
+    evaluated = _policy_contract.evaluate_weight_capability(
+        contract,
+        parsed,
+        has_weight_files=bool(disk_info["has_weight_files"]),
     )
-
-    warning_parts: list[str] = []
-    if mod_name and companion_importable is False:
-        detail = companion_error or f"module {mod_name!r} not importable"
-        warning_parts.append(
-            f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {contract['repo_id']!r} "
-            f"is not importable in model_python ({detail}). "
-            f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
-            "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
-        )
-    elif mod_name and companion_importable is True and not loader_matched:
-        warning_parts.append(
-            f"Companion framework {mod_name!r} is installed, but expected loader for {contract['repo_id']!r} "
-            f"({loader_kind}) was not found."
-        )
-    if not device_compatible and device_reason:
-        warning_parts.append(
-            f"Device compatibility check failed for {contract['repo_id']!r}: {device_reason} "
-            f"(detected device={device}, cuda_sm={cuda_sm})."
-        )
-    if contract["bridge_kind"] == "unbridged_model_python":
-        warning_parts.append(
-            f"Weights {contract['repo_id']!r} have no built-in ecogym_models pretrained bridge "
-            "(bridge_kind='unbridged_model_python'); template/predictor.py cannot call them directly "
-            "without a custom sandbox_py trainer + model_def.py artifact."
-        )
-    elif contract["bridge_kind"] == "builtin_pretrained" and eff_known_future_cov is False:
-        warning_parts.append(
-            f"Pretrained weights {contract['repo_id']!r} ({', '.join(contract['model_ids'])}) are univariate-only "
-            "(supports_known_future_covariates=False): use as an observational base/residual member alongside "
-            "a separate causal control head rather than expecting covariate/action probe sensitivity."
-        )
-
     return {
-        "repo_id": contract["repo_id"],
-        "bridge_kind": contract["bridge_kind"],
-        "family": contract["family"],
-        "model_ids": list(contract["model_ids"]),
-        "primary_model_id": contract["primary_model_id"],
-        "ecogym_models_api": contract["ecogym_models_api"],
-        "predictor_invocable": bool(contract["predictor_invocable"]),
-        "invocable_now": invocable_now,
-        "supports_known_future_covariates": eff_known_future_cov,
-        "supports_past_covariates": contract.get("supports_past_covariates"),
-        "xreg_available": xreg_available,
-        "companion_module": mod_name,
-        "companion_package": pip_hint,
-        "companion_importable": companion_importable,
-        "companion_version": companion_version,
-        "companion_error": companion_error,
-        "loader_matched": loader_matched,
-        "loader_symbol": loader_symbol,
-        "device": device,
-        "cuda_available": cuda_available,
-        "cuda_sm": cuda_sm,
-        "device_compatible": device_compatible,
-        "blocking_reasons": blocking_reasons,
+        **evaluated,
         **disk_info,
-        "warning": " ".join(warning_parts) if warning_parts else None,
     }
-
-
-def _check_companion_framework_warning(
-    repo_id: str,
-    *,
-    model_python: Path | str | None,
-    timeout: float = 15.0,
-    cancel: threading.Event | None = None,
-) -> str | None:
-    """Non-blocking check whether a known repo's companion Python framework is importable in ``model_python``."""
-
-    companion = _companion_framework_for_repo(repo_id)
-    if companion is None:
-        return None
-    mod_name, pip_hint = companion
-    probe = probe_acquired_weights_contract(
-        repo_id,
-        Path("."),
-        model_python=model_python,
-        timeout=timeout,
-        cancel=cancel,
-    )
-    if probe.get("companion_importable") is False:
-        detail = str(probe.get("companion_error") or f"module {mod_name!r} not importable")[:240]
-        return (
-            f"Companion framework module {mod_name!r} (pip package {pip_hint!r}) for {repo_id!r} "
-            f"is not importable in model_python ({detail}). "
-            f"Weights are available locally, but loading this checkpoint requires installing {pip_hint!r} "
-            "without violating protected core ABI constraints, or loading the safetensors weights directly in PyTorch."
-        )
-    return None
 
 
 def _find_canonical_cached_snapshot(
