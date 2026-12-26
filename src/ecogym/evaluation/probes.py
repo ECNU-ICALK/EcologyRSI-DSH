@@ -949,6 +949,7 @@ def _evaluate_probe_deltas(
     zero_floor_base_values: np.ndarray | None = None,
     zero_floor_value: float = 0.0,
     zero_floor_eps: float = _SIGN_EPS,
+    min_active_share: float = 0.50,
 ) -> dict[str, Any]:
     n = int(dy.size)
     use_zero_floor = zero_floor_origin_values is not None and expected_sign in (-1, 1)
@@ -972,6 +973,7 @@ def _evaluate_probe_deltas(
             empty.update({
                 "origin_active_n": 0,
                 "active_n": 0,
+                "active_retention_share": nan,
                 "active_compliance_rate": nan,
                 "active_mean_delta": nan,
                 "active_median_delta": nan,
@@ -1036,12 +1038,22 @@ def _evaluate_probe_deltas(
         active_n = int(np.count_nonzero(active_mask))
         floor_n = int(np.count_nonzero(floor_mask))
 
+        min_share = max(0.0, min(1.0, float(min_active_share)))
+        active_retention_share = (
+            float(active_n) / float(origin_active_n) if origin_active_n > 0 else float("nan")
+        )
+        retention_passed = (
+            True
+            if origin_active_n == 0
+            else (active_n > 0 and active_retention_share + 1e-12 >= min_share)
+        )
+
         if active_n > 0:
             active_compliance = float(np.mean(ok_mask[active_mask]))
             active_strict = float(np.mean(strict_mask[active_mask]))
             active_mean_d = float(np.mean(dy[active_mask]))
             active_med_d = float(np.median(dy[active_mask]))
-            active_passed = active_compliance >= min_compliance
+            active_passed = (active_compliance >= min_compliance) and retention_passed
         else:
             active_compliance = float("nan")
             active_strict = float("nan")
@@ -1062,7 +1074,14 @@ def _evaluate_probe_deltas(
             floor_passed = True
 
         passed = bool(active_passed and floor_passed)
-        compliance = active_compliance if active_n > 0 else (0.0 if origin_active_n > 0 else floor_rate)
+        if active_n > 0:
+            compliance = (
+                active_compliance
+                if retention_passed
+                else active_compliance * active_retention_share
+            )
+        else:
+            compliance = 0.0 if origin_active_n > 0 else floor_rate
         if passed:
             reason = "ok"
         elif not floor_passed and not active_passed:
@@ -1071,6 +1090,8 @@ def _evaluate_probe_deltas(
             reason = "zero_floor_violation"
         elif active_n == 0 and origin_active_n > 0:
             reason = "all_active_predictions_at_zero_floor"
+        elif origin_active_n > 0 and not retention_passed:
+            reason = "excessive_zero_floor_collapse"
         else:
             reason = "below_min_compliance"
 
@@ -1087,6 +1108,7 @@ def _evaluate_probe_deltas(
             "non_violating_rate": float(np.mean(non_viol_mask)),
             "origin_active_n": origin_active_n,
             "active_n": active_n,
+            "active_retention_share": active_retention_share,
             "active_compliance_rate": active_compliance,
             "active_mean_delta": active_mean_d,
             "active_median_delta": active_med_d,
@@ -1210,6 +1232,7 @@ def run_counterfactual_probe(
         zero_floor_col = str(raw_zf_col).strip() if raw_zf_col else None
         zero_floor_val = float(raw_spec.get("zero_floor_value", 0.0))
         zero_floor_eps = float(raw_spec.get("zero_floor_eps", _SIGN_EPS))
+        min_active_share = float(raw_spec.get("min_active_share", 0.50))
 
         base_entry: dict[str, Any] = {
             "name": name,
@@ -1394,6 +1417,7 @@ def run_counterfactual_probe(
             "zero_floor_col": zero_floor_col,
             "zero_floor_val": zero_floor_val,
             "zero_floor_eps": zero_floor_eps,
+            "min_active_share": min_active_share,
             "base_entry": base_entry,
             "work_idx": work_idx,
             "work_origins": work_origins,
@@ -1458,6 +1482,7 @@ def run_counterfactual_probe(
         zero_floor_col = plan["zero_floor_col"]
         zero_floor_val = plan["zero_floor_val"]
         zero_floor_eps = plan["zero_floor_eps"]
+        min_active_share = plan["min_active_share"]
         base_entry = plan["base_entry"]
         work_idx = plan["work_idx"]
         work_origins = plan["work_origins"]
@@ -1517,6 +1542,7 @@ def run_counterfactual_probe(
                 zero_floor_base_values=yb_h,
                 zero_floor_value=zero_floor_val,
                 zero_floor_eps=zero_floor_eps,
+                min_active_share=min_active_share,
             )
             h_rep["past_missing_share"] = h_past_missing_share
             horizon_reports[h] = h_rep
@@ -1549,6 +1575,7 @@ def run_counterfactual_probe(
             zero_floor_base_values=combined_yb,
             zero_floor_value=zero_floor_val,
             zero_floor_eps=zero_floor_eps,
+            min_active_share=min_active_share,
         )
         if not active_verdicts:
             skipped_count += 1
@@ -1601,6 +1628,9 @@ def run_counterfactual_probe(
                         if int(rep.get("origin_active_n", 0)) > 0:
                             opp_or_weak_h.append(str(h))
                         continue
+                    if rep.get("reason") == "excessive_zero_floor_collapse":
+                        opp_or_weak_h.append(str(h))
+                        continue
                     h_med = float(rep["active_median_delta"])
                     h_mean = float(rep["active_mean_delta"])
                 else:
@@ -1644,6 +1674,11 @@ def run_counterfactual_probe(
                 and int(overall_stats.get("origin_active_n", 0)) > 0
             ):
                 reason = "all_active_predictions_at_zero_floor"
+            elif (
+                zero_floor_col is not None
+                and overall_stats.get("reason") == "excessive_zero_floor_collapse"
+            ):
+                reason = "excessive_zero_floor_collapse"
             else:
                 reason = ("failed_horizons:" + ",".join(bad_h)) if bad_h else "below_min_compliance"
 

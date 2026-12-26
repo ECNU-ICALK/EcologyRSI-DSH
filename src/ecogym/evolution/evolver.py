@@ -9770,6 +9770,95 @@ class EvolverTools:
                 return True
         return False
 
+    def _evaluate_cold_start_pivot_gate(
+        self,
+        name: str,
+        *,
+        inc_mean: float,
+        checked_shell: Mapping[str, Any],
+        template_ecotk_changed: bool = False,
+        noop_template_edit: bool = False,
+    ) -> tuple[bool, list[str], list[str]]:
+        """Unified locked cold-start prose/toolbox pivot gate for naive incumbents.
+
+        Enforces Stage-1 hard block, Stage-2/empirical-loss unlock, substantive distillation guard,
+        and a strict 1-slot cap (``_cold_start_prose_pivot_slots``) under ``self._lock`` whether the
+        candidate omitted ``template/`` edits or paired prose edits with ``template/ecotk/`` or no-op
+        ``template/`` edits that leave predictions identical to the naive incumbent.
+        """
+
+        if not self._cold_start_empirical_pivot_eligible():
+            extra_note = (
+                "（包含未改变朴素模板预测的 `template/` 注释/辅助文件联动改动）"
+                if noop_template_edit
+                else ""
+            )
+            return (
+                False,
+                [
+                    f"冷启动纯文稿拦截：当前在任模板仍为朴素基线（本地均分 {inc_mean:.4f} ≤ "
+                    f"{COLD_START_NAIVE_LOCAL_SCORE:.2f}），禁止提交未实质改进 `template/` 预测的纯指令/文档候选"
+                    f"{extra_note}；纯文稿改动会绕过模板本地检验与反事实探针门控，并迫使内循环每回合从零重造基线。"
+                    "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
+                ],
+                [],
+            )
+
+        assert self.incumbent is not None
+        inc_shell_cs = _extract_non_template_shell(
+            self.incumbent.root, self.incumbent.agent, pinned=self.pinned
+        )
+        is_substantive_pivot = _is_substantive_cold_start_pivot_edit(
+            inc_shell_cs, checked_shell, template_ecotk_changed=template_ecotk_changed
+        )
+        with self._lock:
+            other_pivot_holders = [
+                o for o in self.names
+                if o != name
+                and (
+                    o in self._cold_start_prose_pivot_slots
+                    or (
+                        self.checks.get(o, {}).get("ok")
+                        and self.checks.get(o, {}).get("cold_start_prose_pivot")
+                    )
+                )
+            ]
+        if is_substantive_pivot and not other_pivot_holders:
+            if template_ecotk_changed:
+                warn = (
+                    f"ℹ 冷启动经验/工具箱转向槽位已授予候选 {name}（保留干净 predictor.py，"
+                    "通过 `template/ecotk/` 辅助原语与实质性知识/工作流提炼驱动内循环）；"
+                    "本代最多允许 1 个非模板转向槽位，其余槽位仍须改进 `template/predictor.py`。"
+                )
+            else:
+                warn = (
+                    "ℹ 冷启动实证转向放行（Relay Stage ≥ 2 或前期冷启动模板在外循环负于 seed）："
+                    f"已授予候选 {name} 唯一 1 个非模板知识/工作流提炼槽位"
+                    "（`instructions.md`/`memory/lessons.md`/`skills/`）；"
+                    "其余候选槽位仍须保持 `template/` 建模改进。"
+                )
+            return True, [], [warn]
+        if other_pivot_holders:
+            return (
+                False,
+                [
+                    f"冷启动纯文稿拦截：候选 {other_pivot_holders[0]} 已占用本代唯一允许的 1 个"
+                    f"非模板知识/工作流转向槽位；候选 {name} 必须对 `template/` 做出实质建模改进后再提交。"
+                ],
+                [],
+            )
+        return (
+            False,
+            [
+                f"冷启动纯文稿拦截（无实质提炼）：虽已解锁 Relay Stage ≥ 2 / 实证转向槽位，"
+                f"但候选 {name} 的非模板改动不足以构成实质性知识/工作流提炼"
+                f"（须在 `instructions.md`/`memory/lessons.md`/`skills/`/`hooks/` 提供 ≥ "
+                f"{COLD_START_PIVOT_MIN_LINES} 条有效去重规则且 ≥ {COLD_START_PIVOT_MIN_CHARS} 字实质内容，"
+                "禁止空洞文稿或注释微调）；请补充实质工作流/经验提炼，或改为改进 `template/`。"
+            ],
+            [],
+        )
+
     def _fast_benches(self) -> list[Bench]:
         """Deterministically pick representative benches per ``task.dataset`` group for ``scope='fast'``.
 
@@ -13291,43 +13380,86 @@ class EvolverTools:
                 checked_tpl_sig = sig
                 inc_sig = _template_signature(reference, task_ids)
                 blocked_sig = False
-                if not effective_non_template_changed and sig is not None and sig == inc_sig:
-                    ecotk_only_tpl_edit = (
-                        bool(changes)
-                        and all(
-                            item["path"].startswith("template/ecotk/")
-                            or not item["path"].startswith("template/")
-                            for item in changes
-                        )
-                        and any(item["path"].startswith("template/ecotk/") for item in changes)
-                    )
-                    inc_shell_ec = _extract_non_template_shell(
-                        self.incumbent.root, self.incumbent.agent, pinned=self.pinned
-                    )
-                    other_pivot_holders_ec = [
-                        o for o in self.names
-                        if o != name
-                        and self.checks.get(o, {}).get("ok")
-                        and self.checks.get(o, {}).get("cold_start_prose_pivot")
+                if sig is not None and sig == inc_sig:
+                    ecotk_paths = [
+                        item["path"]
+                        for item in changes
+                        if item["path"].startswith("template/ecotk/")
                     ]
-                    allow_ecotk_pivot = (
-                        ecotk_only_tpl_edit
-                        and inc_mean is not None
-                        and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
-                        and self._cold_start_empirical_pivot_eligible()
-                        and not other_pivot_holders_ec
-                        and _is_substantive_cold_start_pivot_edit(
-                            inc_shell_ec, checked_shell, template_ecotk_changed=True
-                        )
+                    ecotk_only_tpl_edit = bool(ecotk_paths) and all(
+                        item["path"].startswith("template/ecotk/")
+                        or not item["path"].startswith("template/")
+                        for item in changes
                     )
-                    if allow_ecotk_pivot:
-                        cold_start_prose_pivot = True
-                        warnings.append(
-                            f"ℹ 冷启动经验/工具箱转向槽位已授予候选 {name}（保留干净 predictor.py，"
-                            "通过 `template/ecotk/` 辅助原语与实质性知识/工作流提炼驱动内循环）；"
-                            "本代最多允许 1 个非模板转向槽位，其余槽位仍须改进 `template/predictor.py`。"
+                    ecotk_has_substantive_code = False
+                    if ecotk_only_tpl_edit and self.incumbent is not None:
+                        for rel_ec in ecotk_paths:
+                            if not rel_ec.endswith(".py"):
+                                continue
+                            inc_ec_p = self.incumbent.root / rel_ec
+                            cand_ec_p = staging / rel_ec
+                            old_txt = (
+                                inc_ec_p.read_text(encoding="utf-8", errors="replace")
+                                if inc_ec_p.is_file()
+                                else ""
+                            )
+                            new_txt = (
+                                cand_ec_p.read_text(encoding="utf-8", errors="replace")
+                                if cand_ec_p.is_file()
+                                else ""
+                            )
+                            if _canonical_py_source_signature(old_txt) != _canonical_py_source_signature(new_txt):
+                                ecotk_has_substantive_code = True
+                                break
+                    is_cold_start_noop_pivot_candidate = (
+                        inc_mean is not None
+                        and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
+                        and self.incumbent is not None
+                        and (self.pinned or harness.agent.model == self.incumbent.agent.model)
+                        and (effective_non_template_changed or ecotk_only_tpl_edit)
+                    )
+                    if is_cold_start_noop_pivot_candidate:
+                        assert inc_mean is not None
+                        granted, pivot_probs, pivot_warns = self._evaluate_cold_start_pivot_gate(
+                            name,
+                            inc_mean=inc_mean,
+                            checked_shell=checked_shell,
+                            template_ecotk_changed=ecotk_has_substantive_code,
+                            noop_template_edit=True,
                         )
-                    else:
+                        if granted:
+                            cold_start_prose_pivot = True
+                            warnings.extend(pivot_warns)
+                        else:
+                            if not effective_non_template_changed:
+                                is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = (
+                                    _verified_runtime_speedup(reports, reference, task_ids)
+                                )
+                            else:
+                                is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = (
+                                    False, 1.0, 0.0, 0.0, 0.0, 0.0
+                                )
+                            if is_speedup:
+                                warnings.append(
+                                    f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
+                                    f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
+                                    "已豁免功能重复拦截；注意纯提速版本不直接改变确定性模板得分，"
+                                    "需靠释放的内循环试错时间或叠加模型/护栏改动才能跨过终审采纳门槛。"
+                                )
+                            else:
+                                if effective_non_template_changed:
+                                    cold_start_prose_only = not problems
+                                    problems.extend(pivot_probs)
+                                else:
+                                    if not problems:
+                                        func_duplicate = True
+                                    problems.append(
+                                        "模板虽修改了代码，但在全部训练任务本地检验期上的逐时刻预测与在任版本模板完全一致"
+                                        "（常见原因：新增分支被 try/except 静默吞掉回退，"
+                                        "或门控条件从未触发）；请修复后再提交。"
+                                    )
+                                blocked_sig = True
+                    elif not effective_non_template_changed:
                         is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
                             reports, reference, task_ids
                         )
@@ -13478,56 +13610,19 @@ class EvolverTools:
             except Exception:
                 inc_ref_mean = None
             if inc_ref_mean is not None and inc_ref_mean <= COLD_START_NAIVE_LOCAL_SCORE:
-                if self._cold_start_empirical_pivot_eligible():
-                    inc_shell_cs = _extract_non_template_shell(
-                        self.incumbent.root, self.incumbent.agent, pinned=self.pinned
-                    )
-                    is_substantive_pivot = _is_substantive_cold_start_pivot_edit(
-                        inc_shell_cs, checked_shell, template_ecotk_changed=False
-                    )
-                    with self._lock:
-                        other_pivot_holders = [
-                            o for o in self.names
-                            if o != name
-                            and (
-                                o in self._cold_start_prose_pivot_slots
-                                or (
-                                    self.checks.get(o, {}).get("ok")
-                                    and self.checks.get(o, {}).get("cold_start_prose_pivot")
-                                )
-                            )
-                        ]
-                    if is_substantive_pivot and not other_pivot_holders:
-                        cold_start_prose_pivot = True
-                        warnings.append(
-                            "ℹ 冷启动实证转向放行（Relay Stage ≥ 2 或前期冷启动模板在外循环负于 seed）："
-                            f"已授予候选 {name} 唯一 1 个非模板知识/工作流提炼槽位"
-                            "（`instructions.md`/`memory/lessons.md`/`skills/`）；"
-                            "其余候选槽位仍须保持 `template/` 建模改进。"
-                        )
-                    elif other_pivot_holders:
-                        cold_start_prose_only = not problems
-                        problems.append(
-                            f"冷启动纯文稿拦截：候选 {other_pivot_holders[0]} 已占用本代唯一允许的 1 个"
-                            f"非模板知识/工作流转向槽位；候选 {name} 必须对 `template/` 做出实质建模改进后再提交。"
-                        )
-                    else:
-                        cold_start_prose_only = not problems
-                        problems.append(
-                            f"冷启动纯文稿拦截（无实质提炼）：虽已解锁 Relay Stage ≥ 2 / 实证转向槽位，"
-                            f"但候选 {name} 的非模板改动不足以构成实质性知识/工作流提炼"
-                            f"（须在 `instructions.md`/`memory/lessons.md`/`skills/`/`hooks/` 提供 ≥ "
-                            f"{COLD_START_PIVOT_MIN_LINES} 条有效去重规则且 ≥ {COLD_START_PIVOT_MIN_CHARS} 字实质内容，"
-                            "禁止空洞文稿或注释微调）；请补充实质工作流/经验提炼，或改为改进 `template/`。"
-                        )
+                granted, pivot_probs, pivot_warns = self._evaluate_cold_start_pivot_gate(
+                    name,
+                    inc_mean=inc_ref_mean,
+                    checked_shell=checked_shell,
+                    template_ecotk_changed=False,
+                    noop_template_edit=False,
+                )
+                if granted:
+                    cold_start_prose_pivot = True
+                    warnings.extend(pivot_warns)
                 else:
                     cold_start_prose_only = not problems
-                    problems.append(
-                        f"冷启动纯文稿拦截：当前在任模板仍为朴素基线（本地均分 {inc_ref_mean:.4f} ≤ "
-                        f"{COLD_START_NAIVE_LOCAL_SCORE:.2f}），禁止提交未改动 `template/` 的纯指令/文档候选；"
-                        "纯文稿改动会绕过模板本地检验与反事实探针门控，并迫使内循环每回合从零重造基线。"
-                        "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
-                    )
+                    problems.extend(pivot_probs)
         if changes and not dead_end_checked:
             warnings.extend(self.dead_end_warnings(
                 name, mine=edit_pair[1], is_scalar_only=scalar_only,

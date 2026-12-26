@@ -99,13 +99,14 @@ def solve_projected_ridge(
         w_sum = float(np.sum(w))
         if w_sum <= 0.0:
             raise ValueError("sample_weight has no positive finite weights")
-        b0 = float(np.sum(w * y_arr) / w_sum)
+        y_bar = float(np.sum(w * y_arr) / w_sum)
     else:
         w = None
-        b0 = float(np.mean(y_arr))
+        w_sum = float(rows)
+        y_bar = float(np.mean(y_arr))
 
     if width == 0:
-        return b0, np.zeros(0, dtype=np.float64)
+        return y_bar, np.zeros(0, dtype=np.float64)
 
     lo = (
         np.full(width, -np.inf, dtype=np.float64)
@@ -120,14 +121,21 @@ def solve_projected_ridge(
     if np.any(lo > hi):
         raise ValueError("projected ridge lower bound exceeds upper bound")
 
-    centered_y = y_arr - b0
+    # Profile out the unpenalized intercept exactly: b0*(beta) = y_bar - z_bar @ beta
+    # so weighted (or unweighted) residual bias is zero even when Z is uncentered or w is non-uniform.
     if w is not None:
-        Zw = Z_arr * w[:, None]
-        gram = Zw.T @ Z_arr
+        z_bar = (w @ Z_arr) / w_sum
+        Zc = Z_arr - z_bar[None, :]
+        centered_y = y_arr - y_bar
+        Zw = Zc * w[:, None]
+        gram = Zw.T @ Zc
         rhs = Zw.T @ centered_y
     else:
-        gram = Z_arr.T @ Z_arr
-        rhs = Z_arr.T @ centered_y
+        z_bar = np.mean(Z_arr, axis=0)
+        Zc = Z_arr - z_bar[None, :]
+        centered_y = y_arr - y_bar
+        gram = Zc.T @ Zc
+        rhs = Zc.T @ centered_y
 
     reg = max(float(alpha), 1e-12) if math.isfinite(float(alpha)) else 1.0
     diag_idx = np.arange(width)
@@ -140,6 +148,7 @@ def solve_projected_ridge(
     beta = np.clip(unconstrained, lo, hi)
 
     if np.all(np.isfinite(beta)) and np.all((unconstrained >= lo) & (unconstrained <= hi)):
+        b0 = float(y_bar - float(np.dot(z_bar, beta)))
         return b0, beta
 
     diag = np.diag(gram)
@@ -166,6 +175,7 @@ def solve_projected_ridge(
             break
 
     beta = np.where(np.isfinite(beta), beta, 0.0)
+    b0 = float(y_bar - float(np.dot(z_bar, beta)))
     return b0, beta
 
 
@@ -272,8 +282,16 @@ class ProjectedRidge:
             if np.any(finite):
                 self.fill[j] = float(np.median(X_clean[finite, j]))
             X_clean[~finite, j] = self.fill[j]
-        self.mean = X_clean.mean(axis=0)
-        raw_scale = X_clean.std(axis=0)
+        if w_arr is not None:
+            w_sum = float(np.sum(w_arr))
+            if w_sum <= 0.0:
+                raise ValueError("sample_weight has no positive finite weights")
+            self.mean = (w_arr @ X_clean) / w_sum
+            diff = X_clean - self.mean[None, :]
+            raw_scale = np.sqrt(np.maximum((w_arr @ (diff * diff)) / w_sum, 0.0))
+        else:
+            self.mean = X_clean.mean(axis=0)
+            raw_scale = X_clean.std(axis=0)
         self.active = raw_scale > self.CONSTANT_EPS
         self.scale = np.where(self.active, raw_scale, 1.0)
         Z = np.where(self.active, (X_clean - self.mean) / self.scale, 0.0)

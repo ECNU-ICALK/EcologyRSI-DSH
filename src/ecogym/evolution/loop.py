@@ -2710,10 +2710,18 @@ def _extract_draft_score_provenance(
         outer_score = sum(outer_task_scores.values()) / len(outer_task_scores)
 
     # Only accept raw["local_score"] as local calibration_uq when it is NOT solely an outer-only record
-    # without local evidence.
+    # without local evidence (mirrors evolver._normalize_draft_record's legacy V32/V33 outer guard).
     if local_smoke_score is None:
         raw_ls = finite_float(raw.get("local_score"))
-        if raw_ls is not None and raw_score_source != SCORED_STAGE:
+        legacy_local_is_outer = bool(
+            has_outer_signal
+            and raw_score_source != "calibration_uq"
+            and (
+                (outer_score is not None and raw_ls is not None and abs(raw_ls - outer_score) <= 1e-9)
+                or eff_source in ("bootstrap", "relay", "compare_rejected")
+            )
+        )
+        if raw_ls is not None and raw_score_source != SCORED_STAGE and not legacy_local_is_outer:
             local_smoke_score = raw_ls
         elif local_task_scores:
             local_smoke_score = sum(local_task_scores.values()) / len(local_task_scores)
@@ -4647,12 +4655,24 @@ class Evolution:
             and float(raw_cap) > 0.0
             else None
         )
+        raw_req_probes = getattr(gates, "require_probes", None)
+        req_probes = bool(raw_req_probes) if isinstance(raw_req_probes, bool) else None
+        raw_min_pr = getattr(gates, "min_probe_pass_rate", None)
+        min_probe_rate = (
+            float(raw_min_pr)
+            if isinstance(raw_min_pr, (int, float))
+            and not isinstance(raw_min_pr, bool)
+            and math.isfinite(float(raw_min_pr))
+            else None
+        )
         return _auto_fast_track_status(
             view,
             max_episode_seconds=self.config.minutes * 60.0,
             min_delta=min_delta,
             task_cap=task_cap,
             require_voi_evidence=require_voi_evidence,
+            require_probes=req_probes,
+            min_probe_pass_rate=min_probe_rate,
         )
 
     def _auto_fast_track_force_template_only(self, generation: int, view: Mapping[str, Any]) -> bool:
@@ -14432,6 +14452,21 @@ def _recent_template_attribution_voi(
         else:
             keep_rate = None
 
+        # Extract incumbent probe pass rate (if probes ran on incumbent episodes) for candidate feasibility checks.
+        inc_pr_by_task: dict[str, list[float]] = {}
+        for e in arm_eps:
+            pr_e = _entry_probe_pass_rate(e)
+            if pr_e is not None:
+                inc_pr_by_task.setdefault(str(e.get("task") or ""), []).append(pr_e)
+        inc_probe_rate: float | None = (
+            round(
+                sum(sum(vs) / len(vs) for vs in inc_pr_by_task.values()) / len(inc_pr_by_task),
+                4,
+            )
+            if inc_pr_by_task
+            else None
+        )
+
         # Inspect candidate arms in the same round for template_only candidate-arm saturation.
         cand_meta_by_name = {
             str(c.get("name") or ""): c
@@ -14460,6 +14495,7 @@ def _recent_template_attribution_voi(
             c_kept_cnt = 0
             c_tasks_ep = 0
             c_tasks_kept = 0
+            c_tmap_prs: list[float] = []
             for c_tid_raw, td in c_tmap.items():
                 if not isinstance(td, Mapping):
                     continue
@@ -14477,6 +14513,13 @@ def _recent_template_attribution_voi(
                 c_tpls.append(c_sc)
                 c_overs.append(c_ov)
                 c_task_over_map[str(c_tid_raw)] = float(c_ov)
+                t_pr = finite_float(td.get("probe_pass_rate"))
+                if t_pr is None:
+                    t_pr = finite_float(c_tpl.get("probe_pass_rate"))
+                if t_pr is None and isinstance(c_tpl.get("probes"), Mapping):
+                    t_pr = finite_float(c_tpl["probes"].get("probe_pass_rate"))
+                if t_pr is not None:
+                    c_tmap_prs.append(max(0.0, min(1.0, float(t_pr))))
                 ec = td.get("episode_count")
                 if isinstance(ec, int) and not isinstance(ec, bool) and ec > 0:
                     c_ep_cnt += ec
@@ -14502,6 +14545,35 @@ def _recent_template_attribution_voi(
             c_med = c_sorted[c_mid] if len(c_sorted) % 2 == 1 else 0.5 * (c_sorted[c_mid - 1] + c_sorted[c_mid])
             c_info_plan = plan_cands_by_name.get(str(arm_label)) or {}
             c_info_cand = cand_meta_by_name.get(str(arm_label)) or {}
+            c_dec = c_info_cand.get("decision") if isinstance(c_info_cand.get("decision"), Mapping) else {}
+            c_dec_reason = str(c_dec.get("reason") or "").lower()
+            c_dec_gates = [str(g).lower() for g in (c_dec.get("gate_reasons") or ())]
+            c_probe_failed = bool(
+                c_dec.get("probe_feasible") is False
+                or c_dec.get("probe_passed") is False
+                or c_info_cand.get("probe_feasible") is False
+                or c_info_cand.get("probe_passed") is False
+                or "probe" in c_dec_reason
+                or any("probe" in g for g in c_dec_gates)
+            )
+            c_probe_rate = finite_float(c_dec.get("probe_pass_rate"))
+            if c_probe_rate is None:
+                c_probe_rate = finite_float(c_info_cand.get("probe_pass_rate"))
+            if c_probe_rate is None and c_eps:
+                c_ep_pr_by_task: dict[str, list[float]] = {}
+                for e in c_eps:
+                    pr_e = _entry_probe_pass_rate(e)
+                    if pr_e is not None:
+                        c_ep_pr_by_task.setdefault(str(e.get("task") or ""), []).append(pr_e)
+                if c_ep_pr_by_task:
+                    c_probe_rate = round(
+                        sum(sum(vs) / len(vs) for vs in c_ep_pr_by_task.values()) / len(c_ep_pr_by_task),
+                        4,
+                    )
+            if c_probe_rate is None and c_tmap_prs:
+                c_probe_rate = round(sum(c_tmap_prs) / len(c_tmap_prs), 4)
+            if c_probe_rate is not None:
+                c_probe_rate = max(0.0, min(1.0, float(c_probe_rate)))
             changes = c_info_cand.get("changes") or ()
             c_modified_tpl = any(
                 str(ch.get("path") or "").startswith("template/")
@@ -14537,25 +14609,37 @@ def _recent_template_attribution_voi(
                 "keep_rate": c_keep,
                 "template_only": c_tpl_only,
                 "modified_template": bool(c_tpl_only or c_modified_tpl),
+                "probe_pass_rate": c_probe_rate,
+                "probe_failed": c_probe_failed,
+                "incumbent_probe_pass_rate": inc_probe_rate,
             }
+            rank_probe_bar = max(0.70, min(1.0, float(inc_probe_rate))) if inc_probe_rate is not None else 0.70
+            cand_probe_rank_ok = (not c_probe_failed) and (
+                c_probe_rate is None or c_probe_rate + 1e-9 >= rank_probe_bar
+            )
             cand_is_sat = (
-                cand_summary["min_tpl"] > 0.0
+                cand_probe_rank_ok
+                and cand_summary["min_tpl"] > 0.0
                 and cand_summary["mean_over"] <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER
             )
-            cand_sat_rank = (1 if cand_is_sat else 0, round(cand_summary["mean_tpl"], 6))
-            best_sat_rank = (
-                (
-                    1
-                    if (
-                        best_cand_sat["min_tpl"] > 0.0
-                        and best_cand_sat["mean_over"] <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER
-                    )
-                    else 0,
-                    round(best_cand_sat["mean_tpl"], 6),
-                )
-                if best_cand_sat is not None
-                else (-1, -math.inf)
+            cand_sat_rank = (
+                1 if cand_probe_rank_ok else 0,
+                1 if cand_is_sat else 0,
+                round(cand_summary["mean_tpl"], 6),
             )
+            if best_cand_sat is not None:
+                b_pr = finite_float(best_cand_sat.get("probe_pass_rate"))
+                b_p_ok = (not bool(best_cand_sat.get("probe_failed"))) and (
+                    b_pr is None or b_pr + 1e-9 >= rank_probe_bar
+                )
+                b_sat = (
+                    b_p_ok
+                    and best_cand_sat["min_tpl"] > 0.0
+                    and best_cand_sat["mean_over"] <= AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER
+                )
+                best_sat_rank = (1 if b_p_ok else 0, 1 if b_sat else 0, round(best_cand_sat["mean_tpl"], 6))
+            else:
+                best_sat_rank = (-1, -1, -math.inf)
             if best_cand_sat is None or cand_sat_rank > best_sat_rank:
                 best_cand_sat = cand_summary
 
@@ -14735,6 +14819,8 @@ def _auto_fast_track_status(
     min_delta: float = AUTO_FAST_TRACK_DEFAULT_MIN_DELTA,
     task_cap: float | None = None,
     require_voi_evidence: bool = False,
+    require_probes: bool | None = None,
+    min_probe_pass_rate: float | None = None,
 ) -> tuple[bool, str]:
     """Outlier-robust, sign-honest VOI-based auto-fast-track gate on paired task lifts ``{d_i}`` over a
     non-naive template (``mean_tpl > WEAK_START_THRESHOLD = 0.05``):
@@ -14911,6 +14997,26 @@ def _auto_fast_track_status(
         task_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_TASK_OVER, 0.4 * float(min_delta))
         median_sat_tol = min(AUTO_FAST_TRACK_ROBUST_SAT_MEDIAN, 0.2 * float(min_delta))
         cand_sat = voi.get("candidate_saturation")
+        cand_probe_ok = True
+        if isinstance(cand_sat, Mapping) and require_probes is not False:
+            c_p_failed = bool(cand_sat.get("probe_failed"))
+            c_p_rate = finite_float(cand_sat.get("probe_pass_rate"))
+            inc_p_rate = finite_float(cand_sat.get("incumbent_probe_pass_rate"))
+            if c_p_failed:
+                cand_probe_ok = False
+            elif c_p_rate is not None:
+                if min_probe_pass_rate is not None:
+                    req_probe_bar = float(min_probe_pass_rate)
+                    if inc_p_rate is not None:
+                        req_probe_bar = max(req_probe_bar, min(1.0, float(inc_p_rate)))
+                elif inc_p_rate is not None:
+                    req_probe_bar = max(0.70, min(1.0, float(inc_p_rate)))
+                else:
+                    req_probe_bar = 0.70
+                if c_p_rate + 1e-9 < req_probe_bar:
+                    cand_probe_ok = False
+            elif require_probes is True and inc_p_rate is not None:
+                cand_probe_ok = False
         cand_over_tol = min(AUTO_FAST_TRACK_CAND_SAT_OVER, 0.2 * float(min_delta))
         cand_overs_seq = cand_sat.get("ep_overs") if isinstance(cand_sat, Mapping) else None
         cand_sat_share = (
@@ -14920,6 +15026,7 @@ def _auto_fast_track_status(
         )
         if (
             isinstance(cand_sat, Mapping)
+            and cand_probe_ok
             and bool(cand_sat.get("template_only") or cand_sat.get("modified_template"))
             and not _any_domain_has_positive_voi(cand_sat.get("group_voi"), float(min_delta))
             and int(cand_sat.get("n") or 0) >= 4
@@ -14972,6 +15079,7 @@ def _auto_fast_track_status(
         if (
             not non_naive_tpl
             and isinstance(cand_sat, Mapping)
+            and cand_probe_ok
             and bool(cand_sat.get("template_only") or cand_sat.get("modified_template"))
             and not _any_domain_has_positive_voi(cand_sat.get("group_voi"), float(min_delta))
             and int(cand_sat.get("n") or 0) >= 4

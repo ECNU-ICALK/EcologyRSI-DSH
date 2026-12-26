@@ -763,13 +763,20 @@ class TestV34ColdStartPivotClonalGen1AndResetDraft(unittest.TestCase):
             ):
                 res_ec_a = tools_ec.check_candidate("a")
                 self.assertTrue(res_ec_a["ok"], res_ec_a.get("problems"))
+                self.assertTrue(res_ec_a.get("cold_start_prose_pivot"), res_ec_a)
+                # Slot b prose-only edit MUST be rejected because slot a already claimed the unique pivot slot!
+                res_ec_b = tools_ec.check_candidate("b")
+                self.assertFalse(res_ec_b["ok"], res_ec_b)
+                self.assertTrue(res_ec_b.get("cold_start_prose_only"), res_ec_b)
                 # collect() independently enforces at most 1 cold_start_prose_pivot slot even if b is checked directly
                 tools_ec._validated.clear()
                 tools_ec._cold_start_prose_pivot_slots.clear()
                 tools_ec.checks.clear()
                 collected = {item["name"]: item for item in tools_ec.collect()}
+                self.assertTrue(collected["a"]["ok"] and collected["a"].get("cold_start_prose_pivot"), collected)
+                self.assertFalse(collected["b"]["ok"], collected)
                 ok_pivots = [nm for nm, it in collected.items() if it.get("ok") and it.get("cold_start_prose_pivot")]
-                self.assertLessEqual(len(ok_pivots), 1, collected)
+                self.assertEqual(ok_pivots, ["a"], collected)
 
     def test_clonal_sibling_problem_enforced_in_gen1_stagnant_rounds_zero(self) -> None:
         b1 = _make_bench("suite.t1@1", dataset="d1")

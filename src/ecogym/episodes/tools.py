@@ -1645,9 +1645,9 @@ def _assess_pre_fold_degeneracy(
 ) -> dict[str, Any]:
     """Assess whether ``calibration_pre`` has too few effective active units per target.
 
-    On segmented panel datasets (e.g., Microcosm B1 with 12 fit wells -> ~1-2 active inoculated
-    wells per species in ``calibration_pre`` and ~2 in its fit prefix), chronological 55/45 splitting
-    breaks well-grouped OOF & multivariate regression for clean models. On continuous time series
+    On segmented panel datasets (e.g., a segmented panel with 12 fit trajectories -> ~1-2 active
+    trajectories per target in ``calibration_pre`` and ~2 in its fit prefix), chronological 55/45 splitting
+    breaks segment-grouped OOF & multivariate regression for clean models. On continuous time series
     (no ``segment_id``), flags degeneracy only when a target drops below ``PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS``
     active calendar blocks or ``PRE_DEGENERATE_MIN_TARGET_ORIGINS`` active origins.
     """
@@ -1785,9 +1785,13 @@ def _assess_pre_fold_degeneracy(
                 and time_arr.shape == fseg.shape
                 and r_idx.size > 0
             ):
-                ep_code = ep_arr[r_idx[0]]
-                pre_min_time = int(np.min(time_arr[r_idx]))
-                pf_mask = (ep_arr == ep_code) & (time_arr < pre_min_time) & (fseg >= 0)
+                pre_eps = np.unique(ep_arr[r_idx])
+                pf_mask = np.zeros(fseg.shape, dtype=bool)
+                for ep_val in pre_eps:
+                    ep_pre_rows = r_idx[ep_arr[r_idx] == ep_val]
+                    if ep_pre_rows.size > 0:
+                        ep_min_t = int(np.min(time_arr[ep_pre_rows]))
+                        pf_mask |= (ep_arr == ep_val) & (time_arr < ep_min_t) & (fseg >= 0)
                 if np.any(pf_mask):
                     pf_segs_all = fseg[pf_mask]
                     for t_name in by_target:
@@ -2390,9 +2394,9 @@ def walk_forward_selection(
     )
     start_is_naive_baseline = bool(
         math.isfinite(start_score)
-        and start_score <= NAIVE_START_SCORE_THRESHOLD
+        and start_score <= NAIVE_START_SCORE_THRESHOLD + SCORE_TOLERANCE
         and math.isfinite(pre_base)
-        and pre_base <= NAIVE_START_SCORE_THRESHOLD
+        and pre_base <= NAIVE_START_SCORE_THRESHOLD + SCORE_TOLERANCE
     )
     start_is_probe_failing = bool(
         start_pr_for_pre is not None

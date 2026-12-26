@@ -306,6 +306,9 @@ register_loader("microcosm_control_panel", load_microcosm_control_panel, files=m
 #     * Train pool (9 comms): pooled fit=(1,12,13,21), uq=(2,19), ms=(9,10,18) — strictly
 #       community-disjoint across fit/uq/ms so calibration_uq mirrors unseen-community
 #       generalization and every species spans >= 2 wide positive inoc_frac levels in fit.
+#       OOD_A fit=(12,13,21) draws strictly from the pooled fit pool (0 overlap with
+#       B1_POOLED.ms), while B1_POOLED.fit puts all unseen envs on comm 1 (not in OOD_A),
+#       yielding 0 cross-task calibration_fit -> model_selection well overlap in BOTH directions.
 #     * Holdout pool (5 comms): fit=(6,8,14), uq=(4,17) -> B1_OOD_B (0 overlap with train).
 #   - Block 2 (@2): 192 wells/episode = 24 fit + 16 uq + 40 ms + 64 val + 48 final_test
 #     * Train pool (8 comms): pooled fit=(8,12,18), uq=(1,20), ms=(6,14,21) — strictly
@@ -318,7 +321,7 @@ register_loader("microcosm_control_panel", load_microcosm_control_panel, files=m
 B1_V2_POOLED_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 13, 21)
 B1_V2_POOLED_UQ_COMMUNITIES: tuple[int, ...] = (2, 19)
 B1_V2_POOLED_MS_COMMUNITIES: tuple[int, ...] = (9, 10, 18)
-B1_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = B1_V2_POOLED_MS_COMMUNITIES
+B1_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (12, 13, 21)
 B1_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = B1_V2_POOLED_UQ_COMMUNITIES
 B1_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
     *B1_V2_POOLED_FIT_COMMUNITIES,
@@ -424,10 +427,10 @@ CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
                 "B1_POOLED",
                 _pooled_trajectories_v2(
                     fit_assignments=(
-                        (B1_V2_POOLED_FIT_COMMUNITIES[0], (1, 4, 7)),
-                        (B1_V2_POOLED_FIT_COMMUNITIES[1], (2, 3, 6)),
-                        (B1_V2_POOLED_FIT_COMMUNITIES[2], (5, 8, 1)),
-                        (B1_V2_POOLED_FIT_COMMUNITIES[3], (2, 5, 8)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[0], B1_OOD_A_UNSEEN),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[1], (1, 4, 6)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[2], (4, 7)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[3], (1, 6, 7)),
                     ),
                     uq_assignments=(
                         (B1_V2_POOLED_UQ_COMMUNITIES[0], B1_OOD_A_SEEN),
