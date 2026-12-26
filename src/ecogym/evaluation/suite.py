@@ -104,6 +104,7 @@ class TaskPair:
     active_control_pass_rate: float | None = None
     active_control_total: int | None = None
     incumbent_active_control_pass_rate: float | None = None
+    zero_variance_paired: bool = False  # exact reused incumbent episodes on behaviorally-unchanged task (delta == 0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +116,7 @@ class TaskVerdict:
     interval: tuple[float, float]
     replicates: tuple[int, int]  # candidate, incumbent
     passed: bool
-    reason: str  # better | within_uncertainty | credible_regression | unconfirmed_regression
+    reason: str  # better | within_uncertainty | credible_regression | unconfirmed_regression | paired_unchanged
     probe_passed: bool | None = None
     probe_pass_rate: float | None = None
     diagnostic_violation_rate: float | None = None
@@ -123,6 +124,7 @@ class TaskVerdict:
     probe_status: str | None = None
     diagnostic_status: str | None = None
     incumbent_probe_pass_rate: float | None = None
+    zero_variance_paired: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +149,7 @@ class ProbeGateVerdict:
     required_active_control_pass_rate: float | None = None
     group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
+    zero_variance_paired_tasks: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -179,6 +182,7 @@ class SuiteDecision:
     required_active_control_pass_rate: float | None = None
     group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
+    zero_variance_paired_tasks: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -807,32 +811,136 @@ def _holm_significant_positive_tasks(
     *,
     alpha: float,
     total_tests: int,
+    task_prepivot: Sequence[Mapping[str, Any] | None] | None = None,
 ) -> set[int]:
-    """Holm-Bonferroni step-down selection of tasks with FWER-controlled positive block-bootstrap CI.
+    """Holm-Bonferroni step-down selection of tasks with FWER-controlled positive block/replicate CI.
 
     Controls one-sided family-wise error across ``max(1, total_tests)`` hypotheses (``n_candidates * n_tasks``)
-    so deterministic micro-step ``pareto_improvement`` cannot exploit unadjusted per-task tails.
+    so neither deterministic micro-steps nor replicated stochastic runs can exploit unadjusted per-task tails.
+    When ``task_prepivot`` entries are supplied for non-deterministic replicated tasks, applies finite-sample
+    Welch-Satterthwaite ``t`` + Beran prepivoting so small-replicate (``r = 2``) runs preserve strict FWER.
     """
 
     m_total = max(1, int(total_tests))
     ranked: list[tuple[float, float, int]] = []
     for idx, (verdict, ordered) in enumerate(zip(verdicts, ordered_draws, strict=True)):
+        if verdict.zero_variance_paired:
+            continue
         if not (math.isfinite(verdict.delta) and verdict.delta > 0.0) or ordered.size == 0:
             continue
+        tp = task_prepivot[idx] if (task_prepivot is not None and idx < len(task_prepivot)) else None
+        if tp is not None:
+            if not bool(tp.get("replicated", False)):
+                continue
+            v_true = float(tp.get("v_true") or 0.0)
+            df_eff = int(tp.get("df_eff") or 0)
+            if v_true > 0.0 and df_eff < 1:
+                continue
         n_nonpos = int(np.searchsorted(ordered, 0.0, side="right"))
         emp_p = float(n_nonpos) / float(ordered.size)
-        ranked.append((emp_p, -verdict.delta, idx))
+        eff_p = emp_p
+        if tp is not None:
+            v_true = float(tp.get("v_true") or 0.0)
+            df_eff = int(tp.get("df_eff") or 0)
+            if v_true > 0.0 and df_eff >= 1:
+                t_stat = verdict.delta / math.sqrt(v_true)
+                theta = math.atan(max(0.0, t_stat) / math.sqrt(df_eff))
+                welch_p = 0.5 * max(0.0, 1.0 - _t_central(theta, df_eff))
+                eff_p = max(emp_p, welch_p)
+        ranked.append((eff_p, -verdict.delta, idx))
     ranked.sort()
     significant: set[int] = set()
-    for step_r, (_emp_p, _neg_d, idx) in enumerate(ranked):
+    for step_r, (_eff_p, _neg_d, idx) in enumerate(ranked):
         step_tail = alpha / float(max(1, m_total - step_r))
         ordered = ordered_draws[idx]
-        low_adj = percentile(ordered, step_tail)
+        tp = task_prepivot[idx] if (task_prepivot is not None and idx < len(task_prepivot)) else None
+        if tp is not None:
+            v_true = float(tp.get("v_true") or 0.0)
+            v_boot = float(tp.get("v_boot") or 0.0)
+            df_eff = int(tp.get("df_eff") or 0)
+            if v_true > 0.0:
+                if df_eff < 1:
+                    break
+                t_crit_step = t_quantile(1.0 - step_tail, df_eff)
+                if verdicts[idx].delta - t_crit_step * math.sqrt(v_true) <= 0.0:
+                    break
+                z_step = _norm_ppf(1.0 - step_tail)
+                var_r = math.sqrt(v_true / v_boot) if (v_boot > 0.0 and v_true > v_boot) else 1.0
+                mult = var_r * (t_crit_step / z_step)
+                step_tail_eff = max(1.0 / float(ordered.size), min(step_tail, _norm_cdf(-z_step * mult)))
+                low_adj = percentile(ordered, step_tail_eff)
+            else:
+                low_adj = percentile(ordered, step_tail)
+        else:
+            low_adj = percentile(ordered, step_tail)
         if math.isfinite(low_adj) and low_adj > 0.0:
             significant.add(idx)
         else:
             break
     return significant
+
+
+def _is_exact_zero_variance_pair(pair: TaskPair) -> bool:
+    """True when ``pair.zero_variance_paired`` is requested AND predictions are defensively bit-identical."""
+
+    if not pair.zero_variance_paired:
+        return False
+    if not pair.candidate or len(pair.candidate) != len(pair.incumbent):
+        return False
+    for cand_ev, inc_ev in zip(pair.candidate, pair.incumbent, strict=True):
+        if cand_ev is inc_ev:
+            continue
+        if not np.array_equal(cand_ev.predicted, inc_ev.predicted, equal_nan=True):
+            return False
+    return True
+
+
+def _prepivoted_stratified_interval(
+    *,
+    draws: Sequence[np.ndarray],
+    block_stratum_draws: Mapping[tuple[str, str], Sequence[np.ndarray]],
+    block_stratum_counts: Mapping[tuple[str, str], int],
+    v_rep_true: float,
+    v_rep_boot: float,
+    df_rep: int,
+    n_tasks: int,
+    tail: float,
+    resamples: int,
+    z_crit: float,
+    t_ratio: float,
+) -> tuple[float, float]:
+    """Fixed-task prepivoted hierarchical (task + repeat + block) bootstrap CI preserving shared-block correlation."""
+
+    suite_draws = np.stack(draws).mean(axis=0)
+    v_block_boot = 0.0
+    v_block_true = 0.0
+    ws_denom = 0.0
+    for stratum_key, g_blks in block_stratum_draws.items():
+        g_arr = np.stack(g_blks).sum(axis=0) / float(n_tasks)
+        vg_boot = float(np.var(g_arr, ddof=1)) if g_arr.size >= 2 else 0.0
+        if not math.isfinite(vg_boot) or vg_boot <= 0.0:
+            continue
+        b_cnt = block_stratum_counts.get(stratum_key, 0)
+        vg_true = vg_boot * (float(b_cnt) / float(b_cnt - 1)) if b_cnt >= 2 else vg_boot
+        v_block_boot += vg_boot
+        v_block_true += vg_true
+        if b_cnt >= 2:
+            ws_denom += (vg_true * vg_true) / float(b_cnt - 1)
+    if v_block_true > 0.0 and ws_denom > 0.0:
+        df_block = max(1, round((v_block_true * v_block_true) / ws_denom))
+        t_block_ratio = t_quantile(1.0 - tail, df_block) / z_crit
+    else:
+        t_block_ratio = 1.0
+    v_boot_tot = v_block_boot + v_rep_boot
+    v_true_tot = v_block_true + v_rep_true
+    var_ratio = math.sqrt(v_true_tot / v_boot_tot) if (v_boot_tot > 0.0 and v_true_tot > v_boot_tot) else 1.0
+    rep_share = (v_rep_true / v_true_tot) if v_true_tot > 0.0 else 0.0
+    block_share = (v_block_true / v_true_tot) if v_true_tot > 0.0 else 0.0
+    eff_t_ratio = t_ratio if df_rep >= 1 else 1.0
+    eff_mult = var_ratio * (1.0 + rep_share * (eff_t_ratio - 1.0) + block_share * (t_block_ratio - 1.0))
+    tail_eff = max(1.0 / resamples, min(tail, _norm_cdf(-z_crit * eff_mult)))
+    overall = np.sort(suite_draws)
+    return (percentile(overall, tail_eff), percentile(overall, 1.0 - tail_eff))
 
 
 def report_horizon_scores(report: Mapping[str, Any]) -> dict[int, float]:
@@ -897,43 +1005,69 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         cand_mult = max(1, round(base_alpha / max(1e-12, tail))) if tail < base_alpha - 1e-12 else 1
     pareto_tests = max(1, cand_mult * n_tasks)
     pareto_tail_min = task_tail / float(pareto_tests)
-    has_replicated_pairs = all(
-        len(pair.candidate) >= VETO_REPLICATES and len(pair.incumbent) >= VETO_REPLICATES
-        for pair in pairs
+    zvp_flags = [_is_exact_zero_variance_pair(pair) for pair in pairs]
+    has_zvp_tasks = any(zvp_flags)
+    active_indices = [idx for idx, is_zvp in enumerate(zvp_flags) if not is_zvp]
+    n_active = len(active_indices)
+    df_rep = sum(
+        max(0, len(pairs[idx].candidate) - 1) + max(0, len(pairs[idx].incumbent) - 1)
+        for idx in active_indices
+    )
+    has_replicated_pairs = bool(n_active >= 1) and all(
+        len(pairs[idx].candidate) >= VETO_REPLICATES and len(pairs[idx].incumbent) >= VETO_REPLICATES
+        for idx in active_indices
+    )
+    under_rep_active = sum(
+        1
+        for idx in active_indices
+        if min(len(pairs[idx].candidate), len(pairs[idx].incumbent)) < VETO_REPLICATES
+    )
+    max_under_rep_allowed = max(1, n_active // 4) if n_active >= 3 else 0
+    has_stratified_replication = bool(
+        has_replicated_pairs
+        or (n_active >= 3 and df_rep >= 2 and under_rep_active <= max_under_rep_allowed)
     )
     if n_tasks < 3:
         basis = "bootstrap"
     elif gates.test == "signed_rank" and signed_rank_critical(n_tasks, tail) >= 0:
         basis = "tasks_signed_rank"
-    elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and (has_replicated_pairs or deterministic):
+    elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and (has_stratified_replication or deterministic):
         basis = "stratified_bootstrap"
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
+    can_pareto = bool(deterministic or has_stratified_replication)
     pair_clusters: list[np.ndarray | None] = []
     for p in pairs:
         c_ids, is_seg = _stage_bootstrap_blocks(p.candidate[0].stage)
         pair_clusters.append(c_ids if is_seg else None)
-    df_rep = sum(max(0, len(pair.candidate) - 1) + max(0, len(pair.incumbent) - 1) for pair in pairs)
     z_crit = _norm_ppf(1.0 - tail)
     t_ratio = (t_quantile(1.0 - tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
-    if basis == "stratified_bootstrap":
-        group_block_sizes: dict[str, int] = {}
-        for p, c_ids in zip(pairs, pair_clusters, strict=True):
+    need_stratified_tail = (basis == "stratified_bootstrap") or (has_zvp_tasks and can_pareto and n_active >= 1)
+    if need_stratified_tail:
+        stratum_block_sizes: dict[tuple[str, str], int] = {}
+        for idx, (p, c_ids) in enumerate(zip(pairs, pair_clusters, strict=True)):
+            if zvp_flags[idx]:
+                continue
             grp_key = p.group or p.task
-            b_size = int(_pair_block_sums(p.candidate[0], c_ids).blocks.size)
-            prev_b = group_block_sizes.get(grp_key)
-            group_block_sizes[grp_key] = b_size if prev_b is None else min(prev_b, b_size)
+            b_arr = _pair_block_sums(p.candidate[0], c_ids).blocks
+            stratum_key = (grp_key, digest({"b": b_arr.tolist()}))
+            b_size = int(b_arr.size)
+            prev_b = stratum_block_sizes.get(stratum_key)
+            stratum_block_sizes[stratum_key] = b_size if prev_b is None else min(prev_b, b_size)
         rep_ratios = [
-            math.sqrt(r / (r - 1)) for p in pairs for r in (len(p.candidate), len(p.incumbent)) if r >= 2
+            math.sqrt(r / (r - 1))
+            for idx in active_indices
+            for r in (len(pairs[idx].candidate), len(pairs[idx].incumbent))
+            if r >= 2
         ]
-        blk_ratios = [math.sqrt(b / (b - 1)) for b in group_block_sizes.values() if b >= 2]
+        blk_ratios = [math.sqrt(b / (b - 1)) for b in stratum_block_sizes.values() if b >= 2]
         max_var_ratio = max((*rep_ratios, *blk_ratios), default=1.0)
-        df_blk_min = min((b - 1 for b in group_block_sizes.values() if b >= 2), default=0)
+        df_blk_min = min((b - 1 for b in stratum_block_sizes.values() if b >= 2), default=0)
         t_blk_worst = (t_quantile(1.0 - tail, df_blk_min) / z_crit) if df_blk_min >= 1 else 1.0
         max_t_ratio = max(t_ratio, t_blk_worst)
         min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * max_t_ratio))
         smallest = min(tail, task_tail, min_tail_eff)
-        if deterministic:
+        if can_pareto:
             smallest = min(smallest, max(5e-4, pareto_tail_min))
         resamples = max(
             gates.resamples,
@@ -941,7 +1075,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         )
     else:
         smallest = min(tail, task_tail) if basis == "bootstrap" else task_tail
-        if deterministic:
+        if can_pareto:
             smallest = min(smallest, max(5e-4, pareto_tail_min))
             resamples = max(
                 gates.resamples,
@@ -952,11 +1086,16 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     rng = np.random.default_rng(int(digest({"schema": "ecogym.suite-compare/2", "seed": seed})[:16], 16))
     columns = np.arange(resamples)[:, None]
     draws, task_ordered_draws, verdicts = [], [], []
+    task_prepivot_meta: list[dict[str, Any] | None] = []
     group_draws: dict[str, list[np.ndarray]] = {}
-    group_block_draws: dict[str, list[np.ndarray]] = {}
-    group_block_counts: dict[str, int] = {}
+    block_stratum_draws: dict[tuple[str, str], list[np.ndarray]] = {}
+    block_stratum_counts: dict[tuple[str, str], int] = {}
     v_rep_true = 0.0
     v_rep_boot = 0.0
+    obs_cand_vars: list[float] = []
+    obs_inc_vars: list[float] = []
+    missing_cand_rep_arms = 0
+    missing_inc_rep_arms = 0
     cell_gains: dict[str, list[float]] = {}
     group_gains: dict[str, list[float]] = {}
     horizon_gains: dict[int, list[float]] = {}
@@ -964,48 +1103,106 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     step_units: set[str] = set()
     cand_diags: dict[str, dict[str, Any]] = {}
     inc_diags: dict[str, dict[str, Any]] = {}
-    for pair, c_ids in zip(pairs, pair_clusters, strict=True):
-        blocks = _pair_block_sums(pair.candidate[0], c_ids).blocks
-        counts = iid_counts(blocks.size, resamples, {"suite": seed, "group": pair.group or pair.task,
-                                                     "blocks": blocks})
-        candidate = _objectives(pair.candidate, counts, c_ids)
-        incumbent = _objectives(pair.incumbent, counts, c_ids)
-        picks_c = rng.integers(0, candidate.shape[0], size=(resamples, candidate.shape[0]))
-        picks_i = rng.integers(0, incumbent.shape[0], size=(resamples, incumbent.shape[0]))
-        gain = candidate[picks_c, columns].mean(axis=1) - incumbent[picks_i, columns].mean(axis=1)
-        blk_gain = candidate.mean(axis=0) - incumbent.mean(axis=0)
-        draws.append(gain)
+    for pair_idx, (pair, c_ids) in enumerate(zip(pairs, pair_clusters, strict=True)):
+        is_zvp = zvp_flags[pair_idx]
         grp_key = pair.group or pair.task
-        group_draws.setdefault(grp_key, []).append(gain)
-        group_block_draws.setdefault(grp_key, []).append(blk_gain)
-        prev_b = group_block_counts.get(grp_key)
-        group_block_counts[grp_key] = int(blocks.size) if prev_b is None else min(prev_b, int(blocks.size))
-        ordered = np.sort(gain)
-        task_ordered_draws.append(ordered)
-        low, high = percentile(ordered, task_tail), percentile(ordered, 1.0 - task_tail)
-        cand_scores = [item.score() for item in pair.candidate]
-        inc_scores = [item.score() for item in pair.incumbent]
-        point_c = float(np.mean(cand_scores))
-        point_i = float(np.mean(inc_scores))
-        if len(cand_scores) >= 2 and all(math.isfinite(x) for x in cand_scores):
-            vc = float(np.var(cand_scores, ddof=1)) / len(cand_scores)
-            v_rep_true += vc / (n_tasks * n_tasks)
-            v_rep_boot += (vc * (len(cand_scores) - 1) / len(cand_scores)) / (n_tasks * n_tasks)
-        if len(inc_scores) >= 2 and all(math.isfinite(x) for x in inc_scores):
-            vi = float(np.var(inc_scores, ddof=1)) / len(inc_scores)
-            v_rep_true += vi / (n_tasks * n_tasks)
-            v_rep_boot += (vi * (len(inc_scores) - 1) / len(inc_scores)) / (n_tasks * n_tasks)
-        delta = point_c - point_i
-        group_gains.setdefault(pair.group or pair.task, []).append(delta)
-        if not (math.isfinite(point_c) and math.isfinite(point_i) and math.isfinite(delta)):
-            passed, reason = False, "nonfinite_score"
-        elif high < 0.0 and -delta > gates.task_cap:
-            # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread. A
-            # deterministic comparison has no such spread, so its single judgment confirms the loss
-            confirmed = deterministic or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
-            passed, reason = (False, "credible_regression") if confirmed else (True, "unconfirmed_regression")
+        if is_zvp:
+            gain = np.zeros(resamples, dtype=float)
+            blk_gain = np.zeros(resamples, dtype=float)
+            draws.append(gain)
+            group_draws.setdefault(grp_key, []).append(gain)
+            ordered = gain
+            task_ordered_draws.append(ordered)
+            task_prepivot_meta.append(None)
+            low, high = 0.0, 0.0
+            inc_scores = [item.score() for item in pair.incumbent]
+            point_i = float(np.mean(inc_scores))
+            point_c = point_i
+            delta = 0.0
+            group_gains.setdefault(grp_key, []).append(delta)
+            passed, reason = (True, "paired_unchanged") if math.isfinite(point_i) else (False, "nonfinite_score")
         else:
-            passed, reason = True, "better" if delta > 0 else "within_uncertainty"
+            blocks = _pair_block_sums(pair.candidate[0], c_ids).blocks
+            counts = iid_counts(blocks.size, resamples, {"suite": seed, "group": grp_key,
+                                                         "blocks": blocks})
+            candidate = _objectives(pair.candidate, counts, c_ids)
+            incumbent = _objectives(pair.incumbent, counts, c_ids)
+            picks_c = rng.integers(0, candidate.shape[0], size=(resamples, candidate.shape[0]))
+            picks_i = rng.integers(0, incumbent.shape[0], size=(resamples, incumbent.shape[0]))
+            gain = candidate[picks_c, columns].mean(axis=1) - incumbent[picks_i, columns].mean(axis=1)
+            blk_gain = candidate.mean(axis=0) - incumbent.mean(axis=0)
+            draws.append(gain)
+            group_draws.setdefault(grp_key, []).append(gain)
+            stratum_key = (grp_key, digest({"b": blocks.tolist()}))
+            block_stratum_draws.setdefault(stratum_key, []).append(blk_gain)
+            prev_b = block_stratum_counts.get(stratum_key)
+            block_stratum_counts[stratum_key] = int(blocks.size) if prev_b is None else min(prev_b, int(blocks.size))
+            ordered = np.sort(gain)
+            task_ordered_draws.append(ordered)
+            low, high = percentile(ordered, task_tail), percentile(ordered, 1.0 - task_tail)
+            cand_scores = [item.score() for item in pair.candidate]
+            inc_scores = [item.score() for item in pair.incumbent]
+            point_c = float(np.mean(cand_scores))
+            point_i = float(np.mean(inc_scores))
+            vc_t = 0.0
+            vi_t = 0.0
+            vc_b = 0.0
+            vi_b = 0.0
+            if len(cand_scores) >= 2 and all(math.isfinite(x) for x in cand_scores):
+                sc_var = float(np.var(cand_scores, ddof=1))
+                obs_cand_vars.append(sc_var)
+                vc_t = sc_var / len(cand_scores)
+                vc_b = vc_t * (len(cand_scores) - 1) / len(cand_scores)
+                v_rep_true += vc_t / (n_tasks * n_tasks)
+                v_rep_boot += vc_b / (n_tasks * n_tasks)
+            elif not deterministic:
+                missing_cand_rep_arms += 1
+            if len(inc_scores) >= 2 and all(math.isfinite(x) for x in inc_scores):
+                si_var = float(np.var(inc_scores, ddof=1))
+                obs_inc_vars.append(si_var)
+                vi_t = si_var / len(inc_scores)
+                vi_b = vi_t * (len(inc_scores) - 1) / len(inc_scores)
+                v_rep_true += vi_t / (n_tasks * n_tasks)
+                v_rep_boot += vi_b / (n_tasks * n_tasks)
+            elif not deterministic:
+                missing_inc_rep_arms += 1
+            if not deterministic:
+                b_cnt_t = int(blocks.size)
+                vb_boot_t = float(np.var(blk_gain, ddof=1)) if blk_gain.size >= 2 else 0.0
+                if not math.isfinite(vb_boot_t) or vb_boot_t < 0.0:
+                    vb_boot_t = 0.0
+                vb_true_t = vb_boot_t * (float(b_cnt_t) / float(b_cnt_t - 1)) if b_cnt_t >= 2 else vb_boot_t
+                v_true_t = vc_t + vi_t + vb_true_t
+                v_boot_t = vc_b + vi_b + vb_boot_t
+                ws_t = 0.0
+                if vc_t > 0.0 and len(cand_scores) >= 2:
+                    ws_t += (vc_t * vc_t) / float(len(cand_scores) - 1)
+                if vi_t > 0.0 and len(inc_scores) >= 2:
+                    ws_t += (vi_t * vi_t) / float(len(inc_scores) - 1)
+                if vb_true_t > 0.0 and b_cnt_t >= 2:
+                    ws_t += (vb_true_t * vb_true_t) / float(b_cnt_t - 1)
+                df_eff_t = max(1, round((v_true_t * v_true_t) / ws_t)) if (v_true_t > 0.0 and ws_t > 0.0) else 0
+                task_prepivot_meta.append({
+                    "replicated": bool(
+                        len(pair.candidate) >= VETO_REPLICATES and len(pair.incumbent) >= VETO_REPLICATES
+                    ),
+                    "v_true": v_true_t,
+                    "v_boot": v_boot_t,
+                    "df_eff": df_eff_t,
+                })
+            else:
+                task_prepivot_meta.append(None)
+            delta = point_c - point_i
+            group_gains.setdefault(grp_key, []).append(delta)
+            if not (math.isfinite(point_c) and math.isfinite(point_i) and math.isfinite(delta)):
+                passed, reason = False, "nonfinite_score"
+            elif high < 0.0 and -delta > gates.task_cap:
+                # one run per side: the interval holds day-block noise only, not the agent's run-to-run spread. A
+                # deterministic comparison has no such spread, so its single judgment confirms the loss
+                confirmed = deterministic or min(len(pair.candidate), len(pair.incumbent)) >= VETO_REPLICATES
+                passed, reason = (False, "credible_regression") if confirmed else (True, "unconfirmed_regression")
+            else:
+                passed, reason = True, "better" if delta > 0 else "within_uncertainty"
         failed_probes = tuple(str(name) for name in pair.failed_probes if str(name))
         p_passed = pair.probe_passed
         p_rate = _finite_rate(pair.probe_pass_rate)
@@ -1038,6 +1235,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             diagnostic_violation_rate=d_rate, failed_probes=failed_probes,
             probe_status=p_status, diagnostic_status=d_status,
             incumbent_probe_pass_rate=inc_p_rate,
+            zero_variance_paired=is_zvp,
         ))
         before, after = _cells(pair.incumbent), _cells(pair.candidate)
         stage = pair.candidate[0].stage
@@ -1059,47 +1257,43 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             h_gain = sum(gain * weight for gain, weight in values) / total_w
             horizon_gains.setdefault(horizon, []).append(h_gain)
             unit_horizon_gains.setdefault((unit_key, horizon), []).append(h_gain)
+    # Conservatively impute unobserved replicate variance on any single under-replicated active arm
+    # (e.g., 1 timeout on 1 of 4 tasks) from the suite's pooled observed per-replicate variance so
+    # stratified_bootstrap stays well-powered without ever underestimating run-to-run variance.
+    if not deterministic and (missing_cand_rep_arms > 0 or missing_inc_rep_arms > 0):
+        all_obs_vars = [*obs_cand_vars, *obs_inc_vars]
+        if all_obs_vars:
+            pooled_all = sum(all_obs_vars) / float(len(all_obs_vars))
+            pooled_c = (sum(obs_cand_vars) / float(len(obs_cand_vars))) if obs_cand_vars else pooled_all
+            pooled_i = (sum(obs_inc_vars) / float(len(obs_inc_vars))) if obs_inc_vars else pooled_all
+            v_rep_true += (missing_cand_rep_arms * pooled_c + missing_inc_rep_arms * pooled_i) / float(
+                n_tasks * n_tasks
+            )
     gains = np.array([verdict.delta for verdict in verdicts])
     delta = float(gains.mean())
+    stratified_iv: tuple[float, float] | None = None
+    if basis == "stratified_bootstrap" or (has_zvp_tasks and can_pareto and n_active >= 1):
+        stratified_iv = _prepivoted_stratified_interval(
+            draws=draws,
+            block_stratum_draws=block_stratum_draws,
+            block_stratum_counts=block_stratum_counts,
+            v_rep_true=v_rep_true,
+            v_rep_boot=v_rep_boot,
+            df_rep=df_rep,
+            n_tasks=n_tasks,
+            tail=tail,
+            resamples=resamples,
+            z_crit=z_crit,
+            t_ratio=t_ratio,
+        )
     if basis == "tasks_t":
         half = t_quantile(1.0 - tail, gains.size - 1) * float(gains.std(ddof=1)) / math.sqrt(gains.size)
         interval = (delta - half, delta + half)
     elif basis == "tasks_signed_rank":
         interval = signed_rank_interval(gains, tail)
     elif basis == "stratified_bootstrap":
-        # Fixed-task stratified replicate+block bootstrap preserving shared-group day-block correlation,
-        # prepivoted (Beran 1987) for small-r replicate variance shrinkage ((r-1)/r), finite-block shrinkage
-        # ((B-1)/B), and finite replicate/block df so one-sided Type-I error stays <= tail (<= 5% at
-        # confidence=0.95) for both replicated (r>=2) and deterministic (r=1) fast-track suites.
-        suite_draws = np.stack(draws).mean(axis=0)
-        v_block_boot = 0.0
-        v_block_true = 0.0
-        ws_denom = 0.0
-        for grp_key, g_blks in group_block_draws.items():
-            g_arr = np.stack(g_blks).sum(axis=0) / float(n_tasks)
-            vg_boot = float(np.var(g_arr, ddof=1)) if g_arr.size >= 2 else 0.0
-            if not math.isfinite(vg_boot) or vg_boot <= 0.0:
-                continue
-            b_cnt = group_block_counts.get(grp_key, 0)
-            vg_true = vg_boot * (float(b_cnt) / float(b_cnt - 1)) if b_cnt >= 2 else vg_boot
-            v_block_boot += vg_boot
-            v_block_true += vg_true
-            if b_cnt >= 2:
-                ws_denom += (vg_true * vg_true) / float(b_cnt - 1)
-        if v_block_true > 0.0 and ws_denom > 0.0:
-            df_block = max(1, round((v_block_true * v_block_true) / ws_denom))
-            t_block_ratio = t_quantile(1.0 - tail, df_block) / z_crit
-        else:
-            t_block_ratio = 1.0
-        v_boot_tot = v_block_boot + v_rep_boot
-        v_true_tot = v_block_true + v_rep_true
-        var_ratio = math.sqrt(v_true_tot / v_boot_tot) if (v_boot_tot > 0.0 and v_true_tot > v_boot_tot) else 1.0
-        rep_share = (v_rep_true / v_true_tot) if v_true_tot > 0.0 else 0.0
-        block_share = (v_block_true / v_true_tot) if v_true_tot > 0.0 else 0.0
-        eff_mult = var_ratio * (1.0 + rep_share * (t_ratio - 1.0) + block_share * (t_block_ratio - 1.0))
-        tail_eff = max(1.0 / resamples, min(tail, _norm_cdf(-z_crit * eff_mult)))
-        overall = np.sort(suite_draws)
-        interval = (percentile(overall, tail_eff), percentile(overall, 1.0 - tail_eff))
+        assert stratified_iv is not None
+        interval = stratified_iv
     else:  # one column per resample for every drawn task: tasks of one group keep their shared day draw
         picks = rng.integers(0, len(pairs), size=(resamples, len(pairs)))
         overall = np.sort(np.stack(draws)[picks, columns].mean(axis=1))
@@ -1140,15 +1334,36 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     diag_blocked = not gate_verdict.diag_passed
     holm_sig = (
         _holm_significant_positive_tasks(
-            verdicts, task_ordered_draws, alpha=task_tail, total_tests=pareto_tests
+            verdicts,
+            task_ordered_draws,
+            alpha=task_tail,
+            total_tests=pareto_tests,
+            task_prepivot=None if deterministic else task_prepivot_meta,
         )
-        if deterministic
+        if can_pareto
         else set()
     )
     has_credible_task_gain = bool(holm_sig)
     has_substantial_task_gain = any(
         idx in holm_sig and math.isfinite(verdicts[idx].delta) and verdicts[idx].delta >= gates.min_delta
         for idx in range(len(verdicts))
+    )
+    zvp_stratified_ci_lo = (
+        float(stratified_iv[0])
+        if (stratified_iv is not None and math.isfinite(stratified_iv[0]))
+        else float("-inf")
+    )
+    active_better_count = sum(
+        1 for idx in active_indices if math.isfinite(verdicts[idx].delta) and verdicts[idx].delta > PARETO_TIE
+    )
+    active_req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * n_active) if n_active > 0 else 1
+    zvp_active_breadth_ok = bool(
+        has_zvp_tasks
+        and n_active > 0
+        and active_better_count >= active_req_better
+    )
+    all_non_regressing_tie = all(
+        math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts
     )
     better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
     req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
@@ -1192,24 +1407,40 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             adopted, reason = False, "diagnostic_gate_failed:" + ",".join(sorted(diagnostic_errors))
     elif delta <= gates.min_delta:
         pareto_floor = max(PARETO_MIN_DELTA, PARETO_DELTA_SHARE * gates.min_delta) if gates.min_delta > 0 else 0.0
-        suite_wide_plateau = (
-            interval[0] > 0.0
-            and stratified_breadth_ok
-            and all(
-                math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
-                for verdict in verdicts
+        if deterministic:
+            suite_wide_plateau = (
+                interval[0] > 0.0
+                and stratified_breadth_ok
+                and all(
+                    math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
+                    for verdict in verdicts
+                )
             )
-        )
-        strict_tie_pareto = (
-            stratified_safety_ok
-            and ((has_credible_task_gain and interval[0] >= 0.0) or has_substantial_task_gain)
-            and all(
-                math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE
-                for verdict in verdicts
+            strict_tie_pareto = (
+                stratified_safety_ok
+                and ((has_credible_task_gain and interval[0] >= 0.0) or has_substantial_task_gain)
+                and all_non_regressing_tie
             )
-        )
+        else:
+            # Unified FWER-controlled Pareto adoption on replicated non-deterministic rounds:
+            # requires strictly positive Bonferroni CI (or ZVP-backed / breadth-confirmed Holm pass) AND
+            # zero material task regressions (all tasks >= -PARETO_TIE), preserving anti-specialization
+            # breadth on noisy stochastic tasks while removing the arbitrary FT-only double standard.
+            suite_wide_plateau = (
+                interval[0] > 0.0
+                and stratified_breadth_ok
+                and all_non_regressing_tie
+            )
+            strict_tie_pareto = (
+                stratified_safety_ok
+                and all_non_regressing_tie
+                and (
+                    (stratified_breadth_ok and has_credible_task_gain and interval[0] >= 0.0)
+                    or (zvp_active_breadth_ok and zvp_stratified_ci_lo > 0.0)
+                )
+            )
         if (
-            deterministic
+            can_pareto
             and not failed
             and not degraded
             and delta > pareto_floor
@@ -1219,13 +1450,17 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         else:
             adopted, reason = False, "below_practical_delta"
     elif interval[0] <= 0.0:
+        zvp_suite_sig = (not deterministic) and zvp_active_breadth_ok and zvp_stratified_ci_lo > 0.0
         if (
-            deterministic
+            can_pareto
             and not failed
             and not degraded
             and stratified_safety_ok
-            and has_credible_task_gain
-            and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)
+            and all_non_regressing_tie
+            and (
+                (deterministic and has_credible_task_gain)
+                or (not deterministic and ((stratified_breadth_ok and has_credible_task_gain) or zvp_suite_sig))
+            )
         ):
             adopted, reason = True, "pareto_improvement"
         else:
@@ -1240,10 +1475,11 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         elif regressed_groups:
             adopted, reason = False, "group_regression:" + ",".join(regressed_groups)
         elif better_count < req_better:
+            zvp_breadth_sig = (not deterministic) and zvp_active_breadth_ok and interval[0] > 0.0
             if (
-                deterministic
-                and has_credible_task_gain
-                and all(math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts)
+                can_pareto
+                and all_non_regressing_tie
+                and ((deterministic and has_credible_task_gain) or zvp_breadth_sig)
             ):
                 adopted, reason = True, "pareto_improvement"
             else:
@@ -1256,6 +1492,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     groups = {key: {"tasks": len(values), "delta": float(np.mean(values))}
               for key, values in sorted(group_gains.items())}
     interval_target = "hodges_lehmann_task_gain" if basis == "tasks_signed_rank" else "mean_task_gain"
+    zvp_tasks_out = tuple(verdict.task for verdict in verdicts if verdict.zero_variance_paired)
     return SuiteDecision(
         adopted, reason, delta, interval, level, tuple(verdicts), cells, basis, gates.confidence,
         interval_target=interval_target, groups=groups, horizons=horizons,
@@ -1270,6 +1507,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         required_active_control_pass_rate=gate_verdict.required_active_control_pass_rate,
         group_active_control_pass_rates=dict(gate_verdict.group_active_control_pass_rates),
         required_group_active_control_pass_rates=dict(gate_verdict.required_group_active_control_pass_rates),
+        zero_variance_paired_tasks=zvp_tasks_out,
     )
 
 
