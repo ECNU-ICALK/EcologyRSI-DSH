@@ -375,48 +375,52 @@ class TestV34AdversarialVerificationRegressions(unittest.TestCase):
     def test_f3_projected_ridge_and_solve_projected_ridge_unbiased_under_nonuniform_weights_and_uncentered_z(
         self,
     ) -> None:
-        from ecogym.harness.seed.template.ecotk.models import ProjectedRidge, solve_projected_ridge
+        from tests.test_v34_evolver_and_ecotk import _import_stock_ecotk
 
-        rng = np.random.default_rng(7)
-        X = rng.normal(0.0, 1.0, size=(300, 2))
-        y = 5.0 + 2.0 * X[:, 0] - 1.0 * X[:, 1]
-        w = np.where(X[:, 0] > 0.0, 10.0, 1.0)
+        with _import_stock_ecotk() as ecotk:
+            ProjectedRidge = ecotk.ProjectedRidge
+            solve_projected_ridge = ecotk.solve_projected_ridge
 
-        # 1) ProjectedRidge with non-uniform sample_weight recovers exact slopes, intercept & zero weighted bias
-        pr = ProjectedRidge(alpha=1e-6).fit(X, y, sample_weight=w)
-        preds = pr.predict(X)
-        mae = float(np.mean(np.abs(preds - y)))
-        w_bias = float(np.sum(w * (preds - y)) / np.sum(w))
-        orig_slopes = pr.coef / pr.scale
-        self.assertLess(mae, 1e-4, f"ProjectedRidge weighted MAE too large: {mae}")
-        self.assertLess(abs(w_bias), 1e-12, f"ProjectedRidge weighted bias non-zero: {w_bias}")
-        self.assertAlmostEqual(float(orig_slopes[0]), 2.0, places=3)
-        self.assertAlmostEqual(float(orig_slopes[1]), -1.0, places=3)
-        # predict_one matches predict exactly
-        for idx in (0, 17, 150, 299):
-            self.assertAlmostEqual(pr.predict_one(X[idx]), float(preds[idx]), places=10)
+            rng = np.random.default_rng(7)
+            X = rng.normal(0.0, 1.0, size=(300, 2))
+            y = 5.0 + 2.0 * X[:, 0] - 1.0 * X[:, 1]
+            w = np.where(X[:, 0] > 0.0, 10.0, 1.0)
 
-        # 2) Direct solve_projected_ridge on uncentered Z ~ N(10, 1) (unconstrained AND box-constrained!)
-        Z_unc = rng.normal(10.0, 1.0, size=(200, 2))
-        y_unc = -3.0 + 1.5 * Z_unc[:, 0] - 0.8 * Z_unc[:, 1]
-        b0, beta = solve_projected_ridge(Z_unc, y_unc, alpha=1e-6)
-        pred_u = b0 + Z_unc @ beta
-        self.assertLess(float(np.mean(np.abs(pred_u - y_unc))), 1e-4)
-        self.assertLess(abs(float(np.mean(pred_u - y_unc))), 1e-12)
-        self.assertAlmostEqual(b0, -3.0, places=3)
+            # 1) ProjectedRidge with non-uniform sample_weight recovers exact slopes, intercept & zero weighted bias
+            pr = ProjectedRidge(alpha=1e-6).fit(X, y, sample_weight=w)
+            preds = pr.predict(X)
+            mae = float(np.mean(np.abs(preds - y)))
+            w_bias = float(np.sum(w * (preds - y)) / np.sum(w))
+            orig_slopes = pr.coef / pr.scale
+            self.assertLess(mae, 1e-4, f"ProjectedRidge weighted MAE too large: {mae}")
+            self.assertLess(abs(w_bias), 1e-12, f"ProjectedRidge weighted bias non-zero: {w_bias}")
+            self.assertAlmostEqual(float(orig_slopes[0]), 2.0, places=3)
+            self.assertAlmostEqual(float(orig_slopes[1]), -1.0, places=3)
+            # predict_one matches predict exactly
+            for idx in (0, 17, 150, 299):
+                self.assertAlmostEqual(pr.predict_one(X[idx]), float(preds[idx]), places=10)
 
-        # Box-constrained with non-uniform weights: exact KKT weighted residual mean == 0!
-        w2 = np.where(Z_unc[:, 0] > 10.0, 8.0, 1.0)
-        b0_box, beta_box = solve_projected_ridge(
-            Z_unc, y_unc, alpha=1e-3, lower=[0.0, -0.5], upper=[1.0, 0.0], sample_weight=w2
-        )
-        pred_box = b0_box + Z_unc @ beta_box
-        w_bias_box = float(np.sum(w2 * (pred_box - y_unc)) / np.sum(w2))
-        self.assertLess(abs(w_bias_box), 1e-12, f"Box-constrained weighted bias non-zero: {w_bias_box}")
-        self.assertGreaterEqual(float(beta_box[0]), -1e-12)
-        self.assertLessEqual(float(beta_box[0]), 1.0 + 1e-12)
-        self.assertGreaterEqual(float(beta_box[1]), -0.5 - 1e-12)
-        self.assertLessEqual(float(beta_box[1]), 1e-12)
+            # 2) Direct solve_projected_ridge on uncentered Z ~ N(10, 1) (unconstrained AND box-constrained!)
+            Z_unc = rng.normal(10.0, 1.0, size=(200, 2))
+            y_unc = -3.0 + 1.5 * Z_unc[:, 0] - 0.8 * Z_unc[:, 1]
+            b0, beta = solve_projected_ridge(Z_unc, y_unc, alpha=1e-6)
+            pred_u = b0 + Z_unc @ beta
+            self.assertLess(float(np.mean(np.abs(pred_u - y_unc))), 1e-4)
+            self.assertLess(abs(float(np.mean(pred_u - y_unc))), 1e-12)
+            self.assertAlmostEqual(b0, -3.0, places=3)
+
+            # Box-constrained with non-uniform weights: exact KKT weighted residual mean == 0!
+            w2 = np.where(Z_unc[:, 0] > 10.0, 8.0, 1.0)
+            b0_box, beta_box = solve_projected_ridge(
+                Z_unc, y_unc, alpha=1e-3, lower=[0.0, -0.5], upper=[1.0, 0.0], sample_weight=w2
+            )
+            pred_box = b0_box + Z_unc @ beta_box
+            w_bias_box = float(np.sum(w2 * (pred_box - y_unc)) / np.sum(w2))
+            self.assertLess(abs(w_bias_box), 1e-12, f"Box-constrained weighted bias non-zero: {w_bias_box}")
+            self.assertGreaterEqual(float(beta_box[0]), -1e-12)
+            self.assertLessEqual(float(beta_box[0]), 1.0 + 1e-12)
+            self.assertGreaterEqual(float(beta_box[1]), -0.5 - 1e-12)
+            self.assertLessEqual(float(beta_box[1]), 1e-12)
 
     def test_f4_cold_start_noop_ecotk_plus_prose_cannot_bypass_stage1_or_stage2_slot_cap(self) -> None:
         from tests.test_v34_evolver_and_ecotk import _make_bench, _ok_report, _setup_tools
