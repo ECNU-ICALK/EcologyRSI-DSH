@@ -7831,11 +7831,17 @@ def _classify_acquired_resource_bridges(
             )
             short_badge = "⚠ 无内置桥接（仅 `model-python` 沙箱；禁 `predictor.py` 导入）"
 
+        acq_pkg_contract = (
+            dict(pkg["execution_contract"])
+            if isinstance(pkg.get("execution_contract"), Mapping)
+            else None
+        )
         pkg_rows.append({
             **pkg,
             "bridge_status": bridge_status,
             "predictor_importable": False,
             "bridged_model_ids": bridged_ids,
+            **({"acquire_execution_contract": acq_pkg_contract} if acq_pkg_contract is not None else {}),
             "execution_contract": contract,
             "bridge_badge": short_badge,
         })
@@ -7901,12 +7907,29 @@ def _classify_acquired_resource_bridges(
             )
             short_badge = "⚠ 无内置适配器（须自定义 `model-python` 脚本离线加载）"
 
+        acq_mod_contract = (
+            dict(mod["execution_contract"])
+            if isinstance(mod.get("execution_contract"), Mapping)
+            else None
+        )
+        cap_probe = mod.get("capability_probe") if isinstance(mod.get("capability_probe"), Mapping) else None
+        if cap_probe is not None:
+            probe_notes: list[str] = []
+            if cap_probe.get("device_compatible") is False:
+                probe_notes.append("设备不兼容")
+            if cap_probe.get("supports_known_future_covariates") is False:
+                probe_notes.append("仅单变量(无未来协变量)")
+            if cap_probe.get("companion_importable") is False:
+                probe_notes.append("缺配套框架")
+            if probe_notes:
+                short_badge = f"{short_badge} [{'/'.join(probe_notes)}]"
         model_rows.append({
             **mod,
             "bridge_status": bridge_status,
             "predictor_importable": False,
             "catalog_model_ids": cat_ids,
             "unlocked_model_ids": unlocked_ids,
+            **({"acquire_execution_contract": acq_mod_contract} if acq_mod_contract is not None else {}),
             "execution_contract": contract,
             "bridge_badge": short_badge,
         })
@@ -7918,6 +7941,71 @@ def _classify_acquired_resource_bridges(
         "unbridged_packages": unbridged_packages,
         "sandbox_only_weights": sandbox_only_weights,
     }
+
+
+def _attach_acquire_bridge_metadata(
+    res: dict[str, Any],
+    *,
+    bridge_status: str,
+    contract_text: str | None = None,
+    bridge_warning_text: str | None = None,
+    bridged_model_ids: Sequence[str] | None = None,
+    catalog_model_ids: Sequence[str] | None = None,
+) -> None:
+    """Attach evolver bridge summary to an ``acquire.py`` result without clobbering structured contracts or warnings."""
+
+    res["predictor_importable"] = False
+    res["bridge_status"] = str(bridge_status)
+    if bridged_model_ids:
+        res["bridged_model_ids"] = list(bridged_model_ids)
+    if catalog_model_ids:
+        res["catalog_model_ids"] = list(catalog_model_ids)
+    existing_contract = res.get("execution_contract")
+    if isinstance(existing_contract, Mapping) and "acquire_execution_contract" not in res:
+        res["acquire_execution_contract"] = dict(existing_contract)
+    if contract_text:
+        res["execution_contract"] = str(contract_text)
+    warn_parts: list[str] = []
+    if bridge_warning_text and str(bridge_warning_text).strip():
+        warn_parts.append(str(bridge_warning_text).strip())
+    prior_warn = res.get("bridge_warning")
+    if isinstance(prior_warn, str) and prior_warn.strip():
+        clean_prior = prior_warn.strip()
+        if not any(clean_prior in p or p in clean_prior for p in warn_parts):
+            warn_parts.append(clean_prior)
+    if warn_parts:
+        res["bridge_warning"] = " | ".join(warn_parts)
+
+
+def _compact_capability_probe_event_fields(res: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract compact JSON-safe capability_probe + canonical identity fields for ledger events."""
+
+    out: dict[str, Any] = {}
+    ckey = str(res.get("canonical_key") or "").strip()
+    if ckey:
+        out["canonical_key"] = ckey
+    bstatus = str(res.get("bridge_status") or "").strip()
+    if bstatus:
+        out["bridge_status"] = bstatus
+    acq_c = res.get("acquire_execution_contract")
+    if not isinstance(acq_c, Mapping) and isinstance(res.get("execution_contract"), Mapping):
+        acq_c = res.get("execution_contract")
+    if isinstance(acq_c, Mapping) and acq_c.get("bridge_kind"):
+        out["bridge_kind"] = str(acq_c["bridge_kind"])
+    cap = res.get("capability_probe")
+    if isinstance(cap, Mapping):
+        out["capability_probe"] = {
+            k: cap[k]
+            for k in (
+                "invocable_now",
+                "device_compatible",
+                "supports_known_future_covariates",
+                "loader_matched",
+                "blocking_reasons",
+            )
+            if k in cap
+        }
+    return out
 
 
 def render_acquired_resources_md(
@@ -22000,24 +22088,29 @@ class EvolverTools:
                     mid for r in matched_rows for mid in (r.get("bridged_model_ids") or ())
                 ))
                 primary_row = matched_rows[0] if matched_rows else None
-                res["predictor_importable"] = False
-                res["bridge_status"] = (
+                pkg_bridge_status = (
                     "model_python_sandbox_only"
                     if (unb_rows and not bridged_all)
                     else (primary_row.get("bridge_status") if primary_row else "model_python_sandbox_only")
                 )
-                if bridged_all:
-                    res["bridged_model_ids"] = bridged_all
-                if primary_row and primary_row.get("execution_contract"):
-                    res["execution_contract"] = primary_row["execution_contract"]
+                pkg_warn = None
                 if unb_rows:
                     unb_names = ", ".join(str(r.get("name") or r.get("spec")) for r in unb_rows[:4])
-                    res["bridge_warning"] = (
+                    pkg_warn = (
                         f"⚠ 包 `{unb_names}` 已装入隔离 `model-python` 环境，无内置 `ecogym_models` 适配器且"
                         "**无法在 `template/predictor.py` 中直接 `import`**；"
                         "请仅通过 `train_standalone_model(trainer_or_script='train_<arch>.py')`（导出 `.onnx` 或 "
                         "Track-2 `model_def.py`）或 `ecogym_models.fit_custom_model(...)` 调用。"
                     )
+                _attach_acquire_bridge_metadata(
+                    res,
+                    bridge_status=str(pkg_bridge_status),
+                    contract_text=str(primary_row["execution_contract"])
+                    if (primary_row and primary_row.get("execution_contract"))
+                    else None,
+                    bridge_warning_text=pkg_warn,
+                    bridged_model_ids=bridged_all,
+                )
         smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
         smoke_status_ev = (
             str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
@@ -22044,6 +22137,7 @@ class EvolverTools:
                 ),
                 **({"import_smoke_status": smoke_status_ev} if smoke_status_ev else {}),
                 **({"import_smoke_error": smoke_err_ev} if smoke_err_ev else {}),
+                **_compact_capability_probe_event_fields(res),
             },
             clean_reason,
         )
@@ -22178,15 +22272,21 @@ class EvolverTools:
                 ),
                 None,
             )
-            res["predictor_importable"] = False
             if mod_row is not None:
-                res["bridge_status"] = mod_row["bridge_status"]
-                if mod_row.get("catalog_model_ids"):
-                    res["catalog_model_ids"] = mod_row["catalog_model_ids"]
-                if mod_row.get("execution_contract"):
-                    res["execution_contract"] = mod_row["execution_contract"]
-                if mod_row["bridge_status"] in ("weights_sandbox_only", "ecogym_models_missing_package"):
-                    res["bridge_warning"] = f"⚠ 权重 `{eff_repo_id}`：{mod_row['execution_contract']}"
+                w_warn = (
+                    f"⚠ 权重 `{eff_repo_id}`：{mod_row['execution_contract']}"
+                    if mod_row["bridge_status"] in ("weights_sandbox_only", "ecogym_models_missing_package")
+                    else None
+                )
+                _attach_acquire_bridge_metadata(
+                    res,
+                    bridge_status=str(mod_row["bridge_status"]),
+                    contract_text=str(mod_row["execution_contract"]) if mod_row.get("execution_contract") else None,
+                    bridge_warning_text=w_warn,
+                    catalog_model_ids=mod_row.get("catalog_model_ids"),
+                )
+            else:
+                res["predictor_importable"] = False
         if cold_start_warn and not bool(res.get("cached", False)):
             res["cold_start_guard_warning"] = cold_start_warn
         size_bytes = res.get("size_bytes")
@@ -22207,6 +22307,7 @@ class EvolverTools:
                 **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
                 "cached": bool(res.get("cached", False)),
                 **({"unlocked_model_ids": list(res["unlocked_model_ids"])} if res.get("unlocked_model_ids") else {}),
+                **_compact_capability_probe_event_fields(res),
             },
             clean_reason,
         )
@@ -22542,6 +22643,9 @@ class EvolverTools:
             applied_regime_step = ""
             if clean_regime_step:
                 target_step_low = clean_regime_step.lower()
+                sf_step_mod = _import_sequence_features_module()
+                parse_sec_fn = getattr(sf_step_mod, "parse_step_seconds", None) if sf_step_mod is not None else None
+                target_step_sec = parse_sec_fn(clean_regime_step) if callable(parse_sec_fn) else None
                 matched_benches: list[Bench] = []
                 available_steps: list[str] = []
                 for b in all_benches:
@@ -22552,7 +22656,11 @@ class EvolverTools:
                     ).strip()
                     if b_step and b_step not in available_steps:
                         available_steps.append(b_step)
-                    if b_step.lower() == target_step_low:
+                    step_matches = b_step.lower() == target_step_low
+                    if not step_matches and target_step_sec is not None and callable(parse_sec_fn) and b_step:
+                        b_sec = parse_sec_fn(b_step)
+                        step_matches = b_sec is not None and int(b_sec) == int(target_step_sec)
+                    if step_matches:
                         matched_benches.append(b)
                         if not applied_regime_step:
                             applied_regime_step = b_step
@@ -23231,6 +23339,15 @@ class EvolverTools:
         eval_metrics["control_blind"] = eff_control_blind
         if applied_regime_step:
             eval_metrics["regime_step"] = applied_regime_step
+        man_cfg_reg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+        if isinstance(man_cfg_reg.get("regime_keys"), Sequence) and not isinstance(
+            man_cfg_reg.get("regime_keys"), (str, bytes)
+        ):
+            eval_metrics["regime_keys"] = [str(rk) for rk in man_cfg_reg["regime_keys"]]
+        if isinstance(man_cfg_reg.get("heterogeneous_regimes"), bool):
+            eval_metrics["heterogeneous_regimes"] = bool(man_cfg_reg["heterogeneous_regimes"])
+        if man_cfg_reg.get("partitioned") is True:
+            eval_metrics["partitioned"] = True
         if multi_scale_regime_warning:
             eval_metrics["multi_scale_regime_warning"] = multi_scale_regime_warning
         eval_metrics["eval_scope"] = str(eval_result.get("scope") or eval_scope_norm)
@@ -23581,6 +23698,8 @@ class EvolverTools:
             "inference_track": inference_track,
             "control_blind": eff_control_blind,
             **({"regime_step": applied_regime_step} if applied_regime_step else {}),
+            **({"regime_keys": eval_metrics["regime_keys"]} if eval_metrics.get("regime_keys") else {}),
+            **({"partitioned": True} if eval_metrics.get("partitioned") else {}),
             **({"cadence_regimes": cadence_regimes} if cadence_regimes.get("regimes") else {}),
             **({"multi_scale_regime_warning": multi_scale_regime_warning} if multi_scale_regime_warning else {}),
             **({"blend_ref_version": eval_result["blend_ref_version"]} if eval_result.get("blend_ref_version") else {}),
@@ -26237,24 +26356,29 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                     mid for r in matched_dp for mid in (r.get("bridged_model_ids") or ())
                 ))
                 primary_dp = matched_dp[0] if matched_dp else None
-                res["predictor_importable"] = False
-                res["bridge_status"] = (
+                dp_bridge_status = (
                     "model_python_sandbox_only"
                     if (unb_dp and not bridged_dp)
                     else (primary_dp.get("bridge_status") if primary_dp else "model_python_sandbox_only")
                 )
-                if bridged_dp:
-                    res["bridged_model_ids"] = bridged_dp
-                if primary_dp and primary_dp.get("execution_contract"):
-                    res["execution_contract"] = primary_dp["execution_contract"]
+                dp_warn = None
                 if unb_dp:
                     unb_n_dp = ", ".join(str(r.get("name") or r.get("spec")) for r in unb_dp[:4])
-                    res["bridge_warning"] = (
+                    dp_warn = (
                         f"⚠ 包 `{unb_n_dp}` 仅装入隔离 `model-python` 且无内置 `ecogym_models` 适配器"
                         "（Build 阶段严禁在 `template/predictor.py` 中直接 `import`）；"
                         "务必在蓝图中提供 `train_standalone_model(trainer_or_script=...)` 或 "
                         "`fit_custom_model` 沙箱调用方案。"
                     )
+                _attach_acquire_bridge_metadata(
+                    res,
+                    bridge_status=str(dp_bridge_status),
+                    contract_text=str(primary_dp["execution_contract"])
+                    if (primary_dp and primary_dp.get("execution_contract"))
+                    else None,
+                    bridge_warning_text=dp_warn,
+                    bridged_model_ids=bridged_dp,
+                )
         smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
         smoke_status_ev = (
             str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
@@ -26282,6 +26406,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
             ),
             **({"import_smoke_status": smoke_status_ev} if smoke_status_ev else {}),
             **({"import_smoke_error": smoke_err_ev} if smoke_err_ev else {}),
+            **_compact_capability_probe_event_fields(res),
             "reason": clean_reason,
             "at_unix": time.time(),
             **({"error": str(res["error"])[:600]} if res.get("error") else {}),
@@ -26387,15 +26512,25 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                 ),
                 None,
             )
-            res["predictor_importable"] = False
             if mod_row_dw is not None:
-                res["bridge_status"] = mod_row_dw["bridge_status"]
-                if mod_row_dw.get("catalog_model_ids"):
-                    res["catalog_model_ids"] = mod_row_dw["catalog_model_ids"]
-                if mod_row_dw.get("execution_contract"):
-                    res["execution_contract"] = mod_row_dw["execution_contract"]
-                if mod_row_dw["bridge_status"] in ("weights_sandbox_only", "ecogym_models_missing_package"):
-                    res["bridge_warning"] = f"⚠ 权重 `{eff_repo_dw}`：{mod_row_dw['execution_contract']}"
+                dw_warn = (
+                    f"⚠ 权重 `{eff_repo_dw}`：{mod_row_dw['execution_contract']}"
+                    if mod_row_dw["bridge_status"] in ("weights_sandbox_only", "ecogym_models_missing_package")
+                    else None
+                )
+                _attach_acquire_bridge_metadata(
+                    res,
+                    bridge_status=str(mod_row_dw["bridge_status"]),
+                    contract_text=(
+                        str(mod_row_dw["execution_contract"])
+                        if mod_row_dw.get("execution_contract")
+                        else None
+                    ),
+                    bridge_warning_text=dw_warn,
+                    catalog_model_ids=mod_row_dw.get("catalog_model_ids"),
+                )
+            else:
+                res["predictor_importable"] = False
         rec_body: dict[str, Any] = {
             "generation": generation,
             "kind": "weights",
@@ -26409,6 +26544,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
             **({"size_mb": float(size_mb)} if isinstance(size_mb, (int, float)) else {}),
             **({"files_count": int(res["files_count"])} if isinstance(res.get("files_count"), int) else {}),
             "cached": bool(res.get("cached", False)),
+            **_compact_capability_probe_event_fields(res),
             "reason": clean_reason,
             "at_unix": time.time(),
             **({"error": str(res["error"])[:600]} if res.get("error") else {}),

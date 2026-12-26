@@ -5917,10 +5917,15 @@ class ModelBroker:
             "shared_targets",
             "trained_targets",
             "slot_future_names",
+            "future_channel_metadata",
             "sequence_action_monotonicity",
             "sequence_action_policy_compilable",
             "per_target_masked_indices",
             "per_target_monotone_signs",
+            "regime_keys",
+            "regime_summary",
+            "heterogeneous_regimes",
+            "control_blind_omitted_future",
         ):
             if _pk not in eff_config and _pk in eff_fschema and (
                 eff_fschema[_pk] or isinstance(eff_fschema[_pk], bool)
