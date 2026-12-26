@@ -41,9 +41,10 @@ from typing import Any
 import numpy as np
 
 from ..evaluation.bootstrap import iid_counts, moving_counts
+from ..evaluation.gates import CALIBRATED_PROBE_FLOOR, CALIBRATED_PROBE_RATCHET_CAP
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.scoring import BlockSums, cell_objectives, objective
-from ..evaluation.suite import CALIBRATED_PROBE_FLOOR, evaluate_probe_gate
+from ..evaluation.suite import evaluate_probe_gate
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
@@ -85,12 +86,12 @@ STRONG_PRE_SE_Z = 1.65  # one-sided 95% z-score on pre-fold paired SE (replaces 
 STRONG_PRE_MIN_TOL = 0.015  # minimum practical one-sided pre-fold tolerance when wf_delta >= 0
 STRONG_PRE_MAX_CAP = 0.05  # hard drawdown cap on calibrated one-sided pre-fold tolerance
 PRE_MAX_LOSS_CAP = 0.025  # transition baseline pre-fold noise floor (aligned with WALK_FORWARD_WINDOW_LOSS_CAP)
-PRE_DEGENERATE_MIN_TARGET_UNITS = 6  # min active panels/segments per target before pre_fold is degenerate
-PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS = 4  # min active blocks per target on continuous series before degenerate
-PRE_DEGENERATE_MIN_TARGET_ORIGINS = 12  # min active non-degenerate origins per target in pre_fold
-PRE_DEGENERATE_WEIGHT_CAP = 0.25  # max pre-fold weight in walk_forward_delta when pre_fold is structurally degenerate
-PRE_DEGENERATE_MIN_WEIGHT = 0.05  # floor on non-zero degenerate pre-fold weight when active units > 0
-PRE_DEGENERATE_CATASTROPHIC_FLOOR = -0.25  # catastrophic collapse floor still enforced on degenerate pre_fold
+PRE_DEGENERATE_MIN_TARGET_UNITS = 6  # min active non-degenerate units per target for full pre_fold weight
+PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS = 4  # min active non-degenerate blocks per target on continuous series
+PRE_DEGENERATE_MIN_TARGET_ORIGINS = 12  # min active non-degenerate origins per target for full pre_fold weight
+PRE_DEGENERATE_WEIGHT_CAP = 0.25  # legacy export retained for backward compatibility (weighting is now continuous)
+PRE_DEGENERATE_MIN_WEIGHT = 0.05  # legacy export retained for backward compatibility (weighting is now continuous)
+PRE_NEFF_FLOOR_CAP = 0.10  # hard upper cap on small-N_eff pre_fold sampling tolerance (aligned with horizon cap)
 PRE_BLOCK_REF = 30  # well-powered block count reference (n >= 30 uses base SE_PRE_Z; small n scales by 1/sqrt(n))
 PRE_SMALL_BLOCK_MAX_SCALE = 2.0  # upper bound on small-block 1/sqrt(n) scaling of pre-fold tolerance
 NON_TRIVIAL_START_SCORE = 0.01  # minimum start local score to treat start as a non-naive (~0.0) fallback anchor
@@ -111,6 +112,18 @@ PROBE_BAR_REPAIR_UQ_TOL = 0.002  # non-regressing UQ skill tol (-0.002) when rep
 PROBE_BAR_REPAIR_WF_TOL = 0.005  # non-regressing WF skill tol (-0.005) when repairing up to target_probe_bar
 PROBE_COMPLIANCE_PREFERENCE_FLOOR = 0.70  # calibrated probe floor preferred in final() within PROBE_REPAIR_SKILL_TOL
 KEEP_START_ZERO_EVAL_FLOOR = 0.10  # minimum start score (raised to max_ref_local) to permit 0-eval keep_start()
+
+
+def keep_start_zero_eval_floor(max_ref_local: float | None = None) -> float:
+    """Canonical minimum start local score permitting 0-eval ``keep_start()`` (shared with ``runner.py``)."""
+
+    if (
+        isinstance(max_ref_local, (int, float))
+        and not isinstance(max_ref_local, bool)
+        and math.isfinite(float(max_ref_local))
+    ):
+        return max(KEEP_START_ZERO_EVAL_FLOOR, float(max_ref_local))
+    return KEEP_START_ZERO_EVAL_FLOOR
 SUBMISSION_TIE_TOL = 1e-4  # score tie tolerance within which higher probe_pass_rate wins before earliest -n
 SE_WINDOW_Z = 2.0  # sub-window drawdown multiplier on paired sub-window SE
 SE_HORIZON_Z = 2.5  # per-horizon drawdown multiplier on paired horizon SE
@@ -163,7 +176,9 @@ _TRANSIENT_LOCAL_PROBE_STATUSES = ("skipped_low_budget", "error")
 
 
 def _observed_sign_from_probe(entry: Mapping[str, Any]) -> int | None:
-    raw = entry.get("median_delta")
+    raw = entry.get("active_median_delta")
+    if not (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw))):
+        raw = entry.get("median_delta")
     if not (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw))):
         raw = entry.get("mean_delta")
     if not (isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw))):
@@ -246,6 +261,7 @@ def summarize_local_probes(
         if item_status != "failed":
             continue
         med = item.get("median_delta")
+        act_med = item.get("active_median_delta")
         comp = item.get("compliance_rate")
         reason = str(item.get("reason") or "").strip()
         raw_horizons = item.get("horizons")
@@ -269,6 +285,11 @@ def summarize_local_probes(
                 round(float(med), 5)
                 if isinstance(med, (int, float)) and not isinstance(med, bool) and math.isfinite(float(med))
                 else None
+            ),
+            **(
+                {"active_median_delta": round(float(act_med), 5)}
+                if isinstance(act_med, (int, float)) and not isinstance(act_med, bool) and math.isfinite(float(act_med))
+                else {}
             ),
             "compliance_rate": (
                 round(float(comp), 4)
@@ -1223,14 +1244,45 @@ def apply_probe_non_regression_guard(
         )
         return updated, warn
 
-    # Delegate calibrated non-regression gating to evaluate_probe_gate (single source of truth).
-    eff_min_rate = float(min_probe_pass_rate) if min_probe_pass_rate is not None else 0.0
+    # Delegate probe gating to evaluate_probe_gate (single source of truth).
+    # NEVER coerce None -> 0.0: None preserves strict (1.0) mode in gates.py!
+    eff_min_rate: float | None = float(min_probe_pass_rate) if min_probe_pass_rate is not None else None
     gate_cfg = SimpleNamespace(
         require_probes=bool(require_probes),
         min_probe_pass_rate=eff_min_rate,
         probe_regression_tol=float(drop_cap),
     )
     cand_entry = _to_suite_probe_entry(candidate_probes)
+    _, _, start_ac_r = _extract_local_active_control(start_probes)
+    _, cand_ac_tot, cand_ac_r = _extract_local_active_control(candidate_probes)
+    cand_ac_zero_collapse = bool(
+        cand_ac_tot is not None and cand_ac_tot > 0 and cand_ac_r is not None and cand_ac_r <= 1e-9
+    )
+
+    def _zero_collapse_block(
+        base_sel: dict[str, Any], *, required_rate: float | None = None
+    ) -> tuple[dict[str, Any], str]:
+        failed_gates = [*prior_failed_gates]
+        if "probe_zero_task_collapse" not in failed_gates:
+            failed_gates.append("probe_zero_task_collapse")
+        updated_zc = {
+            **base_sel,
+            "passed": False,
+            "reason": "probe_zero_task_collapse" if prior_passed else (prior_reason or "probe_zero_task_collapse"),
+            "failed_gates": failed_gates,
+            "probe_failed_gates": ["probe_zero_task_collapse"],
+            "probe_passed": False,
+            **({"probe_pass_rate": round(cand_pr, 4)} if cand_pr is not None else {}),
+            **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
+            **({"required_probe_pass_rate": required_rate} if required_rate is not None else {}),
+            "active_control_pass_rate": 0.0,
+            **({"start_active_control_pass_rate": round(start_ac_r, 4)} if start_ac_r is not None else {}),
+        }
+        warn_zc = (
+            f"本地主动控制方向探针完全坍塌（active_control 0/{cand_ac_tot} = 0.0%），"
+            "require_probes 门控已拦截本次替换；请先修复控制变量因果方向响应。"
+        )
+        return updated_zc, warn_zc
 
     if recovering_start:
         if cand_pr is None:
@@ -1253,27 +1305,51 @@ def apply_probe_non_regression_guard(
                 )
                 return updated, warn
             return selection, None
-        recovery_floor = round(
-            min(eff_min_rate, CALIBRATED_PROBE_FLOOR)
-            if (min_probe_pass_rate is not None and eff_min_rate > 0.0)
-            else CALIBRATED_PROBE_FLOOR,
-            4,
+        recovery_floor = (
+            1.0
+            if eff_min_rate is None
+            else round(
+                min(eff_min_rate, CALIBRATED_PROBE_FLOOR) if eff_min_rate > 0.0 else CALIBRATED_PROBE_FLOOR,
+                4,
+            )
         )
+        if require_probes and cand_ac_zero_collapse:
+            return _zero_collapse_block(selection, required_rate=recovery_floor)
         updated = {
             **selection,
             "probe_pass_rate": round(cand_pr, 4),
             "required_probe_pass_rate": recovery_floor,
             **({"start_probe_pass_rate": round(start_pr, 4)} if start_pr is not None else {}),
+            **({"active_control_pass_rate": round(cand_ac_r, 4)} if cand_ac_r is not None else {}),
         }
         if require_probes and updated.get("passed") and cand_pr + 1e-9 < recovery_floor:
+            failed_gates = [*prior_failed_gates]
+            if "probe_below_recovery_floor" not in failed_gates:
+                failed_gates.append("probe_below_recovery_floor")
             updated["passed"] = False
             updated["reason"] = "probe_below_recovery_floor"
+            updated["failed_gates"] = failed_gates
+            updated["probe_failed_gates"] = ["probe_below_recovery_floor"]
+            updated["probe_passed"] = False
             warn = (
                 f"恢复无效起始模板时，候选本地反事实探针通过率 {cand_pr:.1%} "
                 f"低于独立安全底线 {recovery_floor:.1%}；require_probes 门控已拦截本次替换。"
             )
             return updated, warn
         return updated, None
+
+    if (
+        start_pr is None
+        and cand_pr is not None
+        and require_probes
+        and cand_ac_zero_collapse
+    ):
+        req_f = (
+            1.0
+            if eff_min_rate is None
+            else (round(min(eff_min_rate, CALIBRATED_PROBE_FLOOR), 4) if eff_min_rate > 0.0 else None)
+        )
+        return _zero_collapse_block(selection, required_rate=req_f)
 
     if (
         start_pr is None
@@ -1318,14 +1394,14 @@ def apply_probe_non_regression_guard(
         start_pr is None
         and cand_pr is not None
         and require_probes
-        and min_probe_pass_rate is not None
-        and eff_min_rate > 0.0
+        and (eff_min_rate is None or eff_min_rate > 0.0)
     ):
-        min_floor = round(min(eff_min_rate, CALIBRATED_PROBE_FLOOR), 4)
+        min_floor = 1.0 if eff_min_rate is None else round(min(eff_min_rate, CALIBRATED_PROBE_FLOOR), 4)
         updated = {
             **selection,
             "probe_pass_rate": round(cand_pr, 4),
             "required_probe_pass_rate": min_floor,
+            **({"active_control_pass_rate": round(cand_ac_r, 4)} if cand_ac_r is not None else {}),
         }
         if cand_pr + 1e-9 < min_floor:
             failed_gates = [*prior_failed_gates]
@@ -1344,7 +1420,11 @@ def apply_probe_non_regression_guard(
             return updated, warn
         return updated, None
 
-    if cand_pr is None or start_pr is None or (start_pr <= 0.0 and min_probe_pass_rate is None):
+    if cand_pr is None or start_pr is None:
+        return selection, None
+    if start_pr <= 0.0 and eff_min_rate is None:
+        if require_probes and cand_ac_zero_collapse:
+            return _zero_collapse_block(selection, required_rate=1.0)
         return selection, None
     drop = start_pr - cand_pr
     start_entry = _to_suite_probe_entry(start_probes)
@@ -1358,11 +1438,6 @@ def apply_probe_non_regression_guard(
     eff_passed = verdict.passed
     start_inv = _extract_local_invariance(start_probes)
     cand_inv = _extract_local_invariance(candidate_probes)
-    _, _, start_ac_r = _extract_local_active_control(start_probes)
-    _, cand_ac_tot, cand_ac_r = _extract_local_active_control(candidate_probes)
-    cand_ac_zero_collapse = bool(
-        cand_ac_tot is not None and cand_ac_tot > 0 and cand_ac_r is not None and cand_ac_r <= 1e-9
-    )
     # Never clamp the relative non-regression bar downward to ``min_probe_pass_rate - small_sample_tol``:
     # ``min_probe_pass_rate`` is a cold-start absolute survival floor, NOT an upper cap on non-regression
     # for high-compliance evolved templates.
@@ -1485,12 +1560,18 @@ def apply_probe_non_regression_guard(
             )
         elif start_ac_r is not None and start_ac_r > 0.0 and cand_ac_r is not None:
             ac_tol = min(float(drop_cap), LOCAL_ACTIVE_CONTROL_NONREG_TOL)
-            if cand_ac_r + 1e-9 < start_ac_r - ac_tol:
+            if eff_min_rate is not None:
+                eff_ac_cap = max(eff_min_rate, CALIBRATED_PROBE_RATCHET_CAP)
+                ac_anchor = min(start_ac_r, eff_ac_cap)
+            else:
+                ac_anchor = start_ac_r
+            req_ac = round(max(0.0, ac_anchor - ac_tol), 4)
+            if cand_ac_r + 1e-9 < req_ac:
                 probe_failed_gates.append("probe_active_control_regression")
-                updated["required_active_control_pass_rate"] = round(max(0.0, start_ac_r - ac_tol), 4)
+                updated["required_active_control_pass_rate"] = req_ac
                 probe_warns.append(
                     f"本地主动控制方向探针退步（active_control {start_ac_r:.1%} -> {cand_ac_r:.1%}，"
-                    f"允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
+                    f"门槛 {req_ac:.1%}，允许容差 {ac_tol:.1%}），require_probes 非退步门控已拦截本次替换。"
                 )
 
     # Fail-closed catch-all if evaluate_probe_gate failed for another reason (e.g. active_control floor when
@@ -1643,13 +1724,12 @@ def _assess_pre_fold_degeneracy(
     candidate_pre: Evaluation | None,
     start_pre: Evaluation | None = None,
 ) -> dict[str, Any]:
-    """Assess whether ``calibration_pre`` has too few effective active units per target.
+    """Assess effective non-degenerate sample size ``N_eff`` and continuous fold weight strictly inside ``pre_fold``.
 
-    On segmented panel datasets (e.g., a segmented panel with 12 fit trajectories -> ~1-2 active
-    trajectories per target in ``calibration_pre`` and ~2 in its fit prefix), chronological 55/45 splitting
-    breaks segment-grouped OOF & multivariate regression for clean models. On continuous time series
-    (no ``segment_id``), flags degeneracy only when a target drops below ``PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS``
-    active calendar blocks or ``PRE_DEGENERATE_MIN_TARGET_ORIGINS`` active origins.
+    Operates strictly within the current fold's observed/baseline/unit arrays (no cross-stage scans and
+    no ``abs(obs) > 1e-12`` assumption, so legitimate zero-valued targets remain active whenever a unit
+    exhibits non-degenerate target variance or non-zero innovation vs baseline). Returns continuous
+    ``pre_weight`` in ``[0.0, 0.5]`` and ``uq_weight = 1.0 - pre_weight``.
     """
 
     empty: dict[str, Any] = {
@@ -1660,6 +1740,9 @@ def _assess_pre_fold_degeneracy(
         "min_target_origins": None,
         "min_target_fit_prefix_units": None,
         "effective_units": None,
+        "n_eff_ratio": 1.0,
+        "pre_weight": 0.5,
+        "uq_weight": 0.5,
         "target_units": {},
         "target_origins": {},
         "reason": "",
@@ -1673,12 +1756,7 @@ def _assess_pre_fold_degeneracy(
     observed = getattr(stage, "observed", None)
     baseline = getattr(stage, "baseline", None)
     stage_blocks = getattr(stage, "blocks", None)
-    if (
-        not cells
-        or observed is None
-        or baseline is None
-        or stage_blocks is None
-    ):
+    if not cells or observed is None or baseline is None or stage_blocks is None:
         return empty
     try:
         obs_arr = np.asarray(observed, dtype=np.float64)
@@ -1739,11 +1817,13 @@ def _assess_pre_fold_degeneracy(
         return empty
 
     unit_kind = "segments" if pre_seg_arr is not None else "blocks"
+    unit_ids = pre_seg_arr if pre_seg_arr is not None else blk_arr
     unit_threshold = (
         PRE_DEGENERATE_MIN_TARGET_UNITS
         if unit_kind == "segments"
         else PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS
     )
+    unique_units = np.unique(unit_ids[unit_ids >= 0] if pre_seg_arr is not None else unit_ids)
     target_units: dict[str, int] = {}
     target_origins: dict[str, int] = {}
     for t_name, idxs in by_target.items():
@@ -1752,76 +1832,39 @@ def _assess_pre_fold_degeneracy(
         fin_t = np.isfinite(obs_t) & np.isfinite(base_t)
         if cell_elig_arr is not None:
             fin_t = fin_t & cell_elig_arr[idxs]
-        active_o = np.any(
-            fin_t & ((np.abs(base_t - obs_t) > 1e-12) | (np.abs(obs_t) > 1e-12)),
-            axis=0,
-        )
-        target_origins[t_name] = int(np.count_nonzero(active_o))
-        if pre_seg_arr is not None:
-            segs_t = pre_seg_arr[active_o]
-            segs_t = segs_t[segs_t >= 0]
-            target_units[t_name] = int(np.unique(segs_t).size) if segs_t.size > 0 else 0
-        else:
-            target_units[t_name] = int(np.unique(blk_arr[active_o]).size) if np.any(active_o) else 0
-
-    fit_prefix_units: dict[str, int] = {}
-    if (
-        pre_seg_arr is not None
-        and frame is not None
-        and rows is not None
-        and raw_frame_seg is not None
-        and hasattr(frame, "episode")
-        and hasattr(frame, "time")
-        and hasattr(frame, "columns")
-    ):
-        with contextlib.suppress(TypeError, ValueError, IndexError, KeyError):
-            fseg = np.asarray(raw_frame_seg, dtype=np.int64)
-            r_idx = np.asarray(rows, dtype=np.int64)
-            ep_arr = np.asarray(frame.episode)
-            time_arr = np.asarray(frame.time)
-            if (
-                fseg.ndim == 1
-                and ep_arr.shape == fseg.shape
-                and time_arr.shape == fseg.shape
-                and r_idx.size > 0
-            ):
-                pre_eps = np.unique(ep_arr[r_idx])
-                pf_mask = np.zeros(fseg.shape, dtype=bool)
-                for ep_val in pre_eps:
-                    ep_pre_rows = r_idx[ep_arr[r_idx] == ep_val]
-                    if ep_pre_rows.size > 0:
-                        ep_min_t = int(np.min(time_arr[ep_pre_rows]))
-                        pf_mask |= (ep_arr == ep_val) & (time_arr < ep_min_t) & (fseg >= 0)
-                if np.any(pf_mask):
-                    pf_segs_all = fseg[pf_mask]
-                    for t_name in by_target:
-                        if t_name in frame.columns:
-                            vals = np.asarray(frame.columns[t_name], dtype=np.float64)[pf_mask]
-                            nz = np.isfinite(vals) & (np.abs(vals) > 1e-12)
-                            fit_prefix_units[t_name] = (
-                                int(np.unique(pf_segs_all[nz]).size) if np.any(nz) else 0
-                            )
+        active_unit_count = 0
+        active_origin_count = 0
+        for uid in unique_units:
+            u_mask = unit_ids == uid
+            fin_u = fin_t[:, u_mask]
+            if not np.any(fin_u):
+                continue
+            obs_u = obs_t[:, u_mask]
+            base_u = base_t[:, u_mask]
+            # Strictly finite non-degenerate target variance OR non-zero innovation vs baseline:
+            # respects legitimate zero-valued targets while excluding flatlined constant-equal-to-baseline units.
+            vals_u = obs_u[fin_u]
+            diffs_u = (obs_u - base_u)[fin_u]
+            has_innovation = bool(diffs_u.size > 0 and np.any(np.abs(diffs_u) > 1e-12))
+            has_variance = bool(vals_u.size >= 2 and float(np.std(vals_u)) > 1e-12)
+            if has_innovation or has_variance:
+                active_unit_count += 1
+                active_origin_count += int(np.count_nonzero(np.any(fin_u, axis=0)))
+        target_units[t_name] = int(active_unit_count)
+        target_origins[t_name] = int(active_origin_count)
 
     min_target_units = min(target_units.values())
     min_target_origins = min(target_origins.values())
-    min_fit_prefix_units = min(fit_prefix_units.values()) if fit_prefix_units else None
-    effective_units = (
-        min(min_target_units, min_fit_prefix_units)
-        if min_fit_prefix_units is not None
-        else min_target_units
-    )
+    effective_units = int(min_target_units)
+    unit_ratio = min(1.0, float(min_target_units) / float(max(1, unit_threshold)))
+    orig_ratio = min(1.0, float(min_target_origins) / float(max(1, PRE_DEGENERATE_MIN_TARGET_ORIGINS)))
+    n_eff_ratio = round(max(0.0, min(unit_ratio, orig_ratio)), 6)
+    pre_weight = round(0.5 * n_eff_ratio, 4)
+    uq_weight = round(1.0 - pre_weight, 4)
 
     reasons: list[str] = []
     if min_target_units < unit_threshold:
         reasons.append(f"min_target_pre_{unit_kind}={min_target_units}<{unit_threshold}")
-    if (
-        unit_kind == "segments"
-        and min_fit_prefix_units is not None
-        and min_fit_prefix_units < PRE_DEGENERATE_MIN_TARGET_UNITS
-    ):
-        reasons.append(
-            f"min_target_fit_prefix_segments={min_fit_prefix_units}<{PRE_DEGENERATE_MIN_TARGET_UNITS}"
-        )
     if min_target_origins < PRE_DEGENERATE_MIN_TARGET_ORIGINS:
         reasons.append(f"min_target_pre_origins={min_target_origins}<{PRE_DEGENERATE_MIN_TARGET_ORIGINS}")
 
@@ -1831,8 +1874,11 @@ def _assess_pre_fold_degeneracy(
         "unit_threshold": unit_threshold,
         "min_target_units": int(min_target_units),
         "min_target_origins": int(min_target_origins),
-        "min_target_fit_prefix_units": int(min_fit_prefix_units) if min_fit_prefix_units is not None else None,
-        "effective_units": int(effective_units),
+        "min_target_fit_prefix_units": None,
+        "effective_units": effective_units,
+        "n_eff_ratio": n_eff_ratio,
+        "pre_weight": pre_weight,
+        "uq_weight": uq_weight,
         "target_units": target_units,
         "target_origins": target_origins,
         "reason": ", ".join(reasons),
@@ -1853,6 +1899,7 @@ def walk_forward_selection(
     candidate_probes: Mapping[str, Any] | None = None,
     start_probes: Mapping[str, Any] | None = None,
     require_probes: bool = False,
+    has_task_probes: bool = False,
     probe_drop_cap: float = WALK_FORWARD_PROBE_DROP_CAP,
     min_probe_pass_rate: float | None = None,
     target_probe_bar: float | None = None,
@@ -1959,9 +2006,14 @@ def walk_forward_selection(
         else CALIBRATED_PROBE_FLOOR
     )
     probes_ok_for_relax = bool(
-        candidate_probes is None
-        or cand_probe_status_for_pre in ("skipped_inactive", "not_declared")
-        or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= min_req_for_pre)
+        (candidate_probes is None and not require_probes and not has_task_probes)
+        or (
+            candidate_probes is not None
+            and (
+                cand_probe_status_for_pre in ("skipped_inactive", "not_declared")
+                or (cand_pr_for_pre is not None and cand_pr_for_pre + 1e-9 >= min_req_for_pre)
+            )
+        )
     )
     probe_gain = (
         (cand_pr_for_pre - start_pr_for_pre)
@@ -2009,6 +2061,7 @@ def walk_forward_selection(
     active_control_probe_fix = bool(
         math.isfinite(start_score)
         and start_score > STRONG_START_FLOOR
+        and start_below_target_bar
         and cand_ac_r is not None
         and start_ac_r is not None
         and start_ac_r + 1e-9 < 1.0
@@ -2289,21 +2342,9 @@ def walk_forward_selection(
 
     pre_degen = _assess_pre_fold_degeneracy(candidate_pre, start_pre)
     pre_fold_degenerate = bool(pre_degen["degenerate"])
-    if pre_fold_degenerate:
-        eff_units = int(pre_degen["effective_units"] or 0)
-        unit_ref = max(1, int(pre_degen["unit_threshold"] or PRE_DEGENERATE_MIN_TARGET_UNITS))
-        raw_pre_w = 0.5 * (float(eff_units) / float(unit_ref))
-        pre_weight = round(
-            min(
-                PRE_DEGENERATE_WEIGHT_CAP,
-                max(PRE_DEGENERATE_MIN_WEIGHT if eff_units > 0 else 0.0, raw_pre_w),
-            ),
-            4,
-        )
-        uq_weight = round(1.0 - pre_weight, 4)
-    else:
-        pre_weight = 0.5
-        uq_weight = 0.5
+    n_eff_ratio = float(pre_degen.get("n_eff_ratio", 1.0))
+    pre_weight = float(pre_degen.get("pre_weight", 0.5))
+    uq_weight = float(pre_degen.get("uq_weight", 0.5))
 
     pre_score = candidate_pre.score()
     pre_base = start_pre.score()
@@ -2420,7 +2461,6 @@ def walk_forward_selection(
     naive_start_composite_relaxed = False
     naive_start_composite_score: float | None = None
     probe_repair_pre_relaxed = False
-    active_control_pre_relaxed = False
     pre_fold_degenerate_relaxed = False
 
     if strong_start_probe_repair:
@@ -2483,32 +2523,41 @@ def walk_forward_selection(
                 else WALK_FORWARD_PRE_FLOOR
             )
             pre_floor = round(neg_wf_floor, 6)
-        if (
-            active_control_probe_fix
-            and math.isfinite(uq_delta)
-            and uq_delta > SCORE_TOLERANCE
-            and not has_uq_diag_regression
-        ):
-            ac_fix_floor = round(-min(STRONG_PRE_MAX_CAP, max(PRE_MAX_LOSS_CAP, calibrated_se_tol)), 6)
-            if ac_fix_floor < pre_floor:
-                pre_floor = ac_fix_floor
-                active_control_pre_relaxed = True
 
     if (
         pre_fold_degenerate
+        and n_eff_ratio < 1.0 - 1e-9
         and probes_ok_for_relax
         and math.isfinite(uq_delta)
         and uq_delta > SCORE_TOLERANCE
         and not has_uq_diag_regression
         and (
             (math.isfinite(wf_delta) and wf_delta >= -SCORE_TOLERANCE)
-            or active_control_probe_fix
-            or strong_start_probe_repair
+            or (
+                active_control_probe_fix
+                and math.isfinite(wf_delta)
+                and wf_delta + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
+            )
+            or (
+                strong_start_probe_repair
+                and math.isfinite(wf_delta)
+                and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
+            )
         )
-        and pre_floor > PRE_DEGENERATE_CATASTROPHIC_FLOOR
     ):
-        pre_floor = round(PRE_DEGENERATE_CATASTROPHIC_FLOOR, 6)
-        pre_fold_degenerate_relaxed = True
+        neff_scale = min(PRE_SMALL_BLOCK_MAX_SCALE, 1.0 / math.sqrt(max(n_eff_ratio, 1e-6)))
+        neff_tol = min(
+            PRE_NEFF_FLOOR_CAP,
+            max(
+                calibrated_min_tol * neff_scale,
+                calibrated_se_tol * neff_scale,
+                (1.0 - n_eff_ratio) * PRE_NEFF_FLOOR_CAP,
+            ),
+        )
+        neff_floor = round(-neff_tol, 6)
+        if neff_floor < pre_floor:
+            pre_floor = neff_floor
+            pre_fold_degenerate_relaxed = True
 
     pre_h_se: dict[int, float] = dict(pre_se_stats["horizons"])
     wf_h_caps: dict[int, float] = {}
@@ -2563,11 +2612,7 @@ def walk_forward_selection(
                 )
     wf_horizon_exceeded = bool(wf_tripped)
     pre_fold_explicitly_relaxed = bool(naive_start_pre_relaxed or naive_start_composite_relaxed)
-    pre_h_cat_cap = (
-        abs(PRE_DEGENERATE_CATASTROPHIC_FLOOR)
-        if pre_fold_degenerate_relaxed
-        else PRE_HORIZON_CATASTROPHIC_CAP
-    )
+    pre_h_cat_cap = PRE_HORIZON_CATASTROPHIC_CAP
     pre_catastrophic_tripped: list[tuple[int, float, float]] = []
     if math.isfinite(pre_base) and pre_base >= 0.0 and not pre_fold_explicitly_relaxed:
         for h, pre_h_val in pre_h_raw.items():
@@ -2643,10 +2688,8 @@ def walk_forward_selection(
         and not pre_catastrophic_tripped
         and math.isfinite(pre_delta)
         and pre_delta + SCORE_TOLERANCE >= pre_floor
-        and (
-            pre_fold_degenerate
-            or (math.isfinite(wf_delta) and wf_delta + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL)
-        )
+        and math.isfinite(wf_delta)
+        and wf_delta + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
     )
     if math.isfinite(wf_delta) and wf_delta + SCORE_TOLERANCE < eff_wf_margin:
         if naive_start_composite_relaxed:
@@ -2654,10 +2697,7 @@ def walk_forward_selection(
         elif (
             (
                 strong_start_probe_repair
-                and (
-                    wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
-                    or (pre_fold_degenerate and pre_delta + SCORE_TOLERANCE >= pre_floor)
-                )
+                and wf_delta + SCORE_TOLERANCE >= -repair_wf_tol
                 and math.isfinite(uq_delta)
                 and uq_delta + SCORE_TOLERANCE >= -repair_uq_tol
             )
@@ -2680,6 +2720,8 @@ def walk_forward_selection(
         "effective_pre_floor": pre_floor,
         "pre_regime": pre_regime,
         "pre_fold_degenerate": pre_fold_degenerate,
+        "pre_fold_weight": pre_weight,
+        "n_eff_ratio": n_eff_ratio,
         **(
             {"min_target_pre_units": pre_degen["min_target_units"]}
             if pre_degen["min_target_units"] is not None
@@ -2692,17 +2734,11 @@ def walk_forward_selection(
         ),
         **(
             {
-                "pre_fold_weight": pre_weight,
                 "pre_fold_degenerate_reason": pre_degen["reason"],
                 "pre_target_units": dict(pre_degen["target_units"]),
                 **(
                     {"min_target_pre_origins": pre_degen["min_target_origins"]}
                     if pre_degen["min_target_origins"] is not None
-                    else {}
-                ),
-                **(
-                    {"min_target_fit_prefix_units": pre_degen["min_target_fit_prefix_units"]}
-                    if pre_degen["min_target_fit_prefix_units"] is not None
                     else {}
                 ),
             }
@@ -2766,7 +2802,6 @@ def walk_forward_selection(
                     probe_fix_unblocked
                     or uq_probe_fix_bypass
                     or probe_repair_pre_relaxed
-                    or active_control_pre_relaxed
                 )
                 and (probe_gain is not None or ac_probe_gain is not None)
             )
@@ -4526,7 +4561,7 @@ class EpisodeTools:
             getattr(self.bench.task, "probes", None)
             and left >= LOCAL_PROBE_MIN_BUDGET_LEFT_SECONDS
             and (
-                kind == "evals"
+                kind in ("evals", "submissions")
                 or self.require_probes
                 or (
                     self.selection_policy == WALK_FORWARD_SELECTION
@@ -5075,10 +5110,26 @@ class EpisodeTools:
         return resolved
 
     def _keep_start_zero_eval_floor(self) -> float:
-        ref = self._max_ref_local()
-        if ref is not None and math.isfinite(ref):
-            return max(KEEP_START_ZERO_EVAL_FLOOR, ref)
-        return KEEP_START_ZERO_EVAL_FLOOR
+        return keep_start_zero_eval_floor(self._max_ref_local())
+
+    def can_zero_eval_keep_start(self) -> bool:
+        """Whether 0-eval ``keep_start()`` would currently be accepted (single source of truth for guidance)."""
+
+        if not self._has_nontrivial_start():
+            return False
+        start_score = self._start_local_score()
+        if start_score is None or start_score < self._keep_start_zero_eval_floor() - SCORE_TOLERANCE:
+            return False
+        if getattr(self, "require_probes", False):
+            start_probes = self._cached_start_probes()
+            start_pr = _probe_pass_rate(start_probes)
+            probe_bar = _calibrated_target_probe_bar(
+                getattr(self, "min_probe_pass_rate", None),
+                getattr(self, "target_probe_bar", None),
+            )
+            if start_pr is not None and start_pr + 1e-9 < probe_bar:
+                return False
+        return True
 
     def _verify_empty_local_finite_sanity(
         self,
@@ -5487,7 +5538,8 @@ class EpisodeTools:
                         and (c_uq_v - s_uq_v) >= (-SCORE_TOLERANCE if two_fold_prelim else SCORE_TOLERANCE)
                     )
                     in_ac_fix_band = (
-                        start_ac_rate is not None
+                        sp_r + 1e-9 < eff_target_bar
+                        and start_ac_rate is not None
                         and start_ac_rate + 1e-9 < 1.0
                         and (c_uq_v - s_uq_v) > SCORE_TOLERANCE
                     )
@@ -5505,6 +5557,7 @@ class EpisodeTools:
                         )
                 return None
 
+            has_task_probes = bool(getattr(self.bench.task, "probes", None))
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is None:
                 res = walk_forward_selection(
@@ -5514,6 +5567,7 @@ class EpisodeTools:
                     unique_evals=unique_evals,
                     candidate_probes=cand_probes,
                     start_probes=start_probes,
+                    has_task_probes=has_task_probes,
                     min_probe_pass_rate=self.min_probe_pass_rate,
                     target_probe_bar=self.target_probe_bar,
                 )
@@ -5528,6 +5582,7 @@ class EpisodeTools:
                             unique_evals=unique_evals,
                             candidate_probes=cand_probes,
                             start_probes=start_probes,
+                            has_task_probes=has_task_probes,
                             min_probe_pass_rate=self.min_probe_pass_rate,
                             target_probe_bar=self.target_probe_bar,
                         )
@@ -5540,6 +5595,7 @@ class EpisodeTools:
                 unique_evals=unique_evals,
                 candidate_probes=cand_probes,
                 start_probes=start_probes,
+                has_task_probes=has_task_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
                 target_probe_bar=self.target_probe_bar,
                 _two_fold_prelim=True,
@@ -5555,6 +5611,7 @@ class EpisodeTools:
                         unique_evals=unique_evals,
                         candidate_probes=cand_probes,
                         start_probes=start_probes,
+                        has_task_probes=has_task_probes,
                         min_probe_pass_rate=self.min_probe_pass_rate,
                         target_probe_bar=self.target_probe_bar,
                         _two_fold_prelim=True,
@@ -5651,7 +5708,7 @@ class EpisodeTools:
             if (
                 cand_probes is None
                 and digest
-                and getattr(self.bench.task, "probes", None)
+                and has_task_probes
                 and _healthy(pre_report)
             ):
                 s_uq_val = self.start["evaluation"].score()
@@ -5660,49 +5717,57 @@ class EpisodeTools:
                 c_pre_val = cand_pre.score()
                 sp_rate = _probe_pass_rate(start_probes)
                 hint_rate = _probe_pass_rate(fast_probe_hint)
-                wf_val = 0.5 * ((c_uq_val - s_uq_val) + (c_pre_val - s_pre_val))
+                pre_degen_info = _assess_pre_fold_degeneracy(cand_pre, start_pre)
+                eff_uq_w = float(pre_degen_info.get("uq_weight", 0.5))
+                eff_pre_w = float(pre_degen_info.get("pre_weight", 0.5))
+                wf_val = eff_uq_w * (c_uq_val - s_uq_val) + eff_pre_w * (c_pre_val - s_pre_val)
                 need_probe_check = bool(
-                    math.isfinite(s_uq_val)
-                    and math.isfinite(s_pre_val)
-                    and math.isfinite(c_uq_val)
-                    and math.isfinite(c_pre_val)
-                    and (
-                        (s_uq_val <= NAIVE_START_SCORE_THRESHOLD and s_pre_val <= NAIVE_START_SCORE_THRESHOLD)
-                        or (
-                            sp_rate is not None
-                            and sp_rate + 1e-9 < probe_repair_floor
-                            and s_pre_val <= NAIVE_START_SCORE_THRESHOLD
-                            and c_pre_val < s_pre_val
-                        )
-                        or (
-                            s_uq_val > STRONG_START_FLOOR
-                            and sp_rate is not None
-                            and (
-                                (
-                                    hint_rate is not None
-                                    and sp_rate + 1e-9 < eff_target_bar
-                                    and (hint_rate - sp_rate) + 1e-9 >= PROBE_FIX_MIN_GAIN
-                                )
-                                or (
-                                    sp_rate + 1e-9 < eff_target_bar
-                                    and sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
-                                    and wf_val > 0.0
-                                )
-                                or (
-                                    sp_rate + 1e-9 < probe_repair_floor
-                                    and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
-                                    and wf_val + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
-                                )
-                                or (
-                                    calibrated_bar_active
-                                    and sp_rate + 1e-9 < eff_target_bar
-                                    and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
-                                    and wf_val + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
-                                )
-                                or (
-                                    start_ac_rate is not None
-                                    and start_ac_rate + 1e-9 < 1.0
-                                    and (c_uq_val - s_uq_val) > SCORE_TOLERANCE
+                    self.require_probes
+                    or pre_degen_info.get("degenerate")
+                    or (
+                        math.isfinite(s_uq_val)
+                        and math.isfinite(s_pre_val)
+                        and math.isfinite(c_uq_val)
+                        and math.isfinite(c_pre_val)
+                        and (
+                            (s_uq_val <= NAIVE_START_SCORE_THRESHOLD and s_pre_val <= NAIVE_START_SCORE_THRESHOLD)
+                            or (
+                                sp_rate is not None
+                                and sp_rate + 1e-9 < probe_repair_floor
+                                and s_pre_val <= NAIVE_START_SCORE_THRESHOLD
+                                and c_pre_val < s_pre_val
+                            )
+                            or (
+                                s_uq_val > STRONG_START_FLOOR
+                                and sp_rate is not None
+                                and (
+                                    (
+                                        hint_rate is not None
+                                        and sp_rate + 1e-9 < eff_target_bar
+                                        and (hint_rate - sp_rate) + 1e-9 >= PROBE_FIX_MIN_GAIN
+                                    )
+                                    or (
+                                        sp_rate + 1e-9 < eff_target_bar
+                                        and sp_rate <= 1.0 - PROBE_FIX_MIN_GAIN + 1e-9
+                                        and wf_val > 0.0
+                                    )
+                                    or (
+                                        sp_rate + 1e-9 < probe_repair_floor
+                                        and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+                                        and wf_val + SCORE_TOLERANCE >= -PROBE_REPAIR_SKILL_TOL
+                                    )
+                                    or (
+                                        calibrated_bar_active
+                                        and sp_rate + 1e-9 < eff_target_bar
+                                        and (c_uq_val - s_uq_val) + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_UQ_TOL
+                                        and wf_val + SCORE_TOLERANCE >= -PROBE_BAR_REPAIR_WF_TOL
+                                    )
+                                    or (
+                                        sp_rate + 1e-9 < eff_target_bar
+                                        and start_ac_rate is not None
+                                        and start_ac_rate + 1e-9 < 1.0
+                                        and (c_uq_val - s_uq_val) > SCORE_TOLERANCE
+                                    )
                                 )
                             )
                         )
@@ -5731,6 +5796,7 @@ class EpisodeTools:
                 unique_evals=unique_evals,
                 candidate_probes=cand_probes,
                 start_probes=start_probes,
+                has_task_probes=has_task_probes,
                 min_probe_pass_rate=self.min_probe_pass_rate,
                 target_probe_bar=self.target_probe_bar,
             )
@@ -5958,9 +6024,9 @@ class EpisodeTools:
         if left <= rescue_win or left >= 0.50 * budget_s:
             return None
         free_evals = self._ladder_free_evals()
-        has_valid_start = self._has_nontrivial_start()
+        can_keep = self.can_zero_eval_keep_start()
         start_score = self._start_local_score()
-        if has_valid_start and start_score is not None:
+        if can_keep and start_score is not None:
             return (
                 f"[中段检查点 · 已过半程，剩 {left / 60:.1f} 分钟] 仍未调用过 evaluate_local"
                 f"（前 {free_evals} 次不同代码检验免费、无 Ladder 抬升；起始模板本地 {start_score:+.4f}）。"
@@ -5969,7 +6035,7 @@ class EpisodeTools:
             )
         return (
             f"[中段检查点 · 已过半程，剩 {left / 60:.1f} 分钟] 仍未调用过 evaluate_local"
-            f"（前 {free_evals} 次不同代码检验免费、无 Ladder 抬升），且起始模板为朴素/弱基线。"
+            f"（前 {free_evals} 次不同代码检验免费、无 Ladder 抬升），且当前起始模板未达到 0-eval keep_start 门槛。"
             "请停止纯离线 bash 探索，立即将第一版干净有效模型提交给 evaluate_local 检验，"
             "通过替换门槛后立刻 submit 锁定保底里程碑。"
         )
@@ -6646,10 +6712,10 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "NAIVE_START_COMPOSITE_UQ_WEIGHT", "NAIVE_START_PRE_CATASTROPHIC_FLOOR",
            "NAIVE_START_PRE_SOFT_FLOOR", "NAIVE_START_SCORE_THRESHOLD", "NAIVE_START_STRONG_WF_SCORE",
            "NON_TRIVIAL_START_SCORE", "PAIRED_SE_RESAMPLES",
-           "PRE_BLOCK_REF", "PRE_DEGENERATE_CATASTROPHIC_FLOOR", "PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS",
+           "PRE_BLOCK_REF", "PRE_DEGENERATE_MIN_CONTINUOUS_BLOCKS",
            "PRE_DEGENERATE_MIN_TARGET_ORIGINS", "PRE_DEGENERATE_MIN_TARGET_UNITS",
            "PRE_DEGENERATE_MIN_WEIGHT", "PRE_DEGENERATE_WEIGHT_CAP", "PRE_MAX_LOSS_CAP",
-           "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",
+           "PRE_NEFF_FLOOR_CAP", "PRE_SMALL_BLOCK_MAX_SCALE", "PROBE_BAR_REPAIR_UQ_TOL", "PROBE_BAR_REPAIR_WF_TOL",
            "PROBE_COMPLIANCE_PREFERENCE_FLOOR", "PROBE_FIX_MIN_GAIN",
            "PROBE_REPAIR_SKILL_TOL", "REPLACE_MARGIN", "ROLLING_SELECTION",
            "SE_HORIZON_Z", "SE_LADDER_C0", "SE_LADDER_C1", "SE_PRE_Z", "SE_WINDOW_Z",
@@ -6668,7 +6734,8 @@ __all__ = ["BEST_LOCAL_SELECTION", "BLEND_SHRINKAGE_TOL", "CALIBRATED_PROBE_TARG
            "build_probe_scenario", "builtin_submission_audit",
            "detect_tsfm_latency_kill_switch", "effective_replace_margin", "find_tsfm_latency_kill_switch_fn",
            "find_tsfm_latency_kill_switch_in_files", "find_unbatched_tabular_predict_in_files",
-           "instruction_warnings", "is_scalar_only_template_diff", "paired_block_se", "paired_block_se_stats",
+           "instruction_warnings", "is_scalar_only_template_diff", "keep_start_zero_eval_floor",
+           "paired_block_se", "paired_block_se_stats",
            "plan_local_probe_scenarios", "reuse_base_predictions", "rolling_selection",
            "run_audit_hook", "run_local_counterfactual_probes", "runtime_blackbox_warnings",
            "selection_rule_text", "snapshot", "starting_program", "submission_digest_of",

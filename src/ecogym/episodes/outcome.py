@@ -35,7 +35,9 @@ PROVIDER_STARVED_LEGACY_EXCESS_SHARE = 0.25
 PROVIDER_STARVED_LEGACY_LOW_PROGRESS_SECONDS = 300.0
 PROVIDER_STARVED_LEGACY_LOW_PROGRESS_MIN_CALLS = 4
 PROVIDER_STARVED_LEGACY_EXCESS_SECONDS = 600.0
+PROVIDER_STARVED_COMBINED_LOSS_SHARE = 0.45
 UNCOMPENSATED_LOST_BUDGET_SHARE = 0.25
+_LEGACY_SLOW_WAIT_COMP_WEIGHT = 0.75
 
 _INFRA_INVALID_STATUSES = frozenset({"infra_failed", "error", "crashed", "interrupted"})
 _SPLIT_TELEMETRY_KEYS = (
@@ -177,6 +179,61 @@ def episode_has_accepted_submission(
             return True
 
     return False
+
+
+def combined_provider_loss(
+    stats: Mapping[str, Any],
+    *,
+    budget_seconds: float | None = None,
+    has_passing_override: bool | None = None,
+) -> tuple[bool, float, float, float]:
+    """Single source of truth for combined uncompensated hard-stall + slow-stream/throttle delay.
+
+    Detects timeout episodes without a passing submission where neither standalone hard-stall nor
+    standalone slow-stream delay crosses its individual threshold, yet their sum reaches
+    ``>= PROVIDER_STARVED_COMBINED_LOSS_SHARE * budget_seconds`` (``0.45 * B``).
+    Returns ``(starved, uncomp_hard, uncomp_slow, combined)``.
+    """
+
+    if not isinstance(stats, Mapping):
+        return False, 0.0, 0.0, 0.0
+    nested = _nested_stats(stats)
+    raw_status = str(stats.get("status") or nested.get("status") or "").strip().lower()
+    if raw_status != "timeout":
+        return False, 0.0, 0.0, 0.0
+    if _is_tool_loop_aborted(stats):
+        return False, 0.0, 0.0, 0.0
+    eff_budget = _finite_float(budget_seconds)
+    if eff_budget is None:
+        eff_budget = _lookup_float(stats, nested, "budget_seconds")
+    if eff_budget is None or eff_budget <= 0.0:
+        return False, 0.0, 0.0, 0.0
+    has_passing = (
+        bool(has_passing_override)
+        if has_passing_override is not None
+        else bool(
+            stats.get("has_passing")
+            or nested.get("has_passing")
+            or episode_has_accepted_submission(stats)
+        )
+    )
+    if has_passing:
+        return False, 0.0, 0.0, 0.0
+
+    uncomp_hard = _resolved_uncompensated_lost(stats, nested)
+    ttfb_excess = max(0.0, _lookup_float(stats, nested, "ttfb_excess_seconds") or 0.0)
+    stream_pause = max(0.0, _lookup_float(stats, nested, "stream_pause_seconds") or 0.0)
+    throttle_excess = max(0.0, _lookup_float(stats, nested, "throttle_excess_seconds") or 0.0)
+    slow_comp = max(0.0, _lookup_float(stats, nested, "slow_wait_compensated_seconds") or 0.0)
+    throttle_comp = max(0.0, _lookup_float(stats, nested, "throttle_compensated_seconds") or 0.0)
+    uncomp_slow = max(0.0, (ttfb_excess + stream_pause + throttle_excess) - (slow_comp + throttle_comp))
+    combined = uncomp_hard + uncomp_slow
+    starved = bool(
+        uncomp_hard > 0.0
+        and uncomp_slow > 0.0
+        and combined >= PROVIDER_STARVED_COMBINED_LOSS_SHARE * eff_budget
+    )
+    return starved, uncomp_hard, uncomp_slow, combined
 
 
 def is_provider_starved(
@@ -347,13 +404,20 @@ def is_provider_starved(
             and uncomp_delay < 0.15 * budget_s
             and (tps is None or tps >= PROVIDER_STARVED_FALLBACK_MIN_TPS)
         )
-        return bool(
+        if (
             tps_degraded
             and not throttle_fully_compensated
             and calls_ok
             and active_stream_s >= PROVIDER_STARVED_MIN_STREAM_SECONDS
             and (active_stream_s >= PROVIDER_STARVED_ACTIVE_STREAM_SHARE * budget_s or low_progress)
+        ):
+            return True
+
+        # 5. Combined uncompensated hard-stall + slow-stream/throttle delay (>= 0.45 * budget) on timeout
+        comb_starved, _uh, _us, _tot = combined_provider_loss(
+            stats, budget_seconds=budget_s, has_passing_override=has_passing
         )
+        return comb_starved
 
     # Legacy pre-V27 stubs lacking split telemetry fields fall back cleanly to excess_slow_wait_seconds.
     excess_slow = _lookup_float(stats, nested, "uncompensated_excess_slow_wait_seconds")
@@ -387,10 +451,26 @@ def _resolved_uncompensated_lost(ep: Mapping[str, Any], stats: Mapping[str, Any]
     )
     if lost <= 0.0:
         return 0.0
-    hard_comp = _lookup_float(ep, stats, "hard_stall_compensated_seconds")
-    if hard_comp is None:
-        hard_comp = _lookup_float(ep, stats, "extended_seconds") or 0.0
-    return max(0.0, lost - max(0.0, hard_comp))
+    extended = max(0.0, _lookup_float(ep, stats, "extended_seconds") or 0.0)
+    hard_val = _lookup_float(ep, stats, "hard_stall_compensated_seconds")
+    slow_val = _lookup_float(ep, stats, "slow_wait_compensated_seconds")
+    throttle_val = _lookup_float(ep, stats, "throttle_compensated_seconds")
+    if (
+        (hard_val is not None and hard_val > 0.0)
+        or (slow_val is not None and slow_val > 0.0)
+        or (throttle_val is not None and throttle_val > 0.0)
+    ):
+        hard_comp = min(extended, max(0.0, hard_val or 0.0)) if extended > 0.0 else max(0.0, hard_val or 0.0)
+    elif extended > 0.0:
+        excess_slow = max(0.0, _lookup_float(ep, stats, "excess_slow_wait_seconds") or 0.0)
+        if excess_slow > 0.0:
+            est_slow_comp = min(extended, _LEGACY_SLOW_WAIT_COMP_WEIGHT * excess_slow)
+            hard_comp = max(0.0, extended - est_slow_comp)
+        else:
+            hard_comp = extended
+    else:
+        hard_comp = 0.0
+    return max(0.0, lost - hard_comp)
 
 
 def classify_episode_outcome(
@@ -524,6 +604,7 @@ def classify_episode_outcome(
 
 __all__ = [
     "PROVIDER_STARVED_ACTIVE_STREAM_SHARE",
+    "PROVIDER_STARVED_COMBINED_LOSS_SHARE",
     "PROVIDER_STARVED_FALLBACK_MIN_TPS",
     "PROVIDER_STARVED_LEGACY_EXCESS_SECONDS",
     "PROVIDER_STARVED_LEGACY_EXCESS_SHARE",
@@ -539,6 +620,7 @@ __all__ = [
     "UNCOMPENSATED_LOST_BUDGET_SHARE",
     "EpisodeOutcome",
     "classify_episode_outcome",
+    "combined_provider_loss",
     "episode_has_accepted_submission",
     "is_provider_starved",
 ]

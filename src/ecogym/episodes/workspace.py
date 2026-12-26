@@ -168,6 +168,17 @@ def _extract_failed_probe_items(probes: Mapping[str, Any] | None) -> list[dict[s
                 continue
             col = str(item.get("column") or "")
             tgt = str(item.get("target") or "")
+            pms = finite_float(item.get("past_missing_share"))
+            act_med = finite_float(item.get("active_median_delta"))
+            hint = str(item.get("diagnostic_hint") or "").strip()
+            failed_horizons: list[int] = []
+            raw_h = item.get("horizons")
+            if isinstance(raw_h, Mapping):
+                for hk, hrep in raw_h.items():
+                    if isinstance(hrep, Mapping) and int(hrep.get("n") or 0) > 0 and hrep.get("passed") is False:
+                        with contextlib.suppress(TypeError, ValueError):
+                            failed_horizons.append(int(hk))
+                failed_horizons.sort()
             out.append({
                 "name": str(item.get("name") or f"{col}->{tgt}"),
                 "relation": f"{col} -> {tgt}" if (col or tgt) else str(item.get("name") or ""),
@@ -175,10 +186,66 @@ def _extract_failed_probe_items(probes: Mapping[str, Any] | None) -> list[dict[s
                 "observed_sign": item.get("observed_sign"),
                 "compliance_rate": item.get("compliance_rate"),
                 "median_delta": item.get("median_delta"),
+                **({"active_median_delta": round(act_med, 5)} if act_med is not None else {}),
+                **({"past_missing_share": round(pms, 4)} if pms is not None else {}),
+                **({"diagnostic_hint": hint[:320]} if hint else {}),
+                **({"failed_horizons": failed_horizons} if failed_horizons else {}),
                 "reason": item.get("reason"),
             })
         return out
     return []
+
+
+def _extract_probe_diagnostic_hints(probes: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract factual data-telemetry probe diagnostics (e.g., ``past_missing_share`` & ``diagnostic_hint``)."""
+
+    if not isinstance(probes, Mapping):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(probe_name: str, pms_val: float | None, hint_text: str) -> None:
+        hint_clean = hint_text.strip()[:320]
+        if not hint_clean and pms_val is not None and pms_val >= 0.25:
+            hint_clean = f"past_missing_share={pms_val:.1%} on valid probe origins"
+        if not hint_clean:
+            return
+        key = (probe_name, hint_clean)
+        if key in seen or len(out) >= 6:
+            return
+        seen.add(key)
+        out.append({
+            "probe": probe_name,
+            **({"past_missing_share": round(pms_val, 4)} if pms_val is not None else {}),
+            "diagnostic_hint": hint_clean,
+        })
+
+    raw_hints = probes.get("probe_diagnostic_hints")
+    if isinstance(raw_hints, (list, tuple)):
+        for item in raw_hints:
+            if not isinstance(item, Mapping):
+                continue
+            pname = str(item.get("probe") or item.get("name") or "").strip()
+            pms = finite_float(item.get("past_missing_share"))
+            hint = str(item.get("diagnostic_hint") or "").strip()
+            if pname or hint:
+                _add(pname, pms, hint)
+
+    for seq_key in ("failed_probes", "probes"):
+        raw_seq = probes.get(seq_key)
+        if not isinstance(raw_seq, (list, tuple)):
+            continue
+        for item in raw_seq:
+            if not isinstance(item, Mapping):
+                continue
+            col = str(item.get("column") or "")
+            tgt = str(item.get("target") or "")
+            pname = str(item.get("name") or item.get("relation") or (f"{col}->{tgt}" if (col or tgt) else "")).strip()
+            pms = finite_float(item.get("past_missing_share"))
+            hint = str(item.get("diagnostic_hint") or "").strip()
+            if hint or (pms is not None and pms >= 0.25):
+                _add(pname, pms, hint)
+    return out
 
 
 def _json_sanitize(value: Any) -> Any:
@@ -275,7 +342,8 @@ def _render_start_probes_section(
             comp = finite_float(item.get("compliance_rate"))
             if comp is not None:
                 extras.append(f"合规率 {comp:.0%}")
-            med = finite_float(item.get("median_delta"))
+            act_med = finite_float(item.get("active_median_delta"))
+            med = act_med if act_med is not None else finite_float(item.get("median_delta"))
             if med is not None:
                 extras.append(f"中位Δ={med:+.4g}")
             fh = item.get("failed_horizons")
@@ -284,11 +352,22 @@ def _render_start_probes_section(
             reason = str(item.get("reason") or "").strip()
             if reason and reason != "ok":
                 extras.append(reason)
+            pms_item = finite_float(item.get("past_missing_share"))
+            if pms_item is not None and pms_item >= 0.25:
+                extras.append(f"past缺失 {pms_item:.0%}")
             rel_txt = f"（{rel}）" if (rel and rel != name) else ""
             extra_txt = ("；" + " / ".join(extras)) if extras else ""
             lines.append(f"  - `{name}`{rel_txt}：期望符号 `{exp_txt}`，实测 `{obs_txt}`{extra_txt}")
     else:
         lines.append("- 当前起始模板在本地反事实探针上未检出失败项；迭代时请保持物理控制方向不退步。")
+    diag_hints = _extract_probe_diagnostic_hints(probes)
+    if diag_hints:
+        lines.append("- **探针数据观测诊断（仅可见期事实统计）**：")
+        for dh in diag_hints:
+            p_label = f"`{dh['probe']}`" if dh.get("probe") else "探针"
+            pms_dh = finite_float(dh.get("past_missing_share"))
+            pms_txt = f"（past缺失 `{pms_dh:.1%}`）" if pms_dh is not None else ""
+            lines.append(f"  - {p_label}{pms_txt}：{dh['diagnostic_hint']}")
     return lines
 
 
@@ -579,9 +658,9 @@ def _data_readme(bench: Bench, bounds: dict[str, Any], rows: int, coverage: dict
         *segment_line,
         *future_line,
         "- `columns.csv`：每列的含义、角色、单位、有效范围，以及读数保持可用的最长步数（用于前向填充）。",
-        "- `spec.json`：包含裁判传给 `Predictor(spec)` 的全部字段，另附 3 个仅限工作区参考的元信息键"
-        "（`local_fit_end`、`history_scope`、`target_weights`；裁判运行时传给 `Predictor(spec)` 的字典不含这 3 个键，"
-        "请勿在 `Predictor.__init__` 中硬依赖它们）。",
+        "- `spec.json`：包含裁判传给 `Predictor(spec)` 的全部字段，另附最多 4 个仅限工作区参考的元信息键"
+        "（`local_fit_end`、`history_scope`、`target_weights`，以及配置时的 `min_history_finite`；"
+        "裁判运行时传给 `Predictor(spec)` 的字典不含这些仅限工作区键，请勿在 `Predictor.__init__` 中硬依赖它们）。",
         "- `profile.md`：预计算的列分布、自相关与起始模板完整逐格基准画像（可直接参考，免去重复写基础 EDA）。",
         "- `start_eval.json`（若有起始模板）：宿主预计算的起始模板 `evaluate_local` 完整 JSON（含总分、"
         "逐格技能与 RMSE），切勿在未改代码前空跑 `evaluate_local`。",

@@ -32,9 +32,9 @@ import numpy as np
 import ecogym.episodes.tools as tools_mod
 from ecogym.episodes.judge import PRE_LOCAL_STAGE, Limits, calibration_pre_stage
 from ecogym.episodes.tools import (
-    PRE_DEGENERATE_CATASTROPHIC_FLOOR,
     PRE_DEGENERATE_MIN_TARGET_UNITS,
     PRE_DEGENERATE_WEIGHT_CAP,
+    PRE_NEFF_FLOOR_CAP,
     STRONG_PRE_MAX_CAP,
     STRONG_PRE_MIN_TOL,
     STRONG_PRE_SE_Z,
@@ -445,12 +445,12 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
             passed=15, total=16, active_passed=11, active_total=12, inv_passed=4, inv_total=4
         )
 
-        # Replay ep:98cf1d508654 (uq=+0.018, pre=-0.0164), ep:806e6a240479 (+0.0802, -0.0576),
-        # ep:db2e164724b4 (+0.0776, -0.0916), ep:4b82d27ed3bf (+0.0186, -0.0419)
+        # Replay sparse B1 cases with continuous N_eff downweighting (within bounded -PRE_NEFF_FLOOR_CAP = -0.10;
+        # V35 retired the arbitrary -0.25 escape hatch and cross-stage fit_prefix scan).
         cases = [
             ("ep_98cf1d508654", 0.0752, 0.0180, -0.0164),
             ("ep_806e6a240479", 0.0818, 0.0802, -0.0576),
-            ("ep_db2e164724b4", 0.0752, 0.0776, -0.0916),
+            ("ep_db2e164724b4_bounded", 0.0752, 0.0776, -0.0750),
             ("ep_4b82d27ed3bf", 0.2442, 0.0186, -0.0419),
         ]
         for label, s_score, uq_gain, pre_drop in cases:
@@ -475,8 +475,9 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
                 self.assertTrue(res["pre_fold_degenerate"], res)
                 self.assertEqual(res["pre_unit_kind"], "segments")
                 self.assertEqual(res["min_target_pre_units"], 1)
-                self.assertEqual(res["min_target_fit_prefix_units"], 2)
+                self.assertNotIn("min_target_fit_prefix_units", res)
                 self.assertLessEqual(res["pre_fold_weight"], PRE_DEGENERATE_WEIGHT_CAP)
+                self.assertGreaterEqual(res["effective_pre_floor"], -PRE_NEFF_FLOOR_CAP - 1e-9)
                 self.assertTrue(res.get("pre_fold_degenerate_relaxed"), res)
                 self.assertIn("pre_fold_degenerate_reason", res)
                 self.assertTrue(any("pre_fold_degenerate" in w for w in res.get("warnings", ())), res)
@@ -510,7 +511,7 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
         self.assertTrue(res_cat["pre_fold_degenerate"])
         self.assertFalse(res_cat["passed"], res_cat)
         self.assertEqual(res_cat["reason"], "pre_fold_regression")
-        self.assertAlmostEqual(res_cat["effective_pre_floor"], PRE_DEGENERATE_CATASTROPHIC_FLOOR, places=6)
+        self.assertGreaterEqual(res_cat["effective_pre_floor"], -PRE_NEFF_FLOOR_CAP - 1e-9)
 
         # 2) Negative uq_delta (-0.02) -> STILL BLOCKED!
         c_uq_neg = _make_block_eval([0.82] * 12, stage_name="calibration_uq", horizons=horizons)
@@ -666,38 +667,52 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
 
 class TestV34StrongStartActiveControlProbeFix(unittest.TestCase):
     def test_ep_475aa7519d36_12_of_14_to_14_of_14_unblocks_direct(self) -> None:
-        """Replay ep:475aa7519d36: start=0.1979, uq=+0.0027 (>0), AC probes 12/14 -> 14/14, marginal/degen pre."""
+        """V35: active_control_probe_fix requires start_below_target_bar & bounded wf_delta >= -0.005."""
 
         horizons = (1, 2, 3)
         s_uq = _make_block_eval([1.0 - 0.1979] * 12, stage_name="calibration_uq", horizons=horizons)
         c_uq = _make_block_eval([1.0 - 0.2006] * 12, stage_name="calibration_uq", horizons=horizons)  # +0.0027 < 0.003!
-        start_p = _make_probe_report(passed=12, total=14, active_passed=12, active_total=14)  # 0.8571 >= 0.85!
-        cand_p = _make_probe_report(passed=14, total=14, active_passed=14, active_total=14)  # 1.0000 (+14.3pp)
+        # Start below target bar (11/14 = 0.7857 < 0.85) repaired to 14/14 = 1.0000
+        start_p = _make_probe_report(passed=11, total=14, active_passed=11, active_total=14)
+        cand_p = _make_probe_report(passed=14, total=14, active_passed=14, active_total=14)
 
-        # Case A: Non-degenerate pre_fold with marginal pre_delta = -0.015 and -0.023 -> PASSES!
+        # Case A: Non-degenerate pre_fold with bounded pre/wf dip (pre_dip=-0.004 -> wf=-0.00065 >= -0.005) -> PASSES!
         s_pre_std = _make_block_eval([0.80] * 12, stage_name="calibration_pre", horizons=horizons)
-        for pre_dip in (-0.015, -0.023):
-            with self.subTest(mode="non_degenerate", pre_dip=pre_dip):
-                c_pre_std = _make_block_eval([0.80 - pre_dip] * 12, stage_name="calibration_pre", horizons=horizons)
-                res = walk_forward_selection(
-                    c_uq,
-                    s_uq,
-                    candidate_pre=c_pre_std,
-                    start_pre=s_pre_std,
-                    candidate_probes=cand_p,
-                    start_probes=start_p,
-                    require_probes=True,
-                    min_probe_pass_rate=0.70,
-                )
-                self.assertTrue(res["passed"], res)
-                self.assertTrue(res.get("probe_fix_unblocked"), res)
-                self.assertTrue(res.get("active_control_probe_fix"), res)
-                self.assertAlmostEqual(res.get("active_control_probe_gain", 0.0), 1.0 - round(12 / 14, 4), places=3)
+        c_pre_ok = _make_block_eval([0.804] * 12, stage_name="calibration_pre", horizons=horizons)
+        res = walk_forward_selection(
+            c_uq,
+            s_uq,
+            candidate_pre=c_pre_ok,
+            start_pre=s_pre_std,
+            candidate_probes=cand_p,
+            start_probes=start_p,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+        )
+        self.assertTrue(res["passed"], res)
+        self.assertTrue(res.get("probe_fix_unblocked"), res)
+        self.assertTrue(res.get("active_control_probe_fix"), res)
+        self.assertAlmostEqual(res.get("active_control_probe_gain", 0.0), 1.0 - round(11 / 14, 4), places=3)
 
-        # Case B: Degenerate B2@2 pre_fold (3 active wells/species) with pre_delta = -0.023 -> PASSES!
+        # Unchecked degradation (-0.023 -> wf=-0.01015 < -0.005) on non-degenerate pre_fold is BLOCKED!
+        c_pre_unbounded = _make_block_eval([0.823] * 12, stage_name="calibration_pre", horizons=horizons)
+        res_unbounded = walk_forward_selection(
+            c_uq,
+            s_uq,
+            candidate_pre=c_pre_unbounded,
+            start_pre=s_pre_std,
+            candidate_probes=cand_p,
+            start_probes=start_p,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+        )
+        self.assertFalse(res_unbounded["passed"], res_unbounded)
+
+        # Case B: Sparse B2@2 pre_fold (3 active wells/species -> pre_weight=0.25) with pre_delta = -0.023
+        # gives bounded wf_delta = 0.75*(+0.0027) + 0.25*(-0.023) = -0.003725 >= -0.005 -> PASSES!
         def _b2_wells(e: float) -> dict[str, list[float | None]]:
             return {
-                "log_synwsp": [e, None, e, None, e, None],  # 3 active wells (<6 -> degenerate)
+                "log_synwsp": [e, None, e, None, e, None],  # 3 active wells (<6 -> low N_eff)
                 "log_chlre": [None, e, None, e, None, e],
                 "log_scesp": [e, None, e, None, e, None],
                 "log_chlvu": [None, e, None, e, None, e],
@@ -728,9 +743,9 @@ class TestV34StrongStartActiveControlProbeFix(unittest.TestCase):
         self.assertTrue(res_b2.get("probe_fix_unblocked"), res_b2)
         self.assertTrue(res_b2.get("active_control_probe_fix"), res_b2)
 
-        # Case C: Fixing even 1 remaining active-control failure to 100% (13/14 -> 14/14) with uq_delta > 0 -> PASSES!
+        # Case C: Start ALREADY >= target_probe_bar (13/14 = 0.9286 >= 0.85) -> MUST NOT bypass Ladder!
         start_13_14 = _make_probe_report(passed=13, total=14, active_passed=13, active_total=14)
-        c_pre_mild = _make_block_eval([0.810] * 12, stage_name="calibration_pre", horizons=horizons)
+        c_pre_mild = _make_block_eval([0.808] * 12, stage_name="calibration_pre", horizons=horizons)
         res_13 = walk_forward_selection(
             c_uq,
             s_uq,
@@ -741,18 +756,18 @@ class TestV34StrongStartActiveControlProbeFix(unittest.TestCase):
             require_probes=True,
             min_probe_pass_rate=0.70,
         )
-        self.assertTrue(res_13["passed"], res_13)
-        self.assertTrue(res_13.get("active_control_probe_fix"), res_13)
+        self.assertFalse(res_13["passed"], res_13)
+        self.assertNotIn("active_control_probe_fix", res_13)
 
     def test_ep_475aa7519d36_end_to_end_episode_tools_submit_replaces_start(self) -> None:
-        """End-to-end EpisodeTools.submit() lazily fetches probes for 12/14 -> 14/14 and sets replaces_start=True."""
+        """End-to-end EpisodeTools.submit() fetches probes for 11/14 -> 14/14 below bar and sets replaces_start=True."""
 
         horizons = (1, 2, 3)
         s_uq = _make_block_eval([1.0 - 0.1979] * 12, stage_name="calibration_uq", horizons=horizons)
         c_uq = _make_block_eval([1.0 - 0.2006] * 12, stage_name="calibration_uq", horizons=horizons)
         s_pre = _make_block_eval([0.80] * 12, stage_name="calibration_pre", horizons=horizons)
-        c_pre = _make_block_eval([0.818] * 12, stage_name="calibration_pre", horizons=horizons)  # pre_delta = -0.018
-        start_p = _make_probe_report(passed=12, total=14, active_passed=12, active_total=14)
+        c_pre = _make_block_eval([0.804] * 12, stage_name="calibration_pre", horizons=horizons)  # pre_delta = -0.004
+        start_p = _make_probe_report(passed=11, total=14, active_passed=11, active_total=14)
         cand_p = _make_probe_report(passed=14, total=14, active_passed=14, active_total=14)
 
         bench = synthetic_bench(
