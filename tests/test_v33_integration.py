@@ -726,8 +726,20 @@ class TestV33AdversarialVerificationRegressions(unittest.TestCase):
             tpl_p = Path(tmp_p)
             (tpl_p / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
             out = et._ensure_full_suite_probes_verified(tpl_p, reports, [bench])
-        self.assertEqual(upgraded_called, [bench.task.id])
-        self.assertTrue(out["full_suite_verified"])
+            self.assertEqual(upgraded_called, [bench.task.id])
+            self.assertTrue(out["full_suite_verified"])
+
+            # Explicit probe_status=="error" must NOT be overwritten and MUST stay fail-closed in unverified_tasks
+            upgraded_called.clear()
+            err_probe = {"probe_status": "error", "probe_passed": False, "probe_error": "boom"}
+            err_reports: dict[str, dict[str, Any]] = {
+                bench.task.id: {"status": "ok", "probes": dict(err_probe)}
+            }
+            out_err = et._ensure_full_suite_probes_verified(tpl_p, err_reports, [bench])
+            self.assertEqual(upgraded_called, [])
+            self.assertEqual(err_reports[bench.task.id]["probes"], err_probe)
+            self.assertFalse(out_err["full_suite_verified"])
+            self.assertEqual(out_err["unverified_tasks"], [bench.task.id])
 
 
 if __name__ == "__main__":

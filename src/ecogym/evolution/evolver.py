@@ -12967,7 +12967,12 @@ class EvolverTools:
             return FULL_PROBE_SAMPLE_SIZE
 
         def _needs_upgrade(b: Bench, rep_b: Mapping[str, Any] | None, p_obj: Any) -> bool:
-            if _is_transient_probe_summary(p_obj):
+            if not isinstance(p_obj, Mapping) or not p_obj:
+                return True
+            p_status = str(p_obj.get("probe_status") or p_obj.get("status") or "").strip().lower()
+            if p_status in ("missing", "skipped_early_exit", "skipped_low_budget") or (
+                not p_status and p_obj.get("probe_passed") is None and p_obj.get("probe_pass_rate") is None
+            ):
                 return True
             if str(p_obj.get("probe_scope") or "").strip().lower() == "fast_subset":
                 return True
@@ -13087,6 +13092,7 @@ class EvolverTools:
                 isinstance(rep_b, Mapping)
                 and rep_b.get("status") == "ok"
                 and b.task.id not in failed_upgrade_tasks
+                and not _is_transient_probe_summary(p_obj)
                 and not _needs_upgrade(b, rep_b, p_obj)
             ):
                 verified_tasks.append(b.task.id)
