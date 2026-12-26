@@ -117,19 +117,27 @@ def _interleave_env_community(pairs: Sequence[tuple[int, int]]) -> list[tuple[in
     # original order on ties), maximizing distinct environment coverage in short prefixes for asymmetric pools
     # like @2 POOLED while keeping Cartesian grids in exact community order.
     comm_order.sort(key=lambda comm: sum(env_total[env_id] for env_id in by_comm[comm]))
+    comm_size = {c: len(by_comm[c]) for c in comm_order}
+    comm_used: dict[int, int] = {c: 0 for c in comm_order}
+    comm_rank = {c: idx for idx, c in enumerate(comm_order)}
     env_seen: Counter[int] = Counter()
     ordered: list[tuple[int, int]] = []
     remaining = len(pairs)
     while remaining > 0:
-        for community in comm_order:
-            avail = by_comm[community]
-            if not avail:
-                continue
-            best_idx = min(range(len(avail)), key=lambda idx: (env_seen[avail[idx]], idx))
-            env_id = avail.pop(best_idx)
-            env_seen[env_id] += 1
-            ordered.append((env_id, community))
-            remaining -= 1
+        # Proportional interleaving: pick lowest fractional progress (used / size, rank).
+        # Identical to strict round-robin when all communities have equal well counts, while
+        # preventing smaller communities in asymmetric pools from exhausting before PRE_FIT_SHARE.
+        community = min(
+            (c for c in comm_order if by_comm[c]),
+            key=lambda c: (comm_used[c] / comm_size[c], comm_rank[c]),
+        )
+        avail = by_comm[community]
+        best_idx = min(range(len(avail)), key=lambda idx: (env_seen[avail[idx]], idx))
+        env_id = avail.pop(best_idx)
+        comm_used[community] += 1
+        env_seen[env_id] += 1
+        ordered.append((env_id, community))
+        remaining -= 1
     return ordered
 
 
