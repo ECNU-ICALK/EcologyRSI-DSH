@@ -1089,6 +1089,31 @@ def _evaluate_probe_deltas(
         active_n = int(np.count_nonzero(active_mask))
         floor_n = int(np.count_nonzero(floor_mask))
 
+        if active_n == 0 and floor_n == 0:
+            nan = float("nan")
+            return {
+                "n": n,
+                "eligible": int(eligible_count),
+                "mean_delta": mean_d,
+                "median_delta": med_d,
+                "p10_delta": p10_d,
+                "p90_delta": p90_d,
+                "mean_abs_delta": mean_abs,
+                "compliance_rate": nan,
+                "strict_sign_rate": nan,
+                "non_violating_rate": float(np.mean(non_viol_mask)),
+                "origin_active_n": origin_active_n,
+                "active_n": 0,
+                "active_compliance_rate": nan,
+                "active_mean_delta": nan,
+                "active_median_delta": nan,
+                "zero_floor_n": 0,
+                "zero_floor_violations": 0,
+                "zero_floor_non_increasing_rate": nan,
+                "passed": False,
+                "reason": "no_valid_origins",
+            }
+
         if active_n > 0:
             active_compliance = float(np.mean(ok_mask[active_mask]))
             active_strict = float(np.mean(strict_mask[active_mask]))
@@ -1538,6 +1563,8 @@ def run_counterfactual_probe(
         active_verdicts: list[bool] = []
         total_valid_pert = 0
         total_past_missing = 0
+        total_exog_active_pert = 0
+        eff_zf_eps = max(float(zero_floor_eps), 0.0)
         for h in probe_horizons:
             cell_key = f"{target}@{h}"
             if cell_key not in base_preds:
@@ -1555,16 +1582,27 @@ def run_counterfactual_probe(
                 total_past_missing += n_past_miss
             else:
                 h_past_missing_share = None
+            raw_yt = _exogenous_probe_label(work_label_origins, target, h) if use_zero_floor else None
+            if use_zero_floor and raw_yt is None:
+                all_yt_available = False
+            h_exog_active_n = 0
+            if use_zero_floor and zf_lag0 is not None and n_valid_pert > 0:
+                s0_p = np.asarray(zf_lag0[valid_pert], dtype=np.float64)
+                s0_p_valid = np.isfinite(s0_p)
+                origin_floor_p = s0_p_valid & (s0_p <= zero_floor_val + eff_zf_eps)
+                if raw_yt is not None:
+                    yt_p = np.asarray(raw_yt[valid_pert], dtype=np.float64)
+                    yt_p_valid = np.isfinite(yt_p)
+                    target_floor_p = yt_p_valid & (yt_p <= zero_floor_val + eff_zf_eps)
+                else:
+                    yt_p_valid = np.ones(s0_p.shape, dtype=bool)
+                    target_floor_p = np.zeros(s0_p.shape, dtype=bool)
+                h_exog_active_n = int(np.count_nonzero(s0_p_valid & yt_p_valid & (~(origin_floor_p | target_floor_p))))
+                total_exog_active_pert += h_exog_active_n
             valid = valid_pert & np.isfinite(y_base) & np.isfinite(y_pert)
             dy = y_pert[valid] - y_base[valid]
             zf_h = zf_lag0[valid] if zf_lag0 is not None else None
-            yt_h: np.ndarray | None = None
-            if use_zero_floor:
-                raw_yt = _exogenous_probe_label(work_label_origins, target, h)
-                if raw_yt is not None:
-                    yt_h = raw_yt[valid]
-                else:
-                    all_yt_available = False
+            yt_h = raw_yt[valid] if (use_zero_floor and raw_yt is not None) else None
             h_rep = _evaluate_probe_deltas(
                 dy,
                 expected_sign=expected_sign,
@@ -1577,6 +1615,14 @@ def run_counterfactual_probe(
                 zero_floor_value=zero_floor_val,
                 zero_floor_eps=zero_floor_eps,
             )
+            if use_zero_floor and h_exog_active_n > 0 and int(h_rep.get("active_n", 0)) == 0:
+                h_rep["passed"] = False
+                h_rep["compliance_rate"] = 0.0
+                h_rep["reason"] = (
+                    "zero_floor_violation_and_missing_active_predictions"
+                    if int(h_rep.get("zero_floor_violations", 0)) > 0
+                    else "missing_active_predictions"
+                )
             h_rep["past_missing_share"] = h_past_missing_share
             horizon_reports[h] = h_rep
             if dy.size > 0:
@@ -1585,7 +1631,13 @@ def run_counterfactual_probe(
                     all_zf.append(zf_h)
                     if yt_h is not None:
                         all_yt.append(yt_h)
-                active_verdicts.append(bool(h_rep["passed"]))
+                if not (
+                    use_zero_floor
+                    and int(h_rep.get("active_n", 0)) == 0
+                    and int(h_rep.get("zero_floor_n", 0)) == 0
+                    and h_exog_active_n == 0
+                ):
+                    active_verdicts.append(bool(h_rep["passed"]))
 
         past_missing_share: float | None = (
             float(total_past_missing) / float(total_valid_pert)
@@ -1626,6 +1678,7 @@ def run_counterfactual_probe(
 
         if (
             use_zero_floor
+            and total_exog_active_pert == 0
             and int(overall_stats.get("active_n", 0)) == 0
             and int(overall_stats.get("zero_floor_violations", 0)) == 0
         ):
@@ -1643,6 +1696,15 @@ def run_counterfactual_probe(
             })
             continue
 
+        if use_zero_floor and total_exog_active_pert > 0 and int(overall_stats.get("active_n", 0)) == 0:
+            overall_stats["passed"] = False
+            overall_stats["compliance_rate"] = 0.0
+            overall_stats["reason"] = (
+                "zero_floor_violation_and_missing_active_predictions"
+                if int(overall_stats.get("zero_floor_violations", 0)) > 0
+                else "missing_active_predictions"
+            )
+
         bad_h_reasons: dict[str, str] = {}
         if expected_sign == 0:
             probe_passed = all(active_verdicts)
@@ -1659,6 +1721,10 @@ def run_counterfactual_probe(
                     if int(rep.get("zero_floor_violations", 0)) > 0:
                         opp_or_weak_h.append(str(h))
                         bad_h_reasons[str(h)] = str(rep.get("reason") or "zero_floor_violation")
+                        continue
+                    if rep.get("reason") == "missing_active_predictions":
+                        opp_or_weak_h.append(str(h))
+                        bad_h_reasons[str(h)] = "missing_active_predictions"
                         continue
                     if int(rep.get("active_n", 0)) == 0:
                         continue
@@ -1685,7 +1751,18 @@ def run_counterfactual_probe(
             bad_h = (
                 opp_or_weak_h
                 if opp_or_weak_h
-                else [str(h) for h, rep in sorted(horizon_reports.items()) if rep["n"] > 0 and not rep["passed"]]
+                else [
+                    str(h)
+                    for h, rep in sorted(horizon_reports.items())
+                    if rep["n"] > 0
+                    and not rep["passed"]
+                    and not (
+                        use_zero_floor
+                        and int(rep.get("active_n", 0)) == 0
+                        and int(rep.get("zero_floor_n", 0)) == 0
+                        and rep.get("reason") == "no_valid_origins"
+                    )
+                ]
             )
             for h_str in bad_h:
                 if h_str not in bad_h_reasons:
@@ -1708,10 +1785,15 @@ def run_counterfactual_probe(
             if has_zf_viol:
                 has_comp_fail = (
                     (not bool(overall_stats["passed"]) and overall_stats.get("reason") != "zero_floor_violation")
-                    or any("below_min_compliance" in r for r in bad_h_reasons.values())
+                    or any(
+                        ("below_min_compliance" in r or "missing_active_predictions" in r)
+                        for r in bad_h_reasons.values()
+                    )
                 )
                 base_r = "zero_floor_violation_and_below_min_compliance" if has_comp_fail else "zero_floor_violation"
                 reason = f"{base_r}:horizons:{','.join(bad_h)}" if bad_h else base_r
+            elif overall_stats.get("reason") == "missing_active_predictions":
+                reason = "missing_active_predictions"
             elif bad_h:
                 distinct_non_default = {
                     r for r in bad_h_reasons.values() if r not in ("", "ok", "below_min_compliance")

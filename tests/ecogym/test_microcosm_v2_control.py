@@ -53,6 +53,7 @@ from ecogym.domains.microcosm.loader import (
 )
 from ecogym.episodes.judge import (
     PRE_LOCAL_STAGE,
+    calibration_fit_prefix_data,
     calibration_pre_stage,
     future_columns,
     stage_stream,
@@ -331,7 +332,8 @@ class MicrocosmV2DataAndSplitInvariantsTests(unittest.TestCase):
                 (_pre_start, _pre_end), pre_data = pre
                 self.assertGreater(pre_data.size, 0)
                 pre_stream, _ = stage_stream(bench, PRE_LOCAL_STAGE)
-                prefix_mask = fit_mask & np.isin(frame.time, pre_stream.fit_time)
+                pf_data = calibration_fit_prefix_data(bench)
+                prefix_mask = fit_mask & np.isin(frame.time, pf_data["time"])
                 pre_fold_mask = fit_mask & np.isin(frame.time, pre_stream.time)
                 self.assertEqual(_env_set(prefix_mask), fit_envs, f"{ref} calibration_fit prefix missed training envs")
                 self.assertEqual(_env_set(pre_fold_mask), fit_envs, f"{ref} calibration_pre fold missed training envs")

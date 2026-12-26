@@ -746,11 +746,8 @@ def calibration_pre_stage(bench: Bench) -> tuple[tuple[int, int], StageData] | N
         if panel_split is not None:
             frame_pre_mask = np.zeros(len(bench.frame), dtype=bool)
             frame_pre_mask[rows] = panel_split.pre_origin_mask
-            if bench.task.history_scope == "partition":
-                history_mask = frame_pre_mask
-            else:
-                history_mask = np.zeros(len(bench.frame), dtype=bool)
-                history_mask[rows] = panel_split.fit_prefix_origin_mask | panel_split.pre_origin_mask
+            # Always isolate panel-CV pre origins from fit_prefix segments so gap-0 panels cannot read across segments.
+            history_mask = frame_pre_mask
             opened = Origins(
                 bench.frame,
                 np.flatnonzero(frame_pre_mask),
@@ -961,7 +958,18 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
         inside = (times >= start) & (times < end)
         fit_boundary_end = start
         stage_boundary_end = end
+    fit_time = times[before]
     stream_time = times[inside]
+    if panel_split is not None and fit_time.size > 0 and stream_time.size > 0:
+        # Interleaved panel-CV segments can have fit_time[-1] >= stream_time[0]. Shift fit_time leftward by an
+        # exact multiple of season_steps so History([fit_time, stream_time]) is strictly monotonically increasing
+        # while preserving within-segment diffs, seasonal phase, and untouched stream_time == data.time.
+        min_gap = max(1, int(bench.task.protocol.embargo))
+        if int(fit_time[-1]) + min_gap > int(stream_time[0]):
+            season = max(1, int(bench.task.season_steps))
+            needed = int(fit_time[-1]) + min_gap - int(stream_time[0])
+            shift = ((needed + season - 1) // season) * season
+            fit_time = fit_time - np.int64(shift)
     ask = np.searchsorted(stream_time, data.time)
     if ask.size and (ask.max() >= stream_time.size or np.any(stream_time[ask] != data.time)):
         raise ValueError(f"{stage}: eligible origins are not rows of the stage")
@@ -981,7 +989,7 @@ def stage_stream(bench: Bench, stage: str, *, sealed: SealedAccess | None = None
     return Stream(
         stage,
         columns,
-        times[before],
+        fit_time,
         values[before],
         stream_time,
         values[inside],

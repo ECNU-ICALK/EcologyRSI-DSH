@@ -352,9 +352,19 @@ class TestV35GroupedStratifiedPanelCV(unittest.TestCase):
                     stream, st_data = stage_stream(bench, PRE_LOCAL_STAGE)
                     self.assertIs(st_data, pre_data)
 
-                    # Exact parity between calibration_fit_prefix_data and stage_stream(PRE_LOCAL_STAGE).fit_*
-                    np.testing.assert_array_equal(pf["time"], stream.fit_time)
+                    # Exact values/segment parity between calibration_fit_prefix_data and stage_stream(PRE_LOCAL_STAGE),
+                    # plus strictly monotonic concatenated [fit_time, stream.time] preserving seasonal phase!
                     np.testing.assert_array_equal(pf["segment_id"], stream.fit_segment_id)
+                    np.testing.assert_array_equal(pf["values"], stream.fit_values)
+                    np.testing.assert_array_equal(np.diff(pf["time"]), np.diff(stream.fit_time))
+                    season = max(1, int(card.season_steps))
+                    np.testing.assert_array_equal(pf["time"] % season, stream.fit_time % season)
+                    concat_t = np.concatenate([stream.fit_time, stream.time])
+                    self.assertTrue(bool(np.all(np.diff(concat_t) > 0)), f"{ref}: non-monotonic stream times")
+                    self.assertLessEqual(
+                        int(stream.fit_time[-1]) + max(1, int(card.protocol.embargo)),
+                        int(stream.time[0]),
+                    )
                     assert stream.fit_segment_id is not None and stream.stage_segment_id is not None
 
                     # Strict segment disjointness & zero leakage outside calibration_fit
@@ -362,10 +372,11 @@ class TestV35GroupedStratifiedPanelCV(unittest.TestCase):
                     pre_segs = {int(s) for s in stream.stage_segment_id.tolist() if int(s) >= 0}
                     self.assertEqual(pf_segs & pre_segs, set())
                     fit_start, fit_end = bench.partitions.intervals["calibration_fit"][ep]
-                    self.assertTrue(np.all((stream.fit_time >= fit_start) & (stream.fit_time < fit_end)))
+                    self.assertTrue(np.all((pf["time"] >= fit_start) & (pf["time"] < fit_end)))
                     self.assertTrue(np.all((stream.time >= fit_start) & (stream.time < fit_end)))
                     for forbidden in ("calibration_uq", "model_selection", "validation", "final_test"):
                         f_s, _f_e = bench.partitions.intervals[forbidden][ep]
+                        self.assertTrue(np.all(pf["time"] < f_s))
                         self.assertTrue(np.all(stream.fit_time < f_s))
                         self.assertTrue(np.all(stream.time < f_s))
 
@@ -385,6 +396,43 @@ class TestV35GroupedStratifiedPanelCV(unittest.TestCase):
                             int(np.count_nonzero(np.nan_to_num(stream.values[:, t_idx], nan=0.0) > 1e-12)),
                             0,
                         )
+
+    def test_gap0_causal_panel_cv_isolates_pre_history_and_maintains_monotonic_stream(self) -> None:
+        # Gap-0 panel with history_scope="causal" and season_steps=7: pre origins MUST NOT read past()
+        # across segment boundaries into fit_prefix, and stage_stream(PRE_LOCAL_STAGE) stays strictly monotonic.
+        rng = np.random.default_rng(77)
+        segs = []
+        for idx in range(40):
+            y1 = 2.0 + 0.05 * idx + rng.uniform(0.0, 0.2, 12)
+            y2 = 3.0 + 0.05 * idx + rng.uniform(0.0, 0.2, 12)
+            cov = np.full(12, 9.0 if idx % 3 == 0 else 0.0, dtype=np.float64)
+            segs.append((y1, y2, cov))
+        frame = _make_panel_frame_with_segments(segs, barrier_days=0, dataset_id="syn_gap0_causal")
+        task = replace(
+            _make_panel_task("syn_gap0_causal"),
+            history_steps=2,
+            history_scope="causal",
+            season_steps=7,
+            protocol=ProtocolSpec(embargo=3, min_fit_origins=5, min_fit_blocks=2, min_uq_rows=5, min_uq_blocks=2),
+        )
+        bench = Bench(task, frame, optimization=["EP0"])
+        pre = calibration_pre_stage(bench)
+        self.assertIsNotNone(pre)
+        assert pre is not None
+        _, pre_data = pre
+        stream, _ = stage_stream(bench, PRE_LOCAL_STAGE)
+        pf = calibration_fit_prefix_data(bench)
+
+        # Strictly monotonic stream timestamps & preserved mod-7 seasonal phase
+        concat_t = np.concatenate([stream.fit_time, stream.time])
+        self.assertTrue(bool(np.all(np.diff(concat_t) > 0)))
+        self.assertLessEqual(int(stream.fit_time[-1]) + 3, int(stream.time[0]))
+        np.testing.assert_array_equal(pf["time"] % 7, stream.fit_time % 7)
+
+        # Verify Origins._history on pre_data NEVER includes any fit_prefix row even under history_scope="causal"!
+        pf_segs = {int(s) for s in pf["segment_id"].tolist() if int(s) >= 0}
+        hist_segs = {int(s) for s in frame.segment_id[pre_data.origins._history].tolist() if int(s) >= 0}
+        self.assertEqual(hist_segs & pf_segs, set())
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +616,146 @@ class TestV35ExogenousZeroFloorProbesAndNestedSampling(unittest.TestCase):
         self.assertFalse(rep_pos["passed"], rep_pos)
         self.assertAlmostEqual(rep_pos["compliance_rate"], 0.40, places=9)
         self.assertNotIn("zero_floor_violations", rep_pos)
+
+        # 3) All-NaN s0 (active_n == 0 and zero_floor_n == 0) MUST fail with no_valid_origins & NaN compliance!
+        rep_all_nan = _evaluate_probe_deltas(
+            np.zeros(3, dtype=np.float64),
+            expected_sign=-1,
+            min_compliance=0.85,
+            min_abs_delta=None,
+            max_abs_delta=None,
+            eligible_count=3,
+            zero_floor_origin_values=np.full(3, np.nan, dtype=np.float64),
+            zero_floor_target_values=np.ones(3, dtype=np.float64),
+        )
+        self.assertFalse(rep_all_nan["passed"], rep_all_nan)
+        self.assertEqual(rep_all_nan["reason"], "no_valid_origins")
+        self.assertEqual(rep_all_nan["active_n"], 0)
+        self.assertEqual(rep_all_nan["zero_floor_n"], 0)
+        self.assertTrue(math.isnan(rep_all_nan["compliance_rate"]))
+        self.assertTrue(math.isnan(rep_all_nan["strict_sign_rate"]))
+        self.assertTrue(math.isnan(rep_all_nan["zero_floor_non_increasing_rate"]))
+
+    def test_nan_on_all_active_origins_while_zero_on_floor_origins_fails_closed(self) -> None:
+        # Adversarial model outputs NaN on every exogenous active origin (s0 > 0, y_true > 0) while
+        # outputting 0.0 on floor origins (s0 == 0): MUST FAIL as missing_active_predictions (never skip!).
+        n = 30
+        times = np.arange(30_000, 30_000 + n + 2, dtype=np.int64)
+        y = np.concatenate([np.zeros(12, dtype=np.float64), np.full(n - 12 + 2, 3.0, dtype=np.float64)])
+        dil = np.zeros(n + 2, dtype=np.float64)
+        specs = {
+            "y": ColumnSpec("y", "state", "u", required=True),
+            "dil": ColumnSpec("dil", "action", "flag", required=True),
+        }
+        frame = Frame.build("syn_nan_cheat", "1d", [("A", times, {"y": y, "dil": dil})], specs)
+        mask = np.ones(n + 2, dtype=bool)
+        origins = Origins(
+            frame,
+            np.arange(n, dtype=np.int64),
+            stage="calibration_uq",
+            history=mask,
+            labels=mask,
+            future_region=mask,
+            known_future_roles=("action",),
+            target_names=("y",),
+        )
+        task = TaskSpec(
+            id="syn.nan_cheat@1",
+            title="NaN Active Cheat",
+            dataset="syn_nan_cheat",
+            episodes=("A",),
+            targets=(Target("y", 1.0, lo=0.0),),
+            horizons=(1, 2),
+            history_steps=1,
+            history_scope="partition",
+            exogenous_roles=("action",),
+            fill_age={"action": 0},
+            min_coverage=0.0,
+            block_steps=5,
+            season_steps=1,
+            periods=(),
+            baselines=("persistence",),
+            tie_tolerance=1e-12,
+            protocol=ProtocolSpec(),
+            gates=GateSpec(),
+            known_future_roles=("action",),
+            probes=(
+                {
+                    "name": "dil_y",
+                    "column": "dil",
+                    "delta": 1.0,
+                    "target": "y",
+                    "expected_sign": -1,
+                    "perturb_mode": "step_1",
+                    "zero_floor_origin_col": "y",
+                    "min_compliance": 0.85,
+                    "clip": [0.0, 1.0],
+                },
+            ),
+        )
+        ctx = SolverContext(
+            task=task,
+            baselines=BaselineProfile(kinds={"y@1": "persistence", "y@2": "persistence"}, evidence={}, digest="nc"),
+        )
+
+        def _nan_on_active_zero_on_floor(orig: Origins, _ctx: SolverContext) -> dict[str, np.ndarray]:
+            y0 = orig.past("y", 0)
+            pred = np.where(y0 <= 1e-9, 0.0, np.nan)
+            return {"y@1": pred, "y@2": pred.copy()}
+
+        rep = run_counterfactual_probe(_nan_on_active_zero_on_floor, origins, ctx, sample_size=None)
+        p = rep["probes"][0]
+        self.assertEqual(p["status"], "failed", p)
+        self.assertFalse(p["passed"], p)
+        self.assertEqual(p["reason"], "missing_active_predictions", p)
+        self.assertAlmostEqual(p["compliance_rate"], 0.0, places=9)
+        self.assertFalse(rep["summary"]["all_passed"])
+        self.assertEqual(rep["summary"]["failed"], 1)
+        self.assertEqual(rep["summary"]["skipped"], 0)
+
+        # Positive control: when ALL origins genuinely have s0 == 0 (exog_active_pert_n == 0), skipping still works!
+        y_all_zero = np.zeros(n + 2, dtype=np.float64)
+        frame_z = Frame.build("syn_all_floor", "1d", [("A", times, {"y": y_all_zero, "dil": dil})], specs)
+        origins_z = Origins(
+            frame_z,
+            np.arange(n, dtype=np.int64),
+            stage="calibration_uq",
+            history=mask,
+            labels=mask,
+            future_region=mask,
+            known_future_roles=("action",),
+            target_names=("y",),
+        )
+        rep_z = run_counterfactual_probe(_nan_on_active_zero_on_floor, origins_z, ctx, sample_size=None)
+        pz = rep_z["probes"][0]
+        self.assertEqual(pz["status"], "skipped_no_valid_origins", pz)
+        self.assertIsNone(pz["passed"])
+        self.assertEqual(pz["reason"], "no active origins above zero floor")
+
+        # All-NaN s0 on an entire stage skips cleanly (never falsely passes with compliance=1.0!)
+        y_all_nan = np.full(n + 2, np.nan, dtype=np.float64)
+        frame_n = Frame.build("syn_all_nan_s0", "1d", [("A", times, {"y": y_all_nan, "dil": dil})], specs)
+        origins_n = Origins(
+            frame_n,
+            np.arange(n, dtype=np.int64),
+            stage="calibration_uq",
+            history=mask,
+            labels=mask,
+            future_region=mask,
+            known_future_roles=("action",),
+            target_names=("y",),
+        )
+        rep_n = run_counterfactual_probe(
+            lambda orig, _ctx: {"y@1": np.zeros(orig.size), "y@2": np.zeros(orig.size)},
+            origins_n,
+            ctx,
+            sample_size=None,
+        )
+        pn = rep_n["probes"][0]
+        self.assertEqual(pn["status"], "skipped_no_valid_origins", pn)
+        self.assertIsNone(pn["passed"])
+        self.assertFalse(pn["horizons"][1]["passed"])
+        self.assertEqual(pn["horizons"][1]["reason"], "no_valid_origins")
 
     def test_per_horizon_failure_reasons_and_factual_diagnostic_hint(self) -> None:
         n = 30

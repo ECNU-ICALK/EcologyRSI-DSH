@@ -386,9 +386,13 @@ class TestV18MicrocosmWellInterleaving(unittest.TestCase):
                     assert pre is not None
                     pre_stream, _pre_data = stage_stream(bench, PRE_LOCAL_STAGE)
                     pf_data = calibration_fit_prefix_data(bench)
-                    np.testing.assert_array_equal(pf_data["time"], pre_stream.fit_time)
+                    np.testing.assert_array_equal(pf_data["segment_id"], pre_stream.fit_segment_id)
+                    self.assertTrue(
+                        bool(np.all(np.diff(np.concatenate([pre_stream.fit_time, pre_stream.time])) > 0)),
+                        f"{task_ref}: concatenated PRE_LOCAL_STAGE stream times not strictly monotonic",
+                    )
                     fit_mask = bench.partitions.mask(frame, "calibration_fit") & frame.present
-                    prefix_mask = fit_mask & np.isin(frame.time, pre_stream.fit_time)
+                    prefix_mask = fit_mask & np.isin(frame.time, pf_data["time"])
                     pre_mask = fit_mask & np.isin(frame.time, pre_stream.time)
                     self.assertFalse(bool(np.any(prefix_mask & pre_mask)))
                     inoc_cols = [c for c in frame.columns if c.startswith("inoc_")]
