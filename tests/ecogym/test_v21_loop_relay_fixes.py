@@ -369,7 +369,13 @@ class TestV21AutoFastTrackDoubleDeadlock(unittest.TestCase):
         ]
         self.assertTrue(evo._fast_track(6, cands, v_run3_ucb))
         self.assertTrue(evo._fast_track(6, cands, v_run3_nonpos))
-        self.assertFalse(evo._fast_track(8, cands, v_run3_ucb))  # final generation stays agent-verified
+        # V33: final generation follows principled VOI (stays fast-track when VOI confirms template dominance
+        # and candidates only edit template/bounded docs; forces full agent episodes when non-template agent
+        # instructions changed or agent has positive VOI over template).
+        self.assertTrue(evo._fast_track(8, cands, v_run3_ucb))
+        substantive_cands = [{"name": "a", "template_only": False, "trivial_doc_edit": False}]
+        self.assertFalse(evo._fast_track(8, substantive_cands, v_run3_ucb))
+        self.assertFalse(evo._fast_track(8, cands, v_positive))
 
 
 class TestV21UnifiedBootstrapGraduationAndFrontier(unittest.TestCase):

@@ -605,17 +605,31 @@ class SuiteFWERAndSegmentBootstrapTests(unittest.TestCase):
     def test_stochastic_min_delta_strictness_intact(self) -> None:
         frame = _synthetic_frame(240, seed=19)
         tasks = [_synthetic_task(f"stoch.t{i}@1", dataset=f"s{i}") for i in range(4)]
-        pairs = []
+        pairs_subfloor = []
+        pairs_single_rep = []
+        pairs_pareto = []
         for task in tasks:
             bench = _make_bench(frame, task)
-            # Tiny uniform gain ~0.002 (< min_delta=0.005)
-            inc = _make_eval(bench, "model_selection", 0.700, name="inc")
-            cand = _make_eval(bench, "model_selection", 0.698, name="cand")
-            pairs.append(TaskPair(task.id, (cand, cand), (inc, inc), group=task.dataset))
+            # Sub-floor gain ~0.0004 (< pareto_floor=0.001) must still reject as below_practical_delta
+            inc = _make_eval(bench, "model_selection", 0.7000, name="inc")
+            cand_tiny = _make_eval(bench, "model_selection", 0.6996, name="cand_tiny")
+            pairs_subfloor.append(TaskPair(task.id, (cand_tiny, cand_tiny), (inc, inc), group=task.dataset))
+            # Gain ~0.002 (< min_delta=0.005, > pareto_floor=0.001):
+            # - un-replicated (r=1) stochastic still rejects as below_practical_delta;
+            # - replicated (r=2) strictly-positive 4/4+ zero-regression gain adopts via unified FWER pareto_improvement.
+            cand = _make_eval(bench, "model_selection", 0.6980, name="cand")
+            pairs_single_rep.append(TaskPair(task.id, (cand,), (inc,), group=task.dataset))
+            pairs_pareto.append(TaskPair(task.id, (cand, cand), (inc, inc), group=task.dataset))
         gates = SuiteGates(min_delta=0.005, confidence=0.95, resamples=300)
-        dec = compare_suite(pairs, gates, "stoch-seed", deterministic=False)
-        self.assertFalse(dec.adopted)
-        self.assertEqual(dec.reason, "below_practical_delta")
+        dec_subfloor = compare_suite(pairs_subfloor, gates, "stoch-seed", deterministic=False)
+        self.assertFalse(dec_subfloor.adopted)
+        self.assertEqual(dec_subfloor.reason, "below_practical_delta")
+        dec_r1 = compare_suite(pairs_single_rep, gates, "stoch-seed", deterministic=False)
+        self.assertFalse(dec_r1.adopted)
+        self.assertEqual(dec_r1.reason, "below_practical_delta")
+        dec_pareto = compare_suite(pairs_pareto, gates, "stoch-seed", deterministic=False)
+        self.assertTrue(dec_pareto.adopted)
+        self.assertEqual(dec_pareto.reason, "pareto_improvement")
 
     def test_segment_aware_bootstrap_clusters_by_physical_segment_id(self) -> None:
         # 720 hourly rows = 30 calendar days, grouped into 15 physical segments (48 rows = 2 days each)

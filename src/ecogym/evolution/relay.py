@@ -10,6 +10,7 @@ statistical power and zero selection-bias contamination at the final adoption ga
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -3666,20 +3667,361 @@ def select_local_finalists(
     return kept, pruned
 
 
+RELAY_STAGE_CHECKPOINT_SCHEMA = "ecogym.relay-stage-checkpoint/1"
+
+
+def _serialize_fp_keys(fps: Sequence[Any] | set[Any] | None) -> list[Any]:
+    """Encode nested fingerprint tuples into deterministic JSON-safe lists."""
+
+    if not fps:
+        return []
+    out: list[Any] = []
+    for item in fps:
+        if isinstance(item, (list, tuple)):
+            out.append([
+                list(elem) if isinstance(elem, (list, tuple)) else elem
+                for elem in item
+            ])
+        elif item is not None:
+            out.append(item)
+    out.sort(key=lambda x: str(x))
+    return out
+
+
+def _deserialize_fp_keys(raw_fps: Sequence[Any] | None) -> set[tuple[Any, ...]]:
+    """Restore JSON-serialized fingerprint keys back into hashable nested tuples."""
+
+    out: set[tuple[Any, ...]] = set()
+    if not isinstance(raw_fps, Sequence) or isinstance(raw_fps, (str, bytes)):
+        return out
+    for item in raw_fps:
+        if not isinstance(item, (list, tuple)) or not item:
+            continue
+        norm: list[Any] = []
+        valid = True
+        for elem in item:
+            if isinstance(elem, (list, tuple)):
+                if all(isinstance(s, (str, int, float, bool)) or s is None for s in elem):
+                    norm.append(tuple(elem))
+                else:
+                    valid = False
+                    break
+            elif isinstance(elem, (str, int, float, bool)) or elem is None:
+                norm.append(elem)
+            else:
+                valid = False
+                break
+        if valid and norm:
+            out.add(tuple(norm))
+    return out
+
+
+def build_relay_stage_checkpoint(
+    *,
+    run_id: str,
+    generation: int,
+    stage: int,
+    total_stages: int,
+    plan_id: str,
+    incumbent_digest: str,
+    measurement: str,
+    base_measurement: str | None = None,
+    orchestration_digest: str | None = None,
+    expert_until: int | str | None = None,
+    guidance: Mapping[str, str] | None = None,
+    tasks: Sequence[str] = (),
+    candidates: Sequence[Mapping[str, Any]] = (),
+    episodes: Sequence[Mapping[str, Any]] = (),
+    ranking: Sequence[Mapping[str, Any]] = (),
+    leader: Mapping[str, Any] | None = None,
+    elites: Sequence[Mapping[str, Any]] = (),
+    fast_track: bool = False,
+    starting_next_digest: str = "",
+    starting_next_label: str = "incumbent",
+    incumbent_baseline: Mapping[str, float] | None = None,
+    stage_seen: Sequence[str] | set[str] | None = None,
+    stage_seen_fps: Sequence[Any] | set[Any] | None = None,
+    balance_scores: Mapping[str, float] | None = None,
+    task_difficulty: Mapping[str, float] | None = None,
+    checkpointed_at: float | None = None,
+) -> dict[str, Any]:
+    """Build a canonical JSON-safe mid-round relay stage checkpoint for ledger persistence.
+
+    Persisted inside ``relay_stage_finished`` so a VM preemption mid-round (e.g. after Stage 1 or
+    Stage 2 completes) resumes cleanly from the next stage or finalist promotion without discarding
+    hours of completed relay work or losing fresh stage incumbent baselines.
+    """
+
+    clean_cands = [
+        {k: v for k, v in cand.items() if k != "harness"}
+        for cand in candidates
+        if isinstance(cand, Mapping)
+    ]
+    clean_baseline = {
+        str(k): round(float(v), 6)
+        for k, v in (incumbent_baseline or {}).items()
+        if is_finite(v)
+    }
+    clean_balance = {
+        str(k): round(float(v), 6)
+        for k, v in (balance_scores or {}).items()
+        if is_finite(v)
+    }
+    clean_diff = {
+        str(k): round(float(v), 6)
+        for k, v in (task_difficulty or {}).items()
+        if is_finite(v)
+    }
+    clean_guidance = (
+        {str(k): str(v) for k, v in guidance.items()}
+        if isinstance(guidance, Mapping)
+        else None
+    )
+    return {
+        "schema": RELAY_STAGE_CHECKPOINT_SCHEMA,
+        "run_id": str(run_id),
+        "generation": int(generation),
+        "stage": int(stage),
+        "total_stages": int(total_stages),
+        "plan_id": str(plan_id),
+        "incumbent": str(incumbent_digest),
+        "measurement": str(measurement),
+        **({"base_measurement": str(base_measurement)} if base_measurement else {}),
+        **({"orchestration_digest": str(orchestration_digest)} if orchestration_digest else {}),
+        **(
+            {"expert_until": expert_until}
+            if isinstance(expert_until, (int, str)) and not isinstance(expert_until, bool)
+            else {}
+        ),
+        **({"guidance": clean_guidance} if clean_guidance is not None else {}),
+        "tasks": [str(t) for t in tasks if t],
+        "candidates": clean_cands,
+        "episodes": [dict(ep) for ep in episodes if isinstance(ep, Mapping)],
+        "ranking": [dict(row) for row in ranking if isinstance(row, Mapping)],
+        "leader": dict(leader) if isinstance(leader, Mapping) else {},
+        "elites": [dict(el) for el in elites if isinstance(el, Mapping)],
+        "fast_track": bool(fast_track),
+        "starting_next": {
+            "digest": str(starting_next_digest or incumbent_digest),
+            "label": str(starting_next_label or "incumbent"),
+        },
+        "incumbent_baseline": clean_baseline,
+        "stage_seen": sorted({str(b) for b in (stage_seen or ()) if b}),
+        "stage_seen_fps": _serialize_fp_keys(stage_seen_fps),
+        **({"balance_scores": clean_balance} if clean_balance else {}),
+        **({"task_difficulty": clean_diff} if clean_diff else {}),
+        "finished": True,
+        "checkpointed_at": float(checkpointed_at if checkpointed_at is not None else time.time()),
+    }
+
+
+def extract_relay_stage_checkpoints(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    generation: int,
+    incumbent_digest: str,
+    measurement: str,
+    base_measurement: str | None = None,
+    allow_base_measurement: bool = False,
+) -> dict[int, dict[str, Any]]:
+    """Extract valid completed mid-round relay stage checkpoints matching ``generation``, ``incumbent_digest``,
+    and ``measurement`` (or ``base_measurement`` when ``allow_base_measurement=True``).
+
+    Accepts both raw ``relay_stage_finished`` event bodies (carrying a nested ``checkpoint`` dict) and
+    folded ``view['rounds'][-1]['relay_stages']`` entries, returning the latest valid checkpoint per stage.
+    """
+
+    found: dict[int, dict[str, Any]] = {}
+    for raw in records:
+        if not isinstance(raw, Mapping):
+            continue
+        nested = raw.get("checkpoint")
+        src: Mapping[str, Any] = nested if isinstance(nested, Mapping) else raw
+        stage_num_raw = src.get("stage", raw.get("stage"))
+        if isinstance(stage_num_raw, bool) or not isinstance(stage_num_raw, int) or stage_num_raw < 1:
+            continue
+        rec_gen = src.get("generation", raw.get("generation"))
+        if rec_gen is not None and (isinstance(rec_gen, bool) or int(rec_gen) != int(generation)):
+            continue
+        is_finished = bool(src.get("finished") or raw.get("finished") or isinstance(nested, Mapping))
+        if not is_finished:
+            continue
+        rec_inc = str(src.get("incumbent") or raw.get("incumbent") or "")
+        if rec_inc and incumbent_digest and rec_inc != incumbent_digest:
+            continue
+        rec_meas = str(src.get("measurement") or raw.get("measurement") or "")
+        rec_base = str(src.get("base_measurement") or raw.get("base_measurement") or "")
+        if rec_meas:
+            meas_ok = rec_meas == measurement or (
+                allow_base_measurement
+                and bool(base_measurement)
+                and bool(rec_base)
+                and rec_base == base_measurement
+            )
+            if not meas_ok:
+                continue
+        else:
+            # Reject checkpoints lacking measurement identity unless caller explicitly passed empty measurement
+            if measurement:
+                continue
+        plan_id = str(src.get("plan_id") or raw.get("plan_id") or "")
+        if not plan_id:
+            continue
+        normalized: dict[str, Any] = {
+            **dict(raw),
+            **dict(src),
+            "stage": int(stage_num_raw),
+            "generation": int(generation),
+            "plan_id": plan_id,
+            "finished": True,
+        }
+        if not normalized.get("candidates") and isinstance(raw.get("candidates"), Sequence):
+            normalized["candidates"] = [dict(c) for c in raw["candidates"] if isinstance(c, Mapping)]
+        if not normalized.get("tasks") and isinstance(raw.get("tasks"), Sequence):
+            normalized["tasks"] = [str(t) for t in raw["tasks"] if t]
+        found[int(stage_num_raw)] = normalized
+    return found
+
+
+def restore_relay_checkpoint_state(
+    checkpoints: Mapping[int, Mapping[str, Any]],
+    *,
+    total_stages: int,
+    default_starting_digest: str,
+    default_starting_label: str = "incumbent",
+    default_elites: Sequence[Mapping[str, Any]] = (),
+    beam_width: int = 1,
+) -> dict[str, Any]:
+    """Reconstruct contiguous completed relay stage state ``1..k`` for clean preemption resume.
+
+    Stops at the first missing stage so out-of-order/incomplete stages are never skipped. Restores
+    ``completed_stages``, ``starting_digest``/``starting_label``, ``stage_elites``, ``stage_seen``,
+    ``stage_seen_fps``, merged ``incumbent_baseline``, ``balance_scores``, ``task_difficulty``, and
+    ``expert_until``/``guidance`` snapshot metadata.
+    """
+
+    bw = max(1, int(beam_width))
+    completed_stages: list[dict[str, Any]] = []
+    starting_digest = str(default_starting_digest)
+    starting_label = str(default_starting_label or "incumbent")
+    stage_elites: list[dict[str, Any]] = [dict(item) for item in default_elites[:bw] if isinstance(item, Mapping)]
+    stage_seen: set[str] = set()
+    stage_seen_fps: set[tuple[Any, ...]] = set()
+    incumbent_baseline: dict[str, float] = {}
+    balance_scores: dict[str, float] = {}
+    task_difficulty: dict[str, float] = {}
+    archived_digests: dict[str, str] = {}
+    expert_until: int | str | None = None
+    guidance: dict[str, str] | None = None
+
+    last_completed = 0
+    for stage in range(1, max(1, int(total_stages)) + 1):
+        ckpt = checkpoints.get(stage)
+        if not isinstance(ckpt, Mapping) or not ckpt.get("finished"):
+            break
+        last_completed = stage
+        stage_rec = dict(ckpt)
+        completed_stages.append(stage_rec)
+        for cand in stage_rec.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            dig = str(cand.get("digest") or "")
+            if dig:
+                lbl = str(cand.get("label") or cand.get("name") or dig[:12])
+                archived_digests[lbl] = dig
+            beh = str(cand.get("behavior") or "")
+            if beh:
+                stage_seen.add(beh)
+        for beh in stage_rec.get("stage_seen") or ():
+            if beh:
+                stage_seen.add(str(beh))
+        stage_seen_fps.update(_deserialize_fp_keys(stage_rec.get("stage_seen_fps")))
+        if isinstance(stage_rec.get("incumbent_baseline"), Mapping):
+            for tid, val in stage_rec["incumbent_baseline"].items():
+                fv = finite_float(val)
+                if fv is not None:
+                    incumbent_baseline[str(tid)] = fv
+        # Also fold any fresh usable incumbent episodes directly from the stage's episode list
+        ep_inc_by_task: dict[str, list[float]] = {}
+        for ep in stage_rec.get("episodes") or ():
+            if (
+                isinstance(ep, Mapping)
+                and ep.get("role") == "incumbent"
+                and ep.get("status") in SCORED_STATUSES
+                and score_usable(ep.get("score_status"), ep.get("score_rejudged"))
+                and is_finite(ep.get("score"))
+            ):
+                tid = str(ep.get("task") or "")
+                if tid:
+                    ep_inc_by_task.setdefault(tid, []).append(float(ep["score"]))
+        for tid, vals in ep_inc_by_task.items():
+            if tid not in incumbent_baseline and vals:
+                incumbent_baseline[tid] = round(sum(vals) / len(vals), 6)
+        if isinstance(stage_rec.get("balance_scores"), Mapping) and stage_rec["balance_scores"]:
+            balance_scores = {
+                str(k): float(v)
+                for k, v in stage_rec["balance_scores"].items()
+                if is_finite(v)
+            }
+        if isinstance(stage_rec.get("task_difficulty"), Mapping) and stage_rec["task_difficulty"]:
+            task_difficulty = {
+                str(k): float(v)
+                for k, v in stage_rec["task_difficulty"].items()
+                if is_finite(v)
+            }
+        raw_until = stage_rec.get("expert_until")
+        if isinstance(raw_until, (int, str)) and not isinstance(raw_until, bool):
+            expert_until = raw_until
+        if isinstance(stage_rec.get("guidance"), Mapping):
+            guidance = {str(k): str(v) for k, v in stage_rec["guidance"].items()}
+        sn = stage_rec.get("starting_next")
+        leader = stage_rec.get("leader")
+        if isinstance(sn, Mapping) and sn.get("digest"):
+            starting_digest = str(sn["digest"])
+            starting_label = str(sn.get("label") or starting_digest[:12])
+        elif isinstance(leader, Mapping) and leader.get("advanced") and leader.get("digest"):
+            starting_digest = str(leader["digest"])
+            starting_label = str(leader.get("label") or leader.get("name") or starting_digest[:12])
+        if isinstance(stage_rec.get("elites"), list) and stage_rec["elites"]:
+            stage_elites = [dict(item) for item in stage_rec["elites"][:bw] if isinstance(item, Mapping)]
+
+    return {
+        "completed_stages": completed_stages,
+        "last_completed_stage": last_completed,
+        "next_stage": last_completed + 1,
+        "all_stages_complete": last_completed >= max(1, int(total_stages)),
+        "starting_digest": starting_digest,
+        "starting_label": starting_label,
+        "stage_elites": stage_elites,
+        "stage_seen": stage_seen,
+        "stage_seen_fps": stage_seen_fps,
+        "incumbent_baseline": incumbent_baseline,
+        "balance_scores": balance_scores,
+        "task_difficulty": task_difficulty,
+        "archived_digests": archived_digests,
+        "expert_until": expert_until,
+        "guidance": guidance,
+    }
+
+
 __all__ = [
     "MIN_STAGE_MINUTES",
+    "RELAY_STAGE_CHECKPOINT_SCHEMA",
     "RELAY_STEPPING_STONE_MAX_LOSS",
     "SEVERE_SLOW_RUNTIME_SECONDS",
+    "build_relay_stage_checkpoint",
     "effective_relay_batch",
     "effective_relay_candidates",
     "effective_relay_finalists",
     "effective_relay_stages",
     "effective_stage_minutes",
+    "extract_relay_stage_checkpoints",
     "is_locally_degraded_smoke",
     "pick_stage_elites",
     "pick_stage_leader",
     "rank_stage_candidates",
     "render_relay_brief",
+    "restore_relay_checkpoint_state",
     "select_finalists",
     "select_local_finalists",
     "select_stage_tasks",
