@@ -397,12 +397,12 @@ class TestCPUReviewFixes(unittest.TestCase):
         )
         self.assertTrue(res_imp["passed"], res_imp)
 
-        # Without min_probe_pass_rate (None), required_rate = 1.0 - 0.15 = 0.85 stays unchanged
-        res_legacy, _ = apply_probe_non_regression_guard(
+        # V35 strict mode (min_probe_pass_rate=None): aligns with outer evaluate_probe_gate (required=1.0)
+        res_strict, _ = apply_probe_non_regression_guard(
             sel, cand_75, start_p, require_probes=True, min_probe_pass_rate=None
         )
-        self.assertFalse(res_legacy["passed"])
-        self.assertAlmostEqual(res_legacy["required_probe_pass_rate"], 0.85, places=4)
+        self.assertFalse(res_strict["passed"])
+        self.assertAlmostEqual(res_strict["required_probe_pass_rate"], 1.0, places=4)
 
 
 class TestBatchAGatesLoopAndModeBFixes(unittest.TestCase):

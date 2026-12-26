@@ -638,9 +638,14 @@ class TestV28GatewayAndRunnerResilience(unittest.TestCase):
                 with mock.patch.object(clock, "now", return_value=t0 + 1100.0):
                     h1 = cb()
                     h2 = cb()
+                    h3 = cb()
                 self.assertIsNotNone(h1)
                 self.assertIn("85%", h1 or "")
-                self.assertIsNone(h2)  # strictly one-shot!
+                # V35: early pacing never swallows the independent midpoint_zero_eval checkpoint;
+                # subsequent calls return None (both strictly one-shot!).
+                self.assertIsNotNone(h2)
+                self.assertIn("中段检查点", h2 or "")
+                self.assertIsNone(h3)
                 self.assertEqual(gw.pacing_hints_emitted, 1)
                 self.assertEqual(_gateway_telemetry(SimpleNamespace(), gw)["pacing_hints_emitted"], 1)
             finally:

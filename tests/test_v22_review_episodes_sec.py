@@ -741,11 +741,13 @@ class ToolsAndRunnerTelemetryTests(unittest.TestCase):
         self.assertEqual(blocked["reason"], "probe_unverified_low_budget")
         self.assertIsNotNone(warn)
 
-        # When min_probe_pass_rate is None or 0.0 and start_pr == 0.0, keeps backward-compatible pass
-        ok_none, _ = apply_probe_non_regression_guard(
+        # V35 strict mode (min_probe_pass_rate=None) fails closed on skipped_low_budget even when start_pr == 0.0;
+        # explicit calibrated min_probe_pass_rate=0.0 preserves non-blocking pass.
+        blocked_none, _ = apply_probe_non_regression_guard(
             sel, low_budget, zero_start, require_probes=True, min_probe_pass_rate=None
         )
-        self.assertTrue(ok_none["passed"])
+        self.assertFalse(blocked_none["passed"])
+        self.assertEqual(blocked_none["reason"], "probe_unverified_low_budget")
         ok_zero, _ = apply_probe_non_regression_guard(
             sel, low_budget, zero_start, require_probes=True, min_probe_pass_rate=0.0
         )

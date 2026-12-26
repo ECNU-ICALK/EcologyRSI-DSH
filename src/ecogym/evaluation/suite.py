@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -1516,12 +1516,20 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 mode="outer",
             )
             if cand_proto_v.ok:
-                gate_verdict = cand_proto_v
-                probe_failures = dict(gate_verdict.probe_failures)
-                diagnostic_violations = dict(gate_verdict.diagnostic_violations)
-                diagnostic_errors = dict(gate_verdict.diagnostic_errors)
-                probe_blocked = not gate_verdict.probe_passed
-                diag_blocked = not gate_verdict.diag_passed
+                if not gate_verdict.ok:
+                    gate_verdict = replace(
+                        cand_proto_v,
+                        incumbent_probe_pass_rate=(
+                            cand_proto_v.incumbent_probe_pass_rate
+                            if cand_proto_v.incumbent_probe_pass_rate is not None
+                            else gate_verdict.incumbent_probe_pass_rate
+                        ),
+                    )
+                    probe_failures = dict(gate_verdict.probe_failures)
+                    diagnostic_violations = dict(gate_verdict.diagnostic_violations)
+                    diagnostic_errors = dict(gate_verdict.diagnostic_errors)
+                    probe_blocked = not gate_verdict.probe_passed
+                    diag_blocked = not gate_verdict.diag_passed
                 if not degraded:
                     cand_scores_v = [v.candidate for v in verdicts if math.isfinite(v.candidate)]
                     cand_mean_score = (

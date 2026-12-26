@@ -2990,7 +2990,7 @@ def extract_points(
         tasks_list = decision.get("tasks") or []
         has_ambiguous_dual_scale = bool(
             not raw_cand_scale
-            and inc_scale in (EVAL_SCALE_TEMPLATE, EVAL_SCALE_EPISODE)
+            and inc_scale == EVAL_SCALE_TEMPLATE
             and cand_by_scale is not None
             and (sc_view_map.get("tasks") or sc_view_map.get("score") is not None)
             and (other_view_map.get("tasks") or other_view_map.get("score") is not None)

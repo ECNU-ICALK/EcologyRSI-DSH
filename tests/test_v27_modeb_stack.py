@@ -303,7 +303,7 @@ class V27ModeBStackTests(unittest.TestCase):
             else:
                 self.assertGreater(float(np.max(np.abs(x_cm1[idx_r] - x_cm0[idx_r]))), 0.0)
 
-        # Auto-inferred masked pair from spec["probes"] (expected_sign == 0)
+        # V35 RC-2.3: spec["probes"] auto-inference is strictly retired; masking requires explicit action_policy
         spec_with_probe = {
             **spec,
             "probes": [
@@ -316,8 +316,13 @@ class V27ModeBStackTests(unittest.TestCase):
             ],
         }
         item_probe = {**item, "spec": spec_with_probe}
-        _, _, schema_auto = tab_feat.build_tabular_train_dataset([item_probe])
-        self.assertEqual(schema_auto["action_policy"]["air_temperature"]["co2_setpoint_effective"], "masked")
+        _, _, schema_no_auto = tab_feat.build_tabular_train_dataset([item_probe])
+        self.assertNotIn("action_policy", schema_no_auto)
+        _, _, schema_explicit = tab_feat.build_tabular_train_dataset(
+            [item_probe],
+            action_policy={"air_temperature": {"co2_setpoint_effective": "masked"}},
+        )
+        self.assertEqual(schema_explicit["action_policy"]["air_temperature"]["co2_setpoint_effective"], "masked")
 
         # Backward compatibility: control_blind=True keeps action_future_slots == 0
         _, _, schema_cb = tab_feat.build_tabular_train_dataset([item], feature_schema={"control_blind": True})

@@ -1,6 +1,6 @@
 # EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
 
-> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V30 主干合入，共 `2,242` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V35 全链路根因重构，共 `2,670` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
 > [← 返回主 README](../README.md)
 
 ## 目录索引
@@ -56,7 +56,7 @@
 | **⑥ 验真经验库** | `memory/lessons.md` | 经宿主隐藏期结果交叉校验后沉淀的规律与反模式（受 VEEL 账本引用防幻觉审查） |
 | **⑦ Mode B 清单（可选）** | `template/model_tools.json` | 遵循 `ecogym.model-tools/1` 规范，声明受控外部模型工具与独立训练工件（附内容哈希与安全策略），支持 `ecogym harness bundle` / `import` 跨机迁移 |
 
-> **关键防漂移约束**：纯文档外壳改动（仅改动 `instructions.md` 或 `memory/lessons.md` 且行数 `≤ TRIVIAL_DOC_SHELL_MAX_LINES = 10`）与补丁超过 `PATCH_LIMIT = 60,000` 字符的变更会被外循环直接拦截；单次进化运行中，所有候选版本均可经 `ecogym harness diff <A> <B>` 逐行审查。
+> **关键防漂移约束**：纯文档外壳改动（仅改动 `instructions.md` ≤ `15` 行或 `memory/lessons.md` ≤ `40` 行，由 `diff_policy.TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH` 统一定义）在快车道/去重检查中视为非实质壳变更，常规轮次不可借单行注释绕过功能克隆去重，且补丁超过 `PATCH_LIMIT = 60,000` 字符的变更会被外循环直接拦截；单次进化运行中，所有候选版本均可经 `ecogym harness diff <A> <B>` 逐行审查。
 
 ### A2 操作系统沙箱与流式裁判协议
 
@@ -103,7 +103,7 @@
 | **零 LLM 数据图谱（Data Atlas）** | [`evolution/atlas.py`](../src/ecogym/evolution/atlas.py) | 确定性按域/任务分组画像 + **Thresholdout 双折残差探测**（仅在早折 `calibration_pre` 排序候选信号，在 `calibration_uq` 仅消耗 1-bit 符号确认）+ 文本脱敏 `sanitize_discovery_text`，为评审智能体提供无幻觉数据先验。 |
 | **可验证经验库（VEEL）** | [`evolution/experience.py`](../src/ecogym/evolution/experience.py)<br>[`evolution/playbook.py`](../src/ecogym/evolution/playbook.py) | 基于账本哈希对每次候选变更给出 **6 类客观裁定**：`CONFIRMED_WIN`、`CONFIRMED_MICRO_STEP`、`TRADE_OFF_SPECIALIST`、`INEFFECTIVE_NOOP`、`LOCAL_TO_HIDDEN_ILLUSION`、`CONFIRMED_REGRESSION`（另含 `INCONCLUSIVE_NOISE`）。自动维护谱系链 `lineage_chain.md`（最多 16 跳）、试验日志 `trial_journal.md`（最多 24 行）、宿主校验的增量打法手册 `experience_bank.md`（最多 36 条，6 类标签含 `engineering_ops` 免责项，7 种受控操作 `ADD/SUPPORT/REFINE_CONDITION/REFUTE/MERGE/MARK_ABSORBED/DEPRECATE`，强制核验账本引用杜绝编造经验）以及 **7 维机理覆盖审计**。 |
 | **Top-K 正交束搜索** | [`evolution/beam.py`](../src/ecogym/evolution/beam.py) | `--beam-width 1..4`（最大 `MAX_BEAM_WIDTH = 4`）通过 `assign_beam_branch_charters()` 为并行分支分配正交机理探索章程，固定总候选预算 `sum(quotas) == C`；各分支每次调用 `screen_templates` 即实时写入 `sibling_screens` / `evidence/sibling_screens.md`，阻断不同分支重复试错。 |
-| **多阶段接力赛马** | [`evolution/relay.py`](../src/ecogym/evolution/relay.py) | `--relay-stages 1..3`（每阶段最少 `MIN_STAGE_MINUTES = 35` 分钟评审预算）。`select_stage_tasks()` 按基线难度蛇形均衡抽取分层小批（2 阶段首段占比 `56%`，多阶段 `42%`），晋级领跑者进入后续复核；`effective_relay_finalists()` 根据套件任务数动态限制决赛席位，保护 Bonferroni 校正后的符号秩检验统计功效。 |
+| **多阶段接力赛马** | [`evolution/relay.py`](../src/ecogym/evolution/relay.py) | `--relay-stages 1..3`（每阶段最少 `MIN_STAGE_MINUTES = 20` 分钟评审预算）。`select_stage_tasks()` 按基线难度蛇形均衡抽取分层小批（2 阶段首段占比 `56%`，多阶段 `42%`），晋级领跑者进入后续复核；`effective_relay_finalists()` 根据套件任务数动态限制决赛席位，保护 Bonferroni 校正后的符号秩检验统计功效；排名与决赛席位筛选采用与外循环一致的对称可行性优先门控（无乘法打折）。 |
 | **3 生态位帕累托档案** | [`evolution/pareto.py`](../src/ecogym/evolution/pareto.py) | 以仿射不变行为距离 `behavior_distance`（阈值 `BEHAVIOR_DIST_MIN = 0.015`）维护 3 生态位岛屿；支持停滞支系淘汰（连续 `CLADE_STAGNANT_CHILDREN = 2` 子代增益 `< 0.001`、满 `3` 子代触发）与跨分支互补交叉配对（`HORIZON_SIBLING_CROSSOVER_MIN_WIN = 0.002`）。 |
 | **冷启动与自动快通** | [`evolution/loop.py`](../src/ecogym/evolution/loop.py) | `--bootstrap-max-steps 3` 在弱起点（`< 0.05`）上先做确定性模板冷启动；开启 `--auto-fast-track` 后，当 `≥ 85%`（接力下 `≥ 75%`）智能体回合保留起点模板时自动切换至确定性模板快筛，每 `VOI_REPROBE_INTERVAL = 4` 代或连续 `FAST_TRACK_STALL_RESET = 3` 代停滞及**最后一代**自动回归完整智能体回合（`agent_episode`）。确定性快筛支持 Holm-Bonferroni FWER 控制的 `pareto_improvement`（`PARETO_MIN_DELTA = 0.001`，容忍平手 `0.0005`）。 |
 
@@ -254,7 +254,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
    - 按统一数据日历依次划分为 `calibration_fit` ‖ `calibration_uq` ‖ `model_selection` ‖ `validation` ‖ `final_test`，全部 4 处相邻边界均插入隔离带（小时级 `24h`、微宇宙 `3d`、日尺度 `7d`）。
    - 智能体仅可见前两段；隐藏期 `model_selection` 仅宿主裁判可见；封存期 `validation` 与 `final_test` 由 SQLite `exposures` 表原子锁管控，**必须先完成 `validation` 方可解锁 `final_test`**。
 2. **维度 2 · 任务留出与原生 LODO 零样本未见域**：进化全程仅使用 `train` 集合，未见站点/隔间与多域套件中的未见生态域（如 `bioreactor`）仅在进化结束后一次性执行 `ecogym evolve verify --holdout`。
-3. **维度 3 · `@2` 物理单元严格零交集**（[`task/isolation.py`](../src/ecogym/task/isolation.py)）：`check_suite_physical_isolation()` 在套件加载与 `verify.py` 验收时双重校验训练/留出、开发/封存及 OOD 校准/选择期的物理培养孔 ID 严格零交集，阻断跨运行及 Mode B 跨任务制品的实体走私。
+3. **维度 3 · `@2` 物理单元严格零交集**（[`task/isolation.py`](../src/ecogym/task/isolation.py)）：`check_suite_physical_isolation()` 在套件加载与 `verify.py` 验收时强制四重校验——训练/留出、开发/封存、OOD 校准/选择期以及同侧跨任务 `(fit(A) ∪ uq(A)) ∩ ms(B) == ∅` 的物理培养孔 ID 严格零交集，阻断跨运行及 Mode B 跨任务制品的实体走私（V35 同步将 `LOADER_VERSION` 升级至 `"ecogym.loaders/6"`，因此 V35 起的新 `@2` 实跑不可与历史 V21–V34 `@2` 分数直接混比）。
 4. **野外稀疏传感器逐目标/逐格独立准入（V29+V30）**（[`protocol/origins.py`](../src/ecogym/protocol/origins.py)、[`evaluation/scoring.py`](../src/ecogym/evaluation/scoring.py)）：
    - 当任务声明 `protocol.min_history_finite`（如 `aquatics.neon.lakes@1` 设为 `4`）时，`eligible_cells()` / `eligible_per_target()` 对每个 `(target, horizon)` 独立判定有效起点，不因单一缺测通道（例如叶绿素传感器离线）丢弃同期正常的水温与溶氧数据；`objective()` 仅在活跃计分格上重归一化权重。
    - `_guard_sparse_calibration_split()` 通过单调二分搜索（`leftmost_cut` / `rightmost_cut`）仅在 `calibration_fit | calibration_uq` 内部微调分割点，确保校准两折均具备足够有限样本，**绝不移动 `model_selection` 或封存期边界**。
@@ -668,9 +668,9 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 - **`evolve run` 常用参数**：
   - 进化规模与调度：`--suite`、`--harness seed|latest|<digest>`、`--generations`、`--candidates`、`--repeats`、`--gen0-auto-repeats`、`--concurrency`、`--resume evo:<id>`
-  - 探索与提速：`--beam-width 1..4`、`--relay-stages 1..3`（每阶段最少 `35` 分钟）、`--bootstrap-max-steps`、`--auto-fast-track`、`--reuse-incumbent`、`--method-research autonomous|internal|supplied`
+  - 探索与提速：`--beam-width 1..4`、`--relay-stages 1..3`（每阶段最少 `20` 分钟）、`--bootstrap-max-steps`、`--auto-fast-track`、`--reuse-incumbent`、`--method-research autonomous|internal|supplied`
   - 预算与推理：`--minutes`（单回合清醒预算）、`--evolver-minutes`（评审预算）、`--episode-reasoning-effort off|low|high|max`
-  - Mode B 开关：`--model-tools`、`--model-acquire`（默认开）、`--model-training`（默认开）、`--pretrained-models`（默认关）、`--model-device auto|cuda|mps|cpu`
+  - Mode B 开关：`--model-tools`、`--model-acquire`（默认开）、`--model-training`（默认开）、`--pretrained-models`（核心库默认 `model_pretrained_enabled=False`；Colab Mode B GPU 模板显式预设 `True`）、`--model-device auto|cuda|mps|cpu`
 - **全部常用环境变量**：
 
 | 环境变量 | 默认值 | 用途 |
@@ -689,9 +689,9 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ### E3 Colab 云端笔记本清单与 DSH 服务接口
 
-- **2 份全 5 域 19 套件主线笔记本（已同步至 V26–V29）**：
-  - Mode A 纯 CPU（24h Google Drive 持久化 + NEON 天气叠加）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
-  - Mode B 自主 GPU（L4/A100 零预下载 + `ECOGYM_MAX_GPU_JOBS` 显存缩放）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
+- **2 份全 5 域 19 套件主线笔记本（已同步至 V35，经 `scripts/build_colab_release.py --release v35` 生成确定性源码包与 6 变体模板）**：
+  - Mode A 纯 CPU（24h Google Drive 持久化 + NEON 天气叠加 + 持久化 `verify_failed` / `LeakageError` 留出恢复守卫）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
+  - Mode B 自主 GPU（L4/A100 显式预设 `model_pretrained_enabled=True` + Cell 2 CUDA `torch`/`onnxruntime` ABI 约束钉住 + Cell 3 版本感知 `replay_code` + `ECOGYM_MAX_GPU_JOBS` 显存缩放）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
 - **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 `36+` 路由，覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
 

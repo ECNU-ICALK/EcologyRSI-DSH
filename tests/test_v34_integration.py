@@ -81,10 +81,25 @@ class TestV34Seam1MicrocosmSplitsAndPreFoldDegeneracy(unittest.TestCase):
             ev2 = Evaluation(Genome("r"), ps2, ps2.baseline.copy(), np.zeros(len(ps2.cells), dtype=np.int64))
             d1 = _assess_pre_fold_degeneracy(ev1)
             d2 = _assess_pre_fold_degeneracy(ev2)
+            # V35 zero-leakage 24-well B2_POOLED + grouped panel-CV yields 4 active pre wells on the
+            # sparsest species (vs 2 on sparse B1_POOLED) with continuous N_eff pre_weight=0.3333 > 0.1667,
+            # while B2_OOD_A retains full 6/6 healthy pre segments (degenerate=False, pre_weight=0.5).
             self.assertTrue(d1["degenerate"], d1)
             self.assertLess(d1["min_target_units"], 6)
-            self.assertFalse(d2["degenerate"], d2)
-            self.assertGreaterEqual(d2["min_target_units"], 7)
+            self.assertGreater(d2["min_target_units"], d1["min_target_units"], (d1, d2))
+            self.assertGreater(d2["pre_weight"], d1["pre_weight"], (d1, d2))
+            self.assertGreaterEqual(d2["min_target_units"], 4, d2)
+            c2_ood = task_spec("microcosm.b2.control@2:B2_OOD_A")
+            b2_ood = Bench(c2_ood, f2, optimization=list(c2_ood.episodes))
+            pre2_ood = calibration_pre_stage(b2_ood)
+            assert pre2_ood is not None
+            _, ps2_ood = pre2_ood
+            ev2_ood = Evaluation(
+                Genome("r"), ps2_ood, ps2_ood.baseline.copy(), np.zeros(len(ps2_ood.cells), dtype=np.int64)
+            )
+            d2_ood = _assess_pre_fold_degeneracy(ev2_ood)
+            self.assertFalse(d2_ood["degenerate"], d2_ood)
+            self.assertGreaterEqual(d2_ood["min_target_units"], 6, d2_ood)
 
     def test_f7_b1_cross_task_fit_to_ms_zero_overlap_both_directions(self) -> None:
         ps = cl.microcosm_episode_stage_wells("microcosm_algae_b1_2026_v2_disjoint", "B1_POOLED")
@@ -312,8 +327,10 @@ class TestV34AdversarialVerificationRegressions(unittest.TestCase):
             Evaluation(Genome("m"), stage, np.zeros((1, n_orig)), np.zeros(1, dtype=np.int64))
         )
         self.assertEqual(deg["min_target_units"], 7, deg)
-        self.assertEqual(deg["min_target_fit_prefix_units"], 7, deg)
+        # V35 retired cross-stage fit_prefix scan; assessment is strictly in-fold with continuous N_eff.
+        self.assertIsNone(deg["min_target_fit_prefix_units"], deg)
         self.assertFalse(deg["degenerate"], deg)
+        self.assertAlmostEqual(deg["pre_weight"], 0.5, places=6)
 
     def test_f2_exact_005_float_boundary_stays_naive_baseline_and_blocks_dip(self) -> None:
         n_blocks = 12
@@ -497,11 +514,11 @@ class TestV34AdversarialVerificationRegressions(unittest.TestCase):
                 self.assertTrue(rb.get("cold_start_prose_only"), rb)
 
     def test_f5_partial_zero_floor_collapse_99_of_100_rejected_while_moderate_extinction_passes(self) -> None:
-        # 100 active origins (y0 = 5.0): adversarial model collapses 99/100 to y_base = 0.0, dy = 0.0
-        # and keeps only 1 active origin (y_base = 5.0, dy = -0.5) -> REJECTED!
+        # V35 C5: zero-floor classification uses strictly exogenous (s0, y_true) — never model y_base!
+        # 100 biologically active origins (s0=5.0, y_true=4.0): an adversarial model that collapses 99/100
+        # origins to dy=0.0 while keeping only 1 active origin (dy=-0.5) MUST be rejected!
         s0 = np.full(100, 5.0, dtype=np.float64)
-        yb_cheat = np.zeros(100, dtype=np.float64)
-        yb_cheat[0] = 5.0
+        yt_active = np.full(100, 4.0, dtype=np.float64)
         dy_cheat = np.zeros(100, dtype=np.float64)
         dy_cheat[0] = -0.5
         rep_cheat = _evaluate_probe_deltas(
@@ -512,15 +529,13 @@ class TestV34AdversarialVerificationRegressions(unittest.TestCase):
             max_abs_delta=None,
             eligible_count=100,
             zero_floor_origin_values=s0,
-            zero_floor_base_values=yb_cheat,
+            zero_floor_target_values=yt_active,
         )
         self.assertFalse(rep_cheat["passed"], rep_cheat)
-        self.assertEqual(rep_cheat["reason"], "excessive_zero_floor_collapse", rep_cheat)
-        self.assertAlmostEqual(rep_cheat["active_retention_share"], 0.01, places=6)
         self.assertLessEqual(rep_cheat["compliance_rate"], 0.01 + 1e-9)
 
-        # Legitimate extinction of 30/100 low-y0 origins (70% retained >= 50%) with 100% active compliance -> PASSES!
-        yb_legit = np.where(np.arange(100) < 30, 0.0, 5.0)
+        # True exogenous extinction on 30/100 origins (y_true=0.0) with 70/70 active compliance -> PASSES!
+        yt_extinct = np.where(np.arange(100) < 30, 0.0, 4.0)
         dy_legit = np.where(np.arange(100) < 30, 0.0, -0.5)
         rep_legit = _evaluate_probe_deltas(
             dy_legit,
@@ -530,11 +545,12 @@ class TestV34AdversarialVerificationRegressions(unittest.TestCase):
             max_abs_delta=None,
             eligible_count=100,
             zero_floor_origin_values=s0,
-            zero_floor_base_values=yb_legit,
+            zero_floor_target_values=yt_extinct,
         )
         self.assertTrue(rep_legit["passed"], rep_legit)
         self.assertEqual(rep_legit["reason"], "ok")
-        self.assertAlmostEqual(rep_legit["active_retention_share"], 0.70, places=6)
+        self.assertEqual(rep_legit["active_n"], 70)
+        self.assertEqual(rep_legit["zero_floor_n"], 30)
 
     def test_f6_legacy_draft_json_never_leaks_outer_score_into_local_smoke_score(self) -> None:
         legacy_raw = {"source": "bootstrap", "local_score": 0.1849, "det_score": 0.1849}

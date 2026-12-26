@@ -1084,7 +1084,7 @@ class TestProbeQuantizationStep1GuidanceAndGateAlignment(unittest.TestCase):
         self.assertGreater(-wf_blocked["probe_delta"], WALK_FORWARD_PROBE_DROP_CAP)
         self.assertIn("probe_warning", wf_blocked)
 
-        # 2) Moderate probe drop (> 0.05, <= 0.15) warns without blocking.
+        # 2) Moderate probe drop (> 0.05, <= 0.15) warns without blocking in calibrated mode.
         wf_warn = walk_forward_selection(
             cand,
             start,
@@ -1094,6 +1094,7 @@ class TestProbeQuantizationStep1GuidanceAndGateAlignment(unittest.TestCase):
             candidate_probes={"pass_rate": 0.78, "passed": 15, "total": 20},
             start_probes={"pass_rate": 0.85, "passed": 17, "total": 20},
             require_probes=True,
+            min_probe_pass_rate=0.70,
         )
         self.assertTrue(wf_warn["passed"])
         self.assertGreater(-wf_warn["probe_delta"], WALK_FORWARD_PROBE_WARN_DROP)

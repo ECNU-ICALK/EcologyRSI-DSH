@@ -274,8 +274,12 @@ class WorkerCausalityAndJudgeBoundaryTests(unittest.TestCase):
         self.assertIsNotNone(built)
         (pre_start, _pre_end), stage_data = built
         prefix = calibration_fit_prefix_data(bench)
-        # Prefix must end on the last finite day of a complete well (gap >= embargo before pre_start)
-        self.assertGreaterEqual(pre_start - int(prefix["fit_last"]), int(bench.task.protocol.embargo))
+        # V35 grouped stratified panel-CV partitions whole wells strictly disjointly across fit_prefix and pre
+        fit_segs = {int(s) for s in prefix["segment_id"] if int(s) >= 0}
+        pre_segs = {int(s) for s in bench.frame.segment_id[stage_data.origins._rows] if int(s) >= 0}
+        self.assertEqual(len(fit_segs), 6)
+        self.assertEqual(len(pre_segs), 4)
+        self.assertEqual(fit_segs & pre_segs, set())
         # First row of calibration_pre must start cleanly on a finite well start (not trailing NaN or half-well)
         ep = episode_of(bench)
         rows = bench.frame.episode_rows(ep)

@@ -517,15 +517,29 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
         self.assertEqual(guarded["reason"], "probe_unverified_low_budget")
         self.assertIsNotNone(warn)
 
-        # When require_probes=False or start_pr==0.0, stays non-blocking
+        # When require_probes=False or calibrated min_probe_pass_rate=0.0 with start_pr==0.0, stays non-blocking;
+        # strict mode (min_probe_pass_rate=None) fails closed on skipped_low_budget.
         g_noreq, _ = apply_probe_non_regression_guard(
             sel, low_budget_probes, start_probes, require_probes=False
         )
         self.assertTrue(g_noreq["passed"])
         g_naive, _ = apply_probe_non_regression_guard(
-            sel, low_budget_probes, {"status": "failed", "evaluated": 14, "pass_rate": 0.0}, require_probes=True
+            sel,
+            low_budget_probes,
+            {"status": "failed", "evaluated": 14, "pass_rate": 0.0},
+            require_probes=True,
+            min_probe_pass_rate=0.0,
         )
         self.assertTrue(g_naive["passed"])
+        g_strict_zero, _ = apply_probe_non_regression_guard(
+            sel,
+            low_budget_probes,
+            {"status": "failed", "evaluated": 14, "pass_rate": 0.0},
+            require_probes=True,
+            min_probe_pass_rate=None,
+        )
+        self.assertFalse(g_strict_zero["passed"])
+        self.assertEqual(g_strict_zero["reason"], "probe_unverified_low_budget")
 
         # When start_probes ALSO skipped_low_budget (start_pr is None), MUST STILL fail closed!
         g_unknown_start, w_unk = apply_probe_non_regression_guard(
@@ -1233,6 +1247,7 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
                 start=start,
                 selection_policy=WALK_FORWARD_SELECTION,
                 require_probes=True,
+                min_probe_pass_rate=0.70,
             )
             with patch("ecogym.episodes.tools.run_local_counterfactual_probes") as mock_probe:
                 res_low = tools._start_local_probes()
@@ -1244,19 +1259,24 @@ class V16FourRunsAuditFixesTests(unittest.TestCase):
             self.assertNotIn("probes", start)
 
             # While start_probes is skipped_low_budget/error, low cand_pr (0.286) MUST fail closed,
-            # whereas high cand_pr (0.90 >= 1.0 - 0.15) cannot regress > 15% and stays allowed.
+            # whereas in calibrated mode (min_probe_pass_rate=0.70) high cand_pr (0.9286 >= 0.85) stays allowed
+            # and strict mode (min_probe_pass_rate=None) requires 1.0.
             low_cand = {"status": "failed", "evaluated": 14, "passed": 4, "failed": 10, "pass_rate": 0.2857}
             hi_cand = {"status": "failed", "evaluated": 14, "passed": 13, "failed": 1, "pass_rate": 0.9286}
             g_low, w_low = apply_probe_non_regression_guard(
-                {"passed": True, "reason": "passed"}, low_cand, res_low, require_probes=True
+                {"passed": True, "reason": "passed"}, low_cand, res_low, require_probes=True, min_probe_pass_rate=0.70
             )
             self.assertFalse(g_low["passed"])
             self.assertEqual(g_low["reason"], "probe_unverified_low_budget")
             self.assertIsNotNone(w_low)
             g_hi, _ = apply_probe_non_regression_guard(
-                {"passed": True, "reason": "passed"}, hi_cand, res_low, require_probes=True
+                {"passed": True, "reason": "passed"}, hi_cand, res_low, require_probes=True, min_probe_pass_rate=0.70
             )
             self.assertTrue(g_hi["passed"])
+            g_hi_strict, _ = apply_probe_non_regression_guard(
+                {"passed": True, "reason": "passed"}, hi_cand, res_low, require_probes=True, min_probe_pass_rate=None
+            )
+            self.assertFalse(g_hi_strict["passed"])
 
             # 2) Even if a transient "error" occurs at higher budget, it MUST NOT be cached in
             #    _local_probe_cache or start["probes"]!

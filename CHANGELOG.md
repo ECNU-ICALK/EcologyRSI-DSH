@@ -1,5 +1,45 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-27 V33–V35 全仓第一性原理架构重构、物理零泄漏加固与跨工作流集成验证）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V30–V32 基础上连续推进 **V33（行为差异 ZVP、Mode B 执行契约与内循环弹性）→ V34（微宇宙切分与零底探针、早折退化校准与冷启动治理）→ V35（五大工作流第一性原理根因重构、删除补丁债与全仓 2,670 项单测闭环）**，同步生成确定性 `v35` 源码包与全部 6 变体 Colab 发行模板：
+
+> **重要兼容性与默认配置说明（V35）**：
+> 1. **微宇宙 `@2` 物理零泄漏切分修订与历史可比性变更**：V35 彻底消除了 `B1_POOLED`（4 孔）与 `B2_POOLED`（16 孔，40%）可见阶段（`calibration_fit ∪ calibration_uq`）向 `OOD_A.model_selection` 的双向训练内跨任务物理孔泄漏，在 `task/isolation.py` 新增第 4 项硬校验强制 `(fit(A) ∪ uq(A)) ∩ ms(B) == ∅`，并将 `LOADER_VERSION` 升级至 `"ecogym.loaders/6"`（连同 `loader_fingerprint` 缓存失效）。**V35 起 `@2` 套件的微宇宙分数与历史 V21–V34 `@2` 实跑不可直接跨版本混比**。
+> 2. **Mode B 预训练默认口径**：框架核心库（CLI / `EvolveConfig` / `ModelToolsConfig` / DSH 插件）保持 **`model_pretrained_enabled=False`**（默认零预下载、按需动态获取）；**Colab Mode B GPU 发行模板**（`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb` 及其 `dist/v35_notebooks/` 变体）则显式预设 **`model_pretrained_enabled=True`**，开箱支持已配置基座探索。
+
+- **V33 · 行为差异 ZVP、Mode B 执行契约、克隆双生封堵与内循环弹性**（`evaluation/suite.py`、`evolution/{loop,relay,evolver,beam}.py`、`episodes/{gateway,runner,tools,models/*}.py`）：
+  - 引入基于行为差异的零方差配对（ZVP）、末代 VOI 快通、统一 FWER 帕累托与小样本 Bootstrap、冷启动束搜索与接力检查点；
+  - 落地 Mode B 执行契约、规范 HF 缓存与 `revision_aliases`、单调头与多尺度体制解析、完整套件探针强校验与克隆双生封堵；
+  - 内循环加固 SSE 退化恢复与线程隔离、中段零评估/Token 检查点、组合饥饿检测与预中止循环提示。
+- **V34 · 微宇宙切分与稀释零底探针、早折校准、冷启动毕业与 `ecotk` 物理基元**（`domains/microcosm/control_loader.py`、`evaluation/probes.py`、`episodes/tools.py`、`evolution/{loop,relay,evolver}.py`、`ecotk/*`）：
+  - 重构微宇宙 `@2` 切分与稀释零底探针，补齐 `past_missing_share` 遥测与冷启动 `draft.json` 独立认识论 Schema；
+  - 校准内循环 `calibration_pre` 早折门控、退化单元加权与主动控制探针修复路径，并同步增强进化器冷启动转向、Gen-1 克隆防线、草稿 `ecotk` 恢复与内建 `ecotk` 物理原语。
+- **V35 · 五大文件隔离工作流第一性原理根因重构（删补丁、立真源、零妥协）**：
+  - **WS-1 · 分组层析面板 CV、微宇宙 `@2` 双向零泄漏、加载器指纹与纯外生零底探针**（`protocol/panel_cv.py` [新建 L3]、`episodes/judge.py`、`domains/microcosm/control_loader.py`、`task/isolation.py`、`data/{loaders,catalog}.py`、`evaluation/probes.py`）：
+    - 新建域无关 `select_panel_pre_split`（基于可见列活跃目标指纹与协变量分箱的确定性分组层析 62.5%/37.5% `fit_prefix`/`pre` 切分，对原始段顺序 100% 不变并保留尾部隔离屏障），`stage_stream(PRE_LOCAL_STAGE)` 整周期左移 `fit_time` 保证单调递增与隔离带；
+    - 修复 `B1_POOLED.uq` 与 `B2_POOLED` 双向训练内泄漏并在 `task/isolation.py` 强制 Check #4（全 4 个 `@2` 套件 0 违约）；升级 `LOADER_VERSION="ecogym.loaders/6"` 并以 `loader_fingerprint` 替代 `README.md` 缓存 hack；
+    - 零底探针彻底改为纯外生 `(s0, y_true)` 判定（仅限 `expected_sign == -1`，删除内生 `y_base <= floor` 豁免与 `min_active_share=0.50` 补丁，对全 NaN 与活跃 NaN 闭环失败）；`_deterministic_sample_indices` 改为 van-der-Corput 二叉树前缀序保证 `sample(n, 10) ⊂ sample(n, 24) ⊂ sample(n, full)`。
+  - **WS-2 · 类型化回合记录、纯省算力 ZVP、统计严谨性与对称可行性优先门控**（`evolution/records.py` [新建 L8]、`evaluation/{gates,suite}.py`、`evolution/{loop,relay,verify}.py`）：
+    - 新建 `TypedEpisodeRecord` 与 `episode_kind="zvp_compute_skip"`（禁止伪造 `"zvp:..."` 账本 ID，冷 `StartCache` 永不跳过，`verify.py` 跨 `validation`/`final_test`/`check_adoptions` 无损解析多跳 ZVP），删除 `suite.py` 中 `zvp_suite_sig`/`active_indices` 宽度缩水（ZVP 仅省算力、零统计特权）；
+    - 修复 `compare_suite()` 在 `n_candidates` 增大时的单调性、小 `df_rep < 4` 解析 Welch-Satterthwaite Student-`t` 校准、预枢轴 `regressed_groups` 与 `improved ∪ pareto_improvement` 80/20 联合 FWER 拆分（蒙特卡洛零假设 FWER 严格 `≤ 0.05`）；
+    - 统一对称词典序（可行性优先）门控，删除 `relay.py` 乘法折损与探针挑拣，消除不可行在任棘轮对可行候选的误杀并实现诊断+探针全链路 Relay↔Outer 严格对齐。
+  - **WS-3 · 内外探针严格对齐、连续 $N_{\text{eff}}$ 早折、棘轮后结果真源与网关线程隔离**（`episodes/{tools,outcome,runner,gateway,agent,workspace,export}.py`）：
+    - `apply_probe_non_regression_guard` 保留 `min_probe_pass_rate=None` 严格模式（`required=1.0`，删除 `None->0.0` 降级）、对齐 `CALIBRATED_PROBE_RATCHET_CAP=0.90` 并前置 `0%` 主动控制塌陷拦截；
+    - 删除 `_assess_pre_fold_degeneracy` 跨阶段扫描、`abs(obs)>1e-12` 假设、0.25/0.50 阶跃断崖与 `-0.25` 逃生舱，改为纯折内连续 $N_{\text{eff}}$ 权重 `pre_weight ∈ [0, 0.5]` 与硬封顶 `-0.10`；修复 `_local_cache` 命中 `n=10` 后提交未升级 `n=24` 探针的漏洞；
+    - 将 0.45 组合饥饿规则收口至 `outcome.py` 单一真源，重排 `run_episode()` 在工作区棘轮与 `n=24` 升级之后归类结果；加固 `gateway.py` 跨上下文压缩主线程识别、分叉子智能体 SSE 隔离与回滚分支，同步 8 项 V33 遥测至 `SESSION_TELEMETRY_KEYS`、`profile.md` 渲染与 `export.py` 采纳计数。
+  - **WS-4 · `diff_policy` 单一真源、快筛↔检查对齐、档案卫生与 `ecotk` 因果修复**（`evolution/diff_policy.py` [新建 L8]、`evolution/{evolver,beam,pareto,playbook,experience,evidence}.py`、`ecotk/{backtest,features,models}.py`、`domains/greenhouse/knowledge_control.md`）：
+    - 提取 `diff_policy.py`（净减 `evolver.py` `-255` LOC、`evidence.py` `-159` LOC），封堵常规轮单行注释绕过去重漏洞，修复全部 3 项冷启动转向缺陷并删除死重叠豁免栈；
+    - 对齐 `screen_templates` 与 `_inspect` 的全部门控、去除探针模板 `calibration_uq` argmax 窥视、修复 `0.0 or -1e9` 假值排序、限定 `restore_missing_stock_ecotk` 至内置文件并支持版本漂移合成；
+    - 消除 `beam.py` 跨尺度相减、统一 `pareto.py` 淘汰谓词与规范 `eval_scale`、保护 `playbook.py` 干线 `CONFIRMED_WIN`、`evidence.py` 复用 `ancestry.provenance_runs` 单趟缓存；加固 `ecotk/backtest.py` 零拟合泄漏因果掩码、`models.py` 零点连续性与 `features.py` `-1` 屏障一致性，并清理领域文档硬编码 `ecotk.*` 符号。
+  - **WS-5 · `CompiledPolicyProof` 解耦、Mode B 数值/因果修复、持久化验证失败与 Colab `v35` 真源**（`episodes/models/{policy_contract,broker,worker_main,sequence_features,tabular_features,acquire,catalog,client_shim}.py`、`evolution/fold.py`、`service.py`、`cli.py`、`web/plugin/lib/client.js`、`scripts/build_colab_release.py`、`colab/*.ipynb`）：
+    - 新建 `policy_contract.py:CompiledPolicyProof` 仅由真实拟合估计器产出（彻底与请求 `config` 解耦），未掩码多目标池化 GBDT/线模如实输出 `action_policy_enforced=False` 并被默认安全清单排除，全目标通用掩码则真实编译列丢弃（`column_drop`）；彻底删除 `spec["probes"]` 探针自动推断；
+    - 修复 `TabMNet` 单调头 `weight_decay=0.0` + `softplus(w)` L2 消除 5.5× 膨胀与双头叠射、`timesfm25` XReg 逐起点无泄漏方差与统一策略过滤、内建序列与 ONNX 按目标名 `control_mask` 扇出、GPU 显存与 `_SESSIONS` CPU 卸载、`client_shim` `revision_aliases` 与跨模块统一能力探针真源；
+    - 账本持久化 `verify_failed`（跨重启保留 `LeakageError` 守卫）、`Service.close()` `RunWriterLease` CAS 防覆写终态、`Service.resumable()` 实际采纳预留、`build_colab_release.py` 升级默认 `v35` 并从 `EvolveConfig` 派生 `bootstrap_max_steps`、Mode B Cell 2 CUDA ABI 约束钉住与 Cell 3 版本感知 `replay_code`。
+- **全仓跨工作流集成验证与发布同步**：
+  - 集成测试补捕获并从根因修复 7 项跨工作流接缝（`suite.py` 不可行在任晋级保留 `incumbent_probe_pass_rate` 与已通过门控、`pareto.py` 兼容无显式 `eval_scale` 的旧 `agent_episode` 归因视图、`evolver.py` 合成探针预筛/升级 `backtest` 标量基线/克隆双生冷启动提醒及最小构造 `limits`/`forbidden` 守卫、`worker_main.py` 池化全目标通用掩码真实列丢弃与桩对象 `.parameters()` 兼容），新增 `tests/test_v35_integration.py`；
+  - 全仓验证：`make test`（**2,670 项单测全部通过，0 失败 / 0 错误**）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`tests/ecogym/test_layers.py`（通过）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`python3 scripts/build_colab_release.py --check`（`v35` 确定性打包、6 变体笔记本、核心纯净度与 AST 全部通过），并完成全 4 个 `@2` 套件 0 隔离违约、活体 `gollo` 预言机 PASS vs 49% 作弊 FAIL、C4 池化未掩码 GBDT `False` 与 `sample(n, 10) ⊂ sample(n, 24)` 实测核验。
+
 ## ecogym 0.6.0（2026-12-25 V30–V32 架构重构、全仓根因闭环加固与最终可交付版本）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V26–V29（统一 `evaluation/gates.py` 门控模块、`active_control_pass_rate` 透传、NEON 气象与稀疏传感器协议、`auto_verify_on_finish` 管线与 `predict_artifact_batch`）基础上，连续完成 **V30（外生有效态与吞吐校准）→ V31（六大第一性原理去官僚化重构）→ V32（50 项跨模块高把握根因修复）→ 最终交付整体复核加固**，同步生成确定性源码包与全 6 变体 Colab 发行模板：

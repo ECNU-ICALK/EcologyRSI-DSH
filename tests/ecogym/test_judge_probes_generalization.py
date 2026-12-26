@@ -385,15 +385,27 @@ class InlineSingleFitProbesAndStageValuesTests(unittest.TestCase):
         cand_ok = {"status": "passed", "evaluated": 10, "passed": 9, "pass_rate": 0.9, "total": 10}
         cand_err = {"status": "error", "error": "probe_run_timeout", "evaluated": 0, "pass_rate": None, "total": 10}
 
-        blocked, warn = apply_probe_non_regression_guard(sel, cand_drop, start_p, require_probes=True, drop_cap=0.15)
+        # Calibrated mode (explicit min_probe_pass_rate=0.70): drop_cap=0.15 yields required=0.85
+        blocked, warn = apply_probe_non_regression_guard(
+            sel, cand_drop, start_p, require_probes=True, min_probe_pass_rate=0.70, drop_cap=0.15
+        )
         self.assertFalse(blocked["passed"])
         self.assertEqual(blocked["reason"], "probe_regression_above_cap")
         self.assertAlmostEqual(blocked["required_probe_pass_rate"], 0.85, places=4)
         self.assertIsNotNone(warn)
 
-        passed, warn_soft = apply_probe_non_regression_guard(sel, cand_ok, start_p, require_probes=True, drop_cap=0.15)
+        passed, warn_soft = apply_probe_non_regression_guard(
+            sel, cand_ok, start_p, require_probes=True, min_probe_pass_rate=0.70, drop_cap=0.15
+        )
         self.assertTrue(passed["passed"])
         self.assertIsNotNone(warn_soft)  # drop 0.10 > 0.05 soft warn
+
+        # Strict mode (min_probe_pass_rate=None): aligns with outer evaluate_probe_gate (required=1.0)
+        strict_blocked, _ = apply_probe_non_regression_guard(
+            sel, cand_ok, start_p, require_probes=True, min_probe_pass_rate=None, drop_cap=0.15
+        )
+        self.assertFalse(strict_blocked["passed"])
+        self.assertAlmostEqual(strict_blocked["required_probe_pass_rate"], 1.0, places=4)
 
         errored, _ = apply_probe_non_regression_guard(sel, cand_err, start_p, require_probes=True)
         self.assertFalse(errored["passed"])

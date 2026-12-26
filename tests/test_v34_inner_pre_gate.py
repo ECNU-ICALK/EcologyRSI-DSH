@@ -629,8 +629,21 @@ class TestV34DegeneratePreFoldGuard(unittest.TestCase):
             self.assertEqual(info["unit_kind"], "segments")
             self.assertLess(info["min_target_units"], PRE_DEGENERATE_MIN_TARGET_UNITS)
 
-        # V34 Cluster 1 redesigned B2_POOLED / B2_OOD_A now provide >= 7 active segments & >= 44 origins/species
-        for tid in ("microcosm.b2.control@2", "microcosm.b2.control@2:B2_OOD_A"):
+        # V35 zero-leakage B2_POOLED (24 fit wells) gets 4 active pre segments on sparsest species
+        # (smooth continuous pre_weight=0.3333), while B2_OOD_A retains full >= 6 healthy segments (pre_weight=0.5).
+        b2_pooled = Bench.open("microcosm.b2.control@2", root=data_root)
+        pre_b2p = calibration_pre_stage(b2_pooled)
+        assert pre_b2p is not None
+        _, ps_b2p = pre_b2p
+        ev_b2p = Evaluation(
+            Genome("real"), ps_b2p, ps_b2p.baseline.copy(), np.zeros(len(ps_b2p.cells), dtype=np.int64)
+        )
+        info_b2p = _assess_pre_fold_degeneracy(ev_b2p)
+        self.assertEqual(info_b2p["unit_kind"], "segments")
+        self.assertGreaterEqual(info_b2p["min_target_units"], 4, info_b2p)
+        self.assertGreater(info_b2p["pre_weight"], 0.30, info_b2p)
+
+        for tid in ("microcosm.b2.control@2:B2_OOD_A",):
             bench = Bench.open(tid, root=data_root)
             pre_built = calibration_pre_stage(bench)
             assert pre_built is not None

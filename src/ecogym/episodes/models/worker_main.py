@@ -4112,16 +4112,20 @@ def _fit_pytorch_tabm(
     def _make_tabm_optimizer(net_obj: Any) -> Any:
         # Exclude softplus-parameterized monotone heads from AdamW weight_decay so w=-2.0 is never
         # pulled toward 0.0 (softplus(0)=ln(2)~=0.693, 5.5x inflation); apply L2 to softplus(w) instead.
-        mono_p = [
-            p
-            for nm, p in net_obj.named_parameters()
-            if nm in ("mono_linear.weight", "pt_mono_weight")
-        ]
-        other_p = [
-            p
-            for nm, p in net_obj.named_parameters()
-            if nm not in ("mono_linear.weight", "pt_mono_weight")
-        ]
+        if hasattr(net_obj, "named_parameters"):
+            mono_p = [
+                p
+                for nm, p in net_obj.named_parameters()
+                if nm in ("mono_linear.weight", "pt_mono_weight")
+            ]
+            other_p = [
+                p
+                for nm, p in net_obj.named_parameters()
+                if nm not in ("mono_linear.weight", "pt_mono_weight")
+            ]
+        else:
+            mono_p = []
+            other_p = list(net_obj.parameters())
         pgs: list[dict[str, Any]] = []
         if other_p:
             pgs.append({"params": other_p, "weight_decay": weight_decay})
@@ -4442,7 +4446,15 @@ def _fit_tabular_estimator(
         pol_tab_s = _resolve_tabm_policy_spec(x.shape[1], config)
         s_imask = pol_tab_s.get("input_mask")
         s_msigns = pol_tab_s.get("single_monotone_signs")
-        if s_imask is not None or s_msigns is not None:
+        s_pt_masks = pol_tab_s.get("per_target_input_masks")
+        universal_zero: np.ndarray | None = None
+        if s_pt_masks is not None:
+            pt_arr = np.asarray(s_pt_masks, dtype=np.float32)
+            if pt_arr.ndim == 2 and pt_arr.shape[0] >= 1 and pt_arr.shape[1] == x.shape[1]:
+                uz = np.all(pt_arr <= 0.0, axis=0)
+                if bool(np.any(uz)):
+                    universal_zero = uz
+        if s_imask is not None or s_msigns is not None or universal_zero is not None:
             sign_single = np.zeros((x.shape[1], 1), dtype=np.float32)
             cons_single = np.zeros((x.shape[1], 1), dtype=bool)
             if s_imask is not None:
@@ -4450,6 +4462,9 @@ def _fit_tabular_estimator(
                 if z_mask.shape[0] == x.shape[1]:
                     cons_single[z_mask, 0] = True
                     sign_single[z_mask, 0] = 0.0
+            if universal_zero is not None:
+                cons_single[universal_zero, 0] = True
+                sign_single[universal_zero, 0] = 0.0
             if s_msigns is not None:
                 ms_arr = np.asarray(s_msigns, dtype=np.int64).reshape(-1)
                 if ms_arr.shape[0] == x.shape[1]:

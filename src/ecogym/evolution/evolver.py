@@ -11564,6 +11564,7 @@ class EvolverTools:
                     self._incumbent_smoke is not None
                     and not self.bases.get(name)
                     and not self.bases.get(other)
+                    and (corr is None or corr < CLONAL_SIBLING_ERR_CORR)
                     and self._template_overlap_eligible(name, other, edits)
                     and (inc_m := self._reports_mean_score(self._incumbent_smoke)) is not None
                     and inc_m <= COLD_START_NAIVE_LOCAL_SCORE
@@ -11704,18 +11705,20 @@ class EvolverTools:
                 slowest_task = t_id
             if t_id != skip_timeout_task and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
                 timeout_tasks.append(t_id)
+        lim_obj = getattr(self, "limits", None)
+        lim_total = float(lim_obj.total_seconds) if lim_obj is not None else float(Limits().total_seconds)
         if mode_b:
-            effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS_MODELS)
+            effective_local_total = min(lim_total, SCREEN_TASK_TOTAL_SECONDS_MODELS)
             hard_cap = min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
         else:
-            effective_local_total = min(float(self.limits.total_seconds), SCREEN_TASK_TOTAL_SECONDS)
+            effective_local_total = min(lim_total, SCREEN_TASK_TOTAL_SECONDS)
             hard_cap = (
                 min(
                     TEMPLATE_HARD_MAX_LOCAL_SECONDS,
                     effective_local_total,
-                    0.50 * float(self.limits.total_seconds),
+                    0.50 * lim_total,
                 )
-                if float(self.limits.total_seconds) >= 60.0
+                if lim_total >= 60.0
                 else min(TEMPLATE_HARD_MAX_LOCAL_SECONDS, effective_local_total)
             )
         if slowest_sec >= hard_cap:
@@ -12171,12 +12174,15 @@ class EvolverTools:
             warnings.append(_STALE_SUMMARY_WARN)
         if base_label and base_label in self.archived:
             ref_template = self.archived[base_label].root / "template"
-            inc_bt = baseline / "template" / "ecotk" / "backtest.py"
-            if upgraded_bt and inc_bt.is_file():
+            if upgraded_bt or base_scope == "template":
                 ref_template = folder / "ref_template"
                 copy_tree(self.archived[base_label].root / "template", ref_template)
-                (ref_template / "ecotk").mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(inc_bt, ref_template / "ecotk" / "backtest.py")
+                if upgraded_bt or template_uses_ecotk(ref_template):
+                    _restore_missing_stock_ecotk(
+                        ref_template,
+                        incumbent_root=baseline,
+                        preserve_incumbent_backtest=bool(upgraded_bt),
+                    )
         else:
             ref_template = baseline / "template"
         effective_non_template_changed = diff_cls.effective_non_template_changed
@@ -15029,17 +15035,24 @@ class EvolverTools:
             for item in results:
                 if item.get("status") != "ok":
                     continue
-                if not target_probe_benches:
-                    continue
                 t_map = item.get("tasks") or {}
-                # Parity with _inspect(): pass ALL probe-bearing tasks fail-closed (never drop probes is None!).
-                cand_p = {
-                    b.task.id: (t_map.get(b.task.id) or {}).get("probes")
-                    if isinstance(t_map.get(b.task.id), Mapping)
-                    else None
-                    for b in target_probe_benches
-                    if not (isinstance(t_map.get(b.task.id), Mapping) and t_map[b.task.id].get("skipped_empty"))
-                }
+                # Parity with _inspect(): pass ALL probe-bearing tasks fail-closed (never drop probes is None!),
+                # while also evaluating any reported probes on synthetic tasks without declared task.probes.
+                cand_p: dict[str, Any] = {}
+                for b in target_probe_benches:
+                    t_entry = t_map.get(b.task.id)
+                    if isinstance(t_entry, Mapping) and t_entry.get("skipped_empty"):
+                        continue
+                    cand_p[b.task.id] = t_entry.get("probes") if isinstance(t_entry, Mapping) else None
+                for tid_k, t_entry in t_map.items():
+                    tid_s = str(tid_k)
+                    if (
+                        tid_s not in cand_p
+                        and isinstance(t_entry, Mapping)
+                        and t_entry.get("probes") is not None
+                        and not t_entry.get("skipped_empty")
+                    ):
+                        cand_p[tid_s] = t_entry.get("probes")
                 if not cand_p:
                     continue
                 verdict = self._evaluate_screen_probe_gate(
@@ -15541,7 +15554,7 @@ class EvolverTools:
             if vdir is not None and vdir.is_dir():
                 static_hits: list[str] = []
                 for tp in template_term_problems(
-                    vdir, self.forbidden, rel_prefix=f"variants/{vname}"
+                    vdir, getattr(self, "forbidden", ()), rel_prefix=f"variants/{vname}"
                 ):
                     _add_blocker(tp)
                     static_hits.append("禁词/任务名泄露")

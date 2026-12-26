@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,452 OK](https://img.shields.io/badge/tests-2%2C452%20OK-2ea44f)
+![Tests: 2,670 OK](https://img.shields.io/badge/tests-2%2C670%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计门控下实现双闭环递归自我改进（RSI）。
@@ -70,7 +70,7 @@
 
 Mode B 由三层安全隔离栈支撑：
 
-1. **零预下载动态获取（`acquire.py`）**：默认**不预装**任何外部大模型权重（`--pretrained-models` 默认关闭）。智能体可按需向宿主申请安装通过 PEP-508 与 C/CUDA ABI 精确锁版本（`torch`/`numpy`/`onnxruntime`）的 PyPI 包，或由宿主单侧下载 HuggingFace 权重（单仓 `≤6 GB`、总上限 `≤12 GB`）；沙箱推理全程断网并强制 `HF_HUB_OFFLINE=1`（密钥永不透传）。
+1. **零预下载动态获取（`acquire.py`）**：核心库默认**不预装**任何外部大模型权重（CLI / API / DSH 默认 `model_pretrained_enabled=False`，即 `--pretrained-models` 默认关闭；Colab Mode B GPU 发行模板则显式预设 `model_pretrained_enabled=True` 以支持开箱探索已配置基座）。智能体可按需向宿主申请安装通过 PEP-508 与 C/CUDA ABI 精确锁版本（`torch`/`numpy`/`onnxruntime`）的 PyPI 包，或由宿主单侧下载 HuggingFace 权重（单仓 `≤6 GB`、总上限 `≤12 GB`）；沙箱推理全程断网并强制 `HF_HUB_OFFLINE=1`（密钥永不透传）。
 2. **宿主隔离模型代理与无 Pickle 工件库（`broker.py` / `artifacts.py`）**：智能体侧经 Bearer 令牌回环 HTTP 调用常驻 `ModelBroker`，裁判侧经零依赖 `ecogym_models` 垫片与 `causal_stream/3` 反向 RPC 确定性推理。落盘工件严禁 `.pkl`/`.pt`/`.pth`/`.joblib`，**仅允许 `.safetensors` / `.cbm` / `.ubj` / `.lgb` / `.onnx` / `.npz`（`allow_pickle=False`）**，支持 `ecogym harness bundle` / `import` 跨机迁移。
 3. **编译因果序列网络与沙箱自定义模型（`worker_main.py` / `sandbox_py`）**：内置 PyTorch 序列模型经 `compile_sequence_action_policy()` 将逐目标控制策略编译进网络——以 `softplus` 符号化权重保证单调性、用 `0.0` 精确掩码屏蔽无关通道、以正值上下文增益门控调节幅度并支持稀疏安全掩码训练。自定义 `model_def.py` 在 `sandbox_py` 隔离进程执行，自动完成注册前契约干跑与 `512` 起点分块 OOF 加速。
 
@@ -106,7 +106,7 @@ Mode B 由三层安全隔离栈支撑：
 ### 怎么读懂评测指标与三重隔离？
 
 - **2 把尺子 + 1 条底线**：① **预测技能分 `skill ∈ [-1, 1]`** `= (RMSE_基线 - RMSE_模型) / max(RMSE_模型, RMSE_基线)`（缺测按 `-1` 罚分；`0.00` 为朴素基线，稳定超越手工机理专家 `expert_equal_history` 才算优于人工建模）；② **反事实干预探针（`0%–100%`）**检验人为改动未来控制时的物理方向与中性保真（纯相关基线仅 `34%–70%`，`≥90%` 代表真正学到因果结构）；③ **裁剪前物理违约率（`≤5%` 硬门控，`0.00%` 最佳）**在裁剪前检查热力学、亨利定律、水量平衡与未接种零守恒。
-- **三重防泄漏隔离**：① **时间 5 段 + 全 4 处边界隔离带**（`calibration_fit` ‖ `calibration_uq` ‖ `model_selection` ‖ `validation` ‖ `final_test`，边界插入 `24h/3d/7d` 隔离带，封存期由 SQLite `exposures` 原子锁先 `validation` 后 `final_test`）；② **任务留出 + 原生 LODO 未见域**（如 `bioreactor` 零样本终验）；③ **`@2` 物理单元严格零交集**（`isolation.py` 强制校验 4 个微宇宙 `@2` 套件零孔复用，阻断跨运行与工件走私）。
+- **三重防泄漏隔离**：① **时间 5 段 + 全 4 处边界隔离带**（`calibration_fit` ‖ `calibration_uq` ‖ `model_selection` ‖ `validation` ‖ `final_test`，边界插入 `24h/3d/7d` 隔离带，封存期由 SQLite `exposures` 原子锁先 `validation` 后 `final_test`）；② **任务留出 + 原生 LODO 未见域**（如 `bioreactor` 零样本终验）；③ **`@2` 物理单元严格零交集**（`isolation.py` 强制校验 4 个微宇宙 `@2` 套件训练/留出、开发/封存、OOD 及同侧 `(fit ∪ uq) ∩ ms == ∅` 四重零孔复用，V35 已升级 `LOADER_VERSION="ecogym.loaders/6"` 彻底消除训练内跨任务物理孔重叠，阻断跨运行与工件走私）。
 
 > **深入细节 → [技术附录 · 附录 C 5 域 14 数据集 19 套件与三重防泄漏协议细则](docs/technical-appendix.md#附录-c-5-域-14-数据集-19-套件与三重防泄漏协议细则)** · 完整数据卡见 [docs/datasets-and-suites.md](docs/datasets-and-suites.md)
 
@@ -136,7 +136,7 @@ Mode B 由三层安全隔离栈支撑：
 - **(c) 跨领域 `@1` 10 代全轨迹 · 因果门控现场拦截投机捷径**：`evo:39768383` 在 G3–G5 出现 `0.322 / 0.316 / 0.308` 高分候选，但因探针仅 `70%–74%` 被硬门控全部拦截（红 `✕`）；直到 G7–G9 因果探针突破 `92%–94%` 方连续 3 轮采纳（`0.305★ → 0.307★ → 0.313★`）超越双域专家 `0.288`。
 - **(d) 零泄漏泛化轨迹 · 封存未来期同步攀升**：在温室 3 步演进链中，训练集（`0.098 → 0.195`）、未见留出（`0.109 → 0.216`）与从未触碰的封存未来期 `validation`（`0.093 → 0.150★ → 0.166★ → 0.175★`，`+88%`）三线同向攀升，证实进化增益非开发期过拟合。
 
-> **严格分口径与诚实声明**：① 四路 V28 实时数据快照截自 `2026-12-25 04:24–04:26 UTC`（已跑约 `10.5h`，尚在隐藏期 `model_selection` 运行第 2–3 代 / 共 10 代），**留出 `holdout` 与封存 `validation` 验收待完成后统一执行（当前曝光 `0` 次）**；② NEON 湖泊 `expert_equal_history = -0.0669` 为 V28 同运行时基线口径（V30 提交 `87917e1` 后续已为该领域专家补齐 `log1p_targets` 与 300 天日历守卫）；③ 下表按套件与探针口径严格分块，**绝不做跨协议混比**。
+> **严格分口径与诚实声明**：① 四路 V28 实时数据快照截自 `2026-12-25 04:24–04:26 UTC`（已跑约 `10.5h`，尚在隐藏期 `model_selection` 运行第 2–3 代 / 共 10 代），**留出 `holdout` 与封存 `validation` 验收待完成后统一执行（当前曝光 `0` 次）**；② NEON 湖泊 `expert_equal_history = -0.0669` 为 V28 同运行时基线口径（V30 提交 `87917e1` 后续已为该领域专家补齐 `log1p_targets` 与 300 天日历守卫）；③ **微宇宙 `@2` 切分版本说明**：下表微宇宙 `@2` 历史 4 路结果产自 V21–V23 切分，V35（`ecogym.loaders/6`）已重新划分 `B1_POOLED.uq` 与 `B2_POOLED` 以彻底消除训练内跨任务物理孔重叠，**V35 起的新 `@2` 实跑不可与历史 V21–V34 `@2` 分数直接混比**；④ 下表按套件与探针口径严格分块，**绝不做跨协议混比**。
 
 ### 1. 最新实测效果总览对比表（自进化模型 vs Seed vs 手工专家 vs 纯历史 vs 外部 SOTA）
 
@@ -318,7 +318,7 @@ src/ecogym/                          # 严格 11 层自底向上依赖（tests/e
 | [**完整版本变更日志（CHANGELOG）**](CHANGELOG.md) | 全版本迭代与问题修复明细；各领域机理文档位于 `src/ecogym/domains/*/knowledge*.md` |
 
 ```bash
-make test                                              # 运行全量单元测试（2,452 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（2,670 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验
