@@ -78,6 +78,7 @@ expected_sign = -1
 perturb_mode = "step_1"
 condition_column = "inoc_synwsp_frac"
 condition_gt = 0.0
+zero_floor_origin_col = "log_synwsp"
 min_compliance = 0.85
 clip = [0.0, 1.0]
 
@@ -90,6 +91,7 @@ expected_sign = -1
 perturb_mode = "step_1"
 condition_column = "inoc_chlre_frac"
 condition_gt = 0.0
+zero_floor_origin_col = "log_chlre"
 min_compliance = 0.85
 clip = [0.0, 1.0]
 
@@ -102,6 +104,7 @@ expected_sign = -1
 perturb_mode = "step_1"
 condition_column = "inoc_scesp_frac"
 condition_gt = 0.0
+zero_floor_origin_col = "log_scesp"
 min_compliance = 0.85
 clip = [0.0, 1.0]
 
@@ -114,6 +117,7 @@ expected_sign = -1
 perturb_mode = "step_1"
 condition_column = "inoc_chlvu_frac"
 condition_gt = 0.0
+zero_floor_origin_col = "log_chlvu"
 min_compliance = 0.85
 clip = [0.0, 1.0]
 
@@ -240,14 +244,14 @@ menu = ["persistence"]
 tie_tolerance = 1e-12
 
 [protocol]
-# Aligned to 15-day well slots across 208 wells (6 dev + 7 sealed comms x 16 envs): 24/24/48/64/48 complete wells, zero split wells.
+# Aligned to 15-day well slots across 192 wells (80 dev + 112 sealed wells): 24/16/40/64/48 complete wells, zero split wells.
 kind = "four_stage"
-train_fraction = 0.4612
+train_fraction = 0.4161
 feedback_fraction = 0.5005
-development_fraction = 0.3080
+development_fraction = 0.3337
 feedback_gap = 1
 embargo = 3
-calibration_percent = 50
+calibration_percent = 60
 min_fit_origins = 80
 min_fit_blocks = 14
 min_uq_rows = 40

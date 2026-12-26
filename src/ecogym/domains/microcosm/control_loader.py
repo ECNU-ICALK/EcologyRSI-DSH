@@ -299,35 +299,51 @@ register_loader("microcosm_control_panel", load_microcosm_control_panel, files=m
 # ---------------------------------------------------------------------------
 # Microcosm Control World Model @2 (physically well-disjoint train / holdout)
 # ---------------------------------------------------------------------------
-# Partitions the development communities into two strictly disjoint 6-community
-# pools (Train vs Holdout) while preserving the exact 7 sealed communities
-# verbatim for validation (4 comms) and final_test (3 comms):
-#   - Block 1 (@2): 104 wells/episode = 12 fit + 12 uq + 24 ms + 32 val + 24 final_test
-#   - Block 2 (@2): 208 wells/episode = 24 fit + 24 uq + 48 ms + 64 val + 48 final_test
+# Partitions the development communities into strictly disjoint Train vs Holdout
+# pools while preserving the exact 7 sealed communities verbatim for validation
+# (4 comms) and final_test (3 comms):
+#   - Block 1 (@2): 96 wells/episode = 12 fit + 8 uq + 20 ms + 32 val + 24 final_test
+#     * Train pool (9 comms): pooled fit=(1,12,13,21), uq=(2,19), ms=(9,10,18) — strictly
+#       community-disjoint across fit/uq/ms so calibration_uq mirrors unseen-community
+#       generalization and every species spans >= 2 wide positive inoc_frac levels in fit.
+#     * Holdout pool (5 comms): fit=(6,8,14), uq=(4,17) -> B1_OOD_B (0 overlap with train).
+#   - Block 2 (@2): 192 wells/episode = 24 fit + 16 uq + 40 ms + 64 val + 48 final_test
+#     * Train pool (8 comms): pooled fit=(8,12,18), uq=(1,20), ms=(6,14,21) — strictly
+#       community-disjoint across fit/uq/ms; every species spans {0.0, 0.25, 0.50} inoc_frac
+#       and all 16 environments including ND={0, 3, 6, 9} endpoints in calibration_fit.
+#     * Holdout pool (5 comms): fit=(5,7,11), uq=(4,17) -> B2_OOD_B (0 overlap with train).
 # Every OOD episode keeps calibration_fit + calibration_uq strictly inside E_seen
 # and model_selection strictly inside E_unseen (0 treatment overlap).
 
-B1_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 13)
-B1_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = (18, 19, 10)
+B1_V2_POOLED_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 13, 21)
+B1_V2_POOLED_UQ_COMMUNITIES: tuple[int, ...] = (2, 19)
+B1_V2_POOLED_MS_COMMUNITIES: tuple[int, ...] = (9, 10, 18)
+B1_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = B1_V2_POOLED_MS_COMMUNITIES
+B1_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = B1_V2_POOLED_UQ_COMMUNITIES
 B1_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
-    *B1_V2_TRAIN_FIT_COMMUNITIES,
-    *B1_V2_TRAIN_UQ_COMMUNITIES,
+    *B1_V2_POOLED_FIT_COMMUNITIES,
+    *B1_V2_POOLED_UQ_COMMUNITIES,
+    *B1_V2_POOLED_MS_COMMUNITIES,
 )
-B1_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (4, 6, 14)
-B1_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (8, 17, 2)
+B1_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (6, 8, 14)
+B1_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (4, 17)
 B1_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
     *B1_V2_HOLDOUT_FIT_COMMUNITIES,
     *B1_V2_HOLDOUT_UQ_COMMUNITIES,
 )
 
-B2_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = (1, 12, 4)
-B2_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = (17, 8, 20)
+B2_V2_POOLED_FIT_COMMUNITIES: tuple[int, ...] = (8, 12, 18)
+B2_V2_POOLED_UQ_COMMUNITIES: tuple[int, ...] = (1, 20)
+B2_V2_POOLED_MS_COMMUNITIES: tuple[int, ...] = (6, 14, 21)
+B2_V2_TRAIN_FIT_COMMUNITIES: tuple[int, ...] = B2_V2_POOLED_FIT_COMMUNITIES
+B2_V2_TRAIN_UQ_COMMUNITIES: tuple[int, ...] = B2_V2_POOLED_UQ_COMMUNITIES
 B2_V2_TRAIN_DEV_COMMUNITIES: tuple[int, ...] = (
-    *B2_V2_TRAIN_FIT_COMMUNITIES,
-    *B2_V2_TRAIN_UQ_COMMUNITIES,
+    *B2_V2_POOLED_FIT_COMMUNITIES,
+    *B2_V2_POOLED_UQ_COMMUNITIES,
+    *B2_V2_POOLED_MS_COMMUNITIES,
 )
-B2_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (6, 11, 5)
-B2_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (7, 14, 18)
+B2_V2_HOLDOUT_FIT_COMMUNITIES: tuple[int, ...] = (5, 7, 11)
+B2_V2_HOLDOUT_UQ_COMMUNITIES: tuple[int, ...] = (4, 17)
 B2_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
     *B2_V2_HOLDOUT_FIT_COMMUNITIES,
     *B2_V2_HOLDOUT_UQ_COMMUNITIES,
@@ -335,34 +351,41 @@ B2_V2_HOLDOUT_DEV_COMMUNITIES: tuple[int, ...] = (
 
 
 def _pooled_trajectories_v2(
-    fit_uq_communities: tuple[int, int, int],
-    ms_communities: tuple[int, ...],
+    fit_assignments: Sequence[tuple[int, Sequence[int]]],
+    uq_assignments: Sequence[tuple[int, Sequence[int]]],
+    ms_assignments: Sequence[tuple[int, Sequence[int]]],
     sealed_communities: tuple[int, ...],
-    envs_a: tuple[int, ...],
-    envs_b: tuple[int, ...],
     all_envs: tuple[int, ...],
 ) -> list[tuple[int, int]]:
-    """Build @2 pooled trajectory with balanced full-factorial coverage in fit, uq, and ms.
+    """Build @2 pooled trajectory with strictly community-disjoint fit, uq, ms, and sealed stages.
 
-    Uses only the 6 train development communities so pooled + OOD_A share zero physical wells
-    with the 6 holdout development communities used by OOD_B, while covering all environments
-    and all species (inoculated and uninoculated) inside calibration_fit, calibration_uq, and
-    model_selection.
+    Uses only the train development community pool so pooled + OOD_A share zero physical wells
+    with the holdout development pool used by OOD_B, while keeping ``calibration_fit``,
+    ``calibration_uq``, and ``model_selection`` strictly community-disjoint (so ``calibration_uq``
+    mirrors unseen-community generalization), covering all species (inoculated and uninoculated)
+    and full environmental factor endpoints in every stage.
     """
 
-    c0, c1, c2 = fit_uq_communities
+    fit_comms = {int(c) for c, _ in fit_assignments}
+    uq_comms = {int(c) for c, _ in uq_assignments}
+    ms_comms = {int(c) for c, _ in ms_assignments}
+    sealed_comms = {int(c) for c in sealed_communities}
+    if (
+        (fit_comms & uq_comms)
+        or (fit_comms & ms_comms)
+        or (uq_comms & ms_comms)
+        or ((fit_comms | uq_comms | ms_comms) & sealed_comms)
+    ):
+        raise ValueError("pooled @2 stages must be strictly community-disjoint")
+
     fit_pairs = _interleave_env_community(
-        [(e, c0) for e in envs_a]
-        + [(e, c1) for e in envs_b]
-        + [(e, c2) for e in envs_a]
+        [(int(e), int(c)) for c, env_seq in fit_assignments for e in env_seq]
     )
     uq_pairs = _interleave_env_community(
-        [(e, c0) for e in envs_b]
-        + [(e, c1) for e in envs_a]
-        + [(e, c2) for e in envs_b]
+        [(int(e), int(c)) for c, env_seq in uq_assignments for e in env_seq]
     )
-    ms_pairs = [(e, c) for c in ms_communities for e in all_envs]
-    sealed_pairs = [(e, c) for c in sealed_communities for e in all_envs]
+    ms_pairs = [(int(e), int(c)) for c, env_seq in ms_assignments for e in env_seq]
+    sealed_pairs = [(int(e), int(c)) for c in sealed_communities for e in all_envs]
     return [*fit_pairs, *uq_pairs, *ms_pairs, *sealed_pairs]
 
 
@@ -395,17 +418,28 @@ CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
         "species": (1, 2, 3, 4, 5),
         "exclude_communities": frozenset(),
         "failed_snapshot_is_missing": False,
-        "stage_well_counts": (12, 12, 24, 32, 24),
+        "stage_well_counts": (12, 8, 20, 32, 24),
         "episodes": (
             (
                 "B1_POOLED",
                 _pooled_trajectories_v2(
-                    B1_V2_TRAIN_FIT_COMMUNITIES,
-                    B1_V2_TRAIN_UQ_COMMUNITIES,
-                    B1_SEALED_COMMUNITIES,
-                    B1_OOD_A_SEEN,
-                    B1_OOD_A_UNSEEN,
-                    B1_ALL_ENVS,
+                    fit_assignments=(
+                        (B1_V2_POOLED_FIT_COMMUNITIES[0], (1, 4, 7)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[1], (2, 3, 6)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[2], (5, 8, 1)),
+                        (B1_V2_POOLED_FIT_COMMUNITIES[3], (2, 5, 8)),
+                    ),
+                    uq_assignments=(
+                        (B1_V2_POOLED_UQ_COMMUNITIES[0], B1_OOD_A_SEEN),
+                        (B1_V2_POOLED_UQ_COMMUNITIES[1], B1_OOD_A_UNSEEN),
+                    ),
+                    ms_assignments=(
+                        (B1_V2_POOLED_MS_COMMUNITIES[0], (*B1_OOD_A_SEEN, *B1_OOD_A_UNSEEN[:2])),
+                        (B1_V2_POOLED_MS_COMMUNITIES[1], (*B1_OOD_A_UNSEEN, *B1_OOD_A_SEEN[:3])),
+                        (B1_V2_POOLED_MS_COMMUNITIES[2], (*B1_OOD_A_SEEN, *B1_OOD_A_UNSEEN[1:])),
+                    ),
+                    sealed_communities=B1_SEALED_COMMUNITIES,
+                    all_envs=B1_ALL_ENVS,
                 ),
             ),
             (
@@ -437,17 +471,27 @@ CONTROL_BLOCK_CONFIG_V2: dict[str, dict] = {
         "species": (1, 2, 4, 5),
         "exclude_communities": frozenset({3}),
         "failed_snapshot_is_missing": True,
-        "stage_well_counts": (24, 24, 48, 64, 48),
+        "stage_well_counts": (24, 16, 40, 64, 48),
         "episodes": (
             (
                 "B2_POOLED",
                 _pooled_trajectories_v2(
-                    B2_V2_TRAIN_FIT_COMMUNITIES,
-                    B2_V2_TRAIN_UQ_COMMUNITIES,
-                    B2_SEALED_COMMUNITIES,
-                    B2_OOD_A_SEEN,
-                    B2_OOD_A_UNSEEN,
-                    B2_ALL_ENVS,
+                    fit_assignments=(
+                        (B2_V2_POOLED_FIT_COMMUNITIES[0], B2_OOD_A_SEEN),
+                        (B2_V2_POOLED_FIT_COMMUNITIES[1], B2_OOD_A_SEEN),
+                        (B2_V2_POOLED_FIT_COMMUNITIES[2], B2_OOD_A_UNSEEN),
+                    ),
+                    uq_assignments=(
+                        (B2_V2_POOLED_UQ_COMMUNITIES[0], B2_OOD_A_SEEN),
+                        (B2_V2_POOLED_UQ_COMMUNITIES[1], B2_OOD_A_UNSEEN),
+                    ),
+                    ms_assignments=(
+                        (B2_V2_POOLED_MS_COMMUNITIES[0], (*B2_OOD_A_SEEN, *B2_OOD_A_UNSEEN[:5])),
+                        (B2_V2_POOLED_MS_COMMUNITIES[1], (*B2_OOD_A_UNSEEN, *B2_OOD_A_SEEN[:5])),
+                        (B2_V2_POOLED_MS_COMMUNITIES[2], (*B2_OOD_A_SEEN, *B2_OOD_A_UNSEEN[2:])),
+                    ),
+                    sealed_communities=B2_SEALED_COMMUNITIES,
+                    all_envs=B2_ALL_ENVS,
                 ),
             ),
             (
@@ -500,7 +544,21 @@ def load_microcosm_control_panel_v2(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-register_loader("microcosm_control_panel_v2", load_microcosm_control_panel_v2, files=microcosm_source_files)
+def _microcosm_control_v2_source_files(spec: DatasetSpec, root: Path) -> list[Path]:
+    """Source files for @2 disjoint microcosm loader (invalidates pre-V34 cached frames)."""
+
+    files = microcosm_source_files(spec, root)
+    readme = root / "README.md"
+    if readme.is_file():
+        files.append(readme)
+    return files
+
+
+register_loader(
+    "microcosm_control_panel_v2",
+    load_microcosm_control_panel_v2,
+    files=_microcosm_control_v2_source_files,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +792,9 @@ __all__ = [
     "B1_V2_HOLDOUT_DEV_COMMUNITIES",
     "B1_V2_HOLDOUT_FIT_COMMUNITIES",
     "B1_V2_HOLDOUT_UQ_COMMUNITIES",
+    "B1_V2_POOLED_FIT_COMMUNITIES",
+    "B1_V2_POOLED_MS_COMMUNITIES",
+    "B1_V2_POOLED_UQ_COMMUNITIES",
     "B1_V2_TRAIN_DEV_COMMUNITIES",
     "B1_V2_TRAIN_FIT_COMMUNITIES",
     "B1_V2_TRAIN_UQ_COMMUNITIES",
@@ -745,6 +806,9 @@ __all__ = [
     "B2_V2_HOLDOUT_DEV_COMMUNITIES",
     "B2_V2_HOLDOUT_FIT_COMMUNITIES",
     "B2_V2_HOLDOUT_UQ_COMMUNITIES",
+    "B2_V2_POOLED_FIT_COMMUNITIES",
+    "B2_V2_POOLED_MS_COMMUNITIES",
+    "B2_V2_POOLED_UQ_COMMUNITIES",
     "B2_V2_TRAIN_DEV_COMMUNITIES",
     "B2_V2_TRAIN_FIT_COMMUNITIES",
     "B2_V2_TRAIN_UQ_COMMUNITIES",
