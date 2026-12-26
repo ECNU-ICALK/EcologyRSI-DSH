@@ -1430,6 +1430,282 @@ class TestV35SymmetricLexicographicRelayOuterAndFastTrack(unittest.TestCase):
                 evo._relay_propose(run_id, 1, inc, evo.view(run_id), state, snap, "m0")
             self.assertEqual(seen_req_probes, [0.70])
 
+    def test_infeasible_incumbent_ratchet_never_vetoes_protocol_feasible_candidate_1a_and_1b(self) -> None:
+        """Auditor Bug 1A & 1B: infeasible incumbent ratchet must never veto a protocol-feasible candidate."""
+
+        gates = SuiteGates(
+            min_delta=0.005,
+            confidence=0.95,
+            task_cap=0.03,
+            resamples=200,
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+            probe_regression_tol=0.02,
+        )
+        t_objs = [
+            SimpleNamespace(id="t0", dataset="g0"),
+            SimpleNamespace(id="t1", dataset="g0"),
+            SimpleNamespace(id="t2", dataset="g1"),
+            SimpleNamespace(id="t3", dataset="g1"),
+        ]
+        groups = {t.id: t.dataset for t in t_objs}
+        ev_inc = _make_stage_eval(self.stages[0], 0.30, block_sd=0.004, seed=1)
+        ev_cand = _make_stage_eval(self.stages[0], 0.28, block_sd=0.004, seed=2)
+
+        # --- Case 1A: single-task active-control collapse on incumbent (t3 ac=0.0) ---
+        inc_p_1a = {
+            "t0": {"probe_pass_rate": 1.0, "probe_passed": True, "probe_status": "passed",
+                   "active_control_pass_rate": 1.0, "active_control_total": 4},
+            "t1": {"probe_pass_rate": 1.0, "probe_passed": True, "probe_status": "passed",
+                   "active_control_pass_rate": 1.0, "active_control_total": 4},
+            "t2": {"probe_pass_rate": 1.0, "probe_passed": True, "probe_status": "passed",
+                   "active_control_pass_rate": 1.0, "active_control_total": 4},
+            "t3": {"probe_pass_rate": 0.50, "probe_passed": False, "probe_status": "failed",
+                   "active_control_pass_rate": 0.0, "active_control_total": 4},
+        }
+        cand_p_1a = {
+            t.id: {"probe_pass_rate": 0.80, "probe_passed": False, "probe_status": "failed",
+                   "active_control_pass_rate": 0.80, "active_control_total": 4}
+            for t in t_objs
+        }
+        pairs_1a = [
+            TaskPair(
+                t.id, (ev_cand,), (ev_inc,), group=t.dataset,
+                probe_passed=False, probe_pass_rate=0.80, probe_status="failed",
+                active_control_pass_rate=0.80, active_control_total=4,
+                incumbent_probe_pass_rate=inc_p_1a[t.id]["probe_pass_rate"],
+                incumbent_active_control_pass_rate=inc_p_1a[t.id]["active_control_pass_rate"],
+            )
+            for t in t_objs
+        ]
+        dec_1a = compare_suite(pairs_1a, gates, "bug1a", deterministic=True)
+        self.assertTrue(dec_1a.adopted, dec_1a)
+        self.assertEqual(dec_1a.reason, "feasibility_improvement")
+
+        cands_1a = [{"name": "a", "label": "g1a", "digest": "d_a", "behavior": "b_a"}]
+        entries_1a = [
+            *[_make_ep(f"i:{t.id}", t.id, 0.30, role="incumbent", probes=inc_p_1a[t.id]) for t in t_objs],
+            *[_make_ep(f"c:{t.id}", t.id, 0.28, role="candidate", candidate="a", probes=cand_p_1a[t.id])
+              for t in t_objs],
+        ]
+        ranked_1a = rank_stage_candidates(
+            cands_1a, entries_1a, t_objs,
+            required_probe_pass_rate=0.70, task_groups=groups, incumbent_probes=inc_p_1a,
+        )
+        self.assertTrue(ranked_1a[0]["feasible"], ranked_1a[0])
+        self.assertFalse(ranked_1a[0]["incumbent_feasible"], ranked_1a[0])
+        self.assertTrue(ranked_1a[0]["feasibility_dominates_incumbent"], ranked_1a[0])
+        self.assertTrue(ranked_1a[0]["beats_incumbent"], ranked_1a[0])
+        fins_1a = select_finalists(
+            [{"stage": 1, "tasks": [t.id for t in t_objs], "candidates": cands_1a, "ranking": ranked_1a}],
+            limit=1,
+            required_probe_pass_rate=0.70,
+            task_groups=groups,
+            incumbent_probes=inc_p_1a,
+        )
+        self.assertEqual([f["name"] for f in fins_1a], ["a"])
+        self.assertTrue(fins_1a[0]["feasible"])
+
+        # --- Case 1B: multi-group collapse (inc g0=1.0, g1=0.0; cand g0=0.85, g1=0.80) ---
+        inc_p_1b = {
+            t.id: {
+                "probe_pass_rate": 1.0 if t.dataset == "g0" else 0.0,
+                "probe_passed": t.dataset == "g0",
+                "probe_status": "passed" if t.dataset == "g0" else "failed",
+                "active_control_pass_rate": 1.0 if t.dataset == "g0" else 0.0,
+                "active_control_total": 4,
+            }
+            for t in t_objs
+        }
+        cand_p_1b = {
+            t.id: {
+                "probe_pass_rate": 0.85 if t.dataset == "g0" else 0.80,
+                "probe_passed": False,
+                "probe_status": "failed",
+                "active_control_pass_rate": 0.85 if t.dataset == "g0" else 0.80,
+                "active_control_total": 4,
+            }
+            for t in t_objs
+        }
+        pairs_1b = [
+            TaskPair(
+                t.id, (ev_cand,), (ev_inc,), group=t.dataset,
+                probe_passed=False,
+                probe_pass_rate=cand_p_1b[t.id]["probe_pass_rate"],
+                probe_status="failed",
+                active_control_pass_rate=cand_p_1b[t.id]["active_control_pass_rate"],
+                active_control_total=4,
+                incumbent_probe_pass_rate=inc_p_1b[t.id]["probe_pass_rate"],
+                incumbent_active_control_pass_rate=inc_p_1b[t.id]["active_control_pass_rate"],
+            )
+            for t in t_objs
+        ]
+        dec_1b = compare_suite(pairs_1b, gates, "bug1b", deterministic=True)
+        self.assertTrue(dec_1b.adopted, dec_1b)
+        self.assertEqual(dec_1b.reason, "feasibility_improvement")
+
+        entries_1b = [
+            *[_make_ep(f"i:{t.id}", t.id, 0.30, role="incumbent", probes=inc_p_1b[t.id]) for t in t_objs],
+            *[_make_ep(f"c:{t.id}", t.id, 0.28, role="candidate", candidate="a", probes=cand_p_1b[t.id])
+              for t in t_objs],
+        ]
+        ranked_1b = rank_stage_candidates(
+            cands_1a, entries_1b, t_objs,
+            required_probe_pass_rate=0.70, task_groups=groups, incumbent_probes=inc_p_1b,
+        )
+        self.assertTrue(ranked_1b[0]["feasible"], ranked_1b[0])
+        self.assertFalse(ranked_1b[0]["incumbent_feasible"], ranked_1b[0])
+        self.assertTrue(ranked_1b[0]["feasibility_dominates_incumbent"], ranked_1b[0])
+        self.assertTrue(ranked_1b[0]["beats_incumbent"], ranked_1b[0])
+
+        # Stepping-stone preservation: cand (0.55) vs uniformly infeasible inc (0.50) does NOT claim
+        # feasibility dominance (still infeasible < 0.70), so score drop rejects cleanly!
+        ev_hi = _make_stage_eval(self.stages[0], 0.35, block_sd=0.004, seed=3)
+        pairs_ss_lo = [
+            TaskPair(
+                t.id, (ev_cand,), (ev_inc,), group=t.dataset,
+                probe_passed=False, probe_pass_rate=0.55, probe_status="failed",
+                active_control_pass_rate=0.55, active_control_total=4,
+                incumbent_probe_pass_rate=0.50, incumbent_active_control_pass_rate=0.50,
+            )
+            for t in t_objs
+        ]
+        dec_ss_lo = compare_suite(pairs_ss_lo, gates, "ss-lo", deterministic=True)
+        self.assertFalse(dec_ss_lo.adopted, dec_ss_lo)
+        pairs_ss_hi = [
+            TaskPair(
+                t.id, (ev_hi,), (ev_inc,), group=t.dataset,
+                probe_passed=False, probe_pass_rate=0.55, probe_status="failed",
+                active_control_pass_rate=0.55, active_control_total=4,
+                incumbent_probe_pass_rate=0.50, incumbent_active_control_pass_rate=0.50,
+            )
+            for t in t_objs
+        ]
+        dec_ss_hi = compare_suite(pairs_ss_hi, gates, "ss-hi", deterministic=True)
+        self.assertTrue(dec_ss_hi.adopted, dec_ss_hi)
+        self.assertEqual(dec_ss_hi.reason, "improved")
+
+    def test_diagnostic_infeasible_incumbent_relay_outer_alignment_2a_and_2b(self) -> None:
+        """Auditor Bug 2A & 2B: diagnostic-infeasible incumbent gives identical Relay & Outer dominance."""
+
+        t_objs = [
+            SimpleNamespace(id="t0", dataset="g0"),
+            SimpleNamespace(id="t1", dataset="g0"),
+            SimpleNamespace(id="t2", dataset="g1"),
+            SimpleNamespace(id="t3", dataset="g1"),
+        ]
+        groups = {t.id: t.dataset for t in t_objs}
+        ev_inc = _make_stage_eval(self.stages[0], 0.30, block_sd=0.004, seed=11)
+        ev_cand = _make_stage_eval(self.stages[0], 0.28, block_sd=0.004, seed=12)
+        cands = [{"name": "a", "label": "g1a", "digest": "d_a", "behavior": "b_a"}]
+        d_inc = {"violation_rate": 0.25, "diagnostic_status": "ok"}
+        d_cand = {"violation_rate": 0.00, "diagnostic_status": "ok"}
+        p_90 = {
+            "probe_pass_rate": 0.90, "probe_passed": False, "probe_status": "failed",
+            "active_control_pass_rate": 0.90, "active_control_total": 4,
+        }
+
+        # --- Case 2A: diagnostics only (require_probes=False, max_diagnostic_violation_rate=0.05) ---
+        gates_2a = SuiteGates(
+            min_delta=0.005, confidence=0.95, task_cap=0.03, resamples=200,
+            require_probes=False, max_diagnostic_violation_rate=0.05,
+        )
+        pairs_2a = [
+            TaskPair(
+                t.id, (ev_cand,), (ev_inc,), group=t.dataset,
+                diagnostic_violation_rate=0.00, diagnostic_status="ok",
+                incumbent_diagnostic_violation_rate=0.25, incumbent_diagnostic_status="ok",
+            )
+            for t in t_objs
+        ]
+        dec_2a = compare_suite(pairs_2a, gates_2a, "bug2a", deterministic=True)
+        self.assertTrue(dec_2a.adopted, dec_2a)
+        self.assertEqual(dec_2a.reason, "feasibility_improvement")
+
+        entries_2a = [
+            *[_make_ep(f"i:{t.id}", t.id, 0.30, role="incumbent", diagnostics=d_inc) for t in t_objs],
+            *[_make_ep(f"c:{t.id}", t.id, 0.28, role="candidate", candidate="a", diagnostics=d_cand)
+              for t in t_objs],
+        ]
+        ranked_2a = rank_stage_candidates(
+            cands, entries_2a, t_objs,
+            max_diagnostic_violation_rate=0.05, task_groups=groups,
+        )
+        self.assertFalse(ranked_2a[0]["incumbent_feasible"], ranked_2a[0])
+        self.assertTrue(ranked_2a[0]["feasible"], ranked_2a[0])
+        self.assertTrue(ranked_2a[0]["feasibility_dominates_incumbent"], ranked_2a[0])
+        self.assertTrue(ranked_2a[0]["beats_incumbent"], ranked_2a[0])
+
+        # --- Case 2B: probes + diagnostics (both pass probes at 0.90, inc fails diag at 0.25 > 0.05) ---
+        gates_2b = SuiteGates(
+            min_delta=0.005, confidence=0.95, task_cap=0.03, resamples=200,
+            require_probes=True, min_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05,
+        )
+        pairs_2b = [
+            TaskPair(
+                t.id, (ev_cand,), (ev_inc,), group=t.dataset,
+                probe_passed=False, probe_pass_rate=0.90, probe_status="failed",
+                active_control_pass_rate=0.90, active_control_total=4,
+                incumbent_probe_pass_rate=0.90, incumbent_active_control_pass_rate=0.90,
+                diagnostic_violation_rate=0.00, diagnostic_status="ok",
+                incumbent_diagnostic_violation_rate=0.25, incumbent_diagnostic_status="ok",
+            )
+            for t in t_objs
+        ]
+        dec_2b = compare_suite(pairs_2b, gates_2b, "bug2b", deterministic=True)
+        self.assertTrue(dec_2b.adopted, dec_2b)
+        self.assertEqual(dec_2b.reason, "feasibility_improvement")
+
+        entries_2b = [
+            *[_make_ep(f"i:{t.id}", t.id, 0.30, role="incumbent", probes=p_90, diagnostics=d_inc) for t in t_objs],
+            *[_make_ep(f"c:{t.id}", t.id, 0.28, role="candidate", candidate="a", probes=p_90, diagnostics=d_cand)
+              for t in t_objs],
+        ]
+        ranked_2b = rank_stage_candidates(
+            cands, entries_2b, t_objs,
+            required_probe_pass_rate=0.70, max_diagnostic_violation_rate=0.05, task_groups=groups,
+        )
+        self.assertFalse(ranked_2b[0]["incumbent_feasible"], ranked_2b[0])
+        self.assertTrue(ranked_2b[0]["feasible"], ranked_2b[0])
+        self.assertTrue(ranked_2b[0]["feasibility_dominates_incumbent"], ranked_2b[0])
+        self.assertTrue(ranked_2b[0]["beats_incumbent"], ranked_2b[0])
+
+        # Verify loop._build_task_pair & verify._compare thread incumbent diagnostics into compare_suite()
+        tp_built = Evolution._build_task_pair(
+            t_objs[0], (ev_cand,), (ev_inc,),
+            {
+                "probe_passed": None, "probe_pass_rate": None, "probe_status": "not_declared",
+                "diagnostic_violation_rate": 0.0, "diagnostic_status": "ok",
+                "incumbent_diagnostic_violation_rate": 0.25, "incumbent_diagnostic_status": "ok",
+                "failed_probes": (),
+            },
+        )
+        self.assertEqual(tp_built.incumbent_diagnostic_violation_rate, 0.25)
+        self.assertEqual(tp_built.incumbent_diagnostic_status, "ok")
+
+        evals_v = {
+            "seed": {t.id: (ev_inc,) for t in t_objs},
+            "final": {t.id: (ev_cand,) for t in t_objs},
+        }
+        diags_v = {
+            "seed": {t.id: dict(d_inc) for t in t_objs},
+            "final": {t.id: dict(d_cand) for t in t_objs},
+        }
+        with patch(
+            "ecogym.evolution.verify.task_spec",
+            side_effect=lambda tid: SimpleNamespace(
+                id=tid, dataset=groups[tid], probes=(), diagnostics=("d0",),
+            ),
+        ):
+            cmp_res = verify._compare(
+                evals_v, gates_2a, "v-diag-2a", ("final", "seed"),
+                diagnostics_by_version=diags_v,
+            )
+        self.assertIsNotNone(cmp_res)
+        assert cmp_res is not None
+        self.assertTrue(cmp_res["adopted"], cmp_res)
+        self.assertEqual(cmp_res["reason"], "feasibility_improvement")
+
 
 if __name__ == "__main__":
     unittest.main()

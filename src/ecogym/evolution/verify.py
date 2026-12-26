@@ -1137,6 +1137,7 @@ def _compare(
     cand_probes = (probes_by_version or {}).get(after) or {}
     inc_probes = (probes_by_version or {}).get(before) or {}
     cand_diags = diag_map.get(after) or {}
+    inc_diags = diag_map.get(before) or {}
 
     pairs: list[TaskPair] = []
     for task in tasks:
@@ -1147,6 +1148,7 @@ def _compare(
         cp = cand_probes.get(task)
         ip = inc_probes.get(task)
         cd = cand_diags.get(task)
+        inc_d = inc_diags.get(task)
 
         if isinstance(cp, Mapping):
             probe_passed = cp.get("probe_passed")
@@ -1186,6 +1188,17 @@ def _compare(
             diag_rate = None
             diag_status = "not_declared" if not declares_diag else None
 
+        if isinstance(inc_d, Mapping):
+            inc_diag_rate = _finite_float(inc_d.get("diagnostic_violation_rate"))
+            if inc_diag_rate is None:
+                inc_diag_rate = _finite_float(inc_d.get("violation_rate"))
+            inc_diag_status = inc_d.get("diagnostic_status")
+            if inc_diag_status is None and inc_diag_rate is not None:
+                inc_diag_status = "ok"
+        else:
+            inc_diag_rate = None
+            inc_diag_status = "not_declared" if not declares_diag else None
+
         pairs.append(
             TaskPair(
                 task,
@@ -1202,6 +1215,8 @@ def _compare(
                 incumbent_active_control_pass_rate=inc_active_control_pass_rate,
                 diagnostic_violation_rate=diag_rate,
                 diagnostic_status=str(diag_status) if diag_status is not None else None,
+                incumbent_diagnostic_violation_rate=inc_diag_rate,
+                incumbent_diagnostic_status=str(inc_diag_status) if inc_diag_status is not None else None,
             )
         )
 

@@ -6234,6 +6234,21 @@ class Evolution:
         )
         inc_probe_rate = self._incumbent_probe_pass_rate(incumbent_entries) if has_probes else None
         inc_ac_rate = self._incumbent_active_control_pass_rate(incumbent_entries) if has_probes else None
+        inc_diag_rec = (
+            self._incumbent_diagnostics_by_task({task.id: incumbent_entries}).get(task.id)
+            if (has_diags and incumbent_entries)
+            else None
+        )
+        inc_diag_rate = (
+            finite_float(inc_diag_rec.get("violation_rate"))
+            if isinstance(inc_diag_rec, Mapping)
+            else None
+        )
+        inc_diag_status = (
+            str(inc_diag_rec.get("diagnostic_status"))
+            if isinstance(inc_diag_rec, Mapping) and inc_diag_rec.get("diagnostic_status")
+            else None
+        )
         if not has_probes and not has_diags:
             return {
                 "probe_passed": None,
@@ -6245,6 +6260,8 @@ class Evolution:
                 "active_control_total": None,
                 "diagnostic_violation_rate": None,
                 "diagnostic_status": "not_declared",
+                "incumbent_diagnostic_violation_rate": None,
+                "incumbent_diagnostic_status": None,
                 "failed_probes": (),
             }
 
@@ -6462,6 +6479,8 @@ class Evolution:
                 "active_control_total": None,
                 "diagnostic_violation_rate": diag_rate,
                 "diagnostic_status": diag_status,
+                "incumbent_diagnostic_violation_rate": inc_diag_rate,
+                "incumbent_diagnostic_status": inc_diag_status,
                 "failed_probes": (),
             }
         if not probe_evals:
@@ -6476,6 +6495,8 @@ class Evolution:
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
                     "diagnostic_status": diag_status,
+                    "incumbent_diagnostic_violation_rate": inc_diag_rate,
+                    "incumbent_diagnostic_status": inc_diag_status,
                     "failed_probes": (),
                 }
             if skipped_inactive_count > 0 and skipped_inactive_count == len(own_entries):
@@ -6489,6 +6510,8 @@ class Evolution:
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
                     "diagnostic_status": diag_status,
+                    "incumbent_diagnostic_violation_rate": inc_diag_rate,
+                    "incumbent_diagnostic_status": inc_diag_status,
                     "failed_probes": (),
                 }
             if require_probes:
@@ -6502,6 +6525,8 @@ class Evolution:
                     "active_control_total": None,
                     "diagnostic_violation_rate": diag_rate,
                     "diagnostic_status": diag_status,
+                    "incumbent_diagnostic_violation_rate": inc_diag_rate,
+                    "incumbent_diagnostic_status": inc_diag_status,
                     "failed_probes": ("probe_missing",),
                 }
             return {
@@ -6514,6 +6539,8 @@ class Evolution:
                 "active_control_total": None,
                 "diagnostic_violation_rate": diag_rate,
                 "diagnostic_status": diag_status,
+                "incumbent_diagnostic_violation_rate": inc_diag_rate,
+                "incumbent_diagnostic_status": inc_diag_status,
                 "failed_probes": (),
             }
         probe_passed = all(bool(item["probe_passed"]) for item in probe_evals)
@@ -6560,6 +6587,8 @@ class Evolution:
             "active_control_total": active_control_total,
             "diagnostic_violation_rate": diag_rate,
             "diagnostic_status": diag_status,
+            "incumbent_diagnostic_violation_rate": inc_diag_rate,
+            "incumbent_diagnostic_status": inc_diag_status,
             "failed_probes": failed_probes,
         }
 
@@ -6627,6 +6656,7 @@ class Evolution:
             rates: list[float] = []
             saw_empty = False
             saw_not_declared = False
+            saw_error = False
             origins_vals: list[int] = []
             for entry in entries:
                 if not isinstance(entry, Mapping):
@@ -6638,6 +6668,12 @@ class Evolution:
                 raw_o = dsum.get("stage_origins")
                 if isinstance(raw_o, (int, float)) and not isinstance(raw_o, bool) and int(raw_o) >= 0:
                     origins_vals.append(int(raw_o))
+                if st in ("error", "missing") or dsum.get("error"):
+                    saw_error = True
+                    vr_err = finite_float(dsum.get("violation_rate"))
+                    if vr_err is not None:
+                        rates.append(vr_err)
+                    continue
                 if st == "skipped_empty":
                     saw_empty = True
                     continue
@@ -6647,8 +6683,16 @@ class Evolution:
                 vr = finite_float(dsum.get("violation_rate"))
                 if vr is not None:
                     rates.append(vr)
-            if rates:
-                rec: dict[str, Any] = {"violation_rate": round(max(rates), 6), "diagnostic_status": "ok"}
+            if saw_error:
+                rec: dict[str, Any] = {
+                    "violation_rate": round(max(rates), 6) if rates else None,
+                    "diagnostic_status": "error",
+                }
+                if origins_vals:
+                    rec["stage_origins"] = max(origins_vals)
+                out[str(tid)] = rec
+            elif rates:
+                rec = {"violation_rate": round(max(rates), 6), "diagnostic_status": "ok"}
                 if origins_vals:
                     rec["stage_origins"] = max(origins_vals)
                 out[str(tid)] = rec
@@ -6725,6 +6769,8 @@ class Evolution:
             active_control_pass_rate=v2_meta.get("active_control_pass_rate"),
             active_control_total=v2_meta.get("active_control_total"),
             incumbent_active_control_pass_rate=v2_meta.get("incumbent_active_control_pass_rate"),
+            incumbent_diagnostic_violation_rate=v2_meta.get("incumbent_diagnostic_violation_rate"),
+            incumbent_diagnostic_status=v2_meta.get("incumbent_diagnostic_status"),
             zero_variance_paired=bool(zero_variance_paired),
         )
 

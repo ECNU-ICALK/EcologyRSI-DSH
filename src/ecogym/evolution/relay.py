@@ -1154,8 +1154,10 @@ def rank_stage_candidates(
         )
 
         # Protocol-floor feasibility check for symmetric feasible-dominates-infeasible rule.
+        # An infeasible incumbent must NEVER impose a non-regression ratchet above the symmetric
+        # protocol floor to veto a candidate that satisfies evaluate_protocol_feasibility.
         cand_protocol_feasible = bool(c_meta["feasible"])
-        if constraints_active and not inc_suite_feasible and cand_protocol_feasible:
+        if constraints_active and not inc_suite_feasible:
             cand_proto_probes: dict[str, Mapping[str, Any]] | None = (
                 dict(resolved_task_probes)
                 if resolved_task_probes
@@ -1177,6 +1179,11 @@ def rank_stage_candidates(
                     mode="relay",
                 )
                 cand_protocol_feasible = bool(cand_proto_v.ok)
+                if cand_protocol_feasible and not c_meta["feasible"]:
+                    c_meta["probe_feasible"] = True
+                    c_meta["diag_feasible"] = True
+                    c_meta["feasible"] = True
+                    c_meta["probe_deficit"] = 0.0
 
         for task_id in task_ids:
             values = cand_scores.get((name, task_id))
@@ -1306,11 +1313,10 @@ def rank_stage_candidates(
             "feasible": c_meta["feasible"],
             "task_deltas": task_deltas,
         }
-        if feas_dominates:
-            row_out["feasibility_dominates_incumbent"] = True
+        if constraints_active:
+            row_out["incumbent_feasible"] = inc_suite_feasible
         if probe_constraints_active:
             row_out["incumbent_probe_feasible"] = inc_suite_probe_feasible
-            row_out["incumbent_feasible"] = inc_suite_feasible
             if inc_suite_probe_rate is not None:
                 row_out["incumbent_probe_pass_rate"] = inc_suite_probe_rate
             if inc_infeasible_tasks:
@@ -3098,8 +3104,10 @@ def select_finalists(
             min_raw_score = None
         # Symmetric lexicographic dominance in finalist selection (identical to rank_stage_candidates & Outer):
         # evaluate incumbent and candidate identically on the candidate's tested tasks against GatePolicy.
+        # An infeasible incumbent must NEVER impose a non-regression ratchet above the symmetric protocol
+        # floor to veto a protocol-feasible finalist.
         feas_dominates = False
-        if explicit_constraints and is_feasible and paired > 0:
+        if explicit_constraints and paired > 0:
             fin_probe_active = eff_req_probe is not None or eff_group_floor is not None
             fin_strict_bar = eff_req_probe is not None and eff_req_probe >= 1.0 - 1e-9
             fin_proto_policy = GatePolicy(
@@ -3158,6 +3166,13 @@ def select_finalists(
                             mode="relay",
                         )
                         cand_proto_ok = bool(fin_cand_v.ok)
+                    if cand_proto_ok:
+                        is_feasible = True
+                        probe_deficit = 0.0
+                        c_meta["probe_feasible"] = True
+                        c_meta["diag_feasible"] = True
+                        c_meta["feasible"] = True
+                        c_meta["probe_deficit"] = 0.0
                     min_req_p = _min_paired_tasks(total_tasks) if total_tasks > 0 else 1
                     if paired >= min_req_p:
                         feas_dominates = lexicographic_dominates_infeasible(

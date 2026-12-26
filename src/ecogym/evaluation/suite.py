@@ -108,6 +108,8 @@ class TaskPair:
     active_control_pass_rate: float | None = None
     active_control_total: int | None = None
     incumbent_active_control_pass_rate: float | None = None
+    incumbent_diagnostic_violation_rate: float | None = None
+    incumbent_diagnostic_status: str | None = None
     zero_variance_paired: bool = False  # exact reused incumbent episodes on behaviorally-unchanged task (delta == 0.0)
 
 
@@ -1323,9 +1325,21 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             "diagnostic_status": d_status,
             "stage_origins": 0 if cand_empty else max((int(ev.stage.size) for ev in pair.candidate), default=1),
         }
+        inc_d_rate = (
+            float(pair.incumbent_diagnostic_violation_rate)
+            if isinstance(pair.incumbent_diagnostic_violation_rate, (int, float))
+            and not isinstance(pair.incumbent_diagnostic_violation_rate, bool)
+            and math.isfinite(float(pair.incumbent_diagnostic_violation_rate))
+            else None
+        )
+        inc_d_status = (
+            str(pair.incumbent_diagnostic_status).strip().lower()
+            if pair.incumbent_diagnostic_status
+            else ("skipped_empty" if inc_empty else "ok")
+        )
         inc_diags[pair.task] = {
-            "violation_rate": None,
-            "diagnostic_status": "skipped_empty" if inc_empty else "ok",
+            "violation_rate": inc_d_rate,
+            "diagnostic_status": inc_d_status,
             "stage_origins": 0 if inc_empty else max((int(ev.stage.size) for ev in pair.incumbent), default=1),
         }
         verdicts.append(TaskVerdict(
@@ -1435,12 +1449,13 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     diag_blocked = not gate_verdict.diag_passed
 
     # Symmetric lexicographic (feasibility-first) dominance: judge incumbent and candidate identically
-    # against GatePolicy's protocol floor. When incumbent is protocol-infeasible and candidate is
-    # protocol-feasible & non-collapsing, feasibility strictly dominates raw score.
-    feasibility_dominates = False
-    if gate_policy.require_probes and gate_verdict.ok and not degraded:
-        inc_probe_map: dict[str, dict[str, Any]] = {}
-        pair_groups = {p.task: p.group for p in pairs if p.group}
+    # against GatePolicy's protocol floor across BOTH probes and diagnostics. An infeasible incumbent
+    # must never impose a non-regression ratchet above the symmetric protocol floor to veto a candidate
+    # that satisfies evaluate_protocol_feasibility; when incumbent is protocol-infeasible and candidate
+    # is protocol-feasible & non-collapsing, feasibility strictly dominates raw score.
+    pair_groups = {p.task: p.group for p in pairs if p.group}
+    inc_probe_map: dict[str, dict[str, Any]] = {}
+    if gate_policy.require_probes:
         for p in pairs:
             inc_r = _finite_rate(p.incumbent_probe_pass_rate)
             if inc_r is None:
@@ -1456,40 +1471,77 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 if p.active_control_total is not None:
                     rec_i["active_control_total"] = int(p.active_control_total)
             inc_probe_map[p.task] = rec_i
-        if inc_probe_map:
-            inc_proto_v = evaluate_protocol_feasibility(
-                inc_probe_map,
-                None,
+    inc_diag_obs_map: dict[str, dict[str, Any]] = {}
+    if gate_policy.max_diagnostic_violation_rate is not None:
+        for p in pairs:
+            if p.incumbent_diagnostic_violation_rate is not None or (
+                p.incumbent_diagnostic_status is not None
+                and str(p.incumbent_diagnostic_status).strip().lower()
+                not in ("not_declared", "skipped_empty")
+            ):
+                inc_diag_obs_map[p.task] = inc_diags[p.task]
+
+    inc_check_probes = bool(gate_policy.require_probes and inc_probe_map)
+    inc_check_diags = bool(gate_policy.max_diagnostic_violation_rate is not None and inc_diag_obs_map)
+    feasibility_dominates = False
+    if inc_check_probes or inc_check_diags:
+        inc_proto_policy = GatePolicy(
+            min_delta=gate_policy.min_delta,
+            confidence=gate_policy.confidence,
+            task_cap=gate_policy.task_cap,
+            require_probes=inc_check_probes,
+            min_probe_pass_rate=gate_policy.min_probe_pass_rate,
+            min_group_probe_rate=gate_policy.min_group_probe_rate,
+            probe_regression_tol=gate_policy.probe_regression_tol,
+            probe_ratchet_cap=gate_policy.probe_ratchet_cap,
+            max_diagnostic_violation_rate=(
+                gate_policy.max_diagnostic_violation_rate if inc_check_diags else None
+            ),
+            allow_preexisting_diag_exemption=False,
+        )
+        inc_proto_v = evaluate_protocol_feasibility(
+            inc_probe_map if inc_check_probes else None,
+            inc_diag_obs_map if inc_check_diags else None,
+            inc_proto_policy,
+            task_groups=pair_groups or None,
+            mode="outer",
+        )
+        if not inc_proto_v.ok:
+            cand_proto_v = evaluate_protocol_feasibility(
+                pairs,
+                cand_diags,
                 gate_policy,
                 task_groups=pair_groups or None,
+                incumbent_diagnostics=inc_diags,
                 mode="outer",
             )
-            if not inc_proto_v.probe_passed:
-                cand_proto_v = evaluate_protocol_feasibility(
-                    pairs,
-                    cand_diags,
-                    gate_policy,
-                    task_groups=pair_groups or None,
-                    incumbent_diagnostics=inc_diags,
-                    mode="outer",
-                )
-                cand_scores_v = [v.candidate for v in verdicts if math.isfinite(v.candidate)]
-                cand_mean_score = float(np.mean(cand_scores_v)) if len(cand_scores_v) == len(verdicts) else None
-                min_task_score = float(min(cand_scores_v)) if len(cand_scores_v) == len(verdicts) else None
-                min_task_delta = (
-                    float(min(v.delta for v in verdicts))
-                    if all(math.isfinite(v.delta) for v in verdicts)
-                    else None
-                )
-                feasibility_dominates = lexicographic_dominates_infeasible(
-                    candidate_feasible=bool(cand_proto_v.ok),
-                    incumbent_feasible=False,
-                    candidate_mean_score=cand_mean_score,
-                    min_task_delta=min_task_delta,
-                    min_task_score=min_task_score,
-                    task_cap=gates.task_cap,
-                    diag_ok=bool(gate_verdict.diag_passed),
-                )
+            if cand_proto_v.ok:
+                gate_verdict = cand_proto_v
+                probe_failures = dict(gate_verdict.probe_failures)
+                diagnostic_violations = dict(gate_verdict.diagnostic_violations)
+                diagnostic_errors = dict(gate_verdict.diagnostic_errors)
+                probe_blocked = not gate_verdict.probe_passed
+                diag_blocked = not gate_verdict.diag_passed
+                if not degraded:
+                    cand_scores_v = [v.candidate for v in verdicts if math.isfinite(v.candidate)]
+                    cand_mean_score = (
+                        float(np.mean(cand_scores_v)) if len(cand_scores_v) == len(verdicts) else None
+                    )
+                    min_task_score = float(min(cand_scores_v)) if len(cand_scores_v) == len(verdicts) else None
+                    min_task_delta = (
+                        float(min(v.delta for v in verdicts))
+                        if all(math.isfinite(v.delta) for v in verdicts)
+                        else None
+                    )
+                    feasibility_dominates = lexicographic_dominates_infeasible(
+                        candidate_feasible=True,
+                        incumbent_feasible=False,
+                        candidate_mean_score=cand_mean_score,
+                        min_task_delta=min_task_delta,
+                        min_task_score=min_task_score,
+                        task_cap=gates.task_cap,
+                        diag_ok=bool(gate_verdict.diag_passed),
+                    )
 
     holm_sig = (
         _holm_significant_positive_tasks(
