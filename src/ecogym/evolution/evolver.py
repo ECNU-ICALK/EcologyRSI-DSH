@@ -2404,6 +2404,18 @@ ARCHIVE_LIMIT = 24  # earlier candidates copied into the evolver's archive/
 SIMILAR_EDITS = 0.5  # two candidates sharing this share of their added lines get a warning
 HARD_OVERLAP_EDITS = 0.65  # share at or above which twin candidates are rejected to protect Bonferroni power
 COLD_START_NAIVE_LOCAL_SCORE = 0.05  # incumbent local mean <= this marks a naive cold-start template (Gen 1+)
+STDERR_TAIL_MAX_CHARS = 600  # bounded per-task stderr snippet surfaced even when status == "ok"
+SILENT_FALLBACK_SKILL_EPS = 1e-3  # near-zero skill threshold for silent fallback heuristics
+SILENT_FALLBACK_BASELINE_SHARE = 0.95  # fraction of baseline-identical predictions flagging silent fallback
+DRAFT_LOCAL_TO_OUTER_COLLAPSE_GAP = -0.10  # task/overall outer - local gap flagging hidden generalization collapse
+COLD_START_PIVOT_MIN_LINES = 8  # distinct normalized prose lines required for substantive cold-start pivot
+COLD_START_PIVOT_MIN_CHARS = 300  # distinct non-whitespace chars required for substantive cold-start pivot
+_STDERR_EXCEPTION_RE = re.compile(
+    r"\b(?:Traceback|ValueError|TypeError|KeyError|IndexError|AttributeError|RuntimeError|"
+    r"ZeroDivisionError|AssertionError|FloatingPointError|LinAlgError|Exception|Warning)\b|"
+    r"could not broadcast",
+    re.IGNORECASE,
+)
 FUNCTIONAL_ORTHOGONAL_ERR_CORR = 0.95  # local err_corr below which textual scaffolding overlap is functionally distinct
 FAMILY_ORTHOGONAL_ERR_CORR = 0.985  # local err_corr ceiling when two candidates also use distinct ML model families
 # Strictly below SCREEN_TASK_TOTAL_SECONDS (120s) so 90-119s slow/O(T^2) templates finish local judging and hit
@@ -2656,6 +2668,128 @@ def _has_substantive_non_template_diff(
         if n_lines >= SUBSTANTIVE_SKILL_MIN_LINES or n_chars >= SUBSTANTIVE_SKILL_MIN_CHARS:
             return True
     return bool(mem_changed_lines > mem_max_lines and mem_changed_chars >= SUBSTANTIVE_MEMORY_MIN_CHARS)
+
+
+def _is_substantive_cold_start_pivot_edit(
+    inc_shell: Mapping[str, Any] | None,
+    cand_shell: Mapping[str, Any] | None,
+    *,
+    template_ecotk_changed: bool = False,
+) -> bool:
+    """True iff a cold-start non-template (or ecotk-helper) pivot contains genuine workflow/knowledge distillation.
+
+    Rejects zero-substance prose churn (comments, whitespace, formatting, repeated stub lines, trivial 1-5 line
+    edits, or bare ``[agent]`` option tweaks without substantive knowledge/workflow/toolbox content).
+    """
+
+    if not isinstance(inc_shell, Mapping) or not isinstance(cand_shell, Mapping):
+        return False
+    files_a = inc_shell.get("files") if isinstance(inc_shell.get("files"), Mapping) else {}
+    files_b = cand_shell.get("files") if isinstance(cand_shell.get("files"), Mapping) else {}
+    all_paths = sorted(set(files_a) | set(files_b))
+    total_prose_lines = 0
+    total_prose_chars = 0
+    for rel in all_paths:
+        txt_a = str(files_a.get(rel) or "")
+        txt_b = str(files_b.get(rel) or "")
+        if txt_a == txt_b:
+            continue
+        if rel.endswith(".py"):
+            if _canonical_py_source_signature(txt_a) != _canonical_py_source_signature(txt_b):
+                return True
+            continue
+        n_lines, n_chars = _prose_line_diff_metrics(txt_a, txt_b)
+        if n_lines == 0 and n_chars == 0:
+            continue
+        if rel.startswith("hooks/") and n_lines >= 1 and n_chars >= SUBSTANTIVE_HOOK_MD_MIN_CHARS:
+            return True
+        if rel.startswith("skills/") and (
+            n_lines >= SUBSTANTIVE_SKILL_MIN_LINES or n_chars >= SUBSTANTIVE_SKILL_MIN_CHARS
+        ):
+            return True
+        total_prose_lines += n_lines
+        total_prose_chars += n_chars
+    if total_prose_lines >= COLD_START_PIVOT_MIN_LINES and total_prose_chars >= COLD_START_PIVOT_MIN_CHARS:
+        return True
+    return bool(template_ecotk_changed and total_prose_lines >= 4 and total_prose_chars >= 120)
+
+
+def _prior_cold_start_template_lost_to_seed(
+    view: Mapping[str, Any] | None,
+    incumbent: Harness | None,
+    *,
+    seed_digest: str = "",
+) -> bool:
+    """True when incumbent is cold-start/seed and a prior template candidate lost in outer episodes."""
+
+    if not isinstance(view, Mapping) or incumbent is None:
+        return False
+    eff_seed = str(seed_digest or ((view.get("seed") or {}).get("digest") or "")).strip()
+    inc_is_seed = (
+        (bool(eff_seed) and incumbent.digest == eff_seed)
+        or str(getattr(incumbent, "name", "") or "").strip().lower() == "seed"
+    )
+    if not inc_is_seed:
+        return False
+
+    def _cand_changed_template(cand: Mapping[str, Any]) -> bool:
+        if cand.get("template_only"):
+            return True
+        if any(
+            isinstance(ch, Mapping) and str(ch.get("path") or "").startswith("template/")
+            for ch in (cand.get("changes") or ())
+        ):
+            return True
+        sm = cand.get("smoke")
+        if isinstance(sm, Mapping):
+            sc = finite_float(sm.get("suite_score"))
+            if sc is None:
+                sc = finite_float(sm.get("score"))
+            if sc is not None and sc > COLD_START_NAIVE_LOCAL_SCORE:
+                return True
+        return False
+
+    for rd in view.get("rounds") or ():
+        if not isinstance(rd, Mapping):
+            continue
+        for st in rd.get("relay_stages") or ():
+            if not isinstance(st, Mapping):
+                continue
+            cands_by_name = {
+                str(c.get("name") or ""): c
+                for c in (st.get("candidates") or ())
+                if isinstance(c, Mapping) and c.get("name")
+            }
+            cands_by_dig = {
+                str(c.get("digest") or ""): c
+                for c in (st.get("candidates") or ())
+                if isinstance(c, Mapping) and c.get("digest")
+            }
+            for rk in st.get("ranking") or ():
+                if not isinstance(rk, Mapping):
+                    continue
+                md = finite_float(rk.get("mean_delta"))
+                if md is None or md >= 0.0:
+                    continue
+                matched = cands_by_name.get(str(rk.get("name") or "")) or cands_by_dig.get(
+                    str(rk.get("digest") or "")
+                )
+                if matched is not None and _cand_changed_template(matched):
+                    return True
+        if not rd.get("finished"):
+            continue
+        if str(round_eval_scale(rd) or "").strip().lower() == "template_only":
+            continue
+        for cand in rd.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            dec = cand.get("decision")
+            if not isinstance(dec, Mapping) or dec.get("adopted"):
+                continue
+            delta = finite_float(dec.get("delta"))
+            if delta is not None and delta < 0.0 and _cand_changed_template(cand):
+                return True
+    return False
 
 
 def copy_tree(source: Path, target: Path) -> None:
@@ -5555,6 +5689,78 @@ def _remove_path(target: Path) -> None:
         shutil.rmtree(target)
 
 
+def _restore_missing_stock_ecotk(
+    dst_tpl: Path,
+    incumbent_root: Path | None = None,
+    *,
+    preserve_incumbent_backtest: bool = False,
+) -> tuple[bool, list[str]]:
+    """Restore any missing stock ``template/ecotk/`` files (``__init__.py``, ``features.py``, ``models.py``,
+    ``backtest.py``, etc.) into ``dst_tpl``, preferring ``incumbent_root/template/ecotk`` then stock seed.
+
+    Also upgrades ``ecotk/backtest.py`` when ``preserve_incumbent_backtest`` is True or when the target
+    ``backtest.py`` lacks causal ``local_fit_end`` support. Never overwrites other existing draft files.
+    Returns ``(upgraded_backtest, sorted_restored_rel_paths)``.
+    """
+
+    dst_ecotk = dst_tpl / "ecotk"
+    inc_ecotk = (incumbent_root / "template" / "ecotk") if incumbent_root is not None else None
+    stock_ecotk = _STOCK_SEED_TEMPLATE_DIR / "ecotk"
+    sources: list[Path] = []
+    if inc_ecotk is not None and inc_ecotk.is_dir() and not inc_ecotk.is_symlink():
+        sources.append(inc_ecotk)
+    if (
+        stock_ecotk.is_dir()
+        and not stock_ecotk.is_symlink()
+        and (not sources or stock_ecotk.resolve() != sources[0].resolve())
+    ):
+        sources.append(stock_ecotk)
+
+    restored: list[str] = []
+    upgraded_backtest = False
+
+    for src_dir in sources:
+        for src_file in sorted(src_dir.rglob("*.py")):
+            if (
+                not src_file.is_file()
+                or src_file.is_symlink()
+                or src_file.name.startswith(".")
+                or "__pycache__" in src_file.parts
+            ):
+                continue
+            rel = src_file.relative_to(src_dir)
+            dst_file = dst_ecotk / rel
+            rel_posix = f"ecotk/{rel.as_posix()}"
+            if not dst_file.is_file():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_file, dst_file)
+                if rel_posix not in restored:
+                    restored.append(rel_posix)
+                if rel.as_posix() == "backtest.py":
+                    upgraded_backtest = True
+
+    # Upgrade stale backtest.py lacking local_fit_end (or when preserve_incumbent_backtest is requested)
+    best_bt: Path | None = None
+    for src_dir in sources:
+        cand_bt = src_dir / "backtest.py"
+        if cand_bt.is_file() and not cand_bt.is_symlink():
+            best_bt = cand_bt
+            break
+    dst_bt = dst_ecotk / "backtest.py"
+    if best_bt is not None and dst_bt.is_file():
+        best_bt_text = _read_text(best_bt, 400_000)
+        dst_bt_text = _read_text(dst_bt, 400_000)
+        if (preserve_incumbent_backtest and best_bt_text != dst_bt_text) or (
+            "local_fit_end" in best_bt_text and "local_fit_end" not in dst_bt_text
+        ):
+            shutil.copyfile(best_bt, dst_bt)
+            upgraded_backtest = True
+            if "ecotk/backtest.py" not in restored:
+                restored.append("ecotk/backtest.py")
+
+    return upgraded_backtest, sorted(restored)
+
+
 def _transplant_template(
     incumbent: Harness,
     source: Harness,
@@ -5563,30 +5769,29 @@ def _transplant_template(
     preserve_incumbent_backtest: bool = False,
 ) -> bool:
     """Fork ``incumbent`` into ``target``, replacing only ``template/`` with ``source``'s template while keeping
-    ``incumbent``'s ``ecotk/backtest.py`` when ``preserve_incumbent_backtest`` is True or when ``source`` lacks
-    causal ``local_fit_end``."""
+    ``incumbent``'s ``ecotk/backtest.py`` (and restoring missing stock ``ecotk/`` files) when
+    ``preserve_incumbent_backtest`` is True or when ``source`` lacks causal ``local_fit_end``."""
 
     src_template = source.root / "template"
     if src_template.is_symlink() or not src_template.is_dir():
         raise HarnessError(f"{source.name} has no template/ directory")
     fork(incumbent, target)
-    upgraded_backtest = False
     shutil.rmtree(target / "template", ignore_errors=True)
     copy_tree(src_template, target / "template")
+    if preserve_incumbent_backtest:
+        upgraded_backtest, _ = _restore_missing_stock_ecotk(
+            target / "template",
+            incumbent_root=incumbent.root,
+            preserve_incumbent_backtest=True,
+        )
+        return upgraded_backtest
+    upgraded_backtest = False
     inc_bt = incumbent.root / "template" / "ecotk" / "backtest.py"
     src_bt = target / "template" / "ecotk" / "backtest.py"
-    if inc_bt.is_file() and (src_bt.is_file() or preserve_incumbent_backtest):
-        inc_bt_text = _read_text(inc_bt, 120_000)
-        src_bt_text = _read_text(src_bt, 120_000) if src_bt.is_file() else ""
-        if (preserve_incumbent_backtest and (not src_bt.is_file() or inc_bt_text != src_bt_text)) or (
-            "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text
-        ):
-            created_ecotk = not src_bt.parent.exists()
-            src_bt.parent.mkdir(parents=True, exist_ok=True)
-            if created_ecotk:
-                inc_init = incumbent.root / "template" / "ecotk" / "__init__.py"
-                if inc_init.is_file():
-                    shutil.copyfile(inc_init, src_bt.parent / "__init__.py")
+    if inc_bt.is_file() and src_bt.is_file():
+        inc_bt_text = _read_text(inc_bt, 400_000)
+        src_bt_text = _read_text(src_bt, 400_000)
+        if "local_fit_end" in inc_bt_text and "local_fit_end" not in src_bt_text:
             shutil.copyfile(inc_bt, src_bt)
             upgraded_backtest = True
     return upgraded_backtest
@@ -6573,8 +6778,238 @@ DRAFT_BASE_PREFIX = "draft:"
 MAX_PERSISTED_DRAFTS_PER_RUN = 12
 
 
+def _extract_finite_score_map(raw: Any) -> dict[str, float]:
+    """Extract ``{task_id: rounded_float}`` from a mapping of task scores."""
+
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for tid, val in sorted(raw.items()):
+        sc = finite_float(val)
+        if sc is not None:
+            out[str(tid)] = round(sc, 6)
+    return out
+
+
+def _draft_local_to_outer_collapse_alerts(
+    record: Mapping[str, Any],
+    *,
+    threshold: float = DRAFT_LOCAL_TO_OUTER_COLLAPSE_GAP,
+) -> list[dict[str, Any]]:
+    """Detect severe local (``calibration_uq``) -> outer (``model_selection``) task/overall collapses."""
+
+    local_tasks = _extract_finite_score_map(record.get("local_task_scores"))
+    outer_tasks = _extract_finite_score_map(record.get("outer_task_scores"))
+    task_gaps = _extract_finite_score_map(record.get("local_to_outer_task_gaps"))
+    for tid in sorted(set(local_tasks) & set(outer_tasks)):
+        task_gaps.setdefault(tid, round(outer_tasks[tid] - local_tasks[tid], 6))
+
+    alerts: list[dict[str, Any]] = []
+    for tid, gap in sorted(task_gaps.items(), key=lambda kv: kv[1]):
+        if gap <= threshold + 1e-9:
+            loc_sc = local_tasks.get(tid)
+            out_sc = outer_tasks.get(tid)
+            severe = (out_sc is not None and out_sc < 0.02 and (loc_sc is None or loc_sc >= 0.08)) or gap <= -0.15
+            alerts.append({
+                "task": tid,
+                "local_score": round(loc_sc, 4) if loc_sc is not None else None,
+                "outer_score": round(out_sc, 4) if out_sc is not None else None,
+                "gap": round(gap, 4),
+                "severity": "severe_collapse" if severe else "gap_alert",
+            })
+
+    if not alerts:
+        overall_gap = finite_float(record.get("local_to_outer_gap"))
+        loc_overall = finite_float(record.get("local_smoke_score"))
+        out_overall = finite_float(record.get("outer_score"))
+        if overall_gap is None and loc_overall is not None and out_overall is not None:
+            overall_gap = out_overall - loc_overall
+        if overall_gap is not None and overall_gap <= threshold + 1e-9:
+            severe = (
+                out_overall is not None
+                and out_overall < 0.02
+                and (loc_overall is None or loc_overall >= 0.08)
+            ) or overall_gap <= -0.15
+            alerts.append({
+                "task": "overall",
+                "local_score": round(loc_overall, 4) if loc_overall is not None else None,
+                "outer_score": round(out_overall, 4) if out_overall is not None else None,
+                "gap": round(overall_gap, 4),
+                "severity": "severe_collapse" if severe else "gap_alert",
+            })
+    return alerts
+
+
+def _collect_report_stderr_tails(
+    reports: Mapping[str, Mapping[str, Any]],
+    *,
+    max_chars: int = STDERR_TAIL_MAX_CHARS,
+) -> tuple[str, dict[str, str]]:
+    """Collect bounded non-empty ``stderr`` tails across ALL judged tasks (including ``status == 'ok'``)."""
+
+    by_task: dict[str, str] = {}
+    for tid, rep in sorted(reports.items()):
+        if not isinstance(rep, Mapping):
+            continue
+        raw_err = str(rep.get("stderr") or "").strip()
+        if raw_err:
+            by_task[str(tid)] = raw_err[-max_chars:]
+    if not by_task:
+        return "", {}
+    if len(by_task) == 1:
+        only_tail = next(iter(by_task.values()))
+        return only_tail, by_task
+    parts = [f"[{tid.split('.')[-1]}] {tail}" for tid, tail in list(by_task.items())[:4]]
+    combined = " | ".join(parts)
+    cap = max_chars * 2
+    if len(combined) > cap:
+        combined = combined[-cap:]
+    return combined, by_task
+
+
+def _detect_silent_fallback_signals(
+    reports: Mapping[str, Mapping[str, Any]],
+    reference: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    cand_evals: Mapping[str, Any] | None = None,
+    cand_tpl_digest: str | None = None,
+    inc_tpl_digest: str | None = None,
+    stderr_by_task: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Detect silent zero-delta / swallowed-exception fallback signatures on ``status == 'ok'`` reports."""
+
+    if not isinstance(reports, Mapping) or not reports:
+        return None
+    err_map = dict(stderr_by_task) if isinstance(stderr_by_task, Mapping) else _collect_report_stderr_tails(reports)[1]
+    ok_tasks: list[str] = []
+    exception_stderr_tasks: list[str] = []
+    near_zero_with_stderr_tasks: list[str] = []
+    baseline_identical_tasks: list[str] = []
+    baseline_shares: list[float] = []
+    modified_template = bool(
+        cand_tpl_digest and (not inc_tpl_digest or cand_tpl_digest != inc_tpl_digest)
+    )
+
+    for tid, rep in sorted(reports.items()):
+        if not isinstance(rep, Mapping) or str(rep.get("status") or "") != "ok":
+            continue
+        if _is_empty_stage_report(rep):
+            continue
+        ok_tasks.append(str(tid))
+        sc = finite_float(rep.get("score"))
+        stderr_txt = str(err_map.get(tid) or "").strip()
+        cells = rep.get("cells")
+        cell_skills = [
+            sv
+            for c in (cells or ())
+            if isinstance(c, Mapping) and (sv := finite_float(c.get("skill"))) is not None
+        ]
+        zero_cell_share = (
+            sum(1 for sv in cell_skills if abs(sv) <= 1e-4) / len(cell_skills)
+            if cell_skills
+            else None
+        )
+        if stderr_txt and _STDERR_EXCEPTION_RE.search(stderr_txt):
+            exception_stderr_tasks.append(str(tid))
+        if stderr_txt and (
+            (sc is not None and abs(sc) <= 0.01)
+            or (zero_cell_share is not None and zero_cell_share >= 0.50)
+        ):
+            near_zero_with_stderr_tasks.append(str(tid))
+
+        is_base_ident = False
+        ev = cand_evals.get(tid) if isinstance(cand_evals, Mapping) else None
+        if ev is not None:
+            pred = getattr(ev, "predicted", None)
+            stg = getattr(ev, "stage", None)
+            base_arr = getattr(stg, "baseline", None) if stg is not None else None
+            if pred is not None and base_arr is not None:
+                p_np = np.asarray(pred, dtype=np.float64)
+                b_np = np.asarray(base_arr, dtype=np.float64)
+                if p_np.shape == b_np.shape and p_np.size > 0:
+                    fin = np.isfinite(p_np) & np.isfinite(b_np)
+                    if np.any(fin):
+                        share = float(np.mean(np.abs(p_np[fin] - b_np[fin]) <= 1e-9))
+                        baseline_shares.append(share)
+                        if share >= SILENT_FALLBACK_BASELINE_SHARE:
+                            is_base_ident = True
+        if not is_base_ident and sc is not None and abs(sc) <= SILENT_FALLBACK_SKILL_EPS:
+            if cell_skills and all(abs(sv) <= 1e-4 for sv in cell_skills):
+                is_base_ident = True
+            elif isinstance(reference, Mapping):
+                ref_t = reference.get(tid)
+                ref_sc = finite_float(ref_t.get("score")) if isinstance(ref_t, Mapping) else None
+                ref_fd = ref_t.get("forecast_digest") if isinstance(ref_t, Mapping) else None
+                rep_fd = rep.get("forecast_digest")
+                if (
+                    ref_sc is not None
+                    and abs(ref_sc) <= SILENT_FALLBACK_SKILL_EPS
+                    and ref_fd
+                    and rep_fd
+                    and str(ref_fd) == str(rep_fd)
+                ):
+                    is_base_ident = True
+        if is_base_ident:
+            baseline_identical_tasks.append(str(tid))
+
+    if not ok_tasks:
+        return None
+    reasons: list[str] = []
+    if exception_stderr_tasks:
+        reasons.append("exception_in_stderr")
+    if near_zero_with_stderr_tasks:
+        reasons.append("near_zero_skill_with_stderr")
+    base_ident_majority = len(baseline_identical_tasks) >= max(1, math.ceil(0.5 * len(ok_tasks)))
+    if base_ident_majority and (modified_template or bool(err_map) or not inc_tpl_digest):
+        reasons.append("baseline_identical_predictions")
+    if not reasons:
+        return None
+
+    flagged = sorted(set(exception_stderr_tasks) | set(near_zero_with_stderr_tasks) | set(baseline_identical_tasks))
+    short_tasks = "、".join(t.split(".")[-1] for t in flagged[:4])
+    detail_bits: list[str] = []
+    if exception_stderr_tasks:
+        detail_bits.append(f"stderr 含异常/告警签名（{len(exception_stderr_tasks)} 任务）")
+    if near_zero_with_stderr_tasks:
+        detail_bits.append(f"近零技能伴随非空 stderr（{len(near_zero_with_stderr_tasks)} 任务）")
+    if "baseline_identical_predictions" in reasons:
+        detail_bits.append(f"{len(baseline_identical_tasks)}/{len(ok_tasks)} 任务预测与朴素基线几乎恒等")
+    first_err_snippet = ""
+    for tid in flagged:
+        if err_map.get(tid):
+            first_err_snippet = err_map[tid].splitlines()[-1].strip()[:180]
+            break
+    warn_msg = (
+        f"⚠ 静默回退/零残差预警（silent_fallback）：{'；'.join(detail_bits)}"
+        + (f"（涉及任务：{short_tasks}）" if short_tasks else "")
+        + (f"；stderr 尾行：`{first_err_snippet}`" if first_err_snippet else "")
+        + "。请检查 `try/except` 是否吞掉形状/广播/缺失异常并回退到 `delta = 0.0`"
+        + "（可用 `ecotk.synthetic_smoke(Predictor)` 秒级复现）。"
+    )
+    return {
+        "detected": True,
+        "reasons": reasons,
+        "tasks": flagged,
+        **({"exception_stderr_tasks": exception_stderr_tasks} if exception_stderr_tasks else {}),
+        **({"near_zero_with_stderr_tasks": near_zero_with_stderr_tasks} if near_zero_with_stderr_tasks else {}),
+        **({"baseline_identical_tasks": baseline_identical_tasks} if baseline_identical_tasks else {}),
+        **(
+            {"baseline_identical_share": round(float(sum(baseline_shares) / len(baseline_shares)), 4)}
+            if baseline_shares
+            else {}
+        ),
+        "warning": warn_msg,
+    }
+
+
 def _normalize_draft_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Validate and normalize a quarantined near-miss cold-start draft record."""
+    """Validate and normalize a quarantined near-miss cold-start draft record.
+
+    Supports both V34 separated provenance fields (``local_smoke_score``, ``local_task_scores``,
+    ``outer_score``, ``outer_task_scores``, ``outer_stage``, ``local_to_outer_gap``,
+    ``local_to_outer_task_gaps``) and legacy ``draft.json`` records, while NEVER aliasing an outer
+    ``model_selection`` score into ``local_score`` / ``local_smoke_score``.
+    """
 
     if not isinstance(raw, Mapping):
         return None
@@ -6592,24 +7027,74 @@ def _normalize_draft_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if tpl_dir is None or tpl_dir.is_symlink() or not (tpl_dir / "predictor.py").is_file():
         return None
     draft_dir = Path(draft_raw) if draft_raw else tpl_dir.parent
-    tpl_dig = str(raw.get("template_digest") or raw.get("digest") or "").strip()
+    raw_harness_dig = str(raw.get("digest") or "").strip()
+    tpl_dig = str(raw.get("template_digest") or "").strip()
     if not tpl_dig:
         with contextlib.suppress(OSError, HarnessError):
             tpl_dig = template_digest(tpl_dir)
+    if not tpl_dig:
+        tpl_dig = raw_harness_dig
     label = f"{DRAFT_BASE_PREFIX}{raw_id}"
-    local_score = finite_float(raw.get("local_score"))
-    probe_rate = finite_float(raw.get("probe_pass_rate"))
-    max_vr = finite_float(raw.get("max_diagnostic_violation_rate"))
-    blockers = [str(b)[:300] for b in (raw.get("blockers") or ()) if str(b).strip()][:8]
+
+    outer_stage = str(raw.get("outer_stage") or "").strip() or None
+    score_source = str(raw.get("score_source") or "").strip() or None
+    outer_eval_scale = str(raw.get("outer_eval_scale") or "").strip() or None
+    source_tag = str(raw.get("source") or "").strip() or None
+
+    outer_score = finite_float(raw.get("outer_score"))
+    if outer_score is None:
+        outer_score = finite_float(raw.get("det_score"))
+    raw_local_smoke = finite_float(raw.get("local_smoke_score"))
+    raw_legacy_local = finite_float(raw.get("local_score"))
+    legacy_is_outer = bool(
+        (score_source and score_source.lower() in ("model_selection", "outer", "hidden"))
+        or (
+            outer_stage == "model_selection"
+            and "local_smoke_score" in raw
+            and raw_local_smoke is None
+        )
+    )
+    if raw_local_smoke is not None:
+        local_smoke_score: float | None = raw_local_smoke
+        local_score: float | None = raw_local_smoke
+    elif legacy_is_outer:
+        local_smoke_score = None
+        local_score = None
+    elif outer_score is None or (raw_legacy_local is not None and abs(raw_legacy_local - outer_score) > 1e-9):
+        local_smoke_score = raw_legacy_local
+        local_score = raw_legacy_local
+    else:
+        local_smoke_score = None
+        local_score = None
+
     task_diag = (
         dict(raw["task_diagnostics"])
         if isinstance(raw.get("task_diagnostics"), Mapping)
         else {}
     )
+    local_task_scores = _extract_finite_score_map(raw.get("local_task_scores"))
+    outer_task_scores = _extract_finite_score_map(raw.get("outer_task_scores"))
+    if not local_task_scores and outer_score is None and outer_stage is None and not legacy_is_outer and task_diag:
+        for tid, td_val in sorted(task_diag.items()):
+            if isinstance(td_val, Mapping) and (sv := finite_float(td_val.get("score"))) is not None:
+                local_task_scores[str(tid)] = round(sv, 6)
+
+    local_to_outer_gap = finite_float(raw.get("local_to_outer_gap"))
+    if local_to_outer_gap is None and local_smoke_score is not None and outer_score is not None:
+        local_to_outer_gap = outer_score - local_smoke_score
+    local_to_outer_task_gaps = _extract_finite_score_map(raw.get("local_to_outer_task_gaps"))
+    if not local_to_outer_task_gaps and local_task_scores and outer_task_scores:
+        for tid in sorted(set(local_task_scores) & set(outer_task_scores)):
+            local_to_outer_task_gaps[tid] = round(outer_task_scores[tid] - local_task_scores[tid], 6)
+
+    probe_rate = finite_float(raw.get("probe_pass_rate"))
+    max_vr = finite_float(raw.get("max_diagnostic_violation_rate"))
+    blockers = [str(b)[:300] for b in (raw.get("blockers") or ()) if str(b).strip()][:8]
     gen_val = raw.get("generation")
     generation = int(gen_val) if isinstance(gen_val, (int, float)) and not isinstance(gen_val, bool) else 0
     raw_run_id = str(raw.get("run_id") or "").strip()
-    return {
+
+    normalized: dict[str, Any] = {
         "draft_id": raw_id,
         "label": label,
         "base_ref": label,
@@ -6618,10 +7103,24 @@ def _normalize_draft_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "candidate_name": str(raw.get("candidate_name") or ""),
         "incumbent_digest": str(raw.get("incumbent_digest") or ""),
         "template_digest": tpl_dig,
-        "digest": tpl_dig,
+        "digest": raw_harness_dig or tpl_dig,
         "draft_dir": str(draft_dir),
         "template_dir": str(tpl_dir),
         "local_score": round(local_score, 6) if local_score is not None else None,
+        "local_smoke_score": round(local_smoke_score, 6) if local_smoke_score is not None else None,
+        **({"local_task_scores": local_task_scores} if local_task_scores else {}),
+        **({"outer_score": round(outer_score, 6)} if outer_score is not None else {}),
+        **({"outer_task_scores": outer_task_scores} if outer_task_scores else {}),
+        **({"outer_stage": outer_stage} if outer_stage else {}),
+        **({"outer_eval_scale": outer_eval_scale} if outer_eval_scale else {}),
+        **({"score_source": score_source} if score_source else {}),
+        **({"source": source_tag} if source_tag else {}),
+        **(
+            {"local_to_outer_gap": round(local_to_outer_gap, 6)}
+            if local_to_outer_gap is not None
+            else {}
+        ),
+        **({"local_to_outer_task_gaps": local_to_outer_task_gaps} if local_to_outer_task_gaps else {}),
         "probe_pass_rate": round(probe_rate, 4) if probe_rate is not None else None,
         "max_diagnostic_violation_rate": round(max_vr, 6) if max_vr is not None else None,
         "blockers": blockers,
@@ -6630,6 +7129,10 @@ def _normalize_draft_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "adoptable": False,
         "created_at": str(raw.get("created_at") or ""),
     }
+    collapse_alerts = _draft_local_to_outer_collapse_alerts(normalized)
+    if collapse_alerts:
+        normalized["local_to_outer_collapse_alerts"] = collapse_alerts
+    return normalized
 
 
 def _safe_drafts_run_subdir(run_id: str | None) -> str:
@@ -8283,6 +8786,7 @@ class EvolverTools:
                  branch_id: str = "",
                  trailing_shrinkage: float | None = None,
                  seed_digest: str = "",
+                 prior_cold_start_template_lost: bool = False,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -8298,6 +8802,8 @@ class EvolverTools:
         self.dead_ends = tuple(dead_ends)
         self.playbook_dead_ends = tuple(playbook_dead_ends)
         self.relay_stage = relay_stage
+        self._prior_cold_start_template_lost = bool(prior_cold_start_template_lost)
+        self._cold_start_prose_pivot_slots: set[str] = set()
         self.fast_track_active = bool(fast_track_active or force_template_only)
         self.force_template_only = bool(force_template_only)
         self.bootstrap_mode = bool(bootstrap_mode)
@@ -9227,6 +9733,35 @@ class EvolverTools:
         self._checked_template_sigs.pop(name, None)
         self._checked_template_means.pop(name, None)
         self._checked_non_template_shells.pop(name, None)
+        self._cold_start_prose_pivot_slots.discard(name)
+
+    def _cold_start_empirical_pivot_eligible(self) -> bool:
+        """True when Relay Stage >= 2 or prior empirical cold-start template loss unlocks 1 prose/toolbox pivot slot."""
+
+        if bool(getattr(self, "force_template_only", False)):
+            return False
+        if self.relay_stage is not None and int(self.relay_stage) >= 2:
+            return True
+        m_stage = re.match(r"^-?r(\d+)(?:$|-)", str(self.stage_prefix or "").strip())
+        if m_stage and int(m_stage.group(1)) >= 2:
+            return True
+        if bool(getattr(self, "_prior_cold_start_template_lost", False)):
+            return True
+        for item in self.dead_ends:
+            if not isinstance(item, Mapping):
+                continue
+            delta = finite_float(item.get("delta"))
+            if delta is None or delta >= 0.0:
+                continue
+            loc_m = finite_float(item.get("local_mean"))
+            has_tpl_edit = bool(
+                (loc_m is not None and loc_m > COLD_START_NAIVE_LOCAL_SCORE)
+                or item.get("template_digest")
+                or any(str(ln).startswith("template/") for ln in (item.get("lines") or ()))
+            )
+            if has_tpl_edit:
+                return True
+        return False
 
     def _fast_benches(self) -> list[Bench]:
         """Deterministically pick representative benches per ``task.dataset`` group for ``scope='fast'``.
@@ -10245,6 +10780,11 @@ class EvolverTools:
         draft_dir = self._drafts_dir / draft_id
         tpl_dst = draft_dir / "template"
         blockers = [str(p)[:300] for p in (result.get("problems") or ()) if str(p).strip()][:8]
+        local_task_scores_map = {
+            tid: float(ent["score"])
+            for tid, ent in sorted(task_diag.items())
+            if isinstance(ent, Mapping) and not ent.get("skipped_empty") and ent.get("score") is not None
+        }
         record: dict[str, Any] = {
             "draft_id": draft_id,
             "label": f"{DRAFT_BASE_PREFIX}{draft_id}",
@@ -10258,6 +10798,9 @@ class EvolverTools:
             "draft_dir": str(draft_dir),
             "template_dir": str(tpl_dst),
             "local_score": local_mean,
+            "local_smoke_score": local_mean,
+            **({"local_task_scores": local_task_scores_map} if local_task_scores_map else {}),
+            "score_source": LOCAL_STAGE,
             "probe_pass_rate": round(probe_rate, 4) if probe_rate is not None else None,
             "max_diagnostic_violation_rate": round(max_vr, 6) if max_vr is not None else None,
             "blockers": blockers,
@@ -10507,6 +11050,11 @@ class EvolverTools:
             if str(session_status or "").strip().lower() == "timeout"
             else "empty_candidates_salvage"
         )
+        salvage_local_tasks = {
+            tid: float(ent["score"])
+            for tid, ent in sorted((best_meta.get("task_diagnostics") or {}).items())
+            if isinstance(ent, Mapping) and ent.get("score") is not None
+        }
         record: dict[str, Any] = {
             "draft_id": draft_id,
             "label": f"{DRAFT_BASE_PREFIX}{draft_id}",
@@ -10520,6 +11068,9 @@ class EvolverTools:
             "draft_dir": str(draft_dir),
             "template_dir": str(tpl_dst),
             "local_score": best_meta["local_score"],
+            "local_smoke_score": best_meta["local_score"],
+            **({"local_task_scores": salvage_local_tasks} if salvage_local_tasks else {}),
+            "score_source": LOCAL_STAGE,
             "probe_pass_rate": best_meta["probe_pass_rate"],
             "max_diagnostic_violation_rate": best_meta["max_diagnostic_violation_rate"],
             "blockers": list(best_meta["blockers"]),
@@ -10563,23 +11114,19 @@ class EvolverTools:
             target = self.work / "candidates" / name
             src_tpl = Path(str(draft_rec["template_dir"]))
             upgraded_backtest = False
+            restored_ecotk: list[str] = []
             chk_seq = self._next()
             with self._lock:
                 self._reset_epochs[name] = self._reset_epochs.get(name, 0) + 1
                 _remove_path(target)
                 fork(self.incumbent, target)
-                inc_bt = self.incumbent.root / "template" / "ecotk" / "backtest.py"
                 dst_tpl = target / "template"
                 _remove_path(dst_tpl)
                 copy_tree(src_tpl, dst_tpl)
-                dst_bt = dst_tpl / "ecotk" / "backtest.py"
-                if inc_bt.is_file() and (
-                    not dst_bt.is_file()
-                    or "local_fit_end" not in _read_text(dst_bt, 400_000)
-                ):
-                    dst_bt.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(inc_bt, dst_bt)
-                    upgraded_backtest = True
+                upgraded_backtest, restored_ecotk = _restore_missing_stock_ecotk(
+                    dst_tpl,
+                    incumbent_root=self.incumbent.root,
+                )
                 prepare_workspace_tree(target)
                 # Quarantine invariant: an unmodified draft MUST fail check_candidate as untouched
                 seeded_beh: str | None = None
@@ -10615,6 +11162,40 @@ class EvolverTools:
                 shutil.rmtree(self.root / "validated" / name, ignore_errors=True)
                 with contextlib.suppress(OSError):
                     (self.root / "validated" / f"{name}.proposal.md").unlink()
+            collapse_alerts = list(
+                draft_rec.get("local_to_outer_collapse_alerts")
+                or _draft_local_to_outer_collapse_alerts(draft_rec)
+            )
+            draft_warnings: list[str] = []
+            if collapse_alerts:
+                alert_bits = [
+                    (
+                        f"{al['task']}(local {al['local_score']:+.4f} → outer {al['outer_score']:+.4f}, "
+                        f"gap {al['gap']:+.4f})"
+                        if al.get("local_score") is not None and al.get("outer_score") is not None
+                        else f"{al['task']}(gap {al['gap']:+.4f})"
+                    )
+                    for al in collapse_alerts[:4]
+                ]
+                outer_stg_lbl = str(draft_rec.get("outer_stage") or SCORED_STAGE)
+                draft_warnings.append(
+                    f"⚠ 草稿本地→外循环泛化塌陷警报（calibration_uq → {outer_stg_lbl}，gap ≤ "
+                    f"{DRAFT_LOCAL_TO_OUTER_COLLAPSE_GAP:+.2f}）：{'、'.join(alert_bits)}。"
+                    "这是真实的隐藏期外推/分裂塌陷（绝非旧版回测协议差异），"
+                    "请先针对塌陷任务排查特征共线性、域外偏移或过拟合，切勿只看本地分放行！"
+                )
+            msg = (
+                f"candidates/{name}/ 已载入隔离草稿 {draft_rec['label']} 的 template/ 代码"
+                "（仅用于定向修复草稿阻断项，未修改前不可通过 check_candidate/采纳）；"
+                + (
+                    f"已自动补齐缺失的原生 ecotk 文件（{', '.join(restored_ecotk)}）；"
+                    if restored_ecotk
+                    else ""
+                )
+                + "请先修复 blockers 列出的问题后再运行 check_candidate。"
+            )
+            if draft_warnings:
+                msg += " " + draft_warnings[0]
             return {
                 "reset": True,
                 "name": name,
@@ -10622,17 +11203,40 @@ class EvolverTools:
                 "scope": "template",
                 "quarantined_draft": True,
                 "digest": draft_rec["template_digest"],
+                "template_digest": draft_rec["template_digest"],
                 "local_score": draft_rec.get("local_score"),
+                "local_smoke_score": draft_rec.get("local_smoke_score"),
+                **(
+                    {"local_task_scores": dict(draft_rec["local_task_scores"])}
+                    if draft_rec.get("local_task_scores")
+                    else {}
+                ),
+                **({"outer_score": draft_rec["outer_score"]} if draft_rec.get("outer_score") is not None else {}),
+                **(
+                    {"outer_task_scores": dict(draft_rec["outer_task_scores"])}
+                    if draft_rec.get("outer_task_scores")
+                    else {}
+                ),
+                **({"outer_stage": draft_rec["outer_stage"]} if draft_rec.get("outer_stage") else {}),
+                **(
+                    {"local_to_outer_gap": draft_rec["local_to_outer_gap"]}
+                    if draft_rec.get("local_to_outer_gap") is not None
+                    else {}
+                ),
+                **(
+                    {"local_to_outer_task_gaps": dict(draft_rec["local_to_outer_task_gaps"])}
+                    if draft_rec.get("local_to_outer_task_gaps")
+                    else {}
+                ),
+                **({"local_to_outer_collapse_alerts": collapse_alerts} if collapse_alerts else {}),
+                **({"warnings": draft_warnings} if draft_warnings else {}),
                 "probe_pass_rate": draft_rec.get("probe_pass_rate"),
                 "blockers": list(draft_rec.get("blockers") or ()),
                 "task_diagnostics": dict(draft_rec.get("task_diagnostics") or {}),
                 **({"upgraded_backtest": True} if upgraded_backtest else {}),
+                **({"restored_ecotk_files": restored_ecotk} if restored_ecotk else {}),
                 **self._clock_hint(),
-                "message": (
-                    f"candidates/{name}/ 已载入隔离草稿 {draft_rec['label']} 的 template/ 代码"
-                    "（仅用于定向修复草稿阻断项，未修改前不可通过 check_candidate/采纳）；"
-                    "请先修复 blockers 列出的问题后再运行 check_candidate。"
-                ),
+                "message": msg,
             }
         if bool(getattr(self, "force_template_only", False)) and base != "incumbent":
             scope = "template"
@@ -11770,11 +12374,16 @@ class EvolverTools:
         shell_digest = non_template_shell_digest(harness)
         origin_label = f"g{self.generation}{self.stage_prefix}{name}"
         cold_start_prose_only = False
+        cold_start_prose_pivot = False
+        cache_hit_check = False
         if template_changed and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
+            all_benches_insp = self._all_benches()
+            cache_hit_check = self._is_stage_cached(
+                cand_tpl_digest, all_benches_insp, stage=LOCAL_STAGE, cache=self._judged
+            )
             reports = self._judge_template(staging / "template", folder)
             executed_reports = reports
-            all_benches_insp = self._all_benches()
             bench_by_id_insp = {b.task.id: b for b in all_benches_insp}
             skipped_empty_tasks = sorted(
                 tid
@@ -11825,8 +12434,13 @@ class EvolverTools:
                     f"（若模板用 try/except 静默回退，GPU/制品桥接可能完全未生效）；代表错误：{err_preview}"
                 )
             smoke["template_digest"] = cand_tpl_digest[:16]
+            smoke["cache_hit"] = bool(cache_hit_check)
             smoke["errors"] = report["errors"][:3]
-            smoke["stderr_tail"] = report["stderr"][-1200:]
+            stderr_combined, stderr_by_task = _collect_report_stderr_tails(reports, max_chars=STDERR_TAIL_MAX_CHARS)
+            smoke_raw_stderr = str(report.get("stderr") or "")[-1200:]
+            smoke["stderr_tail"] = smoke_raw_stderr if smoke_raw_stderr.strip() else stderr_combined
+            if stderr_by_task:
+                smoke["stderr_by_task"] = stderr_by_task
             smoke["cells"] = {
                 cell["cell"]: (round(sv, 4) if (sv := finite_float(cell.get("skill"))) is not None else None)
                 for cell in report["cells"]
@@ -12165,6 +12779,7 @@ class EvolverTools:
                         **({"skipped_empty": True, "stage_origins": 0} if task in skipped_empty_set else {}),
                         **({"probes": item["probes"]} if item.get("probes") else {}),
                         **({"diagnostics": item["diagnostics"]} if item.get("diagnostics") else {}),
+                        **({"stderr_tail": stderr_by_task[task]} if task in stderr_by_task else {}),
                     }
                     for task, item in reports.items()
                 }
@@ -12550,6 +13165,24 @@ class EvolverTools:
                     dead_end_checked = True
                 cand_evals = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches)
                 inc_evals = self._get_cached_evals(LOCAL_STAGE, self._incumbent_template_digest(), all_benches)
+                silent_fb = _detect_silent_fallback_signals(
+                    reports,
+                    reference,
+                    cand_evals=cand_evals,
+                    cand_tpl_digest=cand_tpl_digest,
+                    inc_tpl_digest=self._incumbent_template_digest(),
+                    stderr_by_task=stderr_by_task,
+                )
+                if silent_fb is not None:
+                    smoke["silent_fallback"] = silent_fb
+                    warnings.append(silent_fb["warning"])
+                elif stderr_by_task:
+                    err_tasks_preview = "、".join(t.split(".")[-1] for t in list(stderr_by_task)[:3])
+                    first_tail = next(iter(stderr_by_task.values())).splitlines()[-1].strip()[:180]
+                    warnings.append(
+                        f"⚠ 模板运行期间产生非空 stderr（{len(stderr_by_task)} 个任务：{err_tasks_preview}）："
+                        f"`{first_tail}`（即使 status=ok 也请排查是否有被捕获的运行期异常或告警）。"
+                    )
                 inc_err_corr = multi_task_error_correlation(cand_evals, inc_evals)
                 if inc_err_corr is not None:
                     smoke["err_corr"] = round(inc_err_corr, 4)
@@ -12652,23 +13285,60 @@ class EvolverTools:
                 inc_sig = _template_signature(reference, task_ids)
                 blocked_sig = False
                 if not effective_non_template_changed and sig is not None and sig == inc_sig:
-                    is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
-                        reports, reference, task_ids
+                    ecotk_only_tpl_edit = (
+                        bool(changes)
+                        and all(
+                            item["path"].startswith("template/ecotk/")
+                            or not item["path"].startswith("template/")
+                            for item in changes
+                        )
+                        and any(item["path"].startswith("template/ecotk/") for item in changes)
                     )
-                    if is_speedup:
+                    inc_shell_ec = _extract_non_template_shell(
+                        self.incumbent.root, self.incumbent.agent, pinned=self.pinned
+                    )
+                    other_pivot_holders_ec = [
+                        o for o in self.names
+                        if o != name
+                        and self.checks.get(o, {}).get("ok")
+                        and self.checks.get(o, {}).get("cold_start_prose_pivot")
+                    ]
+                    allow_ecotk_pivot = (
+                        ecotk_only_tpl_edit
+                        and inc_mean is not None
+                        and inc_mean <= COLD_START_NAIVE_LOCAL_SCORE
+                        and self._cold_start_empirical_pivot_eligible()
+                        and not other_pivot_holders_ec
+                        and _is_substantive_cold_start_pivot_edit(
+                            inc_shell_ec, checked_shell, template_ecotk_changed=True
+                        )
+                    )
+                    if allow_ecotk_pivot:
+                        cold_start_prose_pivot = True
                         warnings.append(
-                            f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
-                            f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），已豁免功能重复拦截；"
-                            "注意纯提速版本不直接改变确定性模板得分，需靠释放的内循环试错时间或叠加模型/护栏改动才能跨过终审采纳门槛。"
+                            f"ℹ 冷启动经验/工具箱转向槽位已授予候选 {name}（保留干净 predictor.py，"
+                            "通过 `template/ecotk/` 辅助原语与实质性知识/工作流提炼驱动内循环）；"
+                            "本代最多允许 1 个非模板转向槽位，其余槽位仍须改进 `template/predictor.py`。"
                         )
                     else:
-                        if not problems:
-                            func_duplicate = True
-                        problems.append(
-                            "模板虽修改了代码，但在全部训练任务本地检验期上的逐时刻预测与在任版本模板完全一致"
-                            "（常见原因：新增分支被 try/except 静默吞掉回退，或门控条件从未触发）；请修复后再提交。"
+                        is_speedup, ratio, ref_total, cand_total, ref_max, cand_max = _verified_runtime_speedup(
+                            reports, reference, task_ids
                         )
-                        blocked_sig = True
+                        if is_speedup:
+                            warnings.append(
+                                f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
+                                f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
+                                "已豁免功能重复拦截；注意纯提速版本不直接改变确定性模板得分，"
+                                "需靠释放的内循环试错时间或叠加模型/护栏改动才能跨过终审采纳门槛。"
+                            )
+                        else:
+                            if not problems:
+                                func_duplicate = True
+                            problems.append(
+                                "模板虽修改了代码，但在全部训练任务本地检验期上的逐时刻预测与在任版本模板完全一致"
+                                "（常见原因：新增分支被 try/except 静默吞掉回退，或门控条件从未触发）；请修复后再提交。"
+                            )
+                            blocked_sig = True
                 elif base_label and base_label in self.archived and sig is not None:
                     arch_obj = self.archived[base_label]
                     arch_reports = self._archive_smoke(base_label)
@@ -12801,13 +13471,56 @@ class EvolverTools:
             except Exception:
                 inc_ref_mean = None
             if inc_ref_mean is not None and inc_ref_mean <= COLD_START_NAIVE_LOCAL_SCORE:
-                cold_start_prose_only = not problems
-                problems.append(
-                    f"冷启动纯文稿拦截：当前在任模板仍为朴素基线（本地均分 {inc_ref_mean:.4f} ≤ "
-                    f"{COLD_START_NAIVE_LOCAL_SCORE:.2f}），禁止提交未改动 `template/` 的纯指令/文档候选；"
-                    "纯文稿改动会绕过模板本地检验与反事实探针门控，并迫使内循环每回合从零重造基线。"
-                    "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
-                )
+                if self._cold_start_empirical_pivot_eligible():
+                    inc_shell_cs = _extract_non_template_shell(
+                        self.incumbent.root, self.incumbent.agent, pinned=self.pinned
+                    )
+                    is_substantive_pivot = _is_substantive_cold_start_pivot_edit(
+                        inc_shell_cs, checked_shell, template_ecotk_changed=False
+                    )
+                    with self._lock:
+                        other_pivot_holders = [
+                            o for o in self.names
+                            if o != name
+                            and (
+                                o in self._cold_start_prose_pivot_slots
+                                or (
+                                    self.checks.get(o, {}).get("ok")
+                                    and self.checks.get(o, {}).get("cold_start_prose_pivot")
+                                )
+                            )
+                        ]
+                    if is_substantive_pivot and not other_pivot_holders:
+                        cold_start_prose_pivot = True
+                        warnings.append(
+                            "ℹ 冷启动实证转向放行（Relay Stage ≥ 2 或前期冷启动模板在外循环负于 seed）："
+                            f"已授予候选 {name} 唯一 1 个非模板知识/工作流提炼槽位"
+                            "（`instructions.md`/`memory/lessons.md`/`skills/`）；"
+                            "其余候选槽位仍须保持 `template/` 建模改进。"
+                        )
+                    elif other_pivot_holders:
+                        cold_start_prose_only = not problems
+                        problems.append(
+                            f"冷启动纯文稿拦截：候选 {other_pivot_holders[0]} 已占用本代唯一允许的 1 个"
+                            f"非模板知识/工作流转向槽位；候选 {name} 必须对 `template/` 做出实质建模改进后再提交。"
+                        )
+                    else:
+                        cold_start_prose_only = not problems
+                        problems.append(
+                            f"冷启动纯文稿拦截（无实质提炼）：虽已解锁 Relay Stage ≥ 2 / 实证转向槽位，"
+                            f"但候选 {name} 的非模板改动不足以构成实质性知识/工作流提炼"
+                            f"（须在 `instructions.md`/`memory/lessons.md`/`skills/`/`hooks/` 提供 ≥ "
+                            f"{COLD_START_PIVOT_MIN_LINES} 条有效去重规则且 ≥ {COLD_START_PIVOT_MIN_CHARS} 字实质内容，"
+                            "禁止空洞文稿或注释微调）；请补充实质工作流/经验提炼，或改为改进 `template/`。"
+                        )
+                else:
+                    cold_start_prose_only = not problems
+                    problems.append(
+                        f"冷启动纯文稿拦截：当前在任模板仍为朴素基线（本地均分 {inc_ref_mean:.4f} ≤ "
+                        f"{COLD_START_NAIVE_LOCAL_SCORE:.2f}），禁止提交未改动 `template/` 的纯指令/文档候选；"
+                        "纯文稿改动会绕过模板本地检验与反事实探针门控，并迫使内循环每回合从零重造基线。"
+                        "请先在 `variants/` 构建并通过双折筛选与探针门控的通用强基线模板写入 `template/` 后再提交。"
+                    )
         if changes and not dead_end_checked:
             warnings.extend(self.dead_end_warnings(
                 name, mine=edit_pair[1], is_scalar_only=scalar_only,
@@ -12863,6 +13576,8 @@ class EvolverTools:
                   "scalar_only": scalar_only, "template_only": template_only,
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
                   **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
+                  **({"cold_start_prose_pivot": True} if cold_start_prose_pivot else {}),
+                  **({"cache_hit": bool(cache_hit_check)} if (template_changed and not untouched_seeded) else {}),
                   "origin_label": origin_label,
                   "non_template_shell_digest": shell_digest,
                   **(
@@ -12908,6 +13623,10 @@ class EvolverTools:
                     self._edits[name] = edit_pair
                     self._scalar_only[name] = scalar_only
                     self._checked_non_template_shells[name] = checked_shell
+                    if cold_start_prose_pivot:
+                        self._cold_start_prose_pivot_slots.add(name)
+                    else:
+                        self._cold_start_prose_pivot_slots.discard(name)
                     eff_checked_dig = checked_tpl_digest or cand_tpl_digest_full
                     if eff_checked_dig is None:
                         self._checked_template_digests.pop(name, None)
@@ -13971,13 +14690,12 @@ class EvolverTools:
         return None
 
     def _clonal_sibling_problem(self, name: str, peers: Sequence[str]) -> str | None:
-        """Under stagnation (``stagnant_rounds >= 1``), reject true prediction-clone sibling candidates across
+        """Reject near-clonal prediction sibling candidates in ALL generations (including Gen 1) across
         ALL candidates (not only ``template_only``) whose local ``err_corr >= CLONAL_SIBLING_ERR_CORR`` (0.999),
         ``|score_gap| < CLONAL_SIBLING_SCORE_GAP`` (0.002), and (when available) ``pred_rms_dist <=
         CLONAL_SIBLING_MAX_RMS_DIST`` (0.01), unless they carry a substantive non-template strategy diff."""
 
-        if self.stagnant_rounds < 1:
-            return None
+        prefix = "停滞期预测克隆硬拦截" if self.stagnant_rounds >= 1 else "预测克隆硬拦截"
         with self._lock:
             my_dig = self._checked_template_digests.get(name) or self._template_digests.get(name)
             my_mean = (
@@ -14007,7 +14725,7 @@ class EvolverTools:
                 continue
             if my_dig == other_dig:
                 return (
-                    f"停滞期预测克隆硬拦截：候选 {name} 与 {other} 的 `template/` 目录完全一致"
+                    f"{prefix}：候选 {name} 与 {other} 的 `template/` 目录完全一致"
                     "且无实质性非模板策略差异，白白消耗同一代 Bonferroni 检验力；"
                     "请将其中一个改为实质不同的模型或特征方向。"
                 )
@@ -14032,7 +14750,7 @@ class EvolverTools:
                 else ""
             )
             return (
-                f"停滞期预测克隆硬拦截：候选 {name} 与 {other} 缺乏实质性非模板策略差异，"
+                f"{prefix}：候选 {name} 与 {other} 缺乏实质性非模板策略差异，"
                 f"且在本地检验期上几乎预测等价（err_corr={corr:.4f} ≥ {CLONAL_SIBLING_ERR_CORR:.3f}{rms_note}），"
                 "白白消耗同一代 Bonferroni 检验力；请将其中一个改为实质不同的模型或特征方向。"
             )
@@ -14082,7 +14800,7 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "invalid"
                 rejected_post = True
-        if shown.get("ok") and self.stagnant_rounds >= 1:
+        if shown.get("ok"):
             with self._lock:
                 ok_peers = [other for other in self.names if other != name and self.checks.get(other, {}).get("ok")]
             clonal_msg = self._clonal_sibling_problem(name, ok_peers)
@@ -14895,19 +15613,12 @@ class EvolverTools:
                 })
                 if len(noop_hist) > 64:
                     del noop_hist[:-64]
-        cache_hits = [str(item.get("name") or "") for item in results if item.get("cached")]
-        judged_items = [item for item in results if item.get("status") in ("ok", "failed")]
-        need_cache_note = bool(
-            cache_hits
-            and (
-                len(cache_hits) == len(judged_items)
-                or any(item.get("cached") and item.get("mean") == 0.0 for item in results)
-            )
-        )
+        cache_hits = [str(item.get("name") or "") for item in results if item.get("cached") or item.get("cache_hit")]
+        need_cache_note = bool(cache_hits)
         cache_note = (
-            f"缓存提示：变体 {'、'.join(cache_hits)} 的目录内容摘要（template_digest）与此前筛过的结果完全一致，"
-            "本次直接复用了缓存（并非按目录名缓存）；若你刚改的是 candidates/<名>/template/，"
-            "请先同步复制到 variants/<变体名>/ 再筛。"
+            f"缓存提示（cache_hit）：变体 {'、'.join(cache_hits)} 的目录内容摘要（template_digest）"
+            "与此前筛过的结果完全一致，本次直接复用了缓存（并非按目录名缓存）；"
+            "若你刚改的是 candidates/<名>/template/，请先同步复制到 variants/<变体名>/ 再筛。"
             if need_cache_note
             else ""
         )
@@ -15031,6 +15742,8 @@ class EvolverTools:
                 "ecotk_sync_hint",
                 "sibling_duplicate_warning",
                 "noop_edit_warning",
+                "silent_fallback_warning",
+                "stderr_warning",
                 "tiny_n_collapse_advisory",
             ):
                 if item.get(warn_key):
@@ -15447,6 +16160,30 @@ class EvolverTools:
                 f"预测起点篡改预警：变体 {'、'.join(orig_mut_warn_variants[:4])} 在 `forecast()` 边界对单步大幅下跌的 "
                 "起点目标值 `y0` 发生非对称覆写（`fit()` 双向清洗误伤单边推理边界），请移除或改用严格因果边界处理。"
             )
+        silent_fb_variants = [
+            str(item.get("name") or "")
+            for item in results
+            if item.get("status") == "ok" and item.get("silent_fallback")
+        ]
+        silent_fb_note = (
+            f"静默回退/零残差预警：变体 {'、'.join(silent_fb_variants[:4])} 虽返回 status=ok，"
+            "但检测到非空 stderr 异常或与朴素基线几乎恒等的零残差输出"
+            "（详见各变体的 `stderr_tail` 与 `silent_fallback`）；"
+            "请先用 `ecotk.synthetic_smoke(Predictor)` 排查被 try/except 吞掉的异常后再继续调参。"
+            if silent_fb_variants
+            else ""
+        )
+        stderr_ok_variants = [
+            str(item.get("name") or "")
+            for item in results
+            if item.get("status") == "ok" and item.get("stderr_tail") and not item.get("silent_fallback")
+        ]
+        stderr_ok_note = (
+            f"非空 stderr 提示：变体 {'、'.join(stderr_ok_variants[:4])} 在 status=ok 下仍有 stderr 输出"
+            "（详见各变体的 `stderr_tail` / `stderr_by_task`），请确认非静默异常。"
+            if stderr_ok_variants
+            else ""
+        )
         noop_note = (
             "静默无操作变体提醒（no-op screen）："
             + "、".join(
@@ -15481,6 +16218,8 @@ class EvolverTools:
                 **({"best_screened": best_screened_snapshot} if best_screened_snapshot else {}),
                 "note": fast_note
                         + cache_note
+                        + silent_fb_note
+                        + stderr_ok_note
                         + noop_note
                         + ecotk_sync_note
                         + best_screened_note
@@ -15752,6 +16491,7 @@ class EvolverTools:
         if cand_dig:
             res["template_digest"] = cand_dig[:12]
         res["cached"] = bool(was_cached)
+        res["cache_hit"] = bool(was_cached)
         # Detect missing ecotk/ package copy in variants/<name>/ when parent/incumbent has ecotk/
         if res.get("status") != "ok" and not (source / "ecotk").is_dir():
             err_blobs = [str(res.get("problem") or "")]
@@ -15803,6 +16543,23 @@ class EvolverTools:
             if (res.get("status") == "ok" and cand_dig)
             else None
         )
+        if res.get("status") == "ok":
+            silent_fb_sc = _detect_silent_fallback_signals(
+                reports,
+                reference,
+                cand_evals=cand_evals,
+                cand_tpl_digest=cand_dig,
+                inc_tpl_digest=self._incumbent_template_digest(),
+                stderr_by_task=res.get("stderr_by_task") if isinstance(res.get("stderr_by_task"), Mapping) else None,
+            )
+            if silent_fb_sc is not None:
+                res["silent_fallback"] = silent_fb_sc
+                res["silent_fallback_warning"] = silent_fb_sc["warning"]
+            elif res.get("stderr_tail"):
+                res["stderr_warning"] = (
+                    f"⚠ 变体 `{name}` 在 status=ok 下产生非空 stderr："
+                    f"`{str(res['stderr_tail']).splitlines()[-1].strip()[:180]}`"
+                )
         if cand_evals and inc_evals:
             ec = multi_task_error_correlation(cand_evals, inc_evals)
             if ec is not None:
@@ -15932,6 +16689,9 @@ class EvolverTools:
                 entry["probes"] = report["probes"]
             if report.get("diagnostics"):
                 entry["diagnostics"] = report["diagnostics"]
+            raw_t_stderr = str(report.get("stderr") or "").strip()
+            if raw_t_stderr:
+                entry["stderr_tail"] = raw_t_stderr[-STDERR_TAIL_MAX_CHARS:]
             mt_ec_t = int(report.get("model_tool_error_count") or 0)
             if mt_ec_t > 0:
                 entry["model_tool_error_count"] = mt_ec_t
@@ -15967,6 +16727,9 @@ class EvolverTools:
                               f"错误 {report['errors'][:1]}")
             tasks[task] = entry
         mt_err_count_all, mt_errs_all, mt_last_err_all = _collect_model_tool_errors(reports)
+        stderr_combined_all, stderr_by_task_all = _collect_report_stderr_tails(
+            reports, max_chars=STDERR_TAIL_MAX_CHARS
+        )
         if failed:
             fail_out: dict[str, Any] = {
                 "name": name,
@@ -15975,6 +16738,9 @@ class EvolverTools:
                 "failed_tasks": failed_task_summaries,
                 "tasks": tasks,
             }
+            if stderr_combined_all:
+                fail_out["stderr_tail"] = stderr_combined_all
+                fail_out["stderr_by_task"] = stderr_by_task_all
             if mt_err_count_all > 0 or mt_errs_all:
                 fail_out["model_tool_error_count"] = mt_err_count_all
                 fail_out["model_tool_errors"] = mt_errs_all
@@ -16004,6 +16770,11 @@ class EvolverTools:
             "worse": sum(1 for delta in deltas if delta < -SCREEN_TIE),
             "worst": min(deltas) if deltas else None,
             "tasks": tasks,
+            **(
+                {"stderr_tail": stderr_combined_all, "stderr_by_task": stderr_by_task_all}
+                if stderr_combined_all
+                else {}
+            ),
             **({"skipped_empty_tasks": sorted(skipped_empty_tasks)} if skipped_empty_tasks else {}),
         }
         if mean_horizons:
@@ -16623,17 +17394,26 @@ class EvolverTools:
             snap_p = Path(str(srec.get("snapshot_dir") or ""))
             _register(2, f"screened:{srec.get('variant') or 'variant'}", snap_p, finite_float(srec.get("local_score")))
 
-        # 3) Quarantined run drafts (prefer highest local score)
+        # 3) Quarantined run drafts (prefer highest true local score, falling back safely if None)
+        def _draft_rank_score(rec: Any) -> float | None:
+            if not isinstance(rec, Mapping):
+                return None
+            for k_sc in ("local_smoke_score", "local_score", "outer_score"):
+                sv = finite_float(rec.get(k_sc))
+                if sv is not None:
+                    return sv
+            return None
+
         for d_lbl, d_rec in sorted(
             drafts_copy.items(),
-            key=lambda kv: -(finite_float(kv[1].get("local_score")) or -1e9) if isinstance(kv[1], Mapping) else 1e9,
+            key=lambda kv: -(_draft_rank_score(kv[1]) if _draft_rank_score(kv[1]) is not None else -1e9),
         )[:4]:
             if not isinstance(d_rec, Mapping):
                 continue
             d_tpl = Path(str(d_rec.get("template_dir") or ""))
             if not (d_tpl / "predictor.py").is_file() and d_rec.get("draft_id"):
                 d_tpl = self.work / "drafts" / str(d_rec["draft_id"]) / "template"
-            _register(3, str(d_lbl), d_tpl, finite_float(d_rec.get("local_score")))
+            _register(3, str(d_lbl), d_tpl, _draft_rank_score(d_rec))
 
         if not candidates:
             return None
@@ -19612,6 +20392,7 @@ class EvolverTools:
             has_non_inc_blend_ref = frontier_ref is not None or working_ref is not None
             blend_ref_is_naive = bool(inc_is_naive and not has_non_inc_blend_ref)
             cand_dig = template_digest(template_dir)
+            was_cached_probe = self._is_stage_cached(cand_dig, active_benches, stage=LOCAL_STAGE, cache=self._judged)
             uq_reports = self._judge_template(
                 template_dir,
                 folder,
@@ -19626,15 +20407,21 @@ class EvolverTools:
                 for b in active_benches
             }
             res = self._screen_result(label, uq_reports, reference, task_groups=task_groups, task_steps=task_steps)
+            res["cached"] = bool(was_cached_probe)
+            res["cache_hit"] = bool(was_cached_probe)
             completed_uq = [
                 tid
                 for tid, rep in uq_reports.items()
                 if rep.get("status") == "ok" and float(rep.get("coverage") or 0.0) >= 0.999
             ]
             incomplete_uq = [tid for tid in uq_reports if tid not in completed_uq]
-            if incomplete_uq:
+            stderr_probe_by_task = (
+                dict(res["stderr_by_task"]) if isinstance(res.get("stderr_by_task"), Mapping) else {}
+            )
+            diag_tids = list(dict.fromkeys([*incomplete_uq, *sorted(stderr_probe_by_task)]))
+            if diag_tids:
                 task_diag: dict[str, dict[str, Any]] = {}
-                for tid in incomplete_uq:
+                for tid in diag_tids:
                     rep = uq_reports.get(tid) or {}
                     raw_errs = rep.get("errors")
                     if isinstance(raw_errs, (list, tuple)):
@@ -19647,9 +20434,25 @@ class EvolverTools:
                         "status": rep.get("status"),
                         "coverage": rep.get("coverage"),
                         "errors": errs_list,
-                        "stderr_tail": str(rep.get("stderr") or "")[-600:],
+                        "stderr_tail": str(rep.get("stderr") or "")[-STDERR_TAIL_MAX_CHARS:],
                     }
                 res["task_diagnostics"] = task_diag
+            cand_uq_evals_fb = (
+                self._get_cached_evals(LOCAL_STAGE, cand_dig, active_benches, allow_subset=True)
+                if cand_dig
+                else None
+            )
+            probe_silent_fb = _detect_silent_fallback_signals(
+                uq_reports,
+                reference,
+                cand_evals=cand_uq_evals_fb,
+                cand_tpl_digest=cand_dig,
+                inc_tpl_digest=inc_tpl_dig,
+                stderr_by_task=stderr_probe_by_task,
+            )
+            if probe_silent_fb is not None:
+                res["silent_fallback"] = probe_silent_fb
+                res["silent_fallback_warning"] = probe_silent_fb["warning"]
             timed_out_uq = bool(
                 budget_event is not None and budget_event.is_set()
             ) or any(rep.get("status") == "budget_capped" for rep in uq_reports.values())
@@ -23974,6 +24777,7 @@ class EvolverTools:
         }
         accepted_names: list[str] = []
         accepted_scalar = False
+        accepted_cold_start_pivot: str | None = None
         require_probes_collect = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
         probe_benches_collect = [b for b in self._all_benches() if getattr(b.task, "probes", None)]
         for result in found:
@@ -24061,9 +24865,22 @@ class EvolverTools:
                 result["template_only"] = False
                 result["problems"] = [*result.get("problems", []), *hard_overlap]
                 continue
+            if result.get("cold_start_prose_pivot") and accepted_cold_start_pivot is not None:
+                result["ok"] = False
+                result["status"] = "invalid"
+                result["template_only"] = False
+                result["cold_start_prose_only"] = True
+                result["problems"] = [
+                    *result.get("problems", []),
+                    f"冷启动纯文稿拦截：候选 {accepted_cold_start_pivot} 已占用本代唯一允许的 1 个"
+                    f"非模板知识/工作流转向槽位；候选 {name} 必须对 `template/` 做出实质建模改进。",
+                ]
+                continue
             accepted_names.append(name)
             if result.get("scalar_only"):
                 accepted_scalar = True
+            if result.get("cold_start_prose_pivot"):
+                accepted_cold_start_pivot = name
 
         # Pass 3: commit bases and store ONLY accepted candidates (zero orphaned harnesses on disk!)
         accepted_set = set(accepted_names)
@@ -26773,6 +27590,74 @@ def _render_bootstrap_brief_section(
     return lines
 
 
+def _render_cold_start_drafts_brief_section(
+    cold_start_drafts: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Render quarantined cold-start drafts in ``EVOLVE.md`` with separated local vs outer provenance & gap alerts."""
+
+    lines = [
+        "## 隔离修复草稿（`drafts/`，仅用于定向修复，不可直接采纳）",
+        "",
+        "上轮存在未崩溃但触发门控阻断（探针/诊断/退化/冷启动未毕业等）的近达标模板，已隔离保存至 `drafts/`。",
+        "可直接调用 `reset_candidate(name, base='draft:<id>')` 载入并在其上定向修复阻断项"
+        "（无需从朴素起点重写；宿主会自动补齐缺失的原生 `template/ecotk/` 文件）。",
+        "口径说明：`local_smoke_score` 来自可见本地 `calibration_uq`（与 `screen_templates` 同口径），"
+        "`outer_score` 来自外循环 `model_selection`（隐藏评测阶段）；"
+        "二者若出现显著负落差（`local_to_outer_gap <= -0.10`），代表真实的本地→外循环泛化塌陷，"
+        "**绝非**“旧版/不兼容本地回测协议”！",
+        "",
+    ]
+    for d in cold_start_drafts[:4]:
+        if not isinstance(d, Mapping) or not d.get("label"):
+            continue
+        loc_sc = finite_float(d.get("local_smoke_score"))
+        if loc_sc is None:
+            loc_sc = finite_float(d.get("local_score"))
+        out_sc = finite_float(d.get("outer_score"))
+        out_stg = str(d.get("outer_stage") or SCORED_STAGE).strip() or SCORED_STAGE
+        gap_val = finite_float(d.get("local_to_outer_gap"))
+        if gap_val is None and loc_sc is not None and out_sc is not None:
+            gap_val = out_sc - loc_sc
+        pr = finite_float(d.get("probe_pass_rate"))
+
+        score_parts: list[str] = []
+        if loc_sc is not None:
+            score_parts.append(f"`local_smoke_score ({LOCAL_STAGE}) = {loc_sc:+.4f}`")
+        if out_sc is not None:
+            score_parts.append(f"`outer_score ({out_stg}) = {out_sc:+.4f}`")
+        if gap_val is not None:
+            score_parts.append(f"`local_to_outer_gap = {gap_val:+.4f}`")
+        if not score_parts:
+            score_parts.append("本地/外循环均分 `n/a`")
+        if pr is not None:
+            score_parts.append(f"探针通过率 `{pr:.1%}`")
+        blk_part = (
+            f"；主要阻断：{'；'.join(str(b)[:140] for b in (d.get('blockers') or ())[:2])}"
+            if d.get("blockers")
+            else ""
+        )
+        lines.append(f"- `{d.get('label')}`：{'，'.join(score_parts)}{blk_part}")
+
+        alerts = list(d.get("local_to_outer_collapse_alerts") or _draft_local_to_outer_collapse_alerts(d))
+        if alerts:
+            alert_bits = [
+                (
+                    f"`{al['task']}` (local `{al['local_score']:+.4f}` → outer `{al['outer_score']:+.4f}`, "
+                    f"gap `{al['gap']:+.4f}`)"
+                    if al.get("local_score") is not None and al.get("outer_score") is not None
+                    else f"`{al['task']}` (gap `{al['gap']:+.4f}`)"
+                )
+                for al in alerts[:4]
+            ]
+            lines.append(
+                f"  - ⚠ **本地→外循环泛化塌陷警报（`gap <= {DRAFT_LOCAL_TO_OUTER_COLLAPSE_GAP:+.2f}`）**："
+                f"{'、'.join(alert_bits)} —— 请优先排查域外外推、共线性与零样本行污染，"
+                "切勿误判为回测协议不兼容！"
+            )
+    lines.append("")
+    return lines
+
+
 def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], benches: dict[str, Bench],
           names: Sequence[str], repeats: int, episode_minutes: float, episode_tokens: int, model: str | None,
           incumbent: Harness, limits: Limits, forbidden: Sequence[str], minutes: float, tokens: int,
@@ -26797,7 +27682,9 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           cold_start_drafts: Sequence[Mapping[str, Any]] = (),
           has_sibling_screens: bool = False,
           unused_acquired_packages: Sequence[str] = (),
-          is_model_family_branch: bool = False) -> str:
+          is_model_family_branch: bool = False,
+          relay_stage: int | None = None,
+          prior_cold_start_template_lost: bool = False) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
@@ -27143,6 +28030,24 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             else []
         ),
         *(
+            [
+                "- **冷启动实证转向槽位已解锁（1 槽位）**："
+                + (
+                    f"当前为 Relay Stage {int(relay_stage)}"
+                    if (relay_stage is not None and int(relay_stage) >= 2)
+                    else "前期冷启动模板已在外循环回合中实证负于 seed"
+                )
+                + "；允许最多 **1 个**候选槽位转向实质性非模板知识/工作流/工具箱提炼"
+                "（`instructions.md` + `memory/lessons.md` + `skills/` / `template/ecotk/`），"
+                "同时保留其余候选槽位继续做 `template/` 建模改进（空洞文稿微调仍将被拦截）。",
+            ]
+            if (
+                not force_template_only
+                and ((relay_stage is not None and int(relay_stage) >= 2) or prior_cold_start_template_lost)
+            )
+            else []
+        ),
+        *(
             _render_bootstrap_brief_section(
                 bootstrap_frontier=bootstrap_frontier,
                 bootstrap_probe_floor=bootstrap_probe_floor,
@@ -27178,30 +28083,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "`variants/` 不属于任何 Harness，不会交给内循环智能体。",
         "",
         *(
-            [
-                "## 隔离修复草稿（`drafts/`，仅用于定向修复，不可直接采纳）",
-                "",
-                "上轮存在未崩溃但触发 1–2 项门控阻断（探针/诊断/退化等）的近达标模板，已隔离保存至 `drafts/`。",
-                "可直接调用 `reset_candidate(name, base='draft:<id>')` 载入并在其上定向修复阻断项"
-                "（无需从朴素起点重写）：",
-                "",
-                *[
-                    f"- `{d.get('label')}`：本地均分 `{d.get('local_score')}`"
-                    + (
-                        f"，探针通过率 `{float(d['probe_pass_rate']):.1%}`"
-                        if finite_float(d.get("probe_pass_rate")) is not None
-                        else ""
-                    )
-                    + (
-                        f"；主要阻断：{'；'.join(str(b)[:140] for b in (d.get('blockers') or ())[:2])}"
-                        if d.get("blockers")
-                        else ""
-                    )
-                    for d in cold_start_drafts[:4]
-                    if isinstance(d, Mapping) and d.get("label")
-                ],
-                "",
-            ]
+            _render_cold_start_drafts_brief_section(cold_start_drafts)
             if cold_start_drafts
             else []
         ),
@@ -28609,6 +29491,15 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         view=view,
         run_id=str(run_id or ""),
     )
+    m_stage = re.match(r"^-r(\d+)(?:$|-)", stage_tag)
+    relay_stage_num = int(m_stage.group(1)) if m_stage else None
+    eff_seed_digest_early = str(
+        seed_digest
+        or (((view.get("seed") or {}) if isinstance(view, Mapping) else {}).get("digest") or "")
+    ).strip()
+    prior_tpl_lost = _prior_cold_start_template_lost_to_seed(
+        view, incumbent, seed_digest=eff_seed_digest_early
+    )
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
@@ -28642,12 +29533,12 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         is_model_family_branch=any(
             tok in str(relay_note or "").lower() for tok in ("model_family", "nonlinear_model")
         ),
+        relay_stage=relay_stage_num,
+        prior_cold_start_template_lost=prior_tpl_lost,
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:
         known.update(extra_known)
-    m_stage = re.match(r"^-r(\d+)(?:$|-)", stage_tag)
-    relay_stage_num = int(m_stage.group(1)) if m_stage else None
     agent_web_search = (
         method_research != "supplied"
         and discovery is None
@@ -28762,7 +29653,8 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          sibling_screens_path=sibling_screens_path,
                          branch_id=eff_branch_id,
                          trailing_shrinkage=trailing_shrink_ratio,
-                         seed_digest=eff_seed_digest)
+                         seed_digest=eff_seed_digest,
+                         prior_cold_start_template_lost=prior_tpl_lost)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:

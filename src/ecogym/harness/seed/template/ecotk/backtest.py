@@ -893,3 +893,329 @@ def rolling(
         "horizons": {h: float(np.mean(vals)) for h, vals in horizons.items()},
         "windows": results,
     }
+
+
+def _build_synthetic_smoke_fixture(
+    *,
+    spec: dict | None = None,
+    with_future: bool = True,
+    with_sparse_past: bool = True,
+    with_segments: bool = False,
+    horizons: tuple[int, ...] = (1, 6, 24),
+    season_steps: int = 24,
+    step: str = "1h",
+    n_targets: int = 3,
+    n_steps: int = 168,
+    seed: int = 0,
+) -> tuple[dict, pd.DataFrame, dict | None, np.ndarray | None, pd.Timestamp, pd.Timestamp]:
+    """Build a lightweight schema-matching synthetic fixture for local predictor self-checks."""
+
+    rng = np.random.default_rng(int(seed))
+    eff_step = str((spec or {}).get("step") or step or "1h")
+    delta = _parse_step(eff_step)
+    if pd.isna(delta) or delta <= pd.Timedelta(0):
+        delta = pd.Timedelta(hours=1)
+    eff_horizons = [int(h) for h in ((spec or {}).get("horizons") or horizons)]
+    max_h = max(eff_horizons, default=1)
+    eff_season = max(1, int((spec or {}).get("season_steps") or season_steps))
+    eff_hist = max(1, int((spec or {}).get("history_steps") or min(eff_season, 24)))
+    eff_targets = list((spec or {}).get("targets") or [f"y{i}" for i in range(max(1, int(n_targets)))])
+    min_rows = max(int(n_steps), eff_season * 4 + max_h * 3 + eff_hist + 24)
+    index = pd.date_range("2025-01-01", periods=min_rows, freq=delta, name="time")
+    t_grid = np.arange(min_rows, dtype=np.float64)
+    period = float(eff_season if eff_season > 1 else 7)
+    phase = 2.0 * np.pi * t_grid / period
+
+    env_0 = 12.0 + 4.0 * np.sin(phase) + 0.5 * rng.normal(size=min_rows)
+    state_0 = 50.0 + 8.0 * np.cos(phase) + 0.6 * rng.normal(size=min_rows)
+    act_0 = 20.0 + 2.5 * np.sin(phase - 0.5) + rng.choice([0.0, 0.0, 0.0, 2.0, -2.0], size=min_rows)
+    act_sparse_true = 18.0 + 1.5 * np.cos(phase) + rng.choice([0.0, 0.0, 1.5, -1.5], size=min_rows)
+    act_sparse_past = act_sparse_true.copy()
+    if with_sparse_past:
+        drop_mask = rng.random(min_rows) < 0.65
+        act_sparse_past[drop_mask] = np.nan
+
+    fcst_0_true = env_0 + 0.3 * rng.normal(size=min_rows)
+    data: dict[str, np.ndarray] = {
+        "state_0": state_0,
+        "env_0": env_0,
+    }
+    if with_future:
+        data["act_0"] = act_0
+        data["act_sparse"] = act_sparse_past
+
+    for ti, tname in enumerate(eff_targets):
+        base_wave = (15.0 + 3.0 * ti) + (2.0 + 0.4 * ti) * np.sin(phase + 0.3 * ti)
+        y_vals = (
+            base_wave
+            + 0.45 * (act_0 - 20.0)
+            + 0.35 * (act_sparse_true - 18.0)
+            + 0.25 * (env_0 - 12.0)
+            + 0.25 * rng.normal(size=min_rows)
+        )
+        data[tname] = y_vals
+
+    # Include any extra columns declared in a custom spec so predictors referencing them never KeyError.
+    if isinstance(spec, dict):
+        for col_entry in spec.get("columns") or ():
+            cname = str(col_entry.get("name") or "") if isinstance(col_entry, dict) else ""
+            if cname and cname not in data:
+                data[cname] = rng.normal(0.0, 1.0, size=min_rows)
+
+    history = pd.DataFrame(data, index=index)
+    seg_id: np.ndarray | None = None
+    if with_segments:
+        seg_id = np.zeros(min_rows, dtype=np.int64)
+        mid = min_rows // 2
+        barrier_end = min(min_rows, mid + max(2, min(4, max_h)))
+        seg_id[mid:barrier_end] = -1
+        seg_id[barrier_end:] = 1
+        history.iloc[mid:barrier_end] = np.nan
+        history.attrs["segment_id"] = seg_id.copy()
+
+    fut_cols = (
+        list((spec or {}).get("known_future_columns") or ())
+        if isinstance(spec, dict) and (spec or {}).get("known_future_columns")
+        else (["act_0", "act_sparse", "fcst_0"] if with_future else [])
+    )
+    fut_obj: dict | None = None
+    if with_future and fut_cols:
+        f_vals = np.full((min_rows, max_h, len(fut_cols)), np.nan, dtype=np.float64)
+        src_map = {
+            "act_0": act_0,
+            "act_sparse": act_sparse_true,
+            "fcst_0": fcst_0_true,
+        }
+        for c_idx, col in enumerate(fut_cols):
+            arr_c = src_map.get(col)
+            if arr_c is None:
+                arr_c = history[col].to_numpy(dtype=np.float64) if col in history.columns else rng.normal(size=min_rows)
+            for pos in range(min_rows):
+                for h_step in range(1, max_h + 1):
+                    tgt = pos + h_step
+                    if tgt < min_rows and _same_segment(seg_id, pos, tgt):
+                        f_vals[pos, h_step - 1, c_idx] = arr_c[tgt]
+        fut_obj = {
+            "time": index,
+            "columns": fut_cols,
+            "horizons": np.arange(1, max_h + 1, dtype=np.int64),
+            "values": f_vals,
+        }
+
+    if isinstance(spec, dict):
+        eff_spec = dict(spec)
+        eff_spec.setdefault("targets", eff_targets)
+        eff_spec.setdefault("horizons", eff_horizons)
+        eff_spec.setdefault("step", eff_step)
+        eff_spec.setdefault("season_steps", eff_season)
+        eff_spec.setdefault("history_steps", eff_hist)
+        eff_spec.setdefault("embargo", 0)
+        eff_spec.setdefault(
+            "baselines",
+            {
+                f"{t}@{h}": ("seasonal" if (eff_season > 1 and 1 < h <= eff_season) else "persistence")
+                for t in eff_targets
+                for h in eff_horizons
+            },
+        )
+    else:
+        columns_meta = [
+            *({"name": t, "role": "target"} for t in eff_targets),
+            {"name": "state_0", "role": "state"},
+            {"name": "env_0", "role": "environment"},
+        ]
+        kf_specs = []
+        if with_future:
+            columns_meta.extend([
+                {"name": "act_0", "role": "action"},
+                {"name": "act_sparse", "role": "action"},
+            ])
+            kf_specs = [
+                {"name": "act_0", "role": "action"},
+                {"name": "act_sparse", "role": "action"},
+                {"name": "fcst_0", "role": "weather_forecast"},
+            ]
+        eff_spec = {
+            "targets": eff_targets,
+            "horizons": eff_horizons,
+            "step": eff_step,
+            "season_steps": eff_season,
+            "history_steps": eff_hist,
+            "embargo": 0,
+            "baselines": {
+                f"{t}@{h}": ("seasonal" if (eff_season > 1 and 1 < h <= eff_season) else "persistence")
+                for t in eff_targets
+                for h in eff_horizons
+            },
+            "bounds": {t: [-100.0, 200.0] for t in eff_targets},
+            "target_weights": {t: 1.0 / len(eff_targets) for t in eff_targets},
+            "columns": columns_meta,
+            "known_future_columns": fut_cols,
+            "known_future_specs": kf_specs,
+        }
+
+    eval_len = max(max_h + 12, min_rows // 4)
+    start_pos = max(eff_hist + eff_season, min_rows - eval_len)
+    start_ts = index[start_pos]
+    end_ts = index[-1] + delta
+    return eff_spec, history, fut_obj, seg_id, start_ts, end_ts
+
+
+def synthetic_smoke(
+    predictor_class,
+    *,
+    spec: dict | None = None,
+    with_future: bool = True,
+    with_sparse_past: bool = True,
+    with_segments: bool = False,
+    horizons: tuple[int, ...] = (1, 6, 24),
+    season_steps: int = 24,
+    step: str = "1h",
+    n_targets: int = 3,
+    n_steps: int = 168,
+    seed: int = 0,
+) -> dict:
+    """Fast (<0.2s) schema-matching local smoke test for a ``Predictor`` before screening.
+
+    Exercises ``fit(history, future=dict[str, ndarray(N, max_h)])`` and streaming
+    ``forecast(history, future=DataFrame(max_h, C_fut))`` with realistic seasonal baselines,
+    stage-end ``NaN`` future masks, and (optionally) sparse-past controls where ``past(t)`` is ``NaN``
+    while ``future(t+h)`` is finite. Surfaces exceptions, silent zero-delta fallbacks, and
+    counterfactual responsiveness without touching any real dataset.
+    """
+
+    import time as _time
+
+    t0 = _time.monotonic()
+    eff_spec, history, fut_obj, seg_id, start_ts, end_ts = _build_synthetic_smoke_fixture(
+        spec=spec,
+        with_future=with_future,
+        with_sparse_past=with_sparse_past,
+        with_segments=with_segments,
+        horizons=horizons,
+        season_steps=season_steps,
+        step=step,
+        n_targets=n_targets,
+        n_steps=n_steps,
+        seed=seed,
+    )
+    warnings: list[str] = []
+    try:
+        report = run(
+            predictor_class,
+            eff_spec,
+            history,
+            start_ts,
+            end_ts,
+            future=fut_obj,
+            segment_id=seg_id,
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "score": None,
+            "coverage": 0.0,
+            "horizons": {},
+            "cells": {},
+            "silent_zero_delta": False,
+            "future_action_responsive": False,
+            "sparse_past_responsive": False,
+            "action_delta_max": 0.0,
+            "sparse_past_delta_max": 0.0,
+            "elapsed_seconds": round(_time.monotonic() - t0, 4),
+            "error": f"{type(exc).__name__}: {exc}",
+            "warnings": warnings,
+        }
+
+    cells = report.get("cells") or {}
+    valid_cells = [c for c in cells.values() if isinstance(c, dict)]
+    covs = [float(c.get("coverage", 0.0)) for c in valid_cells]
+    min_cov = min(covs) if covs else 0.0
+    skills = [float(c["skill"]) for c in valid_cells if c.get("skill") is not None and math.isfinite(float(c["skill"]))]
+    silent_zero = bool(skills) and all(abs(s) <= 1e-9 for s in skills)
+    if silent_zero:
+        warnings.append(
+            "silent_zero_delta: all cell skills are 0.0 (predictions identical to naive baseline; "
+            "check for swallowed exceptions or inactive residual branch)."
+        )
+
+    action_delta_max = 0.0
+    sparse_delta_max = 0.0
+    if with_future and fut_obj is not None and min_cov > 0.0:
+        try:
+            fit_mask = history.index < start_ts
+            fit_idx = np.flatnonzero(fit_mask)
+            fit_hist = history[fit_mask].copy()
+            if seg_id is not None:
+                fit_hist.attrs["segment_id"] = seg_id[fit_idx].copy()
+            fcols = list(fut_obj["columns"])
+            fvals = np.asarray(fut_obj["values"], dtype=np.float64)
+            fit_fut = {col: fvals[fit_idx, :, ci].copy() for ci, col in enumerate(fcols)}
+            pred_probe = predictor_class(eff_spec)
+            fit_mode = _future_dispatch_mode(pred_probe.fit, 1)
+            _invoke_with_future(pred_probe.fit, fit_mode, (fit_hist,), fit_fut)
+            f_mode = _future_dispatch_mode(pred_probe.forecast, 1)
+
+            eval_positions = np.flatnonzero(history.index >= start_ts)
+            probe_pos = int(eval_positions[0]) if eval_positions.size else (len(history) - 1)
+            if "act_sparse" in history.columns:
+                nan_eval = [
+                    int(p) for p in eval_positions
+                    if p < len(history) - max(eff_spec["horizons"], default=1)
+                    and not np.isfinite(history["act_sparse"].iloc[int(p)])
+                ]
+                if nan_eval:
+                    probe_pos = nan_eval[0]
+            prefix = history.iloc[: probe_pos + 1].copy()
+            if seg_id is not None:
+                prefix.attrs["segment_id"] = seg_id[: probe_pos + 1].copy()
+            step_td = _parse_step(eff_spec.get("step"), history.index)
+            if pd.isna(step_td) or step_td <= pd.Timedelta(0):
+                step_td = pd.Timedelta(hours=1)
+            ts_p = history.index[probe_pos]
+            f_idx = pd.DatetimeIndex([ts_p + step_td * k for k in range(1, fvals.shape[1] + 1)], name="time")
+            base_fut_df = pd.DataFrame(fvals[probe_pos].copy(), index=f_idx, columns=fcols)
+            base_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), base_fut_df)
+
+            def _max_output_diff(out_a, out_b) -> float:
+                if not isinstance(out_a, dict) or not isinstance(out_b, dict):
+                    return 0.0
+                best = 0.0
+                for tname in eff_spec["targets"]:
+                    va = _forecast_items(out_a.get(tname))
+                    vb = _forecast_items(out_b.get(tname))
+                    for a_i, b_i in zip(va, vb, strict=False):
+                        fa = _finite_number(a_i)
+                        fb = _finite_number(b_i)
+                        if fa is not None and fb is not None:
+                            best = max(best, abs(fa - fb))
+                return best
+
+            if "act_0" in base_fut_df.columns:
+                pert_df = base_fut_df.copy()
+                pert_df["act_0"] = pert_df["act_0"] + 3.0
+                pert_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), pert_df)
+                action_delta_max = _max_output_diff(base_out, pert_out)
+            if "act_sparse" in base_fut_df.columns:
+                pert_sp = base_fut_df.copy()
+                pert_sp["act_sparse"] = pert_sp["act_sparse"] + 3.0
+                pert_sp_out = _invoke_with_future(pred_probe.forecast, f_mode, (prefix,), pert_sp)
+                sparse_delta_max = _max_output_diff(base_out, pert_sp_out)
+        except Exception as exc:
+            warnings.append(f"counterfactual_probe_error: {type(exc).__name__}: {exc}")
+
+    return {
+        "ok": bool(min_cov >= 0.999 and report.get("score") is not None),
+        "score": report.get("score"),
+        "coverage": round(min_cov, 4),
+        "horizons": dict(report.get("horizons") or {}),
+        "cells": cells,
+        "silent_zero_delta": silent_zero,
+        "future_action_responsive": bool(action_delta_max > 1e-9),
+        "sparse_past_responsive": bool(sparse_delta_max > 1e-9),
+        "action_delta_max": round(action_delta_max, 6),
+        "sparse_past_delta_max": round(sparse_delta_max, 6),
+        "elapsed_seconds": round(_time.monotonic() - t0, 4),
+        "error": None if min_cov >= 0.999 else f"incomplete coverage ({min_cov:.2%})",
+        "warnings": warnings,
+    }
