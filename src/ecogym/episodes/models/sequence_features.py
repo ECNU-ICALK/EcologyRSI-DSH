@@ -12,6 +12,7 @@ Domain-agnostic by construction: contains zero domain-specific identifiers or co
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -52,11 +53,326 @@ _SEQUENCE_SCHEMA_SENTINEL_KEYS: frozenset[str] = frozenset({
     "shared_future_columns_by_role",
     "strip_action_from_exog",
     "slot_future_names",
+    "future_channel_metadata",
     "action_policy",
     "control_mask",
     "sequence_action_monotonicity",
+    "regime_keys",
+    "control_blind_omitted_future",
     "role_buckets",
 })
+
+_SAFE_CONTROL_BLIND_ROLES: frozenset[str] = frozenset({"environment", "calendar", "forecast"})
+_PROBE_CONDITION_KEYS: tuple[str, ...] = (
+    "condition_column",
+    "condition_eq",
+    "condition_gt",
+    "condition_lt",
+    "condition_ge",
+    "condition_le",
+    "condition_in",
+)
+_STEP_STR_RE = re.compile(
+    r"^(?:pt)?\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)$",
+    re.IGNORECASE,
+)
+_STEP_UNIT_SECONDS: dict[str, float] = {
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+    "w": 604800.0,
+    "wk": 604800.0,
+    "wks": 604800.0,
+    "week": 604800.0,
+    "weeks": 604800.0,
+}
+
+
+def parse_step_seconds(step: Any) -> float | None:
+    """Parse a cadence string (e.g. ``'1h'``, ``'60m'``, ``'1d'``, ``'3600s'``) or numeric seconds."""
+
+    if step is None or isinstance(step, bool):
+        return None
+    if isinstance(step, (int, float, np.integer, np.floating)):
+        fv = float(step)
+        return fv if (math.isfinite(fv) and fv > 0.0) else None
+    raw = str(step).strip()
+    if not raw:
+        return None
+    m = _STEP_STR_RE.match(raw)
+    if m is not None:
+        qty = float(m.group(1))
+        unit = m.group(2).lower()
+        sec = qty * _STEP_UNIT_SECONDS[unit]
+        return sec if (math.isfinite(sec) and sec > 0.0) else None
+    try:
+        fv = float(raw)
+        return fv if (math.isfinite(fv) and fv > 0.0) else None
+    except ValueError:
+        return None
+
+
+def _format_step_seconds_tag(step_seconds: float | None, fallback_step: Any = "") -> str:
+    if step_seconds is not None and math.isfinite(step_seconds) and step_seconds > 0.0:
+        if float(step_seconds).is_integer():
+            return f"{round(step_seconds)}s"
+        return f"{step_seconds:g}s"
+    return str(fallback_step or "").strip().lower()
+
+
+def canonical_regime_key(
+    step: Any = "",
+    horizons: Sequence[int] = (),
+    *,
+    step_seconds: float | None = None,
+    is_seasonal: bool | None = None,
+    has_segments: bool | None = None,
+) -> str:
+    """Return canonical multi-scale cadence/horizon regime key ``<step_seconds>:<h1,h2,...>``."""
+
+    eff_sec = parse_step_seconds(step_seconds) if step_seconds is not None else parse_step_seconds(step)
+    step_tag = _format_step_seconds_tag(eff_sec, fallback_step=step)
+    h_sorted = sorted({int(h) for h in horizons})
+    base = f"{step_tag}:{','.join(str(h) for h in h_sorted)}"
+    if is_seasonal is None and has_segments is None:
+        return base
+    s_tag = "1" if is_seasonal else "0"
+    g_tag = "1" if has_segments else "0"
+    return f"{base}:s{s_tag}:g{g_tag}"
+
+
+def summarize_regime_partitions(prefix_items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Group ``prefix_items`` by canonical ``(step_seconds, tuple(horizons))`` cadence/horizon regimes."""
+
+    groups: dict[str, dict[str, Any]] = {}
+    for idx, it in enumerate(prefix_items):
+        if not isinstance(it, Mapping):
+            continue
+        sp = it.get("spec") if isinstance(it.get("spec"), Mapping) else {}
+        raw_step = str(it.get("step") or sp.get("step") or "").strip()
+        raw_sec = it.get("step_seconds") if it.get("step_seconds") is not None else sp.get("step_seconds")
+        step_sec = parse_step_seconds(raw_sec) if raw_sec is not None else parse_step_seconds(raw_step)
+        hs = sorted({int(h) for h in (sp.get("horizons") or (1,))})
+        rkey = canonical_regime_key(raw_step, hs, step_seconds=step_sec)
+        grp = groups.setdefault(
+            rkey,
+            {
+                "regime_key": rkey,
+                "step": raw_step,
+                "step_seconds": step_sec,
+                "horizons": hs,
+                "task_ids": [],
+            },
+        )
+        tid = str(it.get("task_id") or sp.get("task") or f"task_{idx}")
+        if tid not in grp["task_ids"]:
+            grp["task_ids"].append(tid)
+    regimes = [
+        {**grp, "n_tasks": len(grp["task_ids"])}
+        for _k, grp in sorted(groups.items())
+    ]
+    regime_keys = [r["regime_key"] for r in regimes]
+    return {
+        "regime_keys": regime_keys,
+        "heterogeneous_regimes": len(regime_keys) > 1,
+        "regimes": regimes,
+    }
+
+
+def _is_safe_control_blind_future_col(col_name: str, raw_role: str | None) -> bool:
+    """Fail-closed check: keep ONLY declared (or canonically named) environment/calendar/forecast columns."""
+
+    r_str = str(raw_role or "").strip()
+    if r_str:
+        return _tf.canonical_role(r_str) in _SAFE_CONTROL_BLIND_ROLES
+    return _tf.canonical_role(col_name) in _SAFE_CONTROL_BLIND_ROLES
+
+
+def _filter_future_buckets_control_blind(
+    fut_buckets: Mapping[str, Sequence[tuple[Any, ...]]],
+    fut_roles: Mapping[str, str],
+    *,
+    role_buckets: Sequence[str] = ROLE_BUCKETS,
+) -> dict[str, list[tuple[Any, ...]]]:
+    """Fail-closed control_blind filter aligned identically between training and serving."""
+
+    out: dict[str, list[tuple[Any, ...]]] = {}
+    for b in role_buckets:
+        b_name = str(b)
+        if b_name == "action":
+            out[b_name] = []
+            continue
+        kept: list[tuple[Any, ...]] = []
+        for entry in fut_buckets.get(b_name) or ():
+            fname = _entry_future_name(entry)
+            raw_r = fut_roles.get(fname, "")
+            if _is_safe_control_blind_future_col(fname, raw_r):
+                kept.append(entry)
+        out[b_name] = kept
+    return out
+
+
+def infer_sequence_sign_policy_from_specs(
+    specs: Sequence[Mapping[str, Any] | None],
+    *,
+    include_signed_probes: bool = True,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    """Infer per-(target, covariate) causal sign policies from task specs cleanly.
+
+    Reads explicit ``action_policy`` / ``control_mask`` / ``covariate_signs`` / ``monotone_policy``
+    and task-declared ``probes``:
+    - Unconditional ``expected_sign == 0`` probes -> ``"masked"`` (exact zero sensitivity).
+    - Conditional ``expected_sign == 0`` probes (with ``condition_column``/``condition_eq``/etc.,
+      e.g. uninoculated invariance) do NOT unconditionally mask active controls.
+    - Consistent signed ``expected_sign > 0`` / ``< 0`` probes (covering BOTH action and per-column
+      environment covariates) -> ``"positive"`` / ``"negative"`` unless contradicted across tasks.
+    - Explicit ``action_policy`` entries always take precedence over probe-inferred signs.
+    """
+
+    explicit_pol: dict[str, dict[str, str]] = {}
+    inferred_mask: dict[str, list[str]] = {}
+    probe_signs: dict[tuple[str, str], set[int]] = {}
+    uncond_zeros: set[tuple[str, str]] = set()
+
+    for spec in specs:
+        if not isinstance(spec, Mapping):
+            continue
+        sp_pol, sp_mask = _tf.normalize_action_policy(spec.get("action_policy"), spec.get("control_mask"))
+        for t_name, a_map in sp_pol.items():
+            explicit_pol.setdefault(t_name, {}).update(a_map)
+        for t_name, allowed in sp_mask.items():
+            if t_name not in inferred_mask:
+                inferred_mask[t_name] = list(allowed)
+            else:
+                merged = list(inferred_mask[t_name])
+                for col in allowed:
+                    if col not in merged:
+                        merged.append(col)
+                inferred_mask[t_name] = merged
+
+        # Optional declarative sign maps: spec["covariate_signs"] / spec["monotone_policy"]
+        for alt_key in ("covariate_signs", "monotone_policy"):
+            raw_alt = spec.get(alt_key)
+            if isinstance(raw_alt, Mapping):
+                # Accept either {target: {col: sign}} or flat {col: sign} (mapped to "*")
+                nested: dict[str, dict[str, Any]] = {}
+                for k_a, v_a in raw_alt.items():
+                    if isinstance(v_a, Mapping):
+                        nested[str(k_a)] = dict(v_a)
+                    else:
+                        nested.setdefault("*", {})[str(k_a)] = v_a
+                alt_pol, _ = _tf.normalize_action_policy(nested, None)
+                for t_name, a_map in alt_pol.items():
+                    for cname, mode in a_map.items():
+                        explicit_pol.setdefault(t_name, {}).setdefault(cname, mode)
+
+        raw_probes = spec.get("probes")
+        if isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
+            for probe in raw_probes:
+                if not isinstance(probe, Mapping):
+                    continue
+                p_tgt = str(probe.get("target") or "").strip()
+                p_col = str(
+                    probe.get("column") or probe.get("action_column") or probe.get("covariate") or ""
+                ).strip()
+                if not p_tgt or not p_col:
+                    continue
+                raw_sign = probe.get("expected_sign")
+                if raw_sign is None or isinstance(raw_sign, bool):
+                    continue
+                try:
+                    sgn = float(raw_sign)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(sgn):
+                    continue
+                has_condition = any(probe.get(ck) is not None for ck in _PROBE_CONDITION_KEYS)
+                pair = (p_tgt, p_col)
+                if sgn == 0.0:
+                    if not has_condition:
+                        uncond_zeros.add(pair)
+                        probe_signs.setdefault(pair, set()).add(0)
+                elif include_signed_probes:
+                    probe_signs.setdefault(pair, set()).add(1 if sgn > 0.0 else -1)
+
+    out_pol: dict[str, dict[str, str]] = {t: dict(m) for t, m in explicit_pol.items()}
+    for (p_tgt, p_col), sign_set in probe_signs.items():
+        if p_col in out_pol.get(p_tgt, {}):
+            continue
+        if len(sign_set) != 1:
+            continue
+        only_sgn = next(iter(sign_set))
+        if only_sgn == 0 and (p_tgt, p_col) in uncond_zeros:
+            out_pol.setdefault(p_tgt, {})[p_col] = "masked"
+        elif only_sgn > 0:
+            out_pol.setdefault(p_tgt, {})[p_col] = "positive"
+        elif only_sgn < 0:
+            out_pol.setdefault(p_tgt, {})[p_col] = "negative"
+    return out_pol, inferred_mask
+
+
+def build_future_channel_metadata(
+    future_columns: Sequence[str],
+    *,
+    future_specs: Sequence[Mapping[str, Any]] | None = None,
+    slot_column_names: Sequence[Sequence[str]] | None = None,
+    source_roles: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build explicit per-channel metadata mapping every known-future feature back to its source column(s)."""
+
+    f_list = [str(c) for c in future_columns]
+    n_fut = len(f_list)
+    spec_roles: dict[str, str] = {}
+    if future_specs:
+        for item in future_specs:
+            if isinstance(item, Mapping) and item.get("name"):
+                spec_roles[str(item["name"])] = str(item.get("role") or "")
+    src_roles_map = {str(k): str(v) for k, v in (source_roles or {}).items()}
+    is_slot_paired = bool(slot_column_names and len(slot_column_names) * 2 == n_fut)
+
+    meta: list[dict[str, Any]] = []
+    for j, cname in enumerate(f_list):
+        if is_slot_paired and slot_column_names is not None:
+            slot_idx = j // 2
+            src_cols = [str(c) for c in slot_column_names[slot_idx] if str(c).strip()]
+            feat_kind = "step_dz" if (j % 2 == 0) else "path_dz"
+        else:
+            slot_idx = j
+            src_cols = [cname]
+            feat_kind = "raw"
+        raw_role = ""
+        if len(src_cols) == 1:
+            raw_role = src_roles_map.get(src_cols[0], "") or spec_roles.get(src_cols[0], "")
+        if not raw_role:
+            raw_role = spec_roles.get(cname, "")
+        canon_bucket = _tf.canonical_role_bucket(raw_role or (src_cols[0] if len(src_cols) == 1 else cname))
+        meta.append({
+            "channel_index": j,
+            "channel_name": cname,
+            "role": canon_bucket,
+            "raw_role": raw_role,
+            "source_columns": list(src_cols),
+            "source_column": src_cols[0] if len(src_cols) == 1 else None,
+            "identity_preserved": len(src_cols) == 1,
+            "feature_kind": feat_kind,
+            "slot_index": slot_idx,
+        })
+    return meta
 
 _EXPLICIT_PAYLOAD_KEYS: frozenset[str] = frozenset({
     "X_test",
@@ -430,6 +746,7 @@ def compile_sequence_action_policy(
     control_mask: Mapping[str, Sequence[str]] | None = None,
     control_blind: bool = False,
     slot_column_names: Sequence[Sequence[str]] | None = None,
+    future_channel_metadata: Sequence[Mapping[str, Any]] | None = None,
     trained_targets: Sequence[str] | None = None,
 ) -> tuple[list[list[int | None]] | None, bool]:
     """Compile per-target ``action_policy`` / ``control_mask`` into ``(action_monotonicity, enforced)``.
@@ -459,9 +776,25 @@ def compile_sequence_action_policy(
             if isinstance(item, Mapping) and item.get("name"):
                 role_by_name[str(item["name"])] = str(item.get("role") or "")
 
-    # Map each future channel index j to the physical column name(s) it carries.
+    # Map each future channel index j to the physical column name(s) and role it carries.
     channel_phys_names: list[list[str]] = []
-    if slot_column_names and len(slot_column_names) * 2 == n_fut:
+    channel_meta_roles: list[str] = [""] * n_fut
+    if (
+        isinstance(future_channel_metadata, Sequence)
+        and not isinstance(future_channel_metadata, (str, bytes))
+        and len(future_channel_metadata) == n_fut
+        and all(isinstance(m, Mapping) for m in future_channel_metadata)
+    ):
+        for j, m in enumerate(future_channel_metadata):
+            raw_srcs = m.get("source_columns")
+            if isinstance(raw_srcs, Sequence) and not isinstance(raw_srcs, (str, bytes)):
+                clean_sc = [str(c).strip() for c in raw_srcs if str(c).strip()]
+            else:
+                one_sc = str(m.get("source_column") or "").strip()
+                clean_sc = [one_sc] if one_sc else []
+            channel_phys_names.append(clean_sc)
+            channel_meta_roles[j] = str(m.get("raw_role") or m.get("role") or "")
+    elif slot_column_names and len(slot_column_names) * 2 == n_fut:
         for slot_cols in slot_column_names:
             clean_sc = [str(c) for c in slot_cols if str(c).strip()]
             channel_phys_names.append(clean_sc)
@@ -510,7 +843,7 @@ def compile_sequence_action_policy(
         phys_names = channel_phys_names[j]
         if not phys_names:
             continue
-        fallback_role = role_by_name.get(f_list[j], "")
+        fallback_role = channel_meta_roles[j] or role_by_name.get(f_list[j], "")
         for k, t_group in enumerate(head_target_groups):
             resolved_cells: set[int | None] = set()
             for t_name in t_group:
@@ -557,7 +890,7 @@ def _policy_constrained_future_names(
     action_policy: Mapping[str, Mapping[str, str]] | None,
     control_mask: Mapping[str, Sequence[str]] | None,
 ) -> set[str]:
-    """Return all explicit future column names governed by ``action_policy`` or ``control_mask``."""
+    """Return explicit future column names governed by ``action_policy`` or ``control_mask`` (``"*"`` = all)."""
 
     names: set[str] = set()
     if isinstance(action_policy, Mapping):
@@ -565,7 +898,7 @@ def _policy_constrained_future_names(
             if isinstance(t_map, Mapping):
                 for cname in t_map:
                     sc = str(cname).strip()
-                    if sc and sc != "*":
+                    if sc:
                         names.add(sc)
     if isinstance(control_mask, Mapping):
         for allowed in control_mask.values():
@@ -585,10 +918,11 @@ def _strip_exog_future_buckets(
 ) -> dict[str, list[tuple[Any, ...]]]:
     """Return a copy of ``future_buckets`` with action / policy-governed columns removed for ``exog``."""
 
+    strip_all = "*" in strip_names
     out: dict[str, list[tuple[Any, ...]]] = {}
     for b in role_buckets:
         b_name = str(b)
-        if strip_action and b_name == "action":
+        if strip_all or (strip_action and b_name == "action"):
             out[b_name] = []
             continue
         entries = list(future_buckets.get(b_name) or ())
@@ -881,9 +1215,13 @@ def build_sequence_train_payload(
     if control_blind:
         resolved_schema["control_blind"] = True
 
-    spec_inferred_pol, spec_inferred_mask = _tf.infer_action_policy_from_specs(
+    spec_inferred_pol, spec_inferred_mask = infer_sequence_sign_policy_from_specs(
         [it.get("spec") if isinstance(it.get("spec"), Mapping) else None for it in prefix_items]
     )
+    regime_info = summarize_regime_partitions(prefix_items)
+    resolved_schema["regime_keys"] = list(regime_info["regime_keys"])
+    resolved_schema["heterogeneous_regimes"] = bool(regime_info["heterogeneous_regimes"])
+    resolved_schema["regime_summary"] = list(regime_info["regimes"])
     eff_action_policy, eff_control_mask = _tf._merge_action_policies(
         spec_inferred_pol,
         spec_inferred_mask,
@@ -1048,6 +1386,7 @@ def build_sequence_train_payload(
             shared_fcols: list[str] = []
             shared_fspecs: list[dict[str, str]] = []
             multi_slot_future_names: list[list[str]] | None = None
+            multi_channel_meta: list[dict[str, Any]] | None = None
             if use_role_future:
                 fcol_lists = [
                     [str(c) for c in (kept_items[tid_s].get("future_columns") or ())]
@@ -1060,6 +1399,8 @@ def build_sequence_train_payload(
                     for fl in fcol_lists[1:]:
                         common_fset &= set(fl)
                     shared_fcols = [c for c in fcol_lists[0] if c in common_fset]
+                had_shared_fcols_pre_blind = bool(shared_fcols)
+                first_roles: dict[str, str] = {}
                 if shared_fcols:
                     first_roles = _tf.task_future_roles(dict(kept_items[sorted(tasks_map)[0]].get("spec") or {}))
                     if control_blind:
@@ -1070,9 +1411,7 @@ def build_sequence_train_payload(
                         shared_fcols = [
                             fc
                             for fc in shared_fcols
-                            if not any(
-                                _tf.canonical_role_bucket(fr.get(fc)) == "action" for fr in all_task_froles
-                            )
+                            if all(_is_safe_control_blind_future_col(fc, fr.get(fc)) for fr in all_task_froles)
                         ]
                 if shared_fcols:
                     shared_fspecs = [
@@ -1101,17 +1440,29 @@ def build_sequence_train_payload(
                     if valid_all_futs and sliced_futs:
                         for tid_s, ff_sel in sliced_futs.items():
                             tasks_map[tid_s]["fit_future"] = ff_sel
+                        multi_channel_meta = build_future_channel_metadata(
+                            shared_fcols,
+                            future_specs=shared_fspecs,
+                            source_roles=first_roles,
+                        )
                         primary_spec["known_future_columns"] = list(shared_fcols)
                         primary_spec["known_future_specs"] = list(shared_fspecs)
+                        primary_spec["future_channel_metadata"] = multi_channel_meta
                         resolved_schema["shared_future_columns"] = list(shared_fcols)
                         resolved_schema["future_specs"] = list(shared_fspecs)
+                        resolved_schema["future_channel_metadata"] = multi_channel_meta
                         resolved_schema["trained_max_horizon"] = max_h_multi
+                elif control_blind and had_shared_fcols_pre_blind:
+                    # All shared known-future columns were control/unverified channels and stripped by
+                    # control_blind=True -> cleanly omit fit_future for decoupled f_obs modeling.
+                    resolved_schema["control_blind_omitted_future"] = True
                 else:
                     # Shared targets but heterogeneous future column names: build per-column role 3D futures
                     # (never collapsing environment columns and never leaking actions into exog).
                     mfut_buckets: dict[str, dict[str, list[tuple[int, str, int | None, float, float]]]] = {}
                     mfut_stats_by_task: dict[str, dict[str, list[float]]] = {}
                     mfut_pooled_chunks: dict[str, list[np.ndarray]] = {}
+                    mfut_src_roles: dict[str, str] = {}
                     max_act_m = 1
                     max_env_m = 1
                     for tid_s in sorted(tasks_map):
@@ -1119,6 +1470,8 @@ def build_sequence_train_payload(
                         t_cols = [str(c) for c in (t_it.get("columns") or ())]
                         t_vals = np.asarray(t_it["values"], dtype=np.float64)
                         t_sp = dict(t_it.get("spec") or {})
+                        t_froles = _tf.task_future_roles(t_sp)
+                        mfut_src_roles.update(t_froles)
                         p_st = multi_past_stats.get(tid_s)
                         if p_st is None:
                             t_set = {str(t) for t in (t_sp.get("targets") or shared_targets)}
@@ -1132,12 +1485,14 @@ def build_sequence_train_payload(
                         fb_t = fit_task_future_stats(
                             fcols_t,
                             ff_t,
-                            _tf.task_future_roles(t_sp),
+                            t_froles,
                             dict(t_sp.get("future_pairings") or {}),
                             p_st,
                         )
                         if control_blind:
-                            fb_t["action"] = []
+                            fb_t = _filter_future_buckets_control_blind(
+                                fb_t, t_froles, role_buckets=ROLE_BUCKETS
+                            )
                         max_act_m = max(max_act_m, len(fb_t.get("action") or ()))
                         max_env_m = max(max_env_m, len(fb_t.get("environment") or ()))
                         mfut_buckets[tid_s] = fb_t
@@ -1218,8 +1573,15 @@ def build_sequence_train_payload(
                         shared_fcols = list(fcols_m)
                         shared_fspecs = list(fspecs_m)
                         multi_slot_future_names = slot_name_acc_m
+                        multi_channel_meta = build_future_channel_metadata(
+                            fcols_m,
+                            future_specs=fspecs_m,
+                            slot_column_names=slot_name_acc_m,
+                            source_roles=mfut_src_roles,
+                        )
                         primary_spec["known_future_columns"] = list(fcols_m)
                         primary_spec["known_future_specs"] = list(fspecs_m)
+                        primary_spec["future_channel_metadata"] = multi_channel_meta
                         resolved_schema["role_semantic_future"] = True
                         resolved_schema["role_buckets"] = list(ROLE_BUCKETS)
                         resolved_schema["action_future_slots"] = act_slots_m
@@ -1228,11 +1590,14 @@ def build_sequence_train_payload(
                         resolved_schema["future_columns"] = list(fcols_m)
                         resolved_schema["future_specs"] = list(fspecs_m)
                         resolved_schema["slot_future_names"] = slot_name_acc_m
+                        resolved_schema["future_channel_metadata"] = multi_channel_meta
                         resolved_schema["trained_max_horizon"] = max_h_multi
                         if mfut_pooled:
                             resolved_schema["future_col_stats"] = mfut_pooled
                         if mfut_stats_by_task:
                             resolved_schema["future_col_stats_by_task"] = mfut_stats_by_task
+                    elif control_blind:
+                        resolved_schema["control_blind_omitted_future"] = True
 
             if has_action_policy and shared_fcols:
                 comp_mono, comp_ok = compile_sequence_action_policy(
@@ -1243,6 +1608,7 @@ def build_sequence_train_payload(
                     control_mask=eff_control_mask,
                     control_blind=control_blind,
                     slot_column_names=multi_slot_future_names,
+                    future_channel_metadata=multi_channel_meta,
                     trained_targets=shared_targets,
                 )
                 resolved_schema["sequence_action_policy_compilable"] = bool(comp_ok)
@@ -1253,10 +1619,31 @@ def build_sequence_train_payload(
             for tid_m in sorted(tasks_map):
                 t_it = kept_items[tid_m]
                 t_sp = dict(t_it.get("spec") or {})
+                p_step_m = str(t_it.get("step") or t_sp.get("step") or "").strip()
+                raw_sec_m = (
+                    t_it.get("step_seconds")
+                    if t_it.get("step_seconds") is not None
+                    else t_sp.get("step_seconds")
+                )
+                p_sec_m = parse_step_seconds(raw_sec_m) if raw_sec_m is not None else parse_step_seconds(p_step_m)
+                p_hs_m = sorted({int(h) for h in (t_sp.get("horizons") or horizons_sorted)})
+                p_seas_m = int(t_sp.get("season_steps") or 1)
+                seg_m = tasks_map[tid_m].get("segment_id")
+                has_seg_m = bool(
+                    seg_m is not None
+                    and (bool(np.any(seg_m < 0)) or int(np.unique(seg_m).size) > 1)
+                )
                 series_parts_multi.append({
-                    "step": str(t_it.get("step") or t_sp.get("step") or "").strip(),
-                    "horizons": sorted({int(h) for h in (t_sp.get("horizons") or horizons_sorted)}),
-                    "season_steps": int(t_sp.get("season_steps") or 1),
+                    "step": p_step_m,
+                    "step_seconds": p_sec_m,
+                    "horizons": p_hs_m,
+                    "season_steps": p_seas_m,
+                    "has_segments": has_seg_m,
+                    "regime_key": canonical_regime_key(
+                        p_step_m,
+                        p_hs_m,
+                        step_seconds=p_sec_m,
+                    ),
                 })
             primary_spec["series_partitions"] = series_parts_multi
             resolved_schema["sequence_feature_version"] = SEQUENCE_FEATURE_VERSION
@@ -1307,6 +1694,8 @@ def build_sequence_train_payload(
     pooled_exog_chunks: dict[str, list[np.ndarray]] = {}
     pooled_fut_chunks: dict[str, list[np.ndarray]] = {}
     per_task_fut_names_by_role: dict[str, list[list[str]]] = {b: [] for b in ROLE_BUCKETS}
+    ci_src_fut_roles: dict[str, str] = {}
+    item_step_hints: dict[int, tuple[str, float | None]] = {}
 
     for it in prefix_items:
         tid = str(it.get("task_id") or "")
@@ -1343,15 +1732,19 @@ def build_sequence_train_payload(
                     if it.get("fit_future") is not None
                     else None
                 )
+                froles_i = _tf.task_future_roles(spec)
+                ci_src_fut_roles.update(froles_i)
                 fut_buckets_i = fit_task_future_stats(
                     fcols,
                     fit_fut_i,
-                    _tf.task_future_roles(spec),
+                    froles_i,
                     dict(spec.get("future_pairings") or {}),
                     past_stats,
                 )
                 if control_blind:
-                    fut_buckets_i["action"] = []
+                    fut_buckets_i = _filter_future_buckets_control_blind(
+                        fut_buckets_i, froles_i, role_buckets=ROLE_BUCKETS
+                    )
                 max_action_cols = max(max_action_cols, len(fut_buckets_i.get("action") or ()))
                 max_env_cols = max(max_env_cols, len(fut_buckets_i.get("environment") or ()))
                 t_fut_stats: dict[str, list[float]] = {}
@@ -1369,6 +1762,10 @@ def build_sequence_train_payload(
                 if tid and t_fut_stats:
                     future_col_stats_by_task[tid] = t_fut_stats
         seg_i = _tf._coerce_segment_id(it.get("segment_id"), expected_len=vals.shape[0])
+        p_step_raw = str(it.get("step") or spec.get("step") or "").strip()
+        raw_sec_i = it.get("step_seconds") if it.get("step_seconds") is not None else spec.get("step_seconds")
+        p_sec_i = parse_step_seconds(raw_sec_i) if raw_sec_i is not None else parse_step_seconds(p_step_raw)
+        item_step_hints[len(seq_prepared)] = (p_step_raw, p_sec_i)
         seq_prepared.append((tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i))
 
     exog_col_stats_pooled: dict[str, list[float]] = {}
@@ -1449,7 +1846,9 @@ def build_sequence_train_payload(
     segment_ids_seq: list[np.ndarray | None] = []
     slot_future_names_acc: list[list[str]] = []
     max_h_all = max(horizons_sorted) if horizons_sorted else 1
-    for _tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i in seq_prepared:
+    for prep_idx, (_tid, spec, vals, col_idx, ex_order, buckets_i, fit_fut_i, fut_buckets_i, seg_i) in enumerate(
+        seq_prepared
+    ):
         extra_blocks: list[np.ndarray] = []
         if use_role_exog and buckets_i is not None:
             extra_blocks.append(role_exog_series(vals, buckets_i, role_buckets=ROLE_BUCKETS))
@@ -1509,11 +1908,18 @@ def build_sequence_train_payload(
             seg_i is not None
             and (bool(np.any(seg_i < 0)) or int(np.unique(seg_i).size) > 1)
         )
+        p_step_c, p_sec_c = item_step_hints.get(prep_idx, (str(spec.get("step") or "").strip(), None))
         part_meta = {
-            "step": str(spec.get("step") or "").strip(),
+            "step": p_step_c,
+            "step_seconds": p_sec_c,
             "horizons": task_horizons,
             "season_steps": int(spec.get("season_steps") or 1),
             "has_segments": has_seg_i,
+            "regime_key": canonical_regime_key(
+                p_step_c,
+                task_horizons,
+                step_seconds=p_sec_c,
+            ),
         }
         for t_name in spec.get("targets") or ():
             if t_name in col_idx:
@@ -1535,6 +1941,16 @@ def build_sequence_train_payload(
         )
         if has_horizon_3d_futures
         else ([], [])
+    )
+    ci_channel_meta = (
+        build_future_channel_metadata(
+            fut_cols,
+            future_specs=fut_specs,
+            slot_column_names=slot_future_names_acc or None,
+            source_roles=ci_src_fut_roles,
+        )
+        if has_horizon_3d_futures
+        else None
     )
     resolved_schema["sequence_feature_version"] = SEQUENCE_FEATURE_VERSION
     resolved_schema["channel_independent"] = True
@@ -1570,6 +1986,8 @@ def build_sequence_train_payload(
         resolved_schema["future_tensor_mode"] = "horizon_3d"
         resolved_schema["future_columns"] = fut_cols
         resolved_schema["future_specs"] = fut_specs
+        if ci_channel_meta is not None:
+            resolved_schema["future_channel_metadata"] = ci_channel_meta
         resolved_schema["trained_max_horizon"] = max_h_all
         if has_action_policy:
             comp_mono_ci, comp_ok_ci = compile_sequence_action_policy(
@@ -1580,11 +1998,14 @@ def build_sequence_train_payload(
                 control_mask=eff_control_mask,
                 control_blind=control_blind,
                 slot_column_names=slot_future_names_acc or None,
+                future_channel_metadata=ci_channel_meta,
                 trained_targets=trained_targets_order or None,
             )
             resolved_schema["sequence_action_policy_compilable"] = bool(comp_ok_ci)
             if comp_mono_ci is not None:
                 resolved_schema["sequence_action_monotonicity"] = comp_mono_ci
+    elif control_blind and use_role_future:
+        resolved_schema["control_blind_omitted_future"] = True
 
     ci_spec: dict[str, Any] = {
         "targets": ["y"],
@@ -1598,6 +2019,8 @@ def build_sequence_train_payload(
     if has_horizon_3d_futures:
         ci_spec["known_future_columns"] = fut_cols
         ci_spec["known_future_specs"] = fut_specs
+        if ci_channel_meta is not None:
+            ci_spec["future_channel_metadata"] = ci_channel_meta
     ci_payload: dict[str, Any] = {
         "histories": histories,
         "spec": ci_spec,
@@ -2401,7 +2824,9 @@ __all__ = [
     "MAX_ENV_FUTURE_SLOTS",
     "ROLE_BUCKETS",
     "SEQUENCE_FEATURE_VERSION",
+    "build_future_channel_metadata",
     "build_sequence_train_payload",
+    "canonical_regime_key",
     "compile_sequence_action_policy",
     "extract_future_matrix_and_cols",
     "extract_history_matrix_and_cols",
@@ -2409,7 +2834,9 @@ __all__ = [
     "fit_task_exog_stats",
     "fit_task_future_stats",
     "has_sequence_feature_schema",
+    "infer_sequence_sign_policy_from_specs",
     "is_prebuilt_sequence_payload",
+    "parse_step_seconds",
     "role_exog_series",
     "role_future_series",
     "role_future_slot_groups",
@@ -2417,4 +2844,5 @@ __all__ = [
     "role_future_tensor_specs",
     "shared_column_intersection",
     "step_role_future_matrix",
+    "summarize_regime_partitions",
 ]

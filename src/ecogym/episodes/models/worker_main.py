@@ -1438,6 +1438,11 @@ class BuiltinSequenceModel:
         self.per_target_kept_cols = []
         if mono_parsed is not None:
             sign_np, cons_np = mono_parsed
+            if blinded_idx:
+                sign_np = sign_np.copy()
+                cons_np = cons_np.copy()
+                sign_np[blinded_idx, :] = 0.0
+                cons_np[blinded_idx, :] = True
             rmses: list[float] = []
             for k in range(n_targets):
                 kept_k: list[int] = list(range(past_dim))
@@ -1675,9 +1680,8 @@ def _resolve_acquired_hf_source(repo_id: str) -> str:
         return None
 
     slug = raw.replace("/", "__")
-    hit = _valid_child(acq_root / slug)
-    if hit is not None:
-        return hit
+    slug_low = slug.lower()
+    raw_low = raw.lower()
 
     reg_path = acq_root / "registry.json"
     if reg_path.is_file() and not reg_path.is_symlink():
@@ -1689,7 +1693,9 @@ def _resolve_acquired_hf_source(repo_id: str) -> str:
                 entries = [default_entry] if isinstance(default_entry, dict) else []
                 entries.extend(
                     models[k] for k in sorted(models)
-                    if k != raw and isinstance(models[k], dict) and models[k].get("repo_id") == raw
+                    if k != raw
+                    and isinstance(models[k], dict)
+                    and str(models[k].get("repo_id") or "").strip().lower() == raw_low
                 )
                 for entry in entries:
                     rel_p = str(entry.get("rel_path") or "").strip()
@@ -1711,8 +1717,15 @@ def _resolve_acquired_hf_source(repo_id: str) -> str:
             pass
 
     try:
-        for child in sorted(acq_root.iterdir(), key=lambda p: p.name):
-            if child.name.startswith(slug + "@"):
+        children = sorted(acq_root.iterdir(), key=lambda p: p.name)
+        for child in children:
+            if child.name == slug:
+                hit = _valid_child(child)
+                if hit is not None:
+                    return hit
+        for child in children:
+            cname_low = child.name.lower()
+            if cname_low == slug_low or cname_low.startswith(slug_low + "@"):
                 hit = _valid_child(child)
                 if hit is not None:
                     return hit
@@ -1726,8 +1739,21 @@ def _load_chronos(repo_id: str, device: str) -> Any:
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key]
     _release_model_cache(keep_key=key)
+    import chronos as _chronos_mod  # type: ignore[import-not-found]
     import torch  # type: ignore[import-not-found]
-    from chronos import BaseChronosPipeline  # type: ignore[import-not-found]
+
+    repo_low = str(repo_id or "").strip().lower()
+    loader_classes: list[Any] = []
+    if hasattr(_chronos_mod, "BaseChronosPipeline"):
+        loader_classes.append(_chronos_mod.BaseChronosPipeline)
+    if "chronos-bolt" in repo_low and hasattr(_chronos_mod, "ChronosBoltPipeline"):
+        loader_classes.append(_chronos_mod.ChronosBoltPipeline)
+    if "chronos-2" in repo_low and hasattr(_chronos_mod, "Chronos2Pipeline"):
+        loader_classes.append(_chronos_mod.Chronos2Pipeline)
+    if not loader_classes:
+        raise RuntimeError(
+            "chronos package does not expose BaseChronosPipeline, Chronos2Pipeline, or ChronosBoltPipeline"
+        )
 
     source = _resolve_acquired_hf_source(repo_id)
     dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
@@ -1735,15 +1761,29 @@ def _load_chronos(repo_id: str, device: str) -> Any:
     last_exc: Exception | None = None
     pipe = None
     for src in sources:
-        try:
-            try:
-                pipe = BaseChronosPipeline.from_pretrained(src, device_map=device, dtype=dtype)
-            except TypeError:
-                pipe = BaseChronosPipeline.from_pretrained(src, device_map=device, torch_dtype=dtype)
+        is_local_src = src != repo_id and Path(src).is_dir()
+        for loader_cls in loader_classes:
+            kw_attempts: list[dict[str, Any]] = []
+            base_extra = {"local_files_only": True} if is_local_src else {}
+            kw_attempts.append({"device_map": device, "dtype": dtype, **base_extra})
+            kw_attempts.append({"device_map": device, "torch_dtype": dtype, **base_extra})
+            if base_extra:
+                kw_attempts.append({"device_map": device, "dtype": dtype})
+                kw_attempts.append({"device_map": device, "torch_dtype": dtype})
+            for kw in kw_attempts:
+                try:
+                    pipe = loader_cls.from_pretrained(src, **kw)
+                    break
+                except TypeError as exc:
+                    last_exc = exc
+                    continue
+                except Exception as exc:
+                    last_exc = exc
+                    break
+            if pipe is not None:
+                break
+        if pipe is not None:
             break
-        except Exception as exc:
-            last_exc = exc
-            continue
     if pipe is None:
         if last_exc is not None:
             raise last_exc
@@ -2552,6 +2592,9 @@ def _run_tsfm_batch(
     if model_id in _CHRONOS_BOLT_REPOS:
         repo_id = _CHRONOS_BOLT_REPOS[model_id]
         pipe = _load_chronos(repo_id, device)
+        guard_info["covariates_supported"] = False
+        if future_covariates is not None or covariates is not None:
+            guard_info["covariates_ignored"] = True
         for ti in range(n_targets):
             y_win = windows[:, :, ti]
             fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
@@ -2579,6 +2622,9 @@ def _run_tsfm_batch(
     if model_id in ("chronos2_univar", "chronos2_cov", "chronos3_univar", "chronos3_cov"):
         repo_id = "amazon/chronos-3-small" if model_id.startswith("chronos3") else "amazon/chronos-2"
         use_cov = model_id.endswith("_cov")
+        guard_info["covariates_supported"] = bool(use_cov)
+        if not use_cov and (future_covariates is not None or covariates is not None):
+            guard_info["covariates_ignored"] = True
         pipe = _load_chronos(repo_id, device)
         tsfm_pol_ctx = (
             _resolve_tsfm_action_policy(spec, params, n_cols=n_cols, targets=targets) if use_cov else None
@@ -2790,6 +2836,7 @@ def _run_tsfm_batch(
         xreg_mode = str(params.get("xreg_mode") or "xreg + timesfm")
         xreg_ridge = float(params.get("xreg_ridge", 1.0))
         has_xreg_method = callable(getattr(model, "forecast_with_covariates", None))
+        guard_info["covariates_supported"] = bool(has_xreg_method)
         if want_xreg and not has_xreg_method:
             guard_info["xreg_fallback_reason"] = "forecast_with_covariates_unavailable"
 
@@ -2916,6 +2963,7 @@ def _run_tsfm_batch(
     if model_id == "tirex2":
         import torch  # type: ignore[import-not-found]
 
+        guard_info["covariates_supported"] = True
         model, ts_cls = _load_tirex2(device)
         tx_dev = _MODEL_DEVICE_USED.get(f"tirex2::{device}")
         if tx_dev:
@@ -3075,6 +3123,19 @@ def _resolve_tabm_policy_spec(
             arr_im = np.where(arr_im > 0.5, 1.0, 0.0).astype(np.float32)
             if np.any(arr_im == 0.0):
                 out["input_mask"] = arr_im
+
+    if bool(config.get("control_blind", False)):
+        raw_cb_idx = config.get("action_feature_indices")
+        if isinstance(raw_cb_idx, Sequence) and not isinstance(raw_cb_idx, (str, bytes)):
+            cb_idx = [int(i) for i in raw_cb_idx if 0 <= int(i) < in_features]
+            if cb_idx:
+                base_im = (
+                    out["input_mask"].copy()
+                    if out["input_mask"] is not None
+                    else np.ones(in_features, dtype=np.float32)
+                )
+                base_im[cb_idx] = 0.0
+                out["input_mask"] = base_im
 
     raw_oh_idx = config.get("target_onehot_indices")
     oh_indices: list[int] | None = None
@@ -4157,6 +4218,22 @@ def _fit_tabular_estimator(
         if raw_mono is not None
         else None
     )
+    if (
+        bool(config.get("control_blind", False))
+        and isinstance(raw_act_idx, Sequence)
+        and not isinstance(raw_act_idx, (str, bytes))
+    ):
+        cb_cols = [int(i) for i in raw_act_idx if 0 <= int(i) < x.shape[1]]
+        if cb_cols:
+            if mono_parsed is None:
+                sign_cb = np.zeros((x.shape[1], y.shape[1]), dtype=np.float32)
+                cons_cb = np.zeros((x.shape[1], y.shape[1]), dtype=bool)
+            else:
+                sign_cb = mono_parsed[0].copy()
+                cons_cb = mono_parsed[1].copy()
+            sign_cb[cb_cols, :] = 0.0
+            cons_cb[cb_cols, :] = True
+            mono_parsed = (sign_cb, cons_cb)
     if mono_parsed is None and y.shape[1] == 1:
         pol_tab_s = _resolve_tabm_policy_spec(x.shape[1], config)
         s_imask = pol_tab_s.get("input_mask")
@@ -5425,20 +5502,104 @@ def _compute_origin_baseline(
     return out
 
 
+def parse_step_seconds(step: Any) -> float | None:
+    """Parse cadence spec (e.g. ``'1h'``, ``'60m'``, ``'1d'``, ``3600``) into canonical seconds."""
+
+    return _sequence_features.parse_step_seconds(step)
+
+
+def canonical_regime_key(
+    step: Any = "",
+    horizons: Sequence[int] = (),
+    *,
+    step_seconds: float | None = None,
+    is_seasonal: bool | None = None,
+    has_segments: bool | None = None,
+) -> str:
+    """Return canonical cadence/horizon regime grouping key for multi-scale partitioning."""
+
+    return _sequence_features.canonical_regime_key(
+        step,
+        horizons,
+        step_seconds=step_seconds,
+        is_seasonal=is_seasonal,
+        has_segments=has_segments,
+    )
+
+
+def detect_heterogeneous_regimes(
+    series_partitions: Sequence[Mapping[str, Any]] | None,
+    *,
+    default_horizons: Sequence[int] = (1,),
+) -> dict[str, Any]:
+    """Inspect ``series_partitions`` and report canonical ``(step_seconds, tuple(horizons))`` regimes."""
+
+    regimes: dict[str, dict[str, Any]] = {}
+    if not isinstance(series_partitions, Sequence) or isinstance(series_partitions, (str, bytes)):
+        return {"heterogeneous": False, "regime_keys": [], "regimes": []}
+    for idx, pinfo in enumerate(series_partitions):
+        if not isinstance(pinfo, Mapping):
+            continue
+        p_step = str(pinfo.get("step") or "").strip()
+        raw_sec = pinfo.get("step_seconds")
+        p_sec = parse_step_seconds(raw_sec) if raw_sec is not None else parse_step_seconds(p_step)
+        p_h = sorted({int(h) for h in (pinfo.get("horizons") or default_horizons)})
+        rkey = canonical_regime_key(p_step, p_h, step_seconds=p_sec)
+        grp = regimes.setdefault(
+            rkey,
+            {
+                "regime_key": rkey,
+                "step": p_step,
+                "step_seconds": p_sec,
+                "horizons": p_h,
+                "indices": [],
+            },
+        )
+        grp["indices"].append(idx)
+    ordered = [regimes[k] for k in sorted(regimes)]
+    keys = [r["regime_key"] for r in ordered]
+    return {
+        "heterogeneous": len(keys) > 1,
+        "regime_keys": keys,
+        "regimes": ordered,
+    }
+
+
 def _partition_key_for(
     step: str,
     horizons: Sequence[int],
     *,
+    step_seconds: float | None = None,
     is_seasonal: bool | None = None,
     has_segments: bool | None = None,
 ) -> str:
-    h_sorted = sorted({int(h) for h in horizons})
-    base = f"{str(step or '').strip()}:{','.join(str(h) for h in h_sorted)}"
-    if is_seasonal is None and has_segments is None:
-        return base
-    s_tag = "1" if is_seasonal else "0"
-    g_tag = "1" if has_segments else "0"
-    return f"{base}:s{s_tag}:g{g_tag}"
+    return canonical_regime_key(
+        step,
+        horizons,
+        step_seconds=step_seconds,
+        is_seasonal=is_seasonal,
+        has_segments=has_segments,
+    )
+
+
+def _part_step_seconds(part: Mapping[str, Any]) -> float | None:
+    if part.get("step_seconds") is not None:
+        sec = parse_step_seconds(part.get("step_seconds"))
+        if sec is not None:
+            return sec
+    return parse_step_seconds(part.get("step"))
+
+
+def _steps_match(
+    req_step: str,
+    req_step_sec: float | None,
+    part: Mapping[str, Any],
+) -> bool:
+    part_sec = _part_step_seconds(part)
+    if req_step_sec is not None and part_sec is not None:
+        return math.isclose(req_step_sec, part_sec, rel_tol=1e-6, abs_tol=1e-6)
+    part_step = str(part.get("step") or "").strip().lower()
+    return bool(req_step and part_step and req_step.lower() == part_step)
 
 
 def _select_partition_entry(
@@ -5448,7 +5609,7 @@ def _select_partition_entry(
     n_cols: int | None = None,
     has_segments: bool | None = None,
 ) -> Mapping[str, Any]:
-    """Match ``(step, horizons, is_seasonal, has_segments, n_cols)`` to its structural regime partition."""
+    """Match ``(step_seconds/step, horizons, is_seasonal, has_segments, n_cols)`` to its structural regime partition."""
 
     if len(partitions) == 1:
         return partitions[0]
@@ -5465,6 +5626,12 @@ def _select_partition_entry(
     if len(pool) == 1 or not isinstance(spec, Mapping):
         return pool[0]
     req_step = str(spec.get("step") or "").strip()
+    req_step_sec = (
+        parse_step_seconds(spec.get("step_seconds"))
+        if spec.get("step_seconds") is not None
+        else parse_step_seconds(req_step)
+    )
+    has_req_step = bool(req_step or req_step_sec is not None)
     req_h_raw = spec.get("horizons")
     req_h = sorted({int(h) for h in req_h_raw}) if req_h_raw else []
     req_h_set = set(req_h)
@@ -5482,19 +5649,19 @@ def _select_partition_entry(
             seg_match = 0 if bool(part["has_segments"]) == bool(has_segments) else 1
         return (seas_match + seg_match, len(part.get("trained_horizons") or ()))
 
-    # 1) Exact (step, horizons) match, preferring exact structural regime (is_seasonal, has_segments)
-    if req_step and req_h:
+    # 1) Exact (step_seconds/step, horizons) match, preferring exact structural regime (is_seasonal, has_segments)
+    if has_req_step and req_h:
         exact_sh = [
             part for part in pool
-            if str(part.get("step") or "").strip() == req_step and sorted(part["trained_horizons"]) == req_h
+            if _steps_match(req_step, req_step_sec, part) and sorted(part["trained_horizons"]) == req_h
         ]
         if exact_sh:
             return min(exact_sh, key=_regime_score)
     # 2) Same step with superset horizons (preferring regime match, then smallest superset)
-    if req_step:
+    if has_req_step:
         same_step = [
             part for part in pool
-            if str(part.get("step") or "").strip() == req_step
+            if _steps_match(req_step, req_step_sec, part)
             and (not req_h_set or req_h_set.issubset(set(part["trained_horizons"])))
         ]
         if same_step:
@@ -5983,8 +6150,28 @@ def _fit_sequence_estimator(
             ] or None
     fut_specs_in = raw_fut_specs if isinstance(raw_fut_specs, Sequence) else None
 
-    # Resolve & compile per-target action_policy / control_mask into sequence head constraints.
-    sp_pol_seq, sp_mask_seq = _tabular_features.infer_action_policy_from_specs([spec])
+    # Reject heterogeneous cross-cadence/horizon pooling in single-head sequence training unless explicitly opted in.
+    raw_seq_parts = (
+        spec.get("series_partitions")
+        if isinstance(spec, Mapping) and spec.get("series_partitions") is not None
+        else config.get("series_partitions")
+    )
+    if raw_seq_parts is not None and not bool(config.get("allow_cross_cadence_pooling", False)):
+        reg_diag = detect_heterogeneous_regimes(raw_seq_parts, default_horizons=horizons)
+        if reg_diag["heterogeneous"]:
+            reg_desc = ", ".join(
+                f"{r['regime_key']} (step={r['step'] or '?'}, step_seconds={r['step_seconds']}, "
+                f"horizons={r['horizons']}, n={len(r['indices'])})"
+                for r in reg_diag["regimes"]
+            )
+            raise ValueError(
+                f"Refusing to pool heterogeneous multi-scale cadence/horizon regimes into a single sequence head: "
+                f"[{reg_desc}]. Partition per regime via train_standalone/_save_standalone_artifact "
+                "(or pass allow_cross_cadence_pooling=True to explicitly override)."
+            )
+
+    # Resolve & compile per-target action_policy / control_mask / task-declared signed probes.
+    sp_pol_seq, sp_mask_seq = _sequence_features.infer_sequence_sign_policy_from_specs([spec])
     eff_seq_policy, eff_seq_cmask = _tabular_features._merge_action_policies(
         sp_pol_seq,
         sp_mask_seq,
@@ -5996,6 +6183,16 @@ def _fit_sequence_estimator(
     slot_names_seq = (
         [[str(c) for c in grp] for grp in raw_slot_names if isinstance(grp, Sequence)]
         if isinstance(raw_slot_names, Sequence) and not isinstance(raw_slot_names, (str, bytes))
+        else None
+    )
+    raw_ch_meta = (
+        config.get("future_channel_metadata")
+        if config.get("future_channel_metadata") is not None
+        else (spec.get("future_channel_metadata") if isinstance(spec, Mapping) else None)
+    )
+    ch_meta_seq = (
+        [dict(m) for m in raw_ch_meta if isinstance(m, Mapping)]
+        if isinstance(raw_ch_meta, Sequence) and not isinstance(raw_ch_meta, (str, bytes))
         else None
     )
     trained_targets_hint = (
@@ -6031,6 +6228,7 @@ def _fit_sequence_estimator(
                 control_mask=eff_seq_cmask,
                 control_blind=eff_control_blind,
                 slot_column_names=slot_names_seq,
+                future_channel_metadata=ch_meta_seq,
                 trained_targets=trained_targets_hint,
             )
             if b_mono is None and comp_b_mono is not None:
@@ -6130,6 +6328,7 @@ def _fit_sequence_estimator(
             control_mask=eff_seq_cmask,
             control_blind=eff_control_blind,
             slot_column_names=slot_names_seq,
+            future_channel_metadata=ch_meta_seq,
             trained_targets=trained_targets_hint,
         )
         seq_policy_compiled_ok = bool(comp_ok)
@@ -6173,7 +6372,7 @@ def _fit_sequence_estimator(
             future_specs=fut_specs_in,
         )
         if eff_control_blind and nfut_in > 0:
-            if len(b_idx) >= nfut_in and raw_mono is None:
+            if len(b_idx) >= nfut_in:
                 return (
                     np.zeros((len(fw_in), len(horizons), 0), dtype=np.float32),
                     np.zeros(0, dtype=np.float64),
@@ -7277,44 +7476,72 @@ def _save_standalone_artifact(
         has_any_seg = any(s is not None for s in aligned_segs)
         seg_in = aligned_segs[0] if has_any_seg else None
         extra_segs_in = aligned_segs[1:] if (has_any_seg and extras) else None
-        raw_parts = (spec or {}).get("series_partitions") if isinstance(spec, Mapping) else None
+        raw_parts = (
+            (spec or {}).get("series_partitions")
+            if isinstance(spec, Mapping) and (spec or {}).get("series_partitions") is not None
+            else config.get("series_partitions")
+        )
         part_groups: dict[str, dict[str, Any]] = {}
-        if (
-            isinstance(raw_parts, Sequence)
-            and len(raw_parts) == len(hist_keys)
-        ):
-            for s_idx, pinfo in enumerate(raw_parts):
-                if not isinstance(pinfo, Mapping):
-                    part_groups = {}
-                    break
-                p_step = str(pinfo.get("step") or "").strip()
-                p_h = sorted({int(h) for h in (pinfo.get("horizons") or (spec or {}).get("horizons") or (1,))})
-                p_seas = max(1, int(pinfo.get("season_steps") or (spec or {}).get("season_steps") or 1))
-                p_is_seas = p_seas > 1
-                s_arr_i = aligned_segs[s_idx]
-                inferred_has_seg = bool(
-                    s_arr_i is not None
-                    and (bool(np.any(s_arr_i < 0)) or int(np.unique(s_arr_i).size) > 1)
+        if isinstance(raw_parts, Sequence) and not isinstance(raw_parts, (str, bytes)):
+            if len(raw_parts) != len(hist_keys):
+                misaligned_diag = detect_heterogeneous_regimes(
+                    raw_parts, default_horizons=(spec or {}).get("horizons") or (1,)
                 )
-                p_has_seg = bool(pinfo.get("has_segments")) if "has_segments" in pinfo else inferred_has_seg
-                pkey = _partition_key_for(p_step, p_h, is_seasonal=p_is_seas, has_segments=p_has_seg)
-                grp = part_groups.setdefault(
-                    pkey,
-                    {
-                        "step": p_step,
-                        "horizons": p_h,
-                        "season_steps": p_seas,
-                        "is_seasonal": p_is_seas,
-                        "has_segments": p_has_seg,
-                        "indices": [],
-                    },
-                )
-                if p_is_seas:
-                    grp["season_steps"] = max(int(grp["season_steps"]), p_seas)
-                grp["indices"].append(s_idx)
+                if misaligned_diag["heterogeneous"] and not bool(config.get("allow_cross_cadence_pooling", False)):
+                    raise ValueError(
+                        f"series_partitions length ({len(raw_parts)}) does not match sequence history count "
+                        f"({len(hist_keys)}) while declaring heterogeneous regimes {misaligned_diag['regime_keys']}; "
+                        "refusing to pool cross-cadence histories silently"
+                    )
+            else:
+                for s_idx, pinfo in enumerate(raw_parts):
+                    if not isinstance(pinfo, Mapping):
+                        part_groups = {}
+                        break
+                    p_step = str(pinfo.get("step") or "").strip()
+                    raw_sec_p = pinfo.get("step_seconds")
+                    p_sec = parse_step_seconds(raw_sec_p) if raw_sec_p is not None else parse_step_seconds(p_step)
+                    p_h = sorted({int(h) for h in (pinfo.get("horizons") or (spec or {}).get("horizons") or (1,))})
+                    p_seas = max(1, int(pinfo.get("season_steps") or (spec or {}).get("season_steps") or 1))
+                    p_is_seas = p_seas > 1
+                    s_arr_i = aligned_segs[s_idx]
+                    inferred_has_seg = bool(
+                        s_arr_i is not None
+                        and (bool(np.any(s_arr_i < 0)) or int(np.unique(s_arr_i).size) > 1)
+                    )
+                    p_has_seg = bool(pinfo.get("has_segments")) if "has_segments" in pinfo else inferred_has_seg
+                    pkey = _partition_key_for(
+                        p_step, p_h, step_seconds=p_sec, is_seasonal=p_is_seas, has_segments=p_has_seg
+                    )
+                    rkey = canonical_regime_key(p_step, p_h, step_seconds=p_sec)
+                    grp = part_groups.setdefault(
+                        pkey,
+                        {
+                            "step": p_step,
+                            "step_seconds": p_sec,
+                            "regime_key": rkey,
+                            "horizons": p_h,
+                            "season_steps": p_seas,
+                            "is_seasonal": p_is_seas,
+                            "has_segments": p_has_seg,
+                            "indices": [],
+                        },
+                    )
+                    if p_is_seas:
+                        grp["season_steps"] = max(int(grp["season_steps"]), p_seas)
+                    grp["indices"].append(s_idx)
 
         wpath = output_dir / "weights.safetensors"
         if len(part_groups) > 1:
+            cross_policy = str(config.get("cross_cadence_policy") or "").strip().lower()
+            distinct_regimes = sorted({str(g["regime_key"]) for g in part_groups.values()})
+            if (bool(config.get("reject_cross_cadence_pooling", False)) or cross_policy == "reject") and len(
+                distinct_regimes
+            ) > 1:
+                raise ValueError(
+                    f"Rejected cross-cadence/horizon sequence training across heterogeneous regimes "
+                    f"{distinct_regimes} (cross_cadence_policy='reject')"
+                )
             all_tensors: dict[str, np.ndarray] = {}
             parts_meta: list[dict[str, Any]] = []
             val_losses: list[float] = []
@@ -7336,6 +7563,7 @@ def _save_standalone_artifact(
                 p_spec = {
                     **dict(spec or {}),
                     "step": grp["step"],
+                    **({"step_seconds": grp["step_seconds"]} if grp.get("step_seconds") is not None else {}),
                     "horizons": grp["horizons"],
                     "season_steps": grp["season_steps"],
                 }
@@ -7343,6 +7571,7 @@ def _save_standalone_artifact(
                 p_cfg_in = _config_with_shared_budget(
                     config, part_total_budget, part_loop_start, n_parts - p_idx
                 )
+                p_cfg_in.pop("series_partitions", None)
                 p_entry = _fit_sequence_estimator(
                     trainer,
                     p_hists[0],
@@ -7366,8 +7595,10 @@ def _save_standalone_artifact(
                     parts_meta.append({
                         "index": p_idx,
                         "key": _pkey,
+                        "regime_key": grp["regime_key"],
                         "kind": "builtin_seq",
                         "step": grp["step"],
+                        "step_seconds": grp.get("step_seconds"),
                         "horizons": list(bmodel.horizons),
                         "season_steps": int(grp["season_steps"]),
                         "is_seasonal": bool(grp.get("is_seasonal", int(grp["season_steps"]) > 1)),
@@ -7394,8 +7625,10 @@ def _save_standalone_artifact(
                     parts_meta.append({
                         "index": p_idx,
                         "key": _pkey,
+                        "regime_key": grp["regime_key"],
                         "kind": "torch_seq",
                         "step": grp["step"],
+                        "step_seconds": grp.get("step_seconds"),
                         "horizons": p_entry["horizons"],
                         "season_steps": int(p_entry.get("season_steps", 1)),
                         "is_seasonal": bool(grp.get("is_seasonal", int(p_entry.get("season_steps", 1)) > 1)),
@@ -7441,10 +7674,23 @@ def _save_standalone_artifact(
             parts_policy_enforced = bool(parts_meta) and all(
                 bool(pm.get("action_policy_enforced", False)) for pm in parts_meta
             )
+            regime_summary = [
+                {
+                    "regime_key": pm["regime_key"],
+                    "partition_key": pm["key"],
+                    "step": pm["step"],
+                    "step_seconds": pm.get("step_seconds"),
+                    "horizons": list(pm["horizons"]),
+                }
+                for pm in parts_meta
+            ]
             saved_cfg = {
                 **config,
                 "partitioned": True,
                 "partitions": parts_meta,
+                "regime_keys": distinct_regimes,
+                "regime_summary": regime_summary,
+                "heterogeneous_regimes": len(distinct_regimes) > 1,
                 "targets": parts_meta[0]["targets"],
                 "horizons": union_horizons,
                 "predict_residuals": bool(config.get("predict_residuals", True)),
@@ -7461,6 +7707,8 @@ def _save_standalone_artifact(
                 ),
                 "n_windows": total_windows,
                 "n_partitions": float(len(parts_meta)),
+                "n_regimes": float(len(distinct_regimes)),
+                "heterogeneous_regimes": len(distinct_regimes) > 1,
                 "device_used": actual_dev,
                 "action_policy_enforced": parts_policy_enforced,
                 **(
@@ -7477,17 +7725,36 @@ def _save_standalone_artifact(
             }
 
         eff_single_spec = dict(spec or {})
+        single_step_sec: float | None = None
+        single_regime_key: str = ""
         if len(part_groups) == 1:
             only_grp = next(iter(part_groups.values()))
             eff_single_spec["step"] = only_grp["step"]
+            if only_grp.get("step_seconds") is not None:
+                eff_single_spec["step_seconds"] = only_grp["step_seconds"]
             eff_single_spec["horizons"] = only_grp["horizons"]
             eff_single_spec["season_steps"] = only_grp["season_steps"]
+            single_step_sec = only_grp.get("step_seconds")
+            single_regime_key = str(only_grp.get("regime_key") or "")
+        else:
+            single_step_sec = (
+                parse_step_seconds(eff_single_spec.get("step_seconds"))
+                if eff_single_spec.get("step_seconds") is not None
+                else parse_step_seconds(eff_single_spec.get("step"))
+            )
+            single_regime_key = canonical_regime_key(
+                eff_single_spec.get("step") or "",
+                eff_single_spec.get("horizons") or (1,),
+                step_seconds=single_step_sec,
+            )
+        eff_single_spec.pop("series_partitions", None)
+        single_cfg_in = {k: v for k, v in config.items() if k != "series_partitions"}
         entry = _fit_sequence_estimator(
             trainer,
             primary,
             eff_single_spec,
             device=device,
-            config=config,
+            config=single_cfg_in,
             seed=seed,
             extra_histories=extras,
             future=fut_in,
@@ -7504,6 +7771,8 @@ def _save_standalone_artifact(
                 "lookback": entry["model"].lookback,
                 "targets": entry["model"].targets,
                 "horizons": entry["model"].horizons,
+                "regime_key": single_regime_key,
+                **({"step_seconds": single_step_sec} if single_step_sec is not None else {}),
                 "action_policy_enforced": seq_policy_enforced,
                 **({"future_columns": entry["model"].future_columns} if entry["model"].future_columns else {}),
             }
@@ -7534,6 +7803,8 @@ def _save_standalone_artifact(
                 "action_policy_enforced": seq_policy_enforced,
                 "blinded_future_indices": list(entry.get("blinded_future_indices") or ()),
                 "targets": entry["targets"], "horizons": entry["horizons"],
+                "regime_key": single_regime_key,
+                **({"step_seconds": single_step_sec} if single_step_sec is not None else {}),
                 "predict_residuals": bool(entry.get("predict_residuals", True)),
                 "season_steps": int(entry.get("season_steps", 1)),
                 "use_seasonal": entry.get("use_seasonal"),
@@ -7626,6 +7897,22 @@ def _save_standalone_artifact(
             if raw_mono is not None
             else None
         )
+        if (
+            bool(config.get("control_blind", False))
+            and isinstance(raw_act_idx, Sequence)
+            and not isinstance(raw_act_idx, (str, bytes))
+        ):
+            cb_cols_tab = [int(i) for i in raw_act_idx if 0 <= int(i) < x_prep.shape[1]]
+            if cb_cols_tab:
+                if mono_parsed is None:
+                    sign_cbt = np.zeros((x_prep.shape[1], y_prep.shape[1]), dtype=np.float32)
+                    cons_cbt = np.zeros((x_prep.shape[1], y_prep.shape[1]), dtype=bool)
+                else:
+                    sign_cbt = mono_parsed[0].copy()
+                    cons_cbt = mono_parsed[1].copy()
+                sign_cbt[cb_cols_tab, :] = 0.0
+                cons_cbt[cb_cols_tab, :] = True
+                mono_parsed = (sign_cbt, cons_cbt)
         kept_cols_tab: list[list[int]] | None = None
         mono_vecs_tab: list[list[int]] | None = None
         if mono_parsed is not None:
@@ -8179,6 +8466,8 @@ def _load_artifact_model_cached(
                 )
                 loaded_bparts.append({
                     "step": str(pmeta.get("step") or "").strip(),
+                    "step_seconds": pmeta.get("step_seconds"),
+                    "regime_key": str(pmeta.get("regime_key") or ""),
                     "season_steps": int(pmeta.get("season_steps", 1) or 1),
                     "is_seasonal": pmeta.get("is_seasonal"),
                     "has_segments": pmeta.get("has_segments"),
@@ -8359,6 +8648,8 @@ def _load_artifact_model_cached(
                     loaded_parts.append({
                         "kind": "builtin_seq",
                         "step": str(pmeta.get("step") or "").strip(),
+                        "step_seconds": pmeta.get("step_seconds"),
+                        "regime_key": str(pmeta.get("regime_key") or ""),
                         "season_steps": int(pmeta.get("season_steps", 1) or 1),
                         "is_seasonal": pmeta.get("is_seasonal"),
                         "has_segments": pmeta.get("has_segments"),
@@ -8388,6 +8679,8 @@ def _load_artifact_model_cached(
                 net = _load_torch_state_dict(seq_net.to(dev), ptensors)
                 loaded_parts.append({
                     "step": str(pmeta.get("step") or "").strip(),
+                    "step_seconds": pmeta.get("step_seconds"),
+                    "regime_key": str(pmeta.get("regime_key") or ""),
                     "season_steps": int(pmeta.get("season_steps", 1) or 1),
                     "is_seasonal": pmeta.get("is_seasonal"),
                     "has_segments": pmeta.get("has_segments"),
@@ -9436,9 +9729,15 @@ def _run_smoke_probe(model_id: str, requested_device: str) -> dict[str, Any]:
             fc, ginfo = _run_tsfm_batch(model_id, win, spec, device=dev, params={"batch_size": 2})
             assert fc.shape == (2, 1, 2) and np.all(np.isfinite(fc))
             rep_dev = _normalize_device_label(ginfo.get("device_used") or dev) or "cpu"
+            cov_supported = bool(ginfo.get("covariates_supported", model_id.endswith("_cov") or model_id == "tirex2"))
             return {
-                "ok": True, "status": "ready", "device": rep_dev,
-                "detail": f"TSFM smoke passed (batch_size={ginfo['batch_size_used']})", "error": None,
+                "ok": True,
+                "status": "ready",
+                "device": rep_dev,
+                "bridge_kind": "builtin_pretrained",
+                "supports_known_future_covariates": cov_supported,
+                "detail": f"TSFM smoke passed (batch_size={ginfo['batch_size_used']})",
+                "error": None,
             }
 
         if model_id in ("tabicl_v2", "tabpfn_v2", "tabpfn_25", "lightgbm", "xgboost", "catboost", "tabm", "realmlp"):
@@ -9511,6 +9810,98 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
 
     if op == "ping":
         return {"device": req_dev, "pid": os.getpid()}
+
+    if op == "probe_acquired_weights":
+        repo_id = str(msg.get("repo_id") or "").strip()
+        if not repo_id:
+            raise ValueError("probe_acquired_weights requires non-empty 'repo_id'")
+        resolved_src = _resolve_acquired_hf_source(repo_id)
+        local_hit = resolved_src != repo_id and Path(resolved_src).is_dir()
+        repo_low = repo_id.lower()
+        loader_matched = False
+        loader_symbol: str | None = None
+        cov_supported: bool | None = None
+        bridge_kind = "unbridged_model_python"
+        model_ids: list[str] = []
+        error_text: str | None = None
+        if repo_low == "amazon/chronos-2":
+            bridge_kind = "builtin_pretrained"
+            model_ids = ["chronos2_cov", "chronos2_univar"]
+            cov_supported = True
+            try:
+                import chronos as _cmod  # type: ignore[import-not-found]
+
+                for sym in ("Chronos2Pipeline", "BaseChronosPipeline"):
+                    if hasattr(_cmod, sym):
+                        loader_matched = True
+                        loader_symbol = sym
+                        break
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        elif repo_low == "amazon/chronos-3-small":
+            bridge_kind = "builtin_pretrained"
+            model_ids = ["chronos3_cov", "chronos3_univar"]
+            cov_supported = True
+            try:
+                import chronos as _cmod  # type: ignore[import-not-found]
+
+                if hasattr(_cmod, "BaseChronosPipeline"):
+                    loader_matched = True
+                    loader_symbol = "BaseChronosPipeline"
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        elif repo_low in {v.lower() for v in _CHRONOS_BOLT_REPOS.values()}:
+            bridge_kind = "builtin_pretrained"
+            model_ids = sorted(k for k, v in _CHRONOS_BOLT_REPOS.items() if v.lower() == repo_low)
+            cov_supported = False
+            try:
+                import chronos as _cmod  # type: ignore[import-not-found]
+
+                for sym in ("ChronosBoltPipeline", "BaseChronosPipeline"):
+                    if hasattr(_cmod, sym):
+                        loader_matched = True
+                        loader_symbol = sym
+                        break
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        elif repo_low == "google/timesfm-2.5-200m-pytorch":
+            bridge_kind = "builtin_pretrained"
+            model_ids = ["timesfm25"]
+            try:
+                import timesfm as _tmod  # type: ignore[import-not-found]
+
+                cls = getattr(_tmod, "TimesFM_2p5_200M_torch", None)
+                if cls is not None:
+                    loader_matched = True
+                    loader_symbol = "TimesFM_2p5_200M_torch"
+                    cov_supported = callable(getattr(cls, "forecast_with_covariates", None))
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        elif repo_low == "nx-ai/tirex-2":
+            bridge_kind = "builtin_pretrained"
+            model_ids = ["tirex2"]
+            cov_supported = True
+            try:
+                import tirex2 as _txmod  # type: ignore[import-not-found]
+
+                if callable(getattr(_txmod, "load_model", None)) and hasattr(_txmod, "TimeseriesType"):
+                    loader_matched = True
+                    loader_symbol = "load_model"
+            except Exception as exc:
+                error_text = f"{type(exc).__name__}: {exc}"[:240]
+        return {
+            "ok": bool(local_hit and bridge_kind == "builtin_pretrained" and loader_matched),
+            "repo_id": repo_id,
+            "local_found": local_hit,
+            "resolved_source": resolved_src,
+            "bridge_kind": bridge_kind,
+            "model_ids": model_ids,
+            "loader_matched": loader_matched,
+            "loader_symbol": loader_symbol,
+            "supports_known_future_covariates": cov_supported,
+            "device": req_dev,
+            **({"error": error_text} if error_text else {}),
+        }
 
     if op == "close_session":
         raw_sids = msg.get("session_ids")
