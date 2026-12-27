@@ -4268,8 +4268,9 @@ def operator_schedule_section(
                 )
         else:
             lines.append(
-                f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，优先针对 `evidence/triage.md` "
-                "与 `evidence/data_atlas.md` 排在首位的单点病灶（性能瓶颈、残差薄弱工况或最弱时距）做精准修复，"
+                f"- **候选 `{names[0]}`（定向开发 / Exploit）**：基于当前起点，先对 `evidence/triage.md` "
+                "与 `evidence/data_atlas.md` 暴露的跨任务共性瓶颈做**根因归因**（禁止针对单任务/单列/固定时距打补丁），"
+                "抽取可跨未见任务泛化的通用机制或封装为 Mode A 代码能力模块（`modules/`），"
                 "严格保留在任版本已验证有效的核心机制。"
             )
             if names[1] in clean_slate:
@@ -4371,7 +4372,8 @@ def operator_schedule_section(
             elif extra_idx == 0:
                 lines.append(
                     f"- **候选 `{extra}`（精简消融或护栏加固 / Ablation & Guardrail）**：仅当 `evidence/triage.md` "
-                    "存在明显漏提交/高过拟合缺口或零激活技能冗余时清理并加固护栏；否则同样用于正交模板模型探索。"
+                    "或 `evidence/modules.md` 存在明显漏提交、过拟合缺口或零激活技能/模块冗余时，"
+                    "封装可复用 `modules/` 审计/诊断规则或退役无效组件；否则同样用于正交模板模型探索。"
                 )
             else:
                 lines.append(

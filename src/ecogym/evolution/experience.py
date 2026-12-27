@@ -38,6 +38,11 @@ from typing import Any
 from ..episodes.models import ALL_MODEL_TOOLS
 from ..kernel.canonical import finite_float
 from .ancestry import resolve_candidate_origin
+from .antipatch import (
+    CAPABILITY_FORMS,
+    ROOT_CAUSE_CLASSES,
+    validate_attribution_fields,
+)
 from .fold import finished_rounds
 from .pareto import (
     _ECOGYM_ARTIFACT_CALLS,
@@ -100,6 +105,7 @@ MECHANISM_LABELS: dict[str, str] = {
     "causal_model_training": "按任务因果现训模型工具",
     "standalone_model_artifact": "独立训练模型制品工具（predict_artifact/load_artifact_tensors）",
     "template_code_edit": "模板预测代码结构改动",
+    "code_capability_module": "Mode A 可复用代码规则与功能模块（modules/）",
     "harness_workflow_prose": "内循环说明、技能、经验或钩子流程调整",
     # Objective AST structural mechanism tags covering all 7 MetaShare exploration dimensions
     "ast_exog_features": "外生协变量与已知未来特征管线（AST 结构）",
@@ -147,6 +153,7 @@ MECHANISM_TO_DIM: dict[str, str] = {
     "causal_model_training": "nonlinear_model",
     "standalone_model_artifact": "nonlinear_model",
     "template_code_edit": "residual_dynamics",
+    "code_capability_module": "residual_dynamics",
     "harness_workflow_prose": "harness_workflow",
     "ast_exog_features": "input_exog",
     "ast_anchor_baseline": "anchor_baseline",
@@ -173,6 +180,13 @@ MECHANISM_TO_DIM: dict[str, str] = {
 PROPOSAL_FRONTMATTER_TEMPLATE = """---
 base: {base}
 evidence_refs: []
+observed_failure: ""
+root_cause_class: ""
+root_cause: ""
+generalizable_capability: ""
+capability_form: ""
+why_not_patch: ""
+transfer_scope: ""
 mechanism_tags: []
 edit_scope: []
 expected_direction: {{overall: "+"}}
@@ -181,6 +195,16 @@ falsification: ""
 ablation_variants: []
 ---
 """
+
+_V37_ATTRIBUTION_KEYS: frozenset[str] = frozenset({
+    "observed_failure",
+    "root_cause_class",
+    "root_cause",
+    "generalizable_capability",
+    "capability_form",
+    "why_not_patch",
+    "transfer_scope",
+})
 
 _FRONTMATTER_RE = re.compile(
     r"\A\ufeff?\s*(?:```(?:ya?ml)?\s*\r?\n)?---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n```[ \t]*)?(?:\r?\n|\Z)",
@@ -695,7 +719,7 @@ def _norm_tag(raw: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class HypothesisSpec:
-    """Structured pre-test hypothesis extracted from proposal YAML-like frontmatter."""
+    """Structured pre-test hypothesis & V37 root-cause attribution extracted from proposal frontmatter."""
 
     has_frontmatter: bool = False
     base: str = ""
@@ -706,6 +730,14 @@ class HypothesisSpec:
     expected_groups: dict[str, str] = field(default_factory=dict)
     falsification: str = ""
     ablation_variants: tuple[str, ...] = ()
+    observed_failure: str = ""
+    root_cause_class: str = ""
+    root_cause: str = ""
+    generalizable_capability: str = ""
+    capability_form: str = ""
+    why_not_patch: str = ""
+    transfer_scope: str = ""
+    has_attribution_fields: bool = False
     parse_warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -719,6 +751,13 @@ class HypothesisSpec:
             "expected_groups": dict(self.expected_groups),
             "falsification": self.falsification,
             "ablation_variants": list(self.ablation_variants),
+            "observed_failure": self.observed_failure,
+            "root_cause_class": self.root_cause_class,
+            "root_cause": self.root_cause,
+            "generalizable_capability": self.generalizable_capability,
+            "capability_form": self.capability_form,
+            "why_not_patch": self.why_not_patch,
+            "transfer_scope": self.transfer_scope,
         }
 
 
@@ -850,6 +889,7 @@ def parse_hypothesis(proposal_text: str | None) -> HypothesisSpec:
     raw_evidence = raw_fields.get("evidence_refs")
     if not raw_evidence:
         raw_evidence = raw_fields.get("evidence")
+    has_attr_keys = any(k in raw_fields for k in _V37_ATTRIBUTION_KEYS)
     return HypothesisSpec(
         has_frontmatter=True,
         base=str(raw_fields.get("base") or "").strip()[:64],
@@ -860,8 +900,31 @@ def parse_hypothesis(proposal_text: str | None) -> HypothesisSpec:
         expected_groups=_as_dir_map(raw_fields.get("expected_groups")),
         falsification=str(raw_fields.get("falsification") or "").strip()[:400],
         ablation_variants=_as_str_list(raw_fields.get("ablation_variants")),
+        observed_failure=str(raw_fields.get("observed_failure") or "").strip()[:400],
+        root_cause_class=_norm_tag(str(raw_fields.get("root_cause_class") or ""))[:64],
+        root_cause=str(raw_fields.get("root_cause") or "").strip()[:400],
+        generalizable_capability=str(raw_fields.get("generalizable_capability") or "").strip()[:400],
+        capability_form=_norm_tag(str(raw_fields.get("capability_form") or ""))[:64],
+        why_not_patch=str(raw_fields.get("why_not_patch") or "").strip()[:400],
+        transfer_scope=str(raw_fields.get("transfer_scope") or "").strip()[:300],
+        has_attribution_fields=has_attr_keys,
         parse_warnings=tuple(parse_warns),
     )
+
+
+def attribution_warnings(
+    proposal_text: str | None,
+    *,
+    is_placeholder: bool = False,
+) -> list[str]:
+    """Non-blocking V37 root-cause attribution advisories extracted from proposal frontmatter."""
+
+    if is_placeholder or not (proposal_text or "").strip():
+        return []
+    spec = parse_hypothesis(proposal_text)
+    if not spec.has_frontmatter:
+        return []
+    return validate_attribution_fields(spec)
 
 
 def hypothesis_warnings(
@@ -869,8 +932,9 @@ def hypothesis_warnings(
     *,
     is_placeholder: bool = False,
     template_mechanisms: Sequence[str] = (),
+    require_attribution: bool = False,
 ) -> list[str]:
-    """Non-blocking warnings encouraging structured hypothesis specs and single-factor ablations."""
+    """Non-blocking warnings encouraging structured hypothesis specs, root-cause attribution, and ablations."""
 
     if is_placeholder or not (proposal_text or "").strip():
         return []
@@ -897,6 +961,8 @@ def hypothesis_warnings(
             f"提案假设头未填写 {'、'.join(missing)}：请注明本次修改依据、核心机制标签、预期改善维度与可证伪条件，"
             "便于后续代准确归因。"
         )
+    if spec.has_attribution_fields or require_attribution:
+        warns.extend(validate_attribution_fields(spec))
     distinct_mechs = set(spec.mechanism_tags) | set(template_mechanisms)
     distinct_mechs.discard("harness_workflow_prose")
     if len(distinct_mechs) >= 2 and len(spec.ablation_variants) < 2:
@@ -946,6 +1012,8 @@ def extract_diff_symbols(changes: Sequence[Mapping[str, Any]]) -> tuple[list[str
             _add_scope("lessons")
         elif path.startswith("hooks/"):
             _add_scope("hooks")
+        elif path.startswith("modules/"):
+            _add_scope("code_module")
         else:
             _add_scope(path.split("/", 1)[0])
 
@@ -1937,6 +2005,16 @@ def extract_change_profile(
             expected_groups=dict(hypothesis.get("expected_groups") or {}),
             falsification=str(hypothesis.get("falsification") or ""),
             ablation_variants=tuple(str(x) for x in (hypothesis.get("ablation_variants") or ())),
+            observed_failure=str(hypothesis.get("observed_failure") or ""),
+            root_cause_class=str(hypothesis.get("root_cause_class") or ""),
+            root_cause=str(hypothesis.get("root_cause") or ""),
+            generalizable_capability=str(hypothesis.get("generalizable_capability") or ""),
+            capability_form=str(hypothesis.get("capability_form") or ""),
+            why_not_patch=str(hypothesis.get("why_not_patch") or ""),
+            transfer_scope=str(hypothesis.get("transfer_scope") or ""),
+            has_attribution_fields=any(
+                bool(hypothesis.get(k)) for k in _V37_ATTRIBUTION_KEYS
+            ),
         )
     elif isinstance(hypothesis, HypothesisSpec):
         spec = hypothesis
@@ -1963,8 +2041,11 @@ def extract_change_profile(
     has_template_edit = any(s.startswith("template") for s in scope_basis) or any(
         isinstance(ch, Mapping) and str(ch.get("path") or "").startswith("template/") for ch in (changes or ())
     )
+    has_code_module_edit = ("code_module" in scope_basis) or any(
+        isinstance(ch, Mapping) and str(ch.get("path") or "").startswith("modules/") for ch in (changes or ())
+    )
     has_prose_edit = any(s in ("instructions", "skills", "lessons", "hooks") for s in scope_basis)
-    is_prose_only = has_prose_edit and not has_template_edit
+    is_prose_only = has_prose_edit and not has_template_edit and not has_code_module_edit
 
     # Only scan template/ diff lines (or explicit added_lines) for code mechanisms so instructions/lessons prose
     # discussing modeling ideas never falsely tags a prose-only candidate with template mechanisms.
@@ -2229,8 +2310,11 @@ def extract_change_profile(
         if not inferred and not spec.mechanism_tags and has_template_edit:
             inferred.append("template_code_edit")
 
+    if has_code_module_edit and "code_capability_module" not in inferred:
+        inferred.append("code_capability_module")
+
     if (
-        (is_prose_only or (not inferred and has_prose_edit and not has_template_edit))
+        (is_prose_only or (not inferred and has_prose_edit and not has_template_edit and not has_code_module_edit))
         and "harness_workflow_prose" not in inferred
     ):
         inferred.append("harness_workflow_prose")
@@ -4293,6 +4377,16 @@ def build_attribution_records(
                 "template_digest": cand_tpl_digest,
                 "screen_unmatched": screen_unmatched,
                 "hypothesis": spec.to_dict(),
+                **({"root_cause_class": spec.root_cause_class} if spec.root_cause_class else {}),
+                **(
+                    {"capability_form": spec.capability_form}
+                    if spec.capability_form
+                    else (
+                        {"capability_form": "code_module"}
+                        if any(p.startswith("modules/") for p in (profile.get("changed_files") or ()))
+                        else {}
+                    )
+                ),
                 "local_uq_delta": local_uq,
                 "local_pre_delta": local_pre,
                 "local_wf_gain": local_wf,
@@ -4420,6 +4514,20 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
         ev_refs = rec.get("evidence_refs") or (rec.get("hypothesis") or {}).get("evidence_refs") or ()
         if ev_refs:
             notes_bits.append(f"依据:{','.join(str(x) for x in ev_refs[:2])}")
+        rc_cls = str(
+            rec.get("root_cause_class")
+            or (rec.get("hypothesis") or {}).get("root_cause_class")
+            or ""
+        ).strip()
+        cap_form = str(
+            rec.get("capability_form")
+            or (rec.get("hypothesis") or {}).get("capability_form")
+            or ""
+        ).strip()
+        if rc_cls:
+            notes_bits.append(f"根因:{rc_cls}")
+        if cap_form:
+            notes_bits.append(f"载体:{cap_form}")
         exp_c = rec.get("expectation_check") or {}
         if exp_c.get("checked"):
             notes_bits.append(f"预期命中 {exp_c['matched']}/{exp_c['checked']}")
@@ -4466,6 +4574,77 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
                 + f"）：{_clip(rec.get('summary') or '', 140)}"
             )
         lines.append("")
+    cap_summary = render_capability_transfer_summary(records)
+    if cap_summary:
+        lines.append(cap_summary.rstrip())
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_capability_transfer_summary(records: Sequence[Mapping[str, Any]]) -> str:
+    """Summarize hidden-stage transfer and adoption stats by ``capability_form`` and ``root_cause_class``."""
+
+    by_form: dict[str, list[Mapping[str, Any]]] = {}
+    by_rc: dict[str, list[Mapping[str, Any]]] = {}
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        hyp = rec.get("hypothesis") if isinstance(rec.get("hypothesis"), Mapping) else {}
+        cap_form = str(rec.get("capability_form") or hyp.get("capability_form") or "").strip().lower()
+        rc_cls = str(rec.get("root_cause_class") or hyp.get("root_cause_class") or "").strip().lower()
+        if cap_form:
+            by_form.setdefault(cap_form, []).append(rec)
+        if rc_cls:
+            by_rc.setdefault(rc_cls, []).append(rec)
+    if not by_form and not by_rc:
+        return ""
+    lines: list[str] = ["## 载体形态与根因归因迁移统计（V37 Attribution Summary）", ""]
+    if by_form:
+        lines += [
+            "| 载体形态 (`capability_form`) | 候选数 | 采纳数 (采纳率) | 隐藏期均 Δ | 本地→隐藏一致率 | 反转假象数 |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        order = [*CAPABILITY_FORMS, *(k for k in sorted(by_form) if k not in CAPABILITY_FORMS)]
+        for form in order:
+            items = by_form.get(form)
+            if not items:
+                continue
+            n_tot = len(items)
+            n_adopted = sum(1 for r in items if bool(r.get("adopted")))
+            deltas = [d for r in items if (d := finite_float(r.get("hidden_delta"))) is not None]
+            mean_d = (sum(deltas) / len(deltas)) if deltas else None
+            local_pos = [
+                r for r in items
+                if (ld := finite_float(r.get("local_uq_delta"))) is not None and ld > 0.0
+            ]
+            if local_pos:
+                hits = sum(
+                    1 for r in local_pos
+                    if (hd := finite_float(r.get("hidden_delta"))) is not None and hd > 0.0
+                )
+                transfer_s = f"{hits}/{len(local_pos)} ({hits / len(local_pos):.0%})"
+            else:
+                transfer_s = "–"
+            illusions_n = sum(1 for r in items if r.get("verdict") == VERDICT_LOCAL_TO_HIDDEN_ILLUSION)
+            lines.append(
+                f"| `{form}` | {n_tot} | {n_adopted} ({n_adopted / n_tot:.0%}) | "
+                f"{_signed(mean_d, 4)} | {transfer_s} | {illusions_n} |"
+            )
+        lines.append("")
+    if by_rc:
+        rc_bits: list[str] = []
+        order_rc = [*ROOT_CAUSE_CLASSES, *(k for k in sorted(by_rc) if k not in ROOT_CAUSE_CLASSES)]
+        for rc in order_rc:
+            items = by_rc.get(rc)
+            if not items:
+                continue
+            n_ad = sum(1 for r in items if bool(r.get("adopted")))
+            deltas = [d for r in items if (d := finite_float(r.get("hidden_delta"))) is not None]
+            md_s = _signed(sum(deltas) / len(deltas), 4) if deltas else "–"
+            rc_bits.append(f"`{rc}`({len(items)}次/采纳{n_ad}/均Δ{md_s})")
+        if rc_bits:
+            lines.append(f"- **按根因类别汇总**：{'；'.join(rc_bits)}。")
+            lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -5540,6 +5719,14 @@ def build_experience_artifacts(
             entry_copy["scoped_mode_b_only"] = True
             entry_copy["mode_b_scopes"] = collected
         scoped_dead_ends.append(entry_copy)
+    exp_bank_md = (
+        render_experience_bank(playbook)
+        if (playbook["entries"] or records or has_screens)
+        else ""
+    )
+    cap_transfer_md = render_capability_transfer_summary(records) if records else ""
+    if exp_bank_md and cap_transfer_md:
+        exp_bank_md = exp_bank_md.rstrip() + "\n\n" + cap_transfer_md
     return {
         "attribution_records": records,
         "playbook": playbook,
@@ -5547,16 +5734,13 @@ def build_experience_artifacts(
         "attribution_md": render_attribution_ledger(records) if records else "",
         "lineage_md": render_lineage_chain(view, records) if (records or has_rounds) else "",
         "trial_journal_md": render_trial_journal(view, records) if (has_screens or has_artifacts) else "",
-        "experience_bank_md": (
-            render_experience_bank(playbook)
-            if (playbook["entries"] or records or has_screens)
-            else ""
-        ),
+        "experience_bank_md": exp_bank_md,
     }
 
 
 __all__ = [
     "ALL_VERDICTS",
+    "CAPABILITY_FORMS",
     "DIMENSION_LABELS",
     "EVIDENCE_DELTA_TOL",
     "EXPLORATION_DIMENSIONS",
@@ -5570,6 +5754,7 @@ __all__ = [
     "PLAYBOOK_OPS",
     "PLAYBOOK_STATUSES",
     "PROPOSAL_FRONTMATTER_TEMPLATE",
+    "ROOT_CAUSE_CLASSES",
     "SCHEMA_PLAYBOOK",
     "VERDICT_CONFIRMED_MICRO_STEP",
     "VERDICT_CONFIRMED_REGRESSION",
@@ -5583,6 +5768,7 @@ __all__ = [
     "ModeBFailureScope",
     "analyze_screen_ablations",
     "apply_playbook_deltas",
+    "attribution_warnings",
     "audit_mechanism_coverage",
     "build_attribution_records",
     "build_experience_artifacts",
@@ -5600,6 +5786,7 @@ __all__ = [
     "parse_hypothesis",
     "playbook_dead_ends",
     "render_attribution_ledger",
+    "render_capability_transfer_summary",
     "render_evolve_experience_summary",
     "render_experience_bank",
     "render_lineage_chain",

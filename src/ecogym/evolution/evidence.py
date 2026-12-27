@@ -43,6 +43,7 @@ import gzip
 import json
 import re
 import tarfile
+import tomllib
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -5048,6 +5049,186 @@ def model_artifacts_summary(
     return _bound_utf8_markdown("\n".join(lines).rstrip() + "\n", MAX_MODEL_ARTIFACTS_BYTES)
 
 
+def _load_harness_module_manifests(harness_root: Path | None) -> list[dict[str, Any]]:
+    """Read ``<harness_root>/modules/<id>/module.toml`` manifests using stdlib ``tomllib`` (zero circular imports)."""
+
+    if harness_root is None:
+        return []
+    root = Path(harness_root)
+    mods_dir = root / "modules"
+    if mods_dir.is_symlink() or not mods_dir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in sorted(mods_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+            continue
+        toml_path = entry / "module.toml"
+        if toml_path.is_symlink() or not toml_path.is_file():
+            continue
+        try:
+            raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        attr = raw.get("attribution") if isinstance(raw.get("attribution"), Mapping) else {}
+        contract = raw.get("contract") if isinstance(raw.get("contract"), Mapping) else {}
+        mod_id = str(raw.get("id") or entry.name).strip() or entry.name
+        items.append({
+            "id": mod_id,
+            "version": int(raw.get("version") or 1),
+            "kind": str(raw.get("kind") or "rule_engine").strip(),
+            "scope": str(raw.get("scope") or "shared").strip(),
+            "summary": str(raw.get("summary") or "").strip(),
+            "entrypoint": str(raw.get("entrypoint") or "impl:run").strip(),
+            "root_cause_class": str(attr.get("root_cause_class") or "").strip(),
+            "mechanism": str(attr.get("mechanism") or "").strip(),
+            "generalization_scope": str(attr.get("generalization_scope") or "").strip(),
+            "why_not_patch": str(attr.get("why_not_patch") or "").strip(),
+            "evidence_refs": [str(x).strip() for x in (attr.get("evidence_refs") or ()) if str(x).strip()],
+            "deterministic": bool(contract.get("deterministic", True)),
+            "causal": bool(contract.get("causal", True)),
+        })
+    return items
+
+
+def _collect_episode_module_telemetry(
+    episode_telemetry: Sequence[Mapping[str, object]],
+) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
+    """Aggregate runtime call, error, and predictor usage counts across episode telemetry payloads."""
+
+    observed = 0
+    calls: dict[str, int] = {}
+    errors: dict[str, int] = {}
+    pred_uses: dict[str, int] = {}
+
+    for item in episode_telemetry or ():
+        if not isinstance(item, Mapping):
+            continue
+        payload: Mapping[str, Any] | None = None
+        if isinstance(item.get("module_telemetry"), Mapping):
+            payload = item["module_telemetry"]
+        elif isinstance(item.get("finished"), Mapping) and isinstance(
+            item["finished"].get("module_telemetry"), Mapping
+        ):
+            payload = item["finished"]["module_telemetry"]
+        elif any(k in item for k in ("calls", "errors", "predictor_modules_used", "available")):
+            payload = item
+        if payload is None:
+            continue
+        observed += 1
+        raw_calls = payload.get("calls")
+        if isinstance(raw_calls, Mapping):
+            for mid, cnt in raw_calls.items():
+                if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) > 0:
+                    calls[str(mid)] = calls.get(str(mid), 0) + int(cnt)
+        raw_errs = payload.get("errors")
+        if isinstance(raw_errs, Mapping):
+            for mid, cnt in raw_errs.items():
+                if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) > 0:
+                    errors[str(mid)] = errors.get(str(mid), 0) + int(cnt)
+        raw_pred = payload.get("predictor_modules_used")
+        if isinstance(raw_pred, Mapping):
+            for mid, val in raw_pred.items():
+                inc = 1 if isinstance(val, bool) and val else (
+                    int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0 else 0
+                )
+                if inc > 0:
+                    pred_uses[str(mid)] = pred_uses.get(str(mid), 0) + inc
+        elif isinstance(raw_pred, (list, tuple, set, frozenset)):
+            for mid in raw_pred:
+                s_mid = str(mid).strip()
+                if s_mid:
+                    pred_uses[s_mid] = pred_uses.get(s_mid, 0) + 1
+    return observed, calls, errors, pred_uses
+
+
+def render_modules_evidence(
+    harness_root: Path,
+    *,
+    episode_telemetry: Sequence[Mapping[str, object]] = (),
+) -> str:
+    """Render ``evidence/modules.md`` summarizing Mode A capability modules and runtime usage telemetry.
+
+    Returns ``""`` when ``harness_root`` has no ``modules/`` manifests so legacy harnesses pay zero bloat.
+    """
+
+    manifests = _load_harness_module_manifests(harness_root)
+    if not manifests:
+        return ""
+    observed_eps, calls_by_id, errors_by_id, pred_uses_by_id = _collect_episode_module_telemetry(episode_telemetry)
+
+    active_ids: list[str] = []
+    unused_ids: list[str] = []
+    errored_ids: list[str] = []
+    rows: list[str] = []
+    for mod in manifests:
+        mid = mod["id"]
+        c_cnt = calls_by_id.get(mid, 0)
+        p_cnt = pred_uses_by_id.get(mid, 0)
+        e_cnt = errors_by_id.get(mid, 0)
+        if e_cnt > 0:
+            status = "⚠ 有报错（需排查修复）"
+            errored_ids.append(mid)
+        elif (c_cnt + p_cnt) > 0:
+            status = "活跃使用"
+            active_ids.append(mid)
+        elif observed_eps > 0:
+            status = "⚠ 零调用（候选精简/退役）"
+            unused_ids.append(mid)
+        else:
+            status = "待观测"
+        rc_cell = f"`{mod['root_cause_class']}`" if mod["root_cause_class"] else "–"
+        rows.append(
+            f"| `{mid}` | `{mod['kind']}` | `{mod['scope']}` | v{mod['version']} | "
+            f"{rc_cell} | {c_cnt} / {p_cnt} / {e_cnt} | {status} |"
+        )
+
+    lines = [
+        "# Mode A 能力模块清单与使用遥测（`modules/`）",
+        "",
+        f"当前在任 Harness 挂载 **{len(manifests)}** 个代码规则/功能模块"
+        + (
+            f"（已观测 {observed_eps} 个回合：活跃 {len(active_ids)}、"
+            f"零调用 {len(unused_ids)}、报错 {len(errored_ids)}）。"
+            if observed_eps > 0
+            else "（尚无回合运行遥测）。"
+        ),
+        "",
+        "| 模块 ID | 类型 (`kind`) | 作用域 (`scope`) | 版本 | 根因类别 | 工具调用 / 预测使用 / 报错 | 状态 |",
+        "|---|---|---|---|---|---:|---|",
+        *rows,
+        "",
+        "## 模块根因归因与泛化契约",
+        "",
+    ]
+    for mod in manifests:
+        mod_hdr = f"- **`{mod['id']}`**（`{mod['kind']}` / `{mod['scope']}` / v{mod['version']}）"
+        lines.append(f"{mod_hdr}：{mod['summary'] or '–'}")
+        if mod["mechanism"]:
+            lines.append(f"  - 根因机制：{mod['mechanism']}")
+        if mod["generalization_scope"]:
+            lines.append(f"  - 泛化工况：{mod['generalization_scope']}")
+        if mod["why_not_patch"]:
+            lines.append(f"  - 反补丁依据：{mod['why_not_patch']}")
+    lines.append("")
+    if errored_ids or unused_ids:
+        lines.append("## 维护建议")
+        lines.append("")
+        if errored_ids:
+            lines.append(
+                f"- **优先修复报错模块**：{'、'.join(f'`{m}`' for m in errored_ids)} 在内循环运行期间报错，"
+                "请先定位根因修复其契约测试与边界处理。"
+            )
+        if unused_ids:
+            lines.append(
+                f"- **清理死重模块**：{'、'.join(f'`{m}`' for m in unused_ids)} 在最近 {observed_eps} 个回合内"
+                "工具调用与预测使用均为 0；如确认无效请从 `modules/` 退役或完善挂载说明。"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks: Sequence[str],
                    names: dict[str, str], expert_text: str = "",
                    ensembles: dict[str, dict[str, dict[str, Any]]] | None = None,
@@ -5328,9 +5509,48 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                 limit=INNOVATION_MAX_ITEMS - len(innovation_entries),
             )
         )
+    inc_root_path = getattr(incumbent, "root", None) if incumbent is not None else None
+    ep_mod_telemetry: list[Mapping[str, object]] = []
+    seen_tel_eps: set[str] = set()
+    for ep_id, rec in records.items():
+        if isinstance(rec, Mapping) and (
+            isinstance(rec.get("module_telemetry"), Mapping)
+            or (
+                isinstance(rec.get("finished"), Mapping)
+                and isinstance(rec["finished"].get("module_telemetry"), Mapping)
+            )
+        ):
+            ep_mod_telemetry.append(rec)
+            seen_tel_eps.add(ep_id)
+    for round_ in done_rounds:
+        for item in round_episodes(round_):
+            ep_id = str(item.get("episode") or "")
+            if ep_id and ep_id in seen_tel_eps:
+                continue
+            if isinstance(item.get("module_telemetry"), Mapping):
+                ep_mod_telemetry.append(item)
+                if ep_id:
+                    seen_tel_eps.add(ep_id)
+    modules_manifests = _load_harness_module_manifests(Path(inc_root_path)) if inc_root_path is not None else []
+    modules_md = (
+        render_modules_evidence(Path(inc_root_path), episode_telemetry=ep_mod_telemetry)
+        if modules_manifests and inc_root_path is not None
+        else ""
+    )
+    if modules_md:
+        (target / "modules.md").write_text(modules_md, encoding="utf-8")
+
     record = lineage(view, prior_list)
+    modules_overview_note = (
+        f"\n> Mode A 能力模块：当前在任 Harness 挂载了 {len(modules_manifests)} 个可复用代码模块"
+        "（详见 `evidence/modules.md`）。\n"
+        if modules_manifests
+        else ""
+    )
     overview_md = _bound_utf8_markdown(
-        overview(view, records, tasks, names, ensembles) + (f"\n{record}" if record else ""),
+        overview(view, records, tasks, names, ensembles)
+        + modules_overview_note
+        + (f"\n{record}" if record else ""),
         MAX_OVERVIEW_BYTES,
     )
     (target / "overview.md").write_text(overview_md, encoding="utf-8")
@@ -5451,11 +5671,12 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
         "trial_journal": bool(exp.get("trial_journal_md")),
         "experience_bank": bool(exp.get("experience_bank_md")),
         "playbook_entries": len((exp.get("playbook") or {}).get("entries") or ()),
+        **({"modules": True} if modules_md else {}),
         **({"model_artifacts": True} if has_model_artifacts_file else {}),
         **({"model_trainers": len(trainer_paths)} if trainer_paths else {}),
     }
 
 
 __all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons",
-           "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs", "same_tasks",
-           "transcript", "triage", "version_label", "write_evidence"]
+           "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs",
+           "render_modules_evidence", "same_tasks", "transcript", "triage", "version_label", "write_evidence"]
