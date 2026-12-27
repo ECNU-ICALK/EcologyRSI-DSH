@@ -1,6 +1,6 @@
 # EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
 
-> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V36 全链路实跑根因重构，共 `2,725` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V37 Mode A 代码能力模块与强制根因归因闭环，共 `2,757` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
 > [← 返回主 README](../README.md)
 
 ## 目录索引
@@ -53,10 +53,11 @@
 | **③ 可复用技能** | `skills/forecast-experiments/SKILL.md`<br>`skills/time-series-features/SKILL.md`<br>`skills/research-to-method/SKILL.md` | 分别覆盖因果实验设计、时序/控制特征工程、从文献/经验提取结构化方法 |
 | **④ 因果代码模板** | `template/predictor.py` | 实现统一因果接口 `fit(...)` / `predict(...)`（及可选批量预测），在沙箱内外按完全一致的协议运行 |
 | **⑤ 共享工具箱** | `template/ecotk/backtest.py`<br>`template/ecotk/features.py`<br>`template/ecotk/models.py` | 跨任务共享的前滚验证、特征构造与模型融合原语；V30 新增技能对齐权重优化 `select_skill_blend_weights` 与探针符号不变残差校准 `calibrate_artifact_residuals` |
-| **⑥ 验真经验库** | `memory/lessons.md` | 经宿主隐藏期结果交叉校验后沉淀的规律与反模式（受 VEEL 账本引用防幻觉审查） |
-| **⑦ Mode B 清单（可选）** | `template/model_tools.json` | 遵循 `ecogym.model-tools/1` 规范，声明受控外部模型工具与独立训练工件（附内容哈希与安全策略），支持 `ecogym harness bundle` / `import` 跨机迁移 |
+| **⑥ 验真经验库与钩子** | `memory/lessons.md`<br>`hooks/{audit_submission.py,rescue.md}` | 经宿主隐藏期结果交叉校验后沉淀的规律与反模式（受 VEEL 账本引用防幻觉审查）及内循环提交审计/超时救援钩子 |
+| **⑦ Mode A 代码能力模块（V37，可选）** | `modules/<module_id>/{module.toml,impl.py,contract_test.py}` | 遵循 `ecogym.module/1` 规范的纯 CPU、领域无关、确定性规则/变换/校准/约束/诊断/审计原语（Mode B 自动继承）；`predictor`/`shared` 自动只读物化为自包含 `harness_modules` 包供 `predictor.py` 导入，`agent_tool`/`shared` 经沙箱 MCP（`list_modules`/`run_module`）暴露给内循环，`audit_rule` 接入提交审计；受 `validate_modules`、沙箱契约自测与黑盒列名置换不变性探针守护（详见 [`docs/v37-mode-a-modules-and-attribution.md`](v37-mode-a-modules-and-attribution.md)） |
+| **⑧ Mode B 清单（可选）** | `template/model_tools.json` | 遵循 `ecogym.model-tools/1` 规范，声明受控外部模型工具与独立训练工件（附内容哈希与安全策略），支持 `ecogym harness bundle` / `import` 跨机迁移 |
 
-> **关键防漂移约束**：纯文档外壳改动（仅改动 `instructions.md` ≤ `15` 行或 `memory/lessons.md` ≤ `40` 行，由 `diff_policy.TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH` 统一定义）在快车道/去重检查中视为非实质壳变更，常规轮次不可借单行注释绕过功能克隆去重，且补丁超过 `PATCH_LIMIT = 60,000` 字符的变更会被外循环直接拦截；单次进化运行中，所有候选版本均可经 `ecogym harness diff <A> <B>` 逐行审查。
+> **关键防漂移与快通分流约束**：纯文档外壳改动（仅改动 `instructions.md` ≤ `15` 行或 `memory/lessons.md` ≤ `40` 行，由 `diff_policy.TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH` 统一定义）在快车道/去重检查中视为非实质壳变更；V37 将 `modules/` 纳入一等分层——仅改动 `template/` 与 `scope == "predictor"` 模块（及受限文档）保留 `template_direct` 快速通道（经 `snapshot(..., harness_modules_dir=...)` 与 `_fresh_copy` 自动自包含物化 `harness_modules/`），而凡增删改 `agent_tool` / `shared` / `audit_rule` 模块一律视为实质非模板壳变更并路由至配对内循环智能体评测。常规轮次不可借单行注释绕过功能克隆去重，且补丁超过 `PATCH_LIMIT = 60,000` 字符的变更会被外循环直接拦截；单次进化运行中，所有候选版本均可经 `ecogym harness diff <A> <B>` 逐行审查。
 
 ### A2 操作系统沙箱与流式裁判协议
 
@@ -689,9 +690,9 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ### E3 Colab 云端笔记本清单与 DSH 服务接口
 
-- **2 份全 5 域 19 套件主线笔记本（已同步至 V36，经 `scripts/build_colab_release.py --release v36` 生成确定性源码包与 6 变体模板）**：
-  - Mode A 纯 CPU（24h Google Drive 持久化 + NEON 天气叠加 + 双层接力与留出 `repeats=2` 验收 + 持久化 `verify_failed` / `LeakageError` 留出恢复守卫）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
-  - Mode B 自主 GPU（L4/A100 显式预设 `model_pretrained_enabled=True`、多阶段 `evolver_minutes=75.0`、有界多工 GPU 池 `ECOGYM_MAX_GPU_JOBS` + TSFM 动作掩码批量预热 + Cell 2 CUDA ABI 约束钉住 + Cell 3 版本感知 `replay_code`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
+- **2 份全 5 域 19 套件主线笔记本（已同步至 V37，经 `scripts/build_colab_release.py --release v37` 生成确定性源码包与 6 变体模板）**：
+  - Mode A 纯 CPU（24h Google Drive 持久化 + V37 Mode A `modules/` 能力模块与根因归因闭环 + NEON 天气叠加 + 双层接力与留出 `repeats=2` 验收 + 持久化 `verify_failed` / `LeakageError` 留出恢复守卫）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
+  - Mode B 自主 GPU（自动继承 Mode A `modules/` 与 V37 归因闭环 + L4/A100 显式预设 `model_pretrained_enabled=True`、多阶段 `evolver_minutes=75.0`、有界多工 GPU 池 `ECOGYM_MAX_GPU_JOBS` + TSFM 动作掩码批量预热 + Cell 2 CUDA ABI 约束钉住 + Cell 3 版本感知 `replay_code`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
 - **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 `36+` 路由，覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
 

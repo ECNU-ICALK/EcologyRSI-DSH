@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import shutil
+import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
 from ..harness import SUFFIXES, Harness, content_files
+from ..harness.modules import MODULE_SCOPES
 from ..kernel.canonical import finite_float
 from .fold import EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE, round_eval_scale
 
@@ -110,6 +113,141 @@ class DiffClassification:
     effective_non_template_changed: bool
     incumbent_shell: dict[str, Any]
     candidate_shell: dict[str, Any]
+    modules_changed: bool = False
+    module_paths: tuple[str, ...] = ()
+    module_scopes: tuple[str, ...] = ()
+
+    @property
+    def predictor_only_modules(self) -> bool:
+        """True when ``modules/`` changed and every touched module has ``scope == 'predictor'``."""
+
+        return self.modules_changed and is_predictor_only_modules(self.module_scopes)
+
+    @property
+    def has_non_predictor_module_change(self) -> bool:
+        """True when ``modules/`` changed and any touched module affects agent tools, shared tools, or audit rules."""
+
+        return self.modules_changed and not is_predictor_only_modules(self.module_scopes)
+
+
+def _module_id_from_rel(rel: str) -> str | None:
+    if not rel.startswith("modules/"):
+        return None
+    parts = rel.split("/")
+    if len(parts) >= 3 and parts[1]:
+        return parts[1]
+    return None
+
+
+def _scope_from_module_toml_text(text: str) -> str:
+    if not text or not text.strip():
+        return "unknown"
+    try:
+        parsed = tomllib.loads(text)
+    except (ValueError, tomllib.TOMLDecodeError):
+        return "unknown"
+    if not isinstance(parsed, Mapping):
+        return "unknown"
+    scope = str(parsed.get("scope") or "").strip()
+    return scope if scope in MODULE_SCOPES else "unknown"
+
+
+def _read_module_scope_from_root(root: Path | None, mod_id: str) -> str | None:
+    if root is None or not mod_id:
+        return None
+    toml_path = root / "modules" / mod_id / "module.toml"
+    if toml_path.is_symlink() or not toml_path.is_file():
+        return None
+    return _scope_from_module_toml_text(_read_text_nofollow(toml_path, 100_000))
+
+
+def changed_module_scopes(
+    changes: Sequence[Mapping[str, Any]],
+    incumbent_root: Path | None,
+    candidate_root: Path | None,
+) -> tuple[str, ...]:
+    """Return sorted unique ``scope`` values across all added, modified, or deleted ``modules/`` entries."""
+
+    scopes: set[str] = set()
+    touched_ids: set[str] = set()
+    for item in changes:
+        rel = str(item.get("path") or "")
+        if not rel.startswith("modules/"):
+            continue
+        mod_id = _module_id_from_rel(rel)
+        if mod_id is None:
+            scopes.add("unknown")
+        else:
+            touched_ids.add(mod_id)
+    for mod_id in sorted(touched_ids):
+        found_any = False
+        for root in (candidate_root, incumbent_root):
+            sc = _read_module_scope_from_root(root, mod_id)
+            if sc is not None:
+                scopes.add(sc)
+                found_any = True
+        if not found_any:
+            scopes.add("unknown")
+    return tuple(sorted(scopes))
+
+
+def is_predictor_only_modules(module_scopes: Sequence[str]) -> bool:
+    """True iff ``module_scopes`` is non-empty and every scope is strictly ``'predictor'``."""
+
+    return bool(module_scopes) and all(str(scope).strip() == "predictor" for scope in module_scopes)
+
+
+def is_fast_track_template_only_changes(
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    incumbent_root: Path | None,
+    candidate_root: Path | None,
+    agent_changed: bool = False,
+) -> bool:
+    """True when changes touch only ``template/`` and/or ``scope == 'predictor'`` ``modules/`` (plus ``harness.toml``).
+
+    Adding, modifying, or deleting any ``agent_tool``, ``shared``, ``audit_rule``, or malformed module
+    disables template-only fast-track so the candidate runs paired inner-agent episodes.
+    """
+
+    if agent_changed or not changes:
+        return False
+    paths = [str(item.get("path") or "") for item in changes]
+    if not all(p == "harness.toml" or p.startswith("template/") or p.startswith("modules/") for p in paths):
+        return False
+    has_tpl = any(p.startswith("template/") for p in paths)
+    has_mod = any(p.startswith("modules/") for p in paths)
+    if not (has_tpl or has_mod):
+        return False
+    if has_mod:
+        scopes = changed_module_scopes(changes, incumbent_root, candidate_root)
+        if not is_predictor_only_modules(scopes):
+            return False
+    return True
+
+
+def _canonical_structured_file_signature(rel: str, text: str) -> Any:
+    if rel.endswith(".py"):
+        return canonical_py_source_signature(text)
+    if rel.endswith(".toml"):
+        if not text.strip():
+            return None
+        try:
+            return tomllib.loads(text)
+        except (ValueError, tomllib.TOMLDecodeError):
+            return tuple(
+                line.strip()
+                for line in text.splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            )
+    if rel.endswith(".json"):
+        if not text.strip():
+            return None
+        try:
+            return json.loads(text)
+        except ValueError:
+            return tuple(line.strip() for line in text.splitlines() if line.strip())
+    return tuple(normalize_strategy_prose_lines(text))
 
 
 def extract_non_template_shell(root: Path, agent: Any, *, pinned: bool = False) -> dict[str, Any]:
@@ -224,6 +362,22 @@ def has_substantive_non_template_diff(
         txt_b = str(files_b.get(rel) or "")
         if txt_a == txt_b:
             continue
+        if rel.startswith("modules/"):
+            if _canonical_structured_file_signature(rel, txt_a) == _canonical_structured_file_signature(rel, txt_b):
+                continue
+            mod_id = _module_id_from_rel(rel)
+            if mod_id is None:
+                return True
+            toml_key = f"modules/{mod_id}/module.toml"
+            mod_scopes: set[str] = set()
+            for fdict in (files_a, files_b):
+                if toml_key in fdict:
+                    mod_scopes.add(_scope_from_module_toml_text(str(fdict.get(toml_key) or "")))
+            if not mod_scopes:
+                mod_scopes.add("unknown")
+            if not is_predictor_only_modules(tuple(sorted(mod_scopes))):
+                return True
+            continue
         if rel.endswith(".py"):
             if canonical_py_source_signature(txt_a) != canonical_py_source_signature(txt_b):
                 return True
@@ -267,6 +421,17 @@ def classify_candidate_diff(
     """Compute ONE canonical ``DiffClassification`` shared by all dedup, noop, scalar, and fast-track gates."""
 
     template_changed = any(str(item.get("path") or "").startswith("template/") for item in changes)
+    module_paths = tuple(
+        str(item["path"])
+        for item in changes
+        if str(item.get("path") or "").startswith("modules/")
+    )
+    modules_changed = bool(module_paths)
+    module_scopes = (
+        changed_module_scopes(changes, incumbent_root, candidate_root)
+        if modules_changed
+        else ()
+    )
     non_template_paths = tuple(
         str(item["path"])
         for item in changes
@@ -292,13 +457,16 @@ def classify_candidate_diff(
     cand_shell = extract_non_template_shell(candidate_root, candidate_agent, pinned=pinned)
     substantive_diff = has_substantive_non_template_diff(inc_shell, cand_shell)
 
+    has_non_predictor_mods = modules_changed and not is_predictor_only_modules(module_scopes)
     bounded_lessons_only_ok = bool(
         non_template_changed
+        and not has_non_predictor_mods
         and is_bounded_doc_fn is not None
         and is_bounded_doc_fn({"memory/lessons.md": TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH["memory/lessons.md"]})
     )
     trivial_doc_edit_ok = bool(
         non_template_changed
+        and not has_non_predictor_mods
         and is_bounded_doc_fn is not None
         and is_bounded_doc_fn(TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH)
     )
@@ -317,6 +485,9 @@ def classify_candidate_diff(
         effective_non_template_changed=effective_non_template_changed,
         incumbent_shell=inc_shell,
         candidate_shell=cand_shell,
+        modules_changed=modules_changed,
+        module_paths=module_paths,
+        module_scopes=module_scopes,
     )
 
 
@@ -339,6 +510,22 @@ def is_substantive_cold_start_pivot_edit(
         txt_a = str(files_a.get(rel) or "")
         txt_b = str(files_b.get(rel) or "")
         if txt_a == txt_b:
+            continue
+        if rel.startswith("modules/"):
+            if _canonical_structured_file_signature(rel, txt_a) == _canonical_structured_file_signature(rel, txt_b):
+                continue
+            mod_id = _module_id_from_rel(rel)
+            if mod_id is None:
+                return True
+            toml_key = f"modules/{mod_id}/module.toml"
+            mod_scopes: set[str] = set()
+            for fdict in (files_a, files_b):
+                if toml_key in fdict:
+                    mod_scopes.add(_scope_from_module_toml_text(str(fdict.get(toml_key) or "")))
+            if not mod_scopes:
+                mod_scopes.add("unknown")
+            if not is_predictor_only_modules(tuple(sorted(mod_scopes))):
+                return True
             continue
         if rel.endswith(".py"):
             if canonical_py_source_signature(txt_a) != canonical_py_source_signature(txt_b):
@@ -891,12 +1078,15 @@ __all__ = [
     "TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH",
     "DiffClassification",
     "canonical_py_source_signature",
+    "changed_module_scopes",
     "classify_candidate_diff",
     "compute_overlap_score",
     "dead_end_satisfies_cold_start_pivot",
     "edit_overlap",
     "extract_non_template_shell",
     "has_substantive_non_template_diff",
+    "is_fast_track_template_only_changes",
+    "is_predictor_only_modules",
     "is_stock_builtin_ecotk_file",
     "is_substantive_cold_start_pivot_edit",
     "is_template_overlap_eligible",

@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,725 OK](https://img.shields.io/badge/tests-2%2C725%20OK-2ea44f)
+![Tests: 2,757 OK](https://img.shields.io/badge/tests-2%2C757%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计门控下实现双闭环递归自我改进（RSI）。
@@ -15,7 +15,7 @@
 
 | 零泄漏可控世界模型 | 冻结权重双闭环自进化 | Mode A × Mode B 双引擎 |
 | --- | --- | --- |
-| 覆盖 **5 大生态领域、19 个任务套件**；时间隔离带 × 整域未见留出（LODO）× 物理单元零交集三重隔离，宿主无 LLM 流式打分。 | 不微调大模型权重，而是进化内容寻址、逐行可 `diff` 的文件型 Harness，每版采纳须通过 95% 统计置信与物理硬门控。 | 默认 **Mode A（纯 CPU）** 极速进化机理、特征与树模板；开启 **Mode B（自主 GPU）** 零预下载按需获取开源模型并安全训练因果序列网络。 |
+| 覆盖 **5 大生态领域、19 个任务套件**；时间隔离带 × 整域未见留出（LODO）× 物理单元零交集三重隔离，宿主无 LLM 流式打分。 | 不微调大模型权重，而是进化内容寻址、逐行可 `diff` 的文件型 Harness，每版采纳须通过 95% 统计置信与物理硬门控。 | 默认 **Mode A（纯 CPU）** 极速进化机理、特征、可复用代码能力模块（`modules/`）与树模板；开启 **Mode B（自主 GPU）** 完整继承 Mode A 并按需获取开源模型、训练因果序列网络。 |
 
 > **导航**：[核心范式与双闭环](#核心范式与双闭环自进化) · [双模式能力](#双模式能力全景) · [生态领域与评测协议](#生态领域与防泄漏评测协议) · [最新实验与对比](#核心实验证据与最新对比) · [可观测性与资产](#可观测性与可复用资产) · [快速开始](#快速开始) · [架构与命令](#系统架构与高频命令) · [完整技术附录](docs/technical-appendix.md)
 
@@ -31,7 +31,7 @@
 | **微调大模型权重** | 数十亿级模型参数 | 中，易遗忘通用能力 | 黑盒，难逐行审查 | 高（多卡集群） |
 | **进化 Harness（本项目）** | **智能体带进任务的普通文件包** | **高，可直接迁移至未见任务/领域** | **SHA-256 存档、逐行可 `diff`、统计硬门控** | **低（纯 CPU 或单卡 GPU）** |
 
-一份 **Harness** 由 4 层纯文本/代码文件构成（起点见 `src/ecogym/harness/seed/`）：① **配置与工作规范**（`harness.toml`、`instructions.md`）；② **可复用研究技能**（`skills/*/SKILL.md`）；③ **因果代码模板与共享工具箱**（`template/predictor.py`、`template/ecotk/{backtest,features,models}.py`，Mode B 附 `template/model_tools.json`）；④ **宿主验真的经验库**（`memory/lessons.md`）。
+一份 **Harness** 由 5 层纯文本/代码文件构成（起点见 `src/ecogym/harness/seed/`）：① **配置与工作规范**（`harness.toml`、`instructions.md`）；② **可复用研究技能**（`skills/*/SKILL.md`）与钩子（`hooks/`）；③ **Mode A 可复用代码能力模块**（V37 新增，可选 `modules/<id>/{module.toml,impl.py,contract_test.py}`，纯 CPU 确定性规则/变换/校准/约束/诊断/审计原语，经 `harness_modules` 与沙箱 MCP 挂载）；④ **因果代码模板与共享工具箱**（`template/predictor.py`、`template/ecotk/{backtest,features,models}.py`，Mode B 附 `template/model_tools.json`）；⑤ **宿主验真的经验库**（`memory/lessons.md`）。
 
 ![EcologyRSI-DSH 全局架构：(A) 版本化 Harness 资产包 → (B) 沙箱内循环与外循环元进化核心 → (C) 零 LLM 宿主裁判与封存审计及可复用产出](docs/images/fig1-system-architecture.png)
 
@@ -45,7 +45,7 @@
 <details>
 <summary>速览双闭环关键守卫（Atlas / VEEL / 正交束 × 接力 · walk_forward/1 与 AIMD 网关）</summary>
 
-- **Data Atlas & VEEL**：零 LLM 分组画像 + Thresholdout 双折残差探测；基于账本哈希给出 6 类客观裁定（`CONFIRMED_WIN` 至 `CONFIRMED_REGRESSION`），维护 `lineage_chain.md`、`trial_journal.md`、`experience_bank.md` 与 7 维机理审计。
+- **Data Atlas & VEEL（含 V37 强制根因归因与反“打补丁”闭环）**：零 LLM 分组画像 + Thresholdout 双折残差探测；基于账本哈希给出 6 类客观裁定（`CONFIRMED_WIN` 至 `CONFIRMED_REGRESSION`），维护 `lineage_chain.md`、`trial_journal.md`、`experience_bank.md`、`modules.md` 与 7 维机理审计；V37 通过 `HypothesisSpec` v2 四步根因归因、黑盒列名置换不变性探针（硬门控）及 AST 补丁异味/单任务增益集中度非阻塞预警，引导抽取跨任务可泛化的 Mode A 代码能力模块而非局部修补。
 - **正交束搜索 × 接力赛马 × 帕累托**：`--beam-width 1..4` 分配正交探索章程并实时跨分支去重（`sibling_screens`）；`--relay-stages 1..3` 蛇形均衡快筛保护符号秩检验力，V36 支持模板/受限文档阶段双层确定性快筛、解析波次预算门控与留出 `repeats=2` 双复本验收；3 生态位帕累托支持互补交叉与停滞淘汰，配合 `--auto-fast-track` 强模板自动快通。
 - **内循环守卫与 AIMD 网关**：`walk_forward/1` 强制 100% 覆盖、成对标准误阶梯替换门槛（前 3 次免费）、3 子窗一致性、`calibration_pre` 早折底线与本地探针非退化棘轮（含全量失败时距/原因明细与单调 `wall_deadline` 硬上限）；回环网关提供缓存 `0.1×` 计量、HTTP 429 AIMD 流控、跨调用高水位慢流 HTTP-200 补偿与零隐藏分依赖的事前结果归类。
 
@@ -62,7 +62,7 @@
 | 对比维度 | Mode A · 纯 CPU Harness 进化（默认） | Mode B · 零预下载自主 GPU 建模（`--model-tools`） |
 | --- | --- | --- |
 | **硬件要求** | 纯 CPU（零 GPU 依赖） | NVIDIA CUDA / Apple MPS / CPU（推荐 L4 / A100） |
-| **进化与构建对象** | 规范、技能、机理残差、时序特征、多步融合与 `ecotk/` | Mode A 全部能力 + 表格/因果序列神经网络训练、自定义 PyTorch 架构与按需开源模型 |
+| **进化与构建对象** | 规范、技能、可复用代码能力模块（`modules/`）、机理残差、时序特征、多步融合与 `ecotk/` | Mode A 全部能力（含 `modules/`）+ 表格/因果序列神经网络训练、自定义 PyTorch 架构与按需开源模型 |
 | **外部模型与安全边界** | 仅使用本地科学计算环境（`numpy/scipy/sklearn/statsmodels`） | 宿主侧 ABI 校验按需获取 + 隔离 `ModelBroker` 代理 + 严禁 Pickle 工件库 |
 | **典型适用场景** | 轻量本地开发、边缘/CPU 部署、高可解释强基线构建 | 追求精度与因果双突破的 GPU 长跑、前沿神经网络与基础模型自主探索 |
 
@@ -317,12 +317,13 @@ src/ecogym/                          # 严格 11 层自底向上依赖（tests/e
 | [**完整技术附录（双闭环 / Mode B / 协议 / V28 法医账本 / CLI）**](docs/technical-appendix.md) | 一站式深度参考：算法参数、因果序列数学公式、19 套件协议、2026-12-25 最新 V28 逐站点对比与 20 项 CLI 全表 |
 | [**数据集、19 套件与防泄漏协议明细**](docs/datasets-and-suites.md) | 全部 5 域 14 份数据集、19 个套件（含 4 个 `@2` 物理孔隔离套件）训/留名单、五段样本规模与门控公式 |
 | [**外部 SOTA 基线总览与 38 篇文献**](benchmarks/external_baselines/README.md) | 四轨分类法、7 大方法家族、Colab 一键复现与 38 篇文献（榜单见 [`v1`](benchmarks/external_baselines/results/BENCHMARK_SUMMARY.md) / [`v2`](benchmarks/external_baselines/results_v2_control/BENCHMARK_SUMMARY.md)） |
+| [**V37 Mode A 代码能力模块与根因归因架构**](docs/v37-mode-a-modules-and-attribution.md) | `ecogym.module/1` 规范、沙箱 MCP/自包含 `harness_modules`、`HypothesisSpec` v2 四步根因归因与黑盒列名置换不变性探针 |
 | [**自进化设计与系统架构文档**](docs/evolution-experience-veel.md) | VEEL 经验闭环设计；另见 [docs/evolution.md](docs/evolution.md) · [docs/architecture.md](docs/architecture.md) · [docs/new-domain.md](docs/new-domain.md) |
 | [**实跑法医审计报告**](reports/v16-4runs-live-audit-2026-12-18.md) | 跨领域控制实跑审计与闭环加固（历史归档：[12-17](reports/v16-4runs-live-audit-2026-12-17.md) / [12-15](reports/v9-v14-evolution-audit-2026-12-15.md) / [12-11](reports/colab-evolution-review-and-delivery-2026-12-11.md)） |
 | [**完整版本变更日志（CHANGELOG）**](CHANGELOG.md) | 全版本迭代与问题修复明细；各领域机理文档位于 `src/ecogym/domains/*/knowledge*.md` |
 
 ```bash
-make test                                              # 运行全量单元测试（2,725 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（2,757 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

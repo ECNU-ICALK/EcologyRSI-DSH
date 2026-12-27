@@ -2,7 +2,7 @@
 """Automated deterministic source release, Colab notebook sync, and core-purity verifier.
 
 Usage:
-  python scripts/build_colab_release.py --release v36
+  python scripts/build_colab_release.py --release v37
   python scripts/build_colab_release.py --check
 """
 
@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v36"
+DEFAULT_RELEASE = "v37"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -80,6 +80,7 @@ CORE_PURITY_DOMAIN_DIRS: tuple[str, ...] = (
 )
 CORE_PURITY_EXTRA_FILES: tuple[str, ...] = (
     "src/ecogym/harness/seed/template/ecotk/models.py",
+    "src/ecogym/harness/modules.py",
 )
 
 # Catalog of optional dynamic external-framework adapters (explicitly allowed to name adapter packages).
@@ -115,16 +116,16 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V31–V36 全链路第一性原理架构根治完成最终可交付基线——"
-    "TSFM 动作掩码一等密集预热（`mask_future_columns`/`mask_future_roles` 与自动全 NaN 列掩码识别）、"
-    "真正多工作进程 GPU/CPU 并发池（`_ResidentWorkerPool`）与硬单调时钟天花板（`wall_deadline`）；"
-    "因果在线目标任务制品重校准（`adapt_artifact_on_history` + `apply_artifact_calibration`）、"
-    "池化多目标 GBDT 统一单调符号（`universal_sign`）、非对称目标并集保留与短面板序列预检；"
-    "Mode B 进化器反事实策略 fail-fast、OOD `pre→uq` 过拟合截顶、预算比例筛选限时与工具延迟超时智能去重重试、"
-    "`_verified_runtime_speedup`↔Relay↔Outer ZVP 自洽及预接力零方差无操作拦截、"
-    "严格 `status=='finished'` 留存率与两层接力快速筛选（外循环保持随机多重复验证）、"
-    "解析波次工时下界准入、留出多重复 `verify_holdout(..., repeats=2)` 与 Mode B 多阶段 `evolver_minutes=75.0`；"
-    "补齐内循环探针 `zero_floor_violation` 可见性、全路径 `model_tool_seconds` 透传与全局降速 HTTP-200 流补偿。"
+    "基于 V31–V37 全链路第一性原理架构根治与 Mode A 能力模块体系完成最终可交付基线——"
+    "V37 原生引入纯 CPU Mode A 代码规则与功能能力模块（`modules/<id>/{module.toml,impl.py,contract_test.py}`，"
+    "`ecogym.module/1` 清单、只读自包含 `harness_modules` 挂载、沙箱 MCP `list_modules`/`run_module` 与 `audit_rule`、"
+    "黑盒列名置换不变性探针与 `evidence/modules.md` 实测调用遥测），并全链路落实四步根因归因与反“打补丁”预警"
+    "（`HypothesisSpec` v2、4 类 AST 补丁异味预警与 `screen_templates` 单任务增益集中度遥测，Mode B 自动继承）；"
+    "完整延续 V36 TSFM 动作掩码一等密集预热（`mask_future_columns`/`mask_future_roles`）、"
+    "有界多工 GPU/CPU 并发池（`_ResidentWorkerPool`）与硬单调时钟天花板（`wall_deadline`）、"
+    "因果在线目标任务制品重校准（`adapt_artifact_on_history`）、池化 GBDT 统一单调符号（`universal_sign`）、"
+    "双层接力快速筛选、留出多重复 `verify_holdout(..., repeats=2)`、Mode B 多阶段 `evolver_minutes=75.0`、"
+    "全路径 `model_tool_seconds` 透传与全局降速 HTTP-200 流补偿。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
