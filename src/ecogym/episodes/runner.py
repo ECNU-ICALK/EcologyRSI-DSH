@@ -57,6 +57,7 @@ from typing import Any
 from .. import __version__
 from ..evaluation.harness import Bench
 from ..harness import EFFORTS, resolve
+from ..harness.modules import RUNTIME_MODULES_PACKAGE, scan_predictor_module_usage
 from ..kernel import clock
 from ..kernel.canonical import digest
 from ..kernel.ledger import Ledger
@@ -1752,7 +1753,8 @@ class Events:
 
 
 def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
-                   allow_ratchet: bool = False) -> dict[str, Any] | None:
+                   allow_ratchet: bool = False,
+                   harness_modules_dir: Path | None = None) -> dict[str, Any] | None:
     """The submission selected by the local policy, else an auto-ratcheted passing local eval (when
     ``allow_ratchet`` is set and the agent did not explicitly call ``keep_start()``), else the starting
     program; with no starting program, a snapshot of the current submission/ directory."""
@@ -1769,8 +1771,12 @@ def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
     fallback = programs / "submissions" / "final-fallback" / "program"
     fallback.mkdir(parents=True, exist_ok=True)
     try:
-        return {"n": None, "digest": snapshot(root / "work" / "submission", fallback), "program": str(fallback),
-                "auto": True}
+        return {
+            "n": None,
+            "digest": snapshot(root / "work" / "submission", fallback, harness_modules_dir=harness_modules_dir),
+            "program": str(fallback),
+            "auto": True,
+        }
     except ToolError:
         return None
 
@@ -1778,16 +1784,21 @@ def _final_program(tools: EpisodeTools, root: Path, programs: Path, *,
 def _rmtree_readonly_safe(root: Path) -> None:
     if not root.exists():
         return
-    backup = root / "work" / "notes" / "start_backup"
-    if backup.exists():
-        for dirpath, _dirnames, filenames in os.walk(backup, topdown=True):
-            with contextlib.suppress(OSError):
-                os.chmod(dirpath, 0o700)
-            for fname in filenames:
-                fpath = Path(dirpath) / fname
-                if not fpath.is_symlink():
-                    with contextlib.suppress(OSError):
-                        os.chmod(fpath, stat.S_IRUSR | stat.S_IWUSR)
+    readonly_roots = (
+        root / "work" / "notes" / "start_backup",
+        root / "harness" / "modules",
+        root / "work" / "submission" / RUNTIME_MODULES_PACKAGE,
+    )
+    for target in readonly_roots:
+        if target.exists():
+            for dirpath, _dirnames, filenames in os.walk(target, topdown=True):
+                with contextlib.suppress(OSError):
+                    os.chmod(dirpath, 0o700)
+                for fname in filenames:
+                    fpath = Path(dirpath) / fname
+                    if not fpath.is_symlink():
+                        with contextlib.suppress(OSError):
+                            os.chmod(fpath, stat.S_IRUSR | stat.S_IWUSR)
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1897,6 +1908,14 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         path.mkdir(parents=True, exist_ok=True)
     events = Events(ledger_path, episode_id)
     harness.install(root)
+    harness_modules_dir = (
+        (root / "harness" / "modules")
+        if (not (root / "harness" / "modules").is_symlink() and (root / "harness" / "modules").is_dir())
+        else None
+    )
+    harness_modules: tuple[Any, ...] = ()
+    with contextlib.suppress(ValueError, OSError):
+        harness_modules = getattr(harness, "modules", ()) or ()
     http_cancel = threading.Event()
     if cancel is not None and cancel.is_set():
         http_cancel.set()
@@ -1913,7 +1932,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         else:
             model_tools_cond = None
         start = starting_program(bench, root, runtime, config.limits, programs=programs, cache=start_cache,
-                                 **model_extra)
+                                 harness_modules_dir=harness_modules_dir, **model_extra)
         with Ledger(ledger_path) as ledger:
             advice = expert.guidance(ledger, bench.task, until=config.expert_until)
         visible = export_visible(
@@ -1930,6 +1949,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                                                           tokens=config.tokens, deadline=deadline, limits=config.limits,
                                                           selection_policy=config.local_selection,
                                                           start_local=start["local"]["score"] if start else None,
+                                                          modules=harness_modules,
                                                           **model_extra),
                                                encoding="utf-8")
         (root / "work" / "notes").mkdir(exist_ok=True)
@@ -1948,6 +1968,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                              min_probe_pass_rate=config.min_probe_pass_rate,
                              target_probe_bar=config.target_probe_bar,
                              max_ref_local=max_ref_local,
+                             harness_modules_dir=harness_modules_dir,
                              **model_extra)
         gateway.budget_hint_callback = _make_budget_hint_callback(
             tools,
@@ -2006,12 +2027,16 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             # override explicit ``keep_start()`` or clean finishes; snapshot no-start fallback and pending
             # workspace before the archive is written.
             try:
-                final = _final_program(tools, root, programs, allow_ratchet=False)
+                final = _final_program(
+                    tools, root, programs, allow_ratchet=False, harness_modules_dir=harness_modules_dir
+                )
                 if tools.final() is None:
                     ws_dir = programs / "timeout-workspace" / "program"
                     ws_dir.mkdir(parents=True, exist_ok=True)
                     try:
-                        ws_digest = snapshot(root / "work" / "submission", ws_dir)
+                        ws_digest = snapshot(
+                            root / "work" / "submission", ws_dir, harness_modules_dir=harness_modules_dir
+                        )
                     except ToolError:
                         ws_digest = ""
                     if ws_digest:
@@ -2111,7 +2136,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 and getattr(tools, "kept_start", None) is None
             )
             if allow_auto_ratchet:
-                final = _final_program(tools, root, programs, allow_ratchet=True)
+                final = _final_program(
+                    tools, root, programs, allow_ratchet=True, harness_modules_dir=harness_modules_dir
+                )
                 if (
                     final is not None
                     and final.get("auto_ratchet")
@@ -2129,7 +2156,9 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                         if upgraded is not None:
                             final = upgraded
                         else:
-                            final = _final_program(tools, root, programs, allow_ratchet=False)
+                            final = _final_program(
+                                tools, root, programs, allow_ratchet=False, harness_modules_dir=harness_modules_dir
+                            )
             if allow_auto_ratchet and pending_workspace is not None:
                 ws_digest, ws_dir = pending_workspace
                 try:
@@ -2258,9 +2287,27 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     else {}
                 ),
             }
+            def _build_module_telemetry(selected: Mapping[str, Any] | None) -> dict[str, Any] | None:
+                if not harness_modules:
+                    return None
+                telem_fn = getattr(tools, "module_telemetry", None)
+                mod_telem: dict[str, Any] = (
+                    dict(telem_fn()) if callable(telem_fn) else {"calls": {}, "errors": {}, "available": []}
+                )
+                mod_ids = [m.id for m in harness_modules]
+                prog_raw = selected.get("program") if isinstance(selected, Mapping) else None
+                pred_used = (
+                    scan_predictor_module_usage(Path(prog_raw), mod_ids)
+                    if isinstance(prog_raw, str) and prog_raw
+                    else {}
+                )
+                mod_telem["predictor_modules_used"] = pred_used
+                return mod_telem
+
             if status == "infra_failed":
                 infra_dev, infra_devs = _collect_episode_model_devices(tools=tools)
                 infra_mtool = _episode_model_tool_telemetry(tools=tools, report=None)
+                infra_mod_telem = _build_module_telemetry(final)
                 if stalled_note is not None:
                     infra_term = (
                         "infra_degenerate_stream"
@@ -2277,6 +2324,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
                     **infra_mtool,
+                    **({"module_telemetry": infra_mod_telem} if infra_mod_telem is not None else {}),
                 }
                 # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
                 finished = {
@@ -2299,6 +2347,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
                     **infra_mtool,
+                    **({"module_telemetry": infra_mod_telem} if infra_mod_telem is not None else {}),
                     "stats": infra_stats,
                 }
                 if stalled_note is not None:
@@ -2353,6 +2402,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             events("episode_scored", scored)
             ep_dev_used, ep_devs_used = _collect_episode_model_devices(report=report, tools=tools)
             ep_mtool = _episode_model_tool_telemetry(tools=tools, report=report)
+            ep_mod_telem = _build_module_telemetry(final)
             scored_start_flag = bool(scored.get("start"))
             explicit_keep_start_flag = bool(tools.kept_start is not None and scored_start_flag)
             stats_payload["model_tool_device_used"] = ep_dev_used
@@ -2360,6 +2410,8 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             stats_payload["explicit_keep_start"] = explicit_keep_start_flag
             stats_payload["scored_start"] = scored_start_flag
             stats_payload.update(ep_mtool)
+            if ep_mod_telem is not None:
+                stats_payload["module_telemetry"] = ep_mod_telem
             finished = {
                 **session.to_dict(),
                 **session_telemetry_dict(session),
@@ -2380,6 +2432,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "model_tool_device_used": ep_dev_used,
                 "model_tool_devices_used": ep_devs_used,
                 **ep_mtool,
+                **({"module_telemetry": ep_mod_telem} if ep_mod_telem is not None else {}),
                 "stats": dict(stats_payload),
             }
             events("episode_finished", finished)
