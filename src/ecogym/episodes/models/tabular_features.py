@@ -1528,11 +1528,10 @@ def build_tabular_train_dataset(
         if math.isfinite(std_t) and std_t > 1e-8:
             target_scales[t_name] = std_t
     global_target_scale = float(np.median(list(target_scales.values()))) if target_scales else 0.0
-    include_target_identity = bool(fschema.get("include_target_identity", False)) or has_per_target_policy
-    if len(shared_targets) > 1:
-        target_onehot_names = list(shared_targets)
-    elif include_target_identity and len(trained_targets_order) > 1:
+    if len(trained_targets_order) > 1:
         target_onehot_names = list(trained_targets_order)
+    elif len(shared_targets) > 1:
+        target_onehot_names = list(shared_targets)
     else:
         target_onehot_names = []
     target_onehot_idx = {t: i for i, t in enumerate(target_onehot_names)}
