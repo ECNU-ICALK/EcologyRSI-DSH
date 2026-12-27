@@ -848,17 +848,31 @@ class TestV20CheckCandidateGates(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertTrue(any("Horizon Aliasing" in p for p in res["problems"]), res["problems"])
 
-            # Fixing distinct per-horizon forecasts -> passes cleanly!
+            # Fixing distinct per-horizon forecasts (schema-driven by column role) -> passes cleanly!
             fixed_code = (
                 "import numpy as np\n"
                 "class Predictor:\n"
-                "    def __init__(self, spec): self.spec = spec\n"
+                "    def __init__(self, spec):\n"
+                "        self.spec = spec\n"
+                "        self.env_cols = [\n"
+                "            c['name'] for c in spec.get('known_future_specs', []) if c.get('role') == 'environment'\n"
+                "        ]\n"
+                "        self.act_cols = [\n"
+                "            c['name'] for c in spec.get('known_future_specs', []) if c.get('role') == 'action'\n"
+                "        ]\n"
                 "    def fit(self, history, future=None): return None\n"
                 "    def forecast(self, history, future=None):\n"
-                "        ex = np.zeros(3) if future is None else "
-                "np.nan_to_num(np.asarray(future['exog_env'], dtype=float), nan=0.0)\n"
-                "        ac = np.zeros(3) if future is None else "
-                "np.nan_to_num(np.asarray(future['act_ctrl'], dtype=float), nan=0.0)\n"
+                "        n_h = max(self.spec['horizons'])\n"
+                "        ex = (\n"
+                "            np.nan_to_num(np.asarray(future[self.env_cols[0]], dtype=float), nan=0.0)\n"
+                "            if (future is not None and self.env_cols and self.env_cols[0] in future)\n"
+                "            else np.zeros(n_h)\n"
+                "        )\n"
+                "        ac = (\n"
+                "            np.nan_to_num(np.asarray(future[self.act_cols[0]], dtype=float), nan=0.0)\n"
+                "            if (future is not None and self.act_cols and self.act_cols[0] in future)\n"
+                "            else np.zeros(n_h)\n"
+                "        )\n"
                 "        return {\n"
                 "            t: [\n"
                 "                float(10.0 + 0.8 * ex[min(h - 1, len(ex) - 1)] - 1.5 * ac[min(h - 1, len(ac) - 1)])\n"

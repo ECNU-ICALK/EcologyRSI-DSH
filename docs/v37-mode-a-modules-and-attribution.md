@@ -123,7 +123,7 @@ evidence_refs = ["data_atlas.md", "triage.md"]
    - **防篡改与洁净重写不丢失**：`episodes/tools.py:snapshot(..., harness_modules_dir=...)` 每次提交/本地检验快照时，从只读 `episode_root/harness/modules/` 同步洁净的 `harness_modules/` 到快照目录，确保：(a) 内循环即使触发洁净重写 `predictor.py` 也不会丢失已挂载模块；(b) 智能体无法暗中篡改 Harness 拥有的只读模块；(c) 每个归档提交在 `judge_program` / `judge_steady` / `verify.py` 封存评测中 100% 自包含运行，无需修改 `sandbox.program_profile()`。
    - **Template-Direct 同步**：`episodes/judge.py:_fresh_copy()` 在直评 `harness_root/template` 时自动检测同级 `modules/` 并物化 `harness_modules/`，确保 `screen_templates`、快速通道与 `verify_sealed` 完全一致。
 2. **沙箱化 MCP 工具分发与遥测闭环（`episodes/module_runner.py`、`episodes/tools.py`、`episodes/runner.py`）**：
-   - 仅当 Harness 存在 `modules/` 时，`EpisodeTools.catalog()` 动态注册两个通用宿主代理 MCP 工具：`list_modules` 与 `run_module(module_id, args)`（通过 `confine_program()` 在无网、`runtime.python -I`、`PYTHONHASHSEED=0`、超时强杀进程组的沙箱内以有界 JSON 通信执行）。
+   - 仅当 Harness 存在 `modules/` 时，`EpisodeTools.catalog()` 动态注册两个通用宿主代理 MCP 工具：`list_modules` 与 `run_module(module_id, args)`（通过 `confine_program()` 在无网、`runtime.python -P -s -B`、`PYTHONHASHSEED=0`、超时强杀进程组的沙箱内以有界 JSON 通信执行）。
    - `EpisodeTools._audit_submission()` 自动叠加执行所有 `scope == "audit_rule"` 模块。
    - 回合结束时，`episodes/runner.py` 记录 `module_telemetry`（工具调用次数 `calls`、报错次数 `errors`、预测程序静态使用 `predictor_modules_used`），由 `evidence.py:render_modules_evidence()` 汇总写入 **`evidence/modules.md`**，形成“创建 → 实测使用率 → 迭代强化或退役零调用死模块”的闭环。
 
@@ -193,7 +193,7 @@ VEEL 账本（`attribution_ledger.md` 与 `experience_bank.md`）自动汇总各
 |---|---|---|
 | **Wave 1 / WS-1**（运行时与模块底座） | `src/ecogym/harness/{modules.py,__init__.py}`、`src/ecogym/episodes/{module_runner.py,judge.py,tools.py,runner.py,workspace.py}`、`src/ecogym/service.py`、`tests/ecogym/test_v37_harness_modules.py` | `ecogym.module/1` 清单与 Mode A AST 纯净度校验、`harness_modules` 自包含物化、沙箱化 `list_modules`/`run_module` MCP 与 `audit_rule`、`run_schema_renaming_invariance_probe`、API 元数据 |
 | **Wave 1 / WS-2**（归因、反补丁与 VEEL） | `src/ecogym/evolution/{antipatch.py,experience.py,evidence.py,pareto.py,evolver.md}`、`docs/v37-mode-a-modules-and-attribution.md`、`tests/ecogym/test_v37_attribution_and_antipatch.py` | 4 类 AST 补丁异味与 `compute_gain_concentration`、`HypothesisSpec` v2 与载体迁移统计、`evidence/modules.md`、反补丁提示词与本设计文档 |
-| **Wave 2 / 集成与发布** | `src/ecogym/evolution/{diff_policy.py,evolver.py,loop.py}`、`pyproject.toml`、`MANIFEST.in`、`scripts/build_colab_release.py`、`CHANGELOG.md`、`README.md`、`tests/ecogym/test_v37_integration.py` | `LAYOUT` 纳入 `modules`、`diff_policy` 区分 `modules_changed`、`_inspect`/`screen_templates`/`brief`/`evolver_follow_up` 全链路接入、端到端集成测试、V37 Colab 同步与发布检验 |
+| **Wave 2 / 集成与发布** | `src/ecogym/evolution/{diff_policy.py,evolver.py,loop.py,verify.py}`、`pyproject.toml`、`MANIFEST.in`、`scripts/build_colab_release.py`、`CHANGELOG.md`、`README.md`、`docs/technical-appendix.md`、`tests/ecogym/test_v37_integration.py` | `LAYOUT` 纳入 `modules`、`diff_policy` 区分 `modules_changed`/`module_scopes`、`_inspect`/`screen_templates`/`brief`/`evolver_follow_up`/`verify` 全链路接入、端到端集成测试、V37 Colab 同步与发布检验 |
 
 ### 5.2 全量验证矩阵（发布准出门控）
 

@@ -115,6 +115,10 @@ from ..episodes.models import (
 from ..episodes.models import sequence_features as _sequence_features
 from ..episodes.models import tabular_features as _tabular_features
 from ..episodes.models.broker import drain_stream_bounded, kill_process_tree
+from ..episodes.module_runner import (
+    run_module_contract_tests,
+    run_schema_renaming_invariance_probe,
+)
 from ..episodes.runner import Events
 from ..episodes.sandbox import (
     Runtime,
@@ -181,6 +185,12 @@ from ..harness import (
     term_problems,
     write_meta,
 )
+from ..harness.modules import (
+    RUNTIME_MODULES_PACKAGE,
+    load_modules_from_dir,
+    materialize_modules_package,
+    validate_modules,
+)
 from ..kernel import clock
 from ..kernel.canonical import finite_float, jsonable
 from ..kernel.fs import CopyError, copy_regular_tree
@@ -189,6 +199,11 @@ from ..protocol.partitions import SEALED_STAGES
 from ..task.spec import TaskSpec, base_id
 from ..task.suite import SuiteGates, SuiteSpec
 from .ancestry import resolve_candidate_origin
+from .antipatch import (
+    analyze_patch_smells,
+    compute_gain_concentration,
+    format_patch_smells,
+)
 from .atlas import build_data_atlas, sanitize_discovery_text
 from .diff_policy import (
     BUILTIN_ECOTK_FILES as _BUILTIN_ECOTK_FILES,
@@ -204,6 +219,7 @@ from .diff_policy import (
     compute_overlap_score,
     dead_end_satisfies_cold_start_pivot,
     edit_overlap,
+    is_fast_track_template_only_changes,
     is_stock_builtin_ecotk_file,
     is_template_overlap_eligible,
     net_ecotk_scaffold_overlap,
@@ -2614,7 +2630,15 @@ SPEEDUP_MIN_RATIO = 2.0  # verified speedup refactor must cut total local runtim
 SPEEDUP_MIN_TOTAL_SAVED_SECONDS = 10.0  # minimum total seconds saved across tasks
 SPEEDUP_MIN_MAX_SAVED_SECONDS = 8.0  # or minimum seconds saved on the slowest task
 SPEEDUP_MAX_WORST_RATIO = 0.75  # slowest task must also be at least 25% faster
-LAYOUT = frozenset({"harness.toml", "instructions.md", "skills", "template", "memory", "hooks"})  # harness dirs/files
+LAYOUT = frozenset({
+    "harness.toml",
+    "instructions.md",
+    "skills",
+    "template",
+    "memory",
+    "hooks",
+    "modules",
+})  # harness dirs/files
 PROMPT_BLOAT_CHARS = 14_000  # combined instructions.md + memory/lessons.md chars triggering anti-bloat warning
 MAX_RECOMMENDED_SKILLS = 4  # skill directory count above which selection accuracy tends to degrade
 NOTE_KINDS = ("lesson", "finding", "dead_end")
@@ -2671,6 +2695,211 @@ def template_digest(template: Path) -> str:
         sha.update(f"{path.relative_to(template).as_posix()}\n{len(data)}\n".encode())
         sha.update(data)
     return sha.hexdigest()
+
+
+def _resolve_active_modules_dir(
+    template: Path,
+    *,
+    fallback_harness_root: Path | None = None,
+) -> Path | None:
+    """Return the active ``modules/`` directory backing ``template``, if any."""
+
+    if template.name == "template":
+        sibling = template.parent / "modules"
+        if sibling.is_dir() and not sibling.is_symlink():
+            return sibling
+    if (
+        fallback_harness_root is not None
+        and not (template / RUNTIME_MODULES_PACKAGE).exists()
+    ):
+        fb = fallback_harness_root / "modules"
+        if fb.is_dir() and not fb.is_symlink():
+            return fb
+    return None
+
+
+def _effective_template_digest(
+    template: Path,
+    *,
+    fallback_harness_root: Path | None = None,
+) -> str:
+    """Return ``template_digest(template)`` unchanged unless predictor/shared ``modules/`` are active."""
+
+    base_dig = template_digest(template)
+    mod_root = _resolve_active_modules_dir(template, fallback_harness_root=fallback_harness_root)
+    if mod_root is None:
+        return base_dig
+    try:
+        specs = [s for s in load_modules_from_dir(mod_root) if s.is_predictor_callable]
+    except (ValueError, OSError):
+        return base_dig
+    if not specs:
+        return base_dig
+    sha = hashlib.sha256(b"ecogym.template-with-modules/1\n")
+    sha.update(base_dig.encode("ascii"))
+    for spec in sorted(specs, key=lambda s: s.id):
+        sha.update(f"\nmodule:{spec.id}\n".encode())
+        for fpath in sorted(spec.root.iterdir(), key=lambda p: p.name):
+            if fpath.name.startswith(".") or fpath.name in ("__pycache__", "contract_test.py"):
+                continue
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            if fpath.suffix not in (".py", ".toml"):
+                continue
+            data = fpath.read_bytes()
+            sha.update(f"{fpath.name}\n{len(data)}\n".encode())
+            sha.update(data)
+    return sha.hexdigest()
+
+
+def _materialize_sibling_modules_if_needed(
+    source_template: Path,
+    dest_program: Path,
+    *,
+    fallback_harness_root: Path | None = None,
+) -> None:
+    """Materialize predictor/shared ``modules/`` into ``dest_program/harness_modules`` when absent."""
+
+    if (dest_program / RUNTIME_MODULES_PACKAGE).exists():
+        return
+    mod_root = _resolve_active_modules_dir(source_template, fallback_harness_root=fallback_harness_root)
+    if mod_root is None:
+        return
+    with contextlib.suppress(ValueError, OSError):
+        materialize_modules_package(mod_root.parent, dest_program / RUNTIME_MODULES_PACKAGE)
+
+
+def _has_usable_sandbox_runtime(runtime: Any) -> bool:
+    """True when ``runtime`` is a real confinement-capable ``Runtime`` (not ``None`` or a unit-test stub)."""
+
+    if not isinstance(runtime, Runtime):
+        return False
+    py = runtime.python
+    roots = runtime.python_roots
+    if not roots:
+        return False
+    try:
+        py_path = Path(py)
+        if not py_path.is_file():
+            return False
+        resolved_py = py_path.resolve()
+        resolved_roots = [Path(r).resolve() for r in roots]
+        return any(
+            resolved_py.is_relative_to(r) or py_path.is_relative_to(Path(r0))
+            for r, r0 in zip(resolved_roots, roots, strict=True)
+        )
+    except (TypeError, OSError):
+        return False
+
+
+def _predictor_looks_runnable(pred_path: Path) -> bool:
+    """True iff ``pred_path`` defines ``class Predictor`` with a runnable fit/forecast interface."""
+
+    if pred_path.is_symlink() or not pred_path.is_file():
+        return False
+    src = _read_text(pred_path, 400_000)
+    if not src.strip():
+        return False
+    try:
+        tree = ast.parse(src, filename=pred_path.name)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "Predictor":
+            if node.bases:
+                return True
+            methods = {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if "fit" in methods and ("forecast" in methods or "forecast_step" in methods):
+                return True
+    return False
+
+
+_DIFF_HUNK_NEW_START_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _added_line_numbers_from_patch(patch: str) -> set[int]:
+    """Extract 1-indexed added line numbers in the post-image file from a unified diff patch."""
+
+    added: set[int] = set()
+    cur_line = 0
+    in_hunk = False
+    for raw in (patch or "").splitlines():
+        m = _DIFF_HUNK_NEW_START_RE.match(raw)
+        if m:
+            cur_line = int(m.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if raw.startswith("+") and not raw.startswith("+++"):
+            added.add(cur_line)
+            cur_line += 1
+        elif raw.startswith(" "):
+            cur_line += 1
+        elif (raw.startswith("-") and not raw.startswith("---")) or raw.startswith("\\"):
+            continue
+    return added
+
+
+def _suite_column_stems(tasks: Sequence[TaskSpec]) -> tuple[str, ...]:
+    """Return sorted distinct non-generic target and exogenous column stems across ``tasks``."""
+
+    stems: set[str] = set()
+    for group_stems in extract_target_stem_groups(tasks).values():
+        stems.update(group_stems)
+    for group_stems in _extract_exog_stem_groups(tasks).values():
+        stems.update(group_stems)
+    return tuple(sorted(stems))
+
+
+def _collect_candidate_patch_smell_warnings(
+    staging: Path,
+    changes: Sequence[Mapping[str, Any]],
+    tasks: Sequence[TaskSpec],
+) -> list[str]:
+    """Run non-blocking AST patch-smell advisories on added Python lines under ``template/`` and ``modules/``."""
+
+    stems = _suite_column_stems(tasks)
+    smells = []
+    for item in changes:
+        rel = str(item.get("path") or "")
+        if not rel.endswith(".py"):
+            continue
+        if not (rel.startswith("template/") or rel.startswith("modules/")):
+            continue
+        if rel.startswith("modules/") and rel.endswith("/contract_test.py"):
+            continue
+        fpath = staging / rel
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        if rel.startswith("template/"):
+            rel_sub = Path(rel).relative_to("template")
+            if _is_stock_builtin_ecotk_file(rel_sub, fpath):
+                continue
+        src = _read_text(fpath, 400_000)
+        if not src.strip():
+            continue
+        patch = str(item.get("patch") or "")
+        status = str(item.get("status") or "").strip().lower()
+        added_lines: set[int] | None = _added_line_numbers_from_patch(patch)
+        if not added_lines:
+            if status == "added":
+                added_lines = None
+            else:
+                continue
+        smells.extend(
+            analyze_patch_smells(
+                src,
+                path=rel,
+                added_lines=added_lines,
+                target_stems=stems,
+            )
+        )
+    return format_patch_smells(smells)
 
 
 def non_template_shell_digest(harness: Harness) -> str:
@@ -11279,10 +11508,23 @@ class EvolverTools:
             upgraded_backtest = False
             restored_ecotk: list[str] = []
             chk_seq = self._next()
+            keep_mods_tmp = self.root / "checks" / f"keep-mods-draft-{name}-{chk_seq:03d}"
             with self._lock:
                 self._reset_epochs[name] = self._reset_epochs.get(name, 0) + 1
-                _remove_path(target)
-                fork(self.incumbent, target)
+                preserved_mods = False
+                if (target / "modules").is_dir() and not (target / "modules").is_symlink():
+                    shutil.rmtree(keep_mods_tmp, ignore_errors=True)
+                    with contextlib.suppress(HarnessError, OSError):
+                        copy_tree(target / "modules", keep_mods_tmp)
+                        preserved_mods = keep_mods_tmp.is_dir()
+                try:
+                    _remove_path(target)
+                    fork(self.incumbent, target)
+                    if preserved_mods:
+                        _remove_path(target / "modules")
+                        copy_tree(keep_mods_tmp, target / "modules")
+                finally:
+                    shutil.rmtree(keep_mods_tmp, ignore_errors=True)
                 dst_tpl = target / "template"
                 _remove_path(dst_tpl)
                 copy_tree(src_tpl, dst_tpl)
@@ -11411,15 +11653,32 @@ class EvolverTools:
         target = self.work / "candidates" / name
         upgraded_backtest = False
         hygiene_warnings: list[str] = []
+        keep_mods_tmp = self.root / "checks" / f"keep-mods-{name}-{self._next():03d}"
         with self._lock:  # never two resets of one directory at once
             self._reset_epochs[name] = self._reset_epochs.get(name, 0) + 1
-            _remove_path(target)
-            if scope == "template" and base != "incumbent":
-                upgraded_backtest = _transplant_template(self.incumbent, source, target)
-            else:
-                fork(source, target)
-                if base != "incumbent":
-                    hygiene_warnings = instruction_warnings(target, local_selection=self.local_selection)
+            preserved_mods = False
+            if (
+                scope == "template"
+                and (target / "modules").is_dir()
+                and not (target / "modules").is_symlink()
+            ):
+                shutil.rmtree(keep_mods_tmp, ignore_errors=True)
+                with contextlib.suppress(HarnessError, OSError):
+                    copy_tree(target / "modules", keep_mods_tmp)
+                    preserved_mods = keep_mods_tmp.is_dir()
+            try:
+                _remove_path(target)
+                if scope == "template" and base != "incumbent":
+                    upgraded_backtest = _transplant_template(self.incumbent, source, target)
+                else:
+                    fork(source, target)
+                    if base != "incumbent":
+                        hygiene_warnings = instruction_warnings(target, local_selection=self.local_selection)
+                if scope == "template" and preserved_mods:
+                    _remove_path(target / "modules")
+                    copy_tree(keep_mods_tmp, target / "modules")
+            finally:
+                shutil.rmtree(keep_mods_tmp, ignore_errors=True)
             prepare_workspace_tree(target)
             if base == "incumbent":
                 self.bases.pop(name, None)
@@ -12233,18 +12492,25 @@ class EvolverTools:
         staging: Path,
         effective_agent_changed: bool,
         max_lines_by_path: Mapping[str, int],
+        allow_predictor_modules: bool = False,
     ) -> bool:
         """True when non-template edits are strictly bounded, linted doc edits paired with ``template/`` edits."""
 
         if effective_agent_changed or not changes:
             return False
-        if not any(str(item.get("path") or "").startswith("template/") for item in changes):
+        has_code_edit = any(
+            str(item.get("path") or "").startswith("template/")
+            or (allow_predictor_modules and str(item.get("path") or "").startswith("modules/"))
+            for item in changes
+        )
+        if not has_code_edit:
             return False
         shell_changes = [
             item
             for item in changes
             if not str(item.get("path") or "").startswith("template/")
             and str(item.get("path") or "") != "harness.toml"
+            and not (allow_predictor_modules and str(item.get("path") or "").startswith("modules/"))
         ]
         if not shell_changes:
             return False
@@ -12403,10 +12669,28 @@ class EvolverTools:
             epoch=epoch,
         )
         base_info = (base_label, base_scope, upgraded_bt, seeded_beh, base_reconciled)
+        suite_tasks_insp = [b.task for b in self._all_benches()]
         problems = term_problems(staging, self.forbidden)
         problems.extend(template_scratch_file_problems(staging))
-        problems.extend(target_stem_hardcoding_problems(staging, [b.task for b in self._all_benches()]))
+        problems.extend(target_stem_hardcoding_problems(staging, suite_tasks_insp))
         problems.extend(hook_problems(staging, self.runtime))
+        modules_present = (staging / "modules").exists() or (staging / "modules").is_symlink()
+        mod_validation_problems: list[str] = []
+        if modules_present:
+            suite_stems_insp = _suite_column_stems(suite_tasks_insp)
+            mod_validation_problems = validate_modules(
+                staging,
+                forbidden_terms=self.forbidden,
+                target_stems=suite_stems_insp,
+            )
+            problems.extend(mod_validation_problems)
+            if (
+                not mod_validation_problems
+                and (staging / "modules").is_dir()
+                and not (staging / "modules").is_symlink()
+                and _has_usable_sandbox_runtime(self.runtime)
+            ):
+                problems.extend(run_module_contract_tests(staging, self.runtime))
         mt_problems, model_tools_warnings, mt_scan = self._validate_template_model_tools(
             staging, all_benches=self._all_benches()
         )
@@ -12453,30 +12737,43 @@ class EvolverTools:
                     if not (self.pinned and k == "model")
                 ),
                 max_lines_by_path=caps,
+                allow_predictor_modules=True,
             ),
         )
         template_changed = diff_cls.template_changed
+        modules_changed = diff_cls.modules_changed
+        module_scopes = diff_cls.module_scopes
+        predictor_modules_affected = bool(
+            modules_changed and any(sc in ("predictor", "shared") for sc in module_scopes)
+        )
         non_template_paths = list(diff_cls.non_template_paths)
         effective_agent_changed = diff_cls.effective_agent_changed
         non_template_changed = diff_cls.non_template_changed
         bounded_lessons_only_ok = diff_cls.bounded_lessons_only_ok
         trivial_doc_edit_ok = diff_cls.trivial_doc_edit_ok
         if bool(getattr(self, "force_template_only", False)) and changes and not untouched_seeded:
-            if not template_changed:
+            if not (template_changed or diff_cls.predictor_only_modules):
                 problems.append(
                     f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 未修改 `template/` 下任何文件；"
                     "请在 `template/` 中做出实质建模改进后再提交。"
                 )
-            elif (non_template_paths or effective_agent_changed) and not bounded_lessons_only_ok:
-                offending = [*non_template_paths[:4]]
-                if effective_agent_changed:
-                    offending.append("harness.toml[agent]")
-                problems.append(
-                    f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 修改了超限非模板外壳"
-                    f"（{', '.join(offending)}）；冷启动引导阶段仅允许修改 `template/`（及 `harness.toml` summary），"
-                    f"或配套不超过 {TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行且通过检查的 "
-                    "`memory/lessons.md` 经验记录。"
-                )
+            else:
+                non_pred_paths = [
+                    p
+                    for p in non_template_paths
+                    if not (diff_cls.predictor_only_modules and p.startswith("modules/"))
+                ]
+                if (non_pred_paths or effective_agent_changed) and not bounded_lessons_only_ok:
+                    offending = [*non_pred_paths[:4]]
+                    if effective_agent_changed:
+                        offending.append("harness.toml[agent]")
+                    problems.append(
+                        f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 修改了超限非模板外壳"
+                        f"（{', '.join(offending)}）；冷启动引导阶段仅允许修改 `template/`"
+                        "（及 `harness.toml` summary），"
+                        f"或配套不超过 {TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行且通过检查的 "
+                        "`memory/lessons.md` 经验记录。"
+                    )
         ref_sums = self._ref_summaries(name, base_label=base_label, use_current_base=False)
         if (template_changed or non_template_changed) and harness.summary.strip() in ref_sums:
             warnings.append(_STALE_SUMMARY_WARN)
@@ -12496,17 +12793,22 @@ class EvolverTools:
         effective_non_template_changed = diff_cls.effective_non_template_changed
         scalar_only = (
             template_changed
+            and not modules_changed
             and not effective_non_template_changed
             and is_scalar_only_template_diff(ref_template, staging / "template")
         )
-        cand_tpl_digest_full = template_digest(staging / "template") if (staging / "template").is_dir() else None
+        cand_tpl_digest_full = (
+            _effective_template_digest(staging / "template")
+            if (staging / "template").is_dir()
+            else None
+        )
         cand_tpl_families = (
             self._extract_families(
                 staging / "template",
                 require_used=True,
                 runtime_reports=self._any_cached_template_reports(cand_tpl_digest_full),
             )
-            if (template_changed and (staging / "template").is_dir())
+            if ((template_changed or predictor_modules_affected) and (staging / "template").is_dir())
             else frozenset()
         )
         dead_end_checked = False
@@ -12542,8 +12844,46 @@ class EvolverTools:
             inspect_wall_deadline = self._monotonic_wall_deadline(
                 reserve_seconds=CHECK_CANDIDATE_RESERVE_SECONDS
             )
-        if template_changed and not untouched_seeded:
-            cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
+        if changes and not untouched_seeded:
+            warnings.extend(_collect_candidate_patch_smell_warnings(staging, changes, suite_tasks_insp))
+        predictor_or_module_changed = any(
+            item["path"] == "template/predictor.py" or item["path"].startswith("modules/")
+            for item in changes
+        )
+        if (
+            predictor_or_module_changed
+            and not untouched_seeded
+            and not mod_validation_problems
+            and not mt_scan.get("uses_model_tools")
+            and (staging / "template" / "predictor.py").is_file()
+            and _predictor_looks_runnable(staging / "template" / "predictor.py")
+            and _has_usable_sandbox_runtime(self.runtime)
+        ):
+            inv_res = run_schema_renaming_invariance_probe(staging / "template", self.runtime)
+            if inv_res.get("checked") and not inv_res.get("passed"):
+                inv_reason = str(inv_res.get("reason") or "invariance_failed")
+                inv_err = str(inv_res.get("error") or "").strip()
+                inv_err_low = inv_err.lower()
+                is_sandbox_launch_err = inv_reason == "empty_output" and any(
+                    tok in inv_err_low
+                    for tok in ("sandbox-exec", "operation not permitted", "bwrap:", "setpriv:")
+                )
+                if is_sandbox_launch_err:
+                    pass
+                elif inv_reason.startswith("schema_renaming_divergence"):
+                    problems.append(
+                        f"黑盒列名置换不变性探针失败（{inv_reason}）："
+                        "在相同数值与角色元数据下仅匿名重命名列名即导致预测结果偏移；"
+                        "请移除按列名/词干的条件分支，改用 `spec['targets']`、`spec['columns']` 角色与通用统计量驱动。"
+                    )
+                else:
+                    detail = inv_err or inv_reason
+                    problems.append(
+                        f"黑盒列名置换不变性探针失败（{inv_reason}）：{detail}；"
+                        "预测程序必须在匿名重命名的合法合成 Schema 上正常执行并输出有限且一致的预测。"
+                    )
+        if (template_changed or predictor_modules_affected) and not untouched_seeded:
+            cand_tpl_digest = cand_tpl_digest_full or _effective_template_digest(staging / "template")
             all_benches_insp = self._all_benches()
             cache_hit_check = self._is_stage_cached(
                 cand_tpl_digest, all_benches_insp, stage=LOCAL_STAGE, cache=self._judged
@@ -13655,6 +13995,7 @@ class EvolverTools:
                 raw_proposal,
                 is_placeholder=is_placeholder_prop,
                 template_mechanisms=cand_profile["mechanism_tags"],
+                require_attribution=True,
             ))
         status = (
             "unchanged" if (not changes or untouched_seeded)
@@ -13665,9 +14006,12 @@ class EvolverTools:
         agent_changed = effective_agent_changed
         template_only = (
             status == "proposed"
-            and template_changed
-            and not agent_changed
-            and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
+            and is_fast_track_template_only_changes(
+                changes,
+                incumbent_root=self.incumbent.root,
+                candidate_root=staging,
+                agent_changed=agent_changed,
+            )
         )
         trivial_doc_edit = bool(
             status == "proposed"
@@ -13679,6 +14023,11 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  **(
+                      {"modules_changed": True, "module_scopes": list(module_scopes)}
+                      if modules_changed
+                      else {}
+                  ),
                   **({"runtime_speedup": dict(runtime_speedup_meta)} if runtime_speedup_meta is not None else {}),
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
                   **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
@@ -14014,7 +14363,8 @@ class EvolverTools:
             if run_probes is not None
             else bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
         )
-        key = template_digest(template)
+        inc_root = getattr(getattr(self, "incumbent", None), "root", None)
+        key = _effective_template_digest(template, fallback_harness_root=inc_root)
         bench_digs = tuple(b.digest for b in benches)
         mt_dig = self._model_tools_digest()
         cache_key = (key, bench_digs)
@@ -14165,6 +14515,11 @@ class EvolverTools:
                             prog_d = folder / f"{prefix}-diag-{b.task.id.replace(':', '_')}"
                             shutil.rmtree(prog_d, ignore_errors=True)
                             shutil.copytree(template, prog_d)
+                            _materialize_sibling_modules_if_needed(
+                                template,
+                                prog_d,
+                                fallback_harness_root=inc_root,
+                            )
                             try:
                                 _rep_d, ev_b = _call_judge_program(
                                     judge_program,
@@ -14334,6 +14689,11 @@ class EvolverTools:
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
             shutil.copytree(template, program)
+            _materialize_sibling_modules_if_needed(
+                template,
+                program,
+                fallback_harness_root=inc_root,
+            )
             planned_scenarios: list[ProbeScenario] | None = None
             if (
                 stage == LOCAL_STAGE
@@ -15039,7 +15399,20 @@ class EvolverTools:
         if shown.get("ok") and self.fast_track_active and not shown.get("template_only"):
             changed_paths = [str(item.get("path") or "") for item in shown.get("changes", [])]
             has_tpl = any(p.startswith("template/") for p in changed_paths)
-            non_tpl = [p for p in changed_paths if p and not p.startswith("template/") and p != "harness.toml"]
+            mod_scopes_chk = tuple(shown.get("module_scopes") or ())
+            pred_only_mods_chk = bool(
+                shown.get("modules_changed")
+                and mod_scopes_chk
+                and all(sc == "predictor" for sc in mod_scopes_chk)
+            )
+            non_tpl = [
+                p
+                for p in changed_paths
+                if p
+                and not p.startswith("template/")
+                and p != "harness.toml"
+                and not (pred_only_mods_chk and p.startswith("modules/"))
+            ]
             is_triv_doc = bool(result.get("trivial_doc_edit"))
             is_lessons_bounded = bool(is_triv_doc and non_tpl == ["memory/lessons.md"])
             if self.force_template_only:
@@ -15055,12 +15428,12 @@ class EvolverTools:
                     shown["ok"] = False
                     shown["status"] = "invalid"
                     rejected_post = True
-            elif has_tpl and non_tpl and not is_triv_doc:
+            elif (has_tpl or pred_only_mods_chk) and non_tpl and not is_triv_doc:
                 shown["warnings"] = [
                     *shown.get("warnings", []),
                     f"ℹ 协同进化路由提示：候选 {name} 包含实质性非模板改动（{', '.join(non_tpl[:3])}），"
-                    "若入选终审将自动进入配对内循环智能体评测以实测指令/技能/钩子收益"
-                    "（仅附带 ≤ 40 行 `memory/lessons.md` 或 ≤ 15 行 `instructions.md` "
+                    "若入选终审将自动进入配对内循环智能体评测以实测指令/技能/钩子/模块收益"
+                    "（仅改动 `scope=\"predictor\"` 模块或附带 ≤ 40 行 `memory/lessons.md` / ≤ 15 行 `instructions.md` "
                     "的轻量经验更新仍保留快速通道资格）。",
                 ]
         if rejected_post:
@@ -16064,6 +16437,7 @@ class EvolverTools:
                 "silent_fallback_warning",
                 "stderr_warning",
                 "tiny_n_collapse_advisory",
+                "gain_concentration_warning",
             ):
                 if item.get(warn_key):
                     _add_warn(str(item[warn_key]))
@@ -16518,6 +16892,20 @@ class EvolverTools:
             if noop_warn_variants
             else ""
         )
+        gain_conc_warn_variants = [
+            f"{item['name']}({float((item.get('gain_concentration') or {}).get('top1_share') or 0.0):.0%})"
+            for item in results
+            if item.get("status") == "ok"
+            and isinstance(item.get("gain_concentration"), Mapping)
+            and item["gain_concentration"].get("is_concentrated_patch_risk")
+        ]
+        gain_conc_note = (
+            f"单任务/单组增益集中度预警：变体 {'、'.join(gain_conc_warn_variants[:4])} "
+            "的正向增益高度集中于单一任务/数据组（详见各变体的 `gain_concentration`），"
+            "请复核是否为共性根因提取出的可泛化能力而非单任务补丁。"
+            if gain_conc_warn_variants
+            else ""
+        )
         return {"scope": scope_norm, "incumbent_mean": base,
                 "tasks": [bench.task.id for bench in active_benches],
                 "variants": results, "left": left_out,
@@ -16557,6 +16945,7 @@ class EvolverTools:
                         + diag_note
                         + bb_note
                         + dead_h_note
+                        + gain_conc_note
                         + pair_note
                         + "本地检验期比隐藏期短得多：以多个任务的平均增益、双折前滚增益（walk_forward_gain）、"
                         "分组一致性（group_gains/group_split）、误差相关性（err_corr）与纯样本外因果凸融合增益"
@@ -16754,7 +17143,9 @@ class EvolverTools:
                         "problem": "没有 predictor.py：变体应是扁平的 template/ 目录副本（predictor.py 直接位于 "
                                    f"variants/{name}/ 根目录），例如 "
                                    f"rm -rf variants/{name} && cp -r candidates/a/template variants/{name}"}, None
-            cand_dig = template_digest(template)
+            cand_dig = _effective_template_digest(
+                template, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
+            )
             was_cached = self._is_stage_cached(cand_dig, active, stage=LOCAL_STAGE, cache=self._judged)
             try:
                 reports = self._judge_template(
@@ -17171,6 +17562,21 @@ class EvolverTools:
             out["group_split"] = bool(
                 len(g_means) >= 2 and max(g_means.values()) > SCREEN_TIE and min(g_means.values()) < -SCREEN_TIE
             )
+        paired_task_gains = {
+            tid: float(t_ent["delta"])
+            for tid, t_ent in tasks.items()
+            if not t_ent.get("skipped_empty")
+            and isinstance(t_ent.get("delta"), (int, float))
+            and not isinstance(t_ent.get("delta"), bool)
+        }
+        if paired_task_gains:
+            gain_conc = compute_gain_concentration(
+                paired_task_gains,
+                group_gains=out.get("group_gains"),
+            )
+            out["gain_concentration"] = gain_conc
+            if gain_conc.get("is_concentrated_patch_risk") and gain_conc.get("warning"):
+                out["gain_concentration_warning"] = str(gain_conc["warning"])
         if task_gaps:
             mean_gap = float(sum(task_gaps) / len(task_gaps))
             g_gap_means = {g: float(sum(vs) / len(vs)) for g, vs in sorted(group_gaps.items()) if vs}
@@ -25815,12 +26221,16 @@ def evolver_follow_up(
             "差距最大的一组，同一版 Harness、同一个任务。看两个智能体在哪一步做了不同的选择、各自把时间花在哪里、"
             "差回合为什么没有做对。",
             "然后判断候选要不要据此修改：要改就改，并重新用 check_candidate 检查；不需要改就不要改。"
-            "注意：若已有候选通过 `check_candidate` 且 `template_only: true`（仅修改 `template/`），"
+            "修改时请先归因跨任务共性根因、杜绝单任务“打补丁”，"
+            "确定性通用规则/校验/原语可抽离至纯 CPU Mode A 能力模块 `modules/<id>/`。"
+            "注意：若已有候选通过 `check_candidate` 且 `template_only: true`"
+            '（仅修改 `template/` 或 `scope="predictor"` 模块），'
             "复盘总结请优先用 `note` 工具记录；附带 ≤ "
             f"{TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行 `memory/lessons.md` 或 ≤ "
             f"{TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['instructions.md']} 行 `instructions.md` "
-            "的轻量经验更新仍保留快速通道资格，但超出该上限或改动其他非 `template/` 工作流/技能/钩子文件"
-            "将自动转入配对内循环智能体评测（仅当确认必须实质改动指令/流程且收益明确时再改）。",
+            "的轻量经验更新仍保留快速通道资格，但超出该上限或改动 "
+            "`agent_tool`/`shared`/`audit_rule` 模块及其他非 `template/` 工作流/技能/钩子文件"
+            "将自动转入配对内循环智能体评测（仅当确认必须实质改动指令/流程/交互能力且收益明确时再改）。",
             "最终回复里先写一段你从这两份会话记录里看到的差别，再写各候选的方向、依据和预期。",
             "", "上一段会话的最终回复（节选）：", "", reply.strip()[-1500:] or "（没有）",
         ])
@@ -28241,7 +28651,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           unused_acquired_packages: Sequence[str] = (),
           is_model_family_branch: bool = False,
           relay_stage: int | None = None,
-          prior_cold_start_template_lost: bool = False) -> str:
+          prior_cold_start_template_lost: bool = False,
+          has_modules: bool = False) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
@@ -28564,12 +28975,19 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         f"- 候选：{candidate_list}{seed_note}，直接修改，"
         "或先用 `reset_candidate` 换成在任版本或某个存档版本；",
         "- 理由：写在工作区根目录的 `proposals/<名字>.md`（已有模板），不要放进候选目录——候选目录里的每个文件都会成为"
-        "这个 Harness 的一部分，交给内循环智能体；建议在提案顶部添加结构化假设头（YAML Frontmatter）"
-        "以便宿主自动核销：\n"
+        "这个 Harness 的一部分，交给内循环智能体；建议在提案顶部填好结构化根因归因与假设头（YAML Frontmatter）"
+        "以便宿主自动核销并防范单任务补丁：\n"
         "  ```yaml\n"
         "  ---\n"
         "  base: incumbent\n"
         "  evidence_refs: [triage.md, data_atlas.md]\n"
+        "  observed_failure: '跨组长时距残差漂移或探针失效现象'\n"
+        "  root_cause_class: nonstationarity_drift\n"
+        "  root_cause: '失效背后的统计/物理/结构根因（禁止写单任务打补丁）'\n"
+        "  generalizable_capability: '抽离出的可迁移通用能力'\n"
+        "  capability_form: code_module\n"
+        "  why_not_patch: '说明为何在未见任务/换列名/换尺度后依然成立'\n"
+        "  transfer_scope: '触发该能力的可观测统计/角色工况'\n"
         "  mechanism_tags: [cross_target_coupling]\n"
         "  edit_scope: [template_feature]\n"
         "  expected_direction: {overall: '+', h1: '+', h6: '+'}\n"
@@ -28578,6 +28996,13 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "  ablation_variants: []\n"
         "  ---\n"
         "  ```",
+        "- **Mode A 能力模块（`modules/<id>/`，纯 CPU）**："
+        "可按需将跨任务复用的确定性规则、变换、校准、约束、诊断或审计原语"
+        "封装为 `modules/<id>/{module.toml, impl.py, contract_test.py}`"
+        "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`），"
+        "`predictor`/`shared` 自动挂载为 `harness_modules` 供 `predictor.py` 导入，"
+        "`agent_tool`/`shared` 通过沙箱 MCP 暴露给内循环；"
+        "`check_candidate` 会运行模块契约自测与黑盒列名置换不变性探针。",
         "- 用 `check_candidate` 检查每个候选。没有通过检查、与在任版本或以往比较过的版本相同的候选不会运行；"
         "两个候选的改动大部分相同时会有提醒。可选 `hooks/audit_submission.py` 会做语法与沙箱冒烟测试。",
         *(
@@ -28675,6 +29100,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "- `triage.md`：自动分诊报告"
         "（结构复杂度、分相位/工况残差、提交损耗、本地→隐藏期反转与分时距瓶颈，建议最先读）；",
+        *(
+            [
+                "- `modules.md`：当前在任 Mode A 代码能力模块（`modules/`）清单、"
+                "归因与实测调用/报错遥测（优先修复报错或退役零调用模块）；"
+            ]
+            if has_modules
+            else []
+        ),
         *(["- `experience_bank.md`：结构化进化经验库（已确认机制、边界条件、过拟合陷阱、已证伪死路与盲区审计）；"]
           if has_experience_bank else []),
         *(["- `attribution_ledger.md`：改动机制 ↔ 预期 ↔ 本地双折 ↔ 隐藏期实测对账与 6 态裁决；"]
@@ -30096,6 +30529,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         ),
         relay_stage=relay_stage_num,
         prior_cold_start_template_lost=prior_tpl_lost,
+        has_modules=bool(evidence.get("modules")),
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:

@@ -173,6 +173,7 @@ from ..harness import (
     store,
     term_problems,
 )
+from ..harness.modules import scan_predictor_module_usage
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
@@ -188,6 +189,11 @@ from .beam import (
     is_seed_only_frontier,
     render_beam_brief,
     select_top_k_frontier,
+)
+from .diff_policy import (
+    changed_module_scopes,
+    is_fast_track_template_only_changes,
+    is_predictor_only_modules,
 )
 from .ensemble import version_diversity
 from .evidence import related_runs
@@ -1672,20 +1678,34 @@ def _is_trivial_doc_only_shell_edit(
     agent_changed: bool,
     *,
     harness: Harness | None = None,
+    incumbent_root: Path | None = None,
     local_selection: str = DEFAULT_LOCAL_SELECTION,
     forbidden_terms_list: Collection[str] | None = None,
 ) -> bool:
-    """True when a candidate edits ``template/`` plus only bounded linted doc edits (<=40 lines in
-    ``memory/lessons.md`` and/or <=15 lines in ``instructions.md``) with clean ``term_problems``,
-    ``PROMPT_BLOAT_CHARS`` compliance, and zero ``instruction_warnings``."""
+    """True when a candidate edits ``template/`` (and optionally predictor-only ``modules/``) plus only bounded
+    linted doc edits (<=40 lines in ``memory/lessons.md`` and/or <=15 lines in ``instructions.md``) with clean
+    ``term_problems``, ``PROMPT_BLOAT_CHARS`` compliance, and zero ``instruction_warnings``."""
 
     if agent_changed or not changes:
         return False
-    if not any(str(item.get("path") or "").startswith("template/") for item in changes):
+    has_mod_changes = any(str(item.get("path") or "").startswith("modules/") for item in changes)
+    predictor_only_mods = False
+    if has_mod_changes:
+        scopes = changed_module_scopes(changes, incumbent_root, getattr(harness, "root", None))
+        if not is_predictor_only_modules(scopes):
+            return False
+        predictor_only_mods = True
+    if not any(
+        str(item.get("path") or "").startswith("template/")
+        or (predictor_only_mods and str(item.get("path") or "").startswith("modules/"))
+        for item in changes
+    ):
         return False
     shell_changes = [
         item for item in changes
-        if not str(item.get("path") or "").startswith("template/") and str(item.get("path") or "") != "harness.toml"
+        if not str(item.get("path") or "").startswith("template/")
+        and str(item.get("path") or "") != "harness.toml"
+        and not (predictor_only_mods and str(item.get("path") or "").startswith("modules/"))
     ]
     if not shell_changes:
         return False
@@ -10829,18 +10849,21 @@ class Evolution:
             }
         else:
             agent_changed = raw_cand_agent != raw_inc_agent
-        is_template_only_diff = (
-            not agent_changed
-            and any(item["path"].startswith("template/") for item in changes)
-            and all(item["path"].startswith("template/") or item["path"] == "harness.toml" for item in changes)
-        )
         harness_obj = candidate.get("harness")
+        inc_root = getattr(incumbent, "root", None)
+        is_template_only_diff = is_fast_track_template_only_changes(
+            changes,
+            incumbent_root=inc_root,
+            candidate_root=getattr(harness_obj, "root", None),
+            agent_changed=agent_changed,
+        )
         is_trivial_doc_edit = (
             not is_template_only_diff
             and _is_trivial_doc_only_shell_edit(
                 changes,
                 agent_changed,
                 harness=harness_obj,
+                incumbent_root=inc_root,
                 local_selection=getattr(self.config, "local_selection", DEFAULT_LOCAL_SELECTION),
                 forbidden_terms_list=forbidden_terms(self.tasks) if getattr(self, "tasks", None) else (),
             )
@@ -13508,6 +13531,11 @@ class Evolution:
                 **_scored_program(scored),
                 **({"model_tool_device_used": rec_dev} if rec_dev else {}),
                 **({"model_tool_devices_used": rec_devs} if rec_devs else {}),
+                **(
+                    {"module_telemetry": dict(finished["module_telemetry"])}
+                    if isinstance(finished.get("module_telemetry"), Mapping)
+                    else {}
+                ),
                 "score_limits_match": started.get("limits") == asdict(self.config.limits),
             }
             if not usable(entry):
@@ -13628,11 +13656,28 @@ class Evolution:
             bench = self.benches[task.id]
             diag_sum: dict[str, Any] | None = None
             probe_sum: dict[str, Any] | None = None
+            ft_mod_telem: dict[str, Any] | None = None
             with tempfile.TemporaryDirectory(prefix="fast-template-", dir=scratch_root()) as tmp:
                 program_dir = Path(tmp) / "template"
                 program_dir.mkdir()
                 try:
-                    prog_digest = snapshot_program(harness.root / "template", program_dir)
+                    mod_dir = harness.root / "modules"
+                    harness_modules_dir = mod_dir if (mod_dir.is_dir() and not mod_dir.is_symlink()) else None
+                    prog_digest = snapshot_program(
+                        harness.root / "template",
+                        program_dir,
+                        harness_modules_dir=harness_modules_dir,
+                    )
+                    if harness_modules_dir is not None:
+                        h_mods = getattr(harness, "modules", ())
+                        if h_mods:
+                            mod_ids = [m.id for m in h_mods]
+                            ft_mod_telem = {
+                                "calls": {},
+                                "errors": {},
+                                "available": mod_ids,
+                                "predictor_modules_used": scan_predictor_module_usage(program_dir, mod_ids),
+                            }
                     def _scored_judge(*j_args: Any, **j_kwargs: Any) -> tuple[dict[str, Any], Any]:
                         return _call_judge_program(
                             judge_program, *j_args, check_runtime_diagnostics=False, **j_kwargs
@@ -13748,6 +13793,7 @@ class Evolution:
                 ],
                 **({"diagnostics": diag_sum} if diag_sum is not None else {}),
                 **({"probes": probe_sum} if probe_sum is not None else {}),
+                **({"module_telemetry": ft_mod_telem} if ft_mod_telem is not None else {}),
             })
             self._evaluations[ep_id] = evaluation
             if notify:
@@ -14048,6 +14094,7 @@ class Evolution:
                               "error": f"{type(error).__name__}: {error}"[:1000], "attempt": attempt})
                 entry.pop("model_tool_device_used", None)
                 entry.pop("model_tool_devices_used", None)
+                entry.pop("module_telemetry", None)
                 failures += 1
                 if failures > self.config.retries:
                     break
@@ -14085,6 +14132,10 @@ class Evolution:
                 entry["model_tool_devices_used"] = ep_devs
             else:
                 entry.pop("model_tool_devices_used", None)
+            if isinstance(result.get("module_telemetry"), Mapping):
+                entry["module_telemetry"] = dict(result["module_telemetry"])
+            else:
+                entry.pop("module_telemetry", None)
             entry.pop("error", None)
             if result["status"] != "infra_failed":
                 entry.pop("upstream_error", None)

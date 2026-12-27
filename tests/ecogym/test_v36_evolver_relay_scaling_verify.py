@@ -1408,7 +1408,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
-        self.assertEqual(mod.DEFAULT_RELEASE, "v36")
+        self.assertEqual(mod.DEFAULT_RELEASE, "v37")
         nb_b = json.loads((REPO_ROOT / mod.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
         c4_src = "".join(nb_b["cells"][4]["source"])
         _base_cfg, domain_cfgs = mod._extract_cell4_static_configs(c4_src)
@@ -1416,7 +1416,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
         self.assertTrue(multi_stage)
         for cfg in multi_stage:
             self.assertEqual(cfg["evolver_minutes"], 75.0)
-        self.assertEqual(mod.check_release(REPO_ROOT, release_tag="v36", require_dist=False), [])
+        self.assertEqual(mod.check_release(REPO_ROOT, release_tag=mod.DEFAULT_RELEASE, require_dist=False), [])
 
 
 if __name__ == "__main__":

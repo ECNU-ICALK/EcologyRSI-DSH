@@ -256,9 +256,11 @@ def _template_direct_look(label: str, harness: str, task: str, *, expected_diges
     template_dir = resolved.root / "template"
     if not (template_dir / "predictor.py").is_file():
         return None
+    mod_dir = resolved.root / "modules"
+    harness_modules_dir = mod_dir if (mod_dir.is_dir() and not mod_dir.is_symlink()) else None
     try:
         with tempfile.TemporaryDirectory(prefix="ecogym-tpl-digest-") as tmp:
-            actual = snapshot(template_dir, Path(tmp) / "template")
+            actual = snapshot(template_dir, Path(tmp) / "template", harness_modules_dir=harness_modules_dir)
     except (ToolError, OSError):
         return None
     if expected_digest and actual != expected_digest:
@@ -2584,9 +2586,11 @@ def _extract_template_direct(look: Look, scratch: Path) -> tuple[list[tuple[str,
             template_dir = resolved.root / "template"
             if not (template_dir / "predictor.py").is_file():
                 raise FileNotFoundError(f"{template_dir}: missing predictor.py")
+            mod_dir = resolved.root / "modules"
+            harness_modules_dir = mod_dir if (mod_dir.is_dir() and not mod_dir.is_symlink()) else None
             target = scratch / f"program-{index}"
             target.mkdir(parents=True, exist_ok=False)
-            actual = snapshot(template_dir, target)
+            actual = snapshot(template_dir, target, harness_modules_dir=harness_modules_dir)
             expected = look.program_digests.get(episode)
             if expected and actual != expected:
                 shutil.rmtree(target, ignore_errors=True)
