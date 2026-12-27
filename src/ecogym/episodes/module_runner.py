@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -21,6 +20,7 @@ from typing import Any
 from ..harness.modules import (
     RUNTIME_MODULES_PACKAGE,
     ModuleSpec,
+    copy_module_python_tree,
     load_modules,
     load_modules_from_dir,
     materialize_modules_from_dir,
@@ -38,6 +38,9 @@ MAX_STAGED_DATA_BYTES = 40_000_000
 INVARIANCE_ATOL = 1e-7
 
 _CONTRACT_TEST_RUNNER = r"""
+import importlib
+import importlib.machinery
+import importlib.util
 import inspect
 import os
 import random
@@ -45,8 +48,8 @@ import runpy
 import sys
 import unittest
 
-test_path, mod_dir, stage_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path[:0] = [mod_dir, stage_dir]
+test_path, mod_dir, stage_dir, mod_id = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+sys.path[:0] = [stage_dir, mod_dir]
 random.seed(0)
 try:
     import numpy as np
@@ -54,10 +57,41 @@ try:
 except Exception:
     pass
 
+pkg_name = f"harness_modules.{mod_id}"
+local_stems = {
+    os.path.splitext(fn)[0]
+    for fn in os.listdir(mod_dir)
+    if fn.endswith(".py") and fn not in ("__init__.py", "contract_test.py") and not fn.startswith(".")
+}
+
+
+class _AliasLoader:
+    def __init__(self, target_name):
+        self._target_name = target_name
+
+    def create_module(self, spec):
+        return importlib.import_module(self._target_name)
+
+    def exec_module(self, module):
+        pass
+
+
+class _LocalPkgAliasFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if path is None and "." not in fullname and fullname in local_stems:
+            real_name = f"{pkg_name}.{fullname}"
+            if importlib.util.find_spec(real_name) is not None:
+                return importlib.machinery.ModuleSpec(fullname, _AliasLoader(real_name))
+        return None
+
+
+importlib.import_module(pkg_name)
+sys.meta_path.insert(0, _LocalPkgAliasFinder())
+
 ran_exit = False
 ns = {}
 try:
-    ns = runpy.run_path(test_path, run_name="__main__")
+    ns = runpy.run_module(f"{pkg_name}.contract_test", run_name="__main__")
 except SystemExit as exc:
     ran_exit = True
     code = exc.code
@@ -89,7 +123,7 @@ if not ran_exit:
 """
 
 _MODULE_EXEC_RUNNER = r"""
-import importlib.util
+import importlib
 import inspect
 import json
 import math
@@ -104,7 +138,7 @@ proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
 sys.stdout = sys.stderr
 
 mod_dir, stage_dir = sys.argv[1], sys.argv[2]
-sys.path[:0] = [mod_dir, stage_dir]
+sys.path[:0] = [stage_dir, mod_dir]
 random.seed(0)
 try:
     import numpy as np
@@ -145,14 +179,10 @@ def _send(obj):
 try:
     payload = json.load(sys.stdin)
     ep = str(payload.get("entrypoint") or "impl:run")
+    mod_id = str(payload.get("module_id") or "").strip()
     mod_stem, fn_name = ep.split(":", 1)
-    file_path = os.path.join(mod_dir, f"{mod_stem}.py")
-    spec = importlib.util.spec_from_file_location(mod_stem, file_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load {mod_stem}.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_stem] = mod
-    spec.loader.exec_module(mod)
+    pkg_mod_name = f"harness_modules.{mod_id}.{mod_stem}" if mod_id else mod_stem
+    mod = importlib.import_module(pkg_mod_name)
     fn = getattr(mod, fn_name, None)
     if not callable(fn):
         raise RuntimeError(f"entrypoint {ep!r} is not callable")
@@ -191,7 +221,7 @@ except Exception as exc:
 """
 
 _AUDIT_RULE_RUNNER = r"""
-import importlib.util
+import importlib
 import inspect
 import json
 import os
@@ -204,20 +234,16 @@ proto = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
 sys.stdout = sys.stderr
 
 mod_dir, stage_dir = sys.argv[1], sys.argv[2]
-sys.path[:0] = [mod_dir, stage_dir]
+sys.path[:0] = [stage_dir, mod_dir]
 random.seed(0)
 
 try:
     payload = json.load(sys.stdin)
     ep = str(payload.get("entrypoint") or "impl:run")
+    mod_id = str(payload.get("module_id") or "").strip()
     mod_stem, fn_name = ep.split(":", 1)
-    file_path = os.path.join(mod_dir, f"{mod_stem}.py")
-    spec = importlib.util.spec_from_file_location(mod_stem, file_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load {mod_stem}.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_stem] = mod
-    spec.loader.exec_module(mod)
+    pkg_mod_name = f"harness_modules.{mod_id}.{mod_stem}" if mod_id else mod_stem
+    mod = importlib.import_module(pkg_mod_name)
     fn = getattr(mod, fn_name, None)
     if not callable(fn):
         raise RuntimeError(f"audit_rule entrypoint {ep!r} is not callable")
@@ -551,15 +577,30 @@ def _run_confined(
 
 
 def _copy_module_py_files(src_dir: Path, dst_dir: Path, *, include_tests: bool = False) -> None:
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src_dir.iterdir(), key=lambda p: p.name):
-        if item.name.startswith(".") or item.name == "__pycache__":
-            continue
-        if not include_tests and item.name == "contract_test.py":
-            continue
-        if item.is_symlink() or not item.is_file() or item.suffix != ".py":
-            continue
-        shutil.copyfile(item, dst_dir / item.name)
+    copy_module_python_tree(src_dir, dst_dir, include_tests=include_tests)
+
+
+def _stage_module_package(
+    modules_root: Path | None,
+    spec: ModuleSpec,
+    stage_dir: Path,
+    *,
+    include_tests: bool = False,
+) -> Path:
+    """Stage ``spec`` under ``stage_dir/harness_modules/<spec.id>/`` as a proper Python package."""
+
+    pkg_root = stage_dir / RUNTIME_MODULES_PACKAGE
+    if modules_root is not None:
+        with contextlib.suppress(ValueError, OSError):
+            materialize_modules_from_dir(modules_root, pkg_root)
+    pkg_root.mkdir(parents=True, exist_ok=True)
+    if not (pkg_root / "__init__.py").is_file():
+        (pkg_root / "__init__.py").write_text("", encoding="utf-8")
+    mod_stage = pkg_root / spec.id
+    _copy_module_py_files(spec.root, mod_stage, include_tests=include_tests)
+    if not (mod_stage / "__init__.py").is_file():
+        (mod_stage / "__init__.py").write_text("", encoding="utf-8")
+    return mod_stage
 
 
 def run_module_contract_tests(
@@ -581,6 +622,7 @@ def run_module_contract_tests(
 
     eff_timeout = max(0.5, float(timeout_seconds))
     failures: list[str] = []
+    mods_root = Path(harness_root) / "modules"
     for spec in specs:
         test_file = spec.root / "contract_test.py"
         if test_file.is_symlink() or not test_file.is_file():
@@ -589,9 +631,7 @@ def run_module_contract_tests(
         with tempfile.TemporaryDirectory(prefix="ecogym-modtest-", dir=scratch_root()) as tmp:
             stage_dir = Path(tmp)
             try:
-                mod_stage = stage_dir / "mod_under_test"
-                _copy_module_py_files(spec.root, mod_stage, include_tests=True)
-                materialize_modules_package(harness_root, stage_dir / RUNTIME_MODULES_PACKAGE)
+                mod_stage = _stage_module_package(mods_root, spec, stage_dir, include_tests=True)
                 argv = [
                     str(runtime.python),
                     "-P",
@@ -602,6 +642,7 @@ def run_module_contract_tests(
                     str(mod_stage / "contract_test.py"),
                     str(mod_stage),
                     str(stage_dir),
+                    spec.id,
                 ]
                 try:
                     rc, stdout, stderr, timed_out = _run_confined(
@@ -659,10 +700,7 @@ def run_sandboxed_module(
     with tempfile.TemporaryDirectory(prefix="ecogym-module-", dir=scratch_root()) as tmp:
         stage_dir = Path(tmp)
         try:
-            mod_stage = stage_dir / "mod"
-            _copy_module_py_files(spec.root, mod_stage, include_tests=False)
-            with contextlib.suppress(ValueError, OSError):
-                materialize_modules_from_dir(modules_root, stage_dir / RUNTIME_MODULES_PACKAGE)
+            mod_stage = _stage_module_package(modules_root, spec, stage_dir, include_tests=False)
 
             staged_data: Path | None = None
             if (
@@ -691,6 +729,7 @@ def run_sandboxed_module(
                     staged_data = None
 
             payload = {
+                "module_id": spec.id,
                 "entrypoint": spec.entrypoint,
                 "args": jsonable(dict(args or {})),
                 "data_dir": str(staged_data) if staged_data is not None else None,
@@ -775,11 +814,9 @@ def run_audit_rule_modules(
         with tempfile.TemporaryDirectory(prefix="ecogym-auditmod-", dir=scratch_root()) as tmp:
             stage_dir = Path(tmp)
             try:
-                mod_stage = stage_dir / "mod"
-                _copy_module_py_files(spec.root, mod_stage, include_tests=False)
-                with contextlib.suppress(ValueError, OSError):
-                    materialize_modules_from_dir(modules_root, stage_dir / RUNTIME_MODULES_PACKAGE)
+                mod_stage = _stage_module_package(modules_root, spec, stage_dir, include_tests=False)
                 payload = {
+                    "module_id": spec.id,
                     "entrypoint": spec.entrypoint,
                     "summary": jsonable(summary),
                     "selection": jsonable(selection),

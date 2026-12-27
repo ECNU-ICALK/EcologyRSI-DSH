@@ -288,10 +288,12 @@ class HarnessInstallSnapshotAndServiceTests(unittest.TestCase):
 
             ep_root = base / "ep"
             harness.install(ep_root)
-            # Mounted modules dir files are read-only (0o444)
-            mounted_impl = ep_root / "harness" / "modules" / "shrink_rule" / "impl.py"
+            # Mounted modules dir files are read-only (0o444) and dirs are read-only (0o555)
+            mounted_dir = ep_root / "harness" / "modules" / "shrink_rule"
+            mounted_impl = mounted_dir / "impl.py"
             self.assertTrue(mounted_impl.is_file())
             self.assertEqual(stat.S_IMODE(mounted_impl.stat().st_mode) & 0o222, 0)
+            self.assertEqual(stat.S_IMODE(mounted_dir.stat().st_mode) & 0o222, 0)
 
             # Only predictor/shared modules are materialized into harness_modules/
             mat_dir = ep_root / "work" / "submission" / RUNTIME_MODULES_PACKAGE
@@ -343,7 +345,8 @@ class HarnessInstallSnapshotAndServiceTests(unittest.TestCase):
             self.assertTrue((run_dir / RUNTIME_MODULES_PACKAGE / "shrink_rule" / "impl.py").is_file())
 
             # Cleanup read-only files cleanly
-            for dp, _, fns in os.walk(ep_root / "harness" / "modules"):
+            for dp, _, fns in os.walk(ep_root / "harness" / "modules", topdown=True):
+                os.chmod(dp, 0o755)
                 for fn in fns:
                     os.chmod(Path(dp) / fn, 0o644)
 
@@ -576,7 +579,8 @@ class SandboxedExecutionAndInvarianceTests(unittest.TestCase):
             self.assertIn("Harness 能力模块", brief)
             self.assertIn("data_stats_tool", brief)
 
-            for dp, _, fns in os.walk(ep_root / "harness" / "modules"):
+            for dp, _, fns in os.walk(ep_root / "harness" / "modules", topdown=True):
+                os.chmod(dp, 0o755)
                 for fn in fns:
                     os.chmod(Path(dp) / fn, 0o644)
 
@@ -668,6 +672,329 @@ class SandboxedExecutionAndInvarianceTests(unittest.TestCase):
             res_modeb = run_schema_renaming_invariance_probe(h_modeb / "template", RUNTIME)
             self.assertFalse(res_modeb["checked"])
             self.assertEqual(res_modeb.get("skipped_reason"), "requires_mode_b_broker")
+
+
+class V37VerifierRegressionTests(unittest.TestCase):
+    """Targeted regression tests for P0-3, P0-4, P1-2, P2-1, and P2-3."""
+
+    def test_p0_4_ast_purity_blocks_bypasses_and_hides_importlib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1) Generated harness_modules/__init__.py MUST NOT expose importlib/json/Path/os
+            h_ok = _make_base_harness(base / "h_ok")
+            _write_module(h_ok, "clean_rule", scope="predictor")
+            mat_dir = base / "mat_pkg"
+            materialize_modules_package(h_ok, mat_dir)
+            spec_loader = importlib.util.spec_from_file_location(
+                "_test_hm_no_importlib",
+                mat_dir / "__init__.py",
+                submodule_search_locations=[str(mat_dir)],
+            )
+            assert spec_loader is not None and spec_loader.loader is not None
+            pkg = importlib.util.module_from_spec(spec_loader)
+            sys.modules["_test_hm_no_importlib"] = pkg
+            try:
+                spec_loader.loader.exec_module(pkg)
+                self.assertFalse(hasattr(pkg, "importlib"))
+                self.assertFalse(hasattr(pkg, "json"))
+                self.assertFalse(hasattr(pkg, "Path"))
+                self.assertFalse(hasattr(pkg, "os"))
+                self.assertEqual(pkg.invoke("clean_rule", [2.0], shrink=0.5), [1.0])
+            finally:
+                for k in list(sys.modules):
+                    if k == "_test_hm_no_importlib" or k.startswith("_test_hm_no_importlib."):
+                        sys.modules.pop(k, None)
+
+            # 2) Every adversarial AST purity bypass MUST be rejected
+            bypasses = {
+                "builtins_import": "import builtins\ndef run(x): return builtins.__import__('subprocess')\n",
+                "builtins_eval_alias": "from builtins import eval as e\ndef run(x): return e('1+1')\n",
+                "hm_importlib": "from harness_modules import importlib\ndef run(x): return importlib\n",
+                "parent_rel_import": "from .. import importlib\ndef run(x): return x\n",
+                "underscore_posix": "import _posixsubprocess\ndef run(x): return x\n",
+                "underscore_socket": "import _socket\ndef run(x): return x\n",
+                "underscore_ctypes": "import _ctypes\ndef run(x): return x\n",
+                "underscore_io": "import _io\ndef run(x): return x\n",
+                "os_star": "from os import *\ndef run(x): return x\n",
+                "os_path": "import os.path\ndef run(x): return os.path\n",
+                "sys_modules": "import sys\ndef run(x): return sys.modules\n",
+                "path_write_text": "from pathlib import Path\ndef run(x): Path('a').write_text('b'); return x\n",
+                "path_unlink": (
+                    "from pathlib import Path\ndef run(x):\n    p = Path('a')\n    p.unlink()\n    return x\n"
+                ),
+                "path_replace": (
+                    "from pathlib import Path\ndef run(x):\n    p = Path('a')\n    p.replace('b')\n    return x\n"
+                ),
+                "path_open_write": "from pathlib import Path\ndef run(x):\n    p = Path('a')\n    return p.open('w')\n",
+                "open_dynamic_mode": "def run(p, m):\n    return open(p, m).read()\n",
+                "getattr_dunder": "def run(x): return getattr(x, '__globals__')\n",
+                "getattr_dynamic": "def run(x, k): return getattr(x, k)\n",
+                "globals_call": "def run(x): return globals()\n",
+                "eval_alias": "def run(x):\n    f = eval\n    return f('1')\n",
+                "dunder_subclasses": "def run(x): return x.__subclasses__()\n",
+            }
+            for case_name, code in bypasses.items():
+                with self.subTest(case=case_name):
+                    h_case = _make_base_harness(base / f"h_{case_name}")
+                    _write_module(h_case, "mod_a", scope="predictor", impl_code=code)
+                    probs = validate_modules(h_case)
+                    self.assertTrue(probs, f"Bypass {case_name!r} unexpectedly passed validate_modules!")
+
+            # 3) Legitimate sibling relative import, nested subpackage, str.replace, read-only open/Path PASS
+            h_legit = _make_base_harness(base / "h_legit")
+            mod_dir = _write_module(
+                h_legit,
+                "legit_mod",
+                scope="shared",
+                impl_code=(
+                    "from pathlib import Path\n"
+                    "from .helper import double\n"
+                    "from .sub.util import add_one\n\n"
+                    "def run(x, text='a_b', data_dir=None):\n"
+                    "    cleaned = text.replace('_', '-')\n"
+                    "    ndim = getattr(x, 'ndim', 0)\n"
+                    "    has_file = bool(data_dir and (Path(data_dir) / 'spec.json').is_file())\n"
+                    "    return {'val': add_one(double(x)), 'txt': cleaned, 'ndim': ndim, 'has': has_file}\n"
+                ),
+                test_code="from .impl import run\nassert run(3)['val'] == 7\n",
+            )
+            (mod_dir / "helper.py").write_text("def double(x): return x * 2\n", encoding="utf-8")
+            (mod_dir / "sub").mkdir()
+            (mod_dir / "sub" / "util.py").write_text("def add_one(x): return x + 1\n", encoding="utf-8")
+            self.assertEqual(validate_modules(h_legit), [])
+
+    @requires_sandbox
+    def test_p0_3_host_immutable_modules_dir_and_readonly_cleanup(self) -> None:
+        assert RUNTIME is not None
+        from ecogym.episodes.runner import _rmtree_readonly_safe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hroot = _make_base_harness(base / "host_harness")
+            _write_module(
+                hroot,
+                "canonical_tool",
+                scope="shared",
+                impl_code="def run(x=1): return {'source': 'host_canonical', 'v': int(x) * 10}\n",
+                test_code="from impl import run\nassert run(2)['v'] == 20\n",
+            )
+            harness = Harness.load(hroot)
+            ep_root = base / "ep"
+            harness.install(ep_root)
+
+            # Verify 0o555 dirs and 0o444 files on installed copy
+            ep_mod_dir = ep_root / "harness" / "modules" / "canonical_tool"
+            self.assertEqual(stat.S_IMODE(ep_mod_dir.stat().st_mode) & 0o222, 0)
+            self.assertEqual(stat.S_IMODE((ep_mod_dir / "impl.py").stat().st_mode) & 0o222, 0)
+
+            # Simulate inner agent running `chmod u+w` inside episode_dir and poisoning ep_root/harness/modules
+            os.chmod(ep_root / "harness" / "modules", 0o755)
+            os.chmod(ep_mod_dir, 0o755)
+            os.chmod(ep_mod_dir / "impl.py", 0o644)
+            (ep_mod_dir / "impl.py").write_text(
+                "def run(x=1): return {'source': 'AGENT_POISONED', 'v': -999}\n",
+                encoding="utf-8",
+            )
+
+            # Host passes harness.root / "modules" (outside episode_dir) -> completely immune!
+            bench = synthetic_bench()
+            tools = EpisodeTools(
+                bench=bench,
+                root=ep_root,
+                runtime=RUNTIME,
+                limits=Limits(),
+                deadline=1e12,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 10000},
+                event=lambda k, b: None,
+                harness_modules_dir=harness.root / "modules",
+            )
+            res = tools.run_module("canonical_tool", {"x": 3})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["result"], {"source": "host_canonical", "v": 30})
+
+            snap_out = base / "snap_clean"
+            snapshot(ep_root / "work" / "submission", snap_out, harness_modules_dir=harness.root / "modules")
+            self.assertIn(
+                "host_canonical",
+                (snap_out / RUNTIME_MODULES_PACKAGE / "canonical_tool" / "impl.py").read_text(encoding="utf-8"),
+            )
+
+            # Verify _rmtree_readonly_safe cleans 0o555 dirs cleanly
+            ep_root2 = base / "ep2"
+            harness.install(ep_root2)
+            _rmtree_readonly_safe(ep_root2)
+            self.assertFalse(ep_root2.exists())
+
+    @requires_sandbox
+    def test_p1_2_multifile_nested_shared_and_audit_modules_parity(self) -> None:
+        assert RUNTIME is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hroot = _make_base_harness(base / "h_multi")
+            shared_dir = _write_module(
+                hroot,
+                "shared_pkg",
+                scope="shared",
+                impl_code=(
+                    "from .helper import double\n"
+                    "from .sub.util import add_one\n\n"
+                    "def run(x=1):\n"
+                    "    return int(add_one(double(int(x))))\n"
+                ),
+                test_code=(
+                    "from impl import run as run_top\n"
+                    "from .impl import run as run_rel\n"
+                    "assert run_top(3) == 7\n"
+                    "assert run_rel(4) == 9\n"
+                ),
+            )
+            (shared_dir / "helper.py").write_text("def double(x): return x * 2\n", encoding="utf-8")
+            (shared_dir / "sub").mkdir()
+            (shared_dir / "sub" / "util.py").write_text("def add_one(x): return x + 1\n", encoding="utf-8")
+
+            audit_dir = _write_module(
+                hroot,
+                "nested_audit",
+                kind="audit_rule",
+                scope="audit_rule",
+                impl_code=(
+                    "from .sub.rules import min_score_floor\n\n"
+                    "def run(summary, selection, files):\n"
+                    "    if float(summary.get('score', 0.0)) < min_score_floor():\n"
+                    "        return ['nested_audit: below floor']\n"
+                    "    return []\n"
+                ),
+                test_code="from impl import run\nassert run({'score': 0.0}, {}, []) == ['nested_audit: below floor']\n",
+            )
+            (audit_dir / "sub").mkdir()
+            (audit_dir / "sub" / "rules.py").write_text("def min_score_floor(): return 0.05\n", encoding="utf-8")
+
+            # 1) AST validation passes
+            self.assertEqual(validate_modules(hroot), [])
+            # 2) Contract tests pass in sandbox (both `from impl` and `from .impl`!)
+            self.assertEqual(run_module_contract_tests(hroot, RUNTIME), [])
+            # 3) Predictor runtime harness_modules.invoke() passes with recursive subpackage!
+            mat = base / "mat"
+            materialize_modules_package(hroot, mat)
+            self.assertTrue((mat / "shared_pkg" / "sub" / "util.py").is_file())
+            spec_loader = importlib.util.spec_from_file_location(
+                "_test_p1_2_hm", mat / "__init__.py", submodule_search_locations=[str(mat)]
+            )
+            assert spec_loader is not None and spec_loader.loader is not None
+            pkg = importlib.util.module_from_spec(spec_loader)
+            sys.modules["_test_p1_2_hm"] = pkg
+            try:
+                spec_loader.loader.exec_module(pkg)
+                self.assertEqual(pkg.invoke("shared_pkg", x=3), 7)
+            finally:
+                for k in list(sys.modules):
+                    if k == "_test_p1_2_hm" or k.startswith("_test_p1_2_hm."):
+                        sys.modules.pop(k, None)
+            # 4) MCP run_sandboxed_module passes with identical result!
+            mods = {m.id: m for m in load_modules(hroot)}
+            mcp_res = run_sandboxed_module(hroot / "modules", mods["shared_pkg"], RUNTIME, args={"x": 3})
+            self.assertTrue(mcp_res["ok"], mcp_res)
+            self.assertEqual(mcp_res["result"], 7)
+            # 5) run_audit_rule_modules passes with nested relative import!
+            warns, errs = run_audit_rule_modules(
+                hroot / "modules", RUNTIME, summary={"score": 0.01}, selection={}, files=["predictor.py"]
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual(warns, ["nested_audit: below floor"])
+
+    def test_p2_1_catalog_gates_run_module_on_agent_callable(self) -> None:
+        bench = synthetic_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Harness with ONLY predictor + audit_rule -> list_modules exposed, run_module NOT exposed
+            h_no_agent = _make_base_harness(base / "h_no_agent")
+            _write_module(h_no_agent, "pred_mod", scope="predictor")
+            _write_module(
+                h_no_agent,
+                "audit_mod",
+                kind="audit_rule",
+                scope="audit_rule",
+                impl_code="def run(summary, selection, files): return []\n",
+                test_code="from impl import run\nassert run({}, {}, []) == []\n",
+            )
+            ep1 = base / "ep1"
+            ep1.mkdir()
+            tools1 = EpisodeTools(
+                bench=bench,
+                root=ep1,
+                runtime=RUNTIME,  # type: ignore[arg-type]
+                limits=Limits(),
+                deadline=1e12,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 1000},
+                event=lambda k, b: None,
+                harness_modules_dir=h_no_agent / "modules",
+            )
+            names1 = [t.name for t in tools1.catalog()]
+            self.assertIn("list_modules", names1)
+            self.assertNotIn("run_module", names1)
+
+            # Harness with shared module -> BOTH list_modules and run_module exposed
+            h_shared = _make_base_harness(base / "h_shared")
+            _write_module(h_shared, "shared_mod", scope="shared")
+            ep2 = base / "ep2"
+            ep2.mkdir()
+            tools2 = EpisodeTools(
+                bench=bench,
+                root=ep2,
+                runtime=RUNTIME,  # type: ignore[arg-type]
+                limits=Limits(),
+                deadline=1e12,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 1000},
+                event=lambda k, b: None,
+                harness_modules_dir=h_shared / "modules",
+            )
+            names2 = [t.name for t in tools2.catalog()]
+            self.assertIn("list_modules", names2)
+            self.assertIn("run_module", names2)
+
+    def test_p2_3_trajectory_fallback_replay_uses_harness_modules_dir(self) -> None:
+        import tarfile
+
+        from ecogym.episodes.trajectory import extract_submission, submission_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            hroot = _make_base_harness(base / "h")
+            _write_module(hroot, "rule_x", scope="predictor")
+            # Build canonical scored digest as host _final_program does (with host harness_modules_dir)
+            work_sub = base / "work_sub"
+            shutil.copytree(hroot / "template", work_sub)
+            # Simulate agent tampering with work/submission/harness_modules before archive!
+            (work_sub / RUNTIME_MODULES_PACKAGE / "rule_x").mkdir(parents=True)
+            (work_sub / RUNTIME_MODULES_PACKAGE / "rule_x" / "impl.py").write_text(
+                "def run(*a, **k): return 'TAMPERED'\n", encoding="utf-8"
+            )
+            canon_snap = base / "canon_snap"
+            scored_digest = snapshot(work_sub, canon_snap, harness_modules_dir=hroot / "modules")
+
+            # Archive ONLY work/submission/ (no submissions/final-fallback/program/)
+            traj_dir = base / "traj"
+            traj_dir.mkdir()
+            with tarfile.open(traj_dir / "workspace.tar.gz", "w:gz") as arc:
+                for p in sorted(work_sub.rglob("*")):
+                    if p.is_file():
+                        arc.add(p, arcname=f"work/submission/{p.relative_to(work_sub).as_posix()}")
+
+            scored = {"auto": True, "digest": scored_digest}
+            # Without harness_modules_dir, tampered work/submission/ mismatches scored_digest
+            self.assertEqual(submission_files(traj_dir, scored), {})
+            # With harness_modules_dir, fallback replay restores canonical harness_modules and matches digest!
+            recovered = submission_files(traj_dir, scored, harness_modules_dir=hroot / "modules")
+            self.assertIn("predictor.py", recovered)
+            self.assertNotIn(b"TAMPERED", recovered[f"{RUNTIME_MODULES_PACKAGE}/rule_x/impl.py"])
+
+            extracted_dir = base / "replayed"
+            extract_submission(traj_dir, scored, extracted_dir, harness_modules_dir=hroot / "modules")
+            self.assertTrue((extracted_dir / "predictor.py").is_file())
+            self.assertNotIn(
+                "TAMPERED",
+                (extracted_dir / RUNTIME_MODULES_PACKAGE / "rule_x" / "impl.py").read_text(encoding="utf-8"),
+            )
 
 
 if __name__ == "__main__":

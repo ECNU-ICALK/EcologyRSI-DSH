@@ -2957,11 +2957,27 @@ def _summary(report: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def submission_digest_of(source: Path) -> str | None:
-    """Compute the exact ``ecogym.submission/1`` content digest of ``source`` in memory without copying files."""
+def submission_digest_of(source: Path, *, harness_modules_dir: Path | None = None) -> str | None:
+    """Compute the exact ``ecogym.submission/1`` content digest of ``source`` without leaving artifacts."""
 
     if source.is_symlink() or not source.is_dir() or not (source / "predictor.py").is_file():
         return None
+    has_runtime_mods = False
+    if (
+        harness_modules_dir is not None
+        and not harness_modules_dir.is_symlink()
+        and harness_modules_dir.is_dir()
+    ):
+        with contextlib.suppress(ValueError, OSError):
+            has_runtime_mods = any(
+                m.is_predictor_callable for m in load_modules_from_dir(harness_modules_dir)
+            )
+    if has_runtime_mods:
+        try:
+            with tempfile.TemporaryDirectory(prefix="ecogym-subdig-", dir=scratch_root()) as tmp:
+                return snapshot(source, Path(tmp) / "program", harness_modules_dir=harness_modules_dir)
+        except (ToolError, CopyError, OSError):
+            return None
     try:
         return hash_regular_tree(
             source,
@@ -4428,27 +4444,33 @@ class EpisodeTools:
                  self.ask_expert),
         ]
         if self._modules:
-            tools.extend([
+            tools.append(
                 Tool(
                     "list_modules",
                     "列出当前 Harness 预置的 Mode A 代码规则与功能模块（含作用域、输入/输出契约与归因说明）。",
                     {"type": "object", "properties": {}},
                     self.list_modules,
-                ),
-                Tool(
-                    "run_module",
-                    "在离线沙箱中运行指定的 Mode A 能力模块（仅限 agent_tool / shared 作用域），返回结构化 JSON 结果。",
-                    {
-                        "type": "object",
-                        "required": ["module_id"],
-                        "properties": {
-                            "module_id": {"type": "string", "description": "模块 ID（见 list_modules）"},
-                            "args": {"type": "object", "description": "传给模块入口的参数字典（可选）"},
+                )
+            )
+            if any(m.is_agent_callable for m in self._modules):
+                tools.append(
+                    Tool(
+                        "run_module",
+                        (
+                            "在离线沙箱中运行指定的 Mode A 能力模块"
+                            "（仅限 agent_tool / shared 作用域），返回结构化 JSON 结果。"
+                        ),
+                        {
+                            "type": "object",
+                            "required": ["module_id"],
+                            "properties": {
+                                "module_id": {"type": "string", "description": "模块 ID（见 list_modules）"},
+                                "args": {"type": "object", "description": "传给模块入口的参数字典（可选）"},
+                            },
                         },
-                    },
-                    self.run_module,
-                ),
-            ])
+                        self.run_module,
+                    )
+                )
         return tools
 
     def list_modules(self) -> dict[str, Any]:

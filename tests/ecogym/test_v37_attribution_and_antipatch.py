@@ -526,6 +526,207 @@ class TestV37ModulesEvidence(unittest.TestCase):
             self.assertIn("scale_calibrator", (ev_mods / "modules.md").read_text(encoding="utf-8"))
             self.assertIn("evidence/modules.md", (ev_mods / "overview.md").read_text(encoding="utf-8"))
 
+    def test_p1_3_write_evidence_filters_to_incumbent_and_separates_fast_track(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            h_inc = base / "h_inc"
+            self._write_module(h_inc, "pred_mod", kind="calibrator", scope="predictor")
+            self._write_module(h_inc, "tool_mod", kind="diagnostic", scope="agent_tool")
+            self._write_module(h_inc, "audit_mod", kind="audit_rule", scope="audit_rule")
+
+            ledger_path = base / "ledger.db"
+            with Ledger(ledger_path) as ledger:
+                # 1) Rejected/old candidate episode with errors on pred_mod and calls on tool_mod
+                ledger.append(
+                    "ep:old_cand",
+                    "episode_started",
+                    {
+                        "task_id": "t1",
+                        "harness": {"digest": "d_rejected_other", "name": "rejected"},
+                        "model": "deepseek-chat",
+                        "minutes": 5.0,
+                        "tokens": 100_000,
+                        "context": {"evolution": "evo:p13", "generation": 1, "role": "candidate", "replicate": 0},
+                    },
+                )
+                ledger.append(
+                    "ep:old_cand",
+                    "episode_finished",
+                    {
+                        "status": "finished",
+                        "score": 0.1,
+                        "seconds": 5.0,
+                        "tokens": 500,
+                        "metered_tokens": 500,
+                        "module_telemetry": {
+                            "calls": {"tool_mod": 9, "audit_mod": 4},
+                            "errors": {"pred_mod": 3, "tool_mod": 2},
+                            "available": ["pred_mod", "tool_mod", "audit_mod"],
+                            "predictor_modules_used": {},
+                        },
+                    },
+                )
+                # View with rejected candidate episode + fast-track incumbent episode (NO inner agent episodes for inc)
+                view_ft_only = {
+                    "run_id": "evo:p13",
+                    "seed": {"digest": "d_inc", "name": "inc"},
+                    "incumbent": "d_inc",
+                    "rounds": [
+                        {
+                            "generation": 1,
+                            "finished": True,
+                            "incumbent": "d_inc",
+                            "candidates": [],
+                            "episodes": [
+                                {
+                                    "episode": "ep:old_cand",
+                                    "task": "t1",
+                                    "harness": "d_rejected_other",
+                                    "role": "candidate",
+                                    "candidate": "a",
+                                    "status": "finished",
+                                    "score": 0.1,
+                                    "score_status": "ok",
+                                    "module_telemetry": {
+                                        "calls": {"tool_mod": 9, "audit_mod": 4},
+                                        "errors": {"pred_mod": 3, "tool_mod": 2},
+                                        "available": ["pred_mod", "tool_mod", "audit_mod"],
+                                    },
+                                },
+                                {
+                                    "episode": "fast:g1-inc-t1",
+                                    "task": "t1",
+                                    "harness": "d_inc",
+                                    "role": "incumbent",
+                                    "fast_track": True,
+                                    "status": "finished",
+                                    "score": 0.25,
+                                    "score_status": "ok",
+                                    "module_telemetry": {
+                                        "calls": {},
+                                        "errors": {},
+                                        "available": ["pred_mod", "tool_mod", "audit_mod"],
+                                        "predictor_modules_used": {"pred_mod": 2},
+                                        "fast_track": True,
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                }
+                ev_ft = base / "ev_ft"
+                write_evidence(
+                    ev_ft,
+                    ledger=ledger,
+                    view=view_ft_only,
+                    tasks=["t1"],
+                    names={"d_inc": "inc", "d_rejected_other": "rejected"},
+                    incumbent=SimpleNamespace(digest="d_inc", root=h_inc),
+                )
+                md_ft = (ev_ft / "modules.md").read_text(encoding="utf-8")
+                # Rejected candidate errors & calls MUST NOT leak into incumbent modules.md!
+                self.assertNotIn("⚠ 有报错", md_ft)
+                self.assertNotIn("优先修复报错模块", md_ft)
+                # Fast-track shows pred_mod active, and tool_mod/audit_mod pending inner episode (NOT dead weight!)
+                self.assertIn(
+                    "| `pred_mod` | `calibrator` | `predictor` | v1 | `nonstationarity_drift` | 0 / 2 / 0 | 活跃使用 |",
+                    md_ft,
+                )
+                self.assertIn(
+                    "| `tool_mod` | `diagnostic` | `agent_tool` | v1 | `nonstationarity_drift`"
+                    " | 0 / 0 / 0 | 待内层 episode 观测 |",
+                    md_ft,
+                )
+                self.assertIn(
+                    "| `audit_mod` | `audit_rule` | `audit_rule` | v1 | `nonstationarity_drift`"
+                    " | 0 / 0 / 0 | 待内层 episode 观测 |",
+                    md_ft,
+                )
+                self.assertNotIn("⚠ 零调用", md_ft)
+                self.assertNotIn("清理死重模块", md_ft)
+
+                # 2) Once an actual inner-agent episode runs on incumbent with 0 tool/audit calls, THEN flag zero-call!
+                ledger.append(
+                    "ep:inc_agent_1",
+                    "episode_started",
+                    {
+                        "task_id": "t1",
+                        "harness": {"digest": "d_inc", "name": "inc"},
+                        "model": "deepseek-chat",
+                        "minutes": 5.0,
+                        "tokens": 100_000,
+                        "context": {"evolution": "evo:p13", "generation": 2, "role": "incumbent", "replicate": 0},
+                    },
+                )
+                ledger.append(
+                    "ep:inc_agent_1",
+                    "episode_finished",
+                    {
+                        "status": "finished",
+                        "score": 0.26,
+                        "seconds": 8.0,
+                        "tokens": 800,
+                        "metered_tokens": 800,
+                        "module_telemetry": {
+                            "calls": {},
+                            "errors": {},
+                            "available": ["pred_mod", "tool_mod", "audit_mod"],
+                            "predictor_modules_used": {"pred_mod": 1},
+                        },
+                    },
+                )
+                view_with_agent = {
+                    **view_ft_only,
+                    "rounds": [
+                        *view_ft_only["rounds"],
+                        {
+                            "generation": 2,
+                            "finished": True,
+                            "incumbent": "d_inc",
+                            "candidates": [],
+                            "episodes": [
+                                {
+                                    "episode": "ep:inc_agent_1",
+                                    "task": "t1",
+                                    "harness": "d_inc",
+                                    "role": "incumbent",
+                                    "status": "finished",
+                                    "score": 0.26,
+                                    "score_status": "ok",
+                                    "module_telemetry": {
+                                        "calls": {},
+                                        "errors": {},
+                                        "available": ["pred_mod", "tool_mod", "audit_mod"],
+                                        "predictor_modules_used": {"pred_mod": 1},
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                }
+                ev_ag = base / "ev_ag"
+                write_evidence(
+                    ev_ag,
+                    ledger=ledger,
+                    view=view_with_agent,
+                    tasks=["t1"],
+                    names={"d_inc": "inc", "d_rejected_other": "rejected"},
+                    incumbent=SimpleNamespace(digest="d_inc", root=h_inc),
+                )
+                md_ag = (ev_ag / "modules.md").read_text(encoding="utf-8")
+                self.assertNotIn("⚠ 有报错", md_ag)
+                self.assertIn(
+                    "| `tool_mod` | `diagnostic` | `agent_tool` | v1 | `nonstationarity_drift`"
+                    " | 0 / 0 / 0 | ⚠ 零调用（候选精简/退役） |",
+                    md_ag,
+                )
+                self.assertIn(
+                    "| `audit_mod` | `audit_rule` | `audit_rule` | v1 | `nonstationarity_drift`"
+                    " | 0 / 0 / 0 | ⚠ 零调用（候选精简/退役） |",
+                    md_ag,
+                )
+                self.assertIn("清理死重模块", md_ag)
+
 
 class TestV37PromptsAndConstants(unittest.TestCase):
     """Verify V37 anti-patching & Mode A module guidance in evolver.md and pareto.py."""

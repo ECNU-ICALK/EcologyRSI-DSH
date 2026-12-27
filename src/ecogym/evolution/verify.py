@@ -1327,7 +1327,20 @@ def _collect_holdout_diagnostic_probes(
             temp_dir = Path(tempfile.mkdtemp(prefix="ecogym-holdout-probe-", dir=scratch_dir))
             try:
                 prog_dir = temp_dir / "program"
-                extract_submission(Path(traj_dir_raw), scored, prog_dir)
+                rec_h_dig = str(
+                    ((rec.get("harness") or {}) if isinstance(rec.get("harness"), Mapping) else {}).get("digest")
+                    or ""
+                ).strip()
+                h_mods_dir: Path | None = None
+                if rec_h_dig:
+                    with contextlib.suppress(HarnessError, OSError):
+                        cand_mods = resolve_harness(rec_h_dig).root / "modules"
+                        if cand_mods.is_dir() and not cand_mods.is_symlink():
+                            h_mods_dir = cand_mods
+                if h_mods_dir is not None:
+                    extract_submission(Path(traj_dir_raw), scored, prog_dir, harness_modules_dir=h_mods_dir)
+                else:
+                    extract_submission(Path(traj_dir_raw), scored, prog_dir)
                 psum = run_program_counterfactual_probes(
                     benches[tid],
                     prog_dir,
@@ -2610,6 +2623,12 @@ def _extract(ledger_path: Path, look: Look, scratch: Path) -> tuple[list[tuple[s
     if look.mode == TEMPLATE_DIRECT:
         return _extract_template_direct(look, scratch)
     found, problems = [], []
+    look_mods_dir: Path | None = None
+    if getattr(look, "harness", None):
+        with contextlib.suppress(HarnessError, OSError):
+            cand_mods = resolve_harness(look.harness).root / "modules"
+            if cand_mods.is_dir() and not cand_mods.is_symlink():
+                look_mods_dir = cand_mods
     for index, episode in enumerate(look.episodes):
         with Ledger(ledger_path) as ledger:
             record = _episode(ledger, episode) or {}
@@ -2618,7 +2637,17 @@ def _extract(ledger_path: Path, look: Look, scratch: Path) -> tuple[list[tuple[s
         try:
             if episode in look.program_digests and look.program_digests[episode] != scored.get("digest"):
                 raise ProgramMismatch("the ledger no longer identifies the frozen program")
-            found.append((episode, extract_submission(trajectory, scored, scratch / f"program-{index}")))
+            extracted_prog = (
+                extract_submission(
+                    trajectory,
+                    scored,
+                    scratch / f"program-{index}",
+                    harness_modules_dir=look_mods_dir,
+                )
+                if look_mods_dir is not None
+                else extract_submission(trajectory, scored, scratch / f"program-{index}")
+            )
+            found.append((episode, extracted_prog))
         except (ProgramMismatch, OSError, EOFError, tarfile.TarError) as error:
             problems.append(f"{episode}: {type(error).__name__}: {error}"[:300])
     return found, problems

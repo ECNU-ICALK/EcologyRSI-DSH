@@ -205,6 +205,7 @@ from .evolver import (
     PROMPT_BLOAT_CHARS,
     SIMILAR_EDITS,
     EvolverSettings,
+    _effective_template_digest,
     _forecast_digest,
     copy_tree,
     edit_lines,
@@ -216,7 +217,6 @@ from .evolver import (
     run_evolver,
     run_program_counterfactual_probes,
     smoke_cache_key,
-    template_digest,
 )
 from .experience import audit_mechanism_coverage, build_attribution_records, curate_round_deltas
 from .fold import (
@@ -2322,12 +2322,19 @@ def _safe_shell_digest(harness: Any) -> str | None:
         return None
 
 
+def _harness_modules_dir_of(harness_root: Path | None) -> Path | None:
+    if not isinstance(harness_root, Path):
+        return None
+    mod_dir = harness_root / "modules"
+    return mod_dir if (mod_dir.is_dir() and not mod_dir.is_symlink()) else None
+
+
 def _safe_template_digest(harness: Any) -> str | None:
     root = getattr(harness, "root", None)
     if not isinstance(root, Path) or not (root / "template").is_dir():
         return None
     try:
-        return template_digest(root / "template")
+        return _effective_template_digest(root / "template")
     except (OSError, ValueError):
         return None
 
@@ -5878,9 +5885,20 @@ class Evolution:
             if scored_meta is not None and (traj_dir / "workspace.tar.gz").is_file():
                 temp_dir_obj = tempfile.TemporaryDirectory(prefix="v2-probe-", dir=scratch_root())
                 try:
-                    resolved = extract_submission(
-                        traj_dir, scored_meta, Path(temp_dir_obj.name) / "program"
-                    )
+                    h_mods_dir = _harness_modules_dir_of(getattr(harness, "root", None))
+                    if h_mods_dir is not None:
+                        resolved = extract_submission(
+                            traj_dir,
+                            scored_meta,
+                            Path(temp_dir_obj.name) / "program",
+                            harness_modules_dir=h_mods_dir,
+                        )
+                    else:
+                        resolved = extract_submission(
+                            traj_dir,
+                            scored_meta,
+                            Path(temp_dir_obj.name) / "program",
+                        )
                     return resolved, temp_dir_obj
                 except Exception:
                     temp_dir_obj.cleanup()
@@ -6015,7 +6033,13 @@ class Evolution:
             h_root = getattr(harness, "root", None)
             if isinstance(h_root, Path) and (h_root / "template" / "predictor.py").is_file():
                 with contextlib.suppress(OSError, ValueError):
-                    return str(submission_digest_of(h_root / "template") or "")
+                    return str(
+                        submission_digest_of(
+                            h_root / "template",
+                            harness_modules_dir=_harness_modules_dir_of(h_root),
+                        )
+                        or ""
+                    )
         return ""
 
     def _cache_scored_probe(self, task_id: str, prog_dig: str, psum: Mapping[str, Any] | None) -> None:
@@ -9133,7 +9157,11 @@ class Evolution:
                 template.mkdir()
                 program, problem = None, None
                 try:
-                    program = snapshot_program(harness.root / "template", template)
+                    program = snapshot_program(
+                        harness.root / "template",
+                        template,
+                        harness_modules_dir=_harness_modules_dir_of(harness.root),
+                    )
                 except (OSError, ToolError) as error:
                     problem = str(error)[:500]
                 rows = {}
@@ -10215,8 +10243,9 @@ class Evolution:
         if not isinstance(root, Path) or not (root / "template" / "predictor.py").is_file() or not self.benches:
             return {}, {}
         try:
-            prog_digest = submission_digest_of(root / "template")
-            tpl_digest = template_digest(root / "template")
+            h_mods_dir = _harness_modules_dir_of(root)
+            prog_digest = submission_digest_of(root / "template", harness_modules_dir=h_mods_dir)
+            tpl_digest = _effective_template_digest(root / "template")
         except (OSError, ValueError):
             return {}, {}
         if not prog_digest:
@@ -10995,7 +11024,10 @@ class Evolution:
         if bench is None or not isinstance(h_root, Path) or not (h_root / "template" / "predictor.py").is_file():
             return None
         try:
-            prog_digest = str(submission_digest_of(h_root / "template") or "")
+            h_mods_dir = _harness_modules_dir_of(h_root)
+            prog_digest = str(
+                submission_digest_of(h_root / "template", harness_modules_dir=h_mods_dir) or ""
+            )
         except (OSError, ValueError):
             return None
         if not prog_digest:
@@ -11081,7 +11113,11 @@ class Evolution:
             program_dir = Path(tmp) / "template"
             program_dir.mkdir()
             try:
-                snap_dig = snapshot_program(h_root / "template", program_dir)
+                snap_dig = snapshot_program(
+                    h_root / "template",
+                    program_dir,
+                    harness_modules_dir=_harness_modules_dir_of(h_root),
+                )
                 def _scored_judge(*j_args: Any, **j_kwargs: Any) -> tuple[dict[str, Any], Any]:
                     return _call_judge_program(
                         judge_program, *j_args, check_runtime_diagnostics=False, **j_kwargs
@@ -11159,7 +11195,10 @@ class Evolution:
                 if st_row.get("status") == "ok" and st_row.get("forecast_digest"):
                     return str(st_row["forecast_digest"])
         try:
-            prog_digest = str(submission_digest_of(h_root / "template") or "")
+            h_mods_dir = _harness_modules_dir_of(h_root)
+            prog_digest = str(
+                submission_digest_of(h_root / "template", harness_modules_dir=h_mods_dir) or ""
+            )
         except (OSError, ValueError):
             return None
         if not prog_digest:
@@ -11182,7 +11221,11 @@ class Evolution:
             program_dir = Path(tmp) / "template"
             program_dir.mkdir()
             try:
-                snapshot_program(h_root / "template", program_dir)
+                snapshot_program(
+                    h_root / "template",
+                    program_dir,
+                    harness_modules_dir=_harness_modules_dir_of(h_root),
+                )
 
                 def _compute_local() -> tuple[dict[str, Any], Evaluation]:
                     def _local_judge(*j_args: Any, **j_kwargs: Any) -> tuple[dict[str, Any], Any]:
@@ -13677,6 +13720,7 @@ class Evolution:
                                 "errors": {},
                                 "available": mod_ids,
                                 "predictor_modules_used": scan_predictor_module_usage(program_dir, mod_ids),
+                                "fast_track": True,
                             }
                     def _scored_judge(*j_args: Any, **j_kwargs: Any) -> tuple[dict[str, Any], Any]:
                         return _call_judge_program(

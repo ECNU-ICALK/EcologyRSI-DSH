@@ -2708,6 +2708,8 @@ def _resolve_active_modules_dir(
         sibling = template.parent / "modules"
         if sibling.is_dir() and not sibling.is_symlink():
             return sibling
+        if (template.parent / "harness.toml").is_file():
+            return None
     if (
         fallback_harness_root is not None
         and not (template / RUNTIME_MODULES_PACKAGE).exists()
@@ -2739,15 +2741,28 @@ def _effective_template_digest(
     sha.update(base_dig.encode("ascii"))
     for spec in sorted(specs, key=lambda s: s.id):
         sha.update(f"\nmodule:{spec.id}\n".encode())
-        for fpath in sorted(spec.root.iterdir(), key=lambda p: p.name):
-            if fpath.name.startswith(".") or fpath.name in ("__pycache__", "contract_test.py"):
-                continue
-            if fpath.is_symlink() or not fpath.is_file():
-                continue
-            if fpath.suffix not in (".py", ".toml"):
-                continue
+        mod_files: list[tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(spec.root, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+            )
+            rel_dir = Path(dirpath).relative_to(spec.root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                if rel_dir == Path(".") and fname == "contract_test.py":
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                if fpath.suffix not in (".py", ".toml"):
+                    continue
+                mod_files.append((fpath.relative_to(spec.root).as_posix(), fpath))
+        for rel_name, fpath in sorted(mod_files, key=lambda item: item[0]):
             data = fpath.read_bytes()
-            sha.update(f"{fpath.name}\n{len(data)}\n".encode())
+            sha.update(f"{rel_name}\n{len(data)}\n".encode())
             sha.update(data)
     return sha.hexdigest()
 
@@ -7126,7 +7141,7 @@ def _normalize_draft_record(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     tpl_dig = str(raw.get("template_digest") or "").strip()
     if not tpl_dig:
         with contextlib.suppress(OSError, HarnessError):
-            tpl_dig = template_digest(tpl_dir)
+            tpl_dig = _effective_template_digest(tpl_dir)
     if not tpl_dig:
         tpl_dig = raw_harness_dig
     label = f"{DRAFT_BASE_PREFIX}{raw_id}"
@@ -9127,7 +9142,7 @@ class EvolverTools:
                     with contextlib.suppress(OSError):
                         f_skey = smoke_cache_key(
                             LOCAL_STAGE,
-                            template_digest(f_root / "template"),
+                            _effective_template_digest(f_root / "template"),
                             init_bench_digs,
                             self.limits,
                             model_tools_digest=init_mt_dig,
@@ -9196,7 +9211,7 @@ class EvolverTools:
         if not all_b or not all(getattr(b, "digest", None) is not None for b in all_b):
             return
         try:
-            inc_dig = template_digest(template)
+            inc_dig = _effective_template_digest(template)
         except OSError:
             return
         bench_digs = tuple(b.digest for b in all_b)
@@ -10331,7 +10346,7 @@ class EvolverTools:
         if not (template / "predictor.py").is_file():
             return None
         with contextlib.suppress(OSError):
-            return template_digest(template)
+            return _effective_template_digest(template)
         return None
 
     def _get_cached_evals(
@@ -11026,7 +11041,7 @@ class EvolverTools:
             else None
         )
         try:
-            tpl_dig = template_digest(src_tpl)
+            tpl_dig = _effective_template_digest(src_tpl)
         except (OSError, HarnessError):
             return None
         rank = (len(ok_scores), local_mean, probe_rate if probe_rate is not None else -1.0)
@@ -11090,6 +11105,9 @@ class EvolverTools:
             tmp_dir = draft_dir.parent / f".{draft_id}.tmp-{self._next():03d}"
             shutil.rmtree(tmp_dir, ignore_errors=True)
             copy_tree(src_tpl, tmp_dir / "template")
+            src_mods_near = src_tpl.parent / "modules"
+            if src_tpl.name == "template" and src_mods_near.is_dir() and not src_mods_near.is_symlink():
+                copy_tree(src_mods_near, tmp_dir / "modules")
             (tmp_dir / "draft.json").write_text(
                 json.dumps(record, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -11111,6 +11129,7 @@ class EvolverTools:
         *,
         variant_name: str,
         src_tpl: Path,
+        src_modules: Path | None = None,
         item: Mapping[str, Any],
         tpl_digest: str,
         scope: str,
@@ -11128,12 +11147,29 @@ class EvolverTools:
         safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", f"{variant_name}-{tpl_digest[:8]}")[:48]
         snap_dir = snap_root / safe_id
         tmp_dir = snap_root / f".{safe_id}.tmp-{self._next():03d}"
+        mods_snap_dir: Path | None = None
         try:
             snap_root.mkdir(parents=True, exist_ok=True)
             shutil.rmtree(tmp_dir, ignore_errors=True)
             copy_tree(src_tpl, tmp_dir)
+            if (
+                src_modules is not None
+                and not src_modules.is_symlink()
+                and src_modules.is_dir()
+                and src_tpl == src_modules.parent
+                and (tmp_dir / "modules").is_dir()
+            ):
+                shutil.rmtree(tmp_dir / "modules", ignore_errors=True)
             shutil.rmtree(snap_dir, ignore_errors=True)
             os.replace(tmp_dir, snap_dir)
+            if src_modules is not None and not src_modules.is_symlink() and src_modules.is_dir():
+                m_dst = snap_root / f"{safe_id}.modules"
+                m_tmp = snap_root / f".{safe_id}.modules.tmp-{self._next():03d}"
+                shutil.rmtree(m_tmp, ignore_errors=True)
+                copy_tree(src_modules, m_tmp)
+                shutil.rmtree(m_dst, ignore_errors=True)
+                os.replace(m_tmp, m_dst)
+                mods_snap_dir = m_dst
         except (OSError, HarnessError):
             return
         probes_obj = item.get("probes") if isinstance(item.get("probes"), Mapping) else {}
@@ -11181,6 +11217,7 @@ class EvolverTools:
             "n_tasks_evaluated": int(n_tasks_evaluated),
             "template_digest": str(tpl_digest),
             "snapshot_dir": str(snap_dir),
+            **({"modules_snapshot_dir": str(mods_snap_dir)} if mods_snap_dir is not None else {}),
             "local_score": round(mean_v, 6),
             "gain": round(float(item["gain"]), 6) if finite_float(item.get("gain")) is not None else None,
             "walk_forward_gain": (
@@ -11248,6 +11285,12 @@ class EvolverTools:
                 fork(self.incumbent, target_dir)
                 _remove_path(target_dir / "template")
                 copy_tree(snap_p, target_dir / "template")
+                raw_m_snap = str(srec.get("modules_snapshot_dir") or "").strip()
+                if raw_m_snap:
+                    m_snap_p = Path(raw_m_snap)
+                    if m_snap_p.is_dir() and not m_snap_p.is_symlink():
+                        _remove_path(target_dir / "modules")
+                        copy_tree(m_snap_p, target_dir / "modules")
                 cand_cancel = _DeadlineCancel(parent=self.cancel, timeout_s=inspect_timeout)
                 self._judge_cancel = cand_cancel
                 result, staging, _ep, _rp, _epair, _sig, _binfo, _reps = self._inspect(
@@ -11304,7 +11347,7 @@ class EvolverTools:
             if not v_tpl.is_dir() or not (v_tpl / "predictor.py").is_file():
                 continue
             with contextlib.suppress(OSError, HarnessError):
-                tdig = template_digest(v_tpl)
+                tdig = _effective_template_digest(v_tpl)
                 v_reps = self._any_cached_template_reports(tdig) or {}
                 v_mean = finite_float(self._template_means.get(cname))
                 if v_mean is None:
@@ -11359,6 +11402,11 @@ class EvolverTools:
                         "blockers": [],
                         "task_diagnostics": v_task_diag,
                         "salvaged_from": "validated_candidate",
+                        **(
+                            {"modules_snapshot_dir": str(v_tpl.parent / "modules")}
+                            if (v_tpl.parent / "modules").is_dir() and not (v_tpl.parent / "modules").is_symlink()
+                            else {}
+                        ),
                     },
                     v_tpl,
                     f"salvage_{cname}",
@@ -11390,6 +11438,11 @@ class EvolverTools:
                     "blockers": list(srec.get("blockers") or ()),
                     "task_diagnostics": dict(srec.get("task_diagnostics") or {}),
                     "salvaged_from": f"screen_templates:{srec.get('scope') or 'full'}",
+                    **(
+                        {"modules_snapshot_dir": str(srec["modules_snapshot_dir"])}
+                        if srec.get("modules_snapshot_dir")
+                        else {}
+                    ),
                 },
                 snap_p,
                 str(srec.get("variant") or "screened"),
@@ -11429,7 +11482,9 @@ class EvolverTools:
         tpl_dig = str(best_meta.get("template_digest") or "")
         if not tpl_dig:
             with contextlib.suppress(OSError, HarnessError):
-                tpl_dig = template_digest(best_src)
+                tpl_dig = _effective_template_digest(
+                    best_src, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
+                )
         if not tpl_dig:
             return prev
         draft_id = re.sub(
@@ -11479,6 +11534,11 @@ class EvolverTools:
             tmp_dir = draft_dir.parent / f".{draft_id}.tmp-{self._next():03d}"
             shutil.rmtree(tmp_dir, ignore_errors=True)
             copy_tree(best_src, tmp_dir / "template")
+            best_mods_raw = str(best_meta.get("modules_snapshot_dir") or "").strip()
+            if best_mods_raw:
+                best_mods_p = Path(best_mods_raw)
+                if best_mods_p.is_dir() and not best_mods_p.is_symlink():
+                    copy_tree(best_mods_p, tmp_dir / "modules")
             (tmp_dir / "draft.json").write_text(
                 json.dumps(record, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -11528,6 +11588,14 @@ class EvolverTools:
                 dst_tpl = target / "template"
                 _remove_path(dst_tpl)
                 copy_tree(src_tpl, dst_tpl)
+                draft_mods = src_tpl.parent / "modules"
+                if (
+                    draft_mods.is_dir()
+                    and not draft_mods.is_symlink()
+                    and (scope == "full" or not preserved_mods)
+                ):
+                    _remove_path(target / "modules")
+                    copy_tree(draft_mods, target / "modules")
                 upgraded_backtest, restored_ecotk = _restore_missing_stock_ecotk(
                     dst_tpl,
                     incumbent_root=self.incumbent.root,
@@ -11949,8 +12017,8 @@ class EvolverTools:
             my_tpl = self.work / "candidates" / name / "template"
             other_tpl = self.work / "candidates" / other / "template"
             try:
-                my_dig = template_digest(my_tpl) if (my_tpl / "predictor.py").is_file() else None
-                other_dig = template_digest(other_tpl) if (other_tpl / "predictor.py").is_file() else None
+                my_dig = _effective_template_digest(my_tpl) if (my_tpl / "predictor.py").is_file() else None
+                other_dig = _effective_template_digest(other_tpl) if (other_tpl / "predictor.py").is_file() else None
             except (OSError, ValueError):
                 return False, None, False
             my_fams = (
@@ -12847,7 +12915,12 @@ class EvolverTools:
         if changes and not untouched_seeded:
             warnings.extend(_collect_candidate_patch_smell_warnings(staging, changes, suite_tasks_insp))
         predictor_or_module_changed = any(
-            item["path"] == "template/predictor.py" or item["path"].startswith("modules/")
+            (
+                item["path"].startswith("template/")
+                and item["path"].endswith(".py")
+                and item["path"] != "template/ecotk/backtest.py"
+            )
+            or item["path"].startswith("modules/")
             for item in changes
         )
         if (
@@ -12979,9 +13052,12 @@ class EvolverTools:
                 if _telemetry_shows_dead_mode_b(reports):
                     checked_tpl_families = frozenset(set(checked_tpl_families) - set(_MODE_B_RUNTIME_FAMILIES))
                 predictor_changed = any(item["path"] == "template/predictor.py" for item in changes)
-                predictor_code_changed = any(
-                    item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
-                    for item in changes
+                predictor_code_changed = bool(
+                    predictor_modules_affected
+                    or any(
+                        item["path"].startswith("template/") and item["path"] != "template/ecotk/backtest.py"
+                        for item in changes
+                    )
                 )
                 any_template_py_changed = any(
                     item["path"].startswith("template/") and item["path"].endswith(".py")
@@ -13155,7 +13231,7 @@ class EvolverTools:
                                     f_ref_fams = self._extract_families(f_arch_tpl, require_used=True)
                                     with contextlib.suppress(OSError):
                                         f_ref_evals = self._get_cached_evals(
-                                            LOCAL_STAGE, template_digest(f_arch_tpl), f_all_benches
+                                            LOCAL_STAGE, _effective_template_digest(f_arch_tpl), f_all_benches
                                         )
                                 else:
                                     f_ref_fams = self._incumbent_model_families()
@@ -13622,9 +13698,10 @@ class EvolverTools:
                 inc_mean = float(sum(ref_scores) / len(ref_scores)) if ref_scores else None
                 cand_evals_map = cand_evals or {}
                 tpl_tree_changed = bool(
-                    template_changed and cand_tpl_digest != self._incumbent_template_digest()
+                    (template_changed or predictor_modules_affected)
+                    and cand_tpl_digest != self._incumbent_template_digest()
                 )
-                audit_tpl_changed = bool(predictor_changed or tpl_tree_changed)
+                audit_tpl_changed = bool(predictor_changed or predictor_modules_affected or tpl_tree_changed)
                 fut_benches = (
                     [
                         b for b in all_benches
@@ -14032,7 +14109,11 @@ class EvolverTools:
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
                   **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
                   **({"cold_start_prose_pivot": True} if cold_start_prose_pivot else {}),
-                  **({"cache_hit": bool(cache_hit_check)} if (template_changed and not untouched_seeded) else {}),
+                  **(
+                      {"cache_hit": bool(cache_hit_check)}
+                      if ((template_changed or predictor_modules_affected) and not untouched_seeded)
+                      else {}
+                  ),
                   "origin_label": origin_label,
                   "non_template_shell_digest": shell_digest,
                   **(
@@ -14212,7 +14293,10 @@ class EvolverTools:
             eff_dig = cand_tpl_digest
             if not eff_dig:
                 with contextlib.suppress(OSError):
-                    eff_dig = template_digest(template)
+                    eff_dig = _effective_template_digest(
+                        template,
+                        fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None),
+                    )
             cached_ev_map = (
                 self._get_cached_evals(LOCAL_STAGE, eff_dig, upgrade_benches, allow_subset=True) or {}
                 if eff_dig
@@ -16677,11 +16761,22 @@ class EvolverTools:
                 continue
             s_vname = str(s_it.get("name") or "")
             s_vdig = str(tpl_digests.get(s_vname) or "")
-            s_vdir = _resolve_variant_template(self.work / "variants" / s_vname) if s_vname else None
+            s_raw_dir = (self.work / "variants" / s_vname) if s_vname else None
+            s_vdir = _resolve_variant_template(s_raw_dir) if s_raw_dir is not None else None
+            s_vmods = (
+                s_raw_dir / "modules"
+                if (
+                    s_raw_dir is not None
+                    and (s_raw_dir / "modules").is_dir()
+                    and not (s_raw_dir / "modules").is_symlink()
+                )
+                else None
+            )
             if s_vname and s_vdig and s_vdir is not None and s_vdir.is_dir():
                 self._record_screened_salvage_candidate(
                     variant_name=s_vname,
                     src_tpl=s_vdir,
+                    src_modules=s_vmods,
                     item=s_it,
                     tpl_digest=s_vdig,
                     scope=scope_norm,
@@ -16722,15 +16817,25 @@ class EvolverTools:
                     else None
                 )
                 top_name = str(top_var["name"])
-                top_src = _resolve_variant_template(self.work / "variants" / top_name)
+                top_raw = self.work / "variants" / top_name
+                top_src = _resolve_variant_template(top_raw)
+                top_mods = (
+                    top_raw / "modules"
+                    if (top_raw / "modules").is_dir() and not (top_raw / "modules").is_symlink()
+                    else None
+                )
                 if top_src.is_dir() and (top_src / "predictor.py").is_file() and (
                     prev_rank is None or top_rank > prev_rank
                 ):
                     snap_dst = self.work / ".best_screened"
                     snap_tmp = self.work / f".best_screened.tmp-{self._next():03d}"
+                    mods_dst = self.work / ".best_screened_modules"
+                    mods_tmp = self.work / f".best_screened_modules.tmp-{self._next():03d}"
                     with contextlib.suppress(OSError, HarnessError):
                         shutil.rmtree(snap_tmp, ignore_errors=True)
                         copy_tree(top_src, snap_tmp)
+                        if top_mods is not None and top_src == top_raw and (snap_tmp / "modules").is_dir():
+                            shutil.rmtree(snap_tmp / "modules", ignore_errors=True)
                         meta_payload: dict[str, Any] = {
                             "variant": top_name,
                             "scope": scope_norm,
@@ -16745,6 +16850,7 @@ class EvolverTools:
                             "has_blockers": bool(top_var.get("check_candidate_blockers")),
                             "tie_gain": top_rank[2],
                             "path": ".best_screened/",
+                            **({"modules_path": ".best_screened_modules/"} if top_mods is not None else {}),
                         }
                         (snap_tmp / ".best_screened_meta.json").write_text(
                             json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n",
@@ -16752,6 +16858,13 @@ class EvolverTools:
                         )
                         shutil.rmtree(snap_dst, ignore_errors=True)
                         os.replace(snap_tmp, snap_dst)
+                        if top_mods is not None:
+                            shutil.rmtree(mods_tmp, ignore_errors=True)
+                            copy_tree(top_mods, mods_tmp)
+                            shutil.rmtree(mods_dst, ignore_errors=True)
+                            os.replace(mods_tmp, mods_dst)
+                        else:
+                            shutil.rmtree(mods_dst, ignore_errors=True)
                         self._best_screened_meta = meta_payload
                 if isinstance(self._best_screened_meta, Mapping):
                     best_screened_snapshot = {
@@ -16996,7 +17109,14 @@ class EvolverTools:
         )
         try:
             copy_tree(source, template)
-            cand_dig = tpl_digest or template_digest(template)
+            variant_modules = raw_source / "modules"
+            if variant_modules.is_dir() and not variant_modules.is_symlink():
+                if source == raw_source and (template / "modules").is_dir():
+                    shutil.rmtree(template / "modules", ignore_errors=True)
+                copy_tree(variant_modules, folder / "modules")
+            cand_dig = tpl_digest or _effective_template_digest(
+                template, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
+            )
             reports = self._judge_template_pre(
                 template, folder, benches=pre_benches, max_workers=max_workers,
                 cancel_override=pre_cancel,
@@ -17136,6 +17256,11 @@ class EvolverTools:
         try:
             try:
                 copy_tree(source, template)
+                variant_modules = raw_source / "modules"
+                if variant_modules.is_dir() and not variant_modules.is_symlink():
+                    if source == raw_source and (template / "modules").is_dir():
+                        shutil.rmtree(template / "modules", ignore_errors=True)
+                    copy_tree(variant_modules, folder / "modules")
             except (HarnessError, OSError) as error:
                 return {"name": name, "status": "invalid", "problem": str(error)}, None
             if not (template / "predictor.py").is_file():
@@ -17952,7 +18077,7 @@ class EvolverTools:
             if not (tpl_dir / "predictor.py").is_file():
                 continue
             try:
-                tdig = template_digest(tpl_dir)
+                tdig = _effective_template_digest(tpl_dir)
             except OSError:
                 continue
             if inc_tpl_dig and tdig == inc_tpl_dig:
@@ -18109,7 +18234,9 @@ class EvolverTools:
             if not tpl_dir.is_dir() or not (tpl_dir / "predictor.py").is_file():
                 return
             try:
-                tdig = template_digest(tpl_dir)
+                tdig = _effective_template_digest(
+                    tpl_dir, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
+                )
             except (OSError, HarnessError):
                 return
             if not tdig or (inc_tpl_dig and tdig == inc_tpl_dig) or tdig in seen_digs:
@@ -21191,7 +21318,9 @@ class EvolverTools:
                 blend_ref_uq_evals = inc_uq_evals
             has_non_inc_blend_ref = frontier_ref is not None or working_ref is not None
             blend_ref_is_naive = bool(inc_is_naive and not has_non_inc_blend_ref)
-            cand_dig = template_digest(template_dir)
+            cand_dig = _effective_template_digest(
+                template_dir, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
+            )
             was_cached_probe = self._is_stage_cached(cand_dig, active_benches, stage=LOCAL_STAGE, cache=self._judged)
             uq_reports = self._judge_template(
                 template_dir,
@@ -29181,7 +29310,7 @@ def _warm_incumbent_evals(
     if not real_benches or len(real_benches) != len(tasks):
         return resolved_local, resolved_pre, False
     try:
-        tpl_dig = template_digest(template)
+        tpl_dig = _effective_template_digest(template)
     except OSError:
         return resolved_local, resolved_pre, False
 
@@ -29246,6 +29375,7 @@ def _warm_incumbent_evals(
                 prog_dir = tmp_root / f"{_stage}-{index}"
                 shutil.rmtree(prog_dir, ignore_errors=True)
                 shutil.copytree(template, prog_dir)
+                _materialize_sibling_modules_if_needed(template, prog_dir)
                 judge_extra = (
                     {"model_context": model_context}
                     if (model_context is not None and getattr(model_context, "enabled", False))
@@ -29515,7 +29645,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
             with contextlib.suppress(OSError):
                 inc_inv_key = smoke_cache_key(
                     LOCAL_STAGE,
-                    template_digest(inc_tpl),
+                    _effective_template_digest(inc_tpl),
                     tuple(b.digest for b in inv_benches),
                     limits,
                     model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
@@ -30266,7 +30396,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         if real_benches:
             with contextlib.suppress(OSError):
                 inc_key = smoke_cache_key(
-                    LOCAL_STAGE, template_digest(active_tpl), tuple(b.digest for b in real_benches), limits,
+                    LOCAL_STAGE, _effective_template_digest(active_tpl), tuple(b.digest for b in real_benches), limits,
                     model_tools_digest=(str(getattr(model_context, "digest", "") or "") if mode_b else ""),
                 )
                 cached_reps = session_shared_judged.get(inc_key) or {}
@@ -30588,7 +30718,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 continue
             with contextlib.suppress(OSError):
                 f_key = smoke_cache_key(
-                    LOCAL_STAGE, template_digest(f_tpl / "template"), f_bench_digs, limits, model_tools_digest=f_mt_dig
+                    LOCAL_STAGE,
+                    _effective_template_digest(f_tpl / "template"),
+                    f_bench_digs,
+                    limits,
+                    model_tools_digest=f_mt_dig,
                 )
                 f_reps = session_shared_judged.get(f_key)
                 if (
