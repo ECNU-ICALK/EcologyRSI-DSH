@@ -1908,9 +1908,12 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
         path.mkdir(parents=True, exist_ok=True)
     events = Events(ledger_path, episode_id)
     harness.install(root)
+    # Authoritative host-immutable modules directory outside episode_dir (unreachable by sandboxed agent).
+    harness_root = getattr(harness, "root", None)
+    host_modules_dir = (harness_root / "modules") if isinstance(harness_root, Path) else None
     harness_modules_dir = (
-        (root / "harness" / "modules")
-        if (not (root / "harness" / "modules").is_symlink() and (root / "harness" / "modules").is_dir())
+        host_modules_dir
+        if (host_modules_dir is not None and not host_modules_dir.is_symlink() and host_modules_dir.is_dir())
         else None
     )
     harness_modules: tuple[Any, ...] = ()

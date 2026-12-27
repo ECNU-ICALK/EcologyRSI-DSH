@@ -153,14 +153,28 @@ class Harness:
         shutil.copytree(self.root / "template", work / "submission", dirs_exist_ok=True, ignore=ignore)
         if (self.root / "modules").is_dir():
             dest_modules = episode_root / "harness" / "modules"
+            if dest_modules.exists() and not dest_modules.is_symlink():
+                for dirpath, dirnames, filenames in os.walk(dest_modules, topdown=True, followlinks=False):
+                    dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                    with contextlib.suppress(OSError):
+                        os.chmod(dirpath, 0o755)
+                    for fname in filenames:
+                        fpath = Path(dirpath) / fname
+                        if not fpath.is_symlink():
+                            with contextlib.suppress(OSError):
+                                os.chmod(fpath, 0o644)
+                shutil.rmtree(dest_modules, ignore_errors=True)
             shutil.copytree(self.root / "modules", dest_modules, dirs_exist_ok=True, ignore=ignore)
-            for dirpath, dirnames, filenames in os.walk(dest_modules, topdown=True, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(dest_modules, topdown=False, followlinks=False):
                 dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
                 for fname in filenames:
                     fpath = Path(dirpath) / fname
                     if not fpath.is_symlink() and fpath.is_file():
                         with contextlib.suppress(OSError):
                             os.chmod(fpath, 0o444)
+                if not Path(dirpath).is_symlink():
+                    with contextlib.suppress(OSError):
+                        os.chmod(dirpath, 0o555)
             materialize_modules_package(self.root, work / "submission" / RUNTIME_MODULES_PACKAGE)
 
     def describe(self) -> dict[str, Any]:

@@ -5094,10 +5094,15 @@ def _load_harness_module_manifests(harness_root: Path | None) -> list[dict[str, 
 
 def _collect_episode_module_telemetry(
     episode_telemetry: Sequence[Mapping[str, object]],
-) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
-    """Aggregate runtime call, error, and predictor usage counts across episode telemetry payloads."""
+) -> tuple[int, int, dict[str, int], dict[str, int], dict[str, int]]:
+    """Aggregate runtime call, error, and predictor usage counts across episode telemetry payloads.
 
-    observed = 0
+    Separately counts inner-agent episodes (where ``agent_tool`` / ``audit_rule`` modules can fire)
+    and fast-track template evaluations (where only ``predictor`` / ``shared`` usage is observable).
+    """
+
+    agent_observed = 0
+    fast_track_observed = 0
     calls: dict[str, int] = {}
     errors: dict[str, int] = {}
     pred_uses: dict[str, int] = {}
@@ -5116,7 +5121,11 @@ def _collect_episode_module_telemetry(
             payload = item
         if payload is None:
             continue
-        observed += 1
+        is_fast_track = bool(item.get("fast_track") or payload.get("fast_track"))
+        if is_fast_track:
+            fast_track_observed += 1
+        else:
+            agent_observed += 1
         raw_calls = payload.get("calls")
         if isinstance(raw_calls, Mapping):
             for mid, cnt in raw_calls.items():
@@ -5140,7 +5149,7 @@ def _collect_episode_module_telemetry(
                 s_mid = str(mid).strip()
                 if s_mid:
                     pred_uses[s_mid] = pred_uses.get(s_mid, 0) + 1
-    return observed, calls, errors, pred_uses
+    return agent_observed, fast_track_observed, calls, errors, pred_uses
 
 
 def render_modules_evidence(
@@ -5156,7 +5165,10 @@ def render_modules_evidence(
     manifests = _load_harness_module_manifests(harness_root)
     if not manifests:
         return ""
-    observed_eps, calls_by_id, errors_by_id, pred_uses_by_id = _collect_episode_module_telemetry(episode_telemetry)
+    agent_eps, ft_eps, calls_by_id, errors_by_id, pred_uses_by_id = _collect_episode_module_telemetry(
+        episode_telemetry
+    )
+    observed_eps = agent_eps + ft_eps
 
     active_ids: list[str] = []
     unused_ids: list[str] = []
@@ -5164,6 +5176,7 @@ def render_modules_evidence(
     rows: list[str] = []
     for mod in manifests:
         mid = mod["id"]
+        scope = str(mod.get("scope") or "")
         c_cnt = calls_by_id.get(mid, 0)
         p_cnt = pred_uses_by_id.get(mid, 0)
         e_cnt = errors_by_id.get(mid, 0)
@@ -5173,6 +5186,14 @@ def render_modules_evidence(
         elif (c_cnt + p_cnt) > 0:
             status = "活跃使用"
             active_ids.append(mid)
+        elif scope in ("agent_tool", "audit_rule"):
+            if agent_eps > 0:
+                status = "⚠ 零调用（候选精简/退役）"
+                unused_ids.append(mid)
+            elif ft_eps > 0:
+                status = "待内层 episode 观测"
+            else:
+                status = "待观测"
         elif observed_eps > 0:
             status = "⚠ 零调用（候选精简/退役）"
             unused_ids.append(mid)
@@ -5184,16 +5205,28 @@ def render_modules_evidence(
             f"{rc_cell} | {c_cnt} / {p_cnt} / {e_cnt} | {status} |"
         )
 
+    if agent_eps > 0 and ft_eps > 0:
+        obs_summary = (
+            f"（已观测 {agent_eps} 个内层回合 + {ft_eps} 个快通道评测："
+            f"活跃 {len(active_ids)}、零调用 {len(unused_ids)}、报错 {len(errored_ids)}）。"
+        )
+    elif agent_eps > 0:
+        obs_summary = (
+            f"（已观测 {agent_eps} 个回合：活跃 {len(active_ids)}、"
+            f"零调用 {len(unused_ids)}、报错 {len(errored_ids)}）。"
+        )
+    elif ft_eps > 0:
+        obs_summary = (
+            f"（已观测 {ft_eps} 个快通道模板评测，尚无内层 episode 遥测："
+            f"活跃 {len(active_ids)}、零调用 {len(unused_ids)}、报错 {len(errored_ids)}）。"
+        )
+    else:
+        obs_summary = "（尚无回合运行遥测）。"
+
     lines = [
         "# Mode A 能力模块清单与使用遥测（`modules/`）",
         "",
-        f"当前在任 Harness 挂载 **{len(manifests)}** 个代码规则/功能模块"
-        + (
-            f"（已观测 {observed_eps} 个回合：活跃 {len(active_ids)}、"
-            f"零调用 {len(unused_ids)}、报错 {len(errored_ids)}）。"
-            if observed_eps > 0
-            else "（尚无回合运行遥测）。"
-        ),
+        f"当前在任 Harness 挂载 **{len(manifests)}** 个代码规则/功能模块{obs_summary}",
         "",
         "| 模块 ID | 类型 (`kind`) | 作用域 (`scope`) | 版本 | 根因类别 | 工具调用 / 预测使用 / 报错 | 状态 |",
         "|---|---|---|---|---|---:|---|",
@@ -5375,8 +5408,25 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             continue
         trajectory = Path(((record.get("finished") or {}).get("trajectory") or {}).get("dir", ""))
         scored = record.get("scored") or {}
+        ep_h_dig = str(
+            ((record.get("harness") or {}) if isinstance(record.get("harness"), Mapping) else {}).get("digest")
+            or ep_harnesses.get(episode)
+            or ""
+        ).strip()
+        ep_h_obj = harness_map.get(ep_h_dig)
+        ep_h_root = getattr(ep_h_obj, "root", None) if ep_h_obj is not None else None
+        ep_mods_dir = (
+            ep_h_root / "modules"
+            if isinstance(ep_h_root, Path)
+            and (ep_h_root / "modules").is_dir()
+            and not (ep_h_root / "modules").is_symlink()
+            else None
+        )
         try:
-            programs[episode] = submission_files(trajectory, scored)
+            if ep_mods_dir is not None:
+                programs[episode] = submission_files(trajectory, scored, harness_modules_dir=ep_mods_dir)
+            else:
+                programs[episode] = submission_files(trajectory, scored)
         except (OSError, EOFError, tarfile.TarError, zipfile.BadZipFile):
             programs[episode] = {}
         for relative, data in programs[episode].items():
@@ -5510,10 +5560,20 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             )
         )
     inc_root_path = getattr(incumbent, "root", None) if incumbent is not None else None
+    inc_digest_str = str(getattr(incumbent, "digest", "") or view.get("incumbent") or "").strip()
     ep_mod_telemetry: list[Mapping[str, object]] = []
     seen_tel_eps: set[str] = set()
     for ep_id, rec in records.items():
-        if isinstance(rec, Mapping) and (
+        if not isinstance(rec, Mapping):
+            continue
+        rec_h = str(
+            ((rec.get("harness") or {}) if isinstance(rec.get("harness"), Mapping) else {}).get("digest")
+            or ep_harnesses.get(ep_id)
+            or ""
+        ).strip()
+        if inc_digest_str and rec_h != inc_digest_str:
+            continue
+        if (
             isinstance(rec.get("module_telemetry"), Mapping)
             or (
                 isinstance(rec.get("finished"), Mapping)
@@ -5527,8 +5587,16 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
             ep_id = str(item.get("episode") or "")
             if ep_id and ep_id in seen_tel_eps:
                 continue
+            item_h = str(item.get("harness") or "").strip()
+            if inc_digest_str and item_h != inc_digest_str:
+                continue
             if isinstance(item.get("module_telemetry"), Mapping):
-                ep_mod_telemetry.append(item)
+                if item.get("fast_track"):
+                    mt_copy = dict(item["module_telemetry"])
+                    mt_copy.setdefault("fast_track", True)
+                    ep_mod_telemetry.append({**item, "module_telemetry": mt_copy})
+                else:
+                    ep_mod_telemetry.append(item)
                 if ep_id:
                     seen_tel_eps.add(ep_id)
     modules_manifests = _load_harness_module_manifests(Path(inc_root_path)) if inc_root_path is not None else []

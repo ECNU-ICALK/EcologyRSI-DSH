@@ -83,37 +83,64 @@ TIMEOUT_MS_DEFAULT = 2000
 
 _FORBIDDEN_STDLIB_MODULES: frozenset[str] = frozenset({
     "asyncio",
+    "bdb",
+    "builtins",
+    "code",
+    "codeop",
+    "compileall",
     "concurrent",
     "ctypes",
+    "dbm",
     "ensurepip",
+    "fcntl",
     "ftplib",
+    "gc",
+    "genericpath",
     "http",
     "imaplib",
     "importlib",
+    "inspect",
+    "io",
     "marshal",
+    "mmap",
     "multiprocessing",
     "nt",
+    "ntpath",
+    "os",
+    "pdb",
     "pickle",
     "_pickle",
+    "pkgutil",
     "poplib",
     "posix",
+    "posixpath",
     "pty",
+    "pydoc",
     "resource",
     "runpy",
     "selectors",
     "shelve",
     "shutil",
     "signal",
+    "site",
     "smtplib",
     "socket",
     "socketserver",
+    "sqlite3",
     "ssl",
     "subprocess",
+    "sys",
+    "sysconfig",
     "telnetlib",
+    "tempfile",
+    "termios",
+    "threading",
+    "tty",
     "urllib",
     "venv",
     "webbrowser",
     "xmlrpc",
+    "zipimport",
 })
 
 _FORBIDDEN_MODE_B_PACKAGES: frozenset[str] = frozenset({
@@ -188,6 +215,51 @@ _FORBIDDEN_OS_ATTRS: frozenset[str] = frozenset({
     "unsetenv",
 })
 
+_FORBIDDEN_DUNDER_ATTRS: frozenset[str] = frozenset({
+    "__builtins__",
+    "__globals__",
+    "__import__",
+    "__loader__",
+    "__spec__",
+    "__subclasses__",
+})
+
+_FORBIDDEN_REFLECTION_CALLS: frozenset[str] = frozenset({
+    "globals",
+    "locals",
+    "vars",
+})
+
+_FORBIDDEN_PATH_WRITE_METHODS: frozenset[str] = frozenset({
+    "chmod",
+    "hardlink_to",
+    "lchmod",
+    "mkdir",
+    "rmdir",
+    "symlink_to",
+    "touch",
+    "unlink",
+    "write_bytes",
+    "write_text",
+})
+
+_PATH_MUTATE_METHODS: frozenset[str] = frozenset({
+    "rename",
+    "replace",
+})
+
+_ALLOWED_HARNESS_MODULES_EXPORTS: frozenset[str] = frozenset({
+    "get_module",
+    "invoke",
+    "list_modules",
+})
+
+_ALLOWED_READ_MODES: frozenset[str] = frozenset({
+    "r",
+    "rb",
+    "rt",
+})
+
 _ABS_HOST_PATH_RE = re.compile(
     r"^/(?:Users|home|root|etc|var|proc|sys|Volumes|private|tmp|opt)(?:/|$)"
 )
@@ -201,7 +273,11 @@ _TEXT_SUFFIXES: frozenset[str] = frozenset({
     ".yaml",
     ".yml",
 })
-_SAFE_STDLIB_MODULES: frozenset[str] = frozenset(sys.stdlib_module_names) - _FORBIDDEN_STDLIB_MODULES
+_SAFE_STDLIB_MODULES: frozenset[str] = frozenset(
+    name
+    for name in sys.stdlib_module_names
+    if not name.startswith("_") and name not in _FORBIDDEN_STDLIB_MODULES
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,11 +510,89 @@ def _top_level_defined_names(tree: ast.Module) -> set[str]:
     return names
 
 
+def _is_path_expr(
+    expr: ast.AST,
+    *,
+    path_cls_aliases: frozenset[str],
+    pathlib_aliases: frozenset[str],
+    path_vars: frozenset[str],
+) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in path_vars
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        if isinstance(fn, ast.Name) and fn.id in path_cls_aliases:
+            return True
+        if (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in pathlib_aliases
+            and fn.attr in ("Path", "PurePath", "PosixPath", "WindowsPath")
+        ):
+            return True
+        if (
+            isinstance(fn, ast.Attribute)
+            and fn.attr in (
+                "absolute",
+                "expanduser",
+                "joinpath",
+                "resolve",
+                "with_name",
+                "with_stem",
+                "with_suffix",
+            )
+            and _is_path_expr(
+                fn.value,
+                path_cls_aliases=path_cls_aliases,
+                pathlib_aliases=pathlib_aliases,
+                path_vars=path_vars,
+            )
+        ):
+            return True
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        return _is_path_expr(
+            expr.left,
+            path_cls_aliases=path_cls_aliases,
+            pathlib_aliases=pathlib_aliases,
+            path_vars=path_vars,
+        )
+    if isinstance(expr, ast.Attribute) and expr.attr in ("parent", "root"):
+        return _is_path_expr(
+            expr.value,
+            path_cls_aliases=path_cls_aliases,
+            pathlib_aliases=pathlib_aliases,
+            path_vars=path_vars,
+        )
+    return False
+
+
+def _collect_local_bound_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ):
+                names.add(arg.arg)
+            if node.args.vararg is not None:
+                names.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                names.add(node.args.kwarg.arg)
+        elif isinstance(node, ast.ClassDef):
+            names.add(node.name)
+    return names
+
+
 def _check_python_purity(
     py_path: Path,
     rel: str,
     *,
     local_stems: frozenset[str],
+    sibling_stems: frozenset[str] = frozenset(),
+    valid_module_ids: frozenset[str] = frozenset(),
     is_test_file: bool,
     target_stems: Sequence[str],
 ) -> tuple[ast.Module | None, list[str]]:
@@ -461,32 +615,151 @@ def _check_python_purity(
         | {RUNTIME_MODULES_PACKAGE, "ecotk"}
         | set(local_stems)
     )
+    allowed_hm_names = _ALLOWED_HARNESS_MODULES_EXPORTS | set(valid_module_ids)
     os_aliases: set[str] = set()
+    hm_aliases: set[str] = set()
+    pathlib_aliases: set[str] = set()
+    path_cls_aliases: set[str] = set()
+    local_bound = _collect_local_bound_names(tree)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top == "os":
+                    os_aliases.add(alias.asname or top)
+                elif alias.name == RUNTIME_MODULES_PACKAGE:
+                    hm_aliases.add(alias.asname or RUNTIME_MODULES_PACKAGE)
+                elif alias.name == "pathlib":
+                    pathlib_aliases.add(alias.asname or "pathlib")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "pathlib":
+            for alias in node.names:
+                if alias.name in ("Path", "PurePath", "PosixPath", "WindowsPath"):
+                    path_cls_aliases.add(alias.asname or alias.name)
+
+    path_vars: set[str] = set()
+    for _ in range(3):
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_path_expr(
+                node.value,
+                path_cls_aliases=frozenset(path_cls_aliases),
+                pathlib_aliases=frozenset(pathlib_aliases),
+                path_vars=frozenset(path_vars),
+            ):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in path_vars:
+                        path_vars.add(tgt.id)
+                        changed = True
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+                and _is_path_expr(
+                    node.value,
+                    path_cls_aliases=frozenset(path_cls_aliases),
+                    pathlib_aliases=frozenset(pathlib_aliases),
+                    path_vars=frozenset(path_vars),
+                )
+                and node.target.id not in path_vars
+            ):
+                path_vars.add(node.target.id)
+                changed = True
+        if not changed:
+            break
 
     def _check_import_root(mod_name: str, lineno: int) -> None:
-        top = mod_name.split(".", 1)[0]
+        parts = mod_name.split(".")
+        top = parts[0]
         if top in ("ecogym_models", "ecogym"):
             problems.append(f"{rel}:{lineno}: Mode A module must not import {top!r}")
         elif top in _FORBIDDEN_MODE_B_PACKAGES:
             problems.append(
                 f"{rel}:{lineno}: Mode B / external package {top!r} is forbidden in Mode A module"
             )
-        elif top in _FORBIDDEN_STDLIB_MODULES:
+        elif top in _FORBIDDEN_STDLIB_MODULES or (top.startswith("_") and top in sys.stdlib_module_names):
             problems.append(f"{rel}:{lineno}: forbidden stdlib module {top!r} in Mode A module")
+        elif top == RUNTIME_MODULES_PACKAGE and len(parts) >= 2:
+            if parts[1] not in valid_module_ids:
+                problems.append(
+                    f"{rel}:{lineno}: disallowed submodule {mod_name!r} under {RUNTIME_MODULES_PACKAGE!r}"
+                )
         elif top not in allowed_tops:
             problems.append(
                 f"{rel}:{lineno}: disallowed import {top!r} in Mode A module "
                 f"(allowed third-party packages: {', '.join(MODE_A_ALLOWED_PACKAGES)})"
             )
 
+    def _check_open_mode(call_node: ast.Call, *, arg_index: int, label: str) -> None:
+        mode_arg: ast.AST | None = None
+        if len(call_node.args) > arg_index:
+            mode_arg = call_node.args[arg_index]
+        else:
+            for kw in call_node.keywords:
+                if kw.arg == "mode":
+                    mode_arg = kw.value
+                    break
+        if mode_arg is None:
+            return
+        if not (isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str)):
+            problems.append(
+                f"{rel}:{call_node.lineno}: dynamic file mode in {label}() is forbidden in Mode A module"
+            )
+            return
+        if mode_arg.value not in _ALLOWED_READ_MODES:
+            problems.append(
+                f"{rel}:{call_node.lineno}: file write mode {label}(..., {mode_arg.value!r}) is forbidden"
+            )
+
+    forbidden_attr_names = (
+        _FORBIDDEN_OS_ATTRS
+        | _FORBIDDEN_DYNAMIC_CALLS
+        | _FORBIDDEN_PATH_WRITE_METHODS
+        | _FORBIDDEN_DUNDER_ATTRS
+        | {"builtins", "importlib", "os", "sys"}
+    )
+    eff_siblings = sibling_stems or local_stems
+    frozen_path_cls = frozenset(path_cls_aliases)
+    frozen_pathlib = frozenset(pathlib_aliases)
+    frozen_path_vars = frozenset(path_vars)
+    direct_dyn_call_name_ids = {
+        id(n.func)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id in _FORBIDDEN_DYNAMIC_CALLS
+    }
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 _check_import_root(alias.name, node.lineno)
-                if alias.name == "os":
-                    os_aliases.add(alias.asname or "os")
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module:
+            for alias in node.names:
+                if alias.name == "*":
+                    problems.append(
+                        f"{rel}:{node.lineno}: wildcard import 'from ... import *' is forbidden in Mode A module"
+                    )
+            if node.level > 1:
+                problems.append(
+                    f"{rel}:{node.lineno}: parent relative import (level={node.level}) is forbidden in Mode A module"
+                )
+            elif node.level == 1:
+                if node.module:
+                    rel_head = node.module.split(".", 1)[0]
+                    if rel_head not in eff_siblings:
+                        problems.append(
+                            f"{rel}:{node.lineno}: relative import '.{node.module}' outside module siblings "
+                            "is forbidden in Mode A module"
+                        )
+                else:
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in eff_siblings:
+                            problems.append(
+                                f"{rel}:{node.lineno}: relative import 'from . import {alias.name}' outside "
+                                "module siblings is forbidden in Mode A module"
+                            )
+            elif node.module:
                 _check_import_root(node.module, node.lineno)
                 if node.module == "os":
                     for alias in node.names:
@@ -494,42 +767,106 @@ def _check_python_purity(
                             problems.append(
                                 f"{rel}:{node.lineno}: forbidden os.{alias.name} import in Mode A module"
                             )
+                elif node.module == RUNTIME_MODULES_PACKAGE:
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in allowed_hm_names:
+                            problems.append(
+                                f"{rel}:{node.lineno}: disallowed import {alias.name!r} from "
+                                f"{RUNTIME_MODULES_PACKAGE!r} (only module IDs or invoke/get_module/list_modules)"
+                            )
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_DYNAMIC_CALLS:
-                problems.append(
-                    f"{rel}:{node.lineno}: dynamic call {node.func.id}() is forbidden in Mode A module"
-                )
-            elif isinstance(node.func, ast.Name) and node.func.id == "open" and not is_test_file:
-                mode_arg: ast.AST | None = None
-                if len(node.args) >= 2:
-                    mode_arg = node.args[1]
-                else:
-                    for kw in node.keywords:
-                        if kw.arg == "mode":
-                            mode_arg = kw.value
-                            break
+            if isinstance(node.func, ast.Name):
+                fn_id = node.func.id
+                if fn_id in _FORBIDDEN_DYNAMIC_CALLS:
+                    problems.append(
+                        f"{rel}:{node.lineno}: dynamic call {fn_id}() is forbidden in Mode A module"
+                    )
+                elif fn_id in _FORBIDDEN_REFLECTION_CALLS:
+                    problems.append(
+                        f"{rel}:{node.lineno}: reflection call {fn_id}() is forbidden in Mode A module"
+                    )
+                elif fn_id == "open" and not is_test_file:
+                    _check_open_mode(node, arg_index=1, label="open")
+                elif fn_id in ("getattr", "setattr", "delattr"):
+                    target_arg = node.args[0] if node.args else None
+                    attr_arg = node.args[1] if len(node.args) >= 2 else None
+                    if (
+                        isinstance(target_arg, ast.Name)
+                        and (target_arg.id in os_aliases or target_arg.id in hm_aliases)
+                    ):
+                        problems.append(
+                            f"{rel}:{node.lineno}: {fn_id}() on {target_arg.id!r} is forbidden in Mode A module"
+                        )
+                    elif not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+                        problems.append(
+                            f"{rel}:{node.lineno}: dynamic attribute name in {fn_id}() is forbidden in Mode A module"
+                        )
+                    elif attr_arg.value.startswith("_") or attr_arg.value in forbidden_attr_names:
+                        problems.append(
+                            f"{rel}:{node.lineno}: forbidden {fn_id}(..., {attr_arg.value!r}) in Mode A module"
+                        )
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
                 if (
-                    isinstance(mode_arg, ast.Constant)
-                    and isinstance(mode_arg.value, str)
-                    and any(ch in mode_arg.value for ch in ("w", "a", "x", "+"))
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in os_aliases
+                    and attr in _FORBIDDEN_OS_ATTRS
                 ):
-                    problems.append(f"{rel}:{node.lineno}: file write mode open(..., {mode_arg.value!r}) is forbidden")
+                    problems.append(
+                        f"{rel}:{node.lineno}: forbidden os.{attr}() call in Mode A module"
+                    )
+                if not is_test_file:
+                    if attr in _FORBIDDEN_PATH_WRITE_METHODS:
+                        problems.append(
+                            f"{rel}:{node.lineno}: filesystem write method .{attr}() is forbidden in Mode A module"
+                        )
+                    elif attr in _PATH_MUTATE_METHODS and _is_path_expr(
+                        node.func.value,
+                        path_cls_aliases=frozen_path_cls,
+                        pathlib_aliases=frozen_pathlib,
+                        path_vars=frozen_path_vars,
+                    ):
+                        problems.append(
+                            f"{rel}:{node.lineno}: Path write method .{attr}() is forbidden in Mode A module"
+                        )
+                    elif attr == "open" and _is_path_expr(
+                        node.func.value,
+                        path_cls_aliases=frozen_path_cls,
+                        pathlib_aliases=frozen_pathlib,
+                        path_vars=frozen_path_vars,
+                    ):
+                        _check_open_mode(node, arg_index=0, label="Path.open")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_DUNDER_ATTRS:
+                problems.append(
+                    f"{rel}:{node.lineno}: forbidden dunder attribute .{node.attr} access in Mode A module"
+                )
             elif (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in os_aliases
-                and node.func.attr in _FORBIDDEN_OS_ATTRS
+                isinstance(node.value, ast.Name)
+                and node.value.id in os_aliases
+                and node.attr in _FORBIDDEN_OS_ATTRS
+            ):
+                problems.append(f"{rel}:{node.lineno}: forbidden os.{node.attr} access in Mode A module")
+            elif (
+                isinstance(node.value, ast.Name)
+                and node.value.id in hm_aliases
+                and node.attr not in allowed_hm_names
             ):
                 problems.append(
-                    f"{rel}:{node.lineno}: forbidden os.{node.func.attr}() call in Mode A module"
+                    f"{rel}:{node.lineno}: disallowed attribute {RUNTIME_MODULES_PACKAGE}.{node.attr} "
+                    "in Mode A module"
                 )
         elif (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in os_aliases
-            and node.attr in _FORBIDDEN_OS_ATTRS
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in _FORBIDDEN_DYNAMIC_CALLS
+            and node.id not in local_bound
+            and id(node) not in direct_dyn_call_name_ids
         ):
-            problems.append(f"{rel}:{node.lineno}: forbidden os.{node.attr} access in Mode A module")
+            # Catch indirect aliasing like `e = eval; e(...)` (direct Call is already reported above).
+            problems.append(
+                f"{rel}:{node.lineno}: reference to forbidden builtin {node.id!r} in Mode A module"
+            )
 
     doc_nodes = _docstring_nodes(tree)
     norm_stems = sorted({str(s).strip().lower() for s in target_stems if str(s).strip() and len(str(s).strip()) >= 3})
@@ -590,6 +927,16 @@ def validate_modules(
         )
         if words
         else None
+    )
+
+    valid_module_ids = frozenset(
+        item.name
+        for item in mroot.iterdir()
+        if not item.name.startswith(".")
+        and item.name != "__pycache__"
+        and not item.is_symlink()
+        and item.is_dir()
+        and MODULE_ID_RE.fullmatch(item.name)
     )
 
     for entry in sorted(mroot.iterdir(), key=lambda p: p.name):
@@ -661,10 +1008,20 @@ def validate_modules(
         parsed_trees: dict[Path, ast.Module] = {}
         for py_path in py_files:
             rel_p = f"{mod_rel}/{py_path.relative_to(entry).as_posix()}"
+            sibling_stems = frozenset(
+                item.stem if item.is_file() else item.name
+                for item in py_path.parent.iterdir()
+                if not item.name.startswith(".")
+                and item.name != "__pycache__"
+                and not item.is_symlink()
+                and (item.is_dir() or (item.is_file() and item.suffix == ".py"))
+            )
             tree, py_probs = _check_python_purity(
                 py_path,
                 rel_p,
                 local_stems=local_stems,
+                sibling_stems=sibling_stems,
+                valid_module_ids=valid_module_ids,
                 is_test_file=(py_path.name == "contract_test.py"),
                 target_stems=target_stems,
             )
@@ -729,13 +1086,9 @@ def _render_package_init(specs: Sequence[ModuleSpec]) -> str:
 
 from __future__ import annotations
 
-import importlib
-import json
-from pathlib import Path
 from typing import Any
 
 MODULE_IDS: tuple[str, ...] = ({id_tuple})
-_MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
 _MANIFEST_CACHE: list[dict[str, Any]] | None = None
 _CALLABLE_CACHE: dict[str, Any] = {{}}
 
@@ -743,7 +1096,11 @@ _CALLABLE_CACHE: dict[str, Any] = {{}}
 def _load_manifest() -> list[dict[str, Any]]:
     global _MANIFEST_CACHE
     if _MANIFEST_CACHE is None:
-        raw = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+        import json as _json
+        from pathlib import Path as _Path
+
+        manifest_path = _Path(__file__).resolve().parent / "manifest.json"
+        raw = _json.loads(manifest_path.read_text(encoding="utf-8"))
         _MANIFEST_CACHE = list(raw.get("modules") or [])
     return _MANIFEST_CACHE
 
@@ -765,7 +1122,9 @@ def get_module(module_id: str) -> Any:
         raise KeyError(f"unknown harness module {{module_id!r}}; available: {{list(MODULE_IDS)}}")
     ep = str(entry.get("entrypoint") or "impl:run")
     mod_stem, fn_name = ep.split(":", 1)
-    loaded = importlib.import_module(f"{{__name__}}.{{key}}.{{mod_stem}}")
+    import importlib as _importlib
+
+    loaded = _importlib.import_module(f"{{__name__}}.{{key}}.{{mod_stem}}")
     fn = getattr(loaded, fn_name, None)
     if not callable(fn):
         raise AttributeError(f"harness module {{key!r}} entrypoint {{ep!r}} is not callable")
@@ -781,6 +1140,39 @@ def invoke(module_id: str, *args: Any, **kwargs: Any) -> Any:
 
 __all__ = ["MODULE_IDS", "get_module", "invoke", "list_modules"]
 '''
+
+
+def copy_module_python_tree(src_dir: Path, dst_dir: Path, *, include_tests: bool = False) -> None:
+    """Recursively copy regular ``.py`` files from a module directory, preserving relative subpackages."""
+
+    src = Path(src_dir)
+    dst = Path(dst_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".") and d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+        )
+        rel_dir = Path(dirpath).relative_to(src)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            if not include_tests and rel_dir == Path(".") and fname == "contract_test.py":
+                continue
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink() or not fpath.is_file() or fpath.suffix != ".py":
+                continue
+            out_path = dst / rel_dir / fname
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fpath, out_path)
+            if rel_dir != Path("."):
+                cur = out_path.parent
+                while cur != dst and cur.is_relative_to(dst):
+                    init_p = cur / "__init__.py"
+                    if not init_p.exists():
+                        init_p.write_text("", encoding="utf-8")
+                    cur = cur.parent
 
 
 def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
@@ -816,13 +1208,7 @@ def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
 
     for spec in specs:
         sub = dest / spec.id
-        sub.mkdir(parents=True, exist_ok=True)
-        for item in sorted(spec.root.iterdir(), key=lambda p: p.name):
-            if item.name.startswith(".") or item.name == "__pycache__" or item.name == "contract_test.py":
-                continue
-            if item.is_symlink() or not item.is_file() or item.suffix != ".py":
-                continue
-            shutil.copyfile(item, sub / item.name)
+        copy_module_python_tree(spec.root, sub, include_tests=False)
         sub_init = sub / "__init__.py"
         if not sub_init.is_file():
             ep_mod = spec.entrypoint_module
@@ -1021,6 +1407,7 @@ __all__ = [
     "ModuleAttribution",
     "ModuleContract",
     "ModuleSpec",
+    "copy_module_python_tree",
     "load_module_spec",
     "load_modules",
     "load_modules_from_dir",

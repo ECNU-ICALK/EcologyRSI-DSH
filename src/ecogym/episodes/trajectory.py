@@ -146,7 +146,13 @@ def _members(archive: tarfile.TarFile, prefix: str, max_bytes: int) -> dict[str,
     return files
 
 
-def _stored_submission(archive: tarfile.TarFile, digest: str | None, max_bytes: int) -> dict[str, bytes]:
+def _stored_submission(
+    archive: tarfile.TarFile,
+    digest: str | None,
+    max_bytes: int,
+    *,
+    harness_modules_dir: Path | None = None,
+) -> dict[str, bytes]:
     """The stored ``work/submission/`` as the host's snapshot takes it, if its digest is ``digest`` (else {}).
 
     An episode with no accepted submission is scored on a snapshot of ``work/submission/`` taken right after its
@@ -164,7 +170,7 @@ def _stored_submission(archive: tarfile.TarFile, digest: str | None, max_bytes: 
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
         try:
-            if snapshot(source, copy) != digest:
+            if snapshot(source, copy, harness_modules_dir=harness_modules_dir) != digest:
                 return {}
         except ToolError:
             return {}
@@ -175,7 +181,13 @@ def _stored_submission(archive: tarfile.TarFile, digest: str | None, max_bytes: 
 MAX_PROGRAM_BYTES = 20_000_000  # a submission's size limit (``ecogym.episodes.tools.MAX_BYTES``)
 
 
-def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_bytes: int = 400_000) -> dict[str, bytes]:
+def submission_files(
+    trajectory: Path,
+    scored: dict[str, Any] | None,
+    *,
+    max_bytes: int = 400_000,
+    harness_modules_dir: Path | None = None,
+) -> dict[str, bytes]:
     """The files of the program an episode was scored with, read from its stored workspace."""
 
     archive_path = trajectory / "workspace.tar.gz"
@@ -190,7 +202,9 @@ def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_byt
         if scored.get("auto_workspace_ratchet"):
             files = _members(archive, "timeout-workspace/program/", max_bytes)
             if not files:
-                files = _stored_submission(archive, scored.get("digest"), max_bytes)
+                files = _stored_submission(
+                    archive, scored.get("digest"), max_bytes, harness_modules_dir=harness_modules_dir
+                )
             return files
         if scored.get("auto_ratchet") and scored.get("n") is not None:
             prefix = f"evals/{int(scored['n']):03d}/program/"
@@ -200,7 +214,9 @@ def submission_files(trajectory: Path, scored: dict[str, Any] | None, *, max_byt
             prefix = f"submissions/{folder}/program/"
         files = _members(archive, prefix, max_bytes)
         if not files and scored.get("auto"):
-            files = _stored_submission(archive, scored.get("digest"), max_bytes)
+            files = _stored_submission(
+                archive, scored.get("digest"), max_bytes, harness_modules_dir=harness_modules_dir
+            )
     return files
 
 
@@ -309,7 +325,13 @@ class ProgramMismatch(ValueError):
     """A stored program is not the one its episode was scored with (its digest differs, or none was recorded)."""
 
 
-def extract_submission(trajectory: Path, scored: dict[str, Any] | None, target: Path) -> Path:
+def extract_submission(
+    trajectory: Path,
+    scored: dict[str, Any] | None,
+    target: Path,
+    *,
+    harness_modules_dir: Path | None = None,
+) -> Path:
     """Write the scored program into ``target`` (a fresh directory) for re-judging.
 
     ``target`` holds exactly the files the host's snapshot rule keeps (``tools.snapshot``), and only when their
@@ -319,7 +341,9 @@ def extract_submission(trajectory: Path, scored: dict[str, Any] | None, target: 
 
     from .tools import ToolError, snapshot  # the tools import the judge, which imports this module's users
 
-    files = submission_files(trajectory, scored, max_bytes=MAX_PROGRAM_BYTES)
+    files = submission_files(
+        trajectory, scored, max_bytes=MAX_PROGRAM_BYTES, harness_modules_dir=harness_modules_dir
+    )
     if "predictor.py" not in files:
         raise FileNotFoundError(f"{trajectory}: the scored program is not in the stored workspace")
     expected = (scored or {}).get("digest")
@@ -335,7 +359,7 @@ def extract_submission(trajectory: Path, scored: dict[str, Any] | None, target: 
             path.write_bytes(data)
         target.mkdir(parents=True, exist_ok=False)
         try:
-            found = snapshot(source, target)
+            found = snapshot(source, target, harness_modules_dir=harness_modules_dir)
         except ToolError as error:
             shutil.rmtree(target, ignore_errors=True)
             raise ProgramMismatch(f"{trajectory}: the stored program breaks the snapshot rules: {error}") from None

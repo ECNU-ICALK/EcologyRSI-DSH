@@ -956,5 +956,324 @@ class TestV37TelemetryEvidenceBriefAndVerifyEndToEnd(unittest.TestCase):
             self.assertAlmostEqual(float(report["coverage"]), 1.0, places=4)
 
 
+class TestV37VerifierRegressionIntegration(unittest.TestCase):
+    """End-to-end regression tests for P0-1, P0-2, P1-1, and P2-2."""
+
+    def test_p0_1_warm_incumbent_evals_and_effective_template_digest_consistency(self) -> None:
+        try:
+            runtime = discover_runtime()
+        except Exception:
+            self.skipTest("sandbox runtime unavailable")
+        bench = _build_real_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Legacy harness without modules: _effective_template_digest == template_digest (100% parity)
+            legacy_inc = _make_harness(root / "legacy_inc", name="legacy", predictor=_CLEAN_PREDICTOR)
+            self.assertEqual(
+                evolver._effective_template_digest(legacy_inc.root / "template"),
+                evolver.template_digest(legacy_inc.root / "template"),
+            )
+            self.assertEqual(
+                loop._safe_template_digest(legacy_inc),
+                evolver.template_digest(legacy_inc.root / "template"),
+            )
+
+            # 2) Gen 2+ incumbent using harness_modules.invoke("damped_anchor", ...)
+            inc_dir = root / "mod_inc"
+            _make_harness(inc_dir, name="mod_inc", predictor=_MOD_PREDICTOR)
+            _write_module(inc_dir, "damped_anchor", scope="predictor", kind="calibrator")
+            inc = normalize(inc_dir, name="mod_inc", parent="0" * 64, author="test")
+
+            raw_dig = evolver.template_digest(inc.root / "template")
+            eff_dig = evolver._effective_template_digest(inc.root / "template")
+            self.assertNotEqual(raw_dig, eff_dig)
+            self.assertEqual(loop._safe_template_digest(inc), eff_dig)
+
+            # submission_digest_of with harness_modules_dir matches snapshot() exactly
+            from ecogym.episodes.tools import snapshot, submission_digest_of
+
+            snap_dig = snapshot(
+                inc.root / "template",
+                root / "snap_check",
+                harness_modules_dir=inc.root / "modules",
+            )
+            self.assertEqual(
+                submission_digest_of(inc.root / "template", harness_modules_dir=inc.root / "modules"),
+                snap_dig,
+            )
+
+            # _warm_incumbent_evals warms cleanly WITH modules materialized and stores under eff_dig!
+            shared_judged: dict = {}
+            shared_evals: dict = {}
+            limits = Limits()
+            try:
+                loc_ev, _pre_ev, warmed = evolver._warm_incumbent_evals(
+                    incumbent=inc,
+                    tasks=[bench.task],
+                    benches={bench.task.id: bench},
+                    runtime=runtime,
+                    limits=limits,
+                    workers=1,
+                    cancel=None,
+                    shared_judged=shared_judged,
+                    shared_evals=shared_evals,
+                    local_evals=None,
+                    pre_evals=None,
+                )
+            except SandboxUnavailable:
+                self.skipTest("sandbox confinement unavailable")
+            self.assertTrue(warmed)
+            self.assertIn(bench.task.id, loc_ev)
+
+            # EvolverTools hydrated from shared caches MUST hit under _incumbent_template_digest()!
+            work_root = root / "evo_work"
+            (work_root / "work" / "candidates").mkdir(parents=True)
+            (work_root / "work" / "proposals").mkdir(parents=True)
+            (work_root / "work" / "variants").mkdir(parents=True)
+            fork(inc, work_root / "work" / "candidates" / "a")
+            tools = EvolverTools(
+                root=work_root,
+                incumbent=inc,
+                names=("a",),
+                tag="v37-p01",
+                smoke=bench,
+                others=[],
+                runtime=runtime,
+                limits=limits,
+                forbidden=(),
+                deadline=clock.now() + 300.0,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 100_000},
+                event=lambda _k, _b: None,
+                generation=2,
+                shared_judged=shared_judged,
+                shared_evals=shared_evals,
+            )
+            self.assertEqual(tools._incumbent_template_digest(), eff_dig)
+            self.assertIsNotNone(tools._incumbent_smoke)
+            cached_inc_ev = tools._get_cached_evals(
+                evolver.LOCAL_STAGE, tools._incumbent_template_digest(), [bench]
+            )
+            self.assertIsNotNone(cached_inc_ev)
+            self.assertIn(bench.task.id, cached_inc_ev or {})
+
+            # screen_templates on a variant produces finite err_corr against module-using incumbent!
+            vdir = work_root / "work" / "variants" / "v_alt"
+            vdir.mkdir(parents=True)
+            (vdir / "predictor.py").write_text(
+                _MOD_PREDICTOR.replace("weight=0.7", "weight=0.5"),
+                encoding="utf-8",
+            )
+            screened = tools.screen_templates(["v_alt"], scope="full")
+            row = screened["variants"][0]
+            self.assertEqual(row["status"], "ok", row)
+            self.assertIsNotNone(row.get("err_corr"), f"Expected cached incumbent evals for err_corr: {row}")
+
+    def test_p0_2_and_p2_2_module_only_hard_gates_cache_hit_and_helper_invariance(self) -> None:
+        try:
+            runtime = discover_runtime()
+        except Exception:
+            self.skipTest("sandbox runtime unavailable")
+        bench = _build_real_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build incumbent with predictor calling BOTH modules/damped_anchor AND template/helpers.py
+            inc_pred = textwrap.dedent(
+                """\
+                import numpy as np
+                from harness_modules import invoke
+                from helpers import adjust
+
+
+                class Predictor:
+                    def __init__(self, spec):
+                        self.spec = spec
+                        self.targets = list(spec["targets"])
+                        self.horizons = list(spec["horizons"])
+                        self.means = {}
+
+                    def fit(self, history, future=None):
+                        for col in self.targets:
+                            vals = history[col].to_numpy(dtype=float)
+                            finite = vals[np.isfinite(vals)]
+                            self.means[col] = float(np.mean(finite)) if len(finite) else 0.0
+
+                    def forecast(self, history, future=None):
+                        out = {}
+                        for col in self.targets:
+                            vals = history[col].to_numpy(dtype=float)
+                            finite = vals[np.isfinite(vals)]
+                            last = float(finite[-1]) if len(finite) else self.means.get(col, 0.0)
+                            mu = self.means.get(col, last)
+                            blended = invoke("damped_anchor", last=last, mean=mu, weight=0.7)
+                            val = adjust(col, float(blended))
+                            out[col] = [val for _ in self.horizons]
+                        return out
+                """
+            )
+            inc_dir = root / "inc"
+            _make_harness(inc_dir, name="inc_p02", predictor=inc_pred)
+            (inc_dir / "template" / "helpers.py").write_text(
+                "def adjust(col, val):\n    del col\n    return float(val)\n",
+                encoding="utf-8",
+            )
+            _write_module(inc_dir, "damped_anchor", scope="predictor", kind="calibrator")
+            inc = normalize(inc_dir, name="inc_p02", parent="0" * 64, author="test")
+
+            work_root = root / "evo"
+            (work_root / "work" / "candidates").mkdir(parents=True)
+            (work_root / "work" / "proposals").mkdir(parents=True)
+            (work_root / "work" / "variants").mkdir(parents=True)
+            for slot in ("a", "b", "c"):
+                fork(inc, work_root / "work" / "candidates" / slot)
+                (work_root / "work" / "proposals" / f"{slot}.md").write_text(
+                    _complete_v37_proposal(capability_form="code_module"),
+                    encoding="utf-8",
+                )
+
+            tools = EvolverTools(
+                root=work_root,
+                incumbent=inc,
+                names=("a", "b", "c"),
+                tag="v37-p02",
+                smoke=bench,
+                others=[],
+                runtime=runtime,
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 300.0,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 100_000},
+                event=lambda _k, _b: None,
+                generation=2,
+            )
+
+            # A) Module-only edit causing severe collapse (+1e9) MUST be blocked by local collapse hard gate!
+            cand_a = work_root / "work" / "candidates" / "a"
+            (cand_a / "modules" / "damped_anchor" / "impl.py").write_text(
+                "def run(last, mean, weight=0.7):\n    return 1e9\n",
+                encoding="utf-8",
+            )
+            (cand_a / "modules" / "damped_anchor" / "contract_test.py").write_text(
+                "from impl import run\nassert run(1.0, 0.0) == 1e9\n",
+                encoding="utf-8",
+            )
+            try:
+                chk_collapse = tools.check_candidate("a")
+            except SandboxUnavailable:
+                self.skipTest("sandbox confinement unavailable")
+            self.assertFalse(chk_collapse["ok"], f"Module-only +1e9 collapse must fail hard gate: {chk_collapse}")
+            self.assertTrue(
+                any("局部塌陷硬拦截" in p for p in chk_collapse.get("problems") or ()),
+                chk_collapse.get("problems"),
+            )
+            self.assertIn("cache_hit", chk_collapse)
+
+            # B) Clean module-only edit sets `cache_hit` (False then True on re-check) [P2-2]
+            cand_b = work_root / "work" / "candidates" / "b"
+            (cand_b / "modules" / "damped_anchor" / "impl.py").write_text(
+                "def run(last, mean, weight=0.7):\n"
+                "    w = max(0.0, min(1.0, float(weight) * 0.85))\n"
+                "    return w * float(last) + (1.0 - w) * float(mean)\n",
+                encoding="utf-8",
+            )
+            (cand_b / "modules" / "damped_anchor" / "contract_test.py").write_text(
+                "from impl import run\nassert abs(run(10.0, 0.0, 1.0) - 8.5) < 1e-12\n",
+                encoding="utf-8",
+            )
+            chk_clean_1 = tools.check_candidate("b")
+            self.assertTrue(chk_clean_1["ok"], f"Clean module-only edit should pass: {chk_clean_1.get('problems')}")
+            self.assertIn("cache_hit", chk_clean_1)
+            self.assertFalse(chk_clean_1["cache_hit"])
+            chk_clean_2 = tools.check_candidate("b")
+            self.assertTrue(chk_clean_2["ok"])
+            self.assertTrue(chk_clean_2["cache_hit"])
+
+            # C) Editing ONLY template/helpers.py (predictor.py untouched!) to branch on column name
+            # MUST trigger run_schema_renaming_invariance_probe and fail!
+            cand_c = work_root / "work" / "candidates" / "c"
+            (cand_c / "template" / "helpers.py").write_text(
+                "def adjust(col, val):\n"
+                "    return float(val) + (5.0 if 'alpha' in str(col) else 0.0)\n",
+                encoding="utf-8",
+            )
+            chk_helper = tools.check_candidate("c")
+            self.assertFalse(chk_helper["ok"], f"Column-name patch in helpers.py must fail: {chk_helper}")
+            self.assertTrue(
+                any("黑盒列名置换不变性探针失败" in p for p in chk_helper.get("problems") or ()),
+                chk_helper.get("problems"),
+            )
+
+    def test_p1_1_screen_templates_supports_variant_local_modules_and_preserves_salvage(self) -> None:
+        try:
+            runtime = discover_runtime()
+        except Exception:
+            self.skipTest("sandbox runtime unavailable")
+        bench = _build_real_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc_dir = root / "inc"
+            _make_harness(inc_dir, name="inc_p11", predictor=_MOD_PREDICTOR)
+            _write_module(inc_dir, "damped_anchor", scope="predictor", kind="calibrator")
+            inc = normalize(inc_dir, name="inc_p11", parent="0" * 64, author="test")
+
+            work_root = root / "evo"
+            (work_root / "work" / "candidates").mkdir(parents=True)
+            (work_root / "work" / "proposals").mkdir(parents=True)
+            (work_root / "work" / "variants").mkdir(parents=True)
+            fork(inc, work_root / "work" / "candidates" / "a")
+
+            tools = EvolverTools(
+                root=work_root,
+                incumbent=inc,
+                names=("a",),
+                tag="v37-p11",
+                smoke=bench,
+                others=[],
+                runtime=runtime,
+                limits=Limits(),
+                forbidden=(),
+                deadline=clock.now() + 300.0,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 100_000},
+                event=lambda _k, _b: None,
+                generation=2,
+            )
+
+            # Create variant with nested template/ + brand-new variant-local modules/brand_new_mod/
+            var_dir = work_root / "work" / "variants" / "v_brand_new"
+            (var_dir / "template").mkdir(parents=True)
+            (var_dir / "template" / "predictor.py").write_text(
+                _MOD_PREDICTOR.replace('"damped_anchor"', '"brand_new_mod"'),
+                encoding="utf-8",
+            )
+            _write_module(
+                var_dir,
+                "brand_new_mod",
+                scope="predictor",
+                kind="calibrator",
+                impl_src=(
+                    "def run(last, mean, weight=0.7):\n"
+                    "    w = max(0.0, min(1.0, float(weight) * 0.9))\n"
+                    "    return w * float(last) + (1.0 - w) * float(mean)\n"
+                ),
+            )
+            try:
+                screened = tools.screen_templates(["v_brand_new"], scope="full")
+            except SandboxUnavailable:
+                self.skipTest("sandbox confinement unavailable")
+            row = screened["variants"][0]
+            self.assertEqual(row["status"], "ok", f"Variant-local modules failed screening: {row}")
+            self.assertIsNotNone(row.get("mean"))
+            self.assertTrue(
+                (work_root / "work" / ".best_screened_modules" / "brand_new_mod" / "impl.py").is_file()
+            )
+            self.assertTrue(
+                any(
+                    rec.get("modules_snapshot_dir")
+                    and (Path(rec["modules_snapshot_dir"]) / "brand_new_mod" / "impl.py").is_file()
+                    for rec in tools._screened_salvage_candidates
+                ),
+                tools._screened_salvage_candidates,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
