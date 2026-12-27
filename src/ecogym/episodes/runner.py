@@ -418,6 +418,37 @@ def _collect_episode_model_devices(
     return sorted_devs[0], sorted_devs
 
 
+def _extract_model_tool_seconds(source: Any, *, key: str = "model_tool_seconds") -> float:
+    """Extract non-negative finite ``model_tool_seconds`` from a judge report or ``EpisodeTools`` instance."""
+
+    raw: Any = None
+    if isinstance(source, Mapping):
+        raw = source.get(key)
+    elif source is not None:
+        raw = getattr(source, key, None)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val > 0.0:
+            return round(val, 3)
+    return 0.0
+
+
+def _episode_model_tool_telemetry(
+    *,
+    tools: Any | None = None,
+    report: Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    """Unified local + scored model-tool latency accounting surfaced on every ``episode_finished`` exit path."""
+
+    local_s = _extract_model_tool_seconds(tools)
+    scored_s = _extract_model_tool_seconds(report)
+    return {
+        "model_tool_seconds": round(local_s + scored_s, 3),
+        "local_model_tool_seconds": local_s,
+        "scored_model_tool_seconds": scored_s,
+    }
+
+
 def _resolve_output_tokens(
     session: Any,
     gateway: Any | None = None,
@@ -2012,6 +2043,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             )
 
         session: Session | None = None
+        scored_report: Mapping[str, Any] | None = None
         finished_logged = False
         try:
             session = run_agent(
@@ -2228,6 +2260,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             }
             if status == "infra_failed":
                 infra_dev, infra_devs = _collect_episode_model_devices(tools=tools)
+                infra_mtool = _episode_model_tool_telemetry(tools=tools, report=None)
                 if stalled_note is not None:
                     infra_term = (
                         "infra_degenerate_stream"
@@ -2243,6 +2276,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "scored_start": False,
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
+                    **infra_mtool,
                 }
                 # Do not burn hidden-stage judge CPU slots on provider-stalled episodes that loop.py will discard.
                 finished = {
@@ -2264,6 +2298,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "provider_starved": provider_starved_flag,
                     "model_tool_device_used": infra_dev,
                     "model_tool_devices_used": infra_devs,
+                    **infra_mtool,
                     "stats": infra_stats,
                 }
                 if stalled_note is not None:
@@ -2281,6 +2316,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
             else:
                 evaluation = missing(bench.stage(SCORED_STAGE))
                 report = report_of(bench, evaluation, None, protocol=protocol)
+            scored_report = report
             report["references"] = reference_scores(bench, SCORED_STAGE)
             stored = save_predictions(trajectory / PREDICTIONS, bench, evaluation)
             scored = {
@@ -2316,12 +2352,14 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                            "predictions_digest": file_digest(stored)})
             events("episode_scored", scored)
             ep_dev_used, ep_devs_used = _collect_episode_model_devices(report=report, tools=tools)
+            ep_mtool = _episode_model_tool_telemetry(tools=tools, report=report)
             scored_start_flag = bool(scored.get("start"))
             explicit_keep_start_flag = bool(tools.kept_start is not None and scored_start_flag)
             stats_payload["model_tool_device_used"] = ep_dev_used
             stats_payload["model_tool_devices_used"] = ep_devs_used
             stats_payload["explicit_keep_start"] = explicit_keep_start_flag
             stats_payload["scored_start"] = scored_start_flag
+            stats_payload.update(ep_mtool)
             finished = {
                 **session.to_dict(),
                 **session_telemetry_dict(session),
@@ -2341,6 +2379,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "provider_starved": provider_starved_flag,
                 "model_tool_device_used": ep_dev_used,
                 "model_tool_devices_used": ep_devs_used,
+                **ep_mtool,
                 "stats": dict(stats_payload),
             }
             events("episode_finished", finished)
@@ -2358,6 +2397,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "tool_loop_reason": str(getattr(gateway, "tool_loop_reason", "") or ""),
                 }
                 err_accepted = _accepted_submissions_count(tools)
+                err_mtool = _episode_model_tool_telemetry(tools=tools, report=scored_report)
                 record = {
                     **base_telem,
                     "status": status,
@@ -2368,6 +2408,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     "accepted_submissions": err_accepted,
                     "unsettled": gateway.unsettled,
                     **err_telem,
+                    **err_mtool,
                     "provider_starved": False,
                     "stats": {
                         "provider_starved": False,
@@ -2375,6 +2416,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                         "termination_reason": str(base_telem.get("termination_reason") or status),
                         "accepted_submissions": err_accepted,
                         **err_telem,
+                        **err_mtool,
                     },
                     "trajectory": {"dir": str(trajectory)},
                 }
