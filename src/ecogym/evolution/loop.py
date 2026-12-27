@@ -10544,7 +10544,17 @@ class Evolution:
                     stage_tag=stage_tag,
                 )
                 if salvaged_cand is not None:
-                    outcome["candidates"] = [*outcome["candidates"], salvaged_cand]
+                    replaced_salvage = False
+                    updated_cands: list[dict[str, Any]] = []
+                    for item in outcome["candidates"]:
+                        if isinstance(item, Mapping) and item.get("name") == salvaged_cand.get("name"):
+                            updated_cands.append(salvaged_cand)
+                            replaced_salvage = True
+                        else:
+                            updated_cands.append(item)
+                    if not replaced_salvage:
+                        updated_cands.append(salvaged_cand)
+                    outcome["candidates"] = updated_cands
                     session["salvaged_candidate"] = salvaged_cand.get("name")
                     no_proposed = False
             # failed calls kept the evolver from working for most of its time and it left nothing to compare: the
@@ -10710,13 +10720,25 @@ class Evolution:
         policy = self._gate_policy()
         ranked: list[tuple[tuple[int, float], Mapping[str, Any], Path]] = []
         for rec in raw_pool:
+            if rec.get("quarantined") is True or rec.get("adoptable") is False:
+                continue
             if rec.get("blockers") or rec.get("has_blockers") or rec.get("problems"):
                 continue
-            if rec.get("probe_passed") is False:
+            if rec.get("probe_passed") is False or rec.get("diag_passed") is False:
                 continue
-            if policy.require_probes and policy.min_probe_pass_rate is not None:
+            if policy.require_probes:
+                req_probe_rate = (
+                    float(policy.min_probe_pass_rate) if policy.min_probe_pass_rate is not None else 1.0
+                )
                 pr_val = finite_float(rec.get("probe_pass_rate"))
-                if pr_val is not None and pr_val + 1e-9 < float(policy.min_probe_pass_rate):
+                if pr_val is not None:
+                    if pr_val + 1e-9 < req_probe_rate:
+                        continue
+                elif rec.get("probe_passed") is not True:
+                    continue
+            if policy.max_diagnostic_violation_rate is not None:
+                vr_val = finite_float(rec.get("max_diagnostic_violation_rate"))
+                if vr_val is not None and vr_val > float(policy.max_diagnostic_violation_rate) + 1e-9:
                     continue
             raw_tpl = rec.get("template_dir") or rec.get("snapshot_dir")
             if not raw_tpl:
@@ -13791,8 +13813,6 @@ class Evolution:
         if non_naive_tpl:
             return True, True
         if has_full_baseline:
-            return True, False
-        if _relay_template_keep_rate(completed_stages) >= RELAY_AUTO_FAST_TRACK_KEEP:
             return True, False
         return False, False
 

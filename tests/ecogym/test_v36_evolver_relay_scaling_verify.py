@@ -205,6 +205,57 @@ class TestV36ModeBEvolverGuardrails(unittest.TestCase):
             self.assertIn("action_policy", str(ctx.exception))
             self.assertEqual(mctx.train_budget_remaining, 4)
 
+            # Explicit config={"action_monotonicity": ...} must NOT be falsely rejected by fail-fast!
+            broker_seen: dict = {}
+
+            class _FakeMonoBroker:
+                def train_standalone(self, **kwargs):
+                    broker_seen.update(kwargs)
+                    info = art_store.save(
+                        name=kwargs["name"],
+                        kind=kwargs["kind"],
+                        trainer=kwargs["trainer"],
+                        weights={"w": np.zeros((2, 2), dtype=np.float32)},
+                        config=kwargs["config"],
+                        feature_schema=kwargs["feature_schema"],
+                        train_tasks=kwargs["train_tasks"],
+                        max_stage=kwargs["max_stage"],
+                        metrics={"device_used": "cpu"},
+                    )
+                    return {
+                        "artifact_digest": info["digest"],
+                        "manifest": info,
+                        "device_used": "cpu",
+                        "action_policy_enforced": True,
+                    }
+
+            mctx.broker = _FakeMonoBroker()
+            # Also verify OOD gate coalesces None keys in eval_result/eval_metrics cleanly:
+            # eval_result has blend_w=None (falls back to eval_metrics or None) and pre_mean=0.40 / mean=0.25
+            # while eval_metrics carries None for calibration_pre_mean/calibration_uq_mean (falls back to eval_result).
+            fake_mono_eval = {
+                "status": "ok",
+                "scope": "fast",
+                "mean": 0.25,
+                "pre_mean": 0.40,
+                "blend_w": 0.50,
+                "blend_uq_gain": 0.02,
+                "probes": {"pass_rate": 1.0, "passed": True},
+                "blend_probe_safe": True,
+            }
+            with patch.object(tools, "_evaluate_probe_template", return_value=fake_mono_eval):
+                mono_out = tools.train_standalone_model(
+                    "mono_cfg_tab",
+                    "tabular_regressor",
+                    "lightgbm",
+                    config={"action_monotonicity": -1},
+                )
+            self.assertTrue(mono_out["ok"])
+            self.assertEqual(broker_seen["config"]["action_monotonicity"], -1)
+            self.assertAlmostEqual(mono_out["pre_to_uq_drop"], 0.15, places=3)
+            self.assertAlmostEqual(mono_out["recommended_blend_w"], 0.25, places=3)
+            self.assertIn("adapt_artifact_on_history", mono_out["ood_overfit_warning"])
+
     def test_train_standalone_model_sequence_panel_preflight_reject_and_autoclamp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -492,22 +543,173 @@ class TestV36WallClockReserveAndTimeoutRetry(unittest.TestCase):
             self.assertLessEqual(chk_dls[-1], t_chk + 600.0 - CHECK_CANDIDATE_RESERVE_SECONDS + 5.0)
             self.assertGreater(chk_dls[-1], t_chk + 500.0)
 
+            # _evaluate_probe_template forwards wall_deadline into frontier & working blend-reference warming
+            ref_h = _make_harness(root / "ref_h", name="ref_h", code="class Predictor:\n    x = 9\n")
+            tools.archived = {"g1a": ref_h}
+            pre_bench_ev = _make_stage_eval(bench.stage("calibration_uq"), 0.30, seed=2)
+            fwd_uq_dls: list[float | None] = []
+            fwd_pre_dls: list[float | None] = []
+
+            def _rec_judge_tpl(*args, wall_deadline=None, **kw):
+                fwd_uq_dls.append(wall_deadline)
+                return {
+                    bench.task.id: {
+                        "status": "ok",
+                        "score": 0.30,
+                        "coverage": 1.0,
+                        "seconds": 1.0,
+                        "errors": [],
+                        "stderr": "",
+                        "cells": [],
+                    }
+                }
+
+            def _rec_judge_pre(*args, wall_deadline=None, **kw):
+                fwd_pre_dls.append(wall_deadline)
+                return {
+                    bench.task.id: {
+                        "status": "ok",
+                        "score": 0.31,
+                        "coverage": 1.0,
+                        "seconds": 1.0,
+                        "errors": [],
+                        "stderr": "",
+                        "cells": [],
+                    }
+                }
+
+            probe_wd = time.monotonic() + 180.0
+            probe_tpl = root / "probe_tpl"
+            probe_tpl.mkdir(parents=True)
+            (probe_tpl / "predictor.py").write_text("class Predictor:\n    x = 77\n", encoding="utf-8")
+            naive_ref = {bench.task.id: {"status": "ok", "score": 0.0, "coverage": 1.0}}
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=naive_ref),
+                patch.object(tools, "incumbent_pre_smoke", return_value=naive_ref),
+                patch.object(tools, "_judge_template", side_effect=_rec_judge_tpl),
+                patch.object(tools, "_judge_template_pre", side_effect=_rec_judge_pre),
+                patch.object(tools, "_get_cached_evals", side_effect=lambda st, td, bs, **kw: (
+                    {} if st == evolver_mod.PRE_LOCAL_STAGE else {bench.task.id: pre_bench_ev}
+                )),
+            ):
+                # 1) Frontier blend reference warming receives probe_wd
+                tools._evaluate_probe_template(probe_tpl, label="p_front", scope="full", wall_deadline=probe_wd)
+                self.assertGreaterEqual(len(fwd_uq_dls), 2)
+                self.assertTrue(all(d == probe_wd for d in fwd_uq_dls))
+                self.assertTrue(fwd_pre_dls)
+                self.assertTrue(all(d == probe_wd for d in fwd_pre_dls))
+
+                # 2) Working blend reference warming (no archived frontier) also receives probe_wd
+                tools.archived = {}
+                fwd_uq_dls.clear()
+                fwd_pre_dls.clear()
+                tools._evaluate_probe_template(probe_tpl, label="p_work", scope="full", wall_deadline=probe_wd)
+                self.assertGreaterEqual(len(fwd_uq_dls), 2)
+                self.assertTrue(all(d == probe_wd for d in fwd_uq_dls))
+                self.assertTrue(fwd_pre_dls)
+                self.assertTrue(all(d == probe_wd for d in fwd_pre_dls))
+
     def test_slow_no_warmup_template_fast_failed_while_dense_warmup_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bench = synthetic_bench(frame=synthetic_frame(140, seed=22), task=synthetic_task(id="syn:s0"))
+            bench0 = synthetic_bench(frame=synthetic_frame(140, seed=22), task=synthetic_task(id="syn:s0"))
+            bench1 = synthetic_bench(frame=synthetic_frame(140, seed=23), task=synthetic_task(id="syn:s1"))
             inc = _make_harness(root / "inc")
-            tools = _make_evolver_tools(root / "ev", bench, inc, episode_minutes=10.0)  # 0.15 * 600s = 90s cap
-            # Exceeds 90s with 0 dense warmup hits -> blocked!
-            blks_no_wu, _ = tools._validate_template_runtime_and_quadratic_blockers({
-                "syn:s0": {"status": "ok", "seconds": 95.0, "python_seconds": 10.0, "model_cache_hits": 0}
+            mctx = ModelToolsContext(
+                config=ModelToolsConfig(model_tools_enabled=True, model_training_enabled=True),
+                artifacts=ArtifactStore(root / "arts"),
+            )
+            # Mode B (episode_minutes=8.0 -> 0.15 * 480s = 72s cap; below Mode A 90s hard_cap)
+            tools_b = _make_evolver_tools(
+                root / "ev_b", bench0, inc, others=(bench1,), model_context=mctx, episode_minutes=8.0
+            )
+            # 1) Mode B >72s with model-tool latency (tot-py=70s) & 0 dense warmup hits -> blocked!
+            blks_no_wu, _ = tools_b._validate_template_runtime_and_quadratic_blockers({
+                "syn:s0": {"status": "ok", "seconds": 80.0, "python_seconds": 10.0, "model_cache_hits": 0}
             })
             self.assertTrue(any("密集缓存预热" in b for b in blks_no_wu), blks_no_wu)
-            # Exceeds 90s WITH dense warmup hit (model_cache_hits > 0) and fast python -> not blocked by no-warmup!
-            blks_with_wu, _ = tools._validate_template_runtime_and_quadratic_blockers({
-                "syn:s0": {"status": "ok", "seconds": 85.0, "python_seconds": 10.0, "model_cache_hits": 42}
+            # 2) Mode B >72s WITH dense warmup hit (model_cache_hits=42) -> NOT blocked by dense warmup!
+            blks_with_wu, _ = tools_b._validate_template_runtime_and_quadratic_blockers({
+                "syn:s0": {"status": "ok", "seconds": 80.0, "python_seconds": 10.0, "model_cache_hits": 42}
             })
-            self.assertFalse(any("密集缓存预热" in b for b in blks_with_wu), blks_with_wu)
+            self.assertEqual(blks_with_wu, [])
+            # 3) Mode B pure-Python template (model_tool_seconds=0.0) -> NOT blocked by Mode B dense warmup!
+            blks_pure_py, _ = tools_b._validate_template_runtime_and_quadratic_blockers({
+                "syn:s0": {
+                    "status": "ok",
+                    "seconds": 80.0,
+                    "python_seconds": 80.0,
+                    "model_tool_seconds": 0.0,
+                    "model_cache_hits": 0,
+                }
+            })
+            self.assertEqual(blks_pure_py, [])
+
+            # 4) Mode A (model_tools_enabled=False): pure-CPU 80s (>72s share, <90s Mode A hard_cap)
+            # MUST NOT block or leak Mode B advice!
+            tools_a = _make_evolver_tools(
+                root / "ev_a", bench0, inc, others=(bench1,), model_context=None, episode_minutes=8.0
+            )
+            blks_mode_a, _ = tools_a._validate_template_runtime_and_quadratic_blockers({
+                "syn:s0": {"status": "ok", "seconds": 80.0, "python_seconds": 80.0}
+            })
+            self.assertEqual(blks_mode_a, [])
+            self.assertFalse(any("mask_future_columns" in b or "密集缓存预热" in b for b in blks_mode_a))
+
+            # 5) _judge_template_stage fast-fails in Mode B on slow uncached model latency, NOT in Mode A
+            ev0 = _make_stage_eval(bench0.stage("calibration_uq"), 0.25, seed=1)
+            ev1 = _make_stage_eval(bench1.stage("calibration_uq"), 0.25, seed=2)
+            evals_map = {"syn:s0": ev0, "syn:s1": ev1}
+
+            def _slow_mode_b_judge(b, program, stage, runtime, **kw):
+                return (
+                    {
+                        "status": "ok",
+                        "score": 0.25,
+                        "coverage": 1.0,
+                        "fit_seconds": 1.0,
+                        "seconds": 80.0,
+                        "python_seconds": 10.0,
+                        "model_tool_seconds": 70.0,
+                        "model_cache_hits": 0,
+                        "errors": [],
+                        "stderr": "",
+                        "cells": [],
+                    },
+                    evals_map[b.task.id],
+                )
+
+            def _slow_mode_a_judge(b, program, stage, runtime, **kw):
+                return (
+                    {
+                        "status": "ok",
+                        "score": 0.25,
+                        "coverage": 1.0,
+                        "fit_seconds": 1.0,
+                        "seconds": 80.0,
+                        "python_seconds": 80.0,
+                        "errors": [],
+                        "stderr": "",
+                        "cells": [],
+                    },
+                    evals_map[b.task.id],
+                )
+
+            tools_b.workers = 1
+            with patch.object(evolver_mod, "judge_program", side_effect=_slow_mode_b_judge):
+                reps_b = tools_b._judge_template(
+                    inc.root / "template", root / "chk_b", benches=[bench0, bench1], run_probes=False
+                )
+            self.assertEqual(reps_b["syn:s0"]["status"], "ok")
+            self.assertEqual(reps_b["syn:s1"]["status"], "budget_capped")
+
+            tools_a.workers = 1
+            with patch.object(evolver_mod, "judge_program", side_effect=_slow_mode_a_judge):
+                reps_a = tools_a._judge_template(
+                    inc.root / "template", root / "chk_a", benches=[bench0, bench1], run_probes=False
+                )
+            self.assertEqual(reps_a["syn:s0"]["status"], "ok")
+            self.assertEqual(reps_a["syn:s1"]["status"], "ok")
 
     def test_tool_latency_timeout_suppresses_retry_and_salvages_clean_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -583,7 +785,7 @@ class TestV36WallClockReserveAndTimeoutRetry(unittest.TestCase):
                 evo._run_evolver_session("evo:b", 1, inc, {"rounds": []}, snap, settings=settings)
             self.assertEqual(calls_b, ["high", "low"])
 
-            # Case C: timed-out session with clean screened template on disk -> salvages clean candidate!
+            # Case C: timed-out session with clean screened template on disk -> replaces failed slot "a" (no duplicate!)
             clean_tpl = root / "clean_screen_tpl"
             clean_tpl.mkdir(parents=True)
             (clean_tpl / "predictor.py").write_text("class Predictor:\n    v = 42\n", encoding="utf-8")
@@ -600,8 +802,8 @@ class TestV36WallClockReserveAndTimeoutRetry(unittest.TestCase):
                         "failed_calls": 0,
                         "stalled_seconds": 0.0,
                     },
-                    "candidates": [],
-                    "drafts": [
+                    "candidates": [{"name": "a", "ok": False, "status": "unchanged", "problems": ["unchanged"]}],
+                    "salvaged_candidates": [
                         {
                             "label": "screen_clean_v1",
                             "template_dir": str(clean_tpl),
@@ -610,6 +812,7 @@ class TestV36WallClockReserveAndTimeoutRetry(unittest.TestCase):
                             "probe_passed": True,
                         }
                     ],
+                    "drafts": [],
                 }
 
             with (
@@ -622,7 +825,68 @@ class TestV36WallClockReserveAndTimeoutRetry(unittest.TestCase):
             self.assertEqual(calls_c, ["high"])  # Salvaged cleanly without wasted retry!
             proposed_c = [c for c in out_c["candidates"] if c.get("status") == "proposed"]
             self.assertEqual(len(proposed_c), 1)
+            self.assertEqual([c.get("name") for c in out_c["candidates"]], ["a"])  # Replaced, NOT duplicated!
             self.assertTrue(proposed_c[0].get("salvaged_on_timeout"))
+
+            # Case D: fail-closed salvage guards on probe-bearing strict suite & quarantined/adoptable=False drafts
+            suite_strict_p = SimpleNamespace(
+                id="syn_to_p", title="syn_to_p", train=[task.id], holdout=[], digest="sd_top",
+                gates=SuiteGates(require_probes=True, min_probe_pass_rate=None),
+                tasks=lambda kind="train": [task] if kind == "train" else [],
+            )
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite_strict_p):
+                evo_strict = Evolution(EvolveConfig(suite="syn_to_p", evolver_minutes=30.0), root / "l_strict.sqlite3")
+            evo_strict.benches = {task.id: bench}
+            # 1) Quarantined draft (even with probe_passed=True) -> MUST NOT promote
+            self.assertIsNone(
+                evo_strict._salvage_clean_timed_out_candidate(
+                    {
+                        "drafts": [{
+                            "label": "q_draft", "template_dir": str(clean_tpl), "local_score": 0.4,
+                            "blockers": [], "probe_passed": True, "quarantined": True, "adoptable": False,
+                        }]
+                    },
+                    incumbent=inc, generation=1,
+                )
+            )
+            # 2) Unverified draft (probe_pass_rate=None, no probe_passed) on require_probes -> MUST NOT promote
+            self.assertIsNone(
+                evo_strict._salvage_clean_timed_out_candidate(
+                    {
+                        "salvaged_candidates": [{
+                            "label": "unverified", "template_dir": str(clean_tpl), "local_score": 0.4,
+                            "blockers": [], "probe_pass_rate": None,
+                        }]
+                    },
+                    incumbent=inc, generation=1,
+                )
+            )
+            # 3) Partial probe pass (0.80 < 1.0 on strict min_probe_pass_rate=None suite) -> MUST NOT promote
+            self.assertIsNone(
+                evo_strict._salvage_clean_timed_out_candidate(
+                    {
+                        "salvaged_candidates": [{
+                            "label": "partial_p", "template_dir": str(clean_tpl), "local_score": 0.4,
+                            "blockers": [], "probe_pass_rate": 0.80,
+                        }]
+                    },
+                    incumbent=inc, generation=1,
+                )
+            )
+            # 4) Verified 1.0 probe pass, non-quarantined -> cleanly salvaged
+            with patch("ecogym.evolution.loop.store", side_effect=lambda h: h):
+                ok_strict = evo_strict._salvage_clean_timed_out_candidate(
+                    {
+                        "salvaged_candidates": [{
+                            "label": "clean_100", "template_dir": str(clean_tpl), "local_score": 0.4,
+                            "blockers": [], "probe_pass_rate": 1.0, "probe_passed": True,
+                        }]
+                    },
+                    incumbent=inc, generation=1,
+                )
+            self.assertIsNotNone(ok_strict)
+            assert ok_strict is not None
+            self.assertEqual(ok_strict["status"], "proposed")
 
 
 class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
@@ -823,6 +1087,23 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
                 incumbent_baseline={t.id: 0.29 for t in tasks},
             )
             self.assertEqual((sh_ft, sh_inc), (False, False))
+
+            # Naive incumbent template AND missing incumbent_baseline MUST NOT return (True, False)
+            # even if completed_stages had 100% template keep rate!
+            view_naive = {"incumbent": "seed_naive", "rounds": []}
+            high_keep_stage = [{
+                "stage": 1,
+                "candidates": [{"name": "r1a", "template_only": True}],
+                "episodes": [
+                    _make_ep(f"ep:hk{i}", tasks[i % 2].id, 0.25, status="finished", scored_start=True)
+                    for i in range(4)
+                ],
+            }]
+            nb_ft, nb_inc = evo._relay_stage_fast_track(
+                2, tpl_cands, high_keep_stage, view_naive, stage_tasks=tasks[2:],
+                incumbent_baseline={tasks[0].id: 0.20},  # missing tasks[2:]!
+            )
+            self.assertEqual((nb_ft, nb_inc), (False, False))
 
     def test_voi_reprobe_delegates_to_canonical_probe_gate(self) -> None:
         p_decl = (SimpleNamespace(name="ctrl_p"),)
