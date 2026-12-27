@@ -3119,6 +3119,50 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _is_unexecuted_inline_probe_stub_batch(
+    inline_runs: Sequence[Run],
+    report: Mapping[str, Any],
+) -> bool:
+    """True when ``inline_runs`` are unexecuted ``judge.py`` fallback stubs copying main-stage timings."""
+
+    if not inline_runs:
+        return False
+    raw_rep_mt = report.get("model_tool_seconds")
+    raw_rep_sec = report.get("seconds")
+    if (
+        not isinstance(raw_rep_mt, (int, float))
+        or isinstance(raw_rep_mt, bool)
+        or not math.isfinite(float(raw_rep_mt))
+        or float(raw_rep_mt) <= 0.0
+        or not isinstance(raw_rep_sec, (int, float))
+        or isinstance(raw_rep_sec, bool)
+        or not math.isfinite(float(raw_rep_sec))
+    ):
+        return False
+    rep_mt = round(float(raw_rep_mt), 3)
+    rep_sec = round(float(raw_rep_sec), 3)
+    for r in inline_runs:
+        if getattr(r, "status", None) == "ok":
+            return False
+        pred = getattr(r, "predicted", None)
+        if pred is not None and getattr(pred, "size", 0) > 0 and not bool(np.all(np.isnan(pred))):
+            return False
+        r_mt = getattr(r, "model_tool_seconds", None)
+        r_sec = getattr(r, "seconds", None)
+        if (
+            not isinstance(r_mt, (int, float))
+            or isinstance(r_mt, bool)
+            or not math.isfinite(float(r_mt))
+            or not isinstance(r_sec, (int, float))
+            or isinstance(r_sec, bool)
+            or not math.isfinite(float(r_sec))
+        ):
+            return False
+        if round(float(r_mt), 3) != rep_mt or round(float(r_sec), 3) != rep_sec:
+            return False
+    return True
+
+
 def _filter_optional_kwargs(fn: Any, optional: Mapping[str, Any]) -> dict[str, Any]:
     """Forward only keyword arguments accepted by ``fn`` (cleanly tolerates pre-merge/mock signatures)."""
 
@@ -4486,6 +4530,11 @@ class EpisodeTools:
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
             if inline_runs is not None and _healthy(report) and digest:
+                eff_inline_runs = (
+                    [replace(r, model_tool_seconds=0.0) for r in inline_runs]
+                    if _is_unexecuted_inline_probe_stub_batch(inline_runs, report)
+                    else inline_runs
+                )
                 try:
                     probe_opt = (
                         _filter_optional_kwargs(run_local_counterfactual_probes, {"wall_deadline": wall_dl})
@@ -4501,7 +4550,7 @@ class EpisodeTools:
                         model_context=self.model_context,
                         base_evaluation=evaluation,
                         sample_size=req_probe_n,
-                        precomputed_runs=inline_runs,
+                        precomputed_runs=eff_inline_runs,
                         **probe_opt,
                     )
                 except Cancelled:
@@ -6329,9 +6378,9 @@ class EpisodeTools:
 
                     fhr_parts = [
                         f"h={str(hk).strip()}:{str(hv).strip()}"
-                        for hk, hv in sorted(fhr.items(), key=_h_sort_key)[:6]
+                        for hk, hv in sorted(fhr.items(), key=_h_sort_key)
                         if str(hk).strip() and str(hv).strip() and str(hv).strip() != "ok"
-                    ]
+                    ][:6]
                     if fhr_parts:
                         extras.append("分步原因 " + ",".join(fhr_parts))
                 pms_fp = fp.get("past_missing_share")

@@ -214,11 +214,16 @@ class TestV36ToolsProbeVisibilityWallDeadlineAndModelToolSeconds(unittest.TestCa
                         "median_delta": -0.011,
                         "active_median_delta": -0.052,
                         "compliance_rate": 1.0,
-                        "failed_horizons": [2, 3],
-                        "reason": "zero_floor_violation:horizons:2,3",
+                        "failed_horizons": [2, 3, 7],
+                        "reason": "zero_floor_violation:horizons:2,3,7",
                         "failed_horizon_reasons": {
+                            "1": "ok",
                             "2": "zero_floor_violation",
                             "3": "zero_floor_violation",
+                            "4": "ok",
+                            "5": "ok",
+                            "6": "ok",
+                            "7": "zero_floor_violation",
                         },
                     }
                 ],
@@ -248,9 +253,13 @@ class TestV36ToolsProbeVisibilityWallDeadlineAndModelToolSeconds(unittest.TestCa
             self.assertTrue(warnings, "expected probe failure warning in audit_warnings")
             joined = "\n".join(warnings)
             # Repro-6: BOTH failed_horizons AND zero_floor_violation / failed_horizon_reasons MUST render!
-            self.assertIn("失败步 h=2,3", joined)
-            self.assertIn("zero_floor_violation:horizons:2,3", joined)
-            self.assertIn("分步原因 h=2:zero_floor_violation,h=3:zero_floor_violation", joined)
+            # Also verifies filtering "ok" happens BEFORE slicing [:6] so h=7 is never dropped.
+            self.assertIn("失败步 h=2,3,7", joined)
+            self.assertIn("zero_floor_violation:horizons:2,3,7", joined)
+            self.assertIn(
+                "分步原因 h=2:zero_floor_violation,h=3:zero_floor_violation,h=7:zero_floor_violation",
+                joined,
+            )
             self.assertIn("合规率 100%", joined)
             self.assertIn("中位Δ=-0.052", joined)
 
@@ -258,8 +267,8 @@ class TestV36ToolsProbeVisibilityWallDeadlineAndModelToolSeconds(unittest.TestCa
             data_dir = root / "work" / "data"
             export_visible(bench, data_dir, start_probes=probe_fail)
             prof_txt = (data_dir / "profile.md").read_text(encoding="utf-8")
-            self.assertIn("失败步 h=2,3", prof_txt)
-            self.assertIn("zero_floor_violation:horizons:2,3", prof_txt)
+            self.assertIn("失败步 h=2,3,7", prof_txt)
+            self.assertIn("zero_floor_violation:horizons:2,3,7", prof_txt)
 
     def test_filter_optional_kwargs_and_monotonic_wall_deadline_forwarding(self) -> None:
         def _legacy_fn(a: int, b: int = 1) -> tuple[int, int]:
@@ -565,6 +574,97 @@ class TestV36ToolsProbeVisibilityWallDeadlineAndModelToolSeconds(unittest.TestCa
             # Main stage (12.5) + inline probe delta (3.25) = 15.75; evaluate_local()'s _run_local_probes
             # consumes _inline_probe_results without double-counting 3.25!
             self.assertAlmostEqual(tools.model_tool_seconds, 15.75, places=3)
+
+    def test_unexecuted_inline_probe_fallback_stubs_do_not_double_count_model_tool_seconds(self) -> None:
+        bench = synthetic_bench(frame=synthetic_frame(days=30))
+        targets = bench.task.target_names
+        horizons = bench.task.horizons
+        stream, _ = tools_mod.stage_stream(bench, LOCAL_STAGE)
+        n_ask = min(3, int(stream.ask.size))
+        ask_times = stream.time[stream.ask[:n_ask]]
+
+        def _fake_run_probe(runner: Any, _stage: str, **_kw: Any) -> dict[str, Any]:
+            s1 = SimpleNamespace(size=n_ask, time=ask_times, _future_override={0: np.zeros((1, 1))})
+            runner.predict_many([s1], SimpleNamespace(task=bench.task))
+            return {"probes": [], "summary": {"total": 1, "passed": 0, "failed": 1, "skipped": 0}}
+
+        bench_with_probe = SimpleNamespace(
+            task=SimpleNamespace(
+                id="synth-stub-probe",
+                probes=({"name": "p1", "column": "c1", "target": targets[0], "expected_sign": -1},),
+                target_names=targets,
+                horizons=horizons,
+                max_horizon=bench.task.max_horizon,
+            ),
+            frame=bench.frame,
+            stage=bench.stage,
+            run_counterfactual_probe=_fake_run_probe,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "work" / "submission"
+            sub.mkdir(parents=True)
+            (sub / "predictor.py").write_text("class Predictor:\n    pass\n", encoding="utf-8")
+            rt = Runtime(python=Path(sys.executable), python_roots=(Path(sys.prefix),), node_root=None, dsh=None)
+            tools = EpisodeTools(
+                bench=bench_with_probe,  # type: ignore[arg-type]
+                root=root,
+                runtime=rt,
+                limits=Limits(),
+                deadline=clock.now() + 600.0,
+                usage=lambda: {"tokens_used": 0, "tokens_left": 100_000},
+                event=lambda _k, _b: None,
+                selection_policy=SINGLE_WINDOW_SELECTION,
+            )
+            # Mimic judge.py:2960-2984 when main stage finishes healthy (120.0s model_tool_seconds, 125.0s total)
+            # but inline probes never executed (all-NaN, status="timeout", copying main-stage timings).
+            rep_main = _make_report(0.7, model_tool_seconds=120.0)
+            rep_main["seconds"] = 125.0
+            stub_run = Run(
+                np.full((len(targets), len(horizons), n_ask), np.nan, dtype=np.float64),
+                "timeout",
+                ["wall_deadline_exceeded"],
+                0.1,
+                125.0,
+                "",
+                model_tool_seconds=120.0,
+            )
+
+            def _judge_with_unexecuted_stub(
+                _b: Any,
+                _p: Path,
+                _st: str,
+                _rt: Any,
+                *,
+                limits: Any = None,
+                cancel: Any = None,
+                probe_scenarios: Any = None,
+                wall_deadline: float | None = None,
+                **_kw: Any,
+            ) -> tuple[dict[str, Any], Evaluation, list[Run]]:
+                return rep_main, _make_eval(0.3), [stub_run]
+
+            with (
+                mock.patch.object(
+                    tools_mod,
+                    "plan_local_probe_scenarios",
+                    return_value=[SimpleNamespace(ask=np.arange(n_ask, dtype=np.int64))],
+                ),
+                mock.patch.object(tools_mod, "judge_program", side_effect=_judge_with_unexecuted_stub),
+                mock.patch.object(tools_mod, "stage_stream", return_value=(stream, None)),
+                mock.patch.object(tools_mod, "predictor_spec", return_value={}),
+                mock.patch.object(
+                    tools_mod,
+                    "build_probe_scenario",
+                    side_effect=lambda o, _bs, **_k: SimpleNamespace(ask=np.arange(o.size, dtype=np.int64)),
+                ),
+            ):
+                out = tools.evaluate_local()
+            # Must count 120.0s ONCE (never 240.0s!) and probe result must NOT report 120.0s for unexecuted probes.
+            self.assertAlmostEqual(tools.model_tool_seconds, 120.0, places=3)
+            probes_out = out.get("probes") or {}
+            self.assertEqual(probes_out.get("status"), "error")
+            self.assertNotIn("model_tool_seconds", probes_out)
 
     def test_run_local_counterfactual_probes_forwards_wall_deadline_and_dedups_session_model_tool_seconds(self) -> None:
         bench = synthetic_bench(frame=synthetic_frame(days=30))
