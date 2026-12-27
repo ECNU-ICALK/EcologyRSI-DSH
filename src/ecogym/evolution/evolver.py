@@ -2437,10 +2437,11 @@ def _proportional_screen_variant_timeout(
 ) -> float:
     """Bound per-variant screen timeout proportionally to stage budget: ``min(base_cap, max(60.0, 0.25 * budget))``."""
 
-    cap = max(1.0, float(base_cap))
+    cap = max(0.05, float(base_cap))
     if stage_budget_s is None or not math.isfinite(float(stage_budget_s)) or float(stage_budget_s) <= 0.0:
-        return round(cap, 1)
-    return round(min(cap, max(60.0, 0.25 * float(stage_budget_s))), 1)
+        return cap if cap < 1.0 else round(cap, 1)
+    bound = min(cap, max(60.0, 0.25 * float(stage_budget_s)))
+    return bound if bound < 1.0 else round(bound, 1)
 
 
 def _report_has_dense_warmup_hit(report: Mapping[str, Any] | None) -> bool:
@@ -9625,8 +9626,11 @@ class EvolverTools:
     def screen_seconds_total(self) -> float:
         """Total wall-clock seconds spent inside ``screen_templates`` in this session."""
 
-        with self._lock:
-            return round(float(self._screen_seconds_total), 2)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return round(float(getattr(self, "_screen_seconds_total", 0.0)), 2)
+        with lock:
+            return round(float(getattr(self, "_screen_seconds_total", 0.0)), 2)
 
     def _clock_hint(self, *, with_reminders: bool = False) -> dict[str, Any]:
         cur_deadline = self._current_deadline()
@@ -12545,7 +12549,9 @@ class EvolverTools:
                 cand_tpl_digest, all_benches_insp, stage=LOCAL_STAGE, cache=self._judged
             )
             reports = self._judge_template(
-                staging / "template", folder, wall_deadline=inspect_wall_deadline
+                staging / "template",
+                folder,
+                **_filter_optional_kwargs(self._judge_template, {"wall_deadline": inspect_wall_deadline}),
             )
             executed_reports = reports
             bench_by_id_insp = {b.task.id: b for b in all_benches_insp}
@@ -15244,10 +15250,8 @@ class EvolverTools:
             )
             base_timeout_s = full_cap_s if uses_full_tasks else fast_cap_s
             waves = max(1, math.ceil(len(active_benches) / max(1, task_workers)))
-            base_cap = round(
-                min(full_cap_s * 1.5, base_timeout_s * max(1.0, 0.75 * waves)),
-                1,
-            )
+            raw_base_cap = min(full_cap_s * 1.5, base_timeout_s * max(1.0, 0.75 * waves))
+            base_cap = raw_base_cap if raw_base_cap < 1.0 else round(raw_base_cap, 1)
             stage_budget_s = getattr(self, "stage_budget_seconds", None)
             if stage_budget_s is None and math.isfinite(self._current_deadline()):
                 stage_budget_s = max(0.0, self._current_deadline() - self.opened)
@@ -15415,7 +15419,9 @@ class EvolverTools:
         results.sort(key=lambda it: self._screen_sort_key(it, cold_start=cold_start_dro))
         elapsed_screen = round(time.monotonic() - started, 1)
         with self._lock:
-            self._screen_seconds_total += max(0.0, float(elapsed_screen))
+            self._screen_seconds_total = float(getattr(self, "_screen_seconds_total", 0.0)) + max(
+                0.0, float(elapsed_screen)
+            )
         # Early counterfactual probe-gate & single-task collapse diagnostics right inside screen_templates
         # (including scope="fast") so the evolver fixes control pathways early rather than failing check_candidate late.
         probe_warn_variants: list[str] = []
@@ -24003,7 +24009,9 @@ class EvolverTools:
                 if isinstance(raw_lb, (int, float)) and not isinstance(raw_lb, bool) and int(raw_lb) > 0:
                     req_lookback = int(raw_lb)
                 elif is_builtin_trainer:
-                    cat_lb = TRAINER_CATALOG[trainer_ref].default_params.get("lookback", 24)
+                    raw_dp = TRAINER_CATALOG[trainer_ref].default_params
+                    dp_map = raw_dp if isinstance(raw_dp, Mapping) else dict(raw_dp or ())
+                    cat_lb = dp_map.get("lookback", 24)
                     req_lookback = int(cat_lb) if isinstance(cat_lb, int) and cat_lb > 0 else 24
                 else:
                     req_lookback = 24

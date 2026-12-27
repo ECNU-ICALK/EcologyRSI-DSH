@@ -4435,6 +4435,9 @@ _DIAG_PRIORITY_KEYS: tuple[str, ...] = (
     "masked_blend_diagnostic_violation_rate",
     "eval_error",
     "control_blind",
+    "inference_track",
+    "device_used",
+    "action_policy_enforced",
     "blend_uq_score",
     "train_loss",
     "val_loss",
@@ -4533,7 +4536,11 @@ def _format_training_diagnostics(metrics: Mapping[str, Any] | None) -> list[str]
 
     ordered_keys = [k for k in _DIAG_PRIORITY_KEYS if k in metrics and k not in _DIAG_SKIP_KEYS]
     ordered_keys.extend(
-        sorted(str(k) for k in metrics if k not in ordered_keys and k not in _DIAG_SKIP_KEYS)
+        sorted(
+            str(k)
+            for k in metrics
+            if k not in ordered_keys and k not in _DIAG_SKIP_KEYS and not str(k).startswith("_")
+        )
     )
     scalar_bits: list[str] = []
     nested_bits: list[str] = []

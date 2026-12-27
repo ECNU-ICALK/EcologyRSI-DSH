@@ -1873,7 +1873,7 @@ class TestV14OvernightAuditFixes(unittest.TestCase):
         col_idx = {c: i for i, c in enumerate(cols)}
         vals0 = np.column_stack([b0.frame.columns[c] for c in cols])
         sh_ex = mc_schema["shared_exog"]
-        sh_t = mc_schema["shared_targets"]
+        sh_t = mc_schema.get("target_onehot_names") or mc_schema["shared_targets"]
         t_scales = mc_schema["target_scales"]
         g_scale = mc_schema["global_target_scale"]
         ex_med = np.asarray(mc_schema["exog_med"], dtype=np.float64)

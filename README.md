@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,670 OK](https://img.shields.io/badge/tests-2%2C670%20OK-2ea44f)
+![Tests: 2,725 OK](https://img.shields.io/badge/tests-2%2C725%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计门控下实现双闭环递归自我改进（RSI）。
@@ -46,8 +46,8 @@
 <summary>速览双闭环关键守卫（Atlas / VEEL / 正交束 × 接力 · walk_forward/1 与 AIMD 网关）</summary>
 
 - **Data Atlas & VEEL**：零 LLM 分组画像 + Thresholdout 双折残差探测；基于账本哈希给出 6 类客观裁定（`CONFIRMED_WIN` 至 `CONFIRMED_REGRESSION`），维护 `lineage_chain.md`、`trial_journal.md`、`experience_bank.md` 与 7 维机理审计。
-- **正交束搜索 × 接力赛马 × 帕累托**：`--beam-width 1..4` 分配正交探索章程并实时跨分支去重（`sibling_screens`）；`--relay-stages 1..3` 蛇形均衡快筛保护符号秩检验力；3 生态位帕累托支持互补交叉与停滞淘汰，配合 `--auto-fast-track` 强模板自动快通。
-- **内循环守卫与 AIMD 网关**：`walk_forward/1` 强制 100% 覆盖、成对标准误阶梯替换门槛（前 3 次免费）、3 子窗一致性、`calibration_pre` 早折底线与本地探针非退化棘轮；回环网关提供缓存 `0.1×` 计量、HTTP 429 AIMD 流控、清醒时间预算与零隐藏分依赖的事前结果归类。
+- **正交束搜索 × 接力赛马 × 帕累托**：`--beam-width 1..4` 分配正交探索章程并实时跨分支去重（`sibling_screens`）；`--relay-stages 1..3` 蛇形均衡快筛保护符号秩检验力，V36 支持模板/受限文档阶段双层确定性快筛、解析波次预算门控与留出 `repeats=2` 双复本验收；3 生态位帕累托支持互补交叉与停滞淘汰，配合 `--auto-fast-track` 强模板自动快通。
+- **内循环守卫与 AIMD 网关**：`walk_forward/1` 强制 100% 覆盖、成对标准误阶梯替换门槛（前 3 次免费）、3 子窗一致性、`calibration_pre` 早折底线与本地探针非退化棘轮（含全量失败时距/原因明细与单调 `wall_deadline` 硬上限）；回环网关提供缓存 `0.1×` 计量、HTTP 429 AIMD 流控、跨调用高水位慢流 HTTP-200 补偿与零隐藏分依赖的事前结果归类。
 
 </details>
 
@@ -71,8 +71,8 @@
 Mode B 由三层安全隔离栈支撑：
 
 1. **零预下载动态获取（`acquire.py`）**：核心库默认**不预装**任何外部大模型权重（CLI / API / DSH 默认 `model_pretrained_enabled=False`，即 `--pretrained-models` 默认关闭；Colab Mode B GPU 发行模板则显式预设 `model_pretrained_enabled=True` 以支持开箱探索已配置基座）。智能体可按需向宿主申请安装通过 PEP-508 与 C/CUDA ABI 精确锁版本（`torch`/`numpy`/`onnxruntime`）的 PyPI 包，或由宿主单侧下载 HuggingFace 权重（单仓 `≤6 GB`、总上限 `≤12 GB`）；沙箱推理全程断网并强制 `HF_HUB_OFFLINE=1`（密钥永不透传）。
-2. **宿主隔离模型代理与无 Pickle 工件库（`broker.py` / `artifacts.py`）**：智能体侧经 Bearer 令牌回环 HTTP 调用常驻 `ModelBroker`，裁判侧经零依赖 `ecogym_models` 垫片与 `causal_stream/3` 反向 RPC 确定性推理。落盘工件严禁 `.pkl`/`.pt`/`.pth`/`.joblib`，**仅允许 `.safetensors` / `.cbm` / `.ubj` / `.lgb` / `.onnx` / `.npz`（`allow_pickle=False`）**，支持 `ecogym harness bundle` / `import` 跨机迁移。
-3. **编译因果序列网络与沙箱自定义模型（`worker_main.py` / `sandbox_py`）**：内置 PyTorch 序列模型经 `compile_sequence_action_policy()` 将逐目标控制策略编译进网络——以 `softplus` 符号化权重保证单调性、用 `0.0` 精确掩码屏蔽无关通道、以正值上下文增益门控调节幅度并支持稀疏安全掩码训练。自定义 `model_def.py` 在 `sandbox_py` 隔离进程执行，自动完成注册前契约干跑与 `512` 起点分块 OOF 加速。
+2. **宿主隔离模型代理与无 Pickle 工件库（`broker.py` / `artifacts.py`）**：智能体侧经 Bearer 令牌回环 HTTP 调用受 `ECOGYM_MAX_GPU_JOBS` 约束的有界多工池化 `ModelBroker`，裁判侧经零依赖 `ecogym_models` 垫片（支持动作掩码批量预热 `mask_future_columns`/`mask_future_roles` 与在线因果仿射重校准 `adapt_artifact_on_history()`）及 `causal_stream/3` 反向 RPC 确定性推理。落盘工件严禁 `.pkl`/`.pt`/`.pth`/`.joblib`，**仅允许 `.safetensors` / `.cbm` / `.ubj` / `.lgb` / `.onnx` / `.npz`（`allow_pickle=False`）**，支持 `ecogym harness bundle` / `import` 跨机迁移。
+3. **编译因果序列/表格网络与沙箱自定义模型（`worker_main.py` / `sandbox_py`）**：内置 PyTorch 序列模型经 `compile_sequence_action_policy()` 将逐目标控制策略编译进网络（并内置短面板可行性预检自动钳位/快速拦截），多目标池化 GBDT 对一致符号列真实编译 `universal_sign` 单调约束与非对称并集目标并经 `CompiledPolicyProof` 如实认证；自定义 `model_def.py` 在 `sandbox_py` 隔离进程执行，自动完成注册前契约干跑与 `512` 起点分块 OOF 加速。
 
 <details>
 <summary>速览 Mode B 模型目录（12 主动训练器 · 2 动态框架适配器 · 13 预训练规格）</summary>
@@ -318,7 +318,7 @@ src/ecogym/                          # 严格 11 层自底向上依赖（tests/e
 | [**完整版本变更日志（CHANGELOG）**](CHANGELOG.md) | 全版本迭代与问题修复明细；各领域机理文档位于 `src/ecogym/domains/*/knowledge*.md` |
 
 ```bash
-make test                                              # 运行全量单元测试（2,670 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（2,725 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

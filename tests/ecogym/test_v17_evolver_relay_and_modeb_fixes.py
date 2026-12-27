@@ -395,12 +395,15 @@ class TestBug1CollectAndScreenTimeouts(unittest.TestCase):
             self.assertEqual(len(tools._variant_seconds), 1)
             self.assertTrue(all(c is not None and c <= 0.25 + 1e-6 for c in seen_caps))
 
-            # Verify Mode B full scope gets 480s timeout cap (above 244s healthy full variants)
+            # Verify Mode B full scope gets 480s timeout cap on a full Mode B stage budget (37.5m = 2250s),
+            # while short 600s budgets remain proportionally bounded by V36's 0.25 * budget rule.
             ctx = ModelToolsContext(
                 config=ModelToolsConfig(model_tools_enabled=True, model_pretrained_enabled=False),
                 allowed_models=("builtin_ridge_mlp",),
             )
             tools_b = _make_tools(root / "mb", benches=[bench], model_context=ctx)
+            tools_b.deadline = clock.now() + 2250.0
+            tools_b.stage_budget_seconds = 2250.0
             vdir_b = tools_b.work / "variants" / "ok_full"
             vdir_b.mkdir(parents=True, exist_ok=True)
             (vdir_b / "predictor.py").write_text("# fast\nclass Predictor: pass\n", encoding="utf-8")

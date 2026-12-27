@@ -1020,6 +1020,7 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
             incumbent: str,
             seed: str = "seed_d",
             auto_verify: bool = True,
+            repeats: int = 2,
         ) -> float:
             train_tasks = [synthetic_task(id=f"t{i}", dataset="d0") for i in range(4)]
             hold_tasks = [synthetic_task(id=f"h{i}", dataset="d_h") for i in range(n_holdout)]
@@ -1029,7 +1030,11 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
                 tasks=lambda kind="train": train_tasks if kind == "train" else hold_tasks,
             )
             cfg = EvolveConfig(
-                suite="s_res", minutes=minutes, concurrency=concurrency, auto_verify_on_finish=auto_verify
+                suite="s_res",
+                minutes=minutes,
+                concurrency=concurrency,
+                repeats=repeats,
+                auto_verify_on_finish=auto_verify,
             )
             with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
                 evo = Evolution(cfg, Path(tmp) / "l.sqlite3")
@@ -1039,15 +1044,25 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
-                # 2 arms * 2 holdout / C=8 -> 1 wave * 35m + 15m = 50m = 3000s
+                # 2 arms * 2 holdout * 2 reps / C=8 -> 1 wave * 35m + 15m = 50m = 3000s
                 self.assertEqual(
                     _reserve_for(tmp, minutes=35.0, concurrency=8, n_holdout=2, incumbent="final_d"),
                     3000.0,
                 )
-                # 2 arms * 2 holdout / C=2 -> 2 waves * 35m + 15m = 85m = 5100s
+                # 2 arms * 2 holdout * 1 rep / C=2 -> 2 waves * 35m + 15m = 85m = 5100s
                 self.assertEqual(
-                    _reserve_for(tmp, minutes=35.0, concurrency=2, n_holdout=2, incumbent="final_d"),
+                    _reserve_for(tmp, minutes=35.0, concurrency=2, n_holdout=2, incumbent="final_d", repeats=1),
                     5100.0,
+                )
+                # 2 arms * 2 holdout * 2 reps / C=4 -> 2 waves * 35m + 15m = 85m = 5100s
+                self.assertEqual(
+                    _reserve_for(tmp, minutes=35.0, concurrency=4, n_holdout=2, incumbent="final_d", repeats=2),
+                    5100.0,
+                )
+                # 2 arms * 2 holdout * 2 reps / C=2 -> 4 waves -> upper cap at 90m = 5400s
+                self.assertEqual(
+                    _reserve_for(tmp, minutes=35.0, concurrency=2, n_holdout=2, incumbent="final_d", repeats=2),
+                    5400.0,
                 )
                 # Upper cap at 90m = 5400s
                 self.assertEqual(

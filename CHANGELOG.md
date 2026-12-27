@@ -1,5 +1,31 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-27 V36 四路实跑根因闭环重构：TSFM 动作掩码批量预热、多工池化与硬墙钟、池化单调编译、双层接力与全链路遥测）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 V35 后的 4 路真实运行深度法医审计，通过 4 条文件隔离工作流完成全部 6 项已证实根因的第一性原理闭环重构，并完成跨工作流接缝修复、`tests/ecogym/test_v36_integration.py` 集成验证、全仓 **2,725** 项单测闭环与确定性 `v36` Colab 发行同步：
+
+- **WS-1 · TSFM 动作掩码批量预热、有界多工池化、硬 `wall_deadline` 与在线因果重校准**（`episodes/models/{broker,client_shim}.py`、`episodes/judge.py`、`tests/ecogym/test_v36_broker_tsfm_pool_wallclock.py`）：
+  - `client_shim.forecast_tsfm` 新增 `mask_future_columns` / `mask_future_roles`，`broker.handle_judge_call` 自动检测全 `NaN` 列掩码与丢列子集并路由至单次批量 `warmup_stage_tsfm()` / `warmup_probe_tsfm()`（100+ 起点仅 1 次 GPU 批预热 + O(1) 内存命中，动作反事实探针零额外 GPU RPC，非动作环境探针保持精确），新增 `tsfm_batch1_storm`（`>16` 次未命中动态 batch-1）结构化诊断告警；
+  - 将单例 `_worker`/`_gpu_worker` 替换为受 `gpu_governor()` / `cpu_model_governor()` 约束的有界 `_ResidentWorkerPool(lane, max_workers)`，实现无状态并发执行、有状态句柄严格 `worker_idx` 亲和与干净回收；
+  - 全链路贯通严格单调时钟 `wall_deadline`（`time.monotonic()`），将默认 `max_tool_extension` 封顶至 `min(total_seconds, 1200.0)`，跨 `yield_slot` 重取传播外部取消信号，并在超限时立即中止并跳过冗余 `judge_steady` 重评；
+  - 在 `ecogym_models` 新增并导出 `adapt_artifact_on_history()` 与 `apply_artifact_calibration()`：经严格因果 `predict_artifact_prefix_oof`（尊重 `segment_id`）拟合非负斜率（`a >= 0`，可证保单调）岭收缩仿射重校准器，并在分块 CV 中以“严胜持续基线 + 严胜常数折均值 + `a > 1e-6`”双重门控自动对无信号/反相关制品清零权重。
+- **WS-2 · 池化 GBDT `universal_sign` 单调编译、非对称并集目标留存与短面板可行性守卫**（`episodes/models/{worker_main,policy_contract,tabular_features,sequence_features}.py`、`tests/ecogym/test_v36_modeb_policy_and_features.py`）：
+  - 在 `_fit_tabular_estimator` 中为多目标池化 GBDT / 线模（`lightgbm`/`xgboost`/`catboost`/`builtin_ridge_mlp`）编译一致符号列 `universal_sign` 至 `monotone_constraints`（经 `kept_cols` 精确映射，冲突或部分无约束列保持 `0` 闭环失败；原生 PyTorch `tabm`/`realmlp` 保留完整逐目标头）；`policy_contract.build_tabular_policy_proof` 如实认证一致符号并继续对非对称/冲突保持 `enforced=False`；
+  - `tabular_features.build_tabular_train_dataset` 在非对称多目标套件（如 5/4 目标）保留完整并集 `target_onehot_names`（消除第 5 目标 `[0,0,0,0]` 全零编码，同时保持跨域无共享目标列的列无关纯净度），`sequence_features` 经 NaN 掩码通道保留并集多变量目标；
+  - 新增 `sequence_features.check_sequence_panel_feasibility()` 并接入 `worker_main._fit_sequence_estimator`（在 `import torch` 前）：对可压缩短分段面板自动钳位 `effective_lookback`，对不可行面板（`usable_windows < 64` 或 `effective_lookback < 4`）快速抛出结构化 `short_segmented_panel` 错误。
+- **WS-3 · Mode B 进化器守卫、墙钟与智能重试、加速-ZVP 完整、双层接力、留出双复本与 Colab `v36`**（`evolution/{evolver,loop,verify}.py`、`scripts/build_colab_release.py`、`colab/*.ipynb`、`tests/ecogym/test_v36_evolver_relay_scaling_verify.py`）：
+  - `train_standalone_model` 对探针套件无控制约束请求零开销快速拦截，调用 WS-2 `check_sequence_panel_feasibility` 做短面板预检，落地 OOD / `pre->uq` 泛化门控（`pre - uq > 0.08` 封顶 `recommended_blend_w <= 0.25`）并向进化器暴露在线因果重校准工具；
+  - 统一 `EvolverTools._monotonic_wall_deadline` 透传、按阶段预算比例缩放快筛超时（`min(base_cap, max(60s, 0.25 * budget))`）、Mode B 无预热慢模板快速失败；`loop._run_evolver_session` 在 `(model_tool_seconds + screen_seconds) >= 0.35 * budget` 时抑制盲目 `high->low` 超时重试，并在丢弃超时会话前闭环打捞磁盘已验证洁净候选；
+  - 全链路保留 `_verified_runtime_speedup`（`>=2x`）并免于随机轮 ZVP 克隆，在 Relay Stage 1 前预过滤非加速零壳 100% 比特等价空操作（`pre_relay_zvp_noop`）；修复 `_relay_template_keep_rate` / `_recent_template_keep_rate` 排除超时回退、将 `voi_reprobe` 的 `probes_healthy` 统一收口至规范 `evaluate_probe_gate`；
+  - 落地双层接力快筛（模板/受限文档阶段确定性快筛、壳层修改阶段与外循环保持随机）、解析波次下界 `estimate_upcoming_round_seconds`、留出验证 `verify_holdout(..., repeats=2)` 与波次预留对齐、`model_tool_seconds` 全链路聚合，并同步 Colab `v36`（Mode B 多阶段 `evolver_minutes=75.0`）。
+- **WS-4 · 探针失败明细可见性、`wall_deadline` 透传、`model_tool_seconds` 全路径遥测与慢流稳态补偿**（`episodes/{tools,runner,gateway}.py`、`tests/ecogym/test_v36_runtime_telemetry_and_gateway.py`）：
+  - `summarize_local_probes` 与 `evaluate_local` 修复 `elif -> if` 截断并完整呈现 `failed_horizons`、`reason` / `zero_floor_violation` 与 `failed_horizon_reasons`（与 `workspace.py` 对齐）；`EpisodeTools._wall_deadline` 转换单调时钟并透传至全部内循环裁判/探针路径（保留超时后 `check_open=False` 棘轮免截断）；
+  - `EpisodeTools.model_tool_seconds` 精准累计本地裁判/预折/探针 GPU 耗时（排除缓存命中与未执行内联探针超时桩重复计费），`runner.py` 在全部 3 条退出路径的顶层 `episode_finished` 与 `stats` 同步上报 `model_tool_seconds`、`local_model_tool_seconds`、`scored_model_tool_seconds`；
+  - `gateway.py:_ThroughputTracker` 引入跨调用单调 P75 高水位锚点与名义下限 `THROUGHPUT_NOMINAL_FLOOR_TPS=16.0`（触发阈值 `12.0 tok/s`），自首通全局退化慢流 HTTP-200 即生效补偿且对正常长输出与健康模型严格补 `0.0s`。
+- **全仓跨工作流集成修复与验证闭环**：
+  - 合并 WS-1..4 后全量回归捕获并从根因修复 4 项跨工作流接缝：`evolver.py` 兼容 `TRAINER_CATALOG[...].default_params` 不可变元组、`_screen_seconds_total` 最小构造守卫、`_inspect` `_judge_template` 可选 `wall_deadline` 过滤与子秒级测试预算上限保真，`evidence.py` 将 `inference_track`/`device_used`/`action_policy_enforced` 置入诊断优先键并跳过 `_` 内部私键防挤出 `model_artifacts.md`；同步遗留单测 `test_v14_evolution_fixes.py`（并集 `target_onehot_names`）、`test_v17_evolver_relay_and_modeb_fixes.py`、`test_v31_loop_relay_holdout.py`、`test_v31_ecotk_models_and_colab.py`、`test_v35_modeb_service_colab.py`，并新增跨工作流集成套件 `tests/ecogym/test_v36_integration.py`；
+  - 全仓验证：`make test`（**2,725 项单测全部通过，0 失败 / 0 错误**）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`tests/ecogym/test_layers.py`（通过）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`python3 scripts/build_colab_release.py --check`（`v36` 确定性源码包、6 变体笔记本、核心纯净度与 AST 全部通过）。
+
 ## ecogym 0.6.0（2026-12-27 V33–V35 全仓第一性原理架构重构、物理零泄漏加固与跨工作流集成验证）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在 V30–V32 基础上连续推进 **V33（行为差异 ZVP、Mode B 执行契约与内循环弹性）→ V34（微宇宙切分与零底探针、早折退化校准与冷启动治理）→ V35（五大工作流第一性原理根因重构、删除补丁债与全仓 2,670 项单测闭环）**，同步生成确定性 `v35` 源码包与全部 6 变体 Colab 发行模板：
