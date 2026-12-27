@@ -266,6 +266,14 @@ def summarize_local_probes(
         reason = str(item.get("reason") or "").strip()
         raw_horizons = item.get("horizons")
         failed_horizons: list[int] = []
+        failed_horizon_reasons: dict[str, str] = {}
+        raw_fhr = item.get("failed_horizon_reasons")
+        if isinstance(raw_fhr, Mapping):
+            for hk, hreason in raw_fhr.items():
+                hk_str = str(hk).strip()
+                hr = str(hreason or "").strip()
+                if hk_str and hr and hr != "ok":
+                    failed_horizon_reasons[hk_str] = hr
         if isinstance(raw_horizons, Mapping):
             for hk, hrep in raw_horizons.items():
                 if not isinstance(hrep, Mapping):
@@ -273,6 +281,11 @@ def summarize_local_probes(
                 if int(hrep.get("n") or 0) > 0 and hrep.get("passed") is False:
                     with contextlib.suppress(TypeError, ValueError):
                         failed_horizons.append(int(hk))
+                    hk_str = str(hk).strip()
+                    if hk_str and hk_str not in failed_horizon_reasons:
+                        hr = str(hrep.get("reason") or "").strip()
+                        if hr and hr != "ok":
+                            failed_horizon_reasons[hk_str] = hr
             failed_horizons.sort()
         entry: dict[str, Any] = {
             "name": pname,
@@ -305,6 +318,8 @@ def summarize_local_probes(
             entry["reason"] = reason
         if failed_horizons:
             entry["failed_horizons"] = failed_horizons
+        if failed_horizon_reasons:
+            entry["failed_horizon_reasons"] = failed_horizon_reasons
         failed_items.append(entry)
     return {
         "passed": passed,
@@ -479,6 +494,7 @@ def run_local_counterfactual_probes(
     cancel: threading.Event | None = None,
     model_context: Any | None = None,
     precomputed_runs: Sequence[Run] | None = None,
+    wall_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Run lightweight counterfactual probes on ``LOCAL_STAGE`` for inner-loop ``evaluate_local`` feedback.
 
@@ -500,6 +516,7 @@ def run_local_counterfactual_probes(
     probe_exc_count = 0
     probe_exc_asked = 0
     probe_exc_samples: list[str] = []
+    probe_model_tool_seconds = 0.0
 
     base_predicted_by_pos: dict[int, np.ndarray] | None = None
     if (
@@ -552,6 +569,11 @@ def run_local_counterfactual_probes(
                 ):
                     runs = list(precomputed_runs)
                 else:
+                    scen_opt = (
+                        _filter_optional_kwargs(run_predictor_scenarios, {"wall_deadline": wall_deadline})
+                        if wall_deadline is not None
+                        else {}
+                    )
                     runs = run_predictor_scenarios(
                         program_dir,
                         base_stream,
@@ -563,7 +585,20 @@ def run_local_counterfactual_probes(
                         cancel=cancel,
                         model_context=model_context,
                         base_predicted=base_predicted_by_pos,
+                        **scen_opt,
                     )
+                nonlocal probe_model_tool_seconds
+                batch_mtool = 0.0
+                for _run_item in runs:
+                    _raw_mt = getattr(_run_item, "model_tool_seconds", None)
+                    if (
+                        isinstance(_raw_mt, (int, float))
+                        and not isinstance(_raw_mt, bool)
+                        and math.isfinite(float(_raw_mt))
+                        and float(_raw_mt) > 0.0
+                    ):
+                        batch_mtool = max(batch_mtool, float(_raw_mt))
+                probe_model_tool_seconds += batch_mtool
                 for (orig_idx, _sc), run in zip(pending, runs, strict=True):
                     nonlocal probe_exc_count, probe_exc_asked
                     if run.status != "ok":
@@ -602,6 +637,11 @@ def run_local_counterfactual_probes(
             "probe_exception_rate": round(float(probe_exc_count) / float(max(1, probe_exc_asked)), 4),
             **({"probe_exception_samples": list(probe_exc_samples)} if probe_exc_samples else {}),
         }
+    mtool_meta: dict[str, Any] = (
+        {"model_tool_seconds": round(probe_model_tool_seconds, 3)}
+        if probe_model_tool_seconds > 0.0
+        else {}
+    )
     if run_failures:
         err_tag = ",".join(sorted(set(run_failures)))
         if compact is None:
@@ -619,10 +659,11 @@ def run_local_counterfactual_probes(
                 "sample_size": int(sample_size),
                 "failed_probes": [],
                 **exc_meta,
+                **mtool_meta,
             }
-        return {**compact, **exc_meta, "status": "error", "error": err_tag, "all_passed": False}
-    if compact is not None and exc_meta:
-        return {**compact, **exc_meta}
+        return {**compact, **exc_meta, **mtool_meta, "status": "error", "error": err_tag, "all_passed": False}
+    if compact is not None and (exc_meta or mtool_meta):
+        return {**compact, **exc_meta, **mtool_meta}
     return compact
 
 
@@ -3078,6 +3119,66 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _is_unexecuted_inline_probe_stub_batch(
+    inline_runs: Sequence[Run],
+    report: Mapping[str, Any],
+) -> bool:
+    """True when ``inline_runs`` are unexecuted ``judge.py`` fallback stubs copying main-stage timings."""
+
+    if not inline_runs:
+        return False
+    raw_rep_mt = report.get("model_tool_seconds")
+    raw_rep_sec = report.get("seconds")
+    if (
+        not isinstance(raw_rep_mt, (int, float))
+        or isinstance(raw_rep_mt, bool)
+        or not math.isfinite(float(raw_rep_mt))
+        or float(raw_rep_mt) <= 0.0
+        or not isinstance(raw_rep_sec, (int, float))
+        or isinstance(raw_rep_sec, bool)
+        or not math.isfinite(float(raw_rep_sec))
+    ):
+        return False
+    rep_mt = round(float(raw_rep_mt), 3)
+    rep_sec = round(float(raw_rep_sec), 3)
+    for r in inline_runs:
+        if getattr(r, "status", None) == "ok":
+            return False
+        pred = getattr(r, "predicted", None)
+        if pred is not None and getattr(pred, "size", 0) > 0 and not bool(np.all(np.isnan(pred))):
+            return False
+        r_mt = getattr(r, "model_tool_seconds", None)
+        r_sec = getattr(r, "seconds", None)
+        if (
+            not isinstance(r_mt, (int, float))
+            or isinstance(r_mt, bool)
+            or not math.isfinite(float(r_mt))
+            or not isinstance(r_sec, (int, float))
+            or isinstance(r_sec, bool)
+            or not math.isfinite(float(r_sec))
+        ):
+            return False
+        if round(float(r_mt), 3) != rep_mt or round(float(r_sec), 3) != rep_sec:
+            return False
+    return True
+
+
+def _filter_optional_kwargs(fn: Any, optional: Mapping[str, Any]) -> dict[str, Any]:
+    """Forward only keyword arguments accepted by ``fn`` (cleanly tolerates pre-merge/mock signatures)."""
+
+    target = fn
+    side_effect = getattr(fn, "side_effect", None)
+    if callable(side_effect) and getattr(fn, "_mock_new_name", None) is not None:
+        target = side_effect
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(optional)
+    return {k: v for k, v in optional.items() if k in params}
+
+
 def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits, *,
                      programs: Path | None = None, cache: StartCache | None = None,
                      model_context: Any | None = None) -> dict[str, Any] | None:
@@ -4197,6 +4298,7 @@ class EpisodeTools:
         self._passing_evals: list[dict[str, Any]] = []
         self._best_passing_eval: dict[str, Any] | None = None
         self._model_tool_devices_used: set[str] = set()
+        self.model_tool_seconds: float = 0.0
         self.last_se_uq_paired: float | None = None
         self.kept_start: dict[str, Any] | None = None
         self._start_pre_failures = 0
@@ -4328,6 +4430,33 @@ class EpisodeTools:
             self._local_probe_cache.pop(k, None)
         self._local_probe_cache[(digest, n)] = copy.deepcopy(dict(probe_res))
 
+    def _record_model_tool_seconds(self, seconds: Any) -> None:
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            val = float(seconds)
+            if math.isfinite(val) and val > 0.0:
+                with self._lock:
+                    self.model_tool_seconds += val
+
+    def _wall_deadline(
+        self,
+        *,
+        grace_seconds: float = 0.0,
+        ignore_deadline: bool = False,
+    ) -> float | None:
+        """Compute monotonic ``wall_deadline`` for inner judge/probe calls when the deadline is active."""
+
+        if ignore_deadline:
+            return None
+        dl_awake = self._current_deadline()
+        if (
+            not isinstance(dl_awake, (int, float))
+            or isinstance(dl_awake, bool)
+            or not math.isfinite(float(dl_awake))
+        ):
+            return None
+        left = (float(dl_awake) + max(0.0, float(grace_seconds))) - clock.now()
+        return time.monotonic() + left
+
     def _judge_stage(
         self,
         program: Path,
@@ -4338,6 +4467,7 @@ class EpisodeTools:
         check_open: bool = True,
         run_inline_probes: bool = False,
         probe_sample_size: int = LOCAL_SUBMIT_PROBE_SAMPLE_SIZE,
+        grace_seconds: float = 0.0,
     ) -> tuple[dict[str, Any], Evaluation, bool]:
         if self._reuse_local and digest:
             with self._lock:
@@ -4358,6 +4488,9 @@ class EpisodeTools:
             judge_extra: dict[str, Any] = (
                 {"model_context": self.model_context} if self.model_context is not None else {}
             )
+            wall_dl = self._wall_deadline(grace_seconds=grace_seconds, ignore_deadline=not check_open)
+            if wall_dl is not None:
+                judge_extra.update(_filter_optional_kwargs(judge_program, {"wall_deadline": wall_dl}))
             req_probe_n = max(1, int(probe_sample_size))
             planned_scenarios: list[ProbeScenario] = []
             if (
@@ -4385,6 +4518,7 @@ class EpisodeTools:
             else:
                 report, evaluation = raw
             self._record_report_devices(report)
+            self._record_model_tool_seconds(report.get("model_tool_seconds"))
             if self._reuse_local and digest and (
                 _healthy(report)
                 or (
@@ -4396,7 +4530,17 @@ class EpisodeTools:
                 with self._lock:
                     self._local_cache[(digest, stage)] = (report, evaluation)
             if inline_runs is not None and _healthy(report) and digest:
+                eff_inline_runs = (
+                    [replace(r, model_tool_seconds=0.0) for r in inline_runs]
+                    if _is_unexecuted_inline_probe_stub_batch(inline_runs, report)
+                    else inline_runs
+                )
                 try:
+                    probe_opt = (
+                        _filter_optional_kwargs(run_local_counterfactual_probes, {"wall_deadline": wall_dl})
+                        if wall_dl is not None
+                        else {}
+                    )
                     probe_res = run_local_counterfactual_probes(
                         self.bench,
                         program,
@@ -4406,7 +4550,8 @@ class EpisodeTools:
                         model_context=self.model_context,
                         base_evaluation=evaluation,
                         sample_size=req_probe_n,
-                        precomputed_runs=inline_runs,
+                        precomputed_runs=eff_inline_runs,
+                        **probe_opt,
                     )
                 except Cancelled:
                     raise
@@ -4425,6 +4570,7 @@ class EpisodeTools:
                         "failed_probes": [],
                     }
                 if probe_res is not None:
+                    self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
                     res_n = _probe_summary_sample_size(probe_res, default=req_probe_n)
                     with self._lock:
                         # Always record the just-computed inline result (including status="error") in
@@ -4437,7 +4583,8 @@ class EpisodeTools:
         return report, evaluation, False
 
     def _start_pre_evaluation(self, *, cancel: threading.Event | None = None,
-                              check_open: bool = True) -> Evaluation | None:
+                              check_open: bool = True,
+                              grace_seconds: float = 0.0) -> Evaluation | None:
         if self.start is None:
             return None
         with self._pre_lock:
@@ -4457,14 +4604,20 @@ class EpisodeTools:
             if not start_program:
                 return None
             stop_event = (self.closing if check_open else None) if cancel is None else cancel
+            wall_dl = self._wall_deadline(grace_seconds=grace_seconds, ignore_deadline=not check_open)
+            pre_call_extra = dict(ctx_extra)
+            if wall_dl is not None:
+                pre_call_extra.update(_filter_optional_kwargs(judge_program, {"wall_deadline": wall_dl}))
             with self._slots:
                 if check_open:
                     self._open()
                 raw_pre = judge_program(
                     self.bench, Path(start_program), PRE_LOCAL_STAGE, self.runtime,
-                    limits=self.limits, cancel=stop_event, **ctx_extra,
+                    limits=self.limits, cancel=stop_event, **pre_call_extra,
                 )
                 report, evaluation = raw_pre[0], raw_pre[1]
+            self._record_report_devices(report)
+            self._record_model_tool_seconds(report.get("model_tool_seconds"))
             if not _healthy(report):
                 status = str(report.get("status") or "").strip().lower()
                 was_cancelled = status == "cancelled" or (stop_event is not None and stop_event.is_set())
@@ -4573,12 +4726,14 @@ class EpisodeTools:
             )
         )
         req_probe_n = max(1, int(probe_sample_size))
+        stage_grace_kw = _filter_optional_kwargs(self._judge_stage, {"grace_seconds": extra_grace})
         report, evaluation, reused = self._judge_stage(
             program,
             digest,
             LOCAL_STAGE,
             run_inline_probes=wants_inline,
             probe_sample_size=req_probe_n,
+            **stage_grace_kw,
         )
         summary = _summary(report)
         unique_evals = self._unique_eval_count(digest, healthy=_healthy(report))
@@ -4826,6 +4981,13 @@ class EpisodeTools:
             forecast_seconds=min(self.limits.forecast_seconds, forecast_cap),
         )
         eff_cancel = self.closing if (cancel is None and check_open) else cancel
+        wall_dl = self._wall_deadline(
+            grace_seconds=grace_seconds,
+            ignore_deadline=(ignore_deadline or not check_open),
+        )
+        if max_total_seconds is not None:
+            cap_dl = time.monotonic() + max(10.0, float(max_total_seconds))
+            wall_dl = cap_dl if wall_dl is None else min(wall_dl, cap_dl)
         try:
             with self._slots:
                 if check_open:
@@ -4834,6 +4996,11 @@ class EpisodeTools:
                     cached = _lookup_probe_cache(self._local_probe_cache, digest, req_n)
                 if cached is not None and not _is_transient_local_probe(cached):
                     return copy.deepcopy(cached)
+                probe_opt = (
+                    _filter_optional_kwargs(run_local_counterfactual_probes, {"wall_deadline": wall_dl})
+                    if wall_dl is not None
+                    else {}
+                )
                 probe_res = run_local_counterfactual_probes(
                     self.bench,
                     program,
@@ -4843,6 +5010,7 @@ class EpisodeTools:
                     sample_size=req_n,
                     cancel=eff_cancel,
                     model_context=self.model_context,
+                    **probe_opt,
                 )
         except Cancelled:
             raise
@@ -4860,6 +5028,8 @@ class EpisodeTools:
                 "sample_size": req_n,
                 "failed_probes": [],
             }
+        if isinstance(probe_res, Mapping):
+            self._record_model_tool_seconds(probe_res.get("model_tool_seconds"))
         if probe_res is not None and not _is_transient_local_probe(probe_res):
             res_n = _probe_summary_sample_size(probe_res, default=req_n)
             with self._lock:
@@ -5137,6 +5307,7 @@ class EpisodeTools:
         *,
         cancel: threading.Event | None = None,
         check_open: bool = True,
+        grace_seconds: float = 0.0,
     ) -> tuple[bool, str | None]:
         """Verify syntax, runtime, and finite-prediction sanity when ``stage_origins == 0``."""
 
@@ -5212,6 +5383,12 @@ class EpisodeTools:
             else:
                 return True, None
             stop_event = (self.closing if check_open else None) if cancel is None else cancel
+            wall_dl = self._wall_deadline(grace_seconds=grace_seconds, ignore_deadline=not check_open)
+            sanity_opt = (
+                _filter_optional_kwargs(run_predictor, {"wall_deadline": wall_dl})
+                if wall_dl is not None
+                else {}
+            )
             sanity_run = run_predictor(
                 program,
                 sanity_stream,
@@ -5222,7 +5399,9 @@ class EpisodeTools:
                 cancel=stop_event,
                 model_context=self.model_context,
                 check_runtime_diagnostics=False,
+                **sanity_opt,
             )
+            self._record_model_tool_seconds(getattr(sanity_run, "model_tool_seconds", 0.0))
         except Cancelled:
             raise
         except SandboxUnavailable:
@@ -5247,6 +5426,7 @@ class EpisodeTools:
         digest: str | None = None,
         cancel: threading.Event | None = None,
         check_open: bool = True,
+        grace_seconds: float = 0.0,
     ) -> tuple[bool, dict[str, Any]]:
         """Handle legitimate ``stage_origins == 0`` local stages cleanly without ``invalid_submission`` deadlock."""
 
@@ -5271,8 +5451,9 @@ class EpisodeTools:
         if program is not None:
             pre_stage = calibration_pre_stage(self.bench)
             if pre_stage is not None:
+                stage_grace_kw = _filter_optional_kwargs(self._judge_stage, {"grace_seconds": grace_seconds})
                 pre_report, cand_pre, _ = self._judge_stage(
-                    program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                    program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open, **stage_grace_kw
                 )
                 pre_origins = int(pre_report.get("origins") or 0)
                 if pre_origins > 0:
@@ -5288,7 +5469,10 @@ class EpisodeTools:
                             **_pre_invalid_diagnostics(pre_report),
                         }
                     cand_pre_score = cand_pre.score()
-                    start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open)
+                    pre_start_kw = _filter_optional_kwargs(
+                        self._start_pre_evaluation, {"grace_seconds": grace_seconds}
+                    )
+                    start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open, **pre_start_kw)
                     start_pre_score: float | None = None
                     if start_pre is not None:
                         raw_sp = start_pre.score()
@@ -5345,7 +5529,7 @@ class EpisodeTools:
                         "pre_available": True,
                     }
         finite_ok, finite_err = self._verify_empty_local_finite_sanity(
-            program, report, evaluation, cancel=cancel, check_open=check_open
+            program, report, evaluation, cancel=cancel, check_open=check_open, grace_seconds=grace_seconds
         )
         if not finite_ok:
             return False, {
@@ -5377,7 +5561,8 @@ class EpisodeTools:
             accepted = summary["status"] == "ok" and summary["coverage"] > 0
             if not accepted and _is_empty_local_stage(report, evaluation):
                 return self._empty_local_selection(
-                    policy, report, evaluation, program=program, digest=digest, cancel=cancel, check_open=check_open
+                    policy, report, evaluation, program=program, digest=digest,
+                    cancel=cancel, check_open=check_open, grace_seconds=grace_seconds,
                 )
             gain = None if self.start is None else summary["score"] - self.start["local"]["score"]
             passed = accepted and (self.start is None or
@@ -5389,7 +5574,8 @@ class EpisodeTools:
         if not accepted:
             if _is_empty_local_stage(report, evaluation):
                 return self._empty_local_selection(
-                    policy, report, evaluation, program=program, digest=digest, cancel=cancel, check_open=check_open
+                    policy, report, evaluation, program=program, digest=digest,
+                    cancel=cancel, check_open=check_open, grace_seconds=grace_seconds,
                 )
             return False, {"policy": policy, "passed": False, "reason": "invalid_submission"}
         if self.start is None or self.start.get("healthy") is False:
@@ -5414,8 +5600,9 @@ class EpisodeTools:
             if policy == WALK_FORWARD_SELECTION and program is not None:
                 pre_stage = calibration_pre_stage(self.bench)
                 if pre_stage is not None:
+                    stage_grace_kw = _filter_optional_kwargs(self._judge_stage, {"grace_seconds": grace_seconds})
                     pre_report, cand_pre, _ = self._judge_stage(
-                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open, **stage_grace_kw
                     )
                     if not _healthy(pre_report):
                         return True, {
@@ -5617,15 +5804,19 @@ class EpisodeTools:
             self._record_paired_se(prelim)
             if not prelim["passed"]:
                 return True, {**prelim, "passed": False, "pre_available": True}
-            start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open)
+            pre_start_kw = _filter_optional_kwargs(
+                self._start_pre_evaluation, {"grace_seconds": grace_seconds}
+            )
+            start_pre = self._start_pre_evaluation(cancel=cancel, check_open=check_open, **pre_start_kw)
             if start_pre is None or program is None:
                 start_pre_broken = bool(
                     getattr(self, "_start_pre_unhealthy", False)
                     or (isinstance(self.start, Mapping) and self.start.get("pre_unhealthy"))
                 )
                 if start_pre_broken and program is not None:
+                    stage_grace_kw = _filter_optional_kwargs(self._judge_stage, {"grace_seconds": grace_seconds})
                     pre_report, cand_pre, _ = self._judge_stage(
-                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                        program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open, **stage_grace_kw
                     )
                     if not _healthy(pre_report):
                         unverified = walk_forward_selection(
@@ -5701,8 +5892,9 @@ class EpisodeTools:
                     "reason": "pre_fold_unavailable",
                     "pre_retryable": True,
                 }
+            stage_grace_kw = _filter_optional_kwargs(self._judge_stage, {"grace_seconds": grace_seconds})
             pre_report, cand_pre, _ = self._judge_stage(
-                program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open
+                program, digest, PRE_LOCAL_STAGE, cancel=cancel, check_open=check_open, **stage_grace_kw
             )
             if (
                 cand_probes is None
@@ -6156,20 +6348,41 @@ class EpisodeTools:
             def _fmt_failed_probe(fp: Mapping[str, Any]) -> str:
                 exp_s = fp.get("expected_sign")
                 obs_s = fp.get("observed_sign")
-                exp_txt = f"{exp_s:+d}" if isinstance(exp_s, int) else "?"
-                obs_txt = f"{obs_s:+d}" if isinstance(obs_s, int) else "NaN"
+                exp_txt = f"{int(exp_s):+d}" if isinstance(exp_s, int) and not isinstance(exp_s, bool) else "?"
+                obs_txt = f"{int(obs_s):+d}" if isinstance(obs_s, int) and not isinstance(obs_s, bool) else "NaN"
                 extras: list[str] = []
                 comp = fp.get("compliance_rate")
                 if isinstance(comp, (int, float)) and not isinstance(comp, bool) and math.isfinite(float(comp)):
                     extras.append(f"合规率 {float(comp):.0%}")
-                med = fp.get("median_delta")
+                act_med = fp.get("active_median_delta")
+                med = (
+                    act_med
+                    if isinstance(act_med, (int, float))
+                    and not isinstance(act_med, bool)
+                    and math.isfinite(float(act_med))
+                    else fp.get("median_delta")
+                )
                 if isinstance(med, (int, float)) and not isinstance(med, bool) and math.isfinite(float(med)):
                     extras.append(f"中位Δ={float(med):+.4g}")
                 fh = fp.get("failed_horizons")
                 if isinstance(fh, list) and fh:
-                    extras.append("失败步 h=" + ",".join(str(x) for x in fh[:4]))
-                elif isinstance(fp.get("reason"), str) and fp["reason"] and fp["reason"] != "ok":
-                    extras.append(str(fp["reason"]))
+                    extras.append("失败步 h=" + ",".join(str(x) for x in fh[:6]))
+                reason = str(fp.get("reason") or "").strip()
+                if reason and reason != "ok":
+                    extras.append(reason)
+                fhr = fp.get("failed_horizon_reasons")
+                if isinstance(fhr, Mapping) and fhr:
+                    def _h_sort_key(item: tuple[Any, Any]) -> tuple[int, str]:
+                        ks = str(item[0]).strip()
+                        return (int(ks), ks) if ks.isdigit() else (10**9, ks)
+
+                    fhr_parts = [
+                        f"h={str(hk).strip()}:{str(hv).strip()}"
+                        for hk, hv in sorted(fhr.items(), key=_h_sort_key)
+                        if str(hk).strip() and str(hv).strip() and str(hv).strip() != "ok"
+                    ][:6]
+                    if fhr_parts:
+                        extras.append("分步原因 " + ",".join(fhr_parts))
                 pms_fp = fp.get("past_missing_share")
                 if (
                     isinstance(pms_fp, (int, float))
@@ -6179,7 +6392,8 @@ class EpisodeTools:
                 ):
                     extras.append(f"past缺失 {float(pms_fp):.0%}")
                 extra_txt = ("，" + " / ".join(extras)) if extras else ""
-                return f"{fp['relation']}（期望 {exp_txt}，实测 {obs_txt}{extra_txt}）"
+                rel_label = str(fp.get("relation") or fp.get("name") or "").strip() or "?"
+                return f"{rel_label}（期望 {exp_txt}，实测 {obs_txt}{extra_txt}）"
 
             details = "；".join(
                 _fmt_failed_probe(fp) for fp in (local_probes.get("failed_probes") or ())[:3]

@@ -96,7 +96,8 @@ THROUGHPUT_RESERVOIR_MAX = 2000  # run-lifetime reservoir size so multi-hour slo
 THROUGHPUT_MIN_SAMPLES = 8  # minimum qualifying streaming calls before calibrated ref_tps activates
 THROUGHPUT_MIN_OUTPUT_TOKENS = 64  # minimum output tokens per call to qualify for throughput calibration
 THROUGHPUT_MIN_ACTIVE_SECONDS = 2.0  # minimum active streaming seconds per call to qualify for calibration
-THROUGHPUT_REF_MIN_TPS = 10.0  # lower clamp on tracker-calibrated nominal reference tok/s
+THROUGHPUT_REF_MIN_TPS = 10.0  # legacy lower clamp on tracker-calibrated nominal reference tok/s
+THROUGHPUT_NOMINAL_FLOOR_TPS = 16.0  # nominal floor (0.75 * 16 = 12 tok/s) for globally degraded endpoints
 THROUGHPUT_REF_MAX_TPS = 120.0  # upper clamp on tracker-calibrated nominal reference tok/s
 THROTTLE_TRIGGER_RATIO = 0.75  # call_tps < 0.75 * ref_tps activates active-stream throttle compensation
 THROTTLE_TARGET_RATIO = 0.85  # nominal speed fraction used to compute excess throttle delay per call
@@ -615,9 +616,11 @@ def _env_baseline_stream_tps() -> float | None:
 class _ThroughputTracker:
     """Process-global run-lifetime streaming throughput calibrator keyed by ``(pool_key, model)``.
 
-    Maintains both a recent sliding window (maxlen=60) and a run-lifetime reservoir (maxlen=2,000,
-    deterministic Algorithm-R retention once full) of answered streaming calls so multi-hour diurnal
-    slowdowns never flush the nominal reference speed ``ref_tps``.
+    Maintains a recent sliding window (maxlen=60), a run-lifetime reservoir (maxlen=2,000,
+    deterministic Algorithm-R retention once full), and a monotonic rolling-window P75
+    high-water anchor (``_high_water_tps``) floored at ``THROUGHPUT_NOMINAL_FLOOR_TPS`` so
+    multi-hour or globally degraded provider slowdowns never drag ``ref_tps`` down and zero
+    out active slow-stream throttle compensation.
     """
 
     def __init__(
@@ -632,6 +635,7 @@ class _ThroughputTracker:
         self._reservoir_max = max(1, int(reservoir_maxlen))
         self._min_samples = max(1, int(min_samples))
         self._seen = 0
+        self._high_water_tps: float | None = None
         self._rng = random.Random(0x5EED_795)
         self._lock = threading.Lock()
 
@@ -648,11 +652,22 @@ class _ThroughputTracker:
                 slot = self._rng.randrange(self._seen)
                 if slot < self._reservoir_max:
                     self._reservoir[slot] = val
+            if len(self._recent) >= self._min_samples:
+                p75_recent = _percentile(list(self._recent), 0.75)
+                if p75_recent is not None and (
+                    self._high_water_tps is None or float(p75_recent) > self._high_water_tps
+                ):
+                    self._high_water_tps = float(p75_recent)
 
     @property
     def count(self) -> int:
         with self._lock:
             return int(self._seen)
+
+    @property
+    def high_water_tps(self) -> float | None:
+        with self._lock:
+            return self._high_water_tps
 
     def reference_tps(self) -> float | None:
         override = _env_baseline_stream_tps()
@@ -663,11 +678,13 @@ class _ThroughputTracker:
                 return None
             p75_recent = _percentile(list(self._recent), 0.75)
             p80_reservoir = _percentile(self._reservoir, 0.80)
-        candidates = [v for v in (p75_recent, p80_reservoir) if v is not None]
+            high_water = self._high_water_tps
+        candidates = [v for v in (p75_recent, p80_reservoir, high_water) if v is not None]
         if not candidates:
             return None
+        floor_tps = max(THROUGHPUT_REF_MIN_TPS, THROUGHPUT_NOMINAL_FLOOR_TPS)
         ref = max(candidates)
-        return max(THROUGHPUT_REF_MIN_TPS, min(THROUGHPUT_REF_MAX_TPS, float(ref)))
+        return max(floor_tps, min(THROUGHPUT_REF_MAX_TPS, float(ref)))
 
 
 _THROUGHPUT_LOCK = threading.Lock()
@@ -3234,11 +3251,14 @@ class Gateway:
         return max(0.0, recorded_total)
 
     def throttle_compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
-        """Bounded awake seconds returned for active SSE throttling (``call_tps < 0.75 * ref_tps``).
+        """Bounded awake seconds returned for active SSE throttling (``call_tps < 0.75 * eff_ref_tps``).
 
-        Capped independently at ``throttle_compensation_cap`` (``<= min(0.50 * base_budget, 900s)``)
-        and bounded jointly with ``hard_stall_compensated_seconds`` and ``slow_wait_compensated_seconds``
-        under ``stall_compensation_cap``. Never rewards verbosity at nominal speed or natively slow models.
+        Covers both calibrated relative slowdowns (anchored against the cross-call high-water/nominal
+        floor baseline) and uncalibrated/short-output slow HTTP-200 turns (``call_wait >=
+        SLOW_CALL_THRESHOLD_SECONDS`` with genuine sub-nominal streaming TPS). Capped independently at
+        ``throttle_compensation_cap`` (``<= min(0.50 * base_budget, 900s)``) and bounded jointly with
+        ``hard_stall_compensated_seconds`` and ``slow_wait_compensated_seconds`` under
+        ``stall_compensation_cap``. Never rewards verbosity at nominal speed or natively slow healthy models.
         """
 
         if self.stall_compensation_cap <= 0.0 or self.throttle_compensation_cap <= 0.0:
@@ -3559,12 +3579,18 @@ class Gateway:
                         self._compensated_slow_wait_seconds += comp_slow_delta
                         self._compensated_slow_wait_events.append((finished_at, comp_slow_delta))
                     active_stream_s = max(0.0, call_wait - (net_ttfb or 0.0) - net_pause)
-                    if (
+                    is_slow_call = call_wait >= SLOW_CALL_THRESHOLD_SECONDS
+                    qualifying_stream = (
                         call_out_tokens >= THROUGHPUT_MIN_OUTPUT_TOKENS
                         and active_stream_s >= THROUGHPUT_MIN_ACTIVE_SECONDS
-                    ):
-                        self.active_stream_seconds += active_stream_s
-                        self.qualifying_output_tokens += call_out_tokens
+                    )
+                    short_slow_stream = (
+                        not qualifying_stream
+                        and is_slow_call
+                        and call_out_tokens > 0
+                        and active_stream_s >= THROUGHPUT_MIN_ACTIVE_SECONDS
+                    )
+                    if qualifying_stream or short_slow_stream:
                         eff_pool_key = pool_key if pool_key is not None else self._default_pool_key()
                         req_obj = entry.get("request")
                         rep_obj = entry.get("reply")
@@ -3576,24 +3602,38 @@ class Gateway:
                             or ""
                         )
                         eff_model = _canonical_throughput_model(raw_model)
-                        self._last_throughput_key = (eff_pool_key, eff_model)
                         call_tps = float(call_out_tokens) / active_stream_s
                         tracker = _throughput_tracker_for(eff_pool_key, eff_model)
-                        tracker.observe(call_tps)
+                        if qualifying_stream:
+                            self.active_stream_seconds += active_stream_s
+                            self.qualifying_output_tokens += call_out_tokens
+                            self._last_throughput_key = (eff_pool_key, eff_model)
+                            tracker.observe(call_tps)
                         ref_tps = tracker.reference_tps()
+                        if ref_tps is not None and ref_tps > 0.0:
+                            eff_ref_tps: float | None = ref_tps
+                        elif is_slow_call:
+                            eff_ref_tps = max(THROUGHPUT_REF_MIN_TPS, THROUGHPUT_NOMINAL_FLOOR_TPS)
+                        else:
+                            eff_ref_tps = None
                         if (
-                            ref_tps is not None
-                            and ref_tps > 0.0
-                            and call_tps < THROTTLE_TRIGGER_RATIO * ref_tps
+                            eff_ref_tps is not None
+                            and eff_ref_tps > 0.0
+                            and call_tps < THROTTLE_TRIGGER_RATIO * eff_ref_tps
                         ):
-                            expected_active = float(call_out_tokens) / (THROTTLE_TARGET_RATIO * ref_tps)
+                            expected_active = float(call_out_tokens) / (THROTTLE_TARGET_RATIO * eff_ref_tps)
+                            if short_slow_stream:
+                                # Short-output slow turns (<64 tokens) subtract the normal reasoning baseline so
+                                # only genuine excess slow-stream wait beyond baseline + TTFB is credited.
+                                baseline_active = max(0.0, SLOW_CALL_BASELINE_SECONDS - (net_ttfb or 0.0))
+                                expected_active = max(expected_active, baseline_active)
                             throttle_delta = max(0.0, active_stream_s - expected_active)
                             if throttle_delta > 0.0:
                                 self.throttle_excess_seconds += throttle_delta
                                 self._throttle_events.append((finished_at, throttle_delta))
                                 entry["throttle_excess_seconds"] = round(throttle_delta, 3)
                     if (
-                        call_wait >= SLOW_CALL_THRESHOLD_SECONDS
+                        is_slow_call
                         or (net_ttfb is not None and net_ttfb >= SLOW_TTFB_THRESHOLD_SECONDS)
                         or net_pause > 0.0
                     ):
@@ -4667,6 +4707,7 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_T
            "THROTTLE_COMPENSATION_MAX_SECONDS", "THROTTLE_COMPENSATION_SHARE", "THROTTLE_SATURATED_RATIO",
            "THROTTLE_TARGET_RATIO", "THROTTLE_TRIGGER_RATIO",
            "THROUGHPUT_MIN_ACTIVE_SECONDS", "THROUGHPUT_MIN_OUTPUT_TOKENS", "THROUGHPUT_MIN_SAMPLES",
+           "THROUGHPUT_NOMINAL_FLOOR_TPS",
            "THROUGHPUT_RECENT_WINDOW", "THROUGHPUT_REF_MAX_TPS", "THROUGHPUT_REF_MIN_TPS",
            "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_MAX_INFLIGHT",
            "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS", "UPSTREAM_RATE_LIMIT_MIN_INFLIGHT",
