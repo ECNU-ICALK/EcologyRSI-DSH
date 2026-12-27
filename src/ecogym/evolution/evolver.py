@@ -1991,27 +1991,52 @@ def _collect_tried_crossover_pairs(
     return tried
 
 
+def _filter_optional_kwargs(fn: Any, optional: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the subset of ``optional`` accepted by ``fn`` (or all of it when ``fn`` accepts ``**kwargs``)."""
+
+    if not optional:
+        return {}
+    try:
+        sig_target = getattr(fn, "side_effect", None)
+        target = sig_target if callable(sig_target) else fn
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(optional)
+    return {k: v for k, v in optional.items() if k in params}
+
+
 def _call_judge_program(
     fn: Any,
     *args: Any,
     check_runtime_diagnostics: bool,
     probe_scenarios: Sequence[ProbeScenario] | None = None,
+    wall_deadline: float | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Call ``judge_program`` forwarding ``check_runtime_diagnostics`` (and optional ``probe_scenarios``)
-    while tolerating legacy mock signatures."""
+    """Call ``judge_program`` forwarding ``check_runtime_diagnostics``, optional ``probe_scenarios``,
+    and optional monotonic ``wall_deadline`` while tolerating legacy mock signatures."""
 
     call_kw: dict[str, Any] = dict(kwargs)
     if probe_scenarios is not None:
         call_kw["probe_scenarios"] = probe_scenarios
+    if wall_deadline is not None and math.isfinite(float(wall_deadline)):
+        call_kw.update(_filter_optional_kwargs(fn, {"wall_deadline": float(wall_deadline)}))
     try:
         return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **call_kw)
     except TypeError as exc:
         msg = str(exc)
-        if "check_runtime_diagnostics" not in msg and "probe_scenarios" not in msg:
+        if (
+            "check_runtime_diagnostics" not in msg
+            and "probe_scenarios" not in msg
+            and "wall_deadline" not in msg
+        ):
             raise
         if "probe_scenarios" in msg:
             call_kw.pop("probe_scenarios", None)
+        if "wall_deadline" in msg:
+            call_kw.pop("wall_deadline", None)
         if "check_runtime_diagnostics" in msg:
             return fn(*args, **call_kw)
         return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **call_kw)
@@ -2396,10 +2421,126 @@ class _DeadlineCancel:
 
 COLLECT_INSPECT_TIMEOUT_SECONDS = 240.0  # per-candidate post-session collect() hard cap in Mode A
 COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS = 360.0  # per-candidate post-session collect() hard cap in Mode B
+CHECK_CANDIDATE_RESERVE_SECONDS = 15.0  # wall-clock reserve kept for check_candidate finalization
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS = 180.0  # per-variant screen_templates(scope="fast") cap in Mode A
 SCREEN_VARIANT_TIMEOUT_FAST_SECONDS_MODELS = 300.0  # per-variant screen_templates(scope="fast") cap in Mode B
 SCREEN_VARIANT_TIMEOUT_FULL_SECONDS = 300.0  # per-variant screen_templates(scope="full") cap in Mode A
 SCREEN_VARIANT_TIMEOUT_FULL_SECONDS_MODELS = 480.0  # per-variant screen_templates(scope="full") cap in Mode B
+SLOW_NO_WARMUP_EPISODE_SHARE = 0.15  # fast-fail per-task cap (share of episode budget) without dense warmup hit
+OOD_PRE_TO_UQ_DROP_THRESHOLD = 0.08  # calibration_pre -> calibration_uq drop flagging OOD overfit risk
+OOD_OVERFIT_MAX_BLEND_W = 0.25  # max recommended_blend_w when pre->uq OOD overfit warning triggers
+
+
+def _proportional_screen_variant_timeout(
+    base_cap: float,
+    stage_budget_s: float | None,
+) -> float:
+    """Bound per-variant screen timeout proportionally to stage budget: ``min(base_cap, max(60.0, 0.25 * budget))``."""
+
+    cap = max(1.0, float(base_cap))
+    if stage_budget_s is None or not math.isfinite(float(stage_budget_s)) or float(stage_budget_s) <= 0.0:
+        return round(cap, 1)
+    return round(min(cap, max(60.0, 0.25 * float(stage_budget_s))), 1)
+
+
+def _report_has_dense_warmup_hit(report: Mapping[str, Any] | None) -> bool:
+    """True when a judge report shows a dense warmup / cache hit rather than uncached per-origin RPCs."""
+
+    if not isinstance(report, Mapping):
+        return False
+    if report.get("dense_warmup_hit") is True:
+        return True
+    raw_hits = report.get("model_cache_hits")
+    if raw_hits is None:
+        raw_hits = report.get("model_tool_cache_hits")
+    return isinstance(raw_hits, int) and not isinstance(raw_hits, bool) and raw_hits > 0
+
+
+def _report_has_model_tool_latency(report: Mapping[str, Any] | None) -> bool:
+    """True when a Mode B judge report shows non-zero model-tool latency (or lacks timing-split telemetry)."""
+
+    if not isinstance(report, Mapping):
+        return False
+    mt = finite_float(report.get("model_tool_seconds"))
+    py = finite_float(report.get("python_seconds"))
+    tot = finite_float(report.get("seconds"))
+    if mt is not None:
+        return mt > 0.0
+    if py is not None and tot is not None:
+        return (tot - py) > 1e-6
+    return True
+
+
+def _evaluate_standalone_artifact_ood_gate(
+    *,
+    action_policy_enforced: bool,
+    control_blind: bool,
+    blend_uq_gain: float | None,
+    probe_passed: bool | None,
+    blend_probe_safe: bool | None = None,
+    standalone_action_probes_na: bool = False,
+    tasks_have_probes: bool = False,
+    calibration_pre_mean: float | None = None,
+    calibration_uq_mean: float | None = None,
+    blend_w: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate Mode B standalone artifact OOD & inference-safety gate.
+
+    Requires ``(action_policy_enforced or control_blind)`` AND ``blend_uq_gain > 0`` AND ``probe_passed``
+    for ``safe_for_inference=True``. Emits ``ood_overfit_warning`` and caps ``recommended_blend_w <= 0.25``
+    whenever ``calibration_pre_mean - calibration_uq_mean > 0.08``.
+    """
+
+    policy_ok = bool(action_policy_enforced or control_blind)
+    buq_f = finite_float(blend_uq_gain)
+    gain_ok = buq_f is not None and buq_f > 0.0
+    if probe_passed is True or (standalone_action_probes_na and control_blind and blend_probe_safe is True):
+        probe_ok = True
+    elif probe_passed is False:
+        probe_ok = False
+    else:
+        probe_ok = not bool(tasks_have_probes)
+
+    unsafe_reasons: list[str] = []
+    if not policy_ok:
+        unsafe_reasons.append("action_policy_not_enforced_and_not_control_blind")
+    if not gain_ok:
+        unsafe_reasons.append("non_positive_blend_uq_gain")
+    if not probe_ok:
+        unsafe_reasons.append("probe_gate_not_passed")
+    safe_for_inference = bool(policy_ok and gain_ok and probe_ok)
+
+    pre_f = finite_float(calibration_pre_mean)
+    uq_f = finite_float(calibration_uq_mean)
+    pre_to_uq_drop = round(float(pre_f - uq_f), 4) if (pre_f is not None and uq_f is not None) else None
+    ood_overfit = bool(
+        pre_to_uq_drop is not None and (pre_f - uq_f) > OOD_PRE_TO_UQ_DROP_THRESHOLD + 1e-12  # type: ignore[operator]
+    )
+    raw_bw = finite_float(blend_w)
+    recommended_blend_w: float | None = round(float(raw_bw), 4) if raw_bw is not None else None
+    ood_overfit_warning = ""
+    if ood_overfit:
+        assert pre_f is not None and uq_f is not None and pre_to_uq_drop is not None
+        if recommended_blend_w is None:
+            recommended_blend_w = OOD_OVERFIT_MAX_BLEND_W
+        else:
+            recommended_blend_w = round(min(float(recommended_blend_w), OOD_OVERFIT_MAX_BLEND_W), 4)
+        ood_overfit_warning = (
+            f"⚠ OOD 泛化衰减警报（pre→uq 下滑 {pre_to_uq_drop:+.4f} > {OOD_PRE_TO_UQ_DROP_THRESHOLD:.2f}："
+            f"calibration_pre={pre_f:+.4f} → calibration_uq={uq_f:+.4f}）："
+            f"已将推荐融合权重 recommended_blend_w 截顶至 ≤ {OOD_OVERFIT_MAX_BLEND_W:.2f}"
+            f"（{recommended_blend_w:.2f}）；"
+            "请在模板 fit() 中调用 `ecogym_models.adapt_artifact_on_history(digest, history, spec, future=future)` "
+            "+ `apply_artifact_calibration(preds, cal)` "
+            "在目标任务自身可见历史上做严格因果在线重校准，避免冻结权重在未见留出任务塌陷。"
+        )
+    return {
+        "safe_for_inference": safe_for_inference,
+        "recommended_blend_w": recommended_blend_w,
+        "pre_to_uq_drop": pre_to_uq_drop,
+        "ood_overfit_warning": ood_overfit_warning,
+        "unsafe_reasons": unsafe_reasons,
+    }
 WEAK_START_THRESHOLD = 0.05  # visible local score at/above which mid-tier anchoring risk can trigger
 ANCHORING_RISK_GAP_THRESHOLD = -0.015  # cand_local - agent_local_ref below this flags anchoring risk
 ANCHORING_BREAKOUT_MARGIN = 0.02  # target breakout margin above visible local agent baseline
@@ -6169,6 +6310,7 @@ def run_program_counterfactual_probes(
     cancel: threading.Event | None = None,
     model_context: Any | None = None,
     precomputed_runs: Sequence[Any] | None = None,
+    wall_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Run declared task counterfactual probes on a sandboxed ``predictor.py`` directory (never touches sealed).
 
@@ -6254,6 +6396,11 @@ def run_program_counterfactual_probes(
                 ):
                     runs = list(precomputed_runs)
                 elif run_predictor is _REAL_RUN_PREDICTOR:
+                    scen_opt = (
+                        _filter_optional_kwargs(run_predictor_scenarios, {"wall_deadline": float(wall_deadline)})
+                        if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                        else {}
+                    )
                     runs = run_predictor_scenarios(
                         program_dir,
                         base_stream,
@@ -6265,9 +6412,15 @@ def run_program_counterfactual_probes(
                         cancel=cancel,
                         model_context=model_context,
                         base_predicted=base_predicted_by_pos,
+                        **scen_opt,
                     )
                 else:
                     runs = []
+                    rp_opt = (
+                        _filter_optional_kwargs(run_predictor, {"wall_deadline": float(wall_deadline)})
+                        if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                        else {}
+                    )
                     for _, sc in pending:
                         end_pos = int(sc.ask.max()) + 1
                         pert_stream = Stream(
@@ -6292,6 +6445,7 @@ def run_program_counterfactual_probes(
                                 step=bench.frame.step,
                                 cancel=cancel,
                                 model_context=model_context,
+                                **rp_opt,
                             )
                         )
                 for (orig_idx, _sc), run in zip(pending, runs, strict=True):
@@ -8541,6 +8695,8 @@ class EvolverTools:
                  trailing_shrinkage: float | None = None,
                  seed_digest: str = "",
                  prior_cold_start_template_lost: bool = False,
+                 episode_minutes: float | None = None,
+                 stage_budget_seconds: float | None = None,
                  ) -> None:
         """``pinned``: the run fixes the episodes' model, so a candidate's ``[agent].model`` is never used.
 
@@ -8552,6 +8708,18 @@ class EvolverTools:
 
         self.root = root
         self.opened = clock.now()
+        raw_ep_min = finite_float(episode_minutes)
+        self.episode_minutes: float | None = (
+            float(raw_ep_min) if (raw_ep_min is not None and raw_ep_min > 0.0) else None
+        )
+        raw_stage_b = finite_float(stage_budget_seconds)
+        if raw_stage_b is not None and raw_stage_b > 0.0:
+            self.stage_budget_seconds: float | None = float(raw_stage_b)
+        elif math.isfinite(float(deadline)):
+            self.stage_budget_seconds = max(0.0, float(deadline) - self.opened)
+        else:
+            self.stage_budget_seconds = None
+        self._screen_seconds_total: float = 0.0
         self.seed_digest = str(seed_digest or "").strip()
         self.dead_ends = tuple(dead_ends)
         self.playbook_dead_ends = tuple(playbook_dead_ends)
@@ -9431,6 +9599,34 @@ class EvolverTools:
             if resolved is not None:
                 return float(resolved)
         return self.deadline
+
+    def _monotonic_wall_deadline(
+        self,
+        *,
+        reserve_seconds: float = 0.0,
+        cap_seconds: float | None = None,
+    ) -> float | None:
+        """Convert remaining ``clock.now()`` session budget (minus ``reserve_seconds``) and optional
+        ``cap_seconds`` into a hard ``time.monotonic()`` wall deadline for ``judge_program`` / ``run_predictor``."""
+
+        rem = self._current_deadline() - clock.now()
+        rem_finite = math.isfinite(rem)
+        cap_valid = cap_seconds is not None and math.isfinite(float(cap_seconds)) and float(cap_seconds) > 0.0
+        if not rem_finite and not cap_valid:
+            return None
+        if rem_finite:
+            avail = max(0.0, float(rem) - max(0.0, float(reserve_seconds)))
+            if cap_valid:
+                avail = min(avail, float(cap_seconds))  # type: ignore[arg-type]
+        else:
+            avail = float(cap_seconds)  # type: ignore[arg-type]
+        return time.monotonic() + avail
+
+    def screen_seconds_total(self) -> float:
+        """Total wall-clock seconds spent inside ``screen_templates`` in this session."""
+
+        with self._lock:
+            return round(float(self._screen_seconds_total), 2)
 
     def _clock_hint(self, *, with_reminders: bool = False) -> dict[str, Any]:
         cur_deadline = self._current_deadline()
@@ -10773,6 +10969,91 @@ class EvolverTools:
                 self._screened_salvage_candidates = salvage_list
             salvage_list.append(rec)
 
+    def salvage_clean_screened_candidate(self) -> dict[str, Any] | None:
+        """Salvage the best blocker-free screened variant into a candidate slot after a timeout.
+
+        Runs the full ``_inspect(..., for_collect=True)`` gate chain (static, runtime, probes,
+        diagnostics, duplicate checks) before storing, so zero adoption/check gates are bypassed.
+        """
+
+        if not self.names:
+            return None
+        with self._lock:
+            screened_copy = list(self._screened_salvage_candidates)
+        clean_pool: list[tuple[tuple[int, int, float, float], dict[str, Any], Path]] = []
+        for srec in screened_copy:
+            if srec.get("has_blockers") or srec.get("blockers"):
+                continue
+            snap_p = Path(str(srec.get("snapshot_dir") or ""))
+            if not snap_p.is_dir() or not (snap_p / "predictor.py").is_file():
+                continue
+            sc_v = finite_float(srec.get("local_score"))
+            if sc_v is None:
+                continue
+            gain_v = finite_float(srec.get("gain"))
+            full_flag = 1 if srec.get("is_full_scope") else 0
+            n_t = int(srec.get("n_tasks_evaluated") or 0)
+            rank = (full_flag, n_t, gain_v if gain_v is not None else sc_v, sc_v)
+            clean_pool.append((rank, srec, snap_p))
+        if not clean_pool:
+            return None
+        clean_pool.sort(key=lambda item: item[0], reverse=True)
+        slot = self.names[0]
+        target_dir = self.work / "candidates" / slot
+        inspect_timeout = (
+            COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
+            if self._model_tools_enabled()
+            else COLLECT_INSPECT_TIMEOUT_SECONDS
+        )
+        require_probes_collect = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
+        probe_benches_collect = [b for b in self._all_benches() if getattr(b.task, "probes", None)]
+        for _rank, srec, snap_p in clean_pool[:2]:
+            if self.cancel is not None and self.cancel.is_set():
+                return None
+            try:
+                _remove_path(target_dir)
+                fork(self.incumbent, target_dir)
+                _remove_path(target_dir / "template")
+                copy_tree(snap_p, target_dir / "template")
+                cand_cancel = _DeadlineCancel(parent=self.cancel, timeout_s=inspect_timeout)
+                self._judge_cancel = cand_cancel
+                result, staging, _ep, _rp, _epair, _sig, _binfo, _reps = self._inspect(
+                    slot, for_collect=True
+                )
+            except Cancelled:
+                if self.cancel is not None and self.cancel.is_set():
+                    raise
+                continue
+            except (HarnessError, OSError):
+                continue
+            finally:
+                self._judge_cancel = self.cancel
+            if not result.get("ok") or staging is None:
+                continue
+            smoke_c = result.get("smoke")
+            if (
+                require_probes_collect
+                and probe_benches_collect
+                and (not isinstance(smoke_c, Mapping) or smoke_c.get("full_probe_verified") is not True)
+            ):
+                continue
+            _is_deg, deg_msg = self._local_smoke_degraded_problem(
+                slot, smoke_c, for_collect=True, has_non_degraded_peer=False
+            )
+            if deg_msg is not None:
+                continue
+            stored = store(Harness.load(staging))
+            result["digest"] = stored.digest
+            result["harness"] = stored
+            result["salvaged_from_screen"] = str(srec.get("variant") or "")
+            result["salvaged_on_timeout"] = True
+            result["warnings"] = [
+                *result.get("warnings", []),
+                f"进化器超时前未完成候选定稿，宿主已自动打捞通过全量校验的筛选变体 `{srec.get('variant')}`。",
+            ]
+            return result
+        return None
+
     def salvage_best_draft(self, *, session_status: str = "") -> dict[str, Any] | None:
         """Salvage the best passing/highest-scoring screened or validated template into a run-scoped draft.
 
@@ -11687,13 +11968,29 @@ class EvolverTools:
         timeout_tasks: list[str] = []
         slowest_task, slowest_sec = "", 0.0
         mode_b = self._model_tools_enabled()
+        ep_min_val = finite_float(getattr(self, "episode_minutes", None))
+        slow_no_warmup_cap = (
+            SLOW_NO_WARMUP_EPISODE_SHARE * float(ep_min_val) * 60.0
+            if (mode_b and ep_min_val is not None and ep_min_val > 0.0)
+            else None
+        )
+        slow_no_warmup_tasks: list[str] = []
         for t_id, t_rep in reports.items():
             if not isinstance(t_rep, Mapping):
                 continue
+            tot_sec_raw = finite_float(t_rep.get("seconds"))
+            if (
+                slow_no_warmup_cap is not None
+                and tot_sec_raw is not None
+                and tot_sec_raw > slow_no_warmup_cap
+                and _report_has_model_tool_latency(t_rep)
+                and not _report_has_dense_warmup_hit(t_rep)
+            ):
+                slow_no_warmup_tasks.append(f"`{t_id}`({tot_sec_raw:.1f}s>{slow_no_warmup_cap:.0f}s)")
             if mode_b:
                 py_sec = finite_float(t_rep.get("python_seconds"))
                 if py_sec is None:
-                    tot_sec = finite_float(t_rep.get("seconds")) or 0.0
+                    tot_sec = tot_sec_raw or 0.0
                     mt_sec = finite_float(t_rep.get("model_tool_seconds")) or 0.0
                     py_sec = max(0.0, tot_sec - mt_sec)
                 sec_val: float | None = py_sec
@@ -11705,6 +12002,13 @@ class EvolverTools:
                 slowest_task = t_id
             if t_id != skip_timeout_task and str(t_rep.get("status") or "") in ("timeout", "fit_timeout"):
                 timeout_tasks.append(t_id)
+        if slow_no_warmup_tasks and slow_no_warmup_cap is not None:
+            blockers.append(
+                f"模板单任务总耗时超出回合预算 {SLOW_NO_WARMUP_EPISODE_SHARE:.0%}（{slow_no_warmup_cap:.0f}s）"
+                f"且未命中密集缓存预热（{'、'.join(slow_no_warmup_tasks[:3])}）："
+                "未命中批量预热的逐起点模型调用将在长隐藏期与高并发下引发大规模超时级联，"
+                "请改用可命中密集 stage 缓存的 `mask_future_columns`/`mask_future_roles` 或降低单任务推理开销。"
+            )
         lim_obj = getattr(self, "limits", None)
         lim_total = float(lim_obj.total_seconds) if lim_obj is not None else float(Limits().total_seconds)
         if mode_b:
@@ -12222,13 +12526,27 @@ class EvolverTools:
         cold_start_prose_only = False
         cold_start_prose_pivot = False
         cache_hit_check = False
+        runtime_speedup_meta: dict[str, Any] | None = None
+        if for_collect:
+            collect_cap_s = (
+                COLLECT_INSPECT_TIMEOUT_SECONDS_MODELS
+                if self._model_tools_enabled()
+                else COLLECT_INSPECT_TIMEOUT_SECONDS
+            )
+            inspect_wall_deadline: float | None = time.monotonic() + collect_cap_s
+        else:
+            inspect_wall_deadline = self._monotonic_wall_deadline(
+                reserve_seconds=CHECK_CANDIDATE_RESERVE_SECONDS
+            )
         if template_changed and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or template_digest(staging / "template")
             all_benches_insp = self._all_benches()
             cache_hit_check = self._is_stage_cached(
                 cand_tpl_digest, all_benches_insp, stage=LOCAL_STAGE, cache=self._judged
             )
-            reports = self._judge_template(staging / "template", folder)
+            reports = self._judge_template(
+                staging / "template", folder, wall_deadline=inspect_wall_deadline
+            )
             executed_reports = reports
             bench_by_id_insp = {b.task.id: b for b in all_benches_insp}
             skipped_empty_tasks = sorted(
@@ -12570,6 +12888,7 @@ class EvolverTools:
                         probe_benches,
                         cand_tpl_digest=cand_tpl_digest,
                         smoke_tasks=smoke.get("tasks"),
+                        wall_deadline=inspect_wall_deadline,
                     )
                     smoke["full_probe_verified"] = bool(probe_verif["full_suite_verified"])
                     smoke["probe_verification"] = probe_verif
@@ -13094,6 +13413,15 @@ class EvolverTools:
                                     False, 1.0, 0.0, 0.0, 0.0, 0.0
                                 )
                             if is_speedup:
+                                runtime_speedup_meta = {
+                                    "verified": True,
+                                    "ratio": round(float(ratio), 4),
+                                    "ref_total_seconds": round(float(ref_total), 3),
+                                    "cand_total_seconds": round(float(cand_total), 3),
+                                    "ref_max_seconds": round(float(ref_max), 3),
+                                    "cand_max_seconds": round(float(cand_max), 3),
+                                    "vs": "incumbent",
+                                }
                                 warnings.append(
                                     f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
                                     f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
@@ -13118,6 +13446,15 @@ class EvolverTools:
                             reports, reference, task_ids
                         )
                         if is_speedup:
+                            runtime_speedup_meta = {
+                                "verified": True,
+                                "ratio": round(float(ratio), 4),
+                                "ref_total_seconds": round(float(ref_total), 3),
+                                "cand_total_seconds": round(float(cand_total), 3),
+                                "ref_max_seconds": round(float(ref_max), 3),
+                                "cand_max_seconds": round(float(cand_max), 3),
+                                "vs": "incumbent",
+                            }
                             warnings.append(
                                 f"检测到逐位一致的性能加速重构（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
                                 f"单任务峰值 {ref_max:.1f}s → {cand_max:.1f}s，约提速 {ratio:.1f}×），"
@@ -13157,6 +13494,15 @@ class EvolverTools:
                                 reports, arch_reports, task_ids
                             )
                             if is_speedup:
+                                runtime_speedup_meta = {
+                                    "verified": True,
+                                    "ratio": round(float(ratio), 4),
+                                    "ref_total_seconds": round(float(ref_total), 3),
+                                    "cand_total_seconds": round(float(cand_total), 3),
+                                    "ref_max_seconds": round(float(ref_max), 3),
+                                    "cand_max_seconds": round(float(cand_max), 3),
+                                    "vs": str(base_label),
+                                }
                                 warnings.append(
                                     f"检测到相对起点存档 {base_label} 的逐位一致性能加速重构"
                                     f"（本地总耗时 {ref_total:.1f}s → {cand_total:.1f}s，"
@@ -13327,6 +13673,7 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  **({"runtime_speedup": dict(runtime_speedup_meta)} if runtime_speedup_meta is not None else {}),
                   **({"trivial_doc_edit": True} if trivial_doc_edit else {}),
                   **({"cold_start_prose_only": True} if cold_start_prose_only else {}),
                   **({"cold_start_prose_pivot": True} if cold_start_prose_pivot else {}),
@@ -13424,6 +13771,7 @@ class EvolverTools:
         smoke_tasks: dict[str, dict[str, Any]] | None = None,
         max_error_retries: int = 1,
         retry_errors: bool = False,
+        wall_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Ensure every probe-bearing suite task has a verified full-sample counterfactual probe summary.
 
@@ -13523,6 +13871,14 @@ class EvolverTools:
                 psum: dict[str, Any] | None = None
                 for _attempt in range(attempts):
                     try:
+                        probe_wd_opt = (
+                            _filter_optional_kwargs(
+                                run_program_counterfactual_probes,
+                                {"wall_deadline": float(wall_deadline)},
+                            )
+                            if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                            else {}
+                        )
                         psum = run_program_counterfactual_probes(
                             bench_i,
                             template,
@@ -13533,6 +13889,7 @@ class EvolverTools:
                             sample_size=FULL_PROBE_SAMPLE_SIZE,
                             cancel=cancel,
                             model_context=self.model_context if self._model_tools_enabled() else None,
+                            **probe_wd_opt,
                         )
                     except Cancelled:
                         raise
@@ -13640,6 +13997,7 @@ class EvolverTools:
         total_seconds_cap: float | None = None,
         run_probes: bool | None = None,
         probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
+        wall_deadline: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge ``template`` on ``stage`` across ``benches`` in parallel with content-digest caching."""
 
@@ -13811,6 +14169,7 @@ class EvolverTools:
                                     limits=local_limits,
                                     cancel=cancel,
                                     check_runtime_diagnostics=True,
+                                    wall_deadline=wall_deadline,
                                     **({"model_context": judge_model_ctx} if self._model_tools_enabled() else {}),
                                 )
                             except Cancelled:
@@ -13870,6 +14229,14 @@ class EvolverTools:
                         if _budget_expired_only():
                             return bench_i.task.id, probe_failure_summary(bench_i, "probe_budget_expired")
                         try:
+                            fill_wd_opt = (
+                                _filter_optional_kwargs(
+                                    run_program_counterfactual_probes,
+                                    {"wall_deadline": float(wall_deadline)},
+                                )
+                                if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                                else {}
+                            )
                             psum = run_program_counterfactual_probes(
                                 bench_i,
                                 template,
@@ -13880,6 +14247,7 @@ class EvolverTools:
                                 sample_size=eff_probe_sample_size,
                                 cancel=cancel,
                                 model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                                **fill_wd_opt,
                             )
                         except Cancelled:
                             if _budget_expired_only():
@@ -13934,9 +14302,28 @@ class EvolverTools:
                 None,
             )
 
+        mode_b_stage = self._model_tools_enabled()
+        ep_min_stage = finite_float(getattr(self, "episode_minutes", None))
+        slow_no_warmup_cap_stage = (
+            SLOW_NO_WARMUP_EPISODE_SHARE * float(ep_min_stage) * 60.0
+            if (mode_b_stage and ep_min_stage is not None and ep_min_stage > 0.0)
+            else None
+        )
+        slow_fast_fail_ev = threading.Event()
+        slow_fast_fail_reason: list[str] = []
+
         def one(index: int) -> tuple[dict[str, Any], Any]:
             if budget_event is not None and budget_event.is_set() and not _parent_cancelled():
                 return _budget_capped("variant screening budget expired before task started")
+            if slow_fast_fail_ev.is_set() and not _parent_cancelled():
+                why_s = slow_fast_fail_reason[0] if slow_fast_fail_reason else "slow template without dense warmup hit"
+                return _budget_capped(f"fast-failed: {why_s}")
+            if (
+                wall_deadline is not None
+                and math.isfinite(float(wall_deadline))
+                and time.monotonic() >= float(wall_deadline)
+            ):
+                return _budget_capped("session wall_deadline reached before task started")
             bench_i = benches[index]
             program = folder / f"{prefix}-{index}"
             shutil.rmtree(program, ignore_errors=True)
@@ -13971,6 +14358,7 @@ class EvolverTools:
                     cancel=cancel,
                     check_runtime_diagnostics=(stage == LOCAL_STAGE),
                     probe_scenarios=planned_scenarios,
+                    wall_deadline=wall_deadline,
                     **judge_extra,
                 )
             except Cancelled:
@@ -13981,6 +14369,20 @@ class EvolverTools:
                 report, evaluation, inline_runs = raw_judged
             else:
                 report, evaluation = raw_judged
+            if (
+                slow_no_warmup_cap_stage is not None
+                and isinstance(report, Mapping)
+                and (rep_sec := finite_float(report.get("seconds"))) is not None
+                and rep_sec > slow_no_warmup_cap_stage
+                and _report_has_model_tool_latency(report)
+                and not _report_has_dense_warmup_hit(report)
+            ):
+                if not slow_fast_fail_reason:
+                    slow_fast_fail_reason.append(
+                        f"task {bench_i.task.id} took {rep_sec:.1f}s > {slow_no_warmup_cap_stage:.0f}s "
+                        "without dense warmup hit"
+                    )
+                slow_fast_fail_ev.set()
             if report.get("status") == "ok":
                 fd = _forecast_digest(evaluation)
                 if fd is not None:
@@ -13990,6 +14392,14 @@ class EvolverTools:
                     if diag_sum is not None:
                         report = {**report, "diagnostics": diag_sum}
                     if want_probes and getattr(bench_i.task, "probes", None):
+                        one_probe_wd_opt = (
+                            _filter_optional_kwargs(
+                                run_program_counterfactual_probes,
+                                {"wall_deadline": float(wall_deadline)},
+                            )
+                            if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                            else {}
+                        )
                         if inline_runs is not None:
                             try:
                                 probe_sum: dict[str, Any] | None = run_program_counterfactual_probes(
@@ -14003,6 +14413,7 @@ class EvolverTools:
                                     cancel=cancel,
                                     model_context=judge_model_ctx if self._model_tools_enabled() else None,
                                     precomputed_runs=inline_runs,
+                                    **one_probe_wd_opt,
                                 )
                             except Cancelled:
                                 if _budget_expired_only():
@@ -14027,6 +14438,7 @@ class EvolverTools:
                                     sample_size=eff_probe_sample_size,
                                     cancel=cancel,
                                     model_context=judge_model_ctx if self._model_tools_enabled() else None,
+                                    **one_probe_wd_opt,
                                 )
                             except Cancelled:
                                 if _budget_expired_only():
@@ -14124,6 +14536,7 @@ class EvolverTools:
         total_seconds_cap: float | None = None,
         run_probes: bool | None = None,
         probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
+        wall_deadline: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge reports of a template on local check across ``benches`` (all check tasks by default)."""
 
@@ -14135,6 +14548,7 @@ class EvolverTools:
             total_seconds_cap=total_seconds_cap,
             run_probes=run_probes,
             probe_sample_size=probe_sample_size,
+            wall_deadline=wall_deadline,
         )
 
     def _judge_template_pre(
@@ -14143,6 +14557,7 @@ class EvolverTools:
         cancel_override: Any = None,
         budget_event: threading.Event | None = None,
         total_seconds_cap: float | None = None,
+        wall_deadline: float | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Judge a template on ``calibration_pre`` for tasks supporting the earlier walk-forward fold."""
 
@@ -14153,6 +14568,7 @@ class EvolverTools:
             cache=self._judged_pre, prefix="pre-program", max_workers=max_workers,
             cancel_override=cancel_override, budget_event=budget_event,
             total_seconds_cap=total_seconds_cap,
+            wall_deadline=wall_deadline,
         )
 
     @staticmethod
@@ -14828,10 +15244,14 @@ class EvolverTools:
             )
             base_timeout_s = full_cap_s if uses_full_tasks else fast_cap_s
             waves = max(1, math.ceil(len(active_benches) / max(1, task_workers)))
-            variant_timeout_s = round(
+            base_cap = round(
                 min(full_cap_s * 1.5, base_timeout_s * max(1.0, 0.75 * waves)),
                 1,
             )
+            stage_budget_s = getattr(self, "stage_budget_seconds", None)
+            if stage_budget_s is None and math.isfinite(self._current_deadline()):
+                stage_budget_s = max(0.0, self._current_deadline() - self.opened)
+            variant_timeout_s = _proportional_screen_variant_timeout(base_cap, stage_budget_s)
             index = 0
             while index < len(names):
                 if self.cancel is not None and self.cancel.is_set():
@@ -14843,8 +15263,12 @@ class EvolverTools:
                     problem = f"会话只剩 {left / 60:.1f} 分钟，来不及试它：先把已有的结果做成候选、检查候选"
                     results += [{"name": skipped, "status": "skipped", "problem": problem} for skipped in names[index:]]
                     break
-                wave_cap = max(30.0, left - SCREEN_RESERVE) if math.isfinite(left) else None
+                wave_cap = max(30.0, left - FINALIZE_RESERVE_SECONDS) if math.isfinite(left) else None
                 eff_var_timeout = min(wave_cap, variant_timeout_s) if wave_cap is not None else variant_timeout_s
+                wave_wall_deadline = self._monotonic_wall_deadline(
+                    reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                    cap_seconds=eff_var_timeout,
+                )
                 wave = names[index:index + variant_workers]
                 index += len(wave)
                 if len(wave) == 1:
@@ -14856,6 +15280,7 @@ class EvolverTools:
                         probe_sample_size=screen_probe_sample_size,
                         variant_timeout_seconds=eff_var_timeout,
                         scope_label=scope_norm,
+                        wall_deadline=wave_wall_deadline,
                     )
                     wave_out = [(wave[0], item_res, cand_dig, clock.now() - began)]
                 else:
@@ -14864,6 +15289,7 @@ class EvolverTools:
                         _cap: float = eff_var_timeout,
                         _rp: bool = screen_run_probes,
                         _ps: int = screen_probe_sample_size,
+                        _wd: float | None = wave_wall_deadline,
                     ) -> tuple[str, dict[str, Any], str | None, float]:
                         t0 = clock.now()
                         res_i, dig_i = self._screen_one(
@@ -14873,6 +15299,7 @@ class EvolverTools:
                             probe_sample_size=_ps,
                             variant_timeout_seconds=_cap,
                             scope_label=scope_norm,
+                            wall_deadline=_wd,
                         )
                         return vname, res_i, dig_i, clock.now() - t0
 
@@ -14936,8 +15363,12 @@ class EvolverTools:
                         pre_left = self._current_deadline() - clock.now()
                         if pre_left - need < SCREEN_RESERVE:
                             break
-                        pre_cap = max(30.0, pre_left - SCREEN_RESERVE) if math.isfinite(pre_left) else None
+                        pre_cap = max(30.0, pre_left - FINALIZE_RESERVE_SECONDS) if math.isfinite(pre_left) else None
                         eff_pre_timeout = min(pre_cap, variant_timeout_s) if pre_cap is not None else variant_timeout_s
+                        pre_wall_deadline = self._monotonic_wall_deadline(
+                            reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                            cap_seconds=eff_pre_timeout,
+                        )
                         p_wave = promising[p_idx:p_idx + pre_variant_workers]
                         p_idx += len(p_wave)
                         if len(p_wave) == 1:
@@ -14951,9 +15382,14 @@ class EvolverTools:
                                 max_workers=pre_task_workers,
                                 total_seconds_cap=eff_pre_timeout,
                                 variant_timeout_seconds=eff_pre_timeout,
+                                wall_deadline=pre_wall_deadline,
                             )
                         else:
-                            def _run_pre_variant(it: dict[str, Any], _cap: float = eff_pre_timeout) -> None:
+                            def _run_pre_variant(
+                                it: dict[str, Any],
+                                _cap: float = eff_pre_timeout,
+                                _wd: float | None = pre_wall_deadline,
+                            ) -> None:
                                 self._attach_pre_screen(
                                     it,
                                     pre_ref,
@@ -14964,6 +15400,7 @@ class EvolverTools:
                                     max_workers=pre_task_workers,
                                     total_seconds_cap=_cap,
                                     variant_timeout_seconds=_cap,
+                                    wall_deadline=_wd,
                                 )
 
                             with ThreadPoolExecutor(max_workers=len(p_wave),
@@ -14977,6 +15414,8 @@ class EvolverTools:
         )
         results.sort(key=lambda it: self._screen_sort_key(it, cold_start=cold_start_dro))
         elapsed_screen = round(time.monotonic() - started, 1)
+        with self._lock:
+            self._screen_seconds_total += max(0.0, float(elapsed_screen))
         # Early counterfactual probe-gate & single-task collapse diagnostics right inside screen_templates
         # (including scope="fast") so the evolver fixes control pathways early rather than failing check_candidate late.
         probe_warn_variants: list[str] = []
@@ -16136,6 +16575,7 @@ class EvolverTools:
         max_workers: int | None = None,
         total_seconds_cap: float | None = None,
         variant_timeout_seconds: float | None = None,
+        wall_deadline: float | None = None,
     ) -> None:
         if not pre_ref:
             return
@@ -16167,6 +16607,7 @@ class EvolverTools:
                 cancel_override=pre_cancel,
                 budget_event=pre_deadline,
                 total_seconds_cap=total_seconds_cap,
+                wall_deadline=wall_deadline,
             )
         except Cancelled:
             if (
@@ -16274,6 +16715,7 @@ class EvolverTools:
         probe_sample_size: int = FULL_PROBE_SAMPLE_SIZE,
         variant_timeout_seconds: float | None = None,
         scope_label: str = "full",
+        wall_deadline: float | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         raw_source = self.work / "variants" / name
         if raw_source.is_symlink() or not raw_source.is_dir():
@@ -16316,6 +16758,7 @@ class EvolverTools:
                     total_seconds_cap=total_seconds_cap,
                     run_probes=run_probes,
                     probe_sample_size=probe_sample_size,
+                    wall_deadline=wall_deadline,
                 )
             except Cancelled:
                 if (
@@ -17041,6 +17484,7 @@ class EvolverTools:
         cancel_override: Any = None,
         budget_event: threading.Event | None = None,
         task_total_cap: float | None = None,
+        wall_deadline: float | None = None,
     ) -> tuple[str, Harness, str, float] | None:
         """Select and warm the best archived frontier/parent template when incumbent is naive (``det_score <= 0.01``).
 
@@ -17141,6 +17585,12 @@ class EvolverTools:
         for prio, _neg_hint, lbl, h_obj, tdig in candidates[:3]:
             if budget_event is not None and budget_event.is_set():
                 break
+            if (
+                wall_deadline is not None
+                and math.isfinite(float(wall_deadline))
+                and time.monotonic() >= float(wall_deadline)
+            ):
+                break
             tpl_dir = h_obj.root / "template"
             try:
                 f_reps = self._judge_template(
@@ -17151,6 +17601,7 @@ class EvolverTools:
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
                     run_probes=False,
+                    wall_deadline=wall_deadline,
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set():
@@ -17190,6 +17641,11 @@ class EvolverTools:
         if (
             pre_benches
             and not (budget_event is not None and budget_event.is_set())
+            and not (
+                wall_deadline is not None
+                and math.isfinite(float(wall_deadline))
+                and time.monotonic() >= float(wall_deadline)
+            )
             and not self._get_cached_evals(PRE_LOCAL_STAGE, tdig, pre_benches)
         ):
             try:
@@ -17200,6 +17656,7 @@ class EvolverTools:
                     cancel_override=cancel_override,
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
+                    wall_deadline=wall_deadline,
                 )
             except Cancelled:
                 if budget_event is None or not budget_event.is_set():
@@ -17217,6 +17674,7 @@ class EvolverTools:
         cancel_override: Any = None,
         budget_event: threading.Event | None = None,
         task_total_cap: float | None = None,
+        wall_deadline: float | None = None,
     ) -> tuple[str, Path, str, float] | None:
         """Select and warm the best non-naive working template/draft before first adoption (when incumbent is naive
         ``seed`` and no passing archived frontier harness exists yet).
@@ -17328,6 +17786,12 @@ class EvolverTools:
         for prio, _neg_hint, lbl, tpl_dir, tdig in candidates[:3]:
             if budget_event is not None and budget_event.is_set():
                 break
+            if (
+                wall_deadline is not None
+                and math.isfinite(float(wall_deadline))
+                and time.monotonic() >= float(wall_deadline)
+            ):
+                break
             try:
                 w_reps = self._judge_template(
                     tpl_dir,
@@ -17337,6 +17801,7 @@ class EvolverTools:
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
                     run_probes=False,
+                    wall_deadline=wall_deadline,
                 )
             except Cancelled:
                 if budget_event is not None and budget_event.is_set():
@@ -17381,6 +17846,11 @@ class EvolverTools:
         if (
             pre_benches
             and not (budget_event is not None and budget_event.is_set())
+            and not (
+                wall_deadline is not None
+                and math.isfinite(float(wall_deadline))
+                and time.monotonic() >= float(wall_deadline)
+            )
             and not self._get_cached_evals(PRE_LOCAL_STAGE, tdig, pre_benches)
         ):
             try:
@@ -17391,6 +17861,7 @@ class EvolverTools:
                     cancel_override=cancel_override,
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
+                    wall_deadline=wall_deadline,
                 )
             except Cancelled:
                 if budget_event is None or not budget_event.is_set():
@@ -20219,6 +20690,7 @@ class EvolverTools:
         run_probes: bool | None = None,
         evaluate_blend_gates: bool = False,
         eval_benches: Sequence[Bench] | None = None,
+        wall_deadline: float | None = None,
     ) -> dict[str, Any]:
         """Evaluate a temporary probe template on ``calibration_uq`` + ``calibration_pre`` with causal blend."""
 
@@ -20269,6 +20741,7 @@ class EvolverTools:
                         cancel_override=cancel_override,
                         budget_event=budget_event,
                         task_total_cap=task_total_cap,
+                        wall_deadline=wall_deadline,
                     )
                 if frontier_ref is None:
                     working_ref = self._resolve_working_blend_reference(
@@ -20278,6 +20751,7 @@ class EvolverTools:
                         cancel_override=cancel_override,
                         budget_event=budget_event,
                         task_total_cap=task_total_cap,
+                        wall_deadline=wall_deadline,
                     )
             if frontier_ref is not None:
                 blend_ref_label = frontier_ref[0]
@@ -20315,6 +20789,7 @@ class EvolverTools:
                 budget_event=budget_event,
                 total_seconds_cap=task_total_cap,
                 run_probes=eff_run_probes,
+                wall_deadline=wall_deadline,
             )
             task_steps = {
                 b.task.id: str(getattr(getattr(b, "frame", None), "step", "") or "").strip()
@@ -20418,6 +20893,7 @@ class EvolverTools:
                     cancel_override=cancel_override,
                     budget_event=budget_event,
                     total_seconds_cap=task_total_cap,
+                    wall_deadline=wall_deadline,
                 )
                 pre_mt_cnt, pre_mt_errs, pre_mt_last = _collect_model_tool_errors(pre_reports)
                 if pre_mt_cnt > 0:
@@ -20593,6 +21069,11 @@ class EvolverTools:
                                     return bool(
                                         (budget_event is not None and budget_event.is_set())
                                         or step_budget_event.is_set()
+                                        or (
+                                            wall_deadline is not None
+                                            and math.isfinite(float(wall_deadline))
+                                            and time.monotonic() >= float(wall_deadline)
+                                        )
                                     )
 
                                 probe_lim = (
@@ -20729,6 +21210,14 @@ class EvolverTools:
                                         base_stream_c, _ = stage_stream(b_item, LOCAL_STAGE)
                                         spec_c = predictor_spec(b_item)
                                         eff_mc = self.model_context if self._model_tools_enabled() else None
+                                        sc_wd_opt = (
+                                            _filter_optional_kwargs(
+                                                run_predictor_scenarios,
+                                                {"wall_deadline": float(wall_deadline)},
+                                            )
+                                            if wall_deadline is not None and math.isfinite(float(wall_deadline))
+                                            else {}
+                                        )
                                         inc_runs_c = run_predictor_scenarios(
                                             blend_ref_tpl_dir,
                                             base_stream_c,
@@ -20739,6 +21228,7 @@ class EvolverTools:
                                             step=b_item.frame.step,
                                             cancel=eff_blend_probe_cancel,
                                             model_context=eff_mc,
+                                            **sc_wd_opt,
                                         )
                                         if _blend_budget_expired():
                                             cached_member_runs[tid_c] = None
@@ -20753,6 +21243,7 @@ class EvolverTools:
                                             step=b_item.frame.step,
                                             cancel=eff_blend_probe_cancel,
                                             model_context=eff_mc,
+                                            **sc_wd_opt,
                                         )
                                         if len(inc_runs_c) != len(scenarios_c) or len(art_runs_c) != len(scenarios_c):
                                             cached_member_runs[tid_c] = None
@@ -20912,6 +21403,15 @@ class EvolverTools:
                                             if _blend_budget_expired():
                                                 break
                                             try:
+                                                bp_wd_opt = (
+                                                    _filter_optional_kwargs(
+                                                        run_program_counterfactual_probes,
+                                                        {"wall_deadline": float(wall_deadline)},
+                                                    )
+                                                    if wall_deadline is not None
+                                                    and math.isfinite(float(wall_deadline))
+                                                    else {}
+                                                )
                                                 psum_b = run_program_counterfactual_probes(
                                                     b,
                                                     b_tpl_dir,
@@ -20924,6 +21424,7 @@ class EvolverTools:
                                                     model_context=(
                                                         self.model_context if self._model_tools_enabled() else None
                                                     ),
+                                                    **bp_wd_opt,
                                                 )
                                             except Cancelled:
                                                 if _blend_budget_expired():
@@ -22595,6 +23096,10 @@ class EvolverTools:
             "trainers": trainers,
             "unavailable_models": unavailable,
             "artifacts": artifacts,
+            "online_calibration_api": (
+                "adapt_artifact_on_history(digest, history, spec, *, future=None, ridge_alpha=16.0, "
+                "max_origins=96, min_origins=12) + apply_artifact_calibration(preds, calibrator)"
+            ),
             "acquired_models_dir": acq_snap["acquired_models_dir"],
             "acquired_packages": bridge_info["packages"],
             "acquired_models": bridge_info["models"],
@@ -23122,6 +23627,10 @@ class EvolverTools:
             timer.start()
             try:
                 self._render_pretrained_probe_template(tpl_dir, mid, clean_params)
+                probe_wall_deadline = self._monotonic_wall_deadline(
+                    reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                    cap_seconds=probe_budget,
+                )
                 with self._suppress_inner_model_telemetry():
                     result = self._evaluate_probe_template(
                         tpl_dir,
@@ -23131,6 +23640,7 @@ class EvolverTools:
                         budget_event=probe_timed_out,
                         task_total_cap=probe_task_cap,
                         budget_seconds=probe_budget,
+                        wall_deadline=probe_wall_deadline,
                     )
             finally:
                 timer.cancel()
@@ -23346,6 +23856,206 @@ class EvolverTools:
         else:
             clamped_train_timeout = raw_train_timeout
 
+        # Strict dual-fold anti-leakage firewall: export ONLY calibration_fit_prefix for training tasks.
+        all_benches = self._all_benches()
+        selected_benches = list(all_benches)
+        applied_regime_step = ""
+        if clean_regime_step:
+            target_step_low = clean_regime_step.lower()
+            sf_step_mod = _import_sequence_features_module()
+            parse_sec_fn = getattr(sf_step_mod, "parse_step_seconds", None) if sf_step_mod is not None else None
+            target_step_sec = parse_sec_fn(clean_regime_step) if callable(parse_sec_fn) else None
+            matched_benches: list[Bench] = []
+            available_steps: list[str] = []
+            for b in all_benches:
+                b_step = str(
+                    getattr(getattr(b, "frame", None), "step", "")
+                    or getattr(getattr(b, "task", None), "step", "")
+                    or ""
+                ).strip()
+                if b_step and b_step not in available_steps:
+                    available_steps.append(b_step)
+                step_matches = b_step.lower() == target_step_low
+                if not step_matches and target_step_sec is not None and callable(parse_sec_fn) and b_step:
+                    b_sec = parse_sec_fn(b_step)
+                    step_matches = b_sec is not None and math.isclose(
+                        float(b_sec), float(target_step_sec), rel_tol=1e-6, abs_tol=1e-6
+                    )
+                if step_matches:
+                    matched_benches.append(b)
+                    if not applied_regime_step:
+                        applied_regime_step = b_step
+            if not matched_benches:
+                avail_txt = ", ".join(repr(s) for s in sorted(available_steps)) or "(none)"
+                raise ToolError(
+                    f"regime_step={clean_regime_step!r} matched 0 training tasks; "
+                    f"available suite step cadences: {avail_txt}"
+                )
+            selected_benches = matched_benches
+            f_schema["regime_step"] = applied_regime_step
+            cfg_dict["regime_step"] = applied_regime_step
+        train_data = [calibration_fit_prefix_data(bench) for bench in selected_benches]
+        for item in train_data:
+            if item.get("stage") != MAX_STAGE_STANDALONE:
+                raise ToolError("internal leakage firewall violation: non-prefix stage detected")
+        train_task_ids = [bench.task.id for bench in selected_benches]
+        train_timeout = clamped_train_timeout
+        cadence_regimes = _describe_cadence_regimes(train_data)
+
+        is_sequence = clean_kind.startswith("sequence") or (
+            is_builtin_trainer and TRAINER_CATALOG[trainer_ref].interface == "sequence"
+        )
+        multi_scale_regime_warning = (
+            str(cadence_regimes.get("multi_scale_warning") or "")
+            if (is_sequence and cadence_regimes.get("heterogeneous"))
+            else ""
+        )
+        raw_ci = f_schema.get("channel_independent")
+        channel_independent: bool | None = bool(raw_ci) if isinstance(raw_ci, bool) else None
+        if channel_independent is not None:
+            eff_ci = channel_independent
+        elif not is_sequence:
+            eff_ci = True
+        else:
+            shared_t_ci, _ = self._shared_column_intersection(train_data, f_schema)
+            univar_ci = f_schema.get("univariate_only") is True
+            use_rf_ci = not univar_ci and any(
+                it.get("fit_future") is not None and bool(it.get("future_columns"))
+                for it in train_data
+            )
+            has_ap_ci = bool(
+                eff_action_policy
+                or eff_control_mask
+                or f_schema.get("action_policy")
+                or f_schema.get("control_mask")
+            )
+            auto_multi_ci = bool(shared_t_ci) and (
+                has_ap_ci or (len(shared_t_ci) > 1 and use_rf_ci)
+            )
+            eff_ci = not auto_multi_ci
+        has_action_cols = _train_data_has_action_columns(train_data)
+        # Explicit control_blind (param, config, or feature_schema) ALWAYS wins — never silently overridden
+        # by BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS so decoupled f_obs + g_ctrl(Δu) residuals work cleanly.
+        if control_blind is not None:
+            eff_control_blind = bool(control_blind)
+        elif isinstance(raw_cfg_cb, bool):
+            eff_control_blind = bool(raw_cfg_cb)
+        elif isinstance(raw_fs_cb, bool):
+            eff_control_blind = bool(raw_fs_cb)
+        elif not has_action_cols:
+            # Weather/environment-forced suites have no action columns: NEVER blind the model to forcings!
+            eff_control_blind = False
+        elif (
+            not is_builtin_trainer
+            or not is_sequence
+            or trainer_ref in BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS
+            or cfg_dict.get("action_monotonicity") is not None
+            or bool(eff_action_policy)
+        ):
+            eff_control_blind = False
+        else:
+            eff_control_blind = bool(eff_ci)
+
+        # V36 fail-fast control policy guardrail: on probe-bearing suites, refuse unconstrained GPU training
+        # unless the caller supplies action_policy, control_mask, action_monotonicity, or control_blind=True.
+        require_probes_suite = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
+        selected_has_probes = any(bool(getattr(b.task, "probes", None)) for b in selected_benches)
+        if (
+            require_probes_suite
+            and selected_has_probes
+            and not eff_control_blind
+            and not eff_action_policy
+            and not eff_control_mask
+            and cfg_dict.get("action_monotonicity") is None
+        ):
+            raise ToolError(
+                "probe-bearing suite requires an explicit control constraint on train_standalone_model: "
+                "supply `action_policy` (e.g. {'*': {'<control_col>': 'positive'|'negative'}}), "
+                "`control_mask`, `config={'action_monotonicity': ...}`, or `control_blind=True` "
+                "(for decoupled f_obs + g_ctrl residual models); "
+                "refusing unconstrained training that produces v28_no_action_policy artifacts."
+            )
+
+        # V36 short-panel sequence pre-flight: auto-clamp or reject infeasible short panels before GPU training.
+        sequence_panel_feasibility: dict[str, Any] | None = None
+        lookback_clamped_warning = ""
+        if is_sequence:
+            sf_preflight_mod = _import_sequence_features_module()
+            check_seq_feas = (
+                getattr(sf_preflight_mod, "check_sequence_panel_feasibility", None)
+                if sf_preflight_mod is not None
+                else None
+            )
+            if callable(check_seq_feas):
+                raw_lb = (
+                    cfg_dict.get("lookback")
+                    if cfg_dict.get("lookback") is not None
+                    else (
+                        f_schema.get("lookback")
+                        if f_schema.get("lookback") is not None
+                        else (
+                            cfg_dict.get("context_length")
+                            if cfg_dict.get("context_length") is not None
+                            else f_schema.get("context_length")
+                        )
+                    )
+                )
+                if isinstance(raw_lb, (int, float)) and not isinstance(raw_lb, bool) and int(raw_lb) > 0:
+                    req_lookback = int(raw_lb)
+                elif is_builtin_trainer:
+                    cat_lb = TRAINER_CATALOG[trainer_ref].default_params.get("lookback", 24)
+                    req_lookback = int(cat_lb) if isinstance(cat_lb, int) and cat_lb > 0 else 24
+                else:
+                    req_lookback = 24
+                h_union: set[int] = set()
+                for it_h in train_data:
+                    sp_h = it_h.get("spec") if isinstance(it_h.get("spec"), Mapping) else {}
+                    for hv in (sp_h.get("horizons") or (1,)):
+                        if isinstance(hv, int) and not isinstance(hv, bool) and hv > 0:
+                            h_union.add(int(hv))
+                req_horizons = sorted(h_union) or [1]
+                feas = check_seq_feas(train_data, lookback=req_lookback, horizons=req_horizons)
+                if isinstance(feas, Mapping):
+                    sequence_panel_feasibility = dict(feas)
+                    if not bool(feas.get("feasible", True)):
+                        med_seg = finite_float(feas.get("median_segment_len"))
+                        p90_seg = finite_float(feas.get("p90_segment_len"))
+                        usable_w = feas.get("usable_windows")
+                        reason_s = str(feas.get("reason") or "short_segmented_panel")
+                        raise ToolError(
+                            f"sequence panel pre-flight rejected `{trainer_ref}` ({reason_s}): "
+                            f"requested lookback={req_lookback}, horizons={req_horizons}, "
+                            f"median_segment_len={med_seg}, p90_segment_len={p90_seg}, "
+                            f"usable_windows={usable_w}; switch to a tabular trainer "
+                            "(lightgbm/xgboost/catboost/tabm/realmlp) or reduce lookback."
+                        )
+                    eff_lb_raw = feas.get("effective_lookback")
+                    if (
+                        isinstance(eff_lb_raw, int)
+                        and not isinstance(eff_lb_raw, bool)
+                        and 0 < eff_lb_raw < req_lookback
+                    ):
+                        f_schema["lookback"] = eff_lb_raw
+                        cfg_dict["lookback"] = eff_lb_raw
+                        if (
+                            isinstance(f_schema.get("context_length"), int)
+                            and int(f_schema["context_length"]) > eff_lb_raw
+                        ):
+                            f_schema["context_length"] = eff_lb_raw
+                        if (
+                            isinstance(cfg_dict.get("context_length"), int)
+                            and int(cfg_dict["context_length"]) > eff_lb_raw
+                        ):
+                            cfg_dict["context_length"] = eff_lb_raw
+                        lookback_clamped_warning = (
+                            f"short-panel sequence pre-flight clamped lookback {req_lookback}->{eff_lb_raw} "
+                            f"(p90_segment_len={feas.get('p90_segment_len')}, "
+                            f"usable_windows={feas.get('usable_windows')})"
+                        )
+
+        f_schema["control_blind"] = eff_control_blind
+        cfg_dict["control_blind"] = eff_control_blind
+
         try:
             remaining_budget = self.model_context.consume_train_budget(1)
         except ValueError as exc:
@@ -23355,107 +24065,6 @@ class EvolverTools:
         train_timed_out = False
         trainer_label = trainer_ref if is_builtin_trainer else f"custom:{trainer_ref}"
         try:
-            # Strict dual-fold anti-leakage firewall: export ONLY calibration_fit_prefix for training tasks.
-            all_benches = self._all_benches()
-            selected_benches = list(all_benches)
-            applied_regime_step = ""
-            if clean_regime_step:
-                target_step_low = clean_regime_step.lower()
-                sf_step_mod = _import_sequence_features_module()
-                parse_sec_fn = getattr(sf_step_mod, "parse_step_seconds", None) if sf_step_mod is not None else None
-                target_step_sec = parse_sec_fn(clean_regime_step) if callable(parse_sec_fn) else None
-                matched_benches: list[Bench] = []
-                available_steps: list[str] = []
-                for b in all_benches:
-                    b_step = str(
-                        getattr(getattr(b, "frame", None), "step", "")
-                        or getattr(getattr(b, "task", None), "step", "")
-                        or ""
-                    ).strip()
-                    if b_step and b_step not in available_steps:
-                        available_steps.append(b_step)
-                    step_matches = b_step.lower() == target_step_low
-                    if not step_matches and target_step_sec is not None and callable(parse_sec_fn) and b_step:
-                        b_sec = parse_sec_fn(b_step)
-                        step_matches = b_sec is not None and math.isclose(
-                            float(b_sec), float(target_step_sec), rel_tol=1e-6, abs_tol=1e-6
-                        )
-                    if step_matches:
-                        matched_benches.append(b)
-                        if not applied_regime_step:
-                            applied_regime_step = b_step
-                if not matched_benches:
-                    avail_txt = ", ".join(repr(s) for s in sorted(available_steps)) or "(none)"
-                    raise ToolError(
-                        f"regime_step={clean_regime_step!r} matched 0 training tasks; "
-                        f"available suite step cadences: {avail_txt}"
-                    )
-                selected_benches = matched_benches
-                f_schema["regime_step"] = applied_regime_step
-                cfg_dict["regime_step"] = applied_regime_step
-            train_data = [calibration_fit_prefix_data(bench) for bench in selected_benches]
-            for item in train_data:
-                if item.get("stage") != MAX_STAGE_STANDALONE:
-                    raise ToolError("internal leakage firewall violation: non-prefix stage detected")
-            train_task_ids = [bench.task.id for bench in selected_benches]
-            train_timeout = clamped_train_timeout
-            cadence_regimes = _describe_cadence_regimes(train_data)
-
-            is_sequence = clean_kind.startswith("sequence") or (
-                is_builtin_trainer and TRAINER_CATALOG[trainer_ref].interface == "sequence"
-            )
-            multi_scale_regime_warning = (
-                str(cadence_regimes.get("multi_scale_warning") or "")
-                if (is_sequence and cadence_regimes.get("heterogeneous"))
-                else ""
-            )
-            raw_ci = f_schema.get("channel_independent")
-            channel_independent: bool | None = bool(raw_ci) if isinstance(raw_ci, bool) else None
-            if channel_independent is not None:
-                eff_ci = channel_independent
-            elif not is_sequence:
-                eff_ci = True
-            else:
-                shared_t_ci, _ = self._shared_column_intersection(train_data, f_schema)
-                univar_ci = f_schema.get("univariate_only") is True
-                use_rf_ci = not univar_ci and any(
-                    it.get("fit_future") is not None and bool(it.get("future_columns"))
-                    for it in train_data
-                )
-                has_ap_ci = bool(
-                    eff_action_policy
-                    or eff_control_mask
-                    or f_schema.get("action_policy")
-                    or f_schema.get("control_mask")
-                )
-                auto_multi_ci = bool(shared_t_ci) and (
-                    has_ap_ci or (len(shared_t_ci) > 1 and use_rf_ci)
-                )
-                eff_ci = not auto_multi_ci
-            has_action_cols = _train_data_has_action_columns(train_data)
-            # Explicit control_blind (param, config, or feature_schema) ALWAYS wins — never silently overridden
-            # by BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS so decoupled f_obs + g_ctrl(Δu) residuals work cleanly.
-            if control_blind is not None:
-                eff_control_blind = bool(control_blind)
-            elif isinstance(raw_cfg_cb, bool):
-                eff_control_blind = bool(raw_cfg_cb)
-            elif isinstance(raw_fs_cb, bool):
-                eff_control_blind = bool(raw_fs_cb)
-            elif not has_action_cols:
-                # Weather/environment-forced suites have no action columns: NEVER blind the model to forcings!
-                eff_control_blind = False
-            elif (
-                not is_builtin_trainer
-                or not is_sequence
-                or trainer_ref in BUILTIN_FUTURE_CONDITIONED_SEQUENCE_TRAINERS
-                or cfg_dict.get("action_monotonicity") is not None
-                or bool(eff_action_policy)
-            ):
-                eff_control_blind = False
-            else:
-                eff_control_blind = bool(eff_ci)
-            f_schema["control_blind"] = eff_control_blind
-            cfg_dict["control_blind"] = eff_control_blind
             # V27 P1-1 / V30: Canonicalize config & feature_schema (keeping omitted channel_independent
             # synced with sequence_features auto_multi) so omitted-default variants coalesce cleanly
             # without colliding across multivariate vs explicit channel_independent=True calls.
@@ -23965,6 +24574,10 @@ class EvolverTools:
                     eval_timer = threading.Timer(eval_budget, eval_timed_out.set)
                     eval_timer.daemon = True
                     eval_timer.start()
+                    eval_wall_deadline = self._monotonic_wall_deadline(
+                        reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                        cap_seconds=eval_budget,
+                    )
                     try:
                         with self._suppress_inner_model_telemetry():
                             eval_kw: dict[str, Any] = {
@@ -23976,6 +24589,7 @@ class EvolverTools:
                                 "budget_seconds": eval_budget,
                                 "run_probes": tasks_have_probes,
                                 "evaluate_blend_gates": True,
+                                "wall_deadline": eval_wall_deadline,
                             }
                             if applied_regime_step:
                                 eval_kw["eval_benches"] = selected_benches
@@ -24223,6 +24837,55 @@ class EvolverTools:
                 f"已按真实契约标记为 `{stamped_contract_version}`（未签发 `{CURRENT_ARTIFACT_CONTRACT_VERSION}`）。"
             )
             eval_metrics["action_policy_warning"] = action_policy_warning
+        def _coalesce_finite(*vals: Any) -> float | None:
+            for val in vals:
+                fv = finite_float(val)
+                if fv is not None:
+                    return fv
+            return None
+
+        ood_gate = _evaluate_standalone_artifact_ood_gate(
+            action_policy_enforced=bool(policy_enforced),
+            control_blind=bool(eff_control_blind),
+            blend_uq_gain=_coalesce_finite(eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")),
+            probe_passed=(
+                bool(eval_metrics["probe_passed"])
+                if isinstance(eval_metrics.get("probe_passed"), bool)
+                else None
+            ),
+            blend_probe_safe=(
+                bool(eval_result["blend_probe_safe"])
+                if isinstance(eval_result.get("blend_probe_safe"), bool)
+                else None
+            ),
+            standalone_action_probes_na=standalone_action_probes_na,
+            tasks_have_probes=tasks_have_probes,
+            calibration_pre_mean=_coalesce_finite(
+                eval_metrics.get("calibration_pre_mean"), eval_result.get("pre_mean")
+            ),
+            calibration_uq_mean=_coalesce_finite(
+                eval_metrics.get("calibration_uq_mean"), eval_result.get("mean")
+            ),
+            blend_w=_coalesce_finite(eval_result.get("blend_w"), eval_metrics.get("blend_w")),
+        )
+        safe_for_inference = bool(ood_gate["safe_for_inference"])
+        recommended_blend_w = ood_gate["recommended_blend_w"]
+        ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
+        pre_to_uq_drop = ood_gate["pre_to_uq_drop"]
+        eval_metrics["safe_for_inference"] = safe_for_inference
+        if recommended_blend_w is not None:
+            eval_metrics["recommended_blend_w"] = recommended_blend_w
+            eval_metrics["blend_w_hint"] = recommended_blend_w
+        if pre_to_uq_drop is not None:
+            eval_metrics["pre_to_uq_drop"] = pre_to_uq_drop
+        if ood_overfit_warning:
+            eval_metrics["ood_overfit_warning"] = ood_overfit_warning
+        if ood_gate["unsafe_reasons"]:
+            eval_metrics["unsafe_reasons"] = list(ood_gate["unsafe_reasons"])
+        if lookback_clamped_warning:
+            eval_metrics["lookback_clamped_warning"] = lookback_clamped_warning
+        if sequence_panel_feasibility is not None:
+            eval_metrics["sequence_panel_feasibility"] = sequence_panel_feasibility
         should_persist_metrics = bool(eval_metrics and not reuse_dedup_eval)
         if should_persist_metrics and dedup_hit:
             # Never downgrade persisted "full" artifact metrics on disk with a "fast" dedup call.
@@ -24341,6 +25004,11 @@ class EvolverTools:
                     meta_bits.append("multi_scale_warning=`pooled_heterogeneous_steps`")
                 if "blend_w" in eval_result and finite_float(eval_result.get("blend_w")) is not None:
                     meta_bits.append(f"blend_w=`{float(eval_result['blend_w']):.2f}`")
+                meta_bits.append(f"safe_for_inference=`{str(safe_for_inference).lower()}`")
+                if recommended_blend_w is not None:
+                    meta_bits.append(f"recommended_blend_w=`{float(recommended_blend_w):.2f}`")
+                if ood_overfit_warning:
+                    meta_bits.append("ood_overfit_warning=`true`")
                 if (
                     "unconstrained_blend_w" in eval_result
                     and finite_float(eval_result.get("unconstrained_blend_w")) is not None
@@ -24403,6 +25071,13 @@ class EvolverTools:
             "schema": MODEL_TOOLS_MANIFEST_SCHEMA,
             "artifacts": [{"alias": alias, "digest": artifact_digest, "kind": clean_kind}],
         }
+        online_calibration_snippet = (
+            f"# In fit(history, future=None): causal target-task online calibration\n"
+            f"cal = ecogym_models.adapt_artifact_on_history({artifact_digest!r}, history, spec, future=future)\n"
+            f"# In forecast(history, future=None): apply monotone-preserving calibration\n"
+            f"raw_pred = ecogym_models.predict_artifact({artifact_digest!r}, history, future=future, spec=spec)\n"
+            f"pred = ecogym_models.apply_artifact_calibration(raw_pred, cal)"
+        )
         compact_manifest = _compact_artifact_summary_for_llm(
             manifest,
             preserve_small_custom_tensors=(
@@ -24417,6 +25092,17 @@ class EvolverTools:
             "device_used": device_used,
             "inference_track": inference_track,
             "control_blind": eff_control_blind,
+            "safe_for_inference": safe_for_inference,
+            **({"recommended_blend_w": recommended_blend_w} if recommended_blend_w is not None else {}),
+            **({"pre_to_uq_drop": pre_to_uq_drop} if pre_to_uq_drop is not None else {}),
+            **({"ood_overfit_warning": ood_overfit_warning} if ood_overfit_warning else {}),
+            **({"unsafe_reasons": list(ood_gate["unsafe_reasons"])} if ood_gate["unsafe_reasons"] else {}),
+            **({"lookback_clamped_warning": lookback_clamped_warning} if lookback_clamped_warning else {}),
+            **(
+                {"sequence_panel_feasibility": sequence_panel_feasibility}
+                if sequence_panel_feasibility is not None
+                else {}
+            ),
             **({"regime_step": applied_regime_step} if applied_regime_step else {}),
             **({"regime_keys": eval_metrics["regime_keys"]} if eval_metrics.get("regime_keys") else {}),
             **({"partitioned": True} if eval_metrics.get("partitioned") else {}),
@@ -24478,9 +25164,12 @@ class EvolverTools:
             **({"last_model_tool_error": mt_last_err} if mt_err_count > 0 and mt_last_err else {}),
             "evaluation": eval_result,
             "model_tools_snippet": snippet,
+            "online_calibration_snippet": online_calibration_snippet,
             "naming_reminder": (
                 "请在 template/model_tools.json 中始终使用领域无关的 alias 标识符（满足 term_problems 校验）；"
-                "跨任务独立制品应基于列无关/角色投影特征或通道独立时序输入，以泛化到未见留出任务。"
+                "跨任务独立制品应基于列无关/角色投影特征或通道独立时序输入，并在模板 fit() 中结合 "
+                "`ecogym_models.adapt_artifact_on_history()` + `apply_artifact_calibration()` "
+                "在目标任务自身可见历史上做严格因果在线重校准，以泛化到未见留出任务。"
             ),
             **self._clock_hint(with_reminders=True),
         }
@@ -27730,6 +28419,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "`predict_artifact_batch(digest, history, *, origins=..., future=None, spec=None)` / "
                 "`load_artifact_tensors(digest)`（内置序列支持 6 路动作+8 路未来槽位；"
                 "`mode=\"prefix_oof\"` 用 batch）；",
+                "  - `adapt_artifact_on_history(digest, history, spec, *, future=None, ridge_alpha=16.0, "
+                "max_origins=96, min_origins=12)` / `apply_artifact_calibration(preds, calibrator)`"
+                "（在目标任务自身 fit 切分上做保号单调因果在线重校准并按目标任务 OOF 技能自动门控权重，"
+                "避免冻结训练前缀权重在未见留出任务 OOD 塌陷）；",
             ])
         if acquire_on:
             api_lines.append(
@@ -29514,7 +30207,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                          branch_id=eff_branch_id,
                          trailing_shrinkage=trailing_shrink_ratio,
                          seed_digest=eff_seed_digest,
-                         prior_cold_start_template_lost=prior_tpl_lost)
+                         prior_cold_start_template_lost=prior_tpl_lost,
+                         episode_minutes=episode_minutes,
+                         stage_budget_seconds=base_budget)
     for candidate, base_lbl in seeded_bases.items():
         tools.bases[candidate] = base_lbl
         if candidate in seeded_scopes:
@@ -29602,9 +30297,26 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                             deadline=deadline, trajectory=trajectory, runtime=runtime, cancel=cancel,
                             follow_up=follow_up, on_close=_close_evolver_session, **agent_extra)
         candidates = tools.collect()
+        session_status_str = str(getattr(session, "status", "") or "")
+        if (
+            session_status_str in ("timeout", "tool_loop_aborted")
+            and not any(isinstance(c, Mapping) and c.get("ok") for c in candidates)
+            and callable(getattr(tools, "salvage_clean_screened_candidate", None))
+        ):
+            with contextlib.suppress(Exception):
+                salvaged_cand = tools.salvage_clean_screened_candidate()
+                if salvaged_cand is not None:
+                    candidates = [
+                        salvaged_cand if (isinstance(c, Mapping) and c.get("name") == salvaged_cand.get("name")) else c
+                        for c in candidates
+                    ]
+                    if not any(
+                        isinstance(c, Mapping) and c.get("name") == salvaged_cand.get("name") for c in candidates
+                    ):
+                        candidates.append(salvaged_cand)
         if not any(isinstance(c, Mapping) and c.get("ok") for c in candidates):
             with contextlib.suppress(Exception):
-                tools.salvage_best_draft(session_status=str(getattr(session, "status", "") or ""))
+                tools.salvage_best_draft(session_status=session_status_str)
     except Cancelled as error:
         if discovery_session is not None:
             if error.session is not None:
@@ -29639,9 +30351,19 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     )
     model_tel: dict[str, Any] = dict(raw_model_tel) if isinstance(raw_model_tel, Mapping) else {}
     tel_secs = finite_float(model_tel.get("model_tool_seconds")) or 0.0
+    screen_secs = (
+        finite_float(tools.screen_seconds_total())
+        if callable(getattr(tools, "screen_seconds_total", None))
+        else 0.0
+    ) or 0.0
     tel_dev = str(model_tel.get("device_used") or "").strip() or None
     tel_devs = list(model_tel.get("devices_used") or []) if isinstance(model_tel.get("devices_used"), list) else []
     has_model_tel = bool(mode_b or tel_secs > 0.0 or tel_dev)
+    if screen_secs > 0.0:
+        act_dict_sc = dict(session_dict.get("activity") or {})
+        act_dict_sc["screen_seconds"] = round(float(screen_secs), 2)
+        session_dict["activity"] = act_dict_sc
+        session_dict["screen_seconds"] = round(float(screen_secs), 2)
     if has_model_tel:
         act_dict = dict(session_dict.get("activity") or {})
         act_dict["model_tool_seconds"] = tel_secs
@@ -29669,6 +30391,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         "candidates": candidates,
         "cold_start_draft": best_draft_out,
         "drafts": drafts_out,
+        **({"screen_seconds": round(float(screen_secs), 2)} if screen_secs > 0.0 else {}),
         **(
             {
                 "model_tool_seconds": tel_secs,

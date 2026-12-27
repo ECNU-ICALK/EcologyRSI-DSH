@@ -160,7 +160,19 @@ from ..evaluation.suite import (
     signed_rank_interval,
     t_quantile,
 )
-from ..harness import EFFORTS, Harness, HarnessError, behavior_digest, content_files, resolve, term_problems
+from ..harness import (
+    EFFORTS,
+    Harness,
+    HarnessError,
+    behavior_digest,
+    content_files,
+    diff,
+    fork,
+    normalize,
+    resolve,
+    store,
+    term_problems,
+)
 from ..kernel import clock
 from ..kernel.canonical import digest, finite_float, is_finite
 from ..kernel.ledger import Ledger, LedgerConflict, RunWriterLease, writer_lease
@@ -188,6 +200,7 @@ from .evolver import (
     SIMILAR_EDITS,
     EvolverSettings,
     _forecast_digest,
+    copy_tree,
     edit_lines,
     edit_overlap,
     evaluate_program_diagnostics,
@@ -1989,6 +2002,77 @@ def _extract_fast_track_model_telemetry(
     if has_devs and devs_used is not None:
         out["model_tool_devices_used"] = devs_used
     return out
+
+
+def _extract_episode_model_tool_seconds(
+    primary: Mapping[str, Any] | None,
+    fallback: Mapping[str, Any] | None = None,
+) -> dict[str, float]:
+    """Extract ``model_tool_seconds``, ``local_model_tool_seconds``, and ``scored_model_tool_seconds``
+    from an episode result (top-level or nested ``stats``) and/or its ``scored`` judge report."""
+
+    out: dict[str, float] = {}
+    p_map = primary if isinstance(primary, Mapping) else {}
+    f_map = fallback if isinstance(fallback, Mapping) else {}
+    p_stats = p_map.get("stats") if isinstance(p_map.get("stats"), Mapping) else {}
+    f_stats = f_map.get("stats") if isinstance(f_map.get("stats"), Mapping) else {}
+
+    for key in ("model_tool_seconds", "local_model_tool_seconds", "scored_model_tool_seconds"):
+        val: float | None = None
+        for src in (p_map, p_stats, f_map, f_stats):
+            cand = finite_float(src.get(key))
+            if cand is not None and cand >= 0.0:
+                val = cand
+                break
+        if val is None and key == "scored_model_tool_seconds":
+            sc_cand = finite_float(f_map.get("model_tool_seconds"))
+            if sc_cand is not None and sc_cand >= 0.0:
+                val = sc_cand
+        if val is not None:
+            out[key] = round(float(val), 3)
+    return out
+
+
+def _aggregate_entries_model_tool_seconds(entries: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Sum Mode B model-tool latency fields across non-reused, non-ZVP episode entries."""
+
+    totals = {
+        "model_tool_seconds": 0.0,
+        "local_model_tool_seconds": 0.0,
+        "scored_model_tool_seconds": 0.0,
+    }
+    seen = {k: False for k in totals}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("reused") or is_zvp_compute_skip(entry):
+            continue
+        stats = entry.get("stats") if isinstance(entry.get("stats"), Mapping) else {}
+        for key in totals:
+            raw = entry.get(key)
+            if raw is None:
+                raw = stats.get(key)
+            val = finite_float(raw)
+            if val is not None and val >= 0.0:
+                totals[key] += float(val)
+                seen[key] = True
+    return {key: round(totals[key], 3) for key in totals if seen[key]}
+
+
+def _is_verified_runtime_speedup(candidate: Mapping[str, Any] | None) -> bool:
+    """True when ``candidate`` (or its ``relay_origin``) carries a verified ``>=2x`` runtime speedup tag."""
+
+    if not isinstance(candidate, Mapping):
+        return False
+    rs = candidate.get("runtime_speedup")
+    if isinstance(rs, Mapping) and bool(rs.get("verified")):
+        return True
+    ro = candidate.get("relay_origin")
+    if isinstance(ro, Mapping):
+        ro_rs = ro.get("runtime_speedup")
+        if isinstance(ro_rs, Mapping) and bool(ro_rs.get("verified")):
+            return True
+    return False
 
 
 def _extract_model_tool_device_fields(
@@ -8143,6 +8227,8 @@ class Evolution:
                     row["template_only"] = True
                 if item.get("trivial_doc_edit"):
                     row["trivial_doc_edit"] = True
+                if isinstance(item.get("runtime_speedup"), Mapping):
+                    row["runtime_speedup"] = dict(item["runtime_speedup"])
                 if item.get("relay_origin"):
                     row["relay_origin"] = item["relay_origin"]
                 if item.get("bootstrap_graduated"):
@@ -8437,10 +8523,12 @@ class Evolution:
                 entries,
                 incumbent_harness=incumbent,
             )
+        ep_mt_agg = _aggregate_entries_model_tool_seconds(entries)
         self._log(run_id, "episodes_finished", {
             "generation": generation, "episodes": entries,
             **({"fast_track": True} if fast_tracked else {}),
             **({"incumbent_reused": True} if (reused_incumbent and not inc_refresh_tasks) else {}),
+            **ep_mt_agg,
         })
         fresh_entries = [entry for entry in entries if not entry.get("reused")]
         _require_replies(fresh_entries or entries)
@@ -8852,10 +8940,21 @@ class Evolution:
                     self._persist_cold_start_draft(
                         run_id, generation, incumbent, post_draft, source="compare_rejected"
                     )
+        round_all_entries: list[Mapping[str, Any]] = list(entries)
+        round_view_now = self.view(run_id)
+        cur_rounds_mt = round_view_now.get("rounds") or ()
+        if cur_rounds_mt and int(cur_rounds_mt[-1].get("generation", -1)) == generation:
+            for st_mt in cur_rounds_mt[-1].get("relay_stages") or ():
+                if isinstance(st_mt, Mapping):
+                    for ep_mt in st_mt.get("episodes") or ():
+                        if isinstance(ep_mt, Mapping):
+                            round_all_entries.append(ep_mt)
+        round_mt_agg = _aggregate_entries_model_tool_seconds(round_all_entries)
         self._log(run_id, "round_finished", {
             "generation": generation, "incumbent": final_incumbent,
             "adopted": adopted["name"] if adopted else None, "outcome": "adopted" if adopted else "kept",
             "frontier": next_frontier,
+            **round_mt_agg,
         })
         if not fast_tracked:
             self._record_template_attribution(
@@ -10437,6 +10536,27 @@ class Evolution:
             budget = active_settings.minutes * 60
             stalled = _builder_stalled(outcome)
             no_proposed = not any(item["status"] == "proposed" for item in outcome["candidates"])
+            if session.get("status") in ("timeout", "tool_loop_aborted") and no_proposed:
+                salvaged_cand = self._salvage_clean_timed_out_candidate(
+                    outcome,
+                    incumbent=incumbent,
+                    generation=generation,
+                    stage_tag=stage_tag,
+                )
+                if salvaged_cand is not None:
+                    replaced_salvage = False
+                    updated_cands: list[dict[str, Any]] = []
+                    for item in outcome["candidates"]:
+                        if isinstance(item, Mapping) and item.get("name") == salvaged_cand.get("name"):
+                            updated_cands.append(salvaged_cand)
+                            replaced_salvage = True
+                        else:
+                            updated_cands.append(item)
+                    if not replaced_salvage:
+                        updated_cands.append(salvaged_cand)
+                    outcome["candidates"] = updated_cands
+                    session["salvaged_candidate"] = salvaged_cand.get("name")
+                    no_proposed = False
             # failed calls kept the evolver from working for most of its time and it left nothing to compare: the
             # provider decided this generation, not the evidence (evo:0f0d4068b8b1 generation 5: 871 of 900 s, two
             # duplicates without proposals), so the generation is reviewed again rather than spent
@@ -10453,6 +10573,21 @@ class Evolution:
                     or "pi_ai_error" in str(session.get("final_text") or "").lower()
                 )
             )
+            sess_act = session.get("activity") if isinstance(session.get("activity"), Mapping) else {}
+            ev_mt_secs = (
+                finite_float(outcome.get("model_tool_seconds"))
+                or finite_float(session.get("model_tool_seconds"))
+                or finite_float(sess_act.get("model_tool_seconds"))
+                or 0.0
+            )
+            ev_screen_secs = (
+                finite_float(outcome.get("screen_seconds"))
+                or finite_float(session.get("screen_seconds"))
+                or finite_float(sess_act.get("screen_seconds"))
+                or 0.0
+            )
+            tool_latency_secs = max(0.0, float(ev_mt_secs)) + max(0.0, float(ev_screen_secs))
+            tool_latency_timeout = bool(budget > 0.0 and tool_latency_secs >= 0.35 * budget)
             stepped_effort = _step_down_reasoning_effort(active_settings.reasoning_effort)
             gate_deadlocked = stalled <= 0.0 and _has_deterministic_gate_rejections(outcome, min_failures=2)
             timed_out_empty = (
@@ -10460,8 +10595,16 @@ class Evolution:
                 and no_proposed
                 and not reruns
                 and not gate_deadlocked
+                and not tool_latency_timeout
                 and (stepped_effort != active_settings.reasoning_effort or stalled > 0.20 * budget)
             )
+            if (
+                session.get("status") in ("timeout", "tool_loop_aborted")
+                and no_proposed
+                and tool_latency_timeout
+            ):
+                session["timeout_retry_suppressed_reason"] = "tool_gpu_latency_timeout"
+                session["tool_latency_seconds"] = round(tool_latency_secs, 2)
             if (
                 session["status"] != "infra_failed"
                 and not crippled
@@ -10538,6 +10681,132 @@ class Evolution:
             raise ServiceDown(f"the evolver got no model reply: {session.get('upstream_error') or 'service failure'}"
                               if not body.get("stalled") else f"the evolver could not work: {body['stalled']} "
                               f"({session.get('upstream_error') or 'service failure'})")
+
+    def _salvage_clean_timed_out_candidate(
+        self,
+        outcome: Mapping[str, Any],
+        *,
+        incumbent: Harness,
+        generation: int,
+        stage_tag: str = "",
+    ) -> dict[str, Any] | None:
+        """Salvage an already-screened or validated clean candidate from disk before discarding a timed-out
+        evolver session.
+
+        Only promotes a record with zero blockers, non-failing probes, an intact ``template_dir/predictor.py``
+        (or validated harness directory) on disk, zero forbidden-term violations, and a genuine diff from
+        ``incumbent``.
+        """
+
+        raw_pool: list[Mapping[str, Any]] = []
+        for key in ("salvaged_candidates", "drafts"):
+            vals = outcome.get(key)
+            if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+                for item in vals:
+                    if isinstance(item, Mapping):
+                        raw_pool.append(item)
+        cd = outcome.get("cold_start_draft")
+        if isinstance(cd, Mapping):
+            raw_pool.append(cd)
+        if not raw_pool:
+            return None
+
+        inc_root = getattr(incumbent, "root", None)
+        if not isinstance(inc_root, Path) or not inc_root.is_dir():
+            return None
+
+        forb = forbidden_terms(self.tasks) if getattr(self, "tasks", None) else ()
+        inc_beh = behavior_digest(incumbent)
+        policy = self._gate_policy()
+        ranked: list[tuple[tuple[int, float], Mapping[str, Any], Path]] = []
+        for rec in raw_pool:
+            if rec.get("quarantined") is True or rec.get("adoptable") is False:
+                continue
+            if rec.get("blockers") or rec.get("has_blockers") or rec.get("problems"):
+                continue
+            if rec.get("probe_passed") is False or rec.get("diag_passed") is False:
+                continue
+            if policy.require_probes:
+                req_probe_rate = (
+                    float(policy.min_probe_pass_rate) if policy.min_probe_pass_rate is not None else 1.0
+                )
+                pr_val = finite_float(rec.get("probe_pass_rate"))
+                if pr_val is not None:
+                    if pr_val + 1e-9 < req_probe_rate:
+                        continue
+                elif rec.get("probe_passed") is not True:
+                    continue
+            if policy.max_diagnostic_violation_rate is not None:
+                vr_val = finite_float(rec.get("max_diagnostic_violation_rate"))
+                if vr_val is not None and vr_val > float(policy.max_diagnostic_violation_rate) + 1e-9:
+                    continue
+            raw_tpl = rec.get("template_dir") or rec.get("snapshot_dir")
+            if not raw_tpl:
+                continue
+            tpl_path = Path(str(raw_tpl))
+            if not tpl_path.is_dir() or not (tpl_path / "predictor.py").is_file():
+                continue
+            sc_val = finite_float(rec.get("local_score"))
+            if sc_val is None:
+                sc_val = finite_float(rec.get("score")) or 0.0
+            is_val = 1 if str(rec.get("salvaged_from") or "") == "validated_candidate" else 0
+            ranked.append(((is_val, float(sc_val)), rec, tpl_path))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0], reverse=True)
+
+        slot_name = NAMES[0]
+        stage_pfx = str(stage_tag or "").lstrip("-")
+        with tempfile.TemporaryDirectory(prefix="ecogym-salvage-", dir=scratch_root()) as tmp:
+            tmp_root = Path(tmp)
+            for _rk, rec, tpl_path in ranked:
+                staging = tmp_root / "staging"
+                baseline = tmp_root / "baseline"
+                shutil.rmtree(staging, ignore_errors=True)
+                shutil.rmtree(baseline, ignore_errors=True)
+                try:
+                    fork(incumbent, staging)
+                    shutil.rmtree(staging / "template", ignore_errors=True)
+                    copy_tree(tpl_path, staging / "template")
+                    meta = {
+                        "name": f"salvage-g{generation}{stage_pfx}{slot_name}",
+                        "parent": incumbent.digest,
+                        "author": "evolver",
+                    }
+                    harness = normalize(staging, **meta)
+                    normalize(fork(incumbent, baseline), **meta)
+                except (HarnessError, OSError):
+                    continue
+                if forb and term_problems(staging, forb):
+                    continue
+                changes = diff(baseline, staging)
+                if not changes:
+                    continue
+                beh = behavior_digest(harness)
+                if beh == inc_beh:
+                    continue
+                stored = store(Harness.load(staging))
+                src_lbl = str(rec.get("label") or rec.get("variant") or rec.get("candidate_name") or "screened")
+                return {
+                    "name": slot_name,
+                    "ok": True,
+                    "status": "proposed",
+                    "digest": stored.digest,
+                    "harness": stored,
+                    "summary": stored.summary or f"salvaged clean candidate ({src_lbl})",
+                    "proposal": (
+                        f"# 候选 {slot_name}（超时自动打捞自 `{src_lbl}`）\n\n"
+                        "超时前已完成筛选与校验的洁净模板。\n"
+                    ),
+                    "agent": asdict(stored.agent),
+                    "changes": changes,
+                    "smoke": rec.get("smoke"),
+                    "problems": [],
+                    "warnings": [f"进化器超时，宿主已自动打捞磁盘洁净候选 `{src_lbl}`。"],
+                    "template_only": True,
+                    "salvaged_on_timeout": True,
+                }
+        return None
 
     def _candidate_record(
         self,
@@ -10638,6 +10907,8 @@ class Evolution:
         template_only = candidate["status"] == "proposed" and is_template_only_diff
         if candidate["status"] == "proposed" and is_trivial_doc_edit:
             body["trivial_doc_edit"] = True
+        if isinstance(candidate.get("runtime_speedup"), Mapping):
+            body["runtime_speedup"] = dict(candidate["runtime_speedup"])
         return body, template_only
 
     def _log_evolver_finished(
@@ -10958,6 +11229,7 @@ class Evolution:
             if isinstance(cand, Mapping)
             and cand.get("name")
             and cand.get("harness") is not None
+            and not _is_verified_runtime_speedup(cand)
             and _harnesses_have_identical_agent_shell(cand, incumbent, pinned_model=pinned_model)
         ]
         if not eligible_cands:
@@ -11618,6 +11890,11 @@ class Evolution:
                             "harness": candidate["harness"],
                             "template_only": template_only,
                             **({"trivial_doc_edit": True} if body.get("trivial_doc_edit") else {}),
+                            **(
+                                {"runtime_speedup": dict(body["runtime_speedup"])}
+                                if isinstance(body.get("runtime_speedup"), Mapping)
+                                else {}
+                            ),
                             "beam_branch": idx + 1,
                             "beam_parent": parent_harness.digest,
                             "beam_parent_label": p_label,
@@ -11648,7 +11925,7 @@ class Evolution:
                 pending_non_relay,
                 prefer_template_only=prefer_template_only,
                 keep_keys=(
-                    "name", "digest", "harness", "template_only", "trivial_doc_edit",
+                    "name", "digest", "harness", "template_only", "trivial_doc_edit", "runtime_speedup",
                     "beam_branch", "beam_parent", "beam_parent_label", "base",
                 ),
             ))
@@ -11782,6 +12059,11 @@ class Evolution:
                     "name": candidate["name"], "digest": candidate["digest"],
                     "harness": candidate["harness"], "template_only": template_only,
                     **({"trivial_doc_edit": True} if body.get("trivial_doc_edit") else {}),
+                    **(
+                        {"runtime_speedup": dict(body["runtime_speedup"])}
+                        if isinstance(body.get("runtime_speedup"), Mapping)
+                        else {}
+                    ),
                     "smoke": body.get("smoke"),
                     "_body": body, "_candidate": candidate,
                     **({"base": body["base"]} if body.get("base") else {}),
@@ -11793,7 +12075,9 @@ class Evolution:
                 run_id,
                 pending,
                 prefer_template_only=prefer_tpl,
-                keep_keys=("name", "digest", "harness", "template_only", "trivial_doc_edit", "base"),
+                keep_keys=(
+                    "name", "digest", "harness", "template_only", "trivial_doc_edit", "runtime_speedup", "base"
+                ),
             )
         self._log_evolver_finished(run_id, generation, outcome, model=chosen_model)
         return found
@@ -12110,6 +12394,18 @@ class Evolution:
                     "carried_leader": True,
                     "harness": starting,
                 })
+        if stage_found and stage_tasks:
+            stage_found, pre_relay_rejected = self._filter_pre_relay_zvp_noops(
+                run_id,
+                generation,
+                incumbent,
+                stage_found,
+                live_view,
+                measurement,
+                tasks=stage_tasks,
+            )
+            if pre_relay_rejected:
+                stage_rejected.extend(pre_relay_rejected)
         stage_plan_id = digest({
             "schema": "ecogym.relay-stage-plan/1",
             "run": run_id, "generation": generation, "stage": stage, "measurement": measurement,
@@ -12280,15 +12576,80 @@ class Evolution:
                 body["beam_parent"] = item["beam_parent"]
             if item.get("beam_parent_label"):
                 body["beam_parent_label"] = item["beam_parent_label"]
+            if isinstance(item.get("runtime_speedup"), Mapping):
+                body["runtime_speedup"] = dict(item["runtime_speedup"])
             self._log(run_id, "candidate_proposed", body)
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,
                 "template_only": bool(item.get("template_only")), "relay_origin": origin,
                 **({"trivial_doc_edit": True} if item.get("trivial_doc_edit") else {}),
+                **(
+                    {"runtime_speedup": dict(item["runtime_speedup"])}
+                    if isinstance(item.get("runtime_speedup"), Mapping)
+                    else {}
+                ),
                 **({k: item[k] for k in ("beam_branch", "beam_parent", "beam_parent_label", "base")
                     if item.get(k) is not None}),
             })
         return promoted
+
+    def _filter_pre_relay_zvp_noops(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        candidates: Sequence[dict[str, Any]],
+        view: Mapping[str, Any],
+        measurement: str,
+        *,
+        tasks: Sequence[TaskSpec],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Reject non-speedup, zero-shell-diff, 100%-bit-identical candidates BEFORE Relay Stage runs.
+
+        Eliminates wasted Relay agent episodes on candidates that would be guaranteed zero-variance
+        no-ops (``delta == 0.0``) while strictly preserving verified ``>=2x`` runtime speedups and
+        candidates with substantive non-template shell edits.
+        """
+
+        if not candidates or not tasks:
+            return list(candidates), []
+        bench_task_ids = [t.id for t in tasks if t.id in self.benches]
+        if not bench_task_ids:
+            return list(candidates), []
+        zvp_map = self._identify_zero_variance_paired_tasks(
+            run_id,
+            generation,
+            incumbent,
+            candidates,
+            view,
+            measurement,
+            tasks=tasks,
+        )
+        if not zvp_map:
+            return list(candidates), []
+        kept: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
+        for cand in candidates:
+            c_name = str(cand.get("name") or "")
+            if (
+                c_name
+                and not _is_verified_runtime_speedup(cand)
+                and all((c_name, tid) in zvp_map for tid in bench_task_ids)
+            ):
+                rejected.append({
+                    "name": c_name,
+                    "status": "pre_relay_zvp_noop",
+                    "reason": "pre_relay_zvp_noop",
+                    "digest": cand.get("digest"),
+                    "problems": [
+                        f"pre_relay_zvp_noop: candidate `{c_name}` has zero non-template agent-shell diff, "
+                        "no verified runtime speedup, and 100%-bit-identical LOCAL+SCORED template predictions "
+                        f"vs incumbent across all {len(bench_task_ids)} stage task(s); rejected before Relay."
+                    ],
+                })
+                continue
+            kept.append(cand)
+        return kept, rejected
 
     def _relay_propose(self, run_id: str, generation: int, incumbent: Harness, view: dict[str, Any],
                        state: State, snapshot: Snapshot, measurement: str) -> list[dict[str, Any]]:
@@ -12673,6 +13034,7 @@ class Evolution:
                 balance_scores=balance_scores,
                 task_difficulty=difficulty,
             )
+            stage_mt_agg = _aggregate_entries_model_tool_seconds(stage_entries)
             stage_body = {
                 "generation": generation, "stage": stage, "total_stages": total_stages,
                 "plan_id": stage_plan_id, "tasks": [task.id for task in stage_tasks],
@@ -12681,6 +13043,7 @@ class Evolution:
                 "episodes": stage_entries, "ranking": ranked, "leader": leader,
                 **({"elites": stage_elites} if config.beam_width > 1 else {}),
                 **({"fast_track": True} if stage_fast else {}),
+                **stage_mt_agg,
                 "checkpoint": stage_ckpt,
             }
             self._log(run_id, "relay_stage_finished", stage_body)
@@ -12877,8 +13240,8 @@ class Evolution:
         overs: list[float] = []
         tpls: list[float] = []
         task_details: dict[str, dict[str, Any]] = {}
-        probes_healthy = True
-        probe_floor = policy.min_probe_pass_rate if policy.require_probes else None
+        voi_probe_map: dict[str, Mapping[str, Any] | None] = {}
+        voi_task_groups: dict[str, str] = {}
 
         for task in active_tasks:
             ep = by_task_ep.get(task.id)
@@ -12903,15 +13266,32 @@ class Evolution:
                 "scored_start": bool(ep.get("scored_start")),
             }
             psum = ep.get("probes") if isinstance(ep.get("probes"), Mapping) else None
-            if policy.require_probes and isinstance(psum, Mapping):
-                pst = str(psum.get("probe_status") or "").strip().lower()
-                pr = finite_float(psum.get("probe_pass_rate"))
-                if (
-                    pst in ("error", "missing")
-                    or (probe_floor is not None and pr is not None and pr + 1e-9 < float(probe_floor))
-                    or (probe_floor is None and psum.get("probe_passed") is False)
-                ):
-                    probes_healthy = False
+            if getattr(task, "probes", None) or psum is not None:
+                voi_probe_map[task.id] = psum
+                g_name = str(getattr(task, "dataset", "") or "").strip()
+                if g_name:
+                    voi_task_groups[task.id] = g_name
+
+        probes_healthy = True
+        probe_gate_summary: dict[str, Any] | None = None
+        if policy.require_probes and voi_probe_map:
+            probe_verdict = evaluate_probe_gate(
+                voi_probe_map,
+                policy,
+                task_groups=voi_task_groups or None,
+            )
+            probes_healthy = bool(probe_verdict.passed)
+            probe_gate_summary = {
+                "passed": bool(probe_verdict.passed),
+                "reason": str(probe_verdict.reason or ""),
+                "mode": str(probe_verdict.mode or ""),
+                "candidate_pass_rate": probe_verdict.candidate_pass_rate,
+                "required_pass_rate": probe_verdict.required_pass_rate,
+                "active_control_pass_rate": probe_verdict.active_control_pass_rate,
+                "required_active_control_pass_rate": probe_verdict.required_active_control_pass_rate,
+                "probe_failures": dict(probe_verdict.probe_failures),
+                "probe_errors": dict(probe_verdict.probe_errors),
+            }
 
         n_tasks = len(overs)
         if n_tasks <= 0:
@@ -12943,6 +13323,7 @@ class Evolution:
             "min_delta": round(float(min_delta), 6),
             "near_zero": round(near_zero, 6),
             "probes_healthy": probes_healthy,
+            **({"probe_gate": probe_gate_summary} if probe_gate_summary is not None else {}),
             "positive_voi": positive_voi,
             "decision": "full_agent" if positive_voi else "fast_track",
             "task_details": task_details,
@@ -13112,6 +13493,7 @@ class Evolution:
             ):
                 continue
             rec_dev, rec_devs = _extract_model_tool_device_fields(finished, scored)
+            rec_mt_secs = _extract_episode_model_tool_seconds(finished, scored)
             entry = {
                 "task": task, "harness": started["harness"]["digest"], "role": context["role"],
                 "candidate": context.get("candidate"), "replicate": context["replicate"],
@@ -13121,6 +13503,7 @@ class Evolution:
                 "predictions": str(Path(artifact_dir) / scored["predictions"]),
                 "predictions_digest": scored["predictions_digest"], "tokens": finished.get("tokens"),
                 "metered_tokens": finished.get("metered_tokens"), "seconds": finished.get("seconds"),
+                **rec_mt_secs,
                 **_episode_health_fields(finished, budget_seconds=rec_budget, scored=scored, started=started),
                 **_scored_program(scored),
                 **({"model_tool_device_used": rec_dev} if rec_dev else {}),
@@ -13411,12 +13794,25 @@ class Evolution:
             return False, False
         if self._auto_fast_track_state(view)[0]:
             return True, True
+        inc_digest = str(view.get("incumbent") or "").strip()
+        inc_tpl_score = (
+            self._measured_incumbent_template_score(view, inc_digest)
+            if inc_digest
+            else None
+        )
+        non_naive_tpl = inc_tpl_score is not None and inc_tpl_score > WEAK_START_THRESHOLD
         has_full_baseline = bool(
             incumbent_baseline is not None
             and stage_tasks
             and all(is_finite(incumbent_baseline.get(task.id)) for task in stage_tasks)
         )
-        if has_full_baseline and _relay_template_keep_rate(completed_stages) >= RELAY_AUTO_FAST_TRACK_KEEP:
+        # V36 Two-Tier Relay Screening: screen pure-template (or bounded doc-only) Relay stages
+        # deterministically while keeping Outer adoption verification governed by _auto_fast_track_status
+        # (full stochastic agent repeats whenever inner agents add VOI). Substantive non-template
+        # shell edits are rejected above by _fast_track_eligible_candidates and stay stochastic.
+        if non_naive_tpl:
+            return True, True
+        if has_full_baseline:
             return True, False
         return False, False
 
@@ -13669,13 +14065,18 @@ class Evolution:
                 started={"start": {"local": {"score": ep_start_local}}} if ep_start_local is not None else None,
             )
             ep_dev, ep_devs = _extract_model_tool_device_fields(result, scored)
+            ep_mt_secs = _extract_episode_model_tool_seconds(result, scored)
             entry.update({"episode": result["episode"], "status": result["status"], "score": result["score"],
                           "predictions": result["predictions"],
                           "predictions_digest": scored.get("predictions_digest"), **_scored_program(scored),
                           **health_fields,
+                          **ep_mt_secs,
                           "score_limits_match": True,
                           "attempt": attempt, "tokens": result["tokens"], "metered_tokens": result["metered_tokens"],
                           "seconds": result["seconds"]})
+            for mt_k in ("model_tool_seconds", "local_model_tool_seconds", "scored_model_tool_seconds"):
+                if mt_k not in ep_mt_secs:
+                    entry.pop(mt_k, None)
             if ep_dev:
                 entry["model_tool_device_used"] = ep_dev
             else:
@@ -13832,20 +14233,27 @@ def _round_target_agent_episodes(
                 continue
             arm_eps = [e for e in eps if e.get("harness") == wanted]
             if arm_eps:
-                if len(arm_eps) >= min_episodes:
+                finished_arm_eps = [e for e in arm_eps if e.get("status") == "finished"]
+                if len(finished_arm_eps) >= min_episodes:
                     return arm_eps
-                if (sum(1 for e in arm_eps if e.get("scored_start")) / len(arm_eps)) < AUTO_FAST_TRACK_KEEP:
+                kept_finished = sum(1 for e in finished_arm_eps if e.get("scored_start"))
+                if (kept_finished / len(arm_eps)) < AUTO_FAST_TRACK_KEEP:
                     return []
                 return None
         if any(e.get("harness") for e in eps):
             return None
-    return eps if len(eps) >= min_episodes else None
+    finished_eps = [e for e in eps if e.get("status") == "finished"]
+    if len(finished_eps) >= min_episodes:
+        return eps
+    if (sum(1 for e in finished_eps if e.get("scored_start")) / len(eps)) < AUTO_FAST_TRACK_KEEP:
+        return []
+    return None
 
 
 def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -> float:
-    """Share of usable scored episodes that scored on their start template in the most recent finished round that
-    has valid agent measurements for the current incumbent (or same-shell ``incumbent_after``). Skips relay or
-    incomplete rounds lacking valid measurements for the target arm via ``continue``."""
+    """Share of usable scored episodes that genuinely finished (``status == 'finished'``) on their start
+    template in the most recent finished round with valid agent measurements for the current incumbent
+    (or same-shell ``incumbent_after``). Excludes ``timeout`` / ``tool_loop_aborted`` fallbacks."""
 
     incumbent = view.get("incumbent")
     for round_ in reversed(view.get("rounds") or ()):
@@ -13856,7 +14264,10 @@ def _recent_template_keep_rate(view: dict[str, Any], *, min_episodes: int = 8) -
             continue
         if not eps:
             return 0.0
-        kept = sum(1 for e in eps if e.get("scored_start"))
+        finished_eps = [e for e in eps if e.get("status") == "finished"]
+        if len(finished_eps) < min_episodes:
+            return 0.0
+        kept = sum(1 for e in finished_eps if e.get("scored_start"))
         return kept / len(eps)
     return 0.0
 
@@ -14154,7 +14565,8 @@ def compute_holdout_verify_reserve_seconds(
         if not inc_dig:
             inc_dig = seed_dig
         n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
-    waves = max(1, math.ceil((n_arms * n_holdout) / max(1, int(config.concurrency))))
+    holdout_reps = max(1, min(int(config.repeats), 2))
+    waves = max(1, math.ceil((n_arms * n_holdout * holdout_reps) / max(1, int(config.concurrency))))
     est_sec = waves * (float(config.minutes) * 60.0) + 900.0
     wave_reserve = min(5400.0, max(2400.0, est_sec))
     return max(cfg_reserve, wave_reserve)
@@ -14167,17 +14579,50 @@ def estimate_upcoming_round_seconds(
     generation: int,
     fast_track_expected: bool = False,
     n_tasks: int = 0,
+    stage_fast: bool | None = None,
 ) -> float:
-    """Estimate the upcoming round duration (seconds) from trailing observed rounds with a conservative fallback."""
+    """Estimate the upcoming round duration (seconds) as ``max(trailing_median, analytical_wave_lb)``.
+
+    Computes exact analytical wave math from ``(stages, cands, tasks, repeats, concurrency, stage_fast)``
+    so long relay rounds never slip past ``holdout_verify_reserve_seconds`` due to short early rounds.
+    """
 
     ft_durs: list[float] = []
     agent_gen_durs: list[float] = []
+    obs_agent_ep_durs: list[float] = []
+    last_relay_all_fast: bool | None = None
     gen0_dur: float | None = None
     for round_ in finished_rounds(view):
         dur = _round_wall_duration_seconds(round_)
+        gen = int(round_.get("generation") or 0)
+        for ep in round_.get("episodes") or ():
+            if (
+                isinstance(ep, Mapping)
+                and not ep.get("fast_track")
+                and not ep.get("reused")
+                and not is_zvp_compute_skip(ep)
+                and (ep_d := finite_float(ep.get("seconds"))) is not None
+                and ep_d > 0.0
+            ):
+                obs_agent_ep_durs.append(float(ep_d))
+        r_stages = round_.get("relay_stages") or ()
+        if isinstance(r_stages, Sequence) and r_stages:
+            valid_st = [st for st in r_stages if isinstance(st, Mapping)]
+            if valid_st:
+                last_relay_all_fast = all(bool(st.get("fast_track")) for st in valid_st)
+                for st in valid_st:
+                    for ep in st.get("episodes") or ():
+                        if (
+                            isinstance(ep, Mapping)
+                            and not ep.get("fast_track")
+                            and not ep.get("reused")
+                            and not is_zvp_compute_skip(ep)
+                            and (ep_d := finite_float(ep.get("seconds"))) is not None
+                            and ep_d > 0.0
+                        ):
+                            obs_agent_ep_durs.append(float(ep_d))
         if dur is None or dur <= 0.0:
             continue
-        gen = int(round_.get("generation") or 0)
         if gen == 0:
             gen0_dur = dur
             continue
@@ -14198,21 +14643,61 @@ def estimate_upcoming_round_seconds(
             return round(_median(ft_durs[-3:]), 1)
         return round(max(300.0, min(1800.0, float(config.evolver_minutes) * 60.0 * 0.5) + 180.0), 1)
 
-    if agent_gen_durs:
-        return round(_median(agent_gen_durs[-3:]), 1)
-    ev_s = float(config.evolver_minutes) * 60.0
-    if gen0_dur is not None:
-        return round(gen0_dur + ev_s, 1)
     suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
     suite_train = suite_obj.get("train") or ()
     eff_tasks = max(1, int(n_tasks) or len(suite_train) or 4)
     conc = max(1, int(config.concurrency))
-    waves = max(1, math.ceil((eff_tasks * max(1, int(config.repeats))) / conc))
-    ep_s = float(config.minutes) * 60.0 * waves
+    reps = max(1, int(config.repeats))
+    stages = max(1, int(config.stages))
+    ev_s = float(config.evolver_minutes) * 60.0
+    cfg_ep_s = float(config.minutes) * 60.0
+    if len(obs_agent_ep_durs) >= 2:
+        med_ep_s = min(1.25 * cfg_ep_s, max(0.5 * cfg_ep_s, _median(obs_agent_ep_durs[-16:])))
+    else:
+        med_ep_s = cfg_ep_s
+
     if generation == 0:
-        return round(ep_s, 1)
-    relay_extra = float(config.minutes) * 60.0 if config.stages > 1 else 0.0
-    return round(ev_s + ep_s + relay_extra, 1)
+        waves_g0 = max(1, math.ceil((eff_tasks * reps) / conc))
+        analytical_lb = waves_g0 * med_ep_s
+        trailing = gen0_dur if gen0_dur is not None else 0.0
+        return round(max(trailing, analytical_lb), 1)
+
+    if stage_fast is not None:
+        eff_stage_fast = bool(stage_fast)
+    elif config.template_fast_track:
+        eff_stage_fast = True
+    elif last_relay_all_fast is not None:
+        eff_stage_fast = bool(last_relay_all_fast)
+    else:
+        eff_stage_fast = bool(config.auto_fast_track)
+
+    inc_arm = 0 if config.reuse_incumbent else 1
+    if stages > 1:
+        final_cands = effective_relay_finalists(
+            config.candidates, tasks=eff_tasks, test="signed_rank", confidence=0.95
+        )
+        if eff_stage_fast:
+            relay_ep_s = stages * min(300.0, max(60.0, 20.0 * eff_tasks))
+        else:
+            batch = effective_relay_batch(eff_tasks, total_stages=stages, batch_size=config.relay_batch)
+            relay_cands = effective_relay_candidates(
+                config.candidates, config.relay_candidates, beam_width=config.beam_width
+            )
+            relay_waves = max(1, math.ceil((batch * relay_cands) / conc))
+            relay_ep_s = stages * relay_waves * med_ep_s
+    else:
+        final_cands = max(1, int(config.candidates))
+        relay_ep_s = 0.0
+    outer_waves = max(1, math.ceil((eff_tasks * reps * (final_cands + inc_arm)) / conc))
+    outer_ep_s = outer_waves * med_ep_s
+    analytical_wave_lb = ev_s + relay_ep_s + outer_ep_s
+
+    if agent_gen_durs:
+        trailing_med = _median(agent_gen_durs[-3:])
+        return round(max(trailing_med, analytical_wave_lb), 1)
+    if gen0_dur is not None:
+        return round(max(gen0_dur + ev_s, analytical_wave_lb), 1)
+    return round(analytical_wave_lb, 1)
 
 
 def _latest_voi_reprobe(
@@ -15360,9 +15845,13 @@ def _recompute_finalist_overlap_warnings(
 
 def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, min_episodes: int = 8) -> float:
     """Share of usable non-fast-track episodes in prior completed relay stages (whose candidate modified
-    ``template/``) that scored on their start template without replacing it."""
+    ``template/``) that genuinely finished (``status == 'finished'``) on their start template.
 
-    eps: list[Mapping[str, Any]] = []
+    Strictly excludes ``timeout`` and ``tool_loop_aborted`` fallbacks from genuine template retention.
+    """
+
+    all_usable: list[Mapping[str, Any]] = []
+    finished_eps: list[Mapping[str, Any]] = []
     for stage in completed_stages:
         stage_cands = [c for c in (stage.get("candidates") or ()) if isinstance(c, Mapping)]
         if stage_cands:
@@ -15384,10 +15873,12 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
                 and usable(entry)
                 and (tpl_names is None or str(entry.get("candidate") or "") in tpl_names)
             ):
-                eps.append(entry)
-    if len(eps) < min_episodes:
+                all_usable.append(entry)
+                if entry.get("status") == "finished":
+                    finished_eps.append(entry)
+    if len(finished_eps) < min_episodes or not all_usable:
         return 0.0
-    return sum(1 for e in eps if e.get("scored_start")) / len(eps)
+    return sum(1 for e in finished_eps if e.get("scored_start")) / len(all_usable)
 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
