@@ -7,6 +7,7 @@ A harness is a directory:
     skills/<name>/SKILL.md  DSH skills, optionally with more files
     template/               the starting submission: predictor.py and helper modules
     hooks/                  optional runtime guardrails (audit_submission.py, rescue.md)
+    modules/<name>/         optional Mode A deterministic rule/capability modules
     memory/lessons.md       experience carried between episodes
 
 Its digest covers every file's relative path and bytes, so equal content is
@@ -21,6 +22,7 @@ scoring) are not part of a harness and cannot be changed by evolving one.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
 import hashlib
@@ -37,6 +39,12 @@ from pathlib import Path
 from typing import Any
 
 from ..kernel.config import ConfigError, Fields, load_toml
+from .modules import (
+    RUNTIME_MODULES_PACKAGE,
+    ModuleSpec,
+    load_modules,
+    materialize_modules_package,
+)
 
 SUFFIXES = {".md", ".py", ".toml", ".txt", ".json", ".yaml", ".yml", ".csv"}
 MAX_FILES = 300
@@ -90,6 +98,12 @@ class Harness:
     def short(self) -> str:
         return self.digest[:12]
 
+    @property
+    def modules(self) -> tuple[ModuleSpec, ...]:
+        """Mode A capability modules declared under ``modules/`` (empty tuple if none)."""
+
+        return load_modules(self.root)
+
     @classmethod
     def load(cls, root: str | Path) -> Harness:
         root = Path(root)
@@ -137,10 +151,32 @@ class Harness:
         if (self.root / "hooks").is_dir():
             shutil.copytree(self.root / "hooks", episode_root / "harness" / "hooks", dirs_exist_ok=True, ignore=ignore)
         shutil.copytree(self.root / "template", work / "submission", dirs_exist_ok=True, ignore=ignore)
+        if (self.root / "modules").is_dir():
+            dest_modules = episode_root / "harness" / "modules"
+            shutil.copytree(self.root / "modules", dest_modules, dirs_exist_ok=True, ignore=ignore)
+            for dirpath, dirnames, filenames in os.walk(dest_modules, topdown=True, followlinks=False):
+                dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+                for fname in filenames:
+                    fpath = Path(dirpath) / fname
+                    if not fpath.is_symlink() and fpath.is_file():
+                        with contextlib.suppress(OSError):
+                            os.chmod(fpath, 0o444)
+            materialize_modules_package(self.root, work / "submission" / RUNTIME_MODULES_PACKAGE)
 
     def describe(self) -> dict[str, Any]:
-        return {"digest": self.digest, "name": self.name, "parent": self.parent, "author": self.author,
-                "summary": self.summary, "agent": dataclasses.asdict(self.agent)}
+        out: dict[str, Any] = {
+            "digest": self.digest,
+            "name": self.name,
+            "parent": self.parent,
+            "author": self.author,
+            "summary": self.summary,
+            "agent": dataclasses.asdict(self.agent),
+        }
+        with contextlib.suppress(ConfigError, ValueError, OSError):
+            mods = self.modules
+            if mods:
+                out["modules_count"] = len(mods)
+        return out
 
 
 def content_files(root: Path) -> list[Path]:

@@ -18,13 +18,14 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from ..evaluation.harness import Bench
+from ..harness.modules import module_summary_markdown
 from ..kernel import clock
 from ..kernel.canonical import finite_float
 from ..kernel.fs import CopyError, copy_regular_tree
@@ -1074,7 +1075,7 @@ def _model_tools_section(model_context: Any) -> str:
 
 def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: int, deadline: float,
                limits: Limits, start_local: float | None = None, selection_policy: str | None = None,
-               model_context: Any | None = None) -> str:
+               model_context: Any | None = None, modules: Sequence[Any] | None = None) -> str:
     """Describe the task, including the active submission policy and any starting score."""
 
     from .tools import (  # tools imports this module
@@ -1199,9 +1200,14 @@ def task_brief(bench: Bench, bounds: dict[str, Any], *, minutes: float, tokens: 
 
 用中文写：最终方法、本地成绩（总分与逐格）、有效与无效的尝试、给后续回合的经验。
 """  # noqa: E501 (the agents read this text as it is: its lines are not wrapped)
+    out = base
+    if modules:
+        mod_section = module_summary_markdown(modules)
+        if mod_section:
+            out = out + "\n" + mod_section
     if model_context is not None and getattr(model_context, "enabled", False):
-        return base + "\n" + _model_tools_section(model_context)
-    return base
+        out = out + "\n" + _model_tools_section(model_context)
+    return out
 
 
 __all__ = [

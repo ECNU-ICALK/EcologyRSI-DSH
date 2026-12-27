@@ -45,6 +45,12 @@ from ..evaluation.gates import CALIBRATED_PROBE_FLOOR, CALIBRATED_PROBE_RATCHET_
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.scoring import BlockSums, cell_objectives, objective
 from ..evaluation.suite import evaluate_probe_gate
+from ..harness.modules import (
+    RUNTIME_MODULES_PACKAGE,
+    ModuleSpec,
+    load_modules_from_dir,
+    materialize_modules_from_dir,
+)
 from ..kernel import clock
 from ..kernel.canonical import digest as canonical_digest
 from ..kernel.fs import CopyError, copy_regular_tree, hash_regular_tree
@@ -67,6 +73,7 @@ from .judge import (
     stage_stream,
 )
 from .mcp import Tool, ToolError
+from .module_runner import run_audit_rule_modules, run_sandboxed_module
 from .sandbox import Runtime, SandboxUnavailable, confine_program, scratch_root, thread_limits
 from .workspace import LOCAL_STAGE
 
@@ -2854,16 +2861,51 @@ def _skip_submission_file(name: str) -> bool:
     return name.startswith((".", "_ecogym")) or name.endswith(".pyc") or name == "stderr.log"
 
 
-def snapshot(source: Path, target: Path) -> str:
-    """Copy a submission directory without following links; return its content digest."""
+def snapshot(source: Path, target: Path, *, harness_modules_dir: Path | None = None) -> str:
+    """Copy a submission directory without following links; return its content digest.
+
+    When ``harness_modules_dir`` contains runtime-callable (``predictor``/``shared``) Mode A modules,
+    cleanly materializes a fresh host-owned ``harness_modules/`` package into ``target`` before
+    hashing so snapshots stay tamper-proof and survive inner-agent clean rewrites.
+    """
 
     if source.is_symlink() or not source.is_dir():
         raise ToolError(f"{source.name} must be a directory")
     if not (source / "predictor.py").is_file():
         raise ToolError("submission/predictor.py is missing")
+    has_runtime_mods = False
+    if (
+        harness_modules_dir is not None
+        and not harness_modules_dir.is_symlink()
+        and harness_modules_dir.is_dir()
+    ):
+        with contextlib.suppress(ValueError, OSError):
+            has_runtime_mods = any(
+                m.is_predictor_callable for m in load_modules_from_dir(harness_modules_dir)
+            )
     try:
-        return copy_regular_tree(
+        if not has_runtime_mods:
+            return copy_regular_tree(
+                source,
+                target,
+                max_files=MAX_FILES,
+                max_bytes=MAX_BYTES,
+                skip_dirs=SKIP,
+                skip_file=_skip_submission_file,
+                hash_header=b"ecogym.submission/1\n",
+            )
+        copy_regular_tree(
             source,
+            target,
+            max_files=MAX_FILES,
+            max_bytes=MAX_BYTES,
+            skip_dirs=SKIP,
+            skip_file=_skip_submission_file,
+            hash_header=None,
+        )
+        assert harness_modules_dir is not None
+        materialize_modules_from_dir(harness_modules_dir, target / RUNTIME_MODULES_PACKAGE)
+        return hash_regular_tree(
             target,
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
@@ -3181,13 +3223,19 @@ def _filter_optional_kwargs(fn: Any, optional: Mapping[str, Any]) -> dict[str, A
 
 def starting_program(bench: Bench, root: Path, runtime: Runtime, limits: Limits, *,
                      programs: Path | None = None, cache: StartCache | None = None,
-                     model_context: Any | None = None) -> dict[str, Any] | None:
+                     model_context: Any | None = None,
+                     harness_modules_dir: Path | None = None) -> dict[str, Any] | None:
     """Snapshot and judge ``submission/`` as the episode begins (``submissions/start``); None without a program."""
 
     program = (programs or root) / "submissions" / "start" / "program"
     program.mkdir(parents=True)
+    eff_mods = harness_modules_dir
+    if eff_mods is None:
+        cand_mods = root / "harness" / "modules"
+        if not cand_mods.is_symlink() and cand_mods.is_dir():
+            eff_mods = cand_mods
     try:
-        digest = snapshot(root / "work" / "submission", program)
+        digest = snapshot(root / "work" / "submission", program, harness_modules_dir=eff_mods)
     except ToolError:
         return None
     active_ctx = _active_model_context(model_context)
@@ -4228,7 +4276,8 @@ class EpisodeTools:
                  min_probe_pass_rate: float | None = None,
                  target_probe_bar: float | None = None,
                  max_ref_local: float | None = None,
-                 model_context: Any | None = None) -> None:
+                 model_context: Any | None = None,
+                 harness_modules_dir: Path | None = None) -> None:
         """``start`` is the judged starting program (``starting_program``), if any."""
 
         if selection_policy not in LOCAL_SELECTION_POLICIES:
@@ -4272,6 +4321,21 @@ class EpisodeTools:
         )
         self._max_ref_local_cached: tuple[bool, float | None] = (False, None)
         self.model_context = _active_model_context(model_context)
+        if harness_modules_dir is not None:
+            self._harness_modules_dir: Path | None = (
+                harness_modules_dir
+                if (not harness_modules_dir.is_symlink() and harness_modules_dir.is_dir())
+                else None
+            )
+        else:
+            cand_mods = root / "harness" / "modules"
+            self._harness_modules_dir = cand_mods if (not cand_mods.is_symlink() and cand_mods.is_dir()) else None
+        self._modules: tuple[ModuleSpec, ...] = ()
+        if self._harness_modules_dir is not None:
+            with contextlib.suppress(ValueError, OSError):
+                self._modules = load_modules_from_dir(self._harness_modules_dir)
+        self._module_calls: dict[str, int] = {}
+        self._module_errors: dict[str, int] = {}
         self.selection_policy = selection_policy
         self._reuse_local = (runtime is not None) if reuse_local is None else reuse_local
         self._local_cache: dict[tuple[str, str], tuple[dict[str, Any], Evaluation]] = {}
@@ -4331,7 +4395,7 @@ class EpisodeTools:
             items.append(record)
 
     def catalog(self) -> list[Tool]:
-        return [
+        tools = [
             Tool("task_info", "剩余时间与 token、已提交的版本、最好的本地成绩。",
                  {"type": "object", "properties": {}}, self.task_info),
             classical_reference_tool((self.bench,), check_open=self._open,
@@ -4363,6 +4427,76 @@ class EpisodeTools:
                   "properties": {"question": {"type": "string"}, "context": {"type": "string"}}},
                  self.ask_expert),
         ]
+        if self._modules:
+            tools.extend([
+                Tool(
+                    "list_modules",
+                    "列出当前 Harness 预置的 Mode A 代码规则与功能模块（含作用域、输入/输出契约与归因说明）。",
+                    {"type": "object", "properties": {}},
+                    self.list_modules,
+                ),
+                Tool(
+                    "run_module",
+                    "在离线沙箱中运行指定的 Mode A 能力模块（仅限 agent_tool / shared 作用域），返回结构化 JSON 结果。",
+                    {
+                        "type": "object",
+                        "required": ["module_id"],
+                        "properties": {
+                            "module_id": {"type": "string", "description": "模块 ID（见 list_modules）"},
+                            "args": {"type": "object", "description": "传给模块入口的参数字典（可选）"},
+                        },
+                    },
+                    self.run_module,
+                ),
+            ])
+        return tools
+
+    def list_modules(self) -> dict[str, Any]:
+        """Return metadata for every Mode A capability module mounted on this harness."""
+
+        self._open()
+        return {
+            "minutes_left": self._minutes_left(),
+            "modules": [spec.to_dict() for spec in self._modules],
+        }
+
+    def run_module(self, module_id: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute an ``agent_tool`` or ``shared`` capability module inside the offline sandbox."""
+
+        self._open()
+        clean_id = str(module_id or "").strip()
+        spec = next((item for item in self._modules if item.id == clean_id), None)
+        if spec is None:
+            avail = [m.id for m in self._modules]
+            raise ToolError(f"unknown module {module_id!r}; available modules: {avail}")
+        if not spec.is_agent_callable:
+            raise ToolError(
+                f"module {spec.id!r} has scope {spec.scope!r} and cannot be invoked via run_module"
+            )
+        if self._harness_modules_dir is None:
+            raise ToolError("harness modules directory is unavailable")
+        result = run_sandboxed_module(
+            self._harness_modules_dir,
+            spec,
+            self.runtime,
+            args=args,
+            workspace_data_dir=self.root / "work" / "data",
+        )
+        with self._lock:
+            self._module_calls[spec.id] = self._module_calls.get(spec.id, 0) + 1
+            if not result.get("ok"):
+                self._module_errors[spec.id] = self._module_errors.get(spec.id, 0) + 1
+        return {**result, "minutes_left": self._minutes_left()}
+
+    def module_telemetry(self) -> dict[str, object]:
+        """Return module invocation/error telemetry for this episode."""
+
+        with self._lock:
+            return {
+                "calls": dict(self._module_calls),
+                "errors": dict(self._module_errors),
+                "available": [spec.id for spec in self._modules],
+            }
 
     def _next(self) -> int:
         with self._lock:
@@ -4705,7 +4839,11 @@ class EpisodeTools:
         number = self._next()
         program = self.programs / kind / f"{number:03d}" / "program"
         program.mkdir(parents=True)
-        digest = snapshot(self.root / "work" / "submission", program)
+        digest = snapshot(
+            self.root / "work" / "submission",
+            program,
+            harness_modules_dir=self._harness_modules_dir,
+        )
         cached_sp = self._cached_start_probes()
         sp_pr = _probe_pass_rate(cached_sp)
         wants_inline = bool(
@@ -6183,7 +6321,9 @@ class EpisodeTools:
         )
         hook = self.root / "harness" / "hooks" / "audit_submission.py"
         hook_error: str | None = None
-        if hook.is_file() and not hook.is_symlink():
+        audit_mods = [m for m in self._modules if m.is_audit_rule]
+        enriched_sel: dict[str, Any] | None = None
+        if (hook.is_file() and not hook.is_symlink()) or audit_mods:
             final = self.final()
             enriched_sel = {
                 **selection,
@@ -6194,12 +6334,36 @@ class EpisodeTools:
                 "evaluations_count": self.evaluations,
                 "unique_evaluations": len(self._unique_eval_digests),
             }
+        if hook.is_file() and not hook.is_symlink() and enriched_sel is not None:
             extra, error = run_audit_hook(hook, self.runtime, summary=summary, selection=enriched_sel, program=program)
             if extra:
                 self.hook_fired = True
                 warnings.extend(extra)
             elif error and not error.startswith("audit hook skipped:"):
                 hook_error = error
+        if audit_mods and self._harness_modules_dir is not None and enriched_sel is not None:
+            prog_files = _read_program_texts(program)
+            mod_warnings, mod_errors = run_audit_rule_modules(
+                self._harness_modules_dir,
+                self.runtime,
+                summary=summary,
+                selection=enriched_sel,
+                files=prog_files,
+            )
+            with self._lock:
+                for am in audit_mods:
+                    self._module_calls[am.id] = self._module_calls.get(am.id, 0) + 1
+                for err in mod_errors:
+                    for am in audit_mods:
+                        if err.startswith(f"modules/{am.id}:"):
+                            self._module_errors[am.id] = self._module_errors.get(am.id, 0) + 1
+            if mod_warnings:
+                self.hook_fired = True
+                warnings.extend(mod_warnings)
+            if mod_errors and hook_error is None:
+                filtered_errs = [e for e in mod_errors if not e.startswith("audit_rule modules skipped:")]
+                if filtered_errs:
+                    hook_error = "; ".join(filtered_errs[:3])
         return warnings[:HOOK_MAX_WARNINGS], hook_error
 
     def _zero_eval_checkpoint_notice(self) -> str | None:

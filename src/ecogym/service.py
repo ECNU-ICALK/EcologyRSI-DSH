@@ -1930,6 +1930,7 @@ class Service:
 
     def harness(self, ref: str) -> dict[str, Any]:
         from .harness import HarnessError, content_files, resolve
+        from .harness.modules import modules_metadata_dicts
 
         if not _HARNESS_REF.fullmatch(ref):
             raise ApiError(HTTPStatus.BAD_REQUEST, "harness ref must be 'seed' or a stored hex digest")
@@ -1940,7 +1941,7 @@ class Service:
         files = [path.as_posix() for path in content_files(harness.root)]
         texts = {name: (harness.root / name).read_text(encoding="utf-8") for name in HARNESS_TEXT
                  if (harness.root / name).is_file()}
-        return {**harness.describe(), "files": files, "texts": texts}
+        return {**harness.describe(), "files": files, "texts": texts, "modules": modules_metadata_dicts(harness.root)}
 
     def harness_diff(self, before: str, after: str) -> list[dict[str, Any]]:
         from .harness import HarnessError, diff, resolve
