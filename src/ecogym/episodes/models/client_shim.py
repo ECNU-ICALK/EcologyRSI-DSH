@@ -2509,6 +2509,17 @@ def adapt_artifact_on_history(
 
             k_folds = min(4, max(2, n_cell // max(3, eff_min_origins // 3)))
             fold_edges = np.linspace(0, n_cell, k_folds + 1, dtype=np.int64)
+            const_cv_preds = np.empty(n_cell, dtype=np.float64)
+            for fi in range(k_folds):
+                lo_f = int(fold_edges[fi])
+                hi_f = int(fold_edges[fi + 1])
+                if hi_f <= lo_f:
+                    continue
+                tr_mask = np.ones(n_cell, dtype=bool)
+                tr_mask[lo_f:hi_f] = False
+                const_cv_preds[lo_f:hi_f] = float(np.mean(y_arr[tr_mask])) if np.any(tr_mask) else float(np.mean(y_arr))
+            const_mean_cv_rmse = float(np.sqrt(np.mean((const_cv_preds - y_arr) ** 2)))
+
             best_prior = 1.0
             best_cv_rmse = float("inf")
             for cand_prior in (1.0, 0.0):
@@ -2535,13 +2546,23 @@ def adapt_artifact_on_history(
             if raw_rmse <= best_cv_rmse + 1e-12:
                 a_full, b_full = 1.0, 0.0
                 cal_sk = raw_sk
+                has_signal = (raw_rmse < base_rmse - 1e-12) and (a_full > 1e-6)
             else:
                 a_full, b_full = _fit_nonneg_ridge_affine(
                     p_arr, y_arr, ridge_alpha=eff_alpha, prior_a=best_prior
                 )
                 cal_sk = _bounded_oof_skill(best_cv_rmse, base_rmse)
+                has_signal = (
+                    (best_cv_rmse < base_rmse - 1e-12)
+                    and (a_full > 1e-6)
+                    and (best_cv_rmse < const_mean_cv_rmse - 1e-12)
+                )
 
-            cell_w = round(min(0.5, max(0.0, cal_sk)), 4) if cal_sk > 0.0 else 0.0
+            if not has_signal:
+                cal_sk = min(cal_sk, 0.0)
+                cell_w = 0.0
+            else:
+                cell_w = round(min(0.5, max(0.0, cal_sk)), 4) if cal_sk > 0.0 else 0.0
             calibrated_cells += 1
             raw_skills.append(raw_sk)
             cal_skills.append(cal_sk)
@@ -2557,7 +2578,12 @@ def adapt_artifact_on_history(
 
     oof_raw_mean = float(np.mean(raw_skills)) if raw_skills else None
     oof_cal_mean = float(np.mean(cal_skills)) if cal_skills else None
-    if oof_cal_mean is None or oof_cal_mean <= 0.0:
+    any_pos_cell = any(
+        float(entry.get("recommended_weight") or 0.0) > 0.0
+        for cell_entries in params_out.values()
+        for entry in cell_entries
+    )
+    if oof_cal_mean is None or oof_cal_mean <= 0.0 or not any_pos_cell:
         rec_weight = 0.0
     else:
         rec_weight = round(min(0.5, max(0.0, oof_cal_mean)), 4)

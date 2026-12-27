@@ -30,7 +30,10 @@ import numpy as np
 from ecogym.data.frame import Frame
 from ecogym.data.spec import ColumnSpec
 from ecogym.episodes import governor as gov_mod
+from ecogym.episodes import judge as judge_mod
 from ecogym.episodes import sandbox as sbx
+from ecogym.episodes.agent import Cancelled
+from ecogym.episodes.governor import ComputeGovernor
 from ecogym.episodes.judge import (
     Limits,
     ProbeScenario,
@@ -1260,6 +1263,103 @@ class V36WallDeadlineCeilingTests(unittest.TestCase):
             self.assertLessEqual(live_session.deadline, wall_dl)
             self.assertLessEqual(live_session.limit[0], wall_dl)
 
+    def test_external_cancel_aborts_blocked_yield_slot_reacquire_with_distant_wall_deadline(self) -> None:
+        """External session.cancel MUST abort blocked yield_slot.__exit__ promptly even with distant wall_deadline."""
+
+        gov = ComputeGovernor(limit=1)
+        slot_stolen = threading.Event()
+        release_thief = threading.Event()
+        thief_done = threading.Event()
+
+        def _steal_slot() -> None:
+            with gov.slot():
+                slot_stolen.set()
+                release_thief.wait(timeout=10.0)
+            thief_done.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ipc_dir = Path(tmp) / "ipc"
+            ipc_dir.mkdir()
+            stream = SimpleNamespace(
+                stage="calibration_uq",
+                columns=["y_target"],
+                fit_time=np.arange(4, dtype=np.int64),
+                fit_values=np.zeros((4, 1)),
+                time=np.arange(4, 8, dtype=np.int64),
+                values=np.zeros((4, 1)),
+                ask=np.arange(4, dtype=np.int64),
+                future_columns=(),
+                fit_future=None,
+                stage_future=None,
+                fit_segment_id=None,
+                stage_segment_id=None,
+            )
+            ext_cancel = threading.Event()
+            replies = iter([
+                {"op": "tool_call", "call_id": "c1", "method": "forecast_tsfm", "payload": {}},
+                {"op": "forecast", "values": {"y_target": [1.0]}},
+            ])
+            thief = threading.Thread(target=_steal_slot, daemon=True)
+
+            def _broker_steals_slot(*a, **k):
+                # While judge has yielded its slot, a sibling thread acquires the only slot so
+                # yield_slot.__exit__() blocks waiting to reacquire it!
+                thief.start()
+                self.assertTrue(slot_stolen.wait(timeout=5.0))
+                # Trigger external cancel 0.15s later while yield_slot.__exit__() is blocked.
+                threading.Timer(0.15, ext_cancel.set).start()
+                return {"ok": True, "result": {"forecasts": {"y_target": [1.0]}}, "cache_hit": True}
+
+            now0 = time.monotonic()
+            far_wall_dl = now0 + 60.0
+            sess = SimpleNamespace(
+                models_active=True,
+                ipc_dir=ipc_dir,
+                expected_ipc_dir=ipc_dir.resolve(),
+                session_id="s-cancel-yield",
+                broker=SimpleNamespace(handle_judge_call=_broker_steals_slot),
+                model_context=None,
+                stream=stream,
+                step="1h",
+                spec={"targets": ["y_target"], "horizons": [1]},
+                cancel=ext_cancel,
+                status="ok",
+                program=SimpleNamespace(reply=lambda _t, _c: next(replies), send=lambda _m: True),
+                deadline=far_wall_dl,
+                wall_deadline=far_wall_dl,
+                wall_deadline_exceeded=False,
+                limit=[far_wall_dl],
+                warmup_call_limit=600.0,
+                tool_call_limit=300.0,
+                max_tool_extension=600.0,
+                tool_extension_used=0.0,
+                model_tool_seconds=0.0,
+                slot_wait_seconds=0.0,
+                model_cache_hits=0,
+                model_cache_misses=0,
+                model_tool_error_count=0,
+                model_tool_errors=[],
+                last_model_tool_error=None,
+                collect_stage_telemetry=False,
+                stop_if_cancelled=lambda: None,
+            )
+            t0 = time.monotonic()
+            try:
+                with (
+                    mock.patch.object(judge_mod, "judge_governor", return_value=gov),
+                    gov.slot(),
+                    self.assertRaises(Cancelled),
+                ):
+                    _await_predictor_reply(sess, 10.0, 0)
+            finally:
+                release_thief.set()
+                thief_done.wait(timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5, f"external cancel ignored during yield_slot reacquire ({elapsed:.2f}s)")
+            self.assertEqual(sess.status, "cancelled")
+            self.assertFalse(sess.wall_deadline_exceeded)
+            self.assertEqual(gov.in_use, 0)
+
 
 class V36OnlineArtifactRecalibrationTests(unittest.TestCase):
     """Repro-4: Causal online target-task artifact recalibration via predict_artifact_prefix_oof."""
@@ -1404,6 +1504,54 @@ class V36OnlineArtifactRecalibrationTests(unittest.TestCase):
             mock_disp.assert_not_called()
             self.assertFalse(cal_seg["calibrated"])
             self.assertEqual(cal_seg["recommended_weight"], 0.0)
+
+    def test_mean_reverting_target_anti_correlated_and_noise_artifacts_gate_to_zero_weight(self) -> None:
+        """On a mean-reverting target where constant mean beats persistence, zero/negative-signal artifacts
+        must NEVER receive positive recommended_weight via constant-mean intercept calibration."""
+
+        shim = _load_shim_module()
+        rng = np.random.default_rng(3611)
+        n_fit = 140
+        # Mean-reverting i.i.d. target: constant mean RMSE ~ 1.5 strictly beats persistence RMSE ~ 2.12!
+        y_mr = 10.0 + rng.normal(0.0, 1.5, n_fit)
+        base_rmse = math.sqrt(float(np.mean((y_mr[:-1] - y_mr[1:]) ** 2)))
+        mean_rmse = math.sqrt(float(np.mean((np.mean(y_mr) - y_mr[1:]) ** 2)))
+        self.assertLess(mean_rmse, base_rmse * 0.85)
+
+        df_mr = _FakeDataFrame({"y_target": y_mr})
+        spec = {"targets": ["y_target"], "horizons": [1]}
+
+        # 1) Anti-correlated artifact (a clamped to 0.0, b ~ y_mean) -> must gate to recommended_weight == 0.0!
+        def _dispatch_anticorr(method, payload, arrays=None):
+            origins = arrays["origin_indices"]
+            outs = [{"y_target": [float(-y_mr[o + 1])]} for o in origins.tolist()]
+            return {"output_kind": "forecasts", "forecasts_batch": outs}, {}
+
+        with mock.patch.object(shim, "_dispatch", side_effect=_dispatch_anticorr):
+            cal_anti = shim.adapt_artifact_on_history(
+                "art-mr-anticorr", df_mr, spec, ridge_alpha=16.0, max_origins=96, min_origins=12
+            )
+        self.assertTrue(cal_anti["calibrated"])
+        self.assertEqual(cal_anti["params"]["y_target"][0]["a"], 0.0)
+        self.assertLessEqual(cal_anti["oof_skill_calibrated"], 0.0)
+        self.assertEqual(cal_anti["recommended_weight"], 0.0)
+
+        # 2) Pure uncorrelated noise artifact -> must gate to recommended_weight == 0.0!
+        noise_preds = rng.normal(50.0, 5.0, n_fit)
+
+        def _dispatch_noise(method, payload, arrays=None):
+            origins = arrays["origin_indices"]
+            outs = [{"y_target": [float(noise_preds[o])]} for o in origins.tolist()]
+            return {"output_kind": "forecasts", "forecasts_batch": outs}, {}
+
+        with mock.patch.object(shim, "_dispatch", side_effect=_dispatch_noise):
+            cal_noise = shim.adapt_artifact_on_history(
+                "art-mr-noise", df_mr, spec, ridge_alpha=16.0, max_origins=96, min_origins=12
+            )
+        self.assertTrue(cal_noise["calibrated"])
+        self.assertGreaterEqual(cal_noise["params"]["y_target"][0]["a"], 0.0)
+        self.assertLessEqual(cal_noise["oof_skill_calibrated"], 0.0)
+        self.assertEqual(cal_noise["recommended_weight"], 0.0)
 
     def test_adapt_artifact_on_history_end_to_end_real_broker_prefix_oof(self) -> None:
         """End-to-end Repro-4 over real ModelBroker HTTP + predict_artifact_prefix_oof."""

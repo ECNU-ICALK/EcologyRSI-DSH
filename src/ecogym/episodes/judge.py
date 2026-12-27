@@ -1377,6 +1377,38 @@ class _WallDeadlineExceeded(Exception):
     """Internal control-flow signal when a judge tool call hits its hard ``wall_deadline``."""
 
 
+class _CompositeCancel:
+    """Cancel view triggered whenever either ``primary`` or ``secondary`` is set."""
+
+    __slots__ = ("_primary", "_secondary")
+
+    def __init__(self, primary: Any | None, secondary: threading.Event) -> None:
+        self._primary = primary
+        self._secondary = secondary
+
+    def is_set(self) -> bool:
+        return bool((self._primary is not None and self._primary.is_set()) or self._secondary.is_set())
+
+    def set(self) -> None:
+        self._secondary.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._primary is None:
+            return self._secondary.wait(timeout=timeout)
+        deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+        while not self.is_set():
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return self.is_set()
+                self._secondary.wait(timeout=min(0.05, rem))
+            else:
+                self._secondary.wait(timeout=0.05)
+        return True
+
+
 def _normalize_wall_deadline(wall_deadline: float | None) -> float | None:
     if wall_deadline is None or isinstance(wall_deadline, bool):
         return None
@@ -1708,14 +1740,16 @@ def _await_predictor_reply(
         call_done: float | None = None
         response: dict[str, Any] | None = None
         wall_timer: threading.Timer | None = None
-        yield_cancel = threading.Event() if session_wall_deadline is not None else session.cancel
-        if session_wall_deadline is not None and session.cancel is not None and session.cancel.is_set():
-            assert yield_cancel is not None
-            yield_cancel.set()
+        wall_event = threading.Event() if session_wall_deadline is not None else None
+        yield_cancel: Any = (
+            _CompositeCancel(session.cancel, wall_event)
+            if wall_event is not None
+            else session.cancel
+        )
         try:
             if session_wall_deadline is not None:
-                assert yield_cancel is not None
-                wall_timer = threading.Timer(max(0.01, session_wall_deadline - time.monotonic()), yield_cancel.set)
+                assert wall_event is not None
+                wall_timer = threading.Timer(max(0.01, session_wall_deadline - time.monotonic()), wall_event.set)
                 wall_timer.daemon = True
                 wall_timer.start()
             with judge_governor().yield_slot(cancel=yield_cancel):
@@ -1737,9 +1771,8 @@ def _await_predictor_reply(
                             **extra_kwargs,
                         )
                     else:
-                        call_cancel = threading.Event()
-                        if session.cancel is not None and session.cancel.is_set():
-                            call_cancel.set()
+                        call_wall_event = threading.Event()
+                        call_cancel = _CompositeCancel(session.cancel, call_wall_event)
                         call_box: dict[str, Any] = {}
 
                         def _run_tool_call(
@@ -1747,7 +1780,7 @@ def _await_predictor_reply(
                             _req: dict[str, Any] = msg,
                             _exp_ipc: Path | None = expected_ipc,
                             _to: float = call_timeout,
-                            _cancel: threading.Event = call_cancel,
+                            _cancel: Any = call_cancel,
                             _extra: dict[str, Any] = extra_kwargs,
                         ) -> None:
                             try:
@@ -1773,15 +1806,15 @@ def _await_predictor_reply(
                         t_call.start()
                         while t_call.is_alive():
                             if session.cancel is not None and session.cancel.is_set():
-                                call_cancel.set()
-                                if yield_cancel is not None:
-                                    yield_cancel.set()
+                                call_wall_event.set()
+                                if wall_event is not None:
+                                    wall_event.set()
                                 raise SlotCancelled("judging was cancelled")
                             rem_w = session_wall_deadline - time.monotonic()
                             if rem_w <= 0.0:
-                                call_cancel.set()
-                                if yield_cancel is not None:
-                                    yield_cancel.set()
+                                call_wall_event.set()
+                                if wall_event is not None:
+                                    wall_event.set()
                                 session.wall_deadline_exceeded = True
                                 raise _WallDeadlineExceeded()
                             t_call.join(timeout=min(0.05, rem_w))
