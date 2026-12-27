@@ -2001,6 +2001,263 @@ class _ResidentWorker(_SubprocessWorkerMixin):
             self._kill_locked()
 
 
+def _lane_pool_capacity(lane: str) -> int:
+    """Resolve current worker pool capacity from the process-wide compute governor."""
+
+    eff_lane = "gpu" if lane == "gpu" else "cpu"
+    attr = "gpu_governor" if eff_lane == "gpu" else "cpu_model_governor"
+    try:
+        from .. import governor as _gov_mod
+
+        gov_fn = getattr(_gov_mod, attr, None)
+        if callable(gov_fn):
+            cap = int(gov_fn().capacity)
+            if cap >= 1:
+                return cap
+    except Exception:
+        pass
+    return 1 if eff_lane == "gpu" else 2
+
+
+class _ResidentWorkerPool:
+    """Bounded lazy-spin-up pool of persistent ``worker_main.py`` subprocesses for one lane.
+
+    - Lazily allocates workers up to ``max_workers`` so single-job runs spawn only 1 subprocess.
+    - Coordinates concurrent checkouts via ``threading.Condition`` bounded by ``(timeout, cancel)``.
+    - Supports strict ``worker_idx`` affinity for stateful session handles while allowing stateless
+      ops (``warmup_stage_tsfm``, ``forecast_tsfm``, ``train_standalone``, ``predict_artifact*``)
+      to execute genuinely concurrently across all ``max_workers`` workers.
+    """
+
+    def __init__(
+        self,
+        lane: str,
+        max_workers: int | Callable[[], int],
+        worker_factory: Callable[[int], _ResidentWorker],
+        *,
+        python_resolver: Callable[[], Path] | None = None,
+    ) -> None:
+        self.lane = "gpu" if lane == "gpu" else "cpu"
+        self._max_workers_src = max_workers
+        self._worker_factory = worker_factory
+        self._python_resolver = python_resolver
+        self._cond = threading.Condition()
+        self._workers: list[_ResidentWorker | None] = []
+        self._busy: set[int] = set()
+        self._closed = False
+
+    @property
+    def max_workers(self) -> int:
+        raw = self._max_workers_src() if callable(self._max_workers_src) else self._max_workers_src
+        return max(1, int(raw))
+
+    @property
+    def workers(self) -> list[_ResidentWorker]:
+        with self._cond:
+            return [w for w in self._workers if w is not None]
+
+    def iter_workers(self) -> list[tuple[int, _ResidentWorker]]:
+        with self._cond:
+            return [(idx, w) for idx, w in enumerate(self._workers) if w is not None]
+
+    def worker_at(self, worker_idx: int) -> _ResidentWorker | None:
+        with self._cond:
+            if 0 <= worker_idx < len(self._workers):
+                return self._workers[worker_idx]
+            return None
+
+    def primary_worker(self) -> _ResidentWorker | None:
+        with self._cond:
+            if self._workers:
+                return self._workers[0]
+            return None
+
+    def set_primary_worker(self, worker: _ResidentWorker | None) -> None:
+        with self._cond:
+            if worker is None:
+                if self._workers:
+                    self._workers[0] = None
+                    while self._workers and self._workers[-1] is None:
+                        self._workers.pop()
+            else:
+                if not self._workers:
+                    self._workers.append(worker)
+                else:
+                    self._workers[0] = worker
+            self._cond.notify_all()
+
+    def ensure_primary_worker(self) -> _ResidentWorker:
+        target_py = self._python_resolver() if self._python_resolver is not None else None
+        stale: _ResidentWorker | None = None
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("ModelBroker is shut down")
+            cur = self._workers[0] if self._workers else None
+            if cur is not None and target_py is not None and cur.python_exe != target_py:
+                stale = cur
+                cur = None
+                self._workers[0] = None
+            if cur is None:
+                cur = self._worker_factory(0)
+                if not self._workers:
+                    self._workers.append(cur)
+                else:
+                    self._workers[0] = cur
+            result = cur
+        if stale is not None:
+            stale.stop()
+        return result
+
+    def checkout(
+        self,
+        *,
+        worker_idx: int | None = None,
+        timeout: float = 300.0,
+        cancel: threading.Event | None = None,
+    ) -> tuple[int, _ResidentWorker]:
+        eff_timeout = max(0.05, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        target_py = self._python_resolver() if self._python_resolver is not None else None
+        stale_to_stop: _ResidentWorker | None = None
+
+        with self._cond:
+            if worker_idx is not None:
+                idx = int(worker_idx)
+                if idx < 0:
+                    raise KeyError(f"invalid worker_idx {idx} for {self.lane} pool")
+                while idx in self._busy:
+                    if self._closed:
+                        raise RuntimeError("ModelBroker is shut down")
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError("model broker call cancelled")
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise TimeoutError(
+                            f"timed out waiting for {self.lane} worker[{idx}] after {eff_timeout:.1f}s"
+                        )
+                    self._cond.wait(timeout=min(0.2, rem))
+                if self._closed:
+                    raise RuntimeError("ModelBroker is shut down")
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("model broker call cancelled")
+                if idx >= len(self._workers) or self._workers[idx] is None:
+                    cap = self.max_workers
+                    if idx < cap:
+                        while len(self._workers) <= idx:
+                            self._workers.append(None)
+                        self._workers[idx] = self._worker_factory(idx)
+                    else:
+                        raise KeyError(f"unknown or expired worker_idx {idx} in {self.lane} pool")
+                chosen_w = self._workers[idx]
+                assert chosen_w is not None
+                self._busy.add(idx)
+                return idx, chosen_w
+
+            while True:
+                if self._closed:
+                    raise RuntimeError("ModelBroker is shut down")
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("model broker call cancelled")
+                cap = self.max_workers
+                # 1) Reuse an idle existing worker within capacity (prefer already-alive warm workers).
+                idle_alive: int | None = None
+                idle_any: int | None = None
+                scan_hi = min(len(self._workers), cap)
+                for i in range(scan_hi):
+                    if i in self._busy:
+                        continue
+                    w_i = self._workers[i]
+                    if w_i is None:
+                        continue
+                    if idle_any is None:
+                        idle_any = i
+                    if w_i.is_alive() and (target_py is None or w_i.python_exe == target_py):
+                        idle_alive = i
+                        break
+                pick_idx = idle_alive if idle_alive is not None else idle_any
+                if pick_idx is not None:
+                    w_pick = self._workers[pick_idx]
+                    assert w_pick is not None
+                    if (
+                        target_py is not None
+                        and w_pick.python_exe != target_py
+                        and (w_pick._can_recycle is None or w_pick._can_recycle())
+                    ):
+                        stale_to_stop = w_pick
+                        w_pick = self._worker_factory(pick_idx)
+                        self._workers[pick_idx] = w_pick
+                    self._busy.add(pick_idx)
+                    chosen_idx = pick_idx
+                    chosen_worker = w_pick
+                    break
+
+                # 2) Lazily spin up a new worker slot up to cap.
+                hole_idx: int | None = None
+                for i in range(scan_hi):
+                    if i not in self._busy and self._workers[i] is None:
+                        hole_idx = i
+                        break
+                if hole_idx is not None:
+                    w_new = self._worker_factory(hole_idx)
+                    self._workers[hole_idx] = w_new
+                    self._busy.add(hole_idx)
+                    chosen_idx = hole_idx
+                    chosen_worker = w_new
+                    break
+                if len(self._workers) < cap:
+                    new_idx = len(self._workers)
+                    w_new = self._worker_factory(new_idx)
+                    self._workers.append(w_new)
+                    self._busy.add(new_idx)
+                    chosen_idx = new_idx
+                    chosen_worker = w_new
+                    break
+
+                # 3) All cap workers are busy; wait bounded by (timeout, cancel).
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise TimeoutError(
+                        f"timed out waiting for free {self.lane} worker in pool (max_workers={cap}) "
+                        f"after {eff_timeout:.1f}s"
+                    )
+                self._cond.wait(timeout=min(0.2, rem))
+
+        if stale_to_stop is not None:
+            with contextlib.suppress(Exception):
+                stale_to_stop.stop()
+        return chosen_idx, chosen_worker
+
+    def release(self, worker_idx: int) -> None:
+        with self._cond:
+            self._busy.discard(int(worker_idx))
+            self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def borrow(
+        self,
+        *,
+        worker_idx: int | None = None,
+        timeout: float = 300.0,
+        cancel: threading.Event | None = None,
+    ) -> Iterator[tuple[int, _ResidentWorker]]:
+        idx, worker = self.checkout(worker_idx=worker_idx, timeout=timeout, cancel=cancel)
+        try:
+            yield idx, worker
+        finally:
+            self.release(idx)
+
+    def stop(self, *, mark_closed: bool = False) -> None:
+        with self._cond:
+            if mark_closed:
+                self._closed = True
+            to_stop = [w for w in self._workers if w is not None]
+            self._workers.clear()
+            self._busy.clear()
+            self._cond.notify_all()
+        for worker in to_stop:
+            worker.stop()
+
+
 _SANDBOX_RUNTIME_CACHE_LOCK = threading.Lock()
 _SANDBOX_RUNTIME_CACHE: dict[str, _sandbox.Runtime] = {}
 
@@ -3438,6 +3695,101 @@ class _HttpSession:
         self.session_id = session_id
 
 
+_TSFM_BATCH1_STORM_THRESHOLD = 16
+
+
+def _resolve_tsfm_masked_future_columns(
+    params: Mapping[str, Any] | None,
+    spec: Mapping[str, Any] | None,
+    future_columns: Sequence[str] = (),
+    *,
+    extra: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve explicit column names and role masks into a canonical sorted list of masked future columns."""
+
+    masked: set[str] = set()
+    if extra is not None:
+        masked.update(_canonical_mask_future_columns(extra))
+    raw_roles: list[str] = []
+    if isinstance(params, Mapping):
+        for k in ("masked_future_columns", "mask_future_columns"):
+            if params.get(k) is not None:
+                masked.update(_canonical_mask_future_columns(params.get(k)))
+        r_val = params.get("mask_future_roles")
+        if isinstance(r_val, str):
+            raw_roles = [r_val]
+        elif isinstance(r_val, (Sequence, set, frozenset)):
+            raw_roles = [str(r) for r in r_val if str(r or "").strip()]
+    if raw_roles:
+        target_roles = {canonical_role(r) for r in raw_roles if str(r or "").strip()}
+        raw_role_names = {str(r).strip().lower() for r in raw_roles if str(r or "").strip()}
+        role_by_col: dict[str, str] = {}
+        known_fcols: list[str] = [str(c) for c in future_columns if str(c).strip()]
+        pairings: dict[str, str] = {}
+        if isinstance(spec, Mapping):
+            for entry in spec.get("columns") or ():
+                if isinstance(entry, Mapping) and entry.get("name"):
+                    role_by_col[str(entry["name"])] = str(entry.get("role") or "")
+            for entry in spec.get("known_future_specs") or ():
+                if isinstance(entry, Mapping) and entry.get("name"):
+                    fname = str(entry["name"])
+                    if fname not in known_fcols:
+                        known_fcols.append(fname)
+                    if entry.get("role"):
+                        role_by_col[fname] = str(entry["role"])
+            for col in spec.get("known_future_columns") or ():
+                cname = str(col).strip()
+                if cname and cname not in known_fcols:
+                    known_fcols.append(cname)
+            raw_pairings = spec.get("future_pairings")
+            if isinstance(raw_pairings, Mapping):
+                pairings = {str(k): str(v) for k, v in raw_pairings.items()}
+        check_cols = known_fcols if known_fcols else list(role_by_col.keys())
+        for cname in check_cols:
+            raw_r = role_by_col.get(cname, "")
+            if not raw_r and cname in pairings:
+                raw_r = role_by_col.get(pairings[cname], "")
+            if not raw_r:
+                continue
+            if canonical_role(raw_r) in target_roles or str(raw_r).strip().lower() in raw_role_names:
+                masked.add(cname)
+    return sorted(masked)
+
+
+def _apply_tsfm_future_column_mask(
+    fut_arr: np.ndarray | None,
+    col_map_arr: np.ndarray | None,
+    future_columns: Sequence[str],
+    masked_columns: Sequence[str],
+) -> tuple[np.ndarray | None, np.ndarray | None, list[str]]:
+    """Drop ``masked_columns`` cleanly from ``fut_arr`` (2D or 3D), ``col_map_arr``, and ``future_columns``."""
+
+    fcols = [str(c) for c in future_columns]
+    if fut_arr is None or not masked_columns:
+        return fut_arr, col_map_arr, fcols
+    mask_set = {str(c).strip() for c in masked_columns if str(c).strip()}
+    if not mask_set:
+        return fut_arr, col_map_arr, fcols
+    n_f = int(fut_arr.shape[-1])
+    keep_idx = [
+        j
+        for j in range(n_f)
+        if (fcols[j] if j < len(fcols) else f"__future_col_{j}") not in mask_set
+    ]
+    if len(keep_idx) == n_f:
+        return fut_arr, col_map_arr, fcols
+    if not keep_idx:
+        return None, None, []
+    kept_arr = np.ascontiguousarray(fut_arr[..., keep_idx], dtype=np.float64)
+    kept_cols = [fcols[j] for j in keep_idx if j < len(fcols)]
+    kept_map = (
+        np.asarray(col_map_arr[keep_idx], dtype=np.int32)
+        if (col_map_arr is not None and col_map_arr.size >= max(keep_idx) + 1)
+        else col_map_arr
+    )
+    return kept_arr, kept_map, kept_cols
+
+
 class ModelBroker:
     """Trusted host-side orchestrator for pretrained model tools, causal trainers, and artifacts."""
 
@@ -3458,13 +3810,25 @@ class ModelBroker:
         self._ipc_parent = Path(tempfile.gettempdir()).resolve()
         self._ipc_root = Path(tempfile.mkdtemp(prefix="ecogym-broker-ipc-", dir=self._ipc_parent))
         self._worker_lock = threading.Lock()
-        self._worker: _ResidentWorker | None = None
-        self._gpu_worker: _ResidentWorker | None = None
+        self._cpu_pool = _ResidentWorkerPool(
+            "cpu",
+            lambda: _lane_pool_capacity("cpu"),
+            lambda idx: self._make_resident_worker("cpu", idx),
+            python_resolver=self._resolve_worker_python,
+        )
+        self._gpu_pool = _ResidentWorkerPool(
+            "gpu",
+            lambda: _lane_pool_capacity("gpu"),
+            lambda idx: self._make_resident_worker("gpu", idx),
+            python_resolver=self._resolve_worker_python,
+        )
         self._resolved_gpu_device: str = ""
         self._handles_lock = threading.Lock()
         self._session_handles: dict[str, dict[str, dict[str, Any]]] = {}
-        self._pending_close_sessions: dict[str, set[str]] = {"cpu": set(), "gpu": set()}
+        self._pending_close_sessions: dict[tuple[str, int], set[str]] = {}
         self._pending_recycle_lanes: set[str] = set()
+        self._session_tsfm_batch1_misses: dict[str, int] = {}
+        self._session_tsfm_auto_masks: dict[tuple[str, str, str], tuple[str, ...]] = {}
 
         self._warmup_lock = threading.Lock()
         self._stage_warmup_lru: collections.OrderedDict[tuple[str, str], np.ndarray] = collections.OrderedDict()
@@ -3522,23 +3886,79 @@ class ModelBroker:
             return resolved
         return Path(sys.executable)
 
-    def _clear_lane_session_handles(self, lane: str) -> None:
+    def _make_resident_worker(self, lane: str, worker_idx: int) -> _ResidentWorker:
+        eff_lane = "gpu" if lane == "gpu" else "cpu"
+        worker_dev = self.device if eff_lane == "gpu" else "cpu"
+        target_py = self._resolve_worker_python()
+        return _ResidentWorker(
+            target_py,
+            worker_dev,
+            self._ipc_root,
+            on_reset=lambda _l=eff_lane, _i=worker_idx: self._clear_worker_session_handles(_l, _i),
+            can_recycle=lambda _l=eff_lane, _i=worker_idx: not self._worker_has_active_handles(_l, _i),
+        )
+
+    @property
+    def _worker(self) -> _ResidentWorker | None:
+        return self._cpu_pool.primary_worker()
+
+    @_worker.setter
+    def _worker(self, value: _ResidentWorker | None) -> None:
+        self._cpu_pool.set_primary_worker(value)
+
+    @property
+    def _gpu_worker(self) -> _ResidentWorker | None:
+        return self._gpu_pool.primary_worker()
+
+    @_gpu_worker.setter
+    def _gpu_worker(self, value: _ResidentWorker | None) -> None:
+        self._gpu_pool.set_primary_worker(value)
+
+    def _pool_for_lane(self, lane: str) -> _ResidentWorkerPool:
+        return self._gpu_pool if lane == "gpu" else self._cpu_pool
+
+    def _clear_worker_session_handles(self, lane: str, worker_idx: int) -> None:
+        eff_lane = "gpu" if lane == "gpu" else "cpu"
+        widx = int(worker_idx)
         with self._handles_lock:
             for sid in list(self._session_handles):
                 handles = self._session_handles[sid]
                 for hid in list(handles):
-                    if handles[hid].get("lane", "cpu") == lane:
+                    rec = handles[hid]
+                    if rec.get("kind") != "custom" and rec.get("lane", "cpu") == eff_lane and int(
+                        rec.get("worker_idx", 0)
+                    ) == widx:
                         handles.pop(hid, None)
                 if not handles:
                     self._session_handles.pop(sid, None)
-            self._pending_close_sessions.get(lane, set()).clear()
+            self._pending_close_sessions.pop((eff_lane, widx), None)
+
+    def _clear_lane_session_handles(self, lane: str) -> None:
+        eff_lane = "gpu" if lane == "gpu" else "cpu"
+        with self._handles_lock:
+            for sid in list(self._session_handles):
+                handles = self._session_handles[sid]
+                for hid in list(handles):
+                    if handles[hid].get("kind") != "custom" and handles[hid].get("lane", "cpu") == eff_lane:
+                        handles.pop(hid, None)
+                if not handles:
+                    self._session_handles.pop(sid, None)
+            for key in [k for k in self._pending_close_sessions if k[0] == eff_lane]:
+                self._pending_close_sessions.pop(key, None)
 
     def _remember_handle(self, session_id: str, handle: str, record: dict[str, Any]) -> None:
         sid = str(session_id)
         lane = str(record.get("lane") or "cpu")
+        widx = int(record.get("worker_idx", 0))
         with self._handles_lock:
-            self._pending_close_sessions.setdefault(lane, set()).discard(sid)
-            self._session_handles.setdefault(sid, {})[str(handle)] = {**record, "lane": lane}
+            pending = self._pending_close_sessions.get((lane, widx))
+            if pending is not None:
+                pending.discard(sid)
+            self._session_handles.setdefault(sid, {})[str(handle)] = {
+                **record,
+                "lane": lane,
+                "worker_idx": widx,
+            }
 
     def _get_handle_record(self, session_id: str, handle: str, *, kind: str) -> dict[str, Any] | None:
         with self._handles_lock:
@@ -3710,10 +4130,28 @@ class ModelBroker:
             })
         return out
 
-    def _lane_has_active_handles_locked(self, lane: str) -> bool:
+    def _worker_has_active_handles_locked(self, lane: str, worker_idx: int) -> bool:
+        eff_lane = "gpu" if lane == "gpu" else "cpu"
+        widx = int(worker_idx)
         for handles in self._session_handles.values():
             for rec in handles.values():
-                if rec.get("kind") != "custom" and str(rec.get("lane") or "cpu") == lane:
+                if (
+                    rec.get("kind") != "custom"
+                    and str(rec.get("lane") or "cpu") == eff_lane
+                    and int(rec.get("worker_idx", 0)) == widx
+                ):
+                    return True
+        return False
+
+    def _worker_has_active_handles(self, lane: str, worker_idx: int) -> bool:
+        with self._handles_lock:
+            return self._worker_has_active_handles_locked(lane, worker_idx)
+
+    def _lane_has_active_handles_locked(self, lane: str) -> bool:
+        eff_lane = "gpu" if lane == "gpu" else "cpu"
+        for handles in self._session_handles.values():
+            for rec in handles.values():
+                if rec.get("kind") != "custom" and str(rec.get("lane") or "cpu") == eff_lane:
                     return True
         return False
 
@@ -3722,78 +4160,95 @@ class ModelBroker:
             return self._lane_has_active_handles_locked(lane)
 
     def _get_worker(self, lane: str = "cpu") -> _ResidentWorker:
-        target_py = self._resolve_worker_python()
+        if self._closed:
+            raise RuntimeError("ModelBroker is shut down")
+        return self._pool_for_lane(lane).ensure_primary_worker()
+
+    def _flush_pending_closes_on_worker(
+        self,
+        lane: str,
+        worker_idx: int,
+        worker: _ResidentWorker,
+        *,
+        blocking: bool = False,
+        timeout: float = 10.0,
+        cancel: threading.Event | None = None,
+    ) -> int:
         eff_lane = "gpu" if lane == "gpu" else "cpu"
-        attr = "_gpu_worker" if eff_lane == "gpu" else "_worker"
-        worker_dev = self.device if eff_lane == "gpu" else "cpu"
-        with self._worker_lock:
-            if self._closed:
-                raise RuntimeError("ModelBroker is shut down")
-            cur: _ResidentWorker | None = getattr(self, attr)
-            if cur is not None and cur.python_exe != target_py:
-                setattr(self, attr, None)
-                cur.stop()
-                cur = None
-            if cur is None:
-                cur = _ResidentWorker(
-                    target_py,
-                    worker_dev,
-                    self._ipc_root,
-                    on_reset=lambda _l=eff_lane: self._clear_lane_session_handles(_l),
-                    can_recycle=lambda _l=eff_lane: not self._lane_has_active_handles(_l),
+        key = (eff_lane, int(worker_idx))
+        with self._handles_lock:
+            pending = self._pending_close_sessions.get(key)
+            if not pending:
+                return 0
+            sids = sorted(pending)
+            pending.clear()
+        if not worker.is_alive():
+            return 0
+        eff_close_timeout = max(0.5, min(10.0, float(timeout)))
+
+        def _requeue() -> None:
+            with self._handles_lock:
+                for sid in sids:
+                    sess_h = self._session_handles.get(sid) or {}
+                    if not any(
+                        h.get("kind") != "custom"
+                        and str(h.get("lane") or "cpu") == eff_lane
+                        and int(h.get("worker_idx", 0)) == key[1]
+                        for h in sess_h.values()
+                    ):
+                        self._pending_close_sessions.setdefault(key, set()).add(sid)
+
+        if blocking:
+            try:
+                res = worker.call(
+                    {"op": "close_session", "session_ids": sids},
+                    timeout=eff_close_timeout,
+                    cancel=cancel,
                 )
-                setattr(self, attr, cur)
-            return cur
+                return int(res.get("closed", 0))
+            except Exception:
+                _requeue()
+                return 0
+        res = worker.try_call_nonblocking(
+            {"op": "close_session", "session_ids": sids},
+            timeout=min(5.0, eff_close_timeout),
+        )
+        if res is None:
+            _requeue()
+            return 0
+        return int(res.get("closed", 0))
 
     def _flush_pending_closes(
         self,
         *,
         lane: str | None = None,
+        worker_idx: int | None = None,
         blocking: bool = False,
         timeout: float = 10.0,
         cancel: threading.Event | None = None,
     ) -> int:
         lanes = [lane] if lane in ("cpu", "gpu") else ["cpu", "gpu"]
         total_closed = 0
-        eff_close_timeout = max(0.5, min(10.0, float(timeout)))
-        for ln in lanes:
-            with self._handles_lock:
-                pending = self._pending_close_sessions.setdefault(ln, set())
-                if not pending:
-                    continue
-                sids = sorted(pending)
-                pending.clear()
-            with self._worker_lock:
-                worker = self._gpu_worker if ln == "gpu" else self._worker
+        with self._handles_lock:
+            targets = [
+                k
+                for k, pending in self._pending_close_sessions.items()
+                if pending and k[0] in lanes and (worker_idx is None or k[1] == int(worker_idx))
+            ]
+        for ln, widx in targets:
+            worker = self._pool_for_lane(ln).worker_at(widx)
             if worker is None or not worker.is_alive():
-                continue
-            if blocking:
-                try:
-                    res = worker.call(
-                        {"op": "close_session", "session_ids": sids},
-                        timeout=eff_close_timeout,
-                        cancel=cancel,
-                    )
-                    total_closed += int(res.get("closed", 0))
-                except Exception:
-                    with self._handles_lock:
-                        for sid in sids:
-                            sess_h = self._session_handles.get(sid) or {}
-                            if not any(h.get("lane", "cpu") == ln for h in sess_h.values()):
-                                self._pending_close_sessions.setdefault(ln, set()).add(sid)
-                continue
-            res = worker.try_call_nonblocking(
-                {"op": "close_session", "session_ids": sids},
-                timeout=min(5.0, eff_close_timeout),
-            )
-            if res is None:
                 with self._handles_lock:
-                    for sid in sids:
-                        sess_h = self._session_handles.get(sid) or {}
-                        if not any(h.get("lane", "cpu") == ln for h in sess_h.values()):
-                            self._pending_close_sessions.setdefault(ln, set()).add(sid)
+                    self._pending_close_sessions.pop((ln, widx), None)
                 continue
-            total_closed += int(res.get("closed", 0))
+            total_closed += self._flush_pending_closes_on_worker(
+                ln,
+                widx,
+                worker,
+                blocking=blocking,
+                timeout=timeout,
+                cancel=cancel,
+            )
         return total_closed
 
     def _worker_call_with_arrays(
@@ -3805,6 +4260,8 @@ class ModelBroker:
         expect_out_arrays: bool = True,
         device: str | None = None,
         lane: str | None = None,
+        worker_idx: int | None = None,
+        worker_idx_out: list[int] | None = None,
         timeout: float | None = None,
         cancel: threading.Event | None = None,
     ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -3833,41 +4290,58 @@ class ModelBroker:
                 timeout=slot_rem,
             )
             with slot_cm:
-                if cancel is None or not cancel.is_set():
-                    flush_rem = call_deadline - time.monotonic()
-                    with contextlib.suppress(Exception):
-                        if flush_rem >= 1.5:
-                            self._flush_pending_closes(
-                                lane=eff_lane,
-                                blocking=True,
-                                timeout=min(10.0, flush_rem * 0.5),
-                                cancel=cancel,
-                            )
-                        else:
-                            self._flush_pending_closes(lane=eff_lane, blocking=False, cancel=cancel)
                 rem = call_deadline - time.monotonic()
                 if rem <= 0.0:
                     raise _ComputeSlotWaitTimeoutError(
                         f"model worker op {op!r} timed out waiting for {eff_lane} compute slot lock "
                         f"after {eff_timeout:.1f}s"
                     )
-                worker = self._get_worker(lane=eff_lane)
-                result = worker.call(
-                    payload,
-                    timeout=rem,
-                    cancel=cancel,
-                )
-                if isinstance(result, dict) and not _extract_device_used(result):
-                    fallback_dev = (
-                        "cpu"
-                        if eff_lane == "cpu"
-                        else (
-                            _normalize_device_label(getattr(worker, "resolved_device", ""))
-                            or _normalize_device_label(payload.get("device"))
+                pool = self._pool_for_lane(eff_lane)
+                with pool.borrow(worker_idx=worker_idx, timeout=rem, cancel=cancel) as (chosen_idx, worker):
+                    if worker_idx_out is not None:
+                        worker_idx_out.clear()
+                        worker_idx_out.append(chosen_idx)
+                    if cancel is None or not cancel.is_set():
+                        flush_rem = call_deadline - time.monotonic()
+                        with contextlib.suppress(Exception):
+                            if flush_rem >= 1.5:
+                                self._flush_pending_closes_on_worker(
+                                    eff_lane,
+                                    chosen_idx,
+                                    worker,
+                                    blocking=True,
+                                    timeout=min(10.0, flush_rem * 0.5),
+                                    cancel=cancel,
+                                )
+                            else:
+                                self._flush_pending_closes_on_worker(
+                                    eff_lane,
+                                    chosen_idx,
+                                    worker,
+                                    blocking=False,
+                                    cancel=cancel,
+                                )
+                    rem_exec = call_deadline - time.monotonic()
+                    if rem_exec <= 0.0:
+                        raise TimeoutError(
+                            f"model worker op {op!r} timed out after {eff_timeout:.1f}s"
                         )
+                    result = worker.call(
+                        payload,
+                        timeout=rem_exec,
+                        cancel=cancel,
                     )
-                    if fallback_dev:
-                        result = {**result, "device": fallback_dev, "device_used": fallback_dev}
+                    if isinstance(result, dict) and not _extract_device_used(result):
+                        fallback_dev = (
+                            "cpu"
+                            if eff_lane == "cpu"
+                            else (
+                                _normalize_device_label(getattr(worker, "resolved_device", ""))
+                                or _normalize_device_label(payload.get("device"))
+                            )
+                        )
+                        if fallback_dev:
+                            result = {**result, "device": fallback_dev, "device_used": fallback_dev}
 
             out_arrays: dict[str, np.ndarray] = {}
             if expect_out_arrays and resp_path.is_file():
@@ -3892,12 +4366,8 @@ class ModelBroker:
         return self._default_http_token
 
     def stop_worker(self) -> None:
-        with self._worker_lock:
-            workers = [w for w in (self._worker, self._gpu_worker) if w is not None]
-            self._worker = None
-            self._gpu_worker = None
-        for worker in workers:
-            worker.stop()
+        self._cpu_pool.stop(mark_closed=False)
+        self._gpu_pool.stop(mark_closed=False)
 
     def _retire_sandbox_workers_locked(
         self, workers: Sequence[_SandboxedInferenceWorker]
@@ -4013,36 +4483,40 @@ class ModelBroker:
     def recycle_workers_after_package_install(self) -> dict[str, int]:
         """Recycle warm resident & sandbox workers so newly installed packages become visible.
 
-        Defer recycling any resident lane that currently holds live session handles so concurrent
-        episodes never lose fitted tabular/sequence handles mid-run; deferred lanes recycle
+        Defer recycling any resident worker that currently holds live session handles so concurrent
+        episodes never lose fitted tabular/sequence handles mid-run; deferred workers recycle
         automatically once their final active session closes.
         """
 
         recycled_resident = 0
         deferred_resident = 0
-        with self._worker_lock:
-            lane_workers: list[tuple[str, _ResidentWorker]] = []
-            if self._worker is not None:
-                lane_workers.append(("cpu", self._worker))
-            if self._gpu_worker is not None:
-                lane_workers.append(("gpu", self._gpu_worker))
-        for lane, w in lane_workers:
+        lane_workers: list[tuple[str, int, _ResidentWorker]] = []
+        for idx, w in self._cpu_pool.iter_workers():
+            lane_workers.append(("cpu", idx, w))
+        for idx, w in self._gpu_pool.iter_workers():
+            lane_workers.append(("gpu", idx, w))
+        deferred_lanes: set[str] = set()
+        for lane, widx, w in lane_workers:
             with self._handles_lock:
-                has_handles = self._lane_has_active_handles_locked(lane)
+                has_handles = self._worker_has_active_handles_locked(lane, widx)
                 if has_handles:
                     self._pending_recycle_lanes.add(lane)
                     w._pending_recycle = True
-                else:
-                    self._pending_recycle_lanes.discard(lane)
             if has_handles:
+                deferred_lanes.add(lane)
                 deferred_resident += 1
                 continue
             if w.recycle():
                 recycled_resident += 1
             elif w._pending_recycle:
+                deferred_lanes.add(lane)
                 with self._handles_lock:
                     self._pending_recycle_lanes.add(lane)
                 deferred_resident += 1
+        with self._handles_lock:
+            for ln in ("cpu", "gpu"):
+                if ln not in deferred_lanes:
+                    self._pending_recycle_lanes.discard(ln)
         with self._sandbox_infer_lock:
             sb_workers = list(self._sandbox_infer_lru.values())
             self._sandbox_infer_lru.clear()
@@ -4074,9 +4548,13 @@ class ModelBroker:
 
     def close_session(self, session_id: str) -> int:
         sid = str(session_id)
+        with self._stage_dense_stats_lock:
+            self._session_tsfm_batch1_misses.pop(sid, None)
+            for am_key in [k for k in self._session_tsfm_auto_masks if k[0] == sid]:
+                self._session_tsfm_auto_masks.pop(am_key, None)
         custom_records: list[dict[str, Any]] = []
-        lanes: set[str] = set()
-        ready_recycle_lanes: list[str] = []
+        worker_targets: set[tuple[str, int]] = set()
+        ready_recycle_targets: list[tuple[str, int]] = []
         with self._handles_lock:
             removed = self._session_handles.pop(sid, None)
             if not removed:
@@ -4085,12 +4563,13 @@ class ModelBroker:
                 if rec.get("kind") == "custom":
                     custom_records.append(rec)
                 else:
-                    lanes.add(str(rec.get("lane") or "cpu"))
-            for ln in lanes:
-                self._pending_close_sessions.setdefault(ln, set()).add(sid)
-                if ln in self._pending_recycle_lanes and not self._lane_has_active_handles_locked(ln):
-                    self._pending_recycle_lanes.discard(ln)
-                    ready_recycle_lanes.append(ln)
+                    ln = "gpu" if str(rec.get("lane") or "cpu") == "gpu" else "cpu"
+                    widx = int(rec.get("worker_idx", 0))
+                    worker_targets.add((ln, widx))
+            for ln, widx in worker_targets:
+                self._pending_close_sessions.setdefault((ln, widx), set()).add(sid)
+                if ln in self._pending_recycle_lanes and not self._worker_has_active_handles_locked(ln, widx):
+                    ready_recycle_targets.append((ln, widx))
         if custom_records:
             with self._sandbox_infer_lock:
                 sess_keys = [k for k in self._sandbox_infer_lru if len(k) >= 2 and k[0] == "custom" and k[1] == sid]
@@ -4101,17 +4580,22 @@ class ModelBroker:
                     sb_w.stop()
             self._cleanup_custom_handle_records(custom_records)
         closed_n = self._flush_pending_closes(blocking=False)
-        if ready_recycle_lanes:
-            with self._worker_lock:
-                workers_to_recycle = [
-                    (ln, self._gpu_worker if ln == "gpu" else self._worker) for ln in ready_recycle_lanes
-                ]
-            for ln, w in workers_to_recycle:
+        if ready_recycle_targets:
+            touched_lanes: set[str] = set()
+            for ln, widx in ready_recycle_targets:
+                touched_lanes.add(ln)
+                w = self._pool_for_lane(ln).worker_at(widx)
                 if w is None:
                     continue
-                if self._lane_has_active_handles(ln) or (not w.recycle() and w._pending_recycle):
-                    with self._handles_lock:
-                        self._pending_recycle_lanes.add(ln)
+                if not self._worker_has_active_handles(ln, widx):
+                    w.recycle()
+            for ln in touched_lanes:
+                still_pending = any(
+                    w._pending_recycle for _, w in self._pool_for_lane(ln).iter_workers()
+                )
+                with self._handles_lock:
+                    if not still_pending and not self._lane_has_active_handles_locked(ln):
+                        self._pending_recycle_lanes.discard(ln)
         return closed_n
 
     def close(self) -> None:
@@ -4127,7 +4611,11 @@ class ModelBroker:
                 server.shutdown()
             with contextlib.suppress(Exception):
                 server.server_close()
-        self.stop_worker()
+        self._cpu_pool.stop(mark_closed=True)
+        self._gpu_pool.stop(mark_closed=True)
+        with self._stage_dense_stats_lock:
+            self._session_tsfm_batch1_misses.clear()
+            self._session_tsfm_auto_masks.clear()
         with self._sandbox_infer_lock:
             sb_workers = list(self._sandbox_infer_lru.values())
             self._sandbox_infer_lru.clear()
@@ -4208,6 +4696,18 @@ class ModelBroker:
         if hist.shape[0] > context_length:
             hist = hist[-int(context_length) :]
         eff_params, _, _ = self._prepare_tsfm_params(model_id, context_length, params)
+        req_fcols_single = [
+            str(c)
+            for c in (
+                eff_params.get("future_columns")
+                or (spec.get("known_future_columns") if isinstance(spec, Mapping) else ())
+                or ()
+            )
+        ]
+        sorted_masked_single = _resolve_tsfm_masked_future_columns(eff_params, spec, req_fcols_single)
+        eff_params.pop("masked_future_columns", None)
+        eff_params.pop("mask_future_columns", None)
+        eff_params.pop("mask_future_roles", None)
 
         in_arrays: dict[str, np.ndarray] = {"history": hist}
         if covariates is not None:
@@ -4220,14 +4720,28 @@ class ModelBroker:
                 cov_arr = cov_arr[:, -hist.shape[0] :, :]
             in_arrays["covariates"] = cov_arr
         if future_covariates is not None:
-            fcov_arr = np.asarray(future_covariates, dtype=np.float64)
-            if fcov_arr.ndim == 1:
+            fcov_arr: np.ndarray | None = np.asarray(future_covariates, dtype=np.float64)
+            if fcov_arr is not None and fcov_arr.ndim == 1:
                 fcov_arr = fcov_arr[:, None]
-            in_arrays["future_covariates"] = fcov_arr
-            if future_to_past_col_map is not None:
-                in_arrays["future_to_past_col_map"] = np.asarray(
-                    future_to_past_col_map, dtype=np.int32
-                ).reshape(-1)
+            f2p_arr: np.ndarray | None = (
+                np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+                if future_to_past_col_map is not None
+                else None
+            )
+            if fcov_arr is not None and sorted_masked_single:
+                fcov_arr, f2p_arr, kept_single_fcols = _apply_tsfm_future_column_mask(
+                    fcov_arr, f2p_arr, req_fcols_single, sorted_masked_single
+                )
+                if kept_single_fcols:
+                    eff_params["future_columns"] = kept_single_fcols
+                else:
+                    eff_params.pop("future_columns", None)
+            if fcov_arr is not None and fcov_arr.size > 0:
+                in_arrays["future_covariates"] = fcov_arr
+                if f2p_arr is not None:
+                    in_arrays["future_to_past_col_map"] = f2p_arr
+            else:
+                eff_params.pop("future_columns", None)
 
         key_meta = {
             "op": "forecast_tsfm",
@@ -4236,6 +4750,7 @@ class ModelBroker:
             "targets": list(spec.get("targets") or []),
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
+            **({"masked_future_columns": sorted_masked_single} if sorted_masked_single else {}),
             **_extract_tsfm_cache_spec_fields(spec),
             **(dict(cache_meta or {})),
         }
@@ -4332,6 +4847,7 @@ class ModelBroker:
         eff_cache: ModelCache,
         fit_segment_id: np.ndarray | None = None,
         stage_segment_id: np.ndarray | None = None,
+        masked_future_columns: Sequence[str] | None = None,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -4340,6 +4856,7 @@ class ModelBroker:
         int,
         np.ndarray | None,
         np.ndarray | None,
+        list[str],
         dict[str, Any],
         str,
     ]:
@@ -4347,9 +4864,17 @@ class ModelBroker:
         fit_aligned = _align_target_columns(fit_values, columns, spec)
         stage_aligned = _align_target_columns(stage_values, columns, spec)
         eff_params, uses_cov, eff_max_cov = self._prepare_tsfm_params(model_id, context_length, params)
+        sorted_masked = _resolve_tsfm_masked_future_columns(
+            eff_params, spec, future_columns, extra=masked_future_columns
+        )
+        eff_params.pop("masked_future_columns", None)
+        eff_params.pop("mask_future_columns", None)
+        eff_params.pop("mask_future_roles", None)
+        eff_params.pop("future_columns", None)
 
         stage_fut_arr: np.ndarray | None = None
         col_map_arr: np.ndarray | None = None
+        eff_future_columns: list[str] = [str(c) for c in future_columns]
         if stage_future is not None:
             raw_fut = np.asarray(stage_future, dtype=np.float64)
             if raw_fut.ndim == 2:
@@ -4365,10 +4890,14 @@ class ModelBroker:
                     n_future_cols=stage_fut_arr.shape[2],
                     n_past_cols=n_past_cols,
                     columns=columns,
-                    future_columns=future_columns,
+                    future_columns=eff_future_columns,
                     future_to_past_col_map=future_to_past_col_map,
                     spec=spec,
                 )
+                if sorted_masked:
+                    stage_fut_arr, col_map_arr, eff_future_columns = _apply_tsfm_future_column_mask(
+                        stage_fut_arr, col_map_arr, eff_future_columns, sorted_masked
+                    )
 
         dense_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
@@ -4385,6 +4914,7 @@ class ModelBroker:
             "targets": list(spec.get("targets") or []),
             "horizons": [int(h) for h in (spec.get("horizons") or [1])],
             "params": eff_params,
+            **({"masked_future_columns": sorted_masked} if sorted_masked else {}),
             **_extract_tsfm_cache_spec_fields(spec),
         }
         dense_arrays: dict[str, np.ndarray] = {
@@ -4398,7 +4928,7 @@ class ModelBroker:
         if stage_segment_id is not None:
             dense_arrays["stage_segment_id"] = _coerce_segment_id_array(stage_segment_id)
         if stage_fut_arr is not None and col_map_arr is not None:
-            dense_meta["future_columns"] = [str(c) for c in future_columns]
+            dense_meta["future_columns"] = list(eff_future_columns)
             dense_meta["future_to_past_col_map"] = col_map_arr.tolist()
             dense_arrays["stage_future"] = stage_fut_arr
         dense_key = eff_cache.make_key("infer", dense_meta, dense_arrays)
@@ -4410,6 +4940,7 @@ class ModelBroker:
             eff_max_cov,
             stage_fut_arr,
             col_map_arr,
+            eff_future_columns,
             dense_meta,
             dense_key,
         )
@@ -4501,6 +5032,7 @@ class ModelBroker:
         stage_future: np.ndarray | None = None,
         future_columns: Sequence[str] = (),
         future_to_past_col_map: Sequence[int] | None = None,
+        masked_future_columns: Sequence[str] | None = None,
         fit_segment_id: np.ndarray | None = None,
         stage_segment_id: np.ndarray | None = None,
         context_length: int = 512,
@@ -4523,6 +5055,7 @@ class ModelBroker:
             eff_max_cov,
             stage_fut_arr,
             col_map_arr,
+            eff_future_columns,
             key_meta,
             stage_key,
         ) = self._prepare_tsfm_warmup_inputs(
@@ -4544,6 +5077,7 @@ class ModelBroker:
             eff_cache=eff_cache,
             fit_segment_id=fit_segment_id,
             stage_segment_id=stage_segment_id,
+            masked_future_columns=masked_future_columns,
         )
         lru_key = (str(eff_cache.root.resolve()), stage_key)
         eff_timeout = max(1.0, float(timeout))
@@ -4634,7 +5168,7 @@ class ModelBroker:
                 eff_max_cov=eff_max_cov,
                 stage_fut_slice=stage_fut_arr,
                 col_map_arr=col_map_arr,
-                future_columns=future_columns,
+                future_columns=eff_future_columns,
             )
             worker_tsfm_params = dict(eff_params)
             if columns and "history_columns" not in worker_tsfm_params:
@@ -4644,7 +5178,7 @@ class ModelBroker:
                     fit_aligned=fit_aligned,
                     col_map_arr=col_map_arr,
                     spec=spec,
-                    future_columns=future_columns,
+                    future_columns=eff_future_columns,
                 )
                 if kept_fcols:
                     worker_tsfm_params["future_columns"] = kept_fcols
@@ -4731,6 +5265,7 @@ class ModelBroker:
         stage_future: np.ndarray | None = None,
         future_columns: Sequence[str] = (),
         future_to_past_col_map: Sequence[int] | None = None,
+        masked_future_columns: Sequence[str] | None = None,
         fit_segment_id: np.ndarray | None = None,
         stage_segment_id: np.ndarray | None = None,
         context_length: int = 512,
@@ -4771,6 +5306,7 @@ class ModelBroker:
             eff_max_cov,
             stage_fut_arr,
             col_map_arr,
+            eff_future_columns,
             dense_meta,
             dense_key,
         ) = self._prepare_tsfm_warmup_inputs(
@@ -4792,6 +5328,7 @@ class ModelBroker:
             eff_cache=eff_cache,
             fit_segment_id=fit_segment_id,
             stage_segment_id=stage_segment_id,
+            masked_future_columns=masked_future_columns,
         )
         n_stage = int(stage_aligned.shape[0])
         if int(pos_arr[0]) < 0 or int(pos_arr[-1]) >= n_stage:
@@ -4917,7 +5454,7 @@ class ModelBroker:
                 eff_max_cov=eff_max_cov,
                 stage_fut_slice=stage_fut_arr[pos_arr] if stage_fut_arr is not None else None,
                 col_map_arr=col_map_arr,
-                future_columns=future_columns,
+                future_columns=eff_future_columns,
             )
             worker_probe_params = dict(eff_params)
             if columns and "history_columns" not in worker_probe_params:
@@ -4927,7 +5464,7 @@ class ModelBroker:
                     fit_aligned=fit_aligned,
                     col_map_arr=col_map_arr,
                     spec=spec,
-                    future_columns=future_columns,
+                    future_columns=eff_future_columns,
                 )
                 if kept_fcols_p:
                     worker_probe_params["future_columns"] = kept_fcols_p
@@ -5065,6 +5602,7 @@ class ModelBroker:
         if action_monotonicity is not None:
             cfg_dict["action_monotonicity"] = action_monotonicity
         tab_lane = _classify_worker_lane("fit_tabular", {"model_id": model_id})
+        used_widx: list[int] = []
         res, _ = self._worker_call_with_arrays(
             "fit_tabular",
             {
@@ -5077,6 +5615,7 @@ class ModelBroker:
             expect_out_arrays=False,
             device=eff_device,
             lane=tab_lane,
+            worker_idx_out=used_widx,
             timeout=timeout,
             cancel=cancel,
         )
@@ -5103,6 +5642,7 @@ class ModelBroker:
                 "kind": "tabular",
                 "fp": fit_fp,
                 "lane": tab_lane,
+                "worker_idx": used_widx[0] if used_widx else 0,
                 **({"device_used": dev_used} if dev_used else {}),
             },
         )
@@ -5148,6 +5688,7 @@ class ModelBroker:
             {"X_test": x_arr},
             expect_out_arrays=True,
             lane=str(rec.get("lane") or "cpu"),
+            worker_idx=int(rec.get("worker_idx", 0)),
             timeout=timeout,
             cancel=cancel,
         )
@@ -5193,12 +5734,12 @@ class ModelBroker:
         sid = str(session_id)
 
         results: list[np.ndarray | None] = [None] * len(requests)
-        misses_by_lane: dict[str, list[tuple[str, str, np.ndarray, list[int]]]] = {}
-        miss_index: dict[tuple[str, str], list[int]] = {}
+        misses_by_worker: dict[tuple[str, int], list[tuple[str, str, np.ndarray, list[int]]]] = {}
+        miss_index: dict[tuple[str, int, str], list[int]] = {}
         any_miss = False
         batch_devs: set[str] = set()
 
-        prepared: list[tuple[int, str, str, str, np.ndarray, str]] = []
+        prepared: list[tuple[int, str, str, int, str, np.ndarray, str]] = []
         for idx, (handle, x_test) in enumerate(requests):
             h_str = str(handle)
             rec = self._get_handle_record(sid, h_str, kind="tabular")
@@ -5215,11 +5756,12 @@ class ModelBroker:
                 {"X_test": x_arr},
             )
             lane = str(rec.get("lane") or "cpu")
+            widx = int(rec.get("worker_idx", 0))
             rec_dev = _normalize_device_label(rec.get("device_used"))
-            prepared.append((idx, h_str, lane, mem_key, x_arr, rec_dev))
+            prepared.append((idx, h_str, lane, widx, mem_key, x_arr, rec_dev))
 
         with self._handle_pred_lock:
-            for idx, h_str, lane, mem_key, x_arr, rec_dev in prepared:
+            for idx, h_str, lane, widx, mem_key, x_arr, rec_dev in prepared:
                 cached = self._handle_pred_lru.get(mem_key)
                 if cached is not None:
                     self._handle_pred_lru.move_to_end(mem_key)
@@ -5231,14 +5773,14 @@ class ModelBroker:
                     any_miss = True
                     if rec_dev:
                         batch_devs.add(rec_dev)
-                    dedup_key = (lane, mem_key)
+                    dedup_key = (lane, widx, mem_key)
                     existing_targets = miss_index.get(dedup_key)
                     if existing_targets is not None:
                         existing_targets.append(idx)
                     else:
                         targets = [idx]
                         miss_index[dedup_key] = targets
-                        misses_by_lane.setdefault(lane, []).append((mem_key, h_str, x_arr, targets))
+                        misses_by_worker.setdefault((lane, widx), []).append((mem_key, h_str, x_arr, targets))
 
         if not any_miss:
             pri_dev = (
@@ -5249,7 +5791,7 @@ class ModelBroker:
             _record_meta_device(meta_out, pri_dev)
             return [r for r in results if r is not None], True
 
-        for lane, lane_misses in misses_by_lane.items():
+        for (lane, widx), lane_misses in misses_by_worker.items():
             in_arrays = {f"X_{j}": x_arr for j, (_, _, x_arr, _) in enumerate(lane_misses)}
             handles = [h_str for _, h_str, _, _ in lane_misses]
             res, out = self._worker_call_with_arrays(
@@ -5258,6 +5800,7 @@ class ModelBroker:
                 in_arrays,
                 expect_out_arrays=True,
                 lane=lane,
+                worker_idx=widx,
                 timeout=timeout,
                 cancel=cancel,
             )
@@ -5326,6 +5869,7 @@ class ModelBroker:
         if segment_id is not None:
             in_arrays["segment_id"] = _coerce_segment_id_array(segment_id)
         seq_lane = _classify_worker_lane("fit_sequence", {"trainer_id": trainer_id})
+        used_seq_widx: list[int] = []
         res, _ = self._worker_call_with_arrays(
             "fit_sequence",
             {
@@ -5340,6 +5884,7 @@ class ModelBroker:
             expect_out_arrays=False,
             device=eff_device,
             lane=seq_lane,
+            worker_idx_out=used_seq_widx,
             timeout=timeout,
             cancel=cancel,
         )
@@ -5368,6 +5913,7 @@ class ModelBroker:
                 "kind": "sequence",
                 "fp": fit_fp,
                 "lane": seq_lane,
+                "worker_idx": used_seq_widx[0] if used_seq_widx else 0,
                 "targets": list(spec_dict.get("targets") or []),
                 "horizons": [int(h) for h in (spec_dict.get("horizons") or [])],
                 "future_columns": fut_cols,
@@ -5445,6 +5991,7 @@ class ModelBroker:
             in_arrays,
             expect_out_arrays=True,
             lane=str(rec.get("lane") or "cpu"),
+            worker_idx=int(rec.get("worker_idx", 0)),
             timeout=timeout,
             cancel=cancel,
         )
@@ -5855,11 +6402,10 @@ class ModelBroker:
         explicit = _normalize_device_label(eff_device)
         if explicit:
             return explicit
-        with self._worker_lock:
-            gpu_w = self._gpu_worker
-            w_dev = _normalize_device_label(getattr(gpu_w, "resolved_device", "")) if gpu_w is not None else ""
-        if w_dev:
-            return w_dev
+        for _, gpu_w in self._gpu_pool.iter_workers():
+            w_dev = _normalize_device_label(getattr(gpu_w, "resolved_device", ""))
+            if w_dev:
+                return w_dev
         if self._resolved_gpu_device:
             return self._resolved_gpu_device
         return _detect_default_cache_device()
@@ -9869,6 +10415,8 @@ class ModelBroker:
                     )
                 else:
                     use_known_future = bool(raw_ukf)
+                tsfm_warning: str | None = None
+                tsfm_storm_meta: dict[str, Any] | None = None
                 if payload.get("source") == "raw_history":
                     req_spec = (
                         payload.get("spec")
@@ -10102,12 +10650,21 @@ class ModelBroker:
                                     use_short_raw_tail = tail_sl
                         use_modified_raw_future = False
                         sub_f_2d: np.ndarray | None = None
+                        stage_fcols_list = [str(c) for c in future_columns]
+                        explicit_masked = _resolve_tsfm_masked_future_columns(params, req_spec, stage_fcols_list)
+                        detected_masked: list[str] = list(explicit_masked)
+                        auto_mask_key = (str(session_id), str(model_id), str(stage))
+                        with self._stage_dense_stats_lock:
+                            prev_auto_mask = self._session_tsfm_auto_masks.get(auto_mask_key, ())
+
                         if sub_raw_fcov is not None:
                             sub_f_2d = np.asarray(sub_raw_fcov, dtype=np.float64)
                             if sub_f_2d.ndim == 1:
                                 sub_f_2d = sub_f_2d[:, None]
                             if sub_f_2d.size > 0:
                                 raw_fut_matches = False
+                                explicit_set = set(explicit_masked)
+                                req_fcols_sub = [str(c) for c in (params.get("future_columns") or ())]
                                 if stage_future is not None:
                                     sf_chk = np.asarray(stage_future, dtype=np.float64)
                                     if sf_chk.ndim == 2:
@@ -10115,10 +10672,92 @@ class ModelBroker:
                                     pos_i_chk = int(position)
                                     if sf_chk.ndim == 3 and 0 <= pos_i_chk < sf_chk.shape[0]:
                                         exp_f_chk = sf_chk[pos_i_chk]
-                                        raw_fut_matches = bool(
-                                            sub_f_2d.shape == exp_f_chk.shape
-                                            and np.array_equal(sub_f_2d, exp_f_chk, equal_nan=True)
-                                        )
+                                        if sub_f_2d.shape == exp_f_chk.shape and (
+                                            not req_fcols_sub or req_fcols_sub == stage_fcols_list
+                                        ):
+                                            def _col_name_at(idx_c: int) -> str:
+                                                return (
+                                                    stage_fcols_list[idx_c]
+                                                    if idx_c < len(stage_fcols_list)
+                                                    else f"__future_col_{idx_c}"
+                                                )
+
+                                            diff_cols = [
+                                                j
+                                                for j in range(exp_f_chk.shape[1])
+                                                if not np.array_equal(
+                                                    sub_f_2d[:, j], exp_f_chk[:, j], equal_nan=True
+                                                )
+                                            ]
+                                            if not diff_cols:
+                                                raw_fut_matches = True
+                                                if prev_auto_mask:
+                                                    col_to_j = {
+                                                        _col_name_at(j): j for j in range(exp_f_chk.shape[1])
+                                                    }
+                                                    if all(
+                                                        c in col_to_j
+                                                        and bool(np.all(np.isnan(sub_f_2d[:, col_to_j[c]])))
+                                                        for c in prev_auto_mask
+                                                    ):
+                                                        detected_masked = sorted(explicit_set | set(prev_auto_mask))
+                                            elif all(
+                                                (_col_name_at(j) in explicit_set)
+                                                or bool(np.all(np.isnan(sub_f_2d[:, j])))
+                                                for j in diff_cols
+                                            ):
+                                                # Auto-detected column-masked future (e.g. fut_df[action] = np.nan):
+                                                # drop those masked columns and route straight to dense warmup!
+                                                raw_fut_matches = True
+                                                auto_cols = {
+                                                    _col_name_at(j)
+                                                    for j in diff_cols
+                                                    if bool(np.all(np.isnan(sub_f_2d[:, j])))
+                                                }
+                                                if prev_auto_mask:
+                                                    col_to_j = {
+                                                        _col_name_at(j): j for j in range(exp_f_chk.shape[1])
+                                                    }
+                                                    for prev_c in prev_auto_mask:
+                                                        if prev_c in col_to_j and bool(
+                                                            np.all(np.isnan(sub_f_2d[:, col_to_j[prev_c]]))
+                                                        ):
+                                                            auto_cols.add(prev_c)
+                                                detected_masked = sorted(explicit_set | auto_cols)
+                                                if auto_cols:
+                                                    with self._stage_dense_stats_lock:
+                                                        self._session_tsfm_auto_masks[auto_mask_key] = tuple(
+                                                            sorted(auto_cols)
+                                                        )
+                                        elif (
+                                            sub_f_2d.shape[0] == exp_f_chk.shape[0]
+                                            and 0 < sub_f_2d.shape[1] < exp_f_chk.shape[1]
+                                            and len(req_fcols_sub) == sub_f_2d.shape[1]
+                                            and len(set(req_fcols_sub)) == len(req_fcols_sub)
+                                            and len(stage_fcols_list) == exp_f_chk.shape[1]
+                                            and set(req_fcols_sub).issubset(stage_fcols_list)
+                                        ):
+                                            stage_idx_map = {c: i for i, c in enumerate(stage_fcols_list)}
+                                            ok_subset = True
+                                            nan_subset_cols: set[str] = set()
+                                            for j, cname in enumerate(req_fcols_sub):
+                                                sj = stage_idx_map[cname]
+                                                if np.array_equal(sub_f_2d[:, j], exp_f_chk[:, sj], equal_nan=True):
+                                                    continue
+                                                if cname in explicit_set or bool(np.all(np.isnan(sub_f_2d[:, j]))):
+                                                    if bool(np.all(np.isnan(sub_f_2d[:, j]))):
+                                                        nan_subset_cols.add(cname)
+                                                    continue
+                                                ok_subset = False
+                                                break
+                                            if ok_subset:
+                                                raw_fut_matches = True
+                                                dropped_cols = set(stage_fcols_list) - set(req_fcols_sub)
+                                                detected_masked = sorted(explicit_set | dropped_cols | nan_subset_cols)
+                                                auto_sub = sorted(dropped_cols | nan_subset_cols)
+                                                if auto_sub:
+                                                    with self._stage_dense_stats_lock:
+                                                        self._session_tsfm_auto_masks[auto_mask_key] = tuple(auto_sub)
                                 if not raw_fut_matches:
                                     use_modified_raw_future = True
                         if (use_modified_raw_future and sub_f_2d is not None) or use_short_raw_tail is not None:
@@ -10196,6 +10835,23 @@ class ModelBroker:
                                 meta_out=tsfm_meta,
                             )
                             tsfm_dev = _extract_device_used(tsfm_meta)
+                            if not hit and use_modified_raw_future:
+                                with self._stage_dense_stats_lock:
+                                    b1_cnt = self._session_tsfm_batch1_misses.get(str(session_id), 0) + 1
+                                    self._session_tsfm_batch1_misses[str(session_id)] = b1_cnt
+                                if b1_cnt > _TSFM_BATCH1_STORM_THRESHOLD:
+                                    self._record_stage_dense_miss("tsfm_batch1_storm")
+                                    tsfm_warning = (
+                                        f"tsfm_batch1_storm: >{_TSFM_BATCH1_STORM_THRESHOLD} uncached raw_history "
+                                        f"batch-1 TSFM fallbacks (model={model_id}, stage={stage}); pass "
+                                        "mask_future_columns or mask_future_roles for batched dense warmup"
+                                    )
+                                    tsfm_storm_meta = {
+                                        "misses": b1_cnt,
+                                        "threshold": _TSFM_BATCH1_STORM_THRESHOLD,
+                                        "model_id": model_id,
+                                        "stage": str(stage),
+                                    }
                         else:
                             spec_targets = list(spec.get("targets") or [])
                             spec_horizons = [int(h) for h in (spec.get("horizons") or [1])]
@@ -10206,6 +10862,10 @@ class ModelBroker:
                             )
                             horizons_sub = (not req_horizons) or set(req_horizons).issubset(spec_horizons)
                             warmup_spec = spec if (targets_sub and horizons_sub) else req_spec
+                            warmup_params = dict(params)
+                            warmup_params.pop("future_columns", None)
+                            if detected_masked:
+                                warmup_params["masked_future_columns"] = list(detected_masked)
                             if probe_positions is not None:
                                 pos_arr = np.unique(np.asarray(probe_positions, dtype=np.int64).reshape(-1))
                                 pos_i = int(position)
@@ -10233,7 +10893,7 @@ class ModelBroker:
                                     fit_segment_id=fit_segment_id,
                                     stage_segment_id=stage_segment_id,
                                     context_length=context_length,
-                                    params=params,
+                                    params=warmup_params,
                                     device=eff_device,
                                     cache=eff_cache,
                                     timeout=max(1.0, float(timeout)),
@@ -10265,7 +10925,7 @@ class ModelBroker:
                                     fit_segment_id=fit_segment_id,
                                     stage_segment_id=stage_segment_id,
                                     context_length=context_length,
-                                    params=params,
+                                    params=warmup_params,
                                     device=eff_device,
                                     cache=eff_cache,
                                     timeout=max(1.0, float(timeout)),
@@ -10305,6 +10965,8 @@ class ModelBroker:
                     "result": {"forecasts": _json_safe_forecasts(fc)},
                     "error": None,
                     "cache_hit": hit,
+                    **({"warning": tsfm_warning} if tsfm_warning else {}),
+                    **({"tsfm_batch1_storm": tsfm_storm_meta} if tsfm_storm_meta else {}),
                     **({"device": tsfm_dev, "device_used": tsfm_dev} if tsfm_dev else {}),
                 }
 

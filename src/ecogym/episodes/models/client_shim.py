@@ -85,6 +85,118 @@ def _canonical_mask_future_columns(raw: Any) -> list[str]:
     return []
 
 
+_ROLE_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+_AUDIT_ROLE_TOKENS = frozenset({{
+    "audit", "strata", "stratum", "outcome", "diagnostic", "diagnostics", "meta", "metadata", "eval", "evaluation",
+}})
+_TARGET_ROLE_TOKENS = frozenset({{"target", "targets", "response", "dependent"}})
+_FORECAST_ROLE_TOKENS = frozenset({{
+    "forecast", "forecasts", "forecasted", "prediction", "predictions", "predicted", "outlook", "nwp",
+}})
+_ACTION_ROLE_TOKENS = frozenset({{
+    "action", "actions", "control", "controls", "controller", "actuator", "actuators", "setpoint", "setpoints",
+    "intervention", "interventions", "treatment", "treatments", "command", "commands", "policy", "decision",
+    "manipulation", "manipulated", "vip",
+}})
+_CALENDAR_ROLE_TOKENS = frozenset({{
+    "calendar", "time", "temporal", "clock", "cyclical", "seasonal", "seasonality", "date",
+}})
+_ENVIRONMENT_ROLE_TOKENS = frozenset({{
+    "environment", "environmental", "env", "weather", "forcing", "forcings", "driver", "drivers", "exogenous",
+    "external", "ambient", "boundary", "climate", "meteo", "meteorological", "disturbance", "input", "inputs",
+    "resource", "resources",
+}})
+_STATE_ROLE_TOKENS = frozenset({{
+    "state", "states", "status", "stock", "stocks", "inventory", "level", "levels", "sensor", "observation",
+    "observations", "internal", "endogenous", "population", "composition", "static",
+}})
+
+
+def _canonical_role(role: Any) -> str:
+    if role is None:
+        return "other"
+    raw = str(role).strip().lower()
+    if not raw:
+        return "other"
+    tokens = frozenset(tok for tok in _ROLE_TOKEN_SPLIT.split(raw) if tok)
+    if not tokens:
+        return "other"
+    if tokens & _AUDIT_ROLE_TOKENS:
+        return "audit"
+    if tokens & _TARGET_ROLE_TOKENS:
+        return "target"
+    if tokens & _FORECAST_ROLE_TOKENS:
+        return "forecast"
+    if tokens & _ACTION_ROLE_TOKENS:
+        return "action"
+    if tokens & _CALENDAR_ROLE_TOKENS:
+        return "calendar"
+    if tokens & _ENVIRONMENT_ROLE_TOKENS:
+        return "environment"
+    if tokens & _STATE_ROLE_TOKENS:
+        return "state"
+    return "other"
+
+
+def _resolve_masked_future_columns(
+    spec: Mapping[str, Any] | None,
+    mask_future_columns: Any = None,
+    mask_future_roles: Any = None,
+    *,
+    candidate_future_cols: Sequence[str] | None = None,
+) -> list[str]:
+    masked = set(_canonical_mask_future_columns(mask_future_columns))
+    if mask_future_roles is None:
+        return sorted(masked)
+    if isinstance(mask_future_roles, str):
+        raw_roles = [mask_future_roles]
+    elif isinstance(mask_future_roles, (Sequence, set, frozenset)):
+        raw_roles = list(mask_future_roles)
+    else:
+        raw_roles = []
+    target_roles = {{_canonical_role(r) for r in raw_roles if str(r or "").strip()}}
+    raw_role_names = {{str(r).strip().lower() for r in raw_roles if str(r or "").strip()}}
+    if not target_roles and not raw_role_names:
+        return sorted(masked)
+
+    role_by_col: dict[str, str] = {{}}
+    known_fcols: list[str] = []
+    pairings: dict[str, str] = {{}}
+    if isinstance(spec, Mapping):
+        for entry in spec.get("columns") or ():
+            if isinstance(entry, Mapping) and entry.get("name"):
+                role_by_col[str(entry["name"])] = str(entry.get("role") or "")
+        for entry in spec.get("known_future_specs") or ():
+            if isinstance(entry, Mapping) and entry.get("name"):
+                fname = str(entry["name"])
+                known_fcols.append(fname)
+                if entry.get("role"):
+                    role_by_col[fname] = str(entry["role"])
+        for col in spec.get("known_future_columns") or ():
+            cname = str(col).strip()
+            if cname and cname not in known_fcols:
+                known_fcols.append(cname)
+        raw_pairings = spec.get("future_pairings")
+        if isinstance(raw_pairings, Mapping):
+            pairings = {{str(k): str(v) for k, v in raw_pairings.items()}}
+    if candidate_future_cols:
+        for col in candidate_future_cols:
+            cname = str(col).strip()
+            if cname and cname not in known_fcols:
+                known_fcols.append(cname)
+
+    check_cols = known_fcols if known_fcols else list(role_by_col.keys())
+    for cname in check_cols:
+        raw_r = role_by_col.get(cname, "")
+        if not raw_r and cname in pairings:
+            raw_r = role_by_col.get(pairings[cname], "")
+        if not raw_r:
+            continue
+        if _canonical_role(raw_r) in target_roles or str(raw_r).strip().lower() in raw_role_names:
+            masked.add(cname)
+    return sorted(masked)
+
+
 def _canonical_control_mask(raw: Any) -> dict[str, list[str]]:
     if not isinstance(raw, Mapping):
         return {{}}
@@ -991,6 +1103,8 @@ def forecast_tsfm(
     future: Any = None,
     use_raw_history: bool = True,
     use_known_future: bool | None = None,
+    mask_future_columns: Sequence[str] | None = None,
+    mask_future_roles: Sequence[str] | None = None,
     covariates: Any = None,
     future_covariates: Any = None,
     future_to_past_col_map: Any = None,
@@ -1003,6 +1117,9 @@ def forecast_tsfm(
     Accepts optional ``future`` as a first-class alias for ``future_covariates`` so templates can
     call ``forecast_tsfm(model_id, history, spec, future=future)`` seamlessly in both judge mode
     (preserving fast stage/probe dense warmup when ``future`` is unmodified) and array/HTTP mode.
+    Pass ``mask_future_columns`` or ``mask_future_roles`` (e.g. ``mask_future_roles=["action"]``)
+    to drop specific known-future columns cleanly inside the broker's batched dense stage warmup
+    cache while keeping ``source="raw_history"`` (zero per-origin batch-1 GPU serialization).
     When ``use_known_future`` is ``None`` (the default), the broker automatically enables
     known-future covariates on tasks whose spec declares ``known_future_columns``. Pass
     ``use_known_future=False`` explicitly to force a past-only ablation.
@@ -1012,6 +1129,22 @@ def forecast_tsfm(
     if max_covariates is not None:
         wire_params["max_covariates"] = int(max_covariates)
     req_fcols = list(spec.get("known_future_columns") or ()) if isinstance(spec, dict) else None
+    param_masked = wire_params.pop("masked_future_columns", None)
+    param_mask_alt = wire_params.pop("mask_future_columns", None)
+    param_roles_alt = wire_params.pop("mask_future_roles", None)
+    combined_mask_cols = _canonical_mask_future_columns(mask_future_columns)
+    combined_mask_cols.extend(_canonical_mask_future_columns(param_masked))
+    combined_mask_cols.extend(_canonical_mask_future_columns(param_mask_alt))
+    eff_roles = mask_future_roles if mask_future_roles is not None else param_roles_alt
+    sorted_masked = _resolve_masked_future_columns(
+        spec if isinstance(spec, Mapping) else None,
+        combined_mask_cols or None,
+        eff_roles,
+        candidate_future_cols=req_fcols,
+    )
+    if sorted_masked:
+        wire_params["masked_future_columns"] = sorted_masked
+
     if _is_judge_mode() and use_raw_history and covariates is None and future_covariates is None:
         raw_payload: dict[str, Any] = {{
             "model_id": str(model_id),
@@ -1035,6 +1168,15 @@ def forecast_tsfm(
         raw_arrays: dict[str, np.ndarray] | None = None
         if future is not None and (use_known_future is None or bool(use_known_future)):
             fcov_mat, fcov_cols = _to_future_array_with_cols(future, requested_columns=req_fcols)
+            if eff_roles is not None and fcov_cols:
+                sorted_masked = _resolve_masked_future_columns(
+                    spec if isinstance(spec, Mapping) else None,
+                    sorted_masked or None,
+                    eff_roles,
+                    candidate_future_cols=fcov_cols,
+                )
+                if sorted_masked:
+                    wire_params["masked_future_columns"] = sorted_masked
             if fcov_mat.size > 0:
                 raw_arrays = {{"future_covariates": fcov_mat}}
                 if fcov_cols and "future_columns" not in wire_params:
@@ -1054,20 +1196,51 @@ def forecast_tsfm(
     eff_future = future_covariates if future_covariates is not None else future
     if eff_future is not None and (use_known_future is None or bool(use_known_future)):
         fcov_mat, fcov_cols = _to_future_array_with_cols(eff_future, requested_columns=req_fcols)
+        if eff_roles is not None and fcov_cols:
+            sorted_masked = _resolve_masked_future_columns(
+                spec if isinstance(spec, Mapping) else None,
+                sorted_masked or None,
+                eff_roles,
+                candidate_future_cols=fcov_cols,
+            )
+            if sorted_masked:
+                wire_params["masked_future_columns"] = sorted_masked
+        f2p_arr = (
+            np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+            if future_to_past_col_map is not None
+            else None
+        )
+        if fcov_mat.size > 0 and sorted_masked and fcov_cols:
+            mask_set = set(sorted_masked)
+            if fcov_mat.ndim == 1:
+                fcov_mat = fcov_mat[:, None]
+            keep_idx = [
+                j for j in range(fcov_mat.shape[-1])
+                if not (j < len(fcov_cols) and fcov_cols[j] in mask_set)
+            ]
+            if keep_idx:
+                fcov_mat = np.ascontiguousarray(fcov_mat[..., keep_idx], dtype=np.float64)
+                fcov_cols = [fcov_cols[j] for j in keep_idx if j < len(fcov_cols)]
+                if f2p_arr is not None and f2p_arr.size >= max(keep_idx) + 1:
+                    f2p_arr = np.asarray(f2p_arr[keep_idx], dtype=np.int32)
+            else:
+                fcov_mat = np.zeros((0, 0), dtype=np.float64)
+                fcov_cols = []
+                f2p_arr = None
         if fcov_mat.size > 0:
             arrays["future_covariates"] = fcov_mat
-            if fcov_cols and "future_columns" not in wire_params:
+            if fcov_cols:
                 wire_params["future_columns"] = fcov_cols
-            if future_to_past_col_map is not None:
-                arrays["future_to_past_col_map"] = np.asarray(
-                    future_to_past_col_map, dtype=np.int32
-                ).reshape(-1)
+            if f2p_arr is not None:
+                arrays["future_to_past_col_map"] = f2p_arr
             elif covariates is None and hist_cols and fcov_cols:
                 pairings = (spec.get("future_pairings") or {{}}) if isinstance(spec, dict) else {{}}
                 h_idx = {{str(c): i for i, c in enumerate(hist_cols)}}
                 inferred = [h_idx.get(str(pairings.get(c, c)), -1) for c in fcov_cols]
                 if any(idx >= 0 for idx in inferred):
                     arrays["future_to_past_col_map"] = np.asarray(inferred, dtype=np.int32)
+        else:
+            wire_params.pop("future_columns", None)
     result, _ = _dispatch(
         "forecast_tsfm",
         {{
@@ -2075,9 +2248,397 @@ def acquired_model_path(repo_id: str, *, revision: str | None = None) -> str:
     )
 
 
+def _bounded_oof_skill(method_rmse: float, base_rmse: float) -> float:
+    if not math.isfinite(method_rmse):
+        return -1.0
+    if not math.isfinite(base_rmse):
+        return 0.0
+    denom = max(method_rmse, base_rmse)
+    if denom <= 1e-12:
+        return 0.0
+    return float((base_rmse - method_rmse) / denom)
+
+
+def _fit_nonneg_ridge_affine(
+    p_vals: np.ndarray,
+    y_vals: np.ndarray,
+    *,
+    ridge_alpha: float,
+    prior_a: float,
+) -> tuple[float, float]:
+    p_mean = float(np.mean(p_vals))
+    y_mean = float(np.mean(y_vals))
+    dp = p_vals - p_mean
+    dy = y_vals - y_mean
+    s_pp = float(np.dot(dp, dp))
+    s_py = float(np.dot(dp, dy))
+    if s_pp <= 1e-12 or s_py <= 0.0:
+        return 0.0, y_mean
+    n_pts = max(1.0, float(p_vals.size))
+    pen = max(0.0, float(ridge_alpha)) * (s_pp / n_pts)
+    a_val = max(0.0, min(10.0, (s_py + pen * float(prior_a)) / (s_pp + pen)))
+    b_val = y_mean - a_val * p_mean
+    return float(a_val), float(b_val)
+
+
+def adapt_artifact_on_history(
+    digest: str,
+    history: Any,
+    spec: dict[str, Any],
+    *,
+    future: Any = None,
+    history_columns: list[str] | tuple[str, ...] | None = None,
+    future_columns: list[str] | tuple[str, ...] | None = None,
+    segment_id: Any = None,
+    mask_future_columns: list[str] | tuple[str, ...] | None = None,
+    control_mask: Mapping[str, Sequence[str]] | None = None,
+    ridge_alpha: float = 16.0,
+    max_origins: int = 96,
+    min_origins: int = 12,
+) -> dict[str, Any]:
+    """Fit a strictly-causal non-negative-slope affine recalibrator for a frozen artifact on target ``history``.
+
+    Uses ``predict_artifact_batch(..., origins=...)`` (strictly causal ``predict_artifact_prefix_oof``)
+    over the target task's own ``fit`` history to fit ``y_cal = a * p + b`` with ``a >= 0`` per
+    ``(target, horizon)``. Because ``a >= 0``, counterfactual action sign monotonicity is provably
+    preserved. Evaluates out-of-fold skill via contiguous blocked CV and returns ``recommended_weight=0.0``
+    automatically whenever calibrated OOF skill on the target task is non-positive.
+    """
+
+    eff_alpha = max(0.0, float(ridge_alpha))
+    eff_max_origins = max(1, int(max_origins))
+    eff_min_origins = max(2, int(min_origins))
+    targets = [str(t) for t in (spec.get("targets") or ())] if isinstance(spec, Mapping) else []
+    horizons = [int(h) for h in (spec.get("horizons") or (1,))] if isinstance(spec, Mapping) else [1]
+
+    hist_2d, hist_cols = _to_numeric_matrix_with_cols(
+        history, spec, align_targets=False, requested_columns=history_columns
+    )
+    if hist_2d.ndim == 1:
+        hist_2d = hist_2d[:, None]
+    n_rows = int(hist_2d.shape[0]) if hist_2d.ndim == 2 else 0
+    seg_arr = (
+        _to_segment_id_array(segment_id)
+        if segment_id is not None
+        else _extract_embedded_segment_id(history, expected_len=n_rows)
+    )
+    if seg_arr is not None and seg_arr.shape[0] != n_rows:
+        seg_arr = None
+
+    default_params: dict[str, list[dict[str, Any]]] = {{
+        t: [
+            {{
+                "horizon": int(h),
+                "a": 1.0,
+                "b": 0.0,
+                "n": 0,
+                "raw_skill": None,
+                "calibrated_skill": None,
+                "recommended_weight": 0.0,
+            }}
+            for h in horizons
+        ]
+        for t in targets
+    }}
+    if n_rows <= 1 or not targets or not horizons:
+        return {{
+            "digest": str(digest),
+            "calibrated": False,
+            "n_origins": 0,
+            "targets": targets,
+            "horizons": horizons,
+            "ridge_alpha": eff_alpha,
+            "oof_skill_raw": None,
+            "oof_skill_calibrated": None,
+            "recommended_weight": 0.0,
+            "params": default_params,
+        }}
+
+    col_idx_map = {{str(c): i for i, c in enumerate(hist_cols)}}
+    target_col_indices: list[int | None] = []
+    for ti, t_name in enumerate(targets):
+        if t_name in col_idx_map:
+            target_col_indices.append(col_idx_map[t_name])
+        elif not hist_cols and ti < hist_2d.shape[1]:
+            target_col_indices.append(ti)
+        else:
+            target_col_indices.append(None)
+
+    # Precompute causal last-observed persistence value per (row, target) within the same segment.
+    last_obs = np.full((n_rows, len(targets)), np.nan, dtype=np.float64)
+    for ti, col_i in enumerate(target_col_indices):
+        if col_i is None or col_i >= hist_2d.shape[1]:
+            continue
+        cur_val = float("nan")
+        prev_seg: int | None = None
+        for r in range(n_rows):
+            if seg_arr is not None:
+                s_now = int(seg_arr[r])
+                if prev_seg is not None and s_now != prev_seg:
+                    cur_val = float("nan")
+                prev_seg = s_now
+            v = float(hist_2d[r, col_i])
+            if math.isfinite(v):
+                cur_val = v
+            last_obs[r, ti] = cur_val
+
+    min_h = min(horizons)
+    cand_origins: list[int] = []
+    for o in range(1, max(1, n_rows - min_h)):
+        if seg_arr is not None and int(seg_arr[o]) != int(seg_arr[o - 1]):
+            continue
+        has_any_label = False
+        for ti, col_i in enumerate(target_col_indices):
+            if col_i is None or not math.isfinite(float(last_obs[o, ti])):
+                continue
+            for h in horizons:
+                fut_i = o + int(h)
+                if fut_i >= n_rows:
+                    continue
+                if seg_arr is not None and int(seg_arr[fut_i]) != int(seg_arr[o]):
+                    continue
+                if math.isfinite(float(hist_2d[fut_i, col_i])):
+                    has_any_label = True
+                    break
+            if has_any_label:
+                break
+        if has_any_label:
+            cand_origins.append(o)
+
+    if len(cand_origins) < eff_min_origins:
+        return {{
+            "digest": str(digest),
+            "calibrated": False,
+            "n_origins": len(cand_origins),
+            "targets": targets,
+            "horizons": horizons,
+            "ridge_alpha": eff_alpha,
+            "oof_skill_raw": None,
+            "oof_skill_calibrated": None,
+            "recommended_weight": 0.0,
+            "params": default_params,
+        }}
+
+    if len(cand_origins) > eff_max_origins:
+        pick_idx = np.unique(np.linspace(0, len(cand_origins) - 1, eff_max_origins, dtype=np.int64))
+        origins_arr = np.asarray([cand_origins[int(i)] for i in pick_idx], dtype=np.int64)
+    else:
+        origins_arr = np.asarray(cand_origins, dtype=np.int64)
+
+    oof_outputs = predict_artifact_batch(
+        digest,
+        history,
+        origins=origins_arr,
+        future=future,
+        history_columns=history_columns,
+        future_columns=future_columns,
+        segment_id=segment_id,
+        spec=spec,
+        mask_future_columns=mask_future_columns,
+        control_mask=control_mask,
+    )
+
+    n_orig = int(origins_arr.size)
+    n_t = len(targets)
+    n_h = len(horizons)
+    pred_tensor = np.full((n_orig, n_t, n_h), np.nan, dtype=np.float64)
+    for oi, item in enumerate(oof_outputs[:n_orig]):
+        if isinstance(item, Mapping):
+            for ti, t_name in enumerate(targets):
+                vals = item.get(t_name)
+                if vals is None:
+                    continue
+                arr_v = np.asarray(vals, dtype=np.float64).reshape(-1)
+                take = min(arr_v.size, n_h)
+                if take > 0:
+                    pred_tensor[oi, ti, :take] = arr_v[:take]
+        else:
+            arr_i = np.asarray(item, dtype=np.float64)
+            if arr_i.ndim == 1 and n_t == 1:
+                take = min(arr_i.size, n_h)
+                pred_tensor[oi, 0, :take] = arr_i[:take]
+            elif arr_i.ndim == 2:
+                take_t = min(arr_i.shape[0], n_t)
+                take_h = min(arr_i.shape[1], n_h)
+                pred_tensor[oi, :take_t, :take_h] = arr_i[:take_t, :take_h]
+
+    params_out: dict[str, list[dict[str, Any]]] = {{t: [] for t in targets}}
+    raw_skills: list[float] = []
+    cal_skills: list[float] = []
+    calibrated_cells = 0
+
+    for ti, t_name in enumerate(targets):
+        col_i = target_col_indices[ti]
+        for hi, h_val in enumerate(horizons):
+            p_list: list[float] = []
+            y_list: list[float] = []
+            b_list: list[float] = []
+            if col_i is not None:
+                for oi, orig_i in enumerate(origins_arr.tolist()):
+                    fut_i = int(orig_i) + int(h_val)
+                    if fut_i >= n_rows:
+                        continue
+                    if seg_arr is not None and int(seg_arr[fut_i]) != int(seg_arr[orig_i]):
+                        continue
+                    pv = float(pred_tensor[oi, ti, hi])
+                    yv = float(hist_2d[fut_i, col_i])
+                    bv = float(last_obs[orig_i, ti])
+                    if math.isfinite(pv) and math.isfinite(yv) and math.isfinite(bv):
+                        p_list.append(pv)
+                        y_list.append(yv)
+                        b_list.append(bv)
+            n_cell = len(p_list)
+            if n_cell < eff_min_origins:
+                params_out[t_name].append({{
+                    "horizon": int(h_val),
+                    "a": 1.0,
+                    "b": 0.0,
+                    "n": n_cell,
+                    "raw_skill": None,
+                    "calibrated_skill": None,
+                    "recommended_weight": 0.0,
+                }})
+                continue
+
+            p_arr = np.asarray(p_list, dtype=np.float64)
+            y_arr = np.asarray(y_list, dtype=np.float64)
+            b_arr = np.asarray(b_list, dtype=np.float64)
+            base_rmse = float(np.sqrt(np.mean((b_arr - y_arr) ** 2)))
+            raw_rmse = float(np.sqrt(np.mean((p_arr - y_arr) ** 2)))
+            raw_sk = _bounded_oof_skill(raw_rmse, base_rmse)
+
+            k_folds = min(4, max(2, n_cell // max(3, eff_min_origins // 3)))
+            fold_edges = np.linspace(0, n_cell, k_folds + 1, dtype=np.int64)
+            best_prior = 1.0
+            best_cv_rmse = float("inf")
+            for cand_prior in (1.0, 0.0):
+                cv_preds = np.empty(n_cell, dtype=np.float64)
+                for fi in range(k_folds):
+                    lo_f = int(fold_edges[fi])
+                    hi_f = int(fold_edges[fi + 1])
+                    if hi_f <= lo_f:
+                        continue
+                    tr_mask = np.ones(n_cell, dtype=bool)
+                    tr_mask[lo_f:hi_f] = False
+                    if not np.any(tr_mask):
+                        cv_preds[lo_f:hi_f] = p_arr[lo_f:hi_f]
+                        continue
+                    a_f, b_f = _fit_nonneg_ridge_affine(
+                        p_arr[tr_mask], y_arr[tr_mask], ridge_alpha=eff_alpha, prior_a=cand_prior
+                    )
+                    cv_preds[lo_f:hi_f] = a_f * p_arr[lo_f:hi_f] + b_f
+                cv_rmse = float(np.sqrt(np.mean((cv_preds - y_arr) ** 2)))
+                if cv_rmse < best_cv_rmse - 1e-12:
+                    best_cv_rmse = cv_rmse
+                    best_prior = cand_prior
+
+            if raw_rmse <= best_cv_rmse + 1e-12:
+                a_full, b_full = 1.0, 0.0
+                cal_sk = raw_sk
+            else:
+                a_full, b_full = _fit_nonneg_ridge_affine(
+                    p_arr, y_arr, ridge_alpha=eff_alpha, prior_a=best_prior
+                )
+                cal_sk = _bounded_oof_skill(best_cv_rmse, base_rmse)
+
+            cell_w = round(min(0.5, max(0.0, cal_sk)), 4) if cal_sk > 0.0 else 0.0
+            calibrated_cells += 1
+            raw_skills.append(raw_sk)
+            cal_skills.append(cal_sk)
+            params_out[t_name].append({{
+                "horizon": int(h_val),
+                "a": float(max(0.0, a_full)),
+                "b": float(b_full),
+                "n": n_cell,
+                "raw_skill": round(raw_sk, 6),
+                "calibrated_skill": round(cal_sk, 6),
+                "recommended_weight": float(cell_w),
+            }})
+
+    oof_raw_mean = float(np.mean(raw_skills)) if raw_skills else None
+    oof_cal_mean = float(np.mean(cal_skills)) if cal_skills else None
+    if oof_cal_mean is None or oof_cal_mean <= 0.0:
+        rec_weight = 0.0
+    else:
+        rec_weight = round(min(0.5, max(0.0, oof_cal_mean)), 4)
+
+    return {{
+        "digest": str(digest),
+        "calibrated": bool(calibrated_cells > 0),
+        "n_origins": n_orig,
+        "targets": targets,
+        "horizons": horizons,
+        "ridge_alpha": eff_alpha,
+        "oof_skill_raw": (round(oof_raw_mean, 6) if oof_raw_mean is not None else None),
+        "oof_skill_calibrated": (round(oof_cal_mean, 6) if oof_cal_mean is not None else None),
+        "recommended_weight": float(rec_weight),
+        "params": params_out,
+    }}
+
+
+def apply_artifact_calibration(
+    preds: Any,
+    calibrator: Mapping[str, Any] | None,
+) -> Any:
+    """Apply a fitted non-negative-slope calibrator from ``adapt_artifact_on_history`` to ``preds``."""
+
+    if calibrator is None or not isinstance(calibrator, Mapping):
+        if isinstance(preds, Mapping):
+            return _restore_forecasts(dict(preds))
+        return preds
+    params = calibrator.get("params")
+    if not isinstance(params, Mapping) or not params:
+        if isinstance(preds, Mapping):
+            return _restore_forecasts(dict(preds))
+        return preds
+
+    if isinstance(preds, Mapping):
+        out: dict[str, list[float]] = {{}}
+        for k, raw_vals in preds.items():
+            t_name = str(k)
+            vals = [float("nan") if v is None else float(v) for v in raw_vals]
+            cell_list = params.get(t_name)
+            if not isinstance(cell_list, Sequence) or isinstance(cell_list, (str, bytes)):
+                out[t_name] = vals
+                continue
+            cal_vals: list[float] = []
+            for hi, fv in enumerate(vals):
+                if hi < len(cell_list) and isinstance(cell_list[hi], Mapping) and math.isfinite(fv):
+                    a_val = max(0.0, float(cell_list[hi].get("a", 1.0)))
+                    b_val = float(cell_list[hi].get("b", 0.0))
+                    cal_vals.append(float(a_val * fv + b_val))
+                else:
+                    cal_vals.append(fv)
+            out[t_name] = cal_vals
+        return out
+
+    arr = np.asarray(preds, dtype=np.float64).copy()
+    cal_targets = [str(t) for t in (calibrator.get("targets") or ())]
+    if arr.ndim == 1 and len(cal_targets) == 1:
+        cell_list = params.get(cal_targets[0]) or ()
+        for hi in range(min(arr.shape[0], len(cell_list))):
+            if isinstance(cell_list[hi], Mapping) and math.isfinite(float(arr[hi])):
+                a_val = max(0.0, float(cell_list[hi].get("a", 1.0)))
+                b_val = float(cell_list[hi].get("b", 0.0))
+                arr[hi] = a_val * arr[hi] + b_val
+        return arr
+    if arr.ndim == 2:
+        for ti, t_name in enumerate(cal_targets[: arr.shape[0]]):
+            cell_list = params.get(t_name) or ()
+            for hi in range(min(arr.shape[1], len(cell_list))):
+                if isinstance(cell_list[hi], Mapping) and math.isfinite(float(arr[ti, hi])):
+                    a_val = max(0.0, float(cell_list[hi].get("a", 1.0)))
+                    b_val = float(cell_list[hi].get("b", 0.0))
+                    arr[ti, hi] = a_val * arr[ti, hi] + b_val
+        return arr
+    return arr
+
+
 __all__ = [
     "ModelToolError",
     "acquired_model_path",
+    "adapt_artifact_on_history",
+    "apply_artifact_calibration",
     "fit_custom_model",
     "fit_sequence",
     "fit_tabular",

@@ -1061,6 +1061,7 @@ class Run:
     probe_error_count: int = 0
     probe_asked_count: int = 0
     probe_error_rate: float = 0.0
+    wall_deadline_exceeded: bool = False
 
     def __post_init__(self) -> None:
         if self.python_seconds is None:
@@ -1372,6 +1373,20 @@ def _execute_judge_tool_call(
         return {"ok": False, "error": f"{type(error).__name__}: {error}"[:2000]}
 
 
+class _WallDeadlineExceeded(Exception):
+    """Internal control-flow signal when a judge tool call hits its hard ``wall_deadline``."""
+
+
+def _normalize_wall_deadline(wall_deadline: float | None) -> float | None:
+    if wall_deadline is None or isinstance(wall_deadline, bool):
+        return None
+    if isinstance(wall_deadline, (int, float)):
+        val = float(wall_deadline)
+        if math.isfinite(val):
+            return val
+    return None
+
+
 class _JudgeSession:
     """Shared sandboxed predictor process lifecycle and tool-call reply loop."""
 
@@ -1390,12 +1405,15 @@ class _JudgeSession:
         session_prefix: str = "judge",
         watchdog_name: str = "judge-watchdog",
         runner_script: str = RUNNER,
+        wall_deadline: float | None = None,
     ) -> None:
         self.stream = stream
         self.spec = spec
         self.step = step
         self.cancel = cancel
         self.model_context = model_context
+        self.wall_deadline: float | None = _normalize_wall_deadline(wall_deadline)
+        self.wall_deadline_exceeded: bool = False
 
         shutil.copyfile(resources.files("ecogym.episodes").joinpath("predictor_runner.py"), run_dir / RUNNER)
         (run_dir / "tmp").mkdir(exist_ok=True)
@@ -1465,8 +1483,13 @@ class _JudgeSession:
         )
         self.started = time.monotonic()
         self.deadline = self.started + limits.total_seconds
+        if self.wall_deadline is not None:
+            self.deadline = min(self.deadline, self.wall_deadline)
         self.program = _Program(argv, run_dir, env, self.stderr)
-        self.limit = [self.deadline + WRITE_GRACE]
+        init_limit = self.deadline + WRITE_GRACE
+        if self.wall_deadline is not None:
+            init_limit = min(init_limit, self.wall_deadline)
+        self.limit = [init_limit]
         self.stopped: list[str] = []
         self.over = threading.Event()
         threading.Thread(
@@ -1486,11 +1509,16 @@ class _JudgeSession:
         self.last_model_tool_error: str | None = None
         self.model_tool_devices_used: set[str] = set()
         self.tool_extension_used = 0.0
-        self.max_tool_extension = (
-            max(limits.total_seconds, self.warmup_call_limit * 2.0)
-            if limits.total_seconds >= 60.0
-            else max(limits.total_seconds, self.tool_call_limit)
+        # Cap default tool extension at min(total_seconds, 1200s) for standard budgets (never doubling
+        # 3600s -> 7200s), while preserving short-limit (<60s) test headroom bounded by 1200s.
+        default_ext = (
+            min(float(limits.total_seconds), 1200.0)
+            if float(limits.total_seconds) >= 60.0
+            else min(max(float(limits.total_seconds), self.tool_call_limit), 1200.0)
         )
+        if self.wall_deadline is not None:
+            default_ext = min(default_ext, max(0.0, self.wall_deadline - self.deadline))
+        self.max_tool_extension = default_ext
         self.active_stage_future: np.ndarray | None = stream.stage_future
         self.active_stage_values: np.ndarray = stream.values
         self.active_probe_positions: np.ndarray | None = None
@@ -1577,16 +1605,34 @@ def _await_predictor_reply(
     use_probe_overrides: bool = False,
 ) -> dict[str, Any] | None:
     py_remaining = max(0.01, float(py_budget))
+    session_wall_deadline = _normalize_wall_deadline(getattr(session, "wall_deadline", None))
     while True:
         session.stop_if_cancelled()
-        total_remaining = session.deadline - time.monotonic()
+        now_loop = time.monotonic()
+        if session_wall_deadline is not None and now_loop >= session_wall_deadline:
+            session.wall_deadline_exceeded = True
+            return {"op": "timeout", "wall_deadline_exceeded": True}
+        total_remaining = session.deadline - now_loop
+        if session_wall_deadline is not None:
+            total_remaining = min(total_remaining, session_wall_deadline - now_loop)
         if py_remaining <= 0 or total_remaining <= 0:
+            if session_wall_deadline is not None and (session_wall_deadline - now_loop) <= 0.0:
+                session.wall_deadline_exceeded = True
+                return {"op": "timeout", "wall_deadline_exceeded": True}
             return {"op": "timeout"}
         wait_started = time.monotonic()
         msg = session.program.reply(min(py_remaining, total_remaining), session.cancel)
         py_spent = max(0.0, time.monotonic() - wait_started)
         session.stop_if_cancelled()
         if msg is None or msg.get("op") != "tool_call":
+            if (
+                isinstance(msg, dict)
+                and msg.get("op") == "timeout"
+                and session_wall_deadline is not None
+                and time.monotonic() >= session_wall_deadline
+            ):
+                session.wall_deadline_exceeded = True
+                return {**msg, "wall_deadline_exceeded": True}
             return msg
         py_remaining -= py_spent
         if not session.models_active or session.ipc_dir is None or session.session_id is None:
@@ -1624,6 +1670,9 @@ def _await_predictor_reply(
                 return None
             continue
         tc_started = time.monotonic()
+        if session_wall_deadline is not None and tc_started >= session_wall_deadline:
+            session.wall_deadline_exceeded = True
+            return {"op": "timeout", "wall_deadline_exceeded": True}
         req_method = str(msg.get("method") or "").strip()
         req_payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
         is_stage_warmup = (
@@ -1635,44 +1684,134 @@ def _await_predictor_reply(
         per_call_cap = session.warmup_call_limit if is_stage_warmup else session.tool_call_limit
         ext_remaining = max(0.0, session.max_tool_extension - session.tool_extension_used)
         tc_remaining = (session.deadline - tc_started) + ext_remaining
+        if session_wall_deadline is not None:
+            tc_remaining = min(tc_remaining, session_wall_deadline - tc_started)
         if tc_remaining <= 0:
+            if session_wall_deadline is not None and (session_wall_deadline - tc_started) <= 0.0:
+                session.wall_deadline_exceeded = True
+                return {"op": "timeout", "wall_deadline_exceeded": True}
             return {"op": "timeout"}
         call_timeout = min(per_call_cap, tc_remaining)
-        # Extend watchdog deadline while host executes a legitimate broker tool_call (or waits on GPU slot).
-        session.limit[0] = max(session.limit[0], tc_started + call_timeout + WRITE_GRACE)
+        if session_wall_deadline is not None:
+            call_timeout = min(call_timeout, max(0.01, session_wall_deadline - tc_started))
+        # Extend watchdog deadline while host executes a legitimate broker tool_call (or waits on GPU slot),
+        # strictly clamped to wall_deadline when present.
+        next_limit = max(session.limit[0], tc_started + call_timeout + WRITE_GRACE)
+        if session_wall_deadline is not None:
+            next_limit = min(next_limit, session_wall_deadline)
+        session.limit[0] = next_limit
         extra_kwargs: dict[str, Any] = {}
         if use_probe_overrides:
             extra_kwargs["stage_future_override"] = session.active_stage_future
             extra_kwargs["stage_values_override"] = session.active_stage_values
             extra_kwargs["probe_positions"] = session.active_probe_positions
         call_done: float | None = None
+        response: dict[str, Any] | None = None
+        wall_timer: threading.Timer | None = None
+        yield_cancel = threading.Event() if session_wall_deadline is not None else session.cancel
+        if session_wall_deadline is not None and session.cancel is not None and session.cancel.is_set():
+            assert yield_cancel is not None
+            yield_cancel.set()
         try:
-            with judge_governor().yield_slot(cancel=session.cancel):
+            if session_wall_deadline is not None:
+                assert yield_cancel is not None
+                wall_timer = threading.Timer(max(0.01, session_wall_deadline - time.monotonic()), yield_cancel.set)
+                wall_timer.daemon = True
+                wall_timer.start()
+            with judge_governor().yield_slot(cancel=yield_cancel):
                 try:
-                    response = _execute_judge_tool_call(
-                        broker=session.broker,
-                        model_context=session.model_context,
-                        request=msg,
-                        session_id=session.session_id,
-                        ipc_dir=session.ipc_dir,
-                        expected_ipc=expected_ipc,
-                        stream=session.stream,
-                        step=session.step,
-                        spec=session.spec,
-                        position=position,
-                        timeout=call_timeout,
-                        cancel=session.cancel,
-                        **extra_kwargs,
-                    )
+                    if session_wall_deadline is None:
+                        response = _execute_judge_tool_call(
+                            broker=session.broker,
+                            model_context=session.model_context,
+                            request=msg,
+                            session_id=session.session_id,
+                            ipc_dir=session.ipc_dir,
+                            expected_ipc=expected_ipc,
+                            stream=session.stream,
+                            step=session.step,
+                            spec=session.spec,
+                            position=position,
+                            timeout=call_timeout,
+                            cancel=session.cancel,
+                            **extra_kwargs,
+                        )
+                    else:
+                        call_cancel = threading.Event()
+                        if session.cancel is not None and session.cancel.is_set():
+                            call_cancel.set()
+                        call_box: dict[str, Any] = {}
+
+                        def _run_tool_call(
+                            _box: dict[str, Any] = call_box,
+                            _req: dict[str, Any] = msg,
+                            _exp_ipc: Path | None = expected_ipc,
+                            _to: float = call_timeout,
+                            _cancel: threading.Event = call_cancel,
+                            _extra: dict[str, Any] = extra_kwargs,
+                        ) -> None:
+                            try:
+                                _box["response"] = _execute_judge_tool_call(
+                                    broker=session.broker,
+                                    model_context=session.model_context,
+                                    request=_req,
+                                    session_id=session.session_id,
+                                    ipc_dir=session.ipc_dir,
+                                    expected_ipc=_exp_ipc,
+                                    stream=session.stream,
+                                    step=session.step,
+                                    spec=session.spec,
+                                    position=position,
+                                    timeout=_to,
+                                    cancel=_cancel,
+                                    **_extra,
+                                )
+                            except BaseException as exc:  # pragma: no cover - propagated below
+                                _box["exc"] = exc
+
+                        t_call = threading.Thread(target=_run_tool_call, daemon=True, name="judge-tool-call")
+                        t_call.start()
+                        while t_call.is_alive():
+                            if session.cancel is not None and session.cancel.is_set():
+                                call_cancel.set()
+                                if yield_cancel is not None:
+                                    yield_cancel.set()
+                                raise SlotCancelled("judging was cancelled")
+                            rem_w = session_wall_deadline - time.monotonic()
+                            if rem_w <= 0.0:
+                                call_cancel.set()
+                                if yield_cancel is not None:
+                                    yield_cancel.set()
+                                session.wall_deadline_exceeded = True
+                                raise _WallDeadlineExceeded()
+                            t_call.join(timeout=min(0.05, rem_w))
+                        if "exc" in call_box:
+                            raise call_box["exc"]
+                        response = call_box.get("response")
                 finally:
                     call_done = time.monotonic()
                     # Pause wall-clock watchdog while waiting to re-acquire the host judge CPU slot
-                    # in yield_slot.__exit__() (cancel is still polled every 0.2s; finally restores limit[0]).
-                    session.limit[0] = float("inf")
+                    # in yield_slot.__exit__() (strictly bounded by wall_deadline when present).
+                    session.limit[0] = (
+                        session_wall_deadline
+                        if session_wall_deadline is not None
+                        else float("inf")
+                    )
+        except _WallDeadlineExceeded:
+            session.wall_deadline_exceeded = True
+            return {"op": "timeout", "wall_deadline_exceeded": True}
         except SlotCancelled:
+            if session.cancel is not None and session.cancel.is_set():
+                session.status = "cancelled"
+                raise Cancelled("judging was cancelled") from None
+            if session_wall_deadline is not None and time.monotonic() >= session_wall_deadline:
+                session.wall_deadline_exceeded = True
+                return {"op": "timeout", "wall_deadline_exceeded": True}
             session.status = "cancelled"
             raise Cancelled("judging was cancelled") from None
         finally:
+            if wall_timer is not None:
+                wall_timer.cancel()
             finished_at = time.monotonic()
             tc_end = finished_at if call_done is None else call_done
             tc_elapsed = max(0.0, tc_end - tc_started)
@@ -1682,8 +1821,15 @@ def _await_predictor_reply(
             granted = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
             session.tool_extension_used += granted
             session.deadline += granted + slot_wait
-            session.limit[0] = session.deadline + WRITE_GRACE
+            if session_wall_deadline is not None:
+                session.deadline = min(session.deadline, session_wall_deadline)
+                session.limit[0] = min(session.deadline + WRITE_GRACE, session_wall_deadline)
+            else:
+                session.limit[0] = session.deadline + WRITE_GRACE
         session.stop_if_cancelled()
+        if session_wall_deadline is not None and time.monotonic() >= session_wall_deadline:
+            session.wall_deadline_exceeded = True
+            return {"op": "timeout", "wall_deadline_exceeded": True}
         if isinstance(response, dict):
             hit = response.get("cache_hit")
             if hit is True:
@@ -1698,6 +1844,16 @@ def _await_predictor_reply(
                 devs_set = getattr(session, "model_tool_devices_used", None)
                 if isinstance(devs_set, set):
                     devs_set.add(dev_norm)
+            raw_warn = response.get("warning")
+            if isinstance(raw_warn, str) and raw_warn.strip():
+                compact_warn = " ".join(raw_warn.split())[:MAX_MODEL_TOOL_ERROR_LEN]
+                errs_list = getattr(session, "model_tool_errors", None)
+                if (
+                    isinstance(errs_list, list)
+                    and compact_warn not in errs_list
+                    and len(errs_list) < MAX_MODEL_TOOL_ERRORS
+                ):
+                    errs_list.append(compact_warn)
         if session.collect_stage_telemetry and position is not None and position >= 0:
             if req_method in ("predict_tabular", "predict_tabular_batch"):
                 session.tabular_calls += 1
@@ -1882,6 +2038,7 @@ def _probe_quadratic_scaling_in_slot(
     step: str,
     cancel: threading.Event | None,
     model_context: Any | None = None,
+    wall_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Single-fit 2-point length probe (64 vs 512 rows, 3 steps each) inside an already-held slot.
 
@@ -1932,6 +2089,7 @@ def _probe_quadratic_scaling_in_slot(
             session_prefix="judge-scale",
             watchdog_name="judge-scale-watchdog",
             runner_script=SCALE_PROBE_RUNNER,
+            wall_deadline=wall_deadline,
         )
         session.collect_stage_telemetry = False
 
@@ -2598,6 +2756,7 @@ def run_predictor(
     model_context: Any | None = None,
     probe_scenarios: Sequence[ProbeScenario] | None = None,
     check_runtime_diagnostics: bool = True,
+    wall_deadline: float | None = None,
 ) -> Run:
     """Fit and stream one predictor; forecasts for origins it misses are NaN.
 
@@ -2608,13 +2767,60 @@ def run_predictor(
     if probe_scenarios is not None and stream.stage in SEALED_STAGES:
         raise PermissionError(f"run_predictor probe_scenarios cannot access sealed stage {stream.stage}")
     limits = limits or Limits()
+    eff_wall_deadline = _normalize_wall_deadline(wall_deadline)
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    proto = judge_protocol_for(models_active)
+
+    def _wall_timeout_run() -> Run:
+        targets, horizons = spec["targets"], spec["horizons"]
+        p_runs = (
+            [
+                Run(
+                    np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64),
+                    "timeout",
+                    [],
+                    None,
+                    0.0,
+                    "",
+                    protocol=proto,
+                    wall_deadline_exceeded=True,
+                )
+                for scen in probe_scenarios
+            ]
+            if probe_scenarios is not None
+            else None
+        )
+        return Run(
+            np.full((len(targets), len(horizons), stream.ask.size), np.nan, dtype=np.float64),
+            "timeout",
+            [],
+            None,
+            0.0,
+            "",
+            protocol=proto,
+            probe_runs=p_runs,
+            wall_deadline_exceeded=True,
+        )
+
+    if eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline:
+        return _wall_timeout_run()
+
     run_diags = bool(
         check_runtime_diagnostics
         and stream.stage not in SEALED_STAGES
         and stream.stage != SCORED_STAGE
     )
+    gov = judge_governor()
+    slot_kwargs: dict[str, Any] = {"cancel": cancel}
+    if eff_wall_deadline is not None and _accepts_kwarg(gov.slot, "timeout"):
+        slot_rem = eff_wall_deadline - time.monotonic()
+        if slot_rem <= 0.0:
+            return _wall_timeout_run()
+        slot_kwargs["timeout"] = max(0.05, slot_rem)
     try:
-        with judge_governor().slot(cancel=cancel):
+        with gov.slot(**slot_kwargs):
+            if eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline:
+                return _wall_timeout_run()
             work = Path(tempfile.mkdtemp(prefix="judge-", dir=scratch_root()))
             try:
                 run_dir = work / "program"
@@ -2631,12 +2837,15 @@ def run_predictor(
                     model_context=model_context,
                     probe_scenarios=probe_scenarios,
                     check_runtime_diagnostics=run_diags,
+                    wall_deadline=eff_wall_deadline,
                 )
             finally:
                 shutil.rmtree(work, ignore_errors=True)
             if (
                 run_diags
                 and run.status == "ok"
+                and not run.wall_deadline_exceeded
+                and (eff_wall_deadline is None or (eff_wall_deadline - time.monotonic()) > 5.0)
                 and (
                     run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
                     or (
@@ -2655,8 +2864,13 @@ def run_predictor(
                     step=step,
                     cancel=cancel,
                     model_context=model_context,
+                    wall_deadline=eff_wall_deadline,
                 )
             return run
+    except TimeoutError:
+        if eff_wall_deadline is not None:
+            return _wall_timeout_run()
+        raise
     except SlotCancelled:
         raise Cancelled("judging was cancelled") from None
 
@@ -2674,6 +2888,7 @@ def _run_in(
     model_context: Any | None = None,
     probe_scenarios: Sequence[ProbeScenario] | None = None,
     check_runtime_diagnostics: bool = False,
+    wall_deadline: float | None = None,
 ) -> Run:
     session = _JudgeSession(
         run_dir,
@@ -2687,6 +2902,7 @@ def _run_in(
         model_context=model_context,
         session_prefix="judge",
         watchdog_name="judge-watchdog",
+        wall_deadline=wall_deadline,
     )
     targets, horizons = spec["targets"], spec["horizons"]
     predicted = np.full((len(targets), len(horizons), stream.ask.size), np.nan)
@@ -2710,6 +2926,7 @@ def _run_in(
     need_snapshot = bool(user_scenarios or joint_future_scen is not None)
     main_status = "ok"
     main_stopped: list[str] = []
+    main_wall_deadline_exceeded: bool | None = None
     main_total_seconds: float | None = None
     main_python_seconds: float | None = None
     main_model_tool_seconds: float | None = None
@@ -2740,6 +2957,8 @@ def _run_in(
         reply = session.await_reply(limits.fit_seconds, None)
         session.stop_if_cancelled()
         if not reply or reply.get("op") != "ready":
+            if isinstance(reply, dict) and reply.get("wall_deadline_exceeded"):
+                session.wall_deadline_exceeded = True
             session.status = (
                 "fit_failed" if reply and reply.get("op") == "error" else "fit_timeout" if reply else "crashed"
             )
@@ -2785,6 +3004,8 @@ def _run_in(
                     session.status = "crashed"
                     break
                 if reply.get("op") == "timeout":
+                    if reply.get("wall_deadline_exceeded"):
+                        session.wall_deadline_exceeded = True
                     session.status = "timeout"
                     break
                 if reply.get("op") == "error":
@@ -2802,6 +3023,7 @@ def _run_in(
             session.stop_if_cancelled()  # a cancel during the last forecast leaves it missing: not a result either
             main_status = session.status
             main_stopped = list(session.stopped)
+            main_wall_deadline_exceeded = bool(session.wall_deadline_exceeded)
             # Capture main-stage timing and cache telemetry strictly BEFORE inline probes or advisory diagnostics.
             main_total_seconds = max(
                 0.0, (time.monotonic() - session.started) - snapshot_seconds - session.slot_wait_seconds
@@ -2831,10 +3053,19 @@ def _run_in(
                 )
                 if user_scenarios:
                     # Grant dedicated bounded probe headroom so inline probes are not starved when the main
-                    # stage completes close to limits.total_seconds.
+                    # stage completes close to limits.total_seconds, strictly clamped to wall_deadline.
                     probe_headroom = min(INLINE_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
-                    session.deadline = max(session.deadline, time.monotonic() + probe_headroom)
-                    session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
+                    next_probe_dl = max(session.deadline, time.monotonic() + probe_headroom)
+                    if session.wall_deadline is not None:
+                        next_probe_dl = min(next_probe_dl, session.wall_deadline)
+                        session.deadline = next_probe_dl
+                        session.limit[0] = min(
+                            max(session.limit[0], session.deadline + WRITE_GRACE),
+                            session.wall_deadline,
+                        )
+                    else:
+                        session.deadline = next_probe_dl
+                        session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
                     probe_t0 = time.monotonic()
                     probe_tool_before = session.model_tool_seconds
                     probe_slot_wait_before = session.slot_wait_seconds
@@ -2882,10 +3113,20 @@ def _run_in(
                     run_joint_future
                     and joint_future_scen is not None
                     and (not user_scenarios or inline_probe_status == "ok")
+                    and (session.wall_deadline is None or time.monotonic() < session.wall_deadline)
                 ):
                     advisory_headroom = min(ADVISORY_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
-                    session.deadline = max(session.deadline, time.monotonic() + advisory_headroom)
-                    session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
+                    next_adv_dl = max(session.deadline, time.monotonic() + advisory_headroom)
+                    if session.wall_deadline is not None:
+                        next_adv_dl = min(next_adv_dl, session.wall_deadline)
+                        session.deadline = next_adv_dl
+                        session.limit[0] = min(
+                            max(session.limit[0], session.deadline + WRITE_GRACE),
+                            session.wall_deadline,
+                        )
+                    else:
+                        session.deadline = next_adv_dl
+                        session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
                     jf_preds, jf_status, _jf_errors = _execute_scenarios_on_session(
                         session,
                         stream,
@@ -2977,6 +3218,7 @@ def _run_in(
                     last_model_tool_error=last_model_tool_error,
                     model_tool_device_used=model_tool_device_used,
                     model_tool_devices_used=list(model_tool_devices_used),
+                    wall_deadline_exceeded=bool(session.wall_deadline_exceeded),
                 )
                 for scen in user_scenarios
             ]
@@ -3038,6 +3280,7 @@ def _run_in(
                         else 0.0,
                         4,
                     ),
+                    wall_deadline_exceeded=bool(session.wall_deadline_exceeded and inline_probe_status == "timeout"),
                 )
                 for idx, pred_arr in enumerate(inline_probe_preds)
             ]
@@ -3078,6 +3321,11 @@ def _run_in(
         future_sensitivity=future_sensitivity,
         probe_runs=built_probe_runs,
         step_scaling_ratio=round(step_scaling_ratio, 3),
+        wall_deadline_exceeded=bool(
+            main_wall_deadline_exceeded
+            if main_wall_deadline_exceeded is not None
+            else session.wall_deadline_exceeded
+        ),
     )
 
 
@@ -3109,6 +3357,7 @@ def run_predictor_scenarios(
     cancel: threading.Event | None = None,
     model_context: Any | None = None,
     base_predicted: dict[int, np.ndarray] | None = None,
+    wall_deadline: float | None = None,
 ) -> list[Run]:
     """Fit ONE predictor in ONE sandbox subprocess and evaluate multiple counterfactual probe scenarios.
 
@@ -3125,8 +3374,40 @@ def run_predictor_scenarios(
     if not scenarios:
         return []
     limits = limits or Limits()
+    eff_wall_deadline = _normalize_wall_deadline(wall_deadline)
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    proto = judge_protocol_for(models_active)
+
+    def _wall_timeout_runs() -> list[Run]:
+        targets, horizons = spec["targets"], spec["horizons"]
+        return [
+            Run(
+                np.full((len(targets), len(horizons), int(scen.ask.size)), np.nan, dtype=np.float64),
+                "timeout",
+                [],
+                None,
+                0.0,
+                "",
+                protocol=proto,
+                wall_deadline_exceeded=True,
+            )
+            for scen in scenarios
+        ]
+
+    if eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline:
+        return _wall_timeout_runs()
+
+    gov = judge_governor()
+    slot_kwargs: dict[str, Any] = {"cancel": cancel}
+    if eff_wall_deadline is not None and _accepts_kwarg(gov.slot, "timeout"):
+        slot_rem = eff_wall_deadline - time.monotonic()
+        if slot_rem <= 0.0:
+            return _wall_timeout_runs()
+        slot_kwargs["timeout"] = max(0.05, slot_rem)
     try:
-        with judge_governor().slot(cancel=cancel):
+        with gov.slot(**slot_kwargs):
+            if eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline:
+                return _wall_timeout_runs()
             work = Path(tempfile.mkdtemp(prefix="judge-probes-", dir=scratch_root()))
             try:
                 run_dir = work / "program"
@@ -3143,9 +3424,14 @@ def run_predictor_scenarios(
                     cancel=cancel,
                     model_context=model_context,
                     base_predicted=base_predicted,
+                    wall_deadline=eff_wall_deadline,
                 )
             finally:
                 shutil.rmtree(work, ignore_errors=True)
+    except TimeoutError:
+        if eff_wall_deadline is not None:
+            return _wall_timeout_runs()
+        raise
     except SlotCancelled:
         raise Cancelled("judging was cancelled") from None
 
@@ -3163,6 +3449,7 @@ def _run_scenarios_in(
     cancel: threading.Event | None,
     model_context: Any | None = None,
     base_predicted: dict[int, np.ndarray] | None = None,
+    wall_deadline: float | None = None,
 ) -> list[Run]:
     session = _JudgeSession(
         run_dir,
@@ -3176,6 +3463,7 @@ def _run_scenarios_in(
         model_context=model_context,
         session_prefix="judge-probe",
         watchdog_name="judge-probe-watchdog",
+        wall_deadline=wall_deadline,
     )
     session.collect_stage_telemetry = False
     targets, horizons = spec["targets"], spec["horizons"]
@@ -3246,6 +3534,7 @@ def _run_scenarios_in(
                 else 0.0,
                 4,
             ),
+            wall_deadline_exceeded=bool(session.wall_deadline_exceeded),
         )
         for idx, pred_arr in enumerate(predicted_list)
     ]
@@ -3401,6 +3690,8 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
     if run is not None and run.probe_error_count > 0:
         out["probe_error_count"] = int(run.probe_error_count)
         out["probe_error_rate"] = float(run.probe_error_rate)
+    if run is not None and run.wall_deadline_exceeded:
+        out["wall_deadline_exceeded"] = True
     return out
 
 
@@ -3424,6 +3715,7 @@ def judge_program(
     model_context: Any | None = None,
     probe_scenarios: Sequence[ProbeScenario] | None = None,
     check_runtime_diagnostics: bool = True,
+    wall_deadline: float | None = None,
 ) -> tuple[dict[str, Any], Evaluation] | tuple[dict[str, Any], Evaluation, list[Run]]:
     """Fit and stream one program on ``stage``; returns ``(report, evaluation)`` or
     ``(report, evaluation, probe_runs)`` when ``probe_scenarios`` is provided."""
@@ -3448,6 +3740,7 @@ def judge_program(
         model_context=model_context,
         probe_scenarios=probe_scenarios,
         check_runtime_diagnostics=run_diags,
+        wall_deadline=wall_deadline,
     )
     evaluation = score(bench, data, run, str(program_dir))
     report = report_of(bench, evaluation, run)
@@ -3475,7 +3768,8 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
                  cancel: threading.Event | None = None,
                  judge: Any = None,
                  model_context: Any | None = None,
-                 check_runtime_diagnostics: bool | None = None) -> tuple[dict[str, Any], Evaluation]:
+                 check_runtime_diagnostics: bool | None = None,
+                 wall_deadline: float | None = None) -> tuple[dict[str, Any], Evaluation]:
     """``judge_program``, run once more when its result is one the machine's load or a transient worker failure
     can cause (``HOST_SENSITIVE``).
 
@@ -3486,13 +3780,20 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
     CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
 
     fn = judge_program if judge is None else judge
+    eff_wall_deadline = _normalize_wall_deadline(wall_deadline)
     extra: dict[str, Any] = {"model_context": model_context} if model_context is not None else {}
     if check_runtime_diagnostics is not None and (
         fn is judge_program or _accepts_kwarg(fn, "check_runtime_diagnostics")
     ):
         extra["check_runtime_diagnostics"] = check_runtime_diagnostics
+    if eff_wall_deadline is not None and (fn is judge_program or _accepts_kwarg(fn, "wall_deadline")):
+        extra["wall_deadline"] = eff_wall_deadline
     report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if report["status"] not in HOST_SENSITIVE:
+        return report, evaluation
+    if report.get("wall_deadline_exceeded") or (
+        eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline
+    ):
         return report, evaluation
     first = {key: report.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
     report2, evaluation2 = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
@@ -3510,10 +3811,13 @@ def judge(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, *, limi
           sealed: SealedAccess | None = None, references: bool = True,
           cancel: threading.Event | None = None,
           model_context: Any | None = None,
-          check_runtime_diagnostics: bool | None = None) -> dict[str, Any]:
+          check_runtime_diagnostics: bool | None = None,
+          wall_deadline: float | None = None) -> dict[str, Any]:
     extra: dict[str, Any] = {"model_context": model_context} if model_context is not None else {}
     if check_runtime_diagnostics is not None:
         extra["check_runtime_diagnostics"] = check_runtime_diagnostics
+    if wall_deadline is not None:
+        extra["wall_deadline"] = wall_deadline
     report, _ = judge_program(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     if references and sealed is None:
         report["references"] = reference_scores(bench, stage)
