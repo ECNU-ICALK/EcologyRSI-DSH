@@ -2,7 +2,7 @@
 """Automated deterministic source release, Colab notebook sync, and core-purity verifier.
 
 Usage:
-  python scripts/build_colab_release.py --release v35
+  python scripts/build_colab_release.py --release v36
   python scripts/build_colab_release.py --check
 """
 
@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v35"
+DEFAULT_RELEASE = "v36"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -115,19 +115,16 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V31–V35 全链路第一性原理架构根治完成最终可交付基线——"
-    "Mode B 引入与请求配置完全解耦的 `policy_contract.CompiledPolicyProof`"
-    "（杜绝未掩码多目标 GBDT 误判为策略已编译）、移除 `spec['probes']` 评估探针符号自动注入、"
-    "`TabMNet` 单调头排除 AdamW 权重衰减膨胀（改为对 `softplus(w)` 施加 L2）并消除双头叠射、"
-    "`timesfm25` XReg 严格按单起点计算协变量方差并经统一 `_resolve_tsfm_action_policy` fail-closed 过滤、"
-    "统一内建序列与 ONNX 按目标名 `control_mask` 扇出与多输入名识别、"
-    "补齐 `fit_tabular`/`fit_sequence` GPU 显存回收与 `_SESSIONS` CPU 卸载、"
-    "`client_shim` 对齐 V33 `revision_aliases` 及跨模块统一 Chronos-3/TiRex-2/TabICL/TabPFN 能力探针真源；"
-    "持久化 `verify_failed` 账本事件（跨 VM 抢占重启保留 `LeakageError` 守卫）、"
-    "`Service.close()` 引入 `RunWriterLease` CAS 防覆写终态 `stop_reason`、"
-    "修正零采纳运行 `Service.resumable()` 单臂预留，以及 Colab Mode B GPU 显式预设"
-    "（核心库默认 `model_pretrained_enabled=False`，Colab GPU 模板显式预设 `True`）、"
-    "Cell 2 CUDA `torch`/`onnxruntime` ABI 约束钉住与 Cell 3 版本感知 `replay_code`。"
+    "基于 V31–V36 全链路第一性原理架构根治完成最终可交付基线——"
+    "TSFM 动作掩码一等密集预热（`mask_future_columns`/`mask_future_roles` 与自动全 NaN 列掩码识别）、"
+    "真正多工作进程 GPU/CPU 并发池（`_ResidentWorkerPool`）与硬单调时钟天花板（`wall_deadline`）；"
+    "因果在线目标任务制品重校准（`adapt_artifact_on_history` + `apply_artifact_calibration`）、"
+    "池化多目标 GBDT 统一单调符号（`universal_sign`）、非对称目标并集保留与短面板序列预检；"
+    "Mode B 进化器反事实策略 fail-fast、OOD `pre→uq` 过拟合截顶、预算比例筛选限时与工具延迟超时智能去重重试、"
+    "`_verified_runtime_speedup`↔Relay↔Outer ZVP 自洽及预接力零方差无操作拦截、"
+    "严格 `status=='finished'` 留存率与两层接力快速筛选（外循环保持随机多重复验证）、"
+    "解析波次工时下界准入、留出多重复 `verify_holdout(..., repeats=2)` 与 Mode B 多阶段 `evolver_minutes=75.0`；"
+    "补齐内循环探针 `zero_floor_violation` 可见性、全路径 `model_tool_seconds` 透传与全局降速 HTTP-200 流补偿。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -698,7 +695,7 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
         )
 
     expected_conc = 8 if is_mode_b else 12
-    expected_ev_min = 65.0 if is_mode_b else 60.0
+    expected_ev_min = 75.0 if is_mode_b else 60.0
 
     if is_mode_b:
         if not _has_best_effort_chronos_install(c2_src):

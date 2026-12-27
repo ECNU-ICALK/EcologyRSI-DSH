@@ -60,6 +60,7 @@ import socket
 import tarfile
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -114,7 +115,7 @@ from ..task.suite import suite_spec
 from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
 from .lifecycle import _booted_at, _pid_alive
-from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig
+from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig, compute_holdout_verify_reserve_seconds
 from .records import is_zvp_compute_skip, source_incumbent_episode_id
 
 HOLDOUT = "holdout"
@@ -1367,15 +1368,30 @@ def _collect_holdout_diagnostic_probes(
 def _means(results: dict[str, dict[str, dict[str, Any]]]) -> dict[str, float | None]:
     means = {}
     for label, by_task in results.items():
-        scores = [
-            float(item["score"])
-            for item in by_task.values()
-            if item.get("infra_valid", True)
-            and score_usable(item.get("score_status"), item.get("score_rejudged"))
-            and isinstance(item.get("score"), (int, float))
-            and not isinstance(item.get("score"), bool)
-            and math.isfinite(float(item["score"]))
-        ]
+        scores: list[float] = []
+        for item in by_task.values():
+            reps = item.get("replicates")
+            if isinstance(reps, list) and reps:
+                rep_scores = [
+                    float(r["score"])
+                    for r in reps
+                    if isinstance(r, Mapping)
+                    and r.get("infra_valid", True)
+                    and score_usable(r.get("score_status"), r.get("score_rejudged"))
+                    and isinstance(r.get("score"), (int, float))
+                    and not isinstance(r.get("score"), bool)
+                    and math.isfinite(float(r["score"]))
+                ]
+                if rep_scores:
+                    scores.append(float(np.mean(rep_scores)))
+            elif (
+                item.get("infra_valid", True)
+                and score_usable(item.get("score_status"), item.get("score_rejudged"))
+                and isinstance(item.get("score"), (int, float))
+                and not isinstance(item.get("score"), bool)
+                and math.isfinite(float(item["score"]))
+            ):
+                scores.append(float(item["score"]))
         means[label] = float(np.mean(scores)) if scores else None
     return means
 
@@ -1666,14 +1682,104 @@ def _is_running_holdout_stale(record: Mapping[str, Any]) -> bool:
     return not _pid_alive(pid)
 
 
+def _resolve_holdout_repeats(
+    config: EvolveConfig,
+    view: Mapping[str, Any],
+    *,
+    n_arms: int,
+    n_holdout: int,
+    concurrency: int | None,
+    repeats: int | None,
+    recorded: Mapping[str, Any] | None,
+) -> int:
+    """Resolve effective holdout replicate count (default ``min(config.repeats, 2)`` when reserve allows)."""
+
+    if repeats is not None:
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+            raise ValueError(f"repeats must be a positive integer, got {repeats!r}")
+        return int(repeats)
+    if isinstance(recorded, Mapping) and recorded.get("versions"):
+        rec_reps = recorded.get("repeats")
+        if isinstance(rec_reps, int) and not isinstance(rec_reps, bool) and rec_reps >= 1:
+            return int(rec_reps)
+        return 1
+    target = max(1, min(int(config.repeats), 2))
+    if target <= 1:
+        return 1
+    reserve_s = compute_holdout_verify_reserve_seconds(
+        config,
+        view,
+        holdout_task_count=n_holdout,
+        assume_two_arms=(n_arms >= 2),
+    )
+    if reserve_s <= 0.0:
+        return 1
+    eff_conc = max(1, int(concurrency or config.concurrency))
+    waves_t = max(1, math.ceil((max(1, n_arms) * max(1, n_holdout) * target) / eff_conc))
+    need_s = waves_t * (float(config.minutes) * 60.0) + 300.0
+    if config.deadline_unix is not None:
+        rem_dl = float(config.deadline_unix) - time.time()
+        if rem_dl > 0.0:
+            return target if rem_dl >= need_s else 1
+    return target if reserve_s >= need_s else 1
+
+
+def _holdout_replicate_conditions(base_conditions: Mapping[str, Any], rep_idx: int) -> dict[str, Any]:
+    """Per-replicate exposure conditions (replicate 0 stays byte-identical to legacy n=1 exposure keys)."""
+
+    cond = dict(base_conditions)
+    if rep_idx > 0:
+        cond["replicate"] = int(rep_idx)
+    return cond
+
+
+def _aggregate_holdout_task_replicates(
+    rep_map: Mapping[int, dict[str, Any]],
+    *,
+    eff_repeats: int,
+) -> dict[str, Any]:
+    """Build backward-compatible per-task holdout entry preserving legacy schema and attaching ``replicates``."""
+
+    ordered = [rep_map[i] for i in sorted(rep_map)]
+    if not ordered:
+        return {}
+    if eff_repeats == 1 and len(ordered) == 1:
+        return dict(ordered[0])
+    ok_reps = [
+        r for r in ordered
+        if r.get("status") in SCORED_STATUSES
+        and r.get("infra_valid", True)
+        and score_usable(r.get("score_status"), r.get("score_rejudged"))
+        and r.get("predictions")
+    ]
+    primary = dict(ok_reps[0] if ok_reps else ordered[0])
+    ok_scores = [
+        float(r["score"])
+        for r in ok_reps
+        if isinstance(r.get("score"), (int, float))
+        and not isinstance(r.get("score"), bool)
+        and math.isfinite(float(r["score"]))
+    ]
+    if ok_scores:
+        primary["score"] = float(np.mean(ok_scores))
+    primary["replicates"] = [dict(r) for r in ordered]
+    primary["replicate_count"] = len(ordered)
+    primary["usable_replicates"] = len(ok_reps)
+    return primary
+
+
 def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = None,
                    cancel: threading.Event | None = None,
                    allow_unverified_gates: bool = False,
-                   force: bool = False) -> dict[str, Any]:
+                   force: bool = False,
+                   repeats: int | None = None) -> dict[str, Any]:
     """Setting ``cancel`` stops the running episodes (recorded as interrupted, so they may run again).
 
     Setting ``force=True`` reclaims orphaned ``running`` holdout attempts and unstarted exposure claims left
     behind by a crashed/preempted VM without ever re-running already-scored valid holdout episodes.
+    Setting ``repeats`` runs ``repeats`` independent holdout episodes per ``(version, task)`` (defaulting to
+    ``min(config.repeats, 2)`` when holdout wave reserve allows) and passes all replicate ``Evaluation`` objects
+    into ``_compare`` with a backward-compatible ledger schema.
     """
 
     view = _finished_view(ledger_path, run_id)
@@ -1689,7 +1795,18 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     expected_protocol = judge_protocol_for(config.model_tools_enabled)
     recorded = view["verification"]["holdout"] or {}
     version_list = versions(view)
-    results: dict[str, dict[str, dict[str, Any]]] = {label: {} for label, _ in version_list}
+    eff_repeats = _resolve_holdout_repeats(
+        config,
+        view,
+        n_arms=len(version_list),
+        n_holdout=len(tasks),
+        concurrency=concurrency,
+        repeats=repeats,
+        recorded=recorded,
+    )
+    rep_results: dict[str, dict[str, dict[int, dict[str, Any]]]] = {
+        label: {task.id: {} for task in tasks} for label, _ in version_list
+    }
     with Ledger(ledger_path) as ledger:
         leaks = holdout_leakage(ledger, view, [task.id for task in tasks])
         if leaks:
@@ -1711,63 +1828,94 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             )
             raise LeakageError(f"holdout isolation violated: {detail}")
         expert_until = _holdout_expert_until(ledger, run_id, recorded)
-        recorded_fallback: dict[tuple[str, str], dict[str, Any]] = {}
+        recorded_fallback: dict[tuple[str, str, int], dict[str, Any]] = {}
         for label, harness in version_list:
             held = ((recorded.get("versions") or {}).get(label) or {}).get("episodes") or {}
             for task in tasks:
                 entry = held.get(task.id) or {}
-                valid = _holdout_record(ledger, entry.get("episode"), harness, task.id, conditions)
-                if valid:
-                    rec_entry = _entry(valid, reused=True)
-                    if _prediction_intact(rec_entry):
-                        results[label][task.id] = rec_entry
-                    else:
-                        recorded_fallback[(label, task.id)] = rec_entry
-    protocols = {entry.get("judge_protocol") for side in results.values() for entry in side.values()}
+                raw_reps = entry.get("replicates")
+                if isinstance(raw_reps, list) and raw_reps:
+                    cand_reps = [
+                        (idx, r_item)
+                        for idx, r_item in enumerate(raw_reps[:eff_repeats])
+                        if isinstance(r_item, Mapping)
+                    ]
+                elif entry:
+                    cand_reps = [(0, entry)]
+                else:
+                    cand_reps = []
+                for rep_idx, rep_entry in cand_reps:
+                    valid = _holdout_record(ledger, rep_entry.get("episode"), harness, task.id, conditions)
+                    if valid:
+                        rec_entry = _entry(valid, reused=True)
+                        if _prediction_intact(rec_entry):
+                            rep_results[label][task.id][rep_idx] = rec_entry
+                        else:
+                            recorded_fallback[(label, task.id, rep_idx)] = rec_entry
+
+    all_rec_entries = [
+        r_ent
+        for by_task in rep_results.values()
+        for r_map in by_task.values()
+        for r_ent in r_map.values()
+    ]
+    protocols = {entry.get("judge_protocol") for entry in all_rec_entries}
     protocol_ok = (
         protocols == {expected_protocol}
         if config.model_tools_enabled
         else (len(protocols) == 1 and all(p in (None, expected_protocol) for p in protocols))
     )
+    recorded_reps_match = (
+        int(recorded.get("repeats") or 1) == eff_repeats
+        if isinstance(recorded, Mapping) and recorded
+        else False
+    )
     if (complete(recorded) and recorded["tasks"] == [task.id for task in tasks] and protocol_ok
+            and recorded_reps_match
             and {label: item.get("digest") for label, item in recorded["versions"].items()} == dict(version_list)
-            and all(len(results[label]) == len(tasks) for label, _ in version_list)
-            and all(_prediction_intact(entry) for side in results.values() for entry in side.values())):
+            and all(
+                len(rep_results[label][task.id]) == eff_repeats
+                for label, _ in version_list
+                for task in tasks
+            )
+            and all(_prediction_intact(entry) for entry in all_rec_entries)):
         return recorded
 
     benches: dict[str, Bench] = {}
     for task in tasks:
         _open(task.id, benches)
     stale = config.minutes * 60 + 900
-    jobs = []
+    jobs: list[tuple[str, str, Any, int, str]] = []
     with Ledger(ledger_path) as ledger:
         attempts = _attempts(ledger)
     for label, harness in version_list:
         for task in tasks:
-            if task.id in results[label]:
-                continue
-            key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT, conditions=conditions)
-            done = [record for record in attempts.get(key, [])
-                    if record["status"] in SCORED_STATUSES
-                    and score_usable((record.get("scored") or {}).get("status"),
-                                     (record.get("scored") or {}).get("rejudged"))
-                    and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
-                    and _ran_under(conditions_of(record), conditions)]
-            if done:
-                done_entries = [_entry(record, reused=True) for record in done]
-                intact = [item for item in done_entries if _prediction_intact(item)]
-                results[label][task.id] = intact[-1] if intact else done_entries[-1]
-            elif (label, task.id) in recorded_fallback:
-                results[label][task.id] = recorded_fallback[(label, task.id)]
-            else:
-                jobs.append((label, harness, task, key))
+            for rep_idx in range(eff_repeats):
+                if rep_idx in rep_results[label][task.id]:
+                    continue
+                rep_cond = _holdout_replicate_conditions(conditions, rep_idx)
+                key = exposure_key(benches[task.id], harness, SCORED_STAGE, HOLDOUT, conditions=rep_cond)
+                done = [record for record in attempts.get(key, [])
+                        if record["status"] in SCORED_STATUSES
+                        and score_usable((record.get("scored") or {}).get("status"),
+                                         (record.get("scored") or {}).get("rejudged"))
+                        and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
+                        and _ran_under(conditions_of(record), conditions)]
+                if done:
+                    done_entries = [_entry(record, reused=True) for record in done]
+                    intact = [item for item in done_entries if _prediction_intact(item)]
+                    rep_results[label][task.id][rep_idx] = intact[-1] if intact else done_entries[-1]
+                elif (label, task.id, rep_idx) in recorded_fallback:
+                    rep_results[label][task.id][rep_idx] = recorded_fallback[(label, task.id, rep_idx)]
+                else:
+                    jobs.append((label, harness, task, rep_idx, key))
 
     stop_event = cancel if cancel is not None else threading.Event()
 
-    def run(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
+    def run(job: tuple[str, str, Any, int, str]) -> tuple[str, str, int, dict[str, Any]]:
         if stop_event.is_set():
             raise Cancelled("the verification was cancelled")
-        key = job[3]
+        key = job[4]
         with _stage_lock(ecogym_home() / "verifications" / "holdout-exposures" / f"{key}.lock", run_id, HOLDOUT):
             return run_claimed(job)
 
@@ -1778,8 +1926,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
         forbidden_tasks=[t.id for t in tasks],
     )
 
-    def run_claimed(job: tuple[str, str, Any, str]) -> tuple[str, str, dict[str, Any]]:
-        label, harness, task, key = job
+    def run_claimed(job: tuple[str, str, Any, int, str]) -> tuple[str, str, int, dict[str, Any]]:
+        label, harness, task, rep_idx, key = job
         if stop_event.is_set():
             raise Cancelled("the verification was cancelled")
         with Ledger(ledger_path) as ledger:  # claimed right before the episode, so a claim soon has an attempt
@@ -1793,7 +1941,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 if done:  # another verification finished it meanwhile
                     done_entries = [_entry(record, reused=True) for record in done]
                     intact = [item for item in done_entries if _prediction_intact(item)]
-                    return label, task.id, (intact[-1] if intact else done_entries[-1])
+                    return label, task.id, rep_idx, (intact[-1] if intact else done_entries[-1])
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
                         if (
@@ -1815,10 +1963,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                     raise PermissionError(f"{label} {harness[:12]} on {task.id} is being verified elsewhere "
                                           f"({live[-1]['episode'] if live else 'starting'})")
         entry: dict[str, Any] = {}
+        rep_suffix = f" r{rep_idx}" if eff_repeats > 1 else ""
         for attempt in range(config.retries + 1):
             episode = EpisodeConfig(task=task.id, harness=harness, minutes=config.minutes, tokens=config.tokens,
                                     model=config.model, reasoning_effort=config.episode_reasoning_effort,
-                                    label=f"{run_id} 留出验证 {label} {task.id}",
+                                    label=f"{run_id} 留出验证 {label} {task.id}{rep_suffix}",
                                     limits=config.limits, timeouts=config.timeouts,
                                     expert_until=expert_until,
                                     local_selection=config.local_selection,
@@ -1836,6 +1985,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                     model_max_trains_per_gen=config.model_max_trains_per_gen,
                                     context={"evolution": run_id, "role": HOLDOUT, "version": label,
                                              "exposure": key, "attempt": attempt,
+                                             **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
                                              **({"require_probes": True} if req_probes else {})})
             try:
                 ep_kwargs: dict[str, Any] = {"bench": benches[task.id], "cancel": stop_event}
@@ -1850,7 +2000,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 # failed the whole verification, every finished episode with it
                 entry = {"episode": getattr(error, "episode", None), "task": task.id, "status": "error",
                          "error": f"{type(error).__name__}: {error}"[:1000], "score": None, "interval": None,
-                         "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False}
+                         "predictions": None, "predictions_digest": None, "judge_protocol": None, "reused": False,
+                         **({"replicate": int(rep_idx)} if eff_repeats > 1 else {})}
                 continue
             scored = result.get("scored") or {}
             ep_outcome = classify_episode_outcome(
@@ -1865,6 +2016,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                      "judge_protocol": scored.get("judge_protocol"),
                      "score_status": scored.get("status"),
                      "score_rejudged": bool(scored.get("rejudged")), "reused": False,
+                     **({"replicate": int(rep_idx)} if eff_repeats > 1 else {}),
                      **(
                          {"infra_valid": False, "infra_invalid_reason": ep_outcome.invalid_reason}
                          if not ep_outcome.infra_valid
@@ -1872,51 +2024,70 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                      )}
             if ep_outcome.infra_valid:
                 break
-        return label, task.id, entry
+        return label, task.id, rep_idx, entry
 
     try:
         with ThreadPoolExecutor(max_workers=concurrency or config.concurrency, thread_name_prefix="holdout") as pool:
             futures = [pool.submit(run, job) for job in jobs]
             try:
                 for future in futures:
-                    label, task_id, entry = future.result()
-                    results[label][task_id] = entry
+                    label, task_id, rep_idx, entry = future.result()
+                    rep_results[label][task_id][rep_idx] = entry
             except BaseException:
                 stop_event.set()
                 for future in futures:
                     future.cancel()
                 raise
+        results: dict[str, dict[str, dict[str, Any]]] = {
+            label: {
+                task.id: _aggregate_holdout_task_replicates(
+                    rep_results[label][task.id], eff_repeats=eff_repeats
+                )
+                for task in tasks
+            }
+            for label, _ in version_list
+        }
         evaluations: dict[str, dict[str, tuple[Evaluation, ...]]] = {}
         missing = []
-        for label, by_task in results.items():
-            for task_id, entry in by_task.items():
-                if (entry["status"] in SCORED_STATUSES
-                        and entry.get("infra_valid", True)
-                        and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
-                        and entry.get("predictions")):
-                    try:
-                        evaluation = load_predictions(Path(entry["predictions"]), benches[task_id],
-                                                      expect=entry.get("predictions_digest"))
-                    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
-                        missing.append({"version": label, "task": task_id, "reason": "predictions_unavailable"})
+        for label, _ in version_list:
+            for task in tasks:
+                task_id = task.id
+                task_evals: list[Evaluation] = []
+                for rep_idx in range(eff_repeats):
+                    entry = rep_results[label][task_id].get(rep_idx) or {}
+                    rep_tag = {"replicate": rep_idx} if eff_repeats > 1 else {}
+                    if (entry.get("status") in SCORED_STATUSES
+                            and entry.get("infra_valid", True)
+                            and score_usable(entry.get("score_status"), entry.get("score_rejudged"))
+                            and entry.get("predictions")):
+                        try:
+                            evaluation = load_predictions(Path(entry["predictions"]), benches[task_id],
+                                                          expect=entry.get("predictions_digest"))
+                        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                            missing.append({
+                                "version": label, "task": task_id, "reason": "predictions_unavailable", **rep_tag
+                            })
+                        else:
+                            task_evals.append(evaluation)
                     else:
-                        evaluations.setdefault(label, {})[task_id] = (evaluation,)
-                else:
-                    miss_reason = (
-                        "infra_invalid_episode"
-                        if entry["status"] in SCORED_STATUSES and not entry.get("infra_valid", True)
-                        else "unscored_episode"
-                    )
-                    missing.append({
-                        "version": label,
-                        "task": task_id,
-                        "reason": miss_reason,
-                        **(
-                            {"detail": entry["infra_invalid_reason"]}
-                            if miss_reason == "infra_invalid_episode" and entry.get("infra_invalid_reason")
-                            else {}
-                        ),
-                    })
+                        miss_reason = (
+                            "infra_invalid_episode"
+                            if entry.get("status") in SCORED_STATUSES and not entry.get("infra_valid", True)
+                            else "unscored_episode"
+                        )
+                        missing.append({
+                            "version": label,
+                            "task": task_id,
+                            "reason": miss_reason,
+                            **rep_tag,
+                            **(
+                                {"detail": entry["infra_invalid_reason"]}
+                                if miss_reason == "infra_invalid_episode" and entry.get("infra_invalid_reason")
+                                else {}
+                            ),
+                        })
+                if len(task_evals) == eff_repeats:
+                    evaluations.setdefault(label, {})[task_id] = tuple(task_evals)
         diagnostic_probes = _collect_holdout_diagnostic_probes(
             ledger_path,
             results,
@@ -1929,8 +2100,12 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     finally:
         if model_context is not None:
             model_context.release_http_session()
-    protocols = {results[label][task].get("judge_protocol") for label, tasks_ in evaluations.items()
-                 for task in tasks_}
+    protocols = {
+        rep_ent.get("judge_protocol")
+        for label, tasks_ in evaluations.items()
+        for task_id in tasks_
+        for rep_ent in rep_results[label][task_id].values()
+    }
     protocol_mismatch = len(protocols) > 1 or any(
         p != expected_protocol and (config.model_tools_enabled or p is not None)
         for p in protocols
@@ -1938,7 +2113,10 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     if protocol_mismatch:
         missing.extend({"version": label, "task": task, "reason": "mixed_judge_protocols"}
                        for label, tasks_ in evaluations.items() for task in tasks_
-                       if results[label][task].get("judge_protocol") != expected_protocol)
+                       if any(
+                           rep_ent.get("judge_protocol") != expected_protocol
+                           for rep_ent in rep_results[label][task].values()
+                       ))
     holdout_diagnostics = _collect_stage_diagnostics(evaluations, benches)
     raw_holdout_probes = (
         diagnostic_probes.get("by_version") if isinstance(diagnostic_probes, Mapping) else None
@@ -1970,6 +2148,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             "versions": {label: {"digest": harness, "episodes": results[label]} for label, harness in version_list},
             "judge_protocol": next(iter(protocols)) if len(protocols) == 1 else None,
             "expert_until": expert_until,
+            **({"repeats": eff_repeats} if eff_repeats > 1 else {}),
             "means": _means(results),
             "decision": None if missing else _compare(
                 evaluations,
@@ -2120,12 +2299,29 @@ def sealed_plan(ledger: Ledger, view: dict[str, Any], suite: Any, stage: str
                         continue
             else:
                 entry = ((holdout.get("versions") or {}).get(label, {}).get("episodes") or {}).get(task) or {}
-                scored = entry.get("status") in SCORED_STATUSES and entry.get("episode")
-                episodes, reason = ([entry["episode"]] if scored else []), "awaiting_holdout"
-                if episodes and not _holdout_record(ledger, entry["episode"], harness, task, expected):
-                    # a holdout record from before holdout exposures named their conditions may hold an episode
-                    # of another model or budget (2026-11-01: the seed's 4-minute episode on one holdout task)
-                    episodes, reason = [], "holdout_conditions_differ"
+                raw_reps = entry.get("replicates")
+                if isinstance(raw_reps, list) and raw_reps:
+                    cand_ep_ids = [
+                        str(r["episode"])
+                        for r in raw_reps
+                        if isinstance(r, Mapping) and r.get("status") in SCORED_STATUSES and r.get("episode")
+                    ]
+                    valid_ep_ids = [
+                        eid for eid in cand_ep_ids if _holdout_record(ledger, eid, harness, task, expected)
+                    ]
+                    if valid_ep_ids and len(valid_ep_ids) == len(cand_ep_ids):
+                        episodes, reason = valid_ep_ids, "awaiting_holdout"
+                    elif cand_ep_ids:
+                        episodes, reason = [], "holdout_conditions_differ"
+                    else:
+                        episodes, reason = [], "awaiting_holdout"
+                else:
+                    scored = entry.get("status") in SCORED_STATUSES and entry.get("episode")
+                    episodes, reason = ([entry["episode"]] if scored else []), "awaiting_holdout"
+                    if episodes and not _holdout_record(ledger, entry["episode"], harness, task, expected):
+                        # a holdout record from before holdout exposures named their conditions may hold an episode
+                        # of another model or budget (2026-11-01: the seed's 4-minute episode on one holdout task)
+                        episodes, reason = [], "holdout_conditions_differ"
             if episodes:
                 wanted.append((label, harness, task, episodes))
             else:
