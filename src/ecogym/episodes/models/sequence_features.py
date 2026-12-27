@@ -345,7 +345,9 @@ def check_sequence_panel_feasibility(
     )
 
     lb_floor = min(min_lb, req_lb)
-    if max_supported_lb < min_lb or eff_lb < lb_floor or usable_windows < min_win:
+    is_segmented_or_clamped = len(seg_lens) > 1 or eff_lb < req_lb
+    eff_min_win = min_win if is_segmented_or_clamped else min(min_win, 4)
+    if max_supported_lb < min_lb or eff_lb < lb_floor or usable_windows < eff_min_win:
         return {
             "feasible": False,
             "effective_lookback": int(eff_lb),

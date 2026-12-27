@@ -800,6 +800,60 @@ class TestV36AsymmetricTargetUnionRetention(unittest.TestCase):
         np.testing.assert_allclose(np.sum(x4[:, oh_idx], axis=1), np.ones(x4.shape[0]), atol=1e-12)
         np.testing.assert_allclose(x4[:, oh_idx[4]], np.zeros(x4.shape[0]), atol=1e-12)
 
+    def test_tabular_disjoint_cross_domain_stays_column_agnostic_without_explicit_target_policy(self) -> None:
+        rng = np.random.default_rng(223)
+        n = 48
+
+        def _mk_disjoint(task_id: str, t_name: str, seed_off: int) -> dict[str, Any]:
+            r = np.random.default_rng(223 + seed_off)
+            vals = r.normal(size=(n, 3))
+            fut = r.normal(size=(n, 2, 2))
+            return {
+                "task_id": task_id,
+                "values": vals,
+                "columns": [t_name, f"env_{seed_off}", f"act_{seed_off}"],
+                "fit_future": fut,
+                "future_columns": [f"env_{seed_off}", f"act_{seed_off}"],
+                "spec": {
+                    "task": task_id,
+                    "step": "1d",
+                    "targets": [t_name],
+                    "horizons": [1, 2],
+                    "season_steps": 1,
+                    "columns": [
+                        {"name": t_name, "role": "target"},
+                        {"name": f"env_{seed_off}", "role": "environment"},
+                        {"name": f"act_{seed_off}", "role": "action"},
+                    ],
+                    "known_future_columns": [f"env_{seed_off}", f"act_{seed_off}"],
+                    "known_future_specs": [
+                        {"name": f"env_{seed_off}", "role": "environment"},
+                        {"name": f"act_{seed_off}", "role": "action"},
+                    ],
+                },
+            }
+
+        del rng
+        disjoint_items = [_mk_disjoint("dom_a", "ya", 1), _mk_disjoint("dom_b", "yb", 2)]
+        # No shared targets and no explicit per-target policy -> stays strictly column-agnostic (no target one-hot)
+        _x_ag, _y_ag, sch_ag = tf.build_tabular_train_dataset(disjoint_items)
+        self.assertNotIn("target_onehot_names", sch_ag)
+        self.assertNotIn("target_onehot_indices", sch_ag)
+        self.assertEqual(sch_ag["trained_targets"], ["ya", "yb"])
+
+        # Wildcard-only policy on disjoint tasks also stays column-agnostic (no train-only target IDs)
+        _x_wc, _y_wc, sch_wc = tf.build_tabular_train_dataset(
+            disjoint_items, action_policy={"*": {"act_1": "negative"}}
+        )
+        self.assertNotIn("target_onehot_names", sch_wc)
+
+        # Explicit per-target policy on disjoint tasks enables union target one-hot so per-target heads align
+        _x_pt, _y_pt, sch_pt = tf.build_tabular_train_dataset(
+            disjoint_items, action_policy={"ya": {"act_1": "negative"}, "yb": {"act_2": "masked"}}
+        )
+        self.assertEqual(sch_pt["target_onehot_names"], ["ya", "yb"])
+        self.assertEqual(len(sch_pt["target_onehot_indices"]), 2)
+
     def test_sequence_asymmetric_5_and_4_target_union_nan_masked_loss_and_inference(self) -> None:
         items = _make_asymmetric_pair_prefix_items(n_rows=100, seed=307)
         pol = {"*": {"act": "negative"}}
@@ -1011,6 +1065,33 @@ class TestV36ShortPanelSequenceFeasibilityGuard(unittest.TestCase):
         self.assertEqual(diag["p90_segment_len"], 200.0)
         self.assertEqual(diag["usable_windows"], 200 - 24 - 24 + 1)
         self.assertEqual(diag["reason"], "ok")
+
+        # Single unclamped 60-step continuous series (lb=12, h=[1,2,3], usable_windows=46) -> feasible!
+        item_60 = {
+            "task_id": "cont_60",
+            "values": rng.normal(size=(60, 3)),
+            "columns": ["y0", "y1", "env0"],
+            "spec": {"task": "cont_60", "targets": ["y0", "y1"], "horizons": [1, 2, 3]},
+        }
+        diag_60 = sf.check_sequence_panel_feasibility([item_60], lookback=12, horizons=(1, 2, 3))
+        self.assertIs(diag_60["feasible"], True)
+        self.assertEqual(diag_60["effective_lookback"], 12)
+        self.assertEqual(diag_60["median_segment_len"], 60.0)
+        self.assertEqual(diag_60["p90_segment_len"], 60.0)
+        self.assertEqual(diag_60["usable_windows"], 46)
+        self.assertEqual(diag_60["reason"], "ok")
+
+        # Single continuous series TOO SHORT to avoid clamping (12-step, lb=24 -> clamped lb=7, usable_windows=3 < 64)
+        # MUST still fail closed!
+        item_12_single = {
+            "task_id": "cont_12",
+            "values": rng.normal(size=(12, 3)),
+            "columns": ["y0", "y1", "env0"],
+            "spec": {"task": "cont_12", "targets": ["y0", "y1"], "horizons": [1, 2, 3]},
+        }
+        diag_12s = sf.check_sequence_panel_feasibility([item_12_single], lookback=24, horizons=(1, 2, 3))
+        self.assertIs(diag_12s["feasible"], False)
+        self.assertEqual(diag_12s["reason"], "short_segmented_panel")
 
     def test_worker_sequence_training_fails_fast_and_clamps_short_segmented_panels(self) -> None:
         it_short = _make_segmented_panel_item(
