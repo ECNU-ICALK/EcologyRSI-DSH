@@ -1108,6 +1108,7 @@ def _build_sequence_samples(
     segment_id: np.ndarray | None = None,
     lag_offsets: Sequence[int] | None = None,
     allow_partial_targets: bool = False,
+    col_med_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
     arr = np.asarray(history, dtype=np.float64)
     t_len, _n_cols = arr.shape
@@ -1121,10 +1122,14 @@ def _build_sequence_samples(
     else:
         eff_lb = max(2, min(int(lookback), max(2, max_usable - max_h)))
         eff_lags = sorted({0, 1, 2, 3, min(6, eff_lb - 1), min(12, eff_lb - 1), min(24, eff_lb - 1), eff_lb - 1})
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
-        col_med = np.nanmedian(arr, axis=0)
-    col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+    if col_med_override is not None and np.asarray(col_med_override).shape == (_n_cols,):
+        col_med = np.asarray(col_med_override, dtype=np.float64).copy()
+        col_med = np.where(np.isfinite(col_med), col_med, 0.0)
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            col_med = np.nanmedian(arr, axis=0)
+        col_med = np.where(np.isfinite(col_med), col_med, 0.0)
 
     fut_arr: np.ndarray | None = None
     if future is not None:
@@ -1403,9 +1408,14 @@ class BuiltinSequenceModel:
             fut_width = 0
             blinded_idx = []
 
-        all_x, all_y, meds, all_fws = [], [], [], []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pooled_col_med = np.nanmedian(np.vstack(histories), axis=0)
+        pooled_col_med = np.where(np.isfinite(pooled_col_med), pooled_col_med, 0.0)
+
+        all_x, all_y, all_fws = [], [], []
         for h_idx, hist in enumerate(histories):
-            x, y, med, fws = _build_sequence_samples(
+            x, y, _med, fws = _build_sequence_samples(
                 hist,
                 n_targets,
                 self.horizons,
@@ -1414,8 +1424,8 @@ class BuiltinSequenceModel:
                 segment_id=aligned_segs[h_idx],
                 lag_offsets=self.lag_offsets,
                 allow_partial_targets=True,
+                col_med_override=pooled_col_med,
             )
-            meds.append(med)
             if x.shape[0] > 0:
                 all_x.append(x)
                 all_y.append(y)
@@ -1424,7 +1434,7 @@ class BuiltinSequenceModel:
                 elif fut_width > 0:
                     nan_fw = np.full((len(self.horizons), fut_width), np.nan, dtype=np.float64)
                     all_fws.extend(nan_fw.copy() for _ in range(x.shape[0]))
-        self.col_med = np.mean(np.vstack(meds), axis=0)
+        self.col_med = pooled_col_med
         if not all_x:
             raise ValueError("insufficient causal sequence history to train sequence model")
         x_mat = np.vstack(all_x)
@@ -4447,6 +4457,7 @@ def _fit_tabular_estimator(
         s_imask = pol_tab_s.get("input_mask")
         s_msigns = pol_tab_s.get("single_monotone_signs")
         s_pt_masks = pol_tab_s.get("per_target_input_masks")
+        s_pt_signs = pol_tab_s.get("per_target_monotone_signs")
         universal_zero: np.ndarray | None = None
         if s_pt_masks is not None:
             pt_arr = np.asarray(s_pt_masks, dtype=np.float32)
@@ -4454,7 +4465,42 @@ def _fit_tabular_estimator(
                 uz = np.all(pt_arr <= 0.0, axis=0)
                 if bool(np.any(uz)):
                     universal_zero = uz
-        if s_imask is not None or s_msigns is not None or universal_zero is not None:
+        # Compile universal monotone signs across pooled multi-target GBDTs / builtin_ridge_mlp
+        # whenever every target agrees on the same non-zero sign (or all unmasked targets agree
+        # while remaining targets mask that column). Conflicting (+1 vs -1) or partially
+        # unconstrained columns remain strictly 0 (fail-closed). Native TabM/RealMLP retain full
+        # per-target monotone heads and bypass universal collapsing.
+        universal_sign: np.ndarray | None = None
+        if s_pt_signs is not None and model_id in ("lightgbm", "xgboost", "catboost", "builtin_ridge_mlp"):
+            ps_arr = np.asarray(s_pt_signs, dtype=np.float32)
+            if ps_arr.ndim == 2 and ps_arr.shape[0] >= 1 and ps_arr.shape[1] == x.shape[1]:
+                if s_pt_masks is not None:
+                    pm_arr = np.asarray(s_pt_masks, dtype=np.float32)
+                    unmasked_2d = (
+                        (pm_arr > 0.5)
+                        if (pm_arr.ndim == 2 and pm_arr.shape == ps_arr.shape)
+                        else np.ones(ps_arr.shape, dtype=bool)
+                    )
+                else:
+                    unmasked_2d = np.ones(ps_arr.shape, dtype=bool)
+                us = np.zeros(x.shape[1], dtype=np.int64)
+                for j in range(x.shape[1]):
+                    u_rows = unmasked_2d[:, j]
+                    if not bool(np.any(u_rows)):
+                        continue
+                    u_signs = ps_arr[u_rows, j]
+                    if bool(np.all(u_signs > 0.0)):
+                        us[j] = 1
+                    elif bool(np.all(u_signs < 0.0)):
+                        us[j] = -1
+                if bool(np.any(us != 0)):
+                    universal_sign = us
+        if (
+            s_imask is not None
+            or s_msigns is not None
+            or universal_zero is not None
+            or universal_sign is not None
+        ):
             sign_single = np.zeros((x.shape[1], 1), dtype=np.float32)
             cons_single = np.zeros((x.shape[1], 1), dtype=bool)
             if s_imask is not None:
@@ -4471,6 +4517,10 @@ def _fit_tabular_estimator(
                     nz_mask = (ms_arr != 0) & (~cons_single[:, 0])
                     cons_single[nz_mask, 0] = True
                     sign_single[nz_mask, 0] = np.sign(ms_arr[nz_mask]).astype(np.float32)
+            if universal_sign is not None:
+                nz_u = (universal_sign != 0) & (~cons_single[:, 0])
+                cons_single[nz_u, 0] = True
+                sign_single[nz_u, 0] = universal_sign[nz_u].astype(np.float32)
             if bool(np.any(cons_single)):
                 mono_parsed = (sign_single, cons_single)
     clean_cfg = {
@@ -6412,6 +6462,50 @@ def _fit_sequence_estimator(
             if e_fut is not None:
                 _validate_series_future_shape(e_hist, e_fut, series_idx=e_idx)
 
+    # Short-panel segment-length feasibility guard: automatically clamp lookback to
+    # <= floor(0.65 * p90_segment_len) when segments are short yet usable_windows >= 64,
+    # or fail fast with structured diagnostic 'short_segmented_panel' before wasting GPU epochs.
+    raw_hists_panel = [np.asarray(history, dtype=np.float64)]
+    if extra_histories:
+        raw_hists_panel.extend(np.asarray(eh, dtype=np.float64) for eh in extra_histories)
+    panel_segs = _align_series_segment_ids(raw_hists_panel, segment_id, extra_segment_ids)
+    panel_items = [
+        {"values": h_p, "n_targets": n_targets, "segment_id": s_p}
+        for h_p, s_p in zip(raw_hists_panel, panel_segs, strict=True)
+    ]
+    panel_feas = _sequence_features.check_sequence_panel_feasibility(
+        panel_items, lookback=lookback, horizons=horizons
+    )
+    is_neural_seq = trainer_id != "builtin_ridge_mlp"
+    enforce_panel = is_neural_seq or bool(config.get("enforce_panel_feasibility", False))
+    if (
+        enforce_panel
+        and not panel_feas["feasible"]
+        and not bool(config.get("allow_short_segmented_panel", False))
+    ):
+        raise ValueError(
+            f"short_segmented_panel: trainer={trainer_id!r} cannot train meaningful temporal windows "
+            f"(median_segment_len={panel_feas['median_segment_len']:.1f}, "
+            f"p90_segment_len={panel_feas['p90_segment_len']:.1f}, "
+            f"effective_lookback={panel_feas['effective_lookback']}, "
+            f"usable_windows={panel_feas['usable_windows']}, "
+            f"requested_lookback={lookback}, max_horizon={max(horizons)}). "
+            "Use a tabular trainer or pass allow_short_segmented_panel=True to override."
+        )
+    eff_lookback = lookback
+    cand_lb = int(panel_feas["effective_lookback"])
+    if (panel_feas["feasible"] and 0 < cand_lb < lookback) or (not is_neural_seq and 2 <= cand_lb < lookback):
+        eff_lookback = cand_lb
+    lookback_clamped = eff_lookback < lookback
+    eff_seq_cfg = {**dict(config), "lookback": eff_lookback} if lookback_clamped else config
+    panel_diag_metrics: dict[str, float] = {
+        "median_segment_len": float(panel_feas["median_segment_len"]),
+        "p90_segment_len": float(panel_feas["p90_segment_len"]),
+        "usable_windows": float(panel_feas["usable_windows"]),
+        **({"lookback_clamped": 1.0} if lookback_clamped else {}),
+        **({"short_segmented_panel": 1.0} if not panel_feas["feasible"] else {}),
+    }
+
     if trainer_id == "builtin_ridge_mlp":
         tgt_list = targets or [f"t{i}" for i in range(n_targets)]
         b_fut_cols = [str(c) for c in (future_columns or ())]
@@ -6434,7 +6528,7 @@ def _fit_sequence_estimator(
             if b_mono is None and comp_b_mono is not None:
                 b_mono = comp_b_mono
             b_policy_enforced = bool(comp_b_ok and b_mono is not None)
-        model = BuiltinSequenceModel(tgt_list, horizons, lookback=lookback, seed=seed)
+        model = BuiltinSequenceModel(tgt_list, horizons, lookback=eff_lookback, seed=seed)
         metrics = model.fit(
             history,
             extra_histories=extra_histories,
@@ -6464,7 +6558,7 @@ def _fit_sequence_estimator(
             "control_blind": eff_control_blind,
             "action_policy_enforced": bool(b_proof.enforced),
             "compiled_policy_proof": b_proof.to_dict(),
-            "metrics": {**metrics, "action_policy_enforced": bool(b_proof.enforced)},
+            "metrics": {**metrics, **panel_diag_metrics, "action_policy_enforced": bool(b_proof.enforced)},
             "backend": "numpy_seq_ridge_mlp",
         }
 
@@ -6482,7 +6576,7 @@ def _fit_sequence_estimator(
             history,
             n_targets,
             horizons,
-            config,
+            eff_seq_cfg,
             extra_histories=extra_histories,
             future=future,
             extra_futures=extra_futures,
@@ -7071,6 +7165,7 @@ def _fit_sequence_estimator(
                     else {}
                 ),
                 **({"action_monotonicity_applied": 1.0} if mono_parsed is not None else {}),
+                **panel_diag_metrics,
                 "action_policy_enforced": bool(seq_proof.enforced),
                 **({"control_blind": 1.0} if eff_control_blind else {}),
             },

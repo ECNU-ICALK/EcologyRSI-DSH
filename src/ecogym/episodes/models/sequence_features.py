@@ -185,6 +185,189 @@ def summarize_regime_partitions(prefix_items: Sequence[Mapping[str, Any]]) -> di
     }
 
 
+def _extract_finite_segment_lengths(
+    arr: np.ndarray,
+    target_col_indices: Sequence[int] | None = None,
+    segment_id: Any = None,
+) -> list[int]:
+    """Return lengths of contiguous finite segments matching ``worker_main._extract_segment_runs``."""
+
+    mat = np.asarray(arr, dtype=np.float64)
+    if mat.ndim == 1:
+        mat = mat[:, None]
+    if mat.ndim != 2 or mat.shape[0] == 0:
+        return []
+    n_rows, n_cols = int(mat.shape[0]), int(mat.shape[1])
+    if target_col_indices is not None:
+        t_idx = [int(i) for i in target_col_indices if 0 <= int(i) < n_cols]
+    else:
+        t_idx = list(range(n_cols))
+    t_sub = mat[:, t_idx] if t_idx else mat
+
+    if segment_id is not None:
+        seg = _tf._coerce_segment_id(segment_id, expected_len=n_rows)
+        if seg is not None:
+            valid = seg >= 0
+            lens: list[int] = []
+            r_start: int | None = None
+            cur_val: int | None = None
+            for idx_r in range(n_rows):
+                if bool(valid[idx_r]):
+                    val = int(seg[idx_r])
+                    if r_start is None:
+                        r_start = idx_r
+                        cur_val = val
+                    elif val != cur_val:
+                        if t_sub.shape[1] == 0 or bool(np.any(np.isfinite(t_sub[r_start:idx_r]))):
+                            lens.append(idx_r - r_start)
+                        r_start = idx_r
+                        cur_val = val
+                elif r_start is not None:
+                    if t_sub.shape[1] == 0 or bool(np.any(np.isfinite(t_sub[r_start:idx_r]))):
+                        lens.append(idx_r - r_start)
+                    r_start = None
+                    cur_val = None
+            if r_start is not None and (t_sub.shape[1] == 0 or bool(np.any(np.isfinite(t_sub[r_start:n_rows])))):
+                lens.append(n_rows - r_start)
+            return lens
+
+    fin_mask = (
+        np.any(np.isfinite(t_sub), axis=1)
+        if t_sub.shape[1] > 0
+        else np.ones(n_rows, dtype=bool)
+    )
+    lens_fin: list[int] = []
+    r_start_f: int | None = None
+    last_fin: int | None = None
+    nan_run = 0
+    for idx_r, ok in enumerate(fin_mask):
+        if bool(ok):
+            if r_start_f is None:
+                r_start_f = idx_r
+            last_fin = idx_r
+            nan_run = 0
+        else:
+            nan_run += 1
+            if nan_run >= 2 and r_start_f is not None and last_fin is not None:
+                lens_fin.append(last_fin - r_start_f + 1)
+                r_start_f = None
+                last_fin = None
+    if r_start_f is not None and last_fin is not None:
+        lens_fin.append(last_fin - r_start_f + 1)
+    return lens_fin
+
+
+def check_sequence_panel_feasibility(
+    prefix_items: Sequence[Mapping[str, Any] | np.ndarray],
+    *,
+    lookback: int = 24,
+    horizons: Sequence[int] = (1,),
+    min_lookback: int = 4,
+    min_usable_windows: int = 64,
+) -> dict[str, Any]:
+    """Assess whether panel segment lengths can support meaningful sequence temporal windows.
+
+    Computes contiguous finite-segment length distribution across ``prefix_items`` (respecting
+    explicit ``segment_id`` boundaries or ``>=2`` consecutive all-target-NaN barriers), clamps
+    ``effective_lookback`` to ``<= min(floor(0.65 * p90_segment_len), floor(p90_segment_len) - max_h)``,
+    and marks short panels infeasible (``reason='short_segmented_panel'``) whenever the clamped
+    lookback falls below ``min_lookback`` (default ``4``) or unpadded ``usable_windows < min_usable_windows``
+    (default ``64``).
+    """
+
+    req_lb = max(1, int(lookback))
+    min_lb = max(1, int(min_lookback))
+    min_win = max(1, int(min_usable_windows))
+
+    h_list = [int(h) for h in (horizons or ()) if int(h) > 0]
+    inferred_h: list[int] = []
+    seg_lens: list[int] = []
+
+    for item in prefix_items or ():
+        if isinstance(item, Mapping):
+            raw_vals = item.get("values")
+            if raw_vals is None:
+                raw_vals = item.get("history")
+            spec = item.get("spec") if isinstance(item.get("spec"), Mapping) else {}
+            for h_sp in spec.get("horizons") or ():
+                if int(h_sp) > 0:
+                    inferred_h.append(int(h_sp))
+            if raw_vals is None:
+                continue
+            vals = np.asarray(raw_vals, dtype=np.float64)
+            if vals.ndim == 1:
+                vals = vals[:, None]
+            if vals.ndim != 2 or vals.shape[0] == 0:
+                continue
+            cols = [str(c) for c in (item.get("columns") or ())]
+            seg_raw = item.get("segment_id")
+            if seg_raw is None and "segment_id" in cols:
+                s_col_i = cols.index("segment_id")
+                if s_col_i < vals.shape[1]:
+                    seg_raw = vals[:, s_col_i]
+            target_names = [str(t) for t in (spec.get("targets") or ())]
+            t_indices: list[int] | None = None
+            if cols and target_names:
+                matched = [cols.index(t) for t in target_names if t in cols and cols.index(t) < vals.shape[1]]
+                if matched:
+                    t_indices = matched
+            elif isinstance(item.get("n_targets"), (int, np.integer)) and not isinstance(item.get("n_targets"), bool):
+                nt = max(1, min(int(item["n_targets"]), vals.shape[1]))
+                t_indices = list(range(nt))
+            elif cols and "segment_id" in cols:
+                t_indices = [i for i, c in enumerate(cols) if c != "segment_id" and i < vals.shape[1]]
+            seg_lens.extend(_extract_finite_segment_lengths(vals, t_indices, seg_raw))
+        else:
+            vals = np.asarray(item, dtype=np.float64)
+            seg_lens.extend(_extract_finite_segment_lengths(vals))
+
+    max_h = max(h_list) if h_list else (max(inferred_h) if inferred_h else 1)
+    if not seg_lens:
+        return {
+            "feasible": False,
+            "effective_lookback": 0,
+            "median_segment_len": 0.0,
+            "p90_segment_len": 0.0,
+            "usable_windows": 0,
+            "reason": "short_segmented_panel",
+        }
+
+    median_seg = float(np.median(seg_lens))
+    p90_seg = float(np.percentile(seg_lens, 90))
+    p90_cap = math.floor(0.65 * p90_seg)
+    horizon_cap = max(0, math.floor(p90_seg) - max_h)
+    max_supported_lb = min(p90_cap, horizon_cap)
+    eff_lb = max(0, min(req_lb, max_supported_lb))
+    usable_windows = (
+        int(sum(max(0, int(seg_l) - max_h - eff_lb + 1) for seg_l in seg_lens))
+        if eff_lb >= 1
+        else 0
+    )
+
+    lb_floor = min(min_lb, req_lb)
+    is_segmented_or_clamped = len(seg_lens) > 1 or eff_lb < req_lb
+    eff_min_win = min_win if is_segmented_or_clamped else min(min_win, 4)
+    if max_supported_lb < min_lb or eff_lb < lb_floor or usable_windows < eff_min_win:
+        return {
+            "feasible": False,
+            "effective_lookback": int(eff_lb),
+            "median_segment_len": median_seg,
+            "p90_segment_len": p90_seg,
+            "usable_windows": usable_windows,
+            "reason": "short_segmented_panel",
+        }
+
+    reason = "clamped_lookback" if eff_lb < req_lb else "ok"
+    return {
+        "feasible": True,
+        "effective_lookback": int(eff_lb),
+        "median_segment_len": median_seg,
+        "p90_segment_len": p90_seg,
+        "usable_windows": usable_windows,
+        "reason": reason,
+    }
+
+
 def _is_safe_control_blind_future_col(col_name: str, raw_role: str | None) -> bool:
     """Fail-closed check: keep ONLY declared (or canonically named) environment/calendar/forecast columns."""
 
@@ -1227,13 +1410,19 @@ def build_sequence_train_payload(
                 trained_targets_order.append(ts)
     horizons_sorted = sorted(horizons_union) or [1]
 
-    if force_multi and shared_targets:
+    multi_targets = (
+        list(trained_targets_order)
+        if (trained_targets_order and not fschema.get("shared_targets"))
+        else (list(shared_targets) or list(trained_targets_order))
+    )
+
+    if force_multi and shared_targets and multi_targets:
         tasks_map: dict[str, dict[str, Any]] = {}
         kept_items: dict[str, Mapping[str, Any]] = {}
         max_h_multi = max(horizons_sorted) if horizons_sorted else 1
         primary_spec: dict[str, Any] = {
             **dict(prefix_items[0].get("spec") or {}),
-            "targets": list(shared_targets),
+            "targets": list(multi_targets),
             "horizons": horizons_sorted,
         }
         if eff_action_policy:
@@ -1254,11 +1443,11 @@ def build_sequence_train_payload(
                 if vals.ndim != 2 or vals.shape[0] < 6:
                     continue
                 col_idx = {c: i for i, c in enumerate(cols)}
-                if any(t not in col_idx for t in shared_targets):
+                if not any(t in col_idx for t in multi_targets):
                     continue
                 tid_s = str(it["task_id"])
                 spec_i = dict(it.get("spec") or {})
-                t_set = {str(t) for t in (spec_i.get("targets") or shared_targets)}
+                t_set = {str(t) for t in (spec_i.get("targets") or multi_targets)} | set(multi_targets)
                 b_i, p_stats_i = fit_task_exog_stats(cols, vals, t_set, _tf.task_column_roles(spec_i))
                 multi_role_ex_buckets[tid_s] = b_i
                 multi_past_stats[tid_s] = p_stats_i
@@ -1298,19 +1487,32 @@ def build_sequence_train_payload(
         else:
             multi_exog_stats_pooled = {}
 
-        shared_cols = list(shared_targets) if use_role_exog else [*shared_targets, *shared_exog]
         for it in prefix_items:
             cols = [str(c) for c in (it.get("columns") or ())]
             vals = np.asarray(it["values"], dtype=np.float64)
             if vals.ndim != 2 or vals.shape[0] < 6:
                 continue
             col_idx = {c: i for i, c in enumerate(cols)}
-            order = [col_idx[c] for c in shared_cols if c in col_idx]
-            if len(order) != len(shared_cols):
+            if not any(t in col_idx for t in multi_targets):
                 continue
+            ex_order_m: list[int] = []
+            if not use_role_exog and shared_exog:
+                ex_order_m = [col_idx[c] for c in shared_exog if c in col_idx]
+                if len(ex_order_m) != len(shared_exog):
+                    continue
             tid_s = str(it["task_id"])
-            val_mat = vals[:, order].copy()
-            if use_role_exog and tid_s in multi_role_ex_buckets:
+            # Retain the full union target space across asymmetric tasks by NaN-padding
+            # absent target channels (masked out cleanly in worker sequence loss).
+            target_cols_m = [
+                vals[:, col_idx[t]].copy()
+                if (t in col_idx and col_idx[t] < vals.shape[1])
+                else np.full(vals.shape[0], np.nan, dtype=np.float64)
+                for t in multi_targets
+            ]
+            val_mat = np.column_stack(target_cols_m)
+            if not use_role_exog and ex_order_m:
+                val_mat = np.concatenate([val_mat, vals[:, ex_order_m].copy()], axis=1)
+            elif use_role_exog and tid_s in multi_role_ex_buckets:
                 val_mat = np.concatenate(
                     [val_mat, role_exog_series(vals, multi_role_ex_buckets[tid_s], role_buckets=ROLE_BUCKETS)],
                     axis=1,
@@ -1418,7 +1620,7 @@ def build_sequence_train_payload(
                         mfut_src_roles.update(t_froles)
                         p_st = multi_past_stats.get(tid_s)
                         if p_st is None:
-                            t_set = {str(t) for t in (t_sp.get("targets") or shared_targets)}
+                            t_set = {str(t) for t in (t_sp.get("targets") or multi_targets)} | set(multi_targets)
                             _, p_st = fit_task_exog_stats(t_cols, t_vals, t_set, _tf.task_column_roles(t_sp))
                         fcols_t = [str(c) for c in (t_it.get("future_columns") or ())]
                         ff_t = (
@@ -1545,7 +1747,7 @@ def build_sequence_train_payload(
 
             if has_action_policy and shared_fcols:
                 comp_mono, comp_ok = compile_sequence_action_policy(
-                    shared_targets,
+                    multi_targets,
                     shared_fcols,
                     future_specs=shared_fspecs,
                     action_policy=eff_action_policy,
@@ -1553,7 +1755,7 @@ def build_sequence_train_payload(
                     control_blind=control_blind,
                     slot_column_names=multi_slot_future_names,
                     future_channel_metadata=multi_channel_meta,
-                    trained_targets=shared_targets,
+                    trained_targets=multi_targets,
                 )
                 resolved_schema["sequence_action_policy_compilable"] = bool(comp_ok)
                 if comp_mono is not None:
@@ -1594,7 +1796,7 @@ def build_sequence_train_payload(
             resolved_schema["channel_independent"] = False
             resolved_schema["shared_targets"] = list(shared_targets)
             resolved_schema["shared_exog"] = [] if use_role_exog else list(shared_exog)
-            resolved_schema["trained_targets"] = list(shared_targets)
+            resolved_schema["trained_targets"] = list(multi_targets)
             resolved_schema["trained_horizons"] = list(horizons_sorted)
             first_mat_m = tasks_map[sorted(tasks_map)[0]]["values"]
             resolved_schema["expected_input_cols"] = int(first_mat_m.shape[1])
@@ -2211,9 +2413,11 @@ def is_prebuilt_sequence_payload(
     else:
         if role_exog:
             return False
-        shared_targets = [str(c) for c in (fs.get("shared_targets") or tr_targets)]
+        model_targets = tr_targets or [
+            str(c) for c in (fs.get("trained_targets") or fs.get("shared_targets") or ())
+        ]
         shared_exog = [str(c) for c in (fs.get("shared_exog") or ())]
-        expected_order = [*shared_targets, *shared_exog]
+        expected_order = [*model_targets, *shared_exog]
         if history_columns:
             # Named raw columns can always be extracted/aligned cleanly by featurize_sequence_inference.
             return False
@@ -2343,7 +2547,8 @@ def featurize_sequence_inference(
             else:
                 eff_targets = tr_targets or ["y"]
     else:
-        model_targets = shared_targets or tr_targets or [
+        schema_tr_t = [str(c) for c in (fs.get("trained_targets") or ())]
+        model_targets = tr_targets or schema_tr_t or shared_targets or [
             str(t) for t in ((spec or {}).get("targets") or ())
         ]
         eff_targets = list(model_targets)
@@ -2767,6 +2972,7 @@ __all__ = [
     "build_future_channel_metadata",
     "build_sequence_train_payload",
     "canonical_regime_key",
+    "check_sequence_panel_feasibility",
     "compile_sequence_action_policy",
     "extract_future_matrix_and_cols",
     "extract_history_matrix_and_cols",

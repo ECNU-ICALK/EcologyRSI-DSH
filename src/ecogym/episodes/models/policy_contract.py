@@ -375,12 +375,55 @@ def build_tabular_policy_proof(
         for tk, cols_v in raw_req_pt_masked.items():
             if isinstance(cols_v, Sequence) and not isinstance(cols_v, (str, bytes)):
                 req_pt_masked[str(tk)] = {int(c) for c in cols_v}
+    raw_req_pt_imasks = request_config.get("per_target_input_masks")
+    if raw_req_pt_imasks is not None and oh_names:
+        with contextlib.suppress(TypeError, ValueError):
+            im_arr_req = np.asarray(raw_req_pt_imasks, dtype=np.float64)
+            if im_arr_req.ndim == 2 and im_arr_req.shape[0] == len(oh_names):
+                for ti, t_nm in enumerate(oh_names):
+                    z_cols = {int(j) for j in range(im_arr_req.shape[1]) if im_arr_req[ti, j] <= 0.5}
+                    if z_cols:
+                        req_pt_masked.setdefault(t_nm, set()).update(z_cols)
 
     def _required_masked_indices_for(target_name: str) -> set[int]:
         out_set = set(req_pt_masked.get(target_name) or ())
         if "*" in req_pt_masked:
             out_set |= req_pt_masked["*"]
         return out_set
+
+    raw_req_pt_signs = request_config.get("per_target_monotone_signs")
+    req_pt_signs: dict[str, dict[int, int]] = {}
+    if isinstance(raw_req_pt_signs, Mapping):
+        for tk, s_map in raw_req_pt_signs.items():
+            if isinstance(s_map, Mapping):
+                parsed_s: dict[int, int] = {}
+                for k_col, v_sgn in s_map.items():
+                    with contextlib.suppress(TypeError, ValueError):
+                        fv = float(v_sgn)
+                        if fv != 0.0:
+                            parsed_s[int(k_col)] = 1 if fv > 0.0 else -1
+                if parsed_s:
+                    req_pt_signs[str(tk)] = parsed_s
+    elif raw_req_pt_signs is not None and oh_names:
+        with contextlib.suppress(TypeError, ValueError):
+            ps_arr_req = np.asarray(raw_req_pt_signs, dtype=np.float64)
+            if ps_arr_req.ndim == 2 and ps_arr_req.shape[0] == len(oh_names):
+                for ti, t_nm in enumerate(oh_names):
+                    parsed_s = {
+                        int(j): (1 if ps_arr_req[ti, j] > 0.0 else -1)
+                        for j in range(ps_arr_req.shape[1])
+                        if ps_arr_req[ti, j] != 0.0
+                    }
+                    if parsed_s:
+                        req_pt_signs[t_nm] = parsed_s
+
+    def _required_signs_for(target_name: str) -> dict[int, int]:
+        out_map: dict[int, int] = {}
+        if "*" in req_pt_signs:
+            out_map.update(req_pt_signs["*"])
+        if target_name in req_pt_signs:
+            out_map.update(req_pt_signs[target_name])
+        return out_map
 
     ent = entry_obj if isinstance(entry_obj, Mapping) else {}
     ekind = str(ent.get("kind") or trainer or "")
@@ -417,6 +460,7 @@ def build_tabular_policy_proof(
     kept_cols_raw = ent.get("kept_cols")
     kept_cols_dropped = 0
     has_kept_cols_mask = False
+    kc_seqs: list[list[int]] = []
     kc_per_out_flags: list[bool] | None = None
     kc_masked_targets: list[str] = []
     if isinstance(kept_cols_raw, Sequence) and not isinstance(kept_cols_raw, (str, bytes)) and len(kept_cols_raw) > 0:
@@ -595,6 +639,52 @@ def build_tabular_policy_proof(
     if is_constant and not compiled_masked_targets:
         compiled_masked_targets = list(known_targets or ["*"])
 
+    # Detect asymmetric or conflicting per-target signed policies on pooled one-hot non-TabM models
+    # so conflicting (+1 vs -1) or partially unconstrained columns stay fail-closed with an exact reason.
+    has_asymmetric_sign_policy = False
+    if has_signed_pol and is_pooled_onehot:
+        all_sign_targets = list(
+            dict.fromkeys([*oh_names, *known_targets, *[t for t in required_signed_targets if t != "*"]])
+        )
+        if len(all_sign_targets) >= 2:
+            all_signed_cols = sorted(
+                {c_idx for s_map in req_pt_signs.values() for c_idx in s_map}
+            )
+            for c_idx in all_signed_cols:
+                unmasked_signs = {
+                    _required_signs_for(t_nm).get(c_idx, 0)
+                    for t_nm in all_sign_targets
+                    if c_idx not in _required_masked_indices_for(t_nm)
+                }
+                if len(unmasked_signs) > 1:
+                    has_asymmetric_sign_policy = True
+                    break
+            if not has_asymmetric_sign_policy:
+                signed_action_cols = sorted(
+                    {
+                        str(col_nm)
+                        for t_map in norm_pol.values()
+                        for col_nm, mode in t_map.items()
+                        if mode in ("positive", "negative")
+                    }
+                )
+                for col_nm in signed_action_cols:
+                    unmasked_modes: set[str] = set()
+                    for t_nm in all_sign_targets:
+                        mode_t = _tf.resolve_action_mode(
+                            t_nm,
+                            col_nm,
+                            action_policy=norm_pol,
+                            control_mask=norm_cm,
+                            control_blind=False,
+                            is_action_col=True,
+                        )
+                        if mode_t != "masked":
+                            unmasked_modes.add(mode_t)
+                    if len(unmasked_modes) > 1:
+                        has_asymmetric_sign_policy = True
+                        break
+
     # Verify compiled signed monotonicity strictly from fitted estimator structures.
     signed_compiled = False
     compiled_mono_targets: list[str] = []
@@ -646,29 +736,77 @@ def build_tabular_policy_proof(
             )
         elif ent.get("monotone_constraints") is not None:
             raw_mcons = ent["monotone_constraints"]
-            mcon_flags = [
-                bool(any(float(v) != 0.0 for v in (mvec or ())))
-                for mvec in raw_mcons
-            ]
-            if known_targets and len(known_targets) == len(mcon_flags):
-                compiled_mono_targets = [t for t, fl in zip(known_targets, mcon_flags, strict=True) if fl]
-            elif any(mcon_flags):
-                compiled_mono_targets = [known_targets[0]] if len(known_targets) == 1 else ["*"]
-            signed_compiled = _check_per_output_flags(
-                mcon_flags,
-                known_targets,
-                required_signed_targets,
-                wildcard_required=wildcard_signed,
-                explicit_targets=explicit_signed_targets,
-            )
+            if is_pooled_onehot and len(raw_mcons) == 1:
+                mvec_0 = [round(float(v)) for v in (raw_mcons[0] or ())]
+                compiled_sign_by_orig_col: dict[int, int] | None = None
+                if kc_seqs:
+                    kept_0 = kc_seqs[0]
+                    if len(kept_0) == len(mvec_0):
+                        compiled_sign_by_orig_col = {
+                            int(orig_j): int(mvec_0[pos]) for pos, orig_j in enumerate(kept_0)
+                        }
+                elif n_input_features is None or len(mvec_0) == n_input_features:
+                    compiled_sign_by_orig_col = {pos: int(mvec_0[pos]) for pos in range(len(mvec_0))}
+
+                targets_to_verify_s = [t for t in required_signed_targets if t != "*"] or list(
+                    oh_names or known_targets
+                )
+                if (
+                    compiled_sign_by_orig_col is not None
+                    and not has_asymmetric_sign_policy
+                    and req_pt_signs
+                    and targets_to_verify_s
+                ):
+                    ok_mono_targets: list[str] = []
+                    all_ok_s = True
+                    for t_req in targets_to_verify_s:
+                        t_signs = _required_signs_for(t_req)
+                        t_masked = _required_masked_indices_for(t_req)
+                        req_items = [
+                            (feat_idx, req_sgn)
+                            for feat_idx, req_sgn in t_signs.items()
+                            if feat_idx not in t_masked
+                        ]
+                        if req_items and all(
+                            compiled_sign_by_orig_col.get(feat_idx, 0) == req_sgn
+                            for feat_idx, req_sgn in req_items
+                        ):
+                            ok_mono_targets.append(t_req)
+                        else:
+                            all_ok_s = False
+                    compiled_mono_targets = ok_mono_targets
+                    signed_compiled = all_ok_s
+                else:
+                    signed_compiled = False
+            else:
+                mcon_flags = [
+                    bool(any(float(v) != 0.0 for v in (mvec or ())))
+                    for mvec in raw_mcons
+                ]
+                if known_targets and len(known_targets) == len(mcon_flags):
+                    compiled_mono_targets = [t for t, fl in zip(known_targets, mcon_flags, strict=True) if fl]
+                elif any(mcon_flags):
+                    compiled_mono_targets = [known_targets[0]] if len(known_targets) == 1 else ["*"]
+                signed_compiled = _check_per_output_flags(
+                    mcon_flags,
+                    known_targets,
+                    required_signed_targets,
+                    wildcard_required=wildcard_signed,
+                    explicit_targets=explicit_signed_targets,
+                )
 
     reasons: list[str] = []
     if has_masked_pol and not masked_compiled:
         reasons.append("pooled_multi_target_gbdt_unmasked" if is_pooled_onehot_non_tabm else "missing_compiled_mask")
     if has_signed_pol and not signed_compiled:
-        reasons.append(
-            "pooled_multi_target_gbdt_unsigned" if is_pooled_onehot_non_tabm else "incomplete_target_monotonicity"
-        )
+        if is_pooled_onehot_non_tabm:
+            reasons.append(
+                "pooled_multi_target_gbdt_asymmetric_sign"
+                if has_asymmetric_sign_policy
+                else "pooled_multi_target_gbdt_unsigned"
+            )
+        else:
+            reasons.append("incomplete_target_monotonicity")
 
     enforced = (not has_masked_pol or masked_compiled) and (not has_signed_pol or signed_compiled)
 
