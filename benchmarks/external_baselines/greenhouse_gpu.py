@@ -67,6 +67,7 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     TRACK_FOUNDATION,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
+    VALID_PROTOCOLS,
     CausalBatch,
     clear_accelerator_cache,
     cuda_compute_capability,
@@ -75,6 +76,7 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     default_results_dir,
     detect_hardware,
     evaluate_dataset,
+    is_v2_protocol,
     load_result_json,
     perturb_tsfm_item,
     recommended_batch_size,
@@ -2934,6 +2936,7 @@ class TabICLv2AnomalyPredictor:
         self.target_medians_: dict[str, float] = {}
         self.keep_cols_: dict[tuple[str, int], np.ndarray] = {}
         self.models_: dict[tuple[str, int], Any] = {}
+        self._guard_cache: dict[int, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
     def _make_regressor(self, seed_offset: int = 0) -> Any:
@@ -3061,6 +3064,7 @@ class TabICLv2AnomalyPredictor:
                         reg.fit(x_fit, r_fit)
                 self.models_[(tname, h)] = reg
 
+        self._guard_cache.clear()
         self.runtime_meta = {
             "backend_used": f"tabicl.TabICLRegressor(n_estimators={self.n_estimators})",
             "ewma_anchor": True,
@@ -3072,7 +3076,18 @@ class TabICLv2AnomalyPredictor:
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
-        min_eff_bs = max(256, self.batch_size)
+        default_bs = max(256, self.batch_size)
+        min_eff_bs = default_bs
+        all_passed = bool(self.runtime_meta.get("batch_independence_passed", True))
+        prev_diff = self.runtime_meta.get("batch_independence_max_diff")
+        worst_max_diff = (
+            float(prev_diff)
+            if isinstance(prev_diff, (int, float)) and not isinstance(prev_diff, bool)
+            else 0.0
+        )
+        saw_checked = False
+        label_prefix = "TabICLv2_Control" if self.use_known_future else "TabICLv2_Anomaly"
+
         for tname in self.targets:
             preds = np.full((batch.n_origins, len(self.horizons)), np.nan, dtype=np.float64)
             for hi, h in enumerate(self.horizons):
@@ -3094,22 +3109,90 @@ class TabICLv2AnomalyPredictor:
                 x32 = x_raw[:, keep].astype(np.float32)
                 idx = list(range(batch.n_origins))
 
-                def _run_chunk(chunk_idx: Sequence[int], _bs: int) -> np.ndarray:
+                def _predict_rows(items: Sequence[np.ndarray], _reg: Any = reg) -> np.ndarray:
+                    arr = np.stack([np.asarray(it, dtype=np.float32) for it in items], axis=0)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
-                        res = reg.predict(x32[list(chunk_idx)])
+                        res = _reg.predict(arr)
                     return np.asarray(res, dtype=np.float64).reshape(-1)
 
-                chunks, eff_bs = run_batched_with_oom_backoff(_run_chunk, idx, max(256, self.batch_size))
-                min_eff_bs = min(min_eff_bs, eff_bs)
+                start_bs = default_bs
+                reg_key = id(reg)
+                cached_guard = self._guard_cache.get(reg_key)
+                if cached_guard is not None:
+                    guard = cached_guard
+                    saw_checked = True
+                    max_diff = float(guard["max_diff"])
+                    worst_max_diff = (
+                        max(worst_max_diff, max_diff)
+                        if (math.isfinite(worst_max_diff) and math.isfinite(max_diff))
+                        else float("inf")
+                    )
+                    if not guard["passed"]:
+                        all_passed = False
+                    if not guard["passed"] or guard.get("safe_batch_size") == 1:
+                        start_bs = 1
+                elif x32.shape[0] >= 2:
+                    first_idx = 0
+                    for i in range(x32.shape[0]):
+                        if bool(np.any(np.isfinite(x32[i]))):
+                            first_idx = i
+                            break
+                    second_idx = 1 if first_idx == 0 else 0
+                    for j in range(x32.shape[0]):
+                        if j != first_idx and bool(np.any(np.isfinite(x32[j]))):
+                            second_idx = j
+                            break
+                    guard = verify_batch_independence(
+                        _predict_rows,
+                        [x32[first_idx].copy(), x32[second_idx].copy()],
+                        perturb_fn=perturb_tsfm_item,
+                        tol=1e-5,
+                    )
+                    if int(guard.get("n_checked") or 0) >= 2:
+                        self._guard_cache[reg_key] = dict(guard)
+                    saw_checked = True
+                    max_diff = float(guard["max_diff"])
+                    worst_max_diff = (
+                        max(worst_max_diff, max_diff)
+                        if (math.isfinite(worst_max_diff) and math.isfinite(max_diff))
+                        else float("inf")
+                    )
+                    if not guard["passed"]:
+                        all_passed = False
+                        print(
+                            f"    [LEAKAGE-GUARD] {label_prefix}:{tname}@{h}: cross-batch coupling detected "
+                            f"(max_diff={max_diff:.4g}); forcing batch_size=1!",
+                            flush=True,
+                        )
+                    if not guard["passed"] or guard.get("safe_batch_size") == 1:
+                        start_bs = 1
+
+                def _run_chunk(chunk_idx: Sequence[int], _bs: int, _reg: Any = reg, _x32: np.ndarray = x32) -> np.ndarray:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        res = _reg.predict(_x32[list(chunk_idx)])
+                    return np.asarray(res, dtype=np.float64).reshape(-1)
+
+                chunks, eff_bs = run_batched_with_oom_backoff(_run_chunk, idx, start_bs, min_batch_size=1)
+                min_eff_bs = min(min_eff_bs, int(eff_bs))
                 r_hat = np.asarray(chunks, dtype=np.float64).reshape(-1)
                 preds[:, hi] = np.where(np.isfinite(r_hat), anchor + r_hat, anchor)
             out[tname] = preds
-        self.runtime_meta["effective_batch_size"] = min_eff_bs
+        if saw_checked or "batch_independence_passed" not in self.runtime_meta:
+            self.runtime_meta["batch_independence_passed"] = all_passed
+            self.runtime_meta["batch_independence_max_diff"] = worst_max_diff
+        prev_bs = self.runtime_meta.get("effective_batch_size")
+        self.runtime_meta["effective_batch_size"] = (
+            min(int(prev_bs), min_eff_bs)
+            if isinstance(prev_bs, (int, float)) and not isinstance(prev_bs, bool)
+            else min_eff_bs
+        )
         return out
 
     def close(self) -> None:
         self.models_.clear()
+        self._guard_cache.clear()
         _clear_device_cache(self.device)
 
 
@@ -3938,9 +4021,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--protocol",
-        choices=("v1", "v2"),
+        choices=VALID_PROTOCOLS,
         default="v1",
-        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
+        help="Benchmark protocol: v1 (legacy), v2 (Control World Model @1), or v2_disjoint (Control World Model @2).",
     )
     parser.add_argument(
         "--mode",
@@ -3992,7 +4075,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--results-dir",
         type=Path,
         default=None,
-        help=f"Output directory for result JSONs (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
+        help=(
+            f"Output directory for result JSONs "
+            f"(default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2, results_v2_control_disjoint for v2_disjoint)."
+        ),
     )
     parser.add_argument(
         "--data-root",
@@ -4108,14 +4194,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     protocol = str(args.protocol)
     valid_ds = GREENHOUSE_DATASETS + GREENHOUSE_DATASETS_V2
+    proto_ds = datasets_for_protocol(protocol, domain="greenhouse")
     datasets = (
         _parse_csv_or_list(args.datasets)
         if args.datasets
-        else list(datasets_for_protocol(protocol, domain="greenhouse"))
+        else list(proto_ds)
     )
     for ds in datasets:
         if ds not in valid_ds:
             parser.error(f"Unknown greenhouse dataset {ds!r}; expected subset of {valid_ds}")
+        if ds not in proto_ds:
+            parser.error(
+                f"Greenhouse dataset {ds!r} is incompatible with --protocol {protocol!r}; expected subset of {proto_ds}"
+            )
 
     results_dir = args.results_dir if args.results_dir is not None else default_results_dir(protocol)
 
@@ -4125,7 +4216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for m in methods:
             if m not in ALL_GPU_METHODS:
                 parser.error(f"Unknown method {m!r}; available: {', '.join(ALL_GPU_METHODS)}")
-    elif protocol == "v2":
+    elif is_v2_protocol(protocol):
         if args.mode == "smoke":
             methods = list(SMOKE_GPU_METHODS_V2)
         elif args.mode == "full":
@@ -4143,7 +4234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if c3 not in methods:
                     methods.append(c3)
 
-    allow_slow_xreg_bs1 = bool(args.mode == "full" or explicit_methods or protocol == "v2")
+    allow_slow_xreg_bs1 = bool(args.mode == "full" or explicit_methods or is_v2_protocol(protocol))
     requested_tasks = _parse_csv_or_list(args.tasks) if args.tasks else None
     max_origins = args.max_origins
     if args.mode == "smoke" and max_origins is None:
@@ -4202,6 +4293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     reason=reason,
                     hardware=hw,
                     results_dir=results_dir,
+                    protocol=protocol,
                     extra_meta=extra_meta,
                 )
             continue
@@ -4242,6 +4334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         reason=load_reason,
                         hardware=hw,
                         results_dir=results_dir,
+                        protocol=protocol,
                         extra_meta=extra_meta,
                     )
                 continue
@@ -4261,6 +4354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_task_map[ds],
                 max_origins=max_origins,
+                protocol=protocol,
                 probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=checkpoint_tasks,
                 catch_errors=True,

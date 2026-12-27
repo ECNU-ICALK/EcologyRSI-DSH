@@ -58,15 +58,18 @@ from benchmarks.external_baselines.core import (
     DEFAULT_RESULTS_DIR,
     MICROCOSM_DATASETS,
     MICROCOSM_DATASETS_V2,
+    MICROCOSM_DATASETS_V2_DISJOINT,
     TRACK_BUILTIN,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
+    VALID_PROTOCOLS,
     CausalBatch,
     dataset_tasks,
     datasets_for_protocol,
     default_results_dir,
     detect_hardware,
     evaluate_dataset,
+    is_v2_protocol,
     record_skipped_method,
 )
 
@@ -3420,9 +3423,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--protocol",
-        choices=("v1", "v2"),
+        choices=VALID_PROTOCOLS,
         default="v1",
-        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
+        help="Benchmark protocol: v1 (legacy), v2 (legacy @1 Control World Model), or v2_disjoint (@2 physically well-disjoint).",
     )
     parser.add_argument(
         "--mode",
@@ -3476,7 +3479,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--results-dir",
         type=Path,
         default=None,
-        help=f"Output directory for standardized per-method JSON files (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
+        help=(
+            f"Output directory for standardized per-method JSON files "
+            f"(default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2, results_v2_control_disjoint for v2_disjoint)."
+        ),
     )
     parser.add_argument(
         "--data-root",
@@ -3533,16 +3539,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     protocol = str(args.protocol)
-    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2
+    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2 + MICROCOSM_DATASETS_V2_DISJOINT
+    proto_ds = datasets_for_protocol(protocol, domain="microcosm")
     datasets = (
         _parse_csv_or_list(args.datasets)
         if args.datasets
-        else list(datasets_for_protocol(protocol, domain="microcosm"))
+        else list(proto_ds)
     )
     for ds in datasets:
         if ds not in valid_ds:
             print(
                 f"ERROR: unknown dataset {ds!r}; expected subset of {valid_ds}",
+                file=sys.stderr,
+            )
+            return 2
+        if ds not in proto_ds:
+            print(
+                f"ERROR: dataset {ds!r} is incompatible with --protocol {protocol!r}; expected subset of {proto_ds}",
                 file=sys.stderr,
             )
             return 2
@@ -3557,7 +3570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.methods is not None:
         methods = _parse_csv_or_list(args.methods)
-    elif protocol == "v2":
+    elif is_v2_protocol(protocol):
         if args.mode == "smoke":
             methods = list(SMOKE_CPU_METHODS_V2)
         else:
@@ -3612,6 +3625,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     reason=reason,
                     hardware=hw,
                     results_dir=results_dir,
+                    protocol=protocol,
                     extra_meta={**base_meta, "missing_package": req},
                 )
                 print(f"  [SKIP] {method:30s} ({regime:9s}, {track}) -> {reason}", flush=True)
@@ -3631,6 +3645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_tasks,
                 max_origins=args.max_origins,
+                protocol=protocol,
                 probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=not args.no_checkpoint,
                 extra_meta=base_meta,
@@ -3647,9 +3662,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             ho_s = f"{ho:+.4f}" if isinstance(ho, (int, float)) else "  None"
             al_s = f"{al:+.4f}" if isinstance(al, (int, float)) else "  None"
             probe_sum = payload.get("probe_summary") or {}
+            if isinstance(probe_sum, Mapping) and "all" in probe_sum and isinstance(probe_sum["all"], Mapping):
+                probe_sum = probe_sum["all"]
             probe_tag = ""
             if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
                 probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
+                if probe_sum.get("active_control_pass_rate") is not None:
+                    probe_tag += f" ac={100.0 * float(probe_sum['active_control_pass_rate']):4.0f}%"
             print(
                 f"  [{st.upper():4s}] {method:30s} ({regime:9s}) | "
                 f"train={tr_s} holdout={ho_s} all={al_s}{probe_tag} | cov_min={cov:.3f} | {sec:.2f}s",

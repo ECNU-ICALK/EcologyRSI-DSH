@@ -1,0 +1,55 @@
+{
+  "schema": "ecogym.external_baseline/3",
+  "protocol": "v2_disjoint",
+  "dataset": "agc_tomato_2019_v2",
+  "domain": "greenhouse",
+  "suite": "greenhouse.control.climate@1",
+  "stage": "model_selection",
+  "method": "StatsForecast_MSTL_ARIMA",
+  "regime": "R2_static",
+  "track": "track2_r2_scratch",
+  "status": "skipped",
+  "error": "Optional package 'statsforecast' unavailable (ModuleNotFoundError: No module named 'statsforecast')",
+  "timestamp_utc": "2026-12-27T14:58:29Z",
+  "seed": null,
+  "seeds": [],
+  "hardware": {
+    "device": "cpu",
+    "requested": "cpu",
+    "accelerator": "none",
+    "gpu_name": null,
+    "gpu_vram_gb": null,
+    "cpu": "Apple M2 Max",
+    "cpu_count": 12,
+    "ram_gb": 32.0,
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "python": "3.12.13",
+    "torch_version": null,
+    "cuda_version": null,
+    "label": "CPU (Apple M2 Max, 12 cores)"
+  },
+  "hardware_label": "CPU (Apple M2 Max, 12 cores)",
+  "train_mean": null,
+  "holdout_mean": null,
+  "all_mean": null,
+  "coverage_min": 0.0,
+  "coverage_mean": 0.0,
+  "fit_seconds": 0.0,
+  "wall_seconds": 0.0,
+  "horizon_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "target_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "tasks": {},
+  "extra": {
+    "family": "statistical_forecasting",
+    "lookback": 336,
+    "model": "MSTL(24)+ARIMA(2,0,0)"
+  }
+}

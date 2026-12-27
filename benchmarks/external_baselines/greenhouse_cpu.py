@@ -64,6 +64,7 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     TRACK_BUILTIN,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
+    VALID_PROTOCOLS,
     CausalBatch,
     compute_causal_ewma_diurnal,
     dataset_tasks,
@@ -71,6 +72,7 @@ from benchmarks.external_baselines.core import (  # noqa: E402
     default_results_dir,
     evaluate_dataset,
     index_to_unix_steps,
+    is_v2_protocol,
     record_skipped_method,
     select_safe_exog_columns,
     task_episode,
@@ -2770,9 +2772,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--protocol",
-        choices=("v1", "v2"),
+        choices=VALID_PROTOCOLS,
         default="v1",
-        help="Benchmark protocol: v1 (legacy past-only archive) or v2 (Control World Model, known-future + audits).",
+        help="Benchmark protocol: v1 (legacy past-only), v2 (Control World Model @1), or v2_disjoint (Control World Model @2).",
     )
     parser.add_argument(
         "--mode",
@@ -2825,7 +2827,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--results-dir",
         type=Path,
         default=None,
-        help=f"Output directory for result JSONs (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
+        help=(
+            f"Output directory for result JSONs "
+            f"(default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2, results_v2_control_disjoint for v2_disjoint)."
+        ),
     )
     parser.add_argument(
         "--data-root",
@@ -2867,14 +2872,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     protocol = str(args.protocol)
     valid_ds = GREENHOUSE_DATASETS + GREENHOUSE_DATASETS_V2
+    proto_ds = datasets_for_protocol(protocol, domain="greenhouse")
     datasets = (
         _parse_csv_or_list(args.datasets)
         if args.datasets
-        else list(datasets_for_protocol(protocol, domain="greenhouse"))
+        else list(proto_ds)
     )
     for ds in datasets:
         if ds not in valid_ds:
             parser.error(f"Unknown greenhouse dataset {ds!r}; expected subset of {valid_ds}")
+        if ds not in proto_ds:
+            parser.error(
+                f"Greenhouse dataset {ds!r} is incompatible with --protocol {protocol!r}; expected subset of {proto_ds}"
+            )
 
     results_dir = args.results_dir if args.results_dir is not None else default_results_dir(protocol)
 
@@ -2883,7 +2893,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for m in methods:
             if m not in ALL_CPU_METHODS:
                 parser.error(f"Unknown method {m!r}; available: {', '.join(ALL_CPU_METHODS)}")
-    elif protocol == "v2":
+    elif is_v2_protocol(protocol):
         if args.mode == "smoke":
             methods = list(SMOKE_CPU_METHODS_V2)
         elif args.mode == "full":
@@ -2951,6 +2961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         reason=reason,
                         hardware="cpu",
                         results_dir=results_dir,
+                        protocol=protocol,
                         extra_meta=extra_meta,
                     )
                     continue
@@ -2969,6 +2980,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_tasks,
                 max_origins=max_origins,
+                protocol=protocol,
                 probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=checkpoint_tasks,
                 catch_errors=True,
@@ -2980,9 +2992,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             h_all = (payload.get("horizon_means") or {}).get("all") or {}
             h_str = "/".join(_fmt_score(h_all.get(str(h))).strip() for h in (1, 6, 24))
             probe_sum = payload.get("probe_summary") or {}
+            if isinstance(probe_sum, Mapping) and "all" in probe_sum and isinstance(probe_sum["all"], Mapping):
+                probe_sum = probe_sum["all"]
             probe_tag = ""
             if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
                 probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
+                if probe_sum.get("active_control_pass_rate") is not None:
+                    probe_tag += f" ac={100.0 * float(probe_sum['active_control_pass_rate']):4.0f}%"
             print(
                 f"  [{status.upper():7s}] {method:30s} ({regime:9s} | {track:17s}) | "
                 f"train={_fmt_score(payload.get('train_mean'))} "

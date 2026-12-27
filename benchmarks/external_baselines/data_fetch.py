@@ -55,6 +55,10 @@ GREENHOUSE_DATASETS: tuple[str, ...] = ("agc_cucumber_2018", "agc_tomato_2019")
 GREENHOUSE_DATASETS_V2: tuple[str, ...] = ("agc_cucumber_2018_v2", "agc_tomato_2019_v2")
 MICROCOSM_DATASETS: tuple[str, ...] = ("microcosm_algae_b1_2026", "microcosm_algae_b2_2026")
 MICROCOSM_DATASETS_V2: tuple[str, ...] = ("microcosm_algae_b1_2026_v2", "microcosm_algae_b2_2026_v2")
+MICROCOSM_DATASETS_V2_DISJOINT: tuple[str, ...] = (
+    "microcosm_algae_b1_2026_v2_disjoint",
+    "microcosm_algae_b2_2026_v2_disjoint",
+)
 SYNTHETIC_MARKER_NAME = ".synthetic_smoke_marker.json"
 
 # Official WUR Autonomous Greenhouse Challenge 4TU.ResearchData identifiers (from domain TOMLs).
@@ -150,7 +154,12 @@ def validate_dataset(dataset: str, data_root: Path | None = None) -> dict[str, A
 
 def verify_microcosm_data(protocol: str = "v1") -> dict[str, Any]:
     """Tier 1: Verify bundled microcosm CSVs inside ``src/ecogym/domains/microcosm/data/``."""
-    ds_list = MICROCOSM_DATASETS_V2 if protocol == "v2" else MICROCOSM_DATASETS
+    if protocol == "v2_disjoint":
+        ds_list = MICROCOSM_DATASETS_V2_DISJOINT
+    elif protocol == "v2":
+        ds_list = MICROCOSM_DATASETS_V2
+    else:
+        ds_list = MICROCOSM_DATASETS
     results = {ds: validate_dataset(ds, data_root=None) for ds in ds_list}
     return {
         "tier": "tier1_bundled_microcosm",
@@ -624,6 +633,12 @@ def prepare_greenhouse_data(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Verify, stage, download, or synthesize EcologyRSI-DSH benchmark data.")
+    p.add_argument(
+        "--protocol",
+        choices=("v1", "v2", "v2_disjoint"),
+        default="v1",
+        help="Benchmark protocol: v1 (historical), v2 (legacy @1), or v2_disjoint (@2 physically well-disjoint).",
+    )
     p.add_argument("--domain", choices=("all", "microcosm", "greenhouse"), default="all")
     p.add_argument("--data-root", type=Path, default=None, help="Target or existing ECOGYM_DATA_ROOT.")
     p.add_argument("--archive", type=Path, default=None, help="Optional local/uploaded AGC .tar.gz or .zip bundle.")
@@ -636,14 +651,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    summary: dict[str, Any] = {"ok": True}
+    summary: dict[str, Any] = {"ok": True, "protocol": args.protocol}
     if args.domain in ("all", "microcosm"):
-        mc = verify_microcosm_data()
+        mc = verify_microcosm_data(protocol=args.protocol)
         summary["microcosm"] = mc
         summary["ok"] = summary["ok"] and bool(mc["ok"])
     if args.domain in ("all", "greenhouse"):
+        gh_datasets = GREENHOUSE_DATASETS_V2 if args.protocol in ("v2", "v2_disjoint") else GREENHOUSE_DATASETS
         gh = prepare_greenhouse_data(
             data_root=args.data_root,
+            datasets=gh_datasets,
             archive_path=args.archive,
             download_agc=args.download_agc,
             allow_synthetic_smoke=args.allow_synthetic_smoke,

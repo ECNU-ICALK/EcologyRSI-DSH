@@ -32,11 +32,14 @@ BENCH_DIR = REPO_ROOT / "benchmarks" / "external_baselines"
 DEFAULT_RESULTS_DIR = BENCH_DIR / "results"
 DEFAULT_RESULTS_DIR_V2 = BENCH_DIR / "results_v2_control"
 DEFAULT_SMOKE_RESULTS_DIR_V2 = BENCH_DIR / "smoke_results_v2"
+DEFAULT_RESULTS_DIR_V2_DISJOINT = BENCH_DIR / "results_v2_control_disjoint"
+DEFAULT_SMOKE_RESULTS_DIR_V2_DISJOINT = BENCH_DIR / "smoke_results_v2_disjoint"
 DEFAULT_LOCAL_DATA_ROOT = Path.home() / ".ecologyrsi-dsh" / "data"
 REMOTE_WORK_ROOT = "/content/ecogym_bench"
 REMOTE_DATA_ROOT = "/content/ecogym_data"
 REMOTE_RESULTS_DIR = "/content/ecogym_results"
 REMOTE_RESULTS_DIR_V2 = "/content/ecogym_results_v2"
+REMOTE_RESULTS_DIR_V2_DISJOINT = "/content/ecogym_results_v2_disjoint"
 
 CPU_BASE_PACKAGES = [
     "pandas>=2.0",
@@ -157,8 +160,10 @@ def build_code_tarball(out_path: Path) -> Path:
         ".ruff_cache",
         "results",
         "results_v2_control",
+        "results_v2_control_disjoint",
         "smoke_results",
         "smoke_results_v2",
+        "smoke_results_v2_disjoint",
         ".tasks",
         "_synthetic_greenhouse_data",
         ".DS_Store",
@@ -1515,23 +1520,25 @@ def cmd_finish_greenhouse_gpu(args: argparse.Namespace) -> int:
 
 
 def cmd_run_v2(args: argparse.Namespace) -> int:
-    """End-to-end Phase 1 Control World Model (protocol v2 / ecogym.external_baseline/3) runner on Colab GPU.
+    """End-to-end Control World Model (protocol v2 / v2_disjoint, schema v3) runner on Colab GPU.
 
     Stages code + AGC data, runs `env_setup.py --profile gpu --include-optional` preserving Colab's
-    preinstalled CUDA PyTorch, runs `benchmarks.external_baselines.runner --protocol v2`, pulls all
-    result JSONs into `benchmarks/external_baselines/results_v2_control/` (or `--results-dir`),
-    releases the Colab VM cleanly in `finally:` unless `--keep-alive`, and optionally re-aggregates.
+    preinstalled CUDA PyTorch, runs `benchmarks.external_baselines.runner --protocol <v2|v2_disjoint>`,
+    pulls all result JSONs into `benchmarks/external_baselines/results_v2_control[_disjoint]/`
+    (or `--results-dir`), releases the Colab VM cleanly in `finally:` unless `--keep-alive`,
+    and optionally re-aggregates.
     """
     mode = str(args.mode)
     domain = str(args.domain)
-    remote_results = getattr(args, "remote_results_dir", None) or (
-        "/content/ecogym_smoke_v2" if mode == "smoke" else REMOTE_RESULTS_DIR_V2
-    )
-    local_results = Path(
-        args.results_dir
-        if args.results_dir
-        else (DEFAULT_SMOKE_RESULTS_DIR_V2 if mode == "smoke" else DEFAULT_RESULTS_DIR_V2)
-    )
+    protocol = str(getattr(args, "protocol", "v2_disjoint"))
+    if protocol == "v2_disjoint":
+        default_remote = "/content/ecogym_smoke_v2_disjoint" if mode == "smoke" else REMOTE_RESULTS_DIR_V2_DISJOINT
+        default_local = DEFAULT_SMOKE_RESULTS_DIR_V2_DISJOINT if mode == "smoke" else DEFAULT_RESULTS_DIR_V2_DISJOINT
+    else:
+        default_remote = "/content/ecogym_smoke_v2" if mode == "smoke" else REMOTE_RESULTS_DIR_V2
+        default_local = DEFAULT_SMOKE_RESULTS_DIR_V2 if mode == "smoke" else DEFAULT_RESULTS_DIR_V2
+    remote_results = getattr(args, "remote_results_dir", None) or default_remote
+    local_results = Path(args.results_dir if args.results_dir else default_local)
 
     runner_cmd = [
         "__PYTHON__",
@@ -1539,7 +1546,7 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
         "-m",
         "benchmarks.external_baselines.runner",
         "--protocol",
-        "v2",
+        protocol,
         "--mode",
         mode,
         "--domain",
@@ -1580,7 +1587,7 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
     plan = {
         "session": args.session,
         "gpu": args.gpu,
-        "protocol": "v2",
+        "protocol": protocol,
         "mode": mode,
         "domain": domain,
         "remote_results_dir": remote_results,
@@ -1775,7 +1782,10 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
             )
 
     if args.aggregate and mode != "smoke":
-        print("[colab-ops] Re-running benchmarks.external_baselines.aggregate --protocol v2 locally...", flush=True)
+        print(
+            f"[colab-ops] Re-running benchmarks.external_baselines.aggregate --protocol {protocol} locally...",
+            flush=True,
+        )
         agg_env = os.environ.copy()
         agg_env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}:{REPO_ROOT}"
         agg_env.setdefault("ECOGYM_DATA_ROOT", str(DEFAULT_LOCAL_DATA_ROOT))
@@ -1785,7 +1795,7 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
                 "-m",
                 "benchmarks.external_baselines.aggregate",
                 "--protocol",
-                "v2",
+                protocol,
                 "--results-dir",
                 str(local_results),
             ],
@@ -1946,9 +1956,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_v2 = sub.add_parser(
         "run-v2",
-        help="End-to-end Phase 1 Control World Model (protocol v2 / schema v3) run on Colab L4/A100",
+        help="End-to-end Control World Model (protocol v2_disjoint @2 or legacy v2 @1) run on Colab L4/A100",
     )
     sp_v2.add_argument("-s", "--session", default="ecogym-l4-v2")
+    sp_v2.add_argument("--protocol", choices=["v2_disjoint", "v2"], default="v2_disjoint")
     sp_v2.add_argument("--gpu", default="L4", help="L4 | A100 | auto | T4 | none")
     sp_v2.add_argument("--mode", choices=["smoke", "standard", "full"], default="standard")
     sp_v2.add_argument("--domain", choices=["all", "greenhouse", "microcosm"], default="all")

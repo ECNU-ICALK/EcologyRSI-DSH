@@ -721,6 +721,7 @@ def _collect_v2_domain_rows(
             st = m_obj.get(strata_key) or m_obj.get("strata_all") or {}
             d_means = m_obj.get(ds_means_key) or {}
             pr_rate = m_obj.get("probe_pass_rate")
+            ac_rate = m_obj.get("active_control_pass_rate")
             viol_rate = m_obj.get("diagnostic_violation_rate")
             row: dict[str, Any] = {
                 "method": m,
@@ -732,6 +733,8 @@ def _collect_v2_domain_rows(
                 "override": st.get("override"),
                 "dilution_shock": st.get("dilution_shock") if st.get("dilution_shock") is not None else st.get("override"),
                 "probe_pass_rate": pr_rate,
+                "active_control_pass_rate": ac_rate,
+                "gate_feasible": m_obj.get("gate_feasible"),
                 "diagnostic_violation_rate": viol_rate,
                 "delta_vs_past_only": m_obj.get(f"delta_vs_past_only_{split}"),
             }
@@ -764,11 +767,17 @@ def _collect_v2_domain_rows(
                 past_only_val = mean_v
             n_ok = sum(int(e[1].get("n_tasks_ok", 0)) for e in entries)
             pr_vals = [float(e[1]["probe_pass_rate"]) for e in entries if isinstance(e[1].get("probe_pass_rate"), (int, float))]
+            ac_vals = [
+                float(e[1]["active_control_pass_rate"])
+                for e in entries
+                if isinstance(e[1].get("active_control_pass_rate"), (int, float))
+            ]
             vr_vals = [
                 float(e[1]["diagnostic_violation_rate"])
                 for e in entries
                 if isinstance(e[1].get("diagnostic_violation_rate"), (int, float))
             ]
+            gf_flags = [e[1].get("gate_feasible") for e in entries if isinstance(e[1].get("gate_feasible"), bool)]
             rows.append(
                 {
                     "method": m,
@@ -776,6 +785,8 @@ def _collect_v2_domain_rows(
                     "value": mean_v,
                     "category": classify_paradigm(m, ref_obj),
                     "probe_pass_rate": float(np.mean(pr_vals)) if pr_vals else None,
+                    "active_control_pass_rate": float(np.mean(ac_vals)) if ac_vals else None,
+                    "gate_feasible": all(gf_flags) if gf_flags else None,
                     "diagnostic_violation_rate": float(np.mean(vr_vals)) if vr_vals else None,
                 }
             )
@@ -814,12 +825,20 @@ def _draw_secondary_ref(ax: plt.Axes, ref_val: float | None, label: str, *, colo
     )
 
 
+def _resolve_microcosm_v2_suite_id(summary: Mapping[str, Any]) -> str:
+    suites = summary.get("suites") or {}
+    if "microcosm.control.world_model@2" in suites or summary.get("protocol") == "v2_disjoint":
+        return "microcosm.control.world_model@2"
+    return "microcosm.control.world_model@1"
+
+
 def plot_control_v2_overview(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    mc_suite_id = _resolve_microcosm_v2_suite_id(summary)
     gh_rows, gh_exp, gh_past, gh_partial = _collect_v2_domain_rows(
         summary, "greenhouse.control.climate@1", split="all", max_methods=22
     )
     mc_rows, mc_exp, mc_past, mc_partial = _collect_v2_domain_rows(
-        summary, "microcosm.control.world_model@1", split="all", max_methods=22
+        summary, mc_suite_id, split="all", max_methods=22
     )
     if not gh_rows and not mc_rows:
         return None
@@ -828,8 +847,9 @@ def plot_control_v2_overview(summary: Mapping[str, Any], out_path: Path, *, lang
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(19.6, fig_h), dpi=220)
 
     syn_tag = " [SYNTHETIC SMOKE]" if summary.get("synthetic_smoke") else ""
+    proto_tag = "v2_disjoint / @2" if summary.get("protocol") == "v2_disjoint" else "v2 / Schema v3"
     fig.suptitle(
-        f"EcologyRSI-DSH (ecogym) Control World Model (v2 / Schema v3) Overview{syn_tag}",
+        f"EcologyRSI-DSH (ecogym) Control World Model ({proto_tag}) Overview{syn_tag}",
         fontsize=14.4,
         fontweight="bold",
         y=0.974,
@@ -868,7 +888,7 @@ def plot_control_v2_overview(summary: Mapping[str, Any], out_path: Path, *, lang
     )
     _draw_secondary_ref(ax_r, mc_past, f"past_only_eq ({mc_past:+.4f})" if mc_past is not None else "")
     ax_r.set_title(
-        "B. Microcosm Control (microcosm.control.world_model@1)" + (" [Subset]" if mc_partial else " · All 6 Tasks"),
+        f"B. Microcosm Control ({mc_suite_id})" + (" [Subset]" if mc_partial else " · All 6 Tasks"),
         fontsize=11.2,
         fontweight="bold",
         pad=11,
@@ -959,11 +979,12 @@ def plot_control_v2_greenhouse(summary: Mapping[str, Any], out_path: Path, *, la
 
 
 def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
+    mc_suite_id = _resolve_microcosm_v2_suite_id(summary)
     left_rows, exp_tr, past_tr, is_partial = _collect_v2_domain_rows(
-        summary, "microcosm.control.world_model@1", split="train"
+        summary, mc_suite_id, split="train"
     )
     right_rows, exp_ho, past_ho, _ = _collect_v2_domain_rows(
-        summary, "microcosm.control.world_model@1", split="holdout"
+        summary, mc_suite_id, split="holdout"
     )
     if not left_rows and not right_rows:
         return None
@@ -973,7 +994,7 @@ def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lan
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(19.8, fig_h), dpi=220, gridspec_kw={"width_ratios": [1.08, 1.0]})
 
     fig.suptitle(
-        "Microcosm Control World Model (microcosm.control.world_model@1) — Train, Holdout & Dilution Shock",
+        f"Microcosm Control World Model ({mc_suite_id}) — Train, Holdout & Dilution Shock",
         fontsize=14.2,
         fontweight="bold",
         y=0.974,
@@ -998,8 +1019,17 @@ def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lan
         dot_specs=dot_specs,
     )
     _draw_secondary_ref(ax_l, past_tr, f"past_only_eq ({past_tr:+.4f})" if past_tr is not None else "")
+    tr_suffix = (
+        " [Subset]"
+        if is_partial
+        else (
+            " (B1+B2 POOLED & OOD-A, 4 Tasks · Well-Disjoint)"
+            if mc_suite_id.endswith("@2")
+            else " (B1+B2 Mixed & OOD-A, 4 Tasks)"
+        )
+    )
     ax_l.set_title(
-        "A. Train Split Mean" + (" [Subset]" if is_partial else " (B1+B2 Mixed & OOD-A, 4 Tasks)"),
+        "A. Train Split Mean" + tr_suffix,
         fontsize=11.2,
         fontweight="bold",
         pad=10,
@@ -1033,8 +1063,9 @@ def plot_control_v2_microcosm(summary: Mapping[str, Any], out_path: Path, *, lan
 
 def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, lang: str = "en") -> Path | None:
     """Plot Counterfactual Probe Pass Rate & Known-Future Conditioning Lift across Greenhouse and Microcosm."""
+    mc_suite_id = _resolve_microcosm_v2_suite_id(summary)
     gh_rows, _, _, _ = _collect_v2_domain_rows(summary, "greenhouse.control.climate@1", split="all", max_methods=None)
-    mc_rows, _, _, _ = _collect_v2_domain_rows(summary, "microcosm.control.world_model@1", split="all", max_methods=None)
+    mc_rows, _, _, _ = _collect_v2_domain_rows(summary, mc_suite_id, split="all", max_methods=None)
 
     def _to_probe_rows(src: list[dict[str, Any]], max_keep: int = 24) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1042,9 +1073,12 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
             pr = r.get("probe_pass_rate")
             if not isinstance(pr, (int, float)) or not math.isfinite(pr):
                 continue
+            ac = r.get("active_control_pass_rate")
             vr = r.get("diagnostic_violation_rate")
             lift = r.get("delta_vs_past_only")
             parts = [f"{100.0 * pr:.0f}%"]
+            if isinstance(ac, (int, float)) and not isinstance(ac, bool) and math.isfinite(float(ac)):
+                parts.append(f"AC:{100.0 * float(ac):.0f}%")
             if isinstance(lift, (int, float)) and math.isfinite(lift):
                 parts.append(f"Δ{lift:+.3f}")
             if isinstance(vr, (int, float)) and math.isfinite(vr) and vr >= 0.0005:
@@ -1148,9 +1182,10 @@ def generate_all_plots(
     out_root.mkdir(parents=True, exist_ok=True)
 
     is_v2 = (
-        summary.get("protocol") == "v2"
+        summary.get("protocol") in ("v2", "v2_disjoint")
         or "greenhouse.control.climate@1" in (summary.get("suites") or {})
         or "microcosm.control.world_model@1" in (summary.get("suites") or {})
+        or "microcosm.control.world_model@2" in (summary.get("suites") or {})
     )
     written: list[str] = []
     if is_v2:
@@ -1172,7 +1207,8 @@ def generate_all_plots(
         if res is not None:
             written.append(str(res))
 
-    return {"font": font_used, "lang": eff_lang, "protocol": "v2" if is_v2 else "v1", "plots": written}
+    eff_proto = str(summary.get("protocol") or ("v2" if is_v2 else "v1"))
+    return {"font": font_used, "lang": eff_lang, "protocol": eff_proto, "plots": written}
 
 
 def _lookup_suite_method(
@@ -1490,8 +1526,9 @@ def plot_readme_v2_accuracy_vs_causality(
     suites = v2_summary.get("suites")
     if not isinstance(suites, Mapping):
         return None
+    mc_suite_id = _resolve_microcosm_v2_suite_id(v2_summary)
     gh_suite = suites.get("greenhouse.control.climate@1")
-    mc_suite = suites.get("microcosm.control.world_model@1")
+    mc_suite = suites.get(mc_suite_id)
     if not isinstance(gh_suite, Mapping) or not isinstance(mc_suite, Mapping):
         return None
 
@@ -1742,15 +1779,16 @@ def plot_readme_v2_accuracy_vs_causality(
     _draw_scatter(
         ax_l,
         gh_methods,
-        "A. Greenhouse Control v2 (10 Compartments, 30 Baselines)",
+        f"A. Greenhouse Control v2 (10 Compartments, {len(gh_methods)} Baselines)",
         (-0.025, 0.495),
         (0.305, 88.0, 0.180, 20.5),
         gh_ann,
     )
+    mc_tag = "@2 Disjoint" if mc_suite_id.endswith("@2") else "v2"
     _draw_scatter(
         ax_r,
         mc_methods,
-        "B. Microcosm Control v2 (6 Tasks incl. OOD, 29 Baselines)",
+        f"B. Microcosm Control {mc_tag} (6 Tasks incl. OOD, {len(mc_methods)} Baselines)",
         (-0.125, 0.655),
         (0.415, 88.0, 0.225, 20.5),
         mc_ann,
@@ -1802,13 +1840,19 @@ def plot_readme_v2_accuracy_vs_causality(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate EcologyRSI-DSH fair benchmark comparison charts.")
-    parser.add_argument("--summary-json", type=Path, default=DEFAULT_SUMMARY_JSON)
+    parser.add_argument(
+        "--protocol",
+        choices=("v1", "v2", "v2_disjoint"),
+        default=None,
+        help="Optional protocol shortcut to pick default --summary-json and --out-dir.",
+    )
+    parser.add_argument("--summary-json", type=Path, default=None)
     parser.add_argument(
         "--v2-summary-json",
         type=Path,
         default=REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control" / "benchmark_summary.json",
     )
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument(
         "--lang",
         choices=("auto", "en", "zh"),
@@ -1822,21 +1866,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    proto_dirs = {
+        "v1": REPO_ROOT / "benchmarks" / "external_baselines" / "results",
+        "v2": REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control",
+        "v2_disjoint": REPO_ROOT / "benchmarks" / "external_baselines" / "results_v2_control_disjoint",
+    }
+    if args.summary_json is not None:
+        summary_json = args.summary_json
+    elif args.protocol in proto_dirs:
+        summary_json = proto_dirs[args.protocol] / "benchmark_summary.json"
+    else:
+        summary_json = DEFAULT_SUMMARY_JSON
+
+    if args.out_dir is not None:
+        out_dir = args.out_dir
+    elif args.protocol in proto_dirs:
+        out_dir = proto_dirs[args.protocol] / "plots"
+    else:
+        out_dir = DEFAULT_OUT_DIR
+
     if args.readme_charts:
         font_used, eff_lang = _configure_matplotlib(lang=args.lang)
         written: list[Path] = []
-        if args.summary_json.is_file():
+        if summary_json.is_file():
             res = plot_readme_v1_evolution_vs_sota(
-                _load_summary(args.summary_json),
-                args.out_dir / "readme-v1-evolution-vs-sota.png",
+                _load_summary(summary_json),
+                out_dir / "readme-v1-evolution-vs-sota.png",
                 lang=eff_lang,
             )
             if res is not None:
                 written.append(res)
-        if args.v2_summary_json.is_file():
+        v2_json = (
+            proto_dirs[args.protocol] / "benchmark_summary.json"
+            if args.protocol in ("v2", "v2_disjoint")
+            else args.v2_summary_json
+        )
+        if v2_json.is_file():
             res = plot_readme_v2_accuracy_vs_causality(
-                _load_summary(args.v2_summary_json),
-                args.out_dir / "readme-v2-accuracy-vs-causality.png",
+                _load_summary(v2_json),
+                out_dir / "readme-v2-accuracy-vs-causality.png",
                 lang=eff_lang,
             )
             if res is not None:
@@ -1846,7 +1914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  wrote {fp} ({fp.stat().st_size / 1024:.1f} KB)")
         return 0
 
-    info = generate_all_plots(args.summary_json, args.out_dir, lang=args.lang)
+    info = generate_all_plots(summary_json, out_dir, lang=args.lang)
     print(f"[plot-benchmarks] font={info['font']} lang={info['lang']} plots={len(info['plots'])}")
     for p in info["plots"]:
         fp = Path(p)

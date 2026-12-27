@@ -1,0 +1,135 @@
+{
+  "ok": true,
+  "protocol": "v2_disjoint",
+  "mode": "standard",
+  "domain": "all",
+  "device": "cpu",
+  "smart_seeds_active": false,
+  "hardware_probe": {
+    "cuda": false,
+    "mps": false,
+    "device": "cpu",
+    "name": null,
+    "vram_gb": null,
+    "sm": null
+  },
+  "synthetic_smoke": false,
+  "results_dir": "benchmarks/external_baselines/results_v2_control_disjoint",
+  "summary_md": "benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md",
+  "summary_json": "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json",
+  "plots_dir": "benchmarks/external_baselines/results_v2_control_disjoint/plots",
+  "data_report": {
+    "microcosm": {
+      "tier": "tier1_bundled_microcosm",
+      "protocol": "v2_disjoint",
+      "ok": true,
+      "datasets": {
+        "microcosm_algae_b1_2026_v2_disjoint": {
+          "dataset": "microcosm_algae_b1_2026_v2_disjoint",
+          "ok": true,
+          "path": "src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        },
+        "microcosm_algae_b2_2026_v2_disjoint": {
+          "dataset": "microcosm_algae_b2_2026_v2_disjoint",
+          "ok": true,
+          "path": "src/ecogym/domains/microcosm/data",
+          "file_count": 3,
+          "episodes_found": [
+            "data"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    },
+    "greenhouse": {
+      "tier": "tier2_real_agc_staged",
+      "ok": true,
+      "data_root": "$ECOGYM_DATA_ROOT",
+      "synthetic_smoke": false,
+      "datasets": {
+        "agc_cucumber_2018_v2": {
+          "dataset": "agc_cucumber_2018_v2",
+          "ok": true,
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_cucumber_2018",
+          "synthetic_smoke": false
+        },
+        "agc_tomato_2019_v2": {
+          "dataset": "agc_tomato_2019_v2",
+          "ok": true,
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_tomato_2019",
+          "synthetic_smoke": false
+        }
+      }
+    }
+  },
+  "total_wall_seconds": 826.0,
+  "timestamp_utc": "2026-12-27T15:04:30Z",
+  "steps": [
+    {
+      "label": "Suite: microcosm_cpu (standard)",
+      "cmd": [
+        "python",
+        "-u",
+        "benchmarks/external_baselines/microcosm_cpu.py",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--protocol",
+        "v2_disjoint",
+        "--mode",
+        "standard",
+        "--n-jobs",
+        "4",
+        "--seed",
+        "0"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 137.64
+    },
+    {
+      "label": "Suite: greenhouse_cpu (standard)",
+      "cmd": [
+        "python",
+        "-u",
+        "benchmarks/external_baselines/greenhouse_cpu.py",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--protocol",
+        "v2_disjoint",
+        "--mode",
+        "standard",
+        "--data-root",
+        "$ECOGYM_DATA_ROOT",
+        "--n-jobs",
+        "4",
+        "--seed",
+        "0",
+        "--no-checkpoint"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 687.0
+    },
+    {
+      "label": "Aggregate Four-Track Summary",
+      "cmd": [
+        "python",
+        "-u",
+        "-m",
+        "benchmarks.external_baselines.aggregate",
+        "--protocol",
+        "v2_disjoint",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 1.36
+    }
+  ]
+}

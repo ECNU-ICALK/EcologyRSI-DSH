@@ -38,6 +38,8 @@ for _cand in (str(REPO_ROOT), str(REPO_ROOT / "src")):
         sys.path.insert(0, _cand)
 
 from benchmarks.external_baselines.data_fetch import (  # noqa: E402
+    GREENHOUSE_DATASETS,
+    GREENHOUSE_DATASETS_V2,
     is_synthetic_data_root,
     prepare_greenhouse_data,
     verify_microcosm_data,
@@ -47,6 +49,8 @@ DEFAULT_FULL_RESULTS_DIR = BENCH_DIR / "results"
 DEFAULT_SMOKE_RESULTS_DIR = BENCH_DIR / "smoke_results"
 DEFAULT_V2_RESULTS_DIR = BENCH_DIR / "results_v2_control"
 DEFAULT_SMOKE_V2_RESULTS_DIR = BENCH_DIR / "smoke_results_v2"
+DEFAULT_V2_DISJOINT_RESULTS_DIR = BENCH_DIR / "results_v2_control_disjoint"
+DEFAULT_SMOKE_V2_DISJOINT_RESULTS_DIR = BENCH_DIR / "smoke_results_v2_disjoint"
 SYNTHETIC_RUN_MARKER = ".synthetic_smoke_run.json"
 
 SUITE_SCRIPTS: dict[str, Path] = {
@@ -159,7 +163,7 @@ def resolve_suite_mode_methods(
 ) -> list[str]:
     """Resolve the exact default method list a suite script runs for ``mode`` and ``protocol``."""
     tuples = _extract_script_method_tuples(SUITE_SCRIPTS[suite_name])
-    is_v2 = str(protocol) == "v2"
+    is_v2 = str(protocol) in ("v2", "v2_disjoint")
     if suite_name == "greenhouse_cpu":
         if is_v2:
             if mode == "smoke":
@@ -448,18 +452,26 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     protocol = str(getattr(args, "protocol", "v1"))
     probe_sample_size = getattr(args, "probe_sample_size", None)
 
-    # Isolate smoke outputs strictly away from canonical results/ and results_v2_control/
+    # Isolate smoke outputs strictly away from canonical results/, results_v2_control/, and results_v2_control_disjoint/
     if args.results_dir is not None:
         results_dir = args.results_dir.expanduser().resolve()
+    elif protocol == "v2_disjoint":
+        results_dir = (
+            DEFAULT_SMOKE_V2_DISJOINT_RESULTS_DIR if mode == "smoke" else DEFAULT_V2_DISJOINT_RESULTS_DIR
+        ).resolve()
     elif protocol == "v2":
         results_dir = (DEFAULT_SMOKE_V2_RESULTS_DIR if mode == "smoke" else DEFAULT_V2_RESULTS_DIR).resolve()
     else:
         results_dir = (DEFAULT_SMOKE_RESULTS_DIR if mode == "smoke" else DEFAULT_FULL_RESULTS_DIR).resolve()
 
-    if mode == "smoke" and results_dir in (DEFAULT_FULL_RESULTS_DIR.resolve(), DEFAULT_V2_RESULTS_DIR.resolve()):
+    if mode == "smoke" and results_dir in (
+        DEFAULT_FULL_RESULTS_DIR.resolve(),
+        DEFAULT_V2_RESULTS_DIR.resolve(),
+        DEFAULT_V2_DISJOINT_RESULTS_DIR.resolve(),
+    ):
         raise ValueError(
-            "Refusing to run --mode smoke into canonical results/ or results_v2_control/. "
-            "Use the default smoke_results[_v2]/ directory or pass an explicit separate --results-dir."
+            "Refusing to run --mode smoke into canonical results/, results_v2_control/, or results_v2_control_disjoint/. "
+            "Use the default smoke_results[_v2|_v2_disjoint]/ directory or pass an explicit separate --results-dir."
         )
 
     plots_dir = (args.plots_dir.expanduser().resolve() if args.plots_dir else results_dir / "plots")
@@ -508,8 +520,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         allow_syn = bool(args.allow_synthetic_smoke and mode == "smoke")
         if args.allow_synthetic_smoke and mode != "smoke":
             raise ValueError("--allow-synthetic-smoke is permitted ONLY with --mode smoke.")
+        gh_datasets = GREENHOUSE_DATASETS_V2 if protocol in ("v2", "v2_disjoint") else GREENHOUSE_DATASETS
         gh_info = prepare_greenhouse_data(
             data_root=resolved_gh_data_root,
+            datasets=gh_datasets,
             archive_path=args.agc_archive,
             download_agc=bool(args.download_agc),
             allow_synthetic_smoke=allow_syn,
@@ -750,9 +764,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Unified EcologyRSI-DSH external baseline runner (Colab & local).")
     p.add_argument(
         "--protocol",
-        choices=("v1", "v2"),
+        choices=("v1", "v2", "v2_disjoint"),
         default="v1",
-        help="v1 (historical ecogym.external_baseline/2 -> results/) or v2 (Control World Model ecogym.external_baseline/3 -> results_v2_control/).",
+        help=(
+            "v1 (historical ecogym.external_baseline/2 -> results/), "
+            "v2 (legacy @1 Control World Model -> results_v2_control/), or "
+            "v2_disjoint (@2 physically well-disjoint Control World Model -> results_v2_control_disjoint/)."
+        ),
     )
     p.add_argument(
         "--probe-sample-size",

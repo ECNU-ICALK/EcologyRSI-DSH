@@ -57,16 +57,22 @@ if __package__ in (None, ""):
         ALLOWED_STAGE,
         DATASET_TASKS,
         DEFAULT_RESULTS_DIR,
-        DEFAULT_RESULTS_DIR_V2,
         GREENHOUSE_DATASETS,
+        LEGACY_V2_MICROCOSM_WARNING,
         MICROCOSM_DATASETS,
+        MICROCOSM_DATASETS_V2,
+        MICROCOSM_DATASETS_V2_DISJOINT,
         RESULT_SCHEMA_VERSION_V3,
-        SUITES,
-        SUITES_V2,
+        _aggregate_probe_summary,
         dataset_tasks,
+        datasets_for_protocol,
+        default_results_dir,
+        evaluate_gate_feasibility,
+        is_v2_protocol,
         load_result_json,
         paired_task_comparison,
         save_result_json,
+        suites_for_protocol,
     )
 else:
     from . import core as _core
@@ -77,16 +83,22 @@ else:
         ALLOWED_STAGE,
         DATASET_TASKS,
         DEFAULT_RESULTS_DIR,
-        DEFAULT_RESULTS_DIR_V2,
         GREENHOUSE_DATASETS,
+        LEGACY_V2_MICROCOSM_WARNING,
         MICROCOSM_DATASETS,
+        MICROCOSM_DATASETS_V2,
+        MICROCOSM_DATASETS_V2_DISJOINT,
         RESULT_SCHEMA_VERSION_V3,
-        SUITES,
-        SUITES_V2,
+        _aggregate_probe_summary,
         dataset_tasks,
+        datasets_for_protocol,
+        default_results_dir,
+        evaluate_gate_feasibility,
+        is_v2_protocol,
         load_result_json,
         paired_task_comparison,
         save_result_json,
+        suites_for_protocol,
     )
 
 TRACK_BUILTIN: str = getattr(_core, "TRACK_BUILTIN", "builtin")
@@ -180,26 +192,38 @@ _FOUNDATION_PREFIXES = ("Chronos", "TimesFM", "TiRex", "TabICL", "TabPFN", "Moir
 
 
 def detect_protocol(results_dir: str | Path, protocol: str = "auto") -> str:
-    """Resolve ``'v1'`` or ``'v2'`` from explicit flag or directory contents."""
-    if protocol in ("v1", "v2"):
+    """Resolve ``'v1'``, ``'v2'``, or ``'v2_disjoint'`` from explicit flag or directory contents."""
+    if protocol in ("v1", "v2", "v2_disjoint"):
         return protocol
     root = Path(results_dir)
-    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in ALL_DATASETS_V2):
+    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in MICROCOSM_DATASETS_V2_DISJOINT):
+        return "v2_disjoint"
+    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in MICROCOSM_DATASETS_V2):
         return "v2"
     if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in ALL_DATASETS):
         return "v1"
-    # Check if any json under results_dir declares v3 schema
+    # Ambiguous (e.g. greenhouse-only v2 dir or custom layout): inspect JSON protocol headers once.
     if root.is_dir():
-        for jf in root.glob("*/*.json"):
+        saw_v2 = False
+        for jf in sorted(root.glob("*/*.json")):
             if jf.name.startswith("_"):
                 continue
             try:
                 head = json.loads(jf.read_text(encoding="utf-8"))
-                if head.get("protocol") == "v2" or head.get("schema") == RESULT_SCHEMA_VERSION_V3:
-                    return "v2"
+                p_val = head.get("protocol")
+                if p_val == "v2_disjoint":
+                    return "v2_disjoint"
+                if p_val == "v2" or head.get("schema") == RESULT_SCHEMA_VERSION_V3:
+                    saw_v2 = True
             except Exception:
                 continue
+        if saw_v2:
+            return "v2"
+    if any((root / ds).is_dir() and any((root / ds).glob("*.json")) for ds in ALL_DATASETS_V2):
+        return "v2"
     low_name = root.name.lower()
+    if "disjoint" in low_name:
+        return "v2_disjoint"
     if "v2" in low_name or "control" in low_name:
         return "v2"
     return "v1"
@@ -728,7 +752,7 @@ def load_all_results(
     root = Path(results_dir)
     if datasets is None:
         eff_proto = detect_protocol(root, protocol)
-        target_datasets: tuple[str, ...] = ALL_DATASETS_V2 if eff_proto == "v2" else ALL_DATASETS
+        target_datasets: tuple[str, ...] = datasets_for_protocol(eff_proto)
     else:
         target_datasets = tuple(datasets)
     loaded: dict[str, dict[str, dict[str, Any]]] = {ds: {} for ds in target_datasets}
@@ -897,48 +921,7 @@ def _aggregate_strata_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dic
 
 
 def _aggregate_probes_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-    evaluated_total = 0
-    passed_total = 0
-    failed_total = 0
-    skipped_total = 0
-    tasks_evaluated = 0
-    tasks_all_passed = 0
-    failed_names: list[str] = []
-    for td in task_items:
-        pr = td.get("probes")
-        if not isinstance(pr, Mapping):
-            continue
-        sm = pr.get("summary")
-        if not isinstance(sm, Mapping):
-            continue
-        tasks_evaluated += 1
-        ev = int(sm.get("evaluated") or 0)
-        pa = int(sm.get("passed_count") or 0)
-        fa = int(sm.get("failed_count") or 0)
-        sk = int(sm.get("skipped_count") or 0)
-        evaluated_total += ev
-        passed_total += pa
-        failed_total += fa
-        skipped_total += sk
-        if sm.get("probe_passed") is True or (ev == 0 and fa == 0):
-            tasks_all_passed += 1
-        for fn in sm.get("failed_probes") or ():
-            s_fn = str(fn)
-            if s_fn and s_fn not in failed_names:
-                failed_names.append(s_fn)
-    if tasks_evaluated == 0:
-        return None
-    return {
-        "tasks_evaluated": tasks_evaluated,
-        "tasks_all_passed": tasks_all_passed,
-        "evaluated": evaluated_total,
-        "passed": passed_total,
-        "failed": failed_total,
-        "skipped": skipped_total,
-        "pass_rate": round(float(passed_total) / float(evaluated_total), 4) if evaluated_total > 0 else None,
-        "all_passed": failed_total == 0 and evaluated_total > 0,
-        "failed_probes": failed_names,
-    }
+    return _aggregate_probe_summary(task_items)
 
 
 def _aggregate_diagnostics_from_tasks(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -982,13 +965,48 @@ def _fmt_probe_cell(probe_obj: Mapping[str, Any] | None) -> str:
     return f"{100.0 * float(rate):.0f}% ({pa}/{ev})"
 
 
+def _fmt_active_control_cell(probe_obj: Mapping[str, Any] | None) -> str:
+    if not isinstance(probe_obj, Mapping):
+        return "—"
+    tot = probe_obj.get("active_control_total")
+    pa = probe_obj.get("active_control_passed")
+    rate = probe_obj.get("active_control_pass_rate")
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not math.isfinite(float(rate)):
+        return "—"
+    if tot is not None and int(tot) > 0:
+        return f"{100.0 * float(rate):.0f}% ({int(pa or 0)}/{int(tot)})"
+    return f"{100.0 * float(rate):.0f}%"
+
+
+def _fmt_regime_cell(regime: str) -> str:
+    if regime == "R3_online":
+        return "`R3_online` *(TTA)*"
+    return f"`{regime}`"
+
+
+def _fmt_gate_cell(row: Mapping[str, Any]) -> str:
+    if row.get("gate_feasible") is True:
+        return "**Gate-Feasible**"
+    return "`Infeasible`"
+
+
 def _fmt_viol_cell(diag_obj: Mapping[str, Any] | None) -> str:
     if not isinstance(diag_obj, Mapping):
         return "—"
     vr = diag_obj.get("mean_violation_rate")
-    if not isinstance(vr, (int, float)) or not math.isfinite(float(vr)):
+    max_vr = diag_obj.get("max_violation_rate")
+    has_mean = isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr))
+    has_max = isinstance(max_vr, (int, float)) and not isinstance(max_vr, bool) and math.isfinite(float(max_vr))
+    if not has_mean and not has_max:
         return "—"
-    return f"{100.0 * float(vr):.2f}%"
+    if has_mean and has_max:
+        m_val = float(vr)
+        mx_val = float(max_vr)
+        if mx_val > 0.05 + 1e-9 and mx_val - m_val >= 0.005:
+            return f"{100.0 * m_val:.2f}% (max {100.0 * mx_val:.2f}%)"
+        return f"{100.0 * m_val:.2f}%"
+    val = float(vr) if has_mean else float(max_vr)
+    return f"{100.0 * val:.2f}%"
 
 
 def build_summary(
@@ -1003,8 +1021,9 @@ def build_summary(
     """Compute complete dataset, suite, Four-Track, partial/smoke, and paired statistical summaries."""
     res_dir = Path(results_dir)
     eff_protocol = detect_protocol(res_dir, protocol)
-    active_datasets: tuple[str, ...] = ALL_DATASETS_V2 if eff_protocol == "v2" else ALL_DATASETS
-    active_suites: dict[str, dict[str, Any]] = SUITES_V2 if eff_protocol == "v2" else SUITES
+    is_v2 = is_v2_protocol(eff_protocol)
+    active_datasets: tuple[str, ...] = datasets_for_protocol(eff_protocol)
+    active_suites: dict[str, dict[str, Any]] = suites_for_protocol(eff_protocol)
 
     raw = load_all_results(res_dir, datasets=active_datasets, protocol=eff_protocol)
     milestones = (
@@ -1174,21 +1193,48 @@ def build_summary(
                 "dataset_all_means": ds_all_means,
                 "wall_seconds": wall_sec,
                 "coverage_min": min(float(p.get("coverage_min") or 0.0) for p in payloads),
+                "is_online_tta": r0 == "R3_online",
             }
-            if eff_protocol == "v2":
+            if is_v2:
                 tr_tds = _task_dicts_for_refs(payloads, train_refs)
                 ho_tds = _task_dicts_for_refs(payloads, holdout_refs)
                 pr_all = _aggregate_probes_from_tasks(suite_task_dicts)
+                pr_tr = _aggregate_probes_from_tasks(tr_tds)
+                pr_ho = _aggregate_probes_from_tasks(ho_tds)
                 dg_all = _aggregate_diagnostics_from_tasks(suite_task_dicts)
+                dg_tr = _aggregate_diagnostics_from_tasks(tr_tds)
+                dg_ho = _aggregate_diagnostics_from_tasks(ho_tds)
+                gate_all = evaluate_gate_feasibility(pr_all, dg_all)
+                gate_tr = evaluate_gate_feasibility(pr_tr, dg_tr)
+                gate_ho = evaluate_gate_feasibility(pr_ho, dg_ho)
                 row_obj["strata_train"] = _aggregate_strata_from_tasks(tr_tds)
                 row_obj["strata_holdout"] = _aggregate_strata_from_tasks(ho_tds)
                 row_obj["strata_all"] = _aggregate_strata_from_tasks(suite_task_dicts)
                 row_obj["probes_all"] = pr_all
+                row_obj["probes_train"] = pr_tr
+                row_obj["probes_holdout"] = pr_ho
                 row_obj["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_obj["active_control_passed"] = (
+                    pr_all.get("active_control_passed") if isinstance(pr_all, Mapping) else None
+                )
+                row_obj["active_control_total"] = (
+                    pr_all.get("active_control_total") if isinstance(pr_all, Mapping) else None
+                )
+                row_obj["active_control_pass_rate"] = (
+                    pr_all.get("active_control_pass_rate") if isinstance(pr_all, Mapping) else None
+                )
                 row_obj["diagnostics_all"] = dg_all
                 row_obj["diagnostic_violation_rate"] = (
                     dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
+                row_obj["diagnostic_max_violation_rate"] = (
+                    dg_all.get("max_violation_rate") if isinstance(dg_all, Mapping) else None
+                )
+                row_obj["gate_feasible"] = gate_all["gate_feasible"]
+                row_obj["gate_status"] = gate_all["gate_status"]
+                row_obj["gate_reasons"] = gate_all["gate_reasons"]
+                row_obj["gate_feasible_train"] = gate_tr["gate_feasible"]
+                row_obj["gate_feasible_holdout"] = gate_ho["gate_feasible"]
             rows.append(row_obj)
 
         rows.sort(key=lambda r: (r["train_mean"] if r["train_mean"] is not None else -999.0), reverse=True)
@@ -1196,7 +1242,7 @@ def build_summary(
         # Attach conditioning lift vs past_only_expert_equal_history and delta vs expert_equal_history
         past_ref = next((r for r in rows if r["method"] == "past_only_expert_equal_history"), None)
         exp_ref = next((r for r in rows if r["method"] == "expert_equal_history"), None)
-        if eff_protocol == "v2":
+        if is_v2:
             for r in rows:
                 for split_k in ("train", "holdout", "all"):
                     mv = r.get(f"{split_k}_mean")
@@ -1246,6 +1292,7 @@ def build_summary(
         suite_blk: dict[str, Any] = {
             "suite": suite_id,
             "domain": sinfo["domain"],
+            **({"isolation_status": sinfo["isolation_status"]} if sinfo.get("isolation_status") else {}),
             "datasets": list(ds_tuple),
             "n_train": len(train_refs),
             "n_holdout": len(holdout_refs),
@@ -1256,9 +1303,14 @@ def build_summary(
             "vs_expert_train": vs_expert_train,
             "vs_milestones": vs_milestones,
         }
-        if eff_protocol == "v2":
+        if is_v2:
             suite_blk["vs_past_only_all"] = vs_past_only_all
             suite_blk["vs_past_only_train"] = vs_past_only_train
+            suite_blk["gate_feasible_methods"] = sorted(
+                [r for r in rows if r.get("gate_feasible") is True],
+                key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
+                reverse=True,
+            )
         suite_summaries[suite_id] = suite_blk
 
     # Per-dataset tables (full complete + partial/smoke subset rows)
@@ -1318,22 +1370,40 @@ def build_summary(
                 "coverage_min": payload.get("coverage_min"),
                 "wall_seconds": payload.get("wall_seconds"),
                 "task_scores": ts,
+                "is_online_tta": reg == "R3_online",
             }
-            if eff_protocol == "v2":
+            if is_v2:
                 tds_all = _task_dicts_for_refs([payload], list(ts.keys()))
-                pr_all = (payload.get("probe_summary") or {}).get("all") or _aggregate_probes_from_tasks(tds_all)
-                dg_all = (payload.get("diagnostic_summary") or {}).get("all") or _aggregate_diagnostics_from_tasks(
-                    tds_all
+                pr_cached = (payload.get("probe_summary") or {}).get("all")
+                pr_all = _aggregate_probes_from_tasks(tds_all) or pr_cached
+                dg_all = _aggregate_diagnostics_from_tasks(tds_all) or (payload.get("diagnostic_summary") or {}).get(
+                    "all"
                 )
+                gate_all = evaluate_gate_feasibility(pr_all, dg_all)
                 row_dict["strata_all"] = (payload.get("strata_means") or {}).get("all") or _aggregate_strata_from_tasks(
                     tds_all
                 )
                 row_dict["probes_all"] = pr_all
                 row_dict["probe_pass_rate"] = pr_all.get("pass_rate") if isinstance(pr_all, Mapping) else None
+                row_dict["active_control_passed"] = (
+                    pr_all.get("active_control_passed") if isinstance(pr_all, Mapping) else None
+                )
+                row_dict["active_control_total"] = (
+                    pr_all.get("active_control_total") if isinstance(pr_all, Mapping) else None
+                )
+                row_dict["active_control_pass_rate"] = (
+                    pr_all.get("active_control_pass_rate") if isinstance(pr_all, Mapping) else None
+                )
                 row_dict["diagnostics_all"] = dg_all
                 row_dict["diagnostic_violation_rate"] = (
                     dg_all.get("mean_violation_rate") if isinstance(dg_all, Mapping) else None
                 )
+                row_dict["diagnostic_max_violation_rate"] = (
+                    dg_all.get("max_violation_rate") if isinstance(dg_all, Mapping) else None
+                )
+                row_dict["gate_feasible"] = gate_all["gate_feasible"]
+                row_dict["gate_status"] = gate_all["gate_status"]
+                row_dict["gate_reasons"] = gate_all["gate_reasons"]
                 row_dict["delta_vs_past_only_all"] = (
                     float(all_mean) - float(past_all_mean)
                     if all_mean is not None and past_all_mean is not None
@@ -1363,7 +1433,12 @@ def build_summary(
     return {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "protocol": eff_protocol,
-        "schema": RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else "ecogym.external_baseline/2",
+        "isolation_status": (
+            "physically_well_disjoint"
+            if eff_protocol == "v2_disjoint"
+            else ("legacy_leaked_ood" if eff_protocol == "v2" else "v1_historical")
+        ),
+        "schema": RESULT_SCHEMA_VERSION_V3 if is_v2 else "ecogym.external_baseline/2",
         "stage": ALLOWED_STAGE,
         "results_dir": _display_path(res_dir),
         "synthetic_smoke": synthetic_smoke_detected,
@@ -1397,22 +1472,40 @@ def _short_ep(task_ref: str) -> str:
         "greenhouse.agc2019.tomato.control_climate@1": "AICU",
         "microcosm.b1.control@1": "B1_MIXED",
         "microcosm.b2.control@1": "B2_MIXED",
+        "microcosm.b1.control@2": "B1_POOLED",
+        "microcosm.b2.control@2": "B2_POOLED",
     }
     return defaults.get(task_ref, task_ref)
 
 
 def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
-    """Render Phase 1 Control World Model (``ecogym.external_baseline/3``) summary."""
+    """Render Control World Model (``v2`` legacy ``@1`` & ``v2_disjoint`` ``@2`` / Schema v3) summary."""
+    proto = str(summary.get("protocol") or "v2")
+    is_disjoint = proto == "v2_disjoint"
+    active_datasets = list((summary.get("datasets") or {}).keys()) or list(datasets_for_protocol(proto))
+    active_suites_map = summary.get("suites") or {}
+
     lines: list[str] = []
-    lines.append("# EcologyRSI-DSH External Baselines — Control World Model (v2 / Schema v3) Summary")
+    if is_disjoint:
+        lines.append(
+            "# EcologyRSI-DSH External Baselines — Control World Model @2 Physically Well-Disjoint (`v2_disjoint` / Schema v3) Summary"
+        )
+    else:
+        lines.append("# EcologyRSI-DSH External Baselines — Control World Model (v2 / Schema v3 · Legacy `@1`) Summary")
     lines.append("")
     lines.append(
         f"> **Generated (UTC)**: `{summary['generated_utc']}` | "
-        f"**Protocol**: `v2` (`{summary.get('schema', RESULT_SCHEMA_VERSION_V3)}`) | "
+        f"**Protocol**: `{proto}` (`{summary.get('schema', RESULT_SCHEMA_VERSION_V3)}`, "
+        f"`isolation_status={summary.get('isolation_status', 'unknown')}`) | "
         f"**Stage**: `{summary['stage']}` (strict zero-leakage; sealed `validation` / `final_test` untouched) | "
         f"**Hardware observed**: {', '.join(summary.get('hardware_seen') or ['none'])}"
     )
     lines.append("")
+
+    if not is_disjoint:
+        lines.append("> [!WARNING]")
+        lines.append(f"> **LEGACY `@1` MICROCOSM SPLIT (`legacy_leaked_ood`)**: {LEGACY_V2_MICROCOSM_WARNING}")
+        lines.append("")
 
     if summary.get("synthetic_smoke"):
         lines.append("> [!WARNING]")
@@ -1434,44 +1527,58 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
         lines.append("")
 
     # Section 1: Inventory
-    lines.append("## 1. Result Inventory & Coverage Audit (Phase 1 Control World Model)")
+    lines.append("## 1. Result Inventory & Coverage Audit (Control World Model)")
     lines.append("")
     lines.append(
-        "| Dataset | Primary Suite | Full Valid (`ok`, 100% cov) | Smoke / Partial (`ok` subset) | Skipped / Error | Total JSONs |"
+        "| Dataset | Primary Suite | Isolation | Full Valid (`ok`, 100% cov) | Smoke / Partial (`ok` subset) | Skipped / Error | Total JSONs |"
     )
-    lines.append("|---|---|---:|---:|---:|---:|")
-    for ds in ALL_DATASETS_V2:
+    lines.append("|---|---|---|---:|---:|---:|---:|")
+    for ds in active_datasets:
         c = summary["counts"][ds]
         err_skip = max(0, c["total"] - c["valid_ok"] - c.get("partial_ok", 0))
+        iso = ALL_DATASET_TASKS[ds].get("isolation_status") or "compartment_disjoint"
         lines.append(
-            f"| `{ds}` | `{ALL_DATASET_TASKS[ds]['suite']}` | {c['valid_ok']} | {c.get('partial_ok', 0)} | {err_skip} | {c['total']} |"
+            f"| `{ds}` | `{ALL_DATASET_TASKS[ds]['suite']}` | `{iso}` | {c['valid_ok']} | {c.get('partial_ok', 0)} | {err_skip} | {c['total']} |"
         )
     lines.append("")
 
     # Section 2: Control World Model Suite Leaderboards
-    lines.append("## 2. Control World Model Suite Leaderboards (Accuracy, Strata, Counterfactual Probes & Physics)")
+    lines.append("## 2. Control World Model Suite Leaderboards (Gate-Feasible First, Accuracy, Active Control & Physics)")
     lines.append("")
     lines.append(
-        "> **Evaluation Axes**: "
+        "> **Evaluation Axes & Gate-Feasibility**: "
         "**Bounded Symmetric RMSE Skill** (Train / Holdout / All) · "
         "**Δ vs `past_only_eq`** (Known-Future Conditioning Lift over past-only expert) · "
         "**Strata** (`routine` vs `override` on Greenhouse; `routine` vs `override` dilution-shock on Microcosm) · "
-        "**Counterfactual Probe Pass Rate** (causal intervention fidelity) · "
-        "**Pre-Clip Diagnostic Violation Rate** (lower is better; 0.00% = zero physical violations)."
+        "**Total Probes** & **Active Control Probes (`expected_sign != 0`)** · "
+        "**Pre-Clip Violation Rate** · "
+        "**Gate Status**: `Gate-Feasible` requires `probe_pass_rate >= 70%`, `active_control_pass_rate >= 70%` "
+        "(zero per-task collapse), and `max pre-clip violation <= 5%`. "
+        "Test-time adaptation (`R3_online`) models are explicitly tagged `` `R3_online` *(TTA)* ``."
     )
     lines.append("")
 
     suite_order = (
-        "greenhouse.control.climate@1",
-        "greenhouse.control.compact@1",
-        "microcosm.control.world_model@1",
-        "ecology.control.cross_domain@1",
+        (
+            "greenhouse.control.climate@1",
+            "greenhouse.control.compact@1",
+            "microcosm.control.world_model@2",
+            "ecology.control.cross_domain@2",
+        )
+        if is_disjoint
+        else (
+            "greenhouse.control.climate@1",
+            "greenhouse.control.compact@1",
+            "microcosm.control.world_model@1",
+            "ecology.control.cross_domain@1",
+        )
     )
     for idx_num, suite_id in enumerate(suite_order, start=1):
-        s = (summary.get("suites") or {}).get(suite_id)
+        s = active_suites_map.get(suite_id)
         if not s:
             continue
-        lines.append(f"### 2.{idx_num} Suite `{suite_id}` ({s['n_train']} train + {s['n_holdout']} holdout)")
+        iso_badge = f" · `{s['isolation_status']}`" if s.get("isolation_status") else ""
+        lines.append(f"### 2.{idx_num} Suite `{suite_id}` ({s['n_train']} train + {s['n_holdout']} holdout{iso_badge})")
         lines.append("")
         if not s["methods"]:
             lines.append("*No complete cross-dataset methods yet for this suite (see Section 4 for per-dataset results).*")
@@ -1485,6 +1592,7 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
             reverse=True,
         )
+        gf_rows = list(s.get("gate_feasible_methods") or [r for r in sorted_all if r.get("gate_feasible") is True])
 
         if is_gh:
             stratum_hdr = "Routine / Override"
@@ -1496,22 +1604,55 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             stratum_hdr = "Routine / Override-Shock"
             s_keys = ("routine", "override")
 
+        # 2.x.A: Dedicated Gate-Feasible Leaderboard
+        lines.append(
+            f"#### 2.{idx_num}.A Gate-Feasible Leaderboard ({len(gf_rows)}/{len(sorted_all)} models pass "
+            "Probes >= 70%, Active Control >= 70%, Pre-Clip Viol <= 5%)"
+        )
+        lines.append("")
+        if gf_rows:
+            lines.append(
+                f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
+                f"Δ vs `past_only_eq` | Total Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Wall |"
+            )
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|")
+            for rank, row in enumerate(gf_rows, start=1):
+                lines.append(
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
+                    f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
+                    f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
+                    f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
+                    f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | "
+                    f"{_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
+                    f"{_fmt_sec(row.get('wall_seconds'))} |"
+                )
+        else:
+            lines.append("*No methods satisfied all causal and physical feasibility gates on this suite.*")
+        lines.append("")
+
+        # 2.x.B: Full Leaderboard (including Gate-Infeasible and R3_online TTA)
+        lines.append(f"#### 2.{idx_num}.B Full Leaderboard (All {len(sorted_all)} Methods incl. Gate-Infeasible & `R3_online` TTA)")
+        lines.append("")
         lines.append(
             f"| # | Method | Track | Regime | Train ({s['n_train']}) | Holdout ({s['n_holdout']}) | All | "
-            f"Δ vs `past_only_eq` | {stratum_hdr} | Probes | Pre-Clip Viol | Wall |"
+            f"Δ vs `past_only_eq` | {stratum_hdr} | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Wall |"
         )
-        lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|")
+        lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---:|")
         for rank, row in enumerate(sorted_all, start=1):
             st_all = row.get("strata_all") or {}
             st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
             lines.append(
-                f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                 f"{_fmt_score_pm(row.get('train_mean'), row.get('train_std'))} | "
                 f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
                 f"{_fmt_score_pm(row.get('all_mean'), row.get('all_std'))} | "
                 f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
                 f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
-                f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_sec(row.get('wall_seconds'))} |"
+                f"{_fmt_active_control_cell(row.get('probes_all'))} | "
+                f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
+                f"{_fmt_sec(row.get('wall_seconds'))} |"
             )
         lines.append("")
 
@@ -1522,46 +1663,70 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             reverse=True,
         )
         if ho_rows:
-            lines.append(f"#### 2.{idx_num}.A Unseen Holdout Ranking ({s['n_holdout']} holdout tasks)")
+            lines.append(f"#### 2.{idx_num}.C Unseen Holdout Ranking ({s['n_holdout']} holdout tasks)")
             lines.append("")
             lines.append(
-                "| Rank | Method | Track | Holdout | Δ vs `past_only_eq` (ho) | Δ vs `expert_eq` (ho) | Probes | Pre-Clip Viol |"
+                "| Rank | Method | Track | Regime | Holdout | Δ vs `past_only_eq` (ho) | Δ vs `expert_eq` (ho) | Probes (All) | Active Ctrl (All) | Pre-Clip Viol | Gate Status |"
             )
-            lines.append("|---:|---|---|---:|---:|---:|---:|---:|")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|")
             for rank, row in enumerate(ho_rows, start=1):
                 lines.append(
-                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | "
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                     f"{_fmt_score_pm(row.get('holdout_mean'), row.get('holdout_std'))} | "
                     f"{_fmt_score(row.get('delta_vs_past_only_holdout'), signed=True)} | "
                     f"{_fmt_score(row.get('delta_vs_expert_holdout'), signed=True)} | "
-                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_viol_cell(row.get('diagnostics_all'))} |"
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} |"
                 )
             lines.append("")
 
         # Track champions
-        lines.append(f"#### 2.{idx_num}.B Best Method per Evaluation Track")
+        lines.append(f"#### 2.{idx_num}.D Best Method per Evaluation Track")
         lines.append("")
-        lines.append("| Evaluation Track | Best on All | Best on Holdout | Best Probe Pass Rate |")
-        lines.append("|---|---|---|---|")
+        lines.append("| Evaluation Track | Best Gate-Feasible (All) | Best Overall (All) | Best on Holdout | Best Active Control Probes |")
+        lines.append("|---|---|---|---|---|")
         for t_id in (TRACK_FOUNDATION, TRACK_R2_SCRATCH, TRACK_R3_ONLINE, TRACK_BUILTIN):
             t_rows = list((s.get("tracks") or {}).get(t_id) or [])
             if not t_rows:
-                lines.append(f"| {TRACK_LABELS[t_id]} | — | — | — |")
+                lines.append(f"| {TRACK_LABELS[t_id]} | — | — | — | — |")
                 continue
-            b_all = max(t_rows, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
-            b_ho = max(t_rows, key=lambda r: float(r["holdout_mean"]) if r.get("holdout_mean") is not None else -999.0)
-            pr_candidates = [r for r in t_rows if isinstance(r.get("probe_pass_rate"), (int, float))]
-            b_pr = (
-                max(
-                    pr_candidates,
-                    key=lambda r: (float(r["probe_pass_rate"]), float(r.get("all_mean") or -999.0)),
-                )
-                if pr_candidates
+            gf_t = [r for r in t_rows if r.get("gate_feasible") is True]
+            b_gf = (
+                max(gf_t, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
+                if gf_t
                 else None
             )
-            pr_txt = f"`{b_pr['method']}` ({_fmt_probe_cell(b_pr.get('probes_all'))})" if b_pr else "—"
+            b_all = max(t_rows, key=lambda r: float(r["all_mean"]) if r.get("all_mean") is not None else -999.0)
+            b_ho = max(t_rows, key=lambda r: float(r["holdout_mean"]) if r.get("holdout_mean") is not None else -999.0)
+            ac_candidates = [r for r in t_rows if isinstance(r.get("active_control_pass_rate"), (int, float))]
+            if ac_candidates:
+                b_pr = max(
+                    ac_candidates,
+                    key=lambda r: (
+                        float(r["active_control_pass_rate"]),
+                        float(r.get("probe_pass_rate") or -1.0),
+                        float(r.get("all_mean") or -999.0),
+                    ),
+                )
+                pr_txt = f"`{b_pr['method']}` ({_fmt_active_control_cell(b_pr.get('probes_all'))})"
+            else:
+                pr_candidates = [r for r in t_rows if isinstance(r.get("probe_pass_rate"), (int, float))]
+                b_pr = (
+                    max(
+                        pr_candidates,
+                        key=lambda r: (float(r["probe_pass_rate"]), float(r.get("all_mean") or -999.0)),
+                    )
+                    if pr_candidates
+                    else None
+                )
+                pr_txt = f"`{b_pr['method']}` ({_fmt_probe_cell(b_pr.get('probes_all'))})" if b_pr else "—"
+            gf_txt = (
+                f"`{b_gf['method']}` (`{_fmt_score_pm(b_gf.get('all_mean'), b_gf.get('all_std'))}`)"
+                if b_gf
+                else "*None feasible*"
+            )
             lines.append(
-                f"| {TRACK_LABELS[t_id]} | `{b_all['method']}` (`{_fmt_score_pm(b_all.get('all_mean'), b_all.get('all_std'))}`) | "
+                f"| {TRACK_LABELS[t_id]} | {gf_txt} | `{b_all['method']}` (`{_fmt_score_pm(b_all.get('all_mean'), b_all.get('all_std'))}`) | "
                 f"`{b_ho['method']}` (`{_fmt_score_pm(b_ho.get('holdout_mean'), b_ho.get('holdout_std'))}`) | {pr_txt} |"
             )
         lines.append("")
@@ -1569,11 +1734,13 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
     # Section 3: Paired Statistical Comparisons
     lines.append("## 3. Paired Statistical Comparisons (Known-Future Lift & Expert Comparison)")
     lines.append("")
-    for idx_num, suite_id in enumerate(
-        ("greenhouse.control.climate@1", "microcosm.control.world_model@1", "ecology.control.cross_domain@1"),
-        start=1,
-    ):
-        s = (summary.get("suites") or {}).get(suite_id)
+    paired_suites = (
+        ("greenhouse.control.climate@1", "microcosm.control.world_model@2", "ecology.control.cross_domain@2")
+        if is_disjoint
+        else ("greenhouse.control.climate@1", "microcosm.control.world_model@1", "ecology.control.cross_domain@1")
+    )
+    for idx_num, suite_id in enumerate(paired_suites, start=1):
+        s = active_suites_map.get(suite_id)
         if not s or not s["methods"]:
             continue
         lines.append(f"### 3.{idx_num} `{suite_id}`")
@@ -1587,8 +1754,8 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
                 continue
             lines.append(f"#### Paired vs {ref_label} (all {s['n_train'] + s['n_holdout']} tasks)")
             lines.append("")
-            lines.append("| Method | Track | n | Mean Δ | HL Δ | Wilcoxon 95% CI | Paired-t 95% CI | Exact Wilcoxon p | W/L/T |")
-            lines.append("|---|---|---:|---:|---:|---|---|---:|---:|")
+            lines.append("| Method | Track | Gate Status | n | Mean Δ | HL Δ | Wilcoxon 95% CI | Paired-t 95% CI | Exact Wilcoxon p | W/L/T |")
+            lines.append("|---|---|---|---:|---:|---:|---|---|---:|---:|")
             for row in sorted(
                 s["methods"],
                 key=lambda r: (r["all_mean"] if r.get("all_mean") is not None else -999.0),
@@ -1599,7 +1766,7 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
                     continue
                 st = comp[m]
                 lines.append(
-                    f"| `{m}` | {row.get('track_label', '—')} | {st['n']} | {_fmt_score(st['mean_delta'], signed=True)} | "
+                    f"| `{m}` | {row.get('track_label', '—')} | {_fmt_gate_cell(row)} | {st['n']} | {_fmt_score(st['mean_delta'], signed=True)} | "
                     f"{_fmt_score(st['hl_delta'], signed=True)} | {_fmt_ci(st.get('signed_rank_ci'))} | "
                     f"{_fmt_ci(st.get('t_ci'))} | {_fmt_p(st.get('wilcoxon_p'))} | "
                     f"{st['wins']}/{st['losses']}/{st['ties']} |"
@@ -1607,9 +1774,9 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             lines.append("")
 
     # Section 4: Per-Dataset Detailed Leaderboards
-    lines.append("## 4. Per-Dataset Detailed Leaderboards (v2 Control Datasets)")
+    lines.append("## 4. Per-Dataset Detailed Leaderboards (Control World Model Datasets)")
     lines.append("")
-    for idx, ds in enumerate(ALL_DATASETS_V2, start=1):
+    for idx, ds in enumerate(active_datasets, start=1):
         d = summary["datasets"][ds]
         horizons = d["horizons"]
         unit = "h" if d["step"] == "1h" else "d"
@@ -1620,20 +1787,21 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
             s_keys = ("routine", "override")
             s_hdr = "Routine / Override" if d["domain"] == "greenhouse" else "Routine / Dilution"
             lines.append(
-                f"| # | Method | Track | Regime | Train | Holdout | All | Δ vs `past_only_eq` | {s_hdr} | Probes | Pre-Clip Viol | Horizons ({h_label}) | Wall |"
+                f"| # | Method | Track | Regime | Train | Holdout | All | Δ vs `past_only_eq` | {s_hdr} | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Horizons ({h_label}) | Wall |"
             )
-            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---:|")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|---:|")
             for rank, row in enumerate(d["methods"], start=1):
                 st_all = row.get("strata_all") or {}
                 st_txt = f"{_fmt_score(st_all.get(s_keys[0]))} / {_fmt_score(st_all.get(s_keys[1]))}"
                 lines.append(
-                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                     f"{_fmt_score_pm(row['train_mean'], row.get('train_std'))} | "
                     f"{_fmt_score_pm(row['holdout_mean'], row.get('holdout_std'))} | "
                     f"{_fmt_score_pm(row['all_mean'], row.get('all_std'))} | "
                     f"{_fmt_score(row.get('delta_vs_past_only_all'), signed=True)} | "
                     f"{st_txt} | {_fmt_probe_cell(row.get('probes_all'))} | "
-                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | "
+                    f"{_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
                     f"{_fmt_horizons(row['horizons_all'], horizons)} | {_fmt_sec(row['wall_seconds'])} |"
                 )
             lines.append("")
@@ -1652,13 +1820,14 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
         elif d.get("partial_methods"):
             lines.append("#### Smoke / Subset Evaluation Results (partial task coverage)")
             lines.append("")
-            lines.append("| # | Method | Track | Regime | Tasks OK | Mean Score | Probes | Pre-Clip Viol | Cov | Wall |")
-            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---:|")
+            lines.append("| # | Method | Track | Regime | Tasks OK | Mean Score | Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Cov | Wall |")
+            lines.append("|---:|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|")
             for rank, row in enumerate(d["partial_methods"], start=1):
                 lines.append(
-                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | `{row['regime']}` | "
+                    f"| {rank} | `{row['method']}` | {row.get('track_label', '—')} | {_fmt_regime_cell(str(row['regime']))} | "
                     f"{row['n_tasks_ok']}/{row['n_tasks_total']} | {_fmt_score_pm(row['all_mean'], row.get('all_std'))} | "
-                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_viol_cell(row.get('diagnostics_all'))} | "
+                    f"{_fmt_probe_cell(row.get('probes_all'))} | {_fmt_active_control_cell(row.get('probes_all'))} | "
+                    f"{_fmt_viol_cell(row.get('diagnostics_all'))} | {_fmt_gate_cell(row)} | "
                     f"{row['coverage_min']:.3f} | {_fmt_sec(row['wall_seconds'])} |"
                 )
             lines.append("")
@@ -1689,7 +1858,7 @@ def _render_markdown_v2(summary: Mapping[str, Any]) -> str:
 
 def render_markdown(summary: Mapping[str, Any]) -> str:
     """Render ``BENCHMARK_SUMMARY.md`` with Four-Track taxonomy and strict Train/Holdout separation."""
-    if summary.get("protocol") == "v2":
+    if is_v2_protocol(str(summary.get("protocol") or "v1")):
         return _render_markdown_v2(summary)
     lines: list[str] = []
     lines.append("# EcologyRSI-DSH External Baselines Benchmark Summary")
@@ -2049,9 +2218,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aggregate external baseline JSONs into Four-Track BENCHMARK_SUMMARY.md.")
     parser.add_argument(
         "--protocol",
-        choices=("auto", "v1", "v2"),
+        choices=("auto", "v1", "v2", "v2_disjoint"),
         default="auto",
-        help="auto (detect from results dir), v1 (historical), or v2 (Control World Model schema v3).",
+        help=(
+            "auto (detect from results dir), v1 (historical), "
+            "v2 (legacy @1 Control World Model), or v2_disjoint (@2 physically well-disjoint)."
+        ),
     )
     parser.add_argument("--results-dir", type=Path, default=None)
     parser.add_argument("--output-md", type=Path, default=None)
@@ -2064,7 +2236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     res_dir = args.results_dir
     if res_dir is None:
-        res_dir = DEFAULT_RESULTS_DIR_V2 if args.protocol == "v2" else DEFAULT_RESULTS_DIR
+        res_dir = default_results_dir(args.protocol) if args.protocol in ("v1", "v2", "v2_disjoint") else DEFAULT_RESULTS_DIR
 
     summary = aggregate_and_write(
         res_dir,

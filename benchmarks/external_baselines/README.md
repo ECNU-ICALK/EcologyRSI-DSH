@@ -2,9 +2,13 @@
 
 Zero-leakage, Colab-ready external baseline benchmark covering both built-in ecological forecasting domains strictly on `stage == "model_selection"` (hard-blocking sealed `validation` and `final_test`).
 
-- **Phase 1 Control World Model (`--protocol v2`, schema `ecogym.external_baseline/3`, primary)**:
+- **Control World Model `@2` Physically Well-Disjoint (`--protocol v2_disjoint`, schema `ecogym.external_baseline/3`, recommended for Microcosm `@2` / Cross-Domain `@2`)**:
+  - Summary & JSON: [`results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](results_v2_control_disjoint/BENCHMARK_SUMMARY.md) · [`results_v2_control_disjoint/benchmark_summary.json`](results_v2_control_disjoint/benchmark_summary.json)
+  - Evaluates `microcosm_algae_b1_2026_v2_disjoint` & `microcosm_algae_b2_2026_v2_disjoint` (`microcosm.control.world_model@2`, `ecology.control.cross_domain@2`, V35+ `ecogym.loaders/6`) with explicit `active_control_pass_rate`, **Gate-Feasible Leaderboard** (`probe_pass_rate >= 70%`, `active_control_pass_rate >= 70%`, `pre_clip_violation <= 5%`), and explicit `` `R3_online` *(TTA)* `` tagging.
+- **Phase 1 Control World Model Legacy `@1` Archive (`--protocol v2`, schema `ecogym.external_baseline/3`, `legacy_leaked_ood` on Microcosm `@1`)**:
   - Summary & JSON: [`results_v2_control/BENCHMARK_SUMMARY.md`](results_v2_control/BENCHMARK_SUMMARY.md) · [`results_v2_control/benchmark_summary.json`](results_v2_control/benchmark_summary.json)
-  - Colab Notebook: [`notebooks/ecogym_baselines_v2_colab.ipynb`](notebooks/ecogym_baselines_v2_colab.ipynb)
+  - Note: Greenhouse `@1` (`greenhouse.control.climate@1`) matches `HEAD` verbatim, while Microcosm `@1` (`microcosm.control.world_model@1`) is retained strictly as an immutable historical archive (`legacy_leaked_ood`: 100% OOD `calibration_uq` leakage + 320-well train/holdout sharing; never compare directly against `@2` self-evolution runs).
+  - Colab Notebook: [`notebooks/ecogym_baselines_v2_colab.ipynb`](notebooks/ecogym_baselines_v2_colab.ipynb) (supports `--protocol v2_disjoint` and legacy `--protocol v2`)
   - Charts: [`../../docs/images/benchmark-control-v2-overview.png`](../../docs/images/benchmark-control-v2-overview.png) · [`../../docs/images/benchmark-control-v2-greenhouse.png`](../../docs/images/benchmark-control-v2-greenhouse.png) · [`../../docs/images/benchmark-control-v2-microcosm.png`](../../docs/images/benchmark-control-v2-microcosm.png) · [`../../docs/images/benchmark-control-v2-cross-domain.png`](../../docs/images/benchmark-control-v2-cross-domain.png)
 - **v2.1-Final Historical Archive (`--protocol v1`, schema `ecogym.external_baseline/2`, immutable)**:
   - Summary & JSON: [`results/BENCHMARK_SUMMARY.md`](results/BENCHMARK_SUMMARY.md) · [`results/benchmark_summary.json`](results/benchmark_summary.json) · [`results/_run_manifest.json`](results/_run_manifest.json)

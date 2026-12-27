@@ -57,9 +57,11 @@ from benchmarks.external_baselines.core import (
     DEFAULT_RESULTS_DIR,
     MICROCOSM_DATASETS,
     MICROCOSM_DATASETS_V2,
+    MICROCOSM_DATASETS_V2_DISJOINT,
     TRACK_FOUNDATION,
     TRACK_R2_SCRATCH,
     TRACK_R3_ONLINE,
+    VALID_PROTOCOLS,
     CausalBatch,
     clear_accelerator_cache,
     dataset_tasks,
@@ -68,6 +70,7 @@ from benchmarks.external_baselines.core import (
     detect_hardware,
     evaluate_dataset,
     is_oom_error,
+    perturb_tsfm_item,
     recommended_batch_size,
     record_skipped_method,
     run_batched_with_oom_backoff,
@@ -209,6 +212,131 @@ def _parse_seeds(seed: int, seeds_arg: Sequence[str] | None) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+def _select_tabfm_guard_pair(
+    x32: np.ndarray,
+    metas: Sequence[tuple[int, int]] | None = None,
+) -> list[np.ndarray]:
+    """Select 2 representative float32 rows (preferring finite features & distinct origins) for batch guard."""
+    n = int(x32.shape[0])
+    if n < 2:
+        return [x32[0].copy()] if n == 1 else []
+    idx0 = 0
+    for i in range(n):
+        if bool(np.any(np.isfinite(x32[i]))):
+            idx0 = i
+            break
+    idx1 = 1 if idx0 == 0 else 0
+    if metas is not None and len(metas) == n:
+        orig0 = metas[idx0][0]
+        for j in range(n):
+            if j != idx0 and metas[j][0] != orig0 and bool(np.any(np.isfinite(x32[j]))):
+                idx1 = j
+                break
+        else:
+            for j in range(n):
+                if j != idx0 and bool(np.any(np.isfinite(x32[j]))):
+                    idx1 = j
+                    break
+    else:
+        for j in range(n):
+            if j != idx0 and bool(np.any(np.isfinite(x32[j]))):
+                idx1 = j
+                break
+    return [x32[idx0].copy(), x32[idx1].copy()]
+
+
+def _predict_tabfm_with_batch_guard(
+    model: Any,
+    x32: np.ndarray,
+    *,
+    default_batch_size: int,
+    label: str,
+    metas: Sequence[tuple[int, int]] | None = None,
+    tol: float = 1e-5,
+    guard_cache: dict[int, dict[str, Any]] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Execute batched TabFM inference guarded by ``verify_batch_independence`` and OOM backoff."""
+    n = int(x32.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float64), {
+            "passed": True,
+            "max_diff": 0.0,
+            "effective_batch_size": max(1, int(default_batch_size)),
+            "n_checked": 0,
+        }
+
+    model_key = id(model)
+    cached_guard = guard_cache.get(model_key) if guard_cache is not None else None
+    if cached_guard is not None:
+        guard = cached_guard
+    else:
+        def _predict_rows(items: Sequence[np.ndarray]) -> np.ndarray:
+            arr = np.stack([np.asarray(it, dtype=np.float32) for it in items], axis=0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                raw = model.predict(arr)
+            return np.asarray(raw, dtype=np.float64).reshape(-1)
+
+        pair = _select_tabfm_guard_pair(x32, metas=metas)
+        guard = verify_batch_independence(_predict_rows, pair, perturb_fn=perturb_tsfm_item, tol=tol)
+        if not bool(guard["passed"]):
+            print(
+                f"    [LEAKAGE-GUARD] {label}: cross-batch coupling detected "
+                f"(max_diff={float(guard['max_diff']):.4g}); forcing batch_size=1!",
+                flush=True,
+            )
+        if guard_cache is not None and int(guard.get("n_checked") or 0) >= 2:
+            guard_cache[model_key] = dict(guard)
+
+    passed = bool(guard["passed"])
+    max_diff = float(guard["max_diff"])
+    start_bs = 1 if (not passed or guard.get("safe_batch_size") == 1) else max(1, int(default_batch_size))
+
+    def _run_chunk(chunk_idx: Sequence[int], _bs: int) -> np.ndarray:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            raw = model.predict(x32[list(chunk_idx)])
+        return np.asarray(raw, dtype=np.float64).reshape(-1)
+
+    idx = list(range(n))
+    chunks, eff_bs = run_batched_with_oom_backoff(_run_chunk, idx, batch_size=start_bs, min_batch_size=1)
+    y_hat = np.asarray(chunks, dtype=np.float64).reshape(-1)
+    return y_hat, {
+        "passed": passed,
+        "max_diff": max_diff,
+        "effective_batch_size": int(eff_bs),
+        "n_checked": int(guard.get("n_checked") or 0),
+    }
+
+
+def _merge_tabfm_guard_meta(
+    runtime_meta: dict[str, Any],
+    passed: bool,
+    max_diff: float,
+    eff_bs: int,
+    *,
+    n_checked: int = 2,
+) -> None:
+    """Conservatively merge TabFM batch-independence telemetry into ``runtime_meta``."""
+    if n_checked < 2 and "batch_independence_passed" in runtime_meta:
+        return
+    prev_passed = bool(runtime_meta.get("batch_independence_passed", True))
+    runtime_meta["batch_independence_passed"] = prev_passed and bool(passed)
+    prev_diff = runtime_meta.get("batch_independence_max_diff")
+    if isinstance(prev_diff, (int, float)) and not isinstance(prev_diff, bool):
+        if math.isfinite(float(prev_diff)) and math.isfinite(max_diff):
+            runtime_meta["batch_independence_max_diff"] = max(float(prev_diff), float(max_diff))
+        else:
+            runtime_meta["batch_independence_max_diff"] = float("inf")
+    else:
+        runtime_meta["batch_independence_max_diff"] = float(max_diff)
+    prev_bs = runtime_meta.get("effective_batch_size")
+    if isinstance(prev_bs, (int, float)) and not isinstance(prev_bs, bool):
+        runtime_meta["effective_batch_size"] = min(int(prev_bs), int(eff_bs))
+    else:
+        runtime_meta["effective_batch_size"] = int(eff_bs)
+
+
 class TabICLv2PooledPredictor:
     """TabICLv2 (BSD-3-Clause) cross-species pooled direct predictor with native NaN."""
 
@@ -227,6 +355,7 @@ class TabICLv2PooledPredictor:
         self.n_estimators = int(n_estimators)
         self.vary_env: tuple[str, ...] = ()
         self.models: dict[int, Any] = {}
+        self._guard_cache: dict[int, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
     def _make_model(self, seed_offset: int = 0) -> tuple[Any, str]:
@@ -259,8 +388,11 @@ class TabICLv2PooledPredictor:
             model, used_dev = self._make_model(seed_offset=h)
             model.fit(x_tr.astype(np.float32), y_dir.astype(np.float32))
             self.models[h] = model
-        self.runtime_meta["backend_used"] = f"tabicl.TabICLRegressor(n_estimators={self.n_estimators})"
-        self.runtime_meta["device_used"] = used_dev
+        self._guard_cache.clear()
+        self.runtime_meta = {
+            "backend_used": f"tabicl.TabICLRegressor(n_estimators={self.n_estimators})",
+            "device_used": used_dev,
+        }
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         preds = default_persistence_matrix(batch, self.targets, self.horizons)
@@ -273,14 +405,21 @@ class TabICLv2PooledPredictor:
             if model is None or x_te.shape[0] == 0:
                 continue
             x32 = x_te.astype(np.float32)
-            if x32.shape[0] > 2048:
-                parts = [
-                    np.asarray(model.predict(x32[s : s + 2048]), dtype=np.float64).reshape(-1)
-                    for s in range(0, x32.shape[0], 2048)
-                ]
-                y_hat = np.concatenate(parts, axis=0)
-            else:
-                y_hat = np.asarray(model.predict(x32), dtype=np.float64).reshape(-1)
+            y_hat, ginfo = _predict_tabfm_with_batch_guard(
+                model,
+                x32,
+                default_batch_size=2048,
+                label=f"TabICLv2_Pooled:h{h}",
+                metas=metas,
+                guard_cache=self._guard_cache,
+            )
+            _merge_tabfm_guard_meta(
+                self.runtime_meta,
+                ginfo["passed"],
+                ginfo["max_diff"],
+                ginfo["effective_batch_size"],
+                n_checked=ginfo["n_checked"],
+            )
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -323,6 +462,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
         self._wells_since_refit: int = 0
         self._refit_every_wells: int = 1
         self._refit_count: int = 0
+        self._guard_cache: dict[int, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
     def _make_model(self, seed_offset: int) -> tuple[Any, str]:
@@ -371,6 +511,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
         if new_models:
             self.vary_env = cand_vary_env
             self.models.clear()
+            self._guard_cache.clear()
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
@@ -402,7 +543,20 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
             if model is None or entry is None:
                 continue
             rows_x, active_sp = entry
-            y_hat = np.asarray(model.predict(rows_x.astype(np.float32)), dtype=np.float64).reshape(-1)
+            y_hat, ginfo = _predict_tabfm_with_batch_guard(
+                model,
+                rows_x.astype(np.float32),
+                default_batch_size=2048,
+                label=f"TabICLv2_Online:step:h{h}",
+                guard_cache=self._guard_cache,
+            )
+            _merge_tabfm_guard_meta(
+                self.runtime_meta,
+                ginfo["passed"],
+                ginfo["max_diff"],
+                ginfo["effective_batch_size"],
+                n_checked=ginfo["n_checked"],
+            )
             for s, pv in zip(active_sp, y_hat, strict=True):
                 if np.isfinite(pv):
                     out[self.targets[s]][hi] = float(np.clip(pv, TARGET_BOUNDS[0], TARGET_BOUNDS[1]))
@@ -418,7 +572,21 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
             x_te, _, metas = test_tables[h]
             if model is None or x_te.shape[0] == 0:
                 continue
-            y_hat = np.asarray(model.predict(x_te.astype(np.float32)), dtype=np.float64).reshape(-1)
+            y_hat, ginfo = _predict_tabfm_with_batch_guard(
+                model,
+                x_te.astype(np.float32),
+                default_batch_size=2048,
+                label=f"TabICLv2_Online:probe:h{h}",
+                metas=metas,
+                guard_cache=self._guard_cache,
+            )
+            _merge_tabfm_guard_meta(
+                self.runtime_meta,
+                ginfo["passed"],
+                ginfo["max_diff"],
+                ginfo["effective_batch_size"],
+                n_checked=ginfo["n_checked"],
+            )
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -481,6 +649,7 @@ class TabPFNv2PooledPredictor:
         self.seed = int(seed)
         self.vary_env: tuple[str, ...] = ()
         self.models: dict[int, Any] = {}
+        self._guard_cache: dict[int, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
         if device == "mps":
             os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
@@ -504,8 +673,11 @@ class TabPFNv2PooledPredictor:
             model, used_dev = _make_tabpfn_v2_regressor(self.device, seed=self.seed + h)
             model.fit(x_tr.astype(np.float32), y_dir.astype(np.float32))
             self.models[h] = model
-        self.runtime_meta["backend_used"] = "tabpfn.TabPFNRegressor(ModelVersion.V2)"
-        self.runtime_meta["device_used"] = used_dev
+        self._guard_cache.clear()
+        self.runtime_meta = {
+            "backend_used": "tabpfn.TabPFNRegressor(ModelVersion.V2)",
+            "device_used": used_dev,
+        }
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         preds = default_persistence_matrix(batch, self.targets, self.horizons)
@@ -518,14 +690,21 @@ class TabPFNv2PooledPredictor:
             if model is None or x_te.shape[0] == 0:
                 continue
             x32 = x_te.astype(np.float32)
-            if x32.shape[0] > 1024:
-                parts = [
-                    np.asarray(model.predict(x32[s : s + 1024]), dtype=np.float64).reshape(-1)
-                    for s in range(0, x32.shape[0], 1024)
-                ]
-                y_hat = np.concatenate(parts, axis=0)
-            else:
-                y_hat = np.asarray(model.predict(x32), dtype=np.float64).reshape(-1)
+            y_hat, ginfo = _predict_tabfm_with_batch_guard(
+                model,
+                x32,
+                default_batch_size=1024,
+                label=f"TabPFNv2_Pooled:h{h}",
+                metas=metas,
+                guard_cache=self._guard_cache,
+            )
+            _merge_tabfm_guard_meta(
+                self.runtime_meta,
+                ginfo["passed"],
+                ginfo["max_diff"],
+                ginfo["effective_batch_size"],
+                n_checked=ginfo["n_checked"],
+            )
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -578,6 +757,7 @@ class TabPFN25PooledPredictor:
         self.seed = int(seed)
         self.vary_env: tuple[str, ...] = ()
         self.models: dict[int, Any] = {}
+        self._guard_cache: dict[int, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
         if device == "mps":
             os.environ.setdefault("TABPFN_MPS_MEMORY_FRACTION", "0.7")
@@ -612,8 +792,11 @@ class TabPFN25PooledPredictor:
             model, used_dev = self._make_model(seed_offset=h)
             model.fit(x_tr.astype(np.float32), y_dir.astype(np.float32))
             self.models[h] = model
-        self.runtime_meta["backend_used"] = "tabpfn.TabPFNRegressor"
-        self.runtime_meta["device_used"] = used_dev
+        self._guard_cache.clear()
+        self.runtime_meta = {
+            "backend_used": "tabpfn.TabPFNRegressor",
+            "device_used": used_dev,
+        }
 
     def predict_causal(self, batch: CausalBatch) -> dict[str, np.ndarray]:
         preds = default_persistence_matrix(batch, self.targets, self.horizons)
@@ -625,7 +808,21 @@ class TabPFN25PooledPredictor:
             x_te, _, metas = test_tables[h]
             if model is None or x_te.shape[0] == 0:
                 continue
-            y_hat = np.asarray(model.predict(x_te.astype(np.float32)), dtype=np.float64).reshape(-1)
+            y_hat, ginfo = _predict_tabfm_with_batch_guard(
+                model,
+                x_te.astype(np.float32),
+                default_batch_size=1024,
+                label=f"TabPFN25_Pooled:h{h}",
+                metas=metas,
+                guard_cache=self._guard_cache,
+            )
+            _merge_tabfm_guard_meta(
+                self.runtime_meta,
+                ginfo["passed"],
+                ginfo["max_diff"],
+                ginfo["effective_batch_size"],
+                n_checked=ginfo["n_checked"],
+            )
             for k, (origin_i, sp_i) in enumerate(metas):
                 if np.isfinite(y_hat[k]):
                     preds[self.targets[sp_i]][origin_i, hi] = float(y_hat[k])
@@ -3130,9 +3327,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--protocol",
-        choices=("v1", "v2"),
+        choices=VALID_PROTOCOLS,
         default="v1",
-        help="Benchmark protocol: v1 (legacy archive) or v2 (Control World Model, known-future + audits).",
+        help="Benchmark protocol: v1 (legacy), v2 (legacy @1 Control World Model), or v2_disjoint (@2 physically well-disjoint).",
     )
     parser.add_argument(
         "--mode",
@@ -3197,7 +3394,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--results-dir",
         type=Path,
         default=None,
-        help=f"Output directory for standardized per-method JSON files (default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2).",
+        help=(
+            f"Output directory for standardized per-method JSON files "
+            f"(default: {DEFAULT_RESULTS_DIR} for v1, results_v2_control for v2, results_v2_control_disjoint for v2_disjoint)."
+        ),
     )
     parser.add_argument(
         "--data-root",
@@ -3243,16 +3443,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     protocol = str(args.protocol)
-    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2
+    valid_ds = MICROCOSM_DATASETS + MICROCOSM_DATASETS_V2 + MICROCOSM_DATASETS_V2_DISJOINT
+    proto_ds = datasets_for_protocol(protocol, domain="microcosm")
     datasets = (
         _parse_csv_or_list(args.datasets)
         if args.datasets
-        else list(datasets_for_protocol(protocol, domain="microcosm"))
+        else list(proto_ds)
     )
     for ds in datasets:
         if ds not in valid_ds:
             print(
                 f"ERROR: unknown dataset {ds!r}; expected subset of {valid_ds}",
+                file=sys.stderr,
+            )
+            return 2
+        if ds not in proto_ds:
+            print(
+                f"ERROR: dataset {ds!r} is incompatible with --protocol {protocol!r}; expected subset of {proto_ds}",
                 file=sys.stderr,
             )
             return 2
@@ -3420,6 +3627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     reason=reason,
                     hardware=hw,
                     results_dir=results_dir,
+                    protocol=protocol,
                     extra_meta=meta,
                 )
                 print(f"  [SKIP] {method:26s} ({regime:9s}, {track}) -> {reason}", flush=True)
@@ -3439,6 +3647,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seeds=seeds if len(seeds) > 1 else None,
                 tasks=ds_tasks,
                 max_origins=args.max_origins,
+                protocol=protocol,
                 probe_sample_size=args.probe_sample_size,
                 checkpoint_tasks=not args.no_checkpoint,
                 extra_meta=meta,
@@ -3457,9 +3666,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             ho_s = f"{ho:+.4f}" if isinstance(ho, (int, float)) else "  None"
             al_s = f"{al:+.4f}" if isinstance(al, (int, float)) else "  None"
             probe_sum = payload.get("probe_summary") or {}
+            if isinstance(probe_sum, Mapping) and "all" in probe_sum and isinstance(probe_sum["all"], Mapping):
+                probe_sum = probe_sum["all"]
             probe_tag = ""
             if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
                 probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
+                if probe_sum.get("active_control_pass_rate") is not None:
+                    probe_tag += f" ac={100.0 * float(probe_sum['active_control_pass_rate']):4.0f}%"
             print(
                 f"  [{st.upper():4s}] {method:26s} ({regime:9s}) | "
                 f"train={tr_s} holdout={ho_s} all={al_s}{probe_tag} | cov_min={cov:.3f} | {sec:.2f}s",

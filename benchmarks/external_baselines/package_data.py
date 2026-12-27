@@ -87,11 +87,13 @@ def _should_skip_code_path(path: Path, rel: Path, *, include_results: bool) -> b
     if len(parts) >= 3 and parts[:2] == ("benchmarks", "external_baselines") and parts[2] in (
         "smoke_results",
         "smoke_results_v2",
+        "smoke_results_v2_disjoint",
     ):
         return True
     if not include_results and len(parts) >= 3 and parts[:2] == ("benchmarks", "external_baselines") and parts[2] in (
         "results",
         "results_v2_control",
+        "results_v2_control_disjoint",
     ):
         return True
     if path.name in _EXCLUDED_FILE_NAMES:

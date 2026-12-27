@@ -109,9 +109,17 @@ BUILTIN_REGIMES: dict[str, str] = {
 }
 RESULT_SCHEMA_VERSION = "ecogym.external_baseline/2"
 RESULT_SCHEMA_VERSION_V3 = "ecogym.external_baseline/3"
-VALID_PROTOCOLS = ("v1", "v2")
+VALID_PROTOCOLS = ("v1", "v2", "v2_disjoint")
 DEFAULT_RESULTS_DIR = Path(__file__).resolve().parent / "results"
 DEFAULT_RESULTS_DIR_V2 = Path(__file__).resolve().parent / "results_v2_control"
+DEFAULT_RESULTS_DIR_V2_DISJOINT = Path(__file__).resolve().parent / "results_v2_control_disjoint"
+DEFAULT_MIN_PROBE_PASS_RATE = 0.70
+DEFAULT_MIN_ACTIVE_CONTROL_PASS_RATE = 0.70
+DEFAULT_MAX_DIAGNOSTIC_VIOLATION_RATE = 0.05
+LEGACY_V2_MICROCOSM_WARNING = (
+    "Legacy @1 microcosm v2 split (legacy_leaked_ood): 100% OOD calibration_uq leakage + "
+    "320-well train/holdout sharing; use --protocol v2_disjoint (@2) for physically well-disjoint evaluation."
+)
 
 DATASET_TASKS: dict[str, dict[str, Any]] = {
     "agc_cucumber_2018": {
@@ -244,6 +252,8 @@ DATASET_TASKS_V2: dict[str, dict[str, Any]] = {
         "domain": "microcosm",
         "suite": "microcosm.control.world_model@1",
         "protocol": "v2",
+        "isolation_status": "legacy_leaked_ood",
+        "legacy_warning": LEGACY_V2_MICROCOSM_WARNING,
         "step": "1d",
         "horizons": (1, 2, 3),
         "targets": ("log_synwsp", "log_chlre", "log_gollo", "log_scesp", "log_chlvu"),
@@ -259,6 +269,8 @@ DATASET_TASKS_V2: dict[str, dict[str, Any]] = {
         "domain": "microcosm",
         "suite": "microcosm.control.world_model@1",
         "protocol": "v2",
+        "isolation_status": "legacy_leaked_ood",
+        "legacy_warning": LEGACY_V2_MICROCOSM_WARNING,
         "step": "1d",
         "horizons": (1, 2, 3),
         "targets": ("log_synwsp", "log_chlre", "log_scesp", "log_chlvu"),
@@ -272,10 +284,58 @@ DATASET_TASKS_V2: dict[str, dict[str, Any]] = {
     },
 }
 
+# Physically well-disjoint Control World Model (@2 / protocol v2_disjoint / ecogym.loaders/6) datasets & suites.
+DATASET_TASKS_V2_DISJOINT: dict[str, dict[str, Any]] = {
+    "agc_cucumber_2018_v2": DATASET_TASKS_V2["agc_cucumber_2018_v2"],
+    "agc_tomato_2019_v2": DATASET_TASKS_V2["agc_tomato_2019_v2"],
+    "microcosm_algae_b1_2026_v2_disjoint": {
+        "domain": "microcosm",
+        "suite": "microcosm.control.world_model@2",
+        "protocol": "v2_disjoint",
+        "isolation_status": "physically_well_disjoint",
+        "step": "1d",
+        "horizons": (1, 2, 3),
+        "targets": ("log_synwsp", "log_chlre", "log_gollo", "log_scesp", "log_chlvu"),
+        "train": (
+            "microcosm.b1.control@2",
+            "microcosm.b1.control@2:B1_OOD_A",
+        ),
+        "holdout": (
+            "microcosm.b1.control@2:B1_OOD_B",
+        ),
+    },
+    "microcosm_algae_b2_2026_v2_disjoint": {
+        "domain": "microcosm",
+        "suite": "microcosm.control.world_model@2",
+        "protocol": "v2_disjoint",
+        "isolation_status": "physically_well_disjoint",
+        "step": "1d",
+        "horizons": (1, 2, 3),
+        "targets": ("log_synwsp", "log_chlre", "log_scesp", "log_chlvu"),
+        "train": (
+            "microcosm.b2.control@2",
+            "microcosm.b2.control@2:B2_OOD_A",
+        ),
+        "holdout": (
+            "microcosm.b2.control@2:B2_OOD_B",
+        ),
+    },
+}
+
 GREENHOUSE_DATASETS_V2: tuple[str, ...] = ("agc_cucumber_2018_v2", "agc_tomato_2019_v2")
 MICROCOSM_DATASETS_V2: tuple[str, ...] = ("microcosm_algae_b1_2026_v2", "microcosm_algae_b2_2026_v2")
+MICROCOSM_DATASETS_V2_DISJOINT: tuple[str, ...] = (
+    "microcosm_algae_b1_2026_v2_disjoint",
+    "microcosm_algae_b2_2026_v2_disjoint",
+)
 ALL_DATASETS_V2: tuple[str, ...] = GREENHOUSE_DATASETS_V2 + MICROCOSM_DATASETS_V2
-ALL_DATASET_TASKS: dict[str, dict[str, Any]] = {**DATASET_TASKS, **DATASET_TASKS_V2}
+ALL_DATASETS_V2_DISJOINT: tuple[str, ...] = GREENHOUSE_DATASETS_V2 + MICROCOSM_DATASETS_V2_DISJOINT
+ALL_DATASET_TASKS: dict[str, dict[str, Any]] = {
+    **DATASET_TASKS,
+    **DATASET_TASKS_V2,
+    "microcosm_algae_b1_2026_v2_disjoint": DATASET_TASKS_V2_DISJOINT["microcosm_algae_b1_2026_v2_disjoint"],
+    "microcosm_algae_b2_2026_v2_disjoint": DATASET_TASKS_V2_DISJOINT["microcosm_algae_b2_2026_v2_disjoint"],
+}
 
 SUITES_V2: dict[str, dict[str, Any]] = {
     "greenhouse.control.climate@1": {
@@ -305,6 +365,8 @@ SUITES_V2: dict[str, dict[str, Any]] = {
     "microcosm.control.world_model@1": {
         "domain": "microcosm",
         "protocol": "v2",
+        "isolation_status": "legacy_leaked_ood",
+        "legacy_warning": LEGACY_V2_MICROCOSM_WARNING,
         "datasets": MICROCOSM_DATASETS_V2,
         "train": (
             DATASET_TASKS_V2["microcosm_algae_b1_2026_v2"]["train"]
@@ -318,6 +380,8 @@ SUITES_V2: dict[str, dict[str, Any]] = {
     "ecology.control.cross_domain@1": {
         "domain": "cross_domain",
         "protocol": "v2",
+        "isolation_status": "legacy_leaked_ood",
+        "legacy_warning": LEGACY_V2_MICROCOSM_WARNING,
         "datasets": ALL_DATASETS_V2,
         "train": (
             "greenhouse.agc2018.cucumber.control_climate@1",
@@ -334,6 +398,47 @@ SUITES_V2: dict[str, dict[str, Any]] = {
             "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
             "microcosm.b1.control@1:B1_OOD_B",
             "microcosm.b2.control@1:B2_OOD_B",
+        ),
+    },
+}
+
+SUITES_V2_DISJOINT: dict[str, dict[str, Any]] = {
+    "greenhouse.control.climate@1": SUITES_V2["greenhouse.control.climate@1"],
+    "greenhouse.control.compact@1": SUITES_V2["greenhouse.control.compact@1"],
+    "microcosm.control.world_model@2": {
+        "domain": "microcosm",
+        "protocol": "v2_disjoint",
+        "isolation_status": "physically_well_disjoint",
+        "datasets": MICROCOSM_DATASETS_V2_DISJOINT,
+        "train": (
+            DATASET_TASKS_V2_DISJOINT["microcosm_algae_b1_2026_v2_disjoint"]["train"]
+            + DATASET_TASKS_V2_DISJOINT["microcosm_algae_b2_2026_v2_disjoint"]["train"]
+        ),
+        "holdout": (
+            DATASET_TASKS_V2_DISJOINT["microcosm_algae_b1_2026_v2_disjoint"]["holdout"]
+            + DATASET_TASKS_V2_DISJOINT["microcosm_algae_b2_2026_v2_disjoint"]["holdout"]
+        ),
+    },
+    "ecology.control.cross_domain@2": {
+        "domain": "cross_domain",
+        "protocol": "v2_disjoint",
+        "isolation_status": "physically_well_disjoint",
+        "datasets": ALL_DATASETS_V2_DISJOINT,
+        "train": (
+            "greenhouse.agc2018.cucumber.control_climate@1",
+            "greenhouse.agc2018.cucumber.control_climate@1:DeepGreens",
+            "greenhouse.agc2019.tomato.control_climate@1",
+            "greenhouse.agc2019.tomato.control_climate@1:Digilog",
+            "microcosm.b1.control@2",
+            "microcosm.b1.control@2:B1_OOD_A",
+            "microcosm.b2.control@2",
+            "microcosm.b2.control@2:B2_OOD_A",
+        ),
+        "holdout": (
+            "greenhouse.agc2018.cucumber.control_climate@1:Sonoma",
+            "greenhouse.agc2019.tomato.control_climate@1:Automatoes",
+            "microcosm.b1.control@2:B1_OOD_B",
+            "microcosm.b2.control@2:B2_OOD_B",
         ),
     },
 }
@@ -790,18 +895,58 @@ def assert_valid_protocol(protocol: str) -> str:
     return protocol
 
 
+def is_v2_protocol(protocol: str) -> bool:
+    """Return True for Control World Model protocols (``'v2'`` legacy ``@1`` and ``'v2_disjoint'`` ``@2``)."""
+    return str(protocol) in ("v2", "v2_disjoint")
+
+
+def assert_dataset_protocol_compatible(dataset: str, protocol: str) -> str:
+    """Fail closed when a dataset does not belong to the requested protocol (blocks @1/@2 contamination)."""
+    eff = assert_valid_protocol(protocol)
+    if dataset in MICROCOSM_DATASETS_V2_DISJOINT or str(dataset).endswith("_v2_disjoint"):
+        if eff != "v2_disjoint":
+            raise ValueError(
+                f"Disjoint @2 dataset {dataset!r} requires protocol='v2_disjoint'; got protocol={eff!r}."
+            )
+    elif dataset in MICROCOSM_DATASETS_V2:
+        if eff != "v2":
+            raise ValueError(
+                f"Legacy @1 microcosm dataset {dataset!r} (legacy_leaked_ood) is incompatible with "
+                f"protocol={eff!r}; use protocol='v2' or switch to *_v2_disjoint with protocol='v2_disjoint'."
+            )
+    elif dataset in GREENHOUSE_DATASETS_V2:
+        if not is_v2_protocol(eff):
+            raise ValueError(
+                f"Control World Model dataset {dataset!r} requires protocol in ('v2', 'v2_disjoint'); got {eff!r}."
+            )
+    elif dataset in ALL_DATASETS:
+        if eff != "v1":
+            raise ValueError(
+                f"Legacy v1 dataset {dataset!r} requires protocol='v1'; got protocol={eff!r}."
+            )
+    return eff
+
+
 def default_results_dir(protocol: str = "v1") -> Path:
     assert_valid_protocol(protocol)
+    if protocol == "v2_disjoint":
+        return DEFAULT_RESULTS_DIR_V2_DISJOINT
     return DEFAULT_RESULTS_DIR_V2 if protocol == "v2" else DEFAULT_RESULTS_DIR
 
 
 def schema_version_for(protocol: str = "v1") -> str:
     assert_valid_protocol(protocol)
-    return RESULT_SCHEMA_VERSION_V3 if protocol == "v2" else RESULT_SCHEMA_VERSION
+    return RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(protocol) else RESULT_SCHEMA_VERSION
 
 
 def datasets_for_protocol(protocol: str = "v1", domain: str = "all") -> tuple[str, ...]:
     assert_valid_protocol(protocol)
+    if protocol == "v2_disjoint":
+        if domain == "greenhouse":
+            return GREENHOUSE_DATASETS_V2
+        if domain == "microcosm":
+            return MICROCOSM_DATASETS_V2_DISJOINT
+        return ALL_DATASETS_V2_DISJOINT
     if protocol == "v2":
         if domain == "greenhouse":
             return GREENHOUSE_DATASETS_V2
@@ -817,24 +962,28 @@ def datasets_for_protocol(protocol: str = "v1", domain: str = "all") -> tuple[st
 
 def suites_for_protocol(protocol: str = "v1") -> dict[str, dict[str, Any]]:
     assert_valid_protocol(protocol)
+    if protocol == "v2_disjoint":
+        return dict(SUITES_V2_DISJOINT)
     return dict(SUITES_V2) if protocol == "v2" else dict(SUITES)
 
 
 def is_v2_dataset(dataset: str) -> bool:
-    if dataset in DATASET_TASKS_V2:
+    if dataset in DATASET_TASKS_V2 or dataset in DATASET_TASKS_V2_DISJOINT:
         return True
     if dataset in DATASET_TASKS:
         return False
     info = dataset_info(dataset)
-    return str(info.get("protocol") or "v1") == "v2"
+    return is_v2_protocol(str(info.get("protocol") or "v1"))
 
 
 def suite_info(suite_id: str) -> dict[str, Any]:
-    """Resolve static (v1/v2) or dynamic ``ecogym.task.suite.suite_spec`` metadata."""
+    """Resolve static (v1/v2/v2_disjoint) or dynamic ``ecogym.task.suite.suite_spec`` metadata."""
     if suite_id in SUITES:
         return dict(SUITES[suite_id])
     if suite_id in SUITES_V2:
         return dict(SUITES_V2[suite_id])
+    if suite_id in SUITES_V2_DISJOINT:
+        return dict(SUITES_V2_DISJOINT[suite_id])
     load_domains()
     spec = suite_spec(suite_id)
     tr_tasks = [task_spec(r) for r in spec.train]
@@ -851,9 +1000,14 @@ def suite_info(suite_id: str) -> dict[str, Any]:
             domains.append(dom)
         if t.known_future_roles:
             has_future = True
+    eff_dyn_proto = (
+        "v2_disjoint"
+        if any(str(ds).endswith("_v2_disjoint") for ds in ds_list)
+        else ("v2" if has_future else "v1")
+    )
     return {
         "domain": domains[0] if len(domains) == 1 else "cross_domain",
-        "protocol": "v2" if has_future else "v1",
+        "protocol": eff_dyn_proto,
         "datasets": tuple(ds_list),
         "train": tuple(spec.train),
         "holdout": tuple(spec.holdout),
@@ -3484,14 +3638,64 @@ def _aggregate_strata_means(task_items: Sequence[Mapping[str, Any]]) -> dict[str
     return {k: float(np.mean(v)) for k, v in sorted(buckets.items()) if v}
 
 
+def _extract_active_control_counts(probe_obj: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Extract ``(active_control_passed, active_control_total)`` from a task's ``probes`` block.
+
+    Reads ``summary.active_control_passed`` / ``summary.active_control_total`` when emitted by
+    ``summarize_probes()``, falling back to counting evaluated non-zero ``expected_sign`` items
+    in ``probes`` for backward compatibility with archived schema-v3 JSONs.
+    """
+    sm = probe_obj.get("summary")
+    if isinstance(sm, Mapping) and sm.get("active_control_total") is not None:
+        ac_tot = int(sm["active_control_total"])
+        ac_pass = int(sm.get("active_control_passed") or 0)
+        return ac_pass, ac_tot
+
+    items = probe_obj.get("probes")
+    if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+        ac_t = 0
+        ac_p = 0
+        saw_sign = False
+        for item in items:
+            if not isinstance(item, Mapping) or item.get("passed") is None:
+                continue
+            st = str(item.get("status") or "").strip().lower()
+            if st.startswith("skipped"):
+                continue
+            if "expected_sign" not in item or item.get("expected_sign") is None:
+                continue
+            saw_sign = True
+            if int(item["expected_sign"]) != 0:
+                ac_t += 1
+                if bool(item["passed"]):
+                    ac_p += 1
+        if saw_sign:
+            return ac_p, ac_t
+    return None
+
+
+def _finite_rate_value(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
 def _aggregate_probe_summary(task_items: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     evaluated_total = 0
     passed_total = 0
+    weighted_passed = 0.0
     failed_total = 0
     skipped_total = 0
+    ac_passed_total = 0
+    ac_weighted_passed = 0.0
+    ac_total = 0
+    saw_ac = False
+    saw_ac_rate_only = False
+    ac_zero_collapse_tasks = 0
     tasks_with_probes = 0
     tasks_all_passed = 0
     per_task_rates: list[float] = []
+    per_task_ac_rates: list[float] = []
     failed_names: list[str] = []
     for td in task_items:
         pr = td.get("probes")
@@ -3505,32 +3709,146 @@ def _aggregate_probe_summary(task_items: Sequence[Mapping[str, Any]]) -> dict[st
         pa = int(sm.get("passed_count") or 0)
         fa = int(sm.get("failed_count") or 0)
         sk = int(sm.get("skipped_count") or 0)
+        rate = _finite_rate_value(sm.get("probe_pass_rate"))
+        if ev > 0 and rate is not None and abs(rate - float(pa) / float(ev)) > 1e-3:
+            eff_pa_f = rate * float(ev)
+            eff_pa = int(round(eff_pa_f))
+            eff_fa = max(0, ev - eff_pa)
+        else:
+            eff_pa_f = float(pa)
+            eff_pa = pa
+            eff_fa = fa
         evaluated_total += ev
-        passed_total += pa
-        failed_total += fa
+        passed_total += eff_pa
+        weighted_passed += eff_pa_f
+        failed_total += eff_fa
         skipped_total += sk
-        if sm.get("probe_passed") is True or (ev == 0 and fa == 0):
+        if sm.get("probe_passed") is True or (ev == 0 and eff_fa == 0):
             tasks_all_passed += 1
-        rate = sm.get("probe_pass_rate")
-        if isinstance(rate, (int, float)) and math.isfinite(float(rate)):
-            per_task_rates.append(float(rate))
+        if rate is not None:
+            per_task_rates.append(rate)
+        elif ev > 0:
+            per_task_rates.append(float(eff_pa) / float(ev))
+
+        ac_counts = _extract_active_control_counts(pr)
+        raw_ac_rate = _finite_rate_value(sm.get("active_control_pass_rate"))
+        if ac_counts is not None:
+            saw_ac = True
+            ac_p, ac_t = ac_counts
+            if ac_t > 0 and raw_ac_rate is not None and abs(raw_ac_rate - float(ac_p) / float(ac_t)) > 1e-3:
+                eff_ac_f = raw_ac_rate * float(ac_t)
+                eff_ac_p = int(round(eff_ac_f))
+                task_ac_rate: float | None = raw_ac_rate
+            else:
+                eff_ac_f = float(ac_p)
+                eff_ac_p = ac_p
+                task_ac_rate = (float(ac_p) / float(ac_t)) if ac_t > 0 else None
+            ac_passed_total += eff_ac_p
+            ac_weighted_passed += eff_ac_f
+            ac_total += ac_t
+            if ac_t > 0 and task_ac_rate is not None:
+                per_task_ac_rates.append(task_ac_rate)
+                if task_ac_rate <= 1e-9:
+                    ac_zero_collapse_tasks += 1
+        elif raw_ac_rate is not None:
+            saw_ac_rate_only = True
+            per_task_ac_rates.append(raw_ac_rate)
+            if raw_ac_rate <= 1e-9:
+                ac_zero_collapse_tasks += 1
         for fn in sm.get("failed_probes") or ():
             s_fn = str(fn)
             if s_fn and s_fn not in failed_names:
                 failed_names.append(s_fn)
     if tasks_with_probes == 0:
         return None
-    return {
+    out: dict[str, Any] = {
         "tasks_evaluated": tasks_with_probes,
         "tasks_all_passed": tasks_all_passed,
         "evaluated": evaluated_total,
         "passed": passed_total,
         "failed": failed_total,
         "skipped": skipped_total,
-        "pass_rate": round(float(passed_total) / float(evaluated_total), 4) if evaluated_total > 0 else None,
+        "pass_rate": round(weighted_passed / float(evaluated_total), 4) if evaluated_total > 0 else None,
         "mean_task_pass_rate": round(float(np.mean(per_task_rates)), 4) if per_task_rates else None,
         "all_passed": failed_total == 0 and evaluated_total > 0,
         "failed_probes": failed_names,
+    }
+    if saw_ac:
+        out["active_control_passed"] = ac_passed_total
+        out["active_control_total"] = ac_total
+        out["active_control_pass_rate"] = (
+            round(ac_weighted_passed / float(ac_total), 4)
+            if ac_total > 0
+            else (round(float(np.mean(per_task_ac_rates)), 4) if per_task_ac_rates else None)
+        )
+        out["mean_task_active_control_pass_rate"] = (
+            round(float(np.mean(per_task_ac_rates)), 4) if per_task_ac_rates else None
+        )
+        out["active_control_zero_collapse_tasks"] = ac_zero_collapse_tasks
+    elif saw_ac_rate_only:
+        mean_ac = round(float(np.mean(per_task_ac_rates)), 4)
+        out["active_control_pass_rate"] = mean_ac
+        out["mean_task_active_control_pass_rate"] = mean_ac
+        out["active_control_zero_collapse_tasks"] = ac_zero_collapse_tasks
+    return out
+
+
+def evaluate_gate_feasibility(
+    probe_summary: Mapping[str, Any] | None,
+    diagnostic_summary: Mapping[str, Any] | None,
+    *,
+    min_probe_pass_rate: float = DEFAULT_MIN_PROBE_PASS_RATE,
+    min_active_control_pass_rate: float = DEFAULT_MIN_ACTIVE_CONTROL_PASS_RATE,
+    max_diagnostic_violation_rate: float = DEFAULT_MAX_DIAGNOSTIC_VIOLATION_RATE,
+) -> dict[str, Any]:
+    """Evaluate canonical ecogym v2 causal & physical feasibility gates for a baseline summary."""
+    eps = 1e-9
+    reasons: list[str] = []
+
+    if not isinstance(probe_summary, Mapping):
+        reasons.append("probes_missing")
+    else:
+        pr = probe_summary.get("pass_rate")
+        if not isinstance(pr, (int, float)) or isinstance(pr, bool) or not math.isfinite(float(pr)):
+            reasons.append("probe_pass_rate_missing")
+        elif float(pr) + eps < float(min_probe_pass_rate):
+            reasons.append(f"probe_pass_rate={float(pr):.2f}<{float(min_probe_pass_rate):.2f}")
+
+        ac_tot = probe_summary.get("active_control_total")
+        ac_rate = probe_summary.get("active_control_pass_rate")
+        if ac_tot is not None and int(ac_tot) > 0:
+            if not isinstance(ac_rate, (int, float)) or isinstance(ac_rate, bool) or not math.isfinite(float(ac_rate)):
+                reasons.append("active_control_pass_rate_missing")
+            elif float(ac_rate) + eps < float(min_active_control_pass_rate):
+                reasons.append(
+                    f"active_control_pass_rate={float(ac_rate):.2f}<{float(min_active_control_pass_rate):.2f}"
+                )
+        elif isinstance(ac_rate, (int, float)) and not isinstance(ac_rate, bool) and math.isfinite(float(ac_rate)):
+            if float(ac_rate) + eps < float(min_active_control_pass_rate):
+                reasons.append(
+                    f"active_control_pass_rate={float(ac_rate):.2f}<{float(min_active_control_pass_rate):.2f}"
+                )
+
+        if int(probe_summary.get("active_control_zero_collapse_tasks") or 0) > 0:
+            reasons.append(
+                f"active_control_zero_collapse_tasks={int(probe_summary['active_control_zero_collapse_tasks'])}"
+            )
+
+    if isinstance(diagnostic_summary, Mapping):
+        vr = diagnostic_summary.get("max_violation_rate")
+        if vr is None:
+            vr = diagnostic_summary.get("mean_violation_rate")
+        if isinstance(vr, (int, float)) and not isinstance(vr, bool) and math.isfinite(float(vr)):
+            if float(vr) > float(max_diagnostic_violation_rate) + eps:
+                reasons.append(
+                    f"pre_clip_violation_rate={float(vr):.4f}>{float(max_diagnostic_violation_rate):.2f}"
+                )
+
+    feasible = len(reasons) == 0
+    return {
+        "gate_feasible": feasible,
+        "gate_status": "Gate-Feasible" if feasible else "Infeasible",
+        "gate_reasons": reasons,
     }
 
 
@@ -3579,7 +3897,9 @@ def summarize_dataset_results(
     """Assemble standardized dataset-level result JSON payload from per-task result dicts."""
     info = dataset_info(dataset)
     assert_valid_track(track)
-    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(info.get("protocol") or "v1")
+    eff_protocol = assert_dataset_protocol_compatible(
+        dataset, protocol if protocol is not None else str(info.get("protocol") or "v1")
+    )
     hw = detect_hardware(hardware)
     full_train_refs = tuple(info["train"])
     full_holdout_refs = tuple(info["holdout"])
@@ -3635,13 +3955,14 @@ def summarize_dataset_results(
         merged_extra["max_origins"] = int(max_origins)
         merged_extra["smoke_truncated"] = True
 
-    schema_ver = RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION
+    schema_ver = RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION
     payload: dict[str, Any] = {
         "schema": schema_ver,
         "protocol": eff_protocol,
         "dataset": dataset,
         "domain": info["domain"],
         "suite": info["suite"],
+        **({"isolation_status": info["isolation_status"]} if info.get("isolation_status") else {}),
         "stage": ALLOWED_STAGE,
         "method": method,
         "regime": regime,
@@ -3673,7 +3994,7 @@ def summarize_dataset_results(
         "tasks": {r: dict(task_results[r]) for r in req_refs if r in task_results},
         "extra": merged_extra,
     }
-    if eff_protocol == "v2":
+    if is_v2_protocol(eff_protocol):
         payload["strata_means"] = {
             "train": _aggregate_strata_means(train_items),
             "holdout": _aggregate_strata_means(holdout_items),
@@ -3688,6 +4009,17 @@ def summarize_dataset_results(
             "train": _aggregate_diagnostic_summary(train_items),
             "holdout": _aggregate_diagnostic_summary(holdout_items),
             "all": _aggregate_diagnostic_summary(all_items),
+        }
+        payload["gate_feasibility"] = {
+            "train": evaluate_gate_feasibility(
+                payload["probe_summary"]["train"], payload["diagnostic_summary"]["train"]
+            ),
+            "holdout": evaluate_gate_feasibility(
+                payload["probe_summary"]["holdout"], payload["diagnostic_summary"]["holdout"]
+            ),
+            "all": evaluate_gate_feasibility(
+                payload["probe_summary"]["all"], payload["diagnostic_summary"]["all"]
+            ),
         }
     if seed_scores is not None:
         payload["seed_scores"] = dict(seed_scores)
@@ -3712,18 +4044,21 @@ def record_skipped_method(
 ) -> dict[str, Any]:
     """Persist a transparent ``status='skipped'`` record (e.g. gated HF weights or missing optional pkg)."""
     info = dataset_info(dataset)
-    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(info.get("protocol") or "v1")
+    eff_protocol = assert_dataset_protocol_compatible(
+        dataset, protocol if protocol is not None else str(info.get("protocol") or "v1")
+    )
     assert_valid_regime(regime)
     assert_valid_track(track)
     hw = detect_hardware(hardware)
     resolved_track = track if track is not None else default_track_for(method, regime, extra_meta)
     payload = _sanitize_json(
         {
-            "schema": RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION,
+            "schema": RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION,
             "protocol": eff_protocol,
             "dataset": dataset,
             "domain": info["domain"],
             "suite": info["suite"],
+            **({"isolation_status": info["isolation_status"]} if info.get("isolation_status") else {}),
             "stage": ALLOWED_STAGE,
             "method": method,
             "regime": regime,
@@ -3882,16 +4217,48 @@ def _merge_multiseed_task_results(per_seed: Mapping[int, dict[str, Any]]) -> dic
         pr_items = [it["probes"] for it in items if isinstance(it.get("probes"), Mapping)]
         if pr_items:
             merged_pr = copy.deepcopy(dict(pr_items[0]))
-            rates = [
-                float(p["summary"]["probe_pass_rate"])
-                for p in pr_items
-                if isinstance((p.get("summary") or {}).get("probe_pass_rate"), (int, float))
-            ]
-            if rates and isinstance(merged_pr.get("summary"), dict):
-                merged_pr["summary"]["probe_pass_rate"] = round(float(np.mean(rates)), 4)
-                merged_pr["summary"]["probe_passed"] = all(
-                    bool((p.get("summary") or {}).get("probe_passed")) for p in pr_items
-                )
+            if isinstance(merged_pr.get("summary"), dict):
+                rates: list[float] = []
+                for p in pr_items:
+                    sm_p = p.get("summary") if isinstance(p.get("summary"), Mapping) else {}
+                    rv = _finite_rate_value(sm_p.get("probe_pass_rate"))
+                    if rv is None:
+                        ev_p = int(sm_p.get("evaluated") or 0)
+                        if ev_p > 0:
+                            rv = float(int(sm_p.get("passed_count") or 0)) / float(ev_p)
+                    if rv is not None:
+                        rates.append(rv)
+                if rates:
+                    mean_r = round(float(np.mean(rates)), 4)
+                    merged_pr["summary"]["probe_pass_rate"] = mean_r
+                    merged_pr["summary"]["probe_passed"] = all(
+                        bool((p.get("summary") or {}).get("probe_passed")) for p in pr_items
+                    )
+                    ev0 = int(merged_pr["summary"].get("evaluated") or 0)
+                    if ev0 > 0:
+                        pa_avg = int(round(mean_r * ev0))
+                        merged_pr["summary"]["passed_count"] = pa_avg
+                        merged_pr["summary"]["failed_count"] = max(0, ev0 - pa_avg)
+
+                ac_rates: list[float] = []
+                ac_totals: list[int] = []
+                for p in pr_items:
+                    sm_p = p.get("summary") if isinstance(p.get("summary"), Mapping) else {}
+                    c_ac = _extract_active_control_counts(p)
+                    if c_ac is not None:
+                        ac_totals.append(c_ac[1])
+                    r_ac = _finite_rate_value(sm_p.get("active_control_pass_rate"))
+                    if r_ac is None and c_ac is not None and c_ac[1] > 0:
+                        r_ac = float(c_ac[0]) / float(c_ac[1])
+                    if r_ac is not None:
+                        ac_rates.append(r_ac)
+                if ac_rates:
+                    mean_ac = round(float(np.mean(ac_rates)), 4)
+                    merged_pr["summary"]["active_control_pass_rate"] = mean_ac
+                    if ac_totals:
+                        ac_tot0 = int(max(ac_totals))
+                        merged_pr["summary"]["active_control_total"] = ac_tot0
+                        merged_pr["summary"]["active_control_passed"] = int(round(mean_ac * ac_tot0))
             base["probes"] = merged_pr
 
     if isinstance(base.get("diagnostics"), Mapping):
@@ -3976,8 +4343,10 @@ def evaluate_dataset(
     assert_valid_regime(regime)
     assert_valid_track(track)
     ds_info = dataset_info(dataset)
-    eff_protocol = assert_valid_protocol(protocol) if protocol is not None else str(ds_info.get("protocol") or "v1")
-    eff_v2_audits = (eff_protocol == "v2") if run_v2_audits is None else bool(run_v2_audits)
+    eff_protocol = assert_dataset_protocol_compatible(
+        dataset, protocol if protocol is not None else str(ds_info.get("protocol") or "v1")
+    )
+    eff_v2_audits = is_v2_protocol(eff_protocol) if run_v2_audits is None else bool(run_v2_audits)
 
     req_refs = _resolve_requested_tasks(dataset, tasks)
     seed_list = [int(s) for s in seeds] if (seeds is not None and len(seeds) > 0) else [int(seed)]
@@ -3996,13 +4365,15 @@ def evaluate_dataset(
             ex_seeds = existing.get("seeds") or ([existing.get("seed")] if existing.get("seed") is not None else [])
             is_builtin = isinstance(make_predictor, str)
             seeds_match = (is_builtin and existing.get("seed") is None) or ([int(s) for s in ex_seeds] == seed_list)
-            expected_schema = RESULT_SCHEMA_VERSION_V3 if eff_protocol == "v2" else RESULT_SCHEMA_VERSION
+            expected_schema = RESULT_SCHEMA_VERSION_V3 if is_v2_protocol(eff_protocol) else RESULT_SCHEMA_VERSION
             schema_match = (existing.get("schema") == expected_schema) or (eff_protocol == "v1")
+            proto_match = (eff_protocol == "v1") or (existing.get("protocol") == eff_protocol)
             if (
                 existing.get("status") == "ok"
                 and existing.get("stage") == ALLOWED_STAGE
                 and existing.get("regime") == regime
                 and schema_match
+                and proto_match
                 and mo_match
                 and seeds_match
                 and set(req_refs) == set((existing.get("tasks") or {}).keys())
@@ -4228,22 +4599,31 @@ __all__ = [
     "ALLOWED_STAGE",
     "ALL_DATASETS",
     "ALL_DATASETS_V2",
+    "ALL_DATASETS_V2_DISJOINT",
     "ALL_DATASET_TASKS",
     "BUILTIN_METHODS",
     "BUILTIN_REGIMES",
     "DATASET_TASKS",
     "DATASET_TASKS_V2",
+    "DATASET_TASKS_V2_DISJOINT",
+    "DEFAULT_MAX_DIAGNOSTIC_VIOLATION_RATE",
+    "DEFAULT_MIN_ACTIVE_CONTROL_PASS_RATE",
+    "DEFAULT_MIN_PROBE_PASS_RATE",
     "DEFAULT_RESULTS_DIR",
     "DEFAULT_RESULTS_DIR_V2",
+    "DEFAULT_RESULTS_DIR_V2_DISJOINT",
     "FORBIDDEN_STAGES",
     "GREENHOUSE_DATASETS",
     "GREENHOUSE_DATASETS_V2",
+    "LEGACY_V2_MICROCOSM_WARNING",
     "MICROCOSM_DATASETS",
     "MICROCOSM_DATASETS_V2",
+    "MICROCOSM_DATASETS_V2_DISJOINT",
     "RESULT_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION_V3",
     "SUITES",
     "SUITES_V2",
+    "SUITES_V2_DISJOINT",
     "TRACK_BUILTIN",
     "TRACK_EVO",
     "TRACK_FOUNDATION",
@@ -4256,6 +4636,7 @@ __all__ = [
     "CausalWindowView",
     "TaskResult",
     "assert_allowed_stage",
+    "assert_dataset_protocol_compatible",
     "assert_valid_protocol",
     "assert_valid_regime",
     "assert_valid_track",
@@ -4270,11 +4651,13 @@ __all__ = [
     "detect_hardware",
     "evaluate_builtin",
     "evaluate_dataset",
+    "evaluate_gate_feasibility",
     "evaluate_method",
     "get_reference_scores",
     "index_to_unix_steps",
     "is_oom_error",
     "is_v2_dataset",
+    "is_v2_protocol",
     "load_result_json",
     "open_bench",
     "paired_task_comparison",
