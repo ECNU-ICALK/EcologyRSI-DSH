@@ -1747,7 +1747,19 @@ def run_counterfactual_probe(
                     opp_or_weak_h.append(str(h))
                     h_r = str(rep.get("reason") or "")
                     bad_h_reasons[str(h)] = h_r if h_r not in ("", "ok") else "below_min_compliance"
-            probe_passed = bool(overall_stats["passed"]) and not opp_or_weak_h
+            if not bool(overall_stats["passed"]):
+                probe_passed = False
+            elif expected_sign != 0 and (
+                not math.isfinite(float(overall_stats.get("strict_sign_rate", 0.0)))
+                or float(overall_stats.get("strict_sign_rate", 0.0)) <= 0.0
+            ):
+                # Close blind-model loophole: a zero-response predictor (dy == 0 everywhere)
+                # must never pass an active directional probe even if min_abs_delta == 0.0.
+                probe_passed = False
+                overall_stats["passed"] = False
+                overall_stats["reason"] = "zero_directional_response"
+            else:
+                probe_passed = not opp_or_weak_h
             bad_h = (
                 opp_or_weak_h
                 if opp_or_weak_h
@@ -2140,14 +2152,19 @@ def evaluation_horizon_slices(
 
     out: dict[int, dict[str, dict[str, np.ndarray]]] = {}
     for h in horizons:
+        h_positions = [cell_index[f"{t}@{h}"] for t in targets if f"{t}@{h}" in cell_index]
+        is_2d_bool = subset is not None and subset.ndim == 2 and subset.dtype == bool
         if subset is None:
             sel: slice | np.ndarray = slice(None)
         elif subset.ndim == 1:
             sel = subset
         elif subset.ndim == 2:
-            # All targets at horizon h share the same target-time stratum row.
-            first_pos = cell_index[f"{targets[0]}@{h}"]
-            sel = subset[first_pos]
+            if is_2d_bool:
+                # Union across targets at horizon h preserves exact row alignment for symmetric
+                # strata masks while safely supporting asymmetric per-cell masks (e.g. cell_eligible).
+                sel = np.any(subset[h_positions], axis=0) if h_positions else np.zeros(subset.shape[1], dtype=bool)
+            else:
+                sel = subset[h_positions[0]] if h_positions else np.empty(0, dtype=np.int64)
         else:
             raise ValueError(f"subset must be 1D or 2D, got {subset.ndim}D")
 
@@ -2159,10 +2176,22 @@ def evaluation_horizon_slices(
             pos = cell_index.get(f"{t}@{h}")
             if pos is None:
                 continue
-            pred_h[t] = evaluation.predicted[pos, sel]
-            raw_h[t] = raw_pred[pos, sel]
-            obs_h[t] = stage.observed[pos, sel]
-            base_h[t] = stage.baseline[pos, sel]
+            p_arr = evaluation.predicted[pos, sel]
+            r_arr = raw_pred[pos, sel]
+            o_arr = stage.observed[pos, sel]
+            b_arr = stage.baseline[pos, sel]
+            if is_2d_bool:
+                assert subset is not None
+                keep_t = subset[pos, sel]
+                if not bool(np.all(keep_t)):
+                    p_arr = np.where(keep_t, p_arr, np.nan)
+                    r_arr = np.where(keep_t, r_arr, np.nan)
+                    o_arr = np.where(keep_t, o_arr, np.nan)
+                    b_arr = np.where(keep_t, b_arr, np.nan)
+            pred_h[t] = p_arr
+            raw_h[t] = r_arr
+            obs_h[t] = o_arr
+            base_h[t] = b_arr
 
         for col in extra_columns:
             col_name = str(col)
@@ -2278,6 +2307,8 @@ def _compute_bounds_diagnostic(
     slices = evaluation_horizon_slices(evaluation, subset=subset)
     per_target: dict[str, dict[str, Any]] = {}
     all_passed = True
+    total_n = 0
+    total_viol = 0
     for tname, bounds in targets_cfg.items():
         if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
             raise ValueError(f"bounds@1 target {tname!r} bounds must be [lo, hi]")
@@ -2298,13 +2329,44 @@ def _compute_bounds_diagnostic(
             clip_all.append(clip_vals)
             if not raw_chk["passed"]:
                 all_passed = False
+        agg_raw = check_bounds(np.concatenate(raw_all) if raw_all else np.empty(0), lo=lo, hi=hi)
+        agg_clip = check_bounds(np.concatenate(clip_all) if clip_all else np.empty(0), lo=lo, hi=hi)
+        total_n += int(agg_raw["n"])
+        total_viol += int(agg_raw["violation_count"])
         per_target[str(tname)] = {
             "bounds": [lo, hi],
-            "raw": check_bounds(np.concatenate(raw_all) if raw_all else np.empty(0), lo=lo, hi=hi),
-            "clipped": check_bounds(np.concatenate(clip_all) if clip_all else np.empty(0), lo=lo, hi=hi),
+            "raw": agg_raw,
+            "clipped": agg_clip,
             "horizons": by_h,
         }
-    return {"targets": per_target, "passed": all_passed}
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif total_n == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(all_passed)
+    return {
+        "targets": per_target,
+        "stage_origins": stage_origins,
+        "n_checked": total_n,
+        "diagnostic_status": diag_status,
+        "violation_count": total_viol,
+        "violation_rate": float(total_viol) / float(total_n) if total_n > 0 else float("nan"),
+        "passed": diag_passed,
+    }
 
 
 BOUNDS_DIAGNOSTIC = register_diagnostic(

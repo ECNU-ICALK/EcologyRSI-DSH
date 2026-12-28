@@ -46,6 +46,31 @@ HIGH_NH4_QUANTILE = 0.85
 AUDIT_MIN_HISTORY = 48
 
 
+def do_saturation_mg_l(temp_c: np.ndarray | float, *, altitude_m: np.ndarray | float = 0.0) -> np.ndarray:
+    """Freshwater dissolved oxygen saturation ``C*(T)`` in mg/L (Benson & Krause 1980, Henry's law).
+
+    Standard APHA/USGS equilibrium formulation at 1 atm sea-level pressure with optional barometric
+    altitude correction ``exp(-altitude_m / 8434.5)``. Non-finite temperatures yield NaN.
+    """
+
+    t = np.asarray(temp_c, dtype=np.float64)
+    fin = np.isfinite(t)
+    t_safe = np.where(fin, np.clip(t, -5.0, 60.0), 20.0)
+    tk = t_safe + 273.15
+    ln_c = (
+        -139.34411
+        + 1.575701e5 / tk
+        - 6.642308e7 / (tk * tk)
+        + 1.243800e10 / (tk * tk * tk)
+        - 8.621949e11 / (tk * tk * tk * tk)
+    )
+    alt = np.asarray(altitude_m, dtype=np.float64)
+    alt_safe = np.where(np.isfinite(alt), np.maximum(0.0, alt), 0.0)
+    pressure_factor = np.exp(-alt_safe / 8434.5)
+    sat = np.exp(ln_c) * pressure_factor
+    return np.where(fin, sat, np.nan)
+
+
 def _parse_utc_hour_step(text: str | None) -> int | None:
     """Parse ISO-8601 (UTC/offset-aware or naive UTC) or serial timestamp into integer UTC hours."""
 
@@ -55,10 +80,10 @@ def _parse_utc_hour_step(text: str | None) -> int | None:
     if not stripped:
         return None
 
-    # Numeric spreadsheet serial day fallback
+    # Numeric spreadsheet serial day fallback (5-decimal Excel serial tolerance ~3.6 s)
     num = _number(stripped)
     if num is not None:
-        return math.floor(num * 24.0 + 1e-7)
+        return math.floor((num * 86400.0 + 3.6) / 3600.0)
 
     # ISO-8601 with Z or explicit UTC offset
     iso_candidate = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
@@ -108,10 +133,15 @@ def _compute_aeration_override_flag(
     airflow: np.ndarray,
     ammonium: np.ndarray | None,
 ) -> np.ndarray:
-    """Strictly causal target-time audit marker for major aeration step changes / peak NH4 events."""
+    """Strictly causal target-time audit marker for major aeration step changes / peak NH4 events.
+
+    Emits ``NaN`` during warmup (``< AUDIT_MIN_HISTORY``) or unobservable outage windows where
+    neither an airflow lag comparison (``T - 24`` or ``T - 1``) nor a causal ammonium tail
+    check can be evaluated, preventing unobservable hours from being mislabeled as routine ``0.0``.
+    """
 
     n = steps.shape[0]
-    flags = np.zeros(n, dtype=np.float64)
+    flags = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
         return flags
 
@@ -127,6 +157,8 @@ def _compute_aeration_override_flag(
         step_i = int(steps[i])
         air_i = float(airflow[i]) if np.isfinite(airflow[i]) else None
         nh4_i = float(ammonium[i]) if (ammonium is not None and np.isfinite(ammonium[i])) else None
+        evaluable_air = False
+        evaluable_nh4 = nh4_i is not None and len(past_nh4) >= AUDIT_MIN_HISTORY
         flagged = False
 
         if air_i is not None and len(past_air) >= AUDIT_MIN_HISTORY:
@@ -137,6 +169,7 @@ def _compute_aeration_override_flag(
                 if 0 <= rel < span:
                     prev_idx = int(lookup[rel])
                     if prev_idx >= 0 and np.isfinite(airflow[prev_idx]):
+                        evaluable_air = True
                         prev_val = float(airflow[prev_idx])
                         denom = max(abs(prev_val), med_air, 100.0)
                         if abs(air_i - prev_val) / denom >= OVERRIDE_STEP_REL_THRESHOLD:
@@ -145,14 +178,15 @@ def _compute_aeration_override_flag(
 
         if (
             not flagged
+            and evaluable_nh4
             and nh4_i is not None
-            and len(past_nh4) >= AUDIT_MIN_HISTORY
+            and (past_nh4[-1] - past_nh4[0]) > 1e-6
             and nh4_i >= _sorted_quantile(past_nh4, HIGH_NH4_QUANTILE)
         ):
             flagged = True
 
-        if flagged:
-            flags[i] = 1.0
+        if evaluable_air or evaluable_nh4:
+            flags[i] = 1.0 if flagged else 0.0
 
         if air_i is not None:
             bisect.insort(past_air, air_i)
@@ -241,7 +275,7 @@ def load_jena_wwtp_tables(spec: DatasetSpec, root: Path) -> Frame:
     return Frame.build(spec.id, spec.step, episodes, specs)
 
 
-register_loader("jena_wwtp_tables", load_jena_wwtp_tables, files=bioreactor_source_files)
+register_loader("jena_wwtp_tables", load_jena_wwtp_tables, files=bioreactor_source_files, revision="v1.2")
 
 __all__ = [
     "AERATION_ACTIVE_THRESHOLD_M3H",
@@ -249,5 +283,6 @@ __all__ = [
     "HIGH_NH4_QUANTILE",
     "OVERRIDE_STEP_REL_THRESHOLD",
     "bioreactor_source_files",
+    "do_saturation_mg_l",
     "load_jena_wwtp_tables",
 ]

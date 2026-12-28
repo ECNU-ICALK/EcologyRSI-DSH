@@ -91,7 +91,7 @@ column = "ventilation_setpoint"
 delta = 2.0
 target = "air_temperature"
 expected_sign = 1
-min_abs_delta = 0.0
+min_abs_delta = 0.005
 min_compliance = 0.85
 clip = [5.0, 45.0]
 
@@ -154,7 +154,7 @@ air_temperature = [
     { op = "trend" },
     { op = "future_action_step", col = "heating_setpoint", sign = 1, clamp = 10.0, prior_min = 0.02 },
     { op = "future_action_override", col = "heating_setpoint", sign = 1, clamp = 10.0 },
-    { op = "future_action_step", col = "ventilation_setpoint", sign = 1, clamp = 10.0 },
+    { op = "future_action_step", col = "ventilation_setpoint", sign = 1, clamp = 10.0, prior_min = 0.01 },
     { op = "future_action_override", col = "ventilation_setpoint", sign = 1, clamp = 10.0 },
     { op = "future_nwp_step", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = 1, clamp = 1000.0 },
     { op = "future_nwp_override", col = "nwp_outside_radiation", past_col = "outside_radiation", sign = 1, clamp = 1000.0 },

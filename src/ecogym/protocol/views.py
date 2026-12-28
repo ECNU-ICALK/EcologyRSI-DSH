@@ -333,7 +333,7 @@ class Origins:
         roles: Sequence[str] = ("action",),
         columns: Sequence[str] | None = None,
     ) -> Origins:
-        """Replace known-future values for matching 1D columns with yesterday's causal schedule."""
+        """Replace known-future values for matching 1D or 3D vintage columns with stale causal schedules/forecasts."""
 
         period = int(season_steps)
         if period < 1:
@@ -344,16 +344,31 @@ class Origins:
 
         def _stale(orig: Origins, column: str, horizon: int, base: np.ndarray) -> np.ndarray:
             vals = prior(orig, column, horizon, base) if prior is not None else base
-            if column not in orig._frame.columns:
+            in_1d = column in orig._frame.columns
+            in_3d = column in orig._frame.vintages
+            if not in_1d and not in_3d:
                 return vals
+            col_spec = orig._frame.specs[column] if in_1d else orig._frame.vintage_specs[column]
             if col_set is not None:
                 if column not in col_set:
                     return vals
-            elif orig._frame.specs[column].role not in role_set:
+            elif col_spec.role not in role_set:
                 return vals
-            if horizon > period:
-                return np.full(orig.size, np.nan, dtype=np.float64)
-            lag = period - horizon
+            if in_3d:
+                vintage = orig._frame.vintages[column]
+                out = np.full(orig.size, np.nan, dtype=np.float64)
+                if horizon < 1 or horizon > vintage.shape[1] or orig.size == 0:
+                    return out
+                n_frame = len(orig._frame)
+                prev_rows = orig._rows - period
+                inside = (prev_rows >= 0) & (prev_rows < n_frame)
+                clipped = np.clip(prev_rows, 0, max(n_frame - 1, 0))
+                ok = inside & (orig._frame.episode[clipped] == orig._episode) & orig._history[clipped]
+                out[ok] = vintage[clipped[ok], horizon - 1]
+                return out
+            if period == 1:
+                return orig.past(column, 0)
+            lag = (period - horizon) if horizon <= period else ((period - (horizon % period)) % period)
             return orig.past(column, lag)
 
         return Origins(

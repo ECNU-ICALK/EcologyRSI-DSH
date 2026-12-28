@@ -63,6 +63,8 @@ temp_target = "water_temperature"
 do_target = "dissolved_oxygen"
 chla_target = "chlorophyll_a"
 max_supersat_ratio = 1.8
+temp_lo = -2.0
+temp_hi = 45.0
 
 [[probes]]
 name = "air_temp_to_water_temp"
@@ -171,11 +173,12 @@ solver = "aquatics.hydro_thermal@1"
 note = "past-only annual-calendar & Henry's law reference (no NOAA GEFS future forecasts)"
 
 [presets.past_only_expert.params]
-alpha = 3.0
+alpha = 25.0
 ensemble_weight = 1.0
-scale = 1.0
+scale = 0.7
 profile_days = [1]
 diurnal_targets = []
+log1p_targets = ["chlorophyll_a"]
 use_known_future = "off"
 water_physics_clip = "on"
 max_supersat_ratio = 1.8

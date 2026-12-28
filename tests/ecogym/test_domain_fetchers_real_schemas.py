@@ -42,6 +42,7 @@ from ecogym.domains.aquatics.loader import (
     parse_gefs_filename_metadata,
 )
 from ecogym.domains.bioreactor.fetch import (
+    VFD_KW_PER_AMP_HZ,
     _convert_csv,
     _match_columns,
     _select_csv_asset,
@@ -228,7 +229,7 @@ def _reference_aeration_override_flag(
     """Reference O(N^2 log N) numpy implementation for bit-for-bit causal equivalence checks."""
 
     n = steps.shape[0]
-    flags = np.zeros(n, dtype=np.float64)
+    flags = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
         return flags
     t0 = int(steps[0])
@@ -241,6 +242,8 @@ def _reference_aeration_override_flag(
         step_i = int(steps[i])
         air_i = float(airflow[i]) if np.isfinite(airflow[i]) else None
         nh4_i = float(ammonium[i]) if (ammonium is not None and np.isfinite(ammonium[i])) else None
+        evaluable_air = False
+        evaluable_nh4 = nh4_i is not None and len(past_nh4) >= AUDIT_MIN_HISTORY
         flagged = False
         if air_i is not None and len(past_air) >= AUDIT_MIN_HISTORY:
             med_air = float(np.median(np.asarray(past_air, dtype=np.float64)))
@@ -249,6 +252,7 @@ def _reference_aeration_override_flag(
                 if 0 <= rel < span:
                     prev_idx = int(lookup[rel])
                     if prev_idx >= 0 and np.isfinite(airflow[prev_idx]):
+                        evaluable_air = True
                         prev_val = float(airflow[prev_idx])
                         denom = max(abs(prev_val), med_air, 100.0)
                         if abs(air_i - prev_val) / denom >= OVERRIDE_STEP_REL_THRESHOLD:
@@ -256,13 +260,14 @@ def _reference_aeration_override_flag(
                             break
         if (
             not flagged
+            and evaluable_nh4
             and nh4_i is not None
-            and len(past_nh4) >= AUDIT_MIN_HISTORY
+            and (max(past_nh4) - min(past_nh4)) > 1e-6
             and nh4_i >= float(np.quantile(np.asarray(past_nh4, dtype=np.float64), HIGH_NH4_QUANTILE))
         ):
             flagged = True
-        if flagged:
-            flags[i] = 1.0
+        if evaluable_air or evaluable_nh4:
+            flags[i] = 1.0 if flagged else 0.0
         if air_i is not None:
             past_air.append(air_i)
         if nh4_i is not None:
@@ -272,17 +277,22 @@ def _reference_aeration_override_flag(
 
 def _reference_high_release_flag(inflow: np.ndarray, outflow: np.ndarray) -> np.ndarray:
     n = inflow.shape[0]
-    flags = np.zeros(n, dtype=np.float64)
+    flags = np.full(n, np.nan, dtype=np.float64)
     past_in: list[float] = []
     past_out: list[float] = []
     prev_out: float | None = None
     for i in range(n):
         qi = float(inflow[i]) if np.isfinite(inflow[i]) else None
         qo = float(outflow[i]) if np.isfinite(outflow[i]) else None
+        evaluable_out = len(past_out) >= HYDRO_AUDIT_MIN_HISTORY and qo is not None
+        evaluable_in = len(past_in) >= HYDRO_AUDIT_MIN_HISTORY and qi is not None
         flagged = False
-        if len(past_out) >= HYDRO_AUDIT_MIN_HISTORY and qo is not None:
+        if evaluable_out:
+            assert qo is not None
             q_arr = np.asarray(past_out, dtype=np.float64)
-            if qo >= float(np.quantile(q_arr, HIGH_FLOW_QUANTILE)):
+            if (float(np.max(q_arr)) - float(np.min(q_arr))) > 1e-6 and qo >= float(
+                np.quantile(q_arr, HIGH_FLOW_QUANTILE)
+            ):
                 flagged = True
             elif prev_out is not None:
                 denom = max(abs(prev_out), float(np.median(q_arr)), 1.0)
@@ -290,13 +300,14 @@ def _reference_high_release_flag(inflow: np.ndarray, outflow: np.ndarray) -> np.
                     flagged = True
         if (
             not flagged
-            and len(past_in) >= HYDRO_AUDIT_MIN_HISTORY
+            and evaluable_in
             and qi is not None
+            and (max(past_in) - min(past_in)) > 1e-6
             and qi >= float(np.quantile(np.asarray(past_in, dtype=np.float64), HIGH_FLOW_QUANTILE))
         ):
             flagged = True
-        if flagged:
-            flags[i] = 1.0
+        if evaluable_out or evaluable_in:
+            flags[i] = 1.0 if flagged else 0.0
         if qi is not None:
             past_in.append(qi)
         if qo is not None:
@@ -768,7 +779,7 @@ class TestJenaWwptRealSchema(_IsolatedCacheTestCase):
                         "0.5", "0.5",  # deni nitrate (MUST NOT dilute nitri nitrate!)
                         "5.0", "5.0", "5.0", "5.0",  # nitri nitrate = 5.0
                         "0.8",  # ammonium
-                        "40.0", "20.0", "60.0", "30.0",  # mean_I=50, mean_f=25 -> proxy=1250
+                        "40.0", "20.0", "60.0", "30.0",  # per-blower mean(I_k*f_k) = (800+1800)/2 = 1300 A*Hz -> kW
                         "9999.0",  # operating hours (ignored)
                         "30.0", "30.0",  # valve opening
                         "999", "999", "999", "999",  # traps
@@ -787,7 +798,9 @@ class TestJenaWwptRealSchema(_IsolatedCacheTestCase):
             self.assertAlmostEqual(float(frame.columns["aeration_airflow"][r][0]), 3200.0, places=3)
             self.assertAlmostEqual(float(frame.columns["nitrate_n"][r][0]), 5.0, places=4)
             self.assertAlmostEqual(float(frame.columns["influent_flow"][r][0]), 600.0, places=3)
-            self.assertAlmostEqual(float(frame.columns["blower_power_kw"][r][0]), 1250.0, places=3)
+            self.assertAlmostEqual(
+                float(frame.columns["blower_power_kw"][r][0]), 1300.0 * VFD_KW_PER_AMP_HZ, places=3
+            )
             self.assertAlmostEqual(float(frame.columns["aeration_duty_cycle"][r][0]), 1.0, places=6)
 
             # Verify alignment with task probe delta & AERATION_ACTIVE_THRESHOLD_M3H

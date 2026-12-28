@@ -12,6 +12,10 @@ path = "aquatics/neon_aquatics_daily"
 loader = "neon_aquatics_panel"
 step = "1d"
 episodes = "aquatics-targets.csv*"
+# Wadeable streams (which do not monitor chlorophyll_a) remain usable on aquatics.neon.thermal_do@1
+# while Bench.open automatically excludes episodes missing any task target from the 3-target
+# aquatics.neon.lakes@1 four_stage optimization calendar.
+external_episodes = []
 
 # ---- aquatic biogeochemical & thermal states ----
 [[columns]]

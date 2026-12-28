@@ -45,7 +45,7 @@
   "columns": {
    "air_temperature": {
     "finite": 3983,
-    "digest": "0c23be51d55e72baa9bd411a886d83e89a12110cb2868aa4e59b1f158c24fb8c"
+    "digest": "b4d7d3e45eba3715f5b8f45190d98a793b3fcf7da123028c923f73b9e4f9298c"
    },
    "class_b_yield": {
     "finite": 23,
@@ -53,11 +53,11 @@
    },
    "co2_concentration": {
     "finite": 3983,
-    "digest": "7e650391d93eea4cce47eb17dd1de8701950e860e2ae42f5aca3cf6ab96fd158"
+    "digest": "6a160b4617b8937196c0fc1e56d5de3a4dea91a65018b5ac7d18a054624cfeec"
    },
    "co2_setpoint": {
     "finite": 3983,
-    "digest": "417c224d895df26eb3244f056180052df7c48336daf04d7864d2db857c125bb8"
+    "digest": "8dc9daef18011740846a2bd7fc8ccfb24e6b01489eaeb567e1014ced11ef5a89"
    },
    "co2_use": {
     "finite": 165,
@@ -65,7 +65,7 @@
    },
    "cumulative_irrigation": {
     "finite": 3983,
-    "digest": "118129079b938113ef4c9e719a3a62d2886dd6ebdb092f9249d0b7d07520b7c6"
+    "digest": "d16ed1031d38ec3a5ac3fbec65b0aa2d8e8b003ac1184b78107cfc5a80b2aa5b"
    },
    "cumulative_trusses": {
     "finite": 18,
@@ -141,19 +141,19 @@
    },
    "heating_pipe_temperature": {
     "finite": 3983,
-    "digest": "afa4d84ea8254d40a001ef09eb74d5e485a7cd98c2c6fb8b3d96f5e21f847333"
+    "digest": "81a0ac466d6abee43e230c2248781c00387c51a7dace5dccac917e37b2381319"
    },
    "heating_setpoint": {
     "finite": 3983,
-    "digest": "882e643d09343d61087f7946ea51b27465ea66458fadfb6a680869d7220351ec"
+    "digest": "feacd5f977c361ee954be2a2dba9c83313ee42e62439c5d0c82d5185cee06dbd"
    },
    "humidity_deficit": {
     "finite": 3983,
-    "digest": "0934040b0ff584751fc4d44f26168ac8471c2aeeb2b073741363895a96af997c"
+    "digest": "3204e24a39c7cf0a8278c760693061d24490ab17ae7e86f7ae50195a0ac333b4"
    },
    "humidity_deficit_setpoint": {
     "finite": 3983,
-    "digest": "a56baacc6004bf9c4e1f8d4f66ecacfe838be2df4c0451f9e0e0ecd199ab92cc"
+    "digest": "097425b05adaed3b1006e9fdd9a86997a289c1e72220c47bd9ab229f927999da"
    },
    "irrigation_ec": {
     "finite": 10,
@@ -161,7 +161,7 @@
    },
    "irrigation_interval": {
     "finite": 3983,
-    "digest": "d61fa723a5301beadade383fcc599be0896355ae1bcd0840748b5bc59f7ceb4c"
+    "digest": "19de8138a93bd174ff264f23240a8d202e251adc8c3a9ba3184bab5abcdf1085"
    },
    "irrigation_nitrate": {
     "finite": 10,
@@ -181,7 +181,7 @@
    },
    "lighting_setpoint": {
     "finite": 3983,
-    "digest": "65fd964a92f1fd0015ce78eece15980adcb2c2592e0ab4765493808753cb5bf0"
+    "digest": "1f9064e28c4aa2ff3a30e7aa3d727954da62012bb6bfa9efb5d79c0db4c3fe1b"
    },
    "marketable_yield": {
     "finite": 23,
@@ -189,19 +189,19 @@
    },
    "outside_radiation": {
     "finite": 3983,
-    "digest": "8e737cb3153ec37abd5d390cd096502fea2d895d1d0dea7ee266f25908d14ba9"
+    "digest": "5b6a12f86d8bdfa052a9a6fa9e9aa4ba26f5b14371f318d4f4eb161d5d9fe4cd"
    },
    "outside_relative_humidity": {
     "finite": 3983,
-    "digest": "376061bd883fcc73daf6dfe3ce6569bec08ac96aea2f540243b9cab29b3b32a9"
+    "digest": "86b9ca7428dc489d336f6f6ab0ef2f59a9f3a9f76ef81e3450aba74874236776"
    },
    "outside_temperature": {
     "finite": 3983,
-    "digest": "6b306b37be006394d5cc913e41e0085cb6a68a8af9e9649858aa6a7ea0d608ad"
+    "digest": "1c9be533f84bec3fa752a7fef566e490d0d8a364096fb1104f196add387a32e2"
    },
    "outside_wind_speed": {
     "finite": 3983,
-    "digest": "ee1df70b7e0c2759bb20011a9d76fb4151065c6e3f2ec850ed62f4627ab65178"
+    "digest": "eb46d9b70548903e4e4322d30a1d7710de5e051d2f29da9f60b363d903af753a"
    },
    "plant_density": {
     "finite": 23,
@@ -209,15 +209,15 @@
    },
    "relative_humidity": {
     "finite": 3983,
-    "digest": "a4e254d85765e1bf9e32de57256004f4b074954e82c576d8d772d7e1b24b72fb"
+    "digest": "c0692815a2fc8310ad8068742c7dc183f2baa8e73e7e1020c07db88a9bf00e0f"
    },
    "root_zone_ec": {
-    "finite": 3805,
-    "digest": "9a9cd50148d183e4c0fa044fd243af906e121b586c79d7e63aa464433ce0f74c"
+    "finite": 3804,
+    "digest": "9069f799eb274ffcc000b9cf6dda43755bd61a6933ee6dbac4cf47573b53d704"
    },
    "root_zone_water_content": {
-    "finite": 3805,
-    "digest": "d9310f3d4637f2a5cecb0902a374d92efef9f24768cb96f70e025c73bfb9a11e"
+    "finite": 3804,
+    "digest": "1c022d8206d6124b1362297d91e3c7722dcf7f27aedaee4a669922bae0266b35"
    },
    "stem_density": {
     "finite": 23,
@@ -233,7 +233,7 @@
    },
    "supplemental_light": {
     "finite": 3983,
-    "digest": "618c21ab88836560d86c1dadae281e54793659f62d94b37fb47b1c1c22c0fcb5"
+    "digest": "b7fd149ce4b9a59eed19440a92d433c17717283febfdc87e0667825c226605b3"
    },
    "truss_development_time": {
     "finite": 23,
@@ -241,15 +241,15 @@
    },
    "ventilation_leeward": {
     "finite": 3983,
-    "digest": "d413b5ef12e1c5854d0042013026f63aff0f3567c6935068f99157151d86dd14"
+    "digest": "c5315416c4390f159e7c83d72910c0d91197e975776dfd55a2f88520a4788821"
    },
    "ventilation_temperature_setpoint": {
-    "finite": 2149,
-    "digest": "0e2f780888a2210e237622c8958e8c61a6d870f229e0a0261d86de587328567a"
+    "finite": 2154,
+    "digest": "f272894a4a8fc70755250c5177bb0610296d2c4f206df927b08b25e01c66fdf7"
    },
    "ventilation_windward": {
     "finite": 3983,
-    "digest": "adffba1863bc9444f15bfca715e6e19cbf99e6b2ec3c67b94d51a22145c6a574"
+    "digest": "438541d2fd5cca6557a8db1368c7df7bb4d463f58bfd1b4fde2d67effbae1249"
    },
    "water_use": {
     "finite": 165,

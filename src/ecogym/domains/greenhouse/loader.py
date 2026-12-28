@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import csv
 import math
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import fmean
 
@@ -26,7 +27,13 @@ import numpy as np
 from ...data.frame import Frame
 from ...data.loaders import _date_only, _normalize, _number, _step_of, _week_step, register_loader
 from ...data.spec import DatasetSpec, TableSpec
-from .nwp import DEFAULT_MAX_HORIZON, NWP_COLUMN_MAP, generate_nwp_vintages
+from .nwp import (
+    DEFAULT_MAX_HORIZON,
+    NWP_COLUMN_MAP,
+    WAGENINGEN_TZ,
+    clear_sky_radiation_wageningen,
+    generate_nwp_vintages,
+)
 
 _EPOCH = datetime(1899, 12, 30)
 _DATE_PATTERNS = ("%m/%d/%Y %H:%M", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d")
@@ -39,6 +46,10 @@ DEFAULT_AIR_DENSITY = 1.20  # kg / m^3 fallback when reference temperature is un
 CO2_AMBIENT_FLOOR_PPM = 400.0
 PIPE_ACTIVE_THRESHOLD_C = 5.0
 KWH_TO_MJ = 3.6
+MM_TO_CM = 0.1
+MAX_5MIN_RADIATION_W_M2 = 1250.0
+CLEAR_SKY_EXCESS_RATIO = 1.25
+CLEAR_SKY_EXCESS_OFFSET_W_M2 = 40.0
 
 # Physical thresholds for audit override_flag at target step T vs T - 24
 OVERRIDE_HEAT_THRESHOLD_C = 1.0
@@ -159,18 +170,235 @@ def _is_cucumber_2018(spec: DatasetSpec) -> bool:
     return spec.id.startswith("agc_cucumber_2018")
 
 
-def _match_sources(fieldnames: list[str], table: TableSpec, spec: DatasetSpec) -> dict[str, tuple[str, ...]]:
+def _match_sources(
+    fieldnames: list[str],
+    table: TableSpec,
+    spec: DatasetSpec,
+    *,
+    exclude_sources: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, tuple[str, ...]]:
     normalized = {_normalize(name): name for name in fieldnames if name}
     sources: dict[str, tuple[str, ...]] = {}
     for name in table.columns:
+        excluded = exclude_sources.get(name, frozenset()) if exclude_sources else frozenset()
         matches: set[str] = set()
         for alias in spec.column(name).aliases:
             key = _normalize(alias)
             for candidate, original in normalized.items():
+                if candidate in excluded:
+                    continue
                 if candidate == key or (table.allow_suffix and candidate.startswith(key + "_")):
                     matches.add(original)
         sources[name] = tuple(sorted(matches))
     return sources
+
+
+def _inspect_deepgreens_vip_corruption(
+    root: Path,
+    vip_path: Path,
+) -> tuple[bool, dict[int, float] | None]:
+    """Detect AGC 2018 ``DeepGreens/vip.csv`` corrupted ``VentLeew_Vip`` (duplicate of ``iGrow``).
+
+    Returns ``(exclude_vent_leew, verified_vent_leew_2_by_5min_key)`` where the optional map
+    supplies DeepGreens' true leeward setpoint ``VentLeew_Vip_2`` from ``AiCU/vip.csv`` when
+    present and verified against ``DeepGreens/vip.csv``; otherwise falls back cleanly to
+    DeepGreens' own ``VentWind_Vip``.
+    """
+
+    if not vip_path.is_file():
+        return False, None
+
+    dg_rows: dict[int, tuple[float | None, float | None, float | None]] = {}
+    neg_leew = tot_leew = neg_wind = tot_wind = 0
+    with vip_path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames:
+            return False, None
+        norm = {_normalize(n): n for n in reader.fieldnames if n}
+        t_col = norm.get("time")
+        h_col = norm.get("heattemp_vip")
+        vl_col = norm.get("ventleew_vip")
+        vw_col = norm.get("ventwind_vip")
+        if not t_col or not vl_col or not vw_col:
+            return False, None
+        for row in reader:
+            sk = _substep_key(row.get(t_col), 5)
+            if sk is None:
+                continue
+            mkey = round(sk)
+            h_v = _number(row.get(h_col)) if h_col else None
+            vl_v = _number(row.get(vl_col))
+            vw_v = _number(row.get(vw_col))
+            dg_rows[mkey] = (h_v, vl_v, vw_v)
+            if h_v is not None:
+                if vl_v is not None:
+                    tot_leew += 1
+                    if vl_v < h_v - 1e-6:
+                        neg_leew += 1
+                if vw_v is not None:
+                    tot_wind += 1
+                    if vw_v < h_v - 1e-6:
+                        neg_wind += 1
+
+    corrupted = False
+    igrow_vip = root / "iGrow" / "vip.csv"
+    if igrow_vip.is_file():
+        matched = 0
+        max_diff = 0.0
+        with igrow_vip.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames:
+                norm_ig = {_normalize(n): n for n in reader.fieldnames if n}
+                t_ig = norm_ig.get("time")
+                vl_ig = norm_ig.get("ventleew_vip")
+                if t_ig and vl_ig:
+                    for row in reader:
+                        sk = _substep_key(row.get(t_ig), 5)
+                        if sk is None:
+                            continue
+                        entry = dg_rows.get(round(sk))
+                        if entry is None or entry[1] is None:
+                            continue
+                        v_ig = _number(row.get(vl_ig))
+                        if v_ig is None:
+                            continue
+                        matched += 1
+                        diff = abs(entry[1] - v_ig)
+                        if diff > max_diff:
+                            max_diff = diff
+        if matched >= 100 and max_diff <= 1e-4:
+            corrupted = True
+
+    if (
+        not corrupted
+        and tot_leew >= 100
+        and tot_wind >= 100
+        and (neg_leew / tot_leew) > 0.20
+        and (neg_wind / tot_wind) < 0.10
+    ):
+        corrupted = True
+
+    if not corrupted:
+        return False, None
+
+    # Attempt verified recovery of DeepGreens' true leeward setpoint (VentLeew_Vip_2) from AiCU/vip.csv
+    aicu_vip = root / "AiCU" / "vip.csv"
+    if not aicu_vip.is_file():
+        return True, None
+
+    vl2_map: dict[int, float] = {}
+    vw_matched = 0
+    vw_max_diff = 0.0
+    neg_vl2 = tot_vl2 = 0
+    with aicu_vip.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames:
+            return True, None
+        norm_ai = {_normalize(n): n for n in reader.fieldnames if n}
+        t_ai = norm_ai.get("time")
+        vl2_col = norm_ai.get("ventleew_vip_2")
+        vw2_col = norm_ai.get("ventwind_vip_2")
+        if not t_ai or not vl2_col or not vw2_col:
+            return True, None
+        for row in reader:
+            sk = _substep_key(row.get(t_ai), 5)
+            if sk is None:
+                continue
+            mkey = round(sk)
+            dg_entry = dg_rows.get(mkey)
+            if dg_entry is None:
+                continue
+            vl2 = _number(row.get(vl2_col))
+            vw2 = _number(row.get(vw2_col))
+            if vl2 is not None:
+                vl2_map[mkey] = vl2
+                if dg_entry[0] is not None:
+                    tot_vl2 += 1
+                    if vl2 < dg_entry[0] - 1e-6:
+                        neg_vl2 += 1
+            if vw2 is not None and dg_entry[2] is not None:
+                vw_matched += 1
+                diff = abs(vw2 - dg_entry[2])
+                if diff > vw_max_diff:
+                    vw_max_diff = diff
+
+    if vw_matched >= 100 and vw_max_diff <= 1e-4 and tot_vl2 >= 100 and (neg_vl2 / tot_vl2) < 0.10:
+        return True, vl2_map
+    return True, None
+
+
+def _dst_tolerant_clear_sky_wageningen(steps: np.ndarray) -> np.ndarray:
+    """Clear-sky GHI envelope at Wageningen allowing Monday-00:00 SCADA DST transitions.
+
+    In AGC 2018 (2018-10-28) and AGC 2019 (2020-03-29), the entire Wageningen SCADA system
+    (indoor climate, VIP setpoints, AND outdoor weather) stayed synchronized on pre-DST local
+    time throughout EU DST transition Sundays and switched together at Monday 00:00. We NEVER
+    time-shift weather independently (which would desynchronize weather from indoor climate and
+    inject 1-hour future leakage on fall-back Sundays); instead, on DST transition Sundays we
+    use ``max(I_clear(t), I_clear(t + delta_h))`` as the spike-rejection ceiling so valid
+    dawn/dusk radiation is preserved while pyranometer runaway spikes are still dropped.
+    """
+
+    steps_arr = np.asarray(steps, dtype=np.int64)
+    ic = clear_sky_radiation_wageningen(steps_arr)
+    if steps_arr.size == 0:
+        return ic
+
+    day_deltas: dict[int, int] = {}
+    for day_idx in {int(st) // 24 for st in steps_arr}:
+        day_start_dt = _EPOCH + timedelta(days=day_idx)
+        off0 = day_start_dt.replace(tzinfo=WAGENINGEN_TZ).utcoffset()
+        off23 = (day_start_dt + timedelta(hours=23)).replace(tzinfo=WAGENINGEN_TZ).utcoffset()
+        if off0 is not None and off23 is not None and off0 != off23:
+            dh = round((off23 - off0).total_seconds() / 3600.0)
+            if dh in (-1, 1):
+                day_deltas[day_idx] = dh
+
+    if not day_deltas:
+        return ic
+
+    shifted_idx: list[int] = []
+    shifted_steps: list[int] = []
+    for idx, st in enumerate(steps_arr):
+        dh = day_deltas.get(int(st) // 24)
+        if dh is not None:
+            shifted_idx.append(idx)
+            shifted_steps.append(int(st) + dh)
+    if shifted_idx:
+        ic_alt = clear_sky_radiation_wageningen(np.asarray(shifted_steps, dtype=np.int64))
+        out = ic.copy()
+        for idx, alt_v in zip(shifted_idx, ic_alt, strict=True):
+            if alt_v > out[idx]:
+                out[idx] = alt_v
+        return out
+    return ic
+
+
+def _clean_weather_radiation(
+    hourly: dict[int, dict[str, float]],
+    spec: DatasetSpec,
+) -> dict[int, dict[str, float]]:
+    """Drop unphysical clear-sky pyranometer runaway spikes without desynchronizing clocks."""
+
+    if not hourly or "outside_radiation" not in {c.name for c in spec.columns}:
+        return hourly
+
+    rad_steps = np.asarray(
+        sorted(st for st, by_col in hourly.items() if "outside_radiation" in by_col),
+        dtype=np.int64,
+    )
+    if rad_steps.size > 0:
+        ic_all = _dst_tolerant_clear_sky_wageningen(rad_steps)
+        for st_np, ic_val in zip(rad_steps, ic_all, strict=True):
+            st_int = int(st_np)
+            rad_val = hourly[st_int]["outside_radiation"]
+            upper = max(
+                CLEAR_SKY_EXCESS_RATIO * float(ic_val) + CLEAR_SKY_EXCESS_OFFSET_W_M2,
+                CLEAR_SKY_EXCESS_OFFSET_W_M2,
+            )
+            if rad_val > upper or rad_val > MAX_5MIN_RADIATION_W_M2:
+                del hourly[st_int]["outside_radiation"]
+    return hourly
 
 
 def _raw_mean(
@@ -193,7 +421,14 @@ def _raw_mean(
     return fmean(vals) if vals else None
 
 
-def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, dict[str, float]]:
+def _read_table_v2(
+    path: Path,
+    table: TableSpec,
+    spec: DatasetSpec,
+    *,
+    exclude_sources: Mapping[str, frozenset[str]] | None = None,
+    extra_vent_leew: Mapping[int, float] | None = None,
+) -> dict[int, dict[str, float]]:
     """Read one CSV table with 5-minute pre-aggregation cleaning onto hourly steps."""
 
     if not path.is_file():
@@ -208,7 +443,7 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
         time_columns = [normalized[alias] for alias in aliases if alias in normalized]
         if not time_columns:
             raise ValueError(f"no time column {table.time_columns} in {path}")
-        sources = _match_sources(fieldnames, table, spec)
+        sources = _match_sources(fieldnames, table, spec, exclude_sources=exclude_sources)
         rows = list(reader)
 
     def stamp(row: Mapping[str, str | None]) -> str | None:
@@ -220,8 +455,13 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
     step_minutes = 1440 // per_day
     day_offsets: dict[str, int] = {}
     if rows and sub_daily and _date_only(stamp(rows[0])):
-        counts = Counter(str(stamp(row) or "").strip() for row in rows)
-        day_offsets = {day: max(0, rows_per_day - count) for day, count in counts.items() if day}
+        # Right-align a partial first day (recording started mid-day) while left-aligning
+        # a partial final day (e.g. AGC 2018 meteo.csv 12/7/2018 00:00..01:00).
+        day_stamps = [str(stamp(row) or "").strip() for row in rows]
+        counts = Counter(day for day in day_stamps if day)
+        first_day = next((day for day in day_stamps if day), "")
+        for day, count in counts.items():
+            day_offsets[day] = max(0, rows_per_day - count) if day == first_day else 0
 
     occurrences: dict[str, int] = defaultdict(int)
     stamped_rows: list[tuple[float, int, int, Mapping[str, str | None]]] = []
@@ -273,7 +513,7 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
     irr_sum: dict[int, float] = {}
     prev_cum_irr: float | None = None
 
-    for _sort_key, _row_idx, step, row in stamped_rows:
+    for sort_key, _row_idx, step, row in stamped_rows:
         # Read Tair first (needed for 5-min heating pipe excess / effective pipe temp)
         tair_val: float | None = None
         if has_tair:
@@ -287,8 +527,12 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
             val = _raw_mean(row, matched)
             if val is None:
                 continue
+            if name == "outside_radiation" and val > MAX_5MIN_RADIATION_W_M2:
+                continue
             if is_2018 and name == "heating_energy_use":
                 val = val * KWH_TO_MJ
+            elif is_2018 and name == "stem_elongation":
+                val = val * MM_TO_CM
             if column.admits(val):
                 accumulator[step][name].append(val)
 
@@ -303,13 +547,21 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
                 accumulator[step]["heating_setpoint"].append(heat_val)
 
         vent_val: float | None = None
-        if has_vent_sp and sources["ventilation_setpoint"]:
+        if has_vent_sp and (sources["ventilation_setpoint"] or extra_vent_leew is not None):
             vent_spec = spec.column("ventilation_setpoint")
-            vent_val = _raw_mean(
-                row, sources["ventilation_setpoint"], lo=vent_spec.valid_min, hi=vent_spec.valid_max
-            )
-            if vent_val is not None and vent_spec.admits(vent_val):
-                accumulator[step]["ventilation_setpoint"].append(vent_val)
+            v_parts: list[float] = []
+            for source in sources["ventilation_setpoint"]:
+                vv = _number(row.get(source))
+                if vv is not None and vent_spec.admits(vv):
+                    v_parts.append(vv)
+            if extra_vent_leew is not None:
+                sup_v = extra_vent_leew.get(round(sort_key))
+                if sup_v is not None and vent_spec.admits(sup_v):
+                    v_parts.append(sup_v)
+            if v_parts:
+                vent_val = fmean(v_parts)
+                if vent_spec.admits(vent_val):
+                    accumulator[step]["ventilation_setpoint"].append(vent_val)
 
         if heat_val is not None and vent_val is not None:
             if "temp_deadband" in declared_names:
@@ -360,14 +612,21 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
                 elif active and spec.column("heating_pipe_temperature_effective").admits(pipe_raw):
                     accumulator[step]["heating_pipe_temperature_effective"].append(pipe_raw)
 
-        # 6. Hourly irrigation: 5-min non-negative diff max(0, diff(Cum_irr)) summed per hour
+        # 6. Hourly irrigation: 5-min non-negative diff summed per hour.
+        #    On a genuine daily accumulator reset (cum_raw <= 0.5 * prev_cum_irr), record the
+        #    post-reset first dose `cum_raw`; on minor negative counter jitter (e.g. 2.0 -> 1.9
+        #    just before reset), record 0.0 to avoid phantom irrigation spikes.
         if has_cum_irr and sources["hourly_irrigation"]:
             cum_raw = _raw_mean(row, sources["hourly_irrigation"], lo=0.0, hi=1000.0)
             if cum_raw is not None:
                 if step not in irr_sum:
                     irr_sum[step] = 0.0
                 if prev_cum_irr is not None:
-                    irr_sum[step] += max(0.0, cum_raw - prev_cum_irr)
+                    if cum_raw < prev_cum_irr:
+                        delta_irr = cum_raw if cum_raw <= 0.5 * prev_cum_irr else 0.0
+                    else:
+                        delta_irr = cum_raw - prev_cum_irr
+                    irr_sum[step] += max(0.0, delta_irr)
                 prev_cum_irr = cum_raw
 
     hourly: dict[int, dict[str, float]] = {
@@ -379,6 +638,8 @@ def _read_table_v2(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int,
         for step, total in irr_sum.items():
             if irr_spec.admits(total):
                 hourly.setdefault(step, {})["hourly_irrigation"] = total
+    if table.scope == "dataset" and "outside_radiation" in table_col_set:
+        hourly = _clean_weather_radiation(hourly, spec)
     return hourly
 
 
@@ -421,10 +682,14 @@ def _compute_override_flag(steps: np.ndarray, arrays: Mapping[str, np.ndarray], 
     - ``|heating_setpoint(T) - heating_setpoint(T - 24)| >= 1.0 degC``
     - ``|ventilation_setpoint(T) - ventilation_setpoint(T - 24)| >= 1.0 degC``
     - ``|co2_setpoint_effective(T) - co2_setpoint_effective(T - 24)| >= 100.0 ppm``
+
+    Emits ``NaN`` strictly when NO monitored setpoint has a finite ``(T, T - 24)`` pair
+    (e.g. warmup hours or all-NaN setpoint windows), while remaining finite whenever at
+    least one setpoint pair is observed (preserving single-column winter missingness).
     """
 
     n = steps.shape[0]
-    flags = np.zeros(n, dtype=np.float64)
+    flags = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
         return flags
 
@@ -445,13 +710,17 @@ def _compute_override_flag(steps: np.ndarray, arrays: Mapping[str, np.ndarray], 
         ("ventilation_setpoint", OVERRIDE_VENT_THRESHOLD_C),
         ("co2_setpoint_effective", OVERRIDE_CO2_THRESHOLD_PPM),
     )
+    any_evaluable = np.zeros(n, dtype=bool)
     override = np.zeros(n, dtype=bool)
     for col, threshold in thresholds:
         arr = arrays.get(col)
         if arr is None:
             continue
+        pair_ok = has_prev & np.isfinite(arr) & np.isfinite(arr[safe_prev])
+        any_evaluable |= pair_ok
         diff = np.abs(arr - arr[safe_prev])
-        override |= has_prev & np.isfinite(diff) & (diff >= threshold)
+        override |= pair_ok & (diff >= threshold)
+    flags[any_evaluable] = 0.0
     flags[override] = 1.0
     return flags
 
@@ -564,7 +833,22 @@ def load_greenhouse_tables(spec: DatasetSpec, root: Path) -> Frame:
                     shared[path] = _read_table_v2(path, table, spec)
                 tables.append(shared[path])
             else:
-                tables.append(_read_table_v2(path, table, spec))
+                exclude_sources: dict[str, frozenset[str]] | None = None
+                extra_vent_leew: dict[int, float] | None = None
+                if _is_cucumber_2018(spec) and directory.name == "DeepGreens" and table.file == "vip.csv":
+                    exclude_vl, vl2_map = _inspect_deepgreens_vip_corruption(root, path)
+                    if exclude_vl:
+                        exclude_sources = {"ventilation_setpoint": frozenset({"ventleew_vip"})}
+                        extra_vent_leew = vl2_map
+                tables.append(
+                    _read_table_v2(
+                        path,
+                        table,
+                        spec,
+                        exclude_sources=exclude_sources,
+                        extra_vent_leew=extra_vent_leew,
+                    )
+                )
         if not tables[0]:
             raise ValueError(f"primary table {primary.file} is empty for {directory.name}")
 
@@ -612,17 +896,50 @@ def load_greenhouse_tables(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
+def upgrade_v1_frame_to_v2(
+    v1_frame: Frame,
+    spec: DatasetSpec,
+    *,
+    raw_root: Path | None = None,
+    prefer_raw: bool = True,
+) -> Frame:
     """Upgrade a cached hourly v1 greenhouse ``Frame`` to a v2 ``Frame`` matching ``spec``.
 
-    Used for offline development-split benchmarking when only cached v1 ``.npz`` frames
-    are available. Applies hourly-level equivalents of all v2 cleaning, unit conversions,
-    psychrometrics, ``override_flag``, and full 3D NWP vintage generation. Note that
-    sub-hourly 5-minute duty cycles are approximated from hourly averages and 2019
-    ``*_sp``/``*_vip`` separation reflects the v1 source already averaged in the cache.
+    When ``prefer_raw=True`` (default) and raw 5-minute CSV archives are available under
+    ``raw_root`` or ``$ECOGYM_DATA_ROOT/<spec.path>``, prefers direct :func:`load_greenhouse_tables`
+    to avoid degraded hourly approximations (2019 ``*_sp``/``*_vip`` mixing and uncleaned 5-min
+    sentinels). Falls back to hourly upgrade with an explicit ``UserWarning`` only when raw CSVs
+    are absent.
     """
 
     is_2018 = _is_cucumber_2018(spec)
+    v1_is_2018 = v1_frame.dataset_id.startswith("agc_cucumber_2018")
+    v1_is_2019 = v1_frame.dataset_id.startswith("agc_tomato_2019")
+    if (is_2018 and v1_is_2019) or ((not is_2018) and v1_is_2018):
+        raise ValueError(
+            f"cannot upgrade v1 frame {v1_frame.dataset_id!r} to mismatched v2 spec {spec.id!r}"
+        )
+
+    if prefer_raw:
+        from ...data.catalog import data_root
+
+        cand_root = raw_root if raw_root is not None else (data_root() / spec.path)
+        if cand_root.is_dir():
+            raw_eps = {p.parent.name for p in cand_root.glob(spec.episodes) if p.is_file()}
+            if v1_frame.episode_ids and set(v1_frame.episode_ids).issubset(raw_eps):
+                loaded = load_greenhouse_tables(spec, cand_root)
+                if set(v1_frame.episode_ids) != set(loaded.episode_ids):
+                    return loaded.select(v1_frame.episode_ids)
+                return loaded
+
+    warnings.warn(
+        f"upgrade_v1_frame_to_v2({v1_frame.dataset_id!r} -> {spec.id!r}): raw 5-minute CSVs "
+        "not found; falling back to approximate hourly v1 upgrade (2019 *_sp/*_vip separation "
+        "and 5-minute off-sentinel cleaning are degraded relative to load_greenhouse_tables).",
+        UserWarning,
+        stacklevel=2,
+    )
+
     declared_1d = {col.name for col in spec.columns if col.max_horizon is None}
     vintage_specs = {col.name: col for col in spec.vintage_columns}
     specs_1d = {col.name: col for col in spec.columns if col.max_horizon is None}
@@ -645,6 +962,7 @@ def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
             "cumulative_irrigation",
             "humidity_deficit_setpoint",
             "heating_energy_use",
+            "stem_elongation",
             "heating_setpoint",
             "ventilation_setpoint",
         }
@@ -652,6 +970,18 @@ def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
             if name in skip_direct or name not in declared_1d:
                 continue
             out[name] = _clip_or_mask_valid(arr, spec, name)
+
+        # Clear-sky upper plausibility guard on outside_radiation (DST-Sunday tolerant)
+        if "outside_radiation" in out and steps.size > 0:
+            ic = _dst_tolerant_clear_sky_wageningen(steps)
+            upper = np.maximum(
+                CLEAR_SKY_EXCESS_RATIO * ic + CLEAR_SKY_EXCESS_OFFSET_W_M2,
+                CLEAR_SKY_EXCESS_OFFSET_W_M2,
+            )
+            rad = out["outside_radiation"]
+            out["outside_radiation"] = np.where(
+                np.isfinite(rad) & (rad <= upper) & (rad <= MAX_5MIN_RADIATION_W_M2), rad, np.nan
+            )
 
         # Heating & ventilation setpoints (cross-crop unified names + bounds)
         if "heating_setpoint" in src and "heating_setpoint" in declared_1d:
@@ -676,10 +1006,13 @@ def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
                 hd_conv = hd_raw
             out["humidity_deficit_setpoint"] = _clip_or_mask_valid(hd_conv, spec, "humidity_deficit_setpoint")
 
-        # Heating energy use (2018 kWh -> MJ)
+        # Heating energy use (2018 kWh -> MJ) and stem_elongation (2018 mm/week -> cm/week)
         if "heating_energy_use" in src and "heating_energy_use" in declared_1d:
             energy = src["heating_energy_use"] * (KWH_TO_MJ if is_2018 else 1.0)
             out["heating_energy_use"] = _clip_or_mask_valid(energy, spec, "heating_energy_use")
+        if "stem_elongation" in src and "stem_elongation" in declared_1d:
+            stem = src["stem_elongation"] * (MM_TO_CM if is_2018 else 1.0)
+            out["stem_elongation"] = _clip_or_mask_valid(stem, spec, "stem_elongation")
 
         # CO2 setpoint effective & duty cycle (hourly fallback from v1 co2_setpoint)
         if "co2_setpoint" in src:
@@ -715,15 +1048,21 @@ def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
                     eff_pipe, spec, "heating_pipe_temperature_effective"
                 )
 
-        # Hourly irrigation (hourly non-negative diff from v1 Cum_irr)
+        # Hourly irrigation (hourly non-negative diff from v1 Cum_irr; preserve genuine reset dose)
         if "cumulative_irrigation" in src and "hourly_irrigation" in declared_1d:
             cum = src["cumulative_irrigation"]
             irr = np.full(steps.size, np.nan, dtype=np.float64)
             prev: float | None = None
             for idx, val in enumerate(cum):
                 if np.isfinite(val) and val >= 0.0:
-                    irr[idx] = 0.0 if prev is None else max(0.0, float(val) - prev)
-                    prev = float(val)
+                    fval = float(val)
+                    if prev is None:
+                        irr[idx] = 0.0
+                    elif fval < prev:
+                        irr[idx] = fval if fval <= 0.5 * prev else 0.0
+                    else:
+                        irr[idx] = max(0.0, fval - prev)
+                    prev = fval
             out["hourly_irrigation"] = _clip_or_mask_valid(irr, spec, "hourly_irrigation")
 
         _add_hourly_derived_columns(steps, out, spec)
@@ -743,13 +1082,17 @@ def upgrade_v1_frame_to_v2(v1_frame: Frame, spec: DatasetSpec) -> Frame:
     )
 
 
-register_loader("greenhouse_tables", load_greenhouse_tables, files=greenhouse_source_files)
+register_loader("greenhouse_tables", load_greenhouse_tables, files=greenhouse_source_files, revision="v2.2")
 
 __all__ = [
+    "CLEAR_SKY_EXCESS_OFFSET_W_M2",
+    "CLEAR_SKY_EXCESS_RATIO",
     "CO2_AMBIENT_FLOOR_PPM",
     "DEFAULT_AIR_DENSITY",
     "GAS_CONST_WATER",
     "KWH_TO_MJ",
+    "MAX_5MIN_RADIATION_W_M2",
+    "MM_TO_CM",
     "OVERRIDE_CO2_THRESHOLD_PPM",
     "OVERRIDE_HEAT_THRESHOLD_C",
     "OVERRIDE_VENT_THRESHOLD_C",

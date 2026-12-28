@@ -63,6 +63,8 @@ temp_target = "water_temperature"
 do_target = "dissolved_oxygen"
 discharge_target = "log1p_discharge"
 max_supersat_ratio = 1.8
+temp_lo = 0.0
+temp_hi = 45.0
 
 [[probes]]
 name = "air_temp_to_water_temp"

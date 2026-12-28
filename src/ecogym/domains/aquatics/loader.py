@@ -67,6 +67,7 @@ _MISSING_TOKENS = frozenset(
 
 CFS_TO_CMS = 0.028316846592
 FT_TO_M = 0.3048
+IN_TO_MM = 25.4
 KELVIN_OFFSET = 273.15
 
 # Ten geographically diverse, low-ice US USGS continuous river water-quality + discharge stations.
@@ -78,6 +79,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "NJ",
         "lat": 40.2217,
         "lon": -74.7781,
+        "altitude_m": 3.0,
         "region": "mid_atlantic",
     },
     "USGS_01646500": {
@@ -86,6 +88,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "MD",
         "lat": 38.9498,
         "lon": -77.1276,
+        "altitude_m": 12.0,
         "region": "mid_atlantic",
     },
     "USGS_02110500": {
@@ -94,6 +97,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "SC",
         "lat": 33.9127,
         "lon": -78.7150,
+        "altitude_m": 3.0,
         "region": "southeast_coastal_plain",
     },
     "USGS_02301500": {
@@ -102,6 +106,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "FL",
         "lat": 27.8722,
         "lon": -82.2112,
+        "altitude_m": 7.0,
         "region": "subtropical_florida",
     },
     "USGS_02336300": {
@@ -110,6 +115,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "GA",
         "lat": 33.8203,
         "lon": -84.4078,
+        "altitude_m": 240.0,
         "region": "urban_piedmont",
     },
     "USGS_03378500": {
@@ -118,6 +124,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "IN",
         "lat": 38.1309,
         "lon": -87.9414,
+        "altitude_m": 108.0,
         "region": "ohio_valley",
     },
     "USGS_08062500": {
@@ -126,6 +133,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "TX",
         "lat": 32.4265,
         "lon": -96.4630,
+        "altitude_m": 96.0,
         "region": "gulf_coast",
     },
     "USGS_11447650": {
@@ -134,6 +142,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "CA",
         "lat": 38.4560,
         "lon": -121.5013,
+        "altitude_m": 1.0,
         "region": "mediterranean_west",
     },
     "USGS_06934500": {
@@ -142,6 +151,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "MO",
         "lat": 38.7098,
         "lon": -91.4385,
+        "altitude_m": 147.0,
         "region": "continental_mainstem",
     },
     "USGS_14211720": {
@@ -150,6 +160,7 @@ USGS_STATION_METADATA: dict[str, dict[str, Any]] = {
         "state": "OR",
         "lat": 45.5175,
         "lon": -122.6692,
+        "altitude_m": 1.0,
         "region": "pacific_northwest",
     },
 }
@@ -170,14 +181,29 @@ NEON_CHLA_SITES: tuple[str, ...] = (
     "NEON_TOOK",
 )
 NEON_SITE_METADATA: dict[str, dict[str, Any]] = {
-    "NEON_BARC": {"code": "BARC", "name": "Lake Barco, FL", "type": "lake", "lat": 29.6760, "lon": -82.0084},
-    "NEON_SUGG": {"code": "SUGG", "name": "Lake Suggs, FL", "type": "lake", "lat": 29.6878, "lon": -82.0177},
+    "NEON_BARC": {
+        "code": "BARC",
+        "name": "Lake Barco, FL",
+        "type": "lake",
+        "lat": 29.6760,
+        "lon": -82.0084,
+        "altitude_m": 27.0,
+    },
+    "NEON_SUGG": {
+        "code": "SUGG",
+        "name": "Lake Suggs, FL",
+        "type": "lake",
+        "lat": 29.6878,
+        "lon": -82.0177,
+        "altitude_m": 28.0,
+    },
     "NEON_BLWA": {
         "code": "BLWA",
         "name": "Black Warrior River, AL",
         "type": "non_wadeable_river",
         "lat": 32.5415,
         "lon": -87.7982,
+        "altitude_m": 22.0,
     },
     "NEON_FLNT": {
         "code": "FLNT",
@@ -185,6 +211,7 @@ NEON_SITE_METADATA: dict[str, dict[str, Any]] = {
         "type": "non_wadeable_river",
         "lat": 31.1854,
         "lon": -84.4374,
+        "altitude_m": 30.0,
     },
     "NEON_TOMB": {
         "code": "TOMB",
@@ -192,13 +219,71 @@ NEON_SITE_METADATA: dict[str, dict[str, Any]] = {
         "type": "non_wadeable_river",
         "lat": 31.8534,
         "lon": -88.1589,
+        "altitude_m": 20.0,
     },
-    "NEON_CRAM": {"code": "CRAM", "name": "Crampton Lake, WI", "type": "lake", "lat": 46.2097, "lon": -89.4737},
-    "NEON_LIRO": {"code": "LIRO", "name": "Little Rock Lake, WI", "type": "lake", "lat": 45.9983, "lon": -89.7048},
-    "NEON_PRPO": {"code": "PRPO", "name": "Prairie Pothole, ND", "type": "lake", "lat": 47.1298, "lon": -99.2531},
-    "NEON_PRLA": {"code": "PRLA", "name": "Prairie Lake, ND", "type": "lake", "lat": 47.1591, "lon": -99.1139},
-    "NEON_TOOK": {"code": "TOOK", "name": "Toolik Lake, AK", "type": "lake", "lat": 68.6307, "lon": -149.6106},
+    "NEON_CRAM": {
+        "code": "CRAM",
+        "name": "Crampton Lake, WI",
+        "type": "lake",
+        "lat": 46.2097,
+        "lon": -89.4737,
+        "altitude_m": 512.0,
+    },
+    "NEON_LIRO": {
+        "code": "LIRO",
+        "name": "Little Rock Lake, WI",
+        "type": "lake",
+        "lat": 45.9983,
+        "lon": -89.7048,
+        "altitude_m": 496.0,
+    },
+    "NEON_PRPO": {
+        "code": "PRPO",
+        "name": "Prairie Pothole, ND",
+        "type": "lake",
+        "lat": 47.1298,
+        "lon": -99.2531,
+        "altitude_m": 576.0,
+    },
+    "NEON_PRLA": {
+        "code": "PRLA",
+        "name": "Prairie Lake, ND",
+        "type": "lake",
+        "lat": 47.1591,
+        "lon": -99.1139,
+        "altitude_m": 562.0,
+    },
+    "NEON_TOOK": {
+        "code": "TOOK",
+        "name": "Toolik Lake, AK",
+        "type": "lake",
+        "lat": 68.6307,
+        "lon": -149.6106,
+        "altitude_m": 720.0,
+    },
 }
+
+
+def site_altitude_m(episode_id: str) -> float:
+    """Return site elevation in meters above sea level (0.0 fallback for unknown sites)."""
+
+    meta = NEON_SITE_METADATA.get(episode_id) or USGS_STATION_METADATA.get(episode_id)
+    if meta is None:
+        return 0.0
+    val = meta.get("altitude_m", 0.0)
+    return float(val) if isinstance(val, (int, float)) and math.isfinite(float(val)) else 0.0
+
+
+def site_lat_lon(episode_id: str) -> tuple[float, float] | None:
+    """Return ``(lat_deg, lon_deg)`` for a known USGS/NEON station, or None."""
+
+    meta = NEON_SITE_METADATA.get(episode_id) or USGS_STATION_METADATA.get(episode_id)
+    if meta is None:
+        return None
+    lat, lon = meta.get("lat"), meta.get("lon")
+    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        return float(lat), float(lon)
+    return None
 
 _CYCLE_MEMORY = 10
 
@@ -206,11 +291,12 @@ _CYCLE_MEMORY = 10
 # ---- Aquatic physics helpers -------------------------------------------------
 
 
-def do_saturation_mg_l(temp_c: np.ndarray | float, *, altitude_m: float = 0.0) -> np.ndarray:
+def do_saturation_mg_l(temp_c: np.ndarray | float, *, altitude_m: np.ndarray | float = 0.0) -> np.ndarray:
     """Freshwater dissolved oxygen saturation concentration ``C*(T)`` in mg/L (Benson & Krause 1980).
 
     Standard APHA / USGS freshwater Henry's law equilibrium formulation at 1 atm sea-level
-    pressure (with optional barometric altitude correction). Non-finite temperatures yield NaN.
+    pressure with barometric altitude correction ``exp(-altitude_m / 8434.5)``. Supports scalar
+    or array ``altitude_m``. Non-finite temperatures yield NaN.
     Benchmark values at 0 m: 0 degC -> 14.62 mg/L, 10 degC -> 11.29 mg/L, 20 degC -> 9.09 mg/L,
     25 degC -> 8.26 mg/L, 30 degC -> 7.56 mg/L.
     """
@@ -226,7 +312,9 @@ def do_saturation_mg_l(temp_c: np.ndarray | float, *, altitude_m: float = 0.0) -
         + 1.243800e10 / (tk * tk * tk)
         - 8.621949e11 / (tk * tk * tk * tk)
     )
-    pressure_factor = math.exp(-max(0.0, float(altitude_m)) / 8434.5) if altitude_m else 1.0
+    alt = np.asarray(altitude_m, dtype=np.float64)
+    alt_safe = np.where(np.isfinite(alt), np.maximum(0.0, alt), 0.0)
+    pressure_factor = np.exp(-alt_safe / 8434.5)
     sat = np.exp(ln_c) * pressure_factor
     return np.where(fin, sat, np.nan)
 
@@ -235,9 +323,9 @@ def do_percent_saturation(
     do_mg_l: np.ndarray,
     temp_c: np.ndarray,
     *,
-    altitude_m: float = 0.0,
+    altitude_m: np.ndarray | float = 0.0,
 ) -> np.ndarray:
-    """Dissolved oxygen percent saturation ``100 * DO / DO_sat(T)``."""
+    """Dissolved oxygen percent saturation ``100 * DO / DO_sat(T, altitude_m)``."""
 
     do_arr = np.asarray(do_mg_l, dtype=np.float64)
     sat = do_saturation_mg_l(temp_c, altitude_m=altitude_m)
@@ -245,6 +333,72 @@ def do_percent_saturation(
     out = np.full(np.broadcast_shapes(do_arr.shape, sat.shape), np.nan, dtype=np.float64)
     safe_sat = np.where(ok, sat, 1.0)
     return np.where(ok, 100.0 * do_arr / safe_sat, out)
+
+
+def clear_sky_radiation_utc(
+    steps: np.ndarray,
+    lat_deg: float,
+    lon_deg: float,
+    *,
+    steps_per_day: int,
+) -> np.ndarray:
+    """Astronomical Haurwitz clear-sky global horizontal irradiance (W/m^2) on UTC integer steps.
+
+    For hourly steps (``steps_per_day >= 24``), averages over 4 15-min substeps within the UTC hour;
+    for daily steps (``steps_per_day == 1``), averages over 24 hourly substeps across the UTC day.
+    """
+
+    steps_arr = np.asarray(steps, dtype=np.int64)
+    out = np.zeros(steps_arr.shape[0], dtype=np.float64)
+    if steps_arr.size == 0:
+        return out
+
+    lat_rad = math.radians(lat_deg)
+    sin_lat = math.sin(lat_rad)
+    cos_lat = math.cos(lat_rad)
+    step_sec = 86400 // int(steps_per_day)
+    substeps = 4 if steps_per_day >= 24 else 24
+    sub_sec = float(step_sec) / float(substeps)
+    offsets_hr = tuple((i + 0.5) * sub_sec / 3600.0 for i in range(substeps))
+
+    for idx, st in enumerate(steps_arr):
+        base_utc = _EPOCH_UTC + timedelta(seconds=int(st) * step_sec)
+        total = 0.0
+        for dh in offsets_hr:
+            dt_utc = base_utc + timedelta(hours=dh)
+            doy = dt_utc.timetuple().tm_yday
+            utc_hr = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+            gamma = 2.0 * math.pi * (doy - 1.0 + (utc_hr - 12.0) / 24.0) / 365.0
+            cos_g = math.cos(gamma)
+            sin_g = math.sin(gamma)
+            cos_2g = math.cos(2.0 * gamma)
+            sin_2g = math.sin(2.0 * gamma)
+            cos_3g = math.cos(3.0 * gamma)
+            sin_3g = math.sin(3.0 * gamma)
+            decl = (
+                0.006918
+                - 0.399912 * cos_g
+                + 0.070257 * sin_g
+                - 0.006758 * cos_2g
+                + 0.000907 * sin_2g
+                - 0.002697 * cos_3g
+                + 0.001480 * sin_3g
+            )
+            eot_min = 229.18 * (
+                0.000075
+                + 0.001868 * cos_g
+                - 0.032077 * sin_g
+                - 0.014615 * cos_2g
+                - 0.040849 * sin_2g
+            )
+            solar_time = utc_hr + lon_deg / 15.0 + eot_min / 60.0
+            hour_angle = math.radians(15.0 * (solar_time - 12.0))
+            cos_z = sin_lat * math.sin(decl) + cos_lat * math.cos(decl) * math.cos(hour_angle)
+            if cos_z > 0.0:
+                total += 1160.0 * cos_z * math.exp(-0.057 / max(cos_z, 1e-4))
+        mean_ghi = total / substeps
+        out[idx] = 0.0 if mean_ghi <= 1e-3 else mean_ghi
+    return out
 
 
 # ---- Parsing & UTC alignment helpers -----------------------------------------
@@ -550,7 +704,8 @@ def generate_synoptic_nwp_vintages(
             hi = 200.0 if is_hourly else 500.0
             safe_p = np.maximum(0.0, np.where(np.isfinite(p_obs), p_obs, 0.0))
             wet = safe_p > 1e-6
-            y_wet = np.maximum(0.0, np.log1p(safe_p) + sigma * err)
+            # Lognormal Jensen mean-correction (-0.5 * sigma^2) prevents +13%..+25% systematic wet bias.
+            y_wet = np.maximum(0.0, np.log1p(safe_p) - 0.5 * sigma * sigma + sigma * err)
             # Dry steps remain strictly 0.0 except rare small drizzle false alarms at high positive z.
             drizzle_scale = 0.25 if is_hourly else 0.6
             false_alarm = np.where(err > 1.85, drizzle_scale * (err - 1.85) * (leads / max_ref), 0.0)
@@ -566,15 +721,35 @@ def generate_synoptic_nwp_vintages(
                 cycle_steps=cycle_steps, rho_cycle=rho_cycle, rho_time=0.75 if is_hourly else 0.65,
             )
             sigma = _lead_sigma(leads, 0.16 if is_hourly else 0.20, 0.90 if is_hourly else 0.80, max_ref)
-            # Fixed physical clear-sky envelope (1400 W/m^2 hourly, 500 W/m^2 daily mean) ensures
-            # strict slice-invariance with zero full-episode future-peak leakage.
-            cap = 1400.0 if is_hourly else 500.0
-            day = np.isfinite(rad_obs) & (rad_obs > 1e-3)
-            k_obs = np.clip(np.where(day, rad_obs / cap, 0.0), 0.02, 0.98)
+            flat_cap = 1400.0 if is_hourly else 500.0
+            safe_rad = np.maximum(0.0, np.where(np.isfinite(rad_obs), rad_obs, 0.0))
+            coords = site_lat_lon(episode)
+            if coords is not None:
+                t_min = int(_target_steps.min())
+                t_max = int(_target_steps.max())
+                grid_steps = np.arange(t_min, t_max + 1, dtype=np.int64)
+                grid_ic = clear_sky_radiation_utc(
+                    grid_steps, coords[0], coords[1], steps_per_day=steps_per_day
+                )
+                i_clear = grid_ic[_target_steps - t_min]
+                # Pointwise clear-sky upper bound (100% slice-invariant): caps dawn/dusk/winter
+                # at astronomical clear sky while tolerating phase-unaligned synthetic test curves.
+                local_night_cap = np.minimum(flat_cap, np.maximum(2.0 * safe_rad, 10.0))
+                eff_cap = np.where(
+                    i_clear > 1e-3,
+                    np.minimum(flat_cap, np.maximum(i_clear, safe_rad)),
+                    np.where(safe_rad > 5.0, local_night_cap, 0.0),
+                )
+            else:
+                eff_cap = np.minimum(flat_cap, np.maximum(2.5 * safe_rad, 40.0))
+
+            day = np.isfinite(rad_obs) & (rad_obs > 1e-3) & (eff_cap > 1e-3)
+            safe_cap = np.where(day, eff_cap, 1.0)
+            k_obs = np.clip(np.where(day, safe_rad / safe_cap, 0.0), 1e-3, 0.98)
             z_obs = np.log(k_obs / (1.0 - k_obs))
-            reg = 0.15 * np.minimum(1.0, leads / max_ref)
+            reg = 0.10 * np.minimum(1.0, leads / max_ref)
             k_nwp = _sigmoid((1.0 - reg) * z_obs + sigma * err)
-            pred = np.where(day, np.clip(k_nwp * cap, 0.0, cap), 0.0)
+            pred = np.where(day, np.clip(k_nwp * eff_cap, 0.0, eff_cap), 0.0)
             vintages["nwp_solar_radiation"] = np.where(np.isfinite(rad_obs), pred, np.nan)
 
     if "nwp_wind_speed" in target_channels:
@@ -1487,8 +1662,9 @@ def _read_usgs_csv_into_bins(
     bind(("gage_height_ft", "00065", "stage_ft"), "gage_height_m", "ft_to_m")
     bind(("upstream_release_log1p",), "upstream_release_log1p", "direct")
     bind(("air_temperature", "tair", "temp_air_c", "air_temp_c"), "air_temperature", "direct")
+    bind(("00045", "precip_15m_in", "precipitation_15m_in", "precip_in"), "precipitation", "precip_sum_in")
     bind(("precipitation_15m_mm", "precip_inc_mm"), "precipitation", "precip_sum")
-    bind(("precipitation", "precipitation_mm_h", "precip_mm_h", "precip_mm", "00045"), "precipitation", "direct")
+    bind(("precipitation", "precipitation_mm_h", "precip_mm_h", "precip_mm"), "precipitation", "direct")
     bind(("solar_radiation", "shortwave_radiation", "ghi_w_m2", "ghi"), "solar_radiation", "direct")
 
     special_targets = {"_discharge_m3s", "_upstream_release_m3s"}
@@ -1523,6 +1699,12 @@ def _read_usgs_csv_into_bins(
                     continue
             elif kind == "ft_to_m":
                 val = val * FT_TO_M
+            elif kind == "precip_sum_in":
+                val = val * IN_TO_MM
+                if val < 0.0 or val > 200.0:
+                    continue
+                precip_sum_bins[step].append(val)
+                continue
             elif kind == "precip_sum":
                 if val < 0.0 or val > 200.0:
                     continue
@@ -1614,7 +1796,9 @@ def load_usgs_hourly_tables(spec: DatasetSpec, root: Path) -> Frame:
 
         # Derived physical state, calendar features, and evaluation-only audit column
         if "do_saturation" in out:
-            out["do_saturation"] = do_saturation_mg_l(out["water_temperature"])
+            out["do_saturation"] = do_saturation_mg_l(
+                out["water_temperature"], altitude_m=site_altitude_m(ep_name)
+            )
         doy_sin, doy_cos = calendar_doy_features(steps, 24)
         if "doy_sin" in out:
             out["doy_sin"] = doy_sin
@@ -1964,7 +2148,9 @@ def load_neon_aquatics_panel(spec: DatasetSpec, root: Path) -> Frame:
             continue
 
         if "do_saturation" in out:
-            out["do_saturation"] = do_saturation_mg_l(out["water_temperature"])
+            out["do_saturation"] = do_saturation_mg_l(
+                out["water_temperature"], altitude_m=site_altitude_m(site)
+            )
         doy_sin, doy_cos = calendar_doy_features(steps, 1)
         if "doy_sin" in out:
             out["doy_sin"] = doy_sin
@@ -2013,18 +2199,20 @@ def load_neon_aquatics_panel(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-register_loader("usgs_hourly_tables", load_usgs_hourly_tables, files=usgs_source_files)
-register_loader("neon_aquatics_panel", load_neon_aquatics_panel, files=neon_source_files)
+register_loader("usgs_hourly_tables", load_usgs_hourly_tables, files=usgs_source_files, revision="v1.1")
+register_loader("neon_aquatics_panel", load_neon_aquatics_panel, files=neon_source_files, revision="v1.1")
 
 __all__ = [
     "CFS_TO_CMS",
     "FT_TO_M",
+    "IN_TO_MM",
     "NEON_CHLA_SITES",
     "NEON_SITE_METADATA",
     "USGS_STATIONS",
     "USGS_STATION_METADATA",
     "backfill_vintage_nans",
     "calendar_doy_features",
+    "clear_sky_radiation_utc",
     "compute_aquatic_event_flag",
     "compute_storm_flow_flag",
     "do_percent_saturation",
@@ -2038,6 +2226,8 @@ __all__ = [
     "parse_gefs_filename_metadata",
     "parse_utc_datetime",
     "read_parquet_row_groups",
+    "site_altitude_m",
+    "site_lat_lon",
     "step_to_utc",
     "usgs_source_files",
     "utc_to_step",

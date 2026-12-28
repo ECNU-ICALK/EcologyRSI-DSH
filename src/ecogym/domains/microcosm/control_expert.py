@@ -681,14 +681,47 @@ def _compute_ecology_diagnostic(
         else None
     )
 
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
+    n_checked = int(agg_raw_bounds["n"])
+    finite_rates = [
+        float(r)
+        for r in (agg_raw_bounds["violation_rate"], agg_zi_raw["violation_rate"])
+        if math.isfinite(float(r))
+    ]
+    top_vr = max(finite_rates) if finite_rates else float("nan")
+    total_viol = int(agg_raw_bounds["violation_count"]) + int(agg_zi_raw["violation_count"])
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif n_checked == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(agg_raw_bounds["passed"] and agg_zi_raw["passed"])
+
     return {
         "pre_clip_bounds": agg_raw_bounds,
         "post_clip_bounds": agg_clip_bounds,
         "pre_clip_zero_inoculation": agg_zi_raw,
         "post_clip_zero_inoculation": agg_zi_clip,
         "log_total_density": agg_tot,
+        "stage_origins": stage_origins,
+        "n_checked": n_checked,
+        "diagnostic_status": diag_status,
+        "violation_count": total_viol,
+        "violation_rate": top_vr,
         "horizons": by_horizon,
-        "passed": bool(agg_raw_bounds["passed"] and agg_zi_raw["passed"]),
+        "passed": diag_passed,
     }
 
 

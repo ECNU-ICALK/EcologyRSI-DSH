@@ -6312,31 +6312,43 @@ def _raw_diagnostics_n_checked(raw_diag: Any) -> int | None:
                 break
         if found:
             continue
-        pre_clip = body.get("pre_clip")
-        if isinstance(pre_clip, Mapping):
-            st_p = str(pre_clip.get("diagnostic_status") or "").strip().lower()
-            if st_p == "skipped_empty":
+        pre_clip_counts: list[int] = []
+        pre_clip_skipped = False
+        for key, sub in body.items():
+            skey = str(key)
+            if (skey == "pre_clip" or skey.startswith("pre_clip_")) and isinstance(sub, Mapping):
+                st_p = str(sub.get("diagnostic_status") or "").strip().lower()
+                if st_p == "skipped_empty":
+                    pre_clip_skipped = True
+                    pre_clip_counts.append(0)
+                    continue
+                for ckey in ("n_checked", "n_total", "n", "total"):
+                    val = sub.get(ckey)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        pre_clip_counts.append(max(0, int(val)))
+                        break
+        if pre_clip_counts:
+            counts.append(max(pre_clip_counts))
+            if pre_clip_skipped and max(pre_clip_counts) == 0:
                 any_skipped_empty = True
-                counts.append(0)
-                continue
-            for key in ("n_checked", "n_total", "n", "total"):
-                val = pre_clip.get(key)
-                if isinstance(val, int) and not isinstance(val, bool):
-                    counts.append(max(0, int(val)))
-                    found = True
-                    break
+            found = True
         if not found:
-            checks = body.get("checks")
-            if isinstance(checks, Mapping) and checks:
-                chk_totals = [
-                    int(c["total"])
-                    for c in checks.values()
-                    if isinstance(c, Mapping)
-                    and isinstance(c.get("total"), int)
-                    and not isinstance(c.get("total"), bool)
-                ]
-                if chk_totals:
-                    counts.append(sum(max(0, t) for t in chk_totals))
+            for map_key in ("by_check", "checks"):
+                checks = body.get(map_key)
+                if isinstance(checks, Mapping) and checks:
+                    chk_totals: list[int] = []
+                    for c in checks.values():
+                        if not isinstance(c, Mapping):
+                            continue
+                        for ckey in ("total", "n_checked", "n_total", "n"):
+                            val = c.get(ckey)
+                            if isinstance(val, int) and not isinstance(val, bool):
+                                chk_totals.append(max(0, int(val)))
+                                break
+                    if chk_totals:
+                        counts.append(sum(chk_totals))
+                        found = True
+                        break
     if counts:
         return sum(counts)
     return 0 if any_skipped_empty else None

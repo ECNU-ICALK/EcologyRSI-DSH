@@ -219,8 +219,44 @@ def _constrained(
 def _fit(data: Origins, ctx: SolverContext, params: Mapping[str, Any]) -> dict[str, Any]:
     season = ctx.task.season_steps
     models: dict[str, Any] = {}
+    available_cols = set(data.columns)
     for cell in ctx.task.cells:
         names, builders, reads, columns, profiles = _plan(cell, params, season)
+        # Drop exogenous terms whose column is unavailable or below min_coverage (e.g. AiCU unlogged heating_setpoint)
+        if columns:
+            from ...solvers.features import finite
+
+            labels = data.label(cell.target, cell.horizon)
+            target_reads = [data.past(cell.target, k) for k in sorted(reads | {0})]
+            rows = finite(labels, *target_reads)
+            dropped_cols: set[str] = set()
+            if rows.any():
+                fit_sub = data.take(rows)
+                for col in sorted(columns):
+                    if col not in available_cols:
+                        dropped_cols.add(col)
+                        continue
+                    try:
+                        vals = ctx.exogenous(fit_sub, col, 0)
+                    except (KeyError, SolverError):
+                        dropped_cols.add(col)
+                        continue
+                    cov = float(np.mean(np.isfinite(vals))) if vals.size else 0.0
+                    if cov < ctx.task.min_coverage:
+                        dropped_cols.add(col)
+            else:
+                dropped_cols = {col for col in columns if col not in available_cols}
+            if dropped_cols:
+                filtered_terms = {
+                    cell.target: [
+                        term
+                        for term in params["terms"].get(cell.target, [])
+                        if term.get("col") not in dropped_cols
+                    ]
+                }
+                names, builders, reads, columns, profiles = _plan(
+                    cell, {**params, "terms": filtered_terms}, season
+                )
         model, _rows, features, observed = fit_linear_cell(
             data, ctx, cell,
             names=tuple(names), builders=tuple(builders), target_reads=reads, columns=columns,

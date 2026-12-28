@@ -795,8 +795,8 @@ class EqualHistoryExpertBenchmarkTests(unittest.TestCase):
             refs = bench.reference_scores("model_selection")
             orig_scores.append(refs["expert"])
             eq_scores.append(refs["expert_equal_history"])
-        self.assertAlmostEqual(float(np.mean(orig_scores)), 0.1395, places=4)
-        self.assertAlmostEqual(float(np.mean(eq_scores)), 0.1464, places=4)
+        self.assertAlmostEqual(float(np.mean(orig_scores)), 0.1400, places=4)
+        self.assertAlmostEqual(float(np.mean(eq_scores)), 0.1468, places=4)
 
 
 class ServiceLockHygieneTests(unittest.TestCase):

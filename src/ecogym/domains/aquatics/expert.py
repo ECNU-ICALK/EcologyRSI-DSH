@@ -47,7 +47,7 @@ from .._control_utils import (
 from .._control_utils import (
     validate_term_specs,
 )
-from .loader import do_percent_saturation, do_saturation_mg_l
+from .loader import do_percent_saturation, do_saturation_mg_l, site_altitude_m
 
 HYDRO_THERMAL_OPS: dict[str, tuple[str, ...]] = {
     # Historical-only operators
@@ -704,10 +704,22 @@ def _fit(data: Origins, ctx: SolverContext, params: Mapping[str, Any]) -> dict[s
     }
 
 
+def _origin_altitudes_m(origins: Origins) -> np.ndarray:
+    """Per-origin site elevation (m) for barometric DO saturation correction."""
+
+    if origins.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    ep_ids = origins._frame.episode_ids
+    alt_lut = np.array([site_altitude_m(ep) for ep in ep_ids], dtype=np.float64)
+    return alt_lut[origins.episode]
+
+
 def _apply_water_physics_projection(
     predictions: dict[str, np.ndarray],
     ctx: SolverContext,
     max_supersat_ratio: float,
+    *,
+    altitude_m: np.ndarray | float = 0.0,
 ) -> dict[str, np.ndarray]:
     """Project predictions onto physically admissible water-chemistry envelopes."""
 
@@ -733,7 +745,7 @@ def _apply_water_physics_projection(
             do_vals = out[do_key]
             if t_key in out:
                 t_vals = out[t_key]
-                sat = do_saturation_mg_l(t_vals)
+                sat = do_saturation_mg_l(t_vals, altitude_m=altitude_m)
                 hi_phys = np.where(np.isfinite(sat), np.minimum(hi_bound, max_supersat_ratio * sat), hi_bound)
             else:
                 hi_phys = np.full_like(do_vals, hi_bound)
@@ -758,7 +770,10 @@ def _predict(state: dict[str, Any], origins: Origins, ctx: SolverContext) -> dic
     cells: Mapping[str, HydroThermalCellModel] = state["cells"]
     raw = {cell.key: cells[cell.key].predict(origins, ctx, cell) for cell in ctx.task.cells}
     if state.get("water_physics_clip", "on") == "on":
-        return _apply_water_physics_projection(raw, ctx, float(state.get("max_supersat_ratio", 1.8)))
+        alt = _origin_altitudes_m(origins)
+        return _apply_water_physics_projection(
+            raw, ctx, float(state.get("max_supersat_ratio", 1.8)), altitude_m=alt
+        )
     return raw
 
 
@@ -875,7 +890,8 @@ def _water_physics_rates(
     log1p_q: np.ndarray | None,
     max_supersat_ratio: float,
     temp_lo: float = -2.0,
-    temp_hi: float = 50.0,
+    temp_hi: float = 45.0,
+    altitude_m: np.ndarray | float = 0.0,
     eps: float = 1e-9,
 ) -> dict[str, Any]:
     """Check pre-clip water-chemistry invariants across joint aquatic forecasts."""
@@ -936,7 +952,7 @@ def _water_physics_rates(
         do_arr = np.asarray(do_mg_l, dtype=np.float64)
         ok_pair = np.isfinite(t_arr) & np.isfinite(do_arr)
         supersat_n = int(np.count_nonzero(ok_pair))
-        sat = do_saturation_mg_l(t_arr)
+        sat = do_saturation_mg_l(t_arr, altitude_m=altitude_m)
         bad_sup = ok_pair & np.isfinite(sat) & (do_arr > max_supersat_ratio * sat + eps)
         supersat_count = int(np.count_nonzero(bad_sup))
         checked_mask |= ok_pair
@@ -1001,12 +1017,16 @@ def _compute_water_physics_diagnostic(
     q_target = str(params.get("discharge_target", "log1p_discharge"))
     max_supersat_ratio = float(params.get("max_supersat_ratio", 1.8))
     temp_lo = float(params.get("temp_lo", -2.0))
-    temp_hi = float(params.get("temp_hi", 50.0))
+    temp_hi = float(params.get("temp_hi", 45.0))
 
     slices = evaluation_horizon_slices(evaluation, subset=subset)
+    stage = evaluation.stage
+    cell_index = {cell.key: pos for pos, cell in enumerate(stage.cells)}
+    targets = list(dict.fromkeys(cell.target for cell in stage.cells))
+    alt_all = _origin_altitudes_m(stage.origins)
 
-    raw_t_all, raw_do_all, raw_c_all, raw_q_all = [], [], [], []
-    clip_t_all, clip_do_all, clip_c_all, clip_q_all = [], [], [], []
+    raw_t_all, raw_do_all, raw_c_all, raw_q_all, raw_alt_all = [], [], [], [], []
+    clip_t_all, clip_do_all, clip_c_all, clip_q_all, clip_alt_all = [], [], [], [], []
     pct_pred_all, pct_obs_all, pct_base_all = [], [], []
     by_horizon: dict[int, dict[str, Any]] = {}
 
@@ -1015,6 +1035,18 @@ def _compute_water_physics_diagnostic(
         raw = data["raw_predicted"]
         obs = data["observed"]
         base = data["baseline"]
+
+        if subset is None:
+            sel: slice | np.ndarray = slice(None)
+        elif subset.ndim == 1:
+            sel = subset
+        else:
+            h_positions = [cell_index[f"{t}@{h}"] for t in targets if f"{t}@{h}" in cell_index]
+            if subset.dtype == bool:
+                sel = np.any(subset[h_positions], axis=0) if h_positions else np.zeros(subset.shape[1], dtype=bool)
+            else:
+                sel = subset[h_positions[0]] if h_positions else np.empty(0, dtype=np.int64)
+        alt_h = alt_all[sel]
 
         t_raw = raw.get(temp_target)
         do_raw = raw.get(do_target)
@@ -1034,6 +1066,7 @@ def _compute_water_physics_diagnostic(
             raw_c_all.append(c_raw)
         if q_raw is not None:
             raw_q_all.append(q_raw)
+        raw_alt_all.append(alt_h)
 
         if t_clip is not None:
             clip_t_all.append(t_clip)
@@ -1043,6 +1076,7 @@ def _compute_water_physics_diagnostic(
             clip_c_all.append(c_clip)
         if q_clip is not None:
             clip_q_all.append(q_clip)
+        clip_alt_all.append(alt_h)
 
         h_entry: dict[str, Any] = {
             "pre_clip_water_physics": _water_physics_rates(
@@ -1053,6 +1087,7 @@ def _compute_water_physics_diagnostic(
                 max_supersat_ratio=max_supersat_ratio,
                 temp_lo=temp_lo,
                 temp_hi=temp_hi,
+                altitude_m=alt_h,
             ),
             "post_clip_water_physics": _water_physics_rates(
                 temp_c=t_clip,
@@ -1062,13 +1097,14 @@ def _compute_water_physics_diagnostic(
                 max_supersat_ratio=max_supersat_ratio,
                 temp_lo=temp_lo,
                 temp_hi=temp_hi,
+                altitude_m=alt_h,
             ),
         }
 
         if t_clip is not None and do_clip is not None and temp_target in obs and do_target in obs:
-            pct_pred = do_percent_saturation(do_clip, t_clip)
-            pct_obs = do_percent_saturation(obs[do_target], obs[temp_target])
-            pct_base = do_percent_saturation(base[do_target], base[temp_target])
+            pct_pred = do_percent_saturation(do_clip, t_clip, altitude_m=alt_h)
+            pct_obs = do_percent_saturation(obs[do_target], obs[temp_target], altitude_m=alt_h)
+            pct_base = do_percent_saturation(base[do_target], base[temp_target], altitude_m=alt_h)
             h_entry["do_percent_saturation"] = score_derived_series(pct_pred, pct_obs, baseline=pct_base)
             pct_pred_all.append(pct_pred)
             pct_obs_all.append(pct_obs)
@@ -1084,6 +1120,7 @@ def _compute_water_physics_diagnostic(
         max_supersat_ratio=max_supersat_ratio,
         temp_lo=temp_lo,
         temp_hi=temp_hi,
+        altitude_m=np.concatenate(raw_alt_all) if raw_alt_all else 0.0,
     )
     agg_post = _water_physics_rates(
         temp_c=np.concatenate(clip_t_all) if clip_t_all else None,
@@ -1093,6 +1130,7 @@ def _compute_water_physics_diagnostic(
         max_supersat_ratio=max_supersat_ratio,
         temp_lo=temp_lo,
         temp_hi=temp_hi,
+        altitude_m=np.concatenate(clip_alt_all) if clip_alt_all else 0.0,
     )
     agg_pct = (
         score_derived_series(
@@ -1108,7 +1146,12 @@ def _compute_water_physics_diagnostic(
         stage_origins = int(evaluation.stage.size)
     else:
         sub_arr = np.asarray(subset)
-        stage_origins = int(np.count_nonzero(sub_arr)) if sub_arr.dtype == bool else int(sub_arr.size)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
     n_checked = int(agg_raw["n_checked"])
     if stage_origins == 0:
         diag_status = "skipped_empty"

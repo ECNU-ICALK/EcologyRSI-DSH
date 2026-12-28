@@ -89,9 +89,10 @@ def _step_of(
     sec = float(step_seconds) if step_seconds is not None else (86400.0 / float(steps_per_day))
     value = _number(text)
     if value is not None:
-        if step_seconds is not None:
-            return math.floor((value * 86400.0) / sec + 1e-7)
-        return math.floor(value * steps_per_day + 1e-7)
+        # 5-decimal Excel serial days have rounding error up to 0.5e-5 days (~0.432 s);
+        # use a small time-domain tolerance (3.6 s -> 1e-3 h for 1h steps, capped at 5% of step).
+        eps_sec = min(3.6, 0.05 * sec)
+        return math.floor((value * 86400.0 + eps_sec) / sec)
     if text is None:
         return None
     for pattern in _DATE_PATTERNS:
@@ -156,10 +157,17 @@ def _read_table(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, di
     interval_seconds = table.interval_minutes * 60
     day_offsets: dict[str, int] = {}
     if rows and sub_daily and _date_only(stamp(rows[0])):
-        # Date-only stamps on sub-daily rows: spread the rows through the day,
-        # aligning a partial first day to its end.
-        counts = Counter(str(stamp(row) or "").strip() for row in rows)
-        day_offsets = {day: max(0, rows_per_day - count) for day, count in counts.items() if day}
+        # Date-only stamps on sub-daily rows: spread the rows through the day.
+        # Right-align a partial first day (recording started mid-day) while
+        # left-aligning a partial final day (recording ended after midnight).
+        day_stamps = [str(stamp(row) or "").strip() for row in rows]
+        counts = Counter(day for day in day_stamps if day)
+        first_day = next((day for day in day_stamps if day), "")
+        for day, count in counts.items():
+            if day == first_day:
+                day_offsets[day] = max(0, rows_per_day - count)
+            else:
+                day_offsets[day] = 0
     occurrences: dict[str, int] = defaultdict(int)
     accumulator: dict[int, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     columns = [(name, spec.column(name), sources[name]) for name in table.columns]
@@ -285,27 +293,86 @@ def register_loader(
     return loader
 
 
-def _loader_code_digest(loader: Loader | None) -> str:
-    """Content digest of ``loader``'s source file (or bytecode) for automatic cache invalidation."""
+def _file_sha256(path: Path) -> str | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cache_key = (str(path), int(st.st_size), int(st.st_mtime_ns))
+    cached = _SOURCE_FILE_DIGEST_CACHE.get(cache_key)
+    if cached is None:
+        try:
+            cached = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        _SOURCE_FILE_DIGEST_CACHE[cache_key] = cached
+    return cached
 
-    if loader is None:
-        return "missing"
+
+def _collect_loader_helper_files(loader: Loader) -> list[Path]:
+    """Collect the loader's source file plus imported internal package helper files."""
+
+    files: set[Path] = set()
     try:
         src_file = inspect.getsourcefile(loader)
     except TypeError:
         src_file = None
-    if src_file:
-        path = Path(src_file)
-        try:
-            st = path.stat()
-            cache_key = (str(path), int(st.st_size), int(st.st_mtime_ns))
-            cached = _SOURCE_FILE_DIGEST_CACHE.get(cache_key)
-            if cached is None:
-                cached = hashlib.sha256(path.read_bytes()).hexdigest()
-                _SOURCE_FILE_DIGEST_CACHE[cache_key] = cached
-            return f"file:{cached}"
-        except OSError:
-            pass
+    if not src_file:
+        return []
+    root_path = Path(src_file).resolve()
+    files.add(root_path)
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    seen_mods: set[str] = set()
+    queue = []
+    loader_mod = inspect.getmodule(loader)
+    if loader_mod is not None:
+        queue.append(loader_mod)
+        seen_mods.add(loader_mod.__name__)
+
+    while queue:
+        mod = queue.pop()
+        for obj in vars(mod).values():
+            target_mod = obj if inspect.ismodule(obj) else inspect.getmodule(obj)
+            if target_mod is None:
+                continue
+            mname = getattr(target_mod, "__name__", "")
+            if not mname or mname in seen_mods:
+                continue
+            if not (mname == "ecogym.data.loaders" or mname.startswith("ecogym.domains.")):
+                continue
+            seen_mods.add(mname)
+            mfile = getattr(target_mod, "__file__", None)
+            if not mfile:
+                continue
+            mpath = Path(mfile).resolve()
+            if mpath.is_file() and mpath.suffix == ".py" and pkg_root in mpath.parents:
+                files.add(mpath)
+                queue.append(target_mod)
+    return sorted(files)
+
+
+def _loader_code_digest(loader: Loader | None) -> str:
+    """Content digest of ``loader``'s source file and imported helper modules for cache invalidation."""
+
+    if loader is None:
+        return "missing"
+    helper_files = _collect_loader_helper_files(loader)
+    if helper_files:
+        pkg_root = Path(__file__).resolve().parents[1]
+        digests: list[tuple[str, str]] = []
+        for path in helper_files:
+            fh = _file_sha256(path)
+            if fh is not None:
+                rel = path.relative_to(pkg_root).as_posix() if pkg_root in path.parents else path.name
+                digests.append((rel, fh))
+        if digests:
+            if len(digests) == 1:
+                return f"file:{digests[0][1]}"
+            sha = hashlib.sha256()
+            for rel, fh in digests:
+                sha.update(f"{rel}:{fh}\n".encode())
+            return f"files:{sha.hexdigest()}"
     code = getattr(loader, "__code__", None)
     if code is not None:
         sha = hashlib.sha256()

@@ -54,6 +54,8 @@ id = "aquatics.water_physics@1"
 temp_target = "water_temperature"
 do_target = "dissolved_oxygen"
 max_supersat_ratio = 1.8
+temp_lo = -2.0
+temp_hi = 45.0
 
 [[probes]]
 name = "air_temp_to_water_temp"
@@ -89,6 +91,7 @@ min_fit_origins = 60
 min_fit_blocks = 8
 min_uq_rows = 30
 min_uq_blocks = 4
+min_history_finite = 4
 
 [gates]
 min_delta = 0.005

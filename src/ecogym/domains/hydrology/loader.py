@@ -20,16 +20,18 @@ from __future__ import annotations
 
 import bisect
 import csv
+import json
 import math
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from ...data.frame import Frame
 from ...data.loaders import _normalize, _number, _step_of, register_loader
-from ...data.spec import DatasetSpec, TableSpec
+from ...data.spec import ColumnSpec, DatasetSpec, TableSpec
 from .._loader_utils import read_normalized_csv_table
 from .._loader_utils import sorted_quantile as _sorted_quantile
 from .._nwp_utils import make_horizon_gatherer, synoptic_error_matrix
@@ -41,6 +43,11 @@ SEC_PER_DAY_TO_MCM = 86_400.0 / 1_000_000.0  # 0.0864 MCM / (day * m^3/s)
 DEFAULT_MAX_HORIZON = 7
 DEFAULT_RHO_CYCLE = 0.65
 _CYCLE_MEMORY = 10
+
+# ResOpsUS reservoirs whose operating agency omits reported daily inflow and whose inflow_m3s
+# is reconstructed causally from storage mass balance (Fontana 1801, Buford 1863, Hoover 610).
+RECONSTRUCTED_INFLOW_RESERVOIRS: frozenset[str] = frozenset({"RES_FONTANA", "RES_BUFORD", "RES_HOOVER"})
+RESERVOIR_META_FILE = "reservoir_meta.json"
 
 NWP_HYDRO_MAP: tuple[tuple[str, str], ...] = (
     ("precipitation_mm", "nwp_precipitation_mm"),
@@ -146,11 +153,12 @@ def generate_daily_nwp_vintages(
         sigma_p = _lead_sigma(leads, sigma_1=0.22, sigma_7=0.72)
         p_pos = np.maximum(0.0, np.where(np.isfinite(p_obs), p_obs, 0.0))
         y_obs = np.log1p(p_pos)
-        # Dry days (obs <= 0.1 mm) remain zero unless upper-tail error exceeds lead-dependent threshold
+        # Dry days (obs <= 0.1 mm) remain zero unless upper-tail error exceeds lead-dependent threshold.
+        # Apply lognormal mean-correction (-0.5 * sigma^2) so wet-day forecasts are unbiased at h=1..7.
         dry = p_pos <= 0.1
         false_alarm_thr = 2.0 - 0.10 * (leads - 1.0)
         dry_nwp = np.where(p_err > false_alarm_thr, np.expm1(np.maximum(0.0, 0.45 * (p_err - false_alarm_thr))), 0.0)
-        wet_nwp = np.expm1(np.maximum(0.0, y_obs + sigma_p * p_err))
+        wet_nwp = np.expm1(np.maximum(0.0, y_obs - 0.5 * sigma_p * sigma_p + sigma_p * p_err))
         p_nwp = np.clip(np.where(dry, dry_nwp, wet_nwp), 0.0, 1000.0)
         vintages["nwp_precipitation_mm"] = np.where(np.isfinite(p_obs), p_nwp, np.nan)
 
@@ -163,10 +171,94 @@ def generate_daily_nwp_vintages(
         pet_err = 0.55 * t_err + math.sqrt(1.0 - 0.55 * 0.55) * pet_indep
         sigma_pet = _lead_sigma(leads, sigma_1=0.10, sigma_7=0.32)
         pet_pos = np.maximum(0.0, np.where(np.isfinite(pet_obs), pet_obs, 0.0))
-        pet_nwp = np.clip(np.expm1(np.maximum(0.0, np.log1p(pet_pos) + sigma_pet * pet_err)), 0.0, 50.0)
+        pet_nwp = np.clip(
+            np.expm1(np.maximum(0.0, np.log1p(pet_pos) - 0.5 * sigma_pet * sigma_pet + sigma_pet * pet_err)),
+            0.0,
+            50.0,
+        )
         vintages["nwp_pet_mm"] = np.where(np.isfinite(pet_obs), pet_nwp, np.nan)
 
     return vintages
+
+
+def backfill_vintage_nans(
+    ep_vintages: dict[str, np.ndarray],
+    *,
+    dataset_id: str,
+    episode_id: str,
+    steps: np.ndarray,
+    weather: Mapping[str, np.ndarray],
+    vintage_specs: Mapping[str, ColumnSpec],
+) -> dict[str, np.ndarray]:
+    """Elementwise NaN backfill for partial daily 3D NWP forecast vintages.
+
+    Preserves every finite real entry from ``nwp_vintages.csv`` bit-for-bit while filling
+    NaN gaps (e.g. historical years predating real forecast archives) from deterministic,
+    slice-invariant daily NWP vintages generated from observed forcing.
+    """
+
+    needed_past: dict[str, np.ndarray] = {}
+    for past_col, nwp_col in NWP_HYDRO_MAP:
+        if nwp_col not in vintage_specs or past_col not in weather:
+            continue
+        if nwp_col not in ep_vintages or not np.all(np.isfinite(ep_vintages[nwp_col])):
+            needed_past[past_col] = weather[past_col]
+    if not needed_past:
+        return ep_vintages
+
+    max_h = max((col.max_horizon or DEFAULT_MAX_HORIZON) for col in vintage_specs.values())
+    synth = generate_daily_nwp_vintages(dataset_id, episode_id, steps, needed_past, max_horizon=max_h)
+    for nwp_col, synth_full in synth.items():
+        if nwp_col not in vintage_specs:
+            continue
+        col_h = vintage_specs[nwp_col].max_horizon or max_h
+        synth_arr = synth_full[:, :col_h]
+        if nwp_col not in ep_vintages:
+            if np.any(np.isfinite(synth_arr)):
+                ep_vintages[nwp_col] = synth_arr
+            continue
+        real_arr = ep_vintages[nwp_col]
+        if real_arr.shape != synth_arr.shape:
+            merged = synth_arr.copy()
+            if real_arr.ndim == 2 and synth_arr.ndim == 2:
+                rows = min(real_arr.shape[0], synth_arr.shape[0])
+                width = min(real_arr.shape[1], synth_arr.shape[1])
+                if rows > 0 and width > 0:
+                    merged[:rows, :width] = np.where(
+                        np.isfinite(real_arr[:rows, :width]),
+                        real_arr[:rows, :width],
+                        synth_arr[:rows, :width],
+                    )
+        else:
+            merged = np.where(np.isfinite(real_arr), real_arr, synth_arr)
+        if np.any(np.isfinite(merged)):
+            ep_vintages[nwp_col] = merged
+    return ep_vintages
+
+
+def reservoir_inflow_provenance(root: Path) -> dict[str, dict[str, Any]]:
+    """Inspect per-reservoir inflow provenance (direct gauge vs mass-balance reconstructed)."""
+
+    out: dict[str, dict[str, Any]] = {}
+    if not root.is_dir():
+        return out
+    for ep_dir in sorted(p for p in root.iterdir() if p.is_dir() and (p / "reservoir.csv").is_file()):
+        meta_path = ep_dir / RESERVOIR_META_FILE
+        if meta_path.is_file():
+            try:
+                out[ep_dir.name] = json.loads(meta_path.read_text(encoding="utf-8"))
+                continue
+            except (OSError, json.JSONDecodeError):
+                pass
+        reconstructed = ep_dir.name in RECONSTRUCTED_INFLOW_RESERVOIRS
+        out[ep_dir.name] = {
+            "episode_id": ep_dir.name,
+            "inflow_source": (
+                "storage_mass_balance_reconstructed" if reconstructed else "direct_reported"
+            ),
+            "is_inflow_reconstructed": reconstructed,
+        }
+    return out
 
 
 def _read_daily_csv(path: Path, table: TableSpec, spec: DatasetSpec) -> dict[int, dict[str, float]]:
@@ -268,7 +360,7 @@ def _compute_high_release_flag(
     """
 
     n = inflow.shape[0]
-    flags = np.zeros(n, dtype=np.float64)
+    flags = np.full(n, np.nan, dtype=np.float64)
     if n == 0:
         return flags
     st = np.asarray(steps, dtype=np.int64) if steps is not None else None
@@ -283,6 +375,8 @@ def _compute_high_release_flag(
     for i in range(n):
         qi = float(inflow[i]) if np.isfinite(inflow[i]) else None
         qo = float(outflow[i]) if np.isfinite(outflow[i]) else None
+        evaluable_out = len(past_out) >= AUDIT_MIN_HISTORY and qo is not None
+        evaluable_in = len(past_in) >= AUDIT_MIN_HISTORY and qi is not None
         flagged = False
         is_consecutive = (
             prev_idx is not None
@@ -293,8 +387,9 @@ def _compute_high_release_flag(
             )
         )
 
-        if len(past_out) >= AUDIT_MIN_HISTORY and qo is not None:
-            if qo >= _sorted_quantile(past_out, HIGH_FLOW_QUANTILE):
+        if evaluable_out:
+            assert qo is not None
+            if (past_out[-1] - past_out[0]) > 1e-6 and qo >= _sorted_quantile(past_out, HIGH_FLOW_QUANTILE):
                 flagged = True
             elif is_consecutive:
                 assert prev_out is not None
@@ -304,14 +399,15 @@ def _compute_high_release_flag(
 
         if (
             not flagged
-            and len(past_in) >= AUDIT_MIN_HISTORY
+            and evaluable_in
             and qi is not None
+            and (past_in[-1] - past_in[0]) > 1e-6
             and qi >= _sorted_quantile(past_in, HIGH_FLOW_QUANTILE)
         ):
             flagged = True
 
-        if flagged:
-            flags[i] = 1.0
+        if evaluable_out or evaluable_in:
+            flags[i] = 1.0 if flagged else 0.0
 
         if qi is not None:
             bisect.insort(past_in, qi)
@@ -404,19 +500,16 @@ def load_resopsus_reservoir_tables(spec: DatasetSpec, root: Path) -> Frame:
         if missing:
             raise ValueError(f"episode {directory.name} lacks required columns: {', '.join(missing)}")
 
-        # 3D NWP weather forecast vintages: prefer real nwp_vintages.csv, fill remaining from forcing
+        # 3D NWP weather forecast vintages: prefer real nwp_vintages.csv, elementwise-backfill NaN gaps from forcing
         ep_vintages = _read_real_nwp_vintages(directory / "nwp_vintages.csv", steps, spec)
-        missing_vint = {
-            past_col: kept[past_col]
-            for past_col, nwp_col in NWP_HYDRO_MAP
-            if nwp_col in vintage_specs and nwp_col not in ep_vintages and past_col in kept
-        }
-        if missing_vint:
-            max_h = max((col.max_horizon or DEFAULT_MAX_HORIZON) for col in vintage_specs.values())
-            synth = generate_daily_nwp_vintages(spec.id, directory.name, steps, missing_vint, max_horizon=max_h)
-            for nwp_col, arr in synth.items():
-                if nwp_col in vintage_specs and nwp_col not in ep_vintages:
-                    ep_vintages[nwp_col] = arr[:, : (vintage_specs[nwp_col].max_horizon or max_h)]
+        backfill_vintage_nans(
+            ep_vintages,
+            dataset_id=spec.id,
+            episode_id=directory.name,
+            steps=steps,
+            weather=kept,
+            vintage_specs=vintage_specs,
+        )
 
         episodes.append((directory.name, steps, kept))
         if ep_vintages:
@@ -432,7 +525,12 @@ def load_resopsus_reservoir_tables(spec: DatasetSpec, root: Path) -> Frame:
     )
 
 
-register_loader("resopsus_reservoir_tables", load_resopsus_reservoir_tables, files=hydrology_source_files)
+register_loader(
+    "resopsus_reservoir_tables",
+    load_resopsus_reservoir_tables,
+    files=hydrology_source_files,
+    revision="v1.2",
+)
 
 __all__ = [
     "AUDIT_MIN_HISTORY",
@@ -440,9 +538,13 @@ __all__ = [
     "DEFAULT_RHO_CYCLE",
     "HIGH_FLOW_QUANTILE",
     "NWP_HYDRO_MAP",
+    "RECONSTRUCTED_INFLOW_RESERVOIRS",
     "RELEASE_STEP_REL_THRESHOLD",
+    "RESERVOIR_META_FILE",
     "SEC_PER_DAY_TO_MCM",
+    "backfill_vintage_nans",
     "generate_daily_nwp_vintages",
     "hydrology_source_files",
     "load_resopsus_reservoir_tables",
+    "reservoir_inflow_provenance",
 ]

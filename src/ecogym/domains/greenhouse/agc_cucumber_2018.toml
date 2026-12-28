@@ -94,6 +94,7 @@ role = "outside_weather"
 unit = "W_m2"
 label = "室外辐射"
 aliases = ["Iglob"]
+valid = [0.0, 1250.0]
 
 [[columns]]
 name = "outside_wind_speed"
@@ -229,8 +230,8 @@ aliases = ["Pruning"]
 [[columns]]
 name = "stem_elongation"
 role = "crop"
-unit = "cm_week"
-label = "茎伸长量"
+unit = "mm_week"
+label = "茎伸长量 (mm/周)"
 aliases = ["Stem_elong"]
 
 # ---- controller setpoints (each team's climate strategy) -------------------
@@ -246,7 +247,7 @@ name = "heating_setpoint"
 role = "action"
 unit = "degC"
 label = "加热设定值"
-aliases = ["HeatTemp_Vip"]
+aliases = ["HeatTemp_Vip", "HeatTemp_Vip_4"]
 
 [[columns]]
 name = "humidity_deficit_setpoint"
@@ -260,14 +261,14 @@ name = "ventilation_setpoint"
 role = "action"
 unit = "degC"
 label = "通风设定值"
-aliases = ["VentLeew_Vip", "VentWind_Vip"]
+aliases = ["VentLeew_Vip", "VentLeew_Vip_4", "VentWind_Vip", "VentWind_Vip_4"]
 
 [[columns]]
 name = "irrigation_interval"
 role = "action"
 unit = "minutes"
 label = "灌溉间隔"
-aliases = ["WaterSupInt_Vip"]
+aliases = ["WaterSupInt_Vip", "WaterSupInt_Vip_4"]
 
 # ---- source tables ---------------------------------------------------------
 # The first table defines each episode's time steps.
@@ -291,7 +292,7 @@ columns = ["outside_temperature", "outside_relative_humidity", "outside_radiatio
 file = "vip.csv"
 time = ["time"]
 interval_minutes = 5
-allow_suffix = true
+allow_suffix = false
 columns = ["co2_setpoint", "heating_setpoint", "humidity_deficit_setpoint", "ventilation_setpoint", "irrigation_interval"]
 
 [[tables]]

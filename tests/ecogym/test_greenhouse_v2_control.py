@@ -612,7 +612,8 @@ class ZeroLeakageFutureKnownAndStreamTests(unittest.TestCase):
 
             stale = sel_ep.with_stale_future(24, roles=("action",))
             stale_sub = stale.take(np.arange(stale.size)).without_labels()
-            # At h=6, stale action equals past(col, 24-6=18) inside stage; NWP stays untouched; h=25 -> NaN
+            # At h=6, stale action equals past(col, 24-6=18) inside stage; NWP stays untouched;
+            # at h=25 (> period), stale action wraps modulo 24 -> past(col, 23) inside stage.
             h6_stale = stale_sub.future_known("heating_setpoint", 6)
             h6_expected = stale_sub.past("heating_setpoint", 18)
             valid6 = (stale_sub.time + 6) < st_end
@@ -622,7 +623,11 @@ class ZeroLeakageFutureKnownAndStreamTests(unittest.TestCase):
                 stale_sub.future_known("nwp_outside_temperature", 6),
                 sel_ep.future_known("nwp_outside_temperature", 6),
             )
-            self.assertTrue(np.all(np.isnan(stale_sub.future_known("heating_setpoint", 25))))
+            h25_stale = stale_sub.future_known("heating_setpoint", 25)
+            h25_expected = stale_sub.past("heating_setpoint", 23)
+            valid25 = (stale_sub.time + 25) < st_end
+            np.testing.assert_array_equal(h25_stale[valid25], h25_expected[valid25])
+            self.assertTrue(np.all(np.isnan(h25_stale[~valid25])))
 
     def test_stream_and_export_visible_zero_leakage_and_column_filtering(self) -> None:
         vcols = visible_columns(self.bench)
@@ -693,7 +698,7 @@ class GreenhouseV2PreAggregationCleaningTests(unittest.TestCase):
 
             # Build 48 hours of 5-minute rows (576 rows)
             climate_rows = ["GHtime,Tair,RHair,CO2air,HumDef,AssimLight,PipeLow,VentLee,Ventwind"]
-            vip_rows = ["time,CO2_Vip,HeatTemp_Vip,HumDef_Vip,VentLeew_Vip_1,VentWind_Vip_2,WaterSupInt_Vip"]
+            vip_rows = ["time,CO2_Vip,HeatTemp_Vip,HumDef_Vip,VentLeew_Vip,VentWind_Vip,WaterSupInt_Vip"]
             meteo_rows = ["time,Tout,Rhout,Iglob,Windsp"]
 
             for h in range(48):

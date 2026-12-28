@@ -315,10 +315,15 @@ def _fit_inflow_cell(
                 h: int = horizon,
             ) -> np.ndarray:
                 swe = _safe_past(o, c, "snow_water_eq_mm", 0)
-                pos_dd = np.zeros(o.size, dtype=np.float64)
+                acc = np.zeros(o.size, dtype=np.float64)
+                count = np.zeros(o.size, dtype=np.int64)
                 for k in range(1, h + 1):
                     tk = _safe_future(o, tc, k)
-                    pos_dd = pos_dd + np.maximum(0.0, tk)
+                    fin = np.isfinite(tk)
+                    acc = acc + np.where(fin, np.maximum(0.0, tk), 0.0)
+                    count = count + fin.astype(np.int64)
+                min_count = max(1, math.ceil(0.5 * h))
+                pos_dd = np.where(count >= min_count, acc * (float(h) / np.maximum(count, 1)), np.nan)
                 ok = np.isfinite(swe) & np.isfinite(pos_dd)
                 return np.where(ok, np.minimum(np.maximum(0.0, swe), 4.0 * pos_dd), np.nan)
 
@@ -670,7 +675,13 @@ def _cum_label_sum(origins: Origins, column: str, horizon: int) -> np.ndarray | 
     return acc
 
 
-def _water_balance_metrics(residual: np.ndarray, obs_delta_s: np.ndarray) -> dict[str, Any]:
+def _water_balance_metrics(
+    residual: np.ndarray,
+    obs_delta_s: np.ndarray,
+    *,
+    balance_tol_mcm: float = 10.0,
+    balance_tol_std: float = 3.0,
+) -> dict[str, Any]:
     res = np.asarray(residual, dtype=np.float64)
     ds = np.asarray(obs_delta_s, dtype=np.float64)
     ok = np.isfinite(res)
@@ -683,18 +694,33 @@ def _water_balance_metrics(residual: np.ndarray, obs_delta_s: np.ndarray) -> dic
             "mae_mcm": nan,
             "bias_mcm": nan,
             "nrmse_of_delta_s": nan,
+            "tolerance_mcm": float(balance_tol_mcm),
+            "violation_count": 0,
+            "violation_rate": nan,
+            "passed": True,
         }
     r = res[ok]
     rmse = float(np.sqrt(np.mean(r * r)))
     ds_fin = ds[ok & np.isfinite(ds)]
     ds_std = float(np.std(ds_fin)) if ds_fin.size >= 2 else float("nan")
     nrmse = rmse / ds_std if (math.isfinite(ds_std) and ds_std > 1e-9) else float("nan")
+    tol = (
+        max(float(balance_tol_mcm), float(balance_tol_std) * ds_std)
+        if (math.isfinite(ds_std) and ds_std > 1e-9)
+        else float(balance_tol_mcm)
+    )
+    viol_count = int(np.count_nonzero(np.abs(r) > tol))
+    viol_rate = float(viol_count) / float(n)
     return {
         "n": n,
         "rmse_mcm": rmse,
         "mae_mcm": float(np.mean(np.abs(r))),
         "bias_mcm": float(np.mean(r)),
         "nrmse_of_delta_s": float(nrmse),
+        "tolerance_mcm": float(tol),
+        "violation_count": viol_count,
+        "violation_rate": viol_rate,
+        "passed": viol_count == 0,
     }
 
 
@@ -711,6 +737,8 @@ def _compute_water_balance_diagnostic(
     evap_col = str(params.get("evap_column", "evaporation_mcm"))
     inflow_hi = params.get("inflow_hi", 100000.0)
     storage_hi = params.get("storage_hi", 100000.0)
+    balance_tol_mcm = float(params.get("balance_tol_mcm", 10.0))
+    balance_tol_std = float(params.get("balance_tol_std", 3.0))
 
     stage = evaluation.stage
     horizons = tuple(sorted({cell.horizon for cell in stage.cells}))
@@ -748,8 +776,11 @@ def _compute_water_balance_diagnostic(
         elif subset.ndim == 1:
             sel = subset
         else:
-            first_key = next((c.key for c in stage.cells if c.horizon == h), f"{stage.cells[0].target}@{h}")
-            sel = subset[cell_index[first_key]]
+            h_positions = [pos for pos, c in enumerate(stage.cells) if c.horizon == h]
+            if subset.dtype == bool:
+                sel = np.any(subset[h_positions], axis=0) if h_positions else np.zeros(subset.shape[1], dtype=bool)
+            else:
+                sel = subset[h_positions[0]] if h_positions else np.empty(0, dtype=np.int64)
 
         h_entry: dict[str, Any] = {}
         if inflow_target in raw:
@@ -780,7 +811,12 @@ def _compute_water_balance_diagnostic(
                 v_ev = np.where(np.isfinite(cum_evap[sel]), cum_evap[sel], 0.0) if cum_evap is not None else 0.0
                 implied_ds = v_in_hat - v_out - v_ev
                 wb_res = pred_ds - implied_ds
-                h_entry["water_balance_consistency"] = _water_balance_metrics(wb_res, obs_ds)
+                h_entry["water_balance_consistency"] = _water_balance_metrics(
+                    wb_res,
+                    obs_ds,
+                    balance_tol_mcm=balance_tol_mcm,
+                    balance_tol_std=balance_tol_std,
+                )
                 wb_res_all.append(wb_res)
                 obs_ds_all.append(obs_ds)
                 pred_ds_all.append(pred_ds)
@@ -815,10 +851,36 @@ def _compute_water_balance_diagnostic(
         "passed": post_viol == 0,
     }
     agg_wb = (
-        _water_balance_metrics(np.concatenate(wb_res_all), np.concatenate(obs_ds_all))
+        _water_balance_metrics(
+            np.concatenate(wb_res_all),
+            np.concatenate(obs_ds_all),
+            balance_tol_mcm=balance_tol_mcm,
+            balance_tol_std=balance_tol_std,
+        )
         if wb_res_all
-        else _water_balance_metrics(np.empty(0), np.empty(0))
+        else _water_balance_metrics(
+            np.empty(0),
+            np.empty(0),
+            balance_tol_mcm=balance_tol_mcm,
+            balance_tol_std=balance_tol_std,
+        )
     )
+    # Aggregate water-balance violations from per-horizon scale-matched checks so short-horizon
+    # (e.g. 1d) variance never shrinks the tolerance applied to multi-day (e.g. 7d) cumulative volumes.
+    per_h_wb = [
+        (h_key, entry["water_balance_consistency"])
+        for h_key, entry in sorted(by_horizon.items())
+        if isinstance(entry.get("water_balance_consistency"), Mapping)
+    ]
+    if per_h_wb:
+        wb_n = sum(int(m["n"]) for _, m in per_h_wb)
+        wb_viol = sum(int(m["violation_count"]) for _, m in per_h_wb)
+        agg_wb["violation_count"] = wb_viol
+        agg_wb["violation_rate"] = float(wb_viol) / float(wb_n) if wb_n > 0 else float("nan")
+        agg_wb["passed"] = wb_viol == 0
+        agg_wb["per_horizon_tolerances_mcm"] = {
+            str(h_key): float(m["tolerance_mcm"]) for h_key, m in per_h_wb
+        }
     agg_ds = (
         score_derived_series(
             np.concatenate(pred_ds_all),
@@ -829,6 +891,34 @@ def _compute_water_balance_diagnostic(
         else None
     )
 
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
+    n_checked = total_n if total_n > 0 else int(agg_wb["n"])
+    finite_rates = [
+        float(r)
+        for r in (combined_rate, agg_wb["violation_rate"])
+        if math.isfinite(float(r))
+    ]
+    top_rate = max(finite_rates) if finite_rates else float("nan")
+    top_viol = total_viol + int(agg_wb["violation_count"])
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif n_checked == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(pre_clip_combined["passed"] and agg_wb["passed"])
+
     return {
         "pre_clip_bounds": pre_clip_combined,
         "pre_clip_inflow_bounds": inflow_bounds,
@@ -836,10 +926,13 @@ def _compute_water_balance_diagnostic(
         "post_clip_bounds": post_clip_bounds,
         "water_balance_consistency": agg_wb,
         "delta_storage": agg_ds,
+        "stage_origins": stage_origins,
+        "n_checked": n_checked,
+        "diagnostic_status": diag_status,
         "horizons": by_horizon,
-        "violation_count": total_viol,
-        "violation_rate": combined_rate,
-        "passed": bool(pre_clip_combined["passed"]),
+        "violation_count": top_viol,
+        "violation_rate": top_rate,
+        "passed": diag_passed,
     }
 
 

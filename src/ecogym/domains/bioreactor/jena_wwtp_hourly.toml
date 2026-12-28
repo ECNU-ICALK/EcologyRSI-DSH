@@ -92,9 +92,9 @@ valid = [0.0, 50000.0]
 name = "blower_power_kw"
 role = "actuator"
 unit = "kW"
-label = "鼓风机功率/电流代理"
-aliases = ["blower_power_kw", "blower_current", "blower_freq", "power_kw"]
-valid = [0.0, 5000.0]
+label = "鼓风机功率 (kW)"
+aliases = ["blower_power_kw", "compressor_power_kw", "power_kw"]
+valid = [0.0, 2000.0]
 
 [[columns]]
 name = "air_header_pressure_mbar"

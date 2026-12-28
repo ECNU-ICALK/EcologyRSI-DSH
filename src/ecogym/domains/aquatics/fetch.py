@@ -25,6 +25,7 @@ import io
 import json
 import math
 import os
+import re
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -85,6 +86,50 @@ USGS_PARAMETER_CODES: dict[str, str] = {
 }
 
 _USER_AGENT = "EcologyRSI-DSH-AquaticsFetcher/1.0 (+https://github.com/ECNU-ICALK/EcologyRSI-DSH)"
+
+# USGS OGC API data-quality qualifiers indicating corrupted, frozen, equipment-fault, or rejected readings.
+_USGS_EXCLUDED_QUALIFIERS = frozenset({
+    "ICE",
+    "EQP",
+    "DIS",
+    "REJ",
+    "MNT",
+    "DRY",
+    "BKW",
+    "SSN",
+    "FLG",
+    "RAT",
+    "FLD",
+})
+_USGS_EXCLUDED_APPROVAL = frozenset({"REJECTED", "DELETED", "INVALID"})
+
+
+def _usgs_feature_is_valid(props: dict[str, Any]) -> bool:
+    """Reject USGS OGC features flagged with ice/equipment/rejected qualifiers or sentinel values."""
+
+    approval = str(props.get("approval_status") or "").strip().upper()
+    if approval in _USGS_EXCLUDED_APPROVAL:
+        return False
+    raw_qual = props.get("qualifier")
+    if raw_qual is None:
+        raw_qual = props.get("qualifiers")
+    if raw_qual is not None:
+        parts = raw_qual if isinstance(raw_qual, (list, tuple)) else [raw_qual]
+        tokens: set[str] = set()
+        for part in parts:
+            if part is None:
+                continue
+            for tok in re.split(r"[\s,;|/]+", str(part).strip().upper()):
+                if tok:
+                    tokens.add(tok)
+        if tokens & _USGS_EXCLUDED_QUALIFIERS:
+            return False
+    val = props.get("value")
+    try:
+        fval = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(fval) and abs(fval + 999999.0) > 1e-3
 
 
 def _http_get_bytes(url: str, *, headers: dict[str, str] | None = None, timeout: float = 60.0) -> bytes:
@@ -321,6 +366,8 @@ def fetch_usgs_station(
     rows_by_ts: dict[str, dict[str, str]] = defaultdict(dict)
     for pcode, initial_url in zip(parameter_codes, urls, strict=True):
         col_name = USGS_PARAMETER_CODES.get(pcode, pcode)
+        # Bucket observations by time_series_id so secondary/backup sensors never overwrite the primary series.
+        by_series: dict[str, dict[str, tuple[int, str]]] = defaultdict(dict)
         next_url: str | None = initial_url
         while next_url:
             payload = _http_get_json(next_url, headers=headers, timeout=timeout)
@@ -328,18 +375,28 @@ def fetch_usgs_station(
                 props = feature.get("properties") or {}
                 raw_ts = props.get("time") or props.get("datetime")
                 val = props.get("value")
-                if raw_ts is None or val is None:
+                if raw_ts is None or val is None or not _usgs_feature_is_valid(props):
                     continue
                 dt = parse_utc_datetime(raw_ts)
                 if dt is None:
                     continue
                 iso_ts = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                rows_by_ts[iso_ts][col_name] = str(val)
+                ts_id = str(props.get("time_series_id") or props.get("statistic_id") or "primary")
+                approval = str(props.get("approval_status") or "").strip().upper()
+                priority = 2 if approval == "APPROVED" else (1 if approval == "PROVISIONAL" else 0)
+                existing = by_series[ts_id].get(iso_ts)
+                if existing is None or priority >= existing[0]:
+                    by_series[ts_id][iso_ts] = (priority, str(val))
             next_url = None
             for link in payload.get("links") or ():
                 if isinstance(link, dict) and link.get("rel") == "next" and link.get("href"):
                     next_url = str(link["href"])
                     break
+        if by_series:
+            # Select primary time series: most valid observations, tie-broken deterministically by series ID.
+            primary_id = sorted(by_series, key=lambda sid: (-len(by_series[sid]), sid))[0]
+            for iso_ts, (_prio, sval) in by_series[primary_id].items():
+                rows_by_ts[iso_ts][col_name] = sval
 
     station_dir.mkdir(parents=True, exist_ok=True)
     fieldnames = ["datetime", *[USGS_PARAMETER_CODES.get(c, c) for c in parameter_codes]]
@@ -486,7 +543,7 @@ def validate_neon_weather_nwp_coverage(
 
     import numpy as np
 
-    from ...protocol.origins import eligible
+    from ...protocol.origins import eligible_cells
     from ...protocol.partitions import ProtocolError, four_stage
     from ...protocol.views import open_stage
     from ...task.spec import task_spec, variant
@@ -539,6 +596,7 @@ def validate_neon_weather_nwp_coverage(
     for site in target_sites:
         stage_reports: dict[str, dict[str, Any]] = {}
         partitioned = False
+        protocol_error: str | None = None
         if base_task is not None:
             try:
                 site_task = variant(base_task, site)
@@ -548,45 +606,51 @@ def validate_neon_weather_nwp_coverage(
                     st_mask = parts.mask(frame, st)
                     w_cov, n_cov = _window_cov(st_mask)
                     opened = open_stage(frame, parts, site_task, st)
-                    elig_n = int(np.count_nonzero(eligible(opened, site_task)))
+                    cell_elig = eligible_cells(opened, site_task)
+                    elig_n = int(np.count_nonzero(np.any(cell_elig, axis=0))) if cell_elig.shape[0] > 0 else 0
                     w_min = min(w_cov.values()) if w_cov else 0.0
                     n_min = min(n_cov.values()) if n_cov else 0.0
                     st_ok = w_min >= min_weather_coverage and n_min >= min_nwp_coverage
                     stage_reports[st] = {
                         "rows": int(np.count_nonzero(st_mask & frame.present)),
                         "eligible_origins": elig_n,
+                        "eligible_cells": int(np.count_nonzero(cell_elig)),
                         "weather_coverage": {k: round(v, 4) for k, v in w_cov.items()},
                         "nwp_coverage": {k: round(v, 4) for k, v in n_cov.items()},
                         "min_weather_coverage": round(w_min, 4),
                         "min_nwp_coverage": round(n_min, 4),
                         "passed": st_ok,
                     }
-            except (ProtocolError, KeyError, ValueError):
+            except (ProtocolError, KeyError, ValueError) as exc:
                 partitioned = False
+                protocol_error = str(exc)
 
         if not partitioned:
             ep_mask = frame.episode == frame.episode_code(site)
             w_cov, n_cov = _window_cov(ep_mask)
             w_min = min(w_cov.values()) if w_cov else 0.0
             n_min = min(n_cov.values()) if n_cov else 0.0
+            # Never silently mask a ProtocolError into a passing unpartitioned report.
             stage_reports["all"] = {
                 "rows": int(np.count_nonzero(ep_mask & frame.present)),
                 "weather_coverage": {k: round(v, 4) for k, v in w_cov.items()},
                 "nwp_coverage": {k: round(v, 4) for k, v in n_cov.items()},
                 "min_weather_coverage": round(w_min, 4),
                 "min_nwp_coverage": round(n_min, 4),
-                "passed": w_min >= min_weather_coverage and n_min >= min_nwp_coverage,
+                "passed": (protocol_error is None) and w_min >= min_weather_coverage and n_min >= min_nwp_coverage,
+                **({"protocol_error": protocol_error} if protocol_error is not None else {}),
             }
 
         site_w_min = min(r["min_weather_coverage"] for r in stage_reports.values())
         site_n_min = min(r["min_nwp_coverage"] for r in stage_reports.values())
-        site_ok = all(r["passed"] for r in stage_reports.values())
+        site_ok = (protocol_error is None) and all(r["passed"] for r in stage_reports.values())
         all_w_mins.append(site_w_min)
         all_n_mins.append(site_n_min)
         if not site_ok:
             failing_sites.append(site)
         site_reports[site] = {
             "partitioned": partitioned,
+            **({"protocol_error": protocol_error} if protocol_error is not None else {}),
             "min_weather_coverage": site_w_min,
             "min_nwp_coverage": site_n_min,
             "passed": site_ok,

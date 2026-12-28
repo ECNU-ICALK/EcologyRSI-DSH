@@ -72,8 +72,12 @@ from .._control_utils import (
 from .._control_utils import (
     validate_str as _validate_str,
 )
+from .loader import do_saturation_mg_l
 
 FeatureBuilder = Callable[[Origins, SolverContext], np.ndarray]
+
+DEFAULT_Z_CLIP = 6.0
+DEFAULT_MAX_SUPERSAT_RATIO = 1.25
 
 
 def _validate_airflow_signs(value: Any, task: TaskSpec) -> dict[str, dict[str, float | int]]:
@@ -116,6 +120,9 @@ class _BioreactorCellModel:
     coefficients: np.ndarray | None = None
     rows: int = 0
     audit: dict[str, Any] | None = None
+    z_clip: float | None = DEFAULT_Z_CLIP
+    max_supersat_ratio: float | None = DEFAULT_MAX_SUPERSAT_RATIO
+    temp_column: str = "water_temperature"
 
     def _design(self, origins: Origins, ctx: SolverContext) -> np.ndarray:
         if not self.builders:
@@ -127,7 +134,7 @@ class _BioreactorCellModel:
         return np.column_stack(cols)
 
     def predict(self, origins: Origins, ctx: SolverContext, cell: Cell) -> np.ndarray:
-        return predict_residual_cell(
+        out = predict_residual_cell(
             origins,
             ctx,
             cell,
@@ -140,7 +147,21 @@ class _BioreactorCellModel:
             lo=self.lo,
             hi=self.hi,
             non_negative_clip=self.non_negative_clip,
+            z_clip=self.z_clip,
         )
+        if (
+            self.non_negative_clip
+            and cell.target == "dissolved_oxygen"
+            and self.max_supersat_ratio is not None
+            and self.max_supersat_ratio > 0.0
+        ):
+            t_water = _safe_past(origins, ctx, self.temp_column, 0)
+            sat = do_saturation_mg_l(t_water)
+            henry_cap = self.max_supersat_ratio * sat
+            eff_hi = float(self.hi) if self.hi is not None else float("inf")
+            cap = np.where(np.isfinite(henry_cap), np.minimum(eff_hi, henry_cap), eff_hi)
+            out = np.where(np.isfinite(out), np.minimum(out, cap), out)
+        return out
 
     def describe(self) -> dict[str, Any]:
         return describe_residual_cell(
@@ -160,8 +181,20 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
     scale = float(params["scale"][cell.key])
     tgt_spec = ctx.task.target(target)
     non_neg = params["non_negative_clip"] == "on"
+    raw_z_clip = float(params.get("z_clip", DEFAULT_Z_CLIP))
+    eff_z_clip = raw_z_clip if raw_z_clip > 0.0 else None
+    raw_max_sup = float(params.get("max_supersat_ratio", DEFAULT_MAX_SUPERSAT_RATIO))
+    eff_max_sup = raw_max_sup if raw_max_sup > 0.0 else None
     if scale == 0.0:
-        return _BioreactorCellModel("baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg)
+        return _BioreactorCellModel(
+            "baseline_only",
+            scale,
+            tgt_spec.lo,
+            tgt_spec.hi,
+            non_neg,
+            z_clip=eff_z_clip,
+            max_supersat_ratio=eff_max_sup,
+        )
 
     use_future = params["use_known_future"] == "on"
     airflow_col = str(params["airflow_column"])
@@ -180,7 +213,14 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
     base_ok = np.isfinite(obs) & np.isfinite(anchor) & np.isfinite(y0)
     if int(base_ok.sum()) < 10:
         return _BioreactorCellModel(
-            "baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg, rows=int(base_ok.sum())
+            "baseline_only",
+            scale,
+            tgt_spec.lo,
+            tgt_spec.hi,
+            non_neg,
+            rows=int(base_ok.sum()),
+            z_clip=eff_z_clip,
+            max_supersat_ratio=eff_max_sup,
         )
 
     fit_sub = sub.take(base_ok)
@@ -224,6 +264,7 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
     if use_future and airflow_col:
         past_air = _safe_past(fit_sub, ctx, airflow_col, 0)
         past_cov, _ = _coverage_and_std(past_air)
+        air_med = float(np.nanmedian(past_air)) if np.any(np.isfinite(past_air)) else 0.0
 
         raw_mean_fut = _mean_future(fit_sub, airflow_col, horizon)
         mean_fut_cov, _ = _coverage_and_std(raw_mean_fut)
@@ -235,8 +276,12 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
                 ac: str = airflow_col,
                 h: int = horizon,
                 cl: float = airflow_clamp,
+                med: float = air_med,
             ) -> np.ndarray:
-                return _clamp_delta(_mean_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
+                fut = _mean_future(o, ac, h)
+                cur = _safe_past(o, c, ac, 0)
+                anchor_air = np.where(np.isfinite(cur), cur, med)
+                return _clamp_delta(np.where(np.isfinite(fut), fut - anchor_air, np.nan), cl)
 
             try_add(f"{airflow_col}:future_mean_step", _mean_step, sign=air_sign, prior_min=air_prior_min)
         else:
@@ -259,8 +304,12 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
                     ac: str = airflow_col,
                     h: int = horizon,
                     cl: float = airflow_clamp,
+                    med: float = air_med,
                 ) -> np.ndarray:
-                    return _clamp_delta(_safe_future(o, ac, h) - _safe_past(o, c, ac, 0), cl)
+                    fut = _safe_future(o, ac, h)
+                    cur = _safe_past(o, c, ac, 0)
+                    anchor_air = np.where(np.isfinite(cur), cur, med)
+                    return _clamp_delta(np.where(np.isfinite(fut), fut - anchor_air, np.nan), cl)
 
                 try_add(f"{airflow_col}:future_end_step", _end_step, sign=air_sign, prior_min=0.0)
             else:
@@ -287,12 +336,13 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
                     h: int = horizon,
                     s: int = season,
                     cl: float = airflow_clamp,
+                    med: float = air_med,
                 ) -> np.ndarray:
                     fut = _safe_future(o, ac, h)
                     ref = _safe_past(o, c, ac, s - h)
                     cur = _safe_past(o, c, ac, 0)
-                    anchor_air = np.where(np.isfinite(ref), ref, cur)
-                    return _clamp_delta(fut - anchor_air, cl)
+                    anchor_air = np.where(np.isfinite(ref), ref, np.where(np.isfinite(cur), cur, med))
+                    return _clamp_delta(np.where(np.isfinite(fut), fut - anchor_air, np.nan), cl)
 
                 try_add(f"{airflow_col}:future_override", _override_step, sign=air_sign, prior_min=0.0)
             else:
@@ -318,6 +368,7 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
             "baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg,
             names=tuple(names), builders=tuple(builders), medians=tuple(medians),
             rows=count, audit={"use_known_future": use_future, "skipped_terms": skipped, "reason": "insufficient_rows"},
+            z_clip=eff_z_clip, max_supersat_ratio=eff_max_sup,
         )
 
     try:
@@ -338,6 +389,7 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
             "baseline_only", scale, tgt_spec.lo, tgt_spec.hi, non_neg,
             names=tuple(names), builders=tuple(builders), medians=tuple(medians),
             rows=count, audit={"use_known_future": use_future, "skipped_terms": skipped, "reason": "fit_error"},
+            z_clip=eff_z_clip, max_supersat_ratio=eff_max_sup,
         )
 
     audit = {
@@ -363,6 +415,8 @@ def _fit_cell(sub: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str,
         coefficients=coef,
         rows=count,
         audit=audit,
+        z_clip=eff_z_clip,
+        max_supersat_ratio=eff_max_sup,
     )
 
 
@@ -443,7 +497,23 @@ AERATION_CONTROL = register_solver(
                 "choice",
                 "on",
                 choices=("on", "off"),
-                doc="enforce pre-clip physical concentration bounds [0, target.hi]",
+                doc="enforce pre-clip physical concentration bounds [0, min(target.hi, Henry DO cap)]",
+            ),
+            Param(
+                "z_clip",
+                "float",
+                DEFAULT_Z_CLIP,
+                lo=0.0,
+                hi=100.0,
+                doc="symmetric z-score clip at inference (0 disables clipping; guards against regime-shift blowup)",
+            ),
+            Param(
+                "max_supersat_ratio",
+                "float",
+                DEFAULT_MAX_SUPERSAT_RATIO,
+                lo=1.0,
+                hi=2.5,
+                doc="Henry's law DO upper ceiling multiplier on C_sat(T) for diffused-air activated sludge basins",
             ),
         ),
         fit=_fit,
@@ -456,23 +526,79 @@ AERATION_CONTROL = register_solver(
 # ---- Declarative Bioreactor Nitrification Diagnostic ------------------------
 
 
+def _check_do_bounds_with_henry(
+    values: np.ndarray,
+    temp_c: np.ndarray | None,
+    *,
+    do_hi: float = 15.0,
+    max_supersat_ratio: float = DEFAULT_MAX_SUPERSAT_RATIO,
+    eps: float = 1e-9,
+) -> dict[str, Any]:
+    """Check dissolved oxygen against ``[0, min(do_hi, max_supersat_ratio * DO_sat(T))]``."""
+
+    arr = np.asarray(values, dtype=np.float64)
+    fin = np.isfinite(arr)
+    n = int(np.count_nonzero(fin))
+    if n == 0:
+        nan = float("nan")
+        return {
+            "n": 0,
+            "below_lo_count": 0,
+            "above_hi_count": 0,
+            "above_henry_count": 0,
+            "violation_count": 0,
+            "violation_rate": nan,
+            "min": nan,
+            "max": nan,
+            "passed": True,
+        }
+    vals = arr[fin]
+    below = int(np.count_nonzero(vals < 0.0))
+    hi_limit = np.full(arr.shape, float(do_hi), dtype=np.float64)
+    above_henry = 0
+    if temp_c is not None and max_supersat_ratio > 0.0:
+        t_arr = np.asarray(temp_c, dtype=np.float64)
+        if t_arr.shape == arr.shape:
+            sat = do_saturation_mg_l(t_arr)
+            henry_cap = float(max_supersat_ratio) * sat
+            has_henry = fin & np.isfinite(henry_cap)
+            above_henry = int(np.count_nonzero(has_henry & (arr > henry_cap + eps)))
+            hi_limit = np.where(np.isfinite(henry_cap), np.minimum(hi_limit, henry_cap), hi_limit)
+    above = int(np.count_nonzero(fin & (arr > hi_limit + eps)))
+    viol = int(np.count_nonzero(fin & ((arr < 0.0) | (arr > hi_limit + eps))))
+    return {
+        "n": n,
+        "below_lo_count": below,
+        "above_hi_count": above,
+        "above_henry_count": above_henry,
+        "violation_count": viol,
+        "violation_rate": float(viol) / float(n),
+        "min": float(np.min(vals)),
+        "max": float(np.max(vals)),
+        "passed": viol == 0,
+    }
+
+
 def _compute_nitrification_diagnostic(
     evaluation: Evaluation,
     params: Mapping[str, Any],
     subset: np.ndarray | None,
 ) -> dict[str, Any]:
-    """Check pre-clip DO/NH4/NO3 bounds, DO physical ceiling, and DIN (NH4 + NO3) sum skill."""
+    """Check pre-clip DO/NH4/NO3 bounds, Henry's law DO ceiling, and DIN (NH4 + NO3) sum skill."""
 
     do_target = str(params.get("do_target", "dissolved_oxygen"))
     nh4_target = str(params.get("nh4_target", "ammonium_n"))
     no3_target = str(params.get("no3_target", "nitrate_n"))
     din_col = str(params.get("din_column", "total_inorganic_n"))
+    temp_col = str(params.get("temp_column", "water_temperature"))
     do_hi = float(params.get("do_hi", 15.0))
     n_hi = float(params.get("nitrogen_hi", 100.0))
+    max_supersat_ratio = float(params.get("max_supersat_ratio", DEFAULT_MAX_SUPERSAT_RATIO))
 
-    slices = evaluation_horizon_slices(evaluation, extra_columns=(din_col,), subset=subset)
+    slices = evaluation_horizon_slices(evaluation, extra_columns=(din_col, temp_col), subset=subset)
 
     raw_do_all: list[np.ndarray] = []
+    raw_temp_all: list[np.ndarray] = []
     raw_nh4_all: list[np.ndarray] = []
     raw_no3_all: list[np.ndarray] = []
     clip_do_all: list[np.ndarray] = []
@@ -488,12 +614,22 @@ def _compute_nitrification_diagnostic(
         raw = data["raw_predicted"]
         obs = data["observed"]
         base = data["baseline"]
+        temp_obs = obs.get(temp_col)
 
         h_entry: dict[str, Any] = {}
         if do_target in raw:
             raw_do_all.append(raw[do_target])
             clip_do_all.append(pred[do_target])
-            h_entry["pre_clip_do_bounds"] = check_bounds(raw[do_target], lo=0.0, hi=do_hi)
+            if temp_obs is not None and temp_obs.shape == raw[do_target].shape:
+                raw_temp_all.append(temp_obs)
+            else:
+                raw_temp_all.append(np.full(raw[do_target].shape, np.nan, dtype=np.float64))
+            h_entry["pre_clip_do_bounds"] = _check_do_bounds_with_henry(
+                raw[do_target],
+                temp_obs,
+                do_hi=do_hi,
+                max_supersat_ratio=max_supersat_ratio,
+            )
         if nh4_target in raw:
             raw_nh4_all.append(raw[nh4_target])
             clip_nh4_all.append(pred[nh4_target])
@@ -519,7 +655,13 @@ def _compute_nitrification_diagnostic(
 
         by_horizon[h] = h_entry
 
-    do_bounds = check_bounds(np.concatenate(raw_do_all) if raw_do_all else np.empty(0), lo=0.0, hi=do_hi)
+    temp_concat = np.concatenate(raw_temp_all) if raw_temp_all else None
+    do_bounds = _check_do_bounds_with_henry(
+        np.concatenate(raw_do_all) if raw_do_all else np.empty(0),
+        temp_concat,
+        do_hi=do_hi,
+        max_supersat_ratio=max_supersat_ratio,
+    )
     nh4_bounds = check_bounds(np.concatenate(raw_nh4_all) if raw_nh4_all else np.empty(0), lo=0.0, hi=n_hi)
     no3_bounds = check_bounds(np.concatenate(raw_no3_all) if raw_no3_all else np.empty(0), lo=0.0, hi=n_hi)
 
@@ -534,6 +676,7 @@ def _compute_nitrification_diagnostic(
         "n": total_n,
         "negative_do_count": int(do_bounds["below_lo_count"]),
         "do_above_ceiling_count": int(do_bounds["above_hi_count"]),
+        "do_above_henry_ceiling_count": int(do_bounds["above_henry_count"]),
         "negative_nh4_count": int(nh4_bounds["below_lo_count"]),
         "negative_no3_count": int(no3_bounds["below_lo_count"]),
         "violation_count": total_viol,
@@ -541,7 +684,12 @@ def _compute_nitrification_diagnostic(
         "passed": total_viol == 0,
     }
 
-    post_do = check_bounds(np.concatenate(clip_do_all) if clip_do_all else np.empty(0), lo=0.0, hi=do_hi)
+    post_do = _check_do_bounds_with_henry(
+        np.concatenate(clip_do_all) if clip_do_all else np.empty(0),
+        temp_concat,
+        do_hi=do_hi,
+        max_supersat_ratio=max_supersat_ratio,
+    )
     post_nh4 = check_bounds(np.concatenate(clip_nh4_all) if clip_nh4_all else np.empty(0), lo=0.0, hi=n_hi)
     post_no3 = check_bounds(np.concatenate(clip_no3_all) if clip_no3_all else np.empty(0), lo=0.0, hi=n_hi)
     post_n = int(post_do["n"]) + int(post_nh4["n"]) + int(post_no3["n"])
@@ -563,6 +711,26 @@ def _compute_nitrification_diagnostic(
         else None
     )
 
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif total_n == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(pre_clip_combined["passed"])
+
     return {
         "pre_clip_bounds": pre_clip_combined,
         "pre_clip_do_bounds": do_bounds,
@@ -570,21 +738,26 @@ def _compute_nitrification_diagnostic(
         "pre_clip_no3_bounds": no3_bounds,
         "post_clip_bounds": post_clip_combined,
         "dissolved_inorganic_nitrogen": agg_din,
+        "max_supersat_ratio": max_supersat_ratio,
+        "stage_origins": stage_origins,
+        "n_checked": total_n,
+        "diagnostic_status": diag_status,
         "horizons": by_horizon,
         "violation_count": total_viol,
         "violation_rate": combined_rate,
-        "passed": bool(pre_clip_combined["passed"]),
+        "passed": diag_passed,
     }
 
 
 NITRIFICATION_DIAGNOSTIC = register_diagnostic(
     DiagnosticSpec(
         id="bioreactor.nitrification@1",
-        title="Bioreactor nitrification bounds (DO, NH4-N, NO3-N) & DIN sum skill diagnostic",
+        title="Bioreactor nitrification bounds (DO Henry ceiling, NH4-N, NO3-N) & DIN sum skill diagnostic",
         doc=(
             "Checks pre-clipping negative concentration violations (DO < 0, NH4-N < 0, NO3-N < 0), "
-            "DO physical ceiling (> 15 mg/L), and scores reconstructed dissolved inorganic nitrogen "
-            "(DIN = NH4-N + NO3-N) against observed total inorganic nitrogen."
+            "temperature-dependent Henry's law DO ceiling (min(do_hi, max_supersat_ratio * DO_sat(T))), "
+            "and scores reconstructed dissolved inorganic nitrogen (DIN = NH4-N + NO3-N) against observed "
+            "total inorganic nitrogen."
         ),
         compute=_compute_nitrification_diagnostic,
     )
@@ -592,5 +765,7 @@ NITRIFICATION_DIAGNOSTIC = register_diagnostic(
 
 __all__ = [
     "AERATION_CONTROL",
+    "DEFAULT_MAX_SUPERSAT_RATIO",
+    "DEFAULT_Z_CLIP",
     "NITRIFICATION_DIAGNOSTIC",
 ]

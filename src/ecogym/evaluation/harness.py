@@ -50,7 +50,9 @@ class StageData:
 
     @property
     def size(self) -> int:
-        return self.origins.size
+        if hasattr(self.origins, "size"):
+            return int(self.origins.size)
+        return int(self.observed.shape[1]) if self.observed.ndim >= 2 else 0
 
     @property
     def time(self) -> np.ndarray:
@@ -166,7 +168,19 @@ class Bench:
         spec = task if isinstance(task, TaskSpec) else task_spec(task)
         dataset = dataset_spec(spec.dataset)
         full = load_frame(dataset, root=root)
-        optimization = [name for name in full.episode_ids if not dataset.is_external(name)]
+        non_external = [name for name in full.episode_ids if not dataset.is_external(name)]
+        # Exclude episodes lacking observations for any required target of this task card
+        # (e.g. mixed-schema panels where a subset of sites omits a target sensor) from the
+        # four_stage optimization calendar, while still allowing 2-target cards to open all sites.
+        target_eligible = [
+            name
+            for name in non_external
+            if all(
+                target in full.columns and bool(np.any(np.isfinite(full.columns[target][full.episode_rows(name)])))
+                for target in spec.target_names
+            )
+        ]
+        optimization = target_eligible or non_external
         return cls(spec, full, optimization=optimization, dataset_digest=dataset.digest)
 
     @property

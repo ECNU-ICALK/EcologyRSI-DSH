@@ -109,50 +109,80 @@ def _make_past_read(column: str, k: int, median: float) -> FeatureBuilder:
     return build
 
 
-def _make_future_action_step(column: str, horizon: int, clamp: float | None) -> FeatureBuilder:
+def _make_future_action_step(
+    column: str,
+    horizon: int,
+    clamp: float | None,
+    fit_median: float,
+) -> FeatureBuilder:
     def build(origins: Origins, ctx: SolverContext) -> np.ndarray:
         fut = _safe_future(origins, column, horizon)
         cur = _safe_past(origins, ctx, column, 0)
-        return _clamp_delta(fut - cur, clamp)
+        # Fall back to fit-time median when past(t) has been missing > max_fill_age (6h)
+        # while future(t+h) is finite, returning 0.0 only when future(t+h) itself is NaN.
+        anchor = np.where(np.isfinite(cur), cur, fit_median)
+        delta = np.where(np.isfinite(fut), fut - anchor, np.nan)
+        return _clamp_delta(delta, clamp)
 
     return build
 
 
-def _make_future_action_override(column: str, horizon: int, season: int, clamp: float | None) -> FeatureBuilder:
+def _make_future_action_override(
+    column: str,
+    horizon: int,
+    season: int,
+    clamp: float | None,
+    fit_median: float,
+) -> FeatureBuilder:
     def build(origins: Origins, ctx: SolverContext) -> np.ndarray:
         fut = _safe_future(origins, column, horizon)
+        cur = _safe_past(origins, ctx, column, 0)
         if horizon <= season:
             ref = _safe_past(origins, ctx, column, season - horizon)
-            cur = _safe_past(origins, ctx, column, 0)
-            anchor = np.where(np.isfinite(ref), ref, cur)
+            anchor = np.where(np.isfinite(ref), ref, np.where(np.isfinite(cur), cur, fit_median))
         else:
-            anchor = _safe_past(origins, ctx, column, 0)
-        return _clamp_delta(fut - anchor, clamp)
+            anchor = np.where(np.isfinite(cur), cur, fit_median)
+        delta = np.where(np.isfinite(fut), fut - anchor, np.nan)
+        return _clamp_delta(delta, clamp)
 
     return build
 
 
-def _make_future_nwp_step(column: str, past_col: str, horizon: int, clamp: float | None) -> FeatureBuilder:
+def _make_future_nwp_step(
+    column: str,
+    past_col: str,
+    horizon: int,
+    clamp: float | None,
+    fit_median: float,
+) -> FeatureBuilder:
     def build(origins: Origins, ctx: SolverContext) -> np.ndarray:
         fut = _safe_future(origins, column, horizon)
         cur = _safe_past(origins, ctx, past_col, 0)
-        return _clamp_delta(fut - cur, clamp)
+        anchor = np.where(np.isfinite(cur), cur, fit_median)
+        delta = np.where(np.isfinite(fut), fut - anchor, np.nan)
+        return _clamp_delta(delta, clamp)
 
     return build
 
 
 def _make_future_nwp_override(
-    column: str, past_col: str, horizon: int, season: int, clamp: float | None
+    column: str,
+    past_col: str,
+    horizon: int,
+    season: int,
+    clamp: float | None,
+    fit_median: float,
 ) -> FeatureBuilder:
     def build(origins: Origins, ctx: SolverContext) -> np.ndarray:
         fut = _safe_future(origins, column, horizon)
+        cur = _safe_past(origins, ctx, past_col, 0)
         if horizon <= season:
             ref = _safe_past(origins, ctx, past_col, season - horizon)
-            cur = _safe_past(origins, ctx, past_col, 0)
-            anchor = np.where(np.isfinite(ref), ref, cur)
+            anchor = np.where(np.isfinite(ref), ref, np.where(np.isfinite(cur), cur, fit_median))
         else:
-            anchor = _safe_past(origins, ctx, past_col, 0)
-        return _clamp_delta(fut - anchor, clamp)
+            anchor = np.where(np.isfinite(cur), cur, fit_median)
+        delta = np.where(np.isfinite(fut), fut - anchor, np.nan)
+        return _clamp_delta(delta, clamp)
 
     return build
 
@@ -168,6 +198,7 @@ class ControlCellModel:
     coefficients: np.ndarray | None = None
     rows: int = 0
     audit: dict[str, Any] | None = None
+    z_clip: float | None = 6.0
 
     def features(self, origins: Origins, ctx: SolverContext) -> np.ndarray:
         if not self.builders:
@@ -180,7 +211,10 @@ class ControlCellModel:
             return anchor
         assert self.standardizer is not None and self.coefficients is not None
         feats = self.features(origins, ctx)
-        residual = self.intercept + self.standardizer.transform(feats) @ self.coefficients
+        z = self.standardizer.transform(feats)
+        if self.z_clip is not None and self.z_clip > 0.0:
+            z = np.clip(z, -self.z_clip, self.z_clip)
+        residual = self.intercept + z @ self.coefficients
         residual = np.where(np.isfinite(residual), residual, 0.0)
         forecast = anchor + self.scale * residual
         return np.where(np.all(np.isfinite(feats), axis=1), forecast, anchor)
@@ -293,10 +327,11 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
                     {"op": op, "col": col, "reason": f"fut_cov={f_cov:.3f},past_cov={p_cov:.3f},std={f_std:.3e}"}
                 )
                 continue
+            fit_med = float(np.nanmedian(past_vals))
             builder = (
-                _make_future_action_step(col, horizon, clamp)
+                _make_future_action_step(col, horizon, clamp, fit_med)
                 if op == "future_action_step"
-                else _make_future_action_override(col, horizon, season, clamp)
+                else _make_future_action_override(col, horizon, season, clamp, fit_med)
             )
             feat_fit = builder(subset, ctx)
             if float(np.std(feat_fit)) <= 1e-6:
@@ -321,10 +356,11 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
                     {"op": op, "col": col, "reason": f"fut_cov={f_cov:.3f},past_cov={p_cov:.3f},std={f_std:.3e}"}
                 )
                 continue
+            fit_med = float(np.nanmedian(past_vals))
             builder = (
-                _make_future_nwp_step(col, past_col, horizon, clamp)
+                _make_future_nwp_step(col, past_col, horizon, clamp, fit_med)
                 if op == "future_nwp_step"
-                else _make_future_nwp_override(col, past_col, horizon, season, clamp)
+                else _make_future_nwp_override(col, past_col, horizon, season, clamp, fit_med)
             )
             feat_fit = builder(subset, ctx)
             if float(np.std(feat_fit)) <= 1e-6:
@@ -387,6 +423,8 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
             if sgn != 0
         },
     }
+    raw_z_clip = float(params.get("z_clip", 6.0))
+    eff_z_clip = raw_z_clip if raw_z_clip > 0.0 else None
     return ControlCellModel(
         status="fitted",
         scale=scale,
@@ -397,6 +435,7 @@ def _fit_cell(data: Origins, ctx: SolverContext, cell: Cell, params: Mapping[str
         coefficients=blended[1:],
         rows=int(rows.sum()),
         audit=audit,
+        z_clip=eff_z_clip,
     )
 
 
@@ -458,6 +497,14 @@ CONTROL_PROFILE = register_solver(
                 "on",
                 choices=("on", "off"),
                 doc="enforce 0 <= VPD_hat <= e_s(T_hat) jointly across air_temperature and vpd_kpa",
+            ),
+            Param(
+                "z_clip",
+                "float",
+                6.0,
+                lo=0.0,
+                hi=100.0,
+                doc="symmetric z-score clip at inference (0 disables clipping; guards against regime-shift blowup)",
             ),
         ),
         fit=_fit,
@@ -619,13 +666,39 @@ def _compute_psychrometrics_diagnostic(
         else None
     )
 
+    if subset is None:
+        stage_origins = int(evaluation.stage.size)
+    else:
+        sub_arr = np.asarray(subset)
+        if sub_arr.ndim == 2 and sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(np.any(sub_arr, axis=0)))
+        elif sub_arr.dtype == bool:
+            stage_origins = int(np.count_nonzero(sub_arr))
+        else:
+            stage_origins = int(sub_arr.size)
+    n_checked = int(agg_raw["n"])
+    if stage_origins == 0:
+        diag_status = "skipped_empty"
+        diag_passed = True
+    elif n_checked == 0:
+        diag_status = "missing"
+        diag_passed = False
+    else:
+        diag_status = "ok"
+        diag_passed = bool(agg_raw["passed"])
+
     return {
         "pre_clip_thermodynamics": agg_raw,
         "post_clip_thermodynamics": agg_post,
         "relative_humidity": agg_rh,
         "absolute_humidity": agg_ah,
+        "stage_origins": stage_origins,
+        "n_checked": n_checked,
+        "diagnostic_status": diag_status,
+        "violation_count": int(agg_raw["violation_count"]),
+        "violation_rate": agg_raw["violation_rate"],
         "horizons": by_horizon,
-        "passed": bool(agg_raw["passed"]),
+        "passed": diag_passed,
     }
 
 

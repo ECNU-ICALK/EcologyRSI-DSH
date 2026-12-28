@@ -93,6 +93,7 @@ role = "outside_weather"
 unit = "W_m2"
 label = "室外辐射"
 aliases = ["Iglob"]
+valid = [0.0, 1250.0]
 
 [[columns]]
 name = "outside_wind_speed"

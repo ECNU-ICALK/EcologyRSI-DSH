@@ -115,29 +115,81 @@ def clamp_delta(delta: np.ndarray, clamp: float | None) -> np.ndarray:
     return np.where(np.isfinite(delta), delta, 0.0)
 
 
-def cum_future_sum(origins: Origins, column: str, horizon: int) -> np.ndarray:
-    """Sum ``future_known(column, k)`` for ``k = 1..horizon`` (propagates NaN across barriers)."""
+def cum_future_sum(
+    origins: Origins,
+    column: str,
+    horizon: int,
+    *,
+    min_finite_frac: float = 0.5,
+) -> np.ndarray:
+    """Finite-normalized cumulative sum of ``future_known(column, k)`` for ``k = 1..horizon``.
+
+    Resilient to isolated single-step NaNs inside multi-step windows by rescaling the finite
+    mean across ``horizon`` steps whenever at least ``ceil(min_finite_frac * horizon)`` steps
+    are finite; returns NaN across stage barriers or when coverage falls below threshold.
+    """
 
     acc = np.zeros(origins.size, dtype=np.float64)
+    count = np.zeros(origins.size, dtype=np.int64)
     for k in range(1, horizon + 1):
-        acc = acc + safe_future(origins, column, k)
-    return acc
+        vals = safe_future(origins, column, k)
+        fin = np.isfinite(vals)
+        acc = np.where(fin, acc + vals, acc)
+        count += fin
+    min_count = max(1, math.ceil(float(min_finite_frac) * float(horizon)))
+    ok = count >= min_count
+    safe_cnt = np.where(ok, count, 1).astype(np.float64)
+    return np.where(ok, (acc / safe_cnt) * float(horizon), np.nan)
 
 
-def weighted_future_recency(origins: Origins, column: str, horizon: int) -> np.ndarray:
-    """Timing-weighted ``sum_{k=1..h} (k / h) * future_known(column, k)``; propagates NaN."""
+def weighted_future_recency(
+    origins: Origins,
+    column: str,
+    horizon: int,
+    *,
+    min_finite_frac: float = 0.5,
+) -> np.ndarray:
+    """Timing-weighted ``sum_{k=1..h} (k / h) * future_known(column, k)`` with finite normalization."""
 
     acc = np.zeros(origins.size, dtype=np.float64)
+    w_fin = np.zeros(origins.size, dtype=np.float64)
+    count = np.zeros(origins.size, dtype=np.int64)
     inv_h = 1.0 / float(horizon)
+    total_w = 0.0
     for k in range(1, horizon + 1):
-        acc = acc + (float(k) * inv_h) * safe_future(origins, column, k)
-    return acc
+        w = float(k) * inv_h
+        total_w += w
+        vals = safe_future(origins, column, k)
+        fin = np.isfinite(vals)
+        acc = np.where(fin, acc + w * vals, acc)
+        w_fin = np.where(fin, w_fin + w, w_fin)
+        count += fin
+    min_count = max(1, math.ceil(float(min_finite_frac) * float(horizon)))
+    ok = (count >= min_count) & (w_fin > 0.0)
+    safe_w = np.where(ok, w_fin, 1.0)
+    return np.where(ok, acc * (total_w / safe_w), np.nan)
 
 
-def mean_future(origins: Origins, column: str, horizon: int) -> np.ndarray:
-    """Mean of ``future_known(column, k)`` over ``k = 1..horizon`` (propagates NaN)."""
+def mean_future(
+    origins: Origins,
+    column: str,
+    horizon: int,
+    *,
+    min_finite_frac: float = 0.5,
+) -> np.ndarray:
+    """Finite-step mean of ``future_known(column, k)`` over ``k = 1..horizon``."""
 
-    return cum_future_sum(origins, column, horizon) / float(horizon)
+    acc = np.zeros(origins.size, dtype=np.float64)
+    count = np.zeros(origins.size, dtype=np.int64)
+    for k in range(1, horizon + 1):
+        vals = safe_future(origins, column, k)
+        fin = np.isfinite(vals)
+        acc = np.where(fin, acc + vals, acc)
+        count += fin
+    min_count = max(1, math.ceil(float(min_finite_frac) * float(horizon)))
+    ok = count >= min_count
+    safe_cnt = np.where(ok, count, 1).astype(np.float64)
+    return np.where(ok, acc / safe_cnt, np.nan)
 
 
 def validate_str(value: Any, _task: TaskSpec, *, field: str) -> str:
@@ -279,7 +331,7 @@ def predict_residual_cell(
             ok = ok & (~absent_mask)
         if ok.any():
             z = standardizer.transform(design[ok])
-            if z_clip is not None:
+            if z_clip is not None and z_clip > 0.0:
                 z = np.clip(z, -z_clip, z_clip)
             out[ok] = anchor[ok] + scale * (intercept + z @ coefficients)
     if non_negative_clip:

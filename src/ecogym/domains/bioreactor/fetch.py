@@ -32,6 +32,15 @@ JENA_WWTP_ZENODO_RECORD = "24832738"
 JENA_WWTP_DOI = "10.5281/zenodo.24832738"
 DEFAULT_EPISODE = "WWTP_JENA_MAIN"
 
+# European 3-phase 400 V / 50 Hz industrial VFD blower motor (constant V/f, cos phi ~ 0.85):
+# P_k (kW) = sqrt(3) * V_ll * (f_k / f_nom) * I_k * cos_phi / 1000
+VFD_LINE_VOLTAGE_V = 400.0
+VFD_NOMINAL_FREQ_HZ = 50.0
+VFD_POWER_FACTOR = 0.85
+VFD_KW_PER_AMP_HZ = math.sqrt(3.0) * VFD_LINE_VOLTAGE_V * VFD_POWER_FACTOR / (1000.0 * VFD_NOMINAL_FREQ_HZ)
+_CURRENT_STRIP_TOKENS = frozenset({"current", "amp", "amps"})
+_FREQ_STRIP_TOKENS = frozenset({"frequency", "freq", "hz"})
+
 _NORM = re.compile(r"[^a-z0-9]+")
 _METADATA_CSV_NAMES = frozenset({"variables.csv", "observation_masks.csv", "metadata.csv", "manifest.csv"})
 _EXCLUDED_CSV_KEYWORDS = ("variable", "mask", "manifest", "readme", "meta")
@@ -91,10 +100,12 @@ SIGNAL_PATTERNS: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
     "blower_power_kw": (
         ("blower", "power"),
-        ("blower", "current"),
-        ("blower", "freq"),
+        ("blower", "kw"),
         ("compressor", "power"),
+        ("compressor", "kw"),
+        ("blower", "current"),
         ("compressor", "current"),
+        ("blower", "freq"),
         ("compressor", "frequency"),
         ("compressor",),
         ("geblaese",),
@@ -199,23 +210,95 @@ def _scaled_total_str(row: Mapping[str, str | None], cols: Sequence[str], *, sca
     return f"{mean_zone * len(cols) * scale:.6g}"
 
 
+def _blower_unit_key(
+    col: str,
+    drop_tokens: frozenset[str],
+    *,
+    strip_trailing_unit: str | None = None,
+) -> tuple[str, ...]:
+    """Extract blower/compressor identity key (e.g. ``('compressor', '1')`` or ``('compressor', 'a')``).
+
+    Only strips a single-letter trailing unit suffix (like ``_a`` in ``blower_1_current_a``) when
+    preceded by a measurement keyword in ``drop_tokens``, so letter-indexed units such as
+    ``compressor_a_current`` / ``compressor_a_frequency`` keep their ``'a'`` identifier and pair cleanly.
+    """
+
+    toks = [tok for tok in _norm(col).split("_") if tok]
+    if (
+        strip_trailing_unit is not None
+        and len(toks) >= 2
+        and toks[-1] == strip_trailing_unit
+        and any(tok in drop_tokens for tok in toks[:-1])
+    ):
+        toks = toks[:-1]
+    return tuple(tok for tok in toks if tok not in drop_tokens)
+
+
+def _pair_blower_columns(
+    current_cols: Sequence[str],
+    freq_cols: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Pair each blower/compressor current column with its matching frequency column by unit index."""
+
+    freq_by_key: dict[tuple[str, ...], str] = {}
+    for fcol in freq_cols:
+        key = _blower_unit_key(fcol, _FREQ_STRIP_TOKENS)
+        if key not in freq_by_key:
+            freq_by_key[key] = fcol
+    pairs: list[tuple[str, str]] = []
+    for ccol in current_cols:
+        key = _blower_unit_key(ccol, _CURRENT_STRIP_TOKENS, strip_trailing_unit="a")
+        fcol = freq_by_key.get(key)
+        if fcol is not None:
+            pairs.append((ccol, fcol))
+    return pairs
+
+
+def _is_direct_power_cols(cols: Sequence[str]) -> bool:
+    """True when matched blower columns directly measure electrical power in kW."""
+
+    return bool(cols) and all(bool(_tokens(c) & {"power", "kw"}) for c in cols)
+
+
 def _blower_proxy_str(
     row: Mapping[str, str | None],
     blower_cols: Sequence[str],
     freq_cols: Sequence[str],
+    *,
+    is_direct_power: bool | None = None,
+    paired_cur_freq: Sequence[tuple[str, str]] | None = None,
+    kw_per_amp_hz: float = VFD_KW_PER_AMP_HZ,
 ) -> str:
-    """Compute VODIWABEKA blower load proxy ``mean(current) * mean(frequency)`` when both exist, else mean."""
+    """Compute realistic per-blower electrical power (kW) from direct power or paired ``mean(I_k * f_k)``.
 
-    cur_vals = _parse_values(row, blower_cols)
-    if not cur_vals:
+    For VFD current+frequency signals (e.g. Jena WWTP ``compressor_<k>_current`` and
+    ``compressor_<k>_frequency``), computes per-blower ``I_k * f_k`` before averaging across
+    blowers (avoiding cross-blower ``mean(I) * mean(f)`` bias) and scales to kW via
+    :data:`VFD_KW_PER_AMP_HZ`. If frequency is missing on a row (or absent from the table),
+    emits ``""`` (NaN) rather than mixing raw Amperes into a kW column.
+    """
+
+    direct = _is_direct_power_cols(blower_cols) if is_direct_power is None else is_direct_power
+    if direct:
+        return _mean_str(row, blower_cols)
+    pairs = list(paired_cur_freq) if paired_cur_freq is not None else _pair_blower_columns(blower_cols, freq_cols)
+    if not pairs:
         return ""
-    mean_cur = sum(cur_vals) / len(cur_vals)
-    if freq_cols:
-        freq_vals = _parse_values(row, freq_cols)
-        if freq_vals:
-            mean_freq = sum(freq_vals) / len(freq_vals)
-            return f"{mean_cur * mean_freq:.6g}"
-    return f"{mean_cur:.6g}"
+    per_blower_if: list[float] = []
+    for cur_col, freq_col in pairs:
+        c_vals = _parse_values(row, (cur_col,))
+        f_vals = _parse_values(row, (freq_col,))
+        if not c_vals or not f_vals:
+            continue
+        i_k = c_vals[0]
+        f_k = f_vals[0]
+        if i_k < 0.0 or f_k < 0.0:
+            continue
+        per_blower_if.append(i_k * f_k)
+    if not per_blower_if:
+        return ""
+    mean_kw = (sum(per_blower_if) / len(per_blower_if)) * kw_per_amp_hz
+    return f"{mean_kw:.6g}"
 
 
 def _is_air_volume_15m(cols: Sequence[str]) -> bool:
@@ -323,9 +406,24 @@ def _convert_csv(source_csv: Path, dest_csv: Path) -> int:
         flow_scale = 4.0 if _is_effluent_volume_15m(flow_cols) else 1.0
 
         blower_cols = col_map.get("blower_power_kw", [])
-        comp_freq_cols: list[str] = []
-        if blower_cols and all("compressor" in _tokens(c) and "current" in _tokens(c) for c in blower_cols):
-            comp_freq_cols = [c for c in fieldnames if c and {"compressor", "frequency"} <= _tokens(c)]
+        blower_is_direct_power = _is_direct_power_cols(blower_cols)
+        blower_freq_cols: list[str] = []
+        blower_pairs: list[tuple[str, str]] = []
+        if blower_cols and not blower_is_direct_power and all("current" in _tokens(c) for c in blower_cols):
+            excluded_blower = _SIGNAL_EXCLUDED_TOKENS["blower_power_kw"]
+            blower_freq_cols = [
+                c
+                for c in fieldnames
+                if c
+                and not (_tokens(c) & excluded_blower)
+                and (
+                    {"compressor", "frequency"} <= _tokens(c)
+                    or {"compressor", "freq"} <= _tokens(c)
+                    or {"blower", "frequency"} <= _tokens(c)
+                    or {"blower", "freq"} <= _tokens(c)
+                )
+            ]
+            blower_pairs = _pair_blower_columns(blower_cols, blower_freq_cols)
 
         out_cols = [
             "timestamp",
@@ -354,7 +452,17 @@ def _convert_csv(source_csv: Path, dest_csv: Path) -> int:
                     _scaled_total_str(row, air_cols, scale=4.0) if air_is_vol15 else _mean_str(row, air_cols)
                 )
                 flow_val = _mean_str(row, flow_cols, scale=flow_scale) if flow_cols else ""
-                blower_val = _blower_proxy_str(row, blower_cols, comp_freq_cols) if blower_cols else ""
+                blower_val = (
+                    _blower_proxy_str(
+                        row,
+                        blower_cols,
+                        blower_freq_cols,
+                        is_direct_power=blower_is_direct_power,
+                        paired_cur_freq=blower_pairs,
+                    )
+                    if blower_cols
+                    else ""
+                )
                 writer.writerow([
                     ts,
                     _mean_str(row, col_map["dissolved_oxygen"]),
