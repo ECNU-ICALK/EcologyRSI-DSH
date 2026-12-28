@@ -61,6 +61,14 @@ _COMPACT_INLINE_REQ_MAX_WIRE_BYTES = 1900
 _STAGE_DENSE_CACHE_MAX = 8
 _STAGE_DENSE_CACHE: dict[str, dict[str, Any]] = {{}}
 _STAGE_DENSE_CACHE_STATS: dict[str, int] = {{"hits": 0, "misses": 0, "tables_loaded": 0}}
+_MAX_TSFM_LOCAL_CACHE_ENTRIES = 8
+_TSFM_STAGE_DENSE_CACHE: dict[str, dict[str, Any]] = {{}}
+_TSFM_STAGE_DENSE_CACHE_STATS: dict[str, int] = {{
+    "hits": 0,
+    "misses": 0,
+    "tables_loaded": 0,
+    "local_tsfm_cache_hits": 0,
+}}
 
 
 def _clear_stage_dense_cache() -> None:
@@ -72,6 +80,18 @@ def _clear_stage_dense_cache() -> None:
 
 def _stage_dense_cache_stats() -> dict[str, int]:
     return dict(_STAGE_DENSE_CACHE_STATS)
+
+
+def _clear_tsfm_stage_dense_cache() -> None:
+    _TSFM_STAGE_DENSE_CACHE.clear()
+    _TSFM_STAGE_DENSE_CACHE_STATS["hits"] = 0
+    _TSFM_STAGE_DENSE_CACHE_STATS["misses"] = 0
+    _TSFM_STAGE_DENSE_CACHE_STATS["tables_loaded"] = 0
+    _TSFM_STAGE_DENSE_CACHE_STATS["local_tsfm_cache_hits"] = 0
+
+
+def _tsfm_stage_dense_cache_stats() -> dict[str, int]:
+    return dict(_TSFM_STAGE_DENSE_CACHE_STATS)
 
 
 def _canonical_mask_future_columns(raw: Any) -> list[str]:
@@ -286,6 +306,117 @@ def _tsfm_history_fp(arr: np.ndarray, context_length: int) -> str:
     h.update(str(mat.shape).encode("ascii"))
     h.update(mat.tobytes())
     return h.hexdigest()
+
+
+def _tsfm_origin_fingerprint(
+    hist_tail: np.ndarray,
+    fut_2d: np.ndarray | None,
+    seg_tail: np.ndarray | None = None,
+) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    arr_h = np.ascontiguousarray(hist_tail, dtype=np.float64)
+    if arr_h.ndim == 1:
+        arr_h = arr_h[:, None]
+    if np.isnan(arr_h).any():
+        arr_h = arr_h.copy()
+        arr_h[np.isnan(arr_h)] = np.nan
+    h.update(b"TSFMH")
+    h.update(str(arr_h.shape).encode("ascii"))
+    h.update(arr_h.tobytes())
+    if fut_2d is not None:
+        arr_f = np.ascontiguousarray(fut_2d, dtype=np.float64)
+        if arr_f.ndim == 1:
+            arr_f = arr_f[:, None]
+        if np.isnan(arr_f).any():
+            arr_f = arr_f.copy()
+            arr_f[np.isnan(arr_f)] = np.nan
+        h.update(b"TSFMF")
+        h.update(str(arr_f.shape).encode("ascii"))
+        h.update(arr_f.tobytes())
+    else:
+        h.update(b"TSFMF0")
+    if seg_tail is not None:
+        arr_s = np.ascontiguousarray(seg_tail, dtype=np.int64).reshape(-1)
+        h.update(b"TSFMS")
+        h.update(str(arr_s.shape).encode("ascii"))
+        h.update(arr_s.tobytes())
+    else:
+        h.update(b"TSFMS0")
+    return h.digest()
+
+
+def _tsfm_stage_cache_context_sig(
+    model_id: str,
+    spec: Mapping[str, Any] | None,
+    hist_cols: Sequence[str],
+    fut_cols: Sequence[str],
+    mask_cols: Sequence[str],
+    use_known_future: bool | None,
+    context_length: int,
+    has_future: bool,
+    has_segment: bool,
+    f2p_list: list[int] | None,
+    extra_params: Mapping[str, Any],
+) -> str:
+    canonical_targets: list[str] = []
+    canonical_horizons: list[int] = [1]
+    spec_fields: dict[str, Any] = {{}}
+    if isinstance(spec, Mapping) and spec:
+        canonical_targets = [str(t) for t in (spec.get("targets") or ())]
+        raw_h = spec.get("horizons")
+        if raw_h:
+            canonical_horizons = [int(h) for h in raw_h]
+        for sk in (
+            "step",
+            "min_coverage",
+            "columns",
+            "known_future_columns",
+            "known_future_specs",
+            "future_pairings",
+            "exogenous_roles",
+            "known_future_roles",
+            "fill_age",
+            "history_steps",
+        ):
+            if sk in spec:
+                spec_fields[sk] = spec[sk]
+    clean_extra = {{
+        str(k): v
+        for k, v in extra_params.items()
+        if str(k) not in ("masked_future_columns", "mask_future_columns", "mask_future_roles", "future_columns")
+    }}
+    try:
+        extra_digest = hashlib.sha256(
+            json.dumps(
+                {{"extra": clean_extra, "spec_fields": spec_fields}},
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:24]
+    except Exception:
+        extra_digest = hashlib.sha256(
+            repr((sorted(clean_extra.items()), sorted(spec_fields.items()))).encode("utf-8")
+        ).hexdigest()[:24]
+    raw_sig = json.dumps(
+        {{
+            "model_id": str(model_id),
+            "targets": canonical_targets,
+            "horizons": canonical_horizons,
+            "mask_cols": sorted({{str(c) for c in mask_cols}}),
+            "use_known_future": (None if use_known_future is None else bool(use_known_future)),
+            "context_length": int(context_length),
+            "hist_cols": [str(c) for c in hist_cols],
+            "fut_cols": [str(c) for c in fut_cols],
+            "has_future": bool(has_future),
+            "has_segment": bool(has_segment),
+            "f2p": f2p_list,
+            "extra_options_digest": extra_digest,
+        }},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
 
 
 def _stage_cache_context_sig(
@@ -989,6 +1120,20 @@ def _call_judge_rpc(
             finally:
                 with contextlib.suppress(OSError):
                     scache_path.unlink()
+        tscache_meta = result.get("tsfm_stage_dense_cache")
+        if isinstance(tscache_meta, Mapping) and tscache_meta.get("ipc_file"):
+            if result.get("ipc_file") == tscache_meta.get("ipc_file"):
+                result.pop("ipc_file", None)
+            if ipc is None:
+                ipc = _ipc_dir()
+            tscache_path = ipc / str(tscache_meta["ipc_file"])
+            try:
+                with np.load(tscache_path, allow_pickle=False) as loaded_tsc:
+                    for name in loaded_tsc.files:
+                        out_arrays[name] = loaded_tsc[name].copy()
+            finally:
+                with contextlib.suppress(OSError):
+                    tscache_path.unlink()
         if "predictions_inline" in result and "predictions" not in out_arrays:
             out_arrays["predictions"] = _decode_inline_array(
                 result.pop("predictions_inline"),
@@ -1156,16 +1301,28 @@ def forecast_tsfm(
             raw_payload["use_known_future"] = bool(use_known_future)
         if isinstance(spec, dict) and spec:
             raw_payload["spec"] = dict(spec)
+        raw_hmat: np.ndarray | None = None
+        raw_hcols: list[str] = []
+        sub_seg_cache: np.ndarray | None = None
         if history is not None:
             try:
-                raw_hmat, _ = _to_numeric_matrix_with_cols(history, spec)
+                raw_hmat, raw_hcols = _to_numeric_matrix_with_cols(history, spec)
                 if raw_hmat.ndim == 2 and raw_hmat.shape[0] > 0:
                     raw_payload["raw_history_len"] = int(raw_hmat.shape[0])
                     raw_payload["raw_history_fp"] = _tsfm_history_fp(raw_hmat, int(context_length))
                     raw_payload["allow_raw_fallback"] = True
+                    sub_seg_cache = _extract_embedded_segment_id(
+                        history, expected_len=int(raw_hmat.shape[0])
+                    )
+                else:
+                    raw_hmat = None
             except Exception:
-                pass
+                raw_hmat = None
         raw_arrays: dict[str, np.ndarray] | None = None
+        fcov_mat: np.ndarray | None = None
+        fcov_cols: list[str] = []
+        f2p_raw_list: list[int] | None = None
+        caller_passed_future = False
         if future is not None and (use_known_future is None or bool(use_known_future)):
             fcov_mat, fcov_cols = _to_future_array_with_cols(future, requested_columns=req_fcols)
             if eff_roles is not None and fcov_cols:
@@ -1178,15 +1335,146 @@ def forecast_tsfm(
                 if sorted_masked:
                     wire_params["masked_future_columns"] = sorted_masked
             if fcov_mat.size > 0:
+                caller_passed_future = True
                 raw_arrays = {{"future_covariates": fcov_mat}}
                 if fcov_cols and "future_columns" not in wire_params:
                     wire_params["future_columns"] = fcov_cols
                 if future_to_past_col_map is not None:
-                    raw_arrays["future_to_past_col_map"] = np.asarray(
-                        future_to_past_col_map, dtype=np.int32
-                    ).reshape(-1)
-        result, _ = _dispatch("forecast_tsfm", raw_payload, raw_arrays)
+                    f2p_arr_raw = np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+                    raw_arrays["future_to_past_col_map"] = f2p_arr_raw
+                    f2p_raw_list = [int(v) for v in f2p_arr_raw.tolist()]
+            else:
+                raw_payload["empty_future"] = True
+
+        # Subprocess-local O(1) TSFM stage-dense cache (strictly causal: incorporates history tail,
+        # unmasked future slice, segment_id, mask cols, targets, horizons, and extra options).
+        tsfm_ctx_sig: str | None = None
+        fp_fut_mat: np.ndarray | None = None
+        fp_fcols: list[str] = []
+        can_use_tsfm_local_cache = bool(
+            raw_hmat is not None and raw_hmat.ndim == 2 and raw_hmat.shape[0] > 0
+        )
+        if can_use_tsfm_local_cache and caller_passed_future and fcov_mat is not None:
+            mat_f = np.asarray(fcov_mat, dtype=np.float64)
+            if mat_f.ndim == 1:
+                mat_f = mat_f[:, None]
+            if sorted_masked:
+                if fcov_cols and len(fcov_cols) == mat_f.shape[-1]:
+                    mask_set = set(sorted_masked)
+                    keep_idx = [j for j, c in enumerate(fcov_cols) if c not in mask_set]
+                    if keep_idx:
+                        fp_fut_mat = np.ascontiguousarray(mat_f[:, keep_idx], dtype=np.float64)
+                        fp_fcols = [fcov_cols[j] for j in keep_idx]
+                    else:
+                        fp_fut_mat = None
+                        fp_fcols = []
+                else:
+                    can_use_tsfm_local_cache = False
+            else:
+                fp_fut_mat = mat_f
+                fp_fcols = list(fcov_cols)
+
+        if can_use_tsfm_local_cache and raw_hmat is not None:
+            tsfm_ctx_sig = _tsfm_stage_cache_context_sig(
+                str(model_id),
+                spec if isinstance(spec, Mapping) else None,
+                raw_hcols,
+                fp_fcols,
+                sorted_masked,
+                use_known_future,
+                int(context_length),
+                caller_passed_future,
+                sub_seg_cache is not None,
+                f2p_raw_list,
+                wire_params,
+            )
+            eff_ctx_local = max(1, int(context_length))
+            use_len_local = min(int(raw_hmat.shape[0]), eff_ctx_local)
+            seg_sl_local = (
+                sub_seg_cache[-use_len_local:]
+                if (sub_seg_cache is not None and int(sub_seg_cache.shape[0]) >= use_len_local)
+                else sub_seg_cache
+            )
+            origin_fp = _tsfm_origin_fingerprint(raw_hmat[-use_len_local:], fp_fut_mat, seg_sl_local)
+            for c_key in reversed(list(_TSFM_STAGE_DENSE_CACHE.keys())):
+                entry = _TSFM_STAGE_DENSE_CACHE.get(c_key)
+                if entry is None or entry.get("ctx_sig") != tsfm_ctx_sig:
+                    continue
+                if bool(entry.get("has_segment", False)) != (sub_seg_cache is not None):
+                    continue
+                if bool(entry.get("caller_passed_future", False)) != caller_passed_future:
+                    continue
+                # Strict causal safety: never serve local cache when future=None while broker used stage_future.
+                if not caller_passed_future and bool(entry.get("has_future", True)):
+                    continue
+                row_fc = entry["lookup"].get(origin_fp)
+                if row_fc is not None:
+                    _TSFM_STAGE_DENSE_CACHE.pop(c_key, None)
+                    _TSFM_STAGE_DENSE_CACHE[c_key] = entry
+                    _TSFM_STAGE_DENSE_CACHE_STATS["hits"] += 1
+                    _TSFM_STAGE_DENSE_CACHE_STATS["local_tsfm_cache_hits"] += 1
+                    targets_c = entry["targets"]
+                    return {{
+                        str(t): [
+                            float("nan") if not math.isfinite(float(v)) else float(v)
+                            for v in row_fc[ti].tolist()
+                        ]
+                        for ti, t in enumerate(targets_c)
+                    }}
+            _TSFM_STAGE_DENSE_CACHE_STATS["misses"] += 1
+            raw_payload["accept_tsfm_stage_cache"] = True
+            raw_payload["caller_has_segment_id"] = sub_seg_cache is not None
+            known_tsfm_keys = [
+                str(ent.get("broker_cache_key") or "")
+                for ent in _TSFM_STAGE_DENSE_CACHE.values()
+                if ent.get("ctx_sig") == tsfm_ctx_sig and ent.get("broker_cache_key")
+            ]
+            if known_tsfm_keys:
+                raw_payload["known_tsfm_stage_cache_keys"] = known_tsfm_keys
+
+        result, out_tsfm = _dispatch("forecast_tsfm", raw_payload, raw_arrays)
         if not result.get("raw_history_mismatch"):
+            tscache_meta = result.get("tsfm_stage_dense_cache")
+            if (
+                tsfm_ctx_sig is not None
+                and isinstance(tscache_meta, Mapping)
+                and "tsfm_stage_fps" in out_tsfm
+                and "tsfm_stage_forecasts" in out_tsfm
+            ):
+                broker_has_fut = bool(tscache_meta.get("has_future", False))
+                if caller_passed_future or not broker_has_fut:
+                    fps_arr = np.asarray(out_tsfm["tsfm_stage_fps"], dtype=np.uint8)
+                    fc_arr = np.asarray(out_tsfm["tsfm_stage_forecasts"], dtype=np.float64)
+                    broker_sc_key = str(tscache_meta.get("cache_key") or "")
+                    sc_targets = [str(t) for t in (tscache_meta.get("targets") or ())]
+                    if (
+                        broker_sc_key
+                        and sc_targets
+                        and fps_arr.ndim == 2
+                        and fps_arr.shape[1] == 16
+                        and fc_arr.shape[0] == fps_arr.shape[0]
+                    ):
+                        lookup_map: dict[bytes, np.ndarray] = {{
+                            fps_arr[i].tobytes(): fc_arr[i] for i in range(int(fps_arr.shape[0]))
+                        }}
+                        local_key = f"{{broker_sc_key}}@{{tsfm_ctx_sig}}"
+                        _TSFM_STAGE_DENSE_CACHE.pop(local_key, None)
+                        _TSFM_STAGE_DENSE_CACHE[local_key] = {{
+                            "ctx_sig": tsfm_ctx_sig,
+                            "broker_cache_key": broker_sc_key,
+                            "stage_fingerprint": broker_sc_key,
+                            "context_length": int(context_length),
+                            "has_future": broker_has_fut,
+                            "caller_passed_future": caller_passed_future,
+                            "has_segment": bool(tscache_meta.get("has_segment_id", False)),
+                            "targets": sc_targets,
+                            "horizons": [int(h) for h in (tscache_meta.get("horizons") or (1,))],
+                            "lookup": lookup_map,
+                        }}
+                        while len(_TSFM_STAGE_DENSE_CACHE) > _MAX_TSFM_LOCAL_CACHE_ENTRIES:
+                            oldest_k = next(iter(_TSFM_STAGE_DENSE_CACHE))
+                            _TSFM_STAGE_DENSE_CACHE.pop(oldest_k, None)
+                        _TSFM_STAGE_DENSE_CACHE_STATS["tables_loaded"] += 1
             return _restore_forecasts(result["forecasts"])
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
