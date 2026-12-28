@@ -1,6 +1,6 @@
 # EcologyRSI-DSH External Baselines — Control World Model @2 Physically Well-Disjoint (`v2_disjoint` / Schema v3) Summary
 
-> **Generated (UTC)**: `2026-12-28T10:59:32Z` | **Protocol**: `v2_disjoint` (`ecogym.external_baseline/3`, `isolation_status=physically_well_disjoint`) | **Stage**: `model_selection` (strict zero-leakage; sealed `validation` / `final_test` untouched) | **Hardware observed**: CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 2 cores), CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores), GPU (NVIDIA L4 (22.0GB)), GPU (Tesla T4 (14.6GB))
+> **Generated (UTC)**: `2026-12-28T11:41:31Z` | **Protocol**: `v2_disjoint` (`ecogym.external_baseline/3`, `isolation_status=physically_well_disjoint`) | **Stage**: `model_selection` (strict zero-leakage; sealed `validation` / `final_test` untouched) | **Hardware observed**: CPU (Intel(R) Xeon(R) CPU @ 2.00GHz, 2 cores), CPU (Intel(R) Xeon(R) CPU @ 2.20GHz, 12 cores), GPU (NVIDIA L4 (22.0GB)), GPU (Tesla T4 (14.6GB))
 
 ## 1. Result Inventory & Coverage Audit (Control World Model)
 
@@ -22,7 +22,7 @@
 | # | Method | Track | Regime | Train (8) | Holdout (2) | All | Δ vs `past_only_eq` | Total Probes | Active Ctrl | Pre-Clip Viol | Gate Status | Wall |
 |---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | 1 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2830 ± 0.0002 | 0.3040 ± 0.0012 | 0.2872 ± 0.0003 | +0.1355 | 74% (35/47) | 81% (30/37) | 0.00% | **Gate-Feasible** | 2247.0s |
-| 2 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2510 ± 0.0009 | 0.2745 ± 0.0001 | 0.2557 ± 0.0007 | +0.1039 | 76% (35/47) | 89% (33/37) | 0.00% | **Gate-Feasible** | 752.3s |
+| 2 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2510 ± 0.0009 | 0.2745 ± 0.0001 | 0.2557 ± 0.0007 | +0.1039 | 76% (36/47) | 89% (33/37) | 0.00% | **Gate-Feasible** | 752.3s |
 | 3 | `Control_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2530 | 0.2660 | 0.2556 | +0.1039 | 70% (33/47) | 84% (31/37) | 0.10% | **Gate-Feasible** | 3.17s |
 | 4 | `expert_equal_history` | Built-in | `R2_static` | 0.2346 | 0.2510 | 0.2379 | +0.0861 | 100% (47/47) | 100% (37/37) | 0.00% | **Gate-Feasible** | 3.87s |
 | 5 | `DLinear_RevIN_Exog` | Track II (R2 Scratch) | `R2_static` | 0.1071 ± 0.0002 | 0.1265 ± 0.0040 | 0.1110 ± 0.0007 | -0.0408 | 91% (43/47) | 95% (35/37) | 0.01% | **Gate-Feasible** | 418.3s |
@@ -39,14 +39,14 @@
 | 6 | `TimesFM25_XReg_Future` | Track I (Foundation) | `R2_static` | 0.3173 | 0.2859 | 0.3110 | +0.1593 | 0.2752 / 0.3301 | 57% (27/47) | 73% (27/37) | 0.14% | `Infeasible` | 4310.4s |
 | 7 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2886 ± 0.0003 | 0.2912 ± 0.0017 | 0.2891 ± 0.0002 | +0.1373 | 0.2586 / 0.2909 | 64% (30/47) | 68% (25/37) | 0.00% | `Infeasible` | 3464.0s |
 | 8 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2830 ± 0.0002 | 0.3040 ± 0.0012 | 0.2872 ± 0.0003 | +0.1355 | 0.2553 / 0.2888 | 74% (35/47) | 81% (30/37) | 0.00% | **Gate-Feasible** | 2247.0s |
-| 9 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2510 ± 0.0009 | 0.2745 ± 0.0001 | 0.2557 ± 0.0007 | +0.1039 | 0.2202 / 0.2551 | 76% (35/47) | 89% (33/37) | 0.00% | **Gate-Feasible** | 752.3s |
+| 9 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2510 ± 0.0009 | 0.2745 ± 0.0001 | 0.2557 ± 0.0007 | +0.1039 | 0.2202 / 0.2551 | 76% (36/47) | 89% (33/37) | 0.00% | **Gate-Feasible** | 752.3s |
 | 10 | `Control_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2530 | 0.2660 | 0.2556 | +0.1039 | 0.2183 / 0.2650 | 70% (33/47) | 84% (31/37) | 0.10% | **Gate-Feasible** | 3.17s |
-| 11 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2321 ± 0.0014 | 0.2828 ± 0.0014 | 0.2422 ± 0.0009 | +0.0905 | 0.2090 / 0.2301 | 59% (27/47) | 70% (25/37) | 0.00% | `Infeasible` | 2071.9s |
+| 11 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2321 ± 0.0014 | 0.2828 ± 0.0014 | 0.2422 ± 0.0009 | +0.0905 | 0.2090 / 0.2301 | 59% (28/47) | 70% (26/37) | 0.00% | `Infeasible` | 2071.9s |
 | 12 | `expert_equal_history` | Built-in | `R2_static` | 0.2346 | 0.2510 | 0.2379 | +0.0861 | 0.2111 / 0.2302 | 100% (47/47) | 100% (37/37) | 0.00% | **Gate-Feasible** | 3.87s |
 | 13 | `Chronos3_Small_Univar` | Track I (Foundation) | `R2_static` | 0.2415 | 0.2209 | 0.2374 | +0.0856 | 0.2141 / 0.2090 | 21% (10/47) | 0% (0/37) | 0.00% | `Infeasible` | 75.7s |
 | 14 | `ExtraTrees_Control` | Track II (R2 Scratch) | `R2_static` | 0.2336 ± 0.0005 | 0.2389 ± 0.0002 | 0.2346 ± 0.0004 | +0.0829 | 0.2141 / 0.2180 | 66% (31/47) | 70% (26/37) | 0.01% | `Infeasible` | 147.5s |
 | 15 | `CatBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2290 ± 0.0018 | 0.2463 ± 0.0044 | 0.2325 ± 0.0023 | +0.0807 | 0.2036 / 0.2190 | 62% (29/47) | 68% (25/37) | 0.00% | `Infeasible` | 244.3s |
-| 16 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2225 ± 0.0016 | 0.2469 ± 0.0018 | 0.2274 ± 0.0013 | +0.0756 | 0.2008 / 0.2146 | 55% (26/47) | 56% (20/37) | 0.00% | `Infeasible` | 129.7s |
+| 16 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2225 ± 0.0016 | 0.2469 ± 0.0018 | 0.2274 ± 0.0013 | +0.0756 | 0.2008 / 0.2146 | 55% (26/47) | 56% (21/37) | 0.00% | `Infeasible` | 129.7s |
 | 17 | `TiRex2_Univar` | Track I (Foundation) | `R2_static` | 0.2278 | 0.2105 | 0.2243 | +0.0725 | 0.2025 / 0.1972 | 21% (10/47) | 0% (0/37) | 0.00% | `Infeasible` | 63.0s |
 | 18 | `LightGBM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2158 ± 0.0007 | 0.2442 ± 0.0024 | 0.2215 ± 0.0008 | +0.0697 | 0.1958 / 0.2087 | 50% (24/47) | 49% (18/37) | 0.00% | `Infeasible` | 70.3s |
 | 19 | `Chronos2_Univar` | Track I (Foundation) | `R2_static` | 0.2215 | 0.2098 | 0.2191 | +0.0674 | 0.1964 / 0.1950 | 21% (10/47) | 0% (0/37) | 0.00% | `Infeasible` | 47.7s |
@@ -59,7 +59,7 @@
 | 26 | `DLinear_Proxy` | Track II (R2 Scratch) | `R2_static` | 0.1344 | 0.1473 | 0.1370 | -0.0148 | 0.1107 / 0.1301 | 21% (10/47) | 0% (0/37) | 0.02% | `Infeasible` | 2.36s |
 | 27 | `DLinear_RevIN_Exog` | Track II (R2 Scratch) | `R2_static` | 0.1071 ± 0.0002 | 0.1265 ± 0.0040 | 0.1110 ± 0.0007 | -0.0408 | 0.0662 / 0.1293 | 91% (43/47) | 95% (35/37) | 0.01% | **Gate-Feasible** | 418.3s |
 | 28 | `recipe_seed_eq` | Built-in | `R2_static` | 0.1094 | 0.1009 | 0.1077 | -0.0441 | 0.0965 / 0.1054 | 21% (10/47) | 0% (0/37) | 0.00% | `Infeasible` | 3.27s |
-| 29 | `TimeXer_RevIN_Future` | Track II (R2 Scratch) | `R2_static` | 0.1023 ± 0.0035 | 0.1146 ± 0.0015 | 0.1047 ± 0.0026 | -0.0470 | 0.0774 / 0.1069 | 52% (25/47) | 42% (16/37) | 0.02% | `Infeasible` | 777.2s |
+| 29 | `TimeXer_RevIN_Future` | Track II (R2 Scratch) | `R2_static` | 0.1023 ± 0.0035 | 0.1146 ± 0.0015 | 0.1047 ± 0.0026 | -0.0470 | 0.0774 / 0.1069 | 52% (24/47) | 42% (16/37) | 0.02% | `Infeasible` | 777.2s |
 | 30 | `naive` | Built-in | `R1_cal_fit` | 0.0000 | 0.0000 | 0.0000 | -0.1518 | 0.0000 / 0.0000 | 20% (9/45) | 0% (0/36) | 0.00% | `Infeasible` | 41.4s |
 
 #### 2.1.C Unseen Holdout Ranking (2 holdout tasks)
@@ -74,11 +74,11 @@
 | 6 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3040 ± 0.0012 | +0.1557 | +0.0529 | 74% (35/47) | 81% (30/37) | 0.00% | **Gate-Feasible** |
 | 7 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2912 ± 0.0017 | +0.1429 | +0.0401 | 64% (30/47) | 68% (25/37) | 0.00% | `Infeasible` |
 | 8 | `TimesFM25_XReg_Future` | Track I (Foundation) | `R2_static` | 0.2859 | +0.1377 | +0.0349 | 57% (27/47) | 73% (27/37) | 0.14% | `Infeasible` |
-| 9 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2828 ± 0.0014 | +0.1346 | +0.0318 | 59% (27/47) | 70% (25/37) | 0.00% | `Infeasible` |
-| 10 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2745 ± 0.0001 | +0.1263 | +0.0235 | 76% (35/47) | 89% (33/37) | 0.00% | **Gate-Feasible** |
+| 9 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2828 ± 0.0014 | +0.1346 | +0.0318 | 59% (28/47) | 70% (26/37) | 0.00% | `Infeasible` |
+| 10 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2745 ± 0.0001 | +0.1263 | +0.0235 | 76% (36/47) | 89% (33/37) | 0.00% | **Gate-Feasible** |
 | 11 | `Control_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2660 | +0.1177 | +0.0149 | 70% (33/47) | 84% (31/37) | 0.10% | **Gate-Feasible** |
 | 12 | `expert_equal_history` | Built-in | `R2_static` | 0.2510 | +0.1028 | +0.0000 | 100% (47/47) | 100% (37/37) | 0.00% | **Gate-Feasible** |
-| 13 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2469 ± 0.0018 | +0.0987 | -0.0041 | 55% (26/47) | 56% (20/37) | 0.00% | `Infeasible` |
+| 13 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2469 ± 0.0018 | +0.0987 | -0.0041 | 55% (26/47) | 56% (21/37) | 0.00% | `Infeasible` |
 | 14 | `CatBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2463 ± 0.0044 | +0.0981 | -0.0047 | 62% (29/47) | 68% (25/37) | 0.00% | `Infeasible` |
 | 15 | `LightGBM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2442 ± 0.0024 | +0.0960 | -0.0068 | 50% (24/47) | 49% (18/37) | 0.00% | `Infeasible` |
 | 16 | `ExtraTrees_Control` | Track II (R2 Scratch) | `R2_static` | 0.2389 ± 0.0002 | +0.0906 | -0.0122 | 66% (31/47) | 70% (26/37) | 0.01% | `Infeasible` |
@@ -93,7 +93,7 @@
 | 25 | `past_only_expert_equal_history` | Built-in | `R2_static` | 0.1483 | +0.0000 | -0.1028 | 21% (10/47) | 0% (0/37) | 0.01% | `Infeasible` |
 | 26 | `DLinear_Proxy` | Track II (R2 Scratch) | `R2_static` | 0.1473 | -0.0010 | -0.1038 | 21% (10/47) | 0% (0/37) | 0.02% | `Infeasible` |
 | 27 | `DLinear_RevIN_Exog` | Track II (R2 Scratch) | `R2_static` | 0.1265 ± 0.0040 | -0.0217 | -0.1245 | 91% (43/47) | 95% (35/37) | 0.01% | **Gate-Feasible** |
-| 28 | `TimeXer_RevIN_Future` | Track II (R2 Scratch) | `R2_static` | 0.1146 ± 0.0015 | -0.0337 | -0.1365 | 52% (25/47) | 42% (16/37) | 0.02% | `Infeasible` |
+| 28 | `TimeXer_RevIN_Future` | Track II (R2 Scratch) | `R2_static` | 0.1146 ± 0.0015 | -0.0337 | -0.1365 | 52% (24/47) | 42% (16/37) | 0.02% | `Infeasible` |
 | 29 | `recipe_seed_eq` | Built-in | `R2_static` | 0.1009 | -0.0473 | -0.1501 | 21% (10/47) | 0% (0/37) | 0.00% | `Infeasible` |
 | 30 | `naive` | Built-in | `R1_cal_fit` | 0.0000 | -0.1483 | -0.2510 | 20% (9/45) | 0% (0/36) | 0.00% | `Infeasible` |
 
@@ -114,7 +114,7 @@
 |---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | 1 | `TiRex2_Multivar` | Track I (Foundation) | `R2_static` | 0.3105 | 0.3648 | 0.3286 | +0.1758 | 74% (20/27) | 86% (18/21) | 0.00% | **Gate-Feasible** | 428.0s |
 | 2 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2781 ± 0.0004 | 0.3040 ± 0.0012 | 0.2867 ± 0.0004 | +0.1340 | 74% (20/27) | 81% (17/21) | 0.00% | **Gate-Feasible** | 1312.9s |
-| 3 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2364 ± 0.0008 | 0.2745 ± 0.0001 | 0.2491 ± 0.0006 | +0.0963 | 73% (19/27) | 86% (18/21) | 0.00% | **Gate-Feasible** | 435.8s |
+| 3 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2364 ± 0.0008 | 0.2745 ± 0.0001 | 0.2491 ± 0.0006 | +0.0963 | 73% (20/27) | 86% (18/21) | 0.00% | **Gate-Feasible** | 435.8s |
 | 4 | `expert_equal_history` | Built-in | `R2_static` | 0.2275 | 0.2510 | 0.2353 | +0.0826 | 100% (27/27) | 100% (21/21) | 0.00% | **Gate-Feasible** | 2.30s |
 | 5 | `ExtraTrees_Control` | Track II (R2 Scratch) | `R2_static` | 0.2126 ± 0.0006 | 0.2389 ± 0.0002 | 0.2213 ± 0.0005 | +0.0686 | 72% (19/27) | 78% (16/21) | 0.01% | **Gate-Feasible** | 86.7s |
 | 6 | `DLinear_RevIN_Exog` | Track II (R2 Scratch) | `R2_static` | 0.0973 ± 0.0003 | 0.1265 ± 0.0040 | 0.1070 ± 0.0015 | -0.0457 | 89% (24/27) | 90% (19/21) | 0.01% | **Gate-Feasible** | 222.9s |
@@ -131,7 +131,7 @@
 | 6 | `TimesFM25_XReg_Future` | Track I (Foundation) | `R2_static` | 0.3208 | 0.2859 | 0.3092 | +0.1564 | 0.2658 / 0.3268 | 52% (14/27) | 67% (14/21) | 0.19% | `Infeasible` | 2575.3s |
 | 7 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2875 ± 0.0001 | 0.2912 ± 0.0017 | 0.2887 ± 0.0006 | +0.1360 | 0.2492 / 0.2912 | 67% (18/27) | 71% (15/21) | 0.00% | `Infeasible` | 2015.7s |
 | 8 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2781 ± 0.0004 | 0.3040 ± 0.0012 | 0.2867 ± 0.0004 | +0.1340 | 0.2469 / 0.2843 | 74% (20/27) | 81% (17/21) | 0.00% | **Gate-Feasible** | 1312.9s |
-| 9 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2364 ± 0.0008 | 0.2745 ± 0.0001 | 0.2491 ± 0.0006 | +0.0963 | 0.2061 / 0.2437 | 73% (19/27) | 86% (18/21) | 0.00% | **Gate-Feasible** | 435.8s |
+| 9 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2364 ± 0.0008 | 0.2745 ± 0.0001 | 0.2491 ± 0.0006 | +0.0963 | 0.2061 / 0.2437 | 73% (20/27) | 86% (18/21) | 0.00% | **Gate-Feasible** | 435.8s |
 | 10 | `Control_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2372 | 0.2660 | 0.2468 | +0.0940 | 0.1990 / 0.2606 | 63% (17/27) | 76% (16/21) | 0.12% | `Infeasible` | 1.86s |
 | 11 | `Chronos3_Small_Univar` | Track I (Foundation) | `R2_static` | 0.2505 | 0.2209 | 0.2406 | +0.0879 | 0.2080 / 0.2068 | 22% (6/27) | 0% (0/21) | 0.00% | `Infeasible` | 45.9s |
 | 12 | `expert_equal_history` | Built-in | `R2_static` | 0.2275 | 0.2510 | 0.2353 | +0.0826 | 0.2028 / 0.2273 | 100% (27/27) | 100% (21/21) | 0.00% | **Gate-Feasible** | 2.30s |
@@ -140,7 +140,7 @@
 | 15 | `CatBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2158 ± 0.0018 | 0.2463 ± 0.0044 | 0.2260 ± 0.0023 | +0.0732 | 0.1898 / 0.2173 | 59% (16/27) | 67% (14/21) | 0.00% | `Infeasible` | 149.6s |
 | 16 | `Chronos2_Univar` | Track I (Foundation) | `R2_static` | 0.2291 | 0.2098 | 0.2226 | +0.0699 | 0.1918 / 0.1929 | 22% (6/27) | 0% (0/21) | 0.00% | `Infeasible` | 30.5s |
 | 17 | `ExtraTrees_Control` | Track II (R2 Scratch) | `R2_static` | 0.2126 ± 0.0006 | 0.2389 ± 0.0002 | 0.2213 ± 0.0005 | +0.0686 | 0.1985 / 0.2047 | 72% (19/27) | 78% (16/21) | 0.01% | **Gate-Feasible** | 86.7s |
-| 18 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2061 ± 0.0029 | 0.2469 ± 0.0018 | 0.2197 ± 0.0021 | +0.0669 | 0.1854 / 0.2123 | 52% (14/27) | 52% (10/21) | 0.00% | `Infeasible` | 78.7s |
+| 18 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2061 ± 0.0029 | 0.2469 ± 0.0018 | 0.2197 ± 0.0021 | +0.0669 | 0.1854 / 0.2123 | 52% (14/27) | 52% (11/21) | 0.00% | `Infeasible` | 78.7s |
 | 19 | `LightGBM_Control` | Track II (R2 Scratch) | `R2_static` | 0.1951 ± 0.0017 | 0.2442 ± 0.0024 | 0.2115 ± 0.0017 | +0.0587 | 0.1796 / 0.2023 | 47% (13/27) | 44% (9/21) | 0.00% | `Infeasible` | 41.0s |
 | 20 | `Online_EW4d_AdaptiveAR` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2180 | 0.1934 | 0.2098 | +0.0570 | 0.1822 / 0.1740 | 22% (6/27) | 0% (0/21) | 0.00% | `Infeasible` | 1.79s |
 | 21 | `TimesFM25_Univar` | Track I (Foundation) | `R2_static` | 0.2189 | 0.1864 | 0.2080 | +0.0553 | 0.1789 / 0.1708 | 22% (6/27) | 0% (0/21) | 0.00% | `Infeasible` | 93.1s |
@@ -167,10 +167,10 @@
 | 7 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2912 ± 0.0017 | +0.1429 | +0.0401 | 67% (18/27) | 71% (15/21) | 0.00% | `Infeasible` |
 | 8 | `TimesFM25_XReg_Future` | Track I (Foundation) | `R2_static` | 0.2859 | +0.1377 | +0.0349 | 52% (14/27) | 67% (14/21) | 0.19% | `Infeasible` |
 | 9 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2828 ± 0.0014 | +0.1346 | +0.0318 | 58% (16/27) | 71% (15/21) | 0.01% | `Infeasible` |
-| 10 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2745 ± 0.0001 | +0.1263 | +0.0235 | 73% (19/27) | 86% (18/21) | 0.00% | **Gate-Feasible** |
+| 10 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2745 ± 0.0001 | +0.1263 | +0.0235 | 73% (20/27) | 86% (18/21) | 0.00% | **Gate-Feasible** |
 | 11 | `Control_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2660 | +0.1177 | +0.0149 | 63% (17/27) | 76% (16/21) | 0.12% | `Infeasible` |
 | 12 | `expert_equal_history` | Built-in | `R2_static` | 0.2510 | +0.1028 | +0.0000 | 100% (27/27) | 100% (21/21) | 0.00% | **Gate-Feasible** |
-| 13 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2469 ± 0.0018 | +0.0987 | -0.0041 | 52% (14/27) | 52% (10/21) | 0.00% | `Infeasible` |
+| 13 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2469 ± 0.0018 | +0.0987 | -0.0041 | 52% (14/27) | 52% (11/21) | 0.00% | `Infeasible` |
 | 14 | `CatBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2463 ± 0.0044 | +0.0981 | -0.0047 | 59% (16/27) | 67% (14/21) | 0.00% | `Infeasible` |
 | 15 | `LightGBM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2442 ± 0.0024 | +0.0960 | -0.0068 | 47% (13/27) | 44% (9/21) | 0.00% | `Infeasible` |
 | 16 | `ExtraTrees_Control` | Track II (R2 Scratch) | `R2_static` | 0.2389 ± 0.0002 | +0.0906 | -0.0122 | 72% (19/27) | 78% (16/21) | 0.01% | **Gate-Feasible** |
@@ -223,24 +223,24 @@
 | 1 | `TabICLv2_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3294 ± 0.0003 | 0.3582 ± 0.0002 | 0.3390 ± 0.0002 | +0.2077 | 0.2605 / 0.5209 | 73% (66/90) | 62% (39/63) | 0.00% | `Infeasible` | 26436.2s |
 | 2 | `TabPFNv2_Pooled` | Track I (Foundation) | `R2_static` | 0.3141 ± 0.0055 | 0.3239 ± 0.0008 | 0.3174 ± 0.0036 | +0.1860 | 0.2355 / 0.5025 | 73% (66/90) | 62% (39/63) | 0.00% | `Infeasible` | 300.9s |
 | 3 | `ExtraTrees_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3072 ± 0.0014 | 0.3261 ± 0.0004 | 0.3135 ± 0.0010 | +0.1821 | 0.2294 / 0.4938 | 56% (50/90) | 37% (23/63) | 0.00% | `Infeasible` | 730.9s |
-| 4 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3038 ± 0.0008 | 0.3175 ± 0.0032 | 0.3084 ± 0.0015 | +0.1770 | 0.2308 / 0.4849 | 77% (70/90) | 67% (43/63) | 0.00% | `Infeasible` | 648.3s |
-| 5 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.3082 ± 0.0006 | 0.2948 ± 0.0003 | 0.3037 ± 0.0004 | +0.1724 | 0.2216 / 0.4669 | 51% (47/90) | 30% (20/63) | 0.00% | `Infeasible` | 74.5s |
-| 6 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.2831 ± 0.0005 | 0.3046 ± 0.0011 | 0.2903 ± 0.0006 | +0.1589 | 0.2007 / 0.4884 | 74% (66/90) | 63% (39/63) | 0.00% | `Infeasible` | 294.8s |
-| 7 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2878 ± 0.0026 | 0.2882 ± 0.0084 | 0.2880 ± 0.0039 | +0.1566 | 0.1990 / 0.4765 | 76% (68/90) | 66% (41/63) | 0.00% | `Infeasible` | 1031.2s |
+| 4 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3038 ± 0.0008 | 0.3175 ± 0.0032 | 0.3084 ± 0.0015 | +0.1770 | 0.2308 / 0.4849 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` | 648.3s |
+| 5 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.3082 ± 0.0006 | 0.2948 ± 0.0003 | 0.3037 ± 0.0004 | +0.1724 | 0.2216 / 0.4669 | 51% (46/90) | 30% (19/63) | 0.00% | `Infeasible` | 74.5s |
+| 6 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.2831 ± 0.0005 | 0.3046 ± 0.0011 | 0.2903 ± 0.0006 | +0.1589 | 0.2007 / 0.4884 | 74% (67/90) | 63% (40/63) | 0.00% | `Infeasible` | 294.8s |
+| 7 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2878 ± 0.0026 | 0.2882 ± 0.0084 | 0.2880 ± 0.0039 | +0.1566 | 0.1990 / 0.4765 | 76% (69/90) | 66% (42/63) | 0.00% | `Infeasible` | 1031.2s |
 | 8 | `Pooled_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2814 | 0.2871 | 0.2833 | +0.1520 | 0.1993 / 0.4642 | 94% (85/90) | 92% (58/63) | 0.00% | **Gate-Feasible** | 9.64s |
 | 9 | `TabM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2801 ± 0.0008 | 0.2853 ± 0.0010 | 0.2818 ± 0.0009 | +0.1505 | 0.1991 / 0.4630 | 91% (82/90) | 87% (55/63) | 0.00% | **Gate-Feasible** | 742.4s |
-| 10 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.2732 ± 0.0003 | 0.2784 ± 0.0028 | 0.2750 ± 0.0008 | +0.1436 | 0.1942 / 0.4423 | 71% (65/90) | 59% (38/63) | 0.00% | `Infeasible` | 147.4s |
+| 10 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.2732 ± 0.0003 | 0.2784 ± 0.0028 | 0.2750 ± 0.0008 | +0.1436 | 0.1942 / 0.4423 | 71% (64/90) | 59% (37/63) | 0.00% | `Infeasible` | 147.4s |
 | 11 | `LightGBM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2736 ± 0.0011 | 0.2701 ± 0.0012 | 0.2724 ± 0.0010 | +0.1411 | 0.1903 / 0.4429 | 90% (81/90) | 86% (54/63) | 0.00% | **Gate-Feasible** | 41.5s |
 | 12 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | `R2_static` | 0.2671 ± 0.0009 | 0.2823 ± 0.0011 | 0.2722 ± 0.0009 | +0.1408 | 0.1975 / 0.4379 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` | 159.3s |
 | 13 | `MDR_SMap_EN` | Track II (R2 Scratch) | `R2_static` | 0.2640 | 0.2882 | 0.2721 | +0.1407 | 0.1783 / 0.4728 | 84% (76/90) | 78% (49/63) | 0.00% | **Gate-Feasible** | 70.8s |
 | 14 | `XGBoost_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2710 ± 0.0008 | 0.2743 ± 0.0004 | 0.2721 ± 0.0005 | +0.1407 | 0.1898 / 0.4427 | 83% (75/90) | 76% (48/63) | 0.00% | **Gate-Feasible** | 55.4s |
-| 15 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2587 ± 0.0035 | 0.2899 ± 0.0018 | 0.2691 ± 0.0029 | +0.1378 | 0.1816 / 0.4532 | 57% (51/90) | 39% (24/63) | 0.00% | `Infeasible` | 72.5s |
+| 15 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2587 ± 0.0035 | 0.2899 ± 0.0018 | 0.2691 ± 0.0029 | +0.1378 | 0.1816 / 0.4532 | 57% (52/90) | 39% (25/63) | 0.00% | `Infeasible` | 72.5s |
 | 16 | `MAR1_Gompertz_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2571 | 0.2878 | 0.2673 | +0.1359 | 0.1699 / 0.4634 | 84% (76/90) | 78% (49/63) | 0.00% | **Gate-Feasible** | 11.2s |
 | 17 | `EDM_SMap` | Track II (R2 Scratch) | `R2_static` | 0.2627 | 0.2680 | 0.2645 | +0.1331 | 0.1665 / 0.4789 | 88% (79/90) | 83% (52/63) | 0.00% | **Gate-Feasible** | 32.5s |
 | 18 | `NSM_UDE_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2698 ± 0.0109 | 0.2537 ± 0.0124 | 0.2644 ± 0.0051 | +0.1331 | 0.1635 / 0.4606 | 88% (79/90) | 83% (52/63) | 0.00% | **Gate-Feasible** | 993.5s |
 | 19 | `Huber_a10` | Track II (R2 Scratch) | `R2_static` | 0.2426 | 0.2952 | 0.2601 | +0.1287 | 0.1688 / 0.4657 | 91% (82/90) | 87% (55/63) | 0.00% | **Gate-Feasible** | 8.24s |
 | 20 | `expert_equal_history` | Built-in | `R2_static` | 0.2304 | 0.2820 | 0.2476 | +0.1162 | 0.1503 / 0.4548 | 100% (90/90) | 100% (63/63) | 0.00% | **Gate-Feasible** | 2.28s |
-| 21 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2536 ± 0.0069 | 0.2298 ± 0.0100 | 0.2457 ± 0.0029 | +0.1143 | 0.1524 / 0.4346 | 77% (70/90) | 67% (43/63) | 0.00% | `Infeasible` | 301.6s |
+| 21 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2536 ± 0.0069 | 0.2298 ± 0.0100 | 0.2457 ± 0.0029 | +0.1143 | 0.1524 / 0.4346 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` | 301.6s |
 | 22 | `gLV_Abundance_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2353 | 0.2470 | 0.2392 | +0.1078 | 0.1253 / 0.4572 | 81% (73/90) | 73% (46/63) | 0.00% | **Gate-Feasible** | 12.7s |
 | 23 | `PySINDy_Discrete_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2289 | 0.2584 | 0.2388 | +0.1074 | 0.1295 / 0.4583 | 53% (48/90) | 33% (21/63) | 0.00% | `Infeasible` | 390.0s |
 | 24 | `GPR_Matern_White` | Track II (R2 Scratch) | `R2_static` | 0.2468 ± 0.0000 | 0.2183 ± 0.0009 | 0.2373 ± 0.0003 | +0.1059 | 0.1316 / 0.4746 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` | 70.8s |
@@ -258,19 +258,19 @@
 | 1 | `TabICLv2_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3582 ± 0.0002 | +0.2053 | +0.0762 | 73% (66/90) | 62% (39/63) | 0.00% | `Infeasible` |
 | 2 | `ExtraTrees_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3261 ± 0.0004 | +0.1732 | +0.0441 | 56% (50/90) | 37% (23/63) | 0.00% | `Infeasible` |
 | 3 | `TabPFNv2_Pooled` | Track I (Foundation) | `R2_static` | 0.3239 ± 0.0008 | +0.1710 | +0.0419 | 73% (66/90) | 62% (39/63) | 0.00% | `Infeasible` |
-| 4 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3175 ± 0.0032 | +0.1646 | +0.0355 | 77% (70/90) | 67% (43/63) | 0.00% | `Infeasible` |
-| 5 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.3046 ± 0.0011 | +0.1517 | +0.0226 | 74% (66/90) | 63% (39/63) | 0.00% | `Infeasible` |
+| 4 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3175 ± 0.0032 | +0.1646 | +0.0355 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` |
+| 5 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.3046 ± 0.0011 | +0.1517 | +0.0226 | 74% (67/90) | 63% (40/63) | 0.00% | `Infeasible` |
 | 6 | `Huber_a10` | Track II (R2 Scratch) | `R2_static` | 0.2952 | +0.1423 | +0.0132 | 91% (82/90) | 87% (55/63) | 0.00% | **Gate-Feasible** |
-| 7 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.2948 ± 0.0003 | +0.1419 | +0.0128 | 51% (47/90) | 30% (20/63) | 0.00% | `Infeasible` |
-| 8 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2899 ± 0.0018 | +0.1370 | +0.0079 | 57% (51/90) | 39% (24/63) | 0.00% | `Infeasible` |
-| 9 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2882 ± 0.0084 | +0.1353 | +0.0062 | 76% (68/90) | 66% (41/63) | 0.00% | `Infeasible` |
+| 7 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.2948 ± 0.0003 | +0.1419 | +0.0128 | 51% (46/90) | 30% (19/63) | 0.00% | `Infeasible` |
+| 8 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2899 ± 0.0018 | +0.1370 | +0.0079 | 57% (52/90) | 39% (25/63) | 0.00% | `Infeasible` |
+| 9 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2882 ± 0.0084 | +0.1353 | +0.0062 | 76% (69/90) | 66% (42/63) | 0.00% | `Infeasible` |
 | 10 | `MDR_SMap_EN` | Track II (R2 Scratch) | `R2_static` | 0.2882 | +0.1353 | +0.0062 | 84% (76/90) | 78% (49/63) | 0.00% | **Gate-Feasible** |
 | 11 | `MAR1_Gompertz_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2878 | +0.1349 | +0.0058 | 84% (76/90) | 78% (49/63) | 0.00% | **Gate-Feasible** |
 | 12 | `Pooled_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.2871 | +0.1342 | +0.0051 | 94% (85/90) | 92% (58/63) | 0.00% | **Gate-Feasible** |
 | 13 | `TabM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2853 ± 0.0010 | +0.1323 | +0.0032 | 91% (82/90) | 87% (55/63) | 0.00% | **Gate-Feasible** |
 | 14 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | `R2_static` | 0.2823 ± 0.0011 | +0.1294 | +0.0003 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` |
 | 15 | `expert_equal_history` | Built-in | `R2_static` | 0.2820 | +0.1291 | +0.0000 | 100% (90/90) | 100% (63/63) | 0.00% | **Gate-Feasible** |
-| 16 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.2784 ± 0.0028 | +0.1255 | -0.0036 | 71% (65/90) | 59% (38/63) | 0.00% | `Infeasible` |
+| 16 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.2784 ± 0.0028 | +0.1255 | -0.0036 | 71% (64/90) | 59% (37/63) | 0.00% | `Infeasible` |
 | 17 | `XGBoost_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2743 ± 0.0004 | +0.1213 | -0.0077 | 83% (75/90) | 76% (48/63) | 0.00% | **Gate-Feasible** |
 | 18 | `LightGBM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.2701 ± 0.0012 | +0.1172 | -0.0119 | 90% (81/90) | 86% (54/63) | 0.00% | **Gate-Feasible** |
 | 19 | `EDM_SMap` | Track II (R2 Scratch) | `R2_static` | 0.2680 | +0.1151 | -0.0140 | 88% (79/90) | 83% (52/63) | 0.00% | **Gate-Feasible** |
@@ -278,7 +278,7 @@
 | 21 | `PySINDy_Discrete_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2584 | +0.1054 | -0.0237 | 53% (48/90) | 33% (21/63) | 0.00% | `Infeasible` |
 | 22 | `NSM_UDE_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2537 ± 0.0124 | +0.1007 | -0.0284 | 88% (79/90) | 83% (52/63) | 0.00% | **Gate-Feasible** |
 | 23 | `gLV_Abundance_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2470 | +0.0941 | -0.0350 | 81% (73/90) | 73% (46/63) | 0.00% | **Gate-Feasible** |
-| 24 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2298 ± 0.0100 | +0.0769 | -0.0522 | 77% (70/90) | 67% (43/63) | 0.00% | `Infeasible` |
+| 24 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2298 ± 0.0100 | +0.0769 | -0.0522 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` |
 | 25 | `GPR_Matern_White` | Track II (R2 Scratch) | `R2_static` | 0.2183 ± 0.0009 | +0.0654 | -0.0637 | 77% (69/90) | 67% (42/63) | 0.00% | `Infeasible` |
 | 26 | `past_only_expert_equal_history` | Built-in | `R2_static` | 0.1529 | +0.0000 | -0.1291 | 70% (63/90) | 57% (36/63) | 0.00% | `Infeasible` |
 | 27 | `Univar_AR1` | Track II (R2 Scratch) | `R2_static` | 0.1068 | -0.0462 | -0.1753 | 30% (27/90) | 0% (0/63) | 0.00% | `Infeasible` |
@@ -290,9 +290,9 @@
 
 | Evaluation Track | Best Gate-Feasible (All) | Best Overall (All) | Best on Holdout | Best Active Control Probes |
 |---|---|---|---|---|
-| Track I · Foundation (Zero-Shot/ICL) | *None feasible* | `TabPFNv2_Pooled` (`0.3174 ± 0.0036`) | `TabPFNv2_Pooled` (`0.3239 ± 0.0008`) | `TabICLv2_Pooled` (63% (39/63)) |
+| Track I · Foundation (Zero-Shot/ICL) | *None feasible* | `TabPFNv2_Pooled` (`0.3174 ± 0.0036`) | `TabPFNv2_Pooled` (`0.3239 ± 0.0008`) | `TabICLv2_Pooled` (63% (40/63)) |
 | Track II · R2 From-Scratch | `Pooled_Ridge` (`0.2833`) | `Pooled_ET_Residual` (`0.3037 ± 0.0004`) | `Huber_a10` (`0.2952`) | `Pooled_Ridge` (92% (58/63)) |
-| Track III · R3 Online Causal | *None feasible* | `TabICLv2_Online` (`0.3390 ± 0.0002`) | `TabICLv2_Online` (`0.3582 ± 0.0002`) | `CatBoost_Online` (67% (43/63)) |
+| Track III · R3 Online Causal | *None feasible* | `TabICLv2_Online` (`0.3390 ± 0.0002`) | `TabICLv2_Online` (`0.3582 ± 0.0002`) | `CatBoost_Online` (67% (42/63)) |
 | Built-in Reference | `expert_equal_history` (`0.2476`) | `expert_equal_history` (`0.2476`) | `expert_equal_history` (`0.2820`) | `expert_equal_history` (100% (63/63)) |
 
 ### 2.4 Suite `ecology.control.cross_domain@2` (8 train + 4 holdout · `physically_well_disjoint`)
@@ -506,7 +506,7 @@
 | 8 | `Online_CatBoost` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2365 ± 0.0002 | 0.3060 ± 0.0015 | 0.2504 ± 0.0003 | +0.1101 | 0.2063 / 0.2472 | 61% (14/23) | 78% (14/18) | 0.00% | `Infeasible` | 0.2961 / 0.2433 / 0.2119 | 888.0s |
 | 9 | `Online_ExtraTrees_Refit` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.2399 ± 0.0006 | 0.2785 ± 0.0017 | 0.2476 ± 0.0006 | +0.1073 | 0.2065 / 0.2407 | 52% (12/23) | 67% (12/18) | 0.00% | `Infeasible` | 0.2906 / 0.2368 / 0.2154 | 1522.9s |
 | 10 | `TabM_Control` | Track II (R2 Scratch) | `R2_static` | 0.2303 ± 0.0016 | 0.2797 ± 0.0014 | 0.2402 ± 0.0015 | +0.0998 | 0.1885 / 0.2518 | 67% (15/23) | 85% (15/18) | 0.00% | `Infeasible` | 0.2987 / 0.2142 / 0.2076 | 318.6s |
-| 11 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2139 ± 0.0025 | 0.3103 ± 0.0007 | 0.2332 ± 0.0019 | +0.0929 | 0.1843 / 0.2455 | 46% (10/23) | 59% (10/18) | 0.00% | `Infeasible` | 0.3007 / 0.2174 / 0.1815 | 756.8s |
+| 11 | `TabICLv2_Control` | Track I (Foundation) | `R2_static` | 0.2139 ± 0.0025 | 0.3103 ± 0.0007 | 0.2332 ± 0.0019 | +0.0929 | 0.1843 / 0.2455 | 46% (11/23) | 59% (11/18) | 0.00% | `Infeasible` | 0.3007 / 0.2174 / 0.1815 | 756.8s |
 | 12 | `expert_equal_history` | Built-in | `R2_static` | 0.2147 | 0.2557 | 0.2229 | +0.0826 | 0.1853 / 0.2295 | 100% (23/23) | 100% (18/18) | 0.00% | **Gate-Feasible** | 0.2732 / 0.2139 / 0.1815 | 1.71s |
 | 13 | `CatBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2070 ± 0.0013 | 0.2629 ± 0.0047 | 0.2182 ± 0.0018 | +0.0779 | 0.1777 / 0.2152 | 45% (10/23) | 56% (10/18) | 0.00% | `Infeasible` | 0.2752 / 0.1971 / 0.1823 | 118.8s |
 | 14 | `XGBoost_Control` | Track II (R2 Scratch) | `R2_static` | 0.2045 ± 0.0024 | 0.2632 ± 0.0013 | 0.2163 ± 0.0019 | +0.0759 | 0.1788 / 0.2092 | 33% (8/23) | 41% (7/18) | 0.00% | `Infeasible` | 0.2686 / 0.1980 / 0.1822 | 63.8s |
@@ -659,7 +659,7 @@
 | 21 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2230 ± 0.0002 | 0.3204 ± 0.0003 | 0.2554 ± 0.0003 | +0.0869 | 0.1544 / 0.4610 | 55% (26/48) | 34% (11/33) | 0.00% | `Infeasible` | 0.2424 / 0.3016 / 0.2223 | 32.6s |
 | 22 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | `R2_static` | 0.2244 ± 0.0019 | 0.3142 ± 0.0022 | 0.2544 ± 0.0017 | +0.0858 | 0.1550 / 0.4534 | 76% (36/48) | 65% (21/33) | 0.00% | `Infeasible` | 0.2317 / 0.2919 / 0.2395 | 70.6s |
 | 23 | `gLV_Abundance_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.2248 | 0.3067 | 0.2521 | +0.0835 | 0.1286 / 0.5016 | 77% (37/48) | 67% (22/33) | 0.00% | `Infeasible` | 0.2283 / 0.2810 / 0.2471 | 5.19s |
-| 24 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2187 ± 0.0049 | 0.2722 ± 0.0061 | 0.2365 ± 0.0022 | +0.0679 | 0.1274 / 0.4544 | 76% (37/48) | 65% (22/33) | 0.00% | `Infeasible` | 0.1964 / 0.2688 / 0.2444 | 124.4s |
+| 24 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2187 ± 0.0049 | 0.2722 ± 0.0061 | 0.2365 ± 0.0022 | +0.0679 | 0.1274 / 0.4544 | 76% (36/48) | 65% (21/33) | 0.00% | `Infeasible` | 0.1964 / 0.2688 / 0.2444 | 124.4s |
 | 25 | `PySINDy_Discrete_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.1993 | 0.2953 | 0.2313 | +0.0627 | 0.1006 / 0.4891 | 40% (19/48) | 12% (4/33) | 0.00% | `Infeasible` | 0.2253 / 0.2559 / 0.2127 | 135.8s |
 | 26 | `past_only_expert_equal_history` | Built-in | `R2_static` | 0.1495 | 0.2067 | 0.1686 | +0.0000 | 0.0994 / 0.2766 | 69% (33/48) | 55% (18/33) | 0.00% | `Infeasible` | 0.1021 / 0.2033 / 0.2003 | 0.68s |
 | 27 | `Univar_AR1` | Track II (R2 Scratch) | `R2_static` | 0.1015 | 0.1356 | 0.1129 | -0.0557 | 0.0538 / 0.2162 | 31% (15/48) | 0% (0/33) | 0.00% | `Infeasible` | 0.0880 / 0.1273 / 0.1234 | 0.48s |
@@ -708,18 +708,18 @@
 |---:|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|---:|
 | 1 | `TabICLv2_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3683 ± 0.0008 | 0.3118 ± 0.0009 | 0.3495 ± 0.0002 | +0.2553 | 0.2909 / 0.4980 | 76% (32/42) | 67% (20/30) | 0.00% | `Infeasible` | 0.2902 / 0.3467 / 0.4115 | 16454.5s |
 | 2 | `ExtraTrees_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3743 ± 0.0018 | 0.2934 ± 0.0008 | 0.3473 ± 0.0011 | +0.2531 | 0.2826 / 0.4963 | 58% (24/42) | 41% (12/30) | 0.00% | `Infeasible` | 0.2995 / 0.3518 / 0.3906 | 267.0s |
-| 3 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3555 ± 0.0022 | 0.2965 ± 0.0015 | 0.3359 ± 0.0014 | +0.2417 | 0.2859 / 0.4747 | 74% (32/42) | 63% (20/30) | 0.00% | `Infeasible` | 0.2840 / 0.3392 / 0.3844 | 236.9s |
-| 4 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.3649 ± 0.0013 | 0.2468 ± 0.0015 | 0.3255 ± 0.0007 | +0.2313 | 0.2626 / 0.4582 | 56% (24/42) | 38% (12/30) | 0.00% | `Infeasible` | 0.2587 / 0.3431 / 0.3748 | 42.0s |
+| 3 | `CatBoost_Online` | Track III (R3 Online) | `R3_online` *(TTA)* | 0.3555 ± 0.0022 | 0.2965 ± 0.0015 | 0.3359 ± 0.0014 | +0.2417 | 0.2859 / 0.4747 | 74% (31/42) | 63% (19/30) | 0.00% | `Infeasible` | 0.2840 / 0.3392 / 0.3844 | 236.9s |
+| 4 | `Pooled_ET_Residual` | Track II (R2 Scratch) | `R2_static` | 0.3649 ± 0.0013 | 0.2468 ± 0.0015 | 0.3255 ± 0.0007 | +0.2313 | 0.2626 / 0.4582 | 56% (23/42) | 38% (11/30) | 0.00% | `Infeasible` | 0.2587 / 0.3431 / 0.3748 | 42.0s |
 | 5 | `TabPFNv2_Pooled` | Track I (Foundation) | `R2_static` | 0.3479 ± 0.0089 | 0.2775 ± 0.0025 | 0.3244 ± 0.0054 | +0.2302 | 0.2632 / 0.4809 | 71% (30/42) | 59% (18/30) | 0.00% | `Infeasible` | 0.2768 / 0.3221 / 0.3742 | 184.2s |
-| 6 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.3372 ± 0.0015 | 0.2532 ± 0.0080 | 0.3092 ± 0.0024 | +0.2150 | 0.2378 / 0.4712 | 71% (29/42) | 59% (17/30) | 0.00% | `Infeasible` | 0.2659 / 0.3135 / 0.3482 | 598.1s |
+| 6 | `RealMLP_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.3372 ± 0.0015 | 0.2532 ± 0.0080 | 0.3092 ± 0.0024 | +0.2150 | 0.2378 / 0.4712 | 71% (30/42) | 59% (18/30) | 0.00% | `Infeasible` | 0.2659 / 0.3135 / 0.3482 | 598.1s |
 | 7 | `Pooled_Ridge` | Track II (R2 Scratch) | `R2_static` | 0.3096 | 0.2529 | 0.2907 | +0.1966 | 0.2230 / 0.4543 | 90% (38/42) | 87% (26/30) | 0.00% | **Gate-Feasible** | 0.2530 / 0.3104 / 0.3087 | 3.97s |
 | 8 | `CatBoost_Pooled_Huber` | Track II (R2 Scratch) | `R2_static` | 0.3098 ± 0.0001 | 0.2505 ± 0.0012 | 0.2901 ± 0.0003 | +0.1959 | 0.2399 / 0.4224 | 79% (33/42) | 70% (21/30) | 0.00% | **Gate-Feasible** | 0.2474 / 0.2964 / 0.3264 | 88.6s |
-| 9 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.3162 ± 0.0008 | 0.2304 ± 0.0032 | 0.2876 ± 0.0015 | +0.1934 | 0.2218 / 0.4323 | 70% (30/42) | 58% (18/30) | 0.00% | `Infeasible` | 0.2464 / 0.2911 / 0.3253 | 79.6s |
+| 9 | `CatBoost_Pooled_RMSE` | Track II (R2 Scratch) | `R2_static` | 0.3162 ± 0.0008 | 0.2304 ± 0.0032 | 0.2876 ± 0.0015 | +0.1934 | 0.2218 / 0.4323 | 70% (29/42) | 58% (17/30) | 0.00% | `Infeasible` | 0.2464 / 0.2911 / 0.3253 | 79.6s |
 | 10 | `TabM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.3105 ± 0.0010 | 0.2337 ± 0.0042 | 0.2849 ± 0.0016 | +0.1908 | 0.2170 / 0.4471 | 83% (35/42) | 77% (23/30) | 0.00% | **Gate-Feasible** | 0.2462 / 0.2991 / 0.3095 | 453.3s |
 | 11 | `LightGBM_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.3112 ± 0.0016 | 0.2280 ± 0.0018 | 0.2834 ± 0.0014 | +0.1893 | 0.2188 / 0.4271 | 83% (35/42) | 77% (23/30) | 0.00% | **Gate-Feasible** | 0.2389 / 0.2904 / 0.3210 | 22.9s |
 | 12 | `Pooled_ET_Direct` | Track II (R2 Scratch) | `R2_static` | 0.2945 ± 0.0068 | 0.2595 ± 0.0036 | 0.2828 ± 0.0057 | +0.1886 | 0.2087 / 0.4453 | 60% (25/42) | 44% (13/30) | 0.00% | `Infeasible` | 0.2691 / 0.2829 / 0.2964 | 39.9s |
 | 13 | `XGBoost_Pooled` | Track II (R2 Scratch) | `R2_static` | 0.3068 ± 0.0020 | 0.2275 ± 0.0020 | 0.2804 ± 0.0013 | +0.1862 | 0.2167 / 0.4236 | 71% (30/42) | 60% (18/30) | 0.00% | `Infeasible` | 0.2280 / 0.2865 / 0.3266 | 31.7s |
-| 14 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.2977 ± 0.0010 | 0.2229 ± 0.0017 | 0.2728 ± 0.0012 | +0.1786 | 0.1949 / 0.4608 | 75% (31/42) | 66% (19/30) | 0.00% | `Infeasible` | 0.2025 / 0.2747 / 0.3411 | 175.9s |
+| 14 | `TabICLv2_Pooled` | Track I (Foundation) | `R2_static` | 0.2977 ± 0.0010 | 0.2229 ± 0.0017 | 0.2728 ± 0.0012 | +0.1786 | 0.1949 / 0.4608 | 75% (32/42) | 66% (20/30) | 0.00% | `Infeasible` | 0.2025 / 0.2747 / 0.3411 | 175.9s |
 | 15 | `NSM_UDE_Pulse` | Track II (R2 Scratch) | `R2_static` | 0.3006 ± 0.0205 | 0.2121 ± 0.0307 | 0.2711 ± 0.0075 | +0.1769 | 0.1866 / 0.4377 | 90% (38/42) | 87% (26/30) | 0.00% | **Gate-Feasible** | 0.2271 / 0.2929 / 0.2933 | 594.3s |
 | 16 | `MDR_SMap_EN` | Track II (R2 Scratch) | `R2_static` | 0.2822 | 0.2252 | 0.2632 | +0.1690 | 0.1866 / 0.4403 | 86% (36/42) | 80% (24/30) | 0.00% | **Gate-Feasible** | 0.2329 / 0.2794 / 0.2773 | 40.7s |
 | 17 | `MiRNN_Masked` | Track II (R2 Scratch) | `R2_static` | 0.2885 ± 0.0179 | 0.1875 ± 0.0254 | 0.2548 ± 0.0078 | +0.1606 | 0.1774 / 0.4149 | 78% (33/42) | 69% (21/30) | 0.00% | `Infeasible` | 0.2055 / 0.2763 / 0.2826 | 177.2s |

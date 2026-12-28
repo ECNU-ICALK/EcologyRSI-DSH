@@ -1934,9 +1934,12 @@ class OnlineExtraTreesRefitPredictor:
                 key = (tname, h)
                 if key in self.models_:
                     x_te = self.preprocessors_[key].transform(x_raw)
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore")
-                        r_hat = np.asarray(self.models_[key].predict(x_te), dtype=np.float64)
+                    if x_te.shape[0] == 1:
+                        r_hat = np.array([_fast_extratrees_predict_one(self.models_[key], x_te)], dtype=np.float64)
+                    else:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            r_hat = np.asarray(self.models_[key].predict(x_te), dtype=np.float64)
                     preds[:, hi] = np.where(np.isfinite(r_hat), anchor + r_hat, anchor)
                 else:
                     preds[:, hi] = anchor
@@ -2140,9 +2143,16 @@ class OnlineCatBoostRefitPredictor:
                 )
                 key = (tname, h)
                 if key in self.models_:
+                    est = self.models_[key]
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
-                        r_hat = np.asarray(self.models_[key].predict(x_raw), dtype=np.float64)
+                        if x_raw.shape[0] <= 8:
+                            try:
+                                r_hat = np.asarray(est.predict(x_raw, thread_count=1), dtype=np.float64)
+                            except TypeError:
+                                r_hat = np.asarray(est.predict(x_raw), dtype=np.float64)
+                        else:
+                            r_hat = np.asarray(est.predict(x_raw), dtype=np.float64)
                     preds[:, hi] = np.where(np.isfinite(r_hat), anchor + r_hat, anchor)
                 else:
                     preds[:, hi] = anchor

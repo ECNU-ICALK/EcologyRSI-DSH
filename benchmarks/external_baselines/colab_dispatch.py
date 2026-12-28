@@ -1677,7 +1677,7 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
             profile = "gpu" if str(args.gpu).lower() != "none" else "cpu"
             setup_code = textwrap.dedent(
                 f"""
-                import os, subprocess, sys, tarfile
+                import inspect, os, shutil, subprocess, sys, tarfile
                 from pathlib import Path
 
                 work = Path("{REMOTE_WORK_ROOT}")
@@ -1687,12 +1687,16 @@ def cmd_run_v2(args: argparse.Namespace) -> int:
                 for d in (work, data, results, hf_cache):
                     d.mkdir(parents=True, exist_ok=True)
 
+                tar_kw = {{"filter": "data"}} if "filter" in inspect.signature(tarfile.TarFile.extractall).parameters else {{}}
+                for stale_dir in (work / "src", work / "benchmarks", work / "repo" / "src", work / "repo" / "benchmarks"):
+                    if stale_dir.is_dir():
+                        shutil.rmtree(stale_dir, ignore_errors=True)
                 with tarfile.open("/content/ecogym_code.tar.gz", "r:gz") as tf:
-                    tf.extractall(work)
+                    tf.extractall(work, **tar_kw)
                 agc_tgz = Path("/content/agc_data.tar.gz")
                 if agc_tgz.is_file():
                     with tarfile.open(agc_tgz, "r:gz") as tf:
-                        tf.extractall(data)
+                        tf.extractall(data, **tar_kw)
 
                 env = os.environ.copy()
                 env["MPLBACKEND"] = "Agg"
@@ -1970,7 +1974,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_v2.add_argument("--include-chronos3", action="store_true")
     sp_v2.add_argument("--skip-cpu", action="store_true")
     sp_v2.add_argument("--skip-gpu", action="store_true")
-    sp_v2.add_argument("--n-jobs", type=int, default=4)
+    sp_v2.add_argument("--n-jobs", type=int, default=8)
     sp_v2.add_argument("--code-tarball", default=None)
     sp_v2.add_argument("--data-tarball", default=None)
     sp_v2.add_argument("--data-root", default=str(DEFAULT_LOCAL_DATA_ROOT))

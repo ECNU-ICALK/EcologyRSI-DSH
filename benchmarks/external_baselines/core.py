@@ -1355,6 +1355,7 @@ def save_result_json(path: str | Path, payload: Mapping[str, Any]) -> Path:
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -3027,6 +3028,7 @@ def evaluate_method(
 
         has_causal_batch = callable(getattr(predictor, "predict_causal", None))
         has_online_causal = callable(getattr(predictor, "predict_online_causal", None))
+        has_online_with_probes = callable(getattr(predictor, "predict_online_with_probes", None))
         has_probe_causal = callable(getattr(predictor, "predict_probe_causal", None))
         has_step = callable(getattr(predictor, "forecast_step", None))
         has_forecast = callable(getattr(predictor, "forecast", None))
@@ -3052,7 +3054,7 @@ def evaluate_method(
         precomputed_probe_preds: list[np.ndarray] | None = None
 
         if will_run_probes:
-            if regime == "R3_online" and not has_online_causal and (has_step or has_forecast):
+            if regime == "R3_online" and not has_online_causal and (has_online_with_probes or has_step or has_forecast):
                 planned_origins = _plan_probe_origins(
                     bench,
                     stage,
@@ -3073,7 +3075,7 @@ def evaluate_method(
                         )
                         for orig in planned_origins
                     ]
-                    if (not has_probe_causal) and has_step and any(
+                    if (not has_online_with_probes) and (not has_probe_causal) and has_step and any(
                         sc.has_history_perturbation for sc in planned_scenarios
                     ):
                         fitted_snapshot = _clone_predictor_or_none(predictor)
@@ -3087,6 +3089,17 @@ def evaluate_method(
                 batch = CausalBatch(bench, stream, data, spec, regime=regime)
                 raw = predictor.predict_online_causal(batch)
                 predicted = _extract_batch_forecast(raw, targets, horizons, data.size)
+            elif has_online_with_probes:
+                predicted, precomputed_probe_preds = predictor.predict_online_with_probes(
+                    stream,
+                    raw_stream,
+                    bench.frame.step,
+                    targets,
+                    horizons,
+                    planned_scenarios or (),
+                )
+                if not planned_scenarios:
+                    precomputed_probe_preds = None
             elif has_step or has_forecast:
                 if planned_scenarios:
                     predicted, precomputed_probe_preds = _run_stream_with_probes(
@@ -3761,20 +3774,31 @@ def _aggregate_probe_summary(task_items: Sequence[Mapping[str, Any]]) -> dict[st
                 failed_names.append(s_fn)
     if tasks_with_probes == 0:
         return None
+    agg_passed = (
+        max(0, min(evaluated_total, int(round(weighted_passed))))
+        if evaluated_total > 0
+        else passed_total
+    )
+    agg_failed = max(0, evaluated_total - agg_passed) if evaluated_total > 0 else failed_total
     out: dict[str, Any] = {
         "tasks_evaluated": tasks_with_probes,
         "tasks_all_passed": tasks_all_passed,
         "evaluated": evaluated_total,
-        "passed": passed_total,
-        "failed": failed_total,
+        "passed": agg_passed,
+        "failed": agg_failed,
         "skipped": skipped_total,
         "pass_rate": round(weighted_passed / float(evaluated_total), 4) if evaluated_total > 0 else None,
         "mean_task_pass_rate": round(float(np.mean(per_task_rates)), 4) if per_task_rates else None,
-        "all_passed": failed_total == 0 and evaluated_total > 0,
+        "all_passed": failed_total == 0 and abs(weighted_passed - float(evaluated_total)) <= 1e-6 and evaluated_total > 0,
         "failed_probes": failed_names,
     }
     if saw_ac:
-        out["active_control_passed"] = ac_passed_total
+        agg_ac_passed = (
+            max(0, min(ac_total, int(round(ac_weighted_passed))))
+            if ac_total > 0
+            else ac_passed_total
+        )
+        out["active_control_passed"] = agg_ac_passed
         out["active_control_total"] = ac_total
         out["active_control_pass_rate"] = (
             round(ac_weighted_passed / float(ac_total), 4)

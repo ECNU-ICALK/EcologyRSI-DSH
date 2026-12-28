@@ -566,6 +566,62 @@ class TestCoreV2DisjointAndGateFeasibility(unittest.TestCase):
         self.assertAlmostEqual(rows[0]["active_control_pass_rate"], 0.9206, places=4)
         self.assertTrue(rows[0]["gate_feasible"])
 
+    def test_multiseed_probe_count_aggregation_has_no_rounding_drift(self) -> None:
+        """Multi-seed probe count totals must derive from exact weighted_passed, not sum of per-task rounded ints."""
+        # 6 tasks each with 10 evaluated / 10 active probes where 3-seed average is 3.6667/10 (rounds per-task to 4).
+        # Sum of per-task rounded ints = 24/60 (40%), whereas exact sum = 22.0/60 (36.67%) -> must emit 22/60!
+        tasks = [
+            {
+                "probes": {
+                    "summary": {
+                        "evaluated": 10,
+                        "passed_count": 4,
+                        "failed_count": 6,
+                        "skipped_count": 0,
+                        "probe_pass_rate": 0.3667,
+                        "probe_passed": False,
+                        "active_control_total": 10,
+                        "active_control_passed": 4,
+                        "active_control_pass_rate": 0.3667,
+                    }
+                }
+            }
+            for _ in range(6)
+        ]
+        agg = core._aggregate_probe_summary(tasks)
+        assert agg is not None
+        self.assertEqual(agg["evaluated"], 60)
+        self.assertEqual(agg["passed"], 22)
+        self.assertEqual(agg["failed"], 38)
+        self.assertAlmostEqual(agg["pass_rate"], 22.0 / 60.0, places=3)
+        self.assertEqual(agg["active_control_total"], 60)
+        self.assertEqual(agg["active_control_passed"], 22)
+        self.assertAlmostEqual(agg["active_control_pass_rate"], 22.0 / 60.0, places=3)
+        self.assertFalse(agg["all_passed"])
+
+        # Fractional near-perfect multi-seed average (9.6667/10 -> rounds to 10) must NOT flip all_passed=True.
+        near_all = [
+            {
+                "probes": {
+                    "summary": {
+                        "evaluated": 10,
+                        "passed_count": 10,
+                        "failed_count": 0,
+                        "skipped_count": 0,
+                        "probe_pass_rate": 0.9667,
+                        "probe_passed": False,
+                        "active_control_total": 10,
+                        "active_control_passed": 10,
+                        "active_control_pass_rate": 0.9667,
+                    }
+                }
+            }
+        ]
+        agg_near = core._aggregate_probe_summary(near_all)
+        assert agg_near is not None
+        self.assertEqual(agg_near["passed"], 10)
+        self.assertFalse(agg_near["all_passed"])
+
 
 @unittest.skipUnless(HAS_PANDAS and HAS_SKLEARN, "pandas + scikit-learn required for TabFM guard tests")
 class TestTabFMBatchIndependenceGuards(unittest.TestCase):
@@ -887,6 +943,144 @@ class TestTabFMBatchIndependenceGuards(unittest.TestCase):
         self.assertEqual(stub_plain.calls, 1)
         self.assertEqual(len(out["air_temperature"]), 2)
         self.assertTrue(all(np.isfinite(v) for v in out["air_temperature"]))
+
+        # Also verify OnlineCatBoostRefitPredictor.predict_probe_causal passes thread_count=1 for 1-origin batch
+        # and microcosm _TargetCenteredRegressor.predict uses thread_count=1 for small batches.
+        stub_tc_probe = _ThreadCountStub()
+        stub_plain_probe = _NoThreadCountStub()
+        pred.models_ = {
+            ("air_temperature", 1): stub_tc_probe,
+            ("air_temperature", 6): stub_plain_probe,
+        }
+        cur_src = pred.buffer_.source(np.array([pred.buffer_.size - 1], dtype=np.int64))
+        cur_src.n_origins = 1  # type: ignore[attr-defined]
+        p_out = pred.predict_probe_causal(cur_src)
+        self.assertEqual(stub_tc_probe.seen_thread_counts, [1])
+        self.assertEqual(stub_plain_probe.calls, 1)
+        self.assertEqual(p_out["air_temperature"].shape, (1, 2))
+
+        tcr_tc = microcosm_cpu._TargetCenteredRegressor(_ThreadCountStub())
+        tcr_tc._y_mean = 1.5
+        tcr_res = tcr_tc.predict(np.zeros((4, 3), dtype=np.float64))
+        self.assertEqual(tcr_tc.estimator.seen_thread_counts, [1])
+        self.assertTrue(np.allclose(tcr_res, 1.75))
+
+        tcr_plain = microcosm_cpu._TargetCenteredRegressor(_NoThreadCountStub())
+        tcr_plain._y_mean = 1.5
+        tcr_plain_res = tcr_plain.predict(np.zeros((4, 3), dtype=np.float64))
+        self.assertEqual(tcr_plain.estimator.calls, 1)
+        self.assertTrue(np.allclose(tcr_plain_res, 1.0))
+
+        # Verify OnlineExtraTreesRefitPredictor.predict_probe_causal uses the fast path for 1-origin batches.
+        et_pred = greenhouse_cpu.OnlineExtraTreesRefitPredictor(spec, use_known_future=True, refit_every=9999)
+        et_pred.live_exog_ = ["heating_setpoint"]
+        et_pred.known_future_cols_ = []
+        et_pred.target_medians_ = {"air_temperature": 20.0}
+        et_pred.buffer_ = pred.buffer_
+        class _PassThroughPrep:
+            def transform(self, x: np.ndarray) -> np.ndarray:
+                return np.asarray(x, dtype=np.float64)
+
+        class _NoBatchPredictET:
+            def predict(self, _x: np.ndarray) -> np.ndarray:
+                raise AssertionError("single-origin probe should use _fast_extratrees_predict_one, not .predict()")
+
+        et_pred.preprocessors_ = {("air_temperature", 1): _PassThroughPrep()}
+        et_pred.models_ = {("air_temperature", 1): _NoBatchPredictET()}
+        with unittest.mock.patch.object(greenhouse_cpu, "_fast_extratrees_predict_one", return_value=0.75) as fast_et:
+            et_out = et_pred.predict_probe_causal(cur_src)
+        self.assertEqual(fast_et.call_count, 1)
+        self.assertEqual(et_out["air_temperature"].shape, (1, 2))
+        self.assertTrue(np.all(np.isfinite(et_out["air_temperature"])))
+
+    def test_tabicl_online_segment_batched_parity_and_leaky_guard(self) -> None:
+        """TabICLv2OnlinePredictor.predict_online_with_probes matches step-by-step bit-for-bit with >25x fewer calls."""
+
+        class _FeatureLinearTabICL:
+            fit_calls = 0
+            predict_calls = 0
+
+            def fit(self, x: np.ndarray, y: np.ndarray) -> _FeatureLinearTabICL:
+                _FeatureLinearTabICL.fit_calls += 1
+                xa = np.nan_to_num(np.asarray(x, dtype=np.float64), nan=0.0)
+                ya = np.asarray(y, dtype=np.float64)
+                d = xa.shape[1]
+                self.w_ = np.linalg.solve(xa.T @ xa + 10.0 * np.eye(d), xa.T @ ya)
+                self.b_ = float(np.mean(ya - xa @ self.w_))
+                return self
+
+            def predict(self, x: np.ndarray) -> np.ndarray:
+                xa = np.nan_to_num(np.asarray(x, dtype=np.float64), nan=0.0)
+                _FeatureLinearTabICL.predict_calls += 1
+                return (self.b_ + xa @ self.w_).astype(np.float32)
+
+        class _UnbatchedTabICLOnline(microcosm_gpu.TabICLv2OnlinePredictor):
+            predict_online_with_probes = None  # type: ignore[assignment]
+
+        def _make_clean(self_obj: Any, seed_offset: int = 0) -> tuple[Any, str]:
+            return _FeatureLinearTabICL(), "cpu"
+
+        for task_ref, max_batched_calls in (
+            ("microcosm.b1.control@2", 75),
+            ("microcosm.b2.control@2", 25),
+        ):
+            _FeatureLinearTabICL.fit_calls = 0
+            _FeatureLinearTabICL.predict_calls = 0
+            with unittest.mock.patch.object(microcosm_gpu.TabICLv2OnlinePredictor, "_make_model", _make_clean):
+                res_batched = core.evaluate_method(
+                    task_ref,
+                    lambda spec, seed=0: microcosm_gpu.TabICLv2OnlinePredictor(spec, device="cpu", seed=seed),
+                    method="TabICLv2_Online",
+                    regime="R3_online",
+                    seed=0,
+                    probe_sample_size=32,
+                )
+            batched_calls = _FeatureLinearTabICL.predict_calls
+
+            _FeatureLinearTabICL.fit_calls = 0
+            _FeatureLinearTabICL.predict_calls = 0
+            with unittest.mock.patch.object(_UnbatchedTabICLOnline, "_make_model", _make_clean):
+                res_step = core.evaluate_method(
+                    task_ref,
+                    lambda spec, seed=0: _UnbatchedTabICLOnline(spec, device="cpu", seed=seed),
+                    method="TabICLv2_Online",
+                    regime="R3_online",
+                    seed=0,
+                    probe_sample_size=32,
+                )
+            step_calls = _FeatureLinearTabICL.predict_calls
+
+            self.assertLessEqual(batched_calls, max_batched_calls)
+            self.assertGreater(step_calls / max(1, batched_calls), 20.0)
+            self.assertAlmostEqual(float(res_batched.score), float(res_step.score), places=11)
+            for t in res_step.rmse:
+                for h in res_step.rmse[t]:
+                    self.assertAlmostEqual(float(res_batched.rmse[t][h]), float(res_step.rmse[t][h]), places=11)
+            p_b = {p["name"]: p for p in res_batched.probes["probes"]}
+            p_s = {p["name"]: p for p in res_step.probes["probes"]}
+            for pname in p_s:
+                self.assertEqual(p_b[pname]["passed"], p_s[pname]["passed"], pname)
+                self.assertAlmostEqual(
+                    float(p_b[pname]["mean_delta"] or 0.0),
+                    float(p_s[pname]["mean_delta"] or 0.0),
+                    places=11,
+                )
+
+        # Leaky batch-coupled TabFM must STILL be caught inside predict_online_with_probes and forced to bs=1.
+        def _make_leaky(self_obj: Any, seed_offset: int = 0) -> tuple[Any, str]:
+            return _LeakyTransductiveTabFMRegressor(), "cpu"
+
+        with unittest.mock.patch.object(microcosm_gpu.TabICLv2OnlinePredictor, "_make_model", _make_leaky):
+            res_leaky = core.evaluate_method(
+                "microcosm.b2.control@2",
+                lambda spec, seed=0: microcosm_gpu.TabICLv2OnlinePredictor(spec, device="cpu", seed=seed),
+                method="TabICLv2_Online",
+                regime="R3_online",
+                seed=0,
+                probe_sample_size=16,
+            )
+        self.assertFalse(bool(res_leaky.extra.get("batch_independence_passed")))
+        self.assertEqual(int(res_leaky.extra.get("effective_batch_size", 0)), 1)
 
 
 if __name__ == "__main__":

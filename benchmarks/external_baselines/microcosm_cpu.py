@@ -1288,7 +1288,15 @@ class _TargetCenteredRegressor:
         return self
 
     def predict(self, x: Any) -> np.ndarray:
-        return self._y_mean + np.asarray(self.estimator.predict(x), dtype=np.float64).reshape(-1)
+        n_rows = int(np.asarray(x).shape[0]) if hasattr(x, "shape") else len(x)
+        if n_rows <= 16:
+            try:
+                raw = self.estimator.predict(x, thread_count=1)
+            except TypeError:
+                raw = self.estimator.predict(x)
+        else:
+            raw = self.estimator.predict(x)
+        return self._y_mean + np.asarray(raw, dtype=np.float64).reshape(-1)
 
 
 class PooledGroupCVGBDTPredictor:

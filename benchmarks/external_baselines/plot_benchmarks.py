@@ -1113,8 +1113,9 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
     fig_h = max(7.4, 0.36 * max(len(gh_pr), len(mc_pr), 10) + 2.7)
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(20.2, fig_h), dpi=220)
 
+    proto_tag = "v2_disjoint / @2" if summary.get("protocol") == "v2_disjoint" else "v2"
     fig.suptitle(
-        "Control World Model (v2) — Counterfactual Intervention Probe Pass Rate & Known-Future Lift",
+        f"Control World Model ({proto_tag}) — Counterfactual Intervention Probe Pass Rate & Known-Future Lift",
         fontsize=14.2,
         fontweight="bold",
         y=0.974,
@@ -1122,7 +1123,7 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
     fig.text(
         0.5,
         0.938,
-        "Bar length = Counterfactual Probe Pass Rate (%) | Labels show Pass%, Δ skill vs past_only_eq, and Pre-Clip Violation Rate (>=0.05%)",
+        "Bar length = Counterfactual Probe Pass Rate (%) | Labels show Pass%, Active Control (AC%), Δ skill vs past_only_eq, and Pre-Clip Violation Rate (>=0.05%)",
         ha="center",
         va="center",
         fontsize=9.6,
@@ -1152,8 +1153,13 @@ def plot_control_v2_cross_domain(summary: Mapping[str, Any], out_path: Path, *, 
         expert_label="100% probe gate",
         xlim=(-4.0, 148.0),
     )
+    mc_panel_title = (
+        "B. Microcosm @2 Control Probes (25x dilution / temp / light / P)"
+        if summary.get("protocol") == "v2_disjoint"
+        else "B. Microcosm Control Probes (25x dilution / temp / light / P)"
+    )
     ax_r.set_title(
-        "B. Microcosm Control Probes (25x dilution / temp / light / P)",
+        mc_panel_title,
         fontsize=10.8,
         fontweight="bold",
         pad=11,
