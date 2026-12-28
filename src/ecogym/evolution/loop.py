@@ -1753,14 +1753,162 @@ def _is_trivial_doc_only_shell_edit(
     return True
 
 
+def _is_same_run_reuse(entry: Mapping[str, Any]) -> bool:
+    """True when ``entry`` duplicates an earlier round of the same run (not a Gen-0 prior-run import)."""
+
+    return bool(entry.get("reused")) and not bool(entry.get("reused_from_run"))
+
+
+def _bench_digest_matches(recorded_bench: Any, bench: Any) -> bool:
+    """True when ``recorded_bench`` (dict identity or digest string) matches ``bench``."""
+
+    if recorded_bench is None or bench is None:
+        return False
+    bench_dig = getattr(bench, "digest", None)
+    bench_ident = getattr(bench, "identity", None)
+    if isinstance(recorded_bench, str):
+        return bool(bench_dig and recorded_bench == bench_dig)
+    if isinstance(recorded_bench, Mapping):
+        if bench_ident is not None and dict(recorded_bench) == dict(bench_ident):
+            return True
+        if bench_dig:
+            with contextlib.suppress(Exception):
+                return digest(dict(recorded_bench)) == bench_dig
+    return False
+
+
+def _prior_episode_model_tools_digest(
+    started: Mapping[str, Any] | None,
+    entry: Mapping[str, Any],
+    prior_cfg: Mapping[str, Any] | None,
+) -> str | None:
+    """Extract canonical ``model_tools_digest`` for a prior-run episode (``""`` for Mode A, ``None`` if unknown)."""
+
+    if isinstance(started, Mapping):
+        if "model_tools" in started:
+            raw_mt = started.get("model_tools")
+            if raw_mt is None:
+                return ""
+            try:
+                return model_tools_digest(raw_mt)
+            except Exception:
+                return None
+        # Older Mode A episodes omit "model_tools" on episode_started; verify via prior_cfg if present.
+        if isinstance(prior_cfg, Mapping) and bool(prior_cfg.get("model_tools_enabled")):
+            try:
+                return model_tools_digest(prior_cfg)
+            except Exception:
+                return None
+        return ""
+    raw_entry_mt = entry.get("model_tools_digest")
+    if isinstance(raw_entry_mt, str):
+        return raw_entry_mt
+    if isinstance(prior_cfg, Mapping):
+        if not bool(prior_cfg.get("model_tools_enabled")):
+            return ""
+        try:
+            return model_tools_digest(prior_cfg)
+        except Exception:
+            return None
+    return None
+
+
+def _is_fast_track_eligible_candidate(candidate: Mapping[str, Any]) -> bool:
+    """True when a single candidate is pure ``template_only`` (including predictor-only ``modules/``)
+    or has at most a bounded linted doc-only shell edit (``trivial_doc_edit``)."""
+
+    return bool(candidate.get("template_only") or candidate.get("trivial_doc_edit"))
+
+
+def _partition_relay_stage_lanes(
+    candidates: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition relay stage candidates into ``(ft_lane, agent_lane)`` preserving relative order.
+
+    Pure-template / predictor-only-module / bounded-doc candidates enter ``ft_lane`` (deterministic
+    fast-track evaluation), while substantive workflow / ``agent_tool`` / ``shared`` / ``audit_rule`` /
+    shell candidates enter ``agent_lane`` (stochastic paired episode evaluation).
+    """
+
+    ft_lane: list[dict[str, Any]] = []
+    agent_lane: list[dict[str, Any]] = []
+    for item in candidates:
+        if _is_fast_track_eligible_candidate(item):
+            ft_lane.append(item)  # type: ignore[arg-type]
+        else:
+            agent_lane.append(item)  # type: ignore[arg-type]
+    return ft_lane, agent_lane
+
+
+def _merge_split_lane_rankings(
+    ranked_ft: Sequence[dict[str, Any]],
+    ranked_agent: Sequence[dict[str, Any]],
+    *,
+    constraints_active: bool = False,
+    task_cap: float | None = DEFAULT_TASK_CAP,
+) -> list[dict[str, Any]]:
+    """Combine independently ranked fast-track and stochastic-agent relay lanes using unified ordering."""
+
+    combined = [*ranked_ft, *ranked_agent]
+    if not combined:
+        return []
+    eff_cap = max(1e-9, float(task_cap)) if (task_cap is not None and is_finite(task_cap)) else DEFAULT_TASK_CAP
+
+    def _lane_row_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        paired = int(row.get("paired") or 0)
+        total = int(row.get("total_tasks") or 0)
+        min_req = max(1, math.ceil(0.75 * total)) if total > 0 else 1
+        has_min = paired >= min_req if total > 0 else paired > 0
+        full_cov = total > 0 and paired >= total
+        rob = finite_float(row.get("robust_delta"))
+        mean_d = finite_float(row.get("mean_delta"))
+        min_d = finite_float(row.get("min_delta"))
+        mean_sc = finite_float(row.get("mean_score"))
+        win_r = finite_float(row.get("win_rate")) or 0.0
+        if constraints_active:
+            is_feas = bool(row.get("feasible", True))
+            feas_dom = bool(row.get("feasibility_dominates_incumbent"))
+            cat_bad = min_d is not None and (-min_d > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * eff_cap)
+            feas_healthy = is_feas and (
+                feas_dom or (has_min and not cat_bad and (mean_d is None or mean_d >= -eff_cap))
+            )
+            return (
+                paired > 0,
+                feas_dom,
+                feas_healthy,
+                is_feas,
+                bool(row.get("beats_incumbent")),
+                has_min,
+                full_cov,
+                -float(row.get("probe_deficit") or 0.0),
+                rob if rob is not None else -math.inf,
+                mean_d if mean_d is not None else -math.inf,
+                win_r,
+                min_d if min_d is not None else -math.inf,
+                mean_sc if mean_sc is not None else -math.inf,
+            )
+        return (
+            paired > 0,
+            bool(row.get("beats_incumbent")),
+            has_min,
+            full_cov,
+            rob if rob is not None else -math.inf,
+            mean_d if mean_d is not None else -math.inf,
+            win_r,
+            min_d if min_d is not None else -math.inf,
+            mean_sc if mean_sc is not None else -math.inf,
+        )
+
+    combined.sort(key=_lane_row_key, reverse=True)
+    return combined
+
+
 def _fast_track_eligible_candidates(candidates: Sequence[Mapping[str, Any]]) -> bool:
     """True when every candidate is pure ``template_only`` or has at most a bounded linted doc-only shell edit
     (<=40 lines in ``memory/lessons.md`` and/or <=15 lines in ``instructions.md``), while substantive
     ``instructions.md``/``skills/``/``hooks/``/``[agent]`` edits route finalists to paired inner-agent evaluation."""
 
-    return bool(candidates) and all(
-        item.get("template_only") or item.get("trivial_doc_edit") for item in candidates
-    )
+    return bool(candidates) and all(_is_fast_track_eligible_candidate(item) for item in candidates)
 
 
 def _relay_elite_candidates_for_frontier(
@@ -4229,6 +4377,28 @@ class Evolution:
             fast_track_expected=ft_expected,
             n_tasks=len(self.tasks),
         )
+        est_ft_round = (
+            est_round
+            if ft_expected
+            else estimate_upcoming_round_seconds(
+                view,
+                self.config,
+                generation=generation,
+                fast_track_expected=True,
+                n_tasks=len(self.tasks),
+            )
+        )
+        est_agent_round = (
+            est_round
+            if not ft_expected
+            else estimate_upcoming_round_seconds(
+                view,
+                self.config,
+                generation=generation,
+                fast_track_expected=False,
+                n_tasks=len(self.tasks),
+            )
+        )
         finished = [
             int(r.get("generation") or 0)
             for r in (view.get("rounds") or ())
@@ -4247,6 +4417,9 @@ class Evolution:
             "deadline_unix": round(float(deadline), 3),
             "remaining_seconds": round(remaining, 1),
             "estimated_round_seconds": round(est_round, 1),
+            "estimated_round_mode": "fast_track" if ft_expected else "agent",
+            "estimated_ft_round_seconds": round(est_ft_round, 1),
+            "estimated_agent_round_seconds": round(est_agent_round, 1),
             "holdout_verify_reserve_seconds": round(reserve, 1),
             "planned_generations": self.config.generations,
             "last_generation": max(finished) if finished else -1,
@@ -5030,14 +5203,26 @@ class Evolution:
         *,
         include_current_relay: bool = True,
         max_pool_age: int | None = None,
+        target_tasks: Collection[str] | None = None,
+        require_suite_balanced: bool = True,
     ) -> dict[str, list[dict[str, Any]]]:
         """Collect verified unbiased healthy ``role=="incumbent"`` replicates per task for ``incumbent``,
         pooling newest-first across same-measurement / same-guidance rounds (including unbiased relay
         refresh episodes) up to ``_max_incumbent_pool_reps()``, bounding cross-generation drift via
-        ``INCUMBENT_POOL_MAX_AGE_GENS`` once recent generations supply >= ``STOCHASTIC_INCUMBENT_MIN_POOL_REPS``."""
+        ``INCUMBENT_POOL_MAX_AGE_GENS`` once recent generations supply >= ``STOCHASTIC_INCUMBENT_MIN_POOL_REPS``.
+
+        When ``require_suite_balanced=True`` (default for outer full-suite pooling), only admits historical
+        round/relay waves that cover 100% of ``target_tasks`` (default: all suite training tasks), preventing
+        partial relay-stage subsets covering ``< len(T)`` tasks from poisoning outer full-suite gates.
+        """
 
         max_pool_reps = self._max_incumbent_pool_reps()
         base_meas = self._base_measurement()
+        req_tasks: set[str] = (
+            {str(t) for t in target_tasks if str(t)}
+            if target_tasks is not None
+            else {t.id for t in (getattr(self, "tasks", ()) or ())}
+        )
         rounds = view.get("rounds") or ()
         candidate_hist: list[Mapping[str, Any]] = []
         matching_peer_eps: list[Mapping[str, Any]] = []
@@ -5083,56 +5268,18 @@ class Evolution:
         by_task: dict[str, list[dict[str, Any]]] = {}
         recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
+        eff_min_pool = self._effective_incumbent_min_pool_reps()
         peer_pool = _group_usable_task_peers(matching_peer_eps, harness=incumbent.digest)
         with self._reuse_ledger(candidate_hist) as ledger:
-            for round_ in reversed(rounds):
-                if not isinstance(round_, Mapping):
-                    continue
-                src_gen = int(round_.get("generation", -1))
-                age = (generation - src_gen) if src_gen >= 0 else 0
-                if max_pool_age is not None and age > max_pool_age:
-                    continue
-                is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
-                round_candidates: list[Mapping[str, Any]] = []
-                if round_.get("finished") and 0 <= src_gen < generation:
-                    if self._plan_measurement_matches(
-                        round_.get("plan"),
-                        measurement=measurement,
-                        harness=incumbent,
-                        base_measurement=base_meas,
-                    ):
-                        round_candidates.extend(
-                            e
-                            for e in (round_.get("episodes") or ())
-                            if isinstance(e, Mapping) and e.get("role") == "incumbent"
-                        )
-                    round_candidates.extend(
-                        self._round_relay_incumbent_entries(
-                            round_,
-                            incumbent,
-                            measurement=measurement,
-                            base_measurement=base_meas,
-                            require_stage_finished=False,
-                        )
-                    )
-                elif include_current_relay and not round_.get("finished") and src_gen == generation:
-                    round_candidates.extend(
-                        self._round_relay_incumbent_entries(
-                            round_,
-                            incumbent,
-                            measurement=measurement,
-                            base_measurement=base_meas,
-                            require_stage_finished=True,
-                        )
-                    )
-                else:
-                    continue
-                for entry in round_candidates:
+            def _collect_valid_wave(raw_eps: Sequence[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+                wave: dict[str, list[dict[str, Any]]] = {}
+                wave_seen: set[str] = set()
+                for entry in raw_eps:
                     tid = str(entry.get("task") or "")
                     if (
                         entry.get("harness") != incumbent.digest
                         or entry.get("fast_track")
-                        or entry.get("reused")
+                        or _is_same_run_reuse(entry)
                         or not usable(entry)
                         or entry.get("score_limits_match") is False
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
@@ -5144,21 +5291,112 @@ class Evolution:
                         continue
                     if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
                         continue
-                    if is_stale_pool_round and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps():
-                        continue
-                    if len(by_task.get(tid, ())) >= max_pool_reps:
-                        continue
                     ep_id = str(entry.get("episode") or "")
-                    if not ep_id or ep_id in seen_eps:
+                    if not ep_id or ep_id in seen_eps or ep_id in wave_seen:
                         continue
                     try:
                         self._evaluation(dict(entry))
                     except (OSError, ValueError, KeyError, TypeError):
                         continue
-                    seen_eps.add(ep_id)
-                    by_task.setdefault(tid, []).append(dict(entry))
-                    if not is_stale_pool_round:
-                        recent_counts[tid] = recent_counts.get(tid, 0) + 1
+                    wave_seen.add(ep_id)
+                    wave.setdefault(tid, []).append(dict(entry))
+                return wave
+
+            def _admit_wave(
+                wave: dict[str, list[dict[str, Any]]],
+                *,
+                is_stale: bool,
+                equal_increment: bool,
+            ) -> None:
+                if not wave:
+                    return
+                if require_suite_balanced and req_tasks:
+                    if not req_tasks.issubset(wave.keys()):
+                        return
+                    if is_stale and all(recent_counts.get(tid, 0) >= eff_min_pool for tid in req_tasks):
+                        return
+                    if equal_increment:
+                        k_inc = min(
+                            min(len(wave[tid]), max(0, max_pool_reps - len(by_task.get(tid, ()))))
+                            for tid in req_tasks
+                        )
+                        if k_inc <= 0:
+                            return
+                        for tid in sorted(req_tasks):
+                            for item in wave[tid][:k_inc]:
+                                ep_id = str(item.get("episode") or "")
+                                if ep_id:
+                                    seen_eps.add(ep_id)
+                                by_task.setdefault(tid, []).append(item)
+                                if not is_stale:
+                                    recent_counts[tid] = recent_counts.get(tid, 0) + 1
+                        return
+                for tid, items in wave.items():
+                    if require_suite_balanced and req_tasks and tid not in req_tasks:
+                        continue
+                    if is_stale and recent_counts.get(tid, 0) >= eff_min_pool:
+                        continue
+                    for item in items:
+                        if len(by_task.get(tid, ())) >= max_pool_reps:
+                            break
+                        ep_id = str(item.get("episode") or "")
+                        if not ep_id or ep_id in seen_eps:
+                            continue
+                        seen_eps.add(ep_id)
+                        by_task.setdefault(tid, []).append(item)
+                        if not is_stale:
+                            recent_counts[tid] = recent_counts.get(tid, 0) + 1
+
+            for round_ in reversed(rounds):
+                if not isinstance(round_, Mapping):
+                    continue
+                src_gen = int(round_.get("generation", -1))
+                age = (generation - src_gen) if src_gen >= 0 else 0
+                if max_pool_age is not None and age > max_pool_age:
+                    continue
+                is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
+                if round_.get("finished") and 0 <= src_gen < generation:
+                    if self._plan_measurement_matches(
+                        round_.get("plan"),
+                        measurement=measurement,
+                        harness=incumbent,
+                        base_measurement=base_meas,
+                    ):
+                        outer_eps = [
+                            e
+                            for e in (round_.get("episodes") or ())
+                            if isinstance(e, Mapping) and e.get("role") == "incumbent"
+                        ]
+                        _admit_wave(
+                            _collect_valid_wave(outer_eps),
+                            is_stale=is_stale_pool_round,
+                            equal_increment=False,
+                        )
+                    relay_eps = self._round_relay_incumbent_entries(
+                        round_,
+                        incumbent,
+                        measurement=measurement,
+                        base_measurement=base_meas,
+                        require_stage_finished=False,
+                    )
+                    _admit_wave(
+                        _collect_valid_wave(relay_eps),
+                        is_stale=is_stale_pool_round,
+                        equal_increment=True,
+                    )
+                elif include_current_relay and not round_.get("finished") and src_gen == generation:
+                    relay_eps = self._round_relay_incumbent_entries(
+                        round_,
+                        incumbent,
+                        measurement=measurement,
+                        base_measurement=base_meas,
+                        require_stage_finished=True,
+                    )
+                    _admit_wave(
+                        _collect_valid_wave(relay_eps),
+                        is_stale=is_stale_pool_round,
+                        equal_increment=require_suite_balanced,
+                    )
         return by_task
 
     def _unbiased_incumbent_pool_counts(
@@ -5231,7 +5469,9 @@ class Evolution:
 
         if not self.config.reuse_incumbent or generation <= 0 or self.config.repeats < 2 or not self.tasks:
             return None
-        entries_map = self._unbiased_incumbent_pool_entries(view, incumbent, snapshot, measurement, generation)
+        entries_map = self._unbiased_incumbent_pool_entries(
+            view, incumbent, snapshot, measurement, generation, require_suite_balanced=False
+        )
         if not entries_map:
             return None
         base_meas = self._base_measurement()
@@ -5399,7 +5639,7 @@ class Evolution:
                     if (
                         entry.get("harness") != incumbent.digest
                         or entry.get("fast_track")
-                        or entry.get("reused")
+                        or _is_same_run_reuse(entry)
                         or not usable(entry)
                         or entry.get("score_limits_match") is False
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
@@ -5531,6 +5771,233 @@ class Evolution:
                     return reused_pooled, fresh_gen
         return None
 
+    def _reusable_prior_run_gen0_episodes(
+        self,
+        run_id: str,
+        incumbent: Harness,
+        snapshot: Snapshot,
+        measurement: str,
+        *,
+        required_repeats: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, int] | None] | None:
+        """Reuse valid, completed prior-run episodes on Gen 0 when ``use_prior_runs=True`` and
+        ``(harness_digest, task_id, bench_digest, model_tools_digest)`` + budget/protocol/guidance match identically.
+
+        Prefers unbiased ``role == "incumbent"`` episodes first, then completed ``role == "candidate"``
+        episodes of ``incumbent.digest`` (supporting warm-starts from a prior run's final adopted champion).
+        Returns ``(reused_entries, remaining_task_repeats)`` where ``remaining_task_repeats`` is ``None``
+        when every task already has ``required_repeats`` verified episodes, or ``None`` if nothing matches.
+        """
+
+        if not bool(getattr(self.config, "use_prior_runs", False)) or not self.tasks or required_repeats <= 0:
+            return None
+        ledger_path = getattr(self, "ledger_path", None)
+        if ledger_path is None or (isinstance(ledger_path, Path) and not ledger_path.is_file()):
+            return None
+        task_ids = [task.id for task in self.tasks]
+        task_id_set = set(task_ids)
+        cur_mt_dig = self._model_tools_digest()
+        cur_proto = self._judge_protocol()
+        cur_limits = asdict(self.config.limits)
+        cur_local_sel = self.config.local_selection
+        cur_minutes = float(self.config.minutes)
+        cur_tokens = int(self.config.tokens)
+        raw_cur_model = self.config.model or getattr(getattr(incumbent, "agent", None), "model", None)
+        cur_model: str | None = None
+        if raw_cur_model:
+            try:
+                cur_model = providers.canonical(str(raw_cur_model))
+            except ValueError:
+                cur_model = str(raw_cur_model)
+        base_meas = self._base_measurement()
+
+        try:
+            with Ledger(ledger_path) as ledger:
+                prior_rids = [rid for rid in ledger.runs(first="evolve_started") if rid != run_id]
+                if not prior_rids:
+                    return None
+                events_map = ledger.events_by_runs(prior_rids)
+                ep_events_all = ledger.evolution_episode_events(
+                    prior_rids,
+                    kinds=("episode_started",),
+                )
+        except Exception:
+            return None
+
+        started_by_ep: dict[str, Mapping[str, Any]] = {}
+        for ev in ep_events_all:
+            if ev.kind == "episode_started" and isinstance(ev.body, Mapping):
+                started_by_ep[str(ev.run_id)] = ev.body
+
+        # Collect candidate prior-run entries newest-first across runs & finished rounds, split into
+        # preferred (role=="incumbent") and fallback (role=="candidate", e.g., prior run's adopted final).
+        inc_role_candidates: list[tuple[str, int, Mapping[str, Any], Mapping[str, Any] | None, bool]] = []
+        cand_role_candidates: list[tuple[str, int, Mapping[str, Any], Mapping[str, Any] | None, bool]] = []
+        all_hist_eps: list[Mapping[str, Any]] = []
+        peer_eps: list[Mapping[str, Any]] = []
+        for prior_rid in reversed(prior_rids):
+            ev_list = events_map.get(prior_rid) or ()
+            if not ev_list:
+                continue
+            try:
+                prior_view = fold(ev_list)
+            except Exception:
+                continue
+            prior_cfg = prior_view.get("config") if isinstance(prior_view.get("config"), Mapping) else None
+            for round_ in reversed(prior_view.get("rounds") or ()):
+                if not isinstance(round_, Mapping) or not round_.get("finished"):
+                    continue
+                src_gen = int(round_.get("generation", -1))
+                plan_ok = self._plan_measurement_matches(
+                    round_.get("plan"),
+                    measurement=measurement,
+                    harness=incumbent,
+                    base_measurement=base_meas,
+                )
+                for entry in round_.get("episodes") or ():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    if (
+                        entry.get("harness") != incumbent.digest
+                        or str(entry.get("task") or "") not in task_id_set
+                        or entry.get("fast_track")
+                        or entry.get("reused")
+                        or is_zvp_compute_skip(entry)
+                    ):
+                        continue
+                    all_hist_eps.append(entry)
+                    if usable(entry):
+                        peer_eps.append(entry)
+                    if entry.get("role") == "incumbent":
+                        inc_role_candidates.append((prior_rid, src_gen, entry, prior_cfg, plan_ok))
+                    elif entry.get("role") == "candidate":
+                        cand_role_candidates.append((prior_rid, src_gen, entry, prior_cfg, plan_ok))
+        if not inc_role_candidates and not cand_role_candidates:
+            return None
+
+        peer_pool = _group_usable_task_peers(peer_eps, harness=incumbent.digest)
+        by_task: dict[str, list[tuple[str, int, dict[str, Any]]]] = {tid: [] for tid in task_ids}
+        seen_eps: set[str] = set()
+
+        def _matches_prior_entry(
+            entry: Mapping[str, Any],
+            prior_cfg: Mapping[str, Any] | None,
+            plan_ok: bool,
+            ledger_obj: Any,
+        ) -> bool:
+            tid = str(entry.get("task") or "")
+            if tid not in task_id_set:
+                return False
+            if (
+                entry.get("status") != "finished"
+                or not usable(entry)
+                or entry.get("score_limits_match") is False
+                or entry.get("score_stage") not in (None, SCORED_STAGE)
+                or entry.get("judge_protocol") not in (None, cur_proto)
+            ):
+                return False
+            if tid not in snapshot.guidance or (entry.get("guidance") or None) != snapshot.guidance.get(tid):
+                return False
+            ep_id = str(entry.get("episode") or "")
+            if not ep_id or ep_id in seen_eps:
+                return False
+            started = started_by_ep.get(ep_id)
+            bench = self.benches.get(tid)
+            if bench is None:
+                return False
+            # 1) Exact (harness_digest, task_id, bench_digest) check
+            if started is not None:
+                st_h_obj = started.get("harness")
+                st_h = st_h_obj.get("digest") if isinstance(st_h_obj, Mapping) else None
+                if st_h and str(st_h) != incumbent.digest:
+                    return False
+                if started.get("task_id") and str(started.get("task_id")) != tid:
+                    return False
+                if not _bench_digest_matches(started.get("bench"), bench):
+                    return False
+                if started.get("judge_protocol") not in (None, cur_proto):
+                    return False
+                if started.get("local_selection") not in (None, cur_local_sel):
+                    return False
+                if started.get("limits") is not None and dict(started["limits"]) != cur_limits:
+                    return False
+                st_min = finite_float(started.get("minutes"))
+                if st_min is not None and abs(st_min - cur_minutes) > 1e-6:
+                    return False
+                st_tok = started.get("tokens")
+                if isinstance(st_tok, int) and not isinstance(st_tok, bool) and st_tok != cur_tokens:
+                    return False
+                st_model = started.get("model")
+                if cur_model and st_model:
+                    try:
+                        st_model_canon = providers.canonical(str(st_model))
+                    except ValueError:
+                        st_model_canon = str(st_model)
+                    if st_model_canon != cur_model:
+                        return False
+            else:
+                rec_bench = entry.get("bench") if "bench" in entry else entry.get("bench_digest")
+                if rec_bench is not None:
+                    if not _bench_digest_matches(rec_bench, bench):
+                        return False
+                elif not plan_ok:
+                    return False
+                if isinstance(prior_cfg, Mapping):
+                    p_min = finite_float(prior_cfg.get("minutes"))
+                    if p_min is not None and abs(p_min - cur_minutes) > 1e-6:
+                        return False
+                    p_tok = prior_cfg.get("tokens")
+                    if isinstance(p_tok, int) and not isinstance(p_tok, bool) and p_tok != cur_tokens:
+                        return False
+                    p_ls = prior_cfg.get("local_selection")
+                    if p_ls is not None and str(p_ls) != str(cur_local_sel):
+                        return False
+            # 2) Exact model_tools_digest match
+            ep_mt_dig = _prior_episode_model_tools_digest(started, entry, prior_cfg)
+            if ep_mt_dig is None or ep_mt_dig != cur_mt_dig:
+                return False
+            # 3) Episode health & on-disk prediction verification
+            if not _episode_healthy_for_reuse(entry, ledger=ledger_obj, peers=peer_pool.get(tid)):
+                return False
+            try:
+                self._evaluation(dict(entry))
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            return True
+
+        with self._reuse_ledger(all_hist_eps) as reuse_ledger:
+            for pool_batch in (inc_role_candidates, cand_role_candidates):
+                for prior_rid, src_gen, entry, prior_cfg, plan_ok in pool_batch:
+                    tid = str(entry.get("task") or "")
+                    if len(by_task.get(tid, ())) >= required_repeats:
+                        continue
+                    if not _matches_prior_entry(entry, prior_cfg, plan_ok, reuse_ledger):
+                        continue
+                    ep_id = str(entry.get("episode") or "")
+                    seen_eps.add(ep_id)
+                    by_task[tid].append((prior_rid, src_gen, dict(entry)))
+
+        reused: list[dict[str, Any]] = []
+        remaining: dict[str, int] = {}
+        for tid in task_ids:
+            picked = by_task.get(tid, ())[:required_repeats]
+            for rep_idx, (prior_rid, src_gen, entry) in enumerate(picked):
+                reused.append({
+                    **{k: v for k, v in entry.items() if k != "relay_stage"},
+                    "role": "incumbent",
+                    "candidate": None,
+                    "replicate": rep_idx,
+                    "reused": True,
+                    "reused_from_run": prior_rid,
+                    "reused_from_generation": src_gen,
+                })
+            remaining[tid] = max(0, required_repeats - len(picked))
+        if not reused:
+            return None
+        if all(cnt == 0 for cnt in remaining.values()):
+            return reused, None
+        return reused, remaining
+
     def _targeted_incumbent_reuse_plan(
         self,
         view: dict[str, Any],
@@ -5645,7 +6112,7 @@ class Evolution:
                     if (
                         entry.get("harness") != incumbent.digest
                         or entry.get("fast_track")
-                        or entry.get("reused")
+                        or _is_same_run_reuse(entry)
                         or not usable(entry)
                         or entry.get("score_limits_match") is False
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
@@ -6960,6 +7427,186 @@ class Evolution:
                 return True
         return False
 
+    def _check_deterministic_template_nondegrading_superiority(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        candidate: Mapping[str, Any],
+        entries: Sequence[dict[str, Any]],
+        stochastic_decision: Mapping[str, Any],
+        snapshot: Snapshot,
+        plan_id: str,
+        *,
+        confidence: float,
+        incumbent_is_naive_template: bool = False,
+    ) -> dict[str, Any] | None:
+        """Check whether a pure ``template_only`` (or predictor-only module) candidate that passed all
+        stochastic hard gates and stayed non-degrading under agent rollouts (with ``keep_start`` dominance)
+        strictly passes full-suite deterministic template superiority under official ``compare_suite``.
+
+        Prevents strong-template ``keep_start`` asymmetry (where a stronger candidate template keeps start
+        while a weaker incumbent gets noisy upward luck on one task) from falsely killing deterministically
+        superior templates, while strictly enforcing non-degradation under stochastic agent rollouts.
+        """
+
+        if incumbent_is_naive_template or not candidate.get("template_only"):
+            return None
+        orig_reason = str(stochastic_decision.get("reason") or "")
+        if orig_reason not in ("interval_crosses_zero", "below_practical_delta"):
+            return None
+        if (
+            stochastic_decision.get("probe_failures")
+            or stochastic_decision.get("diagnostic_violations")
+            or stochastic_decision.get("diagnostic_errors")
+        ):
+            return None
+        stoch_tasks = [t for t in (stochastic_decision.get("tasks") or ()) if isinstance(t, Mapping)]
+        if not stoch_tasks or not all(bool(t.get("passed", True)) for t in stoch_tasks):
+            return None
+        stoch_delta = finite_float(stochastic_decision.get("delta"))
+        stoch_iv = stochastic_decision.get("interval")
+        stoch_ci_hi = (
+            finite_float(stoch_iv[1])
+            if isinstance(stoch_iv, (list, tuple)) and len(stoch_iv) >= 2
+            else None
+        )
+        if stoch_delta is None or stoch_delta <= 0.0 or (stoch_ci_hi is not None and stoch_ci_hi <= 0.0):
+            return None
+        cand_name = str(candidate.get("name") or "")
+        cand_harness = candidate.get("harness")
+        if not cand_name or cand_harness is None or not self.tasks:
+            return None
+        cand_usable = [
+            e
+            for e in entries
+            if e.get("role") == "candidate" and e.get("candidate") == cand_name and usable(e)
+        ]
+        if not cand_usable:
+            return None
+        cand_keep_rate = sum(1 for e in cand_usable if bool(e.get("scored_start"))) / len(cand_usable)
+        if cand_keep_rate < 0.50:
+            return None
+
+        # Gather deterministic template evaluations per task for both candidate and incumbent,
+        # reusing already-scored start-template entries whenever available and running fast-track
+        # template evaluation only for missing (role, task) pairs.
+        cand_tpl_entries: dict[str, dict[str, Any]] = {}
+        inc_tpl_entries: dict[str, dict[str, Any]] = {}
+        for e in entries:
+            if not usable(e) or not bool(e.get("scored_start")):
+                continue
+            tid = str(e.get("task") or "")
+            if not tid:
+                continue
+            if e.get("role") == "candidate" and e.get("candidate") == cand_name and tid not in cand_tpl_entries:
+                cand_tpl_entries[tid] = dict(e)
+            elif e.get("role") == "incumbent" and e.get("harness") == incumbent.digest and tid not in inc_tpl_entries:
+                inc_tpl_entries[tid] = dict(e)
+
+        missing_cand_tasks = [t for t in self.tasks if t.id not in cand_tpl_entries]
+        missing_inc_tasks = [t for t in self.tasks if t.id not in inc_tpl_entries]
+        det_plan_id = digest({"schema": "ecogym.det-symmetry/1", "plan": plan_id, "cand": cand_name})
+        if missing_cand_tasks or missing_inc_tasks:
+            try:
+                if missing_cand_tasks:
+                    ft_cand = self._fast_track_templates(
+                        run_id, generation, [(cand_harness, "candidate", cand_name)],
+                        snapshot, f"{det_plan_id}-c", tasks=missing_cand_tasks, notify=False,
+                    )
+                    for e in ft_cand:
+                        tid = str(e.get("task") or "")
+                        if tid and usable(e) and tid not in cand_tpl_entries:
+                            cand_tpl_entries[tid] = dict(e)
+                if missing_inc_tasks:
+                    ft_inc = self._fast_track_templates(
+                        run_id, generation, [(incumbent, "incumbent", None)],
+                        snapshot, f"{det_plan_id}-i", tasks=missing_inc_tasks, notify=False,
+                    )
+                    for e in ft_inc:
+                        tid = str(e.get("task") or "")
+                        if tid and usable(e) and tid not in inc_tpl_entries:
+                            inc_tpl_entries[tid] = dict(e)
+            except Cancelled:
+                raise
+            except Exception:
+                return None
+
+        if any(t.id not in cand_tpl_entries or t.id not in inc_tpl_entries for t in self.tasks):
+            return None
+
+        det_all_entries = [*cand_tpl_entries.values(), *inc_tpl_entries.values()]
+        det_probe_cache = self._prefetch_round_v2_metadata(
+            run_id, generation, [dict(candidate)], det_all_entries, incumbent_harness=incumbent
+        )
+        det_pairs: list[TaskPair] = []
+        cand_tpl_scores: list[float] = []
+        for task in self.tasks:
+            c_ent = cand_tpl_entries[task.id]
+            i_ent = inc_tpl_entries[task.id]
+            try:
+                c_eval = self._evaluation(c_ent)
+                i_eval = self._evaluation(i_ent)
+            except (OSError, ValueError, KeyError, TypeError):
+                return None
+            c_sc = finite_float(c_ent.get("score"))
+            if c_sc is None:
+                c_sc = finite_float(c_eval.score())
+            if c_sc is None:
+                return None
+            cand_tpl_scores.append(float(c_sc))
+            v2_meta = self._task_pair_v2_metadata(
+                task,
+                [c_ent],
+                (c_eval,),
+                cand_harness,
+                run_id=run_id,
+                generation=generation,
+                incumbent_entries=[i_ent],
+                shared_probe_cache=det_probe_cache,
+            )
+            det_pairs.append(self._build_task_pair(task, (c_eval,), (i_eval,), v2_meta))
+
+        det_decision = compare_suite(
+            det_pairs,
+            self.suite.gates,
+            {"run": run_id, "generation": generation, "candidate": cand_name, "symmetry": "det_template"},
+            confidence=confidence,
+            deterministic=True,
+            incumbent_is_naive_template=False,
+        )
+        cand_ep_scores = [
+            val for t in stoch_tasks if (val := finite_float(t.get("candidate"))) is not None
+        ]
+        cand_ep_mean = (sum(cand_ep_scores) / len(cand_ep_scores)) if cand_ep_scores else None
+        cand_tpl_mean = sum(cand_tpl_scores) / len(cand_tpl_scores) if cand_tpl_scores else None
+        raw_md = getattr(getattr(self, "suite", None), "gates", None)
+        md_val = finite_float(getattr(raw_md, "min_delta", None))
+        eff_min_delta = md_val if (md_val is not None and md_val > 0.0) else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
+        non_degrading_vs_tpl = (
+            cand_ep_mean is not None
+            and cand_tpl_mean is not None
+            and cand_ep_mean >= cand_tpl_mean - 0.5 * eff_min_delta
+        )
+        strict_det_superior = bool(
+            det_decision.adopted
+            and det_decision.reason == "improved"
+            and det_decision.interval[0] > 0.0
+            and det_decision.delta > float(self.suite.gates.min_delta)
+        )
+        return {
+            "passed": bool(strict_det_superior and non_degrading_vs_tpl),
+            "adopted": bool(det_decision.adopted),
+            "reason": str(det_decision.reason),
+            "delta": round(float(det_decision.delta), 6),
+            "interval": [round(float(det_decision.interval[0]), 6), round(float(det_decision.interval[1]), 6)],
+            "basis": str(det_decision.basis),
+            "candidate_keep_rate": round(float(cand_keep_rate), 4),
+            "candidate_template_mean": round(float(cand_tpl_mean), 6) if cand_tpl_mean is not None else None,
+            "candidate_episode_mean": round(float(cand_ep_mean), 6) if cand_ep_mean is not None else None,
+            "non_degrading_vs_template": bool(non_degrading_vs_tpl),
+        }
+
     def _gen0_bootstrap_baseline(self, view: Mapping[str, Any]) -> dict[str, Any] | None:
         """Extract Gen 0 per-task agent vs. seed-template means from ``template_attribution_checked``."""
 
@@ -7988,14 +8635,37 @@ class Evolution:
             else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
         )
         voi_probe_record: dict[str, Any] | None = None
+        stall_is_shrinkage = _fast_track_stall_is_shrinkage(view, min_delta=eff_min_delta)
+        stall_is_probe_blocked = _fast_track_stall_is_probe_blocked(view)
+        stall_runtime_blocked = _fast_track_stall_reset_blocked(
+            view, max_episode_seconds=self.config.minutes * 60.0
+        )[0]
+        latest_rp_for_stall = _latest_voi_reprobe(view, incumbent=incumbent.digest)
+        recent_rp_for_stall = bool(
+            latest_rp_for_stall is not None
+            and (generation - int(latest_rp_for_stall.get("generation") or 0)) < FAST_TRACK_STALL_RESET
+        )
+        stall_preprobe_due = bool(
+            not voi_reprobe_due
+            and not recent_rp_for_stall
+            and _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
+            and not stall_is_shrinkage
+            and not stall_is_probe_blocked
+            and not stall_runtime_blocked
+        )
         if (
-            voi_reprobe_due
+            (voi_reprobe_due or stall_preprobe_due)
             and generation > 0
             and not is_graduation
             and not plan
             and self.config.auto_fast_track
             and not self.config.template_fast_track
         ):
+            eff_probe_reason = (
+                voi_reprobe_reason
+                if voi_reprobe_due
+                else f"fast_track_stall_reset>={FAST_TRACK_STALL_RESET}"
+            )
             voi_probe_record = self._run_incumbent_voi_probe(
                 run_id,
                 generation,
@@ -8003,7 +8673,7 @@ class Evolution:
                 view,
                 snapshot,
                 measurement,
-                reason=voi_reprobe_reason,
+                reason=eff_probe_reason,
                 min_delta=eff_min_delta,
             )
             if voi_probe_record is not None:
@@ -8017,7 +8687,6 @@ class Evolution:
                 ]
                 view = {**view, "voi_reprobes": [*prior_probes, voi_probe_record]}
                 voi_reprobe_due = False
-        stall_is_shrinkage = _fast_track_stall_is_shrinkage(view, min_delta=eff_min_delta)
         stall_reset_probe = (
             generation > 0
             and not is_graduation
@@ -8030,9 +8699,13 @@ class Evolution:
                     (
                         _trailing_unadopted_fast_track_rounds(view) >= FAST_TRACK_STALL_RESET
                         and not stall_is_shrinkage
-                        and not _fast_track_stall_reset_blocked(
-                            view, max_episode_seconds=self.config.minutes * 60.0
-                        )[0]
+                        and not stall_is_probe_blocked
+                        and not stall_runtime_blocked
+                        and not (
+                            recent_rp_for_stall
+                            and latest_rp_for_stall is not None
+                            and not bool(latest_rp_for_stall.get("positive_voi"))
+                        )
                     )
                     or voi_reprobe_due
                 )
@@ -8116,7 +8789,13 @@ class Evolution:
                     with contextlib.suppress(HarnessError):
                         plan_cand_harnesses.append({"harness": resolve(item["digest"])})
         same_plan_resume = bool(plan and _round_plan_matches_env(plan, plan_cand_harnesses))
-        if same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
+        if same_plan_resume and generation == 0 and self.config.use_prior_runs:
+            gen0_prior_resume = self._reusable_prior_run_gen0_episodes(
+                run_id, incumbent, snapshot, measurement, required_repeats=gen0_reps
+            )
+            if gen0_prior_resume is not None:
+                reused_incumbent, inc_refresh_tasks = gen0_prior_resume
+        elif same_plan_resume and not bool(plan.get("fast_track")) and plan.get("candidates") and not stall_reset_probe:
             reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(True, is_fast=False)
             if (
                 reused_incumbent is None
@@ -8343,7 +9022,13 @@ class Evolution:
                 else:
                     _cleanup_probe(probe_entries)
             if not plan:
-                if not fast_tracked and candidates and not stall_reset_probe:
+                if generation == 0 and self.config.use_prior_runs:
+                    gen0_prior = self._reusable_prior_run_gen0_episodes(
+                        run_id, incumbent, snapshot, measurement, required_repeats=gen0_reps
+                    )
+                    if gen0_prior is not None:
+                        reused_incumbent, inc_refresh_tasks = gen0_prior
+                elif not fast_tracked and candidates and not stall_reset_probe:
                     reused_incumbent, inc_refresh_reps, inc_refresh_tasks = _plan_incumbent_strategy(
                         True, is_fast=False
                     )
@@ -8795,6 +9480,32 @@ class Evolution:
                         if not sens_ok:
                             decision["adopted"] = False
                             decision["reason"] = "under_replicated_timeout_incumbent"
+                    elif (
+                        not decision.get("adopted")
+                        and not fast_tracked
+                        and not pair_det
+                        and candidate.get("template_only")
+                    ):
+                        det_sym = self._check_deterministic_template_nondegrading_superiority(
+                            run_id,
+                            generation,
+                            incumbent,
+                            candidate,
+                            entries,
+                            decision,
+                            snapshot,
+                            plan["id"],
+                            confidence=confidence,
+                            incumbent_is_naive_template=inc_is_naive_round,
+                        )
+                        if det_sym is not None:
+                            decision["deterministic_template_check"] = det_sym
+                            if det_sym.get("passed"):
+                                decision["stochastic_reason"] = decision.get("reason")
+                                decision["adopted"] = True
+                                decision["reason"] = "deterministic_template_superior_nondegrading"
+                                decision["deterministic_template_delta"] = det_sym["delta"]
+                                decision["deterministic_template_interval"] = list(det_sym["interval"])
                 else:
                     reason = "pruned_after_replicate_0" if pruned else "missing_tasks:" + ",".join(blocking_missing)
                     decision = {"adopted": False, "reason": reason, "delta": None,
@@ -9535,7 +10246,7 @@ class Evolution:
                         entry.get("harness") == incumbent.digest
                         and usable(entry)
                         and not entry.get("fast_track")
-                        and not entry.get("reused")
+                        and not _is_same_run_reuse(entry)
                         and entry.get("score_limits_match") is not False
                         and entry.get("score_stage") in (None, SCORED_STAGE)
                         and entry.get("judge_protocol") in (None, self._judge_protocol())
@@ -9730,8 +10441,14 @@ class Evolution:
             harness=incumbent.digest,
         )
         pool: dict[str, list[dict[str, Any]]] = {tid: [] for tid in raw_current}
+        req_tasks: set[str] = (
+            {t.id for t in self.tasks}
+            if (getattr(self, "tasks", None) and all(t.id in raw_current for t in self.tasks))
+            else set(raw_current.keys())
+        )
         recent_counts: dict[str, int] = {}
         seen_eps: set[str] = set()
+        eff_min_pool = self._effective_incumbent_min_pool_reps()
         with self._reuse_ledger([*current_inc_list, *candidate_hist]) as ledger:
             # Apply identical health/outlier filtering to current_entries and prior rounds' incumbent entries
             for tid, cur_vals in raw_current.items():
@@ -9756,6 +10473,86 @@ class Evolution:
                     for e in current_entries
                     if isinstance(e, Mapping) and not e.get("reused") and not e.get("fast_track")
                 ]
+
+                def _collect_pool_wave(
+                    raw_eps: Sequence[Mapping[str, Any]],
+                ) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+                    wave: dict[str, list[dict[str, Any]]] = {}
+                    covered_tasks: set[str] = set()
+                    wave_seen: set[str] = set()
+                    for entry in raw_eps:
+                        tid = str(entry.get("task") or "")
+                        if (
+                            entry.get("harness") != incumbent.digest
+                            or entry.get("fast_track")
+                            or _is_same_run_reuse(entry)
+                            or not usable(entry)
+                            or entry.get("score_limits_match") is False
+                            or entry.get("score_stage") not in (None, SCORED_STAGE)
+                            or entry.get("judge_protocol") not in (None, self._judge_protocol())
+                            or not _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
+                        ):
+                            continue
+                        if tid not in pool:
+                            continue
+                        if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
+                            continue
+                        ep_id = str(entry.get("episode") or "")
+                        if not ep_id:
+                            continue
+                        try:
+                            self._evaluation(dict(entry))
+                        except (OSError, ValueError, KeyError, TypeError):
+                            continue
+                        covered_tasks.add(tid)
+                        if len(pool[tid]) >= max_pool_reps or ep_id in seen_eps or ep_id in wave_seen:
+                            continue
+                        wave_seen.add(ep_id)
+                        wave.setdefault(tid, []).append(dict(entry))
+                    return wave, covered_tasks
+
+                def _admit_balanced_wave(
+                    wave_pack: tuple[dict[str, list[dict[str, Any]]], set[str]],
+                    *,
+                    is_stale: bool,
+                    allow_deficit_fill: bool = False,
+                ) -> None:
+                    wave, covered_tasks = wave_pack
+                    if not wave or not req_tasks:
+                        return
+                    if req_tasks.issubset(covered_tasks):
+                        if is_stale and all(recent_counts.get(tid, 0) >= eff_min_pool for tid in req_tasks):
+                            return
+                        target_level = min(
+                            max_pool_reps,
+                            min(len(pool[tid]) + len(wave.get(tid, ())) for tid in req_tasks),
+                        )
+                        for tid in sorted(req_tasks):
+                            need = max(0, target_level - len(pool[tid]))
+                            for item in wave.get(tid, ())[:need]:
+                                ep_id = str(item.get("episode") or "")
+                                if ep_id:
+                                    seen_eps.add(ep_id)
+                                pool[tid].append(item)
+                                if not is_stale:
+                                    recent_counts[tid] = recent_counts.get(tid, 0) + 1
+                    elif allow_deficit_fill:
+                        # Same-generation partial relay credits may only equalize tasks strictly below the
+                        # round's own replicate count (e.g., incremental refresh 1+1 vs 2), never pushing any
+                        # subset above max_cur to create asymmetric [2,3] pooling.
+                        max_cur = max((len(pool[tid]) for tid in req_tasks), default=0)
+                        for tid in sorted(req_tasks):
+                            need = max(0, min(max_cur, max_pool_reps) - len(pool[tid]))
+                            if need <= 0 or tid not in wave:
+                                continue
+                            for item in wave[tid][:need]:
+                                ep_id = str(item.get("episode") or "")
+                                if ep_id:
+                                    seen_eps.add(ep_id)
+                                pool[tid].append(item)
+                                if not is_stale:
+                                    recent_counts[tid] = recent_counts.get(tid, 0) + 1
+
                 for round_ in reversed(rounds):
                     if not isinstance(round_, Mapping):
                         continue
@@ -9764,7 +10561,6 @@ class Evolution:
                     if max_pool_age is not None and age > max_pool_age:
                         continue
                     is_stale_pool_round = age > INCUMBENT_POOL_MAX_AGE_GENS
-                    round_candidates: list[Mapping[str, Any]] = []
                     if round_.get("finished") and 0 <= src_gen < generation:
                         if self._plan_measurement_matches(
                             round_.get("plan"),
@@ -9772,71 +10568,48 @@ class Evolution:
                             harness=incumbent,
                             base_measurement=base_meas,
                         ):
-                            round_candidates.extend(
+                            outer_eps = [
                                 e
                                 for e in (round_.get("episodes") or ())
                                 if isinstance(e, Mapping) and e.get("role") == "incumbent"
-                            )
-                        round_candidates.extend(
-                            self._round_relay_incumbent_entries(
-                                round_,
-                                incumbent,
-                                measurement=measurement,
-                                base_measurement=base_meas,
-                                require_stage_finished=False,
-                            )
+                            ]
+                            if not (
+                                live_current and _stale_tps_stochastic_reuse_triggered(outer_eps, live_current)
+                            ):
+                                _admit_balanced_wave(
+                                    _collect_pool_wave(outer_eps),
+                                    is_stale=is_stale_pool_round,
+                                    allow_deficit_fill=False,
+                                )
+                        relay_eps = self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=False,
                         )
+                        if relay_eps and not (
+                            live_current and _stale_tps_stochastic_reuse_triggered(relay_eps, live_current)
+                        ):
+                            _admit_balanced_wave(
+                                _collect_pool_wave(relay_eps),
+                                is_stale=is_stale_pool_round,
+                                allow_deficit_fill=False,
+                            )
                     elif not round_.get("finished") and src_gen == generation:
-                        round_candidates.extend(
-                            self._round_relay_incumbent_entries(
-                                round_,
-                                incumbent,
-                                measurement=measurement,
-                                base_measurement=base_meas,
-                                require_stage_finished=True,
-                            )
+                        relay_eps = self._round_relay_incumbent_entries(
+                            round_,
+                            incumbent,
+                            measurement=measurement,
+                            base_measurement=base_meas,
+                            require_stage_finished=True,
                         )
-                    else:
-                        continue
-                    if (
-                        src_gen < generation
-                        and live_current
-                        and _stale_tps_stochastic_reuse_triggered(round_candidates, live_current)
-                    ):
-                        continue
-                    for entry in round_candidates:
-                        tid = str(entry.get("task") or "")
-                        if (
-                            entry.get("harness") != incumbent.digest
-                            or entry.get("fast_track")
-                            or entry.get("reused")
-                            or not usable(entry)
-                            or entry.get("score_limits_match") is False
-                            or entry.get("score_stage") not in (None, SCORED_STAGE)
-                            or entry.get("judge_protocol") not in (None, self._judge_protocol())
-                            or not _episode_healthy_for_reuse(entry, ledger=ledger, peers=peer_pool.get(tid))
-                        ):
-                            continue
-                        if tid not in pool or len(pool[tid]) >= max_pool_reps:
-                            continue
-                        if (
-                            is_stale_pool_round
-                            and recent_counts.get(tid, 0) >= self._effective_incumbent_min_pool_reps()
-                        ):
-                            continue
-                        if (entry.get("guidance") or None) != snapshot.guidance.get(tid):
-                            continue
-                        ep_id = str(entry.get("episode") or "")
-                        if not ep_id or ep_id in seen_eps:
-                            continue
-                        try:
-                            self._evaluation(dict(entry))
-                        except (OSError, ValueError, KeyError, TypeError):
-                            continue
-                        seen_eps.add(ep_id)
-                        pool[tid].append(dict(entry))
-                        if not is_stale_pool_round:
-                            recent_counts[tid] = recent_counts.get(tid, 0) + 1
+                        if relay_eps:
+                            _admit_balanced_wave(
+                                _collect_pool_wave(relay_eps),
+                                is_stale=is_stale_pool_round,
+                                allow_deficit_fill=True,
+                            )
             # Safe fallback: never empty a task's pool if every replicate failed health filtering
             for tid, cur_vals in raw_current.items():
                 if not pool[tid]:
@@ -9943,7 +10716,7 @@ class Evolution:
                     if (
                         entry.get("harness") != incumbent.digest
                         or entry.get("fast_track")
-                        or entry.get("reused")
+                        or _is_same_run_reuse(entry)
                         or not usable(entry)
                         or entry.get("score_limits_match") is False
                         or entry.get("score_stage") not in (None, SCORED_STAGE)
@@ -12479,13 +13252,13 @@ class Evolution:
             "candidates": [item["digest"] for item in stage_found],
         })
         plan_cands = [{key: val for key, val in item.items() if key != "harness"} for item in stage_found]
-        stage_fast_planned, _ = self._relay_stage_fast_track(
+        ft_lane_plan, agent_lane_plan, _ = self._relay_stage_lane_plan(
             generation, stage_found, completed_stages, live_view,
             stage_tasks=stage_tasks, incumbent_baseline=incumbent_baseline,
         )
         incumbent_tasks = (
             [task.id for task in stage_tasks if task.id not in incumbent_baseline]
-            if (stage_found and not stage_fast_planned and incumbent_baseline is not None)
+            if (agent_lane_plan and incumbent_baseline is not None)
             else []
         )
         base_meas = self._base_measurement()
@@ -12498,9 +13271,215 @@ class Evolution:
             "tasks": [task.id for task in stage_tasks],
             "incumbent_tasks": incumbent_tasks,
             "starting": {"digest": starting.digest, "label": starting_label},
+            **({"split_lane": True} if (ft_lane_plan and agent_lane_plan) else {}),
             "candidates": plan_cands, "rejected": stage_rejected,
         })
         return stage_plan_id, stage_tasks, stage_found
+
+    def _crosscheck_unverified_s1_finalists(
+        self,
+        run_id: str,
+        generation: int,
+        incumbent: Harness,
+        completed_stages: Sequence[dict[str, Any]],
+        finalists: Any,
+        *,
+        limit: int,
+        view: Mapping[str, Any],
+        snapshot: Snapshot | None = None,
+        measurement: str | None = None,
+        min_delta: float | None = None,
+        task_cap: float | None = None,
+        required_probe_pass_rate: float | None = None,
+        max_diagnostic_violation_rate: float | None = None,
+        task_groups: Mapping[str, str] | None = None,
+        min_group_probe_rate: float | None = None,
+        incumbent_probes: Mapping[str, Any] | None = None,
+        incumbent_is_naive_template: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Run deterministic fast-track cross-check on ``final_stage`` for any unverified S1-only survivors
+        flagged by ``select_finalists`` (via duck-typed ``crosscheck_candidates`` attribute or per-item
+        ``needs_final_stage_crosscheck`` flag), dropping any S1 survivor that regresses on ``final_stage``."""
+
+        fin_list = [dict(it) for it in (finalists or ()) if isinstance(it, Mapping)]
+        extra_xc = [
+            dict(it)
+            for it in (getattr(finalists, "crosscheck_candidates", ()) or ())
+            if isinstance(it, Mapping)
+        ]
+
+        def _is_xc_flagged(item: Mapping[str, Any]) -> bool:
+            ro = item.get("relay_origin") if isinstance(item.get("relay_origin"), Mapping) else {}
+            return bool(item.get("needs_final_stage_crosscheck") or ro.get("needs_final_stage_crosscheck"))
+
+        xc_items: list[dict[str, Any]] = []
+        xc_digests: set[str] = set()
+        for item in (*[it for it in fin_list if _is_xc_flagged(it)], *extra_xc):
+            dig = str(item.get("digest") or "")
+            if not dig or dig in xc_digests:
+                continue
+            xc_digests.add(dig)
+            xc_items.append(item)
+        if not xc_items:
+            return fin_list[:limit]
+
+        verified_base = [it for it in fin_list if str(it.get("digest") or "") not in xc_digests]
+        valid_stages = [st for st in completed_stages if isinstance(st, Mapping) and int(st.get("stage") or 0) > 0]
+        if not valid_stages:
+            return verified_base[:limit]
+        final_stage_rec = max(valid_stages, key=lambda st: int(st.get("stage") or 0))
+        final_stage_num = int(final_stage_rec.get("stage") or 0)
+        task_by_id = {task.id: task for task in (getattr(self, "tasks", ()) or ())}
+        final_stage_tasks = [
+            task_by_id[str(tid)]
+            for tid in (final_stage_rec.get("tasks") or ())
+            if str(tid) in task_by_id
+        ]
+        if final_stage_num <= 1 or not final_stage_tasks:
+            return verified_base[:limit]
+
+        eff_snap = snapshot or Snapshot(0, {t.id: None for t in final_stage_tasks})
+        # Reuse deterministic FT incumbent entries from final_stage when complete; otherwise judge incumbent.
+        existing_inc_ft: dict[str, dict[str, Any]] = {}
+        for ep in final_stage_rec.get("episodes") or ():
+            if (
+                isinstance(ep, Mapping)
+                and ep.get("role") == "incumbent"
+                and ep.get("fast_track")
+                and usable(ep)
+            ):
+                tid = str(ep.get("task") or "")
+                if tid in {t.id for t in final_stage_tasks} and tid not in existing_inc_ft:
+                    existing_inc_ft[tid] = dict(ep)
+        have_all_inc_ft = all(t.id in existing_inc_ft for t in final_stage_tasks)
+
+        inc_baseline_xc: dict[str, float] | None = None
+        if incumbent_is_naive_template and not have_all_inc_ft:
+            with contextlib.suppress(Exception):
+                inc_baseline_xc = self._incumbent_baseline(
+                    dict(view), incumbent, eff_snap, generation=generation, measurement=measurement
+                )
+        has_full_naive_baseline = bool(
+            incumbent_is_naive_template
+            and inc_baseline_xc is not None
+            and all(is_finite(inc_baseline_xc.get(t.id)) for t in final_stage_tasks)
+        )
+
+        xc_cands: list[dict[str, Any]] = []
+        xc_jobs: list[tuple[Harness, str, str | None]] = (
+            [] if (have_all_inc_ft or has_full_naive_baseline) else [(incumbent, "incumbent", None)]
+        )
+        for idx, item in enumerate(xc_items):
+            dig = str(item.get("digest") or "")
+            h_obj = item.get("harness")
+            if h_obj is None:
+                try:
+                    h_obj = resolve(dig)
+                except HarnessError:
+                    continue
+            xc_name = f"xc{final_stage_num}_{idx}"
+            xc_cands.append({**item, "name": xc_name, "_orig_item": item, "harness": h_obj})
+            xc_jobs.append((h_obj, "candidate", xc_name))
+        if not xc_cands:
+            return verified_base[:limit]
+
+        xc_plan_id = digest({
+            "schema": "ecogym.relay-s1-crosscheck/1",
+            "run": run_id,
+            "generation": generation,
+            "stage": final_stage_num,
+            "tasks": [t.id for t in final_stage_tasks],
+            "candidates": [str(c.get("digest") or "") for c in xc_cands],
+        })
+        try:
+            xc_new_entries = self._fast_track_templates(
+                run_id,
+                generation,
+                xc_jobs,
+                eff_snap,
+                xc_plan_id,
+                tasks=final_stage_tasks,
+                relay_stage=final_stage_num,
+                notify=False,
+            )
+        except Cancelled:
+            raise
+        except Exception:
+            return verified_base[:limit]
+
+        xc_entries = [*(existing_inc_ft.values() if have_all_inc_ft else ()), *xc_new_entries]
+        usable_xc = [e for e in xc_entries if usable(e)]
+        if usable_xc and any(
+            getattr(t, "probes", None) or getattr(t, "diagnostics", None) for t in final_stage_tasks
+        ):
+            with contextlib.suppress(Exception):
+                self._prefetch_round_v2_metadata(
+                    run_id, generation, xc_cands, usable_xc, incumbent_harness=incumbent
+                )
+
+        xc_task_id_set = {t.id for t in final_stage_tasks}
+        xc_inc_probes = dict(incumbent_probes or {})
+        extra_ip, _ = self._incumbent_probe_summary(
+            view, incumbent.digest, extra_entries=xc_entries, task_ids=xc_task_id_set
+        )
+        xc_inc_probes.update(extra_ip)
+        xc_ranked = rank_stage_candidates(
+            xc_cands,
+            xc_entries,
+            final_stage_tasks,
+            incumbent_baseline=inc_baseline_xc,
+            min_delta=min_delta,
+            task_cap=task_cap,
+            required_probe_pass_rate=required_probe_pass_rate,
+            max_diagnostic_violation_rate=max_diagnostic_violation_rate,
+            task_groups=task_groups,
+            min_group_probe_rate=min_group_probe_rate,
+            incumbent_probes=xc_inc_probes or None,
+            incumbent_is_naive_template=incumbent_is_naive_template,
+        )
+        by_xc_name = {str(c["name"]): c["_orig_item"] for c in xc_cands}
+        eff_cap = max(1e-9, float(task_cap)) if (task_cap is not None and is_finite(task_cap)) else DEFAULT_TASK_CAP
+        min_req_paired = max(1, math.ceil(0.75 * len(final_stage_tasks)))
+        passed_xc: list[dict[str, Any]] = []
+        for row in xc_ranked:
+            cname = str(row.get("name") or "")
+            orig_item = by_xc_name.get(cname)
+            if orig_item is None:
+                continue
+            paired = int(row.get("paired") or 0)
+            mean_d = finite_float(row.get("mean_delta"))
+            hl_d = finite_float(row.get("hl_delta"))
+            min_d = finite_float(row.get("min_delta"))
+            feasible = bool(row.get("feasible", True))
+            catastrophic = min_d is not None and (-min_d > MAJORITY_CATASTROPHIC_LOSS_CAP_MULT * eff_cap)
+            if (
+                paired < min_req_paired
+                or mean_d is None
+                or mean_d <= 0.0
+                or (hl_d is not None and hl_d <= 0.0)
+                or not feasible
+                or catastrophic
+            ):
+                continue
+            updated = dict(orig_item)
+            updated.pop("needs_final_stage_crosscheck", None)
+            ro = dict(updated.get("relay_origin") or {})
+            ro.pop("needs_final_stage_crosscheck", None)
+            tested_stages = sorted({*(int(s) for s in (ro.get("stages_tested") or ())), final_stage_num})
+            ro["stages_tested"] = tested_stages
+            ro["final_stage_crosscheck"] = {
+                "stage": final_stage_num,
+                "passed": True,
+                "paired": paired,
+                "better": int(row.get("better") or 0),
+                "mean_delta": round(float(mean_d), 6),
+                "hl_delta": round(float(hl_d), 6) if hl_d is not None else None,
+                "min_delta": round(float(min_d), 6) if min_d is not None else None,
+                "feasible": feasible,
+            }
+            updated["relay_origin"] = ro
+            passed_xc.append(updated)
+        return [*verified_base, *passed_xc][:limit]
 
     def _promote_relay_finalists(
         self,
@@ -12510,6 +13489,8 @@ class Evolution:
         completed_stages: Sequence[dict[str, Any]],
         *,
         view: Mapping[str, Any] | None = None,
+        snapshot: Snapshot | None = None,
+        measurement: str | None = None,
     ) -> list[dict[str, Any]]:
         """Promote top cross-stage relay finalists as official round candidates (or early-exit if all worse)."""
 
@@ -12551,9 +13532,29 @@ class Evolution:
         else:
             fin_req_probe = None
         fin_task_groups = self._task_groups_map()
-        finalists = select_finalists(
+        fin_limit = self._relay_finalist_limit()
+        finalists_raw = select_finalists(
             completed_stages,
-            limit=self._relay_finalist_limit(),
+            limit=fin_limit,
+            min_delta=getattr(gates, "min_delta", None),
+            task_cap=getattr(gates, "task_cap", None),
+            required_probe_pass_rate=fin_req_probe,
+            max_diagnostic_violation_rate=policy.max_diagnostic_violation_rate,
+            task_groups=fin_task_groups or None,
+            min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
+            incumbent_probes=fin_inc_probes or None,
+            incumbent_is_naive_template=fin_inc_is_naive,
+        )
+        finalists = self._crosscheck_unverified_s1_finalists(
+            run_id,
+            generation,
+            incumbent,
+            completed_stages,
+            finalists_raw,
+            limit=fin_limit,
+            view=live_view,
+            snapshot=snapshot,
+            measurement=measurement,
             min_delta=getattr(gates, "min_delta", None),
             task_cap=getattr(gates, "task_cap", None),
             required_probe_pass_rate=fin_req_probe,
@@ -12879,10 +13880,12 @@ class Evolution:
                 )
 
             stage_live_view = self.view(run_id)
-            stage_fast, judge_inc_fast = self._relay_stage_fast_track(
+            ft_lane, agent_lane, judge_inc_fast = self._relay_stage_lane_plan(
                 generation, stage_found, completed_stages, stage_live_view,
                 stage_tasks=stage_tasks, incumbent_baseline=baseline,
             )
+            stage_fast = bool(ft_lane) and not bool(agent_lane)
+            split_lane = bool(ft_lane) and bool(agent_lane)
             stage_gates = getattr(getattr(self, "suite", None), "gates", None)
             stage_policy = self._gate_policy()
             stage_min_delta = getattr(stage_gates, "min_delta", None)
@@ -12895,12 +13898,52 @@ class Evolution:
             stage_max_diag = stage_policy.max_diagnostic_violation_rate
             stage_min_group_probe: float | None = None
             stage_inc_probes: dict[str, dict[str, Any]] = {}
+            stage_task_id_set = {t.id for t in stage_tasks}
+
+            def _stage_lane_probe_setup(
+                lane_entries: Sequence[Mapping[str, Any]],
+                *,
+                _live_view: Mapping[str, Any] = stage_live_view,
+                _task_id_set: set[str] = stage_task_id_set,
+                _tasks: Sequence[TaskSpec] = stage_tasks,
+                _policy: GatePolicy = stage_policy,
+                _inc_is_naive: bool = stage_inc_is_naive,
+            ) -> tuple[dict[str, dict[str, Any]], float | None, float | None]:
+                inc_p, inc_p_rate = self._incumbent_probe_summary(
+                    _live_view,
+                    incumbent.digest,
+                    extra_entries=lane_entries,
+                    task_ids=_task_id_set,
+                )
+                has_p = any(getattr(t, "probes", None) for t in _tasks) or any(
+                    isinstance(e.get("probes"), Mapping) for e in lane_entries
+                )
+                if has_p and _policy.require_probes:
+                    if inc_p and _policy.min_probe_pass_rate is not None:
+                        # Pass protocol floor from GatePolicy so rank_stage_candidates judges incumbent
+                        # feasibility symmetrically and calibrates candidate non-regression on the stage subset.
+                        req_p: float | None = round(float(_policy.min_probe_pass_rate), 4)
+                    else:
+                        req_p = self._calibrated_target_probe_bar(
+                            _live_view,
+                            incumbent.digest,
+                            incumbent_probe_rate=inc_p_rate,
+                            extra_entries=lane_entries,
+                            task_ids=_task_id_set,
+                            mode="relay",
+                            incumbent_is_naive_template=_inc_is_naive,
+                        )
+                else:
+                    req_p = None
+                min_gp = _policy.min_group_probe_rate if req_p is not None else None
+                return inc_p, req_p, min_gp
+
             if not stage_found:
                 stage_entries: list[dict[str, Any]] = []
                 ranked: list[dict[str, Any]] = []
             elif stage_fast:
                 stage_jobs = ([(incumbent, "incumbent", None)] if judge_inc_fast else []) + [
-                    (item["harness"], "candidate", item["name"]) for item in stage_found
+                    (item["harness"], "candidate", item["name"]) for item in ft_lane
                 ]
                 stage_entries = self._fast_track_templates(
                     run_id, generation, stage_jobs, snapshot, stage_plan_id,
@@ -12912,40 +13955,11 @@ class Evolution:
                     getattr(t, "probes", None) or getattr(t, "diagnostics", None) for t in stage_tasks
                 ):
                     self._prefetch_round_v2_metadata(
-                        run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
+                        run_id, generation, ft_lane, usable_stage_entries, incumbent_harness=incumbent,
                     )
-                stage_task_id_set = {t.id for t in stage_tasks}
-                stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
-                    stage_live_view,
-                    incumbent.digest,
-                    extra_entries=stage_entries,
-                    task_ids=stage_task_id_set,
-                )
-                stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
-                    isinstance(e.get("probes"), Mapping) for e in stage_entries
-                )
-                if stage_has_probes and stage_policy.require_probes:
-                    if stage_inc_probes and stage_policy.min_probe_pass_rate is not None:
-                        # Pass protocol floor from GatePolicy so rank_stage_candidates judges incumbent
-                        # feasibility symmetrically and calibrates candidate non-regression on the stage subset.
-                        stage_req_probe = round(float(stage_policy.min_probe_pass_rate), 4)
-                    else:
-                        stage_req_probe = self._calibrated_target_probe_bar(
-                            stage_live_view,
-                            incumbent.digest,
-                            incumbent_probe_rate=stage_inc_probe_rate,
-                            extra_entries=stage_entries,
-                            task_ids=stage_task_id_set,
-                            mode="relay",
-                            incumbent_is_naive_template=stage_inc_is_naive,
-                        )
-                else:
-                    stage_req_probe = None
-                stage_min_group_probe = (
-                    stage_policy.min_group_probe_rate if stage_req_probe is not None else None
-                )
+                stage_inc_probes, stage_req_probe, stage_min_group_probe = _stage_lane_probe_setup(stage_entries)
                 ranked = rank_stage_candidates(
-                    stage_found, stage_entries, stage_tasks,
+                    ft_lane, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
@@ -12956,49 +13970,121 @@ class Evolution:
                     incumbent_probes=stage_inc_probes or None,
                     incumbent_is_naive_template=stage_inc_is_naive,
                 )
+            elif split_lane:
+                # Split-Lane Two-Tier Relay: pure-template/predictor-module candidates run deterministic FT
+                # against deterministic incumbent; substantive workflow/shell candidates run paired stochastic
+                # episodes ONLY for agent_lane, preventing one workflow sibling from dragging pure templates
+                # into stochastic episodes.
+                ft_jobs = ([(incumbent, "incumbent", None)] if judge_inc_fast else []) + [
+                    (item["harness"], "candidate", item["name"]) for item in ft_lane
+                ]
+                ft_entries = self._fast_track_templates(
+                    run_id, generation, ft_jobs, snapshot, f"{stage_plan_id}-ft",
+                    tasks=stage_tasks, relay_stage=stage,
+                )
+                _require_replies(ft_entries)
+                usable_ft_entries = [e for e in ft_entries if usable(e)]
+                if usable_ft_entries and any(
+                    getattr(t, "probes", None) or getattr(t, "diagnostics", None) for t in stage_tasks
+                ):
+                    self._prefetch_round_v2_metadata(
+                        run_id, generation, ft_lane, usable_ft_entries, incumbent_harness=incumbent,
+                    )
+                ft_inc_probes, ft_req_probe, ft_min_group_probe = _stage_lane_probe_setup(ft_entries)
+                ranked_ft = rank_stage_candidates(
+                    ft_lane, ft_entries, stage_tasks,
+                    incumbent_baseline=baseline,
+                    min_delta=stage_min_delta,
+                    task_cap=stage_task_cap,
+                    required_probe_pass_rate=ft_req_probe,
+                    max_diagnostic_violation_rate=stage_max_diag,
+                    task_groups=stage_task_groups or None,
+                    min_group_probe_rate=ft_min_group_probe,
+                    incumbent_probes=ft_inc_probes or None,
+                    incumbent_is_naive_template=stage_inc_is_naive,
+                )
+                for row_ft in ranked_ft:
+                    row_ft["eval_lane"] = "fast_track"
+
+                need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
+                agent_entries = self._relay_episodes(
+                    run_id, generation, stage, agent_lane, incumbent,
+                    stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
+                )
+                _require_replies(agent_entries)
+                usable_agent_entries = [e for e in agent_entries if usable(e)]
+                if usable_agent_entries:
+                    self._prefetch_round_v2_metadata(
+                        run_id, generation, agent_lane, usable_agent_entries, incumbent_harness=incumbent,
+                    )
+                agent_inc_probes, agent_req_probe, agent_min_group_probe = _stage_lane_probe_setup(agent_entries)
+                inc_tpl_scores = self._incumbent_template_scores_by_task(stage_live_view, incumbent)
+                ranked_agent = rank_stage_candidates(
+                    agent_lane, agent_entries, stage_tasks,
+                    incumbent_baseline=baseline,
+                    incumbent_prior_scores=prior_inc_scores or None,
+                    incumbent_prior_entries=prior_inc_entries or None,
+                    incumbent_template_scores=inc_tpl_scores or None,
+                    min_delta=stage_min_delta,
+                    task_cap=stage_task_cap,
+                    required_probe_pass_rate=agent_req_probe,
+                    max_diagnostic_violation_rate=stage_max_diag,
+                    task_groups=stage_task_groups or None,
+                    min_group_probe_rate=agent_min_group_probe,
+                    incumbent_probes=agent_inc_probes or None,
+                    incumbent_is_naive_template=stage_inc_is_naive,
+                )
+                for row_ag in ranked_agent:
+                    row_ag["eval_lane"] = "agent"
+
+                stage_entries = [*ft_entries, *agent_entries]
+                stage_req_probe = agent_req_probe if agent_req_probe is not None else ft_req_probe
+                stage_min_group_probe = (
+                    agent_min_group_probe if agent_min_group_probe is not None else ft_min_group_probe
+                )
+                # Leave stage_inc_probes empty when every ranked row already carries its own lane-specific
+                # incumbent_task_probes so pick_stage_leader/elites never overwrite FT probes with agent probes.
+                combined_inc_p = {**ft_inc_probes, **agent_inc_probes}
+                stage_inc_probes = (
+                    {}
+                    if (
+                        combined_inc_p
+                        and all("incumbent_task_probes" in r for r in (*ranked_ft, *ranked_agent))
+                    )
+                    else combined_inc_p
+                )
+                constraints_active = any(
+                    v is not None
+                    for v in (
+                        ft_req_probe,
+                        agent_req_probe,
+                        stage_max_diag,
+                        ft_min_group_probe,
+                        agent_min_group_probe,
+                    )
+                )
+                ranked = _merge_split_lane_rankings(
+                    ranked_ft,
+                    ranked_agent,
+                    constraints_active=constraints_active,
+                    task_cap=stage_task_cap,
+                )
             else:
                 need_inc_tasks = [task for task in stage_tasks if task.id not in baseline]
                 stage_entries = self._relay_episodes(
-                    run_id, generation, stage, stage_found, incumbent,
+                    run_id, generation, stage, agent_lane, incumbent,
                     stage_tasks, need_inc_tasks, snapshot, stage_plan_id,
                 )
                 _require_replies(stage_entries)
                 usable_stage_entries = [e for e in stage_entries if usable(e)]
                 if usable_stage_entries:
                     self._prefetch_round_v2_metadata(
-                        run_id, generation, stage_found, usable_stage_entries, incumbent_harness=incumbent,
+                        run_id, generation, agent_lane, usable_stage_entries, incumbent_harness=incumbent,
                     )
-                stage_task_id_set = {t.id for t in stage_tasks}
-                stage_inc_probes, stage_inc_probe_rate = self._incumbent_probe_summary(
-                    stage_live_view,
-                    incumbent.digest,
-                    extra_entries=stage_entries,
-                    task_ids=stage_task_id_set,
-                )
-                stage_has_probes = any(getattr(t, "probes", None) for t in stage_tasks) or any(
-                    isinstance(e.get("probes"), Mapping) for e in stage_entries
-                )
-                if stage_has_probes and stage_policy.require_probes:
-                    if stage_inc_probes and stage_policy.min_probe_pass_rate is not None:
-                        stage_req_probe = round(float(stage_policy.min_probe_pass_rate), 4)
-                    else:
-                        stage_req_probe = self._calibrated_target_probe_bar(
-                            stage_live_view,
-                            incumbent.digest,
-                            incumbent_probe_rate=stage_inc_probe_rate,
-                            extra_entries=stage_entries,
-                            task_ids=stage_task_id_set,
-                            mode="relay",
-                            incumbent_is_naive_template=stage_inc_is_naive,
-                        )
-                else:
-                    stage_req_probe = None
-                stage_min_group_probe = (
-                    stage_policy.min_group_probe_rate if stage_req_probe is not None else None
-                )
+                stage_inc_probes, stage_req_probe, stage_min_group_probe = _stage_lane_probe_setup(stage_entries)
                 inc_tpl_scores = self._incumbent_template_scores_by_task(stage_live_view, incumbent)
                 ranked = rank_stage_candidates(
-                    stage_found, stage_entries, stage_tasks,
+                    agent_lane, stage_entries, stage_tasks,
                     incumbent_baseline=baseline,
                     incumbent_prior_scores=prior_inc_scores or None,
                     incumbent_prior_entries=prior_inc_entries or None,
@@ -13058,12 +14144,15 @@ class Evolution:
                 starting = resolve(leader["digest"])
                 starting_label = str(leader.get("label") or leader.get("name") or starting.name)
             # Fold any fresh usable incumbent episodes from this stage into baseline before checkpointing
+            # (in split-lane stages, only fold non-fast-track stochastic agent incumbent episodes so raw
+            # deterministic template scores never mix into the stochastic agent baseline).
             stage_inc_vals: dict[str, list[float]] = {}
             for ep in stage_entries:
                 if (
                     isinstance(ep, Mapping)
                     and ep.get("role") == "incumbent"
                     and usable(ep)
+                    and not (split_lane and ep.get("fast_track"))
                     and (sc := finite_float(ep.get("score"))) is not None
                 ):
                     tid = str(ep.get("task") or "")
@@ -13109,6 +14198,15 @@ class Evolution:
                 "episodes": stage_entries, "ranking": ranked, "leader": leader,
                 **({"elites": stage_elites} if config.beam_width > 1 else {}),
                 **({"fast_track": True} if stage_fast else {}),
+                **(
+                    {
+                        "split_lane": True,
+                        "fast_track_candidates": [str(c["name"]) for c in ft_lane],
+                        "agent_candidates": [str(c["name"]) for c in agent_lane],
+                    }
+                    if split_lane
+                    else {}
+                ),
                 **stage_mt_agg,
                 "checkpoint": stage_ckpt,
             }
@@ -13142,7 +14240,10 @@ class Evolution:
             generation,
             incumbent,
             completed_stages,
-            **_filter_optional_kwargs(self._promote_relay_finalists, {"view": self.view(run_id)}),
+            **_filter_optional_kwargs(
+                self._promote_relay_finalists,
+                {"view": self.view(run_id), "snapshot": snapshot, "measurement": measurement},
+            ),
         )
 
     def _run_episode_pool(
@@ -13906,6 +15007,49 @@ class Evolution:
             return True, False
         return False, False
 
+    def _relay_stage_lane_plan(
+        self,
+        generation: int,
+        stage_found: Sequence[dict[str, Any]],
+        completed_stages: Sequence[Mapping[str, Any]],
+        view: Mapping[str, Any],
+        *,
+        stage_tasks: Sequence[TaskSpec],
+        incumbent_baseline: Mapping[str, float] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Partition relay stage candidates into ``(ft_lane, agent_lane, judge_incumbent_fast)``.
+
+        Preserves identical behavior when all candidates fall in one lane (pure FT or pure agent)
+        and splits mixed stages so pure-template/predictor-only-module siblings run deterministic FT
+        while substantive workflow/shell siblings run stochastic paired episodes independently.
+        """
+
+        if not stage_found:
+            return [], [], False
+        all_fast, judge_inc_fast = self._relay_stage_fast_track(
+            generation,
+            stage_found,
+            completed_stages,
+            view,
+            stage_tasks=stage_tasks,
+            incumbent_baseline=incumbent_baseline,
+        )
+        if all_fast:
+            return list(stage_found), [], judge_inc_fast
+        ft_part, agent_part = _partition_relay_stage_lanes(stage_found)
+        if ft_part and agent_part:
+            ft_ok, ft_judge_inc = self._relay_stage_fast_track(
+                generation,
+                ft_part,
+                completed_stages,
+                view,
+                stage_tasks=stage_tasks,
+                incumbent_baseline=incumbent_baseline,
+            )
+            if ft_ok:
+                return ft_part, agent_part, ft_judge_inc
+        return [], list(stage_found), False
+
     def _episodes(
         self,
         run_id: str,
@@ -14605,6 +15749,62 @@ def _round_wall_duration_seconds(round_: Mapping[str, Any]) -> float | None:
     return None
 
 
+def _observed_agent_episode_durations(view: Mapping[str, Any] | None) -> list[float]:
+    """Collect real observed non-fast-track, non-reused, non-ZVP agent episode durations (seconds) from ``view``."""
+
+    if not isinstance(view, Mapping):
+        return []
+    out: list[float] = []
+    seen_eps: set[str] = set()
+
+    def _collect_eps(eps: Any) -> None:
+        if not isinstance(eps, Sequence) or isinstance(eps, (str, bytes)):
+            return
+        for ep in eps:
+            if not isinstance(ep, Mapping):
+                continue
+            if ep.get("fast_track") or ep.get("reused") or is_zvp_compute_skip(ep):
+                continue
+            ep_d = finite_float(ep.get("seconds"))
+            if ep_d is None or ep_d <= 0.0:
+                continue
+            ep_id = str(ep.get("episode") or "")
+            if ep_id:
+                if ep_id in seen_eps:
+                    continue
+                seen_eps.add(ep_id)
+            out.append(float(ep_d))
+
+    for round_ in view.get("rounds") or ():
+        if not isinstance(round_, Mapping):
+            continue
+        _collect_eps(round_.get("episodes"))
+        for st in round_.get("relay_stages") or ():
+            if isinstance(st, Mapping):
+                _collect_eps(st.get("episodes"))
+    for rp in view.get("voi_reprobes") or ():
+        if isinstance(rp, Mapping):
+            _collect_eps(rp.get("episodes"))
+    return out
+
+
+def _linear_quantile(values: Sequence[float], q: float) -> float:
+    """Linearly interpolated quantile ``q in [0, 1]`` over non-empty finite values."""
+
+    ordered = sorted(float(v) for v in values if is_finite(v))
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = max(0.0, min(1.0, float(q))) * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo]
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
 def compute_holdout_verify_reserve_seconds(
     config: EvolveConfig,
     view: Mapping[str, Any] | None = None,
@@ -14616,8 +15816,9 @@ def compute_holdout_verify_reserve_seconds(
 
     Returns ``0.0`` when ``config.auto_verify_on_finish`` is False. Otherwise honors
     ``ECOGYM_HOLDOUT_RESERVE_MINUTES`` when set, falls back to ``config.holdout_verify_reserve_seconds``
-    when no holdout tasks are present, and otherwise reserves
-    ``max(cfg_reserve, min(5400, max(2400, waves * minutes * 60 + 900)))``.
+    when no holdout tasks are present, uses the nominal wave reserve when no real episodes have run yet,
+    and adapts from observed ``p90`` extended episode duration plus 1 retry buffer slot (bounded cleanly)
+    once real agent episodes are recorded.
     """
 
     if not bool(getattr(config, "auto_verify_on_finish", False)):
@@ -14662,9 +15863,20 @@ def compute_holdout_verify_reserve_seconds(
         n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
     holdout_reps = max(1, min(int(config.repeats), 2))
     waves = max(1, math.ceil((n_arms * n_holdout * holdout_reps) / max(1, int(config.concurrency))))
-    est_sec = waves * (float(config.minutes) * 60.0) + 900.0
-    wave_reserve = min(5400.0, max(2400.0, est_sec))
-    return max(cfg_reserve, wave_reserve)
+    nominal_ep_s = float(config.minutes) * 60.0
+    nominal_est = waves * nominal_ep_s + 900.0
+    nominal_reserve = min(5400.0, max(2400.0, nominal_est))
+    obs_ep_durs = _observed_agent_episode_durations(view)
+    if len(obs_ep_durs) >= 2:
+        p90_ep_s = _linear_quantile(obs_ep_durs, 0.90)
+        eff_ep_s = max(nominal_ep_s, min(2.0 * nominal_ep_s, p90_ep_s))
+        retry_slot_s = min(eff_ep_s, p90_ep_s)
+        overhead_s = 300.0 if p90_ep_s > nominal_ep_s else 0.0
+        adaptive_est = waves * eff_ep_s + retry_slot_s + overhead_s
+        adaptive_cap = 9000.0 if p90_ep_s > 1.05 * nominal_ep_s else 7200.0
+        wave_reserve = min(adaptive_cap, max(2400.0, nominal_reserve, adaptive_est))
+        return round(max(cfg_reserve, wave_reserve), 1)
+    return max(cfg_reserve, nominal_reserve)
 
 
 def estimate_upcoming_round_seconds(
@@ -14676,75 +15888,96 @@ def estimate_upcoming_round_seconds(
     n_tasks: int = 0,
     stage_fast: bool | None = None,
 ) -> float:
-    """Estimate the upcoming round duration (seconds) as ``max(trailing_median, analytical_wave_lb)``.
+    """Estimate the upcoming round duration (seconds) per execution mode as
+    ``max(mode_trailing_median, analytical_wave_lb)``.
 
-    Computes exact analytical wave math from ``(stages, cands, tasks, repeats, concurrency, stage_fast)``
-    so long relay rounds never slip past ``holdout_verify_reserve_seconds`` due to short early rounds.
+    Tracks fast-track round durations separately from stochastic agent rounds (and fast-relay vs
+    stochastic-relay agent rounds separately) so fast-track regimes never inherit stale multi-hour
+    agent-round durations, while preserving analytical wave floors for stochastic rounds.
     """
 
     ft_durs: list[float] = []
+    agent_fast_relay_durs: list[float] = []
+    agent_stoch_relay_durs: list[float] = []
+    agent_single_durs: list[float] = []
     agent_gen_durs: list[float] = []
     obs_agent_ep_durs: list[float] = []
+    obs_ft_ep_durs: list[float] = []
     last_relay_all_fast: bool | None = None
     gen0_dur: float | None = None
     for round_ in finished_rounds(view):
         dur = _round_wall_duration_seconds(round_)
         gen = int(round_.get("generation") or 0)
         for ep in round_.get("episodes") or ():
-            if (
-                isinstance(ep, Mapping)
-                and not ep.get("fast_track")
-                and not ep.get("reused")
-                and not is_zvp_compute_skip(ep)
-                and (ep_d := finite_float(ep.get("seconds"))) is not None
-                and ep_d > 0.0
-            ):
+            if not isinstance(ep, Mapping) or ep.get("reused") or is_zvp_compute_skip(ep):
+                continue
+            ep_d = finite_float(ep.get("seconds"))
+            if ep_d is None or ep_d <= 0.0:
+                continue
+            if ep.get("fast_track"):
+                obs_ft_ep_durs.append(float(ep_d))
+            else:
                 obs_agent_ep_durs.append(float(ep_d))
         r_stages = round_.get("relay_stages") or ()
-        if isinstance(r_stages, Sequence) and r_stages:
-            valid_st = [st for st in r_stages if isinstance(st, Mapping)]
-            if valid_st:
-                last_relay_all_fast = all(bool(st.get("fast_track")) for st in valid_st)
-                for st in valid_st:
-                    for ep in st.get("episodes") or ():
-                        if (
-                            isinstance(ep, Mapping)
-                            and not ep.get("fast_track")
-                            and not ep.get("reused")
-                            and not is_zvp_compute_skip(ep)
-                            and (ep_d := finite_float(ep.get("seconds"))) is not None
-                            and ep_d > 0.0
-                        ):
-                            obs_agent_ep_durs.append(float(ep_d))
+        valid_st = [st for st in r_stages if isinstance(st, Mapping)] if isinstance(r_stages, Sequence) else []
+        round_relay_all_fast: bool | None = None
+        if valid_st:
+            round_relay_all_fast = all(bool(st.get("fast_track")) and not bool(st.get("split_lane")) for st in valid_st)
+            last_relay_all_fast = round_relay_all_fast
+            for st in valid_st:
+                for ep in st.get("episodes") or ():
+                    if not isinstance(ep, Mapping) or ep.get("reused") or is_zvp_compute_skip(ep):
+                        continue
+                    ep_d = finite_float(ep.get("seconds"))
+                    if ep_d is None or ep_d <= 0.0:
+                        continue
+                    if ep.get("fast_track"):
+                        obs_ft_ep_durs.append(float(ep_d))
+                    else:
+                        obs_agent_ep_durs.append(float(ep_d))
         if dur is None or dur <= 0.0:
             continue
         if gen == 0:
             gen0_dur = dur
             continue
         plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
-        is_ft = plan_ft or round_eval_scale(round_) == EVAL_SCALE_TEMPLATE
+        has_stoch_relay = bool(valid_st) and (round_relay_all_fast is False)
+        is_ft = (plan_ft or round_eval_scale(round_) == EVAL_SCALE_TEMPLATE) and not has_stoch_relay
         if is_ft:
             ft_durs.append(dur)
         else:
             agent_gen_durs.append(dur)
+            if valid_st:
+                if round_relay_all_fast:
+                    agent_fast_relay_durs.append(dur)
+                else:
+                    agent_stoch_relay_durs.append(dur)
+            else:
+                agent_single_durs.append(dur)
 
     def _median(vals: Sequence[float]) -> float:
         ordered = sorted(vals)
         mid = len(ordered) // 2
         return ordered[mid] if len(ordered) % 2 == 1 else 0.5 * (ordered[mid - 1] + ordered[mid])
 
-    if fast_track_expected:
-        if ft_durs:
-            return round(_median(ft_durs[-3:]), 1)
-        return round(max(300.0, min(1800.0, float(config.evolver_minutes) * 60.0 * 0.5) + 180.0), 1)
-
     suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
     suite_train = suite_obj.get("train") or ()
     eff_tasks = max(1, int(n_tasks) or len(suite_train) or 4)
     conc = max(1, int(config.concurrency))
+    ev_s = float(config.evolver_minutes) * 60.0
+
+    if fast_track_expected:
+        if ft_durs:
+            return round(_median(ft_durs[-3:]), 1)
+        if obs_ft_ep_durs:
+            ft_med = _median(obs_ft_ep_durs[-16:])
+            ft_waves = max(1, math.ceil((eff_tasks * (max(1, int(config.candidates)) + 1)) / conc))
+            ft_eval_est = min(1800.0, max(120.0, ft_waves * ft_med))
+            return round(max(300.0, min(2400.0, ev_s * 0.5) + ft_eval_est), 1)
+        return round(max(300.0, min(1800.0, ev_s * 0.5) + 180.0), 1)
+
     reps = max(1, int(config.repeats))
     stages = max(1, int(config.stages))
-    ev_s = float(config.evolver_minutes) * 60.0
     cfg_ep_s = float(config.minutes) * 60.0
     if len(obs_agent_ep_durs) >= 2:
         med_ep_s = min(1.25 * cfg_ep_s, max(0.5 * cfg_ep_s, _median(obs_agent_ep_durs[-16:])))
@@ -14787,8 +16020,19 @@ def estimate_upcoming_round_seconds(
     outer_ep_s = outer_waves * med_ep_s
     analytical_wave_lb = ev_s + relay_ep_s + outer_ep_s
 
-    if agent_gen_durs:
-        trailing_med = _median(agent_gen_durs[-3:])
+    if stages > 1:
+        if eff_stage_fast:
+            mode_agent_durs = (
+                agent_fast_relay_durs
+                if agent_fast_relay_durs
+                else (agent_single_durs if agent_stoch_relay_durs else agent_gen_durs)
+            )
+        else:
+            mode_agent_durs = agent_stoch_relay_durs or agent_gen_durs
+    else:
+        mode_agent_durs = agent_single_durs or agent_gen_durs
+    if mode_agent_durs:
+        trailing_med = _median(mode_agent_durs[-3:])
         return round(max(trailing_med, analytical_wave_lb), 1)
     if gen0_dur is not None:
         return round(max(gen0_dur + ev_s, analytical_wave_lb), 1)
@@ -15564,6 +16808,52 @@ def _fast_track_stall_is_shrinkage(
     return shrinkage_rounds >= max(1, int(min_rounds))
 
 
+def _fast_track_stall_is_probe_blocked(
+    view: Mapping[str, Any],
+    *,
+    min_rounds: int = 2,
+) -> bool:
+    """True when trailing unadopted fast-track rounds stalled due to deterministic counterfactual-probe or
+    diagnostic hard-gate rejections (``probe_gate_failed`` / ``diagnostic_*``) rather than unlocked inner-loop
+    agent headroom. Running 24 stochastic agent episodes cannot cure deterministic template probe failures."""
+
+    probe_blocked_rounds = 0
+    for round_ in reversed(view.get("rounds") or ()):
+        if not round_.get("finished") or int(round_.get("generation") or 0) <= 0:
+            continue
+        if round_.get("adopted"):
+            break
+        plan_ft = bool((round_.get("plan") or {}).get("fast_track"))
+        eps = [e for e in (round_.get("episodes") or ()) if usable(e)]
+        is_ft = plan_ft or (bool(eps) and all(bool(e.get("fast_track")) for e in eps))
+        if not is_ft:
+            break
+        cands = [c for c in (round_.get("candidates") or ()) if isinstance(c, Mapping)]
+        if not cands:
+            continue
+        saw_hard_gate_block = False
+        saw_missing = False
+        for cand in cands:
+            dec = cand.get("decision")
+            if not isinstance(dec, Mapping):
+                continue
+            reason = str(dec.get("reason") or "")
+            if reason.startswith("missing_tasks"):
+                saw_missing = True
+                continue
+            if (
+                reason.startswith("probe_")
+                or reason.startswith("diagnostic_")
+                or bool(dec.get("probe_failures"))
+                or bool(dec.get("diagnostic_violations"))
+                or bool(dec.get("diagnostic_errors"))
+            ):
+                saw_hard_gate_block = True
+        if saw_hard_gate_block and not saw_missing:
+            probe_blocked_rounds += 1
+    return probe_blocked_rounds >= max(1, int(min_rounds))
+
+
 def _auto_fast_track_status(
     view: Mapping[str, Any],
     *,
@@ -15636,6 +16926,11 @@ def _auto_fast_track_status(
             runtime_guard = (
                 "（近期快速通道未采纳源于本地→隐藏期缩水而非内循环空间回升，"
                 "保持快速通道并请切换新模型族或正交特征方向）"
+            )
+        elif (voi is not None or reprobe_is_fresh) and _fast_track_stall_is_probe_blocked(view):
+            runtime_guard = (
+                "（近期快速通道未采纳源于反事实探针或诊断硬门禁阻断而非内循环空间回升，"
+                "保持快速通道并请优先修复模板探针或诊断合规率）"
             )
         elif reprobe_is_fresh and latest_reprobe is not None and not bool(latest_reprobe.get("positive_voi")):
             runtime_guard = (
@@ -15792,6 +17087,59 @@ def _auto_fast_track_status(
             if isinstance(cand_overs_seq, Sequence) and cand_overs_seq
             else (float(cand_sat.get("sat_task_share") or 0.0) if isinstance(cand_sat, Mapping) else 0.0)
         )
+        cand_huber_3b = finite_float(cand_sat.get("huber_over")) if isinstance(cand_sat, Mapping) else None
+        cand_boot_ucb_3b = finite_float(cand_sat.get("boot_ucb")) if isinstance(cand_sat, Mapping) else None
+        cand_keep_3b = float(cand_sat.get("keep_rate") or 0.0) if isinstance(cand_sat, Mapping) else 0.0
+        cand_keep_ok_3b = (
+            cand_keep_3b >= AUTO_FAST_TRACK_CAND_SAT_KEEP
+            or (
+                cand_keep_3b >= AUTO_FAST_TRACK_MIN_KEEP - 1e-9
+                and (cand_boot_ucb_3b is None or cand_boot_ucb_3b < float(min_delta))
+                and (cand_huber_3b is None or cand_huber_3b <= cand_over_tol + 1e-12)
+            )
+        )
+        inc_overs_seq = voi.get("ep_overs") if isinstance(voi.get("ep_overs"), Sequence) else ()
+        pooled_overs_3b = [
+            float(x)
+            for x in (*inc_overs_seq, *(cand_overs_seq or ()))
+            if is_finite(x)
+        ]
+        if pooled_overs_3b:
+            p_sorted = sorted(pooled_overs_3b)
+            p_mid = len(p_sorted) // 2
+            pooled_median_3b = (
+                p_sorted[p_mid] if len(p_sorted) % 2 == 1 else 0.5 * (p_sorted[p_mid - 1] + p_sorted[p_mid])
+            )
+            pooled_trimmed_3b = _trimmed_mean(pooled_overs_3b)
+            pooled_huber_3b = _huber_location(pooled_overs_3b)
+        else:
+            pooled_median_3b = mean_over
+            pooled_trimmed_3b = trimmed_over
+            pooled_huber_3b = huber_over
+        inc_std_ok_3b = bool(mean_over < 2.0 * float(min_delta) and max_over < eff_task_cap)
+        # Outlier-resistant Rule 3b VOI: on n >= 4 suites, a single lucky incumbent task spike
+        # (>= eff_task_cap) cannot veto Rule 3b when trimmed/median/Huber incumbent lift AND pooled
+        # incumbent+candidate VOI confirm agent saturation alongside candidate-arm keep_start dominance.
+        inc_outlier_resistant_ok_3b = bool(
+            non_naive_tpl
+            and n_voi >= 4
+            and not inc_domain_has_voi
+            and (second_max_over is None or second_max_over < eff_task_cap)
+            and trimmed_over < 1.5 * float(min_delta)
+            and median_over < float(min_delta)
+            and huber_over < 1.5 * float(min_delta)
+            and bool(pooled_overs_3b)
+            and pooled_trimmed_3b < float(min_delta)
+            and pooled_huber_3b < float(min_delta)
+            and pooled_median_3b <= 0.50 * float(min_delta) + 1e-12
+        )
+        # Warm-start parity floor: allow saturated template candidates comparable to a strong non-naive
+        # incumbent (mean_tpl - min_delta) instead of trapping warm-start plateaus behind +0.5*min_delta.
+        cand_tpl_floor_3b = (
+            max(WEAK_START_THRESHOLD, mean_tpl - float(min_delta))
+            if non_naive_tpl
+            else max(WEAK_START_THRESHOLD, mean_tpl + 0.5 * float(min_delta))
+        )
         if (
             isinstance(cand_sat, Mapping)
             and cand_probe_ok
@@ -15799,20 +17147,19 @@ def _auto_fast_track_status(
             and not _any_domain_has_positive_voi(cand_sat.get("group_voi"), float(min_delta))
             and int(cand_sat.get("n") or 0) >= 4
             and int(cand_sat.get("n_episodes") or 0) >= max(1, int(min_episodes))
-            and float(cand_sat.get("mean_tpl") or 0.0)
-            >= max(WEAK_START_THRESHOLD, mean_tpl + 0.5 * float(min_delta))
-            and float(cand_sat.get("keep_rate") or 0.0) >= AUTO_FAST_TRACK_CAND_SAT_KEEP
+            and float(cand_sat.get("mean_tpl") or 0.0) >= cand_tpl_floor_3b - 1e-12
+            and cand_keep_ok_3b
             and float(cand_sat.get("mean_over") or 0.0) <= cand_over_tol + 1e-12
             and cand_sat_share >= AUTO_FAST_TRACK_ROBUST_SAT_TASK_SHARE - 1e-9
             and float(cand_sat.get("median_over") or 0.0) <= median_sat_tol + 1e-12
             and float(cand_sat.get("max_over") or 0.0) < eff_task_cap
-            and mean_over < 2.0 * float(min_delta)
-            and max_over < eff_task_cap
+            and (inc_std_ok_3b or inc_outlier_resistant_ok_3b)
         ):
             return (
                 True,
                 f"强候选模板（固定分 {float(cand_sat['mean_tpl']):+.4f}）留存率 {float(cand_sat['keep_rate']):.0%}"
-                f" 且相对模板净增 {float(cand_sat['mean_over']):+.4f} ≤ {cand_over_tol:+.4f}，"
+                f" 且相对模板净增 {float(cand_sat['mean_over']):+.4f} ≤ {cand_over_tol:+.4f}"
+                f"（联合抗离群 VOI Huber={pooled_huber_3b:+.4f}），"
                 f"模板前沿内循环已饱和{runtime_guard}",
             )
         # Rule 3c: Cold-start naive-seed escape via empirical candidate-arm saturation.
