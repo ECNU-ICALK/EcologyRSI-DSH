@@ -1,6 +1,6 @@
 # EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
 
-> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V37 Mode A 代码能力模块与强制根因归因闭环，共 `2,766` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V37 Mode A 代码能力模块与 V38 六路实跑根因全链路重构，共 `2,861` 项单元测试）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、2026-12-25 最新 10.5 小时 V28 实跑与全量五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
 > [← 返回主 README](../README.md)
 
 ## 目录索引
@@ -690,9 +690,9 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ### E3 Colab 云端笔记本清单与 DSH 服务接口
 
-- **2 份全 5 域 19 套件主线笔记本（已同步至 V37，经 `scripts/build_colab_release.py --release v37` 生成确定性源码包与 6 变体模板）**：
-  - Mode A 纯 CPU（24h Google Drive 持久化 + V37 Mode A `modules/` 能力模块与根因归因闭环 + NEON 天气叠加 + 双层接力与留出 `repeats=2` 验收 + 持久化 `verify_failed` / `LeakageError` 留出恢复守卫）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
-  - Mode B 自主 GPU（自动继承 Mode A `modules/` 与 V37 归因闭环 + L4/A100 显式预设 `model_pretrained_enabled=True`、多阶段 `evolver_minutes=75.0`、有界多工 GPU 池 `ECOGYM_MAX_GPU_JOBS` + TSFM 动作掩码批量预热 + Cell 2 CUDA ABI 约束钉住 + Cell 3 版本感知 `replay_code`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
+- **2 份全 5 域 19 套件主线笔记本（已同步至 V38，经 `scripts/build_colab_release.py --release v38` 生成确定性源码包与 6 变体模板）**：
+  - Mode A 纯 CPU（24h Google Drive 持久化 + V37/V38 Mode A `modules/` 脚手架与真 Schema 反补丁闭环 + 分车道双层接力、全套件均衡池化、计数感知 AC 探针与 Pareto 加速采纳 + O(1) `collect()` + `p90` 自适应留出双复本验收）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
+  - Mode B 自主 GPU（自动继承 Mode A 与 V38 全部改进 + L4/A100 显式预设 `model_pretrained_enabled=True`、12h L4 `ECOGYM_COLAB_MAX_HOURS > 11` 抢占守卫、零拷贝 TSFM 阶段缓存与预热合并、自定义训练失败上限与在线重校准自动复评 + 下载前 `torch` ABI 预检 + Cell 2 CUDA ABI 约束钉住）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
 - **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 `36+` 路由，覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
 

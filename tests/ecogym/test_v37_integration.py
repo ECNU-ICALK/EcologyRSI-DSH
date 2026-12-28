@@ -577,7 +577,7 @@ class TestV37CheckCandidateAndScreenIntegration(unittest.TestCase):
             cand_b = root / "work" / "candidates" / "b"
             patched_pred = _CLEAN_PREDICTOR.replace(
                 "        out[col] = [0.75 * last + 0.25 * mu for _ in self.horizons]",
-                "        bias = 5.0 if 'alpha' in col.lower() else 0.0\n"
+                "        bias = 5.0 if 'flux_density' in col.lower() else 0.0\n"
                 "        out[col] = [0.75 * last + 0.25 * mu + bias for _ in self.horizons]",
             )
             (cand_b / "template" / "predictor.py").write_text(patched_pred, encoding="utf-8")
@@ -907,7 +907,8 @@ class TestV37TelemetryEvidenceBriefAndVerifyEndToEnd(unittest.TestCase):
                 has_modules=False,
             )
             self.assertIn("`modules.md`", brief_with)
-            self.assertNotIn("`modules.md`", brief_without)
+            self.assertIn("`modules.md`", brief_without)
+            self.assertIn("scaffold_module", brief_without)
             self.assertIn("modules/<id>/", brief_with)
             self.assertIn("root_cause_class", brief_with)
 
@@ -1192,7 +1193,7 @@ class TestV37VerifierRegressionIntegration(unittest.TestCase):
             cand_c = work_root / "work" / "candidates" / "c"
             (cand_c / "template" / "helpers.py").write_text(
                 "def adjust(col, val):\n"
-                "    return float(val) + (5.0 if 'alpha' in str(col) else 0.0)\n",
+                "    return float(val) + (5.0 if str(col) == 'y' else 0.0)\n",
                 encoding="utf-8",
             )
             chk_helper = tools.check_candidate("c")

@@ -72,6 +72,7 @@ from .gates import (
     CALIBRATED_PROBE_RATCHET_CAP,
     GatePolicy,
     evaluate_candidate_gates,
+    evaluate_pareto_speedup,
     evaluate_protocol_feasibility,
     lexicographic_dominates_infeasible,
 )
@@ -156,6 +157,11 @@ class ProbeGateVerdict:
     group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     zero_variance_paired_tasks: tuple[str, ...] = ()
+    group_active_control_counts: dict[str, int] = field(default_factory=dict)
+    incumbent_probe_baseline: str = "incumbent"
+    pareto_speedup_adopted: bool = False
+    speedup_ratio: float | None = None
+    incumbent_runtime_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -189,6 +195,11 @@ class SuiteDecision:
     group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     required_group_active_control_pass_rates: dict[str, float] = field(default_factory=dict)
     zero_variance_paired_tasks: tuple[str, ...] = ()
+    group_active_control_counts: dict[str, int] = field(default_factory=dict)
+    incumbent_probe_baseline: str = "incumbent"
+    pareto_speedup_adopted: bool = False
+    speedup_ratio: float | None = None
+    incumbent_runtime_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -304,6 +315,15 @@ def summarize_probes(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
             })
         if probe_hints:
             out["probe_diagnostic_hints"] = probe_hints
+    for margin_key in ("mean_compliance_rate", "active_control_mean_compliance_rate", "min_compliance_margin"):
+        m_val = summary.get(margin_key)
+        if isinstance(m_val, (int, float)) and not isinstance(m_val, bool) and math.isfinite(float(m_val)):
+            out[margin_key] = round(float(m_val), 4)
+    raw_borderline = summary.get("borderline_probes")
+    if isinstance(raw_borderline, Sequence) and not isinstance(raw_borderline, (str, bytes)):
+        cleaned_bl = [dict(item) for item in raw_borderline[:12] if isinstance(item, Mapping)]
+        if cleaned_bl:
+            out["borderline_probes"] = cleaned_bl
     return out
 
 
@@ -1045,7 +1065,12 @@ def _pair_step_unit(pair: TaskPair) -> str:
 def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   confidence: float | None = None, deterministic: bool = False,
                   n_candidates: int | None = None,
-                  incumbent_is_naive_template: bool = False) -> SuiteDecision:
+                  incumbent_is_naive_template: bool = False,
+                  incumbent_template_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+                  candidate_is_template_only: bool | None = None,
+                  group_probe_counts: Mapping[str, int] | None = None,
+                  speedup_ratio: float | None = None,
+                  incumbent_runtime_seconds: float | None = None) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
     its mean gain alone (``pareto_improvement``) when its per-task gain clears Holm-Bonferroni FWER adjustment
@@ -1438,6 +1463,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         pairs,
         cand_diags,
         gate_policy,
+        incumbent_template_probes=incumbent_template_probes,
+        candidate_is_template_only=candidate_is_template_only,
+        group_probe_counts=group_probe_counts,
         incumbent_diagnostics=inc_diags,
         incumbent_is_naive_template=incumbent_is_naive_template,
         mode="outer",
@@ -1723,6 +1751,26 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             adopted, reason = True, "improved"
     else:
         adopted, reason = True, "improved"
+    pareto_speedup_adopted = False
+    if not adopted and reason in ("below_practical_delta", "interval_crosses_zero"):
+        hard_gates_ok = bool(
+            not probe_blocked
+            and not diag_blocked
+            and not failed
+            and not degraded
+            and stratified_safety_ok
+        )
+        if evaluate_pareto_speedup(
+            gate_policy,
+            mean_delta=delta,
+            ci_lo=interval[0],
+            speedup_ratio=speedup_ratio,
+            incumbent_runtime_seconds=incumbent_runtime_seconds,
+            hard_gates_passed=hard_gates_ok,
+            score_reason=reason,
+        ):
+            adopted, reason = True, "pareto_speedup"
+            pareto_speedup_adopted = True
     cells = {key: float(np.mean(values)) for key, values in sorted(cell_gains.items())}
     groups = {key: {"tasks": len(values), "delta": float(np.mean(values))}
               for key, values in sorted(group_gains.items())}
@@ -1743,6 +1791,23 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         group_active_control_pass_rates=dict(gate_verdict.group_active_control_pass_rates),
         required_group_active_control_pass_rates=dict(gate_verdict.required_group_active_control_pass_rates),
         zero_variance_paired_tasks=zvp_tasks_out,
+        group_active_control_counts=dict(gate_verdict.group_active_control_counts),
+        incumbent_probe_baseline=str(gate_verdict.incumbent_probe_baseline or "incumbent"),
+        pareto_speedup_adopted=pareto_speedup_adopted,
+        speedup_ratio=(
+            round(float(speedup_ratio), 4)
+            if isinstance(speedup_ratio, (int, float))
+            and not isinstance(speedup_ratio, bool)
+            and math.isfinite(float(speedup_ratio))
+            else None
+        ),
+        incumbent_runtime_seconds=(
+            round(float(incumbent_runtime_seconds), 3)
+            if isinstance(incumbent_runtime_seconds, (int, float))
+            and not isinstance(incumbent_runtime_seconds, bool)
+            and math.isfinite(float(incumbent_runtime_seconds))
+            else None
+        ),
     )
 
 

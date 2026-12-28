@@ -1,5 +1,34 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-28 V38 六路实跑法医审计全链路第一性原理根因重构与双模式加速闭环）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 V32–V37 六路长跑深度法医审计（涵盖 GH1 / MC2 / Lake1 的 Mode A 与 Mode B 实跑），通过 5 条文件隔离工作流（WS-1..WS-4 Wave 1 并行底座 → WS-5 Wave 2 进化器全链路集成、跨缝收口、集成验证与 `v38` 发行同步）彻底根治全部 P0-1..P0-3 与 P1-1..P1-2 架构级根因，完成全仓 **2,861** 项单测闭环与确定性 `v38` Colab 发行同步：
+
+- **WS-1 · 计数感知分桶探针门控、确定性模板探针基线覆盖、Pareto 运行时加速采纳与接力负 EB 留存**（`evaluation/{gates,probes,suite}.py`、`evolution/relay.py`、`tests/ecogym/test_v38_gates_and_relay.py`）：
+  - `gates.py` 引入计数感知分组主动控制（AC）探针门控：当某分组 AC 探针总数 `N >= 16` 且全局 AC 总体不退化时，允许严格单探针翻转容忍 `max(tol, 1/N + 1e-6)`，消除高探针密度边界抖动误杀；同时支持 `ac_screen_jitter_tol` 与 `overall` 抖动容差解耦；
+  - 对 `template_only` 候选自动采用确定性在任模板探针基线 `incumbent_template_probes` 替代随机内循环样本的通胀/噪点探针分，消除“快通道候选与随机在任错口径比较”的结构偏差；
+  - 新增 Pareto `pareto_speedup` 采纳路径（加速比 `>= 2.0×` 且在任慢模板 `>= 30s`、技能无回撤且满足全部探针/违约门控），按严格词典序 `adoption_reason_rank` 排在 `improved` 之后；
+  - `probes.py` 新增 `summarize_probe_compliance_margins()` 计算逐探针合规裕度与 `0.80..0.95` 临界告警列表；`relay.py` 修复负 Empirical-Bayes（EB）阶段偏移清零问题，并在 `RelayFinalistSelection` 中暴露 `crosscheck_candidates` 标记未在末阶段验证的 S1 优胜者。
+- **WS-2 · TSFM 零拷贝阶段缓存与预热合并、网关合成空操作硬拒收与自适应 AIMD 并发控制**（`episodes/models/{client_shim,broker}.py`、`episodes/gateway.py`、`tests/ecogym/test_v38_runtime_tsfm_and_gateway.py`）：
+  - `client_shim.py` 新增进程内 `_TSFM_STAGE_DENSE_CACHE` 稠密数组阶段缓存，`broker.py` 实现零拷贝阶段描述符缓存与同阶段并发 `warmup_stage_tsfm()` 请求合并，彻底消除多起点重复反序列化与 GPU 预热风暴；
+  - `gateway.py` 硬拒收上游合成空操作响应（零工具调用且空回复），并落地 `AimdConcurrencyController` 动态调节在途并发窗口，平滑吸收 429/5xx 尖峰同时保活高吞吐。
+- **WS-3 · 真 Schema 双生不变性探针、归因规范序列化与精准反补丁检测、诚实剪刀差与常驻 `modules.md` 指南**（`episodes/module_runner.py`、`evolution/{experience,antipatch,evidence}.py`、`evolution/evolver.md`、`tests/ecogym/test_v38_v37_fixes_and_evidence.py`）：
+  - `module_runner.py:run_schema_renaming_invariance_probe(..., reference_schema=...)` 支持动态注入当前套件真实列角色/配对/时距 Schema 构造双生重命名世界，从根源封堵旧合成双生漏检的活跃套件列名正则/下标硬编码；
+  - `experience.py` 补充 `HypothesisSpec.from_mapping/to_mapping` 规范往返、区分硬门控阻断增益 `HARD_GATE_BLOCKED_GAIN`、在 `summarize_screen_batch` 输出 `gain_concentration` 并以括号感知 `_parse_inline_list` 修复嵌套列表解析；
+  - `antipatch.py` 为合法可选导入 `try/except ImportError` 守卫豁免 `silent_fallback_swallow` 误报，支持 `schema_tokens` 全列硬编码检测、否定感知症状正则防冠军误报与单一真源 `format_attribution_enum_reference()`；
+  - `evidence.py` 修复 `_scissors_divergences` 抑制弱基线/无退化伪剪刀差并显式打印绝对分，**常驻**渲染 `evidence/modules.md` 脚手架指南与合法枚举；`evolver.md` 收敛至 `3,864` 字符区间。
+- **WS-4 · 分车道接力赛马、全套件均衡在任池化、异常值稳健 Rule 3b / VOI 预探针、Gen-0 跨运行复用与自适应留出预留**（`evolution/loop.py`、`tests/ecogym/test_v38_loop_orchestration.py`）：
+  - 落地按候选分车道双层接力（`_partition_relay_stage_lanes` 将 `template_only` 与非模板壳变更分流至确定性快通道 vs 配对智能体车道并统一排序归并）；
+  - `_unbiased_incumbent_pool_entries` 强制全套件覆盖均衡（`require_suite_balanced=True`），阻断半套件接力子集污染外循环全套件门控，同时保留同阶段接力基线与缺口补齐；
+  - 升级外循环 `auto_fast_track`：异常值稳健 Rule 3b VOI、强模板对称非退化校验、探针阻断停滞识别及 24-ep 重置前的 4-ep 在任 VOI 预探针；
+  - 新增 Gen-0 跨运行安全复用（匹配 `(harness_digest, task_id, bench_digest, model_tools_digest)`）、分模式 `estimate_upcoming_round_seconds`、基于 `p90` 延展时长的自适应 `compute_holdout_verify_reserve_seconds` 及末阶段 S1 优胜者交叉验证钩子 `_crosscheck_unverified_s1_finalists`。
+- **WS-5 · `evolver.py` 全链路集成、O(1) 摘要绑定 `collect()`、`scaffold_module`、`calibration_pre` 塌陷门控、Mode B 根治、Colab `v38` 与端到端集成测试**（`evolution/{evolver,loop}.py`、`evaluation/{gates,suite}.py`、`scripts/build_colab_release.py`、`colab/*.ipynb`、`tests/ecogym/test_v38_integration.py`）：
+  - **真 Schema 不变性 + 全列反补丁 + `check_candidate` 增益集中度**：在 `_inspect`/`check_candidate`/`screen_templates` 动态提取套件 `reference_schema`（零领域硬编码）与全列 `schema_tokens`（targets + exogenous + actions + pairings），并在 `check_candidate()` 同步输出 `gain_concentration` 与集中风险提示；
+  - **Mode A `modules/` 激活**：在 `EvolverTools.catalog()` 新增 `scaffold_module(candidate, module_id, kind, scope, root_cause_class, summary, overwrite=False)` 生成并通过预校验的 `modules/<id>/{module.toml,impl.py,contract_test.py}`；`brief()` 常驻指向 `evidence/modules.md` 并在在任 `predictor.py > 500` LOC 时给出非阻塞模块化建议（注明 `scope="predictor"` 保持快通道）；
+  - **`calibration_pre` 塌陷硬门控 + 静默运行错误快败 + 主动控制探针零 0.10 遮蔽**：在 `check_candidate` 拦截严重早折塌陷（`pre_gain < -0.03` 或健康在任下 `uq - pre > 0.15`）；静态与动态插桩检测 `predictor.py` 中被宽泛 `except Exception:` 吞噬的 `NameError`/`TypeError`/`AttributeError`（完整豁免合法可选导入守卫）；取消 `screen_templates` / `check_candidate` 对主动控制探针退化的 `0.10` 抖动遮蔽（`ac_screen_jitter_tol=0.0`）并在两者中透传 `borderline_probes` / `min_compliance_margin`；
+  - **Mode B P0-3 四项根因与 Mode A 笔记隔离**：① `collect()` 与 `validated/<name>` 回滚经基于 pre-normalize 不可变快照的摘要键实现 O(1) 校验（避免 360s 重复 `_inspect` 超时且免疫并发写篡改）；② `train_standalone_model` 解耦成功预算与单代失败上限（`max(3, model_max_trains_per_gen)`）并将 `_record_model_telemetry` 移入 `finally:` 块杜绝失败耗时漏计；③ 冻结权重触发 `ood_overfit_warning` 时自动追加 `eval_with_online_adaptation`（调用 `adapt_artifact_on_history` + `apply_artifact_calibration`）评估在线重校准后收益；④ `download_model_weights` 下载前预检配套库是否与受保护 `torch` ABI 冲突；⑤ `note()` 严格仅在 `model_context is not None` 时附加 Mode B 作用域标签，杜绝污染纯 Mode A 运行；
+  - **跨工作流接缝、Colab `v38` 12h L4 守卫与全仓验证**：`suite.py` 与 `loop.py` 完整贯通 WS-1 全部新门控参数与 `pareto_speedup` 排序；`scripts/build_colab_release.py` 升级 `DEFAULT_RELEASE = "v38"` 并在 Mode B Cell 4 增加 `ECOGYM_COLAB_MAX_HOURS > 11.0` 的 12h L4 抢占守卫（支持 `ECOGYM_COLAB_ALLOW_OVER_11H=1` 显式放行）；新建 `tests/ecogym/test_v38_integration.py`（12 项端到端集成测试）并完成全仓 6 项发布门控验证：`make test`（**2,861 项单测全部通过，0 失败 / 0 错误**）、`make lint`（`uvx ruff@0.16.7 check src tests`，0 错误）、`tests/ecogym/test_layers.py` 与 `test_generalization_invariants.py`（全部通过）、`node --check src/ecogym/web/plugin/lib/{client,index}.js`（0 错误）、`uv lock --check --offline`（通过）、`scripts/build_colab_release.py --check`（`v38` 确定性源码包、6 变体笔记本与核心纯净度 0 违约全部通过）。
+
 ## ecogym 0.6.0（2026-12-27 V37 Mode A 可复用代码能力模块与强制根因归因反“打补丁”进化闭环）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；在完整守护 Mode A/Mode B 边界与 V31 反 Goodhart 分层门控原则的前提下，通过 3 条文件隔离工作流（WS-1 运行时底座 → WS-2 归因/反补丁/VEEL → WS-3 进化器全链路集成与发布）原生为 **Mode A（纯 CPU Harness 进化，Mode B 自动继承）**引入一等**代码规则与功能能力模块（`modules/`）**与**根因归因 → 可泛化能力抽取 → 反“打补丁”验证**闭环，并完成全仓 **2,766** 项单测闭环与确定性 `v37` Colab 发行同步（完整设计见 [`docs/v37-mode-a-modules-and-attribution.md`](docs/v37-mode-a-modules-and-attribution.md)）：

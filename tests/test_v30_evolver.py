@@ -828,10 +828,19 @@ class TestV30BriefDocsSnippetAndScopedModeBNotes(unittest.TestCase):
                     "mode_b_scopes": [sc_unenf.to_dict()],
                 }
             ]
+            mode_b_ctx = ModelToolsContext(
+                config=ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=False,
+                    model_training_enabled=True,
+                ),
+                generation=2,
+            )
             tools = _make_tools(
                 Path(tmp),
                 benches=[bench],
                 playbook_dead_ends=pb_dead_ends,
+                model_context=mode_b_ctx,
                 events=events,
             )
             note_res = tools.note(
