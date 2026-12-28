@@ -41,6 +41,7 @@ from .ancestry import resolve_candidate_origin
 from .antipatch import (
     CAPABILITY_FORMS,
     ROOT_CAUSE_CLASSES,
+    compute_gain_concentration,
     validate_attribution_fields,
 )
 from .fold import finished_rounds
@@ -60,7 +61,9 @@ from .pareto import (
     resolve_live_ecogym_model_calls,
 )
 from .playbook import (
-    ALL_VERDICTS,
+    ALL_VERDICTS as _PLAYBOOK_ALL_VERDICTS,
+)
+from .playbook import (
     DIMENSION_LABELS,
     EVIDENCE_DELTA_TOL,
     EXPLORATION_DIMENSIONS,
@@ -74,7 +77,6 @@ from .playbook import (
     VERDICT_CONFIRMED_WIN,
     VERDICT_INCONCLUSIVE_NOISE,
     VERDICT_INEFFECTIVE_NOOP,
-    VERDICT_LABELS,
     VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
     VERDICT_TRADE_OFF_SPECIALIST,
     _clip,
@@ -87,6 +89,16 @@ from .playbook import (
     render_experience_bank,
     verify_playbook_delta,
 )
+from .playbook import (
+    VERDICT_LABELS as _PLAYBOOK_VERDICT_LABELS,
+)
+
+VERDICT_HARD_GATE_BLOCKED_GAIN = "HARD_GATE_BLOCKED_GAIN"
+ALL_VERDICTS = _PLAYBOOK_ALL_VERDICTS | {VERDICT_HARD_GATE_BLOCKED_GAIN}
+VERDICT_LABELS: dict[str, str] = {
+    **_PLAYBOOK_VERDICT_LABELS,
+    VERDICT_HARD_GATE_BLOCKED_GAIN: "硬门控拦截正向增益 (HARD_GATE_BLOCKED_GAIN)",
+}
 
 MAX_LEDGER_ROWS = 24
 MAX_JOURNAL_ROWS = 24
@@ -582,6 +594,8 @@ def _strip_inline_comment(raw: str) -> str:
 
 
 def _parse_inline_list(raw: str) -> list[str]:
+    """Parse an inline YAML list, splitting on commas only outside quotes and nested brackets/parens/braces."""
+
     inner = raw.strip()
     if inner.startswith("["):
         inner = inner[1:]
@@ -593,14 +607,50 @@ def _parse_inline_list(raw: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
+    escaped = False
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
     for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_quote is not None:
+            buf.append(ch)
+            escaped = True
+            continue
         if ch in ("'", '"'):
             if in_quote is None:
                 in_quote = ch
             elif in_quote == ch:
                 in_quote = None
             buf.append(ch)
-        elif ch in (",", "，") and in_quote is None:
+        elif in_quote is None and ch in ("(", "（"):
+            depth_paren += 1
+            buf.append(ch)
+        elif in_quote is None and ch in (")", "）"):
+            depth_paren = max(0, depth_paren - 1)
+            buf.append(ch)
+        elif in_quote is None and ch == "[":
+            depth_bracket += 1
+            buf.append(ch)
+        elif in_quote is None and ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+            buf.append(ch)
+        elif in_quote is None and ch == "{":
+            depth_brace += 1
+            buf.append(ch)
+        elif in_quote is None and ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+            buf.append(ch)
+        elif (
+            ch in (",", "，")
+            and in_quote is None
+            and depth_paren == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
             item = _strip_quotes("".join(buf))
             if item:
                 parts.append(item)
@@ -614,12 +664,15 @@ def _parse_inline_list(raw: str) -> list[str]:
 
 
 def _split_top_level_items(raw: str) -> list[str]:
-    """Split comma-separated YAML inline items outside single/double quotes without stripping quotes."""
+    """Split comma-separated YAML inline items outside quotes and nested brackets/parens/braces."""
 
     parts: list[str] = []
     buf: list[str] = []
     in_quote: str | None = None
     escaped = False
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
     for ch in raw:
         if escaped:
             buf.append(ch)
@@ -635,7 +688,31 @@ def _split_top_level_items(raw: str) -> list[str]:
             elif in_quote == ch:
                 in_quote = None
             buf.append(ch)
-        elif ch in (",", "，") and in_quote is None:
+        elif in_quote is None and ch in ("(", "（"):
+            depth_paren += 1
+            buf.append(ch)
+        elif in_quote is None and ch in (")", "）"):
+            depth_paren = max(0, depth_paren - 1)
+            buf.append(ch)
+        elif in_quote is None and ch == "[":
+            depth_bracket += 1
+            buf.append(ch)
+        elif in_quote is None and ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+            buf.append(ch)
+        elif in_quote is None and ch == "{":
+            depth_brace += 1
+            buf.append(ch)
+        elif in_quote is None and ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+            buf.append(ch)
+        elif (
+            ch in (",", "，")
+            and in_quote is None
+            and depth_paren == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
             item = "".join(buf).strip()
             if item:
                 parts.append(item)
@@ -740,8 +817,10 @@ class HypothesisSpec:
     has_attribution_fields: bool = False
     parse_warnings: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_mapping(self) -> dict[str, Any]:
+        """Canonical lossless serialization of all ``HypothesisSpec`` fields (including V37 attribution)."""
+
+        out: dict[str, Any] = {
             "has_frontmatter": self.has_frontmatter,
             "base": self.base,
             "evidence_refs": list(self.evidence_refs),
@@ -758,7 +837,76 @@ class HypothesisSpec:
             "capability_form": self.capability_form,
             "why_not_patch": self.why_not_patch,
             "transfer_scope": self.transfer_scope,
+            "has_attribution_fields": self.has_attribution_fields,
         }
+        if self.parse_warnings:
+            out["parse_warnings"] = list(self.parse_warnings)
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.to_mapping()
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any] | HypothesisSpec | None) -> HypothesisSpec:
+        """Canonical deserialization preserving all fields (including all 7 V37 attribution fields)."""
+
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping):
+            return cls()
+
+        def _seq(val: Any) -> tuple[str, ...]:
+            if isinstance(val, str):
+                s = val.strip()
+                return (s,) if s else ()
+            if isinstance(val, Iterable):
+                return tuple(str(x) for x in val if str(x))
+            return ()
+
+        def _mapping(val: Any) -> dict[str, str]:
+            if isinstance(val, Mapping):
+                return {str(k): str(v) for k, v in val.items() if str(k)}
+            return {}
+
+        observed_failure = str(data.get("observed_failure") or "")
+        root_cause_class = str(data.get("root_cause_class") or "")
+        root_cause = str(data.get("root_cause") or "")
+        generalizable_capability = str(data.get("generalizable_capability") or "")
+        capability_form = str(data.get("capability_form") or "")
+        why_not_patch = str(data.get("why_not_patch") or "")
+        transfer_scope = str(data.get("transfer_scope") or "")
+        has_attr = bool(data.get("has_attribution_fields")) or any(
+            bool(val.strip())
+            for val in (
+                observed_failure,
+                root_cause_class,
+                root_cause,
+                generalizable_capability,
+                capability_form,
+                why_not_patch,
+                transfer_scope,
+            )
+        )
+        return cls(
+            has_frontmatter=bool(data.get("has_frontmatter")),
+            base=str(data.get("base") or ""),
+            evidence_refs=_seq(data.get("evidence_refs")),
+            mechanism_tags=_seq(data.get("mechanism_tags")),
+            edit_scope=_seq(data.get("edit_scope")),
+            expected_direction=_mapping(data.get("expected_direction")),
+            expected_groups=_mapping(data.get("expected_groups")),
+            falsification=str(data.get("falsification") or ""),
+            ablation_variants=_seq(data.get("ablation_variants")),
+            observed_failure=observed_failure,
+            root_cause_class=root_cause_class,
+            root_cause=root_cause,
+            generalizable_capability=generalizable_capability,
+            capability_form=capability_form,
+            why_not_patch=why_not_patch,
+            transfer_scope=transfer_scope,
+            has_attribution_fields=has_attr,
+            parse_warnings=_seq(data.get("parse_warnings")),
+        )
 
 
 def strip_hypothesis_frontmatter(proposal_text: str | None) -> str:
@@ -1994,30 +2142,8 @@ def extract_change_profile(
     excluded as refactored base code.
     """
 
-    if isinstance(hypothesis, Mapping):
-        spec = HypothesisSpec(
-            has_frontmatter=bool(hypothesis.get("has_frontmatter")),
-            base=str(hypothesis.get("base") or ""),
-            evidence_refs=tuple(str(x) for x in (hypothesis.get("evidence_refs") or ())),
-            mechanism_tags=tuple(str(x) for x in (hypothesis.get("mechanism_tags") or ())),
-            edit_scope=tuple(str(x) for x in (hypothesis.get("edit_scope") or ())),
-            expected_direction=dict(hypothesis.get("expected_direction") or {}),
-            expected_groups=dict(hypothesis.get("expected_groups") or {}),
-            falsification=str(hypothesis.get("falsification") or ""),
-            ablation_variants=tuple(str(x) for x in (hypothesis.get("ablation_variants") or ())),
-            observed_failure=str(hypothesis.get("observed_failure") or ""),
-            root_cause_class=str(hypothesis.get("root_cause_class") or ""),
-            root_cause=str(hypothesis.get("root_cause") or ""),
-            generalizable_capability=str(hypothesis.get("generalizable_capability") or ""),
-            capability_form=str(hypothesis.get("capability_form") or ""),
-            why_not_patch=str(hypothesis.get("why_not_patch") or ""),
-            transfer_scope=str(hypothesis.get("transfer_scope") or ""),
-            has_attribution_fields=any(
-                bool(hypothesis.get(k)) for k in _V37_ATTRIBUTION_KEYS
-            ),
-        )
-    elif isinstance(hypothesis, HypothesisSpec):
-        spec = hypothesis
+    if isinstance(hypothesis, (Mapping, HypothesisSpec)):
+        spec = HypothesisSpec.from_mapping(hypothesis)
     else:
         spec = parse_hypothesis(proposal)
 
@@ -2826,10 +2952,13 @@ def _classify_verdict(
 
     flags: list[str] = []
     reason_l = str(decision_reason or "").strip().lower()
-    hard_gate_rejected = bool(
+    safety_hard_gate_rejected = bool(
         reason_l.startswith("probe_gate_failed")
         or reason_l.startswith("diagnostic_violation_above_cap")
         or reason_l.startswith("diagnostic_gate_failed")
+    )
+    hard_gate_rejected = bool(
+        safety_hard_gate_rejected
         or reason_l.startswith("nonfinite_score")
     )
     if not hard_gate_rejected and (adopted or ((passed_gate or status == "passed") and hidden_delta > 0.0)):
@@ -3109,7 +3238,8 @@ def _classify_verdict(
     # paired t/sign evidence beyond coin-flip noise when CI crosses zero due to FWER widening — NEVER
     # emitting CONFIRMED_MICRO_STEP / SUPPORT on tiny < 0.002 deltas or 5/8 coin-flip noise).
     eff_min_delta = finite_float(min_delta)
-    micro_floor = max(0.002, 0.4 * (eff_min_delta if (eff_min_delta is not None and eff_min_delta > 0.0) else 0.005))
+    eff_min_delta_pos = eff_min_delta if (eff_min_delta is not None and eff_min_delta > 0.0) else 0.005
+    micro_floor = max(0.002, 0.4 * eff_min_delta_pos)
     local_ok = local_uq_delta is None or local_uq_delta >= -0.0005
     ci_strictly_pos = bool(
         (ci_lo is not None and ci_lo > 0.0)
@@ -3119,14 +3249,34 @@ def _classify_verdict(
         _paired_positive_support(eff_task_deltas)
         and (base_hidden_delta is None or _paired_positive_support(task_deltas))
     )
-    if (
+    is_genuine_positive_gain = (
         hidden_delta >= micro_floor - 1e-9
         and attr_delta >= micro_floor - 1e-9
         and win_share >= 0.625
         and eff_win_share >= 0.625
         and local_ok
         and stat_supported
-    ):
+    )
+    is_safety_blocked_positive_gain = safety_hard_gate_rejected and local_ok and (
+        is_genuine_positive_gain
+        or (
+            hidden_delta >= eff_min_delta_pos - 1e-9
+            and attr_delta >= eff_min_delta_pos - 1e-9
+            and win_share >= 0.625
+            and eff_win_share >= 0.625
+        )
+        or (
+            ci_strictly_pos
+            and hidden_delta > 0.0
+            and attr_delta > 0.0
+            and win_share > 0.5
+            and eff_win_share > 0.5
+        )
+    )
+    if is_safety_blocked_positive_gain:
+        flags.append(f"多任务正向增益但被硬门控拦截 ({decision_reason})，保留机制归因，需修复门控后复验")
+        return VERDICT_HARD_GATE_BLOCKED_GAIN, flags
+    if is_genuine_positive_gain:
         if hard_gate_rejected:
             flags.append(f"触发硬门控拒绝 ({decision_reason})，不可作为可叠加微步踏脚石")
             return VERDICT_INCONCLUSIVE_NOISE, flags
@@ -3947,16 +4097,10 @@ def build_attribution_records(
             changes = cand.get("changes") or ()
             cand_tpl_lines = _template_added_lines(changes)
             hyp_raw = cand.get("hypothesis")
-            spec = parse_hypothesis(proposal) if not isinstance(hyp_raw, Mapping) else HypothesisSpec(
-                has_frontmatter=bool(hyp_raw.get("has_frontmatter")),
-                base=str(hyp_raw.get("base") or ""),
-                evidence_refs=tuple(str(x) for x in (hyp_raw.get("evidence_refs") or ())),
-                mechanism_tags=tuple(str(x) for x in (hyp_raw.get("mechanism_tags") or ())),
-                edit_scope=tuple(str(x) for x in (hyp_raw.get("edit_scope") or ())),
-                expected_direction=dict(hyp_raw.get("expected_direction") or {}),
-                expected_groups=dict(hyp_raw.get("expected_groups") or {}),
-                falsification=str(hyp_raw.get("falsification") or ""),
-                ablation_variants=tuple(str(x) for x in (hyp_raw.get("ablation_variants") or ())),
+            spec = (
+                HypothesisSpec.from_mapping(hyp_raw)
+                if isinstance(hyp_raw, (Mapping, HypothesisSpec))
+                else parse_hypothesis(proposal)
             )
             base_inferred = False
             crossover_donors: list[str] = []
@@ -4325,6 +4469,21 @@ def build_attribution_records(
                 mechanism_tags=(*profile["mechanism_tags"], *cand_families),
                 model_artifacts=(*all_model_artifacts, *round_artifacts),
             )
+            outer_task_gains: dict[str, float] = {}
+            for idx_t, item in enumerate(tasks_list):
+                if isinstance(item, Mapping) and (dv := finite_float(item.get("delta"))) is not None:
+                    t_key = str(item.get("task") or f"task_{idx_t}")
+                    outer_task_gains[t_key] = dv
+            outer_gain_conc = (
+                compute_gain_concentration(outer_task_gains, group_gains=groups or None)
+                if outer_task_gains
+                else None
+            )
+            local_gain_conc = (
+                dict(matched_screen["gain_concentration"])
+                if matched_screen is not None and isinstance(matched_screen.get("gain_concentration"), Mapping)
+                else None
+            )
             records.append({
                 "generation": gen,
                 "name": name,
@@ -4408,6 +4567,8 @@ def build_attribution_records(
                     h: round(v, 4) for h, v in sorted(horizons.items(), key=lambda kv: _horizon_sort_key(kv[0]))
                 },
                 "groups": {g: round(v, 4) for g, v in sorted(groups.items())},
+                **({"gain_concentration": outer_gain_conc} if outer_gain_conc is not None else {}),
+                **({"local_gain_concentration": local_gain_conc} if local_gain_conc is not None else {}),
                 "judge_timeout_episodes": jto_count,
                 "timeout_contaminated": timeout_contaminated,
                 "verdict": verdict,
@@ -4450,6 +4611,7 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
     summary_bits = [f"`{v}` ×{counts[v]}" for v in (
         VERDICT_CONFIRMED_WIN,
         VERDICT_CONFIRMED_MICRO_STEP,
+        VERDICT_HARD_GATE_BLOCKED_GAIN,
         VERDICT_TRADE_OFF_SPECIALIST,
         VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
         VERDICT_INEFFECTIVE_NOOP,
@@ -4528,6 +4690,23 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
             notes_bits.append(f"根因:{rc_cls}")
         if cap_form:
             notes_bits.append(f"载体:{cap_form}")
+        gc_outer = rec.get("gain_concentration") if isinstance(rec.get("gain_concentration"), Mapping) else None
+        gc_local = (
+            rec.get("local_gain_concentration")
+            if isinstance(rec.get("local_gain_concentration"), Mapping)
+            else None
+        )
+        gc_flag = (
+            gc_outer
+            if (gc_outer and gc_outer.get("is_concentrated_patch_risk"))
+            else (gc_local if (gc_local and gc_local.get("is_concentrated_patch_risk")) else None)
+        )
+        if gc_flag is not None:
+            top1_sh = finite_float(gc_flag.get("top1_share"))
+            pos_t = int(gc_flag.get("positive_tasks") or 0)
+            tot_t = int(gc_flag.get("total_tasks") or 0)
+            sh_s = f"{top1_sh:.0%}" if top1_sh is not None else "–"
+            notes_bits.append(f"⚠增益集中(top1={sh_s},{pos_t}/{tot_t}正)")
         exp_c = rec.get("expectation_check") or {}
         if exp_c.get("checked"):
             notes_bits.append(f"预期命中 {exp_c['matched']}/{exp_c['checked']}")
@@ -4574,6 +4753,51 @@ def render_attribution_ledger(records: Sequence[Mapping[str, Any]]) -> str:
                 + f"）：{_clip(rec.get('summary') or '', 140)}"
             )
         lines.append("")
+    blocked_gains = [r for r in records if r.get("verdict") == VERDICT_HARD_GATE_BLOCKED_GAIN]
+    if blocked_gains:
+        lines += ["## 硬门控拦截正向增益（未证伪机制，待修复探针/诊断门控后复用）", ""]
+        for rec in blocked_gains[-6:]:
+            mechs = "、".join(MECHANISM_LABELS.get(m, m) for m in (rec.get("mechanism_tags") or ())) or "未分类"
+            rc_c = str(rec.get("root_cause_class") or (rec.get("hypothesis") or {}).get("root_cause_class") or "")
+            rc_bit = f"；根因 `{rc_c}`" if rc_c else ""
+            gate_reason = str(rec.get("reason") or "hard_gate_failed")
+            lines.append(
+                f"- `{rec['label']}`（Δ {_signed(rec.get('hidden_delta'), 4)}，"
+                f"{rec.get('better', 0)}/{rec.get('tasks', 0)}；机制：{mechs}{rc_bit}；"
+                f"拦截门控：`{gate_reason}`）：{_clip(rec.get('summary') or '', 120)}"
+            )
+        lines.append("")
+
+    conc_risks = [
+        r for r in records
+        if (
+            isinstance(r.get("gain_concentration"), Mapping)
+            and r["gain_concentration"].get("is_concentrated_patch_risk")
+        ) or (
+            isinstance(r.get("local_gain_concentration"), Mapping)
+            and r["local_gain_concentration"].get("is_concentrated_patch_risk")
+        )
+    ]
+    if conc_risks:
+        lines += ["## 单任务/单组增益集中度告警（疑似局部补丁风险）", ""]
+        for rec in conc_risks[-6:]:
+            gc = (
+                rec["gain_concentration"]
+                if (
+                    isinstance(rec.get("gain_concentration"), Mapping)
+                    and rec["gain_concentration"].get("is_concentrated_patch_risk")
+                )
+                else rec["local_gain_concentration"]
+            )
+            sh = finite_float(gc.get("top1_share"))
+            sh_s = f"{sh:.0%}" if sh is not None else "–"
+            top1_t = f" `{gc['top1_task']}`" if gc.get("top1_task") else ""
+            lines.append(
+                f"- `{rec['label']}`：top1{top1_t} 占正增益 {sh_s}（{int(gc.get('positive_tasks') or 0)}/"
+                f"{int(gc.get('total_tasks') or 0)} 任务为正）— {_clip(str(gc.get('warning') or ''), 140)}"
+            )
+        lines.append("")
+
     cap_summary = render_capability_transfer_summary(records)
     if cap_summary:
         lines.append(cap_summary.rstrip())
@@ -5054,6 +5278,26 @@ def summarize_screen_batch(
             row["group_gains"] = {
                 str(k): round(float(v), 4) for k, v in item["group_gains"].items() if finite_float(v) is not None
             }
+        gc_raw = item.get("gain_concentration")
+        if isinstance(gc_raw, Mapping):
+            top1_share_f = finite_float(gc_raw.get("top1_share"))
+            gc_compact: dict[str, Any] = {
+                "top1_share": round(top1_share_f, 4) if top1_share_f is not None else 0.0,
+                "positive_tasks": int(gc_raw.get("positive_tasks") or 0),
+                "total_tasks": int(gc_raw.get("total_tasks") or 0),
+                "is_concentrated_patch_risk": bool(gc_raw.get("is_concentrated_patch_risk")),
+            }
+            if gc_raw.get("top1_task"):
+                gc_compact["top1_task"] = str(gc_raw["top1_task"])[:80]
+            if (top1_gain_f := finite_float(gc_raw.get("top1_gain"))) is not None:
+                gc_compact["top1_gain"] = round(top1_gain_f, 4)
+            if gc_raw.get("positive_groups") is not None:
+                gc_compact["positive_groups"] = int(gc_raw.get("positive_groups") or 0)
+            if gc_raw.get("total_groups") is not None:
+                gc_compact["total_groups"] = int(gc_raw.get("total_groups") or 0)
+            gc_warn = str(gc_raw.get("warning") or item.get("gain_concentration_warning") or "").strip()
+            gc_compact["warning"] = gc_warn[:300] if gc_warn else None
+            row["gain_concentration"] = gc_compact
         if item.get("problem"):
             row["problem"] = str(item["problem"])[:240]
         if vdiff.get("template_digest"):
@@ -5445,7 +5689,14 @@ def render_trial_journal(
             bwf_cell = _signed(_oos_blend_gain(var), 4)
             if bw is not None and bwf_cell != "–":
                 bwf_cell += f" (w={bw:.2g})"
-            split_s = "⚠ 分裂" if var.get("group_split") else "一致"
+            split_bits: list[str] = []
+            if var.get("group_split"):
+                split_bits.append("⚠ 分裂")
+            gc_v = var.get("gain_concentration") if isinstance(var.get("gain_concentration"), Mapping) else None
+            if gc_v and gc_v.get("is_concentrated_patch_risk"):
+                sh_v = finite_float(gc_v.get("top1_share"))
+                split_bits.append(f"⚠ 增益集中({sh_v:.0%})" if sh_v is not None else "⚠ 增益集中")
+            split_s = " / ".join(split_bits) if split_bits else "一致"
             rstage = var.get("relay_stage")
             gen_lbl = f"g{var['generation']}-r{rstage}" if rstage else f"g{var['generation']}"
             scope_cell = f"{var['scope']} [旧在任]" if _is_old_incumbent(var) else str(var["scope"])
@@ -5724,6 +5975,22 @@ def build_experience_artifacts(
         if (playbook["entries"] or records or has_screens)
         else ""
     )
+    blocked_gains_bank = [r for r in records if r.get("verdict") == VERDICT_HARD_GATE_BLOCKED_GAIN]
+    if exp_bank_md and blocked_gains_bank:
+        bg_lines = [
+            "## 硬门控拦截正向增益（HARD_GATE_BLOCKED_GAIN，未证伪机制，待修复探针/诊断门控）",
+            "",
+        ]
+        for rec in blocked_gains_bank[-6:]:
+            mechs = "、".join(MECHANISM_LABELS.get(m, m) for m in (rec.get("mechanism_tags") or ())) or "未分类"
+            rc_c = str(rec.get("root_cause_class") or (rec.get("hypothesis") or {}).get("root_cause_class") or "")
+            rc_bit = f"；根因 `{rc_c}`" if rc_c else ""
+            bg_lines.append(
+                f"- `{rec['label']}`（Δ {_signed(rec.get('hidden_delta'), 4)}，"
+                f"{rec.get('better', 0)}/{rec.get('tasks', 0)}；机制：{mechs}{rc_bit}；"
+                f"拦截门控：`{rec.get('reason') or 'hard_gate_failed'}`）"
+            )
+        exp_bank_md = exp_bank_md.rstrip() + "\n\n" + "\n".join(bg_lines) + "\n"
     cap_transfer_md = render_capability_transfer_summary(records) if records else ""
     if exp_bank_md and cap_transfer_md:
         exp_bank_md = exp_bank_md.rstrip() + "\n\n" + cap_transfer_md
@@ -5759,6 +6026,7 @@ __all__ = [
     "VERDICT_CONFIRMED_MICRO_STEP",
     "VERDICT_CONFIRMED_REGRESSION",
     "VERDICT_CONFIRMED_WIN",
+    "VERDICT_HARD_GATE_BLOCKED_GAIN",
     "VERDICT_INCONCLUSIVE_NOISE",
     "VERDICT_INEFFECTIVE_NOOP",
     "VERDICT_LABELS",

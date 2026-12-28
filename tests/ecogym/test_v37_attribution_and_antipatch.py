@@ -433,8 +433,15 @@ class TestV37ModulesEvidence(unittest.TestCase):
     def test_render_modules_evidence_empty_vs_active_unused_errored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # No modules/ dir -> empty string (zero bloat)
-            self.assertEqual(render_modules_evidence(root), "")
+            # No modules/ dir -> compact V38 starter guide with ecogym.module/1 schema & canonical enums
+            starter_md = render_modules_evidence(root)
+            self.assertIn('schema = "ecogym.module/1"', starter_md)
+            self.assertIn("scaffold_module", starter_md)
+            self.assertIn('scope = "predictor"', starter_md)
+            for rc in ROOT_CAUSE_CLASSES:
+                self.assertIn(f"`{rc}`", starter_md)
+            for cf in CAPABILITY_FORMS:
+                self.assertIn(f"`{cf}`", starter_md)
 
             self._write_module(root, "drift_guard", kind="rule_engine", scope="shared", version=2)
             self._write_module(root, "dead_helper", kind="diagnostic", scope="agent_tool", version=1)
@@ -491,7 +498,7 @@ class TestV37ModulesEvidence(unittest.TestCase):
                 "incumbent": "d_seed",
                 "rounds": [],
             }
-            # 1) Legacy harness without modules/ -> no modules.md, no overview pointer
+            # 1) Harness without modules/ -> writes compact starter guide modules.md, keeps overview.md bloat-free
             h_empty = base / "h_empty"
             h_empty.mkdir()
             ev_empty = base / "ev_empty"
@@ -504,8 +511,11 @@ class TestV37ModulesEvidence(unittest.TestCase):
                     names={"d_seed": "seed"},
                     incumbent=SimpleNamespace(digest="d_seed", root=h_empty),
                 )
-            self.assertNotIn("modules", res_empty)
-            self.assertFalse((ev_empty / "modules.md").exists())
+            self.assertTrue(res_empty.get("modules"))
+            self.assertTrue((ev_empty / "modules.md").is_file())
+            empty_mods_md = (ev_empty / "modules.md").read_text(encoding="utf-8")
+            self.assertIn('schema = "ecogym.module/1"', empty_mods_md)
+            self.assertIn("scaffold_module", empty_mods_md)
             self.assertNotIn("evidence/modules.md", (ev_empty / "overview.md").read_text(encoding="utf-8"))
 
             # 2) Harness with modules/ -> emits modules.md and brief overview pointer

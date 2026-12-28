@@ -55,6 +55,7 @@ import numpy as np
 from ..episodes.history import fold_episode
 from ..episodes.judge import score_usable
 from ..episodes.models.artifacts import ArtifactError, ArtifactStore, scan_harness_model_tools
+from ..episodes.runner import WEAK_START_THRESHOLD
 from ..episodes.tools import (
     DEFAULT_LOCAL_SELECTION,
     REPLACE_MARGIN,
@@ -67,6 +68,7 @@ from ..episodes.workspace import LOCAL_STAGE
 from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
 from .ancestry import provenance_runs
+from .antipatch import format_attribution_enum_reference
 from .atlas import is_diurnal_cycle
 from .ensemble import EVERY
 from .experience import build_experience_artifacts, episode_note_veracity_badge
@@ -356,6 +358,7 @@ def _cell_order(key: str) -> tuple[str, int]:
 REPLACEMENT_LINES = 12  # episodes whose submission replaced the template, listed worst first
 SCISSORS_MIN_TEMPLATE_GAIN = 0.005  # positive fixed-template gain threshold for template-vs-agent scissors warning
 SCISSORS_MAX_OVER_TEMPLATE_DROP = -0.015  # sharp episode_over_template_gain drop threshold for scissors warning
+SCISSORS_CAND_UNDER_TEMPLATE_TOL = 0.005  # candidate episodes must lag candidate template by > tol for eot-drop alarm
 
 
 def _sorted_horizon_items(horizons: Mapping[Any, Any] | None) -> list[tuple[str, float]]:
@@ -400,10 +403,113 @@ def _template_crash_masks(
     return masked
 
 
+def _arm_task_abs_scores(
+    arms: Mapping[str, Any] | None,
+    candidate_name: str | None,
+    task_id: str,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Extract ``(tpl_i, tpl_c, ep_i, ep_c)`` for one task from ``template_attribution['arms']``."""
+
+    if not isinstance(arms, Mapping) or not candidate_name:
+        return None, None, None, None
+    inc_arm = arms.get("incumbent")
+    cand_arm = arms.get(candidate_name)
+    if not isinstance(inc_arm, Mapping) or not isinstance(cand_arm, Mapping):
+        return None, None, None, None
+    inc_row = (inc_arm.get("tasks") or {}).get(task_id)
+    cand_row = (cand_arm.get("tasks") or {}).get(task_id)
+    if not isinstance(inc_row, Mapping) or not isinstance(cand_row, Mapping):
+        return None, None, None, None
+
+    def _row_tpl_ep(row: Mapping[str, Any]) -> tuple[float | None, float | None]:
+        tpl_obj = row.get("template")
+        tpl: float | None = None
+        if isinstance(tpl_obj, Mapping) and tpl_obj.get("status") in (None, "ok"):
+            tpl = finite_float(tpl_obj.get("score"))
+        ep = finite_float(row.get("episode_mean"))
+        if ep is None and tpl is not None:
+            eot = finite_float(row.get("episode_over_template"))
+            if eot is not None:
+                ep = tpl + eot
+        return tpl, ep
+
+    tpl_i, ep_i = _row_tpl_ep(inc_row)
+    tpl_c, ep_c = _row_tpl_ep(cand_row)
+    return tpl_i, tpl_c, ep_i, ep_c
+
+
+def _comparison_mean_abs_scores(
+    comparison: Mapping[str, Any],
+    arms: Mapping[str, Any] | None,
+    candidate_name: str | None,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Compute matched-task means ``(tpl_i, tpl_c, ep_i, ep_c)`` from ``arms``."""
+
+    if not isinstance(arms, Mapping) or not candidate_name:
+        return None, None, None, None
+    tids = list((comparison.get("tasks") or {}).keys())
+    if not tids:
+        return None, None, None, None
+    ti_vals: list[float] = []
+    tc_vals: list[float] = []
+    ei_vals: list[float] = []
+    ec_vals: list[float] = []
+    for tid in tids:
+        ti, tc, ei, ec = _arm_task_abs_scores(arms, candidate_name, str(tid))
+        if ti is not None and tc is not None:
+            ti_vals.append(ti)
+            tc_vals.append(tc)
+        if ei is not None and ec is not None:
+            ei_vals.append(ei)
+            ec_vals.append(ec)
+    return (
+        _mean(ti_vals),
+        _mean(tc_vals),
+        _mean(ei_vals),
+        _mean(ec_vals),
+    )
+
+
 def _scissors_divergences(
     comparison: Mapping[str, Any],
+    *,
+    arms: Mapping[str, Any] | None = None,
+    candidate_name: str | None = None,
 ) -> tuple[list[tuple[str, float, float | None, float | None]], bool]:
-    """Detect template-vs-agent scissors divergence on per-task rows (and candidate mean fallback)."""
+    """Detect genuine template-vs-agent scissors divergence on per-task rows (and matched-task mean).
+
+    Requires actual candidate degradation (``ep_c < ep_i`` or ``ep_c < tpl_c - tol``) and suppresses
+    ``Δ(ep - tpl)`` alarms when the incumbent starts from a naive/weak template (``tpl_i <= WEAK_START_THRESHOLD``),
+    eliminating false positives when a strong candidate beats both the incumbent and its own template.
+    """
+
+    def _is_true_scissors(
+        t_gain: float | None,
+        e_gain: float | None,
+        eot_gain: float | None,
+        tpl_i: float | None,
+        tpl_c: float | None,
+        ep_i: float | None,
+        ep_c: float | None,
+    ) -> bool:
+        if t_gain is None or t_gain <= SCISSORS_MIN_TEMPLATE_GAIN:
+            return False
+        cand_below_inc = (
+            (ep_c is not None and ep_i is not None and ep_c < ep_i - 1e-9)
+            or (ep_c is None and e_gain is not None and e_gain < 0.0)
+        )
+        if cand_below_inc:
+            return True
+        if eot_gain is None or eot_gain > SCISSORS_MAX_OVER_TEMPLATE_DROP:
+            return False
+        # Suppress Δ(ep - tpl) alarms when incumbent is a weak/naive start (e.g. seed tpl=0.0).
+        if tpl_i is not None and tpl_i <= WEAK_START_THRESHOLD + 1e-9:
+            return False
+        # When absolute candidate scores are known, require actual candidate episode degradation below
+        # its own fixed template rather than firing solely because the incumbent had a larger ep-tpl gap.
+        if ep_c is not None and tpl_c is not None:
+            return bool(ep_c < tpl_c - SCISSORS_CAND_UNDER_TEMPLATE_TOL)
+        return True
 
     affected: list[tuple[str, float, float | None, float | None]] = []
     for task_id, trow in sorted((comparison.get("tasks") or {}).items()):
@@ -412,10 +518,9 @@ def _scissors_divergences(
         t_gain = finite_float(trow.get("template_gain"))
         e_gain = finite_float(trow.get("episode_gain"))
         eot_gain = finite_float(trow.get("episode_over_template_gain"))
-        if t_gain is not None and t_gain > SCISSORS_MIN_TEMPLATE_GAIN and (
-            (e_gain is not None and e_gain < 0.0)
-            or (eot_gain is not None and eot_gain <= SCISSORS_MAX_OVER_TEMPLATE_DROP)
-        ):
+        tpl_i, tpl_c, ep_i, ep_c = _arm_task_abs_scores(arms, candidate_name, str(task_id))
+        if _is_true_scissors(t_gain, e_gain, eot_gain, tpl_i, tpl_c, ep_i, ep_c):
+            assert t_gain is not None
             affected.append((str(task_id), t_gain, e_gain, eot_gain))
     affected.sort(
         key=lambda row: (row[3] if row[3] is not None else 0.0, row[2] if row[2] is not None else 0.0, row[0])
@@ -424,14 +529,8 @@ def _scissors_divergences(
     m_tpl = finite_float(mean.get("template_gain"))
     m_ep = finite_float(mean.get("episode_gain"))
     m_eot = finite_float(mean.get("episode_over_template_gain"))
-    mean_triggered = bool(
-        m_tpl is not None
-        and m_tpl > SCISSORS_MIN_TEMPLATE_GAIN
-        and (
-            (m_ep is not None and m_ep < 0.0)
-            or (m_eot is not None and m_eot <= SCISSORS_MAX_OVER_TEMPLATE_DROP)
-        )
-    )
+    m_ti, m_tc, m_ei, m_ec = _comparison_mean_abs_scores(comparison, arms, candidate_name)
+    mean_triggered = _is_true_scissors(m_tpl, m_ep, m_eot, m_ti, m_tc, m_ei, m_ec)
     return affected, mean_triggered
 
 
@@ -713,26 +812,55 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
         else:
             lines.append(f"匹配 {attribution['matched_arm_tasks']}/{attribution['expected_arm_tasks']} "
                          "个版本与任务组合（版本在任务上的全部重复回合都有成绩、模板有稳定参考时才算匹配）。")
+            attr_arms = attribution.get("arms")
             for name, comparison in attribution.get("comparisons", {}).items():
                 mean = comparison["mean_on_matched_tasks"]
-                lines.append(f"- 候选 {name} 的回合分差 {_signed(mean['episode_gain'], 4)}，其中模板分差 "
-                             f"{_signed(mean['template_gain'], 4)}，相对各自模板的回合增益差 "
+                m_ti, m_tc, m_ei, m_ec = _comparison_mean_abs_scores(comparison, attr_arms, name)
+                ep_abs = (
+                    f"（绝对值 {_signed(m_ei, 4)} → {_signed(m_ec, 4)}）"
+                    if (m_ei is not None and m_ec is not None)
+                    else ""
+                )
+                tpl_abs = (
+                    f"（绝对值 {_signed(m_ti, 4)} → {_signed(m_tc, 4)}）"
+                    if (m_ti is not None and m_tc is not None)
+                    else ""
+                )
+                lines.append(f"- 候选 {name} 的回合分差 {_signed(mean['episode_gain'], 4)}{ep_abs}，其中模板分差 "
+                             f"{_signed(mean['template_gain'], 4)}{tpl_abs}，相对各自模板的回合增益差 "
                              f"{_signed(mean['episode_over_template_gain'], 4)}。"
                              f"匹配任务 {comparison['matched_tasks']}/{comparison['expected_tasks']}。")
-                scissors_tasks, scissors_mean = _scissors_divergences(comparison)
+                scissors_tasks, scissors_mean = _scissors_divergences(
+                    comparison, arms=attr_arms, candidate_name=name
+                )
                 if scissors_tasks:
-                    task_bits = "；".join(
-                        f"`{tid}`（模板 {_signed(tg, 4)} / 回合 {_signed(eg, 4)} / 回合−模板差 {_signed(eot, 4)}）"
-                        for tid, tg, eg, eot in scissors_tasks
-                    )
+                    task_parts: list[str] = []
+                    for tid, tg, eg, eot in scissors_tasks:
+                        tti, ttc, tei, tec = _arm_task_abs_scores(attr_arms, name, tid)
+                        t_abs = (
+                            f" [{_signed(tti, 4)}→{_signed(ttc, 4)}]"
+                            if (tti is not None and ttc is not None)
+                            else ""
+                        )
+                        e_abs = (
+                            f" [{_signed(tei, 4)}→{_signed(tec, 4)}]"
+                            if (tei is not None and tec is not None)
+                            else ""
+                        )
+                        task_parts.append(
+                            f"`{tid}`（模板 {_signed(tg, 4)}{t_abs} / 回合 {_signed(eg, 4)}{e_abs}"
+                            f" / 回合−模板差 {_signed(eot, 4)}）"
+                        )
+                    task_bits = "；".join(task_parts)
                     lines.append(
-                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板正向提升但智能体回合反向回撤或大幅抵消，"
+                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板正向提升但智能体回合反向回撤或低于自身模板，"
                         f"受影响任务：{task_bits}。"
                     )
                 elif scissors_mean:
                     lines.append(
-                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板均值 {_signed(mean['template_gain'], 4)} 为正，"
-                        f"但回合分差 {_signed(mean['episode_gain'], 4)} / 相对模板增益差 "
+                        f"- **⚠ 剪刀差告警**（候选 {name}）：固定模板均值 "
+                        f"{_signed(mean['template_gain'], 4)}{tpl_abs} 为正，"
+                        f"但回合分差 {_signed(mean['episode_gain'], 4)}{ep_abs} / 相对模板增益差 "
                         f"{_signed(mean['episode_over_template_gain'], 4)} 出现反向拖累。"
                     )
                 masked_tasks = _template_crash_masks(comparison)
@@ -764,9 +892,11 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                 m_gen = m_round.get("generation")
                 m_comps = m_attr.get("comparisons") or {}
                 if m_comps:
+                    m_arms = m_attr.get("arms")
                     for cname, comp in m_comps.items():
                         cmean = comp.get("mean_on_matched_tasks") or {}
-                        sc_tasks, sc_mean = _scissors_divergences(comp)
+                        mti, mtc, mei, mec = _comparison_mean_abs_scores(comp, m_arms, cname)
+                        sc_tasks, sc_mean = _scissors_divergences(comp, arms=m_arms, candidate_name=cname)
                         m_masks = _template_crash_masks(comp)
                         flag_bits: list[str] = []
                         if sc_tasks:
@@ -776,9 +906,19 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
                         if m_masks:
                             flag_bits.append(f"⚠ 模板崩塌被回合掩盖({len(m_masks)}任务)")
                         sc_flag = "；".join(flag_bits) if flag_bits else "否"
+                        tpl_cell = _signed(cmean.get("template_gain"), 4) + (
+                            f" ({_signed(mti, 3)}→{_signed(mtc, 3)})"
+                            if (mti is not None and mtc is not None)
+                            else ""
+                        )
+                        ep_cell = _signed(cmean.get("episode_gain"), 4) + (
+                            f" ({_signed(mei, 3)}→{_signed(mec, 3)})"
+                            if (mei is not None and mec is not None)
+                            else ""
+                        )
                         lines.append(
-                            f"| g{m_gen} | `{cname}` | {_signed(cmean.get('template_gain'), 4)} | "
-                            f"{_signed(cmean.get('episode_gain'), 4)} | "
+                            f"| g{m_gen} | `{cname}` | {tpl_cell} | "
+                            f"{ep_cell} | "
                             f"{_signed(cmean.get('episode_over_template_gain'), 4)} | "
                             f"{comp.get('matched_tasks', 0)}/{comp.get('expected_tasks', 0)} | {sc_flag} |"
                         )
@@ -5152,19 +5292,64 @@ def _collect_episode_module_telemetry(
     return agent_observed, fast_track_observed, calls, errors, pred_uses
 
 
+def render_modules_starter_guide() -> str:
+    """Render a compact starter guide for ``evidence/modules.md`` when incumbent has 0 modules yet."""
+
+    enum_ref = format_attribution_enum_reference()
+    return "\n".join([
+        "# Mode A 能力模块起步指南（当前在任 0 个模块）",
+        "",
+        "当 `predictor.py` 趋于复杂（>500 行）或出现可跨任务复用的确定性规则/清洗/漂移门控/校准原语时，"
+        "可调用 `scaffold_module` 生成 `modules/<id>/{module.toml, impl.py, contract_test.py}`。"
+        '**使用 `scope = "predictor"` 可保留快速通道（fast-track）速度**，'
+        "并通过 `harness_modules` 自动挂载给预测器。",
+        "",
+        "## 最小 `ecogym.module/1` 清单示例（`module.toml`）",
+        "",
+        "```toml",
+        'schema = "ecogym.module/1"',
+        'id = "my_rule"',
+        "version = 1",
+        'kind = "rule_engine"  # rule_engine | feature_primitive | calibrator | diagnostic | audit_rule',
+        'scope = "predictor"   # predictor（保快通道）| agent_tool | shared | audit_rule',
+        'summary = "通用跨任务确定性规则"',
+        'entrypoint = "impl:run"',
+        "timeout_ms = 2000",
+        "[contract]",
+        'inputs = "x"',
+        'outputs = "y"',
+        "deterministic = true",
+        "causal = true",
+        "domain_agnostic = true",
+        "[attribution]",
+        'root_cause_class = "nonstationarity_drift"',
+        'mechanism = "跨任务共性机理"',
+        'generalization_scope = "任意满足可观测统计条件的任务"',
+        'why_not_patch = "仅依赖角色元数据与无量纲统计量，换列名不变"',
+        "```",
+        "",
+        "## 提案与模块归因合法枚举（SSoT）",
+        "",
+        enum_ref,
+        "",
+    ])
+
+
 def render_modules_evidence(
-    harness_root: Path,
+    harness_root: Path | None,
     *,
     episode_telemetry: Sequence[Mapping[str, object]] = (),
 ) -> str:
     """Render ``evidence/modules.md`` summarizing Mode A capability modules and runtime usage telemetry.
 
-    Returns ``""`` when ``harness_root`` has no ``modules/`` manifests so legacy harnesses pay zero bloat.
+    When ``harness_root`` has no ``modules/`` manifests yet (or is ``None``), returns the compact
+    starter guide (``render_modules_starter_guide()``) so evolvers always have exact ``ecogym.module/1``
+    schema and canonical attribution enum docs on hand.
     """
 
-    manifests = _load_harness_module_manifests(harness_root)
+    manifests = _load_harness_module_manifests(harness_root) if harness_root is not None else []
     if not manifests:
-        return ""
+        return render_modules_starter_guide()
     agent_eps, ft_eps, calls_by_id, errors_by_id, pred_uses_by_id = _collect_episode_module_telemetry(
         episode_telemetry
     )
@@ -5600,10 +5785,9 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                 if ep_id:
                     seen_tel_eps.add(ep_id)
     modules_manifests = _load_harness_module_manifests(Path(inc_root_path)) if inc_root_path is not None else []
-    modules_md = (
-        render_modules_evidence(Path(inc_root_path), episode_telemetry=ep_mod_telemetry)
-        if modules_manifests and inc_root_path is not None
-        else ""
+    modules_md = render_modules_evidence(
+        Path(inc_root_path) if inc_root_path is not None else None,
+        episode_telemetry=ep_mod_telemetry,
     )
     if modules_md:
         (target / "modules.md").write_text(modules_md, encoding="utf-8")
@@ -5747,4 +5931,5 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
 
 __all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons",
            "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs",
-           "render_modules_evidence", "same_tasks", "transcript", "triage", "version_label", "write_evidence"]
+           "render_modules_evidence", "render_modules_starter_guide", "same_tasks", "transcript",
+           "triage", "version_label", "write_evidence"]
