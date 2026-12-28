@@ -284,11 +284,21 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ## 附录 D 全量最新实验法医账本与逐代逐任务对比
 
-> **严格分口径声明**：以下六大区块严格按数据集版本、协议版本（`@1` vs `@2`）、探针口径（`2026-12-16` 全时距严格口径 vs 现行 `HEAD/V28`）与评测阶段（`model_selection` 隐藏期 vs `holdout` vs 封存 `validation`）隔离汇报，**不做跨口径混比**。
+> **严格分口径声明**：以下区块严格按数据集版本、协议版本（最新 `@2 v2_disjoint` vs 历史 `@1` / `v1`）、探针口径与评测阶段（`model_selection` 隐藏期 vs `holdout` vs 封存 `validation`）隔离汇报，**不做跨口径混比**。最新 120 项 `v2_disjoint`（温室 `HEAD 423be42+` 30 模型 × 微宇宙 `@2` 物理孔隔离 30 模型）完整榜单、Train/Holdout/Strata 分榜与配对 Wilcoxon 检验详见 [`benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md)。
 
-### D0 多代进化轨迹总览与逐代法医明细
+### D0-Latest 2026-12-26/27 最新 4 路 V32/V34 22.5h 长跑与留出验收记录
+
+- **温室控制 v2（`greenhouse.control.climate@1`，Mode B L4 GPU，`evo:836a1f8e0f52`，V32）**：3 代两轮采纳由 Seed `0.1603` → G1 `0.2797`（`+0.1195`，8/8 胜）跃升至 **G3a `0.3747`**（`4f599616`，固定模板 **`0.3735`**，相对 G1 `+0.0952`，95% CI `[+0.0547, +0.1387]`，8/8 胜，较同期专家 `0.2321` **`+0.1426`**，探针 **`91.3%`** / 主动控制 **`89.1%`** / 违约 **`0.00%`**），智能体自主调用 `chronos3_cov`（16/16 CUDA）并采用动作掩码因果分解；23h 启动留出验收时因 Colab 24h 容器上限在 2/4 回合中止待补测（且先于 `423be42` 温室数据清洗与零响应探针修复）。同期 V34 Mode A（`evo:a26b711374e0`，G1a `4b347d96`）截至 12-27 04:14 UTC 在跑 G5（在任 `0.2136` / `98.8%` 探针）。
+- **微宇宙 `@2` 物理孔隔离（`microcosm.control.world_model@2`）**：
+  - **V34 Mode A（纯 CPU，`evo:2a4ca0fa57da`，10/10 代完结 `8142e490`）**：4 轮采纳由 Seed `0.2441` 升至训 **`0.3275`**（探针 `98.4%` / 主动 `97.7%` / 违约 `0.00%`），并**首次在物理孔与处理组合双零交集独立 OOD 留出验收（`B1_OOD_B + B2_OOD_B`）全线通过**：由 Seed `0.2310` 跃升至 **`0.3355`**（`Δ +0.1045`，95% CI `[+0.0718, +0.1302]`，`B1_OOD_B 0.3820 [+0.1142]`、`B2_OOD_B 0.2891 [+0.0949]`，**`15/15` 格全正**，大胜等历史专家 `0.2820` `+0.0535` 及 fit-only 专家 `0.2179` `+0.1176`，留出探针 **`96.4%`** / 主动 **`95.0%`** / 违约 **`0.00%`**），反超同协议 `@2` 全部 `11/11` 门控可行与 `26/26` 静态外部 CPU+GPU 基线。
+  - **V32 Mode B（L4 GPU，`evo:3a46b44ab521`，9 代 3 采纳 `d0ffdc61`）**：训 `0.2929`（模板 `0.2952`，4/4 胜 V32 专家 `0.2391` `+0.0538`，集成 `TabM + RealMLP + chemostat VARX` 三 CUDA 制品，探针 `96.1%–96.9%`），但**独立留出验收未通过**（`0.3207 → 0.3152`，`Δ -0.0054`，CI `[-0.0359, +0.0476]`），该反例直接促成 V35/V36 `ecogym.loaders/6` 零泄漏切分与 `adapt_artifact_on_history()` 在线因果仿射重校准。
+- **历史 v1 校准与跨领域锚点归档**：温室 v1 `greenhouse.wide.climate@2`（`expert_equal_history = 0.1464 / 0.1696`）早期 Colab V3→V4（`evo:f517a068ef03` G4a/G7a 采纳 `0.2067`）、V14 Mode A `0.2109` / Mode B `0.2542`、CPU 长期版封存 `validation` `0.093 → 0.175`（`+88%`）；微宇宙 v1 `microcosm.community@1`（`expert_equal_history = 0.4055 / 0.3937`）V9 Mode A `0.4923`、V14 Mode B `0.4573`、V8 门控校准（`evo:0ecf11c10dd9` `0.3581` 经 G2a 采纳升至 `0.4033`，G3a `0.4256` 因 95% 下限 `-0.00080` 被拦截）；v1 跨领域套件 `ecology.cross_domain@1` 含 `8 训练（4 温室 + 4 微宇宙）/ 6 留出`。
+
+### D0 多代进化轨迹总览与逐代法医明细（V28 及历史归档）
 
 以下四联图与四组逐代明细表均直接提取自只读 SQLite 进化账本（`mode=ro&immutable=1`，零插值）与已审计封存验证报告（[`docs/evolution.md`](evolution.md) §§14, 19–21）：
+
+![核心实验证据四联图（V28 快照、Dec 16 @1 外部基线与 v1 封存泛化历史归档）](images/fig4-results-story.png)
 
 ![最新多代进化轨迹四联图](images/fig5-evolution-trajectories.png)
 
