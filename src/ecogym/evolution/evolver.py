@@ -156,6 +156,7 @@ from ..evaluation.gates import (
     evaluate_candidate_gates,
 )
 from ..evaluation.harness import Bench, Evaluation
+from ..evaluation.probes import summarize_probe_compliance_margins
 from ..evaluation.suite import (
     CALIBRATED_PROBE_RATCHET_CAP,
     PLATEAU_TASK_TOLERANCE,
@@ -186,6 +187,11 @@ from ..harness import (
     write_meta,
 )
 from ..harness.modules import (
+    MODULE_ID_RE,
+    MODULE_KINDS,
+    MODULE_SCHEMA,
+    MODULE_SCOPES,
+    ROOT_CAUSE_CLASSES,
     RUNTIME_MODULES_PACKAGE,
     load_modules_from_dir,
     materialize_modules_package,
@@ -202,6 +208,7 @@ from .ancestry import resolve_candidate_origin
 from .antipatch import (
     analyze_patch_smells,
     compute_gain_concentration,
+    format_attribution_enum_reference,
     format_patch_smells,
 )
 from .atlas import build_data_atlas, sanitize_discovery_text
@@ -2332,6 +2339,13 @@ TEMPLATE_TOTAL_WARN_LINES = 2500  # non-blocking total non-stock template/**/*.p
 TEMPLATE_TOTAL_HARD_MAX_LINES = 3500  # hard total non-stock template/**/*.py LOC anti-DoS ceiling
 STRONG_START_FLOOR = 0.15  # retained compatibility constant (V31 probe gate is monotonic in candidate skill)
 SCREEN_PROBE_JITTER_TOL = 0.10  # V31 local calibration_uq screen jitter margin below outer target_probe_bar
+SCREEN_ACTIVE_CONTROL_JITTER_TOL = 0.0  # V38: zero jitter masking on active-control directional regressions
+LOCAL_PRE_COLLAPSE_GAIN_FLOOR = -0.03  # V38: check_candidate calibration_pre collapse gain floor
+LOCAL_PRE_UQ_DIVERGENCE_CAP = 0.15  # V38: check_candidate per-task (uq - pre) divergence ceiling
+LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR = -0.05  # incumbent calibration_pre health floor enabling pre collapse gate
+PREDICTOR_MODULARIZE_HINT_LINES = 500  # non-blocking brief() hint threshold for extracting scope="predictor" modules
+DEFAULT_MAX_FAILED_TRAINS_PER_GEN = 3  # V38: separate per-generation failed custom/builtin train attempt cap
+_MASKED_RUNTIME_BUG_RE = re.compile(r"\b(NameError|TypeError|AttributeError)\s*:")
 PROJECTED_HIDDEN_RUNTIME_WARN_RATIO = 0.80  # warn when projected hidden runtime > share of total_seconds
 PROJECTED_HIDDEN_HEADROOM_WARN_SECONDS = 60.0  # warn when projected_hidden_seconds > 60s to preserve headroom
 PROJECTED_HIDDEN_RUNTIME_HARD_FACTOR = 1.0  # reject when projected hidden runtime exceeds limits.total_seconds * factor
@@ -2871,14 +2885,266 @@ def _suite_column_stems(tasks: Sequence[TaskSpec]) -> tuple[str, ...]:
     return tuple(sorted(stems))
 
 
+def _suite_schema_tokens(
+    tasks: Sequence[TaskSpec],
+    benches: Sequence[Any] | None = None,
+) -> tuple[str, ...]:
+    """Collect all active-suite column names/tokens (targets + exogenous + actions + pairings) domain-agnostically."""
+
+    tokens: set[str] = set(_suite_column_stems(tasks))
+
+    def _add_name(raw: Any) -> None:
+        s = str(raw or "").strip()
+        if s:
+            tokens.add(s)
+
+    for task in tasks:
+        for tgt in getattr(task, "targets", ()) or ():
+            _add_name(getattr(tgt, "name", tgt))
+        pairings = getattr(task, "future_pairings", None)
+        if isinstance(pairings, Mapping):
+            for hk, fv in pairings.items():
+                _add_name(hk)
+                _add_name(fv)
+        for col_attr in ("columns", "known_future_columns"):
+            raw_cols = getattr(task, col_attr, None)
+            if isinstance(raw_cols, Sequence) and not isinstance(raw_cols, (str, bytes)):
+                for item in raw_cols:
+                    _add_name(getattr(item, "name", item.get("name") if isinstance(item, Mapping) else item))
+        ds_id = str(getattr(task, "dataset", "") or "").strip()
+        if ds_id:
+            with contextlib.suppress(Exception):
+                from ..data.catalog import dataset_spec
+
+                dspec = dataset_spec(ds_id)
+                for col in getattr(dspec, "columns", ()) or ():
+                    _add_name(getattr(col, "name", col))
+    for bench in benches or ():
+        frame = getattr(bench, "frame", None)
+        if frame is None:
+            continue
+        fcols = getattr(frame, "columns", None)
+        if isinstance(fcols, Mapping):
+            for cname in fcols:
+                _add_name(cname)
+        elif isinstance(fcols, Sequence) and not isinstance(fcols, (str, bytes)):
+            for cname in fcols:
+                _add_name(getattr(cname, "name", cname))
+        fspec = getattr(frame, "spec", None)
+        for col in getattr(fspec, "columns", ()) or ():
+            _add_name(getattr(col, "name", col))
+        kf_cols = getattr(frame, "known_future_columns", None)
+        if isinstance(kf_cols, Sequence) and not isinstance(kf_cols, (str, bytes)):
+            for cname in kf_cols:
+                _add_name(cname)
+    return tuple(sorted(tokens))
+
+
+def _extract_reference_schema_for_invariance_probe(
+    tasks: Sequence[TaskSpec],
+    benches: Sequence[Any] | None = None,
+) -> dict[str, Any] | None:
+    """Dynamically extract a real-schema twin reference from active-suite ``TaskSpec``/``Bench`` metadata.
+
+    Zero domain/dataset literals: inspects only active-suite targets, exogenous/action columns,
+    ``future_pairings``, horizons, bounds, step, and season length. Returns ``None`` when no usable
+    target column names are present (preserving legacy synthetic invariance fallback for minimal stubs).
+    """
+
+    bench_by_tid: dict[str, Any] = {}
+    for b in benches or ():
+        bt = getattr(b, "task", None)
+        bid = str(getattr(bt, "id", "") or "").strip()
+        if bid:
+            bench_by_tid[bid] = b
+
+    target_names: list[str] = []
+    target_set: set[str] = set()
+    bounds: dict[str, list[float | None]] = {}
+    columns_by_name: dict[str, dict[str, Any]] = {}
+    action_names: list[str] = []
+    exog_names: list[str] = []
+    future_pairings: dict[str, str] = {}
+    known_future_columns: list[str] = []
+    known_future_specs: dict[str, dict[str, Any]] = {}
+    horizons: list[int] = []
+    step_str = ""
+    season_steps: int | None = None
+    history_steps: int | None = None
+    primary_task_id = ""
+
+    def _record_col(name: str, *, role: str = "", unit: str = "u", label: str = "", target: bool = False) -> None:
+        clean = str(name or "").strip()
+        if not clean:
+            return
+        prev = columns_by_name.get(clean)
+        eff_role = str(role or (prev.get("role") if prev else "") or ("target" if target else "environment")).strip()
+        columns_by_name[clean] = {
+            "name": clean,
+            "role": eff_role,
+            "unit": str(unit or (prev.get("unit") if prev else "u") or "u"),
+            "label": str(label or (prev.get("label") if prev else clean) or clean),
+            "target": bool(target or (prev.get("target") if prev else False)),
+        }
+
+    for task in tasks:
+        tid = str(getattr(task, "id", "") or "").strip()
+        if tid and not primary_task_id:
+            primary_task_id = tid
+        raw_targets = getattr(task, "targets", ()) or ()
+        for tgt in raw_targets:
+            tname = str(getattr(tgt, "name", tgt if isinstance(tgt, str) else "") or "").strip()
+            if not tname:
+                continue
+            if tname not in target_set:
+                target_set.add(tname)
+                target_names.append(tname)
+            lo = getattr(tgt, "lo", None)
+            hi = getattr(tgt, "hi", None)
+            if (lo is not None or hi is not None) and tname not in bounds:
+                bounds[tname] = [
+                    float(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) else None,
+                    float(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) else None,
+                ]
+            _record_col(tname, role="target", target=True)
+
+        for h in getattr(task, "horizons", ()) or ():
+            if isinstance(h, int) and not isinstance(h, bool) and h >= 1 and h not in horizons:
+                horizons.append(int(h))
+
+        raw_pairings = getattr(task, "future_pairings", None)
+        if isinstance(raw_pairings, Mapping):
+            for hk, fv in raw_pairings.items():
+                hk_s = str(hk or "").strip()
+                fv_s = str(fv or "").strip()
+                if hk_s and fv_s and hk_s not in future_pairings:
+                    future_pairings[hk_s] = fv_s
+                if fv_s and fv_s not in known_future_columns:
+                    known_future_columns.append(fv_s)
+
+        kf_roles = {str(r).strip().lower() for r in (getattr(task, "known_future_roles", ()) or ()) if str(r).strip()}
+        exog_roles = {str(r).strip().lower() for r in (getattr(task, "exogenous_roles", ()) or ()) if str(r).strip()}
+
+        bench = bench_by_tid.get(tid)
+        frame = getattr(bench, "frame", None) if bench is not None else None
+        if not step_str:
+            step_str = str(getattr(frame, "step", "") or getattr(task, "step", "") or "").strip()
+        if season_steps is None:
+            ss = getattr(task, "season_steps", None)
+            if isinstance(ss, int) and not isinstance(ss, bool) and ss >= 1:
+                season_steps = int(ss)
+        if history_steps is None:
+            hs = getattr(task, "history_steps", None)
+            if isinstance(hs, int) and not isinstance(hs, bool) and hs >= 1:
+                history_steps = int(hs)
+
+        raw_col_specs: list[Any] = []
+        fspec = getattr(frame, "spec", None)
+        if getattr(fspec, "columns", None):
+            raw_col_specs.extend(fspec.columns)
+        else:
+            ds_id = str(getattr(task, "dataset", "") or "").strip()
+            if ds_id:
+                with contextlib.suppress(Exception):
+                    from ..data.catalog import dataset_spec
+
+                    dspec = dataset_spec(ds_id)
+                    raw_col_specs.extend(getattr(dspec, "columns", ()) or ())
+        if not raw_col_specs and getattr(task, "columns", None):
+            raw_col_specs.extend(getattr(task, "columns", ()) or ())
+
+        for col in raw_col_specs:
+            if isinstance(col, Mapping):
+                cname = str(col.get("name") or "").strip()
+                crole = str(col.get("role") or "").strip()
+                cunit = str(col.get("unit") or "u").strip() or "u"
+                clabel = str(col.get("label") or cname).strip() or cname
+                is_tgt = bool(col.get("target")) or cname in target_set
+            else:
+                cname = str(getattr(col, "name", "") or "").strip()
+                crole = str(getattr(col, "role", "") or "").strip()
+                cunit = str(getattr(col, "unit", "u") or "u").strip() or "u"
+                clabel = str(getattr(col, "label", cname) or cname).strip() or cname
+                is_tgt = cname in target_set
+            if not cname:
+                continue
+            crole_low = crole.lower()
+            is_action = crole_low in ("action", "control", "treatment", "setpoint", "actuator")
+            is_known_future = bool(kf_roles and crole_low in kf_roles)
+            if is_known_future:
+                if cname not in known_future_columns:
+                    known_future_columns.append(cname)
+                known_future_specs.setdefault(
+                    cname,
+                    {
+                        "name": cname,
+                        "role": "action" if is_action else (crole or "environment"),
+                        "unit": cunit,
+                        "label": clabel,
+                        "vintage": False,
+                    },
+                )
+            if is_tgt:
+                _record_col(cname, role="target", unit=cunit, label=clabel, target=True)
+            elif is_action:
+                _record_col(cname, role="action", unit=cunit, label=clabel, target=False)
+                if cname not in action_names:
+                    action_names.append(cname)
+                if is_known_future and cname not in future_pairings:
+                    future_pairings[cname] = cname
+            elif not exog_roles or crole_low in exog_roles or crole_low in ("environment", "state", "weather"):
+                _record_col(cname, role=crole or "environment", unit=cunit, label=clabel, target=False)
+                if cname not in exog_names:
+                    exog_names.append(cname)
+
+        # Fallback: include raw frame columns if spec metadata wasn't attached
+        if frame is not None and not raw_col_specs:
+            fcols = getattr(frame, "columns", None)
+            col_iter = list(fcols.keys()) if isinstance(fcols, Mapping) else (
+                list(fcols) if isinstance(fcols, Sequence) and not isinstance(fcols, (str, bytes)) else []
+            )
+            for cname in col_iter:
+                cs = str(cname or "").strip()
+                if cs and cs not in target_set and cs not in action_names and cs not in exog_names:
+                    exog_names.append(cs)
+                    _record_col(cs, role="environment", target=False)
+
+    if not target_names:
+        return None
+
+    for hk in future_pairings:
+        if hk not in target_set and hk not in action_names:
+            action_names.append(hk)
+            _record_col(hk, role="action", target=False)
+
+    return {
+        "task": primary_task_id or "suite.reference@1",
+        "targets": target_names,
+        "actions": action_names,
+        "exogenous": [x for x in exog_names if x not in target_set and x not in set(action_names)],
+        "columns": list(columns_by_name.values()),
+        "known_future_columns": known_future_columns,
+        "known_future_specs": list(known_future_specs.values()),
+        "future_pairings": future_pairings,
+        "horizons": sorted(horizons) if horizons else [1, 3],
+        "bounds": bounds,
+        "step": step_str or "1h",
+        "season_steps": season_steps or 24,
+        "history_steps": history_steps or 24,
+    }
+
+
 def _collect_candidate_patch_smell_warnings(
     staging: Path,
     changes: Sequence[Mapping[str, Any]],
     tasks: Sequence[TaskSpec],
+    *,
+    benches: Sequence[Any] | None = None,
 ) -> list[str]:
     """Run non-blocking AST patch-smell advisories on added Python lines under ``template/`` and ``modules/``."""
 
     stems = _suite_column_stems(tasks)
+    schema_tokens = _suite_schema_tokens(tasks, benches=benches)
     smells = []
     for item in changes:
         rel = str(item.get("path") or "")
@@ -2912,6 +3178,7 @@ def _collect_candidate_patch_smell_warnings(
                 path=rel,
                 added_lines=added_lines,
                 target_stems=stems,
+                schema_tokens=schema_tokens,
             )
         )
     return format_patch_smells(smells)
@@ -6761,6 +7028,7 @@ def _aggregate_probe_summaries(
     by_task: Mapping[str, Mapping[str, Any]],
     *,
     calibrated_floor: float = DEFAULT_STANDALONE_PROBE_FLOOR,
+    task_groups: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     if not by_task:
         return None
@@ -6769,6 +7037,10 @@ def _aggregate_probe_summaries(
     error_tasks: dict[str, list[str]] = {}
     diagnostic_hints: dict[str, list[dict[str, Any]]] = {}
     rates: list[float] = []
+    pre_borderline: list[dict[str, Any]] = []
+    pre_min_margins: list[float] = []
+    pre_mean_comps: list[float] = []
+    pre_ac_comps: list[float] = []
     for tid, psum in sorted(by_task.items()):
         if not isinstance(psum, Mapping):
             continue
@@ -6794,6 +7066,61 @@ def _aggregate_probe_summaries(
             rates.append(1.0 if pp else 0.0)
         if pp is False or status == "failed" or (pr is not None and pr < 1.0 - 1e-9):
             failed_tasks[tid] = list(psum.get("failed_probes") or ())
+        mm = finite_float(psum.get("min_compliance_margin"))
+        if mm is not None:
+            pre_min_margins.append(mm)
+        mc = finite_float(psum.get("mean_compliance_rate"))
+        if mc is not None:
+            pre_mean_comps.append(mc)
+        ac_c = finite_float(psum.get("active_control_mean_compliance_rate"))
+        if ac_c is not None:
+            pre_ac_comps.append(ac_c)
+        raw_bl = psum.get("borderline_probes")
+        if isinstance(raw_bl, Sequence) and not isinstance(raw_bl, (str, bytes)):
+            for bl_item in raw_bl:
+                if isinstance(bl_item, Mapping):
+                    entry = dict(bl_item)
+                    entry.setdefault("task", tid)
+                    if task_groups and tid in task_groups and not entry.get("group"):
+                        entry["group"] = task_groups[tid]
+                    pre_borderline.append(entry)
+    margin_summary = summarize_probe_compliance_margins(by_task, task_groups=task_groups)
+    raw_ms_borderline = list(margin_summary.get("borderline_probes") or ())
+    merged_borderline: list[dict[str, Any]] = []
+    seen_bl: set[tuple[str, str]] = set()
+    for bl_item in (*raw_ms_borderline, *pre_borderline):
+        if not isinstance(bl_item, Mapping):
+            continue
+        bkey = (str(bl_item.get("task") or ""), str(bl_item.get("name") or ""))
+        if bkey in seen_bl:
+            continue
+        seen_bl.add(bkey)
+        merged_borderline.append(dict(bl_item))
+    merged_borderline.sort(
+        key=lambda p: (
+            finite_float(p.get("margin")) if finite_float(p.get("margin")) is not None else math.inf,
+            finite_float(p.get("compliance_rate")) if finite_float(p.get("compliance_rate")) is not None else math.inf,
+            str(p.get("task") or ""),
+            str(p.get("name") or ""),
+        )
+    )
+    ms_min_margin = finite_float(margin_summary.get("min_compliance_margin"))
+    all_min_margins = [*([ms_min_margin] if ms_min_margin is not None else []), *pre_min_margins]
+    eff_min_margin = round(min(all_min_margins), 4) if all_min_margins else None
+    ms_mean_comp = finite_float(margin_summary.get("mean_compliance_rate"))
+    eff_mean_comp = (
+        round(ms_mean_comp, 4)
+        if ms_mean_comp is not None
+        else (round(sum(pre_mean_comps) / len(pre_mean_comps), 4) if pre_mean_comps else None)
+    )
+    ms_ac_comp = finite_float(margin_summary.get("active_control_mean_compliance_rate"))
+    eff_ac_comp = (
+        round(ms_ac_comp, 4)
+        if ms_ac_comp is not None
+        else (round(sum(pre_ac_comps) / len(pre_ac_comps), 4) if pre_ac_comps else None)
+    )
+    grp_ac_counts = dict(margin_summary.get("group_active_control_counts") or {})
+
     pass_rate = round(float(sum(rates) / len(rates)), 4) if rates else None
     probe_errors = len(error_tasks)
     if evaluated_tasks == 0 and probe_errors == 0:
@@ -6817,6 +7144,582 @@ def _aggregate_probe_summaries(
         **({"error_tasks": error_tasks} if error_tasks else {}),
         "failed_tasks": failed_tasks,
         **({"diagnostic_hints": diagnostic_hints} if diagnostic_hints else {}),
+        **({"mean_compliance_rate": eff_mean_comp} if eff_mean_comp is not None else {}),
+        **({"active_control_mean_compliance_rate": eff_ac_comp} if eff_ac_comp is not None else {}),
+        **({"min_compliance_margin": eff_min_margin} if eff_min_margin is not None else {}),
+        **({"borderline_probes": merged_borderline[:12]} if merged_borderline else {}),
+        **({"group_active_control_counts": grp_ac_counts} if grp_ac_counts else {}),
+    }
+
+
+def _format_borderline_probe_warning(probe_agg: Mapping[str, Any] | None) -> str | None:
+    """Format a concise warning when passing probes sit in the borderline [0.80, 0.95) or margin < 0.05 zone."""
+
+    if not isinstance(probe_agg, Mapping):
+        return None
+    bl_list = probe_agg.get("borderline_probes")
+    min_m = finite_float(probe_agg.get("min_compliance_margin"))
+    has_bl = isinstance(bl_list, Sequence) and not isinstance(bl_list, (str, bytes)) and bool(bl_list)
+    if not has_bl and (min_m is None or min_m >= 0.05 - 1e-9):
+        return None
+    preview_items: list[str] = []
+    if has_bl:
+        for item in bl_list[:4]:
+            if not isinstance(item, Mapping):
+                continue
+            pname = str(item.get("name") or "?")
+            tid = str(item.get("task") or "")
+            t_short = tid.split(".")[-1] if tid else ""
+            comp = finite_float(item.get("compliance_rate"))
+            marg = finite_float(item.get("margin"))
+            lbl = f"{t_short}:{pname}" if t_short else pname
+            if comp is not None and marg is not None:
+                preview_items.append(f"{lbl}({comp:.1%}, margin={marg:+.3f})")
+            elif comp is not None:
+                preview_items.append(f"{lbl}({comp:.1%})")
+            else:
+                preview_items.append(lbl)
+    margin_txt = f"最小合规裕度 {min_m:+.3f}" if min_m is not None else "存在临界合规裕度"
+    items_txt = f"：{'、'.join(preview_items)}" if preview_items else ""
+    return (
+        f"⚠ 反事实探针临界合规裕度预警（{margin_txt}{items_txt}）："
+        "部分通过探针处于 80%–95% 或距门槛 < 0.05 的临界区，在隐藏期 `model_selection` 极易翻转导致外环探针门控失败；"
+        "建议提前增强已知未来控制信号单调性以拉开合规裕度。"
+    )
+
+
+def _is_optional_import_try_block(node: ast.AST) -> bool:
+    """True when a ``try:`` block exists solely to guard optional imports (exempt from broad-except bug checks)."""
+
+    body = getattr(node, "body", None)
+    if not body:
+        return False
+    has_import = False
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            has_import = True
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Pass)):
+            continue
+        else:
+            return False
+    return has_import
+
+
+def _is_broad_runtime_handler(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name) and handler.type.id in ("Exception", "BaseException"):
+        return True
+    if isinstance(handler.type, ast.Tuple):
+        return any(
+            isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException")
+            for elt in handler.type.elts
+        )
+    return False
+
+
+def _collect_ast_bound_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_ast_bound_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_ast_bound_names(target.value, out)
+
+
+def _collect_block_assigned_names(stmts: Sequence[ast.stmt], out: set[str]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                _collect_ast_bound_names(tgt, out)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            _collect_ast_bound_names(stmt.target, out)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _collect_ast_bound_names(stmt.target, out)
+            _collect_block_assigned_names(stmt.body, out)
+            _collect_block_assigned_names(stmt.orelse, out)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if item.optional_vars is not None:
+                    _collect_ast_bound_names(item.optional_vars, out)
+            _collect_block_assigned_names(stmt.body, out)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(stmt.name)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                out.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    out.add(alias.asname or alias.name)
+        elif isinstance(stmt, (ast.If, ast.While)):
+            _collect_block_assigned_names(stmt.body, out)
+            _collect_block_assigned_names(stmt.orelse, out)
+        elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            _collect_block_assigned_names(stmt.body, out)
+            for h in stmt.handlers:
+                if h.name:
+                    out.add(h.name)
+                _collect_block_assigned_names(h.body, out)
+            _collect_block_assigned_names(stmt.orelse, out)
+            _collect_block_assigned_names(stmt.finalbody, out)
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                for pnode in ast.walk(case.pattern):
+                    nm = getattr(pnode, "name", None)
+                    if isinstance(nm, str) and nm:
+                        out.add(nm)
+                _collect_block_assigned_names(case.body, out)
+
+
+def _find_undefined_names_in_predictor(src: str) -> tuple[list[dict[str, Any]], bool]:
+    """Static AST detector for guaranteed ``NameError`` references and non-import broad ``except`` in Predictor.
+
+    Returns ``(undefined_findings, has_non_import_broad_except)``.
+    Exempts optional-import ``try:`` blocks, star-imported modules, and annotations cleanly.
+    """
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return [], False
+
+    # Star imports can inject arbitrary symbols at runtime -> skip static NameError false positives
+    has_star_import = any(
+        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+        for n in ast.walk(tree)
+    )
+    import builtins as _builtins_mod
+
+    builtin_names = set(dir(_builtins_mod)) | {
+        "__name__", "__file__", "__doc__", "__package__", "__builtins__", "__annotations__", "__spec__",
+    }
+    module_bound: set[str] = set()
+    _collect_block_assigned_names(tree.body, module_bound)
+
+    findings: list[dict[str, Any]] = []
+    has_broad_except = False
+    try_types: tuple[type[ast.AST], ...] = (
+        (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    )
+
+    def _scan_expr_loads(node: ast.AST, env: set[str], *, in_broad: bool, method_name: str) -> None:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if not has_star_import and node.id not in env:
+                findings.append({
+                    "kind": "NameError",
+                    "name": node.id,
+                    "method": method_name,
+                    "lineno": int(getattr(node, "lineno", 1)),
+                    "masked_by_broad_except": bool(in_broad),
+                })
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            comp_env = set(env)
+            for gen in node.generators:
+                _scan_expr_loads(gen.iter, comp_env, in_broad=in_broad, method_name=method_name)
+                _collect_ast_bound_names(gen.target, comp_env)
+                for if_node in gen.ifs:
+                    _scan_expr_loads(if_node, comp_env, in_broad=in_broad, method_name=method_name)
+            if isinstance(node, ast.DictComp):
+                _scan_expr_loads(node.key, comp_env, in_broad=in_broad, method_name=method_name)
+                _scan_expr_loads(node.value, comp_env, in_broad=in_broad, method_name=method_name)
+            else:
+                _scan_expr_loads(node.elt, comp_env, in_broad=in_broad, method_name=method_name)
+            return
+        if isinstance(node, ast.Lambda):
+            lam_env = set(env)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                lam_env.add(arg.arg)
+            if node.args.vararg:
+                lam_env.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                lam_env.add(node.args.kwarg.arg)
+            for def_v in (*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]):
+                _scan_expr_loads(def_v, env, in_broad=in_broad, method_name=method_name)
+            _scan_expr_loads(node.body, lam_env, in_broad=in_broad, method_name=method_name)
+            return
+        if isinstance(node, ast.NamedExpr):
+            _scan_expr_loads(node.value, env, in_broad=in_broad, method_name=method_name)
+            env.add(node.target.id)
+            return
+        for child in ast.iter_child_nodes(node):
+            _scan_expr_loads(child, env, in_broad=in_broad, method_name=method_name)
+
+    def _scan_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef, outer_env: set[str], method_name: str) -> None:
+        nonlocal has_broad_except
+        fn_env = set(outer_env)
+        for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+            fn_env.add(arg.arg)
+        if fn.args.vararg:
+            fn_env.add(fn.args.vararg.arg)
+        if fn.args.kwarg:
+            fn_env.add(fn.args.kwarg.arg)
+        _collect_block_assigned_names(fn.body, fn_env)
+        # Also include walrus NamedExpr targets inside the function body
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.NamedExpr):
+                fn_env.add(sub.target.id)
+
+        def _walk_stmts(stmts: Sequence[ast.stmt], *, in_broad: bool) -> None:
+            nonlocal has_broad_except
+            for stmt in stmts:
+                if isinstance(stmt, try_types):
+                    is_opt_imp = _is_optional_import_try_block(stmt)
+                    stmt_broad = (not is_opt_imp) and any(_is_broad_runtime_handler(h) for h in stmt.handlers)
+                    if stmt_broad:
+                        has_broad_except = True
+                    if not is_opt_imp:
+                        _walk_stmts(stmt.body, in_broad=in_broad or stmt_broad)
+                        for h in stmt.handlers:
+                            if h.type is not None:
+                                _scan_expr_loads(h.type, fn_env, in_broad=in_broad, method_name=method_name)
+                            _walk_stmts(h.body, in_broad=in_broad)
+                        _walk_stmts(stmt.orelse, in_broad=in_broad)
+                        _walk_stmts(stmt.finalbody, in_broad=in_broad)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _scan_fn(stmt, fn_env, f"{method_name}.{stmt.name}")
+                elif isinstance(stmt, ast.ClassDef):
+                    continue
+                elif isinstance(stmt, (ast.If, ast.While)):
+                    _scan_expr_loads(stmt.test, fn_env, in_broad=in_broad, method_name=method_name)
+                    _walk_stmts(stmt.body, in_broad=in_broad)
+                    _walk_stmts(stmt.orelse, in_broad=in_broad)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _scan_expr_loads(stmt.iter, fn_env, in_broad=in_broad, method_name=method_name)
+                    _walk_stmts(stmt.body, in_broad=in_broad)
+                    _walk_stmts(stmt.orelse, in_broad=in_broad)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        _scan_expr_loads(item.context_expr, fn_env, in_broad=in_broad, method_name=method_name)
+                    _walk_stmts(stmt.body, in_broad=in_broad)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        _scan_expr_loads(stmt.value, fn_env, in_broad=in_broad, method_name=method_name)
+                elif isinstance(
+                    stmt,
+                    (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue),
+                ):
+                    continue
+                else:
+                    _scan_expr_loads(stmt, fn_env, in_broad=in_broad, method_name=method_name)
+
+        _walk_stmts(fn.body, in_broad=False)
+
+    base_env = builtin_names | module_bound
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "Predictor":
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _scan_fn(item, base_env, f"Predictor.{item.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _scan_fn(node, base_env, node.name)
+    # Deduplicate by (name, method, lineno)
+    deduped: list[dict[str, Any]] = []
+    seen_f: set[tuple[str, str, int]] = set()
+    for f in findings:
+        k = (str(f["name"]), str(f["method"]), int(f["lineno"]))
+        if k not in seen_f:
+            seen_f.add(k)
+            deduped.append(f)
+    return deduped, has_broad_except
+
+
+def _instrument_predictor_failfast_broad_except(src: str) -> str | None:
+    """Rewrite non-import broad ``except Exception:`` / bare ``except:`` inside ``predictor.py``
+    to re-raise ``(NameError, TypeError, AttributeError)``, leaving optional-import guards untouched."""
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    changed = False
+
+    class _Rewriter(ast.NodeTransformer):
+        def visit_Try(self, node: ast.Try) -> ast.AST:
+            nonlocal changed
+            if _is_optional_import_try_block(node):
+                return node
+            self.generic_visit(node)
+            for handler in node.handlers:
+                if not _is_broad_runtime_handler(handler):
+                    continue
+                exc_name = handler.name or "_ecogym_ff_exc"
+                if handler.type is None:
+                    handler.type = ast.Name(id="Exception", ctx=ast.Load())
+                if not handler.name:
+                    handler.name = exc_name
+                guard_stmt = ast.parse(
+                    f"if isinstance({exc_name}, (NameError, TypeError, AttributeError)):\n"
+                    f"    raise\n"
+                ).body[0]
+                handler.body.insert(0, guard_stmt)
+                changed = True
+            return node
+
+    new_tree = _Rewriter().visit(tree)
+    if not changed:
+        return None
+    ast.fix_missing_locations(new_tree)
+    try:
+        return ast.unparse(new_tree)
+    except Exception:
+        return None
+
+
+def _detect_masked_runtime_bugs(
+    template_dir: Path,
+    *,
+    reports: Mapping[str, Mapping[str, Any]] | None = None,
+    stderr_by_task: Mapping[str, str] | None = None,
+    runtime: Any = None,
+    reference_schema: Mapping[str, object] | None = None,
+    uses_model_tools: bool = False,
+    probe_cache: dict[str, dict[str, Any]] | None = None,
+    tpl_digest: str | None = None,
+) -> dict[str, Any]:
+    """Detect ``NameError``/``TypeError``/``AttributeError`` masked by broad ``except Exception:`` in ``predictor.py``.
+
+    Never flags valid optional-import guards (``try: import pkg except Exception: pkg = None``) or explicit
+    duck-typing handlers (``except AttributeError:`` / ``except (TypeError, AttributeError):``).
+    """
+
+    pred_file = template_dir / "predictor.py"
+    name_errors: list[str] = []
+    masked_bugs: list[str] = []
+
+    # 1. Inspect runtime reports (errors + stderr) even when status == "ok"
+    if isinstance(reports, Mapping):
+        for tid, rep in sorted(reports.items()):
+            if not isinstance(rep, Mapping):
+                continue
+            for raw_e in (rep.get("errors") or ()):
+                e_txt = str(raw_e or "").strip()
+                m = _MASKED_RUNTIME_BUG_RE.search(e_txt)
+                if m:
+                    msg = f"{tid}: {e_txt[:200]}"
+                    if m.group(1) == "NameError":
+                        name_errors.append(msg)
+                    else:
+                        masked_bugs.append(msg)
+    if isinstance(stderr_by_task, Mapping):
+        for tid, stxt in sorted(stderr_by_task.items()):
+            for line in str(stxt or "").splitlines():
+                m = _MASKED_RUNTIME_BUG_RE.search(line)
+                if m:
+                    msg = f"{tid}: {line.strip()[:200]}"
+                    if m.group(1) == "NameError":
+                        name_errors.append(msg)
+                    else:
+                        masked_bugs.append(msg)
+
+    # 2. Static AST undefined-name scan + optional instrumented sandbox probe on non-import broad excepts
+    has_broad_except = False
+    src = _read_text(pred_file, 400_000) if pred_file.is_file() else ""
+    if src.strip():
+        ast_undef, has_broad_except = _find_undefined_names_in_predictor(src)
+        for item in ast_undef[:6]:
+            masked_tag = "（位于宽泛 except 块内，运行期将被静默吞掉）" if item["masked_by_broad_except"] else ""
+            name_errors.append(
+                f"predictor.py:{item['lineno']} `{item['method']}` 引用未定义标识符 `{item['name']}`{masked_tag}"
+            )
+
+    if (
+        has_broad_except
+        and not name_errors
+        and not uses_model_tools
+        and src.strip()
+        and _has_usable_sandbox_runtime(runtime)
+        and _predictor_looks_runnable(pred_file)
+    ):
+        cache_key = str(tpl_digest or hashlib.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:24])
+        cached_probe = probe_cache.get(cache_key) if isinstance(probe_cache, dict) else None
+        if cached_probe is None:
+            cached_probe = {"name_errors": [], "masked_bugs": []}
+            rewritten = _instrument_predictor_failfast_broad_except(src)
+            if rewritten:
+                with tempfile.TemporaryDirectory(prefix="ecogym-ffbug-", dir=scratch_root()) as tmp_d:
+                    tmp_tpl = Path(tmp_d) / "template"
+                    with contextlib.suppress(CopyError, HarnessError, OSError):
+                        copy_tree(template_dir, tmp_tpl)
+                        (tmp_tpl / "predictor.py").write_text(rewritten, encoding="utf-8")
+                        probe_kw = _filter_optional_kwargs(
+                            run_schema_renaming_invariance_probe,
+                            {"reference_schema": reference_schema, "timeout_seconds": 8.0},
+                        )
+                        p_res = run_schema_renaming_invariance_probe(tmp_tpl, runtime, **probe_kw)
+                        p_err = str(p_res.get("error") or "").strip()
+                        m_p = _MASKED_RUNTIME_BUG_RE.search(p_err)
+                        if p_res.get("checked") and not p_res.get("passed") and m_p:
+                            if m_p.group(1) == "NameError":
+                                cached_probe["name_errors"].append(
+                                    f"宽泛 except 块掩盖了运行期 {p_err[:240]}"
+                                )
+                            else:
+                                cached_probe["masked_bugs"].append(
+                                    f"宽泛 except 块掩盖了运行期 {p_err[:240]}"
+                                )
+            if isinstance(probe_cache, dict):
+                probe_cache[cache_key] = cached_probe
+        name_errors.extend(cached_probe.get("name_errors") or ())
+        masked_bugs.extend(cached_probe.get("masked_bugs") or ())
+
+    name_errors = list(dict.fromkeys(name_errors))[:6]
+    masked_bugs = list(dict.fromkeys(masked_bugs))[:6]
+    warning: str | None = None
+    blocker: str | None = None
+    if name_errors:
+        preview = "；".join(name_errors[:3])
+        blocker = (
+            f"检测到预测程序存在运行期/静态 `NameError`（可能被宽泛 `except Exception:` 静默吞掉退化为 0 分）："
+            f"{preview}；请立即修复未定义变量后再提交。"
+        )
+        warning = f"⚠ [fail_fast_bug] {blocker}"
+    elif masked_bugs:
+        preview = "；".join(masked_bugs[:3])
+        warning = (
+            f"⚠ [fail_fast_bug] 检测到宽泛 `except Exception:` 块掩盖了 `TypeError`/`AttributeError`："
+            f"{preview}；请排查真实类型/属性缺陷，如属有意的鸭子类型适配请改为显式捕获特定异常类型。"
+        )
+    return {
+        "name_errors": name_errors,
+        "masked_bugs": masked_bugs,
+        "has_non_import_broad_except": has_broad_except,
+        "warning": warning,
+        "blocker": blocker,
+    }
+
+
+def _evaluate_calibration_pre_collapse(
+    pre_reports: Mapping[str, Mapping[str, Any]],
+    inc_pre_reports: Mapping[str, Mapping[str, Any]],
+    uq_reports: Mapping[str, Mapping[str, Any]],
+    inc_uq_reports: Mapping[str, Mapping[str, Any]],
+    *,
+    skipped_empty: Iterable[str] = (),
+    benches_by_id: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate V38 ``calibration_pre`` collapse & ``uq - pre`` divergence hard gate.
+
+    Blocks candidates when incumbent ``calibration_pre`` is healthy (``>= -0.05``) and EITHER:
+    1. Overall ``pre_gain = cand_pre_mean - inc_pre_mean < -0.03`` (on tasks with sufficient origins); OR
+    2. Any task with sufficient origins shows ``(cand_uq - cand_pre) > 0.15`` AND ``cand_pre`` regressed
+       below incumbent ``pre`` (``cand_pre < inc_pre - 0.02`` or ``cand_pre < -0.03``) while incumbent's
+       own ``uq - pre`` was healthy (``<= 0.15``).
+    """
+
+    skip_set = {str(s) for s in skipped_empty}
+    cand_pre_vals: list[float] = []
+    inc_pre_vals: list[float] = []
+    paired_deltas: list[float] = []
+    divergent_tasks: list[dict[str, Any]] = []
+    task_rows: dict[str, dict[str, Any]] = {}
+    sufficient_tasks = 0
+
+    for tid, c_rep in sorted(pre_reports.items()):
+        if tid in skip_set or not isinstance(c_rep, Mapping):
+            continue
+        if str(c_rep.get("status") or "") != "ok":
+            continue
+        c_pre = finite_float(c_rep.get("score"))
+        if c_pre is None:
+            continue
+        i_rep = inc_pre_reports.get(tid) if isinstance(inc_pre_reports, Mapping) else None
+        i_pre = finite_float(i_rep.get("score")) if isinstance(i_rep, Mapping) else None
+        pre_origins = c_rep.get("origins")
+        if not isinstance(pre_origins, int) or isinstance(pre_origins, bool):
+            b_obj = (benches_by_id or {}).get(tid)
+            if b_obj is not None:
+                with contextlib.suppress(Exception):
+                    pre_st = calibration_pre_stage(b_obj)
+                    if pre_st is not None:
+                        pre_origins = int(pre_st.size)
+        has_min_n = pre_origins is None or (
+            isinstance(pre_origins, int)
+            and not isinstance(pre_origins, bool)
+            and pre_origins >= LOCAL_COLLAPSE_MIN_CELL_N
+        )
+        c_uq_rep = uq_reports.get(tid) if isinstance(uq_reports, Mapping) else None
+        c_uq = finite_float(c_uq_rep.get("score")) if isinstance(c_uq_rep, Mapping) else None
+        i_uq_rep = inc_uq_reports.get(tid) if isinstance(inc_uq_reports, Mapping) else None
+        i_uq = finite_float(i_uq_rep.get("score")) if isinstance(i_uq_rep, Mapping) else None
+
+        task_rows[tid] = {
+            "pre_score": round(c_pre, 4),
+            **({"incumbent_pre_score": round(i_pre, 4)} if i_pre is not None else {}),
+            **({"pre_delta": round(c_pre - i_pre, 4)} if i_pre is not None else {}),
+            **({"uq_minus_pre": round(c_uq - c_pre, 4)} if c_uq is not None else {}),
+        }
+        if not has_min_n:
+            continue
+        sufficient_tasks += 1
+        cand_pre_vals.append(c_pre)
+        if i_pre is not None:
+            inc_pre_vals.append(i_pre)
+            paired_deltas.append(c_pre - i_pre)
+        if c_uq is not None and i_pre is not None:
+            inc_healthy_t = i_pre >= LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR - 1e-9 and (
+                i_uq is None or (i_uq - i_pre) <= LOCAL_PRE_UQ_DIVERGENCE_CAP + 1e-9
+            )
+            uq_minus_pre = c_uq - c_pre
+            if (
+                inc_healthy_t
+                and uq_minus_pre > LOCAL_PRE_UQ_DIVERGENCE_CAP + 1e-9
+                and (c_pre < i_pre - 0.02 - 1e-9 or c_pre < LOCAL_PRE_COLLAPSE_GAIN_FLOOR - 1e-9)
+            ):
+                divergent_tasks.append({
+                    "task": tid,
+                    "pre_score": round(c_pre, 4),
+                    "uq_score": round(c_uq, 4),
+                    "uq_minus_pre": round(uq_minus_pre, 4),
+                    "incumbent_pre_score": round(i_pre, 4),
+                })
+
+    pre_mean = round(sum(cand_pre_vals) / len(cand_pre_vals), 6) if cand_pre_vals else None
+    inc_pre_mean = round(sum(inc_pre_vals) / len(inc_pre_vals), 6) if inc_pre_vals else None
+    pre_gain = round(sum(paired_deltas) / len(paired_deltas), 6) if paired_deltas else None
+    inc_healthy_overall = (
+        inc_pre_mean is not None and inc_pre_mean >= LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR - 1e-9
+    )
+    overall_collapsed = bool(
+        sufficient_tasks >= 1
+        and inc_healthy_overall
+        and pre_gain is not None
+        and pre_gain < LOCAL_PRE_COLLAPSE_GAIN_FLOOR - 1e-9
+    )
+    collapsed = bool(overall_collapsed or divergent_tasks)
+    problem: str | None = None
+    if collapsed:
+        parts: list[str] = []
+        if overall_collapsed and pre_mean is not None and inc_pre_mean is not None and pre_gain is not None:
+            parts.append(
+                f"整体 calibration_pre 均分塌陷 {pre_mean:+.4f} vs 在任 {inc_pre_mean:+.4f} "
+                f"(pre_gain={pre_gain:+.4f} < {LOCAL_PRE_COLLAPSE_GAIN_FLOOR:+.2f})"
+            )
+        if divergent_tasks:
+            div_desc = "、".join(
+                f"`{d['task']}`(uq={d['uq_score']:+.3f}, pre={d['pre_score']:+.3f}, uq-pre={d['uq_minus_pre']:+.3f})"
+                for d in divergent_tasks[:3]
+            )
+            parts.append(
+                f"单任务 uq−pre 严重分化（>{LOCAL_PRE_UQ_DIVERGENCE_CAP:.2f}）：{div_desc}"
+            )
+        problem = (
+            "模板在早折本地检验期（calibration_pre）触发塌陷/分化硬拦截（"
+            + "；".join(parts)
+            + "）：在 calibration_uq 虚高而早折塌陷会直接导致外循环与引导期崩盘，"
+            "请先修复跨窗口过拟合、尺度外推或漂移正则化后再提交。"
+        )
+    return {
+        "checked": bool(sufficient_tasks >= 1),
+        "collapsed": collapsed,
+        "pre_mean": pre_mean,
+        "incumbent_pre_mean": inc_pre_mean,
+        "pre_gain": pre_gain,
+        "divergent_tasks": divergent_tasks,
+        "tasks": task_rows,
+        "problem": problem,
     }
 
 
@@ -9044,6 +9947,11 @@ class EvolverTools:
         self._checked_non_template_shells: dict[str, dict[str, Any]] = {}
         self._validated: set[str] = set()
         self._validated_bases: dict[str, tuple[str | None, str | None, bool, str | None]] = {}
+        self._verified_collect_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._validated_verif_keys: dict[str, tuple[Any, ...]] = {}
+        self._train_failed_attempts: int = 0
+        self._failed_package_installs: dict[str, dict[str, Any]] = {}
+        self._masked_bug_probe_cache: dict[str, dict[str, Any]] = {}
         self.run_id = str(run_id or "").strip()
         self.sibling_screens_path: Path | None = (
             Path(sibling_screens_path) if sibling_screens_path is not None else None
@@ -9332,7 +10240,14 @@ class EvolverTools:
                 required_group_probe_pass_rates=dict(cv.required_group_probe_pass_rates),
                 group_probe_pass_rates=dict(cv.group_probe_pass_rates),
                 warnings=tuple(cv.warnings),
+                incumbent_active_control_pass_rate=cv.incumbent_active_control_pass_rate,
+                required_active_control_pass_rate=cv.required_active_control_pass_rate,
+                group_active_control_pass_rates=dict(cv.group_active_control_pass_rates),
+                required_group_active_control_pass_rates=dict(cv.required_group_active_control_pass_rates),
             )
+
+        margin_summary = summarize_probe_compliance_margins(cand_task_probes, task_groups=eff_groups)
+        grp_ac_counts = dict(margin_summary.get("group_active_control_counts") or {}) or None
 
         boot_mode = bool(getattr(self, "bootstrap_mode", False))
         inc_is_naive = self._incumbent_is_naive_template(ref_reports=ref_reports)
@@ -9345,10 +10260,12 @@ class EvolverTools:
                 task_groups=eff_groups,
                 incumbent_probes=None,
                 incumbent_pass_rate=None,
+                group_probe_counts=grp_ac_counts,
                 required_probe_override=boot_floor if (boot_floor is not None and policy.require_probes) else None,
                 incumbent_is_naive_template=inc_is_naive,
                 mode="bootstrap",
                 screen_jitter_tol=0.0,
+                ac_screen_jitter_tol=0.0,
             )
             return _to_probe_verdict(cv_boot)
 
@@ -9366,9 +10283,11 @@ class EvolverTools:
             task_groups=eff_groups,
             incumbent_probes=eff_ref_probes,
             incumbent_pass_rate=None,
+            group_probe_counts=grp_ac_counts,
             incumbent_is_naive_template=inc_is_naive,
             mode="screen",
             screen_jitter_tol=SCREEN_PROBE_JITTER_TOL,
+            ac_screen_jitter_tol=SCREEN_ACTIVE_CONTROL_JITTER_TOL,
         )
         return _to_probe_verdict(cv)
 
@@ -9465,6 +10384,30 @@ class EvolverTools:
                       },
                   }},
                  self.screen_templates),
+            Tool("scaffold_module",
+                 "在指定候选目录下低摩擦生成一个合法的纯 CPU Mode A 能力模块脚手架"
+                 "（`modules/<module_id>/{module.toml, impl.py, contract_test.py}`），"
+                 "使用 `ecogym.module/1` 规范枚举并自带可通过 `validate_modules` 与 `contract_test.py` 的最小模板；"
+                 "`scope=\"predictor\"` 保留自动快速通道，默认不覆盖已存在模块（显式传 `overwrite=true` 才覆盖）。",
+                 {"type": "object",
+                  "required": ["candidate", "module_id", "kind", "scope", "root_cause_class", "summary"],
+                  "properties": {
+                      "candidate": {"type": "string", "enum": list(self.names)},
+                      "module_id": {
+                          "type": "string",
+                          "description": "模块标识（小写字母开头，2–48 位 [a-z0-9_]，领域无关）",
+                      },
+                      "kind": {"type": "string", "enum": list(MODULE_KINDS)},
+                      "scope": {
+                          "type": "string",
+                          "enum": list(MODULE_SCOPES),
+                          "description": "predictor(保留快速通道)/agent_tool/shared/audit_rule",
+                      },
+                      "root_cause_class": {"type": "string", "enum": list(ROOT_CAUSE_CLASSES)},
+                      "summary": {"type": "string", "description": "简明领域无关功能说明（1 句话）"},
+                      "overwrite": {"type": "boolean", "description": "是否覆盖已存在的同名模块（默认 false）"},
+                  }},
+                 self.scaffold_module),
             Tool("reset_candidate",
                  "把一个候选目录重置为在任版本（base 为 incumbent）、archive/ 里某个以往版本，"
                  "或 drafts/ 里隔离保存的近达标修复草稿（base 为 draft:<id>）。"
@@ -11564,6 +12507,326 @@ class EvolverTools:
             self.drafts[record["label"]] = record
         return copy.deepcopy(record)
 
+    def scaffold_module(
+        self,
+        candidate: str,
+        module_id: str,
+        kind: str,
+        scope: str,
+        root_cause_class: str,
+        summary: str,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Generate a valid Mode A ``modules/<module_id>/{module.toml, impl.py, contract_test.py}`` starter."""
+
+        self._open()
+        cand_name = str(candidate or "").strip()
+        if cand_name not in self.names:
+            raise ToolError(f"candidate must be one of {list(self.names)}")
+        mod_id = str(module_id or "").strip()
+        if not MODULE_ID_RE.fullmatch(mod_id):
+            raise ToolError(
+                f"invalid module_id {mod_id!r}: must match {MODULE_ID_RE.pattern} "
+                "(lowercase letter start, 2-48 chars of a-z, 0-9, _)"
+            )
+        clean_kind = str(kind or "").strip()
+        if clean_kind not in MODULE_KINDS:
+            raise ToolError(f"invalid kind {clean_kind!r}; allowed: {list(MODULE_KINDS)}")
+        clean_scope = str(scope or "").strip()
+        if clean_scope not in MODULE_SCOPES:
+            raise ToolError(f"invalid scope {clean_scope!r}; allowed: {list(MODULE_SCOPES)}")
+        clean_rc = str(root_cause_class or "").strip()
+        if clean_rc not in ROOT_CAUSE_CLASSES:
+            raise ToolError(
+                f"invalid root_cause_class {clean_rc!r}; allowed: {list(ROOT_CAUSE_CLASSES)}"
+            )
+        clean_summary = " ".join(str(summary or "").split()).strip()
+        if not clean_summary:
+            raise ToolError("summary must be a non-empty domain-agnostic description")
+        if len(clean_summary) > 240:
+            clean_summary = clean_summary[:240].rstrip()
+        if not isinstance(overwrite, bool):
+            raise ToolError("overwrite must be a boolean")
+
+        cand_root = self.work / "candidates" / cand_name
+        if cand_root.is_symlink() or not cand_root.is_dir():
+            raise ToolError(f"candidate workspace directory missing: candidates/{cand_name}")
+        mods_root = cand_root / "modules"
+        if mods_root.is_symlink():
+            raise ToolError(f"candidates/{cand_name}/modules must not be a symlink")
+        mod_dir = mods_root / mod_id
+        if mod_dir.is_symlink():
+            raise ToolError(f"candidates/{cand_name}/modules/{mod_id} must not be a symlink")
+        if mod_dir.exists() and not overwrite:
+            raise ToolError(
+                f"module already exists at candidates/{cand_name}/modules/{mod_id}; "
+                "pass overwrite=True to replace it or choose a distinct module_id"
+            )
+
+        if clean_scope == "audit_rule":
+            inputs_desc = "summary dict, selection dict, and submitted file paths"
+            outputs_desc = "deterministic list of concise warning strings"
+            impl_src = (
+                '"""Deterministic Mode A submission audit rule module."""\n\n\n'
+                "def run(summary, selection, files):\n"
+                '    """Return non-empty warning strings when a structural contract issue is detected."""\n\n'
+                "    del selection, files\n"
+                "    warnings = []\n"
+                "    if isinstance(summary, dict):\n"
+                "        cov = summary.get('coverage')\n"
+                "        if isinstance(cov, (int, float)) and not isinstance(cov, bool) and float(cov) < 1.0:\n"
+                "            warnings.append(f'incomplete local coverage: {float(cov):.2%}')\n"
+                "    return warnings\n"
+            )
+            test_src = (
+                '"""Deterministic domain-agnostic contract self-test."""\n\n'
+                "from impl import run\n\n"
+                "assert run({'coverage': 1.0}, {}, []) == []\n"
+                "warns = run({'coverage': 0.5}, {}, [])\n"
+                "assert isinstance(warns, list) and len(warns) == 1\n"
+                "assert run({'coverage': 0.5}, {}, []) == warns\n"
+            )
+        elif clean_scope in ("agent_tool", "shared"):
+            inputs_desc = "JSON-serializable numeric series or mapping payload"
+            outputs_desc = "deterministic JSON-serializable summary or transformed values"
+            impl_src = (
+                '"""Deterministic Mode A capability module."""\n\n'
+                "import numpy as np\n\n\n"
+                "def run(values, *, shrink=0.25):\n"
+                '    """Compute a deterministic, schema-agnostic finite summary and damped anchor."""\n\n'
+                "    arr = np.asarray(values, dtype=float).ravel()\n"
+                "    finite = arr[np.isfinite(arr)]\n"
+                "    if finite.size == 0:\n"
+                "        return {'n': 0, 'last': 0.0, 'mean': 0.0, 'anchored': 0.0}\n"
+                "    w = max(0.0, min(1.0, float(shrink)))\n"
+                "    last = float(finite[-1])\n"
+                "    mean = float(np.mean(finite))\n"
+                "    anchored = (1.0 - w) * last + w * mean\n"
+                "    return {'n': int(finite.size), 'last': last, 'mean': mean, 'anchored': float(anchored)}\n"
+            )
+            test_src = (
+                '"""Deterministic domain-agnostic contract self-test."""\n\n'
+                "from impl import run\n\n"
+                "r1 = run([1.0, 2.0, 3.0], shrink=0.5)\n"
+                "r2 = run([1.0, 2.0, 3.0], shrink=0.5)\n"
+                "assert r1 == r2\n"
+                "assert r1['n'] == 3 and abs(float(r1['anchored']) - 2.5) < 1e-12\n"
+                "assert run([])['n'] == 0\n"
+            )
+        else:
+            inputs_desc = "finite numeric arrays or scalars from predictor history/forecasts"
+            outputs_desc = "deterministic calibrated or transformed numeric output"
+            impl_src = (
+                '"""Deterministic Mode A predictor capability module (fast-track compatible)."""\n\n'
+                "import numpy as np\n\n\n"
+                "def run(values, *, shrink=0.25):\n"
+                '    """Return a deterministic, schema-agnostic mean-reversion anchor over finite observations."""\n\n'
+                "    arr = np.asarray(values, dtype=float).ravel()\n"
+                "    finite = arr[np.isfinite(arr)]\n"
+                "    if finite.size == 0:\n"
+                "        return 0.0\n"
+                "    w = max(0.0, min(1.0, float(shrink)))\n"
+                "    return float((1.0 - w) * float(finite[-1]) + w * float(np.mean(finite)))\n"
+            )
+            test_src = (
+                '"""Deterministic domain-agnostic contract self-test."""\n\n'
+                "from impl import run\n\n"
+                "v1 = run([1.0, 2.0, 3.0], shrink=0.5)\n"
+                "v2 = run([1.0, 2.0, 3.0], shrink=0.5)\n"
+                "assert abs(v1 - 2.5) < 1e-12 and v1 == v2\n"
+                "assert run([float('nan')]) == 0.0\n"
+            )
+
+        toml_src = (
+            f"schema = {json.dumps(MODULE_SCHEMA)}\n"
+            f"id = {json.dumps(mod_id)}\n"
+            "version = 1\n"
+            f"kind = {json.dumps(clean_kind)}\n"
+            f"scope = {json.dumps(clean_scope)}\n"
+            f"summary = {json.dumps(clean_summary, ensure_ascii=False)}\n"
+            'entrypoint = "impl:run"\n'
+            "timeout_ms = 2000\n"
+            'requires = ["numpy"]\n\n'
+            "[contract]\n"
+            f"inputs = {json.dumps(inputs_desc)}\n"
+            f"outputs = {json.dumps(outputs_desc)}\n"
+            "deterministic = true\n"
+            "causal = true\n"
+            "domain_agnostic = true\n\n"
+            "[attribution]\n"
+            f"root_cause_class = {json.dumps(clean_rc)}\n"
+            f"mechanism = {json.dumps(clean_summary, ensure_ascii=False)}\n"
+            'generalization_scope = "Any continuous series matching the declared numeric contract"\n'
+            'why_not_patch = "Operates solely on dimensionless numeric inputs and role metadata"\n'
+            'evidence_refs = ["triage.md"]\n'
+        )
+
+        # Validate generated starter in a temporary staging copy before writing so bad terms never pollute work/
+        suite_tasks_sc = [b.task for b in self._all_benches()]
+        suite_stems_sc = _suite_column_stems(suite_tasks_sc)
+        with tempfile.TemporaryDirectory(prefix="ecogym-mod-scaf-", dir=scratch_root()) as tmp_s:
+            tmp_h = Path(tmp_s) / "h"
+            tmp_m = tmp_h / "modules" / mod_id
+            tmp_m.mkdir(parents=True, exist_ok=True)
+            (tmp_m / "module.toml").write_text(toml_src, encoding="utf-8")
+            (tmp_m / "impl.py").write_text(impl_src, encoding="utf-8")
+            (tmp_m / "contract_test.py").write_text(test_src, encoding="utf-8")
+            val_probs = validate_modules(
+                tmp_h,
+                forbidden_terms=self.forbidden,
+                target_stems=suite_stems_sc,
+            )
+            if val_probs:
+                raise ToolError(f"scaffold_module validation rejected inputs: {'; '.join(val_probs[:3])}")
+
+        with self._lock:
+            if mod_dir.exists() and overwrite:
+                shutil.rmtree(mod_dir)
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            (mod_dir / "module.toml").write_text(toml_src, encoding="utf-8")
+            (mod_dir / "impl.py").write_text(impl_src, encoding="utf-8")
+            (mod_dir / "contract_test.py").write_text(test_src, encoding="utf-8")
+
+        rel_prefix = f"candidates/{cand_name}/modules/{mod_id}"
+        usage_hint = (
+            f"在 template/predictor.py 中通过 `from harness_modules import invoke; invoke({mod_id!r}, ...)` 调用"
+            if clean_scope in ("predictor", "shared")
+            else (
+                f"内循环智能体可通过 MCP 工具 `run_module(module_id={mod_id!r}, args=...)` 调用"
+                if clean_scope == "agent_tool"
+                else "宿主会在 _audit_submission 阶段自动执行该审计规则模块"
+            )
+        )
+        return {
+            "ok": True,
+            "candidate": cand_name,
+            "module_id": mod_id,
+            "kind": clean_kind,
+            "scope": clean_scope,
+            "root_cause_class": clean_rc,
+            "summary": clean_summary,
+            "fast_track_preserved": clean_scope == "predictor",
+            "files": [
+                f"{rel_prefix}/module.toml",
+                f"{rel_prefix}/impl.py",
+                f"{rel_prefix}/contract_test.py",
+            ],
+            "usage_hint": usage_hint,
+            "enum_reference": format_attribution_enum_reference(),
+            **self._clock_hint(with_reminders=True),
+        }
+
+    def _check_calibration_pre_collapse(
+        self,
+        template_dir: Path,
+        folder: Path,
+        uq_reports: Mapping[str, Mapping[str, Any]],
+        inc_uq_reports: Mapping[str, Mapping[str, Any]],
+        all_benches: Sequence[Bench],
+        *,
+        cand_tpl_digest: str,
+        skipped_empty: Iterable[str] = (),
+        wall_deadline: float | None = None,
+        for_collect: bool = False,
+    ) -> dict[str, Any] | None:
+        """Evaluate ``calibration_pre`` walk-forward collapse gate safely in ``check_candidate``.
+
+        Reuses cached ``calibration_pre`` reports when already screened; stays 100% safe for stub/minimal
+        unit-test suites where ``calibration_pre`` is unavailable or ``_judge_template`` is stubbed without
+        pre-stage fixtures.
+        """
+
+        pre_benches: list[Bench] = []
+        for b in all_benches:
+            with contextlib.suppress(KeyError, AttributeError, TypeError, ValueError):
+                if calibration_pre_stage(b) is not None:
+                    pre_benches.append(b)
+        if not pre_benches:
+            return None
+        pre_bench_digs = tuple(b.digest for b in pre_benches)
+        cand_pre_reports: dict[str, dict[str, Any]] | None = None
+        with self._lock:
+            cached_local = self._judged_pre.get((cand_tpl_digest, pre_bench_digs))
+            if cached_local is not None:
+                cand_pre_reports = dict(cached_local)
+        if cand_pre_reports is None and self._shared_judged is not None:
+            with contextlib.suppress(Exception):
+                skey = smoke_cache_key(
+                    PRE_LOCAL_STAGE,
+                    cand_tpl_digest,
+                    pre_bench_digs,
+                    self.limits,
+                    model_tools_digest=self._model_tools_digest(),
+                )
+                with self._lock:
+                    sh_hit = self._shared_judged.get(skey)
+                if isinstance(sh_hit, Mapping) and all(b.task.id in sh_hit for b in pre_benches):
+                    cand_pre_reports = dict(sh_hit)
+
+        # Avoid launching real subprocesses during unit tests that stub _judge_template unless
+        # _judge_template_pre was explicitly overridden/mocked or real runtime judging is active.
+        real_judge_unmocked = (
+            type(self)._judge_template is EvolverTools._judge_template
+            and "_judge_template" not in self.__dict__
+            and judge_program is _REAL_JUDGE_PROGRAM
+            and _has_usable_sandbox_runtime(self.runtime)
+        )
+        custom_pre_judge = (
+            type(self)._judge_template_pre is not EvolverTools._judge_template_pre
+            or "_judge_template_pre" in self.__dict__
+        )
+        if cand_pre_reports is None:
+            if not (real_judge_unmocked or custom_pre_judge):
+                return None
+            if for_collect and wall_deadline is not None and (wall_deadline - time.monotonic()) < 20.0:
+                return None
+            try:
+                cand_pre_reports = self._judge_template_pre(
+                    template_dir,
+                    folder / "pre_check",
+                    benches=pre_benches,
+                    **_filter_optional_kwargs(self._judge_template_pre, {"wall_deadline": wall_deadline}),
+                )
+            except Cancelled:
+                raise
+            except Exception:
+                return None
+        if not cand_pre_reports:
+            return None
+
+        inc_pre_reports: dict[str, dict[str, Any]] | None = None
+        if self._incumbent_pre_smoke is not None:
+            inc_pre_reports = {
+                b.task.id: self._incumbent_pre_smoke[b.task.id]
+                for b in pre_benches
+                if b.task.id in self._incumbent_pre_smoke
+            }
+        if not inc_pre_reports:
+            custom_inc_pre = (
+                type(self).incumbent_pre_smoke is not EvolverTools.incumbent_pre_smoke
+                or "incumbent_pre_smoke" in self.__dict__
+            )
+            if real_judge_unmocked or custom_pre_judge or custom_inc_pre:
+                try:
+                    inc_pre_reports = self.incumbent_pre_smoke(pre_benches)
+                except Cancelled:
+                    raise
+                except Exception:
+                    inc_pre_reports = {}
+            else:
+                inc_pre_reports = {}
+        if not inc_pre_reports:
+            return None
+        benches_by_id = {b.task.id: b for b in pre_benches}
+        return _evaluate_calibration_pre_collapse(
+            cand_pre_reports,
+            inc_pre_reports,
+            uq_reports,
+            inc_uq_reports,
+            skipped_empty=skipped_empty,
+            benches_by_id=benches_by_id,
+        )
+
     def reset_candidate(self, name: str, base: str, scope: str = "full") -> dict[str, Any]:
         self._open()
         if name not in self.names:
@@ -12088,17 +13351,23 @@ class EvolverTools:
     def _cached_template_reports(self, tpl_digest: str | None) -> dict[str, dict[str, Any]] | None:
         if not tpl_digest:
             return None
+        limits = getattr(self, "limits", None)
+        if limits is None:
+            return None
         all_benches = self._all_benches()
         if not all_benches:
             return None
         bench_digs = tuple(b.digest for b in all_benches)
         shared_key = smoke_cache_key(
-            LOCAL_STAGE, tpl_digest, bench_digs, self.limits, model_tools_digest=self._model_tools_digest()
+            LOCAL_STAGE, tpl_digest, bench_digs, limits, model_tools_digest=self._model_tools_digest()
         )
-        with self._lock:
-            reports = self._judged.get((tpl_digest, bench_digs))
-            if reports is None and self._shared_judged is not None:
-                reports = self._shared_judged.get(shared_key)
+        lock = getattr(self, "_lock", None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            judged = getattr(self, "_judged", None) or {}
+            shared_judged = getattr(self, "_shared_judged", None)
+            reports = judged.get((tpl_digest, bench_digs))
+            if reports is None and shared_judged is not None:
+                reports = shared_judged.get(shared_key)
         return reports
 
     def _any_cached_template_reports(self, tpl_digest: str | None) -> dict[str, dict[str, Any]] | None:
@@ -12107,20 +13376,26 @@ class EvolverTools:
         reports = self._cached_template_reports(tpl_digest)
         if reports is not None or not tpl_digest:
             return reports
+        limits = getattr(self, "limits", None)
+        if limits is None:
+            return None
         fast_benches = self._fast_benches()
+        lock = getattr(self, "_lock", None)
         if fast_benches:
             fast_digs = tuple(b.digest for b in fast_benches)
             fast_shared = smoke_cache_key(
-                LOCAL_STAGE, tpl_digest, fast_digs, self.limits, model_tools_digest=self._model_tools_digest()
+                LOCAL_STAGE, tpl_digest, fast_digs, limits, model_tools_digest=self._model_tools_digest()
             )
-            with self._lock:
-                reports = self._judged.get((tpl_digest, fast_digs))
-                if reports is None and self._shared_judged is not None:
-                    reports = self._shared_judged.get(fast_shared)
+            with (lock if lock is not None else contextlib.nullcontext()):
+                judged = getattr(self, "_judged", None) or {}
+                shared_judged = getattr(self, "_shared_judged", None)
+                reports = judged.get((tpl_digest, fast_digs))
+                if reports is None and shared_judged is not None:
+                    reports = shared_judged.get(fast_shared)
             if reports is not None:
                 return reports
-        with self._lock:
-            for (dig, _bdigs), reps in self._judged.items():
+        with (lock if lock is not None else contextlib.nullcontext()):
+            for (dig, _bdigs), reps in (getattr(self, "_judged", None) or {}).items():
                 if dig == tpl_digest and reps:
                     return reps
         return None
@@ -12725,6 +14000,20 @@ class EvolverTools:
                 seeded_beh = self._seeded_behaviors.get(name)
                 raw_proposal = _read_text(self.work / "proposals" / f"{name}.md", PROPOSAL_LIMIT).strip()
                 copy_tree(self.work / "candidates" / name, staging)
+            pre_norm_key = self._candidate_verification_key(
+                name,
+                staging,
+                raw_proposal,
+                base_state=(base_label, base_scope, upgraded_bt, seeded_beh),
+                epoch=epoch,
+            )
+            if pre_norm_key is not None:
+                with self._lock:
+                    pn_map = getattr(self, "_inspect_pre_norm_keys", None)
+                    if not isinstance(pn_map, dict):
+                        pn_map = {}
+                        self._inspect_pre_norm_keys = pn_map
+                    pn_map[str(staging)] = pre_norm_key
             ignored = sorted(item.name for item in staging.iterdir() if item.name not in LAYOUT)
             for item in ignored:  # nothing outside the harness layout reaches the inner agent; drop it
                 path = staging / item
@@ -12924,8 +14213,13 @@ class EvolverTools:
             inspect_wall_deadline = self._monotonic_wall_deadline(
                 reserve_seconds=CHECK_CANDIDATE_RESERVE_SECONDS
             )
+        all_benches_insp_early = self._all_benches()
         if changes and not untouched_seeded:
-            warnings.extend(_collect_candidate_patch_smell_warnings(staging, changes, suite_tasks_insp))
+            warnings.extend(
+                _collect_candidate_patch_smell_warnings(
+                    staging, changes, suite_tasks_insp, benches=all_benches_insp_early
+                )
+            )
         predictor_or_module_changed = any(
             (
                 item["path"].startswith("template/")
@@ -12934,6 +14228,9 @@ class EvolverTools:
             )
             or item["path"].startswith("modules/")
             for item in changes
+        )
+        ref_schema_insp = _extract_reference_schema_for_invariance_probe(
+            suite_tasks_insp, all_benches_insp_early
         )
         if (
             predictor_or_module_changed
@@ -12944,7 +14241,11 @@ class EvolverTools:
             and _predictor_looks_runnable(staging / "template" / "predictor.py")
             and _has_usable_sandbox_runtime(self.runtime)
         ):
-            inv_res = run_schema_renaming_invariance_probe(staging / "template", self.runtime)
+            inv_kwargs = _filter_optional_kwargs(
+                run_schema_renaming_invariance_probe,
+                {"reference_schema": ref_schema_insp},
+            )
+            inv_res = run_schema_renaming_invariance_probe(staging / "template", self.runtime, **inv_kwargs)
             if inv_res.get("checked") and not inv_res.get("passed"):
                 inv_reason = str(inv_res.get("reason") or "invariance_failed")
                 inv_err = str(inv_res.get("error") or "").strip()
@@ -13213,6 +14514,47 @@ class EvolverTools:
                     zero_cell_warn_msg = _zero_skill_cell_collapse_warning(zero_cell_warnings)
                     if zero_cell_warn_msg:
                         warnings.append(zero_cell_warn_msg)
+                    pre_collapse = self._check_calibration_pre_collapse(
+                        staging / "template",
+                        folder,
+                        reports,
+                        reference,
+                        all_benches_insp,
+                        cand_tpl_digest=cand_tpl_digest,
+                        skipped_empty=skipped_empty_set,
+                        wall_deadline=inspect_wall_deadline,
+                        for_collect=for_collect,
+                    )
+                    if isinstance(pre_collapse, Mapping) and pre_collapse.get("checked"):
+                        if pre_collapse.get("pre_mean") is not None:
+                            smoke["pre_mean"] = pre_collapse["pre_mean"]
+                        if pre_collapse.get("incumbent_pre_mean") is not None:
+                            smoke["incumbent_pre_mean"] = pre_collapse["incumbent_pre_mean"]
+                        if pre_collapse.get("pre_gain") is not None:
+                            smoke["pre_gain"] = pre_collapse["pre_gain"]
+                        if pre_collapse.get("divergent_tasks"):
+                            smoke["pre_divergent_tasks"] = list(pre_collapse["divergent_tasks"])
+                        if pre_collapse.get("collapsed") and pre_collapse.get("problem"):
+                            problems.append(str(pre_collapse["problem"]))
+                    masked_bug_info = _detect_masked_runtime_bugs(
+                        staging / "template",
+                        reports=reports,
+                        stderr_by_task=stderr_by_task,
+                        runtime=self.runtime,
+                        reference_schema=ref_schema_insp,
+                        uses_model_tools=bool(mt_scan.get("uses_model_tools")),
+                        probe_cache=getattr(self, "_masked_bug_probe_cache", None),
+                        tpl_digest=cand_tpl_digest,
+                    )
+                    if masked_bug_info.get("name_errors") or masked_bug_info.get("masked_bugs"):
+                        smoke["masked_runtime_bugs"] = {
+                            "name_errors": list(masked_bug_info.get("name_errors") or ()),
+                            "masked_bugs": list(masked_bug_info.get("masked_bugs") or ()),
+                        }
+                    if masked_bug_info.get("blocker"):
+                        problems.append(str(masked_bug_info["blocker"]))
+                    elif masked_bug_info.get("warning"):
+                        warnings.append(str(masked_bug_info["warning"]))
                     if cand_is_non_naive:
                         all_benches_chk = self._all_benches()
                         cand_evals_chk = self._get_cached_evals(LOCAL_STAGE, cand_tpl_digest, all_benches_chk)
@@ -13313,6 +14655,33 @@ class EvolverTools:
                     for task, item in reports.items()
                 }
                 all_benches = self._all_benches()
+                all_task_groups_insp = self._task_group_map(all_benches)
+                paired_task_gains_insp: dict[str, float] = {}
+                grp_deltas_insp: dict[str, list[float]] = {}
+                for tid_gc, rep_gc in reports.items():
+                    if tid_gc in skipped_empty_set or not isinstance(rep_gc, Mapping):
+                        continue
+                    c_sc_gc = finite_float(rep_gc.get("score"))
+                    i_rep_gc = reference.get(tid_gc) if isinstance(reference, Mapping) else None
+                    i_sc_gc = finite_float(i_rep_gc.get("score")) if isinstance(i_rep_gc, Mapping) else None
+                    if c_sc_gc is not None and i_sc_gc is not None:
+                        d_gc = float(c_sc_gc - i_sc_gc)
+                        paired_task_gains_insp[tid_gc] = d_gc
+                        g_gc = all_task_groups_insp.get(tid_gc)
+                        if g_gc:
+                            grp_deltas_insp.setdefault(g_gc, []).append(d_gc)
+                if paired_task_gains_insp:
+                    grp_means_insp = {
+                        g: round(sum(vs) / len(vs), 4) for g, vs in sorted(grp_deltas_insp.items()) if vs
+                    }
+                    gain_conc_insp = compute_gain_concentration(
+                        paired_task_gains_insp,
+                        group_gains=grp_means_insp or None,
+                    )
+                    smoke["gain_concentration"] = gain_conc_insp
+                    if gain_conc_insp.get("is_concentrated_patch_risk") and gain_conc_insp.get("warning"):
+                        smoke["gain_concentration_warning"] = str(gain_conc_insp["warning"])
+                        warnings.append(str(gain_conc_insp["warning"]))
                 require_probes = bool(getattr(getattr(self, "suite_gates", None), "require_probes", False))
                 probe_benches = [b for b in all_benches if getattr(b.task, "probes", None)]
                 if require_probes and probe_benches:
@@ -13327,10 +14696,15 @@ class EvolverTools:
                     smoke["full_probe_verified"] = bool(probe_verif["full_suite_verified"])
                     smoke["probe_verification"] = probe_verif
                 probe_agg = _aggregate_probe_summaries(
-                    {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")}
+                    {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")},
+                    task_groups=all_task_groups_insp or None,
                 )
                 if probe_agg is not None:
                     smoke["probes"] = probe_agg
+                    bl_probe_warn = _format_borderline_probe_warning(probe_agg)
+                    if bl_probe_warn:
+                        smoke["borderline_probe_warning"] = bl_probe_warn
+                        warnings.append(bl_probe_warn)
                 if require_probes and probe_benches:
                     unverified_p_tasks = list((smoke.get("probe_verification") or {}).get("unverified_tasks") or ())
                     if unverified_p_tasks:
@@ -13679,6 +15053,16 @@ class EvolverTools:
                 if silent_fb is not None:
                     smoke["silent_fallback"] = silent_fb
                     warnings.append(silent_fb["warning"])
+                    if (
+                        isinstance(smoke.get("masked_runtime_bugs"), Mapping)
+                        and smoke["masked_runtime_bugs"].get("masked_bugs")
+                        and not smoke["masked_runtime_bugs"].get("name_errors")
+                    ):
+                        mb_prev = "；".join(smoke["masked_runtime_bugs"]["masked_bugs"][:2])
+                        problems.append(
+                            f"模板因宽泛 `except Exception:` 掩盖运行期异常并触发静默回退（{mb_prev}）；"
+                            "请修复异常源后再提交。"
+                        )
                 elif stderr_by_task:
                     err_tasks_preview = "、".join(t.split(".")[-1] for t in list(stderr_by_task)[:3])
                     first_tail = next(iter(stderr_by_task.values())).splitlines()[-1].strip()[:180]
@@ -14112,6 +15496,11 @@ class EvolverTools:
                   "summary": harness.summary, "agent": asdict(harness.agent), "problems": problems,
                   "warnings": warnings, "changes": changes, "smoke": smoke, "proposal": proposal,
                   "scalar_only": scalar_only, "template_only": template_only,
+                  **(
+                      {"gain_concentration": smoke["gain_concentration"]}
+                      if isinstance(smoke, Mapping) and isinstance(smoke.get("gain_concentration"), Mapping)
+                      else {}
+                  ),
                   **(
                       {"modules_changed": True, "module_scopes": list(module_scopes)}
                       if modules_changed
@@ -15579,6 +16968,21 @@ class EvolverTools:
                         else:
                             with contextlib.suppress(OSError):
                                 prop_snap.unlink()
+                        pn_map = getattr(self, "_inspect_pre_norm_keys", None)
+                        pre_norm_key_c = (
+                            pn_map.pop(str(staging), None) if isinstance(pn_map, dict) else None
+                        )
+                        self._record_verified_collect_snapshot(
+                            name=name,
+                            pre_norm_key=pre_norm_key_c,
+                            snap_dir=snap_dir,
+                            raw_proposal=raw_proposal,
+                            result=result,
+                            epoch=epoch,
+                            edit_pair=edit_pair,
+                            base_info=base_info,
+                            executed_reports=executed_reports,
+                        )
         shown.update(self._clock_hint(with_reminders=True))
         return shown
 
@@ -16502,6 +17906,38 @@ class EvolverTools:
                     static_hits.append("总代码规模超限")
                 if mono_warn:
                     _add_warn(mono_warn)
+                if (vdir / "predictor.py").is_file():
+                    ref_schema_scr = _extract_reference_schema_for_invariance_probe(
+                        all_suite_tasks, all_benches
+                    )
+                    scr_reps = self._any_cached_template_reports(tpl_digests.get(vname)) or {}
+                    scr_stderr = (
+                        item.get("stderr_by_task")
+                        if isinstance(item.get("stderr_by_task"), Mapping)
+                        else None
+                    )
+                    scr_bug = _detect_masked_runtime_bugs(
+                        vdir,
+                        reports=scr_reps,
+                        stderr_by_task=scr_stderr,
+                        runtime=getattr(self, "runtime", None),
+                        reference_schema=ref_schema_scr,
+                        uses_model_tools=bool((vdir / "model_tools.json").is_file()),
+                        probe_cache=getattr(self, "_masked_bug_probe_cache", None),
+                        tpl_digest=tpl_digests.get(vname),
+                    )
+                    if scr_bug.get("name_errors") or scr_bug.get("masked_bugs"):
+                        item["masked_runtime_bugs"] = {
+                            "name_errors": list(scr_bug.get("name_errors") or ()),
+                            "masked_bugs": list(scr_bug.get("masked_bugs") or ()),
+                        }
+                    if scr_bug.get("blocker"):
+                        item["masked_runtime_bug_warning"] = str(scr_bug["warning"] or scr_bug["blocker"])
+                        _add_blocker(str(scr_bug["blocker"]))
+                        static_hits.append("NameError静默异常")
+                    elif scr_bug.get("warning"):
+                        item["masked_runtime_bug_warning"] = str(scr_bug["warning"])
+                        _add_warn(str(scr_bug["warning"]))
                 if static_hits:
                     static_blocker_variants.append(f"{vname}({'/'.join(dict.fromkeys(static_hits))})")
 
@@ -16534,6 +17970,8 @@ class EvolverTools:
                 "stderr_warning",
                 "tiny_n_collapse_advisory",
                 "gain_concentration_warning",
+                "borderline_probe_warning",
+                "masked_runtime_bug_warning",
             ):
                 if item.get(warn_key):
                     _add_warn(str(item[warn_key]))
@@ -17745,10 +19183,14 @@ class EvolverTools:
                 f"请优先补强短板任务组使其跨过 agent_local_ref + {ANCHORING_BREAKOUT_MARGIN:.2f} 目标破壁线。"
             )
         probe_agg = _aggregate_probe_summaries(
-            {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")}
+            {tid: rep["probes"] for tid, rep in reports.items() if rep.get("probes")},
+            task_groups=task_groups,
         )
         if probe_agg is not None:
             out["probes"] = probe_agg
+            bl_warn_scr = _format_borderline_probe_warning(probe_agg)
+            if bl_warn_scr:
+                out["borderline_probe_warning"] = bl_warn_scr
         diag_agg = _aggregate_diagnostic_summaries(
             {tid: rep["diagnostics"] for tid, rep in reports.items() if rep.get("diagnostics")}
         )
@@ -19719,6 +21161,7 @@ class EvolverTools:
         is_sequence: bool = False,
         channel_independent: bool = True,
         feature_schema: Mapping[str, Any] | None = None,
+        online_adapt: bool = False,
     ) -> None:
         template_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
@@ -20943,6 +22386,32 @@ class EvolverTools:
                 "            out[t_name].append(last + dz * scale)\n"
                 "        return _apply_physical_postprocess(out, history, self.spec, seg_ids=seg_ids)\n"
             )
+        if online_adapt:
+            code += (
+                "\n\nclass _OnlineAdaptedPredictor(Predictor):\n"
+                "    def __init__(self, spec):\n"
+                "        super().__init__(spec)\n"
+                "        self._online_cal = None\n\n"
+                "    def fit(self, history, future=None):\n"
+                "        res = super().fit(history, future=future)\n"
+                "        self._online_cal = None\n"
+                "        try:\n"
+                "            self._online_cal = ecogym_models.adapt_artifact_on_history(\n"
+                "                ARTIFACT_DIGEST, history, self.spec, future=future\n"
+                "            )\n"
+                "        except Exception:\n"
+                "            self._online_cal = None\n"
+                "        return res\n\n"
+                "    def forecast(self, history, future=None):\n"
+                "        out = super().forecast(history, future=future)\n"
+                "        if self._online_cal is not None:\n"
+                "            try:\n"
+                "                out = ecogym_models.apply_artifact_calibration(out, self._online_cal)\n"
+                "            except Exception:\n"
+                "                pass\n"
+                "        return out\n\n"
+                "Predictor = _OnlineAdaptedPredictor\n"
+            )
         (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         (template_dir / "predictor.py").write_text(code, encoding="utf-8")
 
@@ -20956,6 +22425,7 @@ class EvolverTools:
         context_length: int = 48,
         include_values_alias: bool = True,
         control_blind: bool = False,
+        online_adapt: bool = False,
     ) -> None:
         """Render generic OOF/probe template for Track-1 ``.onnx`` or Track-2 ``model_def.py`` artifacts."""
 
@@ -20966,6 +22436,7 @@ class EvolverTools:
         }
         ctx_len = max(0, int(context_length))
         eff_cb = bool(control_blind)
+        eff_adapt = bool(online_adapt)
         if include_values_alias:
             payload_init = (
                 "        _idx = getattr(tail, 'index', None)\n"
@@ -21009,7 +22480,8 @@ class EvolverTools:
             "import ecogym_models\n\n"
             f"ARTIFACT_DIGEST = {artifact_digest!r}\n"
             f"CONTEXT_LENGTH = {ctx_len!r}\n"
-            f"CONTROL_BLIND = {eff_cb!r}\n\n"
+            f"CONTROL_BLIND = {eff_cb!r}\n"
+            f"ONLINE_ADAPT = {eff_adapt!r}\n\n"
             "_ROLE_TOKEN_SPLIT = re.compile(r'[^a-z0-9]+')\n"
             "_AUDIT_ROLE_TOKENS = frozenset({\n"
             "    'audit', 'strata', 'stratum', 'outcome', 'diagnostic', 'diagnostics',\n"
@@ -21097,8 +22569,17 @@ class EvolverTools:
             "    return out\n\n"
             "class Predictor:\n"
             "    def __init__(self, spec):\n"
-            "        self.spec = spec\n\n"
+            "        self.spec = spec\n"
+            "        self._online_cal = None\n\n"
             "    def fit(self, history, future=None):\n"
+            "        self._online_cal = None\n"
+            "        if ONLINE_ADAPT:\n"
+            "            try:\n"
+            "                self._online_cal = ecogym_models.adapt_artifact_on_history(\n"
+            "                    ARTIFACT_DIGEST, history, self.spec, future=future\n"
+            "                )\n"
+            "            except Exception:\n"
+            "                self._online_cal = None\n"
             "        return None\n\n"
             "    def forecast(self, history, future=None):\n"
             "        targets = list(self.spec.get('targets') or [])\n"
@@ -21223,7 +22704,13 @@ class EvolverTools:
             "            )\n"
             "        except TypeError:\n"
             "            raw = ecogym_models.predict_artifact(ARTIFACT_DIGEST, payload, spec=self.spec)\n"
-            "        return _normalize_output(raw, history, targets, horizons)\n"
+            "        out = _normalize_output(raw, history, targets, horizons)\n"
+            "        if ONLINE_ADAPT and self._online_cal is not None:\n"
+            "            try:\n"
+            "                out = ecogym_models.apply_artifact_calibration(out, self._online_cal)\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "        return out\n"
         )
         (template_dir / "model_tools.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         (template_dir / "predictor.py").write_text(code, encoding="utf-8")
@@ -23645,6 +25132,8 @@ class EvolverTools:
             "train_seconds_limit": float(cfg.model_train_seconds),
             "max_trains_per_gen": int(cfg.model_max_trains_per_gen),
             "train_budget_remaining": int(ctx.train_budget_remaining),
+            "failed_train_attempts": int(getattr(self, "_train_failed_attempts", 0)),
+            "max_failed_train_attempts": int(self._max_failed_trains_per_gen()),
             "pretrained_models": pretrained,
             "trainers": trainers,
             "unavailable_models": unavailable,
@@ -23885,6 +25374,43 @@ class EvolverTools:
                     bridge_warning_text=pkg_warn,
                     bridged_model_ids=bridged_all,
                 )
+        if not bool(res.get("ok", False)):
+            err_txt_low = str(res.get("error") or "").lower()
+            is_abi_err = any(
+                tok in err_txt_low
+                for tok in (
+                    "torch",
+                    "abi",
+                    "constraint",
+                    "conflict",
+                    "incompatible",
+                    "unsatisfiable",
+                    "no solution",
+                    "cannot be installed",
+                    "resolutionimpossible",
+                )
+            )
+            prot_torch = res.get("protected_torch")
+            lock_imp = getattr(self, "_lock", None)
+            with (lock_imp if lock_imp is not None else contextlib.nullcontext()):
+                fail_map = getattr(self, "_failed_package_installs", None)
+                if not isinstance(fail_map, dict):
+                    fail_map = {}
+                    self._failed_package_installs = fail_map
+                for spec_s in list(res.get("packages") or clean_pkgs):
+                    m_d = _PEP508_DIST_RE.match(str(spec_s or ""))
+                    dist_name = m_d.group(1) if m_d else str(spec_s)
+                    pkey = _norm_pkg_key(dist_name)
+                    if not pkey:
+                        continue
+                    fail_map[pkey] = {
+                        "name": dist_name,
+                        "spec": str(spec_s),
+                        "aliases": sorted(_package_import_aliases(str(spec_s))),
+                        "error": str(res.get("error") or "")[:400],
+                        "protected_torch": prot_torch,
+                        "abi_conflict": bool(is_abi_err),
+                    }
         smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
         smoke_status_ev = (
             str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
@@ -23915,6 +25441,140 @@ class EvolverTools:
             },
             clean_reason,
         )
+
+    def _max_failed_trains_per_gen(self) -> int:
+        """Per-generation cap on failed standalone training attempts (decoupled from success budget)."""
+
+        cfg = getattr(getattr(self, "model_context", None), "config", None)
+        explicit_cap = getattr(cfg, "model_max_failed_trains_per_gen", None)
+        if isinstance(explicit_cap, int) and not isinstance(explicit_cap, bool) and explicit_cap > 0:
+            return int(explicit_cap)
+        raw_max = getattr(cfg, "model_max_trains_per_gen", DEFAULT_MAX_FAILED_TRAINS_PER_GEN)
+        base_n = (
+            int(raw_max)
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
+            else DEFAULT_MAX_FAILED_TRAINS_PER_GEN
+        )
+        return max(DEFAULT_MAX_FAILED_TRAINS_PER_GEN, base_n)
+
+    def _check_weights_package_abi_compatibility(
+        self,
+        repo_id: str,
+        *,
+        py_exe: Path | None,
+        acquire_mod: Any,
+    ) -> dict[str, Any] | None:
+        """Pre-check companion package compatibility against protected ``torch`` ABI before downloading weights.
+
+        Prevents downloading gigabytes of unused HuggingFace weights when the companion library either
+        already failed installation due to a protected ``torch`` ABI conflict or declares an incompatible
+        ``torch`` constraint.
+        """
+
+        from ..episodes.models.catalog import catalog_ids_for_repo
+
+        matched_specs = [
+            MODEL_CATALOG[cid]
+            for cid in catalog_ids_for_repo(repo_id)
+            if cid in MODEL_CATALOG
+        ]
+        req_pkgs: list[str] = []
+        for sp in matched_specs:
+            for pkg in sp.requires_packages:
+                p_low = str(pkg or "").strip().lower()
+                if p_low and p_low not in ("torch", "numpy", "scipy") and p_low not in req_pkgs:
+                    req_pkgs.append(p_low)
+
+        lock_abi = getattr(self, "_lock", None)
+        with (lock_abi if lock_abi is not None else contextlib.nullcontext()):
+            failed_map = dict(getattr(self, "_failed_package_installs", None) or {})
+
+        # Identify which companion packages are already importable cleanly in model-python
+        missing_req_pkgs: list[str] = []
+        if req_pkgs:
+            installed_ok: set[str] = set()
+            if py_exe is not None and Path(py_exe).is_file():
+                with contextlib.suppress(Exception):
+                    probe_sm = _smoke_check_installed_packages(Path(py_exe), req_pkgs)
+                    if bool(probe_sm.get("passed")):
+                        installed_ok.update(req_pkgs)
+                    else:
+                        failed_imps = {str(x).strip().lower() for x in (probe_sm.get("failed") or ())}
+                        for p in req_pkgs:
+                            if p not in failed_imps:
+                                installed_ok.add(p)
+            missing_req_pkgs = [p for p in req_pkgs if p not in installed_ok]
+
+        # 1. Check session-recorded ABI-conflicting package install failures matching catalog or repo slug
+        _generic_repo_toks = (
+            "model",
+            "models",
+            "base",
+            "small",
+            "large",
+            "mini",
+            "tiny",
+            "time",
+            "series",
+            "timeseries",
+        )
+        repo_tokens = {
+            tok
+            for tok in re.split(r"[^a-z0-9]+", str(repo_id or "").lower())
+            if len(tok) >= 3 and tok not in _generic_repo_toks
+        }
+        conflicts: list[dict[str, Any]] = []
+        for f_rec in failed_map.values():
+            if not isinstance(f_rec, Mapping) or not bool(f_rec.get("abi_conflict")):
+                continue
+            f_name = str(f_rec.get("name") or "").strip()
+            f_aliases = {str(a).strip().lower() for a in (f_rec.get("aliases") or ()) if str(a).strip()}
+            f_aliases.add(_norm_pkg_key(f_name))
+            f_tokens = {tok for tok in re.split(r"[^a-z0-9]+", f_name.lower()) if len(tok) >= 3}
+            matches_catalog_dep = bool(missing_req_pkgs and any(p in f_aliases for p in missing_req_pkgs))
+            # Match when a failed companion package shares a distinctive repo token
+            matches_repo_slug = bool(f_tokens and (f_tokens & repo_tokens))
+            if matches_catalog_dep or matches_repo_slug:
+                conflicts.append({
+                    "package": f_name,
+                    "protected_torch": f_rec.get("protected_torch"),
+                    "error": str(f_rec.get("error") or ""),
+                })
+
+        # 2. Optional acquire_mod ABI pre-check hook for missing catalog companion packages
+        abi_hook = getattr(acquire_mod, "check_package_abi_compatibility", None)
+        if not conflicts and missing_req_pkgs and callable(abi_hook):
+            with contextlib.suppress(Exception):
+                hook_res = abi_hook(
+                    missing_req_pkgs,
+                    model_python=Path(py_exe) if py_exe is not None else None,
+                    repo_id=repo_id,
+                )
+                if isinstance(hook_res, Mapping) and hook_res.get("compatible") is False:
+                    conflicts.append({
+                        "package": ", ".join(hook_res.get("conflicting_packages") or missing_req_pkgs),
+                        "protected_torch": hook_res.get("protected_torch"),
+                        "error": str(hook_res.get("error") or "incompatible with protected torch ABI"),
+                    })
+
+        if not conflicts:
+            return None
+
+        pkg_names = [str(c["package"]) for c in conflicts if c.get("package")]
+        prot_t = next((c.get("protected_torch") for c in conflicts if c.get("protected_torch")), None)
+        detail = conflicts[0].get("error") or "protected torch ABI conflict"
+        return {
+            "ok": False,
+            "abi_conflict": True,
+            "repo_id": repo_id,
+            "conflicting_packages": pkg_names,
+            "protected_torch": prot_t,
+            "error": (
+                f"包 ABI 预检拒绝下载 `{repo_id}`：配套依赖包 {', '.join(pkg_names)} 与受保护的 "
+                f"torch({prot_t or 'installed'}) ABI 冲突且未在 model-python 中就绪（{detail[:240]}）；"
+                "已跳过权重下载以避免白占磁盘与时间，请改用已兼容基座或自训模型。"
+            ),
+        }
 
     def download_model_weights(
         self,
@@ -23962,6 +25622,25 @@ class EvolverTools:
 
         py_exe = getattr(self.runtime, "model_python", None) or resolve_model_python()
         acquire_mod = _import_acquire_module()
+
+        abi_block = self._check_weights_package_abi_compatibility(
+            clean_repo,
+            py_exe=Path(py_exe) if py_exe is not None else None,
+            acquire_mod=acquire_mod,
+        )
+        if abi_block is not None:
+            return self._finalize_acquire_result(
+                "weights",
+                abi_block,
+                {
+                    "repo_id": clean_repo,
+                    "abi_conflict": True,
+                    "conflicting_packages": list(abi_block.get("conflicting_packages") or ()),
+                    "protected_torch": abi_block.get("protected_torch"),
+                    "cached": False,
+                },
+                clean_reason,
+            )
 
         # Cold-start resource guard: when incumbent is still naive (<= 0.05) and no passing base
         # template exists yet, warn on the first uncached download and block repeated/low-time downloads.
@@ -24611,6 +26290,16 @@ class EvolverTools:
         f_schema["control_blind"] = eff_control_blind
         cfg_dict["control_blind"] = eff_control_blind
 
+        max_failed_trains = self._max_failed_trains_per_gen()
+        with self._lock:
+            cur_failed_trains = int(getattr(self, "_train_failed_attempts", 0))
+        if cur_failed_trains >= max_failed_trains:
+            raise ToolError(
+                f"standalone model training failed-attempt cap reached for generation {self.generation} "
+                f"({cur_failed_trains}/{max_failed_trains} failed attempts); stop retrying failing trainer "
+                "scripts and switch to built-in trainers, existing artifacts, or finalize candidates."
+            )
+
         try:
             remaining_budget = self.model_context.consume_train_budget(1)
         except ValueError as exc:
@@ -24618,6 +26307,7 @@ class EvolverTools:
 
         train_succeeded = False
         train_timed_out = False
+        device_used = _normalize_device_used(self.model_context.config.model_device) or "cpu"
         trainer_label = trainer_ref if is_builtin_trainer else f"custom:{trainer_ref}"
         try:
             # V27 P1-1 / V30: Canonicalize config & feature_schema (keeping omitted channel_independent
@@ -24936,6 +26626,10 @@ class EvolverTools:
         except Exception as exc:
             err_summary = " ".join(str(exc).split())[:600]
             is_timeout = train_timed_out or isinstance(exc, TimeoutError)
+            with self._lock:
+                self._train_failed_attempts = int(getattr(self, "_train_failed_attempts", 0)) + 1
+                failed_count_now = self._train_failed_attempts
+            fail_elapsed = round(time.monotonic() - started, 2)
             fail_body: dict[str, Any] = {
                 "generation": self.generation,
                 "name": clean_name,
@@ -24943,7 +26637,9 @@ class EvolverTools:
                 "trainer": trainer_label,
                 "error": err_summary,
                 "timed_out": is_timeout,
-                "seconds": round(time.monotonic() - started, 2),
+                "seconds": fail_elapsed,
+                "failed_attempts": failed_count_now,
+                "max_failed_attempts": max_failed_trains,
                 **({"parent_artifact_digest": clean_parent} if clean_parent else {}),
                 **({"optimization_note": clean_opt_note} if clean_opt_note else {}),
                 **({"config": cfg_dict} if cfg_dict else {}),
@@ -24956,6 +26652,11 @@ class EvolverTools:
             if not train_succeeded:
                 with contextlib.suppress(Exception):
                     self.model_context.refund_train_budget(1)
+                with contextlib.suppress(Exception):
+                    self._record_model_telemetry(
+                        seconds=round(time.monotonic() - started, 2),
+                        device=device_used,
+                    )
 
         # Evaluate strictly out-of-sample on calibration_pre and calibration_uq (+ counterfactual probes if present).
         # Auto-evaluate built-in trainers, Track-1 .onnx, Track-2 model_def.py, and standard runnable formats;
@@ -25200,7 +26901,6 @@ class EvolverTools:
             }
 
         elapsed = round(time.monotonic() - started, 2)
-        self._record_model_telemetry(seconds=elapsed, device=device_used)
         eval_metrics: dict[str, Any] = {
             k: eval_result[k]
             for k in (
@@ -25427,7 +27127,183 @@ class EvolverTools:
         recommended_blend_w = ood_gate["recommended_blend_w"]
         ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
         pre_to_uq_drop = ood_gate["pre_to_uq_drop"]
+        eval_with_online_adaptation: dict[str, Any] | None = None
+        requires_online_adaptation = False
+        if (
+            run_auto_eval
+            and not reuse_dedup_eval
+            and bool(ood_overfit_warning)
+            and (not is_builtin_trainer or not safe_for_inference)
+        ):
+            adapt_rem = self._current_deadline() - clock.now()
+            if not math.isfinite(adapt_rem) or adapt_rem > FINALIZE_RESERVE_SECONDS + 20.0:
+                adapt_budget = (
+                    min(
+                        STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5,
+                        max(30.0, 0.25 * max(0.0, adapt_rem - FINALIZE_RESERVE_SECONDS)),
+                    )
+                    if math.isfinite(adapt_rem)
+                    else STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5
+                )
+                with self._screen_lock:
+                    adapt_folder = self.root / "checks" / f"art-adapt-{self._next():03d}"
+                    adapt_tpl_dir = adapt_folder / "template"
+                    try:
+                        use_custom_adapt = (
+                            inference_track == "sandbox_py"
+                            or has_model_def
+                            or (
+                                not is_builtin_trainer
+                                and inference_track == "onnx"
+                                and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
+                            )
+                        )
+                        if use_custom_adapt:
+                            task_specs_ad = [
+                                it.get("spec")
+                                for it in train_data
+                                if isinstance(it, Mapping) and isinstance(it.get("spec"), Mapping)
+                            ]
+                            default_ctx_ad = (
+                                min(48, _dynamic_context_length(task_specs_ad))
+                                if inference_track == "onnx"
+                                else _dynamic_context_length(task_specs_ad)
+                            )
+                            raw_ctx_ad = resolved_schema.get(
+                                "context_length", cfg_dict.get("context_length", default_ctx_ad)
+                            )
+                            ctx_len_ad = (
+                                int(raw_ctx_ad)
+                                if isinstance(raw_ctx_ad, int) and not isinstance(raw_ctx_ad, bool)
+                                else default_ctx_ad
+                            )
+                            self._render_custom_artifact_probe_template(
+                                adapt_tpl_dir,
+                                artifact_digest,
+                                clean_kind,
+                                alias,
+                                context_length=ctx_len_ad,
+                                include_values_alias=(inference_track != "onnx"),
+                                control_blind=eff_control_blind,
+                                online_adapt=True,
+                            )
+                        else:
+                            self._render_artifact_probe_template(
+                                adapt_tpl_dir,
+                                artifact_digest,
+                                clean_kind,
+                                alias,
+                                is_sequence=is_sequence,
+                                channel_independent=bool(
+                                    eff_ci if channel_independent is None else channel_independent
+                                ),
+                                feature_schema=resolved_schema,
+                                online_adapt=True,
+                            )
+                        adapt_timed_out = threading.Event()
+                        adapt_cancel = _CompositeCancel(self._judge_cancel, adapt_timed_out)
+                        adapt_timer = threading.Timer(adapt_budget, adapt_timed_out.set)
+                        adapt_timer.daemon = True
+                        adapt_timer.start()
+                        adapt_wall_deadline = self._monotonic_wall_deadline(
+                            reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                            cap_seconds=adapt_budget,
+                        )
+                        try:
+                            with self._suppress_inner_model_telemetry():
+                                adapt_kw: dict[str, Any] = {
+                                    "label": f"artifact:{clean_name}:online_adapt",
+                                    "scope": eval_scope_norm,
+                                    "cancel_override": adapt_cancel,
+                                    "budget_event": adapt_timed_out,
+                                    "task_total_cap": adapt_budget,
+                                    "budget_seconds": adapt_budget,
+                                    "run_probes": tasks_have_probes,
+                                    "evaluate_blend_gates": True,
+                                    "wall_deadline": adapt_wall_deadline,
+                                }
+                                if applied_regime_step:
+                                    adapt_kw["eval_benches"] = selected_benches
+                                adapt_res = self._evaluate_probe_template(adapt_tpl_dir, **adapt_kw)
+                        finally:
+                            adapt_timer.cancel()
+                        adapt_probes_map = (
+                            adapt_res.get("probes") if isinstance(adapt_res.get("probes"), Mapping) else {}
+                        )
+                        adapt_probe_passed = (
+                            bool(adapt_probes_map["passed"])
+                            if isinstance(adapt_probes_map.get("passed"), bool)
+                            else (
+                                bool(eval_metrics["probe_passed"])
+                                if isinstance(eval_metrics.get("probe_passed"), bool)
+                                else None
+                            )
+                        )
+                        adapt_ood = _evaluate_standalone_artifact_ood_gate(
+                            action_policy_enforced=bool(policy_enforced),
+                            control_blind=bool(eff_control_blind),
+                            blend_uq_gain=finite_float(adapt_res.get("blend_uq_gain")),
+                            probe_passed=adapt_probe_passed,
+                            blend_probe_safe=(
+                                bool(adapt_res["blend_probe_safe"])
+                                if isinstance(adapt_res.get("blend_probe_safe"), bool)
+                                else None
+                            ),
+                            standalone_action_probes_na=standalone_action_probes_na,
+                            tasks_have_probes=tasks_have_probes,
+                            calibration_pre_mean=finite_float(adapt_res.get("pre_mean")),
+                            calibration_uq_mean=finite_float(adapt_res.get("mean")),
+                            blend_w=finite_float(adapt_res.get("blend_w")),
+                        )
+                        frozen_buq = _coalesce_finite(
+                            eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")
+                        )
+                        adapt_buq = finite_float(adapt_res.get("blend_uq_gain"))
+                        adapt_improved = bool(
+                            adapt_buq is not None and (frozen_buq is None or adapt_buq > frozen_buq + 1e-6)
+                        )
+                        eval_with_online_adaptation = {
+                            "status": str(adapt_res.get("status") or "ok"),
+                            "mean": adapt_res.get("mean"),
+                            "pre_mean": adapt_res.get("pre_mean"),
+                            "blend_w": adapt_res.get("blend_w"),
+                            "blend_uq_gain": adapt_res.get("blend_uq_gain"),
+                            "blend_uq_score": adapt_res.get("blend_uq_score"),
+                            "blend_pre_gain": adapt_res.get("blend_pre_gain"),
+                            "blend_probe_pass_rate": adapt_res.get("blend_probe_pass_rate"),
+                            "blend_probe_safe": adapt_res.get("blend_probe_safe"),
+                            "pre_to_uq_drop": adapt_ood["pre_to_uq_drop"],
+                            "safe_for_inference": bool(adapt_ood["safe_for_inference"]),
+                            "recommended_blend_w": adapt_ood["recommended_blend_w"],
+                            "improved_over_frozen": adapt_improved,
+                        }
+                        if bool(adapt_ood["safe_for_inference"]) and not safe_for_inference:
+                            safe_for_inference = True
+                            requires_online_adaptation = True
+                            if adapt_ood["recommended_blend_w"] is not None:
+                                recommended_blend_w = adapt_ood["recommended_blend_w"]
+                    except Cancelled:
+                        raise
+                    except Exception as exc_ad:
+                        eval_with_online_adaptation = {
+                            "status": "eval_unavailable",
+                            "error": f"{type(exc_ad).__name__}: {exc_ad}"[:400],
+                            "safe_for_inference": False,
+                        }
+                    finally:
+                        shutil.rmtree(adapt_folder, ignore_errors=True)
+        elapsed = round(time.monotonic() - started, 2)
+        self._record_model_telemetry(seconds=elapsed, device=device_used)
         eval_metrics["safe_for_inference"] = safe_for_inference
+        if requires_online_adaptation:
+            eval_metrics["requires_online_adaptation"] = True
+        if eval_with_online_adaptation is not None:
+            eval_metrics["eval_with_online_adaptation"] = eval_with_online_adaptation
+            if finite_float(eval_with_online_adaptation.get("blend_uq_gain")) is not None:
+                eval_metrics["adapted_blend_uq_gain"] = eval_with_online_adaptation["blend_uq_gain"]
+            eval_metrics["safe_for_inference_with_online_adaptation"] = bool(
+                eval_with_online_adaptation.get("safe_for_inference")
+            )
         if recommended_blend_w is not None:
             eval_metrics["recommended_blend_w"] = recommended_blend_w
             eval_metrics["blend_w_hint"] = recommended_blend_w
@@ -25564,6 +27440,13 @@ class EvolverTools:
                     meta_bits.append(f"recommended_blend_w=`{float(recommended_blend_w):.2f}`")
                 if ood_overfit_warning:
                     meta_bits.append("ood_overfit_warning=`true`")
+                if eval_with_online_adaptation is not None:
+                    ad_buq_md = finite_float(eval_with_online_adaptation.get("blend_uq_gain"))
+                    if ad_buq_md is not None:
+                        meta_bits.append(f"adapted_blend_uq=`{ad_buq_md:+.4f}`")
+                    meta_bits.append(
+                        f"adapted_safe=`{str(bool(eval_with_online_adaptation.get('safe_for_inference'))).lower()}`"
+                    )
                 if (
                     "unconstrained_blend_w" in eval_result
                     and finite_float(eval_result.get("unconstrained_blend_w")) is not None
@@ -25648,6 +27531,12 @@ class EvolverTools:
             "inference_track": inference_track,
             "control_blind": eff_control_blind,
             "safe_for_inference": safe_for_inference,
+            **({"requires_online_adaptation": True} if requires_online_adaptation else {}),
+            **(
+                {"eval_with_online_adaptation": eval_with_online_adaptation}
+                if eval_with_online_adaptation is not None
+                else {}
+            ),
             **({"recommended_blend_w": recommended_blend_w} if recommended_blend_w is not None else {}),
             **({"pre_to_uq_drop": pre_to_uq_drop} if pre_to_uq_drop is not None else {}),
             **({"ood_overfit_warning": ood_overfit_warning} if ood_overfit_warning else {}),
@@ -25741,32 +27630,279 @@ class EvolverTools:
         self._open()
         if kind not in NOTE_KINDS:
             raise ToolError(f"kind must be one of {NOTE_KINDS}")
-        recent_arts: list[Mapping[str, Any]] = []
+        raw_text = str(text)[:4000]
         if self.model_context is not None:
+            recent_arts: list[Mapping[str, Any]] = []
             with contextlib.suppress(Exception):
                 recent_arts = list(self._artifact_store().list())
-        scoped = scope_mode_b_note(
-            str(text)[:4000],
-            kind=kind,
-            trainer=trainer,
-            feature_schema_version=feature_schema_version,
-            action_policy_enforced=action_policy_enforced,
-            model_artifacts=recent_arts,
-        )
+            scoped = scope_mode_b_note(
+                raw_text,
+                kind=kind,
+                trainer=trainer,
+                feature_schema_version=feature_schema_version,
+                action_policy_enforced=action_policy_enforced,
+                model_artifacts=recent_arts,
+            )
+            final_text = str(scoped["text"])[:4000]
+            mode_b_scope_val = scoped.get("mode_b_scope")
+        else:
+            # Strict Mode A isolation: never leak Mode B scoping tags into pure Mode A notes.
+            final_text = raw_text
+            mode_b_scope_val = None
         body: dict[str, Any] = {
             "generation": self.generation,
             "kind": kind,
-            "text": str(scoped["text"])[:4000],
+            "text": final_text,
             "at_unix": time.time(),
         }
-        if scoped.get("mode_b_scope") is not None:
-            body["mode_b_scope"] = scoped["mode_b_scope"]
+        if mode_b_scope_val is not None:
+            body["mode_b_scope"] = mode_b_scope_val
         self.event("evolver_note", body)
         return {
             "recorded": True,
-            **({"mode_b_scope": scoped["mode_b_scope"]} if scoped.get("mode_b_scope") is not None else {}),
+            **({"mode_b_scope": mode_b_scope_val} if mode_b_scope_val is not None else {}),
             **self._clock_hint(with_reminders=True),
         }
+
+    @staticmethod
+    def _dir_tree_digest(root_dir: Path, *, tag: bytes = b"ecogym.dir-tree/1\n") -> str:
+        """Deterministic SHA-256 over all regular non-hidden files under ``root_dir``."""
+
+        if root_dir.is_symlink() or not root_dir.is_dir():
+            return ""
+        sha = hashlib.sha256(tag)
+        entries: list[tuple[str, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if d != "__pycache__" and not d.startswith(".") and not (base / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith(".") or fname.endswith(".pyc"):
+                    continue
+                fpath = base / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                entries.append((fpath.relative_to(root_dir).as_posix(), fpath))
+        for rel, fpath in sorted(entries, key=lambda kv: kv[0]):
+            data = fpath.read_bytes()
+            sha.update(f"{rel}\n{len(data)}\n".encode())
+            sha.update(data)
+        return sha.hexdigest()
+
+    def _candidate_artifact_digests_key(self, candidate_dir: Path) -> tuple[tuple[str, str], ...]:
+        """Extract sorted ``(artifact_digest, manifest_sha256)`` pairs referenced by candidate ``model_tools.json``."""
+
+        mt_file = candidate_dir / "template" / "model_tools.json"
+        if mt_file.is_symlink() or not mt_file.is_file():
+            return ()
+        try:
+            raw = json.loads(mt_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return (("invalid_manifest", hashlib.sha256(mt_file.read_bytes()).hexdigest()),)
+        if not isinstance(raw, Mapping):
+            return ()
+        art_store = self._artifact_store() if self._model_tools_enabled() else None
+        out: list[tuple[str, str]] = []
+        for item in raw.get("artifacts") or ():
+            if not isinstance(item, Mapping):
+                continue
+            dig = str(item.get("digest") or "").strip().lower()
+            if not dig:
+                continue
+            man_sha = ""
+            if art_store is not None:
+                mpath = art_store.root / dig / "manifest.json"
+                if mpath.is_file() and not mpath.is_symlink():
+                    with contextlib.suppress(OSError):
+                        man_sha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+            out.append((dig, man_sha))
+        return tuple(sorted(set(out)))
+
+    def _candidate_verification_key(
+        self,
+        name: str,
+        candidate_dir: Path,
+        raw_proposal: str,
+        *,
+        base_state: tuple[str | None, str | None, bool, str | None] | None = None,
+        epoch: int | None = None,
+    ) -> tuple[Any, ...] | None:
+        """Digest-bound verification key for O(1) ``collect()`` reuse of verified ``check_candidate`` snapshots."""
+
+        if candidate_dir.is_symlink() or not candidate_dir.is_dir():
+            return None
+        try:
+            tpl_dir = candidate_dir / "template"
+            eff_tpl_dig = _effective_template_digest(tpl_dir) if tpl_dir.is_dir() else ""
+            mods_dig = self._dir_tree_digest(candidate_dir / "modules", tag=b"ecogym.modules-tree/1\n")
+            full_dig = self._dir_tree_digest(candidate_dir, tag=b"ecogym.candidate-tree/1\n")
+            art_digs = self._candidate_artifact_digests_key(candidate_dir)
+            mt_dig = self._model_tools_digest()
+        except OSError:
+            return None
+        prop_dig = hashlib.sha256(str(raw_proposal or "").strip().encode("utf-8", errors="replace")).hexdigest()
+        if base_state is None or epoch is None:
+            with self._lock:
+                if epoch is None:
+                    epoch = self._reset_epochs.get(name, 0)
+                if base_state is None:
+                    base_state = (
+                        self.bases.get(name),
+                        self._base_scopes.get(name),
+                        name in self._upgraded_backtests,
+                        self._seeded_behaviors.get(name),
+                    )
+        return (
+            name,
+            eff_tpl_dig,
+            mt_dig,
+            art_digs,
+            mods_dig,
+            full_dig,
+            prop_dig,
+            base_state,
+            int(epoch),
+        )
+
+    def _record_verified_collect_snapshot(
+        self,
+        *,
+        name: str,
+        pre_norm_key: tuple[Any, ...] | None,
+        snap_dir: Path,
+        raw_proposal: str,
+        result: Mapping[str, Any],
+        epoch: int,
+        edit_pair: tuple[set[str], set[str]] | None,
+        base_info: tuple[str | None, str | None, bool, str | None, bool] | None,
+        executed_reports: dict[str, dict[str, Any]] | None,
+    ) -> None:
+        """Record an immutable digest-bound verified snapshot for O(1) ``collect()`` reuse.
+
+        Uses ``pre_norm_key`` captured from ``staging`` immediately after ``copy_tree`` (before
+        ``normalize`` and before any concurrent post-copy workspace edits) plus ``snap_dir``'s key
+        so both unchanged workspaces and ``validated/<name>`` rollbacks verify in O(1) without
+        ever masking concurrent workspace corruption. Caller holds ``self._lock``.
+        """
+
+        base_state = (
+            self.bases.get(name),
+            self._base_scopes.get(name),
+            name in self._upgraded_backtests,
+            self._seeded_behaviors.get(name),
+        )
+        snap_key = self._candidate_verification_key(
+            name, snap_dir, raw_proposal, base_state=base_state, epoch=epoch
+        )
+        # Re-bind pre_norm_key's base_state if base reconciliation updated bases after copy_tree
+        verif_key: tuple[Any, ...] | None = None
+        if pre_norm_key is not None and len(pre_norm_key) >= 9:
+            verif_key = (*pre_norm_key[:7], base_state, int(epoch))
+        if verif_key is None and snap_key is None:
+            return
+        entry = {
+            "result": copy.deepcopy(dict(result)),
+            "snap_dir": snap_dir,
+            "epoch": int(epoch),
+            "edit_pair": (set(edit_pair[0]), set(edit_pair[1])) if edit_pair is not None else None,
+            "base_info": base_info,
+            "executed_reports": copy.deepcopy(executed_reports) if executed_reports is not None else None,
+            "scalar_only": bool(self._scalar_only.get(name, False)),
+            "template_sig": self._template_sigs.get(name),
+            "template_digest": self._template_digests.get(name),
+            "template_mean": self._template_means.get(name),
+            "checked_template_digest": self._checked_template_digests.get(name),
+            "checked_template_families": self._checked_template_families.get(name),
+            "checked_template_sig": self._checked_template_sigs.get(name),
+            "checked_template_mean": self._checked_template_means.get(name),
+            "checked_non_template_shell": copy.deepcopy(self._checked_non_template_shells.get(name)),
+            "cold_start_prose_pivot": name in self._cold_start_prose_pivot_slots,
+        }
+        cache = getattr(self, "_verified_collect_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._verified_collect_cache = cache
+        if verif_key is not None:
+            cache[verif_key] = entry
+        if snap_key is not None:
+            cache[snap_key] = entry
+        vkeys = getattr(self, "_validated_verif_keys", None)
+        if not isinstance(vkeys, dict):
+            vkeys = {}
+            self._validated_verif_keys = vkeys
+        vkeys[name] = verif_key or snap_key
+
+    def _try_collect_cache_hit(
+        self,
+        name: str,
+        candidate_dir: Path,
+        raw_proposal: str,
+    ) -> tuple[
+        dict[str, Any],
+        Path,
+        int,
+        tuple[str | None, str | None, bool, str | None, bool] | None,
+        dict[str, dict[str, Any]] | None,
+    ] | None:
+        """Attempt O(1) digest-bound verification against a previously passed ``check_candidate`` snapshot."""
+
+        cache = getattr(self, "_verified_collect_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            return None
+        verif_key = self._candidate_verification_key(name, candidate_dir, raw_proposal)
+        if verif_key is None:
+            return None
+        with self._lock:
+            entry = cache.get(verif_key)
+        if not isinstance(entry, Mapping):
+            return None
+        snap_dir = entry.get("snap_dir")
+        if not isinstance(snap_dir, Path) or snap_dir.is_symlink() or not snap_dir.is_dir():
+            return None
+
+        folder = self.root / "checks" / f"collect-cached-{name}-{self._next():03d}"
+        staging = folder / "harness"
+        try:
+            copy_tree(snap_dir, staging)
+        except (HarnessError, OSError):
+            return None
+
+        res = copy.deepcopy(dict(entry["result"]))
+        res["collect_cache_hit"] = True
+        edit_pair = entry.get("edit_pair")
+        with self._lock:
+            if edit_pair is not None:
+                self._edits[name] = (set(edit_pair[0]), set(edit_pair[1]))
+            self._scalar_only[name] = bool(entry.get("scalar_only", False))
+            if entry.get("checked_non_template_shell") is not None:
+                self._checked_non_template_shells[name] = copy.deepcopy(entry["checked_non_template_shell"])
+            if entry.get("cold_start_prose_pivot"):
+                self._cold_start_prose_pivot_slots.add(name)
+            else:
+                self._cold_start_prose_pivot_slots.discard(name)
+            if entry.get("checked_template_digest") is not None:
+                self._checked_template_digests[name] = entry["checked_template_digest"]
+            if entry.get("checked_template_families") is not None:
+                self._checked_template_families[name] = entry["checked_template_families"]
+            if entry.get("checked_template_sig") is not None:
+                self._checked_template_sigs[name] = entry["checked_template_sig"]
+            if entry.get("checked_template_mean") is not None:
+                self._checked_template_means[name] = entry["checked_template_mean"]
+            if entry.get("template_sig") is not None:
+                self._template_sigs[name] = entry["template_sig"]
+            if entry.get("template_digest") is not None:
+                self._template_digests[name] = entry["template_digest"]
+            if entry.get("template_mean") is not None:
+                self._template_means[name] = entry["template_mean"]
+            self.checks[name] = {k: v for k, v in res.items() if k != "changes"}
+        return (
+            res,
+            staging,
+            int(entry["epoch"]),
+            entry.get("base_info"),
+            copy.deepcopy(entry.get("executed_reports")) if entry.get("executed_reports") is not None else None,
+        )
 
     def ask_expert(self, question: str, context: str = "") -> dict[str, Any]:
         self._open()
@@ -25804,6 +27940,11 @@ class EvolverTools:
             dict[str, dict[str, Any]] | None,
         ]:
             if use_internal_inspect:
+                cand_dir_c = self.work / "candidates" / cname
+                raw_prop_c = _read_text(self.work / "proposals" / f"{cname}.md", PROPOSAL_LIMIT).strip()
+                cached_hit = self._try_collect_cache_hit(cname, cand_dir_c, raw_prop_c)
+                if cached_hit is not None:
+                    return cached_hit
                 res_i, stg_i, ep_i, _rp, _epair, _sig, binfo_i, reps_i = self._inspect(
                     cname, for_collect=True
                 )
@@ -28839,6 +30980,13 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             else f"，每个都已是{start_desc}的完整副本"
         )
     )
+    inc_root_brief = getattr(incumbent, "root", None)
+    inc_pred_lines = 0
+    if isinstance(inc_root_brief, Path):
+        inc_pred_path = inc_root_brief / "template" / "predictor.py"
+        if inc_pred_path.is_file() and not inc_pred_path.is_symlink():
+            with contextlib.suppress(OSError):
+                inc_pred_lines = len(inc_pred_path.read_text(encoding="utf-8", errors="replace").splitlines())
     mode_b = bool(model_context is not None and getattr(model_context, "enabled", False))
     mode_b_section: list[str] = []
     if mode_b:
@@ -29138,12 +31286,22 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "  ---\n"
         "  ```",
         "- **Mode A 能力模块（`modules/<id>/`，纯 CPU）**："
-        "可按需将跨任务复用的确定性规则、变换、校准、约束、诊断或审计原语"
-        "封装为 `modules/<id>/{module.toml, impl.py, contract_test.py}`"
-        "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`），"
+        "可用 `scaffold_module(candidate, module_id, kind, scope, root_cause_class, summary)` 一键生成合法的 "
+        "`modules/<id>/{module.toml, impl.py, contract_test.py}` 脚手架"
+        "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`，`scope=\"predictor\"` 保留快速通道），"
         "`predictor`/`shared` 自动挂载为 `harness_modules` 供 `predictor.py` 导入，"
         "`agent_tool`/`shared` 通过沙箱 MCP 暴露给内循环；"
-        "`check_candidate` 会运行模块契约自测与黑盒列名置换不变性探针。",
+        "`check_candidate` 会运行模块契约自测与黑盒真实 Schema 列名置换不变性探针。",
+        *(
+            [
+                f"- **模块化抽取提示（非阻塞）**：当前在任 `template/predictor.py` 已达 {inc_pred_lines} 行"
+                f"（>{PREDICTOR_MODULARIZE_HINT_LINES} 行）；建议将跨任务复用的确定性规则、变换、校准或约束原语"
+                "通过 `scaffold_module(..., scope=\"predictor\")` 抽取为独立 `modules/<id>/` 模块"
+                "（`scope=\"predictor\"` 保留快速通道且便于洁净重写复用）。",
+            ]
+            if inc_pred_lines > PREDICTOR_MODULARIZE_HINT_LINES
+            else []
+        ),
         "- 用 `check_candidate` 检查每个候选。没有通过检查、与在任版本或以往比较过的版本相同的候选不会运行；"
         "两个候选的改动大部分相同时会有提醒。可选 `hooks/audit_submission.py` 会做语法与沙箱冒烟测试。",
         *(
@@ -29241,13 +31399,12 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         "- `triage.md`：自动分诊报告"
         "（结构复杂度、分相位/工况残差、提交损耗、本地→隐藏期反转与分时距瓶颈，建议最先读）；",
-        *(
-            [
-                "- `modules.md`：当前在任 Mode A 代码能力模块（`modules/`）清单、"
-                "归因与实测调用/报错遥测（优先修复报错或退役零调用模块）；"
-            ]
+        (
+            "- `modules.md`：当前在任 Mode A 代码能力模块（`modules/`）清单、"
+            "归因与实测调用/报错遥测（优先修复报错或退役零调用模块）；"
             if has_modules
-            else []
+            else "- `modules.md`：Mode A 代码能力模块（`modules/`）快速上手脚手架、"
+                 "`scaffold_module` 用法、`scope=\"predictor\"` 快速通道说明与规范归因枚举参考；"
         ),
         *(["- `experience_bank.md`：结构化进化经验库（已确认机制、边界条件、过拟合陷阱、已证伪死路与盲区审计）；"]
           if has_experience_bank else []),

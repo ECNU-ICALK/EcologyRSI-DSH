@@ -698,6 +698,7 @@ def evaluate_candidate_gates(
     incumbent_is_naive_template: bool = False,
     mode: str = "outer",
     screen_jitter_tol: float = 0.0,
+    ac_screen_jitter_tol: float | None = None,
     speedup_ratio: float | None = None,
     incumbent_runtime_seconds: float | None = None,
     mean_delta: float | None = None,
@@ -1091,6 +1092,12 @@ def evaluate_candidate_gates(
         )
         unknown_auto_floor = round(min(required_rate, AUTO_MIN_GROUP_PROBE_FLOOR), 4)
         screen_jitter = eff_jitter_tol if (eff_mode == "screen" and eff_jitter_tol > 0.0) else 0.0
+        eff_ac_jitter_tol = (
+            max(0.0, _finite_float(ac_screen_jitter_tol) or 0.0)
+            if ac_screen_jitter_tol is not None
+            else eff_jitter_tol
+        )
+        ac_screen_jitter = eff_ac_jitter_tol if (eff_mode == "screen" and eff_ac_jitter_tol > 0.0) else 0.0
 
         def _apply_screen_jitter(unjittered: float) -> float:
             val = round(max(0.0, unjittered), 4)
@@ -1098,6 +1105,13 @@ def evaluate_candidate_gates(
                 return val
             floor = min(AUTO_MIN_GROUP_PROBE_FLOOR, val)
             return round(max(floor, val - screen_jitter), 4)
+
+        def _apply_ac_screen_jitter(unjittered: float) -> float:
+            val = round(max(0.0, unjittered), 4)
+            if ac_screen_jitter <= 0.0:
+                return val
+            floor = min(AUTO_MIN_GROUP_PROBE_FLOOR, val)
+            return round(max(floor, val - ac_screen_jitter), 4)
 
         if explicit_group_floor is not None:
             base_exp = _apply_screen_jitter(explicit_group_floor)
@@ -1128,7 +1142,7 @@ def evaluate_candidate_gates(
         if active_ctrl_agg is not None:
             if inc_ac_agg is not None:
                 unjittered_ac_rate = round(max(0.0, min(inc_ac_agg - eff_tol, eff_ac_ratchet)), 4)
-                required_ac_rate = _apply_screen_jitter(unjittered_ac_rate)
+                required_ac_rate = _apply_ac_screen_jitter(unjittered_ac_rate)
             else:
                 required_ac_rate = base_auto_floor
         overall_ac_non_regressing = bool(
@@ -1160,13 +1174,13 @@ def evaluate_candidate_gates(
                     # Floor to 4-decimal grid so 4-decimal rate rounding cannot re-introduce a 1-flip cliff
                     # on small probe groups while still blocking every >=2-flip regression.
                     quantized_g_req = math.floor(raw_g_req * 10000.0 + 1e-4) / 10000.0
-                    req_group_ac_rates[gname] = _apply_screen_jitter(quantized_g_req)
+                    req_group_ac_rates[gname] = _apply_ac_screen_jitter(quantized_g_req)
                 else:
-                    req_group_ac_rates[gname] = _apply_screen_jitter(
+                    req_group_ac_rates[gname] = _apply_ac_screen_jitter(
                         max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet))
                     )
             elif explicit_group_floor is not None:
-                req_group_ac_rates[gname] = _apply_screen_jitter(explicit_group_floor)
+                req_group_ac_rates[gname] = _apply_ac_screen_jitter(explicit_group_floor)
             elif len(group_ac_rates) >= 2:
                 req_group_ac_rates[gname] = unknown_auto_floor
 

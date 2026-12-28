@@ -256,7 +256,15 @@ class EvoA9374bb5FixesTests(unittest.TestCase):
             )
             self.assertEqual(
                 {t.name for t in tools.catalog()},
-                {"task_info", "check_candidate", "screen_templates", "reset_candidate", "note", "ask_expert"},
+                {
+                    "task_info",
+                    "check_candidate",
+                    "screen_templates",
+                    "reset_candidate",
+                    "scaffold_module",
+                    "note",
+                    "ask_expert",
+                },
             )
             full_res = tools.reset_candidate("a", "old-g1b")
             self.assertTrue(full_res.get("warnings"))

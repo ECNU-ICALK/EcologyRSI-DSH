@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v37"
+DEFAULT_RELEASE = "v38"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -116,16 +116,18 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V31–V37 全链路第一性原理架构根治与 Mode A 能力模块体系完成最终可交付基线——"
-    "V37 原生引入纯 CPU Mode A 代码规则与功能能力模块（`modules/<id>/{module.toml,impl.py,contract_test.py}`，"
-    "`ecogym.module/1` 清单、只读自包含 `harness_modules` 挂载、沙箱 MCP `list_modules`/`run_module` 与 `audit_rule`、"
-    "黑盒列名置换不变性探针与 `evidence/modules.md` 实测调用遥测），并全链路落实四步根因归因与反“打补丁”预警"
-    "（`HypothesisSpec` v2、4 类 AST 补丁异味预警与 `screen_templates` 单任务增益集中度遥测，Mode B 自动继承）；"
-    "完整延续 V36 TSFM 动作掩码一等密集预热（`mask_future_columns`/`mask_future_roles`）、"
-    "有界多工 GPU/CPU 并发池（`_ResidentWorkerPool`）与硬单调时钟天花板（`wall_deadline`）、"
-    "因果在线目标任务制品重校准（`adapt_artifact_on_history`）、池化 GBDT 统一单调符号（`universal_sign`）、"
-    "双层接力快速筛选、留出多重复 `verify_holdout(..., repeats=2)`、Mode B 多阶段 `evolver_minutes=75.0`、"
-    "全路径 `model_tool_seconds` 透传与全局降速 HTTP-200 流补偿。"
+    "基于 V32–V37 六路全量实跑逐条法医审计完成 P0-1..P0-3 与 P1-1..P1-2 架构根因闭环——"
+    "V38 落地分道接力赛马（Split-Lane Relay 根除毒丸传染）、全套平衡在任池化（Suite-Balanced Pooling）、"
+    "Relay S1 负 EB 保留与末段快通复核、按分组样本量离散感知主动控制门控与纯模板在任基线覆盖、"
+    "抗离群 Rule 3b + 强模板非退化对称性 + 4-ep VOI 预检 + Gen-0 跨运行同构复用 + 自适应 p90 留出预留、"
+    "Pareto 非劣效 runtime_speedup 采纳通道（严格低于 improved 优先级）；"
+    "彻底修复 V37 闭环（真实 TaskSpec 双胞胎列名置换不变性探针、HypothesisSpec 单一序列化防 94.7% 归因丢失、"
+    "antipatch 豁免可选导入守卫+全量列 token 扫描+否定感知解析、诚实剪刀差告警、第 7 态 HARD_GATE_BLOCKED_GAIN、"
+    "常驻 evidence/modules.md 与 scaffold_module 脚手架、calibration_pre 崩塌硬门控、NameError/TypeError 静默吞错快报、"
+    "去 0.10 主动控制抖动掩蔽与临界合规裕度预警、Mode A 笔记严格隔离）；"
+    "Mode B 落地子进程本地 TSFM 阶段缓存 + Broker 零拷贝指纹命中、O(1) 摘要绑定 collect() 终检、"
+    "成功/失败双计数器与 finally 遥测、高 pre→uq 落差自动在线重校准评测、下载前包 ABI 预检、"
+    "网关硬拒连续 no-op 与 429 AIMD 并发背压，以及 12h L4 Colab 超时保护。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -722,6 +724,11 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
             errors.append(
                 f"{nb_path}:cell4: Mode B must set model_pretrained_enabled=True, "
                 f"got {base_cfg.get('model_pretrained_enabled')!r}"
+            )
+        if "ECOGYM_COLAB_ALLOW_OVER_11H" not in c4_src or "ECOGYM_COLAB_MAX_HOURS > 11.0" not in c4_src:
+            errors.append(
+                f"{nb_path}:cell4: Mode B must guard ECOGYM_COLAB_MAX_HOURS > 11.0 on 12h L4 runtimes "
+                "(with ECOGYM_COLAB_ALLOW_OVER_11H opt-in override)"
             )
     else:
         if base_cfg.get("model_pretrained_enabled") is not False:

@@ -61,8 +61,18 @@ class ResearchTests(unittest.TestCase):
 
     def test_treatments_only_supplied_mode_enumerates_methods(self):
         control = self.tools("internal", self.registry)
-        self.assertEqual({tool.name for tool in control.catalog()},
-                         {"task_info", "check_candidate", "screen_templates", "reset_candidate", "note", "ask_expert"})
+        self.assertEqual(
+            {tool.name for tool in control.catalog()},
+            {
+                "task_info",
+                "check_candidate",
+                "screen_templates",
+                "reset_candidate",
+                "scaffold_module",
+                "note",
+                "ask_expert",
+            },
+        )
         auto = method_guidance("autonomous", generation=1, registry=self.registry, search=True, view={"rounds": []})
         self.assertNotIn(METHOD, auto)
         self.assertIn("web_search", auto)

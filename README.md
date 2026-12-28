@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,766 OK](https://img.shields.io/badge/tests-2%2C766%20OK-2ea44f)
+![Tests: 2,861 OK](https://img.shields.io/badge/tests-2%2C861%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计门控下实现双闭环递归自我改进（RSI）。
@@ -45,8 +45,8 @@
 <details>
 <summary>速览双闭环关键守卫（Atlas / VEEL / 正交束 × 接力 · walk_forward/1 与 AIMD 网关）</summary>
 
-- **Data Atlas & VEEL（含 V37 强制根因归因与反“打补丁”闭环）**：零 LLM 分组画像 + Thresholdout 双折残差探测；基于账本哈希给出 6 类客观裁定（`CONFIRMED_WIN` 至 `CONFIRMED_REGRESSION`），维护 `lineage_chain.md`、`trial_journal.md`、`experience_bank.md`、`modules.md` 与 7 维机理审计；V37 通过 `HypothesisSpec` v2 四步根因归因、黑盒列名置换不变性探针（硬门控）及 AST 补丁异味/单任务增益集中度非阻塞预警，引导抽取跨任务可泛化的 Mode A 代码能力模块而非局部修补。
-- **正交束搜索 × 接力赛马 × 帕累托**：`--beam-width 1..4` 分配正交探索章程并实时跨分支去重（`sibling_screens`）；`--relay-stages 1..3` 蛇形均衡快筛保护符号秩检验力，V36 支持模板/受限文档阶段双层确定性快筛、解析波次预算门控与留出 `repeats=2` 双复本验收；3 生态位帕累托支持互补交叉与停滞淘汰，配合 `--auto-fast-track` 强模板自动快通。
+- **Data Atlas & VEEL（含 V37/V38 根因归因、`scaffold_module` 与真 Schema 反补丁闭环）**：零 LLM 分组画像 + Thresholdout 双折残差探测；基于账本哈希给出 6 类客观裁定（含 `HARD_GATE_BLOCKED_GAIN` 区分与诚实剪刀差），常驻渲染 `evidence/modules.md` 脚手架指南与合法枚举；通过 `HypothesisSpec` v2 四步根因归因、动态提取当前套件真实列角色的黑盒列名置换不变性探针（硬门控）、全列 `schema_tokens` 补丁异味检测、`calibration_pre` 早折塌陷硬门控、`NameError/TypeError/AttributeError` 吞错快败与 `scaffold_module` 工具，引导抽取跨任务可泛化的 Mode A 代码能力模块而非局部修补。
+- **正交束搜索 × 分车道接力赛马 × 帕累托加速**：`--beam-width 1..4` 分配正交探索章程并实时跨分支去重（`sibling_screens`）；`--relay-stages 1..3` 蛇形均衡快筛保护符号秩检验力，V38 升级为按候选分车道双层接力（模板快通车道 vs 壳变更智能体车道）、全套件均衡在任池化、负 EB 保留与 S1 优胜者末阶段交叉验证、计数感知分桶 AC 探针门控与临界裕度预警、确定性模板探针基线覆盖、`pareto_speedup` 运行时加速采纳、O(1) 摘要绑定 `collect()` 验证、Gen-0 跨运行安全复用与 `p90` 自适应留出预留（含 Colab 12h L4 抢占守卫）。
 - **内循环守卫与 AIMD 网关**：`walk_forward/1` 强制 100% 覆盖、成对标准误阶梯替换门槛（前 3 次免费）、3 子窗一致性、`calibration_pre` 早折底线与本地探针非退化棘轮（含全量失败时距/原因明细与单调 `wall_deadline` 硬上限）；回环网关提供缓存 `0.1×` 计量、HTTP 429 AIMD 流控、跨调用高水位慢流 HTTP-200 补偿与零隐藏分依赖的事前结果归类。
 
 </details>
@@ -342,7 +342,7 @@ src/ecogym/                          # 严格 11 层自底向上依赖（tests/e
 | [**完整版本变更日志（CHANGELOG）**](CHANGELOG.md) | 全版本迭代与问题修复明细；各领域机理文档位于 `src/ecogym/domains/*/knowledge*.md` |
 
 ```bash
-make test                                              # 运行全量单元测试（2,766 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（2,861 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验

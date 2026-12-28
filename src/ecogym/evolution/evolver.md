@@ -17,7 +17,7 @@
 - **`instructions.md` / `memory/lessons.md`**：高层策略与工况经验，勿堆确定性逻辑。
 - **`skills/<名字>/SKILL.md`**：科研 SOP（≤ 4 个）。
 - **`modules/<id>/`**：需确定性、跨任务复用的清洗/漂移门控/因果约束/校准/诊断或审计规则，或 `predictor.py` 趋繁时，用 `scaffold_module` 生成 `modules/<id>/{module.toml, impl.py, contract_test.py}`（范例见 `evidence/modules.md`）；按 `scope` 经 `harness_modules` 挂载给预测器（`predictor` 保快通道，`shared` 同时暴露）、经 `list_modules`/`run_module` 供内循环调用或作 `audit_rule` 审计。纯 CPU、零外部权重，过契约测试与列名置换不变性检验，依 `evidence/modules.md` 迭代或退役死模块。
-- **`template/predictor.py`（及 `template/ecotk/`）**：组装模块与建模流水线，拒绝巨石补丁。
+- **`template/predictor.py`（及 `template/ecotk/`）**：组装模块与建模流水线，拒绝巨石补丁，清理未启用死分支。
 - **Mode B 小领域模型**：仅开启模型工具且存在非线性迁移缺口时，由 `train_standalone_model` / `model_tools.json` 引入。
 
 ## 证据阅读

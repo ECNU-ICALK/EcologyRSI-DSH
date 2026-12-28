@@ -140,6 +140,7 @@ from ..evaluation.gates import (
     CALIBRATED_PROBE_FLOOR,
     CandidateValidityVerdict,
     GatePolicy,
+    adoption_reason_rank,
     evaluate_candidate_gates,
     extract_active_control_info,
 )
@@ -7307,6 +7308,9 @@ class Evolution:
         *,
         task_groups: Mapping[str, str] | None = None,
         incumbent_is_naive_template: bool = False,
+        incumbent_template_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+        candidate_is_template_only: bool | None = None,
+        group_probe_counts: Mapping[str, int] | None = None,
     ) -> CandidateValidityVerdict:
         """Evaluate ``evaluate_candidate_gates`` with incumbent ``active_control_pass_rate`` & ``skipped_empty``."""
 
@@ -7315,6 +7319,9 @@ class Evolution:
             incumbent_entries_by_task, task_groups=task_groups
         )
         inc_diags_map = self._incumbent_diagnostics_by_task(incumbent_entries_by_task)
+        eff_group_counts = group_probe_counts or self._pair_group_probe_counts(
+            pairs, incumbent_entries_by_task=incumbent_entries_by_task, task_groups=task_groups
+        )
         cand_diags_map: dict[str, dict[str, Any]] = {}
         for pair in pairs:
             d_rec: dict[str, Any] = {
@@ -7331,12 +7338,162 @@ class Evolution:
             policy,
             task_groups=task_groups,
             incumbent_probes=inc_probes_map or None,
+            incumbent_template_probes=incumbent_template_probes or None,
+            candidate_is_template_only=candidate_is_template_only,
             incumbent_active_control_pass_rate=inc_ac_agg,
             incumbent_group_active_control_rates=inc_group_ac or None,
+            group_probe_counts=eff_group_counts or None,
             incumbent_diagnostics=inc_diags_map or None,
             incumbent_is_naive_template=incumbent_is_naive_template,
             mode="outer",
         )
+
+    @staticmethod
+    def _pair_group_probe_counts(
+        pairs: Sequence[TaskPair],
+        *,
+        incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        task_groups: Mapping[str, str] | None = None,
+    ) -> dict[str, int]:
+        """Compute exact per-group active-control probe denominators across ``pairs``."""
+
+        counts_by_group: dict[str, list[int]] = {}
+        for pair in pairs:
+            grp = str((task_groups or {}).get(pair.task) or pair.group or "").strip()
+            if not grp:
+                continue
+            ac_tot = pair.active_control_total
+            if (ac_tot is None or ac_tot <= 0) and isinstance(incumbent_entries_by_task, Mapping):
+                inc_tots: list[int] = []
+                for ent in incumbent_entries_by_task.get(pair.task, ()):
+                    if isinstance(ent, Mapping) and isinstance(ent.get("probes"), Mapping):
+                        _, t_cnt, _ = extract_active_control_info(ent["probes"])
+                        if t_cnt is not None and t_cnt > 0:
+                            inc_tots.append(t_cnt)
+                if inc_tots:
+                    ac_tot = max(inc_tots)
+            if isinstance(ac_tot, int) and not isinstance(ac_tot, bool) and ac_tot > 0:
+                counts_by_group.setdefault(grp, []).append(ac_tot)
+        return {g: int(sum(vals)) for g, vals in sorted(counts_by_group.items()) if vals}
+
+    def _incumbent_template_probes_map(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        incumbent: Harness,
+        *,
+        incumbent_entries_by_task: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        shared_probe_cache: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Collect deterministic incumbent template probe summaries per task so pure ``template_only``
+        candidates are never vetoed by ephemeral stochastic agent-episode probe ratchets."""
+
+        tpl_entries_by_task: dict[str, list[Mapping[str, Any]]] = {}
+        for entry in entries:
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("role") == "incumbent"
+                and entry.get("harness") == incumbent.digest
+                and bool(entry.get("scored_start"))
+                and usable(entry)
+                and isinstance(entry.get("probes"), Mapping)
+            ):
+                tid = str(entry.get("task") or "")
+                if tid:
+                    tpl_entries_by_task.setdefault(tid, []).append(entry)
+        if isinstance(incumbent_entries_by_task, Mapping):
+            for tid, t_entries in incumbent_entries_by_task.items():
+                if tid in tpl_entries_by_task:
+                    continue
+                for entry in t_entries:
+                    if (
+                        isinstance(entry, Mapping)
+                        and bool(entry.get("scored_start"))
+                        and isinstance(entry.get("probes"), Mapping)
+                    ):
+                        tpl_entries_by_task.setdefault(str(tid), []).append(entry)
+        _, _, out = self._incumbent_active_control_summary(tpl_entries_by_task)
+        # Fill any missing tasks from scored deterministic template probe cache when available
+        inc_prog_digest: str | None = None
+        if len(out) < len(self.tasks):
+            with contextlib.suppress(Exception):
+                inc_mod_dir = incumbent.root / "modules"
+                with tempfile.TemporaryDirectory(prefix="inc-tpl-dig-", dir=scratch_root()) as tmp_d:
+                    inc_prog_digest = snapshot_program(
+                        incumbent.root / "template",
+                        Path(tmp_d) / "template",
+                        harness_modules_dir=(
+                            inc_mod_dir if (inc_mod_dir.is_dir() and not inc_mod_dir.is_symlink()) else None
+                        ),
+                    )
+        if inc_prog_digest:
+            scored_cache = getattr(self, "_scored_probe_cache", None) or {}
+            for task in self.tasks:
+                if task.id in out:
+                    continue
+                psum = None
+                if isinstance(shared_probe_cache, Mapping):
+                    psum = shared_probe_cache.get((task.id, inc_prog_digest))
+                if psum is None and isinstance(scored_cache, Mapping):
+                    psum = scored_cache.get((task.id, inc_prog_digest))
+                if isinstance(psum, Mapping):
+                    st = str(psum.get("probe_status") or psum.get("status") or "").strip().lower()
+                    if st not in ("error", "missing", "skipped_inactive", "not_declared", "skipped_early_exit"):
+                        out[task.id] = dict(psum)
+        return out
+
+    @staticmethod
+    def _estimate_deterministic_runtime_speedup(
+        pairs: Sequence[TaskPair],
+        own_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+        theirs_by_task: Mapping[str, Sequence[Mapping[str, Any]]],
+        *,
+        pair_det: bool,
+    ) -> tuple[float | None, float | None]:
+        """Compute verified ``(speedup_ratio, incumbent_runtime_seconds)`` across deterministic template runs.
+
+        Restricted strictly to deterministic template/fixed-start rounds (``pair_det=True``) so stochastic
+        agent LLM think-time variance can never spoof a Pareto runtime speedup.
+        """
+
+        if not pair_det or not pairs:
+            return None, None
+        cand_total = 0.0
+        inc_total = 0.0
+        for pair in pairs:
+            c_secs = [
+                float(sv)
+                for e in own_by_task.get(pair.task, ())
+                if isinstance(e, Mapping)
+                and (sv := finite_float(e.get("seconds"))) is not None
+                and sv > 0.0
+            ]
+            i_secs = [
+                float(sv)
+                for e in theirs_by_task.get(pair.task, ())
+                if isinstance(e, Mapping)
+                and (sv := finite_float(e.get("seconds"))) is not None
+                and sv > 0.0
+            ]
+            if not c_secs or not i_secs:
+                return None, None
+            cand_total += sum(c_secs) / len(c_secs)
+            inc_total += sum(i_secs) / len(i_secs)
+        if cand_total <= 0.0 or inc_total <= 0.0:
+            return None, None
+        return round(inc_total / cand_total, 4), round(inc_total, 3)
+
+    @staticmethod
+    def _adoption_priority(decision: Mapping[str, Any]) -> tuple[int, float]:
+        """Strict winner-selection precedence: genuine score wins always outrank ``pareto_speedup``."""
+
+        reason = str(decision.get("reason") or "").strip()
+        rank = adoption_reason_rank(reason)
+        if rank == 0 and reason == "deterministic_template_superior_nondegrading":
+            rank = 3
+        elif rank == 0 and decision.get("adopted"):
+            rank = 2
+        d_val = finite_float(decision.get("delta"))
+        return (rank, d_val if d_val is not None else float("-inf"))
 
     @staticmethod
     def _build_task_pair(
@@ -9342,6 +9499,13 @@ class Evolution:
             entry for entry in entries if entry.get("role") == "candidate" and usable(entry)
         ]
         inc_is_naive_round = self._incumbent_is_naive_template(view, incumbent_digest=incumbent.digest)
+        inc_tpl_probes_round = self._incumbent_template_probes_map(
+            entries,
+            incumbent,
+            incumbent_entries_by_task=filtered_pool,
+            shared_probe_cache=shared_probe_cache,
+        )
+        task_groups_round = {t.id: t.dataset for t in self.tasks if getattr(t, "dataset", "")}
         with self._reuse_ledger(all_cand_usable) as cand_ledger:
             for candidate in candidates:
                 pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
@@ -9350,6 +9514,8 @@ class Evolution:
                 clean_pairs: list[TaskPair] = []
                 timeout_only_under_rep_incumbent: list[str] = []
                 compared_entries: list[dict[str, Any]] = []
+                own_by_task_cand: dict[str, list[dict[str, Any]]] = {}
+                theirs_by_task_cand: dict[str, list[dict[str, Any]]] = {}
                 within_round_task_deltas: list[float] = []
                 within_round_complete = True
                 inc_pool_count = 0
@@ -9376,6 +9542,8 @@ class Evolution:
                         timeout_only_under_rep_incumbent.append(task.id)
                     compared_entries.extend(own)
                     compared_entries.extend(theirs)
+                    own_by_task_cand[task.id] = list(own)
+                    theirs_by_task_cand[task.id] = list(theirs)
                     inc_pool_count += len(theirs)
                     cur_inc_entries = round_inc_by_task.get(task.id, [])
                     inc_round_count += len(cur_inc_entries)
@@ -9432,12 +9600,29 @@ class Evolution:
                     pair_det = fast_tracked or _all_scored_on_fixed_start(
                         compared_entries, candidate["name"], self.tasks
                     )
+                    cand_is_tpl_only = bool(candidate.get("template_only"))
+                    grp_probe_counts = self._pair_group_probe_counts(
+                        pairs,
+                        incumbent_entries_by_task=theirs_by_task_cand,
+                        task_groups=task_groups_round,
+                    )
+                    speedup_ratio_c, inc_rt_secs_c = self._estimate_deterministic_runtime_speedup(
+                        pairs,
+                        own_by_task_cand,
+                        theirs_by_task_cand,
+                        pair_det=pair_det,
+                    )
                     decision = compare_suite(
                         pairs,
                         self.suite.gates,
                         {"run": run_id, "generation": generation, "candidate": candidate["name"]},
                         confidence=confidence,
                         incumbent_is_naive_template=inc_is_naive_round,
+                        incumbent_template_probes=inc_tpl_probes_round or None,
+                        candidate_is_template_only=cand_is_tpl_only,
+                        group_probe_counts=grp_probe_counts or None,
+                        speedup_ratio=speedup_ratio_c,
+                        incumbent_runtime_seconds=inc_rt_secs_c,
                         **({"deterministic": True} if pair_det else {}),
                     ).to_dict()
                     decision["pooled_delta"] = decision.get("delta")
@@ -9525,11 +9710,14 @@ class Evolution:
                     passing.append((decision, candidate))
         adopted = None
         if passing:
-            decision, adopted = max(passing, key=lambda item: item[0]["delta"])
-            self._log(run_id, "harness_adopted", {"generation": generation, "name": adopted["name"],
-                                                  "digest": adopted["digest"], "delta": decision["delta"],
-                                                  "interval": decision["interval"], "parent": incumbent.digest,
-                                                  "passing": len(passing)})
+            decision, adopted = max(passing, key=lambda item: self._adoption_priority(item[0]))
+            self._log(run_id, "harness_adopted", {
+                "generation": generation, "name": adopted["name"],
+                "digest": adopted["digest"], "delta": decision["delta"],
+                "interval": decision["interval"], "parent": incumbent.digest,
+                "passing": len(passing),
+                **({"reason": decision["reason"]} if decision.get("reason") else {}),
+            })
             for rec in compared_records:
                 if rec["name"] == adopted["name"]:
                     rec["status"] = "adopted"
