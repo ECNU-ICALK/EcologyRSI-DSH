@@ -13483,11 +13483,13 @@ class Evolution:
         task_groups: Mapping[str, str] | None = None,
         min_group_probe_rate: float | None = None,
         incumbent_probes: Mapping[str, Any] | None = None,
+        incumbent_template_probes: Mapping[str, Any] | None = None,
         incumbent_is_naive_template: bool = False,
     ) -> list[dict[str, Any]]:
-        """Run deterministic fast-track cross-check on ``final_stage`` for any unverified S1-only survivors
+        """Run deterministic fast-track cross-check on ``final_stage`` for any unverified S1-only FT survivors
         flagged by ``select_finalists`` (via duck-typed ``crosscheck_candidates`` attribute or per-item
-        ``needs_final_stage_crosscheck`` flag), dropping any S1 survivor that regresses on ``final_stage``."""
+        ``needs_final_stage_crosscheck`` flag), dropping any FT S1 survivor that regresses on ``final_stage``
+        while preserving non-FT workflow/shell/``agent_tool`` S1 finalists cleanly."""
 
         fin_list = [dict(it) for it in (finalists or ()) if isinstance(it, Mapping)]
         extra_xc = [
@@ -13503,6 +13505,8 @@ class Evolution:
         xc_items: list[dict[str, Any]] = []
         xc_digests: set[str] = set()
         for item in (*[it for it in fin_list if _is_xc_flagged(it)], *extra_xc):
+            if not _is_fast_track_eligible_candidate(item):
+                continue
             dig = str(item.get("digest") or "")
             if not dig or dig in xc_digests:
                 continue
@@ -13606,11 +13610,24 @@ class Evolution:
                 )
 
         xc_task_id_set = {t.id for t in final_stage_tasks}
+        # Cross-check evaluates deterministic FT candidates only, so keep deterministic FT/template
+        # incumbent probes strictly ahead of stochastic agent probes (with per-task fallback).
         xc_inc_probes = dict(incumbent_probes or {})
-        extra_ip, _ = self._incumbent_probe_summary(
-            view, incumbent.digest, extra_entries=xc_entries, task_ids=xc_task_id_set
+        if isinstance(incumbent_template_probes, Mapping):
+            for tid_tpl, p_tpl in incumbent_template_probes.items():
+                if p_tpl is not None:
+                    xc_inc_probes[str(tid_tpl)] = p_tpl
+        extra_ft_ip, _ = self._incumbent_probe_summary(
+            None, incumbent.digest, extra_entries=xc_entries, task_ids=xc_task_id_set
         )
-        xc_inc_probes.update(extra_ip)
+        xc_inc_probes.update(extra_ft_ip)
+        missing_xc_tids = xc_task_id_set - set(xc_inc_probes)
+        if missing_xc_tids:
+            fallback_ip, _ = self._incumbent_probe_summary(
+                view, incumbent.digest, extra_entries=(), task_ids=missing_xc_tids
+            )
+            for tid_fb, p_fb in fallback_ip.items():
+                xc_inc_probes.setdefault(tid_fb, p_fb)
         xc_ranked = rank_stage_candidates(
             xc_cands,
             xc_entries,
@@ -13667,7 +13684,26 @@ class Evolution:
             }
             updated["relay_origin"] = ro
             passed_xc.append(updated)
-        return [*verified_base, *passed_xc][:limit]
+        passed_by_digest = {str(it.get("digest") or ""): it for it in passed_xc if it.get("digest")}
+        merged_out: list[dict[str, Any]] = []
+        emitted: set[str] = set()
+        for item in fin_list:
+            dig = str(item.get("digest") or "")
+            if dig in xc_digests:
+                upd = passed_by_digest.get(dig)
+                if upd is not None and dig not in emitted:
+                    merged_out.append(upd)
+                    emitted.add(dig)
+            else:
+                if dig:
+                    emitted.add(dig)
+                merged_out.append(item)
+        for upd in passed_xc:
+            dig = str(upd.get("digest") or "")
+            if dig and dig not in emitted:
+                merged_out.append(upd)
+                emitted.add(dig)
+        return merged_out[:limit]
 
     def _promote_relay_finalists(
         self,
@@ -13699,12 +13735,29 @@ class Evolution:
         fin_inc_probes, fin_inc_probe_rate = self._incumbent_probe_summary(
             live_view, incumbent.digest, extra_entries=all_stage_eps
         )
+        ft_stage_inc_eps = [
+            ep
+            for st in completed_stages
+            if isinstance(st, Mapping)
+            for ep in (st.get("episodes") or ())
+            if isinstance(ep, Mapping)
+            and ep.get("role") == "incumbent"
+            and (ep.get("fast_track") or ep.get("scored_start") or st.get("fast_track"))
+        ]
+        fin_inc_tpl_probes: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(Exception):
+            fin_inc_tpl_probes.update(self._incumbent_template_probes_map(all_stage_eps, incumbent))
+        if ft_stage_inc_eps:
+            ft_stage_p, _ = self._incumbent_probe_summary(
+                None, incumbent.digest, extra_entries=ft_stage_inc_eps
+            )
+            fin_inc_tpl_probes.update(ft_stage_p)
         fin_has_probes = any(getattr(t, "probes", None) for t in getattr(self, "tasks", ())) or any(
             isinstance(ep.get("probes"), Mapping) for ep in all_stage_eps
         )
         fin_inc_is_naive = self._incumbent_is_naive_template(live_view, incumbent_digest=incumbent.digest)
         if fin_has_probes and policy.require_probes:
-            if fin_inc_probes and policy.min_probe_pass_rate is not None:
+            if (fin_inc_probes or fin_inc_tpl_probes) and policy.min_probe_pass_rate is not None:
                 # Pass protocol floor when per-task incumbent_probes are available so select_finalists /
                 # gates.py calibrates every finalist strictly against its own tested task subset.
                 fin_req_probe: float | None = round(float(policy.min_probe_pass_rate), 4)
@@ -13731,6 +13784,7 @@ class Evolution:
             task_groups=fin_task_groups or None,
             min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
             incumbent_probes=fin_inc_probes or None,
+            incumbent_template_probes=fin_inc_tpl_probes or None,
             incumbent_is_naive_template=fin_inc_is_naive,
         )
         finalists = self._crosscheck_unverified_s1_finalists(
@@ -13750,6 +13804,7 @@ class Evolution:
             task_groups=fin_task_groups or None,
             min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
             incumbent_probes=fin_inc_probes or None,
+            incumbent_template_probes=fin_inc_tpl_probes or None,
             incumbent_is_naive_template=fin_inc_is_naive,
         )
         resolved_finalists: list[tuple[str, str, dict[str, Any], Harness]] = []
@@ -14158,6 +14213,8 @@ class Evolution:
                     incumbent_probes=stage_inc_probes or None,
                     incumbent_is_naive_template=stage_inc_is_naive,
                 )
+                for row_sf in ranked:
+                    row_sf["eval_lane"] = "fast_track"
             elif split_lane:
                 # Split-Lane Two-Tier Relay: pure-template/predictor-module candidates run deterministic FT
                 # against deterministic incumbent; substantive workflow/shell candidates run paired stochastic
@@ -14286,6 +14343,8 @@ class Evolution:
                     incumbent_probes=stage_inc_probes or None,
                     incumbent_is_naive_template=stage_inc_is_naive,
                 )
+                for row_sa in ranked:
+                    row_sa["eval_lane"] = "agent"
 
             allow_ss = stage < total_stages
             leader = pick_stage_leader(

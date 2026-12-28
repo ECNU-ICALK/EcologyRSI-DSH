@@ -736,10 +736,19 @@ def evaluate_candidate_gates(
     explicit_group_floor = _finite_rate(policy.min_group_probe_rate)
     use_template_inc_probes = bool(
         isinstance(incumbent_template_probes, Mapping)
-        and incumbent_template_probes
+        and any(v is not None for v in incumbent_template_probes.values())
         and (candidate_is_template_only is None or bool(candidate_is_template_only))
     )
-    eff_inc_probes = incumbent_template_probes if use_template_inc_probes else incumbent_probes
+    if use_template_inc_probes and isinstance(incumbent_template_probes, Mapping):
+        merged_inc_probes: dict[str, Mapping[str, Any] | float | None] = (
+            dict(incumbent_probes) if isinstance(incumbent_probes, Mapping) else {}
+        )
+        for tid_tpl, val_tpl in incumbent_template_probes.items():
+            if val_tpl is not None:
+                merged_inc_probes[str(tid_tpl)] = val_tpl
+        eff_inc_probes: Mapping[str, Mapping[str, Any] | float | None] | None = merged_inc_probes
+    else:
+        eff_inc_probes = incumbent_probes
     inc_probe_baseline_tag = "template" if use_template_inc_probes else "incumbent"
 
     rows: list[
@@ -809,7 +818,12 @@ def evaluate_candidate_gates(
             p_status = str(raw_st).strip().lower() if raw_st else None
             failed_names = [str(name) for name in (getattr(pair, "failed_probes", ()) or ()) if str(name)]
             inc_entry = eff_inc_probes.get(task_id) if eff_inc_probes else None
-            if use_template_inc_probes and inc_entry is not None:
+            has_tpl_entry = bool(
+                use_template_inc_probes
+                and isinstance(incumbent_template_probes, Mapping)
+                and incumbent_template_probes.get(task_id) is not None
+            )
+            if has_tpl_entry and inc_entry is not None:
                 inc_r = _extract_incumbent_rate(inc_entry)
                 _, inc_ac_tot, inc_ac_r = (
                     _extract_active_control_info(inc_entry)
