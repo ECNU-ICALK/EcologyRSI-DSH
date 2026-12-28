@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Fig 8 · Latest v2_disjoint Accuracy vs. Counterfactual Causality Pareto Frontier</title>
+  <link rel="stylesheet" href="common.css" />
+  <style>
+    .slide {
+      width: 1200px;
+      height: 540px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .qpanel {
+      gap: 6px;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .qpanel .banner {
+      height: 40px;
+      font-size: 17.8px;
+      padding: 0 8px;
+      letter-spacing: -0.15px;
+    }
+
+    .qpanel .banner .sec {
+      font-size: 14.0px;
+      font-weight: 400;
+      font-style: italic;
+      color: #E7EFE9;
+    }
+
+    .legend-bar {
+      height: 34px;
+      flex-shrink: 0;
+      background: var(--paper-warm);
+      border: 1.8px solid var(--cream-border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 12px;
+    }
+
+    .val-halo {
+      paint-order: stroke;
+      stroke: #FDFBF5;
+      stroke-width: 4px;
+      stroke-linejoin: round;
+    }
+
+    .val-halo-mint {
+      paint-order: stroke;
+      stroke: #E8F5EC;
+      stroke-width: 4px;
+      stroke-linejoin: round;
+    }
+
+    .val-halo-blush {
+      paint-order: stroke;
+      stroke: #FDF1F2;
+      stroke-width: 4px;
+      stroke-linejoin: round;
+    }
+  </style>
+</head>
+<body>
+<div class="slide">
+
+  <svg width="0" height="0" style="position:absolute;">
+    <defs>
+      <polygon id="hero-star"
+        points="0,-10.5 2.8,-3.6 10.0,-3.2 4.3,1.5 6.2,8.5 0,4.4 -6.2,8.5 -4.3,1.5 -10.0,-3.2 -2.8,-3.6"
+        fill="#FDE88A" stroke="#154023" stroke-width="1.85" stroke-linejoin="round"/>
+      <marker id="arrow-pine" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M1,1.5 L8.5,5 L1,8.5 z" fill="#1C542F"/>
+      </marker>
+    </defs>
+  </svg>
+
+  <div class="main-grid">
+
+    <!-- ====================================================================== -->
+    <!-- PANEL (a): MICROCOSM @2 DISJOINT OOD HOLDOUT PARETO FRONTIER           -->
+    <!-- ====================================================================== -->
+    <div class="stage stage-pine-hero qpanel">
+      <div class="banner banner-pine">(a) Microcosm @2 OOD Holdout <span class="sec">(Skill vs. Active Control AC%)</span></div>
+      <div class="plot-frame">
+        <svg width="560" height="414" viewBox="0 0 560 414" style="display:block; width:100%; height:100%;">
+          <!-- Plot box: X=[0.14..0.38] -> x=62..546 (484px); Y=[24..106] -> y=346..18 (328px) -->
+          <!-- Expert line: HO=0.2820 -> x=348.4; 70% AC gate line -> y=162.0 -->
+
+          <!-- Shaded Zones -->
+          <!-- Below 70% Gate-Infeasible Zone -->
+          <rect x="62" y="162" width="484" height="184" fill="#FDF1F2"/>
+          <!-- Top-Right Target World Model Zone (Beat Expert >0.282 & AC>=70%) -->
+          <rect x="348.4" y="18" width="197.6" height="144" fill="#E8F5EC"/>
+
+          <!-- Dashed Gridlines -->
+          <g stroke="#D8D2C2" stroke-width="1.05" stroke-dasharray="3.5 3">
+            <line x1="62" y1="42.0"  x2="546" y2="42.0"/>  <!-- 100% -->
+            <line x1="62" y1="122.0" x2="546" y2="122.0"/> <!-- 80% -->
+            <line x1="62" y1="202.0" x2="546" y2="202.0"/> <!-- 60% -->
+            <line x1="62" y1="282.0" x2="546" y2="282.0"/> <!-- 40% -->
+            <line x1="102.3" y1="18" x2="102.3" y2="346"/> <!-- 0.16 -->
+            <line x1="183.0" y1="18" x2="183.0" y2="346"/> <!-- 0.20 -->
+            <line x1="263.7" y1="18" x2="263.7" y2="346"/> <!-- 0.24 -->
+            <line x1="344.3" y1="18" x2="344.3" y2="346"/> <!-- 0.28 -->
+            <line x1="425.0" y1="18" x2="425.0" y2="346"/> <!-- 0.32 -->
+            <line x1="505.7" y1="18" x2="505.7" y2="346"/> <!-- 0.36 -->
+          </g>
+
+          <!-- Zone Threshold Lines -->
+          <line x1="62" y1="162.0" x2="546" y2="162.0" stroke="#C23A43" stroke-width="2.0" stroke-dasharray="6 3.5"/>
+          <line x1="348.4" y1="18" x2="348.4" y2="346" stroke="#99721B" stroke-width="1.8" stroke-dasharray="5 3"/>
+
+          <!-- Zone Labels -->
+          <rect x="68" y="252" width="212" height="19" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.15"/>
+          <text x="174" y="265" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.6" fill="#9E252E">INFEASIBLE (AC &lt; 70% · 19/30)</text>
+
+          <rect x="366" y="22" width="174" height="20" rx="4" fill="#1C542F"/>
+          <text x="453" y="35.6" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.0" fill="#FFFFFF">TARGET ZONE (BEATS EXPERT)</text>
+
+          <!-- External Gate-Feasible Pareto Frontier Dashed Line (Expert -> Pooled Ridge -> Huber) -->
+          <polyline points="348.4,42.0 358.6,73.8 375.0,92.8" fill="none" stroke="#6B773C" stroke-width="1.8" stroke-dasharray="3.5 2.5"/>
+          <!-- Frontier Leap Arrow from External Feasible Frontier to Ours Mode A -->
+          <path d="M381,88 Q412,69 443,62" fill="none" stroke="#1C542F" stroke-width="2.1" stroke-dasharray="4 2.5" marker-end="url(#arrow-pine)"/>
+          <text x="404" y="61" text-anchor="middle" class="val-halo-mint" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#154023">+0.040</text>
+
+          <!-- ALL 26 IN-RANGE EXTERNAL BASELINES (Exact JSON coordinates) -->
+          <!-- Gate-Feasible Track II (Olive circles / Plum diamonds for DL & SciML) -->
+          <circle cx="358.6" cy="73.8"  r="5.6" fill="#6B773C" stroke="#1E2A26" stroke-width="1.45"/> <!-- Pooled_Ridge (0.2871, 92.1%) -->
+          <circle cx="375.0" cy="92.8"  r="5.8" fill="#6B773C" stroke="#1E2A26" stroke-width="1.5"/>  <!-- Huber_a10 (0.2952, 87.3%) -->
+          <polygon points="355.0,88.9 361.0,94.9 355.0,100.9 349.0,94.9" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.4"/> <!-- TabM_Pooled (0.2853, 86.8%) -->
+          <circle cx="324.5" cy="99.2"  r="4.7" fill="#6B773C" stroke="#1E2A26" stroke-width="1.2" opacity="0.88"/> <!-- LightGBM_Pooled -->
+          <circle cx="320.1" cy="111.8" r="4.7" fill="#6B773C" stroke="#1E2A26" stroke-width="1.2" opacity="0.88"/> <!-- EDM_SMap -->
+          <polygon points="291.3,106.2 296.9,111.8 291.3,117.4 285.7,111.8" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.35"/> <!-- NSM_UDE_Pulse -->
+          <circle cx="360.9" cy="130.9" r="4.6" fill="#6B773C" stroke="#1E2A26" stroke-width="1.2" opacity="0.85"/> <!-- MDR_SMap_EN -->
+          <circle cx="360.1" cy="130.9" r="4.6" fill="#6B773C" stroke="#1E2A26" stroke-width="1.2" opacity="0.85"/> <!-- MAR1 -->
+          <circle cx="332.8" cy="139.4" r="4.5" fill="#6B773C" stroke="#1E2A26" stroke-width="1.2" opacity="0.85"/> <!-- XGBoost -->
+          <polygon points="277.9,144.8 283.0,149.9 277.9,155.0 272.8,149.9" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.2" opacity="0.85"/> <!-- gLV -->
+
+          <!-- Built-in Expert (Gold Square) -->
+          <rect x="342.4" y="36.0" width="12" height="12" rx="2" fill="#C48B20" stroke="#1E2A26" stroke-width="1.6"/> <!-- expert_eq (0.2820, 100%) -->
+
+          <!-- Gate-Infeasible Points (<70% AC) -->
+          <circle cx="349.1" cy="173.2" r="4.3" fill="#B56035" stroke="#1E2A26" stroke-width="1.1" opacity="0.58"/> <!-- CatBoost_Pooled_Huber -->
+          <circle cx="360.9" cy="177.4" r="4.5" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.1" opacity="0.62"/> <!-- RealMLP_Pooled -->
+          <circle cx="341.2" cy="205.0" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.52"/> <!-- CatBoost_Pooled_RMSE -->
+          <circle cx="243.1" cy="175.3" r="4.2" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.1" opacity="0.52"/> <!-- MiRNN -->
+          <circle cx="220.0" cy="175.3" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.52"/> <!-- GPR -->
+          <circle cx="312.1" cy="264.2" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.52"/> <!-- SVR -->
+          <circle cx="300.7" cy="308.7" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.52"/> <!-- PySINDy -->
+          <circle cx="364.4" cy="285.4" r="4.5" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.60"/> <!-- Pooled_ET_Direct -->
+          <circle cx="374.2" cy="321.4" r="5.3" fill="#6B773C" stroke="#1E2A26" stroke-width="1.35" opacity="0.82"/> <!-- Pooled_ET_Residual -->
+          <rect x="83.6" y="208.9" width="9" height="9" rx="1.5" fill="#9B9587" stroke="#1E2A26" stroke-width="1.3"/> <!-- past_only_eq (0.1529, 57.1%) -->
+
+          <!-- Key Highlighted Infeasible Leaders: Foundation (Navy) & Online TTA (Terracotta Triangles) -->
+          <circle cx="394.0" cy="188.0" r="5.4" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.45"/> <!-- TabICLv2_Pooled (0.3046, 63.5%) -->
+          <circle cx="432.9" cy="194.4" r="6.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.65"/> <!-- TabPFNv2_Pooled (0.3239, 61.9%) -->
+          <polygon points="420.0,168.5 426.2,179.5 413.8,179.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.45"/> <!-- CatBoost_Online (0.3175, 66.7%) -->
+          <polygon points="437.3,287.0 443.5,298.0 431.1,298.0" fill="#B56035" stroke="#1E2A26" stroke-width="1.45"/> <!-- ExtraTrees_Online (0.3261, 37.0%) -->
+          <polygon points="502.1,187.4 508.8,199.0 495.4,199.0" fill="#B56035" stroke="#1E2A26" stroke-width="1.65"/> <!-- TabICLv2_Online (0.3582, 61.9%) -->
+
+          <!-- HERO POINT: ★ Ours · Mode A (CPU) at (0.3355, 95.0%) -> (456.3, 62.0) -->
+          <circle cx="456.3" cy="62.0" r="14.5" fill="#1C542F" opacity="0.16"/>
+          <use href="#hero-star" x="456.3" y="62.0"/>
+
+          <!-- CRISP ZERO-COLLISION CALLOUT LABELS -->
+          <!-- Ours Mode A -->
+          <rect x="387" y="111" width="152" height="41" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
+          <line x1="458" y1="73" x2="463" y2="111" stroke="#1B4D2B" stroke-width="1.4"/>
+          <text x="463" y="128" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#154023">★ Ours Mode A (CPU)</text>
+          <text x="463" y="145" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.8" fill="#1B4D2B">0.336 · AC 95% ✓</text>
+
+          <!-- Expert (Eq.) -->
+          <text x="338" y="45" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#785715">Expert (0.282, 100%)</text>
+
+          <!-- Pooled Ridge & Huber & TabM cluster -->
+          <text x="347" y="75" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="12.0" fill="#485224">Pooled Ridge (0.287, 92%)</text>
+          <text x="316" y="96" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.6" fill="#49334D">TabM / LightGBM</text>
+          <text x="278" y="116" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.6" fill="#49334D">NSM-UDE (83%)</text>
+          <text x="384" y="92" class="val-halo-mint" font-family="Georgia, serif" font-weight="700" font-size="11.4" fill="#485224">Huber</text>
+          <text x="384" y="104" class="val-halo-mint" font-family="Menlo, monospace" font-size="10.6" fill="#485224">0.295</text>
+
+          <!-- Infeasible Leaders Labels -->
+          <text x="502" y="218" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="12.0" fill="#7D3F1E">TabICLv2</text>
+          <text x="502" y="232" text-anchor="middle" class="val-halo-blush" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#7D3F1E">Online 0.358</text>
+          <text x="502" y="245" text-anchor="middle" class="val-halo-blush" font-family="Menlo, monospace" font-size="10.8" fill="#9E252E">(62% ✕)</text>
+
+          <line x1="432.9" y1="201" x2="416" y2="233" stroke="#1F4E79" stroke-width="1.15"/>
+          <text x="415" y="247" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="12.0" fill="#183D61">TabPFNv2</text>
+          <text x="415" y="261" text-anchor="middle" class="val-halo-blush" font-family="Menlo, monospace" font-size="11.0" fill="#183D61">0.324 (62% ✕)</text>
+
+          <text x="447" y="296" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#7D3F1E">ET Online</text>
+          <text x="447" y="309" class="val-halo-blush" font-family="Menlo, monospace" font-size="11.0" fill="#7D3F1E">0.326 (37% ✕)</text>
+
+          <text x="384" y="328" class="val-halo-blush" font-family="Georgia, serif" font-size="11.4" fill="#485224">ET Resid (30% ✕)</text>
+
+          <text x="98" y="218" class="val-halo-blush" font-family="Georgia, serif" font-style="italic" font-size="11.8" fill="#5A635D">Past-Only (0.153, 57%)</text>
+          <text x="68" y="339" class="val-halo-blush" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#6C746E">← 4 passive (&lt;0.14): naive, AR1, recipe, Chronos2_Short</text>
+
+          <!-- Axes & Spines -->
+          <line x1="62" y1="18" x2="62" y2="346" stroke="#1E2A26" stroke-width="2"/>
+          <line x1="62" y1="346" x2="546" y2="346" stroke="#1E2A26" stroke-width="2"/>
+
+          <!-- Y Ticks & Title -->
+          <text x="55" y="46"  text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">100%</text>
+          <text x="55" y="126" text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">80%</text>
+          <text x="55" y="166" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="12.4" fill="#C23A43">70%</text>
+          <text x="55" y="206" text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">60%</text>
+          <text x="55" y="286" text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">40%</text>
+          <text x="15" y="182" text-anchor="middle" transform="rotate(-90 15 182)" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Active Control Pass Rate (AC%)</text>
+
+          <!-- X Ticks & Title -->
+          <text x="102.3" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.16</text>
+          <text x="183.0" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.20</text>
+          <text x="263.7" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.24</text>
+          <text x="344.3" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.28</text>
+          <text x="425.0" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.32</text>
+          <text x="505.7" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.36</text>
+          <text x="304" y="384" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Unseen OOD Holdout RMSE Skill (B1_OOD_B + B2_OOD_B)</text>
+          <text x="304" y="402" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.0" fill="#5A635D">AC ≥ 70% cleanly separates all 11/30 gate-feasible from 19/30 infeasible baselines</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- ====================================================================== -->
+    <!-- PANEL (b): GREENHOUSE CONTROL v2 PARETO FRONTIER                       -->
+    <!-- ====================================================================== -->
+    <div class="stage stage-navy qpanel">
+      <div class="banner banner-navy">(b) Greenhouse Control v2 <span class="sec">(Train Skill vs. Counterfactual Probes %)</span></div>
+      <div class="plot-frame">
+        <svg width="560" height="414" viewBox="0 0 560 414" style="display:block; width:100%; height:100%;">
+          <!-- Plot box: X=[0.08..0.44] -> x=62..546 (484px); Y=[14..106] -> y=346..18 (328px) -->
+          <!-- Expert line: TR=0.2346 -> x=269.9; 70% Probe gate line -> y=146.3 -->
+
+          <!-- Shaded Zones -->
+          <!-- Below 70% Gate-Infeasible Zone -->
+          <rect x="62" y="146.3" width="484" height="199.7" fill="#FDF1F2"/>
+          <!-- Top-Right Target World Model Zone (Beat Expert >0.235 & Pr>=70%) -->
+          <rect x="269.9" y="18" width="276.1" height="128.3" fill="#E8F5EC"/>
+
+          <!-- Dashed Gridlines -->
+          <g stroke="#D8D2C2" stroke-width="1.05" stroke-dasharray="3.5 3">
+            <line x1="62" y1="39.4"  x2="546" y2="39.4"/>  <!-- 100% -->
+            <line x1="62" y1="110.7" x2="546" y2="110.7"/> <!-- 80% -->
+            <line x1="62" y1="182.0" x2="546" y2="182.0"/> <!-- 60% -->
+            <line x1="62" y1="253.3" x2="546" y2="253.3"/> <!-- 40% -->
+            <line x1="62" y1="324.6" x2="546" y2="324.6"/> <!-- 20% -->
+            <line x1="88.9"  y1="18" x2="88.9"  y2="346"/> <!-- 0.10 -->
+            <line x1="223.3" y1="18" x2="223.3" y2="346"/> <!-- 0.20 -->
+            <line x1="357.8" y1="18" x2="357.8" y2="346"/> <!-- 0.30 -->
+            <line x1="492.2" y1="18" x2="492.2" y2="346"/> <!-- 0.40 -->
+          </g>
+
+          <!-- Threshold Lines -->
+          <line x1="62" y1="146.3" x2="546" y2="146.3" stroke="#C23A43" stroke-width="2.0" stroke-dasharray="6 3.5"/>
+          <line x1="269.9" y1="18" x2="269.9" y2="346" stroke="#99721B" stroke-width="1.8" stroke-dasharray="5 3"/>
+
+          <!-- Zone Labels -->
+          <rect x="68" y="252" width="198" height="19" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.15"/>
+          <text x="167" y="265" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.5" fill="#9E252E">INFEASIBLE (Pr &lt; 70% · 25/30)</text>
+
+          <rect x="366" y="22" width="174" height="20" rx="4" fill="#1C542F"/>
+          <text x="453" y="35.6" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.0" fill="#FFFFFF">TARGET ZONE (BEATS EXPERT)</text>
+
+          <!-- ACTION-MASK CAUSAL DECOMPOSITION ARROW: Chronos-3 (516.3, 198.7) -> Ours Mode B (458.2, 70.4) -->
+          <path d="M514,189 Q509,115 470,77" fill="none" stroke="#1C542F" stroke-width="2.3" stroke-dasharray="5 3" marker-end="url(#arrow-pine)"/>
+          <rect x="446" y="102" width="95" height="28" rx="4.5" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.35"/>
+          <text x="493.5" y="114.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="10.8" fill="#154023">Action-Mask</text>
+          <text x="493.5" y="126.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.5" fill="#1B4D2B">+36pp probes!</text>
+
+          <!-- ALL 29 IN-RANGE EXTERNAL BASELINES (Exact JSON coordinates) -->
+          <!-- Gate-Feasible (5/30) -->
+          <rect x="263.9" y="33.4" width="12" height="12" rx="2" fill="#C48B20" stroke="#1E2A26" stroke-width="1.6"/> <!-- expert_eq (0.2346, 100%) -->
+          <polygon points="98.5,63.7 104.5,69.7 98.5,75.7 92.5,69.7" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.35"/> <!-- DLinear_RevIN_Exog (0.1071, 91.5%) -->
+          <polygon points="291.9,119.3 297.9,125.3 291.9,131.3 285.9,125.3" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.45"/> <!-- TabM_Control (0.2510, 75.9%) -->
+          <circle cx="294.6" cy="145.6" r="5.3" fill="#6B773C" stroke="#1E2A26" stroke-width="1.4"/> <!-- Control_Ridge (0.2530, 70.2%) -->
+          <polygon points="335.0,123.6 341.2,134.6 328.8,134.6" fill="#B56035" stroke="#1E2A26" stroke-width="1.5"/> <!-- Online_CatBoost (0.2830, 74.5%) -->
+
+          <!-- Gate-Infeasible: Active Control Failures -->
+          <polygon points="384.0,146.4 390.2,157.4 377.8,157.4" fill="#B56035" stroke="#1E2A26" stroke-width="1.45"/> <!-- Online_Control_Ridge (0.3195, 68.1%) -->
+          <circle cx="360.2" cy="168.3" r="5.4" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.45"/> <!-- TiRex2_Multivar (0.3018, 63.8%) -->
+          <polygon points="342.4,162.8 347.8,172.0 337.0,172.0" fill="#B56035" stroke="#1E2A26" stroke-width="1.15" opacity="0.72"/> <!-- Online_ExtraTrees -->
+          <circle cx="381.0" cy="191.1" r="5.3" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.4"/> <!-- TimesFM25_XReg (0.3173, 57.5%) -->
+          <circle cx="452.1" cy="198.7" r="5.8" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.55"/> <!-- Chronos2_FutureCov (0.3701, 55.3%) -->
+          <circle cx="516.3" cy="198.7" r="6.4" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.75"/> <!-- Chronos3_Small_FutureCov (0.4179, 55.3%) -->
+
+          <circle cx="268.5" cy="160.8" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.58"/> <!-- ExtraTrees -->
+          <circle cx="266.4" cy="186.0" r="4.4" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.1" opacity="0.62"/> <!-- TabICLv2 -->
+          <circle cx="262.3" cy="175.9" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.55"/> <!-- CatBoost -->
+          <circle cx="253.6" cy="201.2" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.55"/> <!-- XGBoost -->
+          <circle cx="244.6" cy="216.4" r="4.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.1" opacity="0.55"/> <!-- LightGBM -->
+          <polygon points="92.0,206.5 96.8,211.3 92.0,216.1 87.2,211.3" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.15" opacity="0.62"/> <!-- TimeXer_RevIN_Future -->
+
+          <!-- 11 Passive / Univariate Models at Y=21.3% (y=320.0, AC=0%) -->
+          <rect x="93" y="311" width="196" height="18" rx="9" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.1" stroke-dasharray="3 2"/>
+          <circle cx="279.2" cy="320.0" r="4.2" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.0" opacity="0.72"/> <!-- Chronos3_Univar -->
+          <circle cx="260.7" cy="320.0" r="4.0" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.0" opacity="0.65"/> <!-- TiRex2_Univar -->
+          <circle cx="252.2" cy="320.0" r="4.0" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.0" opacity="0.65"/> <!-- Chronos2_Univar -->
+          <circle cx="239.9" cy="320.0" r="3.8" fill="#B56035" stroke="#1E2A26" stroke-width="0.9" opacity="0.65"/> <!-- Online_EW4d -->
+          <circle cx="234.8" cy="320.0" r="3.8" fill="#1F4E79" stroke="#1E2A26" stroke-width="0.9" opacity="0.65"/> <!-- TimesFM25_Univar -->
+          <circle cx="219.5" cy="320.0" r="3.8" fill="#6B773C" stroke="#1E2A26" stroke-width="0.9" opacity="0.60"/> <!-- EWMA -->
+          <circle cx="204.8" cy="320.0" r="3.8" fill="#6B773C" stroke="#1E2A26" stroke-width="0.9" opacity="0.60"/> <!-- Anomaly-Ridge -->
+          <circle cx="199.4" cy="320.0" r="3.8" fill="#6B773C" stroke="#1E2A26" stroke-width="0.9" opacity="0.60"/> <!-- MSTL -->
+          <rect x="155.5" y="315.8" width="8.4" height="8.4" rx="1.2" fill="#9B9587" stroke="#1E2A26" stroke-width="1.15"/> <!-- past_only_eq -->
+          <circle cx="135.1" cy="320.0" r="3.8" fill="#6B773C" stroke="#1E2A26" stroke-width="0.9" opacity="0.58"/> <!-- DLinear_Proxy -->
+          <rect x="97.5" y="316.0" width="8" height="8" rx="1.2" fill="#9B9587" stroke="#1E2A26" stroke-width="1.0" opacity="0.7"/> <!-- recipe_seed -->
+
+          <!-- HERO POINTS: ★ Ours Mode B (0.3747, 91.3%) -> (458.2, 70.4) & ★ Ours Mode A (0.2495, 100%) -> (289.9, 39.4) -->
+          <circle cx="458.2" cy="70.4" r="14.5" fill="#1C542F" opacity="0.16"/>
+          <use href="#hero-star" x="458.2" y="70.4"/>
+          <circle cx="289.9" cy="39.4" r="11.0" fill="#2E7D52" opacity="0.16"/>
+          <use href="#hero-star" x="289.9" y="39.4" transform="translate(289.9,39.4) scale(0.84) translate(-289.9,-39.4)"/>
+
+          <!-- CRISP ZERO-COLLISION CALLOUT LABELS -->
+          <!-- Ours Mode B -->
+          <rect x="292" y="58" width="146" height="40" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
+          <line x1="438" y1="73" x2="448" y2="71" stroke="#1B4D2B" stroke-width="1.4"/>
+          <text x="365" y="74.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.2" fill="#154023">★ Ours Mode B (L4†)</text>
+          <text x="365" y="91.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.5" fill="#1B4D2B">0.375 · Pr 91% ✓</text>
+
+          <!-- Ours Mode A -->
+          <text x="301" y="37" class="val-halo-mint" font-family="Georgia, serif" font-weight="700" font-size="11.0" fill="#154023">Mode A†</text>
+          <text x="301" y="49" class="val-halo-mint" font-family="Menlo, monospace" font-size="9.8" fill="#1B4D2B">0.250 (100%)</text>
+
+          <!-- Expert (Eq.) -->
+          <text x="258" y="42" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="12.2" fill="#785715">Expert (0.235, 100%)</text>
+
+          <!-- DLinear_RevIN_Exog -->
+          <text x="110" y="73" class="val-halo" font-family="Georgia, serif" font-size="11.4" fill="#49334D">DLinear Exog (0.107, 91%)</text>
+
+          <!-- Gate-Feasible External (Online CatBoost, TabM, Control Ridge) -->
+          <text x="344" y="128" class="val-halo-mint" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#7D3F1E">Online CatBoost</text>
+          <text x="344" y="140" class="val-halo-mint" font-family="Menlo, monospace" font-size="10.4" fill="#7D3F1E">0.283 (74% ✓)</text>
+
+          <line x1="291.9" y1="125.3" x2="255" y2="115" stroke="#7A4C72" stroke-width="1.05"/>
+          <text x="252" y="114" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.4" fill="#49334D">TabM (0.251, 76%)</text>
+          <line x1="294.6" y1="145.6" x2="256" y2="136" stroke="#6B773C" stroke-width="1.05"/>
+          <text x="252" y="138" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.2" fill="#485224">Ctrl Ridge (70%)</text>
+
+          <!-- Infeasible Foundation / Online Models -->
+          <text x="506" y="219" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">Chronos-3</text>
+          <text x="506" y="233" text-anchor="middle" class="val-halo-blush" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#183D61">0.418 (55% ✕)</text>
+
+          <line x1="452.1" y1="205" x2="438" y2="252" stroke="#1F4E79" stroke-width="1.1"/>
+          <text x="438" y="266" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="11.4" fill="#183D61">Chronos-2</text>
+          <text x="438" y="279" text-anchor="middle" class="val-halo-blush" font-family="Menlo, monospace" font-size="10.6" fill="#183D61">0.370 (55% ✕)</text>
+
+          <line x1="390" y1="154" x2="401" y2="161" stroke="#B56035" stroke-width="1.0"/>
+          <text x="403" y="165" class="val-halo-blush" font-family="Georgia, serif" font-size="10.4" fill="#7D3F1E">Online Ridge (68%)</text>
+
+          <line x1="381.0" y1="197" x2="348" y2="225" stroke="#1F4E79" stroke-width="1.05"/>
+          <text x="336" y="239" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-size="11.2" fill="#183D61">TimesFM-2.5 (57% ✕)</text>
+          <text x="351" y="182" text-anchor="end" class="val-halo-blush" font-family="Georgia, serif" font-size="11.0" fill="#183D61">TiRex-2 (64%)</text>
+
+          <!-- Passive Group Label -->
+          <text x="216" y="302" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="11.2" fill="#9E252E">11 Passive / Univariate Models (AC = 0% · Pr = 21%)</text>
+          <text x="540" y="339" text-anchor="end" class="val-halo-blush" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#6C746E">← naive (0.00, 20%) · † pre-423be42 train</text>
+
+          <!-- Axes & Spines -->
+          <line x1="62" y1="18" x2="62" y2="346" stroke="#1E2A26" stroke-width="2"/>
+          <line x1="62" y1="346" x2="546" y2="346" stroke="#1E2A26" stroke-width="2"/>
+
+          <!-- Y Ticks & Title -->
+          <text x="55" y="43.5"  text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">100%</text>
+          <text x="55" y="114.5" text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">80%</text>
+          <text x="55" y="150.5" text-anchor="end" font-family="Menlo, monospace" font-weight="700" font-size="12.4" fill="#C23A43">70%</text>
+          <text x="55" y="186"   text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">60%</text>
+          <text x="55" y="257"   text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">40%</text>
+          <text x="55" y="328.5" text-anchor="end" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">20%</text>
+          <text x="15" y="182" text-anchor="middle" transform="rotate(-90 15 182)" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Counterfactual Probe Pass Rate (%)</text>
+
+          <!-- X Ticks & Title -->
+          <text x="88.9"  y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.10</text>
+          <text x="223.3" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.20</text>
+          <text x="357.8" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.30</text>
+          <text x="492.2" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.40</text>
+          <text x="304" y="384" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Train RMSE Skill (8 Compartments · HEAD 423be42+)</text>
+          <text x="304" y="402" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="12.0" fill="#5A635D">Pr ≥ 70% cleanly separates all 5/30 gate-feasible from 25/30 infeasible baselines</text>
+        </svg>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- Shared Horizontal Legend Bar -->
+  <div class="legend-bar">
+    <svg width="1156" height="24" viewBox="0 0 1156 24" style="display:block;">
+      <use href="#hero-star" x="14" y="12" transform="translate(14,12) scale(0.72) translate(-14,-12)"/>
+      <text x="27" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#154023">Track IV · Ours (Self-Evolved)</text>
+
+      <circle cx="240" cy="12" r="5.3" fill="#1F4E79" stroke="#1E2A26" stroke-width="1.35"/>
+      <text x="251" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#183D61">Track I · Foundation (FM)</text>
+
+      <polygon points="445,6.5 451,17.5 439,17.5" fill="#B56035" stroke="#1E2A26" stroke-width="1.3"/>
+      <text x="458" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#7D3F1E">Track III · R3 Online (TTA)</text>
+
+      <circle cx="662" cy="12" r="5.2" fill="#6B773C" stroke="#1E2A26" stroke-width="1.3"/>
+      <text x="673" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#485224">Track II · Trees / Ridge / Ecology</text>
+
+      <polygon points="908,6.2 914,12 908,17.8 902,12" fill="#7A4C72" stroke="#1E2A26" stroke-width="1.3"/>
+      <text x="920" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#49334D">Deep / SciML</text>
+
+      <rect x="1032" y="6.5" width="11" height="11" rx="2" fill="#C48B20" stroke="#1E2A26" stroke-width="1.4"/>
+      <text x="1049" y="16.2" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#785715">Expert (Eq.)</text>
+    </svg>
+  </div>
+
+</div>
+</body>
+</html>

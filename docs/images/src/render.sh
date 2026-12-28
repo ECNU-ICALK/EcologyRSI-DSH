@@ -33,7 +33,7 @@ render_one() {
 
 TARGETS=("$@")
 if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=("fig1" "fig2" "fig3" "fig4" "fig5" "fig6")
+  TARGETS=("fig1" "fig2" "fig3" "fig4" "fig5" "fig6" "fig7" "fig8")
 fi
 
 RENDERED_FILES=()
@@ -63,8 +63,16 @@ for t in "${TARGETS[@]}"; do
       render_one "fig6.html" "fig6-external-baselines-leaderboard.png" 1200 860
       RENDERED_FILES+=("fig6-external-baselines-leaderboard.png")
       ;;
+    fig7)
+      render_one "fig7.html" "fig7-latest-benchmark-comparison.png" 1200 770
+      RENDERED_FILES+=("fig7-latest-benchmark-comparison.png")
+      ;;
+    fig8)
+      render_one "fig8.html" "fig8-latest-pareto-frontier.png" 1200 540
+      RENDERED_FILES+=("fig8-latest-pareto-frontier.png")
+      ;;
     *)
-      echo "ERROR: Unknown figure target '$t' (expected fig1..fig6)" >&2
+      echo "ERROR: Unknown figure target '$t' (expected fig1..fig8)" >&2
       exit 1
       ;;
   esac
