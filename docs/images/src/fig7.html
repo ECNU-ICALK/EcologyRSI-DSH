@@ -112,7 +112,7 @@
         <svg width="560" height="516" viewBox="0 0 560 516" style="display:block; width:100%; height:100%;">
           <!-- Scale: 0.00 -> x=176, 0.40 -> x=408 (580 px/unit). 12 rows: y_top = 42 + i*31, h=20 -->
           <!-- Top Protocol Subtitle -->
-          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="13.2" fill="#4A5550">Unseen OOD Holdout (<tspan font-family="Menlo, monospace" font-style="normal" font-size="12.4">B1_OOD_B + B2_OOD_B</tspan>) · Exact same-split · 11/30 external feasible</text>
+          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.6" fill="#4A5550">OOD Holdout (<tspan font-family="Menlo, monospace" font-style="normal" font-size="11.9">B1_OOD_B + B2_OOD_B</tspan>) · Same-split · 11/30 external feasible (suite AC%)</text>
 
           <!-- Column Headers -->
           <text x="176" y="34.5" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#154023">Holdout Skill <tspan font-weight="400" fill="#5A635D">(higher is better)</tspan></text>
@@ -245,7 +245,7 @@
       <div class="plot-frame">
         <svg width="560" height="516" viewBox="0 0 560 516" style="display:block; width:100%; height:100%;">
           <!-- Scale: 0.00 -> x=176, 0.45 -> x=408 (515.56 px/unit). 12 rows: y_top = 42 + i*31, h=20 -->
-          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="13.2" fill="#4A5550">8 Train Compartments · External: HEAD <tspan font-family="Menlo, monospace" font-style="normal" font-size="12.2">423be42+</tspan> L4 (5/30 feasible) · † pre-423be42</text>
+          <text x="10" y="16.5" font-family="Georgia, serif" font-style="italic" font-size="12.7" fill="#4A5550">8 Train Compartments · External: HEAD <tspan font-family="Menlo, monospace" font-style="normal" font-size="11.9">423be42+</tspan> L4 (5/30 suite feasible) · † pre-423be42</text>
 
           <!-- Column Headers -->
           <text x="176" y="34.5" font-family="Georgia, serif" font-weight="700" font-size="13.4" fill="#183D61">Train Skill <tspan font-weight="400" fill="#5A635D">(higher is better)</tspan></text>
@@ -369,7 +369,7 @@
           <rect x="8" y="444" width="544" height="63" rx="6" fill="#E5EFF9" stroke="#1F4E79" stroke-width="1.55"/>
           <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.3" fill="#183D61">Mode B (Action-Mask Chronos-3): #1 Gate-Feasible (<tspan font-family="Menlo, monospace">+0.092</tspan> vs CatBoost)</text>
           <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.9" fill="#1E2A26">0/9 External FMs pass probes · Mode A (CPU) hits <tspan font-family="Menlo, monospace" font-weight="700" fill="#154023">100%</tspan> probes in 2 gens</text>
-          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.7" fill="#4A5550">† Pre-423be42 train (expert_eq 0.232 vs 0.235) · holdout pending · 0.00% viol</text>
+          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.2" fill="#4A5550">† Pre-423be42 train (exp 0.232 vs 0.235; pre vent→temp fix) · holdout pending · 0% viol</text>
         </svg>
       </div>
     </div>
@@ -393,29 +393,32 @@
             <line x1="455" y1="6" x2="455" y2="82"/> <!-- +0.10 -->
           </g>
 
-          <!-- Row 1: Expert (V28) -0.0669 -> x=238.0..325 -->
-          <text x="158" y="18.5" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#7D3F1E">Expert (V28)</text>
-          <path d="M325,8 H242 Q238,8 238,12 V17 Q238,21 242,21 H325 Z" fill="#C46B48" stroke="#7D3F1E" stroke-width="1.3"/>
-          <text x="232" y="18.5" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.3" fill="#7D3F1E">-0.067</text>
+          <!-- Row 1: Expert (V28‡) -0.0669 -> x=238.0..325 (Gold, matching Expert key) -->
+          <text x="172" y="18.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#785715">Expert (V28‡)</text>
+          <path d="M325,8 H242 Q238,8 238,12 V17 Q238,21 242,21 H325 Z" fill="#C48B20" stroke="#6E4E0D" stroke-width="1.35"/>
+          <text x="232" y="18.5" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#785715">-0.067</text>
+          <text x="334" y="18.0" font-family="Georgia, serif" font-style="italic" font-size="11.2" fill="#6C746E">‡ pre-V30 chla log1p · Naive = 0.000</text>
 
-          <!-- Row 2: Gen-0 Seed +0.0524 -> x=325..393.1 -->
-          <text x="158" y="38" text-anchor="end" font-family="Georgia, serif" font-size="12.8" fill="#4A5550">Naive / Gen-0 Seed</text>
-          <path d="M325,27.5 H389.1 Q393.1,27.5 393.1,31.5 V36.5 Q393.1,40.5 389.1,40.5 H325 Z" fill="#D9CCA2" stroke="#6E6339" stroke-width="1.3"/>
-          <text x="399" y="38" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.3" fill="#4F4523">+0.052 <tspan font-weight="400" fill="#6C746E">(Naive 0.000 · Pr 62.5%)</tspan></text>
+          <!-- Row 2: Gen-0 Seed (L4) +0.0524 -> x=325..393.1 (Hatched = Gate-Infeasible Pr 62.5% < 70%) -->
+          <text x="172" y="38" text-anchor="end" font-family="Georgia, serif" font-size="12.6" fill="#5A635D">Gen-0 Seed (L4)</text>
+          <path d="M325,27.5 H389.1 Q393.1,27.5 393.1,31.5 V36.5 Q393.1,40.5 389.1,40.5 H325 Z" fill="url(#hatch-grey)" stroke="#706A5E" stroke-width="1.3" stroke-dasharray="3.5 2"/>
+          <text x="399" y="38" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#5A635D">+0.052</text>
+          <rect x="462" y="26.5" width="96" height="15.5" rx="3.5" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.2"/>
+          <text x="510" y="37.7" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#9E252E">Pr 62.5% ✕</text>
 
-          <!-- Row 3: Mode A (CPU) +0.0651 -> x=325..409.6 -->
-          <text x="158" y="57.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.8" fill="#154023">Ours · Mode A (CPU)</text>
-          <path d="M325,47 H405.6 Q409.6,47 409.6,51 V56 Q409.6,60 405.6,60 H325 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.45"/>
-          <text x="416" y="57.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.3" fill="#154023">+0.065</text>
-          <rect x="478" y="46" width="96" height="15.5" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.2"/>
-          <text x="526" y="57.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.4" fill="#154023">Pr 79.2% ✓</text>
+          <!-- Row 3: Mode A G1 Cand. (CPU, un-adopted) +0.0589 -> x=325..401.6 -->
+          <text x="172" y="57.5" text-anchor="end" font-family="Georgia, serif" font-size="12.4" fill="#2A5E3E">Mode A G1 Cand. (CPU)</text>
+          <path d="M325,47 H397.6 Q401.6,47 401.6,51 V56 Q401.6,60 397.6,60 H325 Z" fill="#6F9F81" stroke="#154023" stroke-width="1.3" stroke-dasharray="3.5 2"/>
+          <text x="408" y="57.5" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.2" fill="#2A5E3E">+0.059</text>
+          <rect x="462" y="46" width="182" height="15.5" rx="3.5" fill="#EEF6F0" stroke="#2E7D52" stroke-width="1.15" stroke-dasharray="3 2"/>
+          <text x="553" y="57.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.0" fill="#1E5233">Pr 79.2% ✓ (un-adopted)</text>
 
-          <!-- Row 4: ★ Mode B (L4 G1) +0.0954 -> x=325..449.0 -->
-          <use href="#evo-star" x="20" y="73" transform="translate(20,73) scale(0.82) translate(-20,-73)"/>
-          <text x="158" y="77" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="13.0" fill="#183D61">Ours · Mode B (L4)</text>
-          <path d="M325,66 H445.0 Q449.0,66 449.0,70 V75 Q449.0,79 445.0,79 H325 Z" fill="#1F4E79" stroke="#0F2A45" stroke-width="1.65"/>
-          <text x="455" y="77" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#183D61">+0.095</text>
-          <rect x="514" y="64.5" width="228" height="16.5" rx="3.5" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.4"/>
+          <!-- Row 4: ★ Ours · Mode B (L4 G1 Adopted) +0.0954 -> x=325..449.0 (Pine Green = Track IV Ours!) -->
+          <use href="#evo-star" x="14" y="73" transform="translate(14,73) scale(0.84) translate(-14,-73)"/>
+          <text x="172" y="77" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.9" fill="#154023">Ours · Mode B (L4 G1)</text>
+          <path d="M325,66 H445.0 Q449.0,66 449.0,70 V75 Q449.0,79 445.0,79 H325 Z" fill="#1C542F" stroke="#0F2E19" stroke-width="1.65"/>
+          <text x="455" y="77" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.6" fill="#154023">+0.095</text>
+          <rect x="514" y="64.5" width="228" height="16.5" rx="3.5" fill="#FDE88A" stroke="#1B4D2B" stroke-width="1.45"/>
           <text x="628" y="76.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.2" fill="#154023">89.6% ✓ · 7/8 &gt; Exp · 0% viol</text>
 
           <!-- Zero Spine & Axis -->

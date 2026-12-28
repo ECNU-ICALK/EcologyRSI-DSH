@@ -23,34 +23,28 @@
 
 ## 核心实验结果：我们做到什么程度？
 
-> **口径与两把尺子（仅展示最新数据集划分）**：本节仅汇报最新协议与划分下的主线结果——微宇宙 **`@2` 物理孔零交集**（`microcosm.control.world_model@2`）、温室 **`HEAD 423be42+`**（`greenhouse.control.climate@1`）与 **NEON 野外稀疏传感器湖泊**（`aquatics.neon.daily@1`）；历史切分（`@1` / `v1` / 封存演进）已归档至[技术附录](docs/technical-appendix.md#附录-d-全量最新实验法医账本与逐代逐任务对比)。所有外部基准均在同一零泄漏 `model_selection` 裁判下完成（**`120/120 valid_ok`、`0` 错误**，覆盖 7 大方法家族 · 38 篇文献，且全部基础模型通过形状扰动 `verify_batch_independence` 实测校验）。
-> - **预测精度 `skill ∈ [-1, 1]`**：对称 RMSE 相对技能（`0.00` 为朴素基线，越高越好；超过人工机理专家 `expert_equal_history` 才算优于专家建模）。
-> - **门控可行（Gate-Feasible ✅）**：必须同时满足 **总反事实探针 `≥ 70%`**、**主动控制探针 `AC ≥ 70%`** 且 **裁剪前物理违约 `≤ 5%`**；低于门控者记为不可行（❌）。
+> **口径与两把尺子（仅展示最新数据集划分）**：仅汇报最新协议下的主线结果——微宇宙 **`@2` 物理孔零交集**（`microcosm.control.world_model@2`）、温室 **`HEAD 423be42+`**（`greenhouse.control.climate@1`）与 **NEON 稀疏湖泊**（`aquatics.neon.daily@1`）；历史切分（`@1` / `v1` / 封存演进）已归档至[技术附录](docs/technical-appendix.md#附录-d-全量最新实验法医账本与逐代逐任务对比)。外部 30 模型基准均在同一零泄漏 `model_selection` 裁判下实测（**`120/120 valid_ok`、`0` 错误**，7 大方法家族 · 38 篇文献，全量通过形状扰动 `verify_batch_independence` 校验）：
+> - **预测精度 `skill ∈ [-1, 1]`**：对称 RMSE 相对技能（`0.00` 为朴素基线，超过人工机理专家 `expert_equal_history` 才算优于专家建模）。
+> - **门控可行（Gate-Feasible ✅）**：必须同时满足 **总反事实探针 `≥ 70%`**、**主动控制 `AC ≥ 70%`** 与 **裁剪前物理违约 `≤ 5%`**；低于门控者记为不可行（❌）。
 
 ![最新数据集划分头对头对比：微宇宙 @2 物理孔零交集 OOD 留出、温室控制 v2 与 NEON 稀疏湖泊上本项目自进化 vs 30 项现有方法](docs/images/fig7-latest-benchmark-comparison.png)
 
 ![精度–因果帕累托前沿：最新 v2_disjoint 120 项外部基线（7 大方法家族）与本项目自进化在微宇宙 @2 与温室控制上的可行前沿对比](docs/images/fig8-latest-pareto-frontier.png)
 
-### 一眼看清当前水平（对比 30 项现有方法）
+### 最新数据集划分：本项目 vs 30 项现有方法定位总览
 
-1. **微宇宙 `@2` 物理孔零交集（纯 CPU 自进化即登顶门控可行 #1 & 全静态基线 #1）**
-   - 30 项 CPU+GPU 外部基线中仅 **`11/30`** 通过主动控制门控，总榜前 7（含 `TabICLv2_Online`、`TabPFNv2_Pooled`、`TabICLv2_Pooled`、`RealMLP_Pooled`）全部因主动控制探针 `<70%` 被拦截。
-   - **纯 CPU Mode A（V34 10 代 `8142e490`）** 在与最新 `v2_disjoint` 完全同划分的**独立未见 OOD 留出集（`B1_OOD_B + B2_OOD_B`）** 达 **`0.3355`**（较 Seed `+0.1045`，95% CI `[+0.0718, +0.1302]`，**`15/15` 目标×时距格全正**，探针 **`96.4%`** / 主动控制 **`95.0%`** / 违约 **`0.00%`**），领先全部 11 项门控可行外部基线（较留出榜首 `Huber_a10 0.2952` **`+0.040`**、较总榜可行第一 `Pooled_Ridge 0.2871` **`+0.048`**、较 GPU `TabM 0.2853` **`+0.050`**、较机理专家 `0.2820` **`+0.054`**），并以**纯 CPU 反超全部 26 项静态（`R2_static`）CPU+GPU 基线**（含无门控 GPU 基础模型 `TabPFNv2_Pooled 0.3239 ❌`）。
-2. **温室控制 v2（Mode B 动作掩码打通基础模型“高精度–低因果”断层，领先外部可行最强 `+0.092`）**
-   - 在最新 `HEAD 423be42+`（NVIDIA L4 `sm_89`）30 模型实测中，仅 **`5/30`** 门控可行；全部 9 项基础模型（`Chronos3_Small_FutureCov 0.4179`、`Chronos2_FutureCov 0.3701`、`TimesFM25_XReg 0.3173`、`TiRex2_Multivar 0.3018`）均因探针 `55%–64%` 失败，12 项纯历史/单变量模型主动控制严格为 **`0%`**。
-   - **Mode B（L4 GPU，V32 G3 `4f599616`†）** 自主调用 `chronos3_cov` 并演化出**动作掩码因果分解**，仅 3 代由 Seed `0.1603` 跃升至 **`0.3747`**（探针 **`91.3%`** / 主动控制 **`89.1%`** / 违约 **`0.00%`**），以仅 `-0.043` 的精度代价换来 **`+36pp`** 探针跃迁，大幅领先外部门控可行榜首 `Online_CatBoost`（`0.2830`，TTA）**`+0.092`**、静态可行榜首 `Control_Ridge`（`0.2530`）**`+0.122`** 及同期专家（`0.2321`）**`+0.143`**（8/8 全胜）；纯 CPU **Mode A（V28 G2†）** 2 代达 **`0.2495`**（**`100%`** 探针），追平 GPU `TabM`。
-3. **NEON 野外稀疏传感器湖泊（真实 NOAA GEFS + 逐格准入，首代大胜专家）**
-   - **Mode B（L4 GPU，G1 `e3451dbe`）** 首代即达 **`+0.0954`**（`89.6%` 物理探针、`0.00%` 亨利定律违约，7/8 站胜朴素基线 `0.0000` 与同期专家 `-0.0669`；G3 S1 4 站子集达 `+0.0995` / `100%`），纯 CPU **Mode A** 在任 `+0.0651`（`79.2%` 探针）。
+| 最新基准 | 最优模式 | 同口径 `skill` · 门控 | vs 可行 SOTA | vs 无门控 SOTA & 专家 |
+| --- | --- | --- | --- | --- |
+| **微宇宙 `@2` 物理孔隔离**<br>未见 OOD 留出 · 11/30 可行 | **Mode A**<br>纯 CPU · V34 | 留出 **`0.3355`** *(训 `0.3275`\*)*<br>`96.4%` 探针 · `95.0%` AC · `0%` 违约 ✅ | **`+0.040`** vs `Huber_a10` (`0.2952`)<br>**`+0.048`** vs `Pooled_Ridge` (`0.2871`) | **`+0.012`** 胜静态 `TabPFNv2` (`0.3239`❌)<br>`-0.023` 负 `TabICLv2_Online` (`0.3582`❌)<br>**`+0.0535`** 胜专家 (`0.2820` · 15/15 正) |
+| **温室控制 v2**<br>8 训隔间 · 5/30 可行 | **Mode B** *(L4†)*<br>**Mode A** *(CPU†)* | 训 **`0.3747`** · `91.3%` / `89.1%` AC ✅<br>训 **`0.2495`** · `100%` / `100%` AC ✅ | **`+0.092`** vs `Online_CatBoost` (`0.2830`)<br>**`+0.122`** vs `Control_Ridge` (`0.2530`) | `-0.043` 负裸 `Chronos3_Cov` (`0.4179`❌)<br>*(0/9 裸基础模型通过探针门控)*<br>**`+0.1426`** 胜同期专家 (`0.2321` · 8/8 胜) |
+| **NEON 稀疏湖泊 v2**<br>8 站 + NOAA GEFS | **Mode B** *(L4 G1)*<br>*(Mode A 待采纳‡)* | 训 **`+0.0954`** *(G3 S1 `+0.0995`)*<br>`89.6%` 物理探针 · `0%` 违约 ✅ | 野外稀疏逐格准入 + 真实 GEFS<br>*(G2 模板 `+0.0807` · `91.7%` 探针)* | **`+0.1624`** 胜同期专家 (`-0.0669`‡ · 7/8)<br>*(外部 30 模型基线待扩展至水域)* |
 
-### 最新数据集划分：本项目 vs 现有方法定位总览
+**核心定位结论**：
+- **微宇宙 `@2`（纯 CPU 登顶可行 #1 & 全静态 #1）**：30 项 CPU+GPU 外部基线中仅 `11/30` 通过主动控制门控，总榜前 7 全部因 `AC < 70%` 被拦截；纯 CPU Mode A（V34 10 代 `8142e490`）在完全同划分未见 OOD 留出集较 Seed 提升 `+0.1045`（95% CI `[+0.0718, +0.1302]`），以纯 CPU 反超全部 `11/11` 门控可行与 `26/26` 静态 CPU+GPU 基线（含 GPU `TabM 0.2853` 与无门控 `TabPFNv2 0.3239 ❌`）。
+- **温室控制 v2（Mode B 动作掩码弥合 `+36pp` 因果断层）**：最新 `HEAD 423be42+`（L4）30 模型实测中仅 `5/30` 门控可行，全部 9 项基础模型（含 `Chronos3_Small_FutureCov 0.4179`）均因探针 `55%–64%` 失败、12 项纯历史模型主动控制为 `0%`；Mode B（V32 G3 `4f599616`†）自主调用 `chronos3_cov` 并演化出动作掩码因果分解，仅以 `-0.043` 精度代价换来 `+36pp` 探针跃迁并领先外部门控可行榜首 `+0.092`；纯 CPU Mode A（V28 G2†）2 代即达 `100%` 探针并追平 GPU `TabM`（`0.2510`）。
+- **NEON 野外稀疏湖泊（首代即大胜专家）**：Mode B（L4 G1 `e3451dbe`）首代以 `0.00%` 亨利定律违约在 7/8 站击败朴素基线与同期专家；同口径透明说明如下。
 
-| 最新基准（协议） | 本项目最优（模式） | 同口径 `skill` | 探针 / AC / 违约 | 对比现有门控可行 SOTA | 对比无门控外部 SOTA | 对比机理专家 |
-| --- | --- | ---: | ---: | --- | --- | --- |
-| **微宇宙 `@2` 物理孔隔离**<br>`microcosm.control.world_model@2` | **Mode A（纯 CPU · V34）** | 留出 **`0.3355`**<br>*(训 `0.3275`\*)* | `96.4% / 95.0% / 0%` ✅ | **`+0.040`** vs `Huber_a10` (`0.2952`)<br>**`+0.048`** vs `Pooled_Ridge` (`0.2871`) | **`+0.012`** 胜静态 `TabPFNv2` (`0.3239` ❌)<br>`-0.023` 负 `TabICLv2_Online` (`0.3582` ❌) | **`+0.0535`** (`0.2820`)<br>15/15 格全正 |
-| **温室控制 v2**<br>`greenhouse.control.climate@1` | **Mode B（L4 · V32†）**<br>**Mode A（CPU · V28†）** | 训 **`0.3747`**<br>训 **`0.2495`** | `91.3% / 89.1% / 0%` ✅<br>`100% / 100% / 0%` ✅ | **`+0.092`** vs `Online_CatBoost` (`0.2830`)<br>**`+0.122`** vs 静态 `Control_Ridge` (`0.2530`) | `-0.043` 负裸 `Chronos3_Cov` (`0.4179` ❌)<br>*(裸 TSFM 探针 `55%–64%`，0/9 可行)* | **`+0.1426`** (`0.2321`)<br>8/8 隔间全胜 |
-| **NEON 稀疏湖泊 v2**<br>`aquatics.neon.daily@1` | **Mode B（L4 · G1）**<br>**Mode A（CPU）** | 训 **`+0.0954`**<br>训 **`+0.0651`** | `89.6% / 89.6% / 0%` ✅<br>`79.2% / 79.2% / 0%` ✅ | 野外稀疏逐格准入 + 真实 NOAA GEFS<br>*(G3 S1 4 站达 `+0.0995` / `100%`)* | — *(外部基线待扩展至水域)* | **`+0.1624`** vs 同期专家 (`-0.0669`) · 7/8 胜 |
-
-> *同口径透明说明*：`*` 微宇宙 `@2` 的未见 OOD 留出集（`B1_OOD_B + B2_OOD_B`）在 V34 与 V35+ `ecogym.loaders/6` 间 100% 同划分（`expert_equal_history` 同为 `0.2820`），训集 `0.3275` 产自 V34（同期专家 `0.2391` vs V35+ `0.2304`）；`†` 温室 Mode B / Mode A 训集结果先于 `423be42` 温室数据清洗（同期专家 `0.2321` vs 清洗后 `0.2346`），留出验收待基于最新代码补测。
+> *同口径透明说明*：`*` 微宇宙 `@2` 未见 OOD 留出集（`B1_OOD_B + B2_OOD_B`）在 V34 与 V35+ `ecogym.loaders/6` 间 100% 同划分（`expert_equal_history = 0.2820`），训集 `0.3275` 产自 V34（同期专家 `0.2391` vs V35+ `0.2304`）；`†` 温室 Mode B / Mode A 训集结果先于 `423be42` 温室数据清洗（`expert_equal_history 0.2321 → 0.2346`）与 `vent→temp` 零响应探针收紧，最新代码上的留出验收待补测；`‡` NEON 专家 `-0.0669` 为 V28 运行时基线（先于 V30 `chla` 对数校准），Mode A（`evo:8fa803a97dbb`）尚无正式采纳代（G0 Seed `+0.0407` / G1 候选 `+0.0589`、`79.2%` 探针未采纳）。
 
 > **跳转到完整榜单、30 模型细节图与历史归档**：
 > - **完整 120 项最新 `v2_disjoint` 外部基线总榜与配对检验** → [`benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md)（全量分图：[30 模型双域总览](benchmarks/external_baselines/results_v2_control_disjoint/plots/benchmark-control-v2-overview.png) · [温室 30 模型 Train/Holdout/Strata](benchmarks/external_baselines/results_v2_control_disjoint/plots/benchmark-control-v2-greenhouse.png) · [微宇宙 `@2` 30 模型 Train/Holdout/Shock](benchmarks/external_baselines/results_v2_control_disjoint/plots/benchmark-control-v2-microcosm.png) · [双域探针详图](benchmarks/external_baselines/results_v2_control_disjoint/plots/benchmark-control-v2-cross-domain.png) · [38 篇文献与一键复现](benchmarks/external_baselines/README.md)）
