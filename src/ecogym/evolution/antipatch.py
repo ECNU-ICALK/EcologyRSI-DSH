@@ -120,9 +120,78 @@ _SYMPTOM_BOILERPLATE_RE = re.compile(
 _SYMPTOM_ONLY_HINT_RE = re.compile(
     r"(?:仅|只)(?:针对|修补|修复).{0,12}(?:单(?:个)?任务|单(?:个)?回合|该任务|这(?:个|几)个任务|报错|负分)"
     r"|(?:单任务|单回合).{0,8}(?:打补丁|特判|硬裁剪)"
-    r"|\b(?:patch(?:ing)?|hotfix|band[- ]?aid)\s+(?:for|on)\s+(?:one|single|this)\s+(?:task|episode)\b",
+    r"|\b(?:patch(?:ing)?|hotfix|band[- ]?aid)\s+(?:for|on)\s+"
+    r"(?:(?:a|the)\s+)?(?:one|single|this)\s+(?:task|episode)\b",
     re.IGNORECASE,
 )
+_CLAUSE_BREAK_RE = re.compile(r"[。；;!?！？\n]")
+_ADVERSATIVE_PIVOT_RE = re.compile(
+    r"(?:但是|然而|不过|但|\b(?:but|however|yet)\b)",
+    re.IGNORECASE,
+)
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不依赖|不针对|不做|不用|不再|并非|不是|而非|而不是|避免|拒绝|杜绝|禁止|消除|移除|去除|无(?:需|须)?|"
+    r"\b(?:not|never|avoid(?:ing)?|without|no|non[- ]?|rather\s+than|instead\s+of|eliminat(?:e|es|ed|ing))\b)"
+    r"[^。；;!?！？\n]{0,28}$",
+    re.IGNORECASE,
+)
+_REGEX_CALL_ATTRS: frozenset[str] = frozenset({"search", "match", "compile", "fullmatch", "findall", "sub"})
+_REGEX_META_HINT_RE = re.compile(r"(?:\||\.\*|\.\+|\(\?|\\b|\\d|\\w|\\s|\[[^\]]+\])")
+_REGEX_ESCAPE_RE = re.compile(r"\\.")
+_REGEX_CHARCLASS_RE = re.compile(r"\[[^\]]*\]")
+_REGEX_FLAG_GROUP_RE = re.compile(r"\(\?[a-zA-Z-]+\)")
+_GENERIC_SCHEMA_TOKENS: frozenset[str] = frozenset({
+    "time", "timestamp", "datetime", "date", "step", "steps", "index", "idx",
+    "mean", "median", "mode", "std", "var", "min", "max", "sum", "count", "rank",
+    "value", "values", "val", "vals", "data", "item", "items", "name", "names",
+    "target", "targets", "column", "columns", "col", "cols", "role", "roles",
+    "feature", "features", "feat", "exog", "exogenous", "action", "actions",
+    "control", "controls", "ctrl", "state", "states", "environment", "forecast",
+    "future", "past", "history", "horizon", "horizons", "bounds", "baseline",
+    "baselines", "unit", "units", "label", "labels", "task", "tasks", "title",
+    "spec", "specs", "series", "panel", "segment", "segment_id", "episode",
+    "group", "groups", "strata", "weight", "weights", "scale", "scales",
+    "delta", "diff", "rate", "ratio", "level", "trend", "drift", "shift",
+    "lag", "lags", "lead", "leads", "roll", "rolling", "window", "season",
+    "season_steps", "history_steps", "known_future_columns", "known_future_specs",
+    "future_pairings", "vintage", "true", "false", "none", "null", "nan",
+    "float", "int", "str", "list", "dict", "bool", "type", "kind", "scope",
+    "status", "error", "errors", "score", "scores", "pred", "preds", "model",
+    "resid", "residual", "base", "anchor", "norm", "linear", "ridge", "tree",
+    "next", "prev", "curr", "current", "last", "first", "init", "start", "end",
+    "total", "all", "any", "high", "low", "upper", "lower", "left", "right",
+    "input", "output", "signal", "sensor", "raw", "clean", "valid", "test", "train",
+})
+
+
+def format_attribution_enum_reference() -> str:
+    """Return canonical, auto-generated Markdown reference for attribution enums (SSoT)."""
+
+    rc_list = ", ".join(f"`{v}`" for v in ROOT_CAUSE_CLASSES)
+    cf_list = ", ".join(f"`{v}`" for v in CAPABILITY_FORMS)
+    return (
+        f"- `root_cause_class` 合法枚举：{rc_list}\n"
+        f"- `capability_form` 合法枚举：{cf_list}"
+    )
+
+
+def _has_unnegated_symptom_hint(text: str) -> bool:
+    """True when ``text`` asserts a single-task/episode patch without an immediately preceding negation."""
+
+    if not text:
+        return False
+    for match in _SYMPTOM_ONLY_HINT_RE.finditer(text):
+        prefix = text[max(0, match.start() - 40) : match.start()]
+        # Trim to the active clause after any sentence break or adversative pivot ("但"/"but").
+        parts = _CLAUSE_BREAK_RE.split(prefix)
+        clause = parts[-1] if parts else prefix
+        pivots = list(_ADVERSATIVE_PIVOT_RE.finditer(clause))
+        if pivots:
+            clause = clause[pivots[-1].end() :]
+        if _NEGATION_PREFIX_RE.search(clause):
+            continue
+        return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +356,49 @@ def _handler_logs_or_reraises(handler: ast.ExceptHandler) -> bool:
     return False
 
 
-def _is_silent_fallback_handler(handler: ast.ExceptHandler) -> bool:
+def _is_simple_import_attr_expr(val: ast.AST | None) -> bool:
+    if val is None or isinstance(val, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(val, ast.Attribute):
+        return _is_simple_import_attr_expr(val.value)
+    if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ("getattr", "hasattr", "bool"):
+        return all(_is_simple_import_attr_expr(a) for a in val.args)
+    return False
+
+
+def _is_optional_import_try(try_node: ast.AST) -> bool:
+    """True when a ``try:`` body only performs optional imports and trivial availability/version bindings."""
+
+    raw_body = getattr(try_node, "body", None)
+    if not isinstance(raw_body, list):
+        return False
+    stmts = [
+        stmt
+        for stmt in raw_body
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+    ]
+    if not stmts:
+        return False
+    has_import = False
+    for stmt in stmts:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            has_import = True
+            continue
+        if isinstance(stmt, ast.Assign) and _is_simple_import_attr_expr(stmt.value):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and _is_simple_import_attr_expr(stmt.value):
+            continue
+        return False
+    return has_import
+
+
+def _is_silent_fallback_handler(handler: ast.ExceptHandler, *, try_node: ast.AST | None = None) -> bool:
+    if try_node is not None and _is_optional_import_try(try_node):
+        return False
     if not _is_broad_exception(handler.type):
         return False
     if _handler_logs_or_reraises(handler):
@@ -314,6 +425,23 @@ def _is_silent_fallback_handler(handler: ast.ExceptHandler) -> bool:
     return True
 
 
+def _normalize_schema_tokens(tokens: Sequence[str]) -> set[str]:
+    """Normalize suite column names/stems into non-generic lowercase tokens (len >= 4)."""
+
+    out: set[str] = set()
+    for raw in tokens or ():
+        full = str(raw).strip().lower()
+        if len(full) >= 4 and full not in _GENERIC_SCHEMA_TOKENS:
+            out.add(full)
+        for chunk in re.split(r"[^a-z0-9_]+", full):
+            if len(chunk) >= 4 and chunk not in _GENERIC_SCHEMA_TOKENS:
+                out.add(chunk)
+            for sub in re.split(r"[^a-z0-9]+", chunk):
+                if len(sub) >= 4 and sub not in _GENERIC_SCHEMA_TOKENS:
+                    out.add(sub)
+    return out
+
+
 def _stem_match_in_literal(literal: str, stems: set[str]) -> str | None:
     low = literal.strip().lower()
     if len(low) < 4:
@@ -329,18 +457,81 @@ def _stem_match_in_literal(literal: str, stems: set[str]) -> str | None:
     return None
 
 
+def _schema_token_match_in_literal(
+    literal: str,
+    tokens: set[str],
+    *,
+    allow_regex_prefix: bool = False,
+) -> str | None:
+    """Match a literal or regex pattern against normalized non-generic suite ``schema_tokens``."""
+
+    if not tokens or not literal:
+        return None
+    raw = literal.strip()
+    if len(raw) < 4:
+        return None
+    low = raw.lower()
+    if low in tokens and low not in _GENERIC_SCHEMA_TOKENS:
+        return low
+    cleaned = low
+    if allow_regex_prefix:
+        cleaned = _REGEX_FLAG_GROUP_RE.sub(" ", cleaned)
+        cleaned = _REGEX_CHARCLASS_RE.sub(" ", cleaned)
+        cleaned = _REGEX_ESCAPE_RE.sub(" ", cleaned)
+    for chunk in re.split(r"[^a-z0-9_]+", cleaned):
+        if len(chunk) >= 4 and chunk not in _GENERIC_SCHEMA_TOKENS:
+            if chunk in tokens:
+                return chunk
+            if allow_regex_prefix and len(chunk) >= 5 and chunk.isalpha():
+                for tok in tokens:
+                    if tok.startswith(chunk) or f"_{chunk}" in tok:
+                        return chunk
+        for sub_tok in re.split(r"[^a-z0-9]+", chunk):
+            if len(sub_tok) >= 4 and sub_tok not in _GENERIC_SCHEMA_TOKENS:
+                if sub_tok in tokens:
+                    return sub_tok
+                if allow_regex_prefix and len(sub_tok) >= 5 and sub_tok.isalpha():
+                    for tok in tokens:
+                        if tok.startswith(sub_tok) or f"_{sub_tok}" in tok:
+                            return sub_tok
+    return None
+
+
+def _is_regex_call(node: ast.Call) -> bool:
+    fn = node.func
+    return (
+        isinstance(fn, ast.Attribute)
+        and fn.attr in _REGEX_CALL_ATTRS
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id in ("re", "regex")
+    )
+
+
+def _extract_regex_pattern_constants(node: ast.Call) -> list[ast.Constant]:
+    out: list[ast.Constant] = []
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        out.append(node.args[0])
+    for kw in node.keywords:
+        if kw.arg == "pattern" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            out.append(kw.value)
+    return out
+
+
 def analyze_patch_smells(
     source_text: str,
     *,
     path: str = "<source>",
     added_lines: set[int] | None = None,
     target_stems: Sequence[str] = (),
+    schema_tokens: Sequence[str] = (),
 ) -> list[PatchSmell]:
     """Pure AST advisory analyzer detecting symptom-patching anti-patterns in Python source.
 
     Strictly non-blocking (advisory only). When ``added_lines`` is supplied (1-indexed line
     numbers from a unified diff), reports only smells touching ``added_lines`` so legacy
-    untouched code does not spam warnings.
+    untouched code does not spam warnings. ``schema_tokens`` extends scanning to regex role
+    tables, ``df["..."]`` / ``row["..."]`` subscripts, and string-literal lookup dicts/tuples
+    against all active-suite column stems (targets + exogenous + actions, excluding generic words).
     """
 
     if not source_text or not source_text.strip():
@@ -351,8 +542,10 @@ def analyze_patch_smells(
         return []
 
     norm_stems = {str(s).strip().lower() for s in target_stems if len(str(s).strip()) >= 4}
+    norm_schema = _normalize_schema_tokens((*target_stems, *schema_tokens))
     smells: list[PatchSmell] = []
     seen_keys: set[tuple[str, int]] = set()
+    stem_lines: set[int] = set()
 
     def _emit(kind: str, lineno: int, message: str, suggestion: str) -> None:
         key = (kind, int(lineno))
@@ -360,11 +553,27 @@ def analyze_patch_smells(
             seen_keys.add(key)
             smells.append(PatchSmell(kind=kind, path=path, lineno=int(lineno), message=message, suggestion=suggestion))
 
+    def _emit_schema_token(lineno: int, matched: str, context_label: str) -> None:
+        if int(lineno) in stem_lines:
+            return
+        stem_lines.add(int(lineno))
+        _emit(
+            "schema_token_hardcoding",
+            lineno,
+            f"在{context_label}中直接硬编码了套件列名/词干字面量 `{matched}`",
+            "请改用 `spec['targets']`、`spec['columns']` 的 role 元数据、`spec['future_pairings']` "
+            "或无列名依赖的统计角色识别，避免换列名后失效。",
+        )
+
     # Track elif-child If nodes so each if/elif chain is analyzed once from its root.
     elif_children: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.If) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
             elif_children.add(id(node.orelse[0]))
+
+    try_types: tuple[type[ast.AST], ...] = (
+        (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    )
 
     for node in ast.walk(tree):
         # 1. Schema-fingerprint conditionals & single-stem branches in If / IfExp tests
@@ -387,6 +596,7 @@ def analyze_patch_smells(
                             matched = _stem_match_in_literal(sub.value, norm_stems)
                             if matched is not None:
                                 s_line = getattr(sub, "lineno", t_start)
+                                stem_lines.add(int(s_line))
                                 _emit(
                                     "single_stem_branch",
                                     s_line,
@@ -394,6 +604,13 @@ def analyze_patch_smells(
                                     "请改用 `spec['targets']`、`spec['columns']` 的 role 元数据或统计角色识别，"
                                     "避免针对具体列名打补丁。",
                                 )
+                                break
+                elif norm_schema:
+                    for sub in ast.walk(test):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            matched = _schema_token_match_in_literal(sub.value, norm_schema)
+                            if matched is not None:
+                                _emit_schema_token(getattr(sub, "lineno", t_start), matched, "条件分支")
                                 break
 
         # 2. Hardcoded literal horizon ladder (if h == 1 ... elif h == 6 ... elif h == 24 ...)
@@ -423,16 +640,66 @@ def analyze_patch_smells(
                 )
 
         # 3. Silent broad exception swallowing returning fallback/pass without diagnostics
-        if isinstance(node, ast.ExceptHandler):
-            h_start = node.lineno
-            h_end = getattr(node, "end_lineno", h_start)
-            if _lines_intersect(h_start, h_end, added_lines) and _is_silent_fallback_handler(node):
-                _emit(
-                    "silent_fallback_swallow",
-                    h_start,
-                    "检测到宽泛异常捕获（except Exception / bare except）静默吞错并返回回退值/pass",
-                    "请先做根因定位消除异常源，或在确需数值保护时仅捕获精确异常类型并记录诊断计数/告警。",
-                )
+        #    (exempting optional-import guards such as `try: import pkg except Exception: pkg = None`).
+        if isinstance(node, try_types):
+            for handler in getattr(node, "handlers", ()):
+                h_start = handler.lineno
+                h_end = getattr(handler, "end_lineno", h_start)
+                if _lines_intersect(h_start, h_end, added_lines) and _is_silent_fallback_handler(
+                    handler, try_node=node
+                ):
+                    _emit(
+                        "silent_fallback_swallow",
+                        h_start,
+                        "检测到宽泛异常捕获（except Exception / bare except）静默吞错并返回回退值/pass",
+                        "请先做根因定位消除异常源，或在确需数值保护时仅捕获精确异常类型并记录诊断计数/告警。",
+                    )
+
+        # 4. Schema-token hardcoding via regex patterns, df/row subscripts, or literal role dicts/tuples
+        if norm_schema:
+            if isinstance(node, ast.Call) and _is_regex_call(node):
+                for pat_node in _extract_regex_pattern_constants(node):
+                    p_line = getattr(pat_node, "lineno", getattr(node, "lineno", 1))
+                    p_end = getattr(pat_node, "end_lineno", p_line)
+                    if _lines_intersect(p_line, p_end, added_lines):
+                        matched = _schema_token_match_in_literal(
+                            str(pat_node.value), norm_schema, allow_regex_prefix=True
+                        )
+                        if matched is not None:
+                            _emit_schema_token(p_line, matched, "正则匹配模式")
+            elif isinstance(node, ast.Subscript):
+                sl = node.slice
+                if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                    s_line = getattr(sl, "lineno", getattr(node, "lineno", 1))
+                    s_end = getattr(sl, "end_lineno", s_line)
+                    if _lines_intersect(s_line, s_end, added_lines):
+                        matched = _schema_token_match_in_literal(sl.value, norm_schema)
+                        if matched is not None:
+                            _emit_schema_token(s_line, matched, "列下标访问")
+            elif isinstance(node, ast.Dict):
+                for item in (*node.keys, *node.values):
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        d_line = getattr(item, "lineno", getattr(node, "lineno", 1))
+                        d_end = getattr(item, "end_lineno", d_line)
+                        if _lines_intersect(d_line, d_end, added_lines):
+                            is_rx = bool(_REGEX_META_HINT_RE.search(item.value))
+                            matched = _schema_token_match_in_literal(
+                                item.value, norm_schema, allow_regex_prefix=is_rx
+                            )
+                            if matched is not None:
+                                _emit_schema_token(d_line, matched, "字面量映射表")
+            elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                for elt in node.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        e_line = getattr(elt, "lineno", getattr(node, "lineno", 1))
+                        e_end = getattr(elt, "end_lineno", e_line)
+                        if _lines_intersect(e_line, e_end, added_lines):
+                            is_rx = bool(_REGEX_META_HINT_RE.search(elt.value))
+                            matched = _schema_token_match_in_literal(
+                                elt.value, norm_schema, allow_regex_prefix=is_rx
+                            )
+                            if matched is not None:
+                                _emit_schema_token(e_line, matched, "字面量列/模式集合")
 
     smells.sort(key=lambda item: (item.lineno, item.kind))
     return smells
@@ -555,7 +822,7 @@ def validate_attribution_fields(spec: Any) -> list[str]:
             "提案归因头缺少实质性 `root_cause`（机制级根因诊断）："
             "请说明失效背后的统计/物理/结构机制，而非“修复报错/打补丁/微调阈值”等表层表述。"
         )
-    elif _SYMPTOM_ONLY_HINT_RE.search(rc_text):
+    elif _has_unnegated_symptom_hint(rc_text):
         warns.append(
             "提案 `root_cause` 表述疑似针对单任务/单回合打补丁："
             "请进一步追问跨任务共性根因，并抽象出可迁移到未见任务的通用能力。"
@@ -583,7 +850,7 @@ def validate_attribution_fields(spec: Any) -> list[str]:
             "提案归因头缺少 `why_not_patch`（反补丁论证）："
             "请说明该改动为何能在未见任务/换列名/换尺度后依然成立，而非针对当前训练漏洞的补丁。"
         )
-    elif _SYMPTOM_ONLY_HINT_RE.search(why_not):
+    elif _has_unnegated_symptom_hint(why_not):
         warns.append(
             "提案 `why_not_patch` 仍指向单一任务/局部修补：请改为说明跨工况泛化机理。"
         )
@@ -603,6 +870,7 @@ __all__ = [
     "PatchSmell",
     "analyze_patch_smells",
     "compute_gain_concentration",
+    "format_attribution_enum_reference",
     "format_patch_smells",
     "validate_attribution_fields",
 ]
