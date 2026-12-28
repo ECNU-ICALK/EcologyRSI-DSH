@@ -129,6 +129,13 @@ UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT"
 UPSTREAM_MIN_INFLIGHT = 4
 UPSTREAM_RATE_LIMIT_MIN_INFLIGHT = 1  # AIMD floor for HTTP 429 concurrency throttling (never crashes below 1)
 UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS = 20.0  # one LLM-RTT AIMD epoch between multiplicative decreases on 429 waves
+UPSTREAM_429_RATE_THRESHOLD = 0.10  # sliding-window 429 fraction (>10%) triggering AIMD multiplicative decrease
+UPSTREAM_AIMD_DECREASE_FACTOR = 0.7  # smooth multiplicative concurrency scale factor on 429 pressure
+UPSTREAM_AIMD_CLEAN_WINDOW = 10  # consecutive clean 2xx outcomes (zero 429s) before +1 additive recovery
+UPSTREAM_AIMD_MIN_SAMPLES = 5  # minimum sliding-window samples before rate-based 429 AIMD decrease triggers
+UPSTREAM_AIMD_BURST_THRESHOLD = 2  # consecutive 429 burst length triggering immediate AIMD decrease
+UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS = 5.0  # debounce window between AIMD multiplicative decreases
+UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS = 10.0  # debounce window between AIMD additive increases
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +371,177 @@ class _WaitTicket:
         self.event = threading.Event()
 
 
+class AimdConcurrencyController:
+    """Thread-safe sliding-window AIMD concurrency controller for upstream HTTP 429 backpressure.
+
+    - Tracks a sliding window of upstream request outcomes (``429`` / rate-limited vs clean ``2xx``).
+    - Zero overhead and full configured concurrency when the 429 rate is 0%.
+    - When the sliding-window 429 rate exceeds ``rate_limit_threshold`` (default 10%) or a
+      consecutive 429 burst occurs (``>= burst_threshold``), multiplicatively decreases effective
+      concurrency to ``max(min_concurrency, int(cur * decrease_factor))`` (default factor ``0.7``).
+    - After a sustained clean ``2xx`` window with zero 429s, additively restores concurrency ``+1``
+      up to ``max_concurrency``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int = UPSTREAM_MAX_INFLIGHT,
+        min_concurrency: int = UPSTREAM_RATE_LIMIT_MIN_INFLIGHT,
+        window_size: int = 20,
+        rate_limit_threshold: float = UPSTREAM_429_RATE_THRESHOLD,
+        decrease_factor: float = UPSTREAM_AIMD_DECREASE_FACTOR,
+        clean_window_for_increase: int = UPSTREAM_AIMD_CLEAN_WINDOW,
+        min_samples: int = UPSTREAM_AIMD_MIN_SAMPLES,
+        burst_threshold: int = UPSTREAM_AIMD_BURST_THRESHOLD,
+        decrease_cooldown: float = UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS,
+        increase_cooldown: float = UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.min_concurrency = max(1, min(int(min_concurrency), self.max_concurrency))
+        self.window_size = max(4, int(window_size))
+        self.rate_limit_threshold = max(0.0, min(1.0, float(rate_limit_threshold)))
+        self.decrease_factor = max(0.1, min(0.95, float(decrease_factor)))
+        self.clean_window_for_increase = max(1, int(clean_window_for_increase))
+        self.min_samples = max(1, min(int(min_samples), self.window_size))
+        self.burst_threshold = max(1, int(burst_threshold))
+        self.decrease_cooldown = max(0.0, float(decrease_cooldown))
+        self.increase_cooldown = max(0.0, float(increase_cooldown))
+        self._clock = clock_fn or time.monotonic
+        self._lock = threading.Lock()
+        self._current = self.max_concurrency
+        # True = clean 2xx success, False = 429 / rate-limited outcome
+        self._window: collections.deque[bool] = collections.deque(maxlen=self.window_size)
+        self._consecutive_429 = 0
+        self._clean_2xx_streak = 0
+        self._total_429 = 0
+        self._total_2xx = 0
+        self._decreases = 0
+        self._increases = 0
+        self._last_decrease_at: float | None = None
+        self._last_adjust_at: float = 0.0
+
+    @property
+    def effective_concurrency(self) -> int:
+        with self._lock:
+            return int(self._current)
+
+    @property
+    def rate_429(self) -> float:
+        with self._lock:
+            n = len(self._window)
+            if n == 0:
+                return 0.0
+            n_429 = sum(1 for clean in self._window if not clean)
+            return float(n_429) / float(n)
+
+    @property
+    def consecutive_429(self) -> int:
+        with self._lock:
+            return int(self._consecutive_429)
+
+    @property
+    def total_429(self) -> int:
+        with self._lock:
+            return int(self._total_429)
+
+    @property
+    def total_2xx(self) -> int:
+        with self._lock:
+            return int(self._total_2xx)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            n = len(self._window)
+            n_429 = sum(1 for clean in self._window if not clean)
+            return {
+                "current": int(self._current),
+                "max_concurrency": int(self.max_concurrency),
+                "min_concurrency": int(self.min_concurrency),
+                "rate_429": round(float(n_429) / float(n), 4) if n else 0.0,
+                "window_samples": int(n),
+                "window_429s": int(n_429),
+                "consecutive_429": int(self._consecutive_429),
+                "clean_2xx_streak": int(self._clean_2xx_streak),
+                "total_429": int(self._total_429),
+                "total_2xx": int(self._total_2xx),
+                "decreases": int(self._decreases),
+                "increases": int(self._increases),
+            }
+
+    def record_outcome(
+        self,
+        *,
+        status_code: int | None = None,
+        ok: bool | None = None,
+        rate_limited: bool = False,
+        now: float | None = None,
+    ) -> int:
+        """Record one upstream outcome and return the updated effective concurrency ceiling."""
+
+        is_429 = bool(rate_limited or status_code == 429)
+        is_clean_2xx = bool(
+            not is_429
+            and ((isinstance(status_code, int) and 200 <= status_code < 300) or (status_code is None and ok is True))
+        )
+        if not is_429 and not is_clean_2xx:
+            with self._lock:
+                return int(self._current)
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            if is_clean_2xx:
+                self._window.append(True)
+                self._total_2xx += 1
+                self._consecutive_429 = 0
+                self._clean_2xx_streak += 1
+                # Zero-overhead fast path when 429 rate is 0% and already at full configured ceiling.
+                if self._current >= self.max_concurrency:
+                    return int(self._current)
+                can_increase = (
+                    self._clean_2xx_streak >= self.clean_window_for_increase
+                    and (ts - self._last_adjust_at) >= self.increase_cooldown
+                )
+                if can_increase:
+                    # Require zero 429s across the recent recovery span before additive +1 restore.
+                    recent_span = min(len(self._window), self.clean_window_for_increase)
+                    recent_items = list(self._window)[-recent_span:]
+                    if recent_items and all(recent_items):
+                        self._current = min(self.max_concurrency, self._current + 1)
+                        self._last_adjust_at = ts
+                        self._clean_2xx_streak = 0
+                        self._increases += 1
+                return int(self._current)
+
+            # 429 / rate-limited outcome
+            self._window.append(False)
+            self._total_429 += 1
+            self._consecutive_429 += 1
+            self._clean_2xx_streak = 0
+            n = len(self._window)
+            n_429 = sum(1 for clean in self._window if not clean)
+            rate = float(n_429) / float(n) if n else 0.0
+            pressure_hit = (
+                self._consecutive_429 >= self.burst_threshold
+                or (n >= self.min_samples and rate > self.rate_limit_threshold)
+            )
+            cooldown_ok = (
+                self._last_decrease_at is None
+                or (ts - self._last_decrease_at) >= self.decrease_cooldown
+            )
+            if pressure_hit and cooldown_ok and self._current > self.min_concurrency:
+                scaled = int(self._current * self.decrease_factor)
+                if scaled >= self._current:
+                    scaled = self._current - 1
+                new_cur = max(self.min_concurrency, scaled)
+                if new_cur < self._current:
+                    self._current = new_cur
+                    self._last_decrease_at = ts
+                    self._last_adjust_at = ts
+                    self._decreases += 1
+            return int(self._current)
+
+
 class _UpstreamLimiter:
     """Process-wide FIFO AIMD concurrency governor per upstream host with shared 429 RPM pacing.
 
@@ -409,6 +587,41 @@ class _UpstreamLimiter:
         self._lock = threading.Lock()
         self._cond = self._lock  # lightweight compat alias for white-box tests acquiring limiter._cond
         self._waiters: collections.deque[_WaitTicket] = collections.deque()
+        self._aimd_429 = AimdConcurrencyController(
+            max_concurrency=self.max_inflight,
+            min_concurrency=self.rate_limit_min_inflight,
+            window_size=max(4, int(window)),
+            rate_limit_threshold=UPSTREAM_429_RATE_THRESHOLD,
+            decrease_factor=UPSTREAM_AIMD_DECREASE_FACTOR,
+            clean_window_for_increase=UPSTREAM_AIMD_CLEAN_WINDOW,
+            decrease_cooldown=(
+                0.0
+                if float(backoff_cooldown) <= 0.0
+                else min(UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS, self._rate_limit_cooldown)
+            ),
+            increase_cooldown=(
+                0.0
+                if float(recover_cooldown) <= 0.0
+                else min(UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS, float(recover_cooldown))
+            ),
+            clock_fn=self._clock,
+        )
+
+    @property
+    def aimd_controller(self) -> AimdConcurrencyController:
+        return self._aimd_429
+
+    @property
+    def rate_429(self) -> float:
+        return self._aimd_429.rate_429
+
+    def _effective_limit_locked(self) -> int:
+        return min(self.limit, self._aimd_429.effective_concurrency)
+
+    @property
+    def effective_limit(self) -> int:
+        with self._lock:
+            return self._effective_limit_locked()
 
     @property
     def consecutive_429(self) -> int:
@@ -429,7 +642,8 @@ class _UpstreamLimiter:
         ticket = _WaitTicket()
         with self._lock:
             now_ts = self._clock()
-            if not self._waiters and self.inflight < self.limit and now_ts >= self.next_dispatch_at:
+            eff_lim = self._effective_limit_locked()
+            if not self._waiters and self.inflight < eff_lim and now_ts >= self.next_dispatch_at:
                 self.inflight += 1
                 if self._pace_step > 0.0:
                     self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
@@ -446,7 +660,8 @@ class _UpstreamLimiter:
                     now_ts = self._clock()
                     if deadline_mono is not None and now_ts >= deadline_mono:
                         return "timeout"
-                    if self._waiters and self._waiters[0] is ticket and self.inflight < self.limit:
+                    eff_lim = self._effective_limit_locked()
+                    if self._waiters and self._waiters[0] is ticket and self.inflight < eff_lim:
                         pace_wait = self.next_dispatch_at - now_ts
                         if pace_wait <= 0.0:
                             self._waiters.popleft()
@@ -454,7 +669,7 @@ class _UpstreamLimiter:
                             self.inflight += 1
                             if self._pace_step > 0.0 and self._waiters:
                                 self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
-                            if self.inflight < self.limit:
+                            if self.inflight < eff_lim:
                                 self._wake_head()
                             acquired = True
                         else:
@@ -467,7 +682,7 @@ class _UpstreamLimiter:
                     if aborted():
                         with self._lock:
                             self.inflight = max(0, self.inflight - 1)
-                            if self.inflight < self.limit:
+                            if self.inflight < self._effective_limit_locked():
                                 self._wake_head()
                         return "aborted"
                     return "acquired"
@@ -477,7 +692,7 @@ class _UpstreamLimiter:
                 with self._lock:
                     with contextlib.suppress(ValueError):
                         self._waiters.remove(ticket)
-                    if self.inflight < self.limit:
+                    if self.inflight < self._effective_limit_locked():
                         self._wake_head()
 
     def acquire(self, aborted: Callable[[], bool], *, max_wait: float | None = None) -> bool:
@@ -498,6 +713,12 @@ class _UpstreamLimiter:
         is_429 = bool(rate_limited or status_code == 429 or (ok is False and retry_after is not None))
         with self._lock:
             self.inflight = max(0, self.inflight - 1)
+            self._aimd_429.record_outcome(
+                status_code=status_code,
+                ok=ok,
+                rate_limited=is_429,
+                now=ts,
+            )
             if is_429:
                 self._consecutive_429 += 1
                 self.rate_limit_429_count += 1
@@ -522,7 +743,7 @@ class _UpstreamLimiter:
                 else:
                     self._pace_step = min(max_step, round(self._pace_step * 1.5, 4))
             if ok is None:
-                if self.inflight < self.limit:
+                if self.inflight < self._effective_limit_locked():
                     self._wake_head()
                 return
             self._window.append(bool(ok))
@@ -565,13 +786,17 @@ class _UpstreamLimiter:
                 and (ts - self._last_adjust) >= eff_recover_cooldown
                 and (
                     self._consecutive_ok >= recover_needed
-                    or (n >= recover_min and rate <= 0.10)
+                    or (
+                        n >= recover_min
+                        and rate <= 0.10
+                        and self._aimd_429.rate_429 <= UPSTREAM_429_RATE_THRESHOLD
+                    )
                 )
             ):
                 self.limit += 1
                 self._last_adjust = ts
                 self._consecutive_ok = 0
-            if self.inflight < self.limit:
+            if self.inflight < self._effective_limit_locked():
                 self._wake_head()
 
 
@@ -952,6 +1177,25 @@ def _is_polling_bash(cmd: str) -> bool:
     return bool(segments) and all(bool(_POLL_SEGMENT_CMD_RE.match(seg)) for seg in segments)
 
 
+def _is_noop_bash(cmd: str) -> bool:
+    """Return True for pure no-op shell commands (``true``, ``echo ok``, ``:``, bare ``sleep``)
+    including chained pure no-ops (``true && echo .``), while strictly excluding file writes,
+    subshells, compound inspection polls (``sleep 30 && ps``), and all substantive commands."""
+
+    stripped = cmd.strip()
+    if not stripped or "\n" in stripped or len(stripped) > 320:
+        return False
+    cleaned = _SAFE_REDIR_RE.sub("", stripped)
+    if ">" in cleaned or "`" in cleaned or "$(" in cleaned:
+        return False
+    if _NOOP_BASH_RE.match(cleaned):
+        return True
+    if not _SHELL_SEG_SPLIT_RE.search(cleaned):
+        return False
+    segments = [seg.strip() for seg in _SHELL_SEG_SPLIT_RE.split(cleaned) if seg.strip()]
+    return bool(segments) and all(bool(_NOOP_BASH_RE.match(seg)) for seg in segments)
+
+
 def _content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -1222,6 +1466,61 @@ def _inject_tool_hint(request: Any, hint: str) -> dict[str, Any] | None:
     return {**request, "messages": new_messages}
 
 
+def _inject_hard_tool_error(request: Any, error_text: str) -> dict[str, Any] | None:
+    """Replace the trailing tool result with a hard synthetic tool-call execution refusal error.
+
+    Unlike passive ``_inject_tool_hint`` (which appends a soft notice onto fake-success stdout),
+    this discards any benign no-op output, marks Anthropic ``tool_result`` blocks ``is_error=True``,
+    and delivers an unmistakable hard error payload to break consecutive no-op bash loops.
+    """
+
+    if not isinstance(request, dict) or not error_text:
+        return None
+    messages = request.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return None
+    role = last.get("role")
+    new_last: dict[str, Any] | None = None
+    if role == "tool":
+        content = last.get("content")
+        if isinstance(content, list):
+            new_last = {**last, "content": [{"type": "text", "text": error_text}]}
+        else:
+            new_last = {**last, "content": error_text}
+    elif role == "user":
+        content = last.get("content")
+        if isinstance(content, list):
+            new_blocks = list(content)
+            replaced = False
+            for idx in range(len(new_blocks) - 1, -1, -1):
+                blk = new_blocks[idx]
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    blk_content = blk.get("content")
+                    if isinstance(blk_content, list):
+                        new_blocks[idx] = {
+                            **blk,
+                            "is_error": True,
+                            "content": [{"type": "text", "text": error_text}],
+                        }
+                    else:
+                        new_blocks[idx] = {**blk, "is_error": True, "content": error_text}
+                    replaced = True
+                    break
+            if replaced:
+                new_last = {**last, "content": new_blocks}
+            else:
+                new_last = {**last, "content": [*new_blocks, {"type": "text", "text": f"\n\n{error_text}"}]}
+        elif isinstance(content, str):
+            new_last = {**last, "content": f"{content}\n\n{error_text}" if content else error_text}
+    if new_last is None:
+        return None
+    new_messages = [*messages[:-1], new_last]
+    return {**request, "messages": new_messages}
+
+
 def _trailing_non_mcp_tool_turn(request: Any, *, mcp_prefix: str = MCP_TOOL_PREFIX) -> bool:
     """Return True when ``request`` ends with one or more non-MCP tool results (e.g. ``bash`` loops)."""
 
@@ -1485,11 +1784,22 @@ class _ToolLoopBreaker:
     def pending_hint(self) -> str | None:
         return self._pending_hint
 
+    @property
+    def pending_hint_kind(self) -> str:
+        return self._pending_hint_kind
+
     def consume_hint(self) -> str | None:
         hint = self._pending_hint
         self._pending_hint = None
         self._pending_hint_kind = ""
         return hint
+
+    def consume_intervention(self) -> tuple[str | None, str]:
+        hint = self._pending_hint
+        kind = self._pending_hint_kind
+        self._pending_hint = None
+        self._pending_hint_kind = ""
+        return hint, kind
 
     @staticmethod
     def _extract_cmd_text(raw_args: str) -> str:
@@ -1552,7 +1862,7 @@ class _ToolLoopBreaker:
         is_poll = is_shell and _is_polling_bash(stripped)
         # Pure no-ops (echo/printf/true/pwd/date/whoami/id/: and bare ``sleep N`` with no inspection
         # pipeline) stay decoupled from compound polling commands (``sleep N && tail/ps/ls/...``).
-        is_noop = is_shell and bool(_NOOP_BASH_RE.match(stripped))
+        is_noop = is_shell and _is_noop_bash(stripped)
         if not is_noop and not is_poll:
             # Preserve exact normalized arguments (including digits!) for all non-noop/non-poll calls
             # so numbered scripts (exp1.py..exp10.py), paginated reads, and sed line ranges stay distinct.
@@ -1617,7 +1927,7 @@ class _ToolLoopBreaker:
             self._pending_hint_kind = ""
 
     def _reset_noop_hint(self) -> None:
-        if self._pending_hint_kind in ("", "noop", "poll", "repeat"):
+        if self._pending_hint_kind in ("", "noop", "noop_hard_error", "poll", "repeat"):
             self._pending_hint = None
             self._pending_hint_kind = ""
         self._hint_emitted_for_streak = False
@@ -1801,25 +2111,27 @@ class _ToolLoopBreaker:
             return f"degenerate {kind} ({noop_streak} consecutive no-op shell turns)"
 
         if all_noop:
-            if (
-                self.noop_threshold >= 3
-                and noop_streak == self.noop_threshold - 1
-                and not self._hint_emitted_for_streak
-            ):
+            if self.noop_threshold >= 3 and noop_streak >= 2 and noop_streak < self.noop_threshold:
                 self._hint_emitted_for_streak = True
                 if all_poll:
                     self._pending_hint = (
-                        "[ecogym notice] You issued 2 consecutive bare sleep calls. "
-                        "Stop sleeping without substantive work or invoke the intended MCP tool directly; "
-                        "a 3rd consecutive bare sleep/no-op turn will abort the session."
+                        f"ERROR [ecogym_noop_refused] [ecogym notice]: Tool execution refused — "
+                        f"{noop_streak} consecutive bare sleep/no-op calls detected. "
+                        "Repeated bare sleep calls are blocked. Do NOT issue another no-op or bare sleep; "
+                        "inspect or edit workspace code, run mcp__ecogym__evaluate_local, or finish with "
+                        "mcp__ecogym__submit / mcp__ecogym__keep_start. "
+                        "Another consecutive no-op turn will abort the session."
                     )
                 else:
                     self._pending_hint = (
-                        "[ecogym notice] You issued 2 consecutive no-op shell commands (e.g. echo/true/:). "
-                        "Do not repeat no-op bash calls — invoke the intended MCP tool (mcp__ecogym__*) "
-                        "or run substantive work directly; a 3rd consecutive no-op turn will abort the session."
+                        f"ERROR [ecogym_noop_refused] [ecogym notice]: Tool execution refused — "
+                        f"{noop_streak} consecutive no-op shell commands detected (e.g. bash:true / echo / :). "
+                        "Repeated no-op bash calls are blocked. Do NOT repeat no-op shell commands; "
+                        "inspect or edit workspace code, run mcp__ecogym__evaluate_local, or finish with "
+                        "mcp__ecogym__submit / mcp__ecogym__keep_start. "
+                        "Another consecutive no-op turn will abort the session."
                     )
-                self._pending_hint_kind = "noop"
+                self._pending_hint_kind = "noop_hard_error"
         elif all_poll:
             near_poll_cap = (
                 self._poll_streak_count >= self.poll_turn_threshold - 1
@@ -2584,6 +2896,7 @@ class Gateway:
         self.mcp_tools_missing_reason = ""
         self._mcp_preflight_checked = False
         self.noop_hints_emitted = 0
+        self.noop_hard_errors_emitted = 0
         self.budget_hint_callback: Callable[[], str | None] | None = budget_hint_callback
         self.budget_hints_emitted = 0
         self.zero_eval_checkpoints_emitted = 0
@@ -3043,6 +3356,7 @@ class Gateway:
                 "token_budget_hints_emitted": int(self.token_budget_hints_emitted),
                 "pacing_hints_emitted": int(self.pacing_hints_emitted),
                 "noop_hints_emitted": int(self.noop_hints_emitted),
+                "noop_hard_errors_emitted": int(self.noop_hard_errors_emitted),
                 "slow_call_count": int(self.slow_call_count),
                 "excess_slow_wait_seconds": round(excess_slow, 1),
                 "uncompensated_excess_slow_wait_seconds": round(uncomp_excess_slow, 1),
@@ -3410,6 +3724,13 @@ class Gateway:
             _key, breaker, _is_main = self._thread_breaker_for_locked(request, register_main=True)
             return breaker.consume_hint()
 
+    def consume_pending_tool_loop_intervention(self, request: Any = None) -> tuple[str | None, str]:
+        """Consume any pending tool-loop intervention ``(message, kind)`` for ``request``'s thread."""
+
+        with self._lock:
+            _key, breaker, _is_main = self._thread_breaker_for_locked(request, register_main=True)
+            return breaker.consume_intervention()
+
     def refusal(self) -> str | None:
         if self.mcp_tools_missing:
             return self.mcp_tools_missing_reason or f"missing required MCP tools ({self.required_mcp_tool_prefix}*)"
@@ -3665,6 +3986,8 @@ class Gateway:
                                 entry["subagent_tool_loop_aborted"] = loop_hit
                         elif t_breaker.pending_hint is not None:
                             entry["noop_hint_scheduled"] = True
+                            if t_breaker.pending_hint_kind == "noop_hard_error":
+                                entry["noop_hard_error_scheduled"] = True
                     queued = float(entry.get("queued_seconds") or 0.0)
                     if queued >= 0.5:
                         q_stop = (min(ended, began + queued) if (ended is not None and ended > began)
@@ -4007,14 +4330,21 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                                 gateway._thread_sse_degenerate_retries.get(rec_t_key, 0) + 1
                             )
                             gateway.sse_degenerate_retries += 1
-                pending_hint = gateway.consume_pending_tool_loop_hint(patched_request)
+                pending_hint, pending_kind = gateway.consume_pending_tool_loop_intervention(patched_request)
                 if pending_hint is not None:
-                    patched = _inject_tool_hint(patched_request, pending_hint)
+                    if pending_kind == "noop_hard_error":
+                        patched = _inject_hard_tool_error(patched_request, pending_hint)
+                    else:
+                        patched = _inject_tool_hint(patched_request, pending_hint)
                     if patched is not None:
                         patched_request = patched
                         entry["noop_hint_injected"] = pending_hint
+                        if pending_kind == "noop_hard_error":
+                            entry["noop_hard_error_injected"] = True
                         with gateway._lock:
                             gateway.noop_hints_emitted += 1
+                            if pending_kind == "noop_hard_error":
+                                gateway.noop_hard_errors_emitted += 1
                 budget_cb = gateway.budget_hint_callback
                 if callable(budget_cb) and _trailing_non_mcp_tool_turn(
                     patched_request, mcp_prefix=gateway.required_mcp_tool_prefix
@@ -4709,10 +5039,15 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_T
            "THROUGHPUT_MIN_ACTIVE_SECONDS", "THROUGHPUT_MIN_OUTPUT_TOKENS", "THROUGHPUT_MIN_SAMPLES",
            "THROUGHPUT_NOMINAL_FLOOR_TPS",
            "THROUGHPUT_RECENT_WINDOW", "THROUGHPUT_REF_MAX_TPS", "THROUGHPUT_REF_MIN_TPS",
-           "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_MAX_INFLIGHT",
+           "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_429_RATE_THRESHOLD",
+           "UPSTREAM_AIMD_BURST_THRESHOLD", "UPSTREAM_AIMD_CLEAN_WINDOW",
+           "UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_DECREASE_FACTOR",
+           "UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_MIN_SAMPLES",
+           "UPSTREAM_MAX_INFLIGHT",
            "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS", "UPSTREAM_RATE_LIMIT_MIN_INFLIGHT",
-           "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "Gateway", "GatewayTimeouts",
-           "_ThroughputTracker", "_UpstreamLimiter", "_is_valid_model_reply", "_parse_retry_after",
+           "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "AimdConcurrencyController", "Gateway", "GatewayTimeouts",
+           "_ThroughputTracker", "_UpstreamLimiter", "_inject_hard_tool_error", "_is_noop_bash",
+           "_is_valid_model_reply", "_parse_retry_after",
            "_throughput_tracker_for", "assemble", "get_model_health",
            "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
            "unregister_model_health", "usage_of"]
