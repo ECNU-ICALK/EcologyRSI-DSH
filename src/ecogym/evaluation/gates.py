@@ -38,7 +38,22 @@ AUTO_MIN_GROUP_PROBE_FLOOR = 0.50  # automatic per-group floor on multi-group su
 AUTO_MIN_GROUP_PROBE_SLACK = 0.20  # max slack below required overall pass rate for per-group floor
 LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT = 3.5  # max single-task drop (x task_cap) for feasible-beats-infeasible dominance
 LEXICOGRAPHIC_MIN_TASK_FLOOR = -0.05  # min per-task score floor for feasible-beats-infeasible dominance
+ADOPTION_REASON_RANKS: Mapping[str, int] = {
+    "improved": 4,
+    "pareto_improvement": 3,
+    "feasibility_improvement": 2,
+    "pareto_speedup": 1,
+}
+_SCORE_SUPERIORITY_ONLY_REASONS = frozenset({"below_practical_delta", "interval_crosses_zero"})
 _RATE_EPS = 1e-9
+
+
+def adoption_reason_rank(reason: str | None) -> int:
+    """Strict precedence ranking of adoption reasons (genuine score wins always outrank Pareto speedups)."""
+
+    if not reason:
+        return 0
+    return int(ADOPTION_REASON_RANKS.get(str(reason).strip(), 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +119,15 @@ def _paired_cell_sums(candidate: Evaluation, incumbent: Evaluation, subset: np.n
 
 
 def compare(
-    candidate: Evaluation, incumbent: Evaluation, subset: np.ndarray, gates: GateSpec, seed: Any
+    candidate: Evaluation,
+    incumbent: Evaluation,
+    subset: np.ndarray,
+    gates: GateSpec,
+    seed: Any,
+    *,
+    policy: GatePolicy | None = None,
+    speedup_ratio: float | None = None,
+    incumbent_runtime_seconds: float | None = None,
 ) -> Decision:
     if candidate.stage is not incumbent.stage:
         raise ValueError("candidate and incumbent must be evaluated on the same stage")
@@ -163,15 +186,43 @@ def compare(
             passed, reason = True, "better" if d <= 0 else "within_uncertainty"
         verdicts.append(CellVerdict(cell.key, int(total), nrmse_a, nrmse_b, d, lower, upper, cap, passed, reason))
 
+    all_cells_ok = all(verdict.passed for verdict in verdicts)
+    eff_policy = policy if policy is not None else GatePolicy(min_delta=gates.min_delta, confidence=gates.confidence)
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         promoted, reason = False, "nonfinite_score"
     elif delta <= gates.min_delta:
-        promoted, reason = False, "below_practical_delta"
+        if (
+            blocks.size >= gates.min_blocks
+            and all_cells_ok
+            and evaluate_pareto_speedup(
+                eff_policy,
+                mean_delta=delta,
+                ci_lo=interval[0],
+                speedup_ratio=speedup_ratio,
+                incumbent_runtime_seconds=incumbent_runtime_seconds,
+                hard_gates_passed=True,
+                score_reason="below_practical_delta",
+            )
+        ):
+            promoted, reason = True, "pareto_speedup"
+        else:
+            promoted, reason = False, "below_practical_delta"
     elif blocks.size < gates.min_blocks:
         promoted, reason = False, "insufficient_evidence"
     elif interval[0] <= 0.0:
-        promoted, reason = False, "interval_crosses_zero"
-    elif not all(verdict.passed for verdict in verdicts):
+        if all_cells_ok and evaluate_pareto_speedup(
+            eff_policy,
+            mean_delta=delta,
+            ci_lo=interval[0],
+            speedup_ratio=speedup_ratio,
+            incumbent_runtime_seconds=incumbent_runtime_seconds,
+            hard_gates_passed=True,
+            score_reason="interval_crosses_zero",
+        ):
+            promoted, reason = True, "pareto_speedup"
+        else:
+            promoted, reason = False, "interval_crosses_zero"
+    elif not all_cells_ok:
         failed = [verdict.cell for verdict in verdicts if not verdict.passed]
         promoted, reason = False, "cell_regression:" + ",".join(failed)
     else:
@@ -381,6 +432,12 @@ class GatePolicy:
     probe_ratchet_cap: float = CALIBRATED_PROBE_RATCHET_CAP
     max_diagnostic_violation_rate: float | None = None
     allow_preexisting_diag_exemption: bool = False
+    group_probe_count_aware: bool = True
+    pareto_speedup_enabled: bool = True
+    pareto_speedup_min_ratio: float = 2.0
+    pareto_speedup_min_incumbent_seconds: float = 30.0
+    pareto_speedup_noninf_eps: float = 0.002
+    pareto_speedup_max_mean_drop: float = 0.001
 
     @classmethod
     def from_suite_gates(
@@ -412,6 +469,12 @@ class GatePolicy:
                 probe_ratchet_cap=gates.probe_ratchet_cap,
                 max_diagnostic_violation_rate=gates.max_diagnostic_violation_rate,
                 allow_preexisting_diag_exemption=eff_pre,
+                group_probe_count_aware=gates.group_probe_count_aware,
+                pareto_speedup_enabled=gates.pareto_speedup_enabled,
+                pareto_speedup_min_ratio=gates.pareto_speedup_min_ratio,
+                pareto_speedup_min_incumbent_seconds=gates.pareto_speedup_min_incumbent_seconds,
+                pareto_speedup_noninf_eps=gates.pareto_speedup_noninf_eps,
+                pareto_speedup_max_mean_drop=gates.pareto_speedup_max_mean_drop,
             )
         if gates is None:
             return cls(
@@ -431,6 +494,12 @@ class GatePolicy:
         tol = _finite_rate(getattr(gates, "probe_regression_tol", 0.02))
         ratchet = _finite_rate(getattr(gates, "probe_ratchet_cap", CALIBRATED_PROBE_RATCHET_CAP))
         max_diag = _finite_rate(getattr(gates, "max_diagnostic_violation_rate", None))
+        group_count_aware = bool(getattr(gates, "group_probe_count_aware", True))
+        ps_enabled = bool(getattr(gates, "pareto_speedup_enabled", True))
+        ps_ratio = _finite_float(getattr(gates, "pareto_speedup_min_ratio", 2.0))
+        ps_inc_sec = _finite_float(getattr(gates, "pareto_speedup_min_incumbent_seconds", 30.0))
+        ps_noninf = _finite_float(getattr(gates, "pareto_speedup_noninf_eps", 0.002))
+        ps_max_drop = _finite_float(getattr(gates, "pareto_speedup_max_mean_drop", 0.001))
         return cls(
             min_delta=0.005 if min_delta is None else max(0.0, min_delta),
             confidence=0.95 if confidence is None else max(0.5, min(0.9999, confidence)),
@@ -442,6 +511,12 @@ class GatePolicy:
             probe_ratchet_cap=CALIBRATED_PROBE_RATCHET_CAP if ratchet is None else ratchet,
             max_diagnostic_violation_rate=max_diag,
             allow_preexisting_diag_exemption=bool(allow_preexisting_diag_exemption),
+            group_probe_count_aware=group_count_aware,
+            pareto_speedup_enabled=ps_enabled,
+            pareto_speedup_min_ratio=2.0 if ps_ratio is None else max(1.0, ps_ratio),
+            pareto_speedup_min_incumbent_seconds=30.0 if ps_inc_sec is None else max(0.0, ps_inc_sec),
+            pareto_speedup_noninf_eps=0.002 if ps_noninf is None else max(0.0, ps_noninf),
+            pareto_speedup_max_mean_drop=0.001 if ps_max_drop is None else max(0.0, ps_max_drop),
         )
 
     def _calibrated_target(self, ref_rate: float | None) -> float:
@@ -546,9 +621,61 @@ class CandidateValidityVerdict:
     local_degraded: bool = False
     blockers: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    group_active_control_counts: dict[str, int] = field(default_factory=dict)
+    incumbent_probe_baseline: str = "incumbent"
+    pareto_speedup_adopted: bool = False
+    adoption_reason: str | None = None
+    adoption_rank: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def evaluate_pareto_speedup(
+    policy: GatePolicy,
+    *,
+    mean_delta: float | None,
+    ci_lo: float | None,
+    speedup_ratio: float | None,
+    incumbent_runtime_seconds: float | None,
+    hard_gates_passed: bool = True,
+    score_reason: str | None = None,
+) -> bool:
+    """Single-source-of-truth non-inferiority Pareto runtime speedup adoption predicate.
+
+    Returns ``True`` iff ALL hold:
+    - ``policy.pareto_speedup_enabled`` is True;
+    - all hard safety/probe/active-control/diagnostic/task-cap/horizon/cell gates passed;
+    - failure is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``,
+      or when ``score_reason`` is omitted, ``mean_delta <= policy.min_delta`` or ``ci_lo <= 0.0``);
+    - ``speedup_ratio >= policy.pareto_speedup_min_ratio``;
+    - ``incumbent_runtime_seconds >= policy.pareto_speedup_min_incumbent_seconds``;
+    - ``ci_lo >= -policy.pareto_speedup_noninf_eps`` and ``mean_delta >= -policy.pareto_speedup_max_mean_drop``.
+    """
+
+    if not policy.pareto_speedup_enabled or not bool(hard_gates_passed):
+        return False
+    delta_v = _finite_float(mean_delta)
+    ci_lo_v = _finite_float(ci_lo)
+    ratio_v = _finite_float(speedup_ratio)
+    inc_sec_v = _finite_float(incumbent_runtime_seconds)
+    if delta_v is None or ci_lo_v is None or ratio_v is None or inc_sec_v is None:
+        return False
+    if score_reason is not None:
+        if str(score_reason).strip() not in _SCORE_SUPERIORITY_ONLY_REASONS:
+            return False
+    elif delta_v > float(policy.min_delta) and ci_lo_v > 0.0:
+        return False
+    min_ratio = max(1.0, float(policy.pareto_speedup_min_ratio))
+    min_inc_sec = max(0.0, float(policy.pareto_speedup_min_incumbent_seconds))
+    noninf_eps = max(0.0, float(policy.pareto_speedup_noninf_eps))
+    max_drop = max(0.0, float(policy.pareto_speedup_max_mean_drop))
+    return bool(
+        ratio_v + _RATE_EPS >= min_ratio
+        and inc_sec_v + _RATE_EPS >= min_inc_sec
+        and ci_lo_v + _RATE_EPS >= -noninf_eps
+        and delta_v + _RATE_EPS >= -max_drop
+    )
 
 
 def evaluate_candidate_gates(
@@ -558,9 +685,12 @@ def evaluate_candidate_gates(
     *,
     task_groups: Mapping[str, str] | None = None,
     incumbent_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    incumbent_template_probes: Mapping[str, Mapping[str, Any] | float | None] | None = None,
+    candidate_is_template_only: bool | None = None,
     incumbent_pass_rate: float | None = None,
     incumbent_active_control_pass_rate: float | None = None,
     incumbent_group_active_control_rates: Mapping[str, float] | None = None,
+    group_probe_counts: Mapping[str, int] | None = None,
     incumbent_diagnostics: Mapping[str, Mapping[str, Any] | float | None] | None = None,
     required_probe_override: float | None = None,
     min_required_probe_rate: float | None = None,
@@ -568,6 +698,12 @@ def evaluate_candidate_gates(
     incumbent_is_naive_template: bool = False,
     mode: str = "outer",
     screen_jitter_tol: float = 0.0,
+    speedup_ratio: float | None = None,
+    incumbent_runtime_seconds: float | None = None,
+    mean_delta: float | None = None,
+    ci_lo: float | None = None,
+    score_reason: str | None = None,
+    hard_score_gates_passed: bool = True,
 ) -> CandidateValidityVerdict:
     """Pure single-source-of-truth candidate validity gate engine (probes + diagnostics + local health).
 
@@ -597,6 +733,13 @@ def evaluate_candidate_gates(
     explicit_override = _finite_rate(required_probe_override)
     explicit_floor = _finite_rate(min_required_probe_rate)
     explicit_group_floor = _finite_rate(policy.min_group_probe_rate)
+    use_template_inc_probes = bool(
+        isinstance(incumbent_template_probes, Mapping)
+        and incumbent_template_probes
+        and (candidate_is_template_only is None or bool(candidate_is_template_only))
+    )
+    eff_inc_probes = incumbent_template_probes if use_template_inc_probes else incumbent_probes
+    inc_probe_baseline_tag = "template" if use_template_inc_probes else "incumbent"
 
     rows: list[
         tuple[
@@ -608,6 +751,7 @@ def evaluate_candidate_gates(
             float | None,
             float | None,
             int | None,
+            int | None,
             float | None,
             str,
             bool,
@@ -616,16 +760,16 @@ def evaluate_candidate_gates(
     if isinstance(task_probes, Mapping):
         for tid, raw in task_probes.items():
             task_id = str(tid)
-            inc_entry = incumbent_probes.get(task_id) if incumbent_probes else None
+            inc_entry = eff_inc_probes.get(task_id) if eff_inc_probes else None
             inc_r = _extract_incumbent_rate(inc_entry)
-            _, _, inc_ac_r = (
+            _, inc_ac_tot, inc_ac_r = (
                 _extract_active_control_info(inc_entry)
                 if isinstance(inc_entry, Mapping)
                 else (None, None, None)
             )
             grp = str((task_groups or {}).get(task_id) or "").strip()
             if not isinstance(raw, Mapping):
-                rows.append((task_id, None, None, None, [], inc_r, inc_ac_r, None, None, grp, False))
+                rows.append((task_id, None, None, None, [], inc_r, inc_ac_r, inc_ac_tot, None, None, grp, False))
                 continue
             p_passed = raw.get("probe_passed")
             if p_passed is not None:
@@ -653,7 +797,7 @@ def evaluate_candidate_gates(
             has_bd_ac = _breakdown_has_active_control_probes(raw)
             rows.append((
                 task_id, p_passed, p_rate, p_status, failed_names,
-                inc_r, inc_ac_r, ac_total, ac_rate, grp, has_bd_ac,
+                inc_r, inc_ac_r, inc_ac_tot, ac_total, ac_rate, grp, has_bd_ac,
             ))
     elif task_probes is not None:
         for pair in task_probes:
@@ -663,13 +807,24 @@ def evaluate_candidate_gates(
             raw_st = getattr(pair, "probe_status", None)
             p_status = str(raw_st).strip().lower() if raw_st else None
             failed_names = [str(name) for name in (getattr(pair, "failed_probes", ()) or ()) if str(name)]
-            inc_entry = incumbent_probes.get(task_id) if incumbent_probes else None
-            inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
-            if inc_r is None and inc_entry is not None:
+            inc_entry = eff_inc_probes.get(task_id) if eff_inc_probes else None
+            if use_template_inc_probes and inc_entry is not None:
                 inc_r = _extract_incumbent_rate(inc_entry)
-            inc_ac_r = _finite_rate(getattr(pair, "incumbent_active_control_pass_rate", None))
-            if inc_ac_r is None and isinstance(inc_entry, Mapping):
-                _, _, inc_ac_r = _extract_active_control_info(inc_entry)
+                _, inc_ac_tot, inc_ac_r = (
+                    _extract_active_control_info(inc_entry)
+                    if isinstance(inc_entry, Mapping)
+                    else (None, None, None)
+                )
+            else:
+                inc_r = _finite_rate(getattr(pair, "incumbent_probe_pass_rate", None))
+                if inc_r is None and inc_entry is not None:
+                    inc_r = _extract_incumbent_rate(inc_entry)
+                inc_ac_r = _finite_rate(getattr(pair, "incumbent_active_control_pass_rate", None))
+                inc_ac_tot: int | None = None
+                if isinstance(inc_entry, Mapping):
+                    _, inc_ac_tot, entry_ac_r = _extract_active_control_info(inc_entry)
+                    if inc_ac_r is None:
+                        inc_ac_r = entry_ac_r
             _ac_passed, ac_total, ac_rate = _extract_active_control_info(pair)
             grp = (
                 str(task_groups[task_id]).strip()
@@ -678,7 +833,7 @@ def evaluate_candidate_gates(
             )
             rows.append((
                 task_id, p_passed, p_rate, p_status, failed_names,
-                inc_r, inc_ac_r, ac_total, ac_rate, grp, False,
+                inc_r, inc_ac_r, inc_ac_tot, ac_total, ac_rate, grp, False,
             ))
 
     probe_errors: dict[str, list[str]] = {}
@@ -687,6 +842,7 @@ def evaluate_candidate_gates(
     active_failed_names: dict[str, list[str]] = {}
     active_ctrl_rates: dict[str, float] = {}
     active_ctrl_totals: dict[str, int] = {}
+    inc_ac_totals: dict[str, int] = {}
     breakdown_active_ctrl_tasks: set[str] = set()
     active_groups: dict[str, str] = {}
     inc_rates_for_active: list[float] = []
@@ -694,7 +850,20 @@ def evaluate_candidate_gates(
     inc_ac_rates_by_task: dict[str, float] = {}
     early_exit_tasks: list[str] = []
 
-    for task_id, p_passed, p_rate, p_status, failed_names, inc_r, inc_ac_r, ac_total, ac_rate, grp, has_bd_ac in rows:
+    for (
+        task_id,
+        p_passed,
+        p_rate,
+        p_status,
+        failed_names,
+        inc_r,
+        inc_ac_r,
+        inc_ac_tot,
+        ac_total,
+        ac_rate,
+        grp,
+        has_bd_ac,
+    ) in rows:
         if p_status in ("skipped_inactive", "not_declared"):
             continue
         if p_status == "skipped_early_exit":
@@ -713,6 +882,8 @@ def evaluate_candidate_gates(
             active_groups[task_id] = grp
         if ac_total is not None:
             active_ctrl_totals[task_id] = ac_total
+        if inc_ac_tot is not None and inc_ac_tot > 0:
+            inc_ac_totals[task_id] = inc_ac_tot
         if ac_rate is not None:
             active_ctrl_rates[task_id] = ac_rate
         if has_bd_ac:
@@ -740,8 +911,10 @@ def evaluate_candidate_gates(
         round(sum(active_ctrl_rates.values()) / len(active_ctrl_rates), 4) if active_ctrl_rates else None
     )
     explicit_inc = _finite_rate(incumbent_pass_rate)
-    if explicit_inc is not None:
-        inc_agg: float | None = round(explicit_inc, 4)
+    if use_template_inc_probes and inc_rates_for_active:
+        inc_agg: float | None = round(sum(inc_rates_for_active) / len(inc_rates_for_active), 4)
+    elif explicit_inc is not None:
+        inc_agg = round(explicit_inc, 4)
     elif inc_rates_for_active:
         inc_agg = round(sum(inc_rates_for_active) / len(inc_rates_for_active), 4)
     else:
@@ -749,8 +922,10 @@ def evaluate_candidate_gates(
 
     explicit_inc_ac = _finite_rate(incumbent_active_control_pass_rate)
     inc_ac_for_active = [inc_ac_rates_by_task[tid] for tid in active_ctrl_rates if tid in inc_ac_rates_by_task]
-    if explicit_inc_ac is not None:
-        inc_ac_agg: float | None = round(explicit_inc_ac, 4)
+    if use_template_inc_probes and inc_ac_for_active:
+        inc_ac_agg: float | None = round(sum(inc_ac_for_active) / len(inc_ac_for_active), 4)
+    elif explicit_inc_ac is not None:
+        inc_ac_agg = round(explicit_inc_ac, 4)
     elif inc_ac_for_active:
         inc_ac_agg = round(sum(inc_ac_for_active) / len(inc_ac_for_active), 4)
     else:
@@ -784,13 +959,37 @@ def evaluate_candidate_gates(
     inc_group_ac_rates = {
         g: round(sum(vals) / len(vals), 4) for g, vals in sorted(inc_group_ac_lists.items()) if vals
     }
-    if isinstance(incumbent_group_active_control_rates, Mapping):
+    if isinstance(incumbent_group_active_control_rates, Mapping) and not (
+        use_template_inc_probes and inc_group_ac_rates
+    ):
         for raw_g, raw_r in incumbent_group_active_control_rates.items():
             gkey = str(raw_g or "").strip()
             rval = _finite_rate(raw_r)
             if gkey and rval is not None:
                 inc_group_ac_rates[gkey] = round(rval, 4)
     min_group_ac_rate = round(min(group_ac_rates.values()), 4) if group_ac_rates else None
+
+    group_ac_counts: dict[str, int] = {}
+    for gname, g_tids in sorted(group_ac_task_ids.items()):
+        t_counts: list[int] = []
+        all_known = True
+        for tid in g_tids:
+            cnt = active_ctrl_totals.get(tid)
+            if cnt is None or cnt <= 0:
+                cnt = inc_ac_totals.get(tid)
+            if cnt is not None and cnt > 0:
+                t_counts.append(cnt)
+            else:
+                all_known = False
+                break
+        if all_known and t_counts:
+            group_ac_counts[gname] = int(sum(t_counts))
+    if isinstance(group_probe_counts, Mapping):
+        for raw_g, raw_n in group_probe_counts.items():
+            gkey = str(raw_g or "").strip()
+            n_val = _finite_int(raw_n)
+            if gkey and n_val is not None and n_val > 0:
+                group_ac_counts[gkey] = n_val
 
     if incumbent_is_naive_template:
         inc_agg = None
@@ -932,12 +1131,40 @@ def evaluate_candidate_gates(
                 required_ac_rate = _apply_screen_jitter(unjittered_ac_rate)
             else:
                 required_ac_rate = base_auto_floor
+        overall_ac_non_regressing = bool(
+            active_ctrl_agg is not None
+            and unjittered_ac_rate is not None
+            and (active_ctrl_agg + _RATE_EPS) >= unjittered_ac_rate
+        )
+        group_safety_floor = (
+            explicit_group_floor
+            if explicit_group_floor is not None
+            else (min_rate if min_rate is not None else base_auto_floor)
+        )
+        small_group_cutoff = round(1.0 / max(eff_tol, 1e-6))
         for gname in group_ac_rates:
             inc_g_ac = inc_group_ac_rates.get(gname)
             if inc_g_ac is not None:
-                req_group_ac_rates[gname] = _apply_screen_jitter(
-                    max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet))
-                )
+                n_grp = group_ac_counts.get(gname)
+                cand_g_ac = group_ac_rates[gname]
+                if (
+                    policy.group_probe_count_aware
+                    and overall_ac_non_regressing
+                    and (cand_g_ac + _RATE_EPS) >= group_safety_floor
+                    and n_grp is not None
+                    and 0 < n_grp < small_group_cutoff
+                ):
+                    eff_group_tol = max(eff_tol, (1.0 / float(n_grp)) + _RATE_EPS)
+                    floor_bound = group_safety_floor if (inc_g_ac + _RATE_EPS) >= group_safety_floor else 0.0
+                    raw_g_req = max(floor_bound, min(inc_g_ac - eff_group_tol, eff_ac_ratchet))
+                    # Floor to 4-decimal grid so 4-decimal rate rounding cannot re-introduce a 1-flip cliff
+                    # on small probe groups while still blocking every >=2-flip regression.
+                    quantized_g_req = math.floor(raw_g_req * 10000.0 + 1e-4) / 10000.0
+                    req_group_ac_rates[gname] = _apply_screen_jitter(quantized_g_req)
+                else:
+                    req_group_ac_rates[gname] = _apply_screen_jitter(
+                        max(0.0, min(inc_g_ac - eff_tol, eff_ac_ratchet))
+                    )
             elif explicit_group_floor is not None:
                 req_group_ac_rates[gname] = _apply_screen_jitter(explicit_group_floor)
             elif len(group_ac_rates) >= 2:
@@ -1187,6 +1414,30 @@ def evaluate_candidate_gates(
         warnings.append("local_smoke_degraded")
 
     ok = bool(probe_passed and diag_passed)
+    pareto_speedup_adopted = evaluate_pareto_speedup(
+        policy,
+        mean_delta=mean_delta,
+        ci_lo=ci_lo,
+        speedup_ratio=speedup_ratio,
+        incumbent_runtime_seconds=incumbent_runtime_seconds,
+        hard_gates_passed=bool(ok and hard_score_gates_passed),
+        score_reason=score_reason,
+    )
+    adoption_reason: str | None = None
+    if pareto_speedup_adopted:
+        adoption_reason = "pareto_speedup"
+    elif ok and hard_score_gates_passed:
+        clean_score_reason = str(score_reason).strip() if score_reason is not None else ""
+        if clean_score_reason in ADOPTION_REASON_RANKS:
+            adoption_reason = clean_score_reason
+        elif (
+            score_reason is None
+            and _finite_float(mean_delta) is not None
+            and _finite_float(ci_lo) is not None
+            and float(mean_delta) > float(policy.min_delta)
+            and float(ci_lo) > 0.0
+        ):
+            adoption_reason = "improved"
     return CandidateValidityVerdict(
         ok=ok,
         probe_passed=probe_passed,
@@ -1215,6 +1466,11 @@ def evaluate_candidate_gates(
         local_degraded=bool(local_degraded),
         blockers=tuple(blockers),
         warnings=tuple(warnings),
+        group_active_control_counts=group_ac_counts,
+        incumbent_probe_baseline=inc_probe_baseline_tag,
+        pareto_speedup_adopted=pareto_speedup_adopted,
+        adoption_reason=adoption_reason,
+        adoption_rank=adoption_reason_rank(adoption_reason),
     )
 
 
@@ -1619,6 +1875,7 @@ def lexicographic_dominates_infeasible(
 
 
 __all__ = [
+    "ADOPTION_REASON_RANKS",
     "AUTO_MIN_GROUP_PROBE_FLOOR",
     "AUTO_MIN_GROUP_PROBE_SLACK",
     "CALIBRATED_PROBE_FLOOR",
@@ -1630,9 +1887,11 @@ __all__ = [
     "Decision",
     "GatePolicy",
     "LocalCollapseVerdict",
+    "adoption_reason_rank",
     "check_local_collapse",
     "compare",
     "evaluate_candidate_gates",
+    "evaluate_pareto_speedup",
     "evaluate_protocol_feasibility",
     "extract_active_control_info",
     "is_probe_record_feasible",
