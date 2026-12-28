@@ -2060,6 +2060,7 @@ def summarize_probe_compliance_margins(
             str(p["name"]),
         )
     )
+    min_margin_val = round(min(all_margins), 4) if all_margins else None
     return {
         "evaluated": len(per_probe),
         "active_control_count": active_control_total,
@@ -2068,7 +2069,8 @@ def summarize_probe_compliance_margins(
         "mean_compliance_rate": round(sum(all_comp) / len(all_comp), 4) if all_comp else None,
         "active_control_mean_compliance_rate": round(sum(ac_comp) / len(ac_comp), 4) if ac_comp else None,
         "min_compliance_rate": round(min(all_comp), 4) if all_comp else None,
-        "min_margin": round(min(all_margins), 4) if all_margins else None,
+        "min_margin": min_margin_val,
+        "min_compliance_margin": min_margin_val,
         "active_control_min_margin": round(min(ac_margins), 4) if ac_margins else None,
         "borderline_count": len(borderline_probes),
         "borderline_probes": borderline_probes,

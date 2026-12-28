@@ -1269,5 +1269,202 @@ class TestV38CrossWSSeamsEndToEnd(unittest.TestCase):
         self.assertEqual(rel.validate_colab_contracts(REPO_ROOT / rel.MODE_B_TEMPLATE, is_mode_b=True), [])
 
 
+class TestV38VerifierHardeningIntegration(unittest.TestCase):
+    """Regression tests for verifier findings P1-3, P2-2, and P2-3."""
+
+    def test_p1_3_aggregate_probe_summaries_preserves_min_compliance_margin_on_raw_reports(self) -> None:
+        raw_reports = {
+            "t1": {
+                "probe_passed": True,
+                "probe_pass_rate": 1.0,
+                "probes": [
+                    {
+                        "name": "p1",
+                        "expected_sign": 1,
+                        "passed": True,
+                        "compliance_rate": 0.82,
+                        "min_compliance": 0.80,
+                    }
+                ],
+            }
+        }
+        agg = evolver._aggregate_probe_summaries(raw_reports, task_groups={"t1": "G1"})
+        self.assertAlmostEqual(float(agg["min_compliance_margin"]), 0.02, places=4)
+        borderline = agg.get("borderline_probes") or []
+        self.assertEqual(len(borderline), 1)
+        self.assertAlmostEqual(float(borderline[0]["margin"]), 0.02, places=4)
+
+    def test_p2_2_dir_tree_digest_symlink_sentinel_invalidates_collect_cache_fail_closed(self) -> None:
+        b1 = synthetic_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Direct unit checks on _dir_tree_digest symlink sentinels (file, broken, dir, hidden, root)
+            sample = root / "sample"
+            sample.mkdir()
+            (sample / "a.py").write_text("x = 1\n", encoding="utf-8")
+            clean_dig = EvolverTools._dir_tree_digest(sample)
+            self.assertTrue(clean_dig)
+
+            # File symlink changes digest
+            ext_file = root / "external.txt"
+            ext_file.write_text("secret\n", encoding="utf-8")
+            (sample / "link.py").symlink_to(ext_file)
+            self.assertNotEqual(EvolverTools._dir_tree_digest(sample), clean_dig)
+            (sample / "link.py").unlink()
+
+            # Broken symlink changes digest
+            (sample / "broken.py").symlink_to(root / "nonexistent_target")
+            self.assertNotEqual(EvolverTools._dir_tree_digest(sample), clean_dig)
+            (sample / "broken.py").unlink()
+
+            # Hidden symlink changes digest
+            (sample / ".hidden_link").symlink_to(ext_file)
+            self.assertNotEqual(EvolverTools._dir_tree_digest(sample), clean_dig)
+            (sample / ".hidden_link").unlink()
+
+            # Directory symlink changes digest
+            ext_dir = root / "ext_dir"
+            ext_dir.mkdir()
+            (sample / "sublink").symlink_to(ext_dir)
+            self.assertNotEqual(EvolverTools._dir_tree_digest(sample), clean_dig)
+            (sample / "sublink").unlink()
+
+            # Root symlink returns non-empty sentinel distinct from missing directory ("")
+            root_link = root / "root_link"
+            root_link.symlink_to(ext_dir)
+            self.assertEqual(EvolverTools._dir_tree_digest(root / "missing_dir"), "")
+            self.assertTrue(EvolverTools._dir_tree_digest(root_link))
+
+            # 2) End-to-end: symlink added under candidates/a/template/ post-check_candidate MUST invalidate
+            #    the O(1) collect() cache and fall through to _inspect fail-closed rejection!
+            tools = _make_tools(root / "ws", benches=[b1], names=("a",), use_real_runtime=False)
+            cand_dir = root / "ws" / "work" / "candidates" / "a"
+            cand_pred = cand_dir / "template" / "predictor.py"
+            cand_pred.write_text(_ROLE_DRIVEN_PREDICTOR + "\n# symlink_test\n", encoding="utf-8")
+
+            inc_rep = {b1.task.id: _ok_report(0.10, forecast_digest="inc")}
+            cand_rep = {b1.task.id: _ok_report(0.25, forecast_digest="v1")}
+            with (
+                patch.object(tools, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools, "_judge_template", return_value=cand_rep),
+                patch.object(evolver, "store", side_effect=lambda h: h),
+            ):
+                chk = tools.check_candidate("a")
+                self.assertTrue(chk["ok"], chk.get("problems"))
+
+            # Inject a symlink under candidates/a/template/ post-check_candidate
+            (cand_dir / "template" / "evil_link.py").symlink_to(ext_file)
+            inspect_calls: list[str] = []
+            orig_inspect = tools._inspect
+
+            def _track_inspect(cname: str, *, for_collect: bool = False):
+                inspect_calls.append(cname)
+                return orig_inspect(cname, for_collect=for_collect)
+
+            with (
+                patch.object(tools, "_inspect", side_effect=_track_inspect),
+                patch.object(tools, "incumbent_smoke", return_value=inc_rep),
+                patch.object(tools, "_judge_template", return_value=cand_rep),
+                patch.object(evolver, "store", side_effect=lambda h: h),
+            ):
+                # Direct _inspect on the symlinked workspace must reject fail-closed, AND collect() must NOT
+                # blindly return a cache hit on the symlinked workspace (must invoke _inspect!).
+                collected = tools.collect()
+            self.assertEqual(inspect_calls, ["a"])
+            # Because validated/a exists as a clean immutable snapshot, collect() rolls back to validated/a
+            # after _inspect rejects the symlinked workspace!
+            self.assertEqual(len(collected), 1)
+            self.assertTrue(collected[0].get("restored_snapshot"))
+
+    def test_p2_3_train_standalone_model_finally_records_telemetry_once_on_autoeval_cancel_and_success(self) -> None:
+        from ecogym.episodes.models.artifacts import ArtifactStore
+
+        Cancelled = evolver.Cancelled
+
+        b1 = synthetic_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_obj = ArtifactStore(root=root / "artifacts")
+            cfg = ModelToolsConfig(
+                model_tools_enabled=True,
+                model_pretrained_enabled=False,
+                model_training_enabled=True,
+                model_max_trains_per_gen=4,
+            )
+            ctx = ModelToolsContext(config=cfg, artifacts=store_obj, generation=2, train_budget_remaining=4)
+            tools = _make_tools(root, benches=[b1], names=("a",), model_context=ctx)
+            (root / "work" / "train_cancel.py").write_text("# stub\n", encoding="utf-8")
+
+            fake_dig = "c" * 64
+            fake_manifest = {
+                "digest": fake_dig,
+                "kind": "custom_torch",
+                "weights_file": "model.safetensors",
+                "model_def_file": "model_def.py",
+                "inference_track": "sandbox_py",
+                "train_tasks": [b1.task.id],
+                "metrics": {},
+                "config": {},
+                "feature_schema": {},
+            }
+            fake_train_out = {
+                "artifact_digest": fake_dig,
+                "manifest": fake_manifest,
+                "device_used": "cpu",
+                "inference_track": "sandbox_py",
+                "has_model_def": True,
+            }
+
+            # 1) Cancelled mid-auto-eval: Cancelled propagates AND _record_model_telemetry runs EXACTLY ONCE!
+            rec_calls_cancel: list[tuple[float, str]] = []
+            orig_record = tools._record_model_telemetry
+
+            def _spy_record_cancel(*, seconds: float, device: str | None = None, **kw):
+                rec_calls_cancel.append((float(seconds), str(device or "")))
+                return orig_record(seconds=seconds, device=device, **kw)
+
+            def _cancel_mid_eval(_tpl_dir: Path, **_kw):
+                import time
+                time.sleep(0.03)
+                raise Cancelled("cancelled mid-auto-eval")
+
+            with (
+                patch.object(tools, "_run_custom_trainer_script", return_value=fake_train_out),
+                patch.object(store_obj, "verify", return_value={"manifest": dict(fake_manifest)}),
+                patch.object(tools, "_evaluate_probe_template", side_effect=_cancel_mid_eval),
+                patch.object(tools, "_record_model_telemetry", side_effect=_spy_record_cancel),
+                self.assertRaises(Cancelled),
+            ):
+                tools.train_standalone_model("cancel_m", "custom_torch", "train_cancel.py")
+
+            self.assertEqual(len(rec_calls_cancel), 1)
+            self.assertGreater(rec_calls_cancel[0][0], 0.0)
+            self.assertGreater(tools._model_tool_seconds_total, 0.0)
+
+            # 2) Normal successful run (distinct config to avoid dedup): _record_model_telemetry runs EXACTLY ONCE!
+            rec_calls_ok: list[tuple[float, str]] = []
+
+            def _spy_record_ok(*, seconds: float, device: str | None = None, **kw):
+                rec_calls_ok.append((float(seconds), str(device or "")))
+                return orig_record(seconds=seconds, device=device, **kw)
+
+            with (
+                patch.object(tools, "_run_custom_trainer_script", return_value=fake_train_out),
+                patch.object(store_obj, "verify", return_value={"manifest": dict(fake_manifest)}),
+                patch.object(store_obj, "update_metrics", return_value=dict(fake_manifest)),
+                patch.object(
+                    tools,
+                    "_evaluate_probe_template",
+                    return_value={"status": "ok", "mean": 0.25, "pre_mean": 0.24, "blend_uq_gain": 0.02},
+                ),
+                patch.object(tools, "_record_model_telemetry", side_effect=_spy_record_ok),
+            ):
+                res_ok = tools.train_standalone_model(
+                    "ok_m", "custom_torch", "train_cancel.py", config={"seed": 7}
+                )
+            self.assertEqual(res_ok["artifact_digest"], fake_dig)
+            self.assertEqual(len(rec_calls_ok), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

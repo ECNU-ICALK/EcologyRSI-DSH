@@ -1389,6 +1389,234 @@ class TestV38Gen0ReusePerModeDurationAdaptiveReserveAndS1Crosscheck(unittest.Tes
                 )
             self.assertEqual(promoted_flagged, [])
 
+    def test_p1_1_s1_crosscheck_preserves_non_ft_workflow_finalists_and_checks_only_ft_items(self) -> None:
+        """Non-FT workflow/shell/agent_tool S1 finalists (template_only=False) must NEVER be sent to
+        template-only _fast_track_templates or killed on unchanged-template mean_d == 0.0."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = [synthetic_task(id=f"syn:t{i}", dataset=f"g{i % 2}") for i in range(4)]
+            suite = SimpleNamespace(
+                id="syn_xc_wf", title="syn_xc_wf", train=[t.id for t in tasks], holdout=[], digest="sd_xc_wf",
+                gates=SuiteGates(min_delta=0.005, task_cap=0.03),
+                tasks=lambda kind="train": tasks if kind == "train" else [],
+            )
+            cfg = EvolveConfig(suite="syn_xc_wf", generations=3, candidates=3, repeats=2, relay_stages=2)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, root / "ledger.sqlite3")
+
+            inc_h = _make_harness(root / "inc", name="inc", code="V = 0\n")
+            s2_ok_h = _make_harness(root / "s2_ok", name="s2_ok", code="V = 1\n")
+            # Workflow S1 finalist has an UNCHANGED template relative to incumbent (mean_d == 0.0 in FT!)
+            s1_wf_h = _make_harness(root / "s1_wf", name="s1_wf", code="V = 0\n")
+            (s1_wf_h.root / "instructions.md").write_text("Improved workflow instructions.\n", encoding="utf-8")
+            s1_wf_h = Harness.load(s1_wf_h.root)
+            s1_ft_bad_h = _make_harness(root / "s1_ft_bad", name="s1_ft_bad", code="V = 2\n")
+            s1_ft_good_h = _make_harness(root / "s1_ft_good", name="s1_ft_good", code="V = 3\n")
+
+            run_id = "evo:s1_xc_wf"
+            with Ledger(evo.ledger_path) as db:
+                db.append(run_id, "evolve_started", {
+                    "config": cfg.to_dict(),
+                    "suite": {"id": "syn_xc_wf", "train": [t.id for t in tasks], "digest": "sd_xc_wf"},
+                    "seed": {"digest": "seed0", "behavior": "b_seed0", "name": "seed"},
+                })
+
+            completed_stages = [
+                {"stage": 1, "tasks": [tasks[0].id, tasks[1].id], "finished": True, "episodes": []},
+                {
+                    "stage": 2,
+                    "tasks": [tasks[2].id, tasks[3].id],
+                    "finished": True,
+                    "fast_track": True,
+                    "episodes": [
+                        _make_ep(f"ft:s2:inc:{t.id}", t.id, 0.30, harness=inc_h.digest, role="incumbent",
+                                 fast_track=True, scored_start=True)
+                        for t in tasks[2:]
+                    ],
+                },
+            ]
+            r1a_s2 = {
+                "name": "r1a", "label": "g1r1a", "digest": s2_ok_h.digest, "behavior": "b_s2_ok",
+                "template_only": True, "needs_final_stage_crosscheck": False,
+                "relay_origin": {
+                    "stage": 2, "stages_tested": [1, 2], "name": "r1a", "label": "g1r1a",
+                    "needs_final_stage_crosscheck": False,
+                },
+            }
+            r1b_wf = {
+                "name": "r1b", "label": "g1r1b", "digest": s1_wf_h.digest, "behavior": "b_wf",
+                "template_only": False, "trivial_doc_edit": False, "needs_final_stage_crosscheck": True,
+                "relay_origin": {
+                    "stage": 1, "stages_tested": [1], "name": "r1b", "label": "g1r1b",
+                    "needs_final_stage_crosscheck": True,
+                },
+            }
+            # Case 1 (exact live repro): verified S2 finalist + unverified S1 workflow finalist only ->
+            # _fast_track_templates must NOT even be called, and r1b_wf is preserved!
+            sel_wf_only = _FinalistListWithCrosscheck([r1a_s2, r1b_wf], crosscheck_candidates=[r1b_wf])
+            with patch.object(
+                evo, "_fast_track_templates", side_effect=AssertionError("must not FT-crosscheck non-FT workflow")
+            ):
+                kept = evo._crosscheck_unverified_s1_finalists(
+                    run_id, 1, inc_h, completed_stages, sel_wf_only, limit=2,
+                    view=evo.view(run_id), snapshot=Snapshot(0, {t.id: None for t in tasks}), measurement="m0",
+                )
+            self.assertEqual([it["digest"] for it in kept], [s2_ok_h.digest, s1_wf_h.digest])
+
+            # Case 2 (mixed S1 FT + workflow): FT checks ONLY s1_ft_bad and s1_ft_good (NEVER s1_wf);
+            # s1_ft_bad is dropped, s1_wf is preserved, and s1_ft_good passes with Stage 2 crosscheck metadata!
+            s1_ft_bad_item = {
+                "name": "r1c", "label": "g1r1c", "digest": s1_ft_bad_h.digest, "behavior": "b_ft_bad",
+                "template_only": True, "needs_final_stage_crosscheck": True,
+                "relay_origin": {
+                    "stage": 1, "stages_tested": [1], "name": "r1c", "label": "g1r1c",
+                    "needs_final_stage_crosscheck": True,
+                },
+            }
+            s1_ft_good_item = {
+                "name": "r1d", "label": "g1r1d", "digest": s1_ft_good_h.digest, "behavior": "b_ft_good",
+                "template_only": True, "needs_final_stage_crosscheck": True,
+                "relay_origin": {
+                    "stage": 1, "stages_tested": [1], "name": "r1d", "label": "g1r1d",
+                    "needs_final_stage_crosscheck": True,
+                },
+            }
+            sel_mixed = _FinalistListWithCrosscheck(
+                [s1_ft_bad_item, r1b_wf, s1_ft_good_item],
+                crosscheck_candidates=[s1_ft_bad_item, r1b_wf, s1_ft_good_item],
+            )
+            checked_digests: list[str] = []
+
+            def _fake_ft_mixed(_rid, _gen, jobs, _snap, _pid, *, tasks=None, **_kw):
+                out = []
+                for h_obj, role, cname in jobs:
+                    checked_digests.append(h_obj.digest)
+                    for t in tasks or ():
+                        sc = 0.28 if h_obj.digest == s1_ft_bad_h.digest else 0.33
+                        out.append(_make_ep(
+                            f"xc:{cname}:{t.id}", t.id, sc, harness=h_obj.digest,
+                            role=role, candidate=cname, fast_track=True, scored_start=True,
+                        ))
+                return out
+
+            harness_map = {
+                inc_h.digest: inc_h, s1_wf_h.digest: s1_wf_h,
+                s1_ft_bad_h.digest: s1_ft_bad_h, s1_ft_good_h.digest: s1_ft_good_h,
+            }
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect=lambda d: harness_map[d]),
+                patch.object(evo, "_fast_track_templates", side_effect=_fake_ft_mixed),
+            ):
+                kept_mixed = evo._crosscheck_unverified_s1_finalists(
+                    run_id, 1, inc_h, completed_stages, sel_mixed, limit=3,
+                    view=evo.view(run_id), snapshot=Snapshot(0, {t.id: None for t in tasks}), measurement="m0",
+                )
+            self.assertEqual(checked_digests, [s1_ft_bad_h.digest, s1_ft_good_h.digest])
+            self.assertNotIn(s1_wf_h.digest, checked_digests)
+            self.assertEqual([it["digest"] for it in kept_mixed], [s1_wf_h.digest, s1_ft_good_h.digest])
+            self.assertEqual(kept_mixed[1]["relay_origin"]["stages_tested"], [1, 2])
+            self.assertTrue(kept_mixed[1]["relay_origin"]["final_stage_crosscheck"]["passed"])
+
+    def test_p1_2_promote_relay_finalists_passes_isolated_incumbent_template_probes(self) -> None:
+        """_promote_relay_finalists must pass deterministic FT incumbent_template_probes alongside stochastic
+        incumbent_probes so split-lane FT finalists stay feasible against their FT incumbent baseline."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t1 = synthetic_task(id="syn:t0", dataset="g0")
+            t1_with_probe = SimpleNamespace(id=t1.id, dataset="g0", probes=({"name": "p1"},))
+            suite = SimpleNamespace(
+                id="syn_split_fin", title="syn_split_fin", train=[t1.id], holdout=[], digest="sd_sf",
+                gates=SuiteGates(min_delta=0.005, task_cap=0.03, require_probes=True, min_probe_pass_rate=0.60),
+                tasks=lambda kind="train": [t1_with_probe] if kind == "train" else [],
+            )
+            cfg = EvolveConfig(suite="syn_split_fin", generations=2, candidates=2, repeats=1, relay_stages=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, root / "ledger.sqlite3")
+
+            inc_h = _make_harness(root / "inc", name="inc", code="V = 0\n")
+            ft_h = _make_harness(root / "ft_cand", name="ft_cand", code="V = 1\n")
+            ag_h = _make_harness(root / "ag_cand", name="ag_cand", code="V = 2\n")
+            run_id = "evo:split_fin"
+            with Ledger(evo.ledger_path) as db:
+                db.append(run_id, "evolve_started", {
+                    "config": cfg.to_dict(),
+                    "suite": {"id": "syn_split_fin", "train": [t1.id], "digest": "sd_sf"},
+                    "seed": {"digest": "seed0", "behavior": "b_seed0", "name": "seed"},
+                })
+
+            completed_stages = [{
+                "stage": 1,
+                "tasks": [t1.id],
+                "finished": True,
+                "fast_track": False,
+                "candidates": [
+                    {
+                        "name": "r1a", "label": "g1r1a", "digest": ft_h.digest,
+                        "behavior": "b_ft", "template_only": True,
+                    },
+                    {
+                        "name": "r1b", "label": "g1r1b", "digest": ag_h.digest,
+                        "behavior": "b_ag", "template_only": False,
+                    },
+                ],
+                "episodes": [
+                    _make_ep(
+                        "ft:inc:t0", t1.id, 0.20, harness=inc_h.digest, role="incumbent",
+                        fast_track=True, scored_start=True,
+                        extra={"probes": {"probe_passed": False, "probe_pass_rate": 0.75}},
+                    ),
+                    _make_ep(
+                        "ag:inc:t0", t1.id, 0.25, harness=inc_h.digest, role="incumbent",
+                        fast_track=False, scored_start=False,
+                        extra={"probes": {"probe_passed": False, "probe_pass_rate": 0.95}},
+                    ),
+                    _make_ep(
+                        "ft:c:t0", t1.id, 0.24, harness=ft_h.digest, role="candidate", candidate="r1a",
+                        fast_track=True, scored_start=True,
+                        extra={"probes": {"probe_passed": False, "probe_pass_rate": 0.76}},
+                    ),
+                    _make_ep(
+                        "ag:c:t0", t1.id, 0.28, harness=ag_h.digest, role="candidate", candidate="r1b",
+                        fast_track=False, scored_start=False,
+                        extra={"probes": {"probe_passed": False, "probe_pass_rate": 0.96}},
+                    ),
+                ],
+                "ranking": [
+                    {
+                        "name": "r1a", "label": "g1r1a", "digest": ft_h.digest, "eval_lane": "fast_track",
+                        "beats_incumbent": True, "paired": 1, "better": 1, "total_tasks": 1,
+                        "mean_delta": 0.04, "feasible": True, "probe_feasible": True, "probe_deficit": 0.0,
+                        "incumbent_task_probes": {t1.id: {"probe_pass_rate": 0.75, "probe_passed": False}},
+                        "task_deltas": [{"task": t1.id, "incumbent": 0.20, "candidate": 0.24, "delta": 0.04}],
+                    },
+                    {
+                        "name": "r1b", "label": "g1r1b", "digest": ag_h.digest, "eval_lane": "agent",
+                        "beats_incumbent": True, "paired": 1, "better": 1, "total_tasks": 1,
+                        "mean_delta": 0.03, "feasible": True, "probe_feasible": True, "probe_deficit": 0.0,
+                        "incumbent_task_probes": {t1.id: {"probe_pass_rate": 0.95, "probe_passed": False}},
+                        "task_deltas": [{"task": t1.id, "incumbent": 0.25, "candidate": 0.28, "delta": 0.03}],
+                    },
+                ],
+            }]
+
+            harness_map = {inc_h.digest: inc_h, ft_h.digest: ft_h, ag_h.digest: ag_h}
+            with (
+                patch("ecogym.evolution.loop.resolve", side_effect=lambda d: harness_map[d]),
+                patch("ecogym.evolution.loop.behavior_digest", side_effect=lambda h: f"beh:{h.digest}"),
+                patch.object(evo, "_incumbent_is_naive_template", return_value=False),
+            ):
+                promoted = evo._promote_relay_finalists(
+                    run_id, 1, inc_h, completed_stages,
+                    view=evo.view(run_id), snapshot=Snapshot(0, {t1.id: None}), measurement="m0",
+                )
+            self.assertEqual([p["digest"] for p in promoted], [ft_h.digest, ag_h.digest])
+            self.assertTrue(promoted[0]["relay_origin"]["feasible"])
+            self.assertEqual(promoted[0]["relay_origin"]["probe_deficit"], 0.0)
+            self.assertTrue(promoted[1]["relay_origin"]["feasible"])
+            self.assertEqual(promoted[1]["relay_origin"]["probe_deficit"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

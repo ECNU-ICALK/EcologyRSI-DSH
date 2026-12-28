@@ -7066,7 +7066,12 @@ def _aggregate_probe_summaries(
             rates.append(1.0 if pp else 0.0)
         if pp is False or status == "failed" or (pr is not None and pr < 1.0 - 1e-9):
             failed_tasks[tid] = list(psum.get("failed_probes") or ())
-        mm = finite_float(psum.get("min_compliance_margin"))
+        raw_mm = (
+            psum.get("min_compliance_margin")
+            if psum.get("min_compliance_margin") is not None
+            else psum.get("min_margin")
+        )
+        mm = finite_float(raw_mm)
         if mm is not None:
             pre_min_margins.append(mm)
         mc = finite_float(psum.get("mean_compliance_rate"))
@@ -7104,7 +7109,12 @@ def _aggregate_probe_summaries(
             str(p.get("name") or ""),
         )
     )
-    ms_min_margin = finite_float(margin_summary.get("min_compliance_margin"))
+    raw_ms_min_margin = (
+        margin_summary.get("min_margin")
+        if margin_summary.get("min_margin") is not None
+        else margin_summary.get("min_compliance_margin")
+    )
+    ms_min_margin = finite_float(raw_ms_min_margin)
     all_min_margins = [*([ms_min_margin] if ms_min_margin is not None else []), *pre_min_margins]
     eff_min_margin = round(min(all_min_margins), 4) if all_min_margins else None
     ms_mean_comp = finite_float(margin_summary.get("mean_compliance_rate"))
@@ -26307,6 +26317,7 @@ class EvolverTools:
 
         train_succeeded = False
         train_timed_out = False
+        telemetry_recorded = False
         device_used = _normalize_device_used(self.model_context.config.model_device) or "cpu"
         trainer_label = trainer_ref if is_builtin_trainer else f"custom:{trainer_ref}"
         try:
@@ -26652,504 +26663,125 @@ class EvolverTools:
             if not train_succeeded:
                 with contextlib.suppress(Exception):
                     self.model_context.refund_train_budget(1)
-                with contextlib.suppress(Exception):
-                    self._record_model_telemetry(
-                        seconds=round(time.monotonic() - started, 2),
-                        device=device_used,
-                    )
+                if not telemetry_recorded:
+                    telemetry_recorded = True
+                    with contextlib.suppress(Exception):
+                        self._record_model_telemetry(
+                            seconds=round(time.monotonic() - started, 2),
+                            device=device_used,
+                        )
 
-        # Evaluate strictly out-of-sample on calibration_pre and calibration_uq (+ counterfactual probes if present).
-        # Auto-evaluate built-in trainers, Track-1 .onnx, Track-2 model_def.py, and standard runnable formats;
-        # raw bespoke .npz/.safetensors without model_def.py stay ready for load_artifact_tensors() unless opted in.
-        alias = self._safe_alias(clean_name, prefix="artifact")
-        wf_name = str(manifest.get("weights_file") or "")
-        wf_suffix = Path(wf_name).suffix.lower() if wf_name else ""
-        raw_ts = manifest.get("tensor_schema")
-        tensor_keys = set(raw_ts.keys()) if isinstance(raw_ts, Mapping) else set()
-        standard_custom_format = (
-            inference_track in ("onnx", "sandbox_py")
-            or has_model_def
-            or wf_suffix in (".onnx", ".cbm", ".ubj", ".lgb")
-            or "ridge_w" in tensor_keys
-        )
-        run_auto_eval = is_builtin_trainer or standard_custom_format or bool(f_schema.get("generic_probe", False))
-        existing_metrics_map = (
-            dict(manifest.get("metrics"))
-            if isinstance(manifest.get("metrics"), Mapping)
-            else {}
-        )
-        _scope_rank = {"fast": 1, "full": 2}
-        existing_eval_scope = str(existing_metrics_map.get("eval_scope") or "").strip().lower()
-        has_cached_eval_metrics = bool(
-            existing_metrics_map.get("status") in ("ok", "ready", "custom_artifact_ready")
-            or finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None
-            or finite_float(existing_metrics_map.get("mean")) is not None
-        )
-        dedup_needs_upgrade = bool(
-            dedup_hit
-            and run_auto_eval
-            and has_cached_eval_metrics
-            and eval_scope_norm == "full"
-            and existing_eval_scope == "fast"
-        )
-        reuse_dedup_eval = bool(
-            dedup_hit
-            and (not run_auto_eval or (has_cached_eval_metrics and not dedup_needs_upgrade))
-        )
-        active_eval_benches = (
-            selected_benches
-            if applied_regime_step
-            else (self._fast_benches() if eval_scope_norm == "fast" else self._all_benches())
-        )
-        tasks_have_probes = any(bool(getattr(b.task, "probes", None)) for b in active_eval_benches)
-        eval_result: dict[str, Any]
-        if reuse_dedup_eval:
-            default_reuse_status = "ok" if run_auto_eval else "custom_artifact_ready"
-            eval_result = {
-                "status": str(existing_metrics_map.get("status") or default_reuse_status),
-                "scope": existing_eval_scope or eval_scope_norm,
-                "dedup_reused": True,
-                **{
-                    k: existing_metrics_map[k]
-                    for k in (
-                        "mean", "gain", "pre_mean", "pre_gain",
-                        "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
-                        "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
-                        "blend_weight_curve", "blend_uq_horizons",
-                        "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
-                        "blend_stepdown_reason",
-                        "blend_probe_safe", "blend_probe_bar", "blend_probe_pass_rate",
-                        "blend_diagnostic_violation_rate", "masked_blend_diagnostic_violation_rate",
-                        "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
-                        "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
-                        "blend_ref_version", "blend_ref_digest", "blend_ref_score",
-                        "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
-                        "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
-                        "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
-                        "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
-                        "frontier_masked_blend_diagnostic_violation_rate",
-                        "probe_pass_rate", "probe_passed", "all_probes_passed",
-                        "probe_evaluated_tasks", "probe_status",
-                        "probe_scope", "full_probe_verified", "omitted_probe_tasks",
-                        "task_diagnostics", "eval_error",
-                        "model_tool_error_count", "model_tool_errors", "last_model_tool_error",
-                        "standalone_action_probes_na", "standalone_probe_note",
-                    )
-                    if k in existing_metrics_map
-                },
-            }
-            if "probes" not in eval_result and (
-                finite_float(existing_metrics_map.get("probe_pass_rate")) is not None
-                or existing_metrics_map.get("probe_passed") is not None
-            ):
-                reconstructed_probes: dict[str, Any] = {}
-                if finite_float(existing_metrics_map.get("probe_pass_rate")) is not None:
-                    reconstructed_probes["pass_rate"] = existing_metrics_map["probe_pass_rate"]
-                if existing_metrics_map.get("probe_passed") is not None:
-                    reconstructed_probes["passed"] = bool(existing_metrics_map["probe_passed"])
-                if existing_metrics_map.get("all_probes_passed") is not None:
-                    reconstructed_probes["all_probes_passed"] = bool(existing_metrics_map["all_probes_passed"])
-                if isinstance(existing_metrics_map.get("probe_evaluated_tasks"), int):
-                    reconstructed_probes["evaluated_tasks"] = int(existing_metrics_map["probe_evaluated_tasks"])
-                eval_result["probes"] = reconstructed_probes
-            if "mean" not in eval_result and finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None:
-                eval_result["mean"] = existing_metrics_map["calibration_uq_mean"]
-            if (
-                "pre_mean" not in eval_result
-                and finite_float(existing_metrics_map.get("calibration_pre_mean")) is not None
-            ):
-                eval_result["pre_mean"] = existing_metrics_map["calibration_pre_mean"]
-        elif run_auto_eval:
-            with self._screen_lock:
-                folder = self.root / "checks" / f"art-eval-{self._next():03d}"
-                tpl_dir = folder / "template"
-                try:
-                    use_custom_track_tpl = (
-                        inference_track == "sandbox_py"
-                        or has_model_def
-                        or (
-                            not is_builtin_trainer
-                            and inference_track == "onnx"
-                            and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
-                        )
-                    )
-                    if use_custom_track_tpl:
-                        task_specs = [
-                            it.get("spec")
-                            for it in train_data
-                            if isinstance(it, Mapping) and isinstance(it.get("spec"), Mapping)
-                        ]
-                        default_ctx_len = (
-                            min(48, _dynamic_context_length(task_specs))
-                            if inference_track == "onnx"
-                            else _dynamic_context_length(task_specs)
-                        )
-                        raw_ctx_len = resolved_schema.get(
-                            "context_length", cfg_dict.get("context_length", default_ctx_len)
-                        )
-                        ctx_len = (
-                            int(raw_ctx_len)
-                            if isinstance(raw_ctx_len, int) and not isinstance(raw_ctx_len, bool)
-                            else default_ctx_len
-                        )
-                        self._render_custom_artifact_probe_template(
-                            tpl_dir,
-                            artifact_digest,
-                            clean_kind,
-                            alias,
-                            context_length=ctx_len,
-                            include_values_alias=(inference_track != "onnx"),
-                            control_blind=eff_control_blind,
-                        )
-                    else:
-                        self._render_artifact_probe_template(
-                            tpl_dir,
-                            artifact_digest,
-                            clean_kind,
-                            alias,
-                            is_sequence=is_sequence,
-                            channel_independent=bool(
-                                eff_ci if channel_independent is None else channel_independent
-                            ),
-                            feature_schema=resolved_schema,
-                        )
-                    eval_rem = self._current_deadline() - clock.now()
-                    if math.isfinite(eval_rem):
-                        eval_budget = min(
-                            STANDALONE_EVAL_BUDGET_CAP_SECONDS,
-                            max(STANDALONE_EVAL_MIN_BUDGET_SECONDS, 0.35 * max(0.0, eval_rem)),
-                        )
-                        if 0.0 < eval_rem <= SCREEN_RESERVE:
-                            eval_budget = max(15.0, min(eval_budget, 0.5 * eval_rem))
-                        elif eval_rem <= 0.0:
-                            eval_budget = 15.0
-                    else:
-                        eval_budget = STANDALONE_EVAL_BUDGET_CAP_SECONDS
-                    eval_timed_out = threading.Event()
-                    eval_cancel = _CompositeCancel(self._judge_cancel, eval_timed_out)
-                    eval_timer = threading.Timer(eval_budget, eval_timed_out.set)
-                    eval_timer.daemon = True
-                    eval_timer.start()
-                    eval_wall_deadline = self._monotonic_wall_deadline(
-                        reserve_seconds=FINALIZE_RESERVE_SECONDS,
-                        cap_seconds=eval_budget,
-                    )
-                    try:
-                        with self._suppress_inner_model_telemetry():
-                            eval_kw: dict[str, Any] = {
-                                "label": f"artifact:{clean_name}",
-                                "scope": eval_scope_norm,
-                                "cancel_override": eval_cancel,
-                                "budget_event": eval_timed_out,
-                                "task_total_cap": eval_budget,
-                                "budget_seconds": eval_budget,
-                                "run_probes": tasks_have_probes,
-                                "evaluate_blend_gates": True,
-                                "wall_deadline": eval_wall_deadline,
-                            }
-                            if applied_regime_step:
-                                eval_kw["eval_benches"] = selected_benches
-                            eval_result = self._evaluate_probe_template(tpl_dir, **eval_kw)
-                    finally:
-                        eval_timer.cancel()
-                    if (
-                        eval_result.get("status") not in ("ok", "budget_capped")
-                        and not eval_result.get("task_diagnostics")
-                    ):
-                        task_errs = {
-                            tid: (
-                                t_info.get("errors")
-                                or t_info.get("error")
-                                or t_info.get("stderr")
-                                or t_info.get("status")
-                            )
-                            for tid, t_info in (eval_result.get("tasks") or {}).items()
-                            if isinstance(t_info, Mapping)
-                            and t_info.get("status") is not None
-                            and t_info.get("status") != "ok"
-                        }
-                        if task_errs:
-                            eval_result["task_diagnostics"] = task_errs
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    eval_result = {
-                        "status": "eval_unavailable",
-                        "scope": eval_scope_norm,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc)[:1200],
-                        "note": (
-                            "制品已保存，自动 OOF 探测未能直接推理"
-                            f"（可用 load_artifact_tensors 或自定义 predictor 推理）："
-                            f"{type(exc).__name__}: {exc}"
-                        ),
-                    }
-                finally:
-                    shutil.rmtree(folder, ignore_errors=True)
-        else:
-            eval_result = {
-                "status": "custom_artifact_ready",
-                "scope": eval_scope_norm,
-                "note": (
-                    "自定义张量制品已通过无 pickle / SHA-256 校验并入库；"
-                    "若需自动 OOF 与反事实探针评测，请导出 Track-1 `.onnx` 或 "
-                    "Track-2 `model_def.py` + `.safetensors`/`.npz`，"
-                    "否则可在候选 template/predictor.py 中按你的特征契约调用 "
-                    "ecogym_models.load_artifact_tensors(digest) "
-                    "并用 screen_templates 评估严格样本外得分。"
-                ),
-            }
-
-        elapsed = round(time.monotonic() - started, 2)
-        eval_metrics: dict[str, Any] = {
-            k: eval_result[k]
-            for k in (
-                "mean", "gain", "pre_mean", "pre_gain",
-                "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
-                "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
-                "blend_weight_curve", "blend_uq_horizons",
-                "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
-                "blend_stepdown_reason",
-                "blend_probe_safe", "blend_probe_bar",
-                "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
-                "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
-                "blend_ref_version", "blend_ref_digest", "blend_ref_score",
-                "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
-                "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
-                "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
-                "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
-                "masked_blend_diagnostic_violation_rate", "frontier_masked_blend_diagnostic_violation_rate",
-                "probe_scope", "full_probe_verified", "omitted_probe_tasks",
+        try:
+            # Evaluate out-of-sample on calibration_pre and calibration_uq (+ counterfactual probes if present).
+            # Auto-evaluate built-in trainers, Track-1 .onnx, Track-2 model_def.py, and standard runnable formats;
+            # raw bespoke .npz/.safetensors without model_def.py stay ready for load_artifact_tensors() unless opted in.
+            alias = self._safe_alias(clean_name, prefix="artifact")
+            wf_name = str(manifest.get("weights_file") or "")
+            wf_suffix = Path(wf_name).suffix.lower() if wf_name else ""
+            raw_ts = manifest.get("tensor_schema")
+            tensor_keys = set(raw_ts.keys()) if isinstance(raw_ts, Mapping) else set()
+            standard_custom_format = (
+                inference_track in ("onnx", "sandbox_py")
+                or has_model_def
+                or wf_suffix in (".onnx", ".cbm", ".ubj", ".lgb")
+                or "ridge_w" in tensor_keys
             )
-            if k in eval_result
-        }
-        eval_metrics["device_used"] = device_used
-        eval_metrics["inference_track"] = inference_track
-        eval_metrics["control_blind"] = eff_control_blind
-        if applied_regime_step:
-            eval_metrics["regime_step"] = applied_regime_step
-        man_cfg_reg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
-        if isinstance(man_cfg_reg.get("regime_keys"), Sequence) and not isinstance(
-            man_cfg_reg.get("regime_keys"), (str, bytes)
-        ):
-            eval_metrics["regime_keys"] = [str(rk) for rk in man_cfg_reg["regime_keys"]]
-        if isinstance(man_cfg_reg.get("heterogeneous_regimes"), bool):
-            eval_metrics["heterogeneous_regimes"] = bool(man_cfg_reg["heterogeneous_regimes"])
-        if man_cfg_reg.get("partitioned") is True:
-            eval_metrics["partitioned"] = True
-        if multi_scale_regime_warning:
-            eval_metrics["multi_scale_regime_warning"] = multi_scale_regime_warning
-        eval_metrics["eval_scope"] = str(eval_result.get("scope") or eval_scope_norm)
-        eval_metrics["_train_dedup_key"] = dedup_key
-        mt_err_count = int(eval_result.get("model_tool_error_count") or 0)
-        mt_errors = [
-            str(err_s).strip()
-            for err_s in (eval_result.get("model_tool_errors") or ())
-            if str(err_s).strip()
-        ][:5]
-        mt_last_err = str(eval_result.get("last_model_tool_error") or "").strip()
-        if mt_err_count > 0:
-            eval_metrics["model_tool_error_count"] = mt_err_count
-            if mt_errors:
-                eval_metrics["model_tool_errors"] = mt_errors
-            if mt_last_err:
-                eval_metrics["last_model_tool_error"] = mt_last_err
-        if has_model_def:
-            eval_metrics["model_def_file"] = str(manifest.get("model_def_file") or "model_def.py")
-        blend_uq_score = finite_float(eval_result.get("blend_uq_score"))
-        if blend_uq_score is not None:
-            blend_uq_score = round(blend_uq_score, 4)
-            eval_metrics["blend_uq_score"] = blend_uq_score
-        blend_probe_pass_rate = finite_float(eval_result.get("blend_probe_pass_rate"))
-        if blend_probe_pass_rate is not None:
-            blend_probe_pass_rate = round(blend_probe_pass_rate, 4)
-            eval_metrics["blend_probe_pass_rate"] = blend_probe_pass_rate
-        blend_diagnostic_violation_rate = finite_float(eval_result.get("blend_diagnostic_violation_rate"))
-        if blend_diagnostic_violation_rate is not None:
-            blend_diagnostic_violation_rate = round(blend_diagnostic_violation_rate, 6)
-            eval_metrics["blend_diagnostic_violation_rate"] = blend_diagnostic_violation_rate
-        masked_blend_diagnostic_violation_rate = finite_float(
-            eval_result.get("masked_blend_diagnostic_violation_rate")
-        )
-        if masked_blend_diagnostic_violation_rate is not None:
-            masked_blend_diagnostic_violation_rate = round(masked_blend_diagnostic_violation_rate, 6)
-            eval_metrics["masked_blend_diagnostic_violation_rate"] = masked_blend_diagnostic_violation_rate
-        standalone_action_probes_na = bool(eff_control_blind and has_action_cols)
-        if standalone_action_probes_na:
-            eval_result["standalone_action_probes_na"] = True
-            eval_metrics["standalone_action_probes_na"] = True
-            eval_metrics["standalone_probe_note"] = (
-                "control_blind=True: standalone action probes are N/A; "
-                "evaluate integration by blend_uq_score, blend_probe_pass_rate, "
-                "and masked_blend_diagnostic_violation_rate"
+            run_auto_eval = is_builtin_trainer or standard_custom_format or bool(f_schema.get("generic_probe", False))
+            existing_metrics_map = (
+                dict(manifest.get("metrics"))
+                if isinstance(manifest.get("metrics"), Mapping)
+                else {}
             )
-            eval_result["standalone_probe_note"] = eval_metrics["standalone_probe_note"]
-        probes_agg = eval_result.get("probes")
-        if isinstance(probes_agg, Mapping):
-            raw_pr = finite_float(probes_agg.get("pass_rate"))
-            probe_errs = int(probes_agg.get("probe_errors") or 0)
-            if not probe_errs and isinstance(probes_agg.get("error_tasks"), Mapping):
-                probe_errs = len(probes_agg["error_tasks"])
-            failed_t = probes_agg.get("failed_tasks") if isinstance(probes_agg.get("failed_tasks"), Mapping) else {}
-            if raw_pr is not None:
-                eval_metrics["probe_pass_rate"] = round(float(raw_pr), 4)
-                eval_metrics["probe_passed"] = bool(
-                    float(raw_pr) >= DEFAULT_STANDALONE_PROBE_FLOOR - 1e-9 and probe_errs == 0
-                )
-            elif probes_agg.get("passed") is not None:
-                eval_metrics["probe_passed"] = bool(probes_agg["passed"]) and probe_errs == 0
-            if probes_agg.get("all_probes_passed") is not None:
-                eval_metrics["all_probes_passed"] = bool(probes_agg["all_probes_passed"])
-            elif probes_agg.get("passed") is not None or raw_pr is not None:
-                eval_metrics["all_probes_passed"] = bool(
-                    len(failed_t) == 0 and probe_errs == 0 and (raw_pr is None or float(raw_pr) >= 1.0 - 1e-9)
-                )
-            if isinstance(probes_agg.get("evaluated_tasks"), int):
-                eval_metrics["probe_evaluated_tasks"] = int(probes_agg["evaluated_tasks"])
-        probe_status = str(eval_result.get("status") or "")
-        compact_task_diag, eval_error_summary = _summarize_eval_diagnostics(eval_result)
-        tasks_map = eval_result.get("tasks") if isinstance(eval_result.get("tasks"), Mapping) else {}
-        all_zero_eligible = bool(
-            tasks_map
-            and mt_err_count == 0
-            and all(
-                isinstance(t_v, Mapping)
-                and t_v.get("status") in ("ok", "skipped_empty")
-                and (bool(t_v.get("zero_eligible_origins")) or bool(t_v.get("skipped_empty")))
-                and not t_v.get("error")
-                for t_v in tasks_map.values()
+            _scope_rank = {"fast": 1, "full": 2}
+            existing_eval_scope = str(existing_metrics_map.get("eval_scope") or "").strip().lower()
+            has_cached_eval_metrics = bool(
+                existing_metrics_map.get("status") in ("ok", "ready", "custom_artifact_ready")
+                or finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None
+                or finite_float(existing_metrics_map.get("mean")) is not None
             )
-        )
-        dry_ok = not has_model_def or (
-            isinstance(train_out.get("contract_dry_run"), Mapping)
-            and bool(train_out["contract_dry_run"].get("ok"))
-        )
-        if not is_builtin_trainer and all_zero_eligible and dry_ok:
-            eval_metrics["status"] = "ready"
-            eval_metrics["probe_status"] = "no_eligible_origins"
-        elif probe_status == "ok":
-            eval_metrics["status"] = "ok"
-        elif probe_status == "custom_artifact_ready":
-            eval_metrics["status"] = "ready"
-            eval_metrics["probe_status"] = "custom_artifact_ready"
-        elif not is_builtin_trainer:
-            # Preserve honest failure status on failed Track-1/Track-2 custom auto-evals instead of
-            # rewriting them to status="ready" (which misleads downstream artifact tables).
-            eval_metrics["status"] = probe_status or "eval_unavailable"
-            eval_metrics["probe_status"] = "eval_unavailable"
-        elif probe_status:
-            eval_metrics["status"] = probe_status
-        if compact_task_diag:
-            eval_metrics["task_diagnostics"] = compact_task_diag
-        if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
-            eval_metrics["eval_error"] = eval_error_summary
-        if "mean" in eval_result:
-            eval_metrics["calibration_uq_mean"] = eval_result["mean"]
-        if "pre_mean" in eval_result:
-            eval_metrics["calibration_pre_mean"] = eval_result["pre_mean"]
-        if reuse_dedup_eval and isinstance(existing_metrics_map.get("action_policy_enforced"), bool):
-            policy_enforced = bool(existing_metrics_map["action_policy_enforced"])
-            has_requested_policy = bool(
-                existing_metrics_map.get("has_action_policy", bool(eff_action_policy or eff_control_mask))
+            dedup_needs_upgrade = bool(
+                dedup_hit
+                and run_auto_eval
+                and has_cached_eval_metrics
+                and eval_scope_norm == "full"
+                and existing_eval_scope == "fast"
             )
-            stamped_contract_version = str(
-                existing_metrics_map.get("contract_version")
-                or (
-                    CURRENT_ARTIFACT_CONTRACT_VERSION
-                    if policy_enforced
-                    else (
-                        UNENFORCED_ARTIFACT_CONTRACT_VERSION
-                        if has_requested_policy
-                        else UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
-                    )
-                )
+            reuse_dedup_eval = bool(
+                dedup_hit
+                and (not run_auto_eval or (has_cached_eval_metrics and not dedup_needs_upgrade))
             )
-        else:
-            # Contract #1: Stamp "v28_action_policy" ONLY when action_policy was genuinely enforced.
-            policy_enforced = _is_action_policy_enforced(
-                manifest,
-                train_out=train_out,
-                is_builtin_trainer=is_builtin_trainer,
-                is_sequence=is_sequence,
-                eff_action_policy=eff_action_policy,
-                eff_control_mask=eff_control_mask,
-                dry_run=train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None,
+            active_eval_benches = (
+                selected_benches
+                if applied_regime_step
+                else (self._fast_benches() if eval_scope_norm == "fast" else self._all_benches())
             )
-            has_requested_policy = bool(eff_action_policy or eff_control_mask)
-            if policy_enforced:
-                stamped_contract_version = CURRENT_ARTIFACT_CONTRACT_VERSION
-            elif has_requested_policy:
-                stamped_contract_version = UNENFORCED_ARTIFACT_CONTRACT_VERSION
-            else:
-                stamped_contract_version = UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
-        eval_metrics["contract_version"] = stamped_contract_version
-        eval_metrics["action_policy_enforced"] = bool(policy_enforced)
-        eval_metrics["has_action_policy"] = has_requested_policy
-        action_policy_warning = ""
-        if has_requested_policy and not policy_enforced:
-            action_policy_warning = (
-                f"⚠ trainer `{trainer_label}` 未确认编译/执行 action_policy 约束（action_policy_enforced=False）；"
-                f"已按真实契约标记为 `{stamped_contract_version}`（未签发 `{CURRENT_ARTIFACT_CONTRACT_VERSION}`）。"
-            )
-            eval_metrics["action_policy_warning"] = action_policy_warning
-        def _coalesce_finite(*vals: Any) -> float | None:
-            for val in vals:
-                fv = finite_float(val)
-                if fv is not None:
-                    return fv
-            return None
-
-        ood_gate = _evaluate_standalone_artifact_ood_gate(
-            action_policy_enforced=bool(policy_enforced),
-            control_blind=bool(eff_control_blind),
-            blend_uq_gain=_coalesce_finite(eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")),
-            probe_passed=(
-                bool(eval_metrics["probe_passed"])
-                if isinstance(eval_metrics.get("probe_passed"), bool)
-                else None
-            ),
-            blend_probe_safe=(
-                bool(eval_result["blend_probe_safe"])
-                if isinstance(eval_result.get("blend_probe_safe"), bool)
-                else None
-            ),
-            standalone_action_probes_na=standalone_action_probes_na,
-            tasks_have_probes=tasks_have_probes,
-            calibration_pre_mean=_coalesce_finite(
-                eval_metrics.get("calibration_pre_mean"), eval_result.get("pre_mean")
-            ),
-            calibration_uq_mean=_coalesce_finite(
-                eval_metrics.get("calibration_uq_mean"), eval_result.get("mean")
-            ),
-            blend_w=_coalesce_finite(eval_result.get("blend_w"), eval_metrics.get("blend_w")),
-        )
-        safe_for_inference = bool(ood_gate["safe_for_inference"])
-        recommended_blend_w = ood_gate["recommended_blend_w"]
-        ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
-        pre_to_uq_drop = ood_gate["pre_to_uq_drop"]
-        eval_with_online_adaptation: dict[str, Any] | None = None
-        requires_online_adaptation = False
-        if (
-            run_auto_eval
-            and not reuse_dedup_eval
-            and bool(ood_overfit_warning)
-            and (not is_builtin_trainer or not safe_for_inference)
-        ):
-            adapt_rem = self._current_deadline() - clock.now()
-            if not math.isfinite(adapt_rem) or adapt_rem > FINALIZE_RESERVE_SECONDS + 20.0:
-                adapt_budget = (
-                    min(
-                        STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5,
-                        max(30.0, 0.25 * max(0.0, adapt_rem - FINALIZE_RESERVE_SECONDS)),
-                    )
-                    if math.isfinite(adapt_rem)
-                    else STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5
-                )
+            tasks_have_probes = any(bool(getattr(b.task, "probes", None)) for b in active_eval_benches)
+            eval_result: dict[str, Any]
+            if reuse_dedup_eval:
+                default_reuse_status = "ok" if run_auto_eval else "custom_artifact_ready"
+                eval_result = {
+                    "status": str(existing_metrics_map.get("status") or default_reuse_status),
+                    "scope": existing_eval_scope or eval_scope_norm,
+                    "dedup_reused": True,
+                    **{
+                        k: existing_metrics_map[k]
+                        for k in (
+                            "mean", "gain", "pre_mean", "pre_gain",
+                            "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
+                            "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
+                            "blend_weight_curve", "blend_uq_horizons",
+                            "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
+                            "blend_stepdown_reason",
+                            "blend_probe_safe", "blend_probe_bar", "blend_probe_pass_rate",
+                            "blend_diagnostic_violation_rate", "masked_blend_diagnostic_violation_rate",
+                            "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
+                            "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
+                            "blend_ref_version", "blend_ref_digest", "blend_ref_score",
+                            "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
+                            "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
+                            "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
+                            "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
+                            "frontier_masked_blend_diagnostic_violation_rate",
+                            "probe_pass_rate", "probe_passed", "all_probes_passed",
+                            "probe_evaluated_tasks", "probe_status",
+                            "probe_scope", "full_probe_verified", "omitted_probe_tasks",
+                            "task_diagnostics", "eval_error",
+                            "model_tool_error_count", "model_tool_errors", "last_model_tool_error",
+                            "standalone_action_probes_na", "standalone_probe_note",
+                        )
+                        if k in existing_metrics_map
+                    },
+                }
+                if "probes" not in eval_result and (
+                    finite_float(existing_metrics_map.get("probe_pass_rate")) is not None
+                    or existing_metrics_map.get("probe_passed") is not None
+                ):
+                    reconstructed_probes: dict[str, Any] = {}
+                    if finite_float(existing_metrics_map.get("probe_pass_rate")) is not None:
+                        reconstructed_probes["pass_rate"] = existing_metrics_map["probe_pass_rate"]
+                    if existing_metrics_map.get("probe_passed") is not None:
+                        reconstructed_probes["passed"] = bool(existing_metrics_map["probe_passed"])
+                    if existing_metrics_map.get("all_probes_passed") is not None:
+                        reconstructed_probes["all_probes_passed"] = bool(existing_metrics_map["all_probes_passed"])
+                    if isinstance(existing_metrics_map.get("probe_evaluated_tasks"), int):
+                        reconstructed_probes["evaluated_tasks"] = int(existing_metrics_map["probe_evaluated_tasks"])
+                    eval_result["probes"] = reconstructed_probes
+                if (
+                    "mean" not in eval_result
+                    and finite_float(existing_metrics_map.get("calibration_uq_mean")) is not None
+                ):
+                    eval_result["mean"] = existing_metrics_map["calibration_uq_mean"]
+                if (
+                    "pre_mean" not in eval_result
+                    and finite_float(existing_metrics_map.get("calibration_pre_mean")) is not None
+                ):
+                    eval_result["pre_mean"] = existing_metrics_map["calibration_pre_mean"]
+            elif run_auto_eval:
                 with self._screen_lock:
-                    adapt_folder = self.root / "checks" / f"art-adapt-{self._next():03d}"
-                    adapt_tpl_dir = adapt_folder / "template"
+                    folder = self.root / "checks" / f"art-eval-{self._next():03d}"
+                    tpl_dir = folder / "template"
                     try:
-                        use_custom_adapt = (
+                        use_custom_track_tpl = (
                             inference_track == "sandbox_py"
                             or has_model_def
                             or (
@@ -27158,38 +26790,37 @@ class EvolverTools:
                                 and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
                             )
                         )
-                        if use_custom_adapt:
-                            task_specs_ad = [
+                        if use_custom_track_tpl:
+                            task_specs = [
                                 it.get("spec")
                                 for it in train_data
                                 if isinstance(it, Mapping) and isinstance(it.get("spec"), Mapping)
                             ]
-                            default_ctx_ad = (
-                                min(48, _dynamic_context_length(task_specs_ad))
+                            default_ctx_len = (
+                                min(48, _dynamic_context_length(task_specs))
                                 if inference_track == "onnx"
-                                else _dynamic_context_length(task_specs_ad)
+                                else _dynamic_context_length(task_specs)
                             )
-                            raw_ctx_ad = resolved_schema.get(
-                                "context_length", cfg_dict.get("context_length", default_ctx_ad)
+                            raw_ctx_len = resolved_schema.get(
+                                "context_length", cfg_dict.get("context_length", default_ctx_len)
                             )
-                            ctx_len_ad = (
-                                int(raw_ctx_ad)
-                                if isinstance(raw_ctx_ad, int) and not isinstance(raw_ctx_ad, bool)
-                                else default_ctx_ad
+                            ctx_len = (
+                                int(raw_ctx_len)
+                                if isinstance(raw_ctx_len, int) and not isinstance(raw_ctx_len, bool)
+                                else default_ctx_len
                             )
                             self._render_custom_artifact_probe_template(
-                                adapt_tpl_dir,
+                                tpl_dir,
                                 artifact_digest,
                                 clean_kind,
                                 alias,
-                                context_length=ctx_len_ad,
+                                context_length=ctx_len,
                                 include_values_alias=(inference_track != "onnx"),
                                 control_blind=eff_control_blind,
-                                online_adapt=True,
                             )
                         else:
                             self._render_artifact_probe_template(
-                                adapt_tpl_dir,
+                                tpl_dir,
                                 artifact_digest,
                                 clean_kind,
                                 alias,
@@ -27198,102 +26829,492 @@ class EvolverTools:
                                     eff_ci if channel_independent is None else channel_independent
                                 ),
                                 feature_schema=resolved_schema,
-                                online_adapt=True,
                             )
-                        adapt_timed_out = threading.Event()
-                        adapt_cancel = _CompositeCancel(self._judge_cancel, adapt_timed_out)
-                        adapt_timer = threading.Timer(adapt_budget, adapt_timed_out.set)
-                        adapt_timer.daemon = True
-                        adapt_timer.start()
-                        adapt_wall_deadline = self._monotonic_wall_deadline(
+                        eval_rem = self._current_deadline() - clock.now()
+                        if math.isfinite(eval_rem):
+                            eval_budget = min(
+                                STANDALONE_EVAL_BUDGET_CAP_SECONDS,
+                                max(STANDALONE_EVAL_MIN_BUDGET_SECONDS, 0.35 * max(0.0, eval_rem)),
+                            )
+                            if 0.0 < eval_rem <= SCREEN_RESERVE:
+                                eval_budget = max(15.0, min(eval_budget, 0.5 * eval_rem))
+                            elif eval_rem <= 0.0:
+                                eval_budget = 15.0
+                        else:
+                            eval_budget = STANDALONE_EVAL_BUDGET_CAP_SECONDS
+                        eval_timed_out = threading.Event()
+                        eval_cancel = _CompositeCancel(self._judge_cancel, eval_timed_out)
+                        eval_timer = threading.Timer(eval_budget, eval_timed_out.set)
+                        eval_timer.daemon = True
+                        eval_timer.start()
+                        eval_wall_deadline = self._monotonic_wall_deadline(
                             reserve_seconds=FINALIZE_RESERVE_SECONDS,
-                            cap_seconds=adapt_budget,
+                            cap_seconds=eval_budget,
                         )
                         try:
                             with self._suppress_inner_model_telemetry():
-                                adapt_kw: dict[str, Any] = {
-                                    "label": f"artifact:{clean_name}:online_adapt",
+                                eval_kw: dict[str, Any] = {
+                                    "label": f"artifact:{clean_name}",
                                     "scope": eval_scope_norm,
-                                    "cancel_override": adapt_cancel,
-                                    "budget_event": adapt_timed_out,
-                                    "task_total_cap": adapt_budget,
-                                    "budget_seconds": adapt_budget,
+                                    "cancel_override": eval_cancel,
+                                    "budget_event": eval_timed_out,
+                                    "task_total_cap": eval_budget,
+                                    "budget_seconds": eval_budget,
                                     "run_probes": tasks_have_probes,
                                     "evaluate_blend_gates": True,
-                                    "wall_deadline": adapt_wall_deadline,
+                                    "wall_deadline": eval_wall_deadline,
                                 }
                                 if applied_regime_step:
-                                    adapt_kw["eval_benches"] = selected_benches
-                                adapt_res = self._evaluate_probe_template(adapt_tpl_dir, **adapt_kw)
+                                    eval_kw["eval_benches"] = selected_benches
+                                eval_result = self._evaluate_probe_template(tpl_dir, **eval_kw)
                         finally:
-                            adapt_timer.cancel()
-                        adapt_probes_map = (
-                            adapt_res.get("probes") if isinstance(adapt_res.get("probes"), Mapping) else {}
-                        )
-                        adapt_probe_passed = (
-                            bool(adapt_probes_map["passed"])
-                            if isinstance(adapt_probes_map.get("passed"), bool)
-                            else (
-                                bool(eval_metrics["probe_passed"])
-                                if isinstance(eval_metrics.get("probe_passed"), bool)
-                                else None
-                            )
-                        )
-                        adapt_ood = _evaluate_standalone_artifact_ood_gate(
-                            action_policy_enforced=bool(policy_enforced),
-                            control_blind=bool(eff_control_blind),
-                            blend_uq_gain=finite_float(adapt_res.get("blend_uq_gain")),
-                            probe_passed=adapt_probe_passed,
-                            blend_probe_safe=(
-                                bool(adapt_res["blend_probe_safe"])
-                                if isinstance(adapt_res.get("blend_probe_safe"), bool)
-                                else None
-                            ),
-                            standalone_action_probes_na=standalone_action_probes_na,
-                            tasks_have_probes=tasks_have_probes,
-                            calibration_pre_mean=finite_float(adapt_res.get("pre_mean")),
-                            calibration_uq_mean=finite_float(adapt_res.get("mean")),
-                            blend_w=finite_float(adapt_res.get("blend_w")),
-                        )
-                        frozen_buq = _coalesce_finite(
-                            eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")
-                        )
-                        adapt_buq = finite_float(adapt_res.get("blend_uq_gain"))
-                        adapt_improved = bool(
-                            adapt_buq is not None and (frozen_buq is None or adapt_buq > frozen_buq + 1e-6)
-                        )
-                        eval_with_online_adaptation = {
-                            "status": str(adapt_res.get("status") or "ok"),
-                            "mean": adapt_res.get("mean"),
-                            "pre_mean": adapt_res.get("pre_mean"),
-                            "blend_w": adapt_res.get("blend_w"),
-                            "blend_uq_gain": adapt_res.get("blend_uq_gain"),
-                            "blend_uq_score": adapt_res.get("blend_uq_score"),
-                            "blend_pre_gain": adapt_res.get("blend_pre_gain"),
-                            "blend_probe_pass_rate": adapt_res.get("blend_probe_pass_rate"),
-                            "blend_probe_safe": adapt_res.get("blend_probe_safe"),
-                            "pre_to_uq_drop": adapt_ood["pre_to_uq_drop"],
-                            "safe_for_inference": bool(adapt_ood["safe_for_inference"]),
-                            "recommended_blend_w": adapt_ood["recommended_blend_w"],
-                            "improved_over_frozen": adapt_improved,
-                        }
-                        if bool(adapt_ood["safe_for_inference"]) and not safe_for_inference:
-                            safe_for_inference = True
-                            requires_online_adaptation = True
-                            if adapt_ood["recommended_blend_w"] is not None:
-                                recommended_blend_w = adapt_ood["recommended_blend_w"]
+                            eval_timer.cancel()
+                        if (
+                            eval_result.get("status") not in ("ok", "budget_capped")
+                            and not eval_result.get("task_diagnostics")
+                        ):
+                            task_errs = {
+                                tid: (
+                                    t_info.get("errors")
+                                    or t_info.get("error")
+                                    or t_info.get("stderr")
+                                    or t_info.get("status")
+                                )
+                                for tid, t_info in (eval_result.get("tasks") or {}).items()
+                                if isinstance(t_info, Mapping)
+                                and t_info.get("status") is not None
+                                and t_info.get("status") != "ok"
+                            }
+                            if task_errs:
+                                eval_result["task_diagnostics"] = task_errs
                     except Cancelled:
                         raise
-                    except Exception as exc_ad:
-                        eval_with_online_adaptation = {
+                    except Exception as exc:
+                        eval_result = {
                             "status": "eval_unavailable",
-                            "error": f"{type(exc_ad).__name__}: {exc_ad}"[:400],
-                            "safe_for_inference": False,
+                            "scope": eval_scope_norm,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc)[:1200],
+                            "note": (
+                                "制品已保存，自动 OOF 探测未能直接推理"
+                                f"（可用 load_artifact_tensors 或自定义 predictor 推理）："
+                                f"{type(exc).__name__}: {exc}"
+                            ),
                         }
                     finally:
-                        shutil.rmtree(adapt_folder, ignore_errors=True)
-        elapsed = round(time.monotonic() - started, 2)
-        self._record_model_telemetry(seconds=elapsed, device=device_used)
+                        shutil.rmtree(folder, ignore_errors=True)
+            else:
+                eval_result = {
+                    "status": "custom_artifact_ready",
+                    "scope": eval_scope_norm,
+                    "note": (
+                        "自定义张量制品已通过无 pickle / SHA-256 校验并入库；"
+                        "若需自动 OOF 与反事实探针评测，请导出 Track-1 `.onnx` 或 "
+                        "Track-2 `model_def.py` + `.safetensors`/`.npz`，"
+                        "否则可在候选 template/predictor.py 中按你的特征契约调用 "
+                        "ecogym_models.load_artifact_tensors(digest) "
+                        "并用 screen_templates 评估严格样本外得分。"
+                    ),
+                }
+
+            elapsed = round(time.monotonic() - started, 2)
+            eval_metrics: dict[str, Any] = {
+                k: eval_result[k]
+                for k in (
+                    "mean", "gain", "pre_mean", "pre_gain",
+                    "walk_forward_gain", "err_corr", "blend_w", "blend_pre_gain",
+                    "blend_uq_gain", "blend_uq_score", "blend_wf_gain",
+                    "blend_weight_curve", "blend_uq_horizons",
+                    "blend_pre_starvation_guarded", "inc_pre_starvation_gap",
+                    "blend_stepdown_reason",
+                    "blend_probe_safe", "blend_probe_bar",
+                    "unconstrained_blend_w", "unconstrained_blend_probe_pass_rate",
+                    "unconstrained_blend_pre_gain", "unconstrained_blend_uq_gain",
+                    "blend_ref_version", "blend_ref_digest", "blend_ref_score",
+                    "blend_ref_source", "blend_ref_is_naive", "blend_ref_warning",
+                    "frontier_err_corr", "frontier_blend_w", "frontier_blend_pre_gain",
+                    "frontier_blend_uq_gain", "frontier_blend_uq_score", "frontier_blend_wf_gain",
+                    "frontier_blend_probe_pass_rate", "frontier_blend_diagnostic_violation_rate",
+                    "masked_blend_diagnostic_violation_rate", "frontier_masked_blend_diagnostic_violation_rate",
+                    "probe_scope", "full_probe_verified", "omitted_probe_tasks",
+                )
+                if k in eval_result
+            }
+            eval_metrics["device_used"] = device_used
+            eval_metrics["inference_track"] = inference_track
+            eval_metrics["control_blind"] = eff_control_blind
+            if applied_regime_step:
+                eval_metrics["regime_step"] = applied_regime_step
+            man_cfg_reg = manifest.get("config") if isinstance(manifest.get("config"), Mapping) else {}
+            if isinstance(man_cfg_reg.get("regime_keys"), Sequence) and not isinstance(
+                man_cfg_reg.get("regime_keys"), (str, bytes)
+            ):
+                eval_metrics["regime_keys"] = [str(rk) for rk in man_cfg_reg["regime_keys"]]
+            if isinstance(man_cfg_reg.get("heterogeneous_regimes"), bool):
+                eval_metrics["heterogeneous_regimes"] = bool(man_cfg_reg["heterogeneous_regimes"])
+            if man_cfg_reg.get("partitioned") is True:
+                eval_metrics["partitioned"] = True
+            if multi_scale_regime_warning:
+                eval_metrics["multi_scale_regime_warning"] = multi_scale_regime_warning
+            eval_metrics["eval_scope"] = str(eval_result.get("scope") or eval_scope_norm)
+            eval_metrics["_train_dedup_key"] = dedup_key
+            mt_err_count = int(eval_result.get("model_tool_error_count") or 0)
+            mt_errors = [
+                str(err_s).strip()
+                for err_s in (eval_result.get("model_tool_errors") or ())
+                if str(err_s).strip()
+            ][:5]
+            mt_last_err = str(eval_result.get("last_model_tool_error") or "").strip()
+            if mt_err_count > 0:
+                eval_metrics["model_tool_error_count"] = mt_err_count
+                if mt_errors:
+                    eval_metrics["model_tool_errors"] = mt_errors
+                if mt_last_err:
+                    eval_metrics["last_model_tool_error"] = mt_last_err
+            if has_model_def:
+                eval_metrics["model_def_file"] = str(manifest.get("model_def_file") or "model_def.py")
+            blend_uq_score = finite_float(eval_result.get("blend_uq_score"))
+            if blend_uq_score is not None:
+                blend_uq_score = round(blend_uq_score, 4)
+                eval_metrics["blend_uq_score"] = blend_uq_score
+            blend_probe_pass_rate = finite_float(eval_result.get("blend_probe_pass_rate"))
+            if blend_probe_pass_rate is not None:
+                blend_probe_pass_rate = round(blend_probe_pass_rate, 4)
+                eval_metrics["blend_probe_pass_rate"] = blend_probe_pass_rate
+            blend_diagnostic_violation_rate = finite_float(eval_result.get("blend_diagnostic_violation_rate"))
+            if blend_diagnostic_violation_rate is not None:
+                blend_diagnostic_violation_rate = round(blend_diagnostic_violation_rate, 6)
+                eval_metrics["blend_diagnostic_violation_rate"] = blend_diagnostic_violation_rate
+            masked_blend_diagnostic_violation_rate = finite_float(
+                eval_result.get("masked_blend_diagnostic_violation_rate")
+            )
+            if masked_blend_diagnostic_violation_rate is not None:
+                masked_blend_diagnostic_violation_rate = round(masked_blend_diagnostic_violation_rate, 6)
+                eval_metrics["masked_blend_diagnostic_violation_rate"] = masked_blend_diagnostic_violation_rate
+            standalone_action_probes_na = bool(eff_control_blind and has_action_cols)
+            if standalone_action_probes_na:
+                eval_result["standalone_action_probes_na"] = True
+                eval_metrics["standalone_action_probes_na"] = True
+                eval_metrics["standalone_probe_note"] = (
+                    "control_blind=True: standalone action probes are N/A; "
+                    "evaluate integration by blend_uq_score, blend_probe_pass_rate, "
+                    "and masked_blend_diagnostic_violation_rate"
+                )
+                eval_result["standalone_probe_note"] = eval_metrics["standalone_probe_note"]
+            probes_agg = eval_result.get("probes")
+            if isinstance(probes_agg, Mapping):
+                raw_pr = finite_float(probes_agg.get("pass_rate"))
+                probe_errs = int(probes_agg.get("probe_errors") or 0)
+                if not probe_errs and isinstance(probes_agg.get("error_tasks"), Mapping):
+                    probe_errs = len(probes_agg["error_tasks"])
+                failed_t = probes_agg.get("failed_tasks") if isinstance(probes_agg.get("failed_tasks"), Mapping) else {}
+                if raw_pr is not None:
+                    eval_metrics["probe_pass_rate"] = round(float(raw_pr), 4)
+                    eval_metrics["probe_passed"] = bool(
+                        float(raw_pr) >= DEFAULT_STANDALONE_PROBE_FLOOR - 1e-9 and probe_errs == 0
+                    )
+                elif probes_agg.get("passed") is not None:
+                    eval_metrics["probe_passed"] = bool(probes_agg["passed"]) and probe_errs == 0
+                if probes_agg.get("all_probes_passed") is not None:
+                    eval_metrics["all_probes_passed"] = bool(probes_agg["all_probes_passed"])
+                elif probes_agg.get("passed") is not None or raw_pr is not None:
+                    eval_metrics["all_probes_passed"] = bool(
+                        len(failed_t) == 0 and probe_errs == 0 and (raw_pr is None or float(raw_pr) >= 1.0 - 1e-9)
+                    )
+                if isinstance(probes_agg.get("evaluated_tasks"), int):
+                    eval_metrics["probe_evaluated_tasks"] = int(probes_agg["evaluated_tasks"])
+            probe_status = str(eval_result.get("status") or "")
+            compact_task_diag, eval_error_summary = _summarize_eval_diagnostics(eval_result)
+            tasks_map = eval_result.get("tasks") if isinstance(eval_result.get("tasks"), Mapping) else {}
+            all_zero_eligible = bool(
+                tasks_map
+                and mt_err_count == 0
+                and all(
+                    isinstance(t_v, Mapping)
+                    and t_v.get("status") in ("ok", "skipped_empty")
+                    and (bool(t_v.get("zero_eligible_origins")) or bool(t_v.get("skipped_empty")))
+                    and not t_v.get("error")
+                    for t_v in tasks_map.values()
+                )
+            )
+            dry_ok = not has_model_def or (
+                isinstance(train_out.get("contract_dry_run"), Mapping)
+                and bool(train_out["contract_dry_run"].get("ok"))
+            )
+            if not is_builtin_trainer and all_zero_eligible and dry_ok:
+                eval_metrics["status"] = "ready"
+                eval_metrics["probe_status"] = "no_eligible_origins"
+            elif probe_status == "ok":
+                eval_metrics["status"] = "ok"
+            elif probe_status == "custom_artifact_ready":
+                eval_metrics["status"] = "ready"
+                eval_metrics["probe_status"] = "custom_artifact_ready"
+            elif not is_builtin_trainer:
+                # Preserve honest failure status on failed Track-1/Track-2 custom auto-evals instead of
+                # rewriting them to status="ready" (which misleads downstream artifact tables).
+                eval_metrics["status"] = probe_status or "eval_unavailable"
+                eval_metrics["probe_status"] = "eval_unavailable"
+            elif probe_status:
+                eval_metrics["status"] = probe_status
+            if compact_task_diag:
+                eval_metrics["task_diagnostics"] = compact_task_diag
+            if eval_error_summary and probe_status not in ("ok", "custom_artifact_ready"):
+                eval_metrics["eval_error"] = eval_error_summary
+            if "mean" in eval_result:
+                eval_metrics["calibration_uq_mean"] = eval_result["mean"]
+            if "pre_mean" in eval_result:
+                eval_metrics["calibration_pre_mean"] = eval_result["pre_mean"]
+            if reuse_dedup_eval and isinstance(existing_metrics_map.get("action_policy_enforced"), bool):
+                policy_enforced = bool(existing_metrics_map["action_policy_enforced"])
+                has_requested_policy = bool(
+                    existing_metrics_map.get("has_action_policy", bool(eff_action_policy or eff_control_mask))
+                )
+                stamped_contract_version = str(
+                    existing_metrics_map.get("contract_version")
+                    or (
+                        CURRENT_ARTIFACT_CONTRACT_VERSION
+                        if policy_enforced
+                        else (
+                            UNENFORCED_ARTIFACT_CONTRACT_VERSION
+                            if has_requested_policy
+                            else UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
+                        )
+                    )
+                )
+            else:
+                # Contract #1: Stamp "v28_action_policy" ONLY when action_policy was genuinely enforced.
+                policy_enforced = _is_action_policy_enforced(
+                    manifest,
+                    train_out=train_out,
+                    is_builtin_trainer=is_builtin_trainer,
+                    is_sequence=is_sequence,
+                    eff_action_policy=eff_action_policy,
+                    eff_control_mask=eff_control_mask,
+                    dry_run=train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None,
+                )
+                has_requested_policy = bool(eff_action_policy or eff_control_mask)
+                if policy_enforced:
+                    stamped_contract_version = CURRENT_ARTIFACT_CONTRACT_VERSION
+                elif has_requested_policy:
+                    stamped_contract_version = UNENFORCED_ARTIFACT_CONTRACT_VERSION
+                else:
+                    stamped_contract_version = UNCONSTRAINED_ARTIFACT_CONTRACT_VERSION
+            eval_metrics["contract_version"] = stamped_contract_version
+            eval_metrics["action_policy_enforced"] = bool(policy_enforced)
+            eval_metrics["has_action_policy"] = has_requested_policy
+            action_policy_warning = ""
+            if has_requested_policy and not policy_enforced:
+                action_policy_warning = (
+                    f"⚠ trainer `{trainer_label}` 未确认编译/执行 action_policy 约束（action_policy_enforced=False）；"
+                    f"已按真实契约标记为 `{stamped_contract_version}`（未签发 `{CURRENT_ARTIFACT_CONTRACT_VERSION}`）。"
+                )
+                eval_metrics["action_policy_warning"] = action_policy_warning
+            def _coalesce_finite(*vals: Any) -> float | None:
+                for val in vals:
+                    fv = finite_float(val)
+                    if fv is not None:
+                        return fv
+                return None
+
+            ood_gate = _evaluate_standalone_artifact_ood_gate(
+                action_policy_enforced=bool(policy_enforced),
+                control_blind=bool(eff_control_blind),
+                blend_uq_gain=_coalesce_finite(eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")),
+                probe_passed=(
+                    bool(eval_metrics["probe_passed"])
+                    if isinstance(eval_metrics.get("probe_passed"), bool)
+                    else None
+                ),
+                blend_probe_safe=(
+                    bool(eval_result["blend_probe_safe"])
+                    if isinstance(eval_result.get("blend_probe_safe"), bool)
+                    else None
+                ),
+                standalone_action_probes_na=standalone_action_probes_na,
+                tasks_have_probes=tasks_have_probes,
+                calibration_pre_mean=_coalesce_finite(
+                    eval_metrics.get("calibration_pre_mean"), eval_result.get("pre_mean")
+                ),
+                calibration_uq_mean=_coalesce_finite(
+                    eval_metrics.get("calibration_uq_mean"), eval_result.get("mean")
+                ),
+                blend_w=_coalesce_finite(eval_result.get("blend_w"), eval_metrics.get("blend_w")),
+            )
+            safe_for_inference = bool(ood_gate["safe_for_inference"])
+            recommended_blend_w = ood_gate["recommended_blend_w"]
+            ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
+            pre_to_uq_drop = ood_gate["pre_to_uq_drop"]
+            eval_with_online_adaptation: dict[str, Any] | None = None
+            requires_online_adaptation = False
+            if (
+                run_auto_eval
+                and not reuse_dedup_eval
+                and bool(ood_overfit_warning)
+                and (not is_builtin_trainer or not safe_for_inference)
+            ):
+                adapt_rem = self._current_deadline() - clock.now()
+                if not math.isfinite(adapt_rem) or adapt_rem > FINALIZE_RESERVE_SECONDS + 20.0:
+                    adapt_budget = (
+                        min(
+                            STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5,
+                            max(30.0, 0.25 * max(0.0, adapt_rem - FINALIZE_RESERVE_SECONDS)),
+                        )
+                        if math.isfinite(adapt_rem)
+                        else STANDALONE_EVAL_BUDGET_CAP_SECONDS * 0.5
+                    )
+                    with self._screen_lock:
+                        adapt_folder = self.root / "checks" / f"art-adapt-{self._next():03d}"
+                        adapt_tpl_dir = adapt_folder / "template"
+                        try:
+                            use_custom_adapt = (
+                                inference_track == "sandbox_py"
+                                or has_model_def
+                                or (
+                                    not is_builtin_trainer
+                                    and inference_track == "onnx"
+                                    and str(resolved_schema.get("input_mode") or "").strip().lower() != "tabular"
+                                )
+                            )
+                            if use_custom_adapt:
+                                task_specs_ad = [
+                                    it.get("spec")
+                                    for it in train_data
+                                    if isinstance(it, Mapping) and isinstance(it.get("spec"), Mapping)
+                                ]
+                                default_ctx_ad = (
+                                    min(48, _dynamic_context_length(task_specs_ad))
+                                    if inference_track == "onnx"
+                                    else _dynamic_context_length(task_specs_ad)
+                                )
+                                raw_ctx_ad = resolved_schema.get(
+                                    "context_length", cfg_dict.get("context_length", default_ctx_ad)
+                                )
+                                ctx_len_ad = (
+                                    int(raw_ctx_ad)
+                                    if isinstance(raw_ctx_ad, int) and not isinstance(raw_ctx_ad, bool)
+                                    else default_ctx_ad
+                                )
+                                self._render_custom_artifact_probe_template(
+                                    adapt_tpl_dir,
+                                    artifact_digest,
+                                    clean_kind,
+                                    alias,
+                                    context_length=ctx_len_ad,
+                                    include_values_alias=(inference_track != "onnx"),
+                                    control_blind=eff_control_blind,
+                                    online_adapt=True,
+                                )
+                            else:
+                                self._render_artifact_probe_template(
+                                    adapt_tpl_dir,
+                                    artifact_digest,
+                                    clean_kind,
+                                    alias,
+                                    is_sequence=is_sequence,
+                                    channel_independent=bool(
+                                        eff_ci if channel_independent is None else channel_independent
+                                    ),
+                                    feature_schema=resolved_schema,
+                                    online_adapt=True,
+                                )
+                            adapt_timed_out = threading.Event()
+                            adapt_cancel = _CompositeCancel(self._judge_cancel, adapt_timed_out)
+                            adapt_timer = threading.Timer(adapt_budget, adapt_timed_out.set)
+                            adapt_timer.daemon = True
+                            adapt_timer.start()
+                            adapt_wall_deadline = self._monotonic_wall_deadline(
+                                reserve_seconds=FINALIZE_RESERVE_SECONDS,
+                                cap_seconds=adapt_budget,
+                            )
+                            try:
+                                with self._suppress_inner_model_telemetry():
+                                    adapt_kw: dict[str, Any] = {
+                                        "label": f"artifact:{clean_name}:online_adapt",
+                                        "scope": eval_scope_norm,
+                                        "cancel_override": adapt_cancel,
+                                        "budget_event": adapt_timed_out,
+                                        "task_total_cap": adapt_budget,
+                                        "budget_seconds": adapt_budget,
+                                        "run_probes": tasks_have_probes,
+                                        "evaluate_blend_gates": True,
+                                        "wall_deadline": adapt_wall_deadline,
+                                    }
+                                    if applied_regime_step:
+                                        adapt_kw["eval_benches"] = selected_benches
+                                    adapt_res = self._evaluate_probe_template(adapt_tpl_dir, **adapt_kw)
+                            finally:
+                                adapt_timer.cancel()
+                            adapt_probes_map = (
+                                adapt_res.get("probes") if isinstance(adapt_res.get("probes"), Mapping) else {}
+                            )
+                            adapt_probe_passed = (
+                                bool(adapt_probes_map["passed"])
+                                if isinstance(adapt_probes_map.get("passed"), bool)
+                                else (
+                                    bool(eval_metrics["probe_passed"])
+                                    if isinstance(eval_metrics.get("probe_passed"), bool)
+                                    else None
+                                )
+                            )
+                            adapt_ood = _evaluate_standalone_artifact_ood_gate(
+                                action_policy_enforced=bool(policy_enforced),
+                                control_blind=bool(eff_control_blind),
+                                blend_uq_gain=finite_float(adapt_res.get("blend_uq_gain")),
+                                probe_passed=adapt_probe_passed,
+                                blend_probe_safe=(
+                                    bool(adapt_res["blend_probe_safe"])
+                                    if isinstance(adapt_res.get("blend_probe_safe"), bool)
+                                    else None
+                                ),
+                                standalone_action_probes_na=standalone_action_probes_na,
+                                tasks_have_probes=tasks_have_probes,
+                                calibration_pre_mean=finite_float(adapt_res.get("pre_mean")),
+                                calibration_uq_mean=finite_float(adapt_res.get("mean")),
+                                blend_w=finite_float(adapt_res.get("blend_w")),
+                            )
+                            frozen_buq = _coalesce_finite(
+                                eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")
+                            )
+                            adapt_buq = finite_float(adapt_res.get("blend_uq_gain"))
+                            adapt_improved = bool(
+                                adapt_buq is not None and (frozen_buq is None or adapt_buq > frozen_buq + 1e-6)
+                            )
+                            eval_with_online_adaptation = {
+                                "status": str(adapt_res.get("status") or "ok"),
+                                "mean": adapt_res.get("mean"),
+                                "pre_mean": adapt_res.get("pre_mean"),
+                                "blend_w": adapt_res.get("blend_w"),
+                                "blend_uq_gain": adapt_res.get("blend_uq_gain"),
+                                "blend_uq_score": adapt_res.get("blend_uq_score"),
+                                "blend_pre_gain": adapt_res.get("blend_pre_gain"),
+                                "blend_probe_pass_rate": adapt_res.get("blend_probe_pass_rate"),
+                                "blend_probe_safe": adapt_res.get("blend_probe_safe"),
+                                "pre_to_uq_drop": adapt_ood["pre_to_uq_drop"],
+                                "safe_for_inference": bool(adapt_ood["safe_for_inference"]),
+                                "recommended_blend_w": adapt_ood["recommended_blend_w"],
+                                "improved_over_frozen": adapt_improved,
+                            }
+                            if bool(adapt_ood["safe_for_inference"]) and not safe_for_inference:
+                                safe_for_inference = True
+                                requires_online_adaptation = True
+                                if adapt_ood["recommended_blend_w"] is not None:
+                                    recommended_blend_w = adapt_ood["recommended_blend_w"]
+                        except Cancelled:
+                            raise
+                        except Exception as exc_ad:
+                            eval_with_online_adaptation = {
+                                "status": "eval_unavailable",
+                                "error": f"{type(exc_ad).__name__}: {exc_ad}"[:400],
+                                "safe_for_inference": False,
+                            }
+                        finally:
+                            shutil.rmtree(adapt_folder, ignore_errors=True)
+        finally:
+            elapsed = round(time.monotonic() - started, 2)
+            if not telemetry_recorded:
+                telemetry_recorded = True
+                with contextlib.suppress(Exception):
+                    self._record_model_telemetry(seconds=elapsed, device=device_used)
         eval_metrics["safe_for_inference"] = safe_for_inference
         if requires_online_adaptation:
             eval_metrics["requires_online_adaptation"] = True
@@ -27666,28 +27687,65 @@ class EvolverTools:
 
     @staticmethod
     def _dir_tree_digest(root_dir: Path, *, tag: bytes = b"ecogym.dir-tree/1\n") -> str:
-        """Deterministic SHA-256 over all regular non-hidden files under ``root_dir``."""
+        """Deterministic SHA-256 over all regular non-hidden files under ``root_dir``.
 
-        if root_dir.is_symlink() or not root_dir.is_dir():
+        Records explicit fail-closed sentinels for any root, directory, or file symlinks (including broken
+        or hidden symlinks) so post-validation symlink additions always invalidate the O(1) ``collect()``
+        digest cache and fall through to full ``_inspect`` rejection.
+        """
+
+        if root_dir.is_symlink():
+            try:
+                root_target = os.readlink(root_dir)
+            except OSError:
+                root_target = ""
+            return hashlib.sha256(tag + b"__root_symlink__:" + os.fsencode(root_target) + b"\n").hexdigest()
+        if not root_dir.is_dir():
             return ""
         sha = hashlib.sha256(tag)
-        entries: list[tuple[str, Path]] = []
+        entries: list[tuple[str, str, Path | str]] = []
         for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
             base = Path(dirpath)
-            dirnames[:] = sorted(
-                d for d in dirnames if d != "__pycache__" and not d.startswith(".") and not (base / d).is_symlink()
-            )
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = base / dname
+                if dpath.is_symlink():
+                    try:
+                        dtarget = os.readlink(dpath)
+                    except OSError:
+                        dtarget = ""
+                    entries.append((dpath.relative_to(root_dir).as_posix(), "symlink", dtarget))
+                    continue
+                if dname != "__pycache__" and not dname.startswith("."):
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
             for fname in sorted(filenames):
-                if fname.startswith(".") or fname.endswith(".pyc"):
-                    continue
                 fpath = base / fname
-                if fpath.is_symlink() or not fpath.is_file():
+                if fpath.is_symlink():
+                    try:
+                        ftarget = os.readlink(fpath)
+                    except OSError:
+                        ftarget = ""
+                    entries.append((fpath.relative_to(root_dir).as_posix(), "symlink", ftarget))
                     continue
-                entries.append((fpath.relative_to(root_dir).as_posix(), fpath))
-        for rel, fpath in sorted(entries, key=lambda kv: kv[0]):
-            data = fpath.read_bytes()
-            sha.update(f"{rel}\n{len(data)}\n".encode())
-            sha.update(data)
+                if fname.startswith(".") or fname.endswith(".pyc") or not fpath.is_file():
+                    continue
+                entries.append((fpath.relative_to(root_dir).as_posix(), "file", fpath))
+        for rel, kind, payload in sorted(entries, key=lambda kv: (kv[0], kv[1])):
+            if kind == "symlink":
+                target_str = str(payload)
+                sha.update(
+                    b"__symlink__:"
+                    + rel.encode("utf-8", errors="replace")
+                    + b"\x00"
+                    + os.fsencode(target_str)
+                    + b"\n"
+                )
+            else:
+                assert isinstance(payload, Path)
+                data = payload.read_bytes()
+                sha.update(f"{rel}\n{len(data)}\n".encode())
+                sha.update(data)
         return sha.hexdigest()
 
     def _candidate_artifact_digests_key(self, candidate_dir: Path) -> tuple[tuple[str, str], ...]:

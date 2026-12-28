@@ -2232,6 +2232,7 @@ def select_finalists(
     task_groups: Mapping[str, str] | None = None,
     min_group_probe_rate: float | None = None,
     incumbent_probes: Mapping[str, Any] | None = None,
+    incumbent_template_probes: Mapping[str, Any] | None = None,
     incumbent_diagnostics: Mapping[str, Any] | None = None,
     incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
@@ -2273,10 +2274,36 @@ def select_finalists(
     neg_offset_cap = -SINGLE_ANCHOR_NEG_OFFSET_CAP_MULT * eff_cap
     merged: dict[str, dict[str, Any]] = {}
     inc_ep_probes_all: dict[str, list[dict[str, Any]]] = {}
+    inc_ep_probes_ft: dict[str, list[dict[str, Any]]] = {}
+    inc_ep_probes_agent: dict[str, list[dict[str, Any]]] = {}
     row_inc_probes_all: dict[str, Any] = {}
+    row_inc_probes_ft: dict[str, Any] = {}
+    row_inc_probes_agent: dict[str, Any] = {}
     row_task_groups_all: dict[str, str] = {}
     inc_ep_diags_all: dict[str, list[dict[str, Any]]] = {}
+    inc_ep_diags_ft: dict[str, list[dict[str, Any]]] = {}
+    inc_ep_diags_agent: dict[str, list[dict[str, Any]]] = {}
     row_inc_diags_all: dict[str, dict[str, Any]] = {}
+    row_inc_diags_ft: dict[str, dict[str, Any]] = {}
+    row_inc_diags_agent: dict[str, dict[str, Any]] = {}
+    parsed_inc_probes: dict[str, Any] = {}
+    if isinstance(incumbent_probes, Mapping):
+        for inc_tid, raw_ip in incumbent_probes.items():
+            parsed_ip = _extract_probe_dict(raw_ip)
+            if parsed_ip is not None:
+                parsed_inc_probes[str(inc_tid)] = parsed_ip
+    parsed_inc_tpl_probes: dict[str, Any] = {}
+    if isinstance(incumbent_template_probes, Mapping):
+        for inc_tid, raw_ip in incumbent_template_probes.items():
+            parsed_ip = _extract_probe_dict(raw_ip)
+            if parsed_ip is not None:
+                parsed_inc_tpl_probes[str(inc_tid)] = parsed_ip
+    parsed_inc_diags: dict[str, Any] = {}
+    if isinstance(incumbent_diagnostics, Mapping):
+        for inc_tid, raw_id in incumbent_diagnostics.items():
+            parsed_id = _extract_diag_dict(raw_id)
+            if parsed_id is not None:
+                parsed_inc_diags[str(inc_tid)] = parsed_id
     final_stage = max((int(sr.get("stage") or 0) for sr in stage_records), default=0)
     final_stage_deltas: dict[str, tuple[bool, float]] = {}  # key -> (beats_incumbent, stage_signal)
     final_carried_keys: set[str] = set()
@@ -2304,6 +2331,7 @@ def select_finalists(
     saw_ranking_infeasible = False
     for stage_rec in stage_records:
         stage_num = int(stage_rec.get("stage") or 0)
+        stage_is_ft = bool(stage_rec.get("fast_track"))
         rec_tasks = [str(t) for t in (stage_rec.get("tasks") or ()) if t]
         if rec_tasks:
             stage_task_sets.setdefault(stage_num, set()).update(rec_tasks)
@@ -2316,18 +2344,29 @@ def select_finalists(
         stage_ep_kept_start: dict[tuple[str, str], list[bool]] = {}
         stage_ep_probes: dict[tuple[str, str], list[dict[str, Any]]] = {}
         stage_ep_diags: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        stage_ep_lanes: dict[tuple[str, str], set[str]] = {}
+        stage_cand_lanes: dict[str, set[str]] = {}
         for ep in stage_rec.get("episodes") or ():
             if not isinstance(ep, Mapping):
                 continue
             if ep.get("role") == "incumbent":
                 ep_tid = str(ep.get("task") or "")
                 if ep_tid:
+                    ep_is_ft = bool(ep.get("fast_track") or ep.get("scored_start") or stage_is_ft)
                     inc_p = _extract_entry_probe(ep)
                     if inc_p is not None:
                         inc_ep_probes_all.setdefault(ep_tid, []).append(inc_p)
+                        if ep_is_ft:
+                            inc_ep_probes_ft.setdefault(ep_tid, []).append(inc_p)
+                        else:
+                            inc_ep_probes_agent.setdefault(ep_tid, []).append(inc_p)
                     inc_d = _extract_entry_diag(ep)
                     if inc_d is not None:
                         inc_ep_diags_all.setdefault(ep_tid, []).append(inc_d)
+                        if ep_is_ft:
+                            inc_ep_diags_ft.setdefault(ep_tid, []).append(inc_d)
+                        else:
+                            inc_ep_diags_agent.setdefault(ep_tid, []).append(inc_d)
                 continue
             if ep.get("role") != "candidate":
                 continue
@@ -2341,6 +2380,13 @@ def select_finalists(
             ep_tid = str(ep.get("task") or "")
             if ep_tid and ep_cand is not None:
                 ep_key = str(ep_cand.get("behavior") or ep_cand["digest"])
+                ep_lane = (
+                    "fast_track"
+                    if bool(ep.get("fast_track") or ep.get("scored_start") or stage_is_ft)
+                    else "agent"
+                )
+                stage_ep_lanes.setdefault((ep_key, ep_tid), set()).add(ep_lane)
+                stage_cand_lanes.setdefault(ep_key, set()).add(ep_lane)
                 stage_ep_kept_start.setdefault((ep_key, ep_tid), []).append(_entry_kept_start(ep))
                 ep_p = _extract_entry_probe(ep)
                 if ep_p is not None:
@@ -2349,25 +2395,50 @@ def select_finalists(
                 if ep_d is not None:
                     stage_ep_diags.setdefault((ep_key, ep_tid), []).append(ep_d)
         for row in stage_rec.get("ranking") or []:
+            cand = by_name.get(str(row.get("name") or ""))
+            cand_key_peek = str(cand.get("behavior") or cand["digest"]) if (cand and cand.get("digest")) else ""
+            raw_eval_lane = str(row.get("eval_lane") or "").strip().lower()
+            if raw_eval_lane in ("fast_track", "agent"):
+                row_lane = raw_eval_lane
+            elif cand_key_peek and stage_cand_lanes.get(cand_key_peek):
+                lanes_seen_ep = stage_cand_lanes[cand_key_peek]
+                row_lane = "fast_track" if lanes_seen_ep == {"fast_track"} else "agent"
+            elif stage_is_ft or (cand and (cand.get("template_only") or cand.get("trivial_doc_edit"))):
+                row_lane = "fast_track"
+            else:
+                row_lane = ""
+            row_parsed_inc_p: dict[str, Any] = {}
             if isinstance(row.get("incumbent_task_probes"), Mapping):
                 for inc_tid, inc_val in row["incumbent_task_probes"].items():
                     parsed_ip = _extract_probe_dict(inc_val)
                     if parsed_ip is not None:
-                        row_inc_probes_all.setdefault(str(inc_tid), parsed_ip)
+                        s_tid = str(inc_tid)
+                        row_parsed_inc_p[s_tid] = parsed_ip
+                        row_inc_probes_all.setdefault(s_tid, parsed_ip)
+                        if row_lane == "fast_track":
+                            row_inc_probes_ft.setdefault(s_tid, parsed_ip)
+                        elif row_lane == "agent":
+                            row_inc_probes_agent.setdefault(s_tid, parsed_ip)
+            row_parsed_inc_d: dict[str, Any] = {}
             if isinstance(row.get("incumbent_task_diagnostics"), Mapping):
                 for inc_tid, inc_dval in row["incumbent_task_diagnostics"].items():
                     parsed_id = _extract_diag_dict(inc_dval)
                     if parsed_id is not None:
-                        row_inc_diags_all.setdefault(str(inc_tid), parsed_id)
+                        s_tid = str(inc_tid)
+                        row_parsed_inc_d[s_tid] = parsed_id
+                        row_inc_diags_all.setdefault(s_tid, parsed_id)
+                        if row_lane == "fast_track":
+                            row_inc_diags_ft.setdefault(s_tid, parsed_id)
+                        elif row_lane == "agent":
+                            row_inc_diags_agent.setdefault(s_tid, parsed_id)
             if isinstance(row.get("task_groups"), Mapping):
                 for g_tid, g_val in row["task_groups"].items():
                     g_str = str(g_val or "").strip()
                     if g_tid and g_str:
                         row_task_groups_all.setdefault(str(g_tid), g_str)
-            cand = by_name.get(str(row.get("name") or ""))
             if not cand or not cand.get("digest"):
                 continue
-            key = str(cand.get("behavior") or cand["digest"])
+            key = cand_key_peek
             if row.get("feasible") is False:
                 saw_ranking_infeasible = True
             if cand.get("carried_leader"):
@@ -2393,6 +2464,12 @@ def select_finalists(
                     "hidden_agg_diags": [],  # list[dict]
                     "fallback_agg_diags": [],  # list[dict]
                     "row_constraints": [],  # list[dict]
+                    "eval_lanes": set(),  # {"fast_track", "agent"}
+                    "task_lanes": {},  # task_id -> set[str]
+                    "ft_row_inc_probes": {},  # task_id -> dict
+                    "agent_row_inc_probes": {},  # task_id -> dict
+                    "ft_row_inc_diags": {},  # task_id -> dict
+                    "agent_row_inc_diags": {},  # task_id -> dict
                     "raw_scores": {},  # task_id -> list[float]
                     "stages_seen": [],
                     "fallback_row": row,
@@ -2472,30 +2549,95 @@ def select_finalists(
                 bucket["hidden_agg_diags"].append(row_ad)
             if cand_ad is not None:
                 bucket["fallback_agg_diags"].append(cand_ad)
+            if row_lane:
+                bucket["eval_lanes"].add(row_lane)
+            for tid in stage_tids:
+                ep_ls = stage_ep_lanes.get((key, tid))
+                if ep_ls:
+                    bucket["task_lanes"].setdefault(tid, set()).update(ep_ls)
+                elif row_lane:
+                    bucket["task_lanes"].setdefault(tid, set()).add(row_lane)
+            if row_parsed_inc_p:
+                if row_lane == "fast_track":
+                    bucket["ft_row_inc_probes"].update(row_parsed_inc_p)
+                else:
+                    bucket["agent_row_inc_probes"].update(row_parsed_inc_p)
+            if row_parsed_inc_d:
+                if row_lane == "fast_track":
+                    bucket["ft_row_inc_diags"].update(row_parsed_inc_d)
+                else:
+                    bucket["agent_row_inc_diags"].update(row_parsed_inc_d)
             if not has_row_constraint_flags and explicit_constraints:
                 st_ap = row_ap if row_ap is not None else cand_ap
                 st_ad = row_ad if row_ad is not None else cand_ad
                 if st_row_tp or st_ap is not None or st_row_td or st_ad is not None:
+                    row_is_ft = row_lane == "fast_track"
                     st_inc_p: dict[str, Any] = {}
                     for tid in stage_tids:
-                        if isinstance(incumbent_probes, Mapping) and tid in incumbent_probes:
-                            if (pip := _extract_probe_dict(incumbent_probes[tid])) is not None:
-                                st_inc_p[tid] = pip
-                        elif tid in inc_ep_probes_all:
-                            if (pip := _merge_task_probe_records(inc_ep_probes_all[tid])) is not None:
-                                st_inc_p[tid] = pip
-                        elif tid in row_inc_probes_all:
-                            st_inc_p[tid] = row_inc_probes_all[tid]
+                        if row_is_ft:
+                            if tid in parsed_inc_tpl_probes:
+                                st_inc_p[tid] = parsed_inc_tpl_probes[tid]
+                            elif tid in row_parsed_inc_p:
+                                st_inc_p[tid] = row_parsed_inc_p[tid]
+                            elif tid in inc_ep_probes_ft:
+                                if (pip := _merge_task_probe_records(inc_ep_probes_ft[tid])) is not None:
+                                    st_inc_p[tid] = pip
+                            elif tid in row_inc_probes_ft:
+                                st_inc_p[tid] = row_inc_probes_ft[tid]
+                            elif tid in parsed_inc_probes:
+                                st_inc_p[tid] = parsed_inc_probes[tid]
+                            elif tid in inc_ep_probes_agent:
+                                if (pip := _merge_task_probe_records(inc_ep_probes_agent[tid])) is not None:
+                                    st_inc_p[tid] = pip
+                            elif tid in row_inc_probes_all:
+                                st_inc_p[tid] = row_inc_probes_all[tid]
+                        else:
+                            if tid in parsed_inc_probes:
+                                st_inc_p[tid] = parsed_inc_probes[tid]
+                            elif tid in row_parsed_inc_p:
+                                st_inc_p[tid] = row_parsed_inc_p[tid]
+                            elif tid in inc_ep_probes_agent:
+                                if (pip := _merge_task_probe_records(inc_ep_probes_agent[tid])) is not None:
+                                    st_inc_p[tid] = pip
+                            elif tid in row_inc_probes_agent:
+                                st_inc_p[tid] = row_inc_probes_agent[tid]
+                            elif tid in inc_ep_probes_ft:
+                                if (pip := _merge_task_probe_records(inc_ep_probes_ft[tid])) is not None:
+                                    st_inc_p[tid] = pip
+                            elif tid in row_inc_probes_all:
+                                st_inc_p[tid] = row_inc_probes_all[tid]
                     st_inc_d: dict[str, Any] = {}
                     for tid in stage_tids:
-                        if isinstance(incumbent_diagnostics, Mapping) and tid in incumbent_diagnostics:
-                            if (pid := _extract_diag_dict(incumbent_diagnostics[tid])) is not None:
-                                st_inc_d[tid] = pid
-                        elif tid in inc_ep_diags_all:
-                            if (pid := _merge_task_diag_records(inc_ep_diags_all[tid])) is not None:
-                                st_inc_d[tid] = pid
-                        elif tid in row_inc_diags_all:
-                            st_inc_d[tid] = row_inc_diags_all[tid]
+                        if row_is_ft:
+                            if tid in row_parsed_inc_d:
+                                st_inc_d[tid] = row_parsed_inc_d[tid]
+                            elif tid in inc_ep_diags_ft:
+                                if (pid := _merge_task_diag_records(inc_ep_diags_ft[tid])) is not None:
+                                    st_inc_d[tid] = pid
+                            elif tid in row_inc_diags_ft:
+                                st_inc_d[tid] = row_inc_diags_ft[tid]
+                            elif tid in parsed_inc_diags:
+                                st_inc_d[tid] = parsed_inc_diags[tid]
+                            elif tid in inc_ep_diags_agent:
+                                if (pid := _merge_task_diag_records(inc_ep_diags_agent[tid])) is not None:
+                                    st_inc_d[tid] = pid
+                            elif tid in row_inc_diags_all:
+                                st_inc_d[tid] = row_inc_diags_all[tid]
+                        else:
+                            if tid in parsed_inc_diags:
+                                st_inc_d[tid] = parsed_inc_diags[tid]
+                            elif tid in row_parsed_inc_d:
+                                st_inc_d[tid] = row_parsed_inc_d[tid]
+                            elif tid in inc_ep_diags_agent:
+                                if (pid := _merge_task_diag_records(inc_ep_diags_agent[tid])) is not None:
+                                    st_inc_d[tid] = pid
+                            elif tid in row_inc_diags_agent:
+                                st_inc_d[tid] = row_inc_diags_agent[tid]
+                            elif tid in inc_ep_diags_ft:
+                                if (pid := _merge_task_diag_records(inc_ep_diags_ft[tid])) is not None:
+                                    st_inc_d[tid] = pid
+                            elif tid in row_inc_diags_all:
+                                st_inc_d[tid] = row_inc_diags_all[tid]
                     st_groups = (
                         task_groups
                         if task_groups is not None
@@ -3068,26 +3210,117 @@ def select_finalists(
             if bucket["hidden_agg_diags"]
             else _merge_task_diag_records(bucket["fallback_agg_diags"])
         )
-        resolved_final_inc_probes: dict[str, Any] = dict(row_inc_probes_all)
-        for inc_tid, inc_recs in inc_ep_probes_all.items():
-            merged_ip = _merge_task_probe_records(inc_recs)
-            if merged_ip is not None:
-                resolved_final_inc_probes[inc_tid] = merged_ip
-        if isinstance(incumbent_probes, Mapping):
-            for inc_tid, raw_ip in incumbent_probes.items():
-                parsed_ip = _extract_probe_dict(raw_ip)
-                if parsed_ip is not None:
-                    resolved_final_inc_probes[str(inc_tid)] = parsed_ip
-        resolved_final_inc_diags: dict[str, Any] = dict(row_inc_diags_all)
-        for inc_tid, inc_drecs in inc_ep_diags_all.items():
-            merged_id = _merge_task_diag_records(inc_drecs)
-            if merged_id is not None:
-                resolved_final_inc_diags[inc_tid] = merged_id
-        if isinstance(incumbent_diagnostics, Mapping):
-            for inc_tid, raw_id in incumbent_diagnostics.items():
-                parsed_id = _extract_diag_dict(raw_id)
-                if parsed_id is not None:
-                    resolved_final_inc_diags[str(inc_tid)] = parsed_id
+        merged_ep_inc_ft = {
+            inc_tid: mp
+            for inc_tid, inc_recs in inc_ep_probes_ft.items()
+            if (mp := _merge_task_probe_records(inc_recs)) is not None
+        }
+        merged_ep_inc_agent = {
+            inc_tid: mp
+            for inc_tid, inc_recs in inc_ep_probes_agent.items()
+            if (mp := _merge_task_probe_records(inc_recs)) is not None
+        }
+        merged_ep_inc_all = {
+            inc_tid: mp
+            for inc_tid, inc_recs in inc_ep_probes_all.items()
+            if (mp := _merge_task_probe_records(inc_recs)) is not None
+        }
+        cand_is_ft_default = (
+            ("fast_track" in bucket["eval_lanes"] and "agent" not in bucket["eval_lanes"])
+            or (
+                not bucket["eval_lanes"]
+                and bool(bucket["cand"].get("template_only") or bucket["cand"].get("trivial_doc_edit"))
+            )
+        )
+        all_inc_probe_tids = (
+            set(row_inc_probes_all)
+            | set(merged_ep_inc_all)
+            | set(parsed_inc_probes)
+            | set(parsed_inc_tpl_probes)
+            | set(bucket["ft_row_inc_probes"])
+            | set(bucket["agent_row_inc_probes"])
+        )
+        resolved_final_inc_probes: dict[str, Any] = {}
+        for inc_tid in all_inc_probe_tids:
+            t_lanes = bucket["task_lanes"].get(inc_tid)
+            use_ft_inc = (t_lanes == {"fast_track"}) if t_lanes else cand_is_ft_default
+            if use_ft_inc:
+                val = (
+                    parsed_inc_tpl_probes.get(inc_tid)
+                    or bucket["ft_row_inc_probes"].get(inc_tid)
+                    or merged_ep_inc_ft.get(inc_tid)
+                    or row_inc_probes_ft.get(inc_tid)
+                    or parsed_inc_probes.get(inc_tid)
+                    or merged_ep_inc_agent.get(inc_tid)
+                    or row_inc_probes_agent.get(inc_tid)
+                    or merged_ep_inc_all.get(inc_tid)
+                    or row_inc_probes_all.get(inc_tid)
+                )
+            else:
+                val = (
+                    parsed_inc_probes.get(inc_tid)
+                    or bucket["agent_row_inc_probes"].get(inc_tid)
+                    or merged_ep_inc_agent.get(inc_tid)
+                    or row_inc_probes_agent.get(inc_tid)
+                    or merged_ep_inc_ft.get(inc_tid)
+                    or row_inc_probes_ft.get(inc_tid)
+                    or parsed_inc_tpl_probes.get(inc_tid)
+                    or merged_ep_inc_all.get(inc_tid)
+                    or row_inc_probes_all.get(inc_tid)
+                )
+            if val is not None:
+                resolved_final_inc_probes[inc_tid] = val
+
+        merged_ep_diag_ft = {
+            inc_tid: md
+            for inc_tid, inc_drecs in inc_ep_diags_ft.items()
+            if (md := _merge_task_diag_records(inc_drecs)) is not None
+        }
+        merged_ep_diag_agent = {
+            inc_tid: md
+            for inc_tid, inc_drecs in inc_ep_diags_agent.items()
+            if (md := _merge_task_diag_records(inc_drecs)) is not None
+        }
+        merged_ep_diag_all = {
+            inc_tid: md
+            for inc_tid, inc_drecs in inc_ep_diags_all.items()
+            if (md := _merge_task_diag_records(inc_drecs)) is not None
+        }
+        all_inc_diag_tids = (
+            set(row_inc_diags_all)
+            | set(merged_ep_diag_all)
+            | set(parsed_inc_diags)
+            | set(bucket["ft_row_inc_diags"])
+            | set(bucket["agent_row_inc_diags"])
+        )
+        resolved_final_inc_diags: dict[str, Any] = {}
+        for inc_tid in all_inc_diag_tids:
+            t_lanes = bucket["task_lanes"].get(inc_tid)
+            use_ft_inc = (t_lanes == {"fast_track"}) if t_lanes else cand_is_ft_default
+            if use_ft_inc:
+                dval = (
+                    bucket["ft_row_inc_diags"].get(inc_tid)
+                    or merged_ep_diag_ft.get(inc_tid)
+                    or row_inc_diags_ft.get(inc_tid)
+                    or parsed_inc_diags.get(inc_tid)
+                    or merged_ep_diag_agent.get(inc_tid)
+                    or row_inc_diags_agent.get(inc_tid)
+                    or merged_ep_diag_all.get(inc_tid)
+                    or row_inc_diags_all.get(inc_tid)
+                )
+            else:
+                dval = (
+                    parsed_inc_diags.get(inc_tid)
+                    or bucket["agent_row_inc_diags"].get(inc_tid)
+                    or merged_ep_diag_agent.get(inc_tid)
+                    or row_inc_diags_agent.get(inc_tid)
+                    or merged_ep_diag_ft.get(inc_tid)
+                    or row_inc_diags_ft.get(inc_tid)
+                    or merged_ep_diag_all.get(inc_tid)
+                    or row_inc_diags_all.get(inc_tid)
+                )
+            if dval is not None:
+                resolved_final_inc_diags[inc_tid] = dval
         eff_final_groups: Mapping[str, str] | None = (
             task_groups if task_groups is not None else (row_task_groups_all or None)
         )

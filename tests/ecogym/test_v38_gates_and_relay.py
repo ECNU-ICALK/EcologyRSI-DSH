@@ -536,6 +536,10 @@ class TestV38ProbeComplianceMargins(unittest.TestCase):
         self.assertEqual(diag["group_active_control_counts"], {"grp_a": 14, "grp_b": 1})
         self.assertEqual(diag["task_active_control_counts"], {"t_a1": 3, "t_a2": 11, "t_b1": 1})
         self.assertAlmostEqual(float(diag["min_margin"]), -0.13, places=4)  # type: ignore[arg-type]
+        self.assertAlmostEqual(float(diag["min_compliance_margin"]), -0.13, places=4)  # type: ignore[arg-type]
+        empty_diag = summarize_probe_compliance_margins({})
+        self.assertIsNone(empty_diag["min_margin"])
+        self.assertIsNone(empty_diag["min_compliance_margin"])
         borderline = diag["borderline_probes"]
         assert isinstance(borderline, list)
         # Both p_precarious (in [0.80, 0.95), margin=+0.02) and p_narrow_high (margin=+0.02 < 0.05) flagged;
@@ -772,6 +776,210 @@ class TestV38RelayS1UnverifiedPromotionFix(unittest.TestCase):
         sel_single = select_finalists([stages[0]], limit=2)
         self.assertEqual(sel_single.crosscheck_candidates, ())
         self.assertTrue(all(not c["needs_final_stage_crosscheck"] for c in sel_single))
+
+
+class TestV38HardeningRegressions(unittest.TestCase):
+    """Regression tests for V38 verifier P1-2 (split-lane probe isolation) and P1-4 (partial template probes)."""
+
+    def test_p1_2_split_lane_select_finalists_isolates_ft_vs_agent_incumbent_probes(self) -> None:
+        """FT-lane finalists must be judged against deterministic FT incumbent probes (0.75), NEVER averaged
+        with or poisoned by stochastic agent-lane incumbent probes (0.95), and vice versa."""
+
+        stage = {
+            "stage": 1,
+            "tasks": ["t1"],
+            "fast_track": False,
+            "candidates": [
+                {
+                    "name": "c_ft", "label": "g1c_ft", "digest": "d_ft",
+                    "behavior": "b_ft", "template_only": True,
+                },
+                {
+                    "name": "c_ag_ok", "label": "g1c_ag_ok", "digest": "d_ag_ok",
+                    "behavior": "b_ag_ok", "template_only": False,
+                },
+                {
+                    "name": "c_ag_bad", "label": "g1c_ag_bad", "digest": "d_ag_bad",
+                    "behavior": "b_ag_bad", "template_only": False,
+                },
+            ],
+            "episodes": [
+                {
+                    "role": "incumbent", "task": "t1", "status": "finished", "score": 0.20,
+                    "fast_track": True, "scored_start": True,
+                    "probes": {"probe_passed": False, "probe_pass_rate": 0.75},
+                },
+                {
+                    "role": "incumbent", "task": "t1", "status": "finished", "score": 0.25,
+                    "fast_track": False, "scored_start": False,
+                    "probes": {"probe_passed": False, "probe_pass_rate": 0.95},
+                },
+                {
+                    "role": "candidate", "candidate": "c_ft", "harness": "d_ft", "task": "t1",
+                    "status": "finished", "score": 0.24, "fast_track": True, "scored_start": True,
+                    "probes": {"probe_passed": False, "probe_pass_rate": 0.76},
+                },
+                {
+                    "role": "candidate", "candidate": "c_ag_ok", "harness": "d_ag_ok", "task": "t1",
+                    "status": "finished", "score": 0.28, "fast_track": False, "scored_start": False,
+                    "probes": {"probe_passed": False, "probe_pass_rate": 0.96},
+                },
+                {
+                    "role": "candidate", "candidate": "c_ag_bad", "harness": "d_ag_bad", "task": "t1",
+                    "status": "finished", "score": 0.30, "fast_track": False, "scored_start": False,
+                    "probes": {"probe_passed": False, "probe_pass_rate": 0.76},
+                },
+            ],
+            "ranking": [
+                {
+                    "name": "c_ft", "label": "g1c_ft", "digest": "d_ft", "eval_lane": "fast_track",
+                    "beats_incumbent": True, "paired": 1, "better": 1, "total_tasks": 1,
+                    "mean_delta": 0.04, "feasible": True, "probe_feasible": True, "probe_deficit": 0.0,
+                    "incumbent_task_probes": {"t1": {"probe_pass_rate": 0.75, "probe_passed": False}},
+                    "task_deltas": [{"task": "t1", "incumbent": 0.20, "candidate": 0.24, "delta": 0.04}],
+                },
+                {
+                    "name": "c_ag_ok", "label": "g1c_ag_ok", "digest": "d_ag_ok", "eval_lane": "agent",
+                    "beats_incumbent": True, "paired": 1, "better": 1, "total_tasks": 1,
+                    "mean_delta": 0.03, "feasible": True, "probe_feasible": True, "probe_deficit": 0.0,
+                    "incumbent_task_probes": {"t1": {"probe_pass_rate": 0.95, "probe_passed": False}},
+                    "task_deltas": [{"task": "t1", "incumbent": 0.25, "candidate": 0.28, "delta": 0.03}],
+                },
+                {
+                    "name": "c_ag_bad", "label": "g1c_ag_bad", "digest": "d_ag_bad", "eval_lane": "agent",
+                    "beats_incumbent": True, "paired": 1, "better": 1, "total_tasks": 1,
+                    "mean_delta": 0.05, "feasible": False, "probe_feasible": False, "probe_deficit": 0.17,
+                    "incumbent_task_probes": {"t1": {"probe_pass_rate": 0.95, "probe_passed": False}},
+                    "task_deltas": [{"task": "t1", "incumbent": 0.25, "candidate": 0.30, "delta": 0.05}],
+                },
+            ],
+        }
+
+        # 1) Direct call with NO incumbent_probes / incumbent_template_probes (exact verifier live repro):
+        #    c_ft (0.76 vs FT 0.75) and c_ag_ok (0.96 vs agent 0.95) are BOTH feasible;
+        #    c_ag_bad (0.76 vs agent 0.95) is rejected as infeasible!
+        sel_raw = select_finalists([stage], limit=3, required_probe_pass_rate=0.60)
+        self.assertEqual([c["digest"] for c in sel_raw], ["d_ft", "d_ag_ok"])
+        by_dig = {c["digest"]: c for c in sel_raw}
+        self.assertTrue(by_dig["d_ft"]["feasible"])
+        self.assertTrue(by_dig["d_ft"]["probe_feasible"])
+        self.assertEqual(by_dig["d_ft"]["probe_deficit"], 0.0)
+        self.assertTrue(by_dig["d_ag_ok"]["feasible"])
+        self.assertEqual(by_dig["d_ag_ok"]["probe_deficit"], 0.0)
+
+        # 2) Passing stochastic incumbent_probes={"t1": 0.95} WITHOUT incumbent_template_probes still must NOT
+        #    poison c_ft (FT lane keeps deterministic FT incumbent probe 0.75).
+        sel_stoch = select_finalists(
+            [stage],
+            limit=3,
+            required_probe_pass_rate=0.60,
+            incumbent_probes={"t1": {"probe_pass_rate": 0.95, "probe_passed": False}},
+        )
+        self.assertEqual([c["digest"] for c in sel_stoch], ["d_ft", "d_ag_ok"])
+        self.assertTrue(sel_stoch[0]["feasible"])
+        self.assertEqual(sel_stoch[0]["probe_deficit"], 0.0)
+
+        # 3) Passing BOTH stochastic incumbent_probes (0.95) and deterministic incumbent_template_probes (0.75)
+        #    keeps c_ft judged against 0.75 and c_ag_* judged against 0.95!
+        sel_both = select_finalists(
+            [stage],
+            limit=3,
+            required_probe_pass_rate=0.60,
+            incumbent_probes={"t1": {"probe_pass_rate": 0.95, "probe_passed": False}},
+            incumbent_template_probes={"t1": {"probe_pass_rate": 0.75, "probe_passed": False}},
+        )
+        self.assertEqual([c["digest"] for c in sel_both], ["d_ft", "d_ag_ok"])
+        self.assertTrue(sel_both[0]["feasible"])
+        self.assertTrue(sel_both[1]["feasible"])
+
+    def test_p1_4_partial_incumbent_template_probes_merges_per_task_over_incumbent_probes(self) -> None:
+        """When incumbent_template_probes covers only a subset of tasks (e.g. group B1), uncovered tasks (B2)
+        must retain their incumbent_probes baseline instead of collapsing to unknown_auto_floor (0.50)."""
+
+        policy = GatePolicy(
+            require_probes=True,
+            min_probe_pass_rate=0.70,
+            probe_regression_tol=0.02,
+            group_probe_count_aware=True,
+        )
+        task_groups = {"t_b1": "B1", "t_b2": "B2"}
+        incumbent_probes = {
+            "t_b1": {"probe_pass_rate": 0.95, "active_control_pass_rate": 21 / 22, "active_control_total": 22},
+            "t_b2": {"probe_pass_rate": 1.0, "active_control_pass_rate": 1.0, "active_control_total": 20},
+        }
+        # Partial template probes covering ONLY B1 (uncovered B2 must fall back to incumbent_probes["t_b2"] = 1.0!)
+        partial_tpl_probes = {
+            "t_b1": {"probe_pass_rate": 0.92, "active_control_pass_rate": 20 / 22, "active_control_total": 22},
+        }
+        cand_regresses_b2 = {
+            "t_b1": {
+                "probe_passed": True, "probe_pass_rate": 1.0,
+                "active_control_pass_rate": 1.0, "active_control_total": 22,
+            },
+            "t_b2": {
+                "probe_passed": False, "probe_pass_rate": 0.78,
+                "active_control_pass_rate": 0.78, "active_control_total": 20,
+            },
+        }
+        verdict = evaluate_candidate_gates(
+            cand_regresses_b2,
+            None,
+            policy,
+            task_groups=task_groups,
+            incumbent_probes=incumbent_probes,
+            incumbent_template_probes=partial_tpl_probes,
+            candidate_is_template_only=True,
+            group_probe_counts={"B1": 22, "B2": 20},
+            mode="outer",
+        )
+        self.assertFalse(verdict.ok, verdict)
+        self.assertEqual(verdict.incumbent_probe_baseline, "template")
+        # B1 uses template baseline (20/22 = 0.9091, strict tol 0.02 -> 0.8891 since overall AC regressed)
+        self.assertAlmostEqual(verdict.required_group_active_control_pass_rates["B1"], 20 / 22 - 0.02, places=3)
+        # B2 preserves incumbent_probes baseline (1.0 - 0.02 = 0.98), NOT collapsed to 0.50!
+        self.assertGreaterEqual(verdict.required_group_active_control_pass_rates["B2"], 0.90)
+
+        # Explicit None entry for t_b2 inside incumbent_template_probes must also fall back to incumbent_probes!
+        verdict_none = evaluate_candidate_gates(
+            cand_regresses_b2,
+            None,
+            policy,
+            task_groups=task_groups,
+            incumbent_probes=incumbent_probes,
+            incumbent_template_probes={**partial_tpl_probes, "t_b2": None},
+            candidate_is_template_only=True,
+            group_probe_counts={"B1": 22, "B2": 20},
+            mode="outer",
+        )
+        self.assertFalse(verdict_none.ok, verdict_none)
+        self.assertGreaterEqual(verdict_none.required_group_active_control_pass_rates["B2"], 0.90)
+
+        # Candidate that preserves B2 (1.0) and has 1-flip on B1 (19/22 vs template 20/22) PASSES!
+        # Overall AC holds/improves so B1 gets the count-aware 1-flip bar (19/22 = 0.8636).
+        cand_clean = {
+            "t_b1": {
+                "probe_passed": False, "probe_pass_rate": 0.92,
+                "active_control_pass_rate": 19 / 22, "active_control_total": 22,
+            },
+            "t_b2": {
+                "probe_passed": True, "probe_pass_rate": 1.0,
+                "active_control_pass_rate": 1.0, "active_control_total": 20,
+            },
+        }
+        verdict_ok = evaluate_candidate_gates(
+            cand_clean,
+            None,
+            policy,
+            task_groups=task_groups,
+            incumbent_probes=incumbent_probes,
+            incumbent_template_probes=partial_tpl_probes,
+            candidate_is_template_only=True,
+            group_probe_counts={"B1": 22, "B2": 20},
+            mode="outer",
+        )
+        self.assertTrue(verdict_ok.ok, verdict_ok)
+        self.assertAlmostEqual(verdict_ok.required_group_active_control_pass_rates["B1"], 19 / 22, places=3)
+        self.assertGreaterEqual(verdict_ok.required_group_active_control_pass_rates["B2"], 0.90)
 
 
 if __name__ == "__main__":
