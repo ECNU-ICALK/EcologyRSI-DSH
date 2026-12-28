@@ -701,7 +701,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 1. **单用户研究工作台定位**：后端服务默认仅监听 `127.0.0.1`，远程监控通过 `ecogym dsh remote <URL> --token <TOKEN>` 的 Bearer Token 代理完成，非多租户公网 SaaS。
 2. **v2 与 V28 实时运行的独立验收待执行**：包括 4 路 V28 在内的全部 v2 自进化成绩目前均来自 `model_selection` 隐藏期，待 10 代收官后统一执行 `ecogym evolve verify --holdout` 与 `--sealed validation` 核验未见站点/隔间及未来期泛化。
 3. **小幅平台期增益的统计功效**：在强模板平台期（单代净增益 `+0.005~+0.015`），建议优先使用 8+ 任务的 `tasks_signed_rank` 套件以获得充足统计功效；纯快通采纳版本在封存验收时按独立曝光键 `template_direct` 计分，如需验收完整智能体解题轨迹须经至少一代 `agent_episode`（默认末代自动回归）。
-4. **外部基线与 V30 校准同步**：118 项 v2 外部基线归档于 `2026-12-16` `@1` 旧探针口径，后续将使用已审计修复的基准脚本重跑 `@2` 物理孔隔离套件及淡水水域（含 V30 `87917e1` 校准后 `aquatics` 专家）、水文水库、生物反应器三个新领域。
+4. **外部基线与 V30 校准同步**：`@2` 物理孔隔离 + 温室 `HEAD 423be42+` 全量 **`120/120 valid_ok`** CPU+GPU 外部基线已于 `2026-12-28` 完成复现并归档至 [`benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md)（30 温室 × 30 微宇宙 `@2`，完整呈现主动控制门控可行性分榜，原 `2026-12-16` `@1` 118 项归档保留作历史对照）；后续将补齐淡水水域（含 V30 `87917e1` 校准后 `aquatics` 专家）、水文水库与生物反应器三个新领域的外部基线。
 
 ---
 

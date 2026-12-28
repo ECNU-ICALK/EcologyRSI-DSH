@@ -3,15 +3,18 @@
   "protocol": "v2_disjoint",
   "mode": "standard",
   "domain": "all",
-  "device": "cpu",
-  "smart_seeds_active": false,
+  "device": "cuda",
+  "smart_seeds_active": true,
   "hardware_probe": {
-    "cuda": false,
+    "cuda": true,
     "mps": false,
-    "device": "cpu",
-    "name": null,
-    "vram_gb": null,
-    "sm": null
+    "device": "cuda",
+    "name": "NVIDIA L4",
+    "vram_gb": 22.03,
+    "sm": [
+      8,
+      9
+    ]
   },
   "synthetic_smoke": false,
   "results_dir": "benchmarks/external_baselines/results_v2_control_disjoint",
@@ -19,6 +22,44 @@
   "summary_json": "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json",
   "plots_dir": "benchmarks/external_baselines/results_v2_control_disjoint/plots",
   "data_report": {
+    "greenhouse": {
+      "tier": "tier2_real_agc_staged",
+      "ok": true,
+      "data_root": "$ECOGYM_DATA_ROOT",
+      "synthetic_smoke": false,
+      "datasets": {
+        "agc_cucumber_2018_v2": {
+          "dataset": "agc_cucumber_2018_v2",
+          "ok": true,
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_cucumber_2018",
+          "file_count": 37,
+          "episodes_found": [
+            "AiCU",
+            "Croperators",
+            "DeepGreens",
+            "Reference(Growers)",
+            "Sonoma",
+            "iGrow"
+          ],
+          "synthetic_smoke": false
+        },
+        "agc_tomato_2019_v2": {
+          "dataset": "agc_tomato_2019_v2",
+          "ok": true,
+          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_tomato_2019",
+          "file_count": 43,
+          "episodes_found": [
+            "AICU",
+            "Automatoes",
+            "Digilog",
+            "IUACAAS",
+            "Reference",
+            "TheAutomators"
+          ],
+          "synthetic_smoke": false
+        }
+      }
+    },
     "microcosm": {
       "tier": "tier1_bundled_microcosm",
       "protocol": "v2_disjoint",
@@ -45,91 +86,192 @@
           "synthetic_smoke": false
         }
       }
-    },
-    "greenhouse": {
-      "tier": "tier2_real_agc_staged",
-      "ok": true,
-      "data_root": "$ECOGYM_DATA_ROOT",
-      "synthetic_smoke": false,
-      "datasets": {
-        "agc_cucumber_2018_v2": {
-          "dataset": "agc_cucumber_2018_v2",
-          "ok": true,
-          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_cucumber_2018",
-          "synthetic_smoke": false
-        },
-        "agc_tomato_2019_v2": {
-          "dataset": "agc_tomato_2019_v2",
-          "ok": true,
-          "path": "$ECOGYM_DATA_ROOT/greenhouse/agc_tomato_2019",
-          "synthetic_smoke": false
-        }
-      }
     }
   },
-  "total_wall_seconds": 826.0,
-  "timestamp_utc": "2026-12-27T15:04:30Z",
+  "total_wall_seconds": 21323.3,
+  "timestamp_utc": "2026-12-28T10:50:23Z",
   "steps": [
     {
-      "label": "Suite: microcosm_cpu (standard)",
+      "label": "Suite: greenhouse_cpu (standard, deterministic 1-seed)",
       "cmd": [
-        "python",
-        "-u",
-        "benchmarks/external_baselines/microcosm_cpu.py",
-        "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint",
-        "--protocol",
-        "v2_disjoint",
-        "--mode",
-        "standard",
-        "--n-jobs",
-        "4",
-        "--seed",
-        "0"
-      ],
-      "status": "ok",
-      "rc": 0,
-      "wall_seconds": 137.64
-    },
-    {
-      "label": "Suite: greenhouse_cpu (standard)",
-      "cmd": [
-        "python",
+        "python3",
         "-u",
         "benchmarks/external_baselines/greenhouse_cpu.py",
         "--results-dir",
         "benchmarks/external_baselines/results_v2_control_disjoint",
         "--protocol",
         "v2_disjoint",
+        "--probe-sample-size",
+        "64",
         "--mode",
         "standard",
         "--data-root",
         "$ECOGYM_DATA_ROOT",
         "--n-jobs",
-        "4",
+        "8",
         "--seed",
         "0",
-        "--no-checkpoint"
+        "--methods",
+        "naive",
+        "recipe_seed_eq",
+        "past_only_expert_equal_history",
+        "expert_equal_history",
+        "EWMA_Diurnal_StaticAR",
+        "Anomaly-Ridge",
+        "Control_Ridge",
+        "DLinear_Proxy",
+        "StatsForecast_MSTL_ARIMA",
+        "Online_EW4d_AdaptiveAR",
+        "Online_Control_Ridge"
       ],
       "status": "ok",
       "rc": 0,
-      "wall_seconds": 687.0
+      "wall_seconds": 616.89
+    },
+    {
+      "label": "Suite: greenhouse_cpu (standard, stochastic 3-seed)",
+      "cmd": [
+        "python3",
+        "-u",
+        "benchmarks/external_baselines/greenhouse_cpu.py",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--protocol",
+        "v2_disjoint",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--data-root",
+        "$ECOGYM_DATA_ROOT",
+        "--n-jobs",
+        "8",
+        "--seed",
+        "0",
+        "--seeds",
+        "0",
+        "1",
+        "2",
+        "--methods",
+        "ExtraTrees_Control",
+        "LightGBM_Control",
+        "CatBoost_Control",
+        "XGBoost_Control",
+        "Online_ExtraTrees_Refit",
+        "Online_CatBoost"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 6373.12
+    },
+    {
+      "label": "Suite: greenhouse_gpu (standard, deterministic 1-seed)",
+      "cmd": [
+        "python3",
+        "-u",
+        "benchmarks/external_baselines/greenhouse_gpu.py",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--protocol",
+        "v2_disjoint",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--data-root",
+        "$ECOGYM_DATA_ROOT",
+        "--device",
+        "cuda",
+        "--seed",
+        "0",
+        "--methods",
+        "Chronos2_Univar",
+        "Chronos2_FutureCov",
+        "Online_Chronos2_Future_BiasCal",
+        "Chronos3_Small_Univar",
+        "Chronos3_Small_FutureCov",
+        "TimesFM25_Univar",
+        "TimesFM25_XReg_Future",
+        "TiRex2_Univar",
+        "TiRex2_Multivar",
+        "--include-chronos3"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 10174.48
+    },
+    {
+      "label": "Suite: greenhouse_gpu (standard, stochastic 3-seed)",
+      "cmd": [
+        "python3",
+        "-u",
+        "benchmarks/external_baselines/greenhouse_gpu.py",
+        "--results-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--protocol",
+        "v2_disjoint",
+        "--probe-sample-size",
+        "64",
+        "--mode",
+        "standard",
+        "--data-root",
+        "$ECOGYM_DATA_ROOT",
+        "--device",
+        "cuda",
+        "--seed",
+        "0",
+        "--seeds",
+        "0",
+        "1",
+        "2",
+        "--methods",
+        "TabICLv2_Control",
+        "DLinear_RevIN_Exog",
+        "TimeXer_RevIN_Future",
+        "TabM_Control",
+        "--include-chronos3"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 4093.72
     },
     {
       "label": "Aggregate Four-Track Summary",
       "cmd": [
-        "python",
+        "python3",
         "-u",
         "-m",
         "benchmarks.external_baselines.aggregate",
         "--protocol",
         "v2_disjoint",
         "--results-dir",
-        "benchmarks/external_baselines/results_v2_control_disjoint"
+        "benchmarks/external_baselines/results_v2_control_disjoint",
+        "--output-md",
+        "benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md",
+        "--output-json",
+        "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json"
       ],
       "status": "ok",
       "rc": 0,
-      "wall_seconds": 1.36
+      "wall_seconds": 51.96
+    },
+    {
+      "label": "Generate Diagnostic Plots",
+      "cmd": [
+        "python3",
+        "-u",
+        "benchmarks/external_baselines/plot_benchmarks.py",
+        "--summary-json",
+        "benchmarks/external_baselines/results_v2_control_disjoint/benchmark_summary.json",
+        "--out-dir",
+        "benchmarks/external_baselines/results_v2_control_disjoint/plots",
+        "--lang",
+        "en"
+      ],
+      "status": "ok",
+      "rc": 0,
+      "wall_seconds": 6.41
     }
-  ]
+  ],
+  "provenance_note": "Full 120/120 valid_ok v2_disjoint benchmark (30 greenhouse on HEAD 423be42+ via Google Colab NVIDIA L4 sm_89 12-vCPU + 30 microcosm @2 physically_well_disjoint via Google Colab Tesla T4 2-vCPU, bit-for-bit identical between 0073529 and HEAD; plus 2 expected HF-gated TabPFN25_Pooled skips)."
 }

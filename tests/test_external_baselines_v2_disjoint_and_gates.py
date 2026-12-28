@@ -35,7 +35,7 @@ if HAS_PANDAS:
     from benchmarks.external_baselines import aggregate, core
 
 if HAS_PANDAS and HAS_SKLEARN:
-    from benchmarks.external_baselines import greenhouse_gpu, microcosm_cpu, microcosm_gpu
+    from benchmarks.external_baselines import greenhouse_cpu, greenhouse_gpu, microcosm_cpu, microcosm_gpu
 
 
 class _CleanTabFMRegressor:
@@ -806,11 +806,87 @@ class TestTabFMBatchIndependenceGuards(unittest.TestCase):
             self.assertGreater(len(probe_bs), 0)
             self.assertTrue(all(bs == 1 for bs in probe_bs), probe_bs)
 
+            # Online well refit (_fit_from_buffer) creates fresh model instances but MUST reuse the
+            # verified guard verdict for the same backend config (zero extra bs==2 checks on refit!).
+            import pandas as pd
+
+            pred_onl._fit_from_buffer()
+            m_h1_refit = pred_onl.models[spec["horizons"][0]]
+            self.assertIsNot(m_h1_refit, m_h1)
+            _ = pred_onl.forecast_step(first_ts + pd.Timedelta(days=1), first_row, future=first_fut)
+            self.assertGreater(len(m_h1_refit.batch_sizes_seen), 0)
+            self.assertTrue(all(bs == 1 for bs in m_h1_refit.batch_sizes_seen), m_h1_refit.batch_sizes_seen)
+
         # 3) CLI rejects incompatible dataset vs protocol (blocks @1 dataset under --protocol v2_disjoint)
         rc_bad = microcosm_cpu.main(["--protocol", "v2_disjoint", "--datasets", "microcosm_algae_b1_2026_v2"])
         self.assertEqual(rc_bad, 2)
         rc_bad_gpu = microcosm_gpu.main(["--protocol", "v2_disjoint", "--datasets", "microcosm_algae_b1_2026_v2"])
         self.assertEqual(rc_bad_gpu, 2)
+
+    def test_online_catboost_single_row_thread_count_and_fallback(self) -> None:
+        """OnlineCatBoostRefitPredictor.forecast_step passes thread_count=1 and falls back cleanly on TypeError."""
+        import pandas as pd
+
+        class _ThreadCountStub:
+            def __init__(self) -> None:
+                self.seen_thread_counts: list[int] = []
+
+            def predict(self, x: np.ndarray, *, thread_count: int = -1) -> np.ndarray:
+                self.seen_thread_counts.append(int(thread_count))
+                return np.full((np.asarray(x).shape[0],), 0.25, dtype=np.float64)
+
+        class _NoThreadCountStub:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def predict(self, x: np.ndarray) -> np.ndarray:
+                self.calls += 1
+                return np.full((np.asarray(x).shape[0],), -0.5, dtype=np.float64)
+
+        spec = {
+            "targets": ["air_temperature"],
+            "horizons": [1, 6],
+            "exog": ["heating_setpoint"],
+            "known_future": ["heating_setpoint"],
+            "future_pairings": {"heating_setpoint": "heating_setpoint"},
+        }
+        pred = greenhouse_cpu.OnlineCatBoostRefitPredictor(spec, use_known_future=True, refit_every=9999)
+        idx = pd.date_range("2025-01-01", periods=10, freq="h", tz="UTC")
+        fit_df = pd.DataFrame(
+            {
+                "air_temperature": np.linspace(18.0, 22.0, 10),
+                "heating_setpoint": np.linspace(19.0, 21.0, 10),
+            },
+            index=idx,
+        )
+        pred.live_exog_ = ["heating_setpoint"]
+        pred.known_future_cols_ = []
+        pred.target_medians_ = {"air_temperature": 20.0}
+        pred.buffer_ = greenhouse_cpu._OnlineCausalHistoryBuffer(
+            fit_df,
+            ewma_targets=pred.targets,
+            ewma_horizons=pred.horizons,
+            alpha=greenhouse_cpu.EWMA_DIURNAL_ALPHA,
+            future_dict=None,
+            future_pairings=pred.future_pairings,
+            max_h=max(pred.horizons),
+        )
+        stub_tc = _ThreadCountStub()
+        stub_plain = _NoThreadCountStub()
+        pred.models_ = {
+            ("air_temperature", 1): stub_tc,
+            ("air_temperature", 6): stub_plain,
+        }
+
+        out = pred.forecast_step(
+            idx[-1] + pd.Timedelta(hours=1),
+            {"air_temperature": 21.0, "heating_setpoint": 20.5},
+            future=None,
+        )
+        self.assertEqual(stub_tc.seen_thread_counts, [1])
+        self.assertEqual(stub_plain.calls, 1)
+        self.assertEqual(len(out["air_temperature"]), 2)
+        self.assertTrue(all(np.isfinite(v) for v in out["air_temperature"]))
 
 
 if __name__ == "__main__":

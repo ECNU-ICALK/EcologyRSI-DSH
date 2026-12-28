@@ -4370,7 +4370,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 probe_sum = probe_sum["all"]
             probe_tag = ""
             if isinstance(probe_sum, Mapping) and probe_sum.get("pass_rate") is not None:
-                probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%"
+                ac_rate = probe_sum.get("active_control_pass_rate")
+                ac_part = (
+                    f" ac={100.0 * float(ac_rate):4.0f}%"
+                    if isinstance(ac_rate, (int, float)) and math.isfinite(float(ac_rate))
+                    else ""
+                )
+                probe_tag = f" | probe={100.0 * float(probe_sum['pass_rate']):4.0f}%{ac_part}"
             task_extras = [
                 t.get("extra") or {}
                 for t in (payload.get("tasks") or {}).values()

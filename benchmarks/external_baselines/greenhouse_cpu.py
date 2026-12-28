@@ -2105,9 +2105,13 @@ class OnlineCatBoostRefitPredictor:
                 )
                 key = (tname, h)
                 if key in self.models_:
+                    est = self.models_[key]
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore")
-                        r_hat = float(self.models_[key].predict(x_raw)[0])
+                        try:
+                            r_hat = float(est.predict(x_raw, thread_count=1)[0])
+                        except TypeError:
+                            r_hat = float(est.predict(x_raw)[0])
                     val = float(anchor[0] + r_hat) if math.isfinite(r_hat) else float(anchor[0])
                 else:
                     val = float(anchor[0])

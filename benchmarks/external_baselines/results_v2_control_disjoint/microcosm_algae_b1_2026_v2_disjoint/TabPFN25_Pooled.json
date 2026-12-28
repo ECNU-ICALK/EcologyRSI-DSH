@@ -1,0 +1,60 @@
+{
+  "schema": "ecogym.external_baseline/3",
+  "protocol": "v2_disjoint",
+  "dataset": "microcosm_algae_b1_2026_v2_disjoint",
+  "domain": "microcosm",
+  "suite": "microcosm.control.world_model@2",
+  "isolation_status": "physically_well_disjoint",
+  "stage": "model_selection",
+  "method": "TabPFN25_Pooled",
+  "regime": "R2_static",
+  "track": "track1_foundation",
+  "status": "skipped",
+  "error": "TabPFN-2.5 HuggingFace checkpoint is gated (requires HF_TOKEN + non-commercial license acceptance): TabPFNLicenseError: TabPFN requires a one-time license acceptance to download model weights\nfor local inference. Your datasets stay local and are never sent to Prior\nLabs, and TabPFN works offline once the weights are downloaded.\n\nThere is no interactive terminal available.\n\nTo authenticate in a non-interactive environ",
+  "timestamp_utc": "2026-12-27T16:56:27Z",
+  "seed": null,
+  "seeds": [],
+  "hardware": {
+    "device": "cuda",
+    "requested": "cuda",
+    "accelerator": "Tesla T4",
+    "gpu_name": "Tesla T4",
+    "gpu_vram_gb": 14.56,
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_count": 2,
+    "ram_gb": 12.67,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "label": "GPU (Tesla T4 (14.6GB))"
+  },
+  "hardware_label": "GPU (Tesla T4 (14.6GB))",
+  "train_mean": null,
+  "holdout_mean": null,
+  "all_mean": null,
+  "coverage_min": 0.0,
+  "coverage_mean": 0.0,
+  "fit_seconds": 0.0,
+  "wall_seconds": 0.0,
+  "horizon_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "target_means": {
+    "train": {},
+    "holdout": {},
+    "all": {}
+  },
+  "tasks": {},
+  "extra": {
+    "suite_script": "microcosm_gpu.py",
+    "mode": "standard",
+    "torch_device": "cuda",
+    "family": "tabfm",
+    "backend": "tabpfn.TabPFNRegressor",
+    "native_nan": true,
+    "gated_or_unavailable": true
+  }
+}

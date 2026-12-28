@@ -792,7 +792,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--agc-archive", type=Path, default=None, help="Optional uploaded ecogym_agc_data.tar.gz or .zip.")
     p.add_argument("--download-agc", action="store_true", help="Auto-download real AGC 2018/2019 from 4TU.ResearchData if absent.")
     p.add_argument("--allow-synthetic-smoke", action="store_true", help="In --mode smoke ONLY, build Tier 3 synthetic greenhouse fixture if real AGC CSVs are absent.")
-    p.add_argument("--n-jobs", type=int, default=max(1, min(os.cpu_count() or 1, 4)), help="CPU worker threads (default: min(cpus, 4)).")
+    p.add_argument("--n-jobs", type=int, default=max(1, min(os.cpu_count() or 1, 8)), help="CPU worker threads (default: min(cpus, 8)).")
     p.add_argument("--n-folds", type=int, default=None, help="Optional CV fold count override forwarded to suites supporting --n-folds.")
     p.add_argument("--force-gpu-sciml", action="store_true", help="Force GPU execution for tiny-tensor microcosm SciML models.")
     p.add_argument("--seed", type=int, default=0, help="Primary random seed (default: 0).")

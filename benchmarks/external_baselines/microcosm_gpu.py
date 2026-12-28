@@ -253,7 +253,8 @@ def _predict_tabfm_with_batch_guard(
     label: str,
     metas: Sequence[tuple[int, int]] | None = None,
     tol: float = 1e-5,
-    guard_cache: dict[int, dict[str, Any]] | None = None,
+    guard_cache: dict[Any, dict[str, Any]] | None = None,
+    cache_key: Any | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Execute batched TabFM inference guarded by ``verify_batch_independence`` and OOM backoff."""
     n = int(x32.shape[0])
@@ -265,7 +266,7 @@ def _predict_tabfm_with_batch_guard(
             "n_checked": 0,
         }
 
-    model_key = id(model)
+    model_key: Any = id(model) if cache_key is None else cache_key
     cached_guard = guard_cache.get(model_key) if guard_cache is not None else None
     if cached_guard is not None:
         guard = cached_guard
@@ -462,7 +463,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
         self._wells_since_refit: int = 0
         self._refit_every_wells: int = 1
         self._refit_count: int = 0
-        self._guard_cache: dict[int, dict[str, Any]] = {}
+        self._guard_cache: dict[Any, dict[str, Any]] = {}
         self.runtime_meta: dict[str, Any] = {}
 
     def _make_model(self, seed_offset: int) -> tuple[Any, str]:
@@ -511,7 +512,6 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
         if new_models:
             self.vary_env = cand_vary_env
             self.models.clear()
-            self._guard_cache.clear()
             self.models = new_models
             self._refit_count += 1
             self.runtime_meta["online_refits"] = self._refit_count
@@ -521,6 +521,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
 
     def fit(self, fit_df: pd.DataFrame, future: Mapping[str, np.ndarray] | None = None) -> None:
         set_global_seed(self.seed)
+        self._guard_cache.clear()
         self._init_buffer_from_fit(fit_df, future=future)
         self._fit_from_buffer()
 
@@ -543,12 +544,14 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
             if model is None or entry is None:
                 continue
             rows_x, active_sp = entry
+            gkey = (type(model).__module__, type(model).__qualname__, self.device, self.n_estimators, h)
             y_hat, ginfo = _predict_tabfm_with_batch_guard(
                 model,
                 rows_x.astype(np.float32),
                 default_batch_size=2048,
                 label=f"TabICLv2_Online:step:h{h}",
                 guard_cache=self._guard_cache,
+                cache_key=gkey,
             )
             _merge_tabfm_guard_meta(
                 self.runtime_meta,
@@ -572,6 +575,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
             x_te, _, metas = test_tables[h]
             if model is None or x_te.shape[0] == 0:
                 continue
+            gkey = (type(model).__module__, type(model).__qualname__, self.device, self.n_estimators, h)
             y_hat, ginfo = _predict_tabfm_with_batch_guard(
                 model,
                 x_te.astype(np.float32),
@@ -579,6 +583,7 @@ class TabICLv2OnlinePredictor(_OnlineWellBufferMixin):
                 label=f"TabICLv2_Online:probe:h{h}",
                 metas=metas,
                 guard_cache=self._guard_cache,
+                cache_key=gkey,
             )
             _merge_tabfm_guard_meta(
                 self.runtime_meta,
