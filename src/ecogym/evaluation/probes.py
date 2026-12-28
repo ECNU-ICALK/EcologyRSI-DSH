@@ -1235,6 +1235,10 @@ def run_counterfactual_probe(
                 "invariance_passed": 0,
                 "invariance_failed": 0,
                 "invariance_pass_rate": None,
+                "mean_compliance_rate": None,
+                "active_control_mean_compliance_rate": None,
+                "min_compliance_margin": None,
+                "borderline_probes": [],
             },
         }
 
@@ -1861,6 +1865,7 @@ def run_counterfactual_probe(
         if invariance_total == 0
         else round(float(invariance_passed) / float(invariance_total), 4)
     )
+    margin_summary = summarize_probe_compliance_margins({"probes": results})
     return {
         "probes": results,
         "summary": {
@@ -1878,7 +1883,196 @@ def run_counterfactual_probe(
             "invariance_passed": invariance_passed,
             "invariance_failed": invariance_failed,
             "invariance_pass_rate": invariance_pass_rate,
+            "mean_compliance_rate": margin_summary["mean_compliance_rate"],
+            "active_control_mean_compliance_rate": margin_summary["active_control_mean_compliance_rate"],
+            "min_compliance_margin": margin_summary["min_margin"],
+            "borderline_probes": margin_summary["borderline_probes"],
         },
+    }
+
+
+def _finite_unit_probe_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return max(0.0, min(1.0, float(value)))
+    return None
+
+
+def _finite_probe_int(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+        return int(value)
+    return None
+
+
+def summarize_probe_compliance_margins(
+    probe_results: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    *,
+    borderline_hi: float = 0.95,
+    borderline_lo: float = 0.80,
+    margin_warn: float = 0.05,
+    task_groups: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Summarize per-probe continuous compliance rates, pass-threshold margins, and group AC denominators.
+
+    Accepts any of three domain-agnostic shapes:
+    1. A single ``run_counterfactual_probe`` report ``{"probes": [...], "summary": {...}}``;
+    2. A sequence of individual probe result mappings ``[{...}, ...]``;
+    3. A per-task mapping ``{task_id: report_or_summary}`` (optionally paired with ``task_groups``).
+
+    Flags passing probes sitting precariously in ``[borderline_lo, borderline_hi)`` or within
+    ``margin_warn`` above ``min_compliance`` as ``borderline_probes`` before they flip across splits,
+    and reports exact per-group active-control probe denominators in ``group_active_control_counts``.
+    """
+
+    eff_lo = max(0.0, min(1.0, float(borderline_lo)))
+    eff_hi = max(eff_lo, min(1.0, float(borderline_hi)))
+    eff_warn = max(0.0, float(margin_warn))
+
+    per_probe: list[dict[str, Any]] = []
+    borderline_probes: list[dict[str, Any]] = []
+    task_ac_counts: dict[str, int] = {}
+    group_ac_counts: dict[str, int] = {}
+    active_control_total = 0
+
+    def _record_probe_items(
+        items: Sequence[Any],
+        *,
+        task_id: str | None = None,
+        group: str = "",
+    ) -> int:
+        nonlocal active_control_total
+        local_ac = 0
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status.startswith("skipped"):
+                continue
+            raw_passed = item.get("passed")
+            if raw_passed is None and "compliance_rate" not in item and "active_compliance_rate" not in item:
+                continue
+            comp = _finite_unit_probe_float(item.get("compliance_rate"))
+            if comp is None:
+                comp = _finite_unit_probe_float(item.get("active_compliance_rate"))
+            min_comp = _finite_unit_probe_float(item.get("min_compliance"))
+            eff_min_comp = 0.8 if min_comp is None else min_comp
+            if raw_passed is None:
+                passed = bool(comp is not None and comp + _SIGN_EPS >= eff_min_comp)
+            else:
+                passed = bool(raw_passed)
+            raw_sign = _finite_probe_int(item.get("expected_sign"))
+            exp_sign = 0 if raw_sign is None else raw_sign
+            is_ac = exp_sign != 0
+            if is_ac:
+                local_ac += 1
+                active_control_total += 1
+            margin: float | None = round(comp - eff_min_comp, 4) if comp is not None else None
+            is_borderline = bool(
+                passed
+                and comp is not None
+                and (
+                    (eff_lo - _SIGN_EPS <= comp < eff_hi - _SIGN_EPS)
+                    or (margin is not None and -_SIGN_EPS <= margin < eff_warn - _SIGN_EPS)
+                )
+            )
+            fallback_name = f"{item.get('column', '')}->{item.get('target', '')}".strip("->")
+            name = str(item.get("name") or fallback_name or f"probe_{idx}")
+            item_grp = group or str(item.get("group") or "").strip()
+            entry: dict[str, Any] = {
+                "name": name,
+                **({"task": task_id} if task_id is not None else {}),
+                **({"group": item_grp} if item_grp else {}),
+                "expected_sign": exp_sign,
+                "is_active_control": is_ac,
+                "passed": passed,
+                "compliance_rate": round(comp, 4) if comp is not None else None,
+                "min_compliance": round(eff_min_comp, 4),
+                "margin": margin,
+                "borderline": is_borderline,
+            }
+            per_probe.append(entry)
+            if is_borderline:
+                borderline_probes.append(entry)
+            if is_ac and task_id is None and item_grp:
+                group_ac_counts[item_grp] = group_ac_counts.get(item_grp, 0) + 1
+        return local_ac
+
+    if isinstance(probe_results, Sequence) and not isinstance(probe_results, (str, bytes)):
+        _record_probe_items(probe_results)
+    elif isinstance(probe_results, Mapping):
+        raw_probes = probe_results.get("probes")
+        is_single_report = isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes))
+        if is_single_report:
+            grp = str(probe_results.get("group") or "").strip()
+            seen_ac = _record_probe_items(raw_probes, group=grp)
+            if seen_ac == 0:
+                summary = probe_results.get("summary") if isinstance(probe_results.get("summary"), Mapping) else None
+                ac_tot = _finite_probe_int(probe_results.get("active_control_total"))
+                if ac_tot is None and summary is not None:
+                    ac_tot = _finite_probe_int(summary.get("active_control_total"))
+                if ac_tot is not None and ac_tot > 0:
+                    active_control_total += ac_tot
+                    if grp:
+                        group_ac_counts[grp] = group_ac_counts.get(grp, 0) + ac_tot
+        else:
+            for raw_tid, raw_entry in sorted(probe_results.items(), key=lambda kv: str(kv[0])):
+                tid = str(raw_tid)
+                if not isinstance(raw_entry, Mapping):
+                    continue
+                grp = (
+                    str(task_groups[tid]).strip()
+                    if (task_groups is not None and tid in task_groups)
+                    else str(raw_entry.get("group") or "").strip()
+                )
+                entry_probes = raw_entry.get("probes")
+                if entry_probes is None and isinstance(raw_entry.get("summary"), Mapping):
+                    entry_probes = raw_entry["summary"].get("probes")
+                if isinstance(entry_probes, Sequence) and not isinstance(entry_probes, (str, bytes)):
+                    task_ac = _record_probe_items(entry_probes, task_id=tid, group=grp)
+                else:
+                    summary = raw_entry.get("summary") if isinstance(raw_entry.get("summary"), Mapping) else None
+                    ac_tot = _finite_probe_int(raw_entry.get("active_control_total"))
+                    if ac_tot is None and summary is not None:
+                        ac_tot = _finite_probe_int(summary.get("active_control_total"))
+                    task_ac = max(0, ac_tot) if ac_tot is not None else 0
+                    active_control_total += task_ac
+                if task_ac > 0:
+                    task_ac_counts[tid] = task_ac
+                    if grp:
+                        group_ac_counts[grp] = group_ac_counts.get(grp, 0) + task_ac
+
+    all_comp = [float(p["compliance_rate"]) for p in per_probe if p["compliance_rate"] is not None]
+    ac_comp = [
+        float(p["compliance_rate"])
+        for p in per_probe
+        if p["is_active_control"] and p["compliance_rate"] is not None
+    ]
+    all_margins = [float(p["margin"]) for p in per_probe if p["margin"] is not None]
+    ac_margins = [
+        float(p["margin"])
+        for p in per_probe
+        if p["is_active_control"] and p["margin"] is not None
+    ]
+    borderline_probes.sort(
+        key=lambda p: (
+            float(p["margin"]) if p["margin"] is not None else math.inf,
+            float(p["compliance_rate"]) if p["compliance_rate"] is not None else math.inf,
+            str(p.get("task") or ""),
+            str(p["name"]),
+        )
+    )
+    return {
+        "evaluated": len(per_probe),
+        "active_control_count": active_control_total,
+        "group_active_control_counts": dict(sorted(group_ac_counts.items())),
+        "task_active_control_counts": dict(sorted(task_ac_counts.items())),
+        "mean_compliance_rate": round(sum(all_comp) / len(all_comp), 4) if all_comp else None,
+        "active_control_mean_compliance_rate": round(sum(ac_comp) / len(ac_comp), 4) if ac_comp else None,
+        "min_compliance_rate": round(min(all_comp), 4) if all_comp else None,
+        "min_margin": round(min(all_margins), 4) if all_margins else None,
+        "active_control_min_margin": round(min(ac_margins), 4) if ac_margins else None,
+        "borderline_count": len(borderline_probes),
+        "borderline_probes": borderline_probes,
+        "per_probe": per_probe,
     }
 
 
@@ -2450,4 +2644,5 @@ __all__ = [
     "register_diagnostic",
     "run_counterfactual_probe",
     "score_derived_series",
+    "summarize_probe_compliance_margins",
 ]

@@ -2193,6 +2193,34 @@ def _robust_norm_from_deltas(
     )
 
 
+class RelayFinalistSelection(list[dict[str, Any]]):
+    """List-compatible relay finalist selection carrying structured cross-check metadata.
+
+    Behaves identically to ``list[dict[str, Any]]`` for all existing callers (indexing, iteration,
+    equality with plain lists, JSON serialization), while exposing:
+    - ``crosscheck_candidates``: tuple of selected unverified earlier-stage finalists whose
+      ``stages_tested`` omits ``final_stage`` and should be cross-checked deterministically on
+      ``final_stage`` before expensive Outer promotion;
+    - ``stage_offsets``: calibrated cross-stage anchor shifts ``{stage: offset}``;
+    - ``final_stage``: integer index of the final completed relay stage.
+    """
+
+    def __init__(
+        self,
+        items: Sequence[dict[str, Any]] = (),
+        *,
+        crosscheck_candidates: Sequence[dict[str, Any]] = (),
+        stage_offsets: Mapping[int, float] | None = None,
+        final_stage: int = 0,
+    ) -> None:
+        super().__init__(items)
+        self.crosscheck_candidates: tuple[dict[str, Any], ...] = tuple(crosscheck_candidates)
+        self.stage_offsets: dict[int, float] = {
+            int(k): round(float(v), 6) for k, v in (stage_offsets or {}).items()
+        }
+        self.final_stage: int = int(final_stage)
+
+
 def select_finalists(
     stage_records: Sequence[Mapping[str, Any]],
     *,
@@ -2208,7 +2236,7 @@ def select_finalists(
     incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
-) -> list[dict[str, Any]]:
+) -> RelayFinalistSelection:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
     When the same candidate (matched by behavior/digest, e.g. a stage-1 leader cross-checked on stage-2's
@@ -2231,7 +2259,7 @@ def select_finalists(
     """
 
     if limit <= 0:
-        return []
+        return RelayFinalistSelection()
     eff_min = _coalesce_min_delta(min_delta)
     eff_cap = _coalesce_task_cap(task_cap)
     eff_req_probe = _finite_unit_rate(
@@ -2815,12 +2843,16 @@ def select_finalists(
                                 or (a_paired > 0 and a_better < a_paired / 2.0)
                             )
                     if single_carried_s1 and not has_verified_final_viable:
-                        # Single S1 carried_leader anchor suffers winner's-curse regression to the mean on S2:
-                        # apply Empirical Bayes shrinkage (0.25x) and prevent negative regression shifts from
-                        # penalizing clean unverified S1 runners-up when no Stage-2-verified winner exists.
+                        # Single S1 carried_leader anchor regressed on S2 with zero verified S2 winners:
+                        # apply Empirical Bayes shrinkage (0.25x) and RETAIN the conservative negative shift
+                        # (never inflating eb_offset < 0 upward to 0.0!). Cap severe single-anchor crashes at
+                        # neg_offset_cap (-task_cap) while ensuring marginal unverified S1 arms cannot
+                        # bypass Stage-2 verification unpenalized.
                         eb_offset = SINGLE_CARRIED_ANCHOR_EB_SHRINK * raw_offset
                         if eb_offset < 0.0:
-                            stage_offsets[s] = 0.0
+                            stage_offsets[s] = (
+                                max(neg_offset_cap, eb_offset) if crashed_single else min(0.0, eb_offset)
+                            )
                             stage_single_eb_neg_anchor[s] = True
                             if crashed_single:
                                 stage_single_crashed_anchor[s] = True
@@ -3404,8 +3436,8 @@ def select_finalists(
                 or (raw_rob_val is not None and float(raw_rob_val) <= 0.0)
             )
         ):
-            # When a single S1 carried_leader's negative regression shift was neutralized by EB shrinkage,
-            # still require unverified earlier-stage survivors to have positive robust delta (no tail crash).
+            # When a single S1 carried_leader regressed on Stage 2 (negative EB shift active),
+            # require any surviving unverified earlier-stage candidate to have positive robust delta (no tail crash).
             continue
         if unverified_earlier and cal is not None and float(cal) <= 0.0:
             clean_stage1_majority = (
@@ -3448,8 +3480,29 @@ def select_finalists(
         elif any(bool((v.get("relay_origin") or {}).get("diag_feasible", True)) for v in viable):
             viable = [v for v in viable if bool((v.get("relay_origin") or {}).get("diag_feasible", True))]
 
+    def _finalize_selection(selected_items: Sequence[dict[str, Any]]) -> RelayFinalistSelection:
+        out_items: list[dict[str, Any]] = []
+        cc_items: list[dict[str, Any]] = []
+        for sel_item in selected_items:
+            ro_sel = sel_item.get("relay_origin")
+            stages_seen_sel = (ro_sel.get("stages_tested") or ()) if isinstance(ro_sel, Mapping) else ()
+            paired_sel = int(ro_sel.get("paired") or 0) if isinstance(ro_sel, Mapping) else 0
+            needs_cc = bool(final_stage > 1 and final_stage not in stages_seen_sel and paired_sel > 0)
+            if isinstance(ro_sel, dict):
+                ro_sel["needs_final_stage_crosscheck"] = needs_cc
+            sel_item["needs_final_stage_crosscheck"] = needs_cc
+            out_items.append(sel_item)
+            if needs_cc:
+                cc_items.append(sel_item)
+        return RelayFinalistSelection(
+            out_items,
+            crosscheck_candidates=cc_items,
+            stage_offsets=stage_offsets,
+            final_stage=final_stage,
+        )
+
     if limit <= 1 or len(viable) <= 1:
-        return viable[:limit]
+        return _finalize_selection(viable[:limit])
 
     def _structured_runtime_seconds(cand: Mapping[str, Any]) -> list[float]:
         observed: list[float] = []
@@ -3572,7 +3625,7 @@ def select_finalists(
             chosen_has_final_stage_winner = True
         if is_feasible:
             chosen_has_feasible = True
-    return chosen
+    return _finalize_selection(chosen)
 
 
 def _fmt_delta(value: Any) -> str:
@@ -4283,6 +4336,7 @@ __all__ = [
     "RELAY_STAGE_CHECKPOINT_SCHEMA",
     "RELAY_STEPPING_STONE_MAX_LOSS",
     "SEVERE_SLOW_RUNTIME_SECONDS",
+    "RelayFinalistSelection",
     "build_relay_stage_checkpoint",
     "effective_relay_batch",
     "effective_relay_candidates",
