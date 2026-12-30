@@ -136,6 +136,7 @@ class Session:
     token_budget_hints_emitted: int = 0  # metered token-budget warning hints injected by gateway
     pacing_hints_emitted: int = 0  # early LLM-wait pacing hints injected by gateway
     noop_hints_emitted: int = 0  # repetitive/no-op loop warning hints injected by gateway
+    noop_hard_errors_emitted: int = 0  # Turn-2 synthetic hard tool-refusal errors injected by gateway
     slow_call_count: int = 0  # upstream LLM HTTP calls exceeding slow-call or TTFB thresholds
     excess_slow_wait_seconds: float = 0.0  # excess LLM HTTP wait seconds above baseline across slow calls
     llm_wait_seconds: float = 0.0  # total active upstream LLM HTTP wait seconds
@@ -187,6 +188,7 @@ SESSION_TELEMETRY_KEYS: tuple[str, ...] = (
     "token_budget_hints_emitted",
     "pacing_hints_emitted",
     "noop_hints_emitted",
+    "noop_hard_errors_emitted",
     "slow_call_count",
     "excess_slow_wait_seconds",
     "llm_wait_seconds",
@@ -235,6 +237,7 @@ _SESSION_TELEMETRY_DEFAULTS: dict[str, Any] = {
     "token_budget_hints_emitted": 0,
     "pacing_hints_emitted": 0,
     "noop_hints_emitted": 0,
+    "noop_hard_errors_emitted": 0,
     "slow_call_count": 0,
     "excess_slow_wait_seconds": 0.0,
     "llm_wait_seconds": 0.0,
@@ -1131,6 +1134,7 @@ def run_agent(*, root: Path, prompt: str, agent: AgentSpec, tools: list[Tool], g
                       token_budget_hints_emitted=int(getattr(gateway, "token_budget_hints_emitted", 0) or 0),
                       pacing_hints_emitted=int(getattr(gateway, "pacing_hints_emitted", 0) or 0),
                       noop_hints_emitted=int(getattr(gateway, "noop_hints_emitted", 0) or 0),
+                      noop_hard_errors_emitted=int(getattr(gateway, "noop_hard_errors_emitted", 0) or 0),
                       slow_call_count=int(getattr(gateway, "slow_call_count", 0) or 0),
                       excess_slow_wait_seconds=round(
                           float(getattr(gateway, "excess_slow_wait_seconds", 0.0) or 0.0), 1

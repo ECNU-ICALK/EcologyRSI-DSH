@@ -18,7 +18,7 @@ import importlib.metadata
 import importlib.util
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -850,6 +850,51 @@ def build_tabular_policy_proof(
     )
 
 
+def control_blind_enforces_action_policy(
+    action_policy: Mapping[str, Any] | None,
+    control_mask: Mapping[str, Any] | None = None,
+    *,
+    control_blind: bool = False,
+    action_columns: Collection[str] | None = None,
+) -> bool:
+    """True when ``control_blind=True`` strictly enforces every rule in ``action_policy``/``control_mask``.
+
+    A control-blind model completely removes/zeros all action-role future channels. Therefore it
+    strictly enforces any policy consisting purely of ``masked``/``neutral``/``zero`` (or ``free``)
+    rules over action columns (or wildcard ``"*"``), while NEVER claiming enforcement when any
+    signed ``positive``/``negative`` rule or non-action column mask is requested.
+    """
+
+    if not control_blind:
+        return False
+    norm_pol, norm_cm = _tf.normalize_action_policy(action_policy, control_mask)
+    if not norm_pol and not norm_cm:
+        return False
+    act_set = {str(c).strip() for c in action_columns if str(c).strip()} if action_columns is not None else None
+    has_any_mask_rule = False
+    for t_map in norm_pol.values():
+        if not isinstance(t_map, Mapping):
+            continue
+        for col_name, mode in t_map.items():
+            if mode in ("positive", "negative"):
+                return False
+            if mode == "masked":
+                if act_set is not None:
+                    if col_name == "*":
+                        if not act_set:
+                            return False
+                    elif col_name not in act_set:
+                        return False
+                has_any_mask_rule = True
+    for allowed in norm_cm.values():
+        # control_mask lists allowed action cols; control_blind masks all actions so it enforces
+        # empty allowed lists (full mask) and never contradicts masking rules when no signed rules exist.
+        if allowed:
+            return False
+        has_any_mask_rule = True
+    return has_any_mask_rule
+
+
 def build_sequence_policy_proof(
     request_config: Mapping[str, Any],
     *,
@@ -862,6 +907,8 @@ def build_sequence_policy_proof(
     targets: Sequence[str] = (),
     blinded_future_indices: Sequence[int] = (),
     partition_proofs: Sequence[CompiledPolicyProof] | None = None,
+    control_blind: bool = False,
+    action_columns: Collection[str] | None = None,
 ) -> CompiledPolicyProof:
     """Produce a truthful ``CompiledPolicyProof`` from a fitted sequence estimator or partitioned ensemble."""
 
@@ -914,6 +961,24 @@ def build_sequence_policy_proof(
         for t_map in norm_pol.values()
         for mode in t_map.values()
     )
+    t_tuple = tuple(str(t) for t in targets if str(t).strip())
+    if control_blind and control_blind_enforces_action_policy(
+        norm_pol, norm_cm, control_blind=True, action_columns=action_columns
+    ):
+        return CompiledPolicyProof(
+            enforced=True,
+            policy_requested=True,
+            trainer=str(trainer),
+            mechanism="control_blind_mask",
+            masked_policy_requested=True,
+            masked_policy_compiled=True,
+            signed_policy_requested=False,
+            signed_policy_compiled=False,
+            compiled_input_mask_zeros=max(len(blinded_future_indices), len(action_columns or ())),
+            compiled_monotone_targets=(),
+            compiled_masked_targets=t_tuple,
+            reasons=(),
+        )
     reasons_s: list[str] = []
     if n_fut <= 0:
         reasons_s.append("no_future_channels")
@@ -924,7 +989,6 @@ def build_sequence_policy_proof(
     if not control_head_active:
         reasons_s.append("control_head_inactive")
     enforced = bool(compiled_ok and n_fut > 0 and has_compiled_monotonicity and control_head_active)
-    t_tuple = tuple(str(t) for t in targets if str(t).strip())
     mech = (
         ("builtin_seq_head" if trainer == "builtin_ridge_mlp" else "seq_future_head")
         if enforced
@@ -1746,6 +1810,7 @@ __all__ = [
     "build_sequence_policy_proof",
     "build_tabular_policy_proof",
     "classify_weight_contract",
+    "control_blind_enforces_action_policy",
     "copy_weight_contracts",
     "evaluate_weight_capability",
     "extract_compiled_policy_enforced",

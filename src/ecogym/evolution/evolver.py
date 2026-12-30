@@ -306,6 +306,7 @@ from .pareto import (
     unused_ml_families,
 )
 from .playbook import unified_dead_end_mechanisms
+from .records import is_same_run_reuse
 from .relay import is_locally_degraded_smoke
 
 
@@ -663,6 +664,10 @@ def _proof_enforced_flag(container: Mapping[str, Any]) -> bool | None:
     return None
 
 
+class _CircuitBreakerRefusal(ToolError):
+    """Raised when an unchanged failing custom trainer is fast-refused by the dry-run circuit breaker."""
+
+
 def _is_action_policy_enforced(
     manifest: Mapping[str, Any] | None,
     *,
@@ -672,6 +677,8 @@ def _is_action_policy_enforced(
     eff_action_policy: Mapping[str, Any] | None = None,
     eff_control_mask: Mapping[str, Any] | None = None,
     dry_run: Mapping[str, Any] | None = None,
+    control_blind: bool = False,
+    action_columns: Collection[str] | None = None,
 ) -> bool:
     """Truthfully determine whether ``action_policy`` constraints were genuinely compiled & enforced (Contract #1)."""
 
@@ -681,21 +688,67 @@ def _is_action_policy_enforced(
     cfg = mf.get("config") if isinstance(mf.get("config"), Mapping) else {}
     tout = train_out if isinstance(train_out, Mapping) else {}
 
-    # 1. CompiledPolicyProof['enforced'] (and explicit action_policy_enforced fallback) is authoritative.
+    # 1. Explicit CompiledPolicyProof['enforced'] is authoritative when present.
     for container in (mf, tout, metrics, fs, cfg):
-        flag = _proof_enforced_flag(container)
-        if flag is not None:
-            return flag
+        proof = container.get("compiled_policy_proof")
+        if isinstance(proof, Mapping) and isinstance(proof.get("enforced"), bool):
+            return proof["enforced"]
 
-    has_pol = bool(
+    # Resolve effective policy / control_mask and control_blind across containers.
+    pol_obj = (
         eff_action_policy
-        or eff_control_mask
-        or (isinstance(mf.get("action_policy"), Mapping) and mf["action_policy"])
-        or (isinstance(fs.get("action_policy"), Mapping) and fs["action_policy"])
-        or (isinstance(fs.get("control_mask"), Mapping) and fs["control_mask"])
-        or (isinstance(cfg.get("action_policy"), Mapping) and cfg["action_policy"])
-        or (isinstance(cfg.get("control_mask"), Mapping) and cfg["control_mask"])
+        if isinstance(eff_action_policy, Mapping) and eff_action_policy
+        else next(
+            (
+                c.get("action_policy")
+                for c in (mf, fs, cfg)
+                if isinstance(c.get("action_policy"), Mapping) and c.get("action_policy")
+            ),
+            None,
+        )
     )
+    cm_obj = (
+        eff_control_mask
+        if isinstance(eff_control_mask, Mapping) and eff_control_mask
+        else next(
+            (
+                c.get("control_mask")
+                for c in (mf, fs, cfg)
+                if isinstance(c.get("control_mask"), Mapping) and c.get("control_mask")
+            ),
+            None,
+        )
+    )
+    eff_cb = bool(
+        control_blind
+        or mf.get("control_blind") is True
+        or tout.get("control_blind") is True
+        or metrics.get("control_blind") is True
+        or fs.get("control_blind") is True
+        or cfg.get("control_blind") is True
+    )
+    has_pol = bool(pol_obj or cm_obj)
+
+    # 1b. Structural host-side control_blind=True zeroes all role='action' future columns before predict(),
+    # strictly enforcing invariance ('masked'/'neutral'/'zero') rules even when a custom script's metrics.json
+    # boilerplate left action_policy_enforced=False (provided dry-run did not fail).
+    if eff_cb and has_pol and (not isinstance(dry_run, Mapping) or dry_run.get("ok", True)):
+        from ..episodes.models.policy_contract import control_blind_enforces_action_policy
+
+        if control_blind_enforces_action_policy(
+            pol_obj,
+            control_mask=cm_obj,
+            control_blind=True,
+            action_columns=action_columns,
+        ):
+            return True
+
+    # 1c. Explicit action_policy_enforced fallback on any manifest/metrics container.
+    for container in (mf, tout, metrics, fs, cfg):
+        raw_enf = container.get("action_policy_enforced")
+        if isinstance(raw_enf, bool):
+            return raw_enf
+
     # 2. Built-in sequence trainers MUST explicitly confirm action_policy_enforced=True; never assume!
     if is_builtin_trainer and is_sequence:
         return False
@@ -2965,6 +3018,7 @@ def _extract_reference_schema_for_invariance_probe(
     action_names: list[str] = []
     exog_names: list[str] = []
     future_pairings: dict[str, str] = {}
+    target_covariate_pairings: dict[str, str] = {}
     known_future_columns: list[str] = []
     known_future_specs: dict[str, dict[str, Any]] = {}
     horizons: list[int] = []
@@ -3021,6 +3075,14 @@ def _extract_reference_schema_for_invariance_probe(
                     future_pairings[hk_s] = fv_s
                 if fv_s and fv_s not in known_future_columns:
                     known_future_columns.append(fv_s)
+
+        raw_tcp = getattr(task, "target_covariate_pairings", None)
+        if isinstance(raw_tcp, Mapping):
+            for tk, cv in raw_tcp.items():
+                tk_s = str(tk or "").strip()
+                cv_s = str(cv or "").strip()
+                if tk_s and cv_s and tk_s not in target_covariate_pairings:
+                    target_covariate_pairings[tk_s] = cv_s
 
         kf_roles = {str(r).strip().lower() for r in (getattr(task, "known_future_roles", ()) or ()) if str(r).strip()}
         exog_roles = {str(r).strip().lower() for r in (getattr(task, "exogenous_roles", ()) or ()) if str(r).strip()}
@@ -3126,6 +3188,11 @@ def _extract_reference_schema_for_invariance_probe(
         "known_future_columns": known_future_columns,
         "known_future_specs": list(known_future_specs.values()),
         "future_pairings": future_pairings,
+        **(
+            {"target_covariate_pairings": target_covariate_pairings}
+            if target_covariate_pairings
+            else {}
+        ),
         "horizons": sorted(horizons) if horizons else [1, 3],
         "bounds": bounds,
         "step": step_str or "1h",
@@ -3864,7 +3931,8 @@ def _template_monolith_check(
             f"⚠ 模板单文件篇幅提醒（非阻塞）：template/{top_rel} 已达 {top_lc} 行"
             f"（> 建议单文件预警线 {TEMPLATE_MODULE_WARN_LINES} 行；当前非原生总计 {total_user_lines} 行 / "
             f"硬上限 {TEMPLATE_TOTAL_HARD_MAX_LINES} 行），"
-            "建议按职责适度模块化以便内循环阅读与局部迭代。",
+            '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽取为 `modules/<id>/`'
+            "（保留快速通道）或拆分至 `template/ecotk/*.py`，便于内循环阅读与局部迭代。",
         )
 
     if total_user_lines > TEMPLATE_TOTAL_WARN_LINES and not total_unchanged:
@@ -3872,7 +3940,7 @@ def _template_monolith_check(
             None,
             f"⚠ 模板总代码规模提醒（非阻塞）：template/ 非原生 Python 总行数已达 {total_user_lines} 行"
             f"（> 预警线 {TEMPLATE_TOTAL_WARN_LINES} 行，硬上限 {TEMPLATE_TOTAL_HARD_MAX_LINES} 行），"
-            "建议清理未激活分支以保持模板精炼。",
+            '建议清理未激活分支并将通用原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/`。',
         )
     return None, None
 
@@ -4328,6 +4396,30 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             seg_arr = np.asarray(item["segment_id"], dtype=np.int64)
             arrays_meta["segment_id"] = {"shape": [int(d) for d in seg_arr.shape], "dtype": "int64"}
             predict_meta["segment_id"] = {"shape": ["<=context_length"], "dtype": "int64"}
+        else:
+            seg_arr = None
+        # Compute per-segment length statistics and usable supervised windows strictly from calibration_fit_prefix.
+        n_rows_t = int(vals.shape[0]) if vals.ndim >= 1 else int(item.get("rows") or 0)
+        max_h_t = max(horizons) if horizons else 1
+        seg_lengths: list[int] = []
+        if seg_arr is not None and seg_arr.size > 0:
+            cur_seg = int(seg_arr[0])
+            cur_len = 1
+            for s_val in seg_arr[1:]:
+                si = int(s_val)
+                if si == cur_seg:
+                    cur_len += 1
+                else:
+                    seg_lengths.append(cur_len)
+                    cur_seg = si
+                    cur_len = 1
+            seg_lengths.append(cur_len)
+        elif n_rows_t > 0:
+            seg_lengths.append(n_rows_t)
+        seg_count_t = len(seg_lengths)
+        median_seg_len = float(np.median(seg_lengths)) if seg_lengths else 0.0
+        p90_seg_len = float(np.percentile(seg_lengths, 90)) if seg_lengths else 0.0
+        usable_windows_t = int(sum(max(0, sl - max_h_t) for sl in seg_lengths))
         spec_cols_list = [dict(c) for c in (spec.get("columns") or ()) if isinstance(c, Mapping)]
         spec_preview: dict[str, Any] = {
             "columns": spec_cols_list,
@@ -4338,13 +4430,19 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
         }
         if isinstance(spec.get("bounds"), Mapping) and spec.get("bounds"):
             spec_preview["bounds"] = dict(spec["bounds"])
+        if isinstance(spec.get("target_covariate_pairings"), Mapping) and spec.get("target_covariate_pairings"):
+            spec_preview["target_covariate_pairings"] = dict(spec["target_covariate_pairings"])
         task_rows.append({
             "task_id": str(item["task_id"]),
             "group": str(getattr(bench.task, "dataset", "") or base_id(bench.task.id)),
             "stage": MAX_STAGE_STANDALONE,
             "step": str(item.get("step") or ""),
             "season_steps": int(spec.get("season_steps") or 1),
-            "rows": int(item.get("rows") or 0),
+            "rows": n_rows_t,
+            "segment_count": seg_count_t,
+            "median_segment_len": round(median_seg_len, 2),
+            "p90_segment_len": round(p90_seg_len, 2),
+            "usable_windows": usable_windows_t,
             "manifest_columns": cols,
             "columns": spec_cols_list,
             "spec_columns": spec_cols_list,
@@ -4359,6 +4457,19 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             "predict_arrays": predict_meta,
         })
     cadence_regimes = _describe_cadence_regimes(task_rows)
+    total_usable_windows = sum(int(r.get("usable_windows") or 0) for r in task_rows)
+    max_p90_seg_len = max((float(r.get("p90_segment_len") or 0.0) for r in task_rows), default=0.0)
+    short_panel_advisory: str | None = None
+    if task_rows and (max_p90_seg_len <= 16.0 or total_usable_windows < 500):
+        short_panel_advisory = (
+            f"短轨迹/小窗口面板提示（全任务最高 p90_segment_len={max_p90_seg_len:.1f}、"
+            f"总可用监督窗口 usable_windows={total_usable_windows}）："
+            "在此短面板/低样本量工况下，表格型梯度提升树或正则表格残差模型"
+            "（`lightgbm`/`catboost`/`tabm`/`realmlp`/`builtin_ridge_mlp`）"
+            "通常比深度长序列 Transformer 更稳健且不易过拟合；"
+            "编写自定义脚本时可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语"
+            "并先调用 `dry_run_custom_trainer` 做零配额契约自检。"
+        )
     return {
         "schema": "ecogym.train-prefix-schema/1",
         "source_stage": MAX_STAGE_STANDALONE,
@@ -4368,6 +4479,7 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
             if cadence_regimes.get("multi_scale_warning")
             else {}
         ),
+        **({"short_panel_advisory": short_panel_advisory} if short_panel_advisory else {}),
         "contract_notes": {
             "manifest_columns_type": "list[str] matching task['columns'] in <data-dir>/manifest.json",
             "manifest_task_columns_type": "list[str] in <data-dir>/manifest.json",
@@ -5642,11 +5754,20 @@ def bloat_warnings(staging: Path) -> list[str]:
         pred_lines = _read_text(pred_path, 400_000).splitlines()
         if len(pred_lines) > TEMPLATE_BLOAT_WARN_LINES:
             ecotk_helpers = _template_ecotk_user_helpers(staging / "template")
+            mods_dir = staging / "modules"
+            mod_dirs = (
+                [p for p in mods_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
+                if mods_dir.is_dir() and not mods_dir.is_symlink()
+                else []
+            )
             found.append(
                 f"模板主文件可能过度膨胀：template/predictor.py 已达 {len(pred_lines)} 行"
                 f"（建议 ≤ {TEMPLATE_BLOAT_WARN_LINES} 行；"
-                f"当前 template/ecotk/ 自定义辅助模块 {len(ecotk_helpers)} 个）。"
-                "建议将特征工程、分工况模型族或 OOF 逻辑拆分到 template/ecotk/*.py，便于内循环快速阅读与局部迭代。"
+                f"当前 Mode A `modules/` 能力模块 {len(mod_dirs)} 个、"
+                f"template/ecotk/ 自定义辅助模块 {len(ecotk_helpers)} 个）。"
+                '建议将可跨任务复用的确定性清洗/校准/约束原语通过 `scaffold_module(..., scope="predictor")` '
+                "抽取为独立 `modules/<id>/`（保留自动快速通道），其余管线辅助逻辑拆分至 template/ecotk/*.py，"
+                "便于内循环快速阅读与局部迭代。"
             )
     return found
 
@@ -7066,24 +7187,39 @@ def _aggregate_probe_summaries(
             rates.append(1.0 if pp else 0.0)
         if pp is False or status == "failed" or (pr is not None and pr < 1.0 - 1e-9):
             failed_tasks[tid] = list(psum.get("failed_probes") or ())
-        raw_mm = (
-            psum.get("min_compliance_margin")
-            if psum.get("min_compliance_margin") is not None
-            else psum.get("min_margin")
+        raw_probes_list = psum.get("probes")
+        has_raw_probes = (
+            isinstance(raw_probes_list, Sequence)
+            and not isinstance(raw_probes_list, (str, bytes))
+            and bool(raw_probes_list)
         )
-        mm = finite_float(raw_mm)
-        if mm is not None:
-            pre_min_margins.append(mm)
+        if not has_raw_probes:
+            raw_mm = (
+                psum.get("min_compliance_margin")
+                if psum.get("min_compliance_margin") is not None
+                else psum.get("min_margin")
+            )
+            mm = finite_float(raw_mm)
+            if mm is not None:
+                pre_min_margins.append(mm)
         mc = finite_float(psum.get("mean_compliance_rate"))
         if mc is not None:
             pre_mean_comps.append(mc)
         ac_c = finite_float(psum.get("active_control_mean_compliance_rate"))
         if ac_c is not None:
             pre_ac_comps.append(ac_c)
-        raw_bl = psum.get("borderline_probes")
+        raw_bl = psum.get("borderline_probes") if not has_raw_probes else None
         if isinstance(raw_bl, Sequence) and not isinstance(raw_bl, (str, bytes)):
             for bl_item in raw_bl:
                 if isinstance(bl_item, Mapping):
+                    c_rate = finite_float(bl_item.get("compliance_rate"))
+                    m_req = finite_float(bl_item.get("min_compliance"))
+                    if (
+                        c_rate is not None
+                        and c_rate >= 1.0 - 1e-9
+                        and (m_req is None or m_req >= 1.0 - 1e-9)
+                    ):
+                        continue
                     entry = dict(bl_item)
                     entry.setdefault("task", tid)
                     if task_groups and tid in task_groups and not entry.get("group"):
@@ -7103,6 +7239,7 @@ def _aggregate_probe_summaries(
         merged_borderline.append(dict(bl_item))
     merged_borderline.sort(
         key=lambda p: (
+            0 if bool(p.get("is_active_control")) else 1,
             finite_float(p.get("margin")) if finite_float(p.get("margin")) is not None else math.inf,
             finite_float(p.get("compliance_rate")) if finite_float(p.get("compliance_rate")) is not None else math.inf,
             str(p.get("task") or ""),
@@ -7117,6 +7254,8 @@ def _aggregate_probe_summaries(
     ms_min_margin = finite_float(raw_ms_min_margin)
     all_min_margins = [*([ms_min_margin] if ms_min_margin is not None else []), *pre_min_margins]
     eff_min_margin = round(min(all_min_margins), 4) if all_min_margins else None
+    ms_min_pass_margin = finite_float(margin_summary.get("min_passing_compliance_margin"))
+    eff_min_pass_margin = round(ms_min_pass_margin, 4) if ms_min_pass_margin is not None else None
     ms_mean_comp = finite_float(margin_summary.get("mean_compliance_rate"))
     eff_mean_comp = (
         round(ms_mean_comp, 4)
@@ -7157,6 +7296,11 @@ def _aggregate_probe_summaries(
         **({"mean_compliance_rate": eff_mean_comp} if eff_mean_comp is not None else {}),
         **({"active_control_mean_compliance_rate": eff_ac_comp} if eff_ac_comp is not None else {}),
         **({"min_compliance_margin": eff_min_margin} if eff_min_margin is not None else {}),
+        **(
+            {"min_passing_compliance_margin": eff_min_pass_margin}
+            if eff_min_pass_margin is not None
+            else {}
+        ),
         **({"borderline_probes": merged_borderline[:12]} if merged_borderline else {}),
         **({"group_active_control_counts": grp_ac_counts} if grp_ac_counts else {}),
     }
@@ -7168,15 +7312,39 @@ def _format_borderline_probe_warning(probe_agg: Mapping[str, Any] | None) -> str
     if not isinstance(probe_agg, Mapping):
         return None
     bl_list = probe_agg.get("borderline_probes")
-    min_m = finite_float(probe_agg.get("min_compliance_margin"))
-    has_bl = isinstance(bl_list, Sequence) and not isinstance(bl_list, (str, bytes)) and bool(bl_list)
+    min_m = finite_float(
+        probe_agg.get("min_compliance_margin")
+        if probe_agg.get("min_compliance_margin") is not None
+        else probe_agg.get("min_passing_compliance_margin")
+    )
+    valid_bl = [
+        item
+        for item in (bl_list if isinstance(bl_list, Sequence) and not isinstance(bl_list, (str, bytes)) else ())
+        if isinstance(item, Mapping)
+        and not (
+            (c_r := finite_float(item.get("compliance_rate"))) is not None
+            and c_r >= 1.0 - 1e-9
+            and (
+                (m_r := finite_float(item.get("min_compliance"))) is None
+                or m_r >= 1.0 - 1e-9
+            )
+        )
+    ]
+    has_bl = bool(valid_bl)
     if not has_bl and (min_m is None or min_m >= 0.05 - 1e-9):
         return None
+    valid_bl.sort(
+        key=lambda p: (
+            0 if bool(p.get("is_active_control")) else 1,
+            finite_float(p.get("margin")) if finite_float(p.get("margin")) is not None else math.inf,
+            finite_float(p.get("compliance_rate")) if finite_float(p.get("compliance_rate")) is not None else math.inf,
+            str(p.get("task") or ""),
+            str(p.get("name") or ""),
+        )
+    )
     preview_items: list[str] = []
     if has_bl:
-        for item in bl_list[:4]:
-            if not isinstance(item, Mapping):
-                continue
+        for item in valid_bl[:4]:
             pname = str(item.get("name") or "?")
             tid = str(item.get("task") or "")
             t_short = tid.split(".")[-1] if tid else ""
@@ -7610,13 +7778,19 @@ def _evaluate_calibration_pre_collapse(
     skipped_empty: Iterable[str] = (),
     benches_by_id: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate V38 ``calibration_pre`` collapse & ``uq - pre`` divergence hard gate.
+    """Evaluate V39 suite-level ``calibration_pre`` collapse hard gate + minority divergence advisory.
 
-    Blocks candidates when incumbent ``calibration_pre`` is healthy (``>= -0.05``) and EITHER:
-    1. Overall ``pre_gain = cand_pre_mean - inc_pre_mean < -0.03`` (on tasks with sufficient origins); OR
-    2. Any task with sufficient origins shows ``(cand_uq - cand_pre) > 0.15`` AND ``cand_pre`` regressed
-       below incumbent ``pre`` (``cand_pre < inc_pre - 0.02`` or ``cand_pre < -0.03``) while incumbent's
-       own ``uq - pre`` was healthy (``<= 0.15``).
+    Hard-blocks (``collapsed=True``) ONLY on suite-wide or majority collapse:
+    1. ``overall_collapsed``: incumbent ``calibration_pre`` is healthy (``>= -0.05``),
+       ``pre_gain = cand_pre_mean - inc_pre_mean < -0.03`` AND (``inc_pre_mean > 0.02`` OR
+       ``cand_pre_mean < -0.03``); OR
+    2. ``majority_severe_collapsed``: across suites with ``>= 2`` eligible tasks, at least
+       ``max(2, ceil(0.5 * sufficient_tasks))`` tasks suffer severe early-fold collapse
+       (``cand_pre < min(inc_pre - 0.05, -0.08)``) while incumbent ``pre`` was healthy.
+
+    Minority single-task ``(cand_uq - cand_pre) > 0.15`` divergences on an otherwise strong
+    ``pre_mean`` candidate emit a non-blocking ``advisory_warning`` instead of hard-blocking,
+    eliminating the multi-task FWER trap where 1 volatile short early fold killed 7/8-improving candidates.
     """
 
     skip_set = {str(s) for s in skipped_empty}
@@ -7624,6 +7798,7 @@ def _evaluate_calibration_pre_collapse(
     inc_pre_vals: list[float] = []
     paired_deltas: list[float] = []
     divergent_tasks: list[dict[str, Any]] = []
+    severe_pre_tasks: list[dict[str, Any]] = []
     task_rows: dict[str, dict[str, Any]] = {}
     sufficient_tasks = 0
 
@@ -7668,6 +7843,16 @@ def _evaluate_calibration_pre_collapse(
         if i_pre is not None:
             inc_pre_vals.append(i_pre)
             paired_deltas.append(c_pre - i_pre)
+            inc_healthy_pre_t = i_pre >= LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR - 1e-9
+            severe_floor = min(i_pre - 0.05, -0.08)
+            if inc_healthy_pre_t and c_pre < severe_floor - 1e-9:
+                severe_pre_tasks.append({
+                    "task": tid,
+                    "pre_score": round(c_pre, 4),
+                    "incumbent_pre_score": round(i_pre, 4),
+                    "pre_delta": round(c_pre - i_pre, 4),
+                    **({"uq_score": round(c_uq, 4)} if c_uq is not None else {}),
+                })
         if c_uq is not None and i_pre is not None:
             inc_healthy_t = i_pre >= LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR - 1e-9 and (
                 i_uq is None or (i_uq - i_pre) <= LOCAL_PRE_UQ_DIVERGENCE_CAP + 1e-9
@@ -7697,9 +7882,18 @@ def _evaluate_calibration_pre_collapse(
         and inc_healthy_overall
         and pre_gain is not None
         and pre_gain < LOCAL_PRE_COLLAPSE_GAIN_FLOOR - 1e-9
+        and (
+            (inc_pre_mean is not None and inc_pre_mean > 0.02 + 1e-9)
+            or (pre_mean is not None and pre_mean < LOCAL_PRE_COLLAPSE_GAIN_FLOOR - 1e-9)
+        )
     )
-    collapsed = bool(overall_collapsed or divergent_tasks)
+    majority_threshold = max(2, math.ceil(0.5 * sufficient_tasks))
+    majority_severe_collapsed = bool(
+        sufficient_tasks >= 2 and len(severe_pre_tasks) >= majority_threshold
+    )
+    collapsed = bool(overall_collapsed or majority_severe_collapsed)
     problem: str | None = None
+    advisory_warning: str | None = None
     if collapsed:
         parts: list[str] = []
         if overall_collapsed and pre_mean is not None and inc_pre_mean is not None and pre_gain is not None:
@@ -7707,29 +7901,59 @@ def _evaluate_calibration_pre_collapse(
                 f"整体 calibration_pre 均分塌陷 {pre_mean:+.4f} vs 在任 {inc_pre_mean:+.4f} "
                 f"(pre_gain={pre_gain:+.4f} < {LOCAL_PRE_COLLAPSE_GAIN_FLOOR:+.2f})"
             )
+        if majority_severe_collapsed:
+            sev_desc = "、".join(
+                f"`{s['task']}`(pre={s['pre_score']:+.3f} vs 在任 {s['incumbent_pre_score']:+.3f})"
+                for s in severe_pre_tasks[:4]
+            )
+            parts.append(
+                f"多数任务早折严重塌陷（{len(severe_pre_tasks)}/{sufficient_tasks} ≥ {majority_threshold}）：{sev_desc}"
+            )
+        problem = (
+            "模板在早折本地检验期（calibration_pre）触发塌陷硬拦截（"
+            + "；".join(parts)
+            + "）：在 calibration_uq 虚高而早折塌陷会直接导致外循环与引导期崩盘，"
+            "请先修复跨窗口过拟合、尺度外推或漂移正则化后再提交。"
+        )
+    elif divergent_tasks or severe_pre_tasks:
+        adv_parts: list[str] = []
         if divergent_tasks:
             div_desc = "、".join(
                 f"`{d['task']}`(uq={d['uq_score']:+.3f}, pre={d['pre_score']:+.3f}, uq-pre={d['uq_minus_pre']:+.3f})"
                 for d in divergent_tasks[:3]
             )
-            parts.append(
-                f"单任务 uq−pre 严重分化（>{LOCAL_PRE_UQ_DIVERGENCE_CAP:.2f}）：{div_desc}"
+            adv_parts.append(
+                f"少数任务 uq−pre 分化（>{LOCAL_PRE_UQ_DIVERGENCE_CAP:.2f}）：{div_desc}"
             )
-        problem = (
-            "模板在早折本地检验期（calibration_pre）触发塌陷/分化硬拦截（"
-            + "；".join(parts)
-            + "）：在 calibration_uq 虚高而早折塌陷会直接导致外循环与引导期崩盘，"
-            "请先修复跨窗口过拟合、尺度外推或漂移正则化后再提交。"
+        if severe_pre_tasks and not divergent_tasks:
+            sev_desc = "、".join(
+                f"`{s['task']}`(pre={s['pre_score']:+.3f} vs 在任 {s['incumbent_pre_score']:+.3f})"
+                for s in severe_pre_tasks[:3]
+            )
+            adv_parts.append(f"少数任务早折偏低：{sev_desc}")
+        pre_sum = (
+            f"整体 pre_mean={pre_mean:+.4f} (pre_gain={pre_gain:+.4f})"
+            if (pre_mean is not None and pre_gain is not None)
+            else ""
+        )
+        advisory_warning = (
+            f"⚠ 早折本地检验期（calibration_pre）少数任务分化提醒（非阻塞，{pre_sum}）："
+            + "；".join(adv_parts)
+            + "。整体早折健康未触发硬拦截，建议关注该任务是否存在短窗漂移或过拟合。"
         )
     return {
         "checked": bool(sufficient_tasks >= 1),
         "collapsed": collapsed,
+        "overall_collapsed": overall_collapsed,
+        "majority_severe_collapsed": majority_severe_collapsed,
         "pre_mean": pre_mean,
         "incumbent_pre_mean": inc_pre_mean,
         "pre_gain": pre_gain,
         "divergent_tasks": divergent_tasks,
+        "severe_pre_tasks": severe_pre_tasks,
         "tasks": task_rows,
         "problem": problem,
+        "advisory_warning": advisory_warning,
     }
 
 
@@ -10395,14 +10619,27 @@ class EvolverTools:
                   }},
                  self.screen_templates),
             Tool("scaffold_module",
-                 "在指定候选目录下低摩擦生成一个合法的纯 CPU Mode A 能力模块脚手架"
+                 "在指定候选目录（`candidates/<candidate>/modules/`）或变体目录（`variants/<variant>/modules/`）下"
+                 "低摩擦生成一个合法的纯 CPU Mode A 能力模块脚手架"
                  "（`modules/<module_id>/{module.toml, impl.py, contract_test.py}`），"
                  "使用 `ecogym.module/1` 规范枚举并自带可通过 `validate_modules` 与 `contract_test.py` 的最小模板；"
                  "`scope=\"predictor\"` 保留自动快速通道，默认不覆盖已存在模块（显式传 `overwrite=true` 才覆盖）。",
                  {"type": "object",
-                  "required": ["candidate", "module_id", "kind", "scope", "root_cause_class", "summary"],
+                  "required": ["module_id", "kind", "scope", "root_cause_class", "summary"],
                   "properties": {
-                      "candidate": {"type": "string", "enum": list(self.names)},
+                      "candidate": {
+                          "type": "string",
+                          "description": (
+                              f"目标候选名（{', '.join(self.names)}）或 'variants/<变体名>'（与 variant 二选一）"
+                          ),
+                      },
+                      "variant": {
+                          "type": "string",
+                          "description": (
+                              "可选：目标变体名（直接生成至 variants/<variant>/modules/<module_id>/，"
+                              "供 screen_templates 消融）"
+                          ),
+                      },
                       "module_id": {
                           "type": "string",
                           "description": "模块标识（小写字母开头，2–48 位 [a-z0-9_]，领域无关）",
@@ -10761,6 +10998,32 @@ class EvolverTools:
                             },
                         },
                         self.train_standalone_model,
+                    )
+                )
+                tools.append(
+                    Tool(
+                        "dry_run_custom_trainer",
+                        "零训练配额消耗的自定义 `.py` 训练脚本快速契约试运行（仅在子样本训练前缀上运行脚本与 "
+                        "`model_def.py` 形状/有限性/输入敏感性/`action_policy` 契约自检，不写入制品库、不消耗 "
+                        "`train_standalone_model` 配额、也不计入失败次数上限；"
+                        "内置只读 `ecogym_train_sdk` 可直接导入）。",
+                        {
+                            "type": "object",
+                            "required": ["trainer_or_script"],
+                            "properties": {
+                                "trainer_or_script": {
+                                    "type": "string",
+                                    "description": "工作区相对 `.py` 自定义训练脚本路径",
+                                },
+                                "config": {"type": "object", "description": "可选训练超参数字典"},
+                                "feature_schema": {"type": "object", "description": "可选特征契约字典"},
+                                "control_blind": {"type": "boolean", "description": "可选：是否结构性屏蔽未来动作列"},
+                                "regime_step": {"type": "string", "description": "可选：按采样步长过滤试运行任务"},
+                                "action_policy": {"type": "object", "description": "可选：动作因果策略"},
+                                "control_mask": {"type": "object", "description": "可选：动作列白名单"},
+                            },
+                        },
+                        self.dry_run_custom_trainer,
                     )
                 )
         if (self.web_search or self._model_acquire_enabled()) and not web_search_disabled():
@@ -12519,20 +12782,51 @@ class EvolverTools:
 
     def scaffold_module(
         self,
-        candidate: str,
-        module_id: str,
-        kind: str,
-        scope: str,
-        root_cause_class: str,
-        summary: str,
+        candidate: str = "",
+        module_id: str = "",
+        kind: str = "",
+        scope: str = "",
+        root_cause_class: str = "",
+        summary: str = "",
         overwrite: bool = False,
+        variant: str = "",
     ) -> dict[str, Any]:
-        """Generate a valid Mode A ``modules/<module_id>/{module.toml, impl.py, contract_test.py}`` starter."""
+        """Generate a valid Mode A ``modules/<module_id>/{module.toml, impl.py, contract_test.py}`` starter
+        inside either ``candidates/<candidate>/`` or ``variants/<variant>/``."""
 
         self._open()
-        cand_name = str(candidate or "").strip()
-        if cand_name not in self.names:
-            raise ToolError(f"candidate must be one of {list(self.names)}")
+        raw_cand = str(candidate or "").strip()
+        raw_var = str(variant or "").strip()
+        target_variant = ""
+        cand_name = ""
+        if raw_var:
+            target_variant = raw_var.removeprefix("variants/").strip("/")
+        elif raw_cand.startswith("variants/"):
+            target_variant = raw_cand.removeprefix("variants/").strip("/")
+        else:
+            cand_name = raw_cand.removeprefix("candidates/").strip("/")
+
+        if target_variant:
+            if (
+                not target_variant
+                or "/" in target_variant
+                or "\\" in target_variant
+                or target_variant in (".", "..")
+                or ".." in target_variant
+            ):
+                raise ToolError(f"invalid variant name {target_variant!r}")
+            target_root = self.work / "variants" / target_variant
+            rel_base = f"variants/{target_variant}"
+            if target_root.is_symlink() or not target_root.is_dir():
+                raise ToolError(f"variant workspace directory missing: {rel_base}")
+        else:
+            if cand_name not in self.names:
+                raise ToolError(f"candidate must be one of {list(self.names)} (or pass variant='<name>')")
+            target_root = self.work / "candidates" / cand_name
+            rel_base = f"candidates/{cand_name}"
+            if target_root.is_symlink() or not target_root.is_dir():
+                raise ToolError(f"candidate workspace directory missing: {rel_base}")
+
         mod_id = str(module_id or "").strip()
         if not MODULE_ID_RE.fullmatch(mod_id):
             raise ToolError(
@@ -12558,18 +12852,15 @@ class EvolverTools:
         if not isinstance(overwrite, bool):
             raise ToolError("overwrite must be a boolean")
 
-        cand_root = self.work / "candidates" / cand_name
-        if cand_root.is_symlink() or not cand_root.is_dir():
-            raise ToolError(f"candidate workspace directory missing: candidates/{cand_name}")
-        mods_root = cand_root / "modules"
+        mods_root = target_root / "modules"
         if mods_root.is_symlink():
-            raise ToolError(f"candidates/{cand_name}/modules must not be a symlink")
+            raise ToolError(f"{rel_base}/modules must not be a symlink")
         mod_dir = mods_root / mod_id
         if mod_dir.is_symlink():
-            raise ToolError(f"candidates/{cand_name}/modules/{mod_id} must not be a symlink")
+            raise ToolError(f"{rel_base}/modules/{mod_id} must not be a symlink")
         if mod_dir.exists() and not overwrite:
             raise ToolError(
-                f"module already exists at candidates/{cand_name}/modules/{mod_id}; "
+                f"module already exists at {rel_base}/modules/{mod_id}; "
                 "pass overwrite=True to replace it or choose a distinct module_id"
             )
 
@@ -12697,9 +12988,10 @@ class EvolverTools:
             (mod_dir / "impl.py").write_text(impl_src, encoding="utf-8")
             (mod_dir / "contract_test.py").write_text(test_src, encoding="utf-8")
 
-        rel_prefix = f"candidates/{cand_name}/modules/{mod_id}"
+        rel_prefix = f"{rel_base}/modules/{mod_id}"
         usage_hint = (
-            f"在 template/predictor.py 中通过 `from harness_modules import invoke; invoke({mod_id!r}, ...)` 调用"
+            f"在 template/predictor.py 中通过 `from harness_modules.{mod_id} import run` "
+            f"或 `from harness_modules import invoke; invoke({mod_id!r}, ...)` 调用"
             if clean_scope in ("predictor", "shared")
             else (
                 f"内循环智能体可通过 MCP 工具 `run_module(module_id={mod_id!r}, args=...)` 调用"
@@ -12709,7 +13001,9 @@ class EvolverTools:
         )
         return {
             "ok": True,
-            "candidate": cand_name,
+            **({"candidate": cand_name} if cand_name else {}),
+            **({"variant": target_variant} if target_variant else {}),
+            "target": rel_base,
             "module_id": mod_id,
             "kind": clean_kind,
             "scope": clean_scope,
@@ -14246,7 +14540,6 @@ class EvolverTools:
             predictor_or_module_changed
             and not untouched_seeded
             and not mod_validation_problems
-            and not mt_scan.get("uses_model_tools")
             and (staging / "template" / "predictor.py").is_file()
             and _predictor_looks_runnable(staging / "template" / "predictor.py")
             and _has_usable_sandbox_runtime(self.runtime)
@@ -14267,17 +14560,37 @@ class EvolverTools:
                 if is_sandbox_launch_err:
                     pass
                 elif inv_reason.startswith("schema_renaming_divergence"):
+                    wa_keys = [str(k) for k in (inv_res.get("world_a_only_keys") or ()) if str(k).strip()]
+                    top_divs = [d for d in (inv_res.get("top_divergences") or ()) if isinstance(d, Mapping)]
+                    extra_bits: list[str] = []
+                    if wa_keys:
+                        extra_bits.append(f"疑似硬编码访问原列名 {wa_keys[:6]}")
+                    if top_divs:
+                        div_preview = "、".join(
+                            f"{d.get('target')}@h={d.get('horizon')}(Δ={float(d.get('abs_diff') or 0.0):.4g})"
+                            for d in top_divs[:3]
+                        )
+                        extra_bits.append(f"最大偏移 {div_preview}")
+                    extra_txt = f"（{'；'.join(extra_bits)}）" if extra_bits else ""
                     problems.append(
-                        f"黑盒列名置换不变性探针失败（{inv_reason}）："
+                        f"黑盒列名置换不变性探针失败（{inv_reason}）{extra_txt}："
                         "在相同数值与角色元数据下仅匿名重命名列名即导致预测结果偏移；"
-                        "请移除按列名/词干的条件分支，改用 `spec['targets']`、`spec['columns']` 角色与通用统计量驱动。"
+                        "请移除按列名/词干的条件分支，改用 `spec['targets']`、`spec['columns']` 角色、"
+                        "`spec['future_pairings']` 与 `spec['target_covariate_pairings']` 驱动。"
                     )
                 else:
                     detail = inv_err or inv_reason
+                    inv_trace = str(inv_res.get("trace") or "").strip()
+                    trace_tail = f" | trace: {inv_trace[-400:]}" if inv_trace else ""
                     problems.append(
-                        f"黑盒列名置换不变性探针失败（{inv_reason}）：{detail}；"
+                        f"黑盒列名置换不变性探针失败（{inv_reason}）：{detail}{trace_tail}；"
                         "预测程序必须在匿名重命名的合法合成 Schema 上正常执行并输出有限且一致的预测。"
                     )
+            elif inv_res.get("checked") and inv_res.get("passed") and inv_res.get("world_a_matches_naive"):
+                warnings.append(
+                    "⚠ 黑盒列名置换不变性探针提示（非阻塞）：候选在合成双生数据上的预测与朴素基线几乎恒等"
+                    "（world_a_matches_naive=true），请确认预测逻辑未因异常静默回退或过严样本门槛在合成数据上跳过。"
+                )
         if (template_changed or predictor_modules_affected) and not untouched_seeded:
             cand_tpl_digest = cand_tpl_digest_full or _effective_template_digest(staging / "template")
             all_benches_insp = self._all_benches()
@@ -14396,7 +14709,10 @@ class EvolverTools:
                     )
                     if mono_blocker:
                         problems.append(mono_blocker)
-                    if mono_warn:
+                    if mono_warn and not (
+                        "template/predictor.py" in mono_warn
+                        and any("模板主文件可能过度膨胀" in w for w in warnings)
+                    ):
                         warnings.append(mono_warn)
                 proj_rt = _project_hidden_runtime(
                     reports,
@@ -14546,6 +14862,8 @@ class EvolverTools:
                             smoke["pre_divergent_tasks"] = list(pre_collapse["divergent_tasks"])
                         if pre_collapse.get("collapsed") and pre_collapse.get("problem"):
                             problems.append(str(pre_collapse["problem"]))
+                        elif pre_collapse.get("advisory_warning"):
+                            warnings.append(str(pre_collapse["advisory_warning"]))
                     masked_bug_info = _detect_masked_runtime_bugs(
                         staging / "template",
                         reports=reports,
@@ -15117,6 +15435,10 @@ class EvolverTools:
                     if (audit_tpl_changed and (staging / "template" / "predictor.py").is_file())
                     else []
                 )
+                has_prior_bloat_adv = any(
+                    ("模板主文件可能过度膨胀" in w or "模板单文件篇幅提醒" in w or "模板总代码规模提醒" in w)
+                    for w in warnings
+                )
                 warnings.extend(template_warnings(
                     reports, reference, main=self.smoke.task.id,
                     predictor_changed=audit_tpl_changed,
@@ -15126,6 +15448,7 @@ class EvolverTools:
                     mode_b=self._model_tools_enabled(),
                     evals_map=cand_evals,
                     include_future_sensitivity=not bool(fut_benches),
+                    suppress_bloat_advisory=has_prior_bloat_adv,
                 ))
                 if fut_benches:
                     inline_unused: list[str] = []
@@ -17266,6 +17589,7 @@ class EvolverTools:
                                 pre_benches=pre_benches,
                                 tpl_digest=tpl_digests.get(p_wave[0]["name"]),
                                 task_groups=task_groups,
+                                uq_ref=reference,
                                 max_workers=pre_task_workers,
                                 total_seconds_cap=eff_pre_timeout,
                                 variant_timeout_seconds=eff_pre_timeout,
@@ -17284,6 +17608,7 @@ class EvolverTools:
                                     pre_benches=pre_benches,
                                     tpl_digest=tpl_digests.get(it["name"]),
                                     task_groups=task_groups,
+                                    uq_ref=reference,
                                     max_workers=pre_task_workers,
                                     total_seconds_cap=_cap,
                                     variant_timeout_seconds=_cap,
@@ -17916,6 +18241,26 @@ class EvolverTools:
                     static_hits.append("总代码规模超限")
                 if mono_warn:
                     _add_warn(mono_warn)
+                raw_var_dir = self.work / "variants" / vname
+                if (raw_var_dir / "modules").is_dir() and not (raw_var_dir / "modules").is_symlink():
+                    var_mod_probs = validate_modules(
+                        raw_var_dir,
+                        forbidden_terms=getattr(self, "forbidden", ()),
+                        target_stems=_suite_column_stems(all_suite_tasks),
+                    )
+                    for mp_m in var_mod_probs:
+                        _add_blocker(mp_m)
+                        static_hits.append("modules校验")
+                    if (
+                        not var_mod_probs
+                        and _has_usable_sandbox_runtime(getattr(self, "runtime", None))
+                        and type(self)._judge_template is EvolverTools._judge_template
+                        and "_judge_template" not in self.__dict__
+                        and judge_program is _REAL_JUDGE_PROGRAM
+                    ):
+                        for ct_p in run_module_contract_tests(raw_var_dir, self.runtime):
+                            _add_blocker(ct_p)
+                            static_hits.append("modules契约自测")
                 if (vdir / "predictor.py").is_file():
                     ref_schema_scr = _extract_reference_schema_for_invariance_probe(
                         all_suite_tasks, all_benches
@@ -17948,12 +18293,126 @@ class EvolverTools:
                     elif scr_bug.get("warning"):
                         item["masked_runtime_bug_warning"] = str(scr_bug["warning"])
                         _add_warn(str(scr_bug["warning"]))
+                    if (
+                        _has_usable_sandbox_runtime(getattr(self, "runtime", None))
+                        and _predictor_looks_runnable(vdir / "predictor.py")
+                        and type(self)._judge_template is EvolverTools._judge_template
+                        and "_judge_template" not in self.__dict__
+                        and judge_program is _REAL_JUDGE_PROGRAM
+                    ):
+                        inv_cache = getattr(self, "_invariance_probe_cache", None)
+                        if not isinstance(inv_cache, dict):
+                            inv_cache = {}
+                            self._invariance_probe_cache = inv_cache
+                        inv_key = tpl_digests.get(vname) or ""
+                        inv_scr = inv_cache.get(inv_key) if inv_key else None
+                        if inv_scr is None:
+                            inc_root_scr = getattr(getattr(self, "incumbent", None), "root", None)
+                            has_inc_mods = isinstance(inc_root_scr, Path) and (inc_root_scr / "modules").is_dir()
+                            has_var_mods = (
+                                (raw_var_dir / "modules").is_dir()
+                                and not (raw_var_dir / "modules").is_symlink()
+                            )
+                            if has_inc_mods or has_var_mods:
+                                with tempfile.TemporaryDirectory(
+                                    prefix="ecogym-invmods-", dir=scratch_root()
+                                ) as mtmp:
+                                    m_folder = Path(mtmp)
+                                    self._stage_variant_modules(
+                                        raw_var_dir, vdir, m_folder / "template", m_folder
+                                    )
+                                    merged_mods = (
+                                        (m_folder / "modules")
+                                        if (m_folder / "modules").is_dir()
+                                        else None
+                                    )
+                                    inv_kw_scr = _filter_optional_kwargs(
+                                        run_schema_renaming_invariance_probe,
+                                        {"reference_schema": ref_schema_scr, "modules_dir": merged_mods},
+                                    )
+                                    inv_scr = run_schema_renaming_invariance_probe(
+                                        vdir, self.runtime, **inv_kw_scr
+                                    )
+                            else:
+                                inv_kw_scr = _filter_optional_kwargs(
+                                    run_schema_renaming_invariance_probe,
+                                    {"reference_schema": ref_schema_scr},
+                                )
+                                inv_scr = run_schema_renaming_invariance_probe(vdir, self.runtime, **inv_kw_scr)
+                            if inv_key and isinstance(inv_scr, Mapping):
+                                inv_cache[inv_key] = dict(inv_scr)
+                        if isinstance(inv_scr, Mapping) and inv_scr.get("checked"):
+                            item["invariance_passed"] = bool(inv_scr.get("passed"))
+                            if finite_float(inv_scr.get("max_abs_diff")) is not None:
+                                item["invariance_max_abs_diff"] = round(float(inv_scr["max_abs_diff"]), 6)
+                            if inv_scr.get("world_a_only_keys"):
+                                item["invariance_world_a_only_keys"] = list(inv_scr["world_a_only_keys"])[:8]
+                            if not inv_scr.get("passed"):
+                                inv_r = str(inv_scr.get("reason") or "invariance_failed")
+                                inv_e = str(inv_scr.get("error") or "").strip()
+                                if not (
+                                    inv_r == "empty_output"
+                                    and any(
+                                        t in inv_e.lower()
+                                        for t in ("sandbox-exec", "operation not permitted", "bwrap:", "setpriv:")
+                                    )
+                                ):
+                                    if inv_r.startswith("schema_renaming_divergence"):
+                                        wa_k = [
+                                            str(k)
+                                            for k in (inv_scr.get("world_a_only_keys") or ())
+                                            if str(k).strip()
+                                        ][:6]
+                                        top_divs = [
+                                            d
+                                            for d in (inv_scr.get("top_divergences") or ())
+                                            if isinstance(d, Mapping)
+                                        ]
+                                        extra_bits: list[str] = []
+                                        if wa_k:
+                                            extra_bits.append(f"原列名访问 {wa_k}")
+                                        if top_divs:
+                                            div_preview = "、".join(
+                                                f"{d.get('target')}@h={d.get('horizon')}"
+                                                f"(Δ={float(d.get('abs_diff') or 0.0):.4g})"
+                                                for d in top_divs[:3]
+                                            )
+                                            extra_bits.append(f"最大偏移 {div_preview}")
+                                        extra_txt = f"（{'；'.join(extra_bits)}）" if extra_bits else ""
+                                        inv_blk = (
+                                            f"黑盒列名置换不变性探针失败（{inv_r}）{extra_txt}："
+                                            "请移除按列名/词干分支，改用 `spec['columns']`/`spec['future_pairings']`/"
+                                            "`spec['target_covariate_pairings']` 驱动。"
+                                        )
+                                    else:
+                                        detail = inv_e or inv_r
+                                        inv_trace = str(inv_scr.get("trace") or "").strip()
+                                        trace_tail = f" | trace: {inv_trace[-400:]}" if inv_trace else ""
+                                        inv_blk = (
+                                            f"黑盒列名置换不变性探针失败（{inv_r}）：{detail}{trace_tail}；"
+                                            "预测程序必须在匿名重命名的合法合成 Schema 上正常执行"
+                                            "并输出有限且一致的预测。"
+                                        )
+                                        if inv_e:
+                                            item["invariance_error"] = inv_e[:400]
+                                        if inv_trace:
+                                            item["invariance_trace"] = inv_trace[-400:]
+                                    item["invariance_blocker"] = inv_blk
+                                    _add_blocker(inv_blk)
+                                    static_hits.append("列名置换不变性")
+                            elif inv_scr.get("world_a_matches_naive"):
+                                item["invariance_warning"] = (
+                                    "⚠ 列名置换探针提示：变体在合成双生数据上与朴素基线几乎恒等"
+                                    "（world_a_matches_naive=true）。"
+                                )
                 if static_hits:
                     static_blocker_variants.append(f"{vname}({'/'.join(dict.fromkeys(static_hits))})")
 
             for blk_key in (
                 "probe_warning",
                 "collapse_warning",
+                "pre_collapse_blocker",
+                "invariance_blocker",
                 "diagnostic_warning",
                 "projected_hidden_runtime_blocker",
                 "runtime_cap_blocker",
@@ -17966,6 +18425,8 @@ class EvolverTools:
                 "dead_horizon_warning",
                 "zero_cell_advisory",
                 "probe_advisory",
+                "pre_divergence_advisory",
+                "invariance_warning",
                 "novelty_advisory",
                 "anchoring_risk_warning",
                 "model_tool_error_warning",
@@ -18531,6 +18992,31 @@ class EvolverTools:
                         + (f"会话剩下的时间不够，{'、'.join(skipped)} 没有试（status 为 skipped，不计入次数）："
                            "现在就把最好的结果做成候选，写好提案，用 check_candidate 检查。" if skipped else "")}
 
+    def _stage_variant_modules(self, raw_source: Path, source: Path, template: Path, folder: Path) -> None:
+        """Inherit incumbent ``modules/`` and overlay any ``variants/<name>/modules/`` into ``folder/modules``."""
+
+        dest_modules = folder / "modules"
+        inc_root = getattr(getattr(self, "incumbent", None), "root", None)
+        if isinstance(inc_root, Path):
+            inc_modules = inc_root / "modules"
+            if inc_modules.is_dir() and not inc_modules.is_symlink():
+                copy_tree(inc_modules, dest_modules)
+        variant_modules = raw_source / "modules"
+        if variant_modules.is_dir() and not variant_modules.is_symlink():
+            if source == raw_source and (template / "modules").is_dir():
+                shutil.rmtree(template / "modules", ignore_errors=True)
+            dest_modules.mkdir(parents=True, exist_ok=True)
+            for child in sorted(variant_modules.iterdir()):
+                if child.is_symlink() or child.name.startswith("."):
+                    continue
+                target_child = dest_modules / child.name
+                if child.is_dir():
+                    if target_child.exists():
+                        shutil.rmtree(target_child, ignore_errors=True)
+                    copy_tree(child, target_child)
+                elif child.is_file():
+                    shutil.copy2(child, target_child)
+
     def _attach_pre_screen(
         self,
         item: dict[str, Any],
@@ -18540,6 +19026,7 @@ class EvolverTools:
         pre_benches: Sequence[Bench] | None = None,
         tpl_digest: str | None = None,
         task_groups: Mapping[str, str] | None = None,
+        uq_ref: Mapping[str, Mapping[str, Any]] | None = None,
         max_workers: int | None = None,
         total_seconds_cap: float | None = None,
         variant_timeout_seconds: float | None = None,
@@ -18569,11 +19056,7 @@ class EvolverTools:
         )
         try:
             copy_tree(source, template)
-            variant_modules = raw_source / "modules"
-            if variant_modules.is_dir() and not variant_modules.is_symlink():
-                if source == raw_source and (template / "modules").is_dir():
-                    shutil.rmtree(template / "modules", ignore_errors=True)
-                copy_tree(variant_modules, folder / "modules")
+            self._stage_variant_modules(raw_source, source, template, folder)
             cand_dig = tpl_digest or _effective_template_digest(
                 template, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
             )
@@ -18599,16 +19082,47 @@ class EvolverTools:
         finally:
             shutil.rmtree(folder, ignore_errors=True)
         pre_deltas: list[float] = []
+        pre_scores: list[float] = []
+        pre_tasks_map: dict[str, float] = {}
         for task, report in reports.items():
             ref_score = (pre_ref.get(task) or {}).get("score")
-            if report.get("status") == "ok" and report.get("coverage", 0) >= 0.999 and isinstance(ref_score, float):
-                pre_deltas.append(float(report["score"]) - ref_score)
+            if report.get("status") == "ok" and report.get("coverage", 0) >= 0.999:
+                sc_p = finite_float(report.get("score"))
+                if sc_p is not None:
+                    pre_scores.append(sc_p)
+                    pre_tasks_map[str(task)] = round(sc_p, 4)
+                    if isinstance(ref_score, float):
+                        pre_deltas.append(sc_p - ref_score)
+        if pre_scores:
+            item["pre_mean"] = round(sum(pre_scores) / len(pre_scores), 4)
+            item["pre_tasks"] = pre_tasks_map
         if pre_deltas:
             pre_gain = float(sum(pre_deltas) / len(pre_deltas))
             item["pre_gain"] = round(pre_gain, 4)
             item["pre_worse"] = sum(1 for d in pre_deltas if d < -SCREEN_TIE)
             if isinstance(item.get("gain"), (int, float)):
                 item["walk_forward_gain"] = round(0.5 * (float(item["gain"]) + pre_gain), 4)
+        # Surface pre_collapse hard-block & single-task divergence advisory directly in screen_templates.
+        uq_tasks_raw = item.get("tasks") if isinstance(item.get("tasks"), Mapping) else {}
+        cand_uq_pseudo = {
+            str(tid): {"status": "ok", "score": float(tinfo["score"])}
+            for tid, tinfo in uq_tasks_raw.items()
+            if isinstance(tinfo, Mapping) and finite_float(tinfo.get("score")) is not None
+        }
+        pre_col = _evaluate_calibration_pre_collapse(
+            reports,
+            pre_ref,
+            cand_uq_pseudo,
+            uq_ref if isinstance(uq_ref, Mapping) else {},
+            benches_by_id={b.task.id: b for b in (pre_benches or ()) if isinstance(b, Bench)},
+        )
+        if pre_col.get("checked"):
+            if pre_col.get("divergent_tasks"):
+                item["pre_divergent_tasks"] = list(pre_col["divergent_tasks"])
+            if pre_col.get("collapsed") and pre_col.get("problem"):
+                item["pre_collapse_blocker"] = str(pre_col["problem"])
+            elif pre_col.get("advisory_warning"):
+                item["pre_divergence_advisory"] = str(pre_col["advisory_warning"])
 
         # Strictly causal convex blend: fit blend_w on calibration_pre ONLY (zero calibration_uq peeking!),
         # then evaluate that frozen weight on calibration_uq to report blend_pre_gain, blend_uq_gain, blend_wf_gain.
@@ -18716,11 +19230,7 @@ class EvolverTools:
         try:
             try:
                 copy_tree(source, template)
-                variant_modules = raw_source / "modules"
-                if variant_modules.is_dir() and not variant_modules.is_symlink():
-                    if source == raw_source and (template / "modules").is_dir():
-                        shutil.rmtree(template / "modules", ignore_errors=True)
-                    copy_tree(variant_modules, folder / "modules")
+                self._stage_variant_modules(raw_source, source, template, folder)
             except (HarnessError, OSError) as error:
                 return {"name": name, "status": "invalid", "problem": str(error)}, None
             if not (template / "predictor.py").is_file():
@@ -23836,6 +24346,8 @@ class EvolverTools:
         parent_artifact_digest: str = "",
         optimization_note: str = "",
         control_blind: bool = False,
+        dry_run_only: bool = False,
+        record_dry_fail: bool = True,
     ) -> dict[str, Any]:
         """Run a custom workspace training script in a no-network sandbox over ``calibration_fit_prefix`` only."""
 
@@ -23852,23 +24364,49 @@ class EvolverTools:
 
         script_bytes = orig_path.read_bytes()
         code_digest = hashlib.sha256(script_bytes).hexdigest()
+        eff_pol_pre = (
+            feature_schema.get("action_policy")
+            if isinstance(feature_schema.get("action_policy"), Mapping) and feature_schema.get("action_policy")
+            else (config.get("action_policy") if isinstance(config.get("action_policy"), Mapping) else None)
+        )
+        eff_cm_pre = (
+            feature_schema.get("control_mask")
+            if isinstance(feature_schema.get("control_mask"), Mapping) and feature_schema.get("control_mask")
+            else (config.get("control_mask") if isinstance(config.get("control_mask"), Mapping) else None)
+        )
+        breaker_key = hashlib.sha256(
+            json.dumps(
+                {
+                    "code": code_digest,
+                    "control_blind": bool(control_blind),
+                    "config": jsonable(dict(config)) if isinstance(config, Mapping) and config else None,
+                    "action_policy": jsonable(eff_pol_pre) if eff_pol_pre else None,
+                    "control_mask": jsonable(eff_cm_pre) if eff_cm_pre else None,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
         dry_fail_store = getattr(self, "_custom_dry_run_failures", None)
         if not isinstance(dry_fail_store, dict):
             dry_fail_store = {}
             self._custom_dry_run_failures = dry_fail_store
         dry_lock = getattr(self, "_lock", None)
-        with dry_lock if dry_lock is not None else contextlib.nullcontext():
-            prior_dry_fail = dict(dry_fail_store.get(code_digest) or {})
-        if int(prior_dry_fail.get("count") or 0) >= CUSTOM_DRY_RUN_MAX_CONSECUTIVE_FAILURES:
-            last_dry_err = str(prior_dry_fail.get("last_error") or "model_def.py contract dry-run failed")[:400]
-            raise ToolError(
-                f"custom trainer dry-run circuit breaker tripped for {raw!r} "
-                f"(code_digest={code_digest[:12]}, {int(prior_dry_fail['count'])} consecutive identical-hash "
-                f"model_def.py contract dry-run failures): refusing to re-run an unchanged failing script. "
-                f"Modify {raw!r} to fix the model_def.py contract bug (or switch to a built-in structured "
-                f"trainer such as 'dlinear_revin', 'patchtst_revin', 'tabm', or 'realmlp'). "
-                f"Last dry-run error: {last_dry_err}"
-            )
+        if not dry_run_only:
+            with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                prior_dry_fail = dict(dry_fail_store.get(breaker_key) or {})
+            if int(prior_dry_fail.get("count") or 0) >= CUSTOM_DRY_RUN_MAX_CONSECUTIVE_FAILURES:
+                last_dry_err = str(prior_dry_fail.get("last_error") or "model_def.py contract dry-run failed")[:400]
+                raise _CircuitBreakerRefusal(
+                    f"custom trainer dry-run circuit breaker tripped for {raw!r} "
+                    f"(code_digest={code_digest[:12]}, config_key={breaker_key[:8]}, "
+                    f"{int(prior_dry_fail['count'])} consecutive identical-hash/config "
+                    f"model_def.py contract dry-run failures): refusing to re-run an unchanged failing script. "
+                    f"Modify {raw!r} or adjust control_blind/action_policy to fix the model_def.py contract bug "
+                    f"(or run dry_run_custom_trainer / switch to a built-in structured trainer such as "
+                    f"'dlinear_revin', 'patchtst_revin', 'tabm', or 'realmlp'). "
+                    f"Last dry-run error: {last_dry_err}"
+                )
         train_dir = Path(tempfile.mkdtemp(prefix=f"ecogym-custom-train-{self._next():03d}-", dir=scratch_root()))
         profile = train_dir.parent / f"{train_dir.name}.sb"
         dry_profile = train_dir.parent / f"{train_dir.name}-dry.sb"
@@ -23879,6 +24417,21 @@ class EvolverTools:
         try:
             script_copy = train_dir / "trainer.py"
             script_copy.write_bytes(script_bytes)
+            from ..episodes.models.sandbox_py import install_train_sdk
+
+            install_train_sdk(train_dir)
+            launcher_copy = train_dir / "_ecogym_train_launcher.py"
+            launcher_copy.write_text(
+                "import runpy, sys\n"
+                "from pathlib import Path\n"
+                "_sdk = str(Path(__file__).resolve().parent)\n"
+                "if _sdk not in sys.path:\n"
+                "    sys.path.insert(0, _sdk)\n"
+                "_target = sys.argv[1]\n"
+                "sys.argv = [_target, *sys.argv[2:]]\n"
+                "runpy.run_path(_target, run_name='__main__')\n",
+                encoding="utf-8",
+            )
             manifest_rows: list[dict[str, Any]] = []
             for idx, item in enumerate(train_data):
                 assert item.get("stage") == MAX_STAGE_STANDALONE
@@ -23974,6 +24527,7 @@ class EvolverTools:
                 str(py_exe),
                 "-I",
                 "-B",
+                str(launcher_copy),
                 str(script_copy),
                 "--data-dir",
                 str(data_dir),
@@ -24446,7 +25000,7 @@ class EvolverTools:
                                                 if c_str in tm:
                                                     resolved_r = str(tm[c_str] or "").strip().lower()
                                                     break
-                                                if "*" in tm:
+                                                if "*" in tm and c_str in act_cols_pol_dr:
                                                     resolved_r = str(tm["*"] or "").strip().lower()
                                                     break
                                         if resolved_r in ("neutral", "zero", "mask", "masked"):
@@ -24534,11 +25088,15 @@ class EvolverTools:
                         ),
                         encoding="utf-8",
                     )
+                    install_train_sdk(dry_dir)
                     verdict_path = dry_dir / "verdict.json"
                     dry_runner = dry_dir / "dry_run.py"
                     dry_runner.write_text(
                         "import importlib.util, json, math, sys, traceback\n"
                         "from pathlib import Path\n"
+                        "_sdk_dir = str(Path(__file__).resolve().parent)\n"
+                        "if _sdk_dir not in sys.path:\n"
+                        "    sys.path.insert(0, _sdk_dir)\n"
                         "import numpy as np\n"
                         "md_path, w_path, cases_path, mf_path, out_path = [Path(a) for a in sys.argv[1:6]]\n"
                         "cases = json.loads(cases_path.read_text(encoding='utf-8'))\n"
@@ -24855,13 +25413,14 @@ class EvolverTools:
                     )
                     if dry_timed_out:
                         err_msg = f"{ctx_hdr}: timed out after {dry_timeout:.0f}s"
-                        with dry_lock if dry_lock is not None else contextlib.nullcontext():
-                            prev_f = dry_fail_store.get(code_digest) or {}
-                            dry_fail_store[code_digest] = {
-                                "count": int(prev_f.get("count") or 0) + 1,
-                                "last_error": err_msg[:600],
-                                "script": raw,
-                            }
+                        if record_dry_fail and not dry_run_only:
+                            with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                                prev_f = dry_fail_store.get(breaker_key) or {}
+                                dry_fail_store[breaker_key] = {
+                                    "count": int(prev_f.get("count") or 0) + 1,
+                                    "last_error": err_msg[:600],
+                                    "script": raw,
+                                }
                         raise ToolError(err_msg)
                     if dproc.returncode != 0 or not verdict.get("ok"):
                         v_kind = str(verdict.get("kind") or "runtime_error")
@@ -24879,16 +25438,18 @@ class EvolverTools:
                         err_msg = ": ".join(diag_parts[:2])
                         if len(diag_parts) > 2:
                             err_msg += f"\n{diag_parts[2]}"
-                        with dry_lock if dry_lock is not None else contextlib.nullcontext():
-                            prev_f = dry_fail_store.get(code_digest) or {}
-                            dry_fail_store[code_digest] = {
-                                "count": int(prev_f.get("count") or 0) + 1,
-                                "last_error": err_msg[:600],
-                                "script": raw,
-                            }
+                        if record_dry_fail and not dry_run_only:
+                            with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                                prev_f = dry_fail_store.get(breaker_key) or {}
+                                dry_fail_store[breaker_key] = {
+                                    "count": int(prev_f.get("count") or 0) + 1,
+                                    "last_error": err_msg[:600],
+                                    "script": raw,
+                                }
                         raise ToolError(err_msg)
-                    with dry_lock if dry_lock is not None else contextlib.nullcontext():
-                        dry_fail_store.pop(code_digest, None)
+                    if not dry_run_only:
+                        with dry_lock if dry_lock is not None else contextlib.nullcontext():
+                            dry_fail_store.pop(breaker_key, None)
                     checked_tids = [str(t) for t in (verdict.get("tasks_checked") or [c["task_id"] for c in dry_cases])]
                     contract_dry_run = {
                         "ok": True,
@@ -24917,6 +25478,17 @@ class EvolverTools:
                         ),
                     }
 
+            if dry_run_only:
+                return {
+                    "ok": True,
+                    "script": raw,
+                    "weights_file": weight_file.name,
+                    "device_used": device_used,
+                    "inference_track": inference_track,
+                    "has_model_def": bool(model_def_file is not None),
+                    "metrics": dict(custom_metrics),
+                    **({"contract_dry_run": contract_dry_run} if contract_dry_run is not None else {}),
+                }
             extra_allowed = ALLOWED_WEIGHT_SUFFIXES | {".json"}
             extra_files = [
                 p
@@ -25297,13 +25869,30 @@ class EvolverTools:
                 res["error"] = f"package import smoke check failed: {err_detail}"
                 with contextlib.suppress(Exception):
                     reg_cls = getattr(acquire_mod, "AcquiredResourceRegistry", None)
-                    if reg_cls is not None and hasattr(reg_cls, "remove_package"):
+                    if reg_cls is not None:
                         reg = reg_cls()
                         for spec_s in list(res.get("packages") or clean_pkgs):
                             m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
                             if m_dist:
-                                reg.remove_package(m_dist.group(1))
+                                if hasattr(reg, "remove_package"):
+                                    reg.remove_package(m_dist.group(1))
+                                if hasattr(reg, "record_failed_package"):
+                                    reg.record_failed_package(
+                                        name=m_dist.group(1),
+                                        spec=str(spec_s),
+                                        error=err_detail,
+                                        protected_torch=res.get("protected_torch"),
+                                        abi_conflict=True,
+                                    )
             else:
+                lock_ok = getattr(self, "_lock", None)
+                with (lock_ok if lock_ok is not None else contextlib.nullcontext()):
+                    fail_map_ok = getattr(self, "_failed_package_installs", None)
+                    if isinstance(fail_map_ok, dict):
+                        for spec_s in list(res.get("packages") or clean_pkgs):
+                            m_d_ok = _PEP508_DIST_RE.match(str(spec_s or ""))
+                            d_ok = m_d_ok.group(1) if m_d_ok else str(spec_s)
+                            fail_map_ok.pop(_norm_pkg_key(d_ok), None)
                 unlocked_ids: list[str] = []
                 installed_pkg_aliases: set[str] = set()
                 for spec_s in list(res.get("packages") or clean_pkgs):
@@ -25398,6 +25987,7 @@ class EvolverTools:
                     "no solution",
                     "cannot be installed",
                     "resolutionimpossible",
+                    "import smoke check failed",
                 )
             )
             prot_torch = res.get("protected_torch")
@@ -25467,6 +26057,137 @@ class EvolverTools:
         )
         return max(DEFAULT_MAX_FAILED_TRAINS_PER_GEN, base_n)
 
+    def dry_run_custom_trainer(
+        self,
+        trainer_or_script: str,
+        *,
+        config: Mapping[str, Any] | None = None,
+        feature_schema: Mapping[str, Any] | None = None,
+        control_blind: bool | None = None,
+        regime_step: str | None = None,
+        action_policy: Mapping[str, Any] | None = None,
+        control_mask: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Zero-budget Mode B contract dry-run for a custom workspace ``.py`` trainer script.
+
+        Runs the trainer on a small prefix subsample and executes the full ``model_def.py``
+        shape/finiteness/input-sensitivity/action_policy dry-run without persisting artifacts,
+        consuming train budget, incrementing ``_train_failed_attempts``, or tripping the circuit breaker.
+        """
+
+        self._open()
+        if not self._model_tools_enabled():
+            raise ToolError("model tools are disabled in Mode A (model_tools_enabled=False)")
+        if not bool(getattr(self.model_context.config, "model_training_enabled", True)):
+            raise ToolError("model_training_enabled is False: standalone training is disabled")
+        raw = str(trainer_or_script or "").strip()
+        if raw.startswith("custom:"):
+            raw = raw[len("custom:") :].strip()
+        if not raw or not raw.endswith(".py"):
+            raise ToolError("dry_run_custom_trainer requires a workspace-relative .py script path")
+
+        f_schema = dict(feature_schema) if isinstance(feature_schema, Mapping) else {}
+        cfg_dict = dict(config) if isinstance(config, Mapping) else {}
+        cfg_dict.setdefault("dry_run", True)
+        if isinstance(action_policy, Mapping) and action_policy:
+            f_schema["action_policy"] = dict(action_policy)
+        if isinstance(control_mask, Mapping) and control_mask:
+            f_schema["control_mask"] = dict(control_mask)
+
+        all_benches = self._all_benches()
+        selected_benches = list(all_benches)
+        clean_step = str(regime_step or "").strip()
+        if clean_step:
+            matched = [
+                b for b in all_benches
+                if str(
+                    getattr(getattr(b, "frame", None), "step", "")
+                    or getattr(getattr(b, "task", None), "step", "")
+                    or ""
+                ).strip().lower() == clean_step.lower()
+            ]
+            if not matched:
+                raise ToolError(f"regime_step={clean_step!r} matched 0 training tasks")
+            selected_benches = matched
+
+        # Select up to 3 representative tasks with distinct schemas and cap rows to keep dry-run fast.
+        rep_benches: list[Bench] = []
+        seen_sigs: set[tuple[Any, ...]] = set()
+        for b in selected_benches:
+            sig = (
+                tuple(getattr(t, "name", str(t)) for t in (getattr(b.task, "targets", ()) or ())),
+                tuple(getattr(b.task, "horizons", ()) or ()),
+                str(getattr(getattr(b, "frame", None), "step", "") or ""),
+            )
+            if sig not in seen_sigs or len(rep_benches) < 1:
+                seen_sigs.add(sig)
+                rep_benches.append(b)
+            if len(rep_benches) >= 3:
+                break
+
+        mini_train_data: list[dict[str, Any]] = []
+        for b in rep_benches:
+            item = dict(calibration_fit_prefix_data(b))
+            vals = np.asarray(item["values"], dtype=np.float64)
+            n_rows = int(vals.shape[0]) if vals.ndim >= 1 else 0
+            max_rows = 256
+            if n_rows > max_rows:
+                sl = slice(n_rows - max_rows, n_rows)
+                item["values"] = vals[sl]
+                item["time"] = np.asarray(item["time"])[sl]
+                if item.get("segment_id") is not None:
+                    item["segment_id"] = np.asarray(item["segment_id"])[sl]
+                if item.get("fit_future") is not None:
+                    item["fit_future"] = np.asarray(item["fit_future"])[sl]
+                item["rows"] = int(item["values"].shape[0])
+            mini_train_data.append(item)
+
+        if control_blind is not None:
+            eff_cb = bool(control_blind)
+        elif isinstance(cfg_dict.get("control_blind"), bool):
+            eff_cb = bool(cfg_dict["control_blind"])
+        elif isinstance(f_schema.get("control_blind"), bool):
+            eff_cb = bool(f_schema["control_blind"])
+        else:
+            eff_cb = False
+
+        started = time.monotonic()
+        rem = self._current_deadline() - clock.now()
+        dry_timeout = min(60.0, max(10.0, rem - FINALIZE_RESERVE_SECONDS)) if math.isfinite(rem) else 60.0
+        try:
+            out = self._run_custom_trainer_script(
+                script_rel=raw,
+                name="dry_run_probe",
+                kind="custom_dry_run",
+                train_data=mini_train_data,
+                train_task_ids=[b.task.id for b in rep_benches],
+                feature_schema=f_schema,
+                config=cfg_dict,
+                timeout=dry_timeout,
+                control_blind=eff_cb,
+                dry_run_only=True,
+                record_dry_fail=False,
+            )
+        except ToolError as exc:
+            return {
+                "ok": False,
+                "script": raw,
+                "tasks_tested": [b.task.id for b in rep_benches],
+                "control_blind": eff_cb,
+                "error": str(exc)[:2000],
+                "budget_consumed": 0,
+                "elapsed_seconds": round(time.monotonic() - started, 2),
+                **self._clock_hint(with_reminders=True),
+            }
+        return {
+            **out,
+            "tasks_tested": [b.task.id for b in rep_benches],
+            "control_blind": eff_cb,
+            "budget_consumed": 0,
+            "elapsed_seconds": round(time.monotonic() - started, 2),
+            **self._clock_hint(with_reminders=True),
+        }
+
     def _check_weights_package_abi_compatibility(
         self,
         repo_id: str,
@@ -25474,117 +26195,17 @@ class EvolverTools:
         py_exe: Path | None,
         acquire_mod: Any,
     ) -> dict[str, Any] | None:
-        """Pre-check companion package compatibility against protected ``torch`` ABI before downloading weights.
-
-        Prevents downloading gigabytes of unused HuggingFace weights when the companion library either
-        already failed installation due to a protected ``torch`` ABI conflict or declares an incompatible
-        ``torch`` constraint.
-        """
-
-        from ..episodes.models.catalog import catalog_ids_for_repo
-
-        matched_specs = [
-            MODEL_CATALOG[cid]
-            for cid in catalog_ids_for_repo(repo_id)
-            if cid in MODEL_CATALOG
-        ]
-        req_pkgs: list[str] = []
-        for sp in matched_specs:
-            for pkg in sp.requires_packages:
-                p_low = str(pkg or "").strip().lower()
-                if p_low and p_low not in ("torch", "numpy", "scipy") and p_low not in req_pkgs:
-                    req_pkgs.append(p_low)
+        """Pre-check companion package compatibility against protected ``torch`` ABI before downloading weights."""
 
         lock_abi = getattr(self, "_lock", None)
         with (lock_abi if lock_abi is not None else contextlib.nullcontext()):
             failed_map = dict(getattr(self, "_failed_package_installs", None) or {})
-
-        # Identify which companion packages are already importable cleanly in model-python
-        missing_req_pkgs: list[str] = []
-        if req_pkgs:
-            installed_ok: set[str] = set()
-            if py_exe is not None and Path(py_exe).is_file():
-                with contextlib.suppress(Exception):
-                    probe_sm = _smoke_check_installed_packages(Path(py_exe), req_pkgs)
-                    if bool(probe_sm.get("passed")):
-                        installed_ok.update(req_pkgs)
-                    else:
-                        failed_imps = {str(x).strip().lower() for x in (probe_sm.get("failed") or ())}
-                        for p in req_pkgs:
-                            if p not in failed_imps:
-                                installed_ok.add(p)
-            missing_req_pkgs = [p for p in req_pkgs if p not in installed_ok]
-
-        # 1. Check session-recorded ABI-conflicting package install failures matching catalog or repo slug
-        _generic_repo_toks = (
-            "model",
-            "models",
-            "base",
-            "small",
-            "large",
-            "mini",
-            "tiny",
-            "time",
-            "series",
-            "timeseries",
+        return _check_weights_package_abi_compatibility_shared(
+            repo_id,
+            py_exe=py_exe,
+            acquire_mod=acquire_mod,
+            failed_map=failed_map,
         )
-        repo_tokens = {
-            tok
-            for tok in re.split(r"[^a-z0-9]+", str(repo_id or "").lower())
-            if len(tok) >= 3 and tok not in _generic_repo_toks
-        }
-        conflicts: list[dict[str, Any]] = []
-        for f_rec in failed_map.values():
-            if not isinstance(f_rec, Mapping) or not bool(f_rec.get("abi_conflict")):
-                continue
-            f_name = str(f_rec.get("name") or "").strip()
-            f_aliases = {str(a).strip().lower() for a in (f_rec.get("aliases") or ()) if str(a).strip()}
-            f_aliases.add(_norm_pkg_key(f_name))
-            f_tokens = {tok for tok in re.split(r"[^a-z0-9]+", f_name.lower()) if len(tok) >= 3}
-            matches_catalog_dep = bool(missing_req_pkgs and any(p in f_aliases for p in missing_req_pkgs))
-            # Match when a failed companion package shares a distinctive repo token
-            matches_repo_slug = bool(f_tokens and (f_tokens & repo_tokens))
-            if matches_catalog_dep or matches_repo_slug:
-                conflicts.append({
-                    "package": f_name,
-                    "protected_torch": f_rec.get("protected_torch"),
-                    "error": str(f_rec.get("error") or ""),
-                })
-
-        # 2. Optional acquire_mod ABI pre-check hook for missing catalog companion packages
-        abi_hook = getattr(acquire_mod, "check_package_abi_compatibility", None)
-        if not conflicts and missing_req_pkgs and callable(abi_hook):
-            with contextlib.suppress(Exception):
-                hook_res = abi_hook(
-                    missing_req_pkgs,
-                    model_python=Path(py_exe) if py_exe is not None else None,
-                    repo_id=repo_id,
-                )
-                if isinstance(hook_res, Mapping) and hook_res.get("compatible") is False:
-                    conflicts.append({
-                        "package": ", ".join(hook_res.get("conflicting_packages") or missing_req_pkgs),
-                        "protected_torch": hook_res.get("protected_torch"),
-                        "error": str(hook_res.get("error") or "incompatible with protected torch ABI"),
-                    })
-
-        if not conflicts:
-            return None
-
-        pkg_names = [str(c["package"]) for c in conflicts if c.get("package")]
-        prot_t = next((c.get("protected_torch") for c in conflicts if c.get("protected_torch")), None)
-        detail = conflicts[0].get("error") or "protected torch ABI conflict"
-        return {
-            "ok": False,
-            "abi_conflict": True,
-            "repo_id": repo_id,
-            "conflicting_packages": pkg_names,
-            "protected_torch": prot_t,
-            "error": (
-                f"包 ABI 预检拒绝下载 `{repo_id}`：配套依赖包 {', '.join(pkg_names)} 与受保护的 "
-                f"torch({prot_t or 'installed'}) ABI 冲突且未在 model-python 中就绪（{detail[:240]}）；"
-                "已跳过权重下载以避免白占磁盘与时间，请改用已兼容基座或自训模型。"
-            ),
-        }
 
     def download_model_weights(
         self,
@@ -26637,9 +27258,11 @@ class EvolverTools:
         except Exception as exc:
             err_summary = " ".join(str(exc).split())[:600]
             is_timeout = train_timed_out or isinstance(exc, TimeoutError)
+            is_breaker_refusal = isinstance(exc, _CircuitBreakerRefusal)
             with self._lock:
-                self._train_failed_attempts = int(getattr(self, "_train_failed_attempts", 0)) + 1
-                failed_count_now = self._train_failed_attempts
+                if not is_breaker_refusal:
+                    self._train_failed_attempts = int(getattr(self, "_train_failed_attempts", 0)) + 1
+                failed_count_now = int(getattr(self, "_train_failed_attempts", 0))
             fail_elapsed = round(time.monotonic() - started, 2)
             fail_body: dict[str, Any] = {
                 "generation": self.generation,
@@ -27083,6 +27706,17 @@ class EvolverTools:
                 )
             else:
                 # Contract #1: Stamp "v28_action_policy" ONLY when action_policy was genuinely enforced.
+                action_cols_train: set[str] = set()
+                for td_item in train_data:
+                    if not isinstance(td_item, Mapping):
+                        continue
+                    td_spec = td_item.get("spec") if isinstance(td_item.get("spec"), Mapping) else {}
+                    td_f_roles = _task_future_roles(td_spec)
+                    td_c_roles = _task_column_roles(td_spec)
+                    for col_n in (*(td_item.get("columns") or ()), *(td_item.get("future_columns") or ())):
+                        cn = str(col_n or "").strip()
+                        if cn and _canonical_role_bucket(td_f_roles.get(cn) or td_c_roles.get(cn)) == "action":
+                            action_cols_train.add(cn)
                 policy_enforced = _is_action_policy_enforced(
                     manifest,
                     train_out=train_out,
@@ -27091,6 +27725,8 @@ class EvolverTools:
                     eff_action_policy=eff_action_policy,
                     eff_control_mask=eff_control_mask,
                     dry_run=train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None,
+                    control_blind=eff_control_blind,
+                    action_columns=action_cols_train if train_data else None,
                 )
                 has_requested_policy = bool(eff_action_policy or eff_control_mask)
                 if policy_enforced:
@@ -28415,7 +29051,7 @@ def _select_follow_up_widest(
             sc = finite_float(item.get("score"))
             st_val = str(item.get("status") or "").strip()
             ft_val = bool(item.get("fast_track"))
-            reused = bool(item.get("reused"))
+            reused = is_same_run_reuse(item)
             sc_status = item.get("score_status")
             sc_rejudged = bool(item.get("score_rejudged"))
             score_ok = sc is not None and (sc_status in (None, "ok") or sc_rejudged)
@@ -29651,12 +30287,204 @@ def _observed_incumbent_episode_probe_rate(
     return None
 
 
+def _check_weights_package_abi_compatibility_shared(
+    repo_id: str,
+    *,
+    py_exe: Path | None,
+    acquire_mod: Any,
+    failed_map: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Unified Discovery & Build pre-check for companion package ABI compatibility before downloading weights.
+
+    Checks:
+    1. Companion packages resolved via ``acquire_mod.resolve_repo_companion_packages(repo_id)``
+       (covering ``MODEL_CATALOG``, repo companion mappings, and weight execution contracts).
+    2. Session ``failed_map`` merged with persisted ``AcquiredResourceRegistry().list_failed_packages()``.
+    3. ``acquire_mod.check_package_abi_compatibility(...)`` hook (always invoked when callable).
+    """
+
+    from ..episodes.models.catalog import catalog_ids_for_repo
+
+    req_pkgs: list[str] = []
+    resolve_fn = getattr(acquire_mod, "resolve_repo_companion_packages", None)
+    if callable(resolve_fn):
+        with contextlib.suppress(Exception):
+            for pkg in resolve_fn(repo_id) or ():
+                p_low = str(pkg or "").strip().lower()
+                if p_low and p_low not in ("torch", "numpy", "scipy") and p_low not in req_pkgs:
+                    req_pkgs.append(p_low)
+    matched_specs = [
+        MODEL_CATALOG[cid]
+        for cid in catalog_ids_for_repo(repo_id)
+        if cid in MODEL_CATALOG
+    ]
+    for sp in matched_specs:
+        for pkg in sp.requires_packages:
+            p_low = str(pkg or "").strip().lower()
+            if p_low and p_low not in ("torch", "numpy", "scipy") and p_low not in req_pkgs:
+                req_pkgs.append(p_low)
+
+    cur_torch: str | None = None
+    if py_exe is not None and Path(py_exe).is_file():
+        probe_dist_fn = getattr(acquire_mod, "_probe_dist_versions", None)
+        if callable(probe_dist_fn):
+            with contextlib.suppress(Exception):
+                probed_t = probe_dist_fn(Path(py_exe), ("torch",))
+                if isinstance(probed_t, Mapping) and probed_t.get("torch"):
+                    cur_torch = str(probed_t["torch"]).strip() or None
+
+    merged_failed: dict[str, dict[str, Any]] = {}
+    for k, v in (failed_map or {}).items():
+        if isinstance(v, Mapping):
+            norm_k = _norm_pkg_key(str(v.get("name") or k)) or str(k)
+            merged_failed[norm_k] = dict(v)
+    reg_cls = getattr(acquire_mod, "AcquiredResourceRegistry", None)
+    if reg_cls is not None:
+        with contextlib.suppress(Exception):
+            reg = reg_cls()
+            list_fp = getattr(reg, "list_failed_packages", None)
+            if callable(list_fp):
+                raw_fp = list_fp()
+                fp_iter = raw_fp.values() if isinstance(raw_fp, Mapping) else (raw_fp or ())
+                for fp_rec in fp_iter:
+                    if not isinstance(fp_rec, Mapping):
+                        continue
+                    rec_torch = str(fp_rec.get("protected_torch") or "").strip()
+                    if rec_torch and cur_torch and rec_torch != cur_torch:
+                        continue
+                    fname = str(fp_rec.get("name") or "").strip()
+                    pkey = _norm_pkg_key(fname)
+                    if not pkey:
+                        continue
+                    persisted_abi = bool(fp_rec.get("abi_conflict", True))
+                    persisted_aliases = sorted(
+                        _package_import_aliases(str(fp_rec.get("spec") or fname))
+                    )
+                    if pkey in merged_failed:
+                        if persisted_abi and not bool(merged_failed[pkey].get("abi_conflict")):
+                            merged_failed[pkey]["abi_conflict"] = True
+                            merged_aliases = sorted(
+                                {
+                                    *(str(a) for a in (merged_failed[pkey].get("aliases") or ()) if str(a).strip()),
+                                    *persisted_aliases,
+                                }
+                            )
+                            merged_failed[pkey]["aliases"] = merged_aliases
+                            if fp_rec.get("error"):
+                                merged_failed[pkey]["error"] = str(fp_rec.get("error") or "")[:400]
+                            if fp_rec.get("protected_torch"):
+                                merged_failed[pkey]["protected_torch"] = fp_rec.get("protected_torch")
+                        continue
+                    merged_failed[pkey] = {
+                        "name": fname,
+                        "spec": str(fp_rec.get("spec") or fname),
+                        "aliases": persisted_aliases,
+                        "error": str(fp_rec.get("error") or "")[:400],
+                        "protected_torch": fp_rec.get("protected_torch"),
+                        "abi_conflict": persisted_abi,
+                    }
+
+    # Identify which companion packages are already importable cleanly in model-python
+    missing_req_pkgs: list[str] = []
+    if req_pkgs:
+        installed_ok: set[str] = set()
+        if py_exe is not None and Path(py_exe).is_file():
+            with contextlib.suppress(Exception):
+                probe_sm = _smoke_check_installed_packages(Path(py_exe), req_pkgs)
+                if bool(probe_sm.get("passed")):
+                    installed_ok.update(req_pkgs)
+                else:
+                    raw_failed_imps = [str(x).strip().lower() for x in (probe_sm.get("failed") or ()) if str(x).strip()]
+                    failed_imps = set(raw_failed_imps) | {_norm_pkg_key(x) for x in raw_failed_imps}
+                    for p in req_pkgs:
+                        if p not in failed_imps and _norm_pkg_key(p) not in failed_imps:
+                            installed_ok.add(p)
+        missing_req_pkgs = [p for p in req_pkgs if p not in installed_ok]
+
+    # 1. Check session + persisted ABI-conflicting package install failures matching companion packages or repo slug
+    _generic_repo_toks = (
+        "model",
+        "models",
+        "base",
+        "small",
+        "large",
+        "mini",
+        "tiny",
+        "time",
+        "series",
+        "timeseries",
+    )
+    repo_tokens = {
+        tok
+        for tok in re.split(r"[^a-z0-9]+", str(repo_id or "").lower())
+        if len(tok) >= 3 and tok not in _generic_repo_toks
+    }
+    missing_keys = {_norm_pkg_key(p) for p in missing_req_pkgs} | {p.lower() for p in missing_req_pkgs}
+    allow_slug_match = (not req_pkgs) or bool(missing_req_pkgs)
+    conflicts: list[dict[str, Any]] = []
+    for f_rec in merged_failed.values():
+        if not isinstance(f_rec, Mapping) or not bool(f_rec.get("abi_conflict")):
+            continue
+        f_rec_torch = str(f_rec.get("protected_torch") or "").strip()
+        if f_rec_torch and cur_torch and f_rec_torch != cur_torch:
+            continue
+        f_name = str(f_rec.get("name") or "").strip()
+        f_aliases = {str(a).strip().lower() for a in (f_rec.get("aliases") or ()) if str(a).strip()}
+        f_aliases.add(_norm_pkg_key(f_name))
+        f_aliases.add(f_name.lower())
+        f_tokens = {tok for tok in re.split(r"[^a-z0-9]+", f_name.lower()) if len(tok) >= 3}
+        matches_companion = bool(missing_keys and (missing_keys & f_aliases))
+        matches_repo_slug = bool(allow_slug_match and f_tokens and (f_tokens & repo_tokens))
+        if matches_companion or matches_repo_slug:
+            conflicts.append({
+                "package": f_name,
+                "protected_torch": f_rec.get("protected_torch"),
+                "error": str(f_rec.get("error") or ""),
+            })
+
+    # 2. Always invoke acquire_mod ABI pre-check hook when callable (even if MODEL_CATALOG had no match)
+    abi_hook = getattr(acquire_mod, "check_package_abi_compatibility", None)
+    if not conflicts and callable(abi_hook):
+        with contextlib.suppress(Exception):
+            hook_res = abi_hook(
+                missing_req_pkgs,
+                model_python=Path(py_exe) if py_exe is not None else None,
+                repo_id=repo_id,
+            )
+            if isinstance(hook_res, Mapping) and hook_res.get("compatible") is False:
+                conflicts.append({
+                    "package": ", ".join(hook_res.get("conflicting_packages") or missing_req_pkgs or [repo_id]),
+                    "protected_torch": hook_res.get("protected_torch"),
+                    "error": str(hook_res.get("error") or "incompatible with protected torch ABI"),
+                })
+
+    if not conflicts:
+        return None
+
+    pkg_names = [str(c["package"]) for c in conflicts if c.get("package")]
+    prot_t = next((c.get("protected_torch") for c in conflicts if c.get("protected_torch")), None)
+    detail = conflicts[0].get("error") or "protected torch ABI conflict"
+    return {
+        "ok": False,
+        "abi_conflict": True,
+        "repo_id": repo_id,
+        "conflicting_packages": pkg_names,
+        "protected_torch": prot_t,
+        "error": (
+            f"包 ABI 预检拒绝下载 `{repo_id}`：配套依赖包 {', '.join(pkg_names)} 与受保护的 "
+            f"torch({prot_t or 'installed'}) ABI 冲突且未在 model-python 中就绪（{detail[:240]}）；"
+            "已跳过权重下载以避免白占磁盘与时间，请改用已兼容基座或自训模型。"
+        ),
+    }
+
+
 def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, dict[str, Any]], *, main: str,
                       predictor_changed: bool = True, runtime_changed: bool = False,
                       template_dir: Path | None = None, target_count: int = 0,
                       mode_b: bool = False,
                       evals_map: Mapping[str, Any] | None = None,
-                      include_future_sensitivity: bool = True) -> list[str]:
+                      include_future_sensitivity: bool = True,
+                      suppress_bloat_advisory: bool = False) -> list[str]:
     """What a changed template's check runs (judge reports by task, ``main`` first) suggest is wrong, without
     blocking the candidate; ``reference`` holds the incumbent template's status and score by task."""
 
@@ -29714,7 +30542,12 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 "请将单步推理改为仅截取最大滞后所需尾部窗口或 O(1) 增量状态更新。"
             )
     found.extend(_report_feature_degeneracy_warnings(reports, evals_map))
-    if predictor_changed and template_dir is not None and (template_dir / "predictor.py").is_file():
+    if (
+        not suppress_bloat_advisory
+        and predictor_changed
+        and template_dir is not None
+        and (template_dir / "predictor.py").is_file()
+    ):
         pred_src = _read_text(template_dir / "predictor.py", 200_000)
         lines = pred_src.splitlines()
         builtin_ecotk = {"__init__.py", "backtest.py", "features.py", "models.py"}
@@ -29729,18 +30562,26 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 and p.name in builtin_ecotk
             )
         ]
-        if len(lines) > 260 and not helper_py:
+        mods_sibling = template_dir.parent / "modules"
+        mod_dirs = (
+            [p for p in mods_sibling.iterdir() if p.is_dir() and not p.name.startswith(".")]
+            if mods_sibling.is_dir() and not mods_sibling.is_symlink()
+            else []
+        )
+        total_mod_count = len(helper_py) + len(mod_dirs)
+        if len(lines) > 260 and total_mod_count == 0:
             found.append(
-                f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块，"
-                "建议按特征/模型/融合拆分文件或标记 `# EVOLVE-BLOCK` 槽位，"
+                f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块（含 `modules/`），"
+                '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/`'
+                "（保留自动快速通道）或拆分至 `template/ecotk/*.py` / 标记 `# EVOLVE-BLOCK` 槽位，"
                 "降低内循环局部修改时触发 NameError/作用域错误的概率。"
             )
         elif len(lines) > 500:
             found.append(
                 f"可编辑性提醒：template/predictor.py 主文件已达 {len(lines)} 行"
-                f"（已拆分 {len(helper_py)} 个辅助模块），"
-                "建议继续把独立模型成员或特征块抽离至子模块或标记 `# EVOLVE-BLOCK` 槽位，"
-                "避免主文件过度膨胀拖累内循环修改效率。"
+                f"（已拆分 {len(helper_py)} 个辅助模块、{len(mod_dirs)} 个 Mode A `modules/` 能力模块），"
+                '建议继续把独立确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/` '
+                "或拆分至子模块，避免主文件过度膨胀拖累内循环修改效率。"
             )
     slowest_task = ""
     slowest_sec = 0.0
@@ -30349,6 +31190,7 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
     reg_sources: dict[str, str] = {}
     reg_queries: list[str] = []
     acq_records: list[dict[str, Any]] = []
+    disc_failed_packages: dict[str, dict[str, Any]] = {}
 
     def _wrap_registry_tool(reg_tool: Tool) -> Tool:
         orig_handler = reg_tool.handler
@@ -30441,18 +31283,28 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                 res["error"] = f"package import smoke check failed: {err_detail}"
                 with contextlib.suppress(Exception):
                     reg_cls = getattr(acquire_mod, "AcquiredResourceRegistry", None)
-                    if reg_cls is not None and hasattr(reg_cls, "remove_package"):
+                    if reg_cls is not None:
                         reg = reg_cls()
                         for spec_s in list(res.get("packages") or clean_pkgs):
                             m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
                             if m_dist:
-                                reg.remove_package(m_dist.group(1))
+                                if hasattr(reg, "remove_package"):
+                                    reg.remove_package(m_dist.group(1))
+                                if hasattr(reg, "record_failed_package"):
+                                    reg.record_failed_package(
+                                        name=m_dist.group(1),
+                                        spec=str(spec_s),
+                                        error=err_detail,
+                                        protected_torch=res.get("protected_torch"),
+                                        abi_conflict=True,
+                                    )
             else:
                 with reg_lock:
                     for spec_s in list(res.get("packages") or clean_pkgs):
                         m_dist = _PEP508_DIST_RE.match(str(spec_s or ""))
                         if m_dist:
                             dist_n = m_dist.group(1)
+                            disc_failed_packages.pop(_norm_pkg_key(dist_n), None)
                             reg_sources.setdefault(f"https://pypi.org/project/{dist_n}/", f"PyPI: {dist_n}")
                 unlocked_ids: list[str] = []
                 if model_context is not None:
@@ -30527,6 +31379,39 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
                     bridge_warning_text=dp_warn,
                     bridged_model_ids=bridged_dp,
                 )
+        if not bool(res.get("ok", False)):
+            err_txt_low = str(res.get("error") or "").lower()
+            is_abi_err = any(
+                tok in err_txt_low
+                for tok in (
+                    "torch",
+                    "abi",
+                    "constraint",
+                    "conflict",
+                    "incompatible",
+                    "unsatisfiable",
+                    "no solution",
+                    "cannot be installed",
+                    "resolutionimpossible",
+                    "import smoke check failed",
+                )
+            )
+            prot_torch = res.get("protected_torch")
+            with reg_lock:
+                for spec_s in list(res.get("packages") or clean_pkgs):
+                    m_d = _PEP508_DIST_RE.match(str(spec_s or ""))
+                    dist_name = m_d.group(1) if m_d else str(spec_s)
+                    pkey = _norm_pkg_key(dist_name)
+                    if not pkey:
+                        continue
+                    disc_failed_packages[pkey] = {
+                        "name": dist_name,
+                        "spec": str(spec_s),
+                        "aliases": sorted(_package_import_aliases(str(spec_s))),
+                        "error": str(res.get("error") or "")[:400],
+                        "protected_torch": prot_torch,
+                        "abi_conflict": bool(is_abi_err),
+                    }
         smoke_obj = res.get("import_smoke") if isinstance(res.get("import_smoke"), Mapping) else None
         smoke_status_ev = (
             str(smoke_obj.get("status") or ("passed" if smoke_obj.get("passed") else "failed"))
@@ -30604,6 +31489,35 @@ def _discover_methods(*, root: Path, trajectory: Path, runtime: Runtime, setting
 
         py_exe = getattr(runtime, "model_python", None) or resolve_model_python()
         acquire_mod = _import_acquire_module()
+        with reg_lock:
+            disc_failed_snap = dict(disc_failed_packages)
+        abi_block_disc = _check_weights_package_abi_compatibility_shared(
+            clean_repo,
+            py_exe=Path(py_exe) if py_exe is not None else None,
+            acquire_mod=acquire_mod,
+            failed_map=disc_failed_snap,
+        )
+        if abi_block_disc is not None:
+            rec_body_abi: dict[str, Any] = {
+                "generation": generation,
+                "kind": "weights",
+                "phase": "discovery",
+                "ok": False,
+                "repo_id": clean_repo,
+                "abi_conflict": True,
+                "conflicting_packages": list(abi_block_disc.get("conflicting_packages") or ()),
+                "protected_torch": abi_block_disc.get("protected_torch"),
+                "cached": False,
+                "reason": clean_reason,
+                "at_unix": time.time(),
+                "error": str(abi_block_disc.get("error") or "")[:600],
+            }
+            with reg_lock:
+                acq_records.append(dict(rec_body_abi))
+            if event is not None:
+                with contextlib.suppress(Exception):
+                    event("evolver_resource_acquired", rec_body_abi)
+            return {**abi_block_disc, "kind": "weights"}
         res = _call_acquire_checked(
             "download_model_weights",
             acquire_mod.download_model_weights,
@@ -30992,7 +31906,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
           is_model_family_branch: bool = False,
           relay_stage: int | None = None,
           prior_cold_start_template_lost: bool = False,
-          has_modules: bool = False) -> str:
+          has_modules: bool = False,
+          incumbent_invariance: Mapping[str, Any] | None = None) -> str:
     gates = suite.gates
     confidence = adjusted_confidence(gates.confidence, len(names))
     critical = signed_rank_critical(len(tasks), 1.0 - confidence) if gates.test == "signed_rank" else -1
@@ -31148,8 +32063,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "  - `train_standalone_model(name, kind, trainer_or_script, ..., eval_scope='fast', "
                 "parent_artifact_digest='', control_blind=None, regime_step=None)`："
                 "无网训练并导出无 pickle 制品（`.onnx`/`model_def.py`+`.safetensors`/`.npz`；"
+                "脚本可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语；"
                 "显式 `control_blind=True` 始终生效以支持 `f_obs + g_ctrl(Δu)` 控制盲残差；"
                 "多尺度套件传 `regime_step` 按步长分区训练），结果记入 `evidence/model_artifacts.md`；"
+            )
+            mcp_tools_lines.append(
+                "  - `dry_run_custom_trainer(trainer_or_script, ...)`："
+                "零配额消耗快速契约试运行（校验 `model_def.py` 形状/有限性/输入敏感性/`action_policy`，"
+                "不落库且不计入失败次数上限）；"
             )
         if acquire_on:
             mcp_tools_lines.append(
@@ -31238,9 +32159,29 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             f"`{schema_json}`",
             "",
         ]
+    inc_inv_banner: list[str] = []
+    if (
+        isinstance(incumbent_invariance, Mapping)
+        and incumbent_invariance.get("checked")
+        and not incumbent_invariance.get("passed")
+    ):
+        inv_r_b = str(incumbent_invariance.get("reason") or "invariance_failed")
+        wa_keys_b = [str(k) for k in (incumbent_invariance.get("world_a_only_keys") or ()) if str(k).strip()]
+        wa_desc_b = f"（疑似硬编码访问原列名：{', '.join(f'`{k}`' for k in wa_keys_b[:6])}）" if wa_keys_b else ""
+        inc_inv_banner = [
+            "## ⚠ 最高优先级：当前在任模板未通过黑盒列名置换不变性预检",
+            "",
+            f"- 当前在任模板在匿名重命名双生 Schema 预检中失败（`{inv_r_b}`）{wa_desc_b}。"
+            "任何基于它继续修改 `template/predictor.py` 的候选在 `check_candidate` 都会被黑盒不变性门控硬拦截！",
+            "- **第一步务必先重构为纯元数据驱动**：移除一切按列名/词干的条件分支，改用 `spec['targets']`、"
+            "`spec['columns']`（角色/单位）、`spec['future_pairings']` 与 `spec['target_covariate_pairings']` 驱动，"
+            "并在 `screen_templates` 中确认 `invariance_passed=true` 后再继续叠加建模改进。",
+            "",
+        ]
     return "\n".join([
         f"# 第 {generation} 代：改进 Harness",
         "",
+        *inc_inv_banner,
         *([relay_note.strip(), ""] if relay_note.strip() else []),
         "## 内循环",
         "",
@@ -31416,7 +32357,10 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         f"每个候选要 {repeats} × {len(tasks)} 个回合、约一小时才知道结果，每代只有 {len(names)} 个；"
         "模板在本地检验期上跑一遍只要几秒。所以先在 `variants/` 里多试：把模板复制成扁平目录"
         "（`rm -rf variants/<名字> && cp -r candidates/a/template variants/<名字>`，"
-        "确保 `predictor.py` 直接位于 `variants/<名字>/` 根目录），各改一处，调用 `screen_templates` 比较"
+        "确保 `predictor.py` 直接位于 `variants/<名字>/` 根目录；"
+        "`screen_templates` 会自动继承在任 `modules/` 并叠加 `variants/<名字>/modules/`，"
+        "可直接调用 `scaffold_module(variant='<名字>', ...)` 在变体中低摩擦试验新模块），"
+        "各改一处，调用 `screen_templates` 比较"
         f"（单次最多 {SCREEN_LIMIT} 个，每个会话总配额 {SCREEN_TOTAL} 个），再把最好的复制进候选。"
         "**多变体探索请先调用 `screen_templates(variants, scope=\"fast\")`**（每数据集组抽 1 个代表任务先做快筛、"
         "按比例扣减配额并节省时间），筛选出入围变体后再调用 `screen_templates(variants, scope=\"full\")` "
@@ -32851,6 +33795,39 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
     prior_tpl_lost = _prior_cold_start_template_lost_to_seed(
         view, incumbent, seed_digest=eff_seed_digest_early
     )
+    inc_inv_preflight: dict[str, Any] | None = None
+    inc_root_pf = getattr(incumbent, "root", None)
+    inc_pred_pf = (inc_root_pf / "template" / "predictor.py") if isinstance(inc_root_pf, Path) else None
+    if (
+        inc_pred_pf is not None
+        and inc_pred_pf.is_file()
+        and not inc_pred_pf.is_symlink()
+        and _predictor_looks_runnable(inc_pred_pf)
+        and _has_usable_sandbox_runtime(runtime)
+        and judge_program is _REAL_JUDGE_PROGRAM
+    ):
+        stock_pred_pf = _STOCK_SEED_TEMPLATE_DIR / "predictor.py"
+        is_stock_seed_pred = (
+            stock_pred_pf.is_file()
+            and _read_text(inc_pred_pf, 400_000) == _read_text(stock_pred_pf, 400_000)
+        )
+        if not is_stock_seed_pred:
+            with contextlib.suppress(Exception):
+                pf_benches = [benches[t.id] for t in tasks if isinstance(benches.get(t.id), Bench)]
+                ref_schema_pf = _extract_reference_schema_for_invariance_probe(tasks, pf_benches)
+                inv_kw_pf = _filter_optional_kwargs(
+                    run_schema_renaming_invariance_probe,
+                    {"reference_schema": ref_schema_pf},
+                )
+                pf_res = run_schema_renaming_invariance_probe(inc_root_pf / "template", runtime, **inv_kw_pf)
+                if isinstance(pf_res, Mapping) and pf_res.get("checked") and not pf_res.get("passed"):
+                    pf_reason = str(pf_res.get("reason") or "")
+                    pf_err = str(pf_res.get("error") or "").lower()
+                    if not (
+                        pf_reason == "empty_output"
+                        and any(t in pf_err for t in ("sandbox-exec", "operation not permitted", "bwrap:", "setpriv:"))
+                    ):
+                        inc_inv_preflight = dict(pf_res)
     (work / "EVOLVE.md").write_text(brief(
         generation=generation, suite=suite, tasks=tasks, benches=benches, names=names, repeats=repeats,
         episode_minutes=episode_minutes, episode_tokens=episode_tokens, model=model, incumbent=incumbent,
@@ -32887,6 +33864,7 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         relay_stage=relay_stage_num,
         prior_cold_start_template_lost=prior_tpl_lost,
         has_modules=bool(evidence.get("modules")),
+        incumbent_invariance=inc_inv_preflight,
     ), encoding="utf-8")
     known = known_versions(view, incumbent, prior)
     if extra_known:

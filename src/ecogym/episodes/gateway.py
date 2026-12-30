@@ -77,7 +77,7 @@ DRAIN_SECONDS = 10.0  # how long ``close`` waits for cut-off calls to finish and
 # 2,130 calls (2026-11-24/25) hung in the handshake until the 75 s limit below, 7,352 s spent waiting on nothing
 CONNECT_TIMEOUT = 30.0
 UPSTREAM_TIMEOUT = 180.0  # response headers, and the first byte (TTFB) from the provider, once connected
-STREAM_TIMEOUT = 180.0  # idle silence between chunks once the upstream response has started
+STREAM_TIMEOUT = 180.0  # idle silence between chunks once the upstream response has started (< LOCAL_QUEUE_MAX_WAIT)
 # hard wall-time cap for non-streaming calls or before active SSE token flow begins;
 # active SSE streams with healthy byte throughput may run up to ``STREAM_CALL_TIMEOUT``
 CALL_TIMEOUT = 300.0
@@ -121,13 +121,16 @@ _SSE_DEGENERATE_RECOVERY_HINT = (
 )
 WRAP_UP_GRACE = 180.0  # grace seconds for already-streaming responses and final submit/note past deadline
 SSE_KEEPALIVE_INTERVAL = 30.0  # emit SSE comment keepalive during long upstream pauses to prevent client idle drops
-LOCAL_QUEUE_MAX_WAIT = 120.0  # bound local limiter wait so calls return retryable 429 before client 300s disconnects
+# > STREAM_TIMEOUT (180s) & < CALL_TIMEOUT (300s) so stalled upstream slots free before local queue timeout
+LOCAL_QUEUE_MAX_WAIT = 210.0
 DNS_RETRY_SLEEP = 0.25
 IDLE_CONNECTION_TTL = 55.0  # reuse keep-alive sockets safely below common 60 s upstream idle timeouts
 MAX_IDLE_PER_UPSTREAM = 8
 UPSTREAM_MAX_INFLIGHT = max(2, int(os.environ.get("ECOGYM_UPSTREAM_MAX_INFLIGHT", "16") or "16"))
 UPSTREAM_MIN_INFLIGHT = 4
-UPSTREAM_RATE_LIMIT_MIN_INFLIGHT = 1  # AIMD floor for HTTP 429 concurrency throttling (never crashes below 1)
+UPSTREAM_RATE_LIMIT_MIN_INFLIGHT = 1  # legacy floor constant (preserved for unit-test compatibility)
+UPSTREAM_AIMD_MIN_CONCURRENCY = 2  # default host limiter AIMD floor when max_inflight >= 2 (avoids 1-slot deadlock)
+UPSTREAM_AIMD_LOW_FLOOR_CLEAN_WINDOW = 3  # fast additive recovery when effective concurrency < 4
 UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS = 20.0  # one LLM-RTT AIMD epoch between multiplicative decreases on 429 waves
 UPSTREAM_429_RATE_THRESHOLD = 0.10  # sliding-window 429 fraction (>10%) triggering AIMD multiplicative decrease
 UPSTREAM_AIMD_DECREASE_FACTOR = 0.7  # smooth multiplicative concurrency scale factor on 429 pressure
@@ -363,12 +366,13 @@ def _parse_retry_after(value: str | None, *, now_unix: float | None = None) -> f
 
 
 class _WaitTicket:
-    """One FIFO queue entry inside ``_UpstreamLimiter``."""
+    """One age-ordered queue entry inside ``_UpstreamLimiter``."""
 
-    __slots__ = ("event",)
+    __slots__ = ("event", "priority_ts")
 
-    def __init__(self) -> None:
+    def __init__(self, priority_ts: float = 0.0) -> None:
         self.event = threading.Event()
+        self.priority_ts = float(priority_ts)
 
 
 class AimdConcurrencyController:
@@ -392,6 +396,7 @@ class AimdConcurrencyController:
         rate_limit_threshold: float = UPSTREAM_429_RATE_THRESHOLD,
         decrease_factor: float = UPSTREAM_AIMD_DECREASE_FACTOR,
         clean_window_for_increase: int = UPSTREAM_AIMD_CLEAN_WINDOW,
+        low_floor_clean_window: int | None = None,
         min_samples: int = UPSTREAM_AIMD_MIN_SAMPLES,
         burst_threshold: int = UPSTREAM_AIMD_BURST_THRESHOLD,
         decrease_cooldown: float = UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS,
@@ -404,6 +409,11 @@ class AimdConcurrencyController:
         self.rate_limit_threshold = max(0.0, min(1.0, float(rate_limit_threshold)))
         self.decrease_factor = max(0.1, min(0.95, float(decrease_factor)))
         self.clean_window_for_increase = max(1, int(clean_window_for_increase))
+        self.low_floor_clean_window = (
+            max(1, min(int(low_floor_clean_window), self.clean_window_for_increase))
+            if low_floor_clean_window is not None
+            else None
+        )
         self.min_samples = max(1, min(int(min_samples), self.window_size))
         self.burst_threshold = max(1, int(burst_threshold))
         self.decrease_cooldown = max(0.0, float(decrease_cooldown))
@@ -498,13 +508,18 @@ class AimdConcurrencyController:
                 # Zero-overhead fast path when 429 rate is 0% and already at full configured ceiling.
                 if self._current >= self.max_concurrency:
                     return int(self._current)
+                eff_clean_window = (
+                    self.low_floor_clean_window
+                    if (self.low_floor_clean_window is not None and self._current < 4)
+                    else self.clean_window_for_increase
+                )
                 can_increase = (
-                    self._clean_2xx_streak >= self.clean_window_for_increase
+                    self._clean_2xx_streak >= eff_clean_window
                     and (ts - self._last_adjust_at) >= self.increase_cooldown
                 )
                 if can_increase:
                     # Require zero 429s across the recent recovery span before additive +1 restore.
-                    recent_span = min(len(self._window), self.clean_window_for_increase)
+                    recent_span = min(len(self._window), eff_clean_window)
                     recent_items = list(self._window)[-recent_span:]
                     if recent_items and all(recent_items):
                         self._current = min(self.max_concurrency, self._current + 1)
@@ -561,7 +576,8 @@ class _UpstreamLimiter:
         self.max_inflight = max(1, int(max_inflight))
         self.min_inflight = max(1, min(int(min_inflight), self.max_inflight))
         self.rate_limit_min_inflight = max(1, min(int(rate_limit_min_inflight), self.max_inflight))
-        self.limit = self.max_inflight
+        self._limit = self.max_inflight
+        self._non429_limit = self.max_inflight
         self.inflight = 0
         self.next_dispatch_at = 0.0
         self._window: collections.deque[bool] = collections.deque(maxlen=max(4, int(window)))
@@ -594,6 +610,7 @@ class _UpstreamLimiter:
             rate_limit_threshold=UPSTREAM_429_RATE_THRESHOLD,
             decrease_factor=UPSTREAM_AIMD_DECREASE_FACTOR,
             clean_window_for_increase=UPSTREAM_AIMD_CLEAN_WINDOW,
+            low_floor_clean_window=UPSTREAM_AIMD_LOW_FLOOR_CLEAN_WINDOW,
             decrease_cooldown=(
                 0.0
                 if float(backoff_cooldown) <= 0.0
@@ -608,6 +625,16 @@ class _UpstreamLimiter:
         )
 
     @property
+    def limit(self) -> int:
+        return self._limit
+
+    @limit.setter
+    def limit(self, value: int) -> None:
+        v = max(1, int(value))
+        self._limit = v
+        self._non429_limit = v
+
+    @property
     def aimd_controller(self) -> AimdConcurrencyController:
         return self._aimd_429
 
@@ -616,7 +643,9 @@ class _UpstreamLimiter:
         return self._aimd_429.rate_429
 
     def _effective_limit_locked(self) -> int:
-        return min(self.limit, self._aimd_429.effective_concurrency)
+        # Single unified AIMD authority for 429 backpressure (avoids dual-stacking 429 halving
+        # with _aimd_429), bounded above by non-429 5xx overload backoff when active.
+        return min(self._non429_limit, self._aimd_429.effective_concurrency)
 
     @property
     def effective_limit(self) -> int:
@@ -632,14 +661,35 @@ class _UpstreamLimiter:
         if self._waiters:
             self._waiters[0].event.set()
 
-    def acquire_status(self, aborted: Callable[[], bool], *, max_wait: float | None = None) -> str:
-        """Acquire a slot in FIFO order; returns ``'acquired'``, ``'aborted'``, or ``'timeout'``."""
+    def _enqueue_ticket_locked(self, ticket: _WaitTicket) -> None:
+        if not self._waiters or ticket.priority_ts >= self._waiters[-1].priority_ts:
+            self._waiters.append(ticket)
+            return
+        # Age-preserving insertion so requests retrying after a local queue timeout keep their earliest priority.
+        ordered = list(self._waiters)
+        ins_at = len(ordered)
+        for idx, existing in enumerate(ordered):
+            if ticket.priority_ts < existing.priority_ts:
+                ins_at = idx
+                break
+        ordered.insert(ins_at, ticket)
+        self._waiters = collections.deque(ordered)
+
+    def acquire_status(
+        self,
+        aborted: Callable[[], bool],
+        *,
+        max_wait: float | None = None,
+        priority_ts: float | None = None,
+    ) -> str:
+        """Acquire a slot in age-preserving FIFO order; returns ``'acquired'``, ``'aborted'``, or ``'timeout'``."""
 
         if aborted():
             return "aborted"
         started = self._clock()
+        eff_priority = started if priority_ts is None else min(started, float(priority_ts))
         deadline_mono = (started + float(max_wait)) if (max_wait is not None and max_wait >= 0.0) else None
-        ticket = _WaitTicket()
+        ticket = _WaitTicket(eff_priority)
         with self._lock:
             now_ts = self._clock()
             eff_lim = self._effective_limit_locked()
@@ -648,7 +698,9 @@ class _UpstreamLimiter:
                 if self._pace_step > 0.0:
                     self.next_dispatch_at = max(self.next_dispatch_at, now_ts + self._pace_step)
                 return "acquired"
-            self._waiters.append(ticket)
+            self._enqueue_ticket_locked(ticket)
+            if self._waiters and self._waiters[0] is ticket and self.inflight < eff_lim:
+                self._wake_head()
         in_queue = True
         try:
             while True:
@@ -758,31 +810,34 @@ class _UpstreamLimiter:
             fails = sum(1 for v in self._window if not v)
             rate = fails / n if n else 0.0
             recover_min = min(12, self._window.maxlen or 12)
-            below_min = self.limit < self.min_inflight
+            below_min = self._limit < self.min_inflight
             recover_needed = 2 if below_min else 6
             eff_recover_cooldown = min(self._recover_cooldown, 10.0) if below_min else self._recover_cooldown
             if not ok and is_429:
-                # Immediate AIMD multiplicative decrease on HTTP 429 (even on Wave-1 cold starts with n < 8),
-                # guarded by a short burst cooldown and bounded strictly at >= rate_limit_min_inflight (>= 1).
+                # Legacy self._limit tracking on HTTP 429 (without touching _non429_limit, so effective_limit
+                # is governed strictly by _aimd_429 with zero dual-stacked halving).
                 can_429_decrease = (
                     self._last_429_adjust is None
                     or (ts - self._last_429_adjust) >= self._rate_limit_cooldown
                 )
                 if can_429_decrease:
                     floor = max(1, self.rate_limit_min_inflight)
-                    new_limit = max(floor, self.limit // 2)
-                    if new_limit < self.limit:
-                        self.limit = new_limit
+                    new_limit = max(floor, self._limit // 2)
+                    if new_limit < self._limit:
+                        self._limit = new_limit
                         self._last_adjust = ts
                         self._last_429_adjust = ts
             elif not ok and n >= 8 and rate > self._backoff_rate and (ts - self._last_adjust) >= self._backoff_cooldown:
-                new_limit = max(self.min_inflight, self.limit // 2)
-                if new_limit < self.limit:
-                    self.limit = new_limit
+                new_limit = max(self.min_inflight, self._limit // 2)
+                if new_limit < self._limit:
+                    self._limit = new_limit
                     self._last_adjust = ts
+                new_non429 = max(self.min_inflight, self._non429_limit // 2)
+                if new_non429 < self._non429_limit:
+                    self._non429_limit = new_non429
             elif (
                 ok
-                and self.limit < self.max_inflight
+                and (self._limit < self.max_inflight or self._non429_limit < self.max_inflight)
                 and (ts - self._last_adjust) >= eff_recover_cooldown
                 and (
                     self._consecutive_ok >= recover_needed
@@ -793,7 +848,10 @@ class _UpstreamLimiter:
                     )
                 )
             ):
-                self.limit += 1
+                if self._limit < self.max_inflight:
+                    self._limit += 1
+                if self._non429_limit < self.max_inflight:
+                    self._non429_limit += 1
                 self._last_adjust = ts
                 self._consecutive_ok = 0
             if self.inflight < self._effective_limit_locked():
@@ -804,12 +862,48 @@ _LIMITERS_LOCK = threading.Lock()
 _UPSTREAM_LIMITERS: dict[tuple[str, str, int, str], _UpstreamLimiter] = {}
 
 
+def _effective_queue_wait_timeout(gateway: Gateway) -> float:
+    """Resolve local limiter queue wait timeout so stalled upstream slots free before local queue timeout.
+
+    Never clamps against ``gateway.call_timeout`` (the queue wait does not count against ``call_timeout``).
+    """
+
+    if gateway.queue_wait_timeout is not None:
+        return float(gateway.queue_wait_timeout)
+    base_timeout = max(float(gateway.upstream_timeout), float(gateway.stream_timeout))
+    margin = min(30.0, 0.2 * base_timeout)
+    return min(LOCAL_QUEUE_MAX_WAIT, base_timeout + margin)
+
+
 def _limiter_for(pool_key: tuple[str, str, int, str]) -> _UpstreamLimiter:
     with _LIMITERS_LOCK:
         lim = _UPSTREAM_LIMITERS.get(pool_key)
         if lim is None:
-            lim = _UPSTREAM_LIMITERS[pool_key] = _UpstreamLimiter()
+            eff_floor = min(UPSTREAM_AIMD_MIN_CONCURRENCY, UPSTREAM_MAX_INFLIGHT)
+            lim = _UPSTREAM_LIMITERS[pool_key] = _UpstreamLimiter(rate_limit_min_inflight=eff_floor)
         return lim
+
+
+def effective_dispatch_concurrency(configured: int) -> int:
+    """Return AIMD-aware wave dispatch concurrency (equals ``configured`` when upstream is healthy)."""
+
+    base = max(1, int(configured))
+    if base <= 2:
+        return base
+    with _LIMITERS_LOCK:
+        limiters = list(_UPSTREAM_LIMITERS.values())
+    if not limiters:
+        return base
+    throttled_limits = [
+        lim.effective_limit
+        for lim in limiters
+        if (lim.rate_429 > UPSTREAM_429_RATE_THRESHOLD or lim.effective_limit < lim.max_inflight)
+        and lim.effective_limit < base
+    ]
+    if not throttled_limits:
+        return base
+    floor = min(UPSTREAM_AIMD_MIN_CONCURRENCY, base)
+    return max(floor, min(base, min(throttled_limits) + 1))
 
 
 def _percentile(values: list[float], q: float) -> float | None:
@@ -2876,6 +2970,7 @@ class Gateway:
         self.grace_seconds = max(0.0, float(grace_seconds))
         self.sse_keepalive_interval = SSE_KEEPALIVE_INTERVAL
         self.queue_wait_timeout: float | None = None
+        self._retry_queue_since: float | None = None
         self.tokens = 0  # every token the provider reported
         self.output_tokens = 0  # completion/output tokens from answered chat calls
         self.active_stream_seconds = 0.0  # active SSE streaming seconds across qualifying answered calls
@@ -4470,12 +4565,17 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     return True
                 return _client_disconnected(self.connection)
 
-            queue_max_wait = (
-                float(gateway.queue_wait_timeout)
-                if gateway.queue_wait_timeout is not None
-                else min(LOCAL_QUEUE_MAX_WAIT, float(gateway.upstream_timeout))
+            queue_max_wait = _effective_queue_wait_timeout(gateway)
+            with gateway._lock:
+                retry_prio = gateway._retry_queue_since
+            acq_status = limiter.acquire_status(
+                _aborted_in_queue,
+                max_wait=queue_max_wait,
+                priority_ts=retry_prio,
             )
-            acq_status = limiter.acquire_status(_aborted_in_queue, max_wait=queue_max_wait)
+            if acq_status == "acquired":
+                with gateway._lock:
+                    gateway._retry_queue_since = None
             if acq_status != "acquired":
                 waited = round(time.monotonic() - started, 3)
                 ended_awake = clock.now()
@@ -4496,6 +4596,9 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                     and not deadline_hit
                     and not client_left
                 ):
+                    with gateway._lock:
+                        if gateway._retry_queue_since is None or started < gateway._retry_queue_since:
+                            gateway._retry_queue_since = started
                     entry["status"] = 429
                     entry["queue_timeout"] = True
                     entry["error"] = f"local upstream queue busy after {waited:.1f}s; retryable"
@@ -5042,12 +5145,13 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "CONNECT_T
            "THROUGHPUT_RESERVOIR_MAX", "UPSTREAM_429_RATE_THRESHOLD",
            "UPSTREAM_AIMD_BURST_THRESHOLD", "UPSTREAM_AIMD_CLEAN_WINDOW",
            "UPSTREAM_AIMD_DECREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_DECREASE_FACTOR",
-           "UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_MIN_SAMPLES",
+           "UPSTREAM_AIMD_INCREASE_COOLDOWN_SECONDS", "UPSTREAM_AIMD_LOW_FLOOR_CLEAN_WINDOW",
+           "UPSTREAM_AIMD_MIN_CONCURRENCY", "UPSTREAM_AIMD_MIN_SAMPLES",
            "UPSTREAM_MAX_INFLIGHT",
            "UPSTREAM_MIN_INFLIGHT", "UPSTREAM_RATE_LIMIT_COOLDOWN_SECONDS", "UPSTREAM_RATE_LIMIT_MIN_INFLIGHT",
            "UPSTREAM_TIMEOUT", "WRAP_UP_GRACE", "AimdConcurrencyController", "Gateway", "GatewayTimeouts",
            "_ThroughputTracker", "_UpstreamLimiter", "_inject_hard_tool_error", "_is_noop_bash",
            "_is_valid_model_reply", "_parse_retry_after",
-           "_throughput_tracker_for", "assemble", "get_model_health",
+           "_throughput_tracker_for", "assemble", "effective_dispatch_concurrency", "get_model_health",
            "metered_tokens", "output_tokens_of", "register_model_health", "tokens_of",
            "unregister_model_health", "usage_of"]

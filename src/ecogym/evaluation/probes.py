@@ -1966,9 +1966,12 @@ def summarize_probe_compliance_margins(
                 local_ac += 1
                 active_control_total += 1
             margin: float | None = round(comp - eff_min_comp, 4) if comp is not None else None
+            at_ceiling = bool(passed and comp is not None and comp >= 1.0 - _SIGN_EPS)
+            ceiling_saturated = bool(at_ceiling and eff_min_comp >= 1.0 - _SIGN_EPS)
             is_borderline = bool(
                 passed
                 and comp is not None
+                and not at_ceiling
                 and (
                     (eff_lo - _SIGN_EPS <= comp < eff_hi - _SIGN_EPS)
                     or (margin is not None and -_SIGN_EPS <= margin < eff_warn - _SIGN_EPS)
@@ -1988,6 +1991,7 @@ def summarize_probe_compliance_margins(
                 "min_compliance": round(eff_min_comp, 4),
                 "margin": margin,
                 "borderline": is_borderline,
+                "ceiling_saturated": ceiling_saturated,
             }
             per_probe.append(entry)
             if is_borderline:
@@ -2046,14 +2050,24 @@ def summarize_probe_compliance_margins(
         for p in per_probe
         if p["is_active_control"] and p["compliance_rate"] is not None
     ]
-    all_margins = [float(p["margin"]) for p in per_probe if p["margin"] is not None]
+    all_margins = [
+        float(p["margin"])
+        for p in per_probe
+        if p["margin"] is not None and not p.get("ceiling_saturated")
+    ]
+    passing_margins = [
+        float(p["margin"])
+        for p in per_probe
+        if p["passed"] and p["margin"] is not None and not p.get("ceiling_saturated")
+    ]
     ac_margins = [
         float(p["margin"])
         for p in per_probe
-        if p["is_active_control"] and p["margin"] is not None
+        if p["is_active_control"] and p["margin"] is not None and not p.get("ceiling_saturated")
     ]
     borderline_probes.sort(
         key=lambda p: (
+            0 if p["is_active_control"] else 1,
             float(p["margin"]) if p["margin"] is not None else math.inf,
             float(p["compliance_rate"]) if p["compliance_rate"] is not None else math.inf,
             str(p.get("task") or ""),
@@ -2061,6 +2075,7 @@ def summarize_probe_compliance_margins(
         )
     )
     min_margin_val = round(min(all_margins), 4) if all_margins else None
+    min_passing_margin_val = round(min(passing_margins), 4) if passing_margins else None
     return {
         "evaluated": len(per_probe),
         "active_control_count": active_control_total,
@@ -2071,6 +2086,7 @@ def summarize_probe_compliance_margins(
         "min_compliance_rate": round(min(all_comp), 4) if all_comp else None,
         "min_margin": min_margin_val,
         "min_compliance_margin": min_margin_val,
+        "min_passing_compliance_margin": min_passing_margin_val,
         "active_control_min_margin": round(min(ac_margins), 4) if ac_margins else None,
         "borderline_count": len(borderline_probes),
         "borderline_probes": borderline_probes,

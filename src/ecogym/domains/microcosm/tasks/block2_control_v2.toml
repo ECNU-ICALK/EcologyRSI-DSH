@@ -51,6 +51,12 @@ action = 0
 environment = 0
 community = 0
 
+[exogenous.target_pairings]
+log_synwsp = "inoc_synwsp_frac"
+log_chlre = "inoc_chlre_frac"
+log_scesp = "inoc_scesp_frac"
+log_chlvu = "inoc_chlvu_frac"
+
 [future]
 roles = ["action", "environment"]
 

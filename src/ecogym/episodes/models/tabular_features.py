@@ -399,7 +399,7 @@ def resolve_action_mode(
             if isinstance(t_map, Mapping):
                 if col_name in t_map:
                     return _normalize_policy_mode(t_map[col_name])
-                if "*" in t_map:
+                if "*" in t_map and is_action_col:
                     return _normalize_policy_mode(t_map["*"])
     if is_action_col and control_mask:
         if target_name in control_mask:

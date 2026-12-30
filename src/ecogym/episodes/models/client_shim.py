@@ -373,6 +373,7 @@ def _tsfm_stage_cache_context_sig(
             "known_future_columns",
             "known_future_specs",
             "future_pairings",
+            "target_covariate_pairings",
             "exogenous_roles",
             "known_future_roles",
             "fill_age",

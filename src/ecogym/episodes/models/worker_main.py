@@ -6541,6 +6541,10 @@ def _fit_sequence_estimator(
             segment_id=segment_id,
             extra_segment_ids=extra_segment_ids,
         )
+        b_action_cols = [
+            fc for fc in b_fut_cols
+            if _tabular_features.canonical_role_bucket(_tabular_features.task_future_roles(spec).get(fc)) == "action"
+        ]
         b_proof = _policy_contract.build_sequence_policy_proof(
             {"action_policy": eff_seq_policy, "control_mask": eff_seq_cmask},
             trainer=trainer_id,
@@ -6550,6 +6554,8 @@ def _fit_sequence_estimator(
             has_compiled_monotonicity=bool(b_mono is not None),
             control_head_active=True,
             targets=tgt_list,
+            control_blind=eff_control_blind,
+            action_columns=b_action_cols,
         )
         return {
             "kind": "builtin_seq",
@@ -6718,6 +6724,9 @@ def _fit_sequence_estimator(
                 return fw_c, fm_c, fmn_c, fs_c, fcols_in, nfut_in, b_idx
         return fw_in, fmed_in, fmean_in, fstd_in, fcols_in, nfut_in, b_idx
 
+    orig_action_cols = [
+        eff_fut_cols[i] for i in action_fut_indices if 0 <= i < len(eff_fut_cols)
+    ]
     fw, fut_med, fut_mean, fut_std, eff_fut_cols, n_fut, blinded_future_indices = _apply_control_blind_to_ds(
         fw, fut_med, fut_mean, fut_std, eff_fut_cols, n_fut, action_fut_indices
     )
@@ -7131,6 +7140,8 @@ def _fit_sequence_estimator(
             control_head_active=ctrl_head_active,
             targets=targets or [f"t{i}" for i in range(n_targets)],
             blinded_future_indices=blinded_future_indices,
+            control_blind=eff_control_blind,
+            action_columns=orig_action_cols,
         )
         return {
             "kind": "torch_seq", "arch": trainer_id, "net": net, "device": eff_device,

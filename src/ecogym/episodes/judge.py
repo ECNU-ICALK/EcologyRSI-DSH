@@ -470,6 +470,8 @@ def predictor_spec(bench: Bench) -> dict[str, Any]:
         ]
     if task.future_pairings:
         out["future_pairings"] = dict(task.future_pairings)
+    if task.target_covariate_pairings:
+        out["target_covariate_pairings"] = dict(task.target_covariate_pairings)
     return out
 
 

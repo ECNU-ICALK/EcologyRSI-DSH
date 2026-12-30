@@ -43,6 +43,7 @@ ADOPTION_REASON_RANKS: Mapping[str, int] = {
     "pareto_improvement": 3,
     "feasibility_improvement": 2,
     "pareto_speedup": 1,
+    "pareto_modularize": 1,
 }
 _SCORE_SUPERIORITY_ONLY_REASONS = frozenset({"below_practical_delta", "interval_crosses_zero"})
 _RATE_EPS = 1e-9
@@ -438,6 +439,11 @@ class GatePolicy:
     pareto_speedup_min_incumbent_seconds: float = 30.0
     pareto_speedup_noninf_eps: float = 0.002
     pareto_speedup_max_mean_drop: float = 0.001
+    pareto_modularize_enabled: bool = True
+    pareto_modularize_min_reduction_ratio: float = 0.30
+    pareto_modularize_min_incumbent_lines: int = 600
+    pareto_modularize_noninf_eps: float = 0.002
+    pareto_modularize_max_mean_drop: float = 0.001
 
     @classmethod
     def from_suite_gates(
@@ -475,6 +481,11 @@ class GatePolicy:
                 pareto_speedup_min_incumbent_seconds=gates.pareto_speedup_min_incumbent_seconds,
                 pareto_speedup_noninf_eps=gates.pareto_speedup_noninf_eps,
                 pareto_speedup_max_mean_drop=gates.pareto_speedup_max_mean_drop,
+                pareto_modularize_enabled=gates.pareto_modularize_enabled,
+                pareto_modularize_min_reduction_ratio=gates.pareto_modularize_min_reduction_ratio,
+                pareto_modularize_min_incumbent_lines=gates.pareto_modularize_min_incumbent_lines,
+                pareto_modularize_noninf_eps=gates.pareto_modularize_noninf_eps,
+                pareto_modularize_max_mean_drop=gates.pareto_modularize_max_mean_drop,
             )
         if gates is None:
             return cls(
@@ -500,6 +511,11 @@ class GatePolicy:
         ps_inc_sec = _finite_float(getattr(gates, "pareto_speedup_min_incumbent_seconds", 30.0))
         ps_noninf = _finite_float(getattr(gates, "pareto_speedup_noninf_eps", 0.002))
         ps_max_drop = _finite_float(getattr(gates, "pareto_speedup_max_mean_drop", 0.001))
+        pm_enabled = bool(getattr(gates, "pareto_modularize_enabled", True))
+        pm_ratio = _finite_float(getattr(gates, "pareto_modularize_min_reduction_ratio", 0.30))
+        pm_lines = _finite_float(getattr(gates, "pareto_modularize_min_incumbent_lines", 600))
+        pm_noninf = _finite_float(getattr(gates, "pareto_modularize_noninf_eps", 0.002))
+        pm_max_drop = _finite_float(getattr(gates, "pareto_modularize_max_mean_drop", 0.001))
         return cls(
             min_delta=0.005 if min_delta is None else max(0.0, min_delta),
             confidence=0.95 if confidence is None else max(0.5, min(0.9999, confidence)),
@@ -517,6 +533,11 @@ class GatePolicy:
             pareto_speedup_min_incumbent_seconds=30.0 if ps_inc_sec is None else max(0.0, ps_inc_sec),
             pareto_speedup_noninf_eps=0.002 if ps_noninf is None else max(0.0, ps_noninf),
             pareto_speedup_max_mean_drop=0.001 if ps_max_drop is None else max(0.0, ps_max_drop),
+            pareto_modularize_enabled=pm_enabled,
+            pareto_modularize_min_reduction_ratio=0.30 if pm_ratio is None else max(0.05, min(0.95, pm_ratio)),
+            pareto_modularize_min_incumbent_lines=600 if pm_lines is None else max(100, int(pm_lines)),
+            pareto_modularize_noninf_eps=0.002 if pm_noninf is None else max(0.0, pm_noninf),
+            pareto_modularize_max_mean_drop=0.001 if pm_max_drop is None else max(0.0, pm_max_drop),
         )
 
     def _calibrated_target(self, ref_rate: float | None) -> float:
@@ -624,11 +645,64 @@ class CandidateValidityVerdict:
     group_active_control_counts: dict[str, int] = field(default_factory=dict)
     incumbent_probe_baseline: str = "incumbent"
     pareto_speedup_adopted: bool = False
+    pareto_modularize_adopted: bool = False
     adoption_reason: str | None = None
     adoption_rank: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def evaluate_pareto_modularize(
+    policy: GatePolicy,
+    *,
+    mean_delta: float | None,
+    ci_lo: float | None,
+    incumbent_predictor_lines: int | None,
+    candidate_predictor_lines: int | None,
+    verified_predictor_modules_added: int = 0,
+    hard_gates_passed: bool = True,
+    score_reason: str | None = None,
+) -> bool:
+    """Lower-priority non-inferiority Pareto modularization tie-breaker (rank 1, strictly below score wins).
+
+    Returns ``True`` iff ALL hold:
+    - ``policy.pareto_modularize_enabled`` is True and all hard safety/probe/diagnostic/regression gates passed;
+    - failure is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``);
+    - candidate added >= 1 verified ``scope='predictor'`` (or ``shared``) module;
+    - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 600);
+    - ``predictor.py`` line count dropped by >= ``policy.pareto_modularize_min_reduction_ratio`` (default 30%);
+    - ``ci_lo >= -policy.pareto_modularize_noninf_eps`` and ``mean_delta >= -policy.pareto_modularize_max_mean_drop``.
+    """
+
+    if not policy.pareto_modularize_enabled or not bool(hard_gates_passed):
+        return False
+    if int(verified_predictor_modules_added or 0) < 1:
+        return False
+    if incumbent_predictor_lines is None or candidate_predictor_lines is None:
+        return False
+    inc_l = int(incumbent_predictor_lines)
+    cand_l = int(candidate_predictor_lines)
+    if inc_l < max(100, int(policy.pareto_modularize_min_incumbent_lines)) or cand_l <= 0 or cand_l >= inc_l:
+        return False
+    delta_v = _finite_float(mean_delta)
+    ci_lo_v = _finite_float(ci_lo)
+    if delta_v is None or ci_lo_v is None:
+        return False
+    if score_reason is not None:
+        if str(score_reason).strip() not in _SCORE_SUPERIORITY_ONLY_REASONS:
+            return False
+    elif delta_v > float(policy.min_delta) and ci_lo_v > 0.0:
+        return False
+    reduction_ratio = float(inc_l - cand_l) / float(inc_l)
+    min_red = max(0.05, float(policy.pareto_modularize_min_reduction_ratio))
+    noninf_eps = max(0.0, float(policy.pareto_modularize_noninf_eps))
+    max_drop = max(0.0, float(policy.pareto_modularize_max_mean_drop))
+    return bool(
+        reduction_ratio + _RATE_EPS >= min_red
+        and ci_lo_v + _RATE_EPS >= -noninf_eps
+        and delta_v + _RATE_EPS >= -max_drop
+    )
 
 
 def evaluate_pareto_speedup(
@@ -1919,6 +1993,7 @@ __all__ = [
     "check_local_collapse",
     "compare",
     "evaluate_candidate_gates",
+    "evaluate_pareto_modularize",
     "evaluate_pareto_speedup",
     "evaluate_protocol_feasibility",
     "extract_active_control_info",

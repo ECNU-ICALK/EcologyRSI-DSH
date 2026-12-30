@@ -1213,10 +1213,23 @@ def materialize_modules_from_dir(mod_root: Path, dest_dir: Path) -> Path | None:
         if not sub_init.is_file():
             ep_mod = spec.entrypoint_module
             ep_fn = spec.entrypoint_callable
-            lines = [f"from .{ep_mod} import {ep_fn}"]
-            if ep_fn != "run":
+            exported: list[str] = [ep_fn]
+            ep_path = sub / f"{ep_mod}.py"
+            if ep_path.is_file():
+                with contextlib.suppress(OSError, SyntaxError):
+                    ep_tree = ast.parse(ep_path.read_text(encoding="utf-8", errors="replace"))
+                    for stmt in ep_tree.body:
+                        if (
+                            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                            and not stmt.name.startswith("_")
+                            and stmt.name not in exported
+                        ):
+                            exported.append(stmt.name)
+            lines = [f"from .{ep_mod} import {', '.join(exported)}"]
+            if ep_fn != "run" and "run" not in exported:
                 lines.append(f"run = {ep_fn}")
-            lines.append(f'__all__ = [{ep_fn!r}]')
+                exported.append("run")
+            lines.append(f"__all__ = {exported!r}")
             sub_init.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     return dest
@@ -1364,9 +1377,10 @@ def module_summary_markdown(modules: Sequence[ModuleSpec]) -> str:
     if has_predictor:
         lines.append(
             "- **在 `submission/predictor.py` 中调用（`predictor`/`shared`）**："
+            "支持 `from harness_modules.<id> import ...` 直接导入或 "
             "`from harness_modules import invoke, get_module, list_modules`；"
             "`harness_modules/` 由宿主自动同步挂载并在快照与裁判期保持自包含"
-            "（即使洁净重写 `predictor.py` 也可直接导入）。"
+            "（即使洁净重写 `predictor.py` 也可直接导入，跨任务持续复用）。"
         )
     if has_agent:
         lines.append(

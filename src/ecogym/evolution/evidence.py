@@ -65,6 +65,7 @@ from ..episodes.tools import (
 from ..episodes.trajectory import attempt_files, best_attempt_program, submission_files
 from ..episodes.transcripts import session_threads
 from ..episodes.workspace import LOCAL_STAGE
+from ..harness.modules import MODULE_KINDS
 from ..kernel.canonical import finite_float, is_finite
 from ..kernel.ledger import Ledger
 from .ancestry import provenance_runs
@@ -89,6 +90,7 @@ from .pareto import (
     detect_template_task_crashes,
     extract_template_direct_scores,
 )
+from .records import is_same_run_reuse
 
 FINAL_REPORT_LIMIT = 6000
 NOTE_LIMIT = 1200
@@ -683,7 +685,7 @@ def overview(view: dict[str, Any], records: dict[str, dict[str, Any]], tasks: Se
     done_rounds = _completed_rounds(view)
     for round_ in done_rounds:
         for item in round_episodes(round_):
-            if item.get("reused"):
+            if is_same_run_reuse(item):
                 continue
             if item.get("fast_track"):
                 if (item.get("status") == "finished" and isinstance(item.get("score"), (int, float))
@@ -1141,7 +1143,7 @@ def _collect_archive_task_cell_intel(
                 if c_dig and c_lbl and c_dig not in names_by_digest:
                     names_by_digest[c_dig] = c_lbl
         for item in round_episodes(round_):
-            if not isinstance(item, Mapping) or item.get("reused"):
+            if not isinstance(item, Mapping) or is_same_run_reuse(item):
                 continue
             if item.get("fast_track"):
                 if item.get("status") not in SCORED_STATUSES:
@@ -2528,7 +2530,7 @@ def contrast_pairs(view: dict[str, Any], records: dict[str, dict[str, Any]]) -> 
     for round_ in _completed_rounds(view):
         for item in round_episodes(round_):
             ep_id = item.get("episode") or ""
-            if item.get("reused") or item.get("fast_track") or (ep_id and ep_id in seen_eps):
+            if is_same_run_reuse(item) or item.get("fast_track") or (ep_id and ep_id in seen_eps):
                 continue
             if ep_id:
                 seen_eps.add(ep_id)
@@ -5296,6 +5298,7 @@ def render_modules_starter_guide() -> str:
     """Render a compact starter guide for ``evidence/modules.md`` when incumbent has 0 modules yet."""
 
     enum_ref = format_attribution_enum_reference()
+    kinds_ref = " | ".join(MODULE_KINDS)
     return "\n".join([
         "# Mode A 能力模块起步指南（当前在任 0 个模块）",
         "",
@@ -5310,7 +5313,7 @@ def render_modules_starter_guide() -> str:
         'schema = "ecogym.module/1"',
         'id = "my_rule"',
         "version = 1",
-        'kind = "rule_engine"  # rule_engine | feature_primitive | calibrator | diagnostic | audit_rule',
+        f'kind = "rule_engine"  # {kinds_ref}',
         'scope = "predictor"   # predictor（保快通道）| agent_tool | shared | audit_rule',
         'summary = "通用跨任务确定性规则"',
         'entrypoint = "impl:run"',
@@ -5492,8 +5495,9 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                     ep_harnesses[item["episode"]] = str(item["harness"])
         for item in round_["episodes"]:
             # no episode: it raised before it could start. A fast-track entry (``fast:``) judged a template
-            # without an agent and has no events. A reused incumbent entry belongs to its original generation.
-            if not item.get("episode") or item.get("fast_track") or item.get("reused"):
+            # without an agent and has no events. A same-run reused entry belongs to its original generation,
+            # whereas prior-run Gen-0 imports (reused_from_run) must be materialized cleanly for Gen 1 evidence.
+            if not item.get("episode") or item.get("fast_track") or is_same_run_reuse(item):
                 continue
             role = "在任" if item["role"] == "incumbent" else f"候选 {item.get('candidate')}"
             roles.setdefault(item["episode"], f"第 {gen} 代，{role}")
@@ -5544,7 +5548,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
                 round_eps.extend(st.get("episodes") or ())
             for item in round_eps:
                 ep_id = item.get("episode")
-                if not ep_id or ep_id in pre_seen or item.get("fast_track") or item.get("reused"):
+                if not ep_id or ep_id in pre_seen or item.get("fast_track") or is_same_run_reuse(item):
                     continue
                 rec = records.get(ep_id)
                 if rec is None:

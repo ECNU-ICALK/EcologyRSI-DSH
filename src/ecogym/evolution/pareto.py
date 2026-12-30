@@ -36,6 +36,7 @@ from .fold import (
     round_episodes,
     round_eval_scale,
 )
+from .records import is_same_run_reuse
 
 HorizonKey = int | str
 
@@ -2102,7 +2103,7 @@ def extract_absolute_scores(
                 continue
             ep_sc = EVAL_SCALE_TEMPLATE if bool(ep.get("fast_track")) else EVAL_SCALE_EPISODE
             ep_id = str(ep.get("episode") or "").strip()
-            if ep.get("reused") or (ep_id and ep_id in seen_ep_ids):
+            if is_same_run_reuse(ep) or (ep_id and ep_id in seen_ep_ids):
                 reused_ep_pairs.add((ep_sc, h_dig, tid))
             else:
                 fresh_ep_pairs.add((ep_sc, h_dig, tid))
@@ -2177,7 +2178,7 @@ def extract_absolute_scores(
         round_ep_tasks: dict[tuple[str, str, str], list[float]] = {}
         round_ep_horizon_pairs: set[tuple[str, str, str]] = set()
         for ep in all_round_eps:
-            if ep.get("reused"):
+            if is_same_run_reuse(ep):
                 continue
             if ep.get("status") not in SCORED_STATUSES:
                 continue

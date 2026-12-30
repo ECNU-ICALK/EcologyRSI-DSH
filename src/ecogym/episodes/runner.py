@@ -604,6 +604,7 @@ def _gateway_telemetry(session: Any, gateway: Any | None = None) -> dict[str, An
         "token_budget_hints_emitted": _int_metric("token_budget_hints_emitted"),
         "pacing_hints_emitted": _int_metric("pacing_hints_emitted"),
         "noop_hints_emitted": _int_metric("noop_hints_emitted"),
+        "noop_hard_errors_emitted": _int_metric("noop_hard_errors_emitted"),
         "sse_degenerate_aborts": _int_metric("sse_degenerate_aborts"),
         "main_sse_degenerate_aborts": _int_metric("main_sse_degenerate_aborts"),
         "sse_degenerate_retries": _int_metric("sse_degenerate_retries"),
@@ -939,10 +940,26 @@ def _provider_starved(
         final_fn = getattr(tools, "final", None)
         has_passing_sub = (final_fn() is not None) if callable(final_fn) else (len(tools.submissions) > 0)
         best_passing_fn = getattr(tools, "best_passing_eval", None)
-        has_passing = bool(has_passing_sub or (callable(best_passing_fn) and best_passing_fn() is not None))
+        has_clean_kept_start = bool(
+            session.status == "finished"
+            and exit_code in (0, None)
+            and getattr(tools, "start", None) is not None
+            and (
+                getattr(tools, "kept_start", None) is not None
+                or (
+                    int(getattr(tools, "evaluations", 0) or 0) >= 1
+                    and bool(str(getattr(session, "final_text", "") or "").strip())
+                )
+            )
+        )
+        has_passing = bool(
+            has_passing_sub
+            or has_clean_kept_start
+            or (callable(best_passing_fn) and best_passing_fn() is not None)
+        )
         # Auto-ratchet runs ONLY on wall_timeout; for finished/crashed episodes without a passing submission,
-        # un-submitted local evals are never scored.
-        has_scored_passing = has_passing if session.status == "timeout" else has_passing_sub
+        # un-submitted local evals are never scored (except explicit clean exit=0 keep_start).
+        has_scored_passing = has_passing if session.status == "timeout" else (has_passing_sub or has_clean_kept_start)
     if (session.status == "timeout" and not has_passing
             and uncompensated >= NO_SUBMISSION_TIMEOUT_STALL_SHARE * budget
             and lost >= NO_SUBMISSION_TIMEOUT_LOST_SHARE * budget):
@@ -2196,6 +2213,23 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 and not final.get("start")
                 and not final.get("auto")
             )
+            # Clean exit=0 episodes that explicitly called keep_start OR completed substantive work
+            # (>=1 local eval + non-empty final report) and cleanly retained a valid start template
+            # are valid completions and must NEVER be destroyed as infra_failed by _provider_starved.
+            clean_exit_kept_start = bool(
+                status == "finished"
+                and getattr(session, "exit_code", None) in (0, None)
+                and final is not None
+                and bool(final.get("start"))
+                and (
+                    tools.kept_start is not None
+                    or (
+                        int(getattr(tools, "evaluations", 0) or 0) >= 1
+                        and bool(str(getattr(session, "final_text", "") or "").strip())
+                    )
+                )
+            )
+            has_valid_completion = bool(has_passing_final or clean_exit_kept_start)
             auto_ratchet_final = bool(final.get("auto_ratchet")) if final is not None else False
             auto_ws_ratchet_final = bool(final.get("auto_workspace_ratchet")) if final is not None else False
             gw_telem = _gateway_telemetry(session, gateway)
@@ -2206,7 +2240,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                     budget,
                     gateway=gateway,
                     workspace_edited=workspace_submission_edited,
-                    has_passing_override=has_passing_final,
+                    has_passing_override=has_valid_completion,
                 )
                 if status != "infra_failed"
                 else None
@@ -2226,7 +2260,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "accepted_submissions": accepted_submissions,
                 "auto_ratchet": auto_ratchet_final,
                 "auto_workspace_ratchet": auto_ws_ratchet_final,
-                "has_passing": has_passing_final,
+                "has_passing": has_valid_completion,
                 "kept_start": bool(tools.kept_start is not None and not has_passing_final),
                 "hard_stall_compensated_seconds": hard_comp_s,
                 "lost_seconds": lost_s,
@@ -2273,6 +2307,7 @@ def _run_episode(config: EpisodeConfig, ledger_path: Path, episode_id: str, root
                 "token_budget_hints_emitted": gw_telem["token_budget_hints_emitted"],
                 "pacing_hints_emitted": gw_telem["pacing_hints_emitted"],
                 "noop_hints_emitted": gw_telem["noop_hints_emitted"],
+                "noop_hard_errors_emitted": gw_telem["noop_hard_errors_emitted"],
                 "sse_degenerate_aborts": gw_telem["sse_degenerate_aborts"],
                 "main_sse_degenerate_aborts": gw_telem["main_sse_degenerate_aborts"],
                 "sse_degenerate_retries": gw_telem["sse_degenerate_retries"],

@@ -962,7 +962,7 @@ def compile_sequence_action_policy(
     def _has_explicit_rule(t_name: str, col_name: str, is_act: bool) -> bool:
         for tk in (t_name, "*"):
             t_map = norm_pol.get(tk)
-            if isinstance(t_map, Mapping) and (col_name in t_map or "*" in t_map):
+            if isinstance(t_map, Mapping) and (col_name in t_map or ("*" in t_map and is_act)):
                 return True
         return bool(is_act and (t_name in norm_mask or "*" in norm_mask))
 

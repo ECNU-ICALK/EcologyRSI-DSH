@@ -35,6 +35,7 @@ from .pareto import (
     extract_template_direct_scores,
     prediction_rms_distance,
 )
+from .records import is_same_run_reuse
 
 EVERY = "all"  # the key of every version's episodes together
 MAX_PAIRWISE_VERSIONS = 16  # cap O(V^2) pairwise blend comparisons to O(1) across long runs
@@ -247,7 +248,7 @@ def ensemble_scores(
                 entries.extend(stage.get("episodes") or ())
         entries.extend(round_.get("episodes") or ())
         for entry in entries:
-            if entry.get("reused"):
+            if is_same_run_reuse(entry):
                 continue
             if not (
                 entry.get("status") in SCORED_STATUSES

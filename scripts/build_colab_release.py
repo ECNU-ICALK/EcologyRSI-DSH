@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v38"
+DEFAULT_RELEASE = "v39"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -116,18 +116,20 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V32–V37 六路全量实跑逐条法医审计完成 P0-1..P0-3 与 P1-1..P1-2 架构根因闭环——"
-    "V38 落地分道接力赛马（Split-Lane Relay 根除毒丸传染）、全套平衡在任池化（Suite-Balanced Pooling）、"
-    "Relay S1 负 EB 保留与末段快通复核、按分组样本量离散感知主动控制门控与纯模板在任基线覆盖、"
-    "抗离群 Rule 3b + 强模板非退化对称性 + 4-ep VOI 预检 + Gen-0 跨运行同构复用 + 自适应 p90 留出预留、"
-    "Pareto 非劣效 runtime_speedup 采纳通道（严格低于 improved 优先级）；"
-    "彻底修复 V37 闭环（真实 TaskSpec 双胞胎列名置换不变性探针、HypothesisSpec 单一序列化防 94.7% 归因丢失、"
-    "antipatch 豁免可选导入守卫+全量列 token 扫描+否定感知解析、诚实剪刀差告警、第 7 态 HARD_GATE_BLOCKED_GAIN、"
-    "常驻 evidence/modules.md 与 scaffold_module 脚手架、calibration_pre 崩塌硬门控、NameError/TypeError 静默吞错快报、"
-    "去 0.10 主动控制抖动掩蔽与临界合规裕度预警、Mode A 笔记严格隔离）；"
-    "Mode B 落地子进程本地 TSFM 阶段缓存 + Broker 零拷贝指纹命中、O(1) 摘要绑定 collect() 终检、"
-    "成功/失败双计数器与 finally 遥测、高 pre→uq 落差自动在线重校准评测、下载前包 ABI 预检、"
-    "网关硬拒连续 no-op 与 429 AIMD 并发背压，以及 12h L4 Colab 超时保护。"
+    "基于 V37–V38 七路全量实跑逐条法医审计完成 P0-1..P0-4、P1-1..P1-3 与 P2-1..P2-2 根因闭环——"
+    "V39 落地全套/多数重度 calibration_pre 崩塌门控（单任务偶发退化降级预警不再误杀全套收益）"
+    "与 Draft 局部/外层分数严格隔离、"
+    "统一单控制器 429 AIMD（默认保底≥2并发、低档快速恢复、"
+    "STREAM_TIMEOUT<LOCAL_QUEUE_MAX_WAIT<CALL_TIMEOUT 与年龄保序队列）"
+    "及 clean exit=0 keep_start 防误判、非退化强模板采纳纳入 trivial_doc_edit 与低 N 随机基线展宽定向刷新（0.10）、"
+    "真实尺度（fit_len≥320）列名置换不变性探针 + Mode B 确定性 ecogym_models 桩 + "
+    "显式 target_covariate_pairings 与 antipatch 3 字符词干扫描、"
+    "100% 封顶不变性探针豁免误报与主动控制预警优先；"
+    "Mode B 落地通配符 action_policy 仅作用于 action 列、control_blind=True 结构化策略认证、"
+    "跨会话持久化 failed_packages ABI 预检、零配额 dry_run_custom_trainer 与只读 ecogym_train_sdk 宿主原语；"
+    "外循环落地经验失败率缩放留出预留、收尾期延迟非必要 VOI 复测、"
+    "variants/ 模块脚手架继承与 pareto_modularize 兜底通道、"
+    "以及 records.is_same_run_reuse 保留跨运行 Gen-0 复用证据。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -256,11 +258,11 @@ def _git_short_head(repo_root: Path) -> str:
 
 
 def list_release_source_files(repo_root: Path) -> list[str]:
-    """Return sorted relative POSIX paths for tracked ``src/`` + packaging metadata files."""
+    """Return sorted relative POSIX paths for tracked + untracked non-ignored ``src/`` + packaging files."""
 
     targets = [*TARBALL_TOP_DIRS, *TARBALL_TOP_FILES]
     proc = subprocess.run(
-        ["git", "ls-files", "-z", "--", *targets],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *targets],
         cwd=repo_root,
         capture_output=True,
         check=False,
@@ -272,7 +274,13 @@ def list_release_source_files(repo_root: Path) -> list[str]:
                 continue
             rel = raw.decode("utf-8")
             full = repo_root / rel
-            if full.is_file() and "__pycache__" not in full.parts and not rel.endswith((".pyc", ".pyo")):
+            if (
+                full.is_file()
+                and "__pycache__" not in full.parts
+                and not any(part.endswith(".egg-info") for part in full.parts)
+                and not rel.endswith((".pyc", ".pyo"))
+                and full.name != ".DS_Store"
+            ):
                 rels.append(rel)
     else:
         for top_file in TARBALL_TOP_FILES:
@@ -285,6 +293,7 @@ def list_release_source_files(repo_root: Path) -> list[str]:
                     if (
                         path.is_file()
                         and "__pycache__" not in path.parts
+                        and not any(part.endswith(".egg-info") for part in path.parts)
                         and not path.name.endswith((".pyc", ".pyo"))
                         and path.name != ".DS_Store"
                     ):

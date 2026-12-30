@@ -66,6 +66,7 @@ _SCHEMA_SPEC_KEYS: frozenset[str] = frozenset({
     "horizons",
     "known_future_columns",
     "future_pairings",
+    "target_covariate_pairings",
 })
 _HORIZON_VAR_NAMES: frozenset[str] = frozenset({
     "h",
@@ -154,13 +155,23 @@ _GENERIC_SCHEMA_TOKENS: frozenset[str] = frozenset({
     "delta", "diff", "rate", "ratio", "level", "trend", "drift", "shift",
     "lag", "lags", "lead", "leads", "roll", "rolling", "window", "season",
     "season_steps", "history_steps", "known_future_columns", "known_future_specs",
-    "future_pairings", "vintage", "true", "false", "none", "null", "nan",
+    "future_pairings", "target_covariate_pairings", "vintage", "true", "false", "none", "null", "nan",
     "float", "int", "str", "list", "dict", "bool", "type", "kind", "scope",
     "status", "error", "errors", "score", "scores", "pred", "preds", "model",
     "resid", "residual", "base", "anchor", "norm", "linear", "ridge", "tree",
     "next", "prev", "curr", "current", "last", "first", "init", "start", "end",
     "total", "all", "any", "high", "low", "upper", "lower", "left", "right",
     "input", "output", "signal", "sensor", "raw", "clean", "valid", "test", "train",
+    "stat", "stats", "log", "day", "days", "row", "rows", "key", "keys", "len",
+    "set", "get", "fit", "pre", "out", "avg", "run", "new", "old", "top", "not",
+    "and", "for", "pos", "neg", "err", "res", "gap", "obs", "sim", "est", "ref",
+    "aux", "dim", "eps", "tol", "cap", "bin", "map", "tag", "sec", "hrs", "use",
+    "mid", "net", "box", "cut", "add", "sub", "div", "mul", "abs", "pow", "sin",
+    "cos", "exp", "pct", "num", "cnt", "now", "cur", "act", "env", "tgt", "src",
+    "dst", "tmp", "dir", "cfg", "arg", "opt", "vec", "mat", "arr", "mod", "rec",
+    "seg", "cal", "rel", "req", "buf", "msg", "fmt", "pat", "txt", "inc", "dec",
+    "oof", "snr", "voi", "ood", "age", "one", "two", "per", "via", "has", "was",
+    "are", "can", "may", "off", "yes", "non", "inf",
 })
 
 
@@ -425,34 +436,40 @@ def _is_silent_fallback_handler(handler: ast.ExceptHandler, *, try_node: ast.AST
     return True
 
 
+def _is_distinctive_schema_token(tok: str) -> bool:
+    if len(tok) < 3 or tok in _GENERIC_SCHEMA_TOKENS or tok.isdigit():
+        return False
+    return any(ch.isalpha() for ch in tok)
+
+
 def _normalize_schema_tokens(tokens: Sequence[str]) -> set[str]:
-    """Normalize suite column names/stems into non-generic lowercase tokens (len >= 4)."""
+    """Normalize suite column names/stems into non-generic lowercase tokens (len >= 3)."""
 
     out: set[str] = set()
     for raw in tokens or ():
         full = str(raw).strip().lower()
-        if len(full) >= 4 and full not in _GENERIC_SCHEMA_TOKENS:
+        if _is_distinctive_schema_token(full):
             out.add(full)
         for chunk in re.split(r"[^a-z0-9_]+", full):
-            if len(chunk) >= 4 and chunk not in _GENERIC_SCHEMA_TOKENS:
+            if _is_distinctive_schema_token(chunk):
                 out.add(chunk)
             for sub in re.split(r"[^a-z0-9]+", chunk):
-                if len(sub) >= 4 and sub not in _GENERIC_SCHEMA_TOKENS:
+                if _is_distinctive_schema_token(sub):
                     out.add(sub)
     return out
 
 
 def _stem_match_in_literal(literal: str, stems: set[str]) -> str | None:
     low = literal.strip().lower()
-    if len(low) < 4:
+    if len(low) < 3:
         return None
     if low in stems:
         return low
     for tok in re.split(r"[^a-z0-9_]+", low):
-        if len(tok) >= 4 and tok in stems:
+        if len(tok) >= 3 and tok in stems:
             return tok
         for sub_tok in re.split(r"[^a-z0-9]+", tok):
-            if len(sub_tok) >= 4 and sub_tok in stems:
+            if len(sub_tok) >= 3 and sub_tok in stems:
                 return sub_tok
     return None
 
@@ -462,13 +479,14 @@ def _schema_token_match_in_literal(
     tokens: set[str],
     *,
     allow_regex_prefix: bool = False,
+    allow_prefix_stem: bool = False,
 ) -> str | None:
     """Match a literal or regex pattern against normalized non-generic suite ``schema_tokens``."""
 
     if not tokens or not literal:
         return None
     raw = literal.strip()
-    if len(raw) < 4:
+    if len(raw) < 3:
         return None
     low = raw.lower()
     if low in tokens and low not in _GENERIC_SCHEMA_TOKENS:
@@ -478,21 +496,23 @@ def _schema_token_match_in_literal(
         cleaned = _REGEX_FLAG_GROUP_RE.sub(" ", cleaned)
         cleaned = _REGEX_CHARCLASS_RE.sub(" ", cleaned)
         cleaned = _REGEX_ESCAPE_RE.sub(" ", cleaned)
+    prefix_ok = bool(allow_regex_prefix or allow_prefix_stem)
+    min_prefix_len = 4 if allow_prefix_stem else 5
     for chunk in re.split(r"[^a-z0-9_]+", cleaned):
-        if len(chunk) >= 4 and chunk not in _GENERIC_SCHEMA_TOKENS:
+        if _is_distinctive_schema_token(chunk):
             if chunk in tokens:
                 return chunk
-            if allow_regex_prefix and len(chunk) >= 5 and chunk.isalpha():
+            if prefix_ok and len(chunk) >= min_prefix_len and chunk.isalpha():
                 for tok in tokens:
-                    if tok.startswith(chunk) or f"_{chunk}" in tok:
+                    if len(tok) > len(chunk) and (tok.startswith(chunk) or f"_{chunk}" in tok):
                         return chunk
         for sub_tok in re.split(r"[^a-z0-9]+", chunk):
-            if len(sub_tok) >= 4 and sub_tok not in _GENERIC_SCHEMA_TOKENS:
+            if _is_distinctive_schema_token(sub_tok):
                 if sub_tok in tokens:
                     return sub_tok
-                if allow_regex_prefix and len(sub_tok) >= 5 and sub_tok.isalpha():
+                if prefix_ok and len(sub_tok) >= min_prefix_len and sub_tok.isalpha():
                     for tok in tokens:
-                        if tok.startswith(sub_tok) or f"_{sub_tok}" in tok:
+                        if len(tok) > len(sub_tok) and (tok.startswith(sub_tok) or f"_{sub_tok}" in tok):
                             return sub_tok
     return None
 
@@ -541,28 +561,35 @@ def analyze_patch_smells(
     except SyntaxError:
         return []
 
-    norm_stems = {str(s).strip().lower() for s in target_stems if len(str(s).strip()) >= 4}
+    norm_stems = {str(s).strip().lower() for s in target_stems if len(str(s).strip()) >= 3}
     norm_schema = _normalize_schema_tokens((*target_stems, *schema_tokens))
     smells: list[PatchSmell] = []
-    seen_keys: set[tuple[str, int]] = set()
+    seen_keys: set[tuple[str, int, str]] = set()
     stem_lines: set[int] = set()
+    schema_tokens_per_line: dict[int, set[str]] = {}
 
-    def _emit(kind: str, lineno: int, message: str, suggestion: str) -> None:
-        key = (kind, int(lineno))
+    def _emit(kind: str, lineno: int, message: str, suggestion: str, *, token: str = "") -> None:
+        key = (kind, int(lineno), token)
         if key not in seen_keys:
             seen_keys.add(key)
             smells.append(PatchSmell(kind=kind, path=path, lineno=int(lineno), message=message, suggestion=suggestion))
 
     def _emit_schema_token(lineno: int, matched: str, context_label: str) -> None:
-        if int(lineno) in stem_lines:
+        line_i = int(lineno)
+        if line_i in stem_lines:
             return
-        stem_lines.add(int(lineno))
+        seen_on_line = schema_tokens_per_line.setdefault(line_i, set())
+        if matched in seen_on_line or len(seen_on_line) >= 3:
+            return
+        seen_on_line.add(matched)
         _emit(
             "schema_token_hardcoding",
-            lineno,
+            line_i,
             f"在{context_label}中直接硬编码了套件列名/词干字面量 `{matched}`",
-            "请改用 `spec['targets']`、`spec['columns']` 的 role 元数据、`spec['future_pairings']` "
+            "请改用 `spec['targets']`、`spec['columns']` 的 role 元数据、"
+            "`spec['future_pairings']`、`spec['target_covariate_pairings']` "
             "或无列名依赖的统计角色识别，避免换列名后失效。",
+            token=matched,
         )
 
     # Track elif-child If nodes so each if/elif chain is analyzed once from its root.
@@ -605,13 +632,14 @@ def analyze_patch_smells(
                                     "避免针对具体列名打补丁。",
                                 )
                                 break
-                elif norm_schema:
+                if norm_schema:
                     for sub in ast.walk(test):
                         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                            matched = _schema_token_match_in_literal(sub.value, norm_schema)
+                            matched = _schema_token_match_in_literal(
+                                sub.value, norm_schema, allow_prefix_stem=True
+                            )
                             if matched is not None:
                                 _emit_schema_token(getattr(sub, "lineno", t_start), matched, "条件分支")
-                                break
 
         # 2. Hardcoded literal horizon ladder (if h == 1 ... elif h == 6 ... elif h == 24 ...)
         if isinstance(node, ast.If) and id(node) not in elif_children:
@@ -684,7 +712,7 @@ def analyze_patch_smells(
                         if _lines_intersect(d_line, d_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(item.value))
                             matched = _schema_token_match_in_literal(
-                                item.value, norm_schema, allow_regex_prefix=is_rx
+                                item.value, norm_schema, allow_regex_prefix=is_rx, allow_prefix_stem=True
                             )
                             if matched is not None:
                                 _emit_schema_token(d_line, matched, "字面量映射表")
@@ -696,7 +724,7 @@ def analyze_patch_smells(
                         if _lines_intersect(e_line, e_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(elt.value))
                             matched = _schema_token_match_in_literal(
-                                elt.value, norm_schema, allow_regex_prefix=is_rx
+                                elt.value, norm_schema, allow_regex_prefix=is_rx, allow_prefix_stem=True
                             )
                             if matched is not None:
                                 _emit_schema_token(e_line, matched, "字面量列/模式集合")

@@ -224,7 +224,7 @@ class TestV26SessionTelemetryAndStateMachine(unittest.TestCase):
             "tool_loop_reason",
             "mcp_tools_missing", "budget_hints_emitted",
             "zero_eval_checkpoints_emitted", "token_budget_hints_emitted",
-            "pacing_hints_emitted", "noop_hints_emitted",
+            "pacing_hints_emitted", "noop_hints_emitted", "noop_hard_errors_emitted",
             "slow_call_count", "excess_slow_wait_seconds", "llm_wait_seconds",
             "active_stream_seconds", "qualifying_output_tokens",
         )

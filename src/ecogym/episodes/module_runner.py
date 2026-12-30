@@ -290,6 +290,7 @@ import os
 import random
 import sys
 import traceback
+import types
 
 import numpy as np
 import pandas as pd
@@ -302,6 +303,8 @@ sys.stdout = sys.stderr
 stage_dir = sys.argv[1]
 sys.path.insert(0, stage_dir)
 
+_MODE_B_STUB_STATE = {"used": False, "accessed_keys": set()}
+
 
 def _send(obj):
     proto.write(json.dumps(obj, ensure_ascii=False, allow_nan=False) + "\n")
@@ -310,13 +313,734 @@ def _send(obj):
 
 def _is_mode_b_missing_error(exc):
     msg = f"{type(exc).__name__}: {exc}".lower()
-    if isinstance(exc, (ImportError, ModuleNotFoundError)) and "ecogym_models" in msg:
-        return True
-    if "ecogym_models" in msg and ("broker" in msg or "rpc" in msg or "not available" in msg or "no module" in msg):
-        return True
     if "ecogym_model_broker" in msg:
         return True
+    if "ecogym_models" in msg and ("broker" in msg or "rpc" in msg) and "unmockable" in msg:
+        return True
     return False
+
+
+def _install_mode_b_stub():
+    if os.environ.get("ECOGYM_MODEL_BROKER"):
+        return False
+    if "ecogym_models" in sys.modules:
+        return False
+
+    stub = types.ModuleType("ecogym_models")
+
+    class ModelToolError(RuntimeError):
+        pass
+
+    def _record_keys(raw):
+        if isinstance(raw, str):
+            _MODE_B_STUB_STATE["accessed_keys"].add(raw)
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, str):
+                    _MODE_B_STUB_STATE["accessed_keys"].add(item)
+        elif isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str):
+                    _MODE_B_STUB_STATE["accessed_keys"].add(k)
+                _record_keys(v)
+
+    def _extract_hist(obj, spec=None, history_columns=None):
+        _record_keys(history_columns)
+        if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
+            cols = [str(c) for c in obj.columns]
+            mat = obj.to_numpy(dtype=np.float64, copy=False)
+            return np.atleast_2d(mat), cols
+        if isinstance(obj, dict):
+            for k in ("history", "history_tail", "values", "payload", "X_test"):
+                if k in obj and obj[k] is not None:
+                    return _extract_hist(obj[k], spec=spec, history_columns=history_columns)
+            cols = [str(k) for k in obj.keys()]
+            arrs = [np.asarray(v, dtype=np.float64).reshape(-1) for v in obj.values()]
+            if arrs:
+                return np.column_stack(arrs), cols
+        arr = np.asarray(obj, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        cols = [str(c) for c in (history_columns or ())]
+        if not cols and isinstance(spec, dict):
+            cols = [str(c["name"]) if isinstance(c, dict) else str(c) for c in (spec.get("columns") or ())]
+        return arr, cols
+
+    def _last_finite_slice(arr):
+        if arr.shape[0] <= 0:
+            return None
+        for idx in range(arr.shape[0] - 1, -1, -1):
+            if np.any(np.isfinite(arr[idx])):
+                return arr[idx]
+        return arr[-1]
+
+    def _extract_fut(obj, future_columns=None):
+        _record_keys(future_columns)
+        if obj is None:
+            return None, []
+        if hasattr(obj, "columns") and hasattr(obj, "to_numpy"):
+            cols = [str(c) for c in obj.columns]
+            mat = obj.to_numpy(dtype=np.float64, copy=False)
+            return np.atleast_2d(mat), cols
+        if isinstance(obj, dict):
+            cols = [str(c) for c in (future_columns or ())] if future_columns else [str(k) for k in obj.keys()]
+            raw_vals = []
+            used_cols = []
+            for k in cols:
+                if k in obj and obj[k] is not None:
+                    raw_vals.append(np.asarray(obj[k], dtype=np.float64))
+                    used_cols.append(k)
+            if not raw_vals:
+                return None, []
+            if any(v.ndim >= 2 for v in raw_vals):
+                arrs_2d = [v if v.ndim >= 2 else v[:, None] for v in raw_vals]
+                min_t = min(v.shape[0] for v in arrs_2d)
+                if min_t <= 0:
+                    return None, used_cols
+                pick_t = min_t - 1
+                for idx in range(min_t - 1, -1, -1):
+                    if any(np.any(np.isfinite(v[idx])) for v in arrs_2d):
+                        pick_t = idx
+                        break
+                slices = [np.asarray(v[pick_t], dtype=np.float64).reshape(-1) for v in arrs_2d]
+                min_h = min(s.size for s in slices)
+                if min_h <= 0:
+                    return None, used_cols
+                return np.column_stack([s[:min_h] for s in slices]), used_cols
+            arrs_1d = [v.reshape(-1) for v in raw_vals]
+            min_len = min(a.size for a in arrs_1d)
+            if min_len <= 0:
+                return None, used_cols
+            return np.column_stack([a[:min_len] for a in arrs_1d]), used_cols
+        if (
+            isinstance(obj, (list, tuple))
+            and len(obj) > 0
+            and not isinstance(obj[0], (int, float, np.number))
+            and (hasattr(obj[0], "columns") or isinstance(obj[0], dict))
+        ):
+            for item in reversed(obj):
+                if item is not None:
+                    return _extract_fut(item, future_columns=future_columns)
+            return None, []
+        arr = np.asarray(obj, dtype=np.float64)
+        cols = [str(c) for c in (future_columns or ())]
+        if arr.ndim == 0:
+            return arr.reshape(1, 1), cols
+        if arr.ndim == 1:
+            return arr[:, None], cols
+        if arr.ndim == 3:
+            sliced = _last_finite_slice(arr)
+            if sliced is None:
+                return None, cols
+            return np.atleast_2d(sliced), cols
+        if arr.ndim > 3:
+            return arr.reshape(-1, arr.shape[-1]), cols
+        return arr, cols
+
+    def _resolve_mask_indices(spec, fut_cols, mask_future_columns=None, mask_future_roles=None):
+        _record_keys(mask_future_columns)
+        masked = set()
+        f_idx = {c: i for i, c in enumerate(fut_cols)}
+        if mask_future_columns:
+            for col in mask_future_columns:
+                sc = str(col)
+                if sc in f_idx:
+                    masked.add(f_idx[sc])
+        if mask_future_roles and isinstance(spec, dict):
+            role_set = {str(r).strip().lower() for r in mask_future_roles if str(r).strip()}
+            for fspec in (spec.get("known_future_specs") or ()):
+                if isinstance(fspec, dict):
+                    fn = str(fspec.get("name") or "")
+                    fr = str(fspec.get("role") or "").strip().lower()
+                    if fn in f_idx and fr in role_set:
+                        masked.add(f_idx[fn])
+        return masked
+
+    def _positional_forecast(
+        hist_mat,
+        hist_cols,
+        fut_mat,
+        fut_cols,
+        spec,
+        *,
+        mask_future_columns=None,
+        mask_future_roles=None,
+        control_mask=None,
+        use_known_future=None,
+    ):
+        _MODE_B_STUB_STATE["used"] = True
+        _record_keys(control_mask)
+        targets = list(spec.get("targets") or ()) if isinstance(spec, dict) else []
+        horizons = [int(h) for h in (spec.get("horizons") or (1,))] if isinstance(spec, dict) else [1]
+        h_idx = {c: i for i, c in enumerate(hist_cols)}
+        f_idx = {c: i for i, c in enumerate(fut_cols)}
+        global_masked = _resolve_mask_indices(
+            spec, fut_cols, mask_future_columns=mask_future_columns, mask_future_roles=mask_future_roles
+        )
+        ctrl_mask_map = {}
+        if isinstance(control_mask, dict):
+            for tk, cols in control_mask.items():
+                ctrl_mask_map[str(tk)] = {
+                    f_idx[str(c)] for c in (cols or ()) if str(c) in f_idx
+                }
+        wildcard_ctrl = ctrl_mask_map.get("*", set())
+
+        if not targets:
+            row = hist_mat[-1] if hist_mat.shape[0] > 0 else np.zeros(1, dtype=np.float64)
+            finite_vals = row[np.isfinite(row)]
+            base = float(np.mean(finite_vals)) if finite_vals.size else 0.0
+            return np.full((len(horizons),), base, dtype=np.float64)
+
+        out = {}
+        for ti, tname in enumerate(targets):
+            c_idx = h_idx.get(tname, ti if ti < hist_mat.shape[1] else 0)
+            col_vals = hist_mat[:, c_idx] if hist_mat.shape[1] > c_idx else np.zeros(1, dtype=np.float64)
+            fin = col_vals[np.isfinite(col_vals)]
+            y_last = float(fin[-1]) if fin.size else 0.0
+            y_mean = float(np.mean(fin[-min(len(fin), 12):])) if fin.size else y_last
+            y_prev = float(fin[-2]) if fin.size >= 2 else y_last
+            t_masked = global_masked | wildcard_ctrl | ctrl_mask_map.get(tname, set())
+            preds_t = []
+            for hi, _h in enumerate(horizons):
+                val = 0.72 * y_last + 0.28 * y_mean + 0.05 * (y_last - y_prev) / float(hi + 1)
+                if fut_mat is not None and fut_mat.size > 0 and use_known_future is not False:
+                    f_row_idx = min(hi, fut_mat.shape[0] - 1)
+                    f_contrib = 0.0
+                    f_count = 0
+                    for fj in range(fut_mat.shape[1]):
+                        if fj in t_masked:
+                            continue
+                        fv = float(fut_mat[f_row_idx, fj])
+                        if np.isfinite(fv):
+                            w = 0.14 if (fj % 2 == 0) else -0.09
+                            f_contrib += w * fv
+                            f_count += 1
+                    if f_count > 0:
+                        val += f_contrib / float(f_count)
+                preds_t.append(float(val))
+            out[tname] = preds_t
+        return out
+
+    def forecast_tsfm(
+        model_id,
+        history,
+        spec,
+        *,
+        future=None,
+        use_raw_history=True,
+        use_known_future=None,
+        mask_future_columns=None,
+        mask_future_roles=None,
+        covariates=None,
+        future_covariates=None,
+        future_to_past_col_map=None,
+        context_length=512,
+        max_covariates=None,
+        **params,
+    ):
+        del model_id, use_raw_history, covariates, future_to_past_col_map, context_length, max_covariates
+        eff_fut = future if future is not None else future_covariates
+        hist_mat, hist_cols = _extract_hist(history, spec=spec)
+        fut_mat, fut_cols = _extract_fut(eff_fut)
+        m_cols = list(mask_future_columns or ())
+        for alt_k in ("masked_future_columns", "mask_future_columns"):
+            alt_v = params.get(alt_k)
+            if isinstance(alt_v, (list, tuple)):
+                m_cols.extend(alt_v)
+        m_roles = mask_future_roles if mask_future_roles is not None else params.get("mask_future_roles")
+        return _positional_forecast(
+            hist_mat,
+            hist_cols,
+            fut_mat,
+            fut_cols,
+            spec,
+            mask_future_columns=m_cols or None,
+            mask_future_roles=m_roles,
+            use_known_future=use_known_future,
+        )
+
+    def predict_artifact(
+        digest,
+        payload,
+        *,
+        future=None,
+        history_columns=None,
+        future_columns=None,
+        segment_id=None,
+        spec=None,
+        mask_future_columns=None,
+        control_mask=None,
+    ):
+        del digest, segment_id
+        eff_fut = future
+        if eff_fut is None and isinstance(payload, dict):
+            eff_fut = payload.get("future") if payload.get("future") is not None else payload.get("future_covariates")
+        hist_mat, hist_cols = _extract_hist(payload, spec=spec, history_columns=history_columns)
+        fut_mat, fut_cols = _extract_fut(eff_fut, future_columns=future_columns)
+        if not fut_cols and isinstance(spec, dict):
+            fut_cols = [str(c) for c in (spec.get("known_future_columns") or ())]
+        return _positional_forecast(
+            hist_mat,
+            hist_cols,
+            fut_mat,
+            fut_cols,
+            spec,
+            mask_future_columns=mask_future_columns,
+            control_mask=control_mask,
+        )
+
+    def predict_artifact_batch(
+        digest,
+        items,
+        *,
+        origins=None,
+        origin_indices=None,
+        future=None,
+        history_columns=None,
+        future_columns=None,
+        segment_id=None,
+        spec=None,
+        mask_future_columns=None,
+        control_mask=None,
+    ):
+        raw_origins = origins if origins is not None else origin_indices
+        if raw_origins is not None:
+            origins_list = [int(o) for o in raw_origins]
+            if not origins_list:
+                return []
+            hist_mat, hist_cols = _extract_hist(items, spec=spec, history_columns=history_columns)
+            eff_fut_cols = [str(c) for c in (future_columns or ())] if future_columns else None
+            per_origin_futs = None
+            fut_arr = None
+            if future is not None:
+                if isinstance(future, dict):
+                    f_names = list(eff_fut_cols) if eff_fut_cols else [str(c) for c in future.keys()]
+                    mats_f = []
+                    used_f = []
+                    for fn in f_names:
+                        if fn in future and future[fn] is not None:
+                            fa_c = np.asarray(future[fn], dtype=np.float64)
+                            if fa_c.ndim == 1:
+                                fa_c = fa_c[:, None]
+                            mats_f.append(fa_c)
+                            used_f.append(fn)
+                    if mats_f:
+                        if not eff_fut_cols:
+                            eff_fut_cols = used_f
+                        fut_arr = np.stack(mats_f, axis=-1)
+                elif (
+                    isinstance(future, (list, tuple))
+                    and len(future) == len(origins_list)
+                    and not isinstance(future[0], (int, float, np.number))
+                ):
+                    per_origin_futs = future
+                else:
+                    fut_arr = np.asarray(future, dtype=np.float64)
+            out = []
+            for idx_i, o in enumerate(origins_list):
+                oi = max(0, min(int(o), hist_mat.shape[0] - 1)) if hist_mat.shape[0] > 0 else 0
+                f_slice = None
+                if per_origin_futs is not None:
+                    f_slice = per_origin_futs[idx_i]
+                elif fut_arr is not None and fut_arr.size > 0:
+                    if fut_arr.ndim == 3:
+                        if fut_arr.shape[0] == hist_mat.shape[0] and fut_arr.shape[0] > oi:
+                            f_slice = fut_arr[oi]
+                        elif fut_arr.shape[0] == len(origins_list):
+                            f_slice = fut_arr[idx_i]
+                        else:
+                            f_slice = fut_arr[oi if fut_arr.shape[0] > oi else min(idx_i, fut_arr.shape[0] - 1)]
+                    elif fut_arr.ndim == 2:
+                        is_single_col_per_row = (
+                            fut_arr.shape[0] == hist_mat.shape[0]
+                            and fut_arr.shape[0] > oi
+                            and (not eff_fut_cols or len(eff_fut_cols) == 1)
+                        )
+                        f_slice = fut_arr[oi][:, None] if is_single_col_per_row else fut_arr
+                out.append(
+                    predict_artifact(
+                        digest,
+                        hist_mat[: oi + 1],
+                        future=f_slice,
+                        history_columns=hist_cols,
+                        future_columns=eff_fut_cols,
+                        segment_id=segment_id,
+                        spec=spec,
+                        mask_future_columns=mask_future_columns,
+                        control_mask=control_mask,
+                    )
+                )
+            return out
+        out_items = []
+        for i, it in enumerate(items or ()):
+            it_fut = future[i] if isinstance(future, (list, tuple)) and i < len(future) else future
+            it_hcols = history_columns
+            it_fcols = future_columns
+            it_spec = spec
+            it_mf = mask_future_columns
+            it_cm = control_mask
+            it_payload = it
+            if isinstance(it, dict) and "payload" in it:
+                it_payload = it["payload"]
+                if it.get("future") is not None:
+                    it_fut = it.get("future")
+                if it.get("history_columns") is not None:
+                    it_hcols = it.get("history_columns")
+                if it.get("future_columns") is not None:
+                    it_fcols = it.get("future_columns")
+                if it.get("spec") is not None:
+                    it_spec = it.get("spec")
+                if it.get("mask_future_columns") is not None:
+                    it_mf = it.get("mask_future_columns")
+                if it.get("control_mask") is not None:
+                    it_cm = it.get("control_mask")
+            out_items.append(
+                predict_artifact(
+                    digest,
+                    it_payload,
+                    future=it_fut,
+                    history_columns=it_hcols,
+                    future_columns=it_fcols,
+                    segment_id=segment_id,
+                    spec=it_spec,
+                    mask_future_columns=it_mf,
+                    control_mask=it_cm,
+                )
+            )
+        return out_items
+
+    def adapt_artifact_on_history(
+        digest,
+        history,
+        spec,
+        *,
+        future=None,
+        history_columns=None,
+        future_columns=None,
+        segment_id=None,
+        mask_future_columns=None,
+        control_mask=None,
+        ridge_alpha=16.0,
+        max_origins=96,
+        min_origins=12,
+    ):
+        del segment_id
+        eff_alpha = max(0.0, float(ridge_alpha))
+        eff_max_origins = max(1, int(max_origins))
+        eff_min_origins = max(2, int(min_origins))
+        _MODE_B_STUB_STATE["used"] = True
+        _record_keys(history_columns)
+        _record_keys(future_columns)
+        _record_keys(mask_future_columns)
+        _record_keys(control_mask)
+        hist_mat, hist_cols = _extract_hist(history, spec=spec, history_columns=history_columns)
+        fut_mat, fut_cols = _extract_fut(future, future_columns=future_columns)
+        probe_out = _positional_forecast(
+            hist_mat,
+            hist_cols,
+            fut_mat,
+            fut_cols,
+            spec,
+            mask_future_columns=mask_future_columns,
+            control_mask=control_mask,
+        )
+        targets = [str(t) for t in (spec.get("targets") or ())] if isinstance(spec, dict) else []
+        horizons = [int(h) for h in (spec.get("horizons") or (1,))] if isinstance(spec, dict) else [1]
+        n_rows = int(hist_mat.shape[0]) if hist_mat.ndim == 2 else 0
+        min_h = min(horizons) if horizons else 1
+        n_avail = max(0, n_rows - min_h - 1)
+        n_orig = min(eff_max_origins, n_avail)
+        is_cal = bool(targets and horizons and n_orig >= eff_min_origins)
+        params = {}
+        for t in targets:
+            pvals = probe_out.get(t, [0.0] * len(horizons)) if isinstance(probe_out, dict) else [0.0] * len(horizons)
+            t_cells = []
+            for hi, h in enumerate(horizons):
+                pv = float(pvals[hi]) if hi < len(pvals) else 0.0
+                b_val = round(0.01 * pv, 8) if (is_cal and np.isfinite(pv)) else 0.0
+                t_cells.append({
+                    "horizon": int(h),
+                    "a": 1.0,
+                    "b": b_val,
+                    "n": int(n_orig) if is_cal else 0,
+                    "raw_skill": 0.04 if is_cal else None,
+                    "calibrated_skill": 0.06 if is_cal else None,
+                    "recommended_weight": 0.25 if is_cal else 0.0,
+                })
+            params[t] = t_cells
+        return {
+            "digest": str(digest),
+            "calibrated": is_cal,
+            "n_origins": int(n_orig),
+            "targets": targets,
+            "horizons": horizons,
+            "ridge_alpha": eff_alpha,
+            "oof_skill_raw": 0.04 if is_cal else None,
+            "oof_skill_calibrated": 0.06 if is_cal else None,
+            "recommended_weight": 0.25 if is_cal else 0.0,
+            "params": params,
+        }
+
+    def apply_artifact_calibration(preds, calibrator):
+        _MODE_B_STUB_STATE["used"] = True
+        if (
+            not isinstance(calibrator, dict)
+            or not isinstance(calibrator.get("params"), dict)
+            or not calibrator["params"]
+        ):
+            if isinstance(preds, dict):
+                return {str(k): [float("nan") if v is None else float(v) for v in vals] for k, vals in preds.items()}
+            return preds
+        params = calibrator["params"]
+        if isinstance(preds, dict):
+            out = {}
+            for k, raw_vals in preds.items():
+                vals = [float("nan") if v is None else float(v) for v in raw_vals]
+                cl = params.get(str(k))
+                if not isinstance(cl, (list, tuple)):
+                    out[str(k)] = vals
+                    continue
+                out[str(k)] = [
+                    max(0.0, float(cl[i].get("a", 1.0))) * fv + float(cl[i].get("b", 0.0))
+                    if i < len(cl) and isinstance(cl[i], dict) and np.isfinite(fv)
+                    else fv
+                    for i, fv in enumerate(vals)
+                ]
+            return out
+        try:
+            arr = np.asarray(preds, dtype=np.float64).copy()
+        except (TypeError, ValueError):
+            return preds
+        cal_targets = [str(t) for t in (calibrator.get("targets") or ())]
+        if arr.ndim == 1 and len(cal_targets) == 1:
+            cl = params.get(cal_targets[0]) or ()
+            for hi in range(min(arr.shape[0], len(cl))):
+                if isinstance(cl[hi], dict) and np.isfinite(float(arr[hi])):
+                    arr[hi] = max(0.0, float(cl[hi].get("a", 1.0))) * arr[hi] + float(cl[hi].get("b", 0.0))
+            return arr
+        if arr.ndim == 2:
+            for ti, t_name in enumerate(cal_targets[: arr.shape[0]]):
+                cl = params.get(t_name) or ()
+                for hi in range(min(arr.shape[1], len(cl))):
+                    if isinstance(cl[hi], dict) and np.isfinite(float(arr[ti, hi])):
+                        arr[ti, hi] = max(0.0, float(cl[hi].get("a", 1.0))) * arr[ti, hi] + float(cl[hi].get("b", 0.0))
+            return arr
+        return preds
+
+    _tabular_store = {}
+
+    def fit_tabular(model_id, X_train, y_train, **params):
+        del model_id, params
+        _MODE_B_STUB_STATE["used"] = True
+        X = np.atleast_2d(np.asarray(X_train, dtype=np.float64))
+        y = np.asarray(y_train, dtype=np.float64).reshape(-1)
+        X_clean = np.nan_to_num(X, nan=0.0)
+        y_clean = np.nan_to_num(y, nan=0.0)
+        n_f = X_clean.shape[1]
+        A = X_clean.T @ X_clean + 1.0 * np.eye(n_f)
+        b = X_clean.T @ y_clean
+        w = np.linalg.solve(A, b) if n_f > 0 else np.zeros(0, dtype=np.float64)
+        bias = float(np.mean(y_clean - X_clean @ w)) if y_clean.size else 0.0
+        handle = f"stub_tab_{len(_tabular_store)}"
+        _tabular_store[handle] = (w, bias)
+        return handle
+
+    def predict_tabular(handle, X_test):
+        _MODE_B_STUB_STATE["used"] = True
+        w, bias = _tabular_store.get(str(handle), (np.zeros(0, dtype=np.float64), 0.0))
+        X = np.nan_to_num(np.atleast_2d(np.asarray(X_test, dtype=np.float64)), nan=0.0)
+        if w.size == X.shape[1]:
+            return (X @ w + bias).astype(np.float64)
+        return np.full((X.shape[0],), bias, dtype=np.float64)
+
+    def predict_tabular_batch(requests):
+        out = []
+        for req in (requests or ()):
+            if isinstance(req, dict):
+                out.append(predict_tabular(req["handle"], req["X_test"]))
+            else:
+                out.append(predict_tabular(req[0], req[1]))
+        return out
+
+    _seq_store = {}
+
+    def fit_sequence(
+        trainer_id,
+        history,
+        spec,
+        *,
+        future=None,
+        future_columns=None,
+        segment_id=None,
+        action_monotonicity=None,
+        two_stage_orthogonal=False,
+        control_blind=False,
+        config=None,
+        seed=0,
+        **extra,
+    ):
+        del trainer_id, segment_id, action_monotonicity, two_stage_orthogonal, seed, extra
+        _MODE_B_STUB_STATE["used"] = True
+        _record_keys(future_columns)
+        cfg = dict(config) if isinstance(config, dict) else {}
+        _record_keys(cfg.get("action_policy"))
+        _record_keys(cfg.get("control_mask"))
+        _extract_hist(history, spec=spec)
+        _extract_fut(future, future_columns=future_columns)
+        handle = f"stub_seq_{len(_seq_store)}"
+        _seq_store[handle] = {
+            "spec": dict(spec) if isinstance(spec, dict) else {},
+            "control_blind": bool(control_blind or cfg.get("control_blind")),
+            "control_mask": cfg.get("control_mask") if isinstance(cfg.get("control_mask"), dict) else None,
+        }
+        return handle
+
+    def predict_sequence(
+        handle,
+        history_tail,
+        *,
+        future=None,
+        future_columns=None,
+        segment_id=None,
+        spec=None,
+        **extra,
+    ):
+        del segment_id, extra
+        _MODE_B_STUB_STATE["used"] = True
+        _record_keys(future_columns)
+        meta = _seq_store.get(str(handle), {})
+        eff_spec = spec if isinstance(spec, dict) else meta.get("spec")
+        hist_mat, hist_cols = _extract_hist(history_tail, spec=eff_spec)
+        fut_mat, fut_cols = _extract_fut(future, future_columns=future_columns)
+        if not fut_cols and isinstance(eff_spec, dict):
+            fut_cols = [str(c) for c in (eff_spec.get("known_future_columns") or ())]
+        m_roles = ["action"] if meta.get("control_blind") else None
+        return _positional_forecast(
+            hist_mat,
+            hist_cols,
+            fut_mat,
+            fut_cols,
+            eff_spec,
+            mask_future_roles=m_roles,
+            control_mask=meta.get("control_mask"),
+        )
+
+    def fit_custom_model(
+        script_source,
+        history,
+        spec,
+        *,
+        future=None,
+        segment_id=None,
+        config=None,
+        timeout=180.0,
+        **extra,
+    ):
+        del script_source, timeout, extra
+        return fit_sequence("custom", history, spec, future=future, segment_id=segment_id, config=config)
+
+    def predict_custom_model(handle, history, spec=None, *, future=None, segment_id=None, **extra):
+        del extra
+        return predict_sequence(handle, history, future=future, segment_id=segment_id, spec=spec)
+
+    def list_available(*, include_unsafe=False):
+        del include_unsafe
+        _MODE_B_STUB_STATE["used"] = True
+        return {"tsfm": [], "tabular": [], "sequence": [], "artifacts": []}
+
+    def list_acquired_models():
+        _MODE_B_STUB_STATE["used"] = True
+        return []
+
+    def list_acquired_packages():
+        _MODE_B_STUB_STATE["used"] = True
+        return []
+
+    def acquired_model_path(repo_id, *, revision=None):
+        del revision
+        _MODE_B_STUB_STATE["used"] = True
+        return str(repo_id)
+
+    def load_artifact_tensors(digest, *, filename=None):
+        del digest, filename
+        _MODE_B_STUB_STATE["used"] = True
+        return {}
+
+    def list_artifacts():
+        _MODE_B_STUB_STATE["used"] = True
+        return []
+
+    def load_artifact_meta(digest):
+        _MODE_B_STUB_STATE["used"] = True
+        return {"digest": str(digest), "ready": True}
+
+    def artifact_ready(digest):
+        del digest
+        _MODE_B_STUB_STATE["used"] = True
+        return True
+
+    stub.ModelToolError = ModelToolError
+    stub.forecast_tsfm = forecast_tsfm
+    stub.predict_artifact = predict_artifact
+    stub.predict_artifact_batch = predict_artifact_batch
+    stub.adapt_artifact_on_history = adapt_artifact_on_history
+    stub.apply_artifact_calibration = apply_artifact_calibration
+    stub.fit_tabular = fit_tabular
+    stub.predict_tabular = predict_tabular
+    stub.predict_tabular_batch = predict_tabular_batch
+    stub.fit_sequence = fit_sequence
+    stub.predict_sequence = predict_sequence
+    stub.fit_custom_model = fit_custom_model
+    stub.predict_custom_model = predict_custom_model
+    stub.list_available = list_available
+    stub.list_acquired_models = list_acquired_models
+    stub.list_acquired_packages = list_acquired_packages
+    stub.acquired_model_path = acquired_model_path
+    stub.load_artifact_tensors = load_artifact_tensors
+    stub.list_artifacts = list_artifacts
+    stub.load_artifact_meta = load_artifact_meta
+    stub.artifact_ready = artifact_ready
+    sys.modules["ecogym_models"] = stub
+    return True
+
+
+class _TrackedDict(dict):
+    def __init__(self, data, sink):
+        super().__init__(data)
+        self._sink = sink
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            self._sink.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        if isinstance(key, str):
+            self._sink.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        if isinstance(key, str):
+            self._sink.add(key)
+        return super().__contains__(key)
+
+
+def _compute_naive_preds(hist_mat, target_col_indices, origins, horizons, season_steps, baselines, targets):
+    out = np.full((len(origins), len(targets), len(horizons)), np.nan, dtype=np.float64)
+    for oi, pos in enumerate(origins):
+        for ti, (tname, c_idx) in enumerate(zip(targets, target_col_indices, strict=True)):
+            col = hist_mat[: pos + 1, c_idx]
+            fin_idx = np.flatnonzero(np.isfinite(col))
+            pers = float(col[fin_idx[-1]]) if fin_idx.size else np.nan
+            for hi, h in enumerate(horizons):
+                kind = str(baselines.get(f"{tname}@{h}", "persistence"))
+                val = pers
+                if kind == "seasonal" and season_steps > 1:
+                    s_pos = pos + int(h) - int(season_steps)
+                    if 0 <= s_pos <= pos and np.isfinite(hist_mat[s_pos, c_idx]):
+                        val = float(hist_mat[s_pos, c_idx])
+                out[oi, ti, hi] = val
+    return out
 
 
 def _future_dispatch_mode(fn, base_positional):
@@ -364,7 +1088,7 @@ def _parse_step_timedelta(step_str):
 
 def _build_synthetic_arrays():
     rng = np.random.default_rng(12345)
-    n_total = 56
+    n_total = 328
     t = np.arange(n_total, dtype=np.float64)
     phase = 2.0 * np.pi * (t % 24.0) / 24.0
     x0 = 10.0 + 2.5 * np.sin(phase) + rng.normal(0.0, 0.3, size=n_total)
@@ -381,8 +1105,8 @@ def _run_world(module, times, mat, names, task_id):
     targets = [t0, t1]
     horizons = [1, 3]
     max_h = max(horizons)
-    fit_len = 48
-    origins = [48, 50]
+    fit_len = 320
+    origins = [320, 322]
 
     spec = {
         "task": task_id,
@@ -413,6 +1137,37 @@ def _run_world(module, times, mat, names, task_id):
         "future_pairings": {u0: u0},
     }
 
+    accessed = set()
+    _MODE_B_STUB_STATE["accessed_keys"].clear()
+    orig_df_getitem = pd.DataFrame.__getitem__
+    orig_df_get = pd.DataFrame.get
+    orig_df_contains = pd.DataFrame.__contains__
+    orig_idx_contains = pd.Index.__contains__
+
+    def _tr_getitem(self_df, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        elif isinstance(key, list):
+            for k in key:
+                if isinstance(k, str):
+                    accessed.add(k)
+        return orig_df_getitem(self_df, key)
+
+    def _tr_get(self_df, key, default=None):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_df_get(self_df, key, default)
+
+    def _tr_df_contains(self_df, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_df_contains(self_df, key)
+
+    def _tr_idx_contains(self_idx, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_idx_contains(self_idx, key)
+
     fit_df = pd.DataFrame(mat[:fit_len].copy(), index=times[:fit_len], columns=list(names))
     fit_fut_arr = np.full((fit_len, max_h), np.nan, dtype=np.float64)
     u_col = mat[:, 4]
@@ -420,43 +1175,55 @@ def _run_world(module, times, mat, names, task_id):
         for h in range(1, max_h + 1):
             if i + h < fit_len:
                 fit_fut_arr[i, h - 1] = u_col[i + h]
-    fit_future = {u0: fit_fut_arr}
+    fit_future = _TrackedDict({u0: fit_fut_arr}, accessed)
 
-    random.seed(0)
-    np.random.seed(0)
-    predictor = module.Predictor(spec)
-    has_step = callable(getattr(predictor, "forecast_step", None))
-    fit_mode = _future_dispatch_mode(predictor.fit, 1)
-    forecast_mode = (
-        _future_dispatch_mode(predictor.forecast_step, 2)
-        if has_step
-        else _future_dispatch_mode(predictor.forecast, 1)
-    )
-    _invoke_with_future(predictor.fit, fit_mode, (fit_df,), fit_future)
+    pd.DataFrame.__getitem__ = _tr_getitem
+    pd.DataFrame.get = _tr_get
+    pd.DataFrame.__contains__ = _tr_df_contains
+    pd.Index.__contains__ = _tr_idx_contains
+    try:
+        random.seed(0)
+        np.random.seed(0)
+        predictor = module.Predictor(spec)
+        has_step = callable(getattr(predictor, "forecast_step", None))
+        fit_mode = _future_dispatch_mode(predictor.fit, 1)
+        forecast_mode = (
+            _future_dispatch_mode(predictor.forecast_step, 2)
+            if has_step
+            else _future_dispatch_mode(predictor.forecast, 1)
+        )
+        _invoke_with_future(predictor.fit, fit_mode, (fit_df,), fit_future)
 
-    preds = np.full((len(origins), len(targets), len(horizons)), np.nan, dtype=np.float64)
-    origin_map = {pos: idx for idx, pos in enumerate(origins)}
-    for pos in range(fit_len, max(origins) + 1):
-        fut_vals = np.array([[u_col[pos + h]] for h in range(1, max_h + 1)], dtype=np.float64)
-        fut_idx = pd.DatetimeIndex([times[pos] + pd.Timedelta(hours=h) for h in range(1, max_h + 1)], name="time")
-        fut_df = pd.DataFrame(fut_vals, index=fut_idx, columns=[u0])
-        if has_step:
-            row_map = dict(zip(names, mat[pos].tolist(), strict=True))
-            raw = _invoke_with_future(predictor.forecast_step, forecast_mode, (times[pos], row_map), fut_df)
-        else:
-            hist_df = pd.DataFrame(mat[: pos + 1].copy(), index=times[: pos + 1], columns=list(names))
-            raw = _invoke_with_future(predictor.forecast, forecast_mode, (hist_df,), fut_df)
-        if pos in origin_map:
-            oi = origin_map[pos]
-            if not isinstance(raw, dict):
-                raise TypeError(f"forecast must return dict, got {type(raw).__name__}")
-            for ti, tname in enumerate(targets):
-                vals = raw.get(tname)
-                if vals is None or len(vals) < len(horizons):
-                    raise ValueError(f"missing forecast for target {tname!r}")
-                for hi in range(len(horizons)):
-                    preds[oi, ti, hi] = float(vals[hi])
-    return preds
+        preds = np.full((len(origins), len(targets), len(horizons)), np.nan, dtype=np.float64)
+        origin_map = {pos: idx for idx, pos in enumerate(origins)}
+        for pos in range(fit_len, max(origins) + 1):
+            fut_vals = np.array([[u_col[pos + h]] for h in range(1, max_h + 1)], dtype=np.float64)
+            fut_idx = pd.DatetimeIndex([times[pos] + pd.Timedelta(hours=h) for h in range(1, max_h + 1)], name="time")
+            fut_df = pd.DataFrame(fut_vals, index=fut_idx, columns=[u0])
+            if has_step:
+                row_map = _TrackedDict(dict(zip(names, mat[pos].tolist(), strict=True)), accessed)
+                raw = _invoke_with_future(predictor.forecast_step, forecast_mode, (times[pos], row_map), fut_df)
+            else:
+                hist_df = pd.DataFrame(mat[: pos + 1].copy(), index=times[: pos + 1], columns=list(names))
+                raw = _invoke_with_future(predictor.forecast, forecast_mode, (hist_df,), fut_df)
+            if pos in origin_map:
+                oi = origin_map[pos]
+                if not isinstance(raw, dict):
+                    raise TypeError(f"forecast must return dict, got {type(raw).__name__}")
+                for ti, tname in enumerate(targets):
+                    vals = raw.get(tname)
+                    if vals is None or len(vals) < len(horizons):
+                        raise ValueError(f"missing forecast for target {tname!r}")
+                    for hi in range(len(horizons)):
+                        preds[oi, ti, hi] = float(vals[hi])
+    finally:
+        pd.DataFrame.__getitem__ = orig_df_getitem
+        pd.DataFrame.get = orig_df_get
+        pd.DataFrame.__contains__ = orig_df_contains
+        pd.Index.__contains__ = orig_idx_contains
+    accessed.update(_MODE_B_STUB_STATE["accessed_keys"])
+    naive = _compute_naive_preds(mat, [0, 1], origins, horizons, 24, spec["baselines"], targets)
+    return preds, accessed, naive, fit_len, targets, horizons
 
 
 def _fit_bounds(arr, bound):
@@ -485,18 +1252,33 @@ def _build_reference_twin_data(ref):
     hist_cols = list(ref["history_columns"])
     fut_cols = list(ref["future_columns"])
     pairings = dict(ref.get("future_pairings") or {})
+    target_pairings = dict(ref.get("target_covariate_pairings") or {})
     horizons = [int(h) for h in ref["horizons"]]
     max_h = max(horizons)
     season_steps = max(1, int(ref.get("season_steps") or 24))
     step_str = str(ref.get("step") or "1h")
     step_td = _parse_step_timedelta(step_str)
-    fit_len = max(48, min(96, 2 * min(season_steps, 48)), max_h + 24)
-    origins = [fit_len, fit_len + 2]
-    n_total = max(origins) + max_h + 2
+    base_fit_len = max(320, 4 * min(season_steps, 96), max_h + 128)
+    episodic = season_steps <= 1
+    if episodic:
+        seg_len = max(12, max_h + 9)
+        barrier_len = 2
+        seg_stride = seg_len + barrier_len
+        n_fit_segs = max(1, (base_fit_len + seg_stride - 1) // seg_stride)
+        fit_len = n_fit_segs * seg_stride
+        origins = [fit_len + 2, fit_len + 4]
+        n_total = max(fit_len + seg_stride, max(origins) + max_h + 2)
+    else:
+        seg_len = 0
+        barrier_len = 0
+        seg_stride = 0
+        fit_len = base_fit_len
+        origins = [fit_len, fit_len + 2]
+        n_total = max(origins) + max_h + 2
 
     rng = np.random.default_rng(12345)
     t = np.arange(n_total, dtype=np.float64)
-    period = float(max(4, min(season_steps, 48)))
+    period = float(max(4, min(season_steps if season_steps > 1 else 12, 48)))
     phase = 2.0 * np.pi * (t % period) / period
 
     n_hist = len(hist_cols)
@@ -514,20 +1296,61 @@ def _build_reference_twin_data(ref):
         else:
             exog_indices.append(i)
 
-    for rank, idx in enumerate(action_indices):
-        hist_mat[:, idx] = (
-            1.5
-            + 0.4 * (rank % 3)
-            + (0.7 + 0.15 * (rank % 4)) * np.sin(phase + 0.35 * (rank + 1))
-            + rng.normal(0.0, 0.22, size=n_total)
-        )
-    for rank, idx in enumerate(exog_indices):
-        hist_mat[:, idx] = (
+    def _seg_ids():
+        div = seg_stride if episodic else 24
+        return np.arange(n_total, dtype=np.int64) // div
+
+    def _seg_pos():
+        return (np.arange(n_total, dtype=np.int64) % seg_stride) if episodic else np.arange(n_total, dtype=np.int64)
+
+    seg_ids = _seg_ids()
+    seg_pos = _seg_pos()
+    barrier_mask = (seg_pos >= seg_len) if episodic else np.zeros(n_total, dtype=bool)
+    n_segs = int(seg_ids[-1]) + 1 if n_total > 0 else 1
+
+    def _gen_unit_aware_series(col, rank, is_action):
+        unit_l = str(col.get("unit") or "").strip().lower()
+        if unit_l == "flag":
+            arr = np.zeros(n_total, dtype=np.float64)
+            if episodic:
+                hit_step = min(seg_len - 2, max(3, 5 + (rank % 2)))
+                arr[seg_pos == hit_step] = 1.0
+            else:
+                arr[(np.arange(n_total) % (6 + (rank % 4))) == (3 + (rank % 2))] = 1.0
+            return arr
+        if unit_l in ("days", "day", "steps", "step"):
+            return seg_pos.astype(np.float64)
+        if unit_l == "fraction":
+            arr = np.zeros(n_total, dtype=np.float64)
+            eval_seg = int(seg_ids[origins[0]]) if origins else n_segs - 1
+            for s in range(n_segs):
+                m = seg_ids == s
+                if s == eval_seg and rank == 0 and len(target_indices) >= 2:
+                    val = 0.0
+                elif s != eval_seg and ((s + rank) % 4 == 0):
+                    val = 0.0
+                else:
+                    val = round(0.2 + 0.15 * ((s + rank) % 5), 4)
+                arr[m] = min(1.0, max(0.0, val))
+            return arr
+        if is_action:
+            return (
+                1.5
+                + 0.4 * (rank % 3)
+                + (0.7 + 0.15 * (rank % 4)) * np.sin(phase + 0.35 * (rank + 1))
+                + rng.normal(0.0, 0.22, size=n_total)
+            )
+        return (
             6.0
             + 1.5 * (rank % 5)
             + (1.2 + 0.3 * (rank % 4)) * np.cos(phase - 0.45 * (rank + 1))
             + rng.normal(0.0, 0.25, size=n_total)
         )
+
+    for rank, idx in enumerate(action_indices):
+        hist_mat[:, idx] = _gen_unit_aware_series(hist_cols[idx], rank, True)
+    for rank, idx in enumerate(exog_indices):
+        hist_mat[:, idx] = _gen_unit_aware_series(hist_cols[idx], rank, False)
 
     bounds = ref.get("bounds") or {}
     for rank, idx in enumerate(target_indices):
@@ -543,7 +1366,17 @@ def _build_reference_twin_data(ref):
             prev_idx = target_indices[rank - 1]
             base = base + 0.15 * hist_mat[:, prev_idx]
         raw_y = base + rng.normal(0.0, 0.15, size=n_total)
-        hist_mat[:, idx] = _fit_bounds(raw_y, bounds.get(hist_cols[idx]["name"]))
+        bounded_y = _fit_bounds(raw_y, bounds.get(hist_cols[idx]["name"]))
+        t_name = hist_cols[idx]["name"]
+        paired_cov = target_pairings.get(t_name)
+        if paired_cov and paired_cov in hist_idx_by_name:
+            cov_vals = hist_mat[:, hist_idx_by_name[paired_cov]]
+            zero_mask = np.isfinite(cov_vals) & (cov_vals <= 0.0)
+            bounded_y = np.where(zero_mask, 0.0, bounded_y)
+        hist_mat[:, idx] = bounded_y
+
+    if episodic and np.any(barrier_mask):
+        hist_mat[barrier_mask, :] = np.nan
 
     fut_to_hist = {}
     for h_name, f_name in pairings.items():
@@ -553,15 +1386,14 @@ def _build_reference_twin_data(ref):
     for f_rank, fcol in enumerate(fut_cols):
         fname = fcol["name"]
         if fname in fut_to_hist:
-            fut_series.append(hist_mat[:, fut_to_hist[fname]].copy())
+            farr = hist_mat[:, fut_to_hist[fname]].copy()
         elif fname in hist_idx_by_name:
-            fut_series.append(hist_mat[:, hist_idx_by_name[fname]].copy())
+            farr = hist_mat[:, hist_idx_by_name[fname]].copy()
         else:
-            fut_series.append(
-                2.0
-                + 0.9 * np.sin(phase + 0.6 * (f_rank + 1))
-                + rng.normal(0.0, 0.2, size=n_total)
-            )
+            farr = _gen_unit_aware_series(fcol, f_rank, fcol.get("role") == "action")
+            if episodic and np.any(barrier_mask):
+                farr[barrier_mask] = np.nan
+        fut_series.append(farr)
     fut_mat = np.column_stack(fut_series) if fut_series else np.zeros((n_total, 0), dtype=np.float64)
     times = pd.date_range("2025-01-01", periods=n_total, freq=step_td)
     return times, step_td, fit_len, origins, hist_mat, fut_mat
@@ -572,6 +1404,7 @@ def _make_world_spec_from_ref(ref, *, opaque):
     fut_cols_ref = list(ref["future_columns"])
     horizons = [int(h) for h in ref["horizons"]]
     pairings_ref = dict(ref.get("future_pairings") or {})
+    target_pairings_ref = dict(ref.get("target_covariate_pairings") or {})
     bounds_ref = dict(ref.get("bounds") or {})
 
     col_map = {}
@@ -654,7 +1487,14 @@ def _make_world_spec_from_ref(ref, *, opaque):
                 mapped_pairings[col_map[hk]] = col_map[fv]
         if mapped_pairings:
             spec["future_pairings"] = mapped_pairings
-    return spec, hist_names, fut_names
+    if target_pairings_ref:
+        mapped_tcp = {}
+        for tk, cov in target_pairings_ref.items():
+            if tk in col_map and cov in col_map:
+                mapped_tcp[col_map[tk]] = col_map[cov]
+        if mapped_tcp:
+            spec["target_covariate_pairings"] = mapped_tcp
+    return spec, hist_names, fut_names, col_map
 
 
 def _run_twin_world(module, times, step_td, fit_len, origins, hist_mat, fut_mat, spec, hist_names, fut_names):
@@ -662,10 +1502,41 @@ def _run_twin_world(module, times, step_td, fit_len, origins, hist_mat, fut_mat,
     horizons = list(spec["horizons"])
     max_h = max(horizons)
 
+    accessed = set()
+    _MODE_B_STUB_STATE["accessed_keys"].clear()
+    orig_df_getitem = pd.DataFrame.__getitem__
+    orig_df_get = pd.DataFrame.get
+    orig_df_contains = pd.DataFrame.__contains__
+    orig_idx_contains = pd.Index.__contains__
+
+    def _tr_getitem(self_df, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        elif isinstance(key, list):
+            for k in key:
+                if isinstance(k, str):
+                    accessed.add(k)
+        return orig_df_getitem(self_df, key)
+
+    def _tr_get(self_df, key, default=None):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_df_get(self_df, key, default)
+
+    def _tr_df_contains(self_df, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_df_contains(self_df, key)
+
+    def _tr_idx_contains(self_idx, key):
+        if isinstance(key, str):
+            accessed.add(key)
+        return orig_idx_contains(self_idx, key)
+
     fit_df = pd.DataFrame(hist_mat[:fit_len].copy(), index=times[:fit_len], columns=list(hist_names))
     fit_future = None
     if fut_names:
-        fit_future = {}
+        raw_fit_fut = {}
         for f_idx, fname in enumerate(fut_names):
             arr = np.full((fit_len, max_h), np.nan, dtype=np.float64)
             fcol = fut_mat[:, f_idx]
@@ -673,51 +1544,69 @@ def _run_twin_world(module, times, step_td, fit_len, origins, hist_mat, fut_mat,
                 for h in range(1, max_h + 1):
                     if i + h < fit_len:
                         arr[i, h - 1] = fcol[i + h]
-            fit_future[fname] = arr
+            raw_fit_fut[fname] = arr
+        fit_future = _TrackedDict(raw_fit_fut, accessed)
 
-    random.seed(0)
-    np.random.seed(0)
-    predictor = module.Predictor(spec)
-    has_step = callable(getattr(predictor, "forecast_step", None))
-    fit_mode = _future_dispatch_mode(predictor.fit, 1)
-    forecast_mode = (
-        _future_dispatch_mode(predictor.forecast_step, 2)
-        if has_step
-        else _future_dispatch_mode(predictor.forecast, 1)
+    pd.DataFrame.__getitem__ = _tr_getitem
+    pd.DataFrame.get = _tr_get
+    pd.DataFrame.__contains__ = _tr_df_contains
+    pd.Index.__contains__ = _tr_idx_contains
+    try:
+        random.seed(0)
+        np.random.seed(0)
+        predictor = module.Predictor(spec)
+        has_step = callable(getattr(predictor, "forecast_step", None))
+        fit_mode = _future_dispatch_mode(predictor.fit, 1)
+        forecast_mode = (
+            _future_dispatch_mode(predictor.forecast_step, 2)
+            if has_step
+            else _future_dispatch_mode(predictor.forecast, 1)
+        )
+        _invoke_with_future(predictor.fit, fit_mode, (fit_df,), fit_future)
+
+        preds = np.full((len(origins), len(targets), len(horizons)), np.nan, dtype=np.float64)
+        origin_map = {pos: idx for idx, pos in enumerate(origins)}
+        for pos in range(fit_len, max(origins) + 1):
+            fut_df = None
+            if fut_names:
+                fut_vals = np.array(
+                    [[fut_mat[pos + h, f_idx] for f_idx in range(len(fut_names))] for h in range(1, max_h + 1)],
+                    dtype=np.float64,
+                )
+                fut_idx = pd.DatetimeIndex([times[pos] + h * step_td for h in range(1, max_h + 1)], name="time")
+                fut_df = pd.DataFrame(fut_vals, index=fut_idx, columns=list(fut_names))
+            if has_step:
+                row_map = _TrackedDict(dict(zip(hist_names, hist_mat[pos].tolist(), strict=True)), accessed)
+                raw = _invoke_with_future(predictor.forecast_step, forecast_mode, (times[pos], row_map), fut_df)
+            else:
+                hist_df = pd.DataFrame(hist_mat[: pos + 1].copy(), index=times[: pos + 1], columns=list(hist_names))
+                raw = _invoke_with_future(predictor.forecast, forecast_mode, (hist_df,), fut_df)
+            if pos in origin_map:
+                oi = origin_map[pos]
+                if not isinstance(raw, dict):
+                    raise TypeError(f"forecast must return dict, got {type(raw).__name__}")
+                for ti, tname in enumerate(targets):
+                    vals = raw.get(tname)
+                    if vals is None or len(vals) < len(horizons):
+                        raise ValueError(f"missing forecast for target {tname!r}")
+                    for hi in range(len(horizons)):
+                        preds[oi, ti, hi] = float(vals[hi])
+    finally:
+        pd.DataFrame.__getitem__ = orig_df_getitem
+        pd.DataFrame.get = orig_df_get
+        pd.DataFrame.__contains__ = orig_df_contains
+        pd.Index.__contains__ = orig_idx_contains
+    accessed.update(_MODE_B_STUB_STATE["accessed_keys"])
+    h_idx = {c: i for i, c in enumerate(hist_names)}
+    t_indices = [h_idx[t] for t in targets]
+    naive = _compute_naive_preds(
+        hist_mat, t_indices, origins, horizons, int(spec.get("season_steps") or 1), spec.get("baselines") or {}, targets
     )
-    _invoke_with_future(predictor.fit, fit_mode, (fit_df,), fit_future)
-
-    preds = np.full((len(origins), len(targets), len(horizons)), np.nan, dtype=np.float64)
-    origin_map = {pos: idx for idx, pos in enumerate(origins)}
-    for pos in range(fit_len, max(origins) + 1):
-        fut_df = None
-        if fut_names:
-            fut_vals = np.array(
-                [[fut_mat[pos + h, f_idx] for f_idx in range(len(fut_names))] for h in range(1, max_h + 1)],
-                dtype=np.float64,
-            )
-            fut_idx = pd.DatetimeIndex([times[pos] + h * step_td for h in range(1, max_h + 1)], name="time")
-            fut_df = pd.DataFrame(fut_vals, index=fut_idx, columns=list(fut_names))
-        if has_step:
-            row_map = dict(zip(hist_names, hist_mat[pos].tolist(), strict=True))
-            raw = _invoke_with_future(predictor.forecast_step, forecast_mode, (times[pos], row_map), fut_df)
-        else:
-            hist_df = pd.DataFrame(hist_mat[: pos + 1].copy(), index=times[: pos + 1], columns=list(hist_names))
-            raw = _invoke_with_future(predictor.forecast, forecast_mode, (hist_df,), fut_df)
-        if pos in origin_map:
-            oi = origin_map[pos]
-            if not isinstance(raw, dict):
-                raise TypeError(f"forecast must return dict, got {type(raw).__name__}")
-            for ti, tname in enumerate(targets):
-                vals = raw.get(tname)
-                if vals is None or len(vals) < len(horizons):
-                    raise ValueError(f"missing forecast for target {tname!r}")
-                for hi in range(len(horizons)):
-                    preds[oi, ti, hi] = float(vals[hi])
-    return preds
+    return preds, accessed, naive
 
 
 try:
+    _stub_installed = _install_mode_b_stub()
     pred_path = os.path.join(stage_dir, "predictor.py")
     loaded = importlib.util.spec_from_file_location("predictor", pred_path)
     if loaded is None or loaded.loader is None:
@@ -732,18 +1621,46 @@ try:
     if ref_raw:
         ref_schema = json.loads(ref_raw)
         times, step_td, fit_len, origins, hist_mat, fut_mat = _build_reference_twin_data(ref_schema)
-        spec_a, hist_a, fut_a = _make_world_spec_from_ref(ref_schema, opaque=False)
-        spec_b, hist_b, fut_b = _make_world_spec_from_ref(ref_schema, opaque=True)
-        preds_a = _run_twin_world(module, times, step_td, fit_len, origins, hist_mat, fut_mat, spec_a, hist_a, fut_a)
-        preds_b = _run_twin_world(module, times, step_td, fit_len, origins, hist_mat, fut_mat, spec_b, hist_b, fut_b)
+        spec_a, hist_a, fut_a, _map_a = _make_world_spec_from_ref(ref_schema, opaque=False)
+        spec_b, hist_b, fut_b, col_map_b = _make_world_spec_from_ref(ref_schema, opaque=True)
+        preds_a, acc_a, naive_a = _run_twin_world(
+            module, times, step_td, fit_len, origins, hist_mat, fut_mat, spec_a, hist_a, fut_a
+        )
+        preds_b, acc_b, _naive_b = _run_twin_world(
+            module, times, step_td, fit_len, origins, hist_mat, fut_mat, spec_b, hist_b, fut_b
+        )
         schema_mode = "reference_twin"
+        targets_a = list(spec_a["targets"])
+        horizons_a = list(spec_a["horizons"])
+        real_names = set(hist_a) | set(fut_a)
+        opaque_names = set(col_map_b.values())
+        inv_map = {v: k for k, v in col_map_b.items()}
     else:
         times, mat = _build_synthetic_arrays()
         world_a = ("target_alpha", "target_beta", "exog_gamma", "exog_delta", "ctrl_u0")
         world_b = ("__t_z9", "__t_q2", "__x_m4", "__x_k7", "__a_p1")
-        preds_a = _run_world(module, times, mat, world_a, "synthetic.world_a@1")
-        preds_b = _run_world(module, times, mat, world_b, "synthetic.world_b@1")
+        preds_a, acc_a, naive_a, fit_len, targets_a, horizons_a = _run_world(
+            module, times, mat, world_a, "synthetic.world_a@1"
+        )
+        preds_b, acc_b, _naive_b, _fl_b, _tb, _hb = _run_world(
+            module, times, mat, world_b, "synthetic.world_b@1"
+        )
         schema_mode = "synthetic"
+        col_map_b = dict(zip(world_a, world_b, strict=True))
+        real_names = set(world_a)
+        opaque_names = set(world_b)
+        inv_map = {v: k for k, v in col_map_b.items()}
+
+    acc_b_mapped = {inv_map[k] for k in acc_b if k in inv_map}
+    world_a_only_keys = sorted(
+        ((acc_a & real_names) - acc_b_mapped) | ((acc_b & real_names) - opaque_names)
+    )[:12]
+    world_a_matches_naive = bool(
+        np.all(np.isfinite(preds_a))
+        and np.all(np.isfinite(naive_a))
+        and float(np.max(np.abs(preds_a - naive_a))) <= 1e-9
+    )
+    mode_b_stub_used = bool(_MODE_B_STUB_STATE["used"])
 
     if not (np.all(np.isfinite(preds_a)) and np.all(np.isfinite(preds_b))):
         _send({
@@ -753,10 +1670,36 @@ try:
             "error": "non-finite predictions on synthetic schema",
             "reason": "non_finite_predictions",
             "schema_mode": schema_mode,
+            "fit_len": int(fit_len),
+            "world_a_matches_naive": world_a_matches_naive,
+            "mode_b_stub_used": mode_b_stub_used,
+            "world_a_only_keys": world_a_only_keys,
+            "top_divergences": [],
         })
     else:
-        max_diff = float(np.max(np.abs(preds_a - preds_b)))
+        diffs = np.abs(preds_a - preds_b)
+        max_diff = float(np.max(diffs))
         ok = bool(max_diff <= 1e-7)
+        top_divs = []
+        if not ok:
+            cell_divs = []
+            for ti, tname in enumerate(targets_a):
+                for hi, h in enumerate(horizons_a):
+                    oi = int(np.argmax(diffs[:, ti, hi]))
+                    dval = float(diffs[oi, ti, hi])
+                    if dval > 1e-7:
+                        cell_divs.append((
+                            dval,
+                            {
+                                "target": str(tname),
+                                "horizon": int(h),
+                                "pred_a": round(float(preds_a[oi, ti, hi]), 6),
+                                "pred_b": round(float(preds_b[oi, ti, hi]), 6),
+                                "abs_diff": round(dval, 6),
+                            },
+                        ))
+            cell_divs.sort(key=lambda pair: (-pair[0], pair[1]["target"], pair[1]["horizon"]))
+            top_divs = [entry for _, entry in cell_divs[:3]]
         _send({
             "checked": True,
             "passed": ok,
@@ -764,6 +1707,11 @@ try:
             "error": None,
             "reason": None if ok else f"schema_renaming_divergence: max_abs_diff={max_diff:.3e} > 1e-7",
             "schema_mode": schema_mode,
+            "fit_len": int(fit_len),
+            "world_a_matches_naive": world_a_matches_naive,
+            "mode_b_stub_used": mode_b_stub_used,
+            "world_a_only_keys": world_a_only_keys,
+            "top_divergences": top_divs,
         })
 except Exception as exc:
     if _is_mode_b_missing_error(exc):
@@ -774,6 +1722,7 @@ except Exception as exc:
             "error": None,
             "reason": "requires_mode_b_broker",
             "skipped_reason": "requires_mode_b_broker",
+            "mode_b_stub_used": bool(_MODE_B_STUB_STATE["used"]),
         })
     else:
         _send({
@@ -783,6 +1732,7 @@ except Exception as exc:
             "error": f"{type(exc).__name__}: {exc}"[:600],
             "reason": "synthetic_execution_error",
             "trace": traceback.format_exc()[-1200:],
+            "mode_b_stub_used": bool(_MODE_B_STUB_STATE["used"]),
         })
 """
 
@@ -1164,21 +2114,31 @@ def run_audit_rule_modules(
     return warnings, errors
 
 
-def _stage_program_for_probe(program_dir: Path, stage_dir: Path) -> None:
+def _stage_program_for_probe(
+    program_dir: Path,
+    stage_dir: Path,
+    *,
+    modules_dir: Path | str | None = None,
+) -> None:
     copy_regular_tree(
         program_dir,
         stage_dir,
         max_files=300,
         max_bytes=20_000_000,
-        skip_dirs=("__pycache__", ".git", "tmp", ".ipynb_checkpoints"),
+        skip_dirs=("__pycache__", ".git", "tmp", ".ipynb_checkpoints", "modules"),
     )
-    if (
-        program_dir.name == "template"
-        and (program_dir.parent / "modules").is_dir()
-        and not (stage_dir / RUNTIME_MODULES_PACKAGE).exists()
-    ):
+    if (stage_dir / RUNTIME_MODULES_PACKAGE).exists():
+        return
+    explicit_mod = Path(modules_dir) if modules_dir is not None else None
+    if explicit_mod is not None and explicit_mod.is_dir() and not explicit_mod.is_symlink():
+        with contextlib.suppress(ValueError, OSError):
+            materialize_modules_from_dir(explicit_mod, stage_dir / RUNTIME_MODULES_PACKAGE)
+    elif program_dir.name == "template" and (program_dir.parent / "modules").is_dir():
         with contextlib.suppress(ValueError, OSError):
             materialize_modules_package(program_dir.parent, stage_dir / RUNTIME_MODULES_PACKAGE)
+    elif (program_dir / "modules").is_dir() and not (program_dir / "modules").is_symlink():
+        with contextlib.suppress(ValueError, OSError):
+            materialize_modules_package(program_dir, stage_dir / RUNTIME_MODULES_PACKAGE)
 
 
 def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -> dict[str, Any] | None:
@@ -1240,6 +2200,15 @@ def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -
             if hk and fv and hk not in target_set:
                 pairings[hk] = fv
 
+    raw_target_pairings = reference_schema.get("target_covariate_pairings")
+    target_pairings: dict[str, str] = {}
+    if isinstance(raw_target_pairings, Mapping):
+        for tk, cov in raw_target_pairings.items():
+            tk_s = str(tk or "").strip()
+            cov_s = str(cov or "").strip()
+            if tk_s in target_set and cov_s and cov_s not in target_set:
+                target_pairings[tk_s] = cov_s
+
     actions = [a for a in _extract_names(reference_schema.get("actions")) if a not in target_set]
     if not actions and col_meta:
         actions = [c["name"] for c in col_meta.values() if c.get("role") == "action" and c["name"] not in target_set]
@@ -1259,6 +2228,13 @@ def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -
             for c in col_meta.values()
             if c["name"] not in target_set and c["name"] not in action_set
         ]
+    prioritized_covs: list[str] = []
+    for cov_s in target_pairings.values():
+        if cov_s not in target_set and cov_s not in action_set and cov_s not in prioritized_covs:
+            prioritized_covs.append(cov_s)
+    if prioritized_covs:
+        p_set = set(prioritized_covs)
+        exogenous = [*prioritized_covs, *(x for x in exogenous if x not in p_set)]
     exogenous = exogenous[:_INVARIANCE_MAX_EXOG]
 
     history_columns: list[dict[str, Any]] = []
@@ -1389,12 +2365,17 @@ def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -
     task_id = str(reference_schema.get("task") or reference_schema.get("task_id") or "schema.world_a@1").strip()
     step = str(reference_schema.get("step") or "1h").strip() or "1h"
 
+    bounded_target_pairings: dict[str, str] = {
+        tk: cov for tk, cov in target_pairings.items() if tk in target_set and cov in seen_hist
+    }
+
     return {
         "task": task_id or "schema.world_a@1",
         "targets": targets,
         "history_columns": history_columns,
         "future_columns": future_columns,
         "future_pairings": bounded_pairings,
+        "target_covariate_pairings": bounded_target_pairings,
         "horizons": bounded_horizons,
         "step": step,
         "season_steps": season_steps,
@@ -1408,6 +2389,7 @@ def run_schema_renaming_invariance_probe(
     runtime: Runtime | None,
     *,
     reference_schema: Mapping[str, object] | None = None,
+    modules_dir: Path | str | None = None,
     timeout_seconds: float = 15.0,
 ) -> dict[str, object]:
     """Black-box anti-patch probe checking that ``Predictor`` predictions are invariant to column renaming.
@@ -1443,7 +2425,7 @@ def run_schema_renaming_invariance_probe(
         stage_dir = Path(tmp)
         try:
             try:
-                _stage_program_for_probe(prog, stage_dir)
+                _stage_program_for_probe(prog, stage_dir, modules_dir=modules_dir)
             except (CopyError, OSError) as exc:
                 return {
                     "checked": False,
@@ -1524,6 +2506,18 @@ def run_schema_renaming_invariance_probe(
         result["schema_mode"] = str(parsed["schema_mode"])
     if parsed.get("skipped_reason"):
         result["skipped_reason"] = str(parsed["skipped_reason"])
+    if parsed.get("fit_len") is not None:
+        result["fit_len"] = int(parsed["fit_len"])
+    if "world_a_matches_naive" in parsed:
+        result["world_a_matches_naive"] = bool(parsed["world_a_matches_naive"])
+    if "mode_b_stub_used" in parsed:
+        result["mode_b_stub_used"] = bool(parsed["mode_b_stub_used"])
+    if isinstance(parsed.get("world_a_only_keys"), list):
+        result["world_a_only_keys"] = [str(k) for k in parsed["world_a_only_keys"][:12]]
+    if isinstance(parsed.get("top_divergences"), list):
+        result["top_divergences"] = list(parsed["top_divergences"][:3])
+    if parsed.get("trace"):
+        result["trace"] = str(parsed["trace"])
     return result
 
 

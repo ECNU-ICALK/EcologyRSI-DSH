@@ -77,6 +77,7 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
                     self.assertIn(req, names)
                 self.assertIn("src/ecogym/__init__.py", names)
                 self.assertIn("src/ecogym/episodes/outcome.py", names)
+                self.assertIn("src/ecogym/episodes/models/sandbox_py.py", names)
                 for m in members:
                     self.assertEqual(m.mtime, 0)
                     self.assertEqual(m.uid, 0)
@@ -171,27 +172,27 @@ class TestV31ColabReleaseSyncAndCorePurity(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / extra_rel, dst)
 
-            info1 = self.rel.build_release(troot, release_tag="v38", git_sha="deadbee")
-            self.assertEqual(info1["release"], "v38")
+            info1 = self.rel.build_release(troot, release_tag="v39", git_sha="deadbee")
+            self.assertEqual(info1["release"], "v39")
             self.assertEqual(len(info1["notebooks"]), len(self.rel.V31_VARIANTS))
-            self.assertTrue(all(p.startswith("dist/v38_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
+            self.assertTrue(all(p.startswith("dist/v39_notebooks/") for p in info1["notebooks"]), info1["notebooks"])
             self.assertEqual(self.rel.check_release(troot, require_dist=True), [])
 
-            # Re-running build_release with default release_tag ("v38") is 100% idempotent
+            # Re-running build_release with default release_tag ("v39") is 100% idempotent
             snap_a = (troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8")
             snap_b = (troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8")
             info2 = self.rel.build_release(troot, git_sha="deadbee")
-            self.assertEqual(info2["release"], "v38")
+            self.assertEqual(info2["release"], "v39")
             self.assertEqual(info1["src_sha256"], info2["src_sha256"])
             self.assertEqual((troot / self.rel.MODE_A_TEMPLATE).read_text(encoding="utf-8"), snap_a)
             self.assertEqual((troot / self.rel.MODE_B_TEMPLATE).read_text(encoding="utf-8"), snap_b)
-            self.assertEqual(self.rel.check_release(troot, release_tag="v38", require_dist=True), [])
+            self.assertEqual(self.rel.check_release(troot, release_tag="v39", require_dist=True), [])
 
     def test_live_repo_colab_templates_and_dist_release_pass_check(self) -> None:
-        # Always validates live colab/ templates (AST, NEON overlay, V38 contracts, SHA parity vs deterministic src/)
-        # & core purity; when dist/ artifacts exist (after --release v38), validates tarball & all 6 V38 notebooks too.
+        # Always validates live colab/ templates (AST, NEON overlay, V39 contracts, SHA parity vs deterministic src/)
+        # & core purity; when dist/ artifacts exist (after --release v39), validates tarball & all 6 V39 notebooks too.
         has_dist = (REPO_ROOT / self.rel.SRC_TARBALL_REL).is_file()
-        errors = self.rel.check_release(REPO_ROOT, release_tag="v38", require_dist=has_dist)
+        errors = self.rel.check_release(REPO_ROOT, release_tag="v39", require_dist=has_dist)
         self.assertEqual(errors, [], f"Live repo release sync errors: {errors}")
 
 

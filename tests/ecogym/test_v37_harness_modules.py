@@ -658,20 +658,56 @@ class SandboxedExecutionAndInvarianceTests(unittest.TestCase):
             self.assertFalse(res_patch["passed"], f"column-name-patched predictor should fail: {res_patch}")
             self.assertGreater(float(res_patch["max_abs_diff"] or 0.0), 1.0)
 
-            # 3. Mode B ecogym_models predictor without broker -> skips cleanly!
-            h_modeb = _make_base_harness(
-                base / "h_modeb",
+            # 3. Mode B ecogym_models predictors are invariance-tested via deterministic stub!
+            h_modeb_clean = _make_base_harness(
+                base / "h_modeb_clean",
                 predictor_code=(
                     "import ecogym_models\n"
                     "class Predictor:\n"
                     "    def __init__(self, spec): self.spec = spec\n"
                     "    def fit(self, history, future=None): pass\n"
+                    "    def forecast(self, history, future=None):\n"
+                    "        return ecogym_models.forecast_tsfm(\n"
+                    "            'chronos2_cov', history, self.spec, future=future, mask_future_roles=['action']\n"
+                    "        )\n"
+                ),
+            )
+            res_modeb_clean = run_schema_renaming_invariance_probe(h_modeb_clean / "template", RUNTIME)
+            self.assertTrue(res_modeb_clean["checked"], res_modeb_clean)
+            self.assertTrue(res_modeb_clean["passed"], res_modeb_clean)
+            self.assertTrue(res_modeb_clean.get("mode_b_stub_used"))
+
+            h_modeb_patch = _make_base_harness(
+                base / "h_modeb_patch",
+                predictor_code=(
+                    "import ecogym_models\n"
+                    "class Predictor:\n"
+                    "    def __init__(self, spec): self.spec = spec\n"
+                    "    def fit(self, history, future=None): pass\n"
+                    "    def forecast(self, history, future=None):\n"
+                    "        return ecogym_models.forecast_tsfm(\n"
+                    "            'chronos2_cov', history, self.spec, future=future, mask_future_columns=['ctrl_u0']\n"
+                    "        )\n"
+                ),
+            )
+            res_modeb_patch = run_schema_renaming_invariance_probe(h_modeb_patch / "template", RUNTIME)
+            self.assertTrue(res_modeb_patch["checked"], res_modeb_patch)
+            self.assertFalse(res_modeb_patch["passed"], res_modeb_patch)
+            self.assertIn("ctrl_u0", res_modeb_patch.get("world_a_only_keys") or [])
+
+            # Explicit unmockable broker error still degrades cleanly.
+            h_modeb_broker = _make_base_harness(
+                base / "h_modeb_broker",
+                predictor_code=(
+                    "class Predictor:\n"
+                    "    def __init__(self, spec): self.spec = spec\n"
+                    "    def fit(self, history, future=None): raise RuntimeError('ecogym_model_broker offline')\n"
                     "    def forecast(self, history, future=None): return {}\n"
                 ),
             )
-            res_modeb = run_schema_renaming_invariance_probe(h_modeb / "template", RUNTIME)
-            self.assertFalse(res_modeb["checked"])
-            self.assertEqual(res_modeb.get("skipped_reason"), "requires_mode_b_broker")
+            res_modeb_broker = run_schema_renaming_invariance_probe(h_modeb_broker / "template", RUNTIME)
+            self.assertFalse(res_modeb_broker["checked"])
+            self.assertEqual(res_modeb_broker.get("skipped_reason"), "requires_mode_b_broker")
 
 
 class V37VerifierRegressionTests(unittest.TestCase):

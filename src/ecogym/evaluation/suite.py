@@ -72,6 +72,7 @@ from .gates import (
     CALIBRATED_PROBE_RATCHET_CAP,
     GatePolicy,
     evaluate_candidate_gates,
+    evaluate_pareto_modularize,
     evaluate_pareto_speedup,
     evaluate_protocol_feasibility,
     lexicographic_dominates_infeasible,
@@ -160,6 +161,7 @@ class ProbeGateVerdict:
     group_active_control_counts: dict[str, int] = field(default_factory=dict)
     incumbent_probe_baseline: str = "incumbent"
     pareto_speedup_adopted: bool = False
+    pareto_modularize_adopted: bool = False
     speedup_ratio: float | None = None
     incumbent_runtime_seconds: float | None = None
 
@@ -198,6 +200,7 @@ class SuiteDecision:
     group_active_control_counts: dict[str, int] = field(default_factory=dict)
     incumbent_probe_baseline: str = "incumbent"
     pareto_speedup_adopted: bool = False
+    pareto_modularize_adopted: bool = False
     speedup_ratio: float | None = None
     incumbent_runtime_seconds: float | None = None
 
@@ -1070,7 +1073,10 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   candidate_is_template_only: bool | None = None,
                   group_probe_counts: Mapping[str, int] | None = None,
                   speedup_ratio: float | None = None,
-                  incumbent_runtime_seconds: float | None = None) -> SuiteDecision:
+                  incumbent_runtime_seconds: float | None = None,
+                  incumbent_predictor_lines: int | None = None,
+                  candidate_predictor_lines: int | None = None,
+                  verified_predictor_modules_added: int = 0) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
     its mean gain alone (``pareto_improvement``) when its per-task gain clears Holm-Bonferroni FWER adjustment
@@ -1752,6 +1758,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     else:
         adopted, reason = True, "improved"
     pareto_speedup_adopted = False
+    pareto_modularize_adopted = False
     if not adopted and reason in ("below_practical_delta", "interval_crosses_zero"):
         hard_gates_ok = bool(
             not probe_blocked
@@ -1771,6 +1778,18 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         ):
             adopted, reason = True, "pareto_speedup"
             pareto_speedup_adopted = True
+        elif evaluate_pareto_modularize(
+            gate_policy,
+            mean_delta=delta,
+            ci_lo=interval[0],
+            incumbent_predictor_lines=incumbent_predictor_lines,
+            candidate_predictor_lines=candidate_predictor_lines,
+            verified_predictor_modules_added=verified_predictor_modules_added,
+            hard_gates_passed=hard_gates_ok,
+            score_reason=reason,
+        ):
+            adopted, reason = True, "pareto_modularize"
+            pareto_modularize_adopted = True
     cells = {key: float(np.mean(values)) for key, values in sorted(cell_gains.items())}
     groups = {key: {"tasks": len(values), "delta": float(np.mean(values))}
               for key, values in sorted(group_gains.items())}
@@ -1794,6 +1813,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         group_active_control_counts=dict(gate_verdict.group_active_control_counts),
         incumbent_probe_baseline=str(gate_verdict.incumbent_probe_baseline or "incumbent"),
         pareto_speedup_adopted=pareto_speedup_adopted,
+        pareto_modularize_adopted=pareto_modularize_adopted,
         speedup_ratio=(
             round(float(speedup_ratio), 4)
             if isinstance(speedup_ratio, (int, float))

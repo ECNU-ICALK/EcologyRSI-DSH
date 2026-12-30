@@ -2844,7 +2844,12 @@ def _extract_template_attribution_tradeoff_context(
                 i_eot = i_ep - i_sc
         if i_eot is not None:
             inc_eots[tid_s] = float(i_eot)
-            if i_eot < INCUMBENT_STOCHASTIC_CRASH_EOT_THRESHOLD:
+            # Detect both stochastic episode crashes (inc_eot < -0.02) AND positive lucky throwaway spikes
+            # on weak incumbent templates (inc_eot >= +0.05 when inc_tpl < 0.05) that distort stochastic deltas.
+            if (
+                i_eot < INCUMBENT_STOCHASTIC_CRASH_EOT_THRESHOLD
+                or (i_eot >= 0.05 and i_sc < 0.05)
+            ):
                 crash_tasks.append(tid_s)
 
         c_row = cand_tasks.get(tid)
@@ -4279,11 +4284,15 @@ def build_attribution_records(
                 for ch in changes
                 if isinstance(ch, Mapping) and str(ch.get("path") or "")
             ]
-            cand_template_only = bool(cand.get("template_only")) or (
-                bool(profile["is_template_change"])
-                and not bool(profile["is_prose_only"])
-                and bool(cand_changed_paths)
-                and all(p.startswith("template/") or p == "harness.toml" for p in cand_changed_paths)
+            cand_template_only = (
+                bool(cand.get("template_only"))
+                or bool(cand.get("trivial_doc_edit"))
+                or (
+                    bool(profile["is_template_change"])
+                    and not bool(profile["is_prose_only"])
+                    and bool(cand_changed_paths)
+                    and all(p.startswith("template/") or p == "harness.toml" for p in cand_changed_paths)
+                )
             )
             tpl_task_deltas_list = list(tattr_tradeoff["template_task_deltas"].values())
             tpl_groups_map = tattr_tradeoff["template_groups"]

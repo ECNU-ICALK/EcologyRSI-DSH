@@ -49,6 +49,7 @@ from ...kernel.canonical import jsonable
 from ...protocol.partitions import SEALED_STAGES
 from .. import sandbox as _sandbox
 from . import policy_contract as _policy_contract
+from . import sandbox_py as _sandbox_py
 from . import sequence_features as _sequence_features
 from . import tabular_features as _tabular_features
 from .acquire import sanitize_subprocess_env
@@ -1284,6 +1285,11 @@ def _extract_tsfm_cache_spec_fields(spec: Mapping[str, Any] | None) -> dict[str,
     pairings = spec.get("future_pairings")
     if isinstance(pairings, Mapping) and pairings:
         out["future_pairings"] = jsonable({str(k): str(v) for k, v in sorted(pairings.items())})
+    target_pairings = spec.get("target_covariate_pairings")
+    if isinstance(target_pairings, Mapping) and target_pairings:
+        out["target_covariate_pairings"] = jsonable(
+            {str(k): str(v) for k, v in sorted(target_pairings.items())}
+        )
     return out
 
 
@@ -2588,6 +2594,11 @@ from typing import Any
 import numpy as np
 
 os.environ["MPLBACKEND"] = "Agg"
+_SDK_FILE = globals().get("__file__")
+if _SDK_FILE:
+    _SDK_DIR = str(Path(_SDK_FILE).resolve().parent)
+    if _SDK_DIR not in sys.path:
+        sys.path.insert(0, _SDK_DIR)
 '''
     + _SANDBOX_NPZ_RPC_SNIPPET
     + r'''
@@ -3057,6 +3068,11 @@ from typing import Any
 import numpy as np
 
 os.environ["MPLBACKEND"] = "Agg"
+_SDK_FILE = globals().get("__file__")
+if _SDK_FILE:
+    _SDK_DIR = str(Path(_SDK_FILE).resolve().parent)
+    if _SDK_DIR not in sys.path:
+        sys.path.insert(0, _SDK_DIR)
 
 _ALLOWED_SUFFIXES = frozenset({".safetensors", ".npz", ".onnx"})
 _DTYPE_TO_ST = {
@@ -3264,6 +3280,11 @@ from typing import Any
 import numpy as np
 
 os.environ["MPLBACKEND"] = "Agg"
+_SDK_FILE = globals().get("__file__")
+if _SDK_FILE:
+    _SDK_DIR = str(Path(_SDK_FILE).resolve().parent)
+    if _SDK_DIR not in sys.path:
+        sys.path.insert(0, _SDK_DIR)
 
 _ST_TO_DTYPE = {
     "F64": "<f8", "F32": "<f4", "F16": "<f2",
@@ -6433,6 +6454,7 @@ class ModelBroker:
                     "custom_model.py": script_bytes,
                     "_ecogym_custom_fit_runner.py": _SANDBOX_CUSTOM_FIT_RUNNER.encode("utf-8"),
                     "_ecogym_models_shim.py": _client_shim_bytes(),
+                    _sandbox_py.TRAIN_SDK_FILENAME: _sandbox_py.generate_train_sdk_source().encode("utf-8"),
                 },
             )
             work_dir = fit_base / "work"
@@ -6564,6 +6586,7 @@ class ModelBroker:
                 "meta.json": meta_bytes,
                 "_ecogym_custom_pred_runner.py": _SANDBOX_CUSTOM_PREDICT_RUNNER.encode("utf-8"),
                 "_ecogym_models_shim.py": _client_shim_bytes(),
+                _sandbox_py.TRAIN_SDK_FILENAME: _sandbox_py.generate_train_sdk_source().encode("utf-8"),
             }
             ro_handle_dir = _stage_readonly_dir(handle_dir / "ro", staged_files)
             fit_fp = eff_cache.make_key(
@@ -7130,6 +7153,7 @@ class ModelBroker:
                 MODEL_DEF_FILENAME: art_dir / MODEL_DEF_FILENAME,
                 "_ecogym_infer_runner.py": _SANDBOX_MODEL_DEF_RUNNER.encode("utf-8"),
                 "_ecogym_models_shim.py": _client_shim_bytes(),
+                _sandbox_py.TRAIN_SDK_FILENAME: _sandbox_py.generate_train_sdk_source().encode("utf-8"),
             }
             for ef_name in sorted((manifest.get("extra_files") or {}).keys()):
                 ef_path = art_dir / str(ef_name)

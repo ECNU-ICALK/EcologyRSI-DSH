@@ -17,6 +17,7 @@ from .fold import EVAL_SCALE_EPISODE, EVAL_SCALE_TEMPLATE, SCORED_STATUSES
 EPISODE_KIND_REAL = "real"
 EPISODE_KIND_FAST_TRACK = "fast_track"
 EPISODE_KIND_REUSED_INCUMBENT = "reused_incumbent"
+EPISODE_KIND_REUSED_PRIOR_RUN = "reused_prior_run"
 EPISODE_KIND_ZVP_COMPUTE_SKIP = "zvp_compute_skip"
 
 
@@ -26,6 +27,7 @@ class EpisodeKind(StrEnum):
     REAL = EPISODE_KIND_REAL
     FAST_TRACK = EPISODE_KIND_FAST_TRACK
     REUSED_INCUMBENT = EPISODE_KIND_REUSED_INCUMBENT
+    REUSED_PRIOR_RUN = EPISODE_KIND_REUSED_PRIOR_RUN
     ZVP_COMPUTE_SKIP = EPISODE_KIND_ZVP_COMPUTE_SKIP
 
 
@@ -53,8 +55,21 @@ def episode_kind_of(entry: Mapping[str, Any] | None) -> EpisodeKind:
     if bool(entry.get("fast_track")):
         return EpisodeKind.FAST_TRACK
     if bool(entry.get("reused")):
+        if bool(entry.get("reused_from_run")):
+            return EpisodeKind.REUSED_PRIOR_RUN
         return EpisodeKind.REUSED_INCUMBENT
     return EpisodeKind.REAL
+
+
+def is_same_run_reuse(entry: Mapping[str, Any] | None) -> bool:
+    """True when ``entry`` is a within-run reused duplicate (never True for prior-run Gen-0 imports)."""
+
+    if not isinstance(entry, Mapping):
+        return False
+    raw_kind = str(entry.get("episode_kind") or "").strip().lower()
+    if raw_kind == EPISODE_KIND_REUSED_PRIOR_RUN:
+        return False
+    return bool(entry.get("reused")) and not bool(entry.get("reused_from_run"))
 
 
 def is_zvp_compute_skip(entry: Mapping[str, Any] | None) -> bool:
@@ -218,6 +233,7 @@ __all__ = [
     "EPISODE_KIND_FAST_TRACK",
     "EPISODE_KIND_REAL",
     "EPISODE_KIND_REUSED_INCUMBENT",
+    "EPISODE_KIND_REUSED_PRIOR_RUN",
     "EPISODE_KIND_ZVP_COMPUTE_SKIP",
     "EVAL_SCALE_EPISODE",
     "EVAL_SCALE_TEMPLATE",
@@ -227,6 +243,7 @@ __all__ = [
     "TypedEpisodeRecord",
     "build_zvp_compute_skip_entry",
     "episode_kind_of",
+    "is_same_run_reuse",
     "is_zvp_compute_skip",
     "real_ledger_episode_id",
     "source_incumbent_episode_id",

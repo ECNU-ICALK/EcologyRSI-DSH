@@ -131,6 +131,7 @@ class TaskSpec:
     digest: str = ""
     known_future_roles: tuple[str, ...] = ()
     future_pairings: dict[str, str] = field(default_factory=dict)
+    target_covariate_pairings: dict[str, str] = field(default_factory=dict)
     strata_column: str = ""
     diagnostics: dict[str, Any] = field(default_factory=dict)
     probes: tuple[dict[str, Any], ...] = ()
@@ -268,6 +269,9 @@ def load_task_spec(path: str | Path) -> TaskSpec:
     fill_age.done()
     roles = exogenous.strs("roles", ())
     min_coverage = exogenous.float("min_coverage", 0.2, lo=0.0, hi=1.0)
+    target_pairings_table = exogenous.table("target_pairings")
+    target_covariate_pairings = {key: target_pairings_table.str(key) for key in target_pairings_table}
+    target_pairings_table.done()
     exogenous.done()
     future_table = fields.table("future")
     known_future_roles = future_table.strs("roles", ())
@@ -354,6 +358,7 @@ def load_task_spec(path: str | Path) -> TaskSpec:
         knowledge=_knowledge(Path(path), fields.strs("knowledge_files", ())),
         known_future_roles=known_future_roles,
         future_pairings=future_pairings,
+        target_covariate_pairings=target_covariate_pairings,
         strata_column=strata_column,
         diagnostics=diagnostics,
         probes=tuple(probes),
@@ -430,6 +435,27 @@ def check_task(spec: TaskSpec, dataset: DatasetSpec) -> None:
         if names[past_col].max_horizon is not None:
             raise ConfigError(
                 f"task {spec.id}: future pairing historical column {past_col!r} cannot be a vintage column"
+            )
+    for tgt_name, cov_col in spec.target_covariate_pairings.items():
+        if tgt_name not in spec.target_names:
+            raise ConfigError(
+                f"task {spec.id}: target_covariate_pairings target {tgt_name!r} is not a target of {spec.id}"
+            )
+        if cov_col not in names:
+            raise ConfigError(
+                f"task {spec.id}: target_covariate_pairings column {cov_col!r} is not a column of {dataset.id}"
+            )
+        if cov_col in spec.target_names:
+            raise ConfigError(
+                f"task {spec.id}: target_covariate_pairings column {cov_col!r} cannot be a target"
+            )
+        cov_role = names[cov_col].role
+        if cov_role == "audit" or (
+            cov_role not in spec.exogenous_roles and cov_role not in spec.known_future_roles
+        ):
+            raise ConfigError(
+                f"task {spec.id}: target_covariate_pairings column {cov_col!r} role {cov_role!r} "
+                "must be an exposed exogenous or known-future role"
             )
     if spec.strata_mode not in STRATA_MODES:
         raise ConfigError(f"task {spec.id}: strata_mode must be one of {', '.join(STRATA_MODES)}")

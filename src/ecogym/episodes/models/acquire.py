@@ -939,6 +939,7 @@ class AcquiredResourceRegistry:
             "updated_at": "",
             "packages": {},
             "models": {},
+            "failed_packages": {},
         }
 
     def _read_locked(self) -> dict[str, Any]:
@@ -953,11 +954,13 @@ class AcquiredResourceRegistry:
             return self._empty_state()
         packages = data.get("packages") if isinstance(data.get("packages"), dict) else {}
         models = data.get("models") if isinstance(data.get("models"), dict) else {}
+        failed_packages = data.get("failed_packages") if isinstance(data.get("failed_packages"), dict) else {}
         return {
             "schema": str(data.get("schema") or ACQUIRED_REGISTRY_SCHEMA),
             "updated_at": str(data.get("updated_at") or ""),
             "packages": copy.deepcopy(packages),
             "models": copy.deepcopy(models),
+            "failed_packages": copy.deepcopy(failed_packages),
         }
 
     def _write_locked(self, state: Mapping[str, Any]) -> None:
@@ -969,6 +972,7 @@ class AcquiredResourceRegistry:
             "updated_at": datetime.now(UTC).isoformat(),
             "packages": dict(state.get("packages") or {}),
             "models": dict(state.get("models") or {}),
+            "failed_packages": dict(state.get("failed_packages") or {}),
         }
         tmp = self.root / f".registry.{os.getpid()}-{threading.get_ident()}.tmp"
         try:
@@ -1226,8 +1230,80 @@ class AcquiredResourceRegistry:
         with _REGISTRY_LOCK:
             state = self._read_locked()
             state["packages"][norm_name] = entry
+            state["failed_packages"].pop(norm_name, None)
             self._write_locked(state)
         return copy.deepcopy(entry)
+
+    def record_failed_package(
+        self,
+        name: str,
+        *,
+        spec: str = "",
+        error: str = "",
+        protected_torch: str | None = None,
+        protected_packages: Mapping[str, str] | None = None,
+        source: str = "install",
+        abi_conflict: bool = True,
+    ) -> dict[str, Any]:
+        """Persist a dependency/ABI-incompatible package failure across sessions & generations."""
+
+        norm_name = _normalize_pkg_name(_extract_pkg_name(str(name).strip()))
+        if not norm_name:
+            raise ValueError("package name must be non-empty")
+        entry: dict[str, Any] = {
+            "name": norm_name,
+            "spec": str(spec or norm_name),
+            "error": str(error or "")[:800],
+            "protected_torch": str(protected_torch or ""),
+            "protected_packages": {
+                str(k): str(v) for k, v in (protected_packages or {}).items() if str(k).strip()
+            },
+            "source": str(source or "install"),
+            "abi_conflict": bool(abi_conflict),
+            "failed_at": datetime.now(UTC).isoformat(),
+        }
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+            state["failed_packages"][norm_name] = entry
+            self._write_locked(state)
+        return copy.deepcopy(entry)
+
+    def clear_failed_package(self, name: str) -> bool:
+        norm_name = _normalize_pkg_name(_extract_pkg_name(str(name).strip()))
+        if not norm_name:
+            return False
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+            if norm_name not in state["failed_packages"]:
+                return False
+            state["failed_packages"].pop(norm_name, None)
+            self._write_locked(state)
+        return True
+
+    def list_failed_packages(self) -> dict[str, dict[str, Any]]:
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+        return copy.deepcopy(state.get("failed_packages") or {})
+
+    def get_failed_package(
+        self,
+        name: str,
+        *,
+        protected_torch: str | None = None,
+    ) -> dict[str, Any] | None:
+        norm_name = _normalize_pkg_name(_extract_pkg_name(str(name).strip()))
+        if not norm_name:
+            return None
+        with _REGISTRY_LOCK:
+            state = self._read_locked()
+        raw = (state.get("failed_packages") or {}).get(norm_name)
+        if not isinstance(raw, dict):
+            return None
+        rec_torch = str(raw.get("protected_torch") or "").strip()
+        cur_torch = str(protected_torch or "").strip()
+        if rec_torch and cur_torch and rec_torch != cur_torch:
+            return None
+        return copy.deepcopy(raw)
 
     def remove_package(self, name: str) -> bool:
         """Atomically remove a package entry (e.g. if post-install import smoke fails)."""
@@ -1993,6 +2069,17 @@ def install_model_package(
                             model_python=py_path,
                             execution_contract=pkg_contracts.get(pkg_name),
                         )
+                    for fail_spec, fail_err in failed_packages.items():
+                        if _is_abi_or_solver_conflict_error(fail_err):
+                            with contextlib.suppress(Exception):
+                                reg.record_failed_package(
+                                    fail_spec,
+                                    spec=fail_spec,
+                                    error=fail_err,
+                                    protected_torch=protected_torch,
+                                    protected_packages=protected_packages,
+                                    source="install_fallback",
+                                )
                     with contextlib.suppress(Exception):
                         from .catalog import invalidate_capability_cache
 
@@ -2034,6 +2121,18 @@ def install_model_package(
                         "elapsed_seconds": round(time.monotonic() - t0, 3),
                         "reason": clean_reason,
                     }
+                reg_fail_all = AcquiredResourceRegistry(root=root)
+                for fail_spec, fail_err in failed_packages.items():
+                    if _is_abi_or_solver_conflict_error(fail_err):
+                        with contextlib.suppress(Exception):
+                            reg_fail_all.record_failed_package(
+                                fail_spec,
+                                spec=fail_spec,
+                                error=fail_err,
+                                protected_torch=protected_torch,
+                                protected_packages=protected_packages,
+                                source="install_fallback",
+                            )
                 return {
                     "ok": False,
                     "partial": False,
@@ -2055,6 +2154,16 @@ def install_model_package(
                     ),
                 }
 
+            if _is_abi_or_solver_conflict_error(batch_err_tail):
+                with contextlib.suppress(Exception):
+                    AcquiredResourceRegistry(root=root).record_failed_package(
+                        validated_specs[0],
+                        spec=validated_specs[0],
+                        error=batch_err_tail,
+                        protected_torch=protected_torch,
+                        protected_packages=protected_packages,
+                        source="install",
+                    )
             return {
                 "ok": False,
                 "packages": validated_specs,
@@ -2100,9 +2209,35 @@ def install_model_package(
                 py_path, validated_specs, timeout=float(smoke_timeout)
             )
             if import_smoke.get("status") == "failed":
+                err_detail = str(
+                    import_smoke.get("error")
+                    or ", ".join(str(x) for x in (import_smoke.get("failed") or ()))
+                    or "import failed"
+                )[:480]
                 reg_fail = AcquiredResourceRegistry(root=root)
-                for pkg_name in pkg_names:
+                failed_smoke_keys = {
+                    _normalize_pkg_name(_extract_pkg_name(str(x)))
+                    for x in (import_smoke.get("failed") or ())
+                    if str(x).strip()
+                }
+                matched_smoke_names = {
+                    _normalize_pkg_name(p)
+                    for p in pkg_names
+                    if _normalize_pkg_name(p) in failed_smoke_keys
+                }
+                for spec_str, pkg_name in zip(validated_specs, pkg_names, strict=True):
                     reg_fail.remove_package(pkg_name)
+                    if not matched_smoke_names or _normalize_pkg_name(pkg_name) in matched_smoke_names:
+                        with contextlib.suppress(Exception):
+                            reg_fail.record_failed_package(
+                                pkg_name,
+                                spec=spec_str,
+                                error=f"package import smoke check failed: {err_detail}",
+                                protected_torch=protected_torch,
+                                protected_packages=protected_packages,
+                                source="import_smoke",
+                                abi_conflict=True,
+                            )
                 with contextlib.suppress(Exception):
                     from .catalog import invalidate_capability_cache
 
@@ -2111,11 +2246,6 @@ def install_model_package(
                     from .broker import recycle_global_broker_workers
 
                     recycle_global_broker_workers()
-                err_detail = str(
-                    import_smoke.get("error")
-                    or ", ".join(str(x) for x in (import_smoke.get("failed") or ()))
-                    or "import failed"
-                )[:480]
                 return {
                     "ok": False,
                     "packages": validated_specs,
@@ -3136,6 +3266,314 @@ def download_model_weights(
         _DOWNLOAD_LOCK.release()
 
 
+_ABI_CONFLICT_HINTS: tuple[str, ...] = (
+    "unsatisfiable",
+    "incompatible",
+    "depends on",
+    "cannot install",
+    "conflict",
+    "no solution found",
+    "resolutionimpossible",
+    "could not find a version",
+    "requires-python",
+    "requires python",
+    "version solving failed",
+    "because ",
+    "import smoke check failed",
+)
+_NETWORK_TRANSIENT_HINTS: tuple[str, ...] = (
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "name or service not known",
+    "network is unreachable",
+    "connection refused",
+    "connection reset",
+    "failed to establish a new connection",
+    "max retries exceeded",
+    "read timed out",
+    "connect timed out",
+    "sslerror",
+)
+
+
+def _is_abi_or_solver_conflict_error(error_text: str) -> bool:
+    low = str(error_text or "").lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _NETWORK_TRANSIENT_HINTS):
+        return False
+    return any(tok in low for tok in _ABI_CONFLICT_HINTS)
+
+
+def resolve_repo_companion_packages(repo_id: str) -> list[str]:
+    """Resolve companion PyPI package specs from catalog, repo mappings, and weight execution contracts."""
+
+    raw = str(repo_id or "").strip()
+    if not raw:
+        return []
+    low = raw.lower()
+    pkgs: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add(spec: str | None) -> None:
+        s = str(spec or "").strip()
+        if not s:
+            return
+        norm = _normalize_pkg_name(_extract_pkg_name(s))
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            pkgs.append(s)
+
+    with contextlib.suppress(Exception):
+        from .catalog import MODEL_CATALOG, catalog_ids_for_repo
+
+        for cid in catalog_ids_for_repo(raw):
+            entry = MODEL_CATALOG.get(cid)
+            if isinstance(entry, Mapping):
+                for p in (entry.get("req_packages") or ()):
+                    _add(str(p))
+
+    for prefix, _mod_name, pip_hint in _REPO_COMPANION_FRAMEWORKS:
+        if low == prefix or low.startswith(prefix):
+            _add(pip_hint)
+
+    for pattern, contract in _WEIGHT_EXECUTION_CONTRACTS:
+        match_mode = str(contract.get("match") or "prefix").strip().lower()
+        matched = (low == pattern.lower()) if match_mode == "exact" else low.startswith(pattern.lower())
+        if matched:
+            _add(contract.get("companion_package"))
+            for p in (contract.get("req_packages") or ()):
+                _add(str(p))
+
+    return pkgs
+
+
+def check_package_abi_compatibility(
+    packages: Sequence[str] | None = None,
+    *,
+    model_python: Path | str | None = None,
+    repo_id: str | None = None,
+    registry: AcquiredResourceRegistry | None = None,
+    root: Path | str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Check whether required/companion packages are ABI-compatible with ``model_python``'s protected core stack.
+
+    Consults:
+    1. Explicit ``packages`` + companion packages resolved for ``repo_id`` via ``MODEL_CATALOG``,
+       ``_REPO_COMPANION_FRAMEWORKS``, and ``WEIGHT_EXECUTION_CONTRACTS``;
+    2. Already-installed distributions in ``model_python`` (installed packages immediately pass);
+    3. Persisted ABI conflicts in ``AcquiredResourceRegistry`` (``failed_packages`` keyed by ``protected_torch``);
+    4. Bounded solver dry-run (``uv pip install --dry-run`` / ``pip install --dry-run``) against protected
+       core ABI pins (``torch==<ver>``, ``numpy==<ver>``, etc.), persisting verified conflicts atomically.
+    """
+
+    cand_specs: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _push(raw_spec: str) -> None:
+        s = str(raw_spec or "").strip()
+        if not s:
+            return
+        norm = _normalize_pkg_name(_extract_pkg_name(s))
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            cand_specs.append(s)
+
+    for item in (packages or ()):
+        _push(str(item))
+    if repo_id:
+        for comp in resolve_repo_companion_packages(repo_id):
+            _push(comp)
+
+    if not cand_specs:
+        return {
+            "compatible": True,
+            "conflicting_packages": [],
+            "missing_packages": [],
+            "protected_torch": None,
+            "error": "",
+            "source": "ok",
+        }
+
+    py_path: Path | None = None
+    if model_python is not None:
+        cand_py = Path(model_python).expanduser()
+        if cand_py.is_file() and os.access(cand_py, os.X_OK):
+            py_path = cand_py
+    else:
+        with contextlib.suppress(Exception):
+            from .catalog import resolve_model_python
+
+            resolved_py = resolve_model_python()
+            if resolved_py is not None and resolved_py.is_file() and os.access(resolved_py, os.X_OK):
+                py_path = resolved_py
+
+    protected_packages: dict[str, str] = {}
+    protected_constraints: dict[str, str] = {}
+    installed_map: dict[str, str | None] = {}
+    if py_path is not None:
+        probed_core = _probe_dist_versions(py_path, _CORE_PROTECTED_PACKAGES)
+        for pkg in _CORE_PROTECTED_PACKAGES:
+            ver = probed_core.get(pkg)
+            if ver:
+                protected_packages[pkg] = ver
+                protected_constraints[pkg] = _core_constraint_spec(pkg, ver)
+        installed_map = _probe_dist_versions(py_path, [_extract_pkg_name(s) for s in cand_specs])
+
+    protected_torch = protected_packages.get("torch")
+    missing_specs: list[str] = []
+    missing_names: list[str] = []
+    for spec_s in cand_specs:
+        pname = _extract_pkg_name(spec_s)
+        if installed_map.get(pname) is not None:
+            continue
+        missing_specs.append(spec_s)
+        missing_names.append(_normalize_pkg_name(pname))
+
+    if not missing_specs:
+        return {
+            "compatible": True,
+            "conflicting_packages": [],
+            "missing_packages": [],
+            "protected_torch": protected_torch,
+            "error": "",
+            "source": "ok",
+        }
+
+    reg = registry if registry is not None else AcquiredResourceRegistry(root=root)
+    persisted_conflicts: list[str] = []
+    persisted_errors: list[str] = []
+    for spec_s, norm_name in zip(missing_specs, missing_names, strict=True):
+        rec = reg.get_failed_package(norm_name, protected_torch=protected_torch)
+        if rec is not None and bool(rec.get("abi_conflict", True)):
+            persisted_conflicts.append(norm_name)
+            err_s = str(rec.get("error") or "prior ABI/dependency conflict").strip()[:320]
+            persisted_errors.append(f"{spec_s}: {err_s}")
+
+    if persisted_conflicts:
+        return {
+            "compatible": False,
+            "conflicting_packages": persisted_conflicts,
+            "missing_packages": missing_names,
+            "protected_torch": protected_torch,
+            "error": "; ".join(persisted_errors),
+            "source": "persisted_failure",
+        }
+
+    if py_path is None:
+        return {
+            "compatible": True,
+            "conflicting_packages": [],
+            "missing_packages": missing_names,
+            "protected_torch": protected_torch,
+            "error": "",
+            "source": "ok",
+        }
+
+    constraints_path: Path | None = None
+    try:
+        if protected_constraints:
+            fd, tmp_name = tempfile.mkstemp(prefix="ecogym-abi-check-", suffix=".txt")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    for cspec in protected_constraints.values():
+                        stream.write(f"{cspec}\n")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+            constraints_path = Path(tmp_name)
+
+        uv_bin = shutil.which("uv")
+        cmd = (
+            [uv_bin, "pip", "install", "--dry-run", "--python", str(py_path)]
+            if uv_bin
+            else [str(py_path), "-m", "pip", "install", "--dry-run", "--ignore-installed"]
+        )
+        if constraints_path is not None:
+            cmd += ["-c", str(constraints_path)]
+        cmd += ["--", *missing_specs]
+        env = sanitize_subprocess_env(os.environ, allow_hf_token=False)
+        try:
+            proc, timed_out, _was_cancelled = _run_subprocess_bounded(
+                cmd, timeout=max(2.0, float(timeout)), env=env
+            )
+        except OSError:
+            return {
+                "compatible": True,
+                "conflicting_packages": [],
+                "missing_packages": missing_names,
+                "protected_torch": protected_torch,
+                "error": "",
+                "source": "offline_unverified",
+            }
+        if timed_out or proc is None:
+            return {
+                "compatible": True,
+                "conflicting_packages": [],
+                "missing_packages": missing_names,
+                "protected_torch": protected_torch,
+                "error": "",
+                "source": "offline_unverified",
+            }
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-900:]
+            if _is_abi_or_solver_conflict_error(err_tail):
+                blamed_pairs = list(zip(missing_specs, missing_names, strict=True))
+                if len(blamed_pairs) > 1:
+                    err_low = err_tail.lower()
+                    matched_pairs = [
+                        (s_item, n_item)
+                        for s_item, n_item in blamed_pairs
+                        if n_item in err_low
+                        or n_item.replace("-", "_") in err_low
+                        or _extract_pkg_name(s_item).lower() in err_low
+                    ]
+                    if matched_pairs:
+                        blamed_pairs = matched_pairs
+                blamed_names = [n_item for _, n_item in blamed_pairs]
+                for spec_s, _norm_n in blamed_pairs:
+                    with contextlib.suppress(Exception):
+                        reg.record_failed_package(
+                            spec_s,
+                            spec=spec_s,
+                            error=err_tail,
+                            protected_torch=protected_torch,
+                            protected_packages=protected_packages,
+                            source="dry_run_solver",
+                        )
+                return {
+                    "compatible": False,
+                    "conflicting_packages": blamed_names,
+                    "missing_packages": missing_names,
+                    "protected_torch": protected_torch,
+                    "error": err_tail,
+                    "source": "dry_run_solver",
+                }
+            return {
+                "compatible": True,
+                "conflicting_packages": [],
+                "missing_packages": missing_names,
+                "protected_torch": protected_torch,
+                "error": "",
+                "source": "offline_unverified",
+            }
+    finally:
+        if constraints_path is not None and constraints_path.exists():
+            with contextlib.suppress(OSError):
+                constraints_path.unlink()
+
+    return {
+        "compatible": True,
+        "conflicting_packages": [],
+        "missing_packages": missing_names,
+        "protected_torch": protected_torch,
+        "error": "",
+        "source": "ok",
+    }
+
+
 __all__ = [
     "ACQUIRED_MODELS_DIR_ENV",
     "ACQUIRED_REGISTRY_SCHEMA",
@@ -3151,11 +3589,13 @@ __all__ = [
     "acquired_models_root",
     "acquired_repo_ids",
     "canonical_model_key",
+    "check_package_abi_compatibility",
     "classify_package_execution_contract",
     "classify_weight_execution_contract",
     "download_model_weights",
     "install_model_package",
     "probe_acquired_weights_contract",
+    "resolve_repo_companion_packages",
     "sanitize_subprocess_env",
     "smoke_check_installed_packages",
     "validate_glob_patterns",
