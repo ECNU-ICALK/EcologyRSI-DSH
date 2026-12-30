@@ -2683,6 +2683,11 @@ ORTHOGONAL_MIN_SOLO_GAIN = -0.05  # solo gain floor for orthogonal blend candida
 CLONAL_SIBLING_ERR_CORR = 0.999  # V31 true prediction-clone err_corr threshold for sibling rejection
 CLONAL_SIBLING_SCORE_GAP = 0.002  # siblings differing by >= this score are distinct, not prediction clones
 CLONAL_SIBLING_MAX_RMS_DIST = 0.01  # max normalized pred_rms_dist for true prediction-clone rejection
+NEAR_DUPLICATE_SIBLING_OVERLAP = 0.90  # >=90% shared template diff lines between near-duplicate siblings
+NEAR_DUPLICATE_SIBLING_ERR_CORR = 0.95  # error-correlation floor confirming same-family near-duplicate clones
+NEAR_DUPLICATE_SIBLING_SCORE_GAP = 0.005  # score-gap ceiling below which 90%+ same-family siblings are clones
+SHORT_PANEL_MAX_P90_SEGMENT_LEN = 16.0  # short-panel segment-length ceiling for sequence-saturation steering
+SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES = 2  # falsified sequence families triggering tabular steering
 REJECTED_TWIN_ERR_CORR = 0.9995  # cross-gen persistent rejected-twin err_corr threshold
 REJECTED_TWIN_MAX_RMS_DIST = 0.01  # cross-gen persistent rejected-twin pred_rms_dist ceiling
 REJECTED_TWIN_MAX_SCORE_GAP = 1e-4  # cross-gen persistent rejected-twin |cand_mean - rej_mean| ceiling
@@ -4007,15 +4012,26 @@ def _monolith_maintainability_problem(
             cand_mod_count = sum(1 for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable)
     if cand_mod_count >= 1:
         return None
+    def _non_comment_code_lines(py_path: Path) -> int:
+        count = 0
+        for raw_ln in _read_text(py_path, 400_000).splitlines():
+            stripped = raw_ln.strip()
+            if stripped and not stripped.startswith("#"):
+                count += 1
+        return count
+
+    # Only genuinely NEW or expanded non-builtin `template/ecotk/<helper>.py` files count as
+    # modular extraction; edits to stock builtin `template/ecotk/{__init__,models,features,backtest}.py`
+    # MUST NOT bypass the >1000L monolith maintainability gate when `predictor.py` grows with 0 modules/.
     inc_ecotk_map = {
-        rel: lc
-        for rel, _, lc in _template_user_python_modules(baseline / "template")
-        if rel.startswith("ecotk/")
+        rel: _non_comment_code_lines(py_p)
+        for rel, py_p, _lc in _template_user_python_modules(baseline / "template")
+        if rel.startswith("ecotk/") and Path(rel).name not in _BUILTIN_ECOTK_FILES
     }
     cand_ecotk_map = {
-        rel: lc
-        for rel, _, lc in _template_user_python_modules(staging / "template")
-        if rel.startswith("ecotk/")
+        rel: _non_comment_code_lines(py_p)
+        for rel, py_p, _lc in _template_user_python_modules(staging / "template")
+        if rel.startswith("ecotk/") and Path(rel).name not in _BUILTIN_ECOTK_FILES
     }
     extracted_to_ecotk = any(
         (rel not in inc_ecotk_map and lc > 0) or (lc > inc_ecotk_map.get(rel, 0))
@@ -4028,11 +4044,11 @@ def _monolith_maintainability_problem(
         f"单文件可维护性硬拦截（monolith_maintainability_gate）：当前在任 `template/predictor.py` 已达 {inc_lines} 行"
         f"（> {PREDICTOR_MONOLITH_MAINTAINABILITY_LINES} 行）且 `modules/` 模块数为 0，"
         f"但本候选继续净增 +{added_loc} 行至 {cand_lines} 行且未抽取任何已校验 `modules/<id>/` 或 "
-        "`template/ecotk/` 辅助模块。"
+        "非内置 `template/ecotk/<helper>.py` 辅助模块（修改内置 `ecotk/*.py` 不免除本拦截）。"
         '请先调用 `scaffold_module(..., scope="predictor")` 将可跨任务复用的确定性原语抽离至 `modules/<id>/`'
         "（附 `contract_test.py` 并由 `template/predictor.py` 经 `harness_modules` 导入，完全保留快速通道；"
         "精简 >= 15% 或抽离 >= 100 行还可触发 `pareto_modularize`），"
-        "或将通用辅助逻辑拆分至 `template/ecotk/*.py`，切勿继续膨胀超千行单文件。"
+        "或将通用辅助逻辑拆分至新的非内置 `template/ecotk/<helper>.py`，切勿继续膨胀超千行单文件。"
     )
 
 
@@ -4529,6 +4545,200 @@ def _describe_cadence_regimes(benches_or_items: Sequence[Any]) -> dict[str, Any]
         "distinct_steps": distinct_steps,
         "regimes": regimes,
         **({"multi_scale_warning": warning} if warning else {}),
+    }
+
+
+_SEQUENCE_FAMILY_MARKERS: tuple[str, ...] = (
+    "sequence",
+    "seq_",
+    "patchtst",
+    "dlinear",
+    "nlinear",
+    "timesnet",
+    "itransformer",
+    "informer",
+    "autoformer",
+    "tcn",
+    "gru",
+    "lstm",
+    "rnn",
+    "neural_ode",
+    "ude",
+    "state_space",
+    "ssm",
+    "mamba",
+)
+
+
+def _artifact_sequence_family_key(art: Mapping[str, Any]) -> str | None:
+    """Return a normalized sequence-family identifier if ``art`` is a sequence model artifact, else None."""
+
+    if not isinstance(art, Mapping):
+        return None
+    kind = str(art.get("kind") or "").strip().lower()
+    trainer = str(art.get("trainer") or "").strip()
+    trainer_l = trainer.lower()
+    name = str(art.get("name") or "").strip()
+    name_l = name.lower()
+    fs = art.get("feature_schema") if isinstance(art.get("feature_schema"), Mapping) else {}
+    metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+    cfg = art.get("config") if isinstance(art.get("config"), Mapping) else {}
+
+    is_seq = kind == "sequence"
+    if not is_seq and trainer in TRAINER_CATALOG and TRAINER_CATALOG[trainer].interface == "sequence":
+        is_seq = True
+    if not is_seq and (
+        metrics.get("sequence_panel_feasibility") is not None
+        or fs.get("lookback") is not None
+        or cfg.get("lookback") is not None
+    ):
+        is_seq = True
+    if not is_seq:
+        blob = f"{trainer_l} {name_l}"
+        if any(
+            re.search(rf"(?:^|[^a-z0-9]){re.escape(tok)}(?:$|[^a-z0-9])", blob)
+            for tok in _SEQUENCE_FAMILY_MARKERS
+        ):
+            is_seq = True
+    if not is_seq:
+        return None
+    if trainer and not trainer_l.startswith("custom:"):
+        return trainer_l
+    stem = trainer.split(":", 1)[1].strip() if trainer_l.startswith("custom:") else ""
+    if stem:
+        stem = Path(stem).stem.lower()
+        stem = re.sub(r"^train_", "", stem)
+    base = stem or name_l or kind or "sequence"
+    base = re.sub(r"[_-]?(?:v\d+|g\d+[a-z]?|seed\d+|run\d+)$", "", base).strip("_-")
+    return base or "sequence"
+
+
+def _artifact_is_falsified_or_unsafe(art: Mapping[str, Any]) -> bool:
+    """True when a trained artifact failed safety checks or was falsified locally (negative gain)."""
+
+    if not isinstance(art, Mapping):
+        return False
+    metrics = art.get("metrics") if isinstance(art.get("metrics"), Mapping) else {}
+    local_eval = metrics.get("local_eval") if isinstance(metrics.get("local_eval"), Mapping) else {}
+    safety = (
+        art.get("inference_safety")
+        if isinstance(art.get("inference_safety"), Mapping)
+        else (metrics.get("inference_safety") if isinstance(metrics.get("inference_safety"), Mapping) else {})
+    )
+    if art.get("safe_for_inference") is False or metrics.get("safe_for_inference") is False:
+        return True
+    if safety and safety.get("safe_for_inference") is False:
+        return True
+    status = str(art.get("status") or metrics.get("status") or "").strip().lower()
+    if status in ("failed", "rejected", "unsafe", "falsified"):
+        return True
+    for src in (art, metrics, local_eval):
+        for key in ("blend_uq_gain", "uq_gain", "walk_forward_gain", "blend_wf_gain", "pre_gain", "gain"):
+            val = finite_float(src.get(key))
+            if val is not None and val < -1e-6:
+                return True
+    return False
+
+
+def _compute_benches_max_p90_segment_len(benches: Sequence[Bench]) -> float | None:
+    """Compute max ``p90_segment_len`` strictly from ``calibration_fit_prefix`` (zero hidden leakage)."""
+
+    p90_vals: list[float] = []
+    for bench in benches or ():
+        try:
+            item = calibration_fit_prefix_data(bench)
+        except Exception:
+            continue
+        vals = np.asarray(item.get("values"))
+        n_rows_t = int(vals.shape[0]) if vals.ndim >= 1 else int(item.get("rows") or 0)
+        seg_raw = item.get("segment_id")
+        seg_lengths: list[int] = []
+        if seg_raw is not None:
+            seg_arr = np.asarray(seg_raw, dtype=np.int64).ravel()
+            if seg_arr.size > 0:
+                cur_seg = int(seg_arr[0])
+                cur_len = 1
+                for s_val in seg_arr[1:]:
+                    si = int(s_val)
+                    if si == cur_seg:
+                        cur_len += 1
+                    else:
+                        seg_lengths.append(cur_len)
+                        cur_seg = si
+                        cur_len = 1
+                seg_lengths.append(cur_len)
+        elif n_rows_t > 0:
+            seg_lengths.append(n_rows_t)
+        if seg_lengths:
+            p90_vals.append(float(np.percentile(seg_lengths, 90)))
+    return max(p90_vals) if p90_vals else None
+
+
+def _detect_short_panel_sequence_steering(
+    *,
+    benches: Sequence[Bench] = (),
+    artifacts: Sequence[Mapping[str, Any]] = (),
+    enabled_tabular_trainers: Sequence[str] = (),
+    max_p90_segment_len: float | None = None,
+    max_p90_threshold: float = SHORT_PANEL_MAX_P90_SEGMENT_LEN,
+    min_falsified_families: int = SHORT_PANEL_MIN_FALSIFIED_SEQUENCE_FAMILIES,
+) -> dict[str, Any]:
+    """Detect short-panel sequence saturation and steer Mode B toward tabular trainers (INV-2 pure)."""
+
+    falsified_seq_fams: set[str] = set()
+    for art in artifacts or ():
+        if not isinstance(art, Mapping):
+            continue
+        fam_key = _artifact_sequence_family_key(art)
+        if fam_key and _artifact_is_falsified_or_unsafe(art):
+            falsified_seq_fams.add(fam_key)
+    sorted_fams = sorted(falsified_seq_fams)
+    if len(sorted_fams) < max(1, int(min_falsified_families)):
+        return {
+            "active": False,
+            "max_p90_segment_len": round(float(max_p90_segment_len), 2) if max_p90_segment_len is not None else None,
+            "falsified_sequence_families": sorted_fams,
+            "falsified_sequence_count": len(sorted_fams),
+            "recommended_trainer_interfaces": [],
+            "recommended_trainers": [],
+            "advisory": None,
+        }
+    eff_p90 = (
+        float(max_p90_segment_len)
+        if max_p90_segment_len is not None and math.isfinite(float(max_p90_segment_len))
+        else _compute_benches_max_p90_segment_len(benches)
+    )
+    is_short = eff_p90 is not None and eff_p90 <= float(max_p90_threshold) + 1e-9
+    rec_trainers = [str(t).strip() for t in (enabled_tabular_trainers or ()) if str(t).strip()]
+    if not is_short:
+        return {
+            "active": False,
+            "max_p90_segment_len": round(eff_p90, 2) if eff_p90 is not None else None,
+            "falsified_sequence_families": sorted_fams,
+            "falsified_sequence_count": len(sorted_fams),
+            "recommended_trainer_interfaces": [],
+            "recommended_trainers": [],
+            "advisory": None,
+        }
+    rec_desc = (
+        f"（当前可用表格训练器：`{', '.join(rec_trainers[:6])}` 或自定义 `kind='tabular'` 脚本）"
+        if rec_trainers
+        else "（优先使用 `kind='tabular'` 内置或自定义表格训练器）"
+    )
+    advisory = (
+        f"短面板序列饱和转向（p90_segment_len={eff_p90:.1f} <= {max_p90_threshold:g}，"
+        f"已有 {len(sorted_fams)} 类序列架构被证伪：{', '.join(sorted_fams[:4])}）："
+        "请勿继续在短分段面板上消耗 GPU 轮次训练第 3/4 个序列架构，"
+        f"请转向表格神经网络、梯度提升树或自定义表格残差训练器{rec_desc}。"
+    )
+    return {
+        "active": True,
+        "max_p90_segment_len": round(eff_p90, 2),
+        "falsified_sequence_families": sorted_fams,
+        "falsified_sequence_count": len(sorted_fams),
+        "recommended_trainer_interfaces": ["tabular"],
+        "recommended_trainers": rec_trainers,
+        "advisory": advisory,
     }
 
 
@@ -6313,6 +6523,17 @@ def _variant_diff_meta(incumbent_template: Path | None, variant_dir: Path, tpl_d
             seen_rel.add(rel)
             old_p = incumbent_template / rel
             new_p = variant_dir / rel
+            rel_p = Path(rel)
+            old_is_stock_ecotk = old_p.is_file() and _is_stock_builtin_ecotk_file(rel_p, old_p)
+            new_is_stock_ecotk = new_p.is_file() and _is_stock_builtin_ecotk_file(rel_p, new_p)
+            if (
+                (not new_p.is_file() and old_is_stock_ecotk)
+                or (not old_p.is_file() and new_is_stock_ecotk)
+                or (old_is_stock_ecotk and new_is_stock_ecotk)
+            ):
+                # Stock builtin ecotk/ files are auto-staged at screening time (_stage_variant_ecotk);
+                # omitting or carrying stock scaffolding must never pollute diff_lines with removed=2421 noise.
+                continue
             old_lines = _read_text(old_p, 80_000).splitlines() if old_p.is_file() else []
             new_lines = _read_text(new_p, 80_000).splitlines() if new_p.is_file() else []
             if old_lines == new_lines:
@@ -14009,14 +14230,28 @@ class EvolverTools:
                     )
                     continue
             base = self._effective_overlap_base(name, edits.get(name, (set(), set()))[0])
+            corr_note = ""
+            if share >= NEAR_DUPLICATE_SIBLING_OVERLAP:
+                _is_orth_w, corr_w, _diff_f_w = self._functional_orthogonality(
+                    name, other, edits=edits, use_collected=use_collected
+                )
+                if corr_w is not None and corr_w >= NEAR_DUPLICATE_SIBLING_ERR_CORR:
+                    corr_note = (
+                        f"（本地误差相关性 err_corr={corr_w:.4f} ≥ "
+                        f"{NEAR_DUPLICATE_SIBLING_ERR_CORR:.2f}，属高相关近似克隆）"
+                    )
             if own is not None and base:
-                found.append(f"候选 {name} 和 {other} 都从 {base} 出发，在 {base} 之上各自的改动有 {own:.0%} 相同："
-                             "两次比较测到的大部分是同一个方向，会分走同一代的检验力"
-                             "（区间按候选数做 Bonferroni 调整）。请让其中一个换一个正交方向。")
+                found.append(
+                    f"候选 {name} 和 {other} 都从 {base} 出发，在 {base} 之上各自的改动有 {own:.0%} 相同"
+                    f"{corr_note}：两次比较测到的大部分是同一个方向，会分走同一代的检验力"
+                    "（区间按候选数做 Bonferroni 调整）。请让其中一个换一个正交方向。"
+                )
             else:
-                found.append(f"候选 {name} 和 {other} 新增或改动的行有 {share:.0%} 相同：两个候选的方向几乎一样，"
-                             "会分走同一代的检验力（区间按候选数做 Bonferroni 调整），比较也说明不了哪个方向有效。"
-                             "请让其中一个换一个正交方向，或者只保留一个。")
+                found.append(
+                    f"候选 {name} 和 {other} 新增或改动的行有 {share:.0%} 相同{corr_note}："
+                    "两个候选的方向几乎一样，会分走同一代的检验力（区间按候选数做 Bonferroni 调整），"
+                    "比较也说明不了哪个方向有效。请让其中一个换一个正交方向，或者只保留一个。"
+                )
         return found
 
     def overlap_problems(
@@ -17429,6 +17664,75 @@ class EvolverTools:
             )
         return None
 
+    def _near_duplicate_sibling_problem(
+        self,
+        name: str,
+        peers: Sequence[str],
+        *,
+        edits: Mapping[str, tuple[set[str], set[str]]] | None = None,
+        use_collected: bool = False,
+    ) -> str | None:
+        """Reject near-duplicate same-family sibling clones (>=90% diff overlap AND err_corr >= 0.95
+        AND tiny score gap < 0.005 on non-naive incumbents) that waste Bonferroni power."""
+
+        if not peers:
+            return None
+        inc_m = self._reports_mean_score(self._incumbent_smoke) if self._incumbent_smoke is not None else None
+        if inc_m is not None and inc_m <= COLD_START_NAIVE_LOCAL_SCORE:
+            return None
+        eff_edits = (
+            dict(edits)
+            if edits is not None
+            else {cand: self._current_edits(cand) for cand in (*peers, name)}
+        )
+        with self._lock:
+            my_mean = (
+                self._checked_template_means.get(name)
+                if name in self._checked_template_means
+                else self._template_means.get(name)
+            )
+            peer_means = {
+                other: (
+                    self._checked_template_means.get(other)
+                    if other in self._checked_template_means
+                    else self._template_means.get(other)
+                )
+                for other in peers
+                if other != name
+            }
+        for other in peers:
+            if other == name:
+                continue
+            if self._has_substantive_non_template_diff_between(name, other):
+                continue
+            share, _own = self._overlap_score(name, other, eff_edits)
+            if share < NEAR_DUPLICATE_SIBLING_OVERLAP:
+                continue
+            _is_orth, corr, diff_fams = self._functional_orthogonality(
+                name, other, edits=eff_edits, use_collected=use_collected
+            )
+            if diff_fams or corr is None or corr < NEAR_DUPLICATE_SIBLING_ERR_CORR:
+                continue
+            other_mean = peer_means.get(other)
+            if (
+                my_mean is not None
+                and other_mean is not None
+                and abs(my_mean - other_mean) >= NEAR_DUPLICATE_SIBLING_SCORE_GAP
+            ):
+                continue
+            gap_note = (
+                f"、本地均分差 |Δ|={abs(my_mean - other_mean):.4f} < {NEAR_DUPLICATE_SIBLING_SCORE_GAP:.3f}"
+                if (my_mean is not None and other_mean is not None)
+                else ""
+            )
+            return (
+                f"近似重复兄弟克隆硬拦截：候选 {name} 与 {other} 属同族模板改动且行重叠高达 {share:.0%}"
+                f"（≥ {NEAR_DUPLICATE_SIBLING_OVERLAP:.0%}）、本地误差相关性 err_corr={corr:.4f}"
+                f"（≥ {NEAR_DUPLICATE_SIBLING_ERR_CORR:.2f}）{gap_note}，"
+                "白白分走同一代 Bonferroni 检验力；请将其中一个改为正交特征/模型族方向，或仅保留一个候选。"
+            )
+        return None
+
     def check_candidate(self, name: str) -> dict[str, Any]:
         self._open()
         with self._check_lock:
@@ -17477,6 +17781,14 @@ class EvolverTools:
             with self._lock:
                 ok_peers = [other for other in self.names if other != name and self.checks.get(other, {}).get("ok")]
             clonal_msg = self._clonal_sibling_problem(name, ok_peers)
+            if clonal_msg is None and edit_pair is not None:
+                near_dup_edits = {
+                    **{other: self._current_edits(other) for other in ok_peers},
+                    name: edit_pair,
+                }
+                clonal_msg = self._near_duplicate_sibling_problem(
+                    name, ok_peers, edits=near_dup_edits, use_collected=False
+                )
             if clonal_msg is not None:
                 shown["problems"] = [*shown.get("problems", []), clonal_msg]
                 shown["ok"] = False
@@ -26137,6 +26449,23 @@ class EvolverTools:
         acq_snap = _acquired_resources_snapshot()
         bridge_info = _classify_acquired_resource_bridges(acq_snap, model_context=ctx)
         cadence_regimes = _describe_cadence_regimes(self._all_benches())
+        enabled_tabular_ids = [
+            str(t["id"])
+            for t in trainers
+            if str(t.get("interface") or "") == "tabular"
+        ]
+        sp_steering = _detect_short_panel_sequence_steering(
+            benches=self._all_benches(),
+            artifacts=artifacts,
+            enabled_tabular_trainers=enabled_tabular_ids,
+        )
+        if sp_steering.get("active"):
+            for tr_row in trainers:
+                iface = str(tr_row.get("interface") or "")
+                if iface == "sequence":
+                    tr_row["short_panel_discouraged"] = True
+                elif iface == "tabular":
+                    tr_row["short_panel_recommended"] = True
         return {
             "enabled": True,
             "acquire_enabled": self._model_acquire_enabled(),
@@ -26172,6 +26501,14 @@ class EvolverTools:
             **(
                 {"multi_scale_warning": cadence_regimes["multi_scale_warning"]}
                 if cadence_regimes.get("multi_scale_warning")
+                else {}
+            ),
+            **(
+                {
+                    "short_panel_sequence_steering": sp_steering,
+                    "short_panel_steering_advisory": sp_steering["advisory"],
+                }
+                if sp_steering.get("active")
                 else {}
             ),
             **self._clock_hint(with_reminders=True),
@@ -27278,6 +27615,44 @@ class EvolverTools:
         # V36 short-panel sequence pre-flight: auto-clamp or reject infeasible short panels before GPU training.
         sequence_panel_feasibility: dict[str, Any] | None = None
         lookback_clamped_warning = ""
+        is_sequence_or_seq_script = is_sequence or (
+            not is_builtin_trainer
+            and _artifact_sequence_family_key(
+                {
+                    "kind": clean_kind,
+                    "trainer": f"custom:{trainer_ref}",
+                    "name": clean_name,
+                    "config": cfg_dict,
+                    "feature_schema": f_schema,
+                }
+            )
+            is not None
+        )
+        if is_sequence_or_seq_script and not bool(cfg_dict.get("allow_short_panel_sequence")):
+            art_store_pf = self._artifact_store()
+            enabled_tab_pf = [
+                mid
+                for mid, sp_t in TRAINER_CATALOG.items()
+                if sp_t.supported
+                and sp_t.interface == "tabular"
+                and self.model_context.is_model_allowed(mid, category="trainer")
+            ]
+            sp_pf = _detect_short_panel_sequence_steering(
+                benches=selected_benches,
+                artifacts=art_store_pf.list(),
+                enabled_tabular_trainers=enabled_tab_pf,
+            )
+            if sp_pf.get("active"):
+                rec_list = ", ".join(sp_pf.get("recommended_trainers") or ()) or "kind='tabular'"
+                fams_txt = ", ".join(sp_pf.get("falsified_sequence_families") or ())
+                raise ToolError(
+                    f"short-panel sequence saturation pre-flight steered `{trainer_ref}` away from "
+                    f"additional sequence training: max p90_segment_len={sp_pf.get('max_p90_segment_len')} "
+                    f"<= {SHORT_PANEL_MAX_P90_SEGMENT_LEN:g} and {sp_pf.get('falsified_sequence_count')} "
+                    f"sequence model families were already falsified ({fams_txt}); switch to tabular "
+                    f"neural/GBDT/custom tabular trainers ({rec_list}, kind='tabular') or pass "
+                    "config={'allow_short_panel_sequence': True} with explicit justification."
+                )
         if is_sequence:
             sf_preflight_mod = _import_sequence_features_module()
             check_seq_feas = (
@@ -29287,6 +29662,8 @@ class EvolverTools:
                 result["problems"] = [*result.get("problems", []), exact_twin_msg]
                 continue
             clonal_msg = self._clonal_sibling_problem(name, accepted_names)
+            if clonal_msg is None:
+                clonal_msg = self._near_duplicate_sibling_problem(name, accepted_names, use_collected=True)
             if clonal_msg is not None:
                 result["ok"] = False
                 result["status"] = "duplicate"
@@ -32629,6 +33006,34 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         cadence_lines: list[str] = []
         if training_on and brief_cadence.get("heterogeneous") and brief_cadence.get("multi_scale_warning"):
             cadence_lines.append(f"- **多尺度异质采样/步长预警**：{brief_cadence['multi_scale_warning']}")
+        if training_on and benches:
+            art_store_brief = getattr(model_context, "artifacts", None)
+            brief_arts = (
+                art_store_brief.list()
+                if (art_store_brief is not None and callable(getattr(art_store_brief, "list", None)))
+                else ()
+            )
+            if brief_arts:
+                enabled_tab_brief = [
+                    mid for mid in enabled_tr
+                    if mid in TRAINER_CATALOG and TRAINER_CATALOG[mid].interface == "tabular"
+                ]
+                sp_brief = _detect_short_panel_sequence_steering(
+                    benches=list(benches.values()),
+                    artifacts=brief_arts,
+                    enabled_tabular_trainers=enabled_tab_brief,
+                )
+                if sp_brief.get("active"):
+                    tab_hint = (
+                        f"`{', '.join(enabled_tab_brief[:4])}`"
+                        if enabled_tab_brief
+                        else "`kind='tabular'`"
+                    )
+                    cadence_lines.append(
+                        f"- **短面板转向**：`p90_segment_len={sp_brief['max_p90_segment_len']}` 且 "
+                        f"`{sp_brief['falsified_sequence_count']}` 类序列模型已证伪，"
+                        f"优先表格训练器（{tab_hint}/自定义表格残差）勿再试第 3/4 个序列架构。"
+                    )
 
         mode_b_section = [
             "## 预测模型工具与独立训练（Mode B）",

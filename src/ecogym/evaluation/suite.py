@@ -99,6 +99,9 @@ PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (`
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
 PLATEAU_TASK_TOLERANCE = 0.002  # max single-task dip tolerated when interval[0] > 0 confirms suite-wide gain
+PARETO_PROBE_REPAIR_MIN_LIFT = 0.10  # >= +10pp probe pass-rate lift for non-regressing pareto_probe_repair
+PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT = 0.05  # >= +5pp lift when repairing physical/control probes to 100%/100%
+PARETO_PROBE_REPAIR_NONINF_EPS = 0.002  # scale-adjusted non-inferiority CI floor for pareto_probe_repair (INV-8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +172,7 @@ class ProbeGateVerdict:
     incumbent_probe_baseline: str = "incumbent"
     pareto_speedup_adopted: bool = False
     pareto_modularize_adopted: bool = False
+    pareto_probe_repair_adopted: bool = False
     speedup_ratio: float | None = None
     incumbent_runtime_seconds: float | None = None
 
@@ -208,6 +212,7 @@ class SuiteDecision:
     incumbent_probe_baseline: str = "incumbent"
     pareto_speedup_adopted: bool = False
     pareto_modularize_adopted: bool = False
+    pareto_probe_repair_adopted: bool = False
     speedup_ratio: float | None = None
     incumbent_runtime_seconds: float | None = None
 
@@ -694,6 +699,86 @@ def aggregate_diagnostic_summaries(by_task: Mapping[str, Mapping[str, Any]]) -> 
         **({"nonzero_tasks": per_task_rate} if per_task_rate else {}),
         **({"by_check": merged_by_check} if merged_by_check else {}),
     }
+
+
+def evaluate_pareto_probe_repair(
+    *,
+    require_probes: bool,
+    allow_pareto: bool,
+    mean_delta: float,
+    ci_lo: float,
+    min_delta: float,
+    all_non_regressing_tie: bool,
+    hard_gates_passed: bool,
+    score_reason: str,
+    probe_pass_rate: float | None,
+    incumbent_probe_pass_rate: float | None,
+    active_control_pass_rate: float | None = None,
+    incumbent_active_control_pass_rate: float | None = None,
+    zero_diagnostic_violations: bool = True,
+) -> bool:
+    """Statistically rigorous non-regressing physical/control probe-repair Pareto adoption rule.
+
+    Returns ``True`` iff ALL hold:
+    - ``require_probes`` and ``allow_pareto`` are True (never fires on holdout verification or non-probe suites);
+    - all hard safety/probe/diagnostic/regression gates passed, with strictly 0% diagnostic violations;
+    - rejection is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``);
+    - incumbent actually fails physical/control probes (``incumbent_probe_pass_rate < 1.0``);
+    - candidate delivers a substantial physical probe repair (``>= +10pp`` probe pass-rate lift, OR
+      ``>= +5pp`` lift achieving 100%/100% complete probe & active-control pass) without regressing
+      active-control pass rate (and improving active-control whenever incumbent failed active control);
+    - strictly non-negative suite score delta (``mean_delta >= 0.0``), every task strictly respects
+      ``eff_pareto_tie`` (``all_non_regressing_tie``), and Bonferroni-adjusted CI lower bound passes
+      scale-invariant non-inferiority (``ci_lo >= -eff_noninf_eps``), preserving INV-8 null FWER <= 0.05
+      and ``n_candidates`` monotonicity.
+    """
+
+    if not (require_probes and allow_pareto and hard_gates_passed and zero_diagnostic_violations):
+        return False
+    if str(score_reason or "").strip() not in ("below_practical_delta", "interval_crosses_zero"):
+        return False
+    if not (math.isfinite(mean_delta) and math.isfinite(ci_lo) and mean_delta >= 0.0 and all_non_regressing_tie):
+        return False
+    if min_delta > 0.0 and (min_delta < 0.005 or min_delta >= 0.05):
+        eff_noninf_eps = 0.40 * min_delta
+    else:
+        eff_noninf_eps = PARETO_PROBE_REPAIR_NONINF_EPS
+    if ci_lo < -eff_noninf_eps - 1e-12:
+        return False
+    if (
+        probe_pass_rate is None
+        or incumbent_probe_pass_rate is None
+        or not math.isfinite(float(probe_pass_rate))
+        or not math.isfinite(float(incumbent_probe_pass_rate))
+    ):
+        return False
+    cand_pr = float(probe_pass_rate)
+    inc_pr = float(incumbent_probe_pass_rate)
+    if inc_pr >= 1.0 - 1e-9:
+        return False
+    probe_lift = cand_pr - inc_pr
+    cand_ac = (
+        float(active_control_pass_rate)
+        if active_control_pass_rate is not None and math.isfinite(float(active_control_pass_rate))
+        else None
+    )
+    inc_ac = (
+        float(incumbent_active_control_pass_rate)
+        if incumbent_active_control_pass_rate is not None
+        and math.isfinite(float(incumbent_active_control_pass_rate))
+        else None
+    )
+    if cand_ac is not None and inc_ac is not None:
+        if cand_ac < inc_ac - 1e-9:
+            return False
+        if inc_ac < 1.0 - 1e-9 and cand_ac <= inc_ac + 1e-9:
+            return False
+    reaches_full = bool(cand_pr >= 1.0 - 1e-9 and (cand_ac is None or cand_ac >= 1.0 - 1e-9))
+    substantial_repair = bool(
+        probe_lift >= PARETO_PROBE_REPAIR_MIN_LIFT - 1e-9
+        or (reaches_full and probe_lift >= PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT - 1e-9)
+    )
+    return substantial_repair
 
 
 def adjusted_confidence(confidence: float, comparisons: int) -> float:
@@ -2034,6 +2119,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         adopted, reason = True, "improved"
     pareto_speedup_adopted = False
     pareto_modularize_adopted = False
+    pareto_probe_repair_adopted = False
     if not adopted and reason in ("below_practical_delta", "interval_crosses_zero"):
         hard_gates_ok = bool(
             not probe_blocked
@@ -2042,7 +2128,36 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             and not degraded
             and stratified_safety_ok
         )
-        if evaluate_pareto_speedup(
+        zero_diag_violations = bool(
+            not diagnostic_violations
+            and not diagnostic_errors
+            and all(
+                p.diagnostic_violation_rate is None
+                or (
+                    math.isfinite(float(p.diagnostic_violation_rate))
+                    and float(p.diagnostic_violation_rate) <= 1e-9
+                )
+                for p in pairs
+            )
+        )
+        if evaluate_pareto_probe_repair(
+            require_probes=gate_policy.require_probes,
+            allow_pareto=can_pareto,
+            mean_delta=delta,
+            ci_lo=interval[0],
+            min_delta=gates.min_delta,
+            all_non_regressing_tie=all_non_regressing_tie,
+            hard_gates_passed=hard_gates_ok,
+            score_reason=reason,
+            probe_pass_rate=gate_verdict.probe_pass_rate,
+            incumbent_probe_pass_rate=gate_verdict.incumbent_probe_pass_rate,
+            active_control_pass_rate=gate_verdict.active_control_pass_rate,
+            incumbent_active_control_pass_rate=gate_verdict.incumbent_active_control_pass_rate,
+            zero_diagnostic_violations=zero_diag_violations,
+        ):
+            adopted, reason = True, "pareto_probe_repair"
+            pareto_probe_repair_adopted = True
+        elif evaluate_pareto_speedup(
             gate_policy,
             mean_delta=delta,
             ci_lo=interval[0],
@@ -2089,6 +2204,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         incumbent_probe_baseline=str(gate_verdict.incumbent_probe_baseline or "incumbent"),
         pareto_speedup_adopted=pareto_speedup_adopted,
         pareto_modularize_adopted=pareto_modularize_adopted,
+        pareto_probe_repair_adopted=pareto_probe_repair_adopted,
         speedup_ratio=(
             round(float(speedup_ratio), 4)
             if isinstance(speedup_ratio, (int, float))
@@ -2107,8 +2223,10 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
 
 
 __all__ = [
-    "CALIBRATED_PROBE_FLOOR", "CALIBRATED_PROBE_RATCHET_CAP", "ProbeGateVerdict", "SuiteDecision",
+    "CALIBRATED_PROBE_FLOOR", "CALIBRATED_PROBE_RATCHET_CAP", "PARETO_PROBE_REPAIR_COMPLETE_MIN_LIFT",
+    "PARETO_PROBE_REPAIR_MIN_LIFT", "PARETO_PROBE_REPAIR_NONINF_EPS", "ProbeGateVerdict", "SuiteDecision",
     "TaskPair", "TaskVerdict", "adjusted_confidence", "aggregate_diagnostic_summaries", "compare_suite",
-    "evaluate_probe_gate", "extract_diagnostic_violation_rate", "report_horizon_scores", "signed_rank_critical",
-    "signed_rank_interval", "summarize_diagnostics", "summarize_probes", "t_quantile",
+    "evaluate_pareto_probe_repair", "evaluate_probe_gate", "extract_diagnostic_violation_rate",
+    "report_horizon_scores", "signed_rank_critical", "signed_rank_interval", "summarize_diagnostics",
+    "summarize_probes", "t_quantile",
 ]
