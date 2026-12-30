@@ -27,8 +27,11 @@ from __future__ import annotations
 import contextlib
 import copy
 import hmac
+import inspect
 import json
+import logging
 import math
+import os
 import re
 import socket
 import sqlite3
@@ -437,12 +440,76 @@ def _dataset_fetch_hint(dataset_id: str) -> str:
     return f"place {dataset_id} under $ECOGYM_DATA_ROOT/{spec.path} (default ~/.ecogym/data/{spec.path})"
 
 
+_HOLDOUT_OPEN_CACHE_LOCK = threading.Lock()
+_HOLDOUT_OPEN_CACHE: dict[tuple[str, str, str, tuple[tuple[str, int, int], ...]], tuple[bool, str | None]] = {}
+_LOG = logging.getLogger(__name__)
+
+
+def _holdout_dataset_signature(spec: DatasetSpec, directory: Path) -> tuple[tuple[str, int, int], ...]:
+    """Fast mtime+size signature of dataset files & cache archives so Bench.open() checks stay cached."""
+
+    sig: list[tuple[str, int, int]] = []
+    if directory.is_dir():
+        with contextlib.suppress(OSError):
+            for path in sorted(source_files(spec, directory))[:32]:
+                with contextlib.suppress(OSError):
+                    st = path.stat()
+                    sig.append((path.name, int(st.st_mtime_ns), int(st.st_size)))
+    with contextlib.suppress(OSError):
+        cached_root = cache_dir()
+        if cached_root.is_dir():
+            for path in sorted(cached_root.glob(f"{spec.id}-*.npz"))[:8]:
+                with contextlib.suppress(OSError):
+                    st = path.stat()
+                    sig.append((f"cache:{path.name}", int(st.st_mtime_ns), int(st.st_size)))
+    return tuple(sig)
+
+
+def _check_holdout_task_open(task_ref: str) -> tuple[bool, str | None]:
+    """Validate that a holdout task can actually execute ``Bench.open()`` and materialize its stages.
+
+    Cached by ``(task_id, data_dir, cache_dir, file_sig)`` so repeated readiness checks stay instantaneous
+    while catching sparse/broken holdout partitions at startup rather than failing hours later.
+    """
+
+    try:
+        spec = task_spec(task_ref)
+        ds = dataset_spec(spec.dataset)
+        directory = dataset_dir(ds)
+        sig = _holdout_dataset_signature(ds, directory)
+        cache_key = (spec.id, str(directory), str(cache_dir()), sig)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:300]
+
+    with _HOLDOUT_OPEN_CACHE_LOCK:
+        cached = _HOLDOUT_OPEN_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    from .episodes.workspace import LOCAL_STAGE, SCORED_STAGE
+
+    try:
+        bench = Bench.open(spec)
+        for stage_name in (LOCAL_STAGE, SCORED_STAGE):
+            bench.stage(stage_name)
+        res: tuple[bool, str | None] = (True, None)
+    except Exception as exc:
+        res = (False, f"{type(exc).__name__}: {exc}"[:300])
+
+    with _HOLDOUT_OPEN_CACHE_LOCK:
+        if len(_HOLDOUT_OPEN_CACHE) >= 256:
+            _HOLDOUT_OPEN_CACHE.clear()
+        _HOLDOUT_OPEN_CACHE[cache_key] = res
+    return res
+
+
 def _suite_readiness(
     suite: Any,
     *,
     ready_cache: dict[Any, bool] | None = None,
+    validate_holdout_open: bool = False,
 ) -> dict[str, Any]:
-    """Check train and holdout/LODO dataset readiness for ``suite`` without loading CSVs."""
+    """Check train and holdout/LODO dataset readiness for ``suite`` (and optionally smoke-open holdout tasks)."""
 
     train_refs = getattr(suite, "train", None)
     holdout_refs = getattr(suite, "holdout", None)
@@ -468,11 +535,21 @@ def _suite_readiness(
         ds for ds, eps in holdout_by_ds.items()
         if not _dataset_ready(ds, ready_cache, required_episodes=eps)
     )
+    holdout_open_errors: dict[str, str] = {}
+    if validate_holdout_open and not holdout_missing and isinstance(holdout_refs, (list, tuple)):
+        for ref in holdout_refs:
+            ok, err = _check_holdout_task_open(str(ref))
+            if not ok:
+                holdout_open_errors[str(ref)] = err or "Bench.open failed"
+    holdout_open_ready = not holdout_open_errors
+    holdout_ready = (not holdout_missing) and holdout_open_ready
     missing = sorted(set(train_missing) | set(holdout_missing))
     return {
         "train_data_ready": not train_missing,
-        "holdout_data_ready": not holdout_missing,
-        "data_ready": not missing,
+        "holdout_data_ready": holdout_ready,
+        "holdout_open_ready": holdout_open_ready,
+        "holdout_open_errors": holdout_open_errors,
+        "data_ready": (not train_missing) and holdout_ready,
         "train_missing_datasets": train_missing,
         "holdout_missing_datasets": holdout_missing,
         "missing_datasets": missing,
@@ -1299,7 +1376,8 @@ class Service:
                 if timeout_vals:
                     values["timeouts"] = GatewayTimeouts(**timeout_vals)
                 suite = suite_spec(str(body["suite"]))
-                readiness = _suite_readiness(suite)
+                auto_verify_req = bool(values.get("auto_verify_on_finish", False))
+                readiness = _suite_readiness(suite, validate_holdout_open=auto_verify_req)
                 if not readiness["train_data_ready"]:
                     missing = readiness["train_missing_datasets"]
                     hints = list(dict.fromkeys(_dataset_fetch_hint(ds) for ds in missing))
@@ -1307,6 +1385,15 @@ class Service:
                         HTTPStatus.BAD_REQUEST,
                         f"任务组 {suite.id} 缺少本地训练数据（missing training datasets: {', '.join(missing)}）。"
                         f"请先拉取或放置数据后再启动 / Fetch or place data before starting: {'; '.join(hints)}",
+                    )
+                if auto_verify_req and readiness.get("holdout_open_errors"):
+                    err_items = "; ".join(
+                        f"{tid}: {msg}" for tid, msg in sorted(readiness["holdout_open_errors"].items())
+                    )
+                    raise ApiError(
+                        HTTPStatus.BAD_REQUEST,
+                        f"任务组 {suite.id} 留出任务分区无法打开（holdout Bench.open failed: {err_items}）。"
+                        "请检查留出数据完整性或关闭 auto_verify_on_finish 后再启动。",
                     )
                 values.setdefault("repeats", suite.repeats)  # the suite's design
                 config = EvolveConfig(suite=str(body["suite"]), method_registry=environ.get("ECOGYM_METHOD_REGISTRY"),
@@ -1346,8 +1433,14 @@ class Service:
         def work() -> None:
             completed_cleanly = False
             try:
-                evolution.run(run_id, stop=stop.is_set)
+                run_result = evolution.run(run_id, stop=stop.is_set)
                 completed_cleanly = True
+                if isinstance(run_result, Mapping):
+                    hv_err = str(run_result.get("holdout_verification_error") or "").strip()
+                    if hv_err:
+                        _LOG.warning("Holdout auto-verification failed for %s: %s", run_id, hv_err)
+                        with self._state_lock:
+                            self._errors[run_id] = f"verification failed: {hv_err}"
             except Exception as error:  # logged as evolve_failed by the loop
                 with self._state_lock:
                     self._errors[run_id] = f"{type(error).__name__}: {error}"
@@ -1871,6 +1964,62 @@ class Service:
             if concurrency is not None and int(concurrency) >= 1:
                 child_body["concurrency"] = int(concurrency)
 
+            # Hardware-tier awareness on Mode B rollovers: detect material GPU downgrade (e.g. A100 -> T4)
+            # and safely adapt concurrency / GPU job cap while emitting a structured warning.
+            from .evolution.loop import classify_gpu_tier, detect_runtime_hardware
+
+            current_hw = detect_runtime_hardware(str(child_body.get("model_device") or "auto"))
+            raw_parent_hw = view.get("hardware")
+            parent_hw = classify_gpu_tier(raw_parent_hw) if isinstance(raw_parent_hw, Mapping) else None
+            hw_downgrade_warning: dict[str, Any] | None = None
+            if (
+                bool(child_body.get("model_tools_enabled", False))
+                and parent_hw is not None
+                and int(parent_hw.get("tier_rank") or 0) > int(current_hw.get("tier_rank") or 0)
+            ):
+                orig_conc = int(child_body.get("concurrency") or parent_cfg.get("concurrency") or 8)
+                cur_rank = int(current_hw.get("tier_rank") or 0)
+                if cur_rank <= 0:
+                    conc_cap = 2
+                elif cur_rank == 1:
+                    conc_cap = 4
+                else:
+                    conc_cap = 8
+                adapted_conc = min(orig_conc, conc_cap)
+                child_body["concurrency"] = adapted_conc
+                rec_gpu_jobs = max(1, int(current_hw.get("recommended_max_gpu_jobs") or 1)) if cur_rank > 0 else 0
+                prev_gpu_jobs_env = environ.get("ECOGYM_MAX_GPU_JOBS")
+                adapted_gpu_jobs: int | None = None
+                if cur_rank > 0 and rec_gpu_jobs > 0:
+                    try:
+                        prev_cap = int(prev_gpu_jobs_env) if prev_gpu_jobs_env else rec_gpu_jobs
+                    except ValueError:
+                        prev_cap = rec_gpu_jobs
+                    adapted_gpu_jobs = min(prev_cap, rec_gpu_jobs)
+                    os.environ["ECOGYM_MAX_GPU_JOBS"] = str(adapted_gpu_jobs)
+                hw_downgrade_warning = {
+                    "code": "rollover_gpu_tier_downgrade",
+                    "parent_gpu_name": parent_hw.get("gpu_name"),
+                    "parent_cuda_sm": parent_hw.get("cuda_sm"),
+                    "parent_vram_gb": parent_hw.get("vram_gb"),
+                    "parent_gpu_tier": parent_hw.get("gpu_tier"),
+                    "current_gpu_name": current_hw.get("gpu_name"),
+                    "current_cuda_sm": current_hw.get("cuda_sm"),
+                    "current_vram_gb": current_hw.get("vram_gb"),
+                    "current_gpu_tier": current_hw.get("gpu_tier"),
+                    "original_concurrency": orig_conc,
+                    "adapted_concurrency": adapted_conc,
+                    **({"adapted_max_gpu_jobs": adapted_gpu_jobs} if adapted_gpu_jobs is not None else {}),
+                    "message": (
+                        "Rollover hardware tier downgrade detected ("
+                        f"{parent_hw.get('gpu_name') or parent_hw.get('gpu_tier')} "
+                        f"[{parent_hw.get('cuda_sm') or 'n/a'}] -> "
+                        f"{current_hw.get('gpu_name') or current_hw.get('gpu_tier')} "
+                        f"[{current_hw.get('cuda_sm') or 'n/a'}]): adapted concurrency {orig_conc}->{adapted_conc}"
+                    ),
+                }
+                _LOG.warning("%s", hw_downgrade_warning["message"])
+
             started = self.start_evolution(child_body)
             child_run_id = str(started["run_id"])
             with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
@@ -1885,6 +2034,13 @@ class Service:
                         "remaining_generations": int(plan["generations"]),
                         "rollover_session_hours": eff_hours,
                         "deadline_unix": child_deadline,
+                        "hardware": current_hw,
+                        **({"parent_hardware": parent_hw} if parent_hw is not None else {}),
+                        **(
+                            {"hardware_downgrade_warning": hw_downgrade_warning}
+                            if hw_downgrade_warning is not None
+                            else {}
+                        ),
                     },
                 )
             self._broadcaster.wake()
@@ -1894,6 +2050,12 @@ class Service:
                 "rollover_session_hours": eff_hours,
                 "max_rollovers": eff_max_rollovers,
                 "deadline_unix": child_deadline,
+                "hardware": current_hw,
+                **(
+                    {"hardware_downgrade_warning": hw_downgrade_warning}
+                    if hw_downgrade_warning is not None
+                    else {}
+                ),
                 "triggered": True,
             }
 
@@ -2110,12 +2272,20 @@ class Service:
             def work() -> None:
                 try:
                     if kind == "holdout":
+                        vh_extra: dict[str, Any] = {}
+                        with contextlib.suppress(TypeError, ValueError):
+                            vh_params = inspect.signature(verify_holdout).parameters
+                            if "settle_no_change" in vh_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in vh_params.values()
+                            ):
+                                vh_extra["settle_no_change"] = True
                         verify_holdout(
                             self.ledger_path,
                             run_id,
                             concurrency=concurrency,
                             cancel=cancel,
                             force=force,
+                            **vh_extra,
                         )
                     elif kind == "adoptions":
                         check_adoptions(self.ledger_path, run_id, cancel=cancel)

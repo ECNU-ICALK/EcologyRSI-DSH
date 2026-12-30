@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v41"
+DEFAULT_RELEASE = "v42"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -66,6 +66,7 @@ DEFAULT_COLAB_BOOTSTRAP_MAX_STEPS = _default_bootstrap_max_steps_from_core()
 MIN_COLAB_BOOTSTRAP_MAX_STEPS = 2
 
 EXPECTED_SRC_SHA_RE = re.compile(r'^(EXPECTED_SRC_SHA\s*=\s*")([0-9a-fA-F]*)(")$', re.MULTILINE)
+EXPECTED_GIT_COMMIT_RE = re.compile(r'^(EXPECTED_GIT_COMMIT\s*=\s*")([^"]*)(")$', re.MULTILINE)
 DRIVE_PERSIST_ASSIGN_RE = re.compile(
     r'^(DRIVE_PERSIST_DIR\s*=\s*Path\("/content/drive/MyDrive/EcologyRSI_Colab_Persist/)([^"]+)("\))$',
     re.MULTILINE,
@@ -116,17 +117,18 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V39–V40 实跑逐条法医审计完成 V41 根因闭环——"
-    "Mode B 新增批量 OOF 时序基座接口 ecogym_models.forecast_tsfm_batch()（fit() 单次 GPU 批推并复用逐起点缓存），"
-    "Broker 落地单起点并发动态微批合并与跨会话公平轮转调度，"
-    "严格豁免队列等待/缩减预算超时误触 WarmupCircuitBreakerOpen，"
-    "并强化 quadratic_probe 45s 硬墙钟上限、Python 耗时智能触发与进程级缓存复用；"
-    "Mode A 全面激活可复用代码能力模块 modules/（pareto_modularize 降至 15%/100 行且主指标近并列优先采纳活跃 modules/、"
-    "candidates=2 注入 modular_capability 章程、修正 force_template_only 文案、新增 >1000 行零模块单文件膨胀门控）；"
-    "分车道接力落地 1-rep 经验 SE 收缩、零成本快通决赛保护与弱模板期纯 memory/lessons.md 拦截；"
-    "黑盒列名置换不变性探针超时按 fit_seconds 比例缩放至 45–60s"
-    "（放行合法树模型，并内建 forecast_tsfm_batch 确定性桩），"
-    "并补齐跨任务高频失败探针归因摘要与稀疏站点小样本塌陷缓冲。"
+    "基于 V39–V40 跨会话续跑与过夜实跑法医审计完成 V42 根因闭环——"
+    "GPU/TSFM 侧修复非 bf16 显卡（如 Tesla T4 sm_75）回退 FP32 塌陷（自动启用 FP16 张量核并带有限值回退保护）、"
+    "分块可恢复 stage TSFM 预热并消除 120s 断路器重试死循环、拦截大面积 TSFM 超时静默污染评分，"
+    "且 `_replay_templates` 严格向 judge 传递单调 `wall_deadline` 硬上限；"
+    "续跑与留出闭环修复 `seed == final` 零采纳留出空转"
+    "（直接继承父代留出谱系结算为 `complete=True/no_change_from_seed`）、"
+    "禁止复用缺失 `scored.npz` 的跨机历史留出记录（改排新鲜评测消除无限 incomplete 死循环）、"
+    "跨会话硬件分级降级自适应与停滞/快通谱系继承（解锁续跑 G1 快通）、"
+    "启动前留出任务 `Bench.open()` 缓存预检与异常透传、进化器上游停滞拉伸上限快速重试，"
+    "以及 Colab Cell 3 血缘 `meta.json`/账本留出打包与 Cell 4 保活期有界留出恢复；"
+    "经验账本与搜索侧解除未采纳父代归因遮蔽与跨代反复退化毒丸拦截、修复 Mode B `candidates=2` 章程挤压、"
+    "封堵 >1000 行单文件门控 `ecotk/` 旁路并补齐短面板表格模型引导与统计严格 `pareto_probe_repair` 通道。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -401,7 +403,7 @@ def _update_template_notebook(
         out_lines.append(new_banner_line)
     _set_cell_source_text(c0, "".join(out_lines))
 
-    # 2. Update every EXPECTED_SRC_SHA assignment (configs live in templates & are validated, never regex-mutated).
+    # 2. Update every EXPECTED_SRC_SHA & EXPECTED_GIT_COMMIT assignment (configs live in templates & are validated).
     sha_updates = 0
     for cell in updated["cells"]:
         if cell.get("cell_type") != "code":
@@ -410,6 +412,7 @@ def _update_template_notebook(
         new_text, n_sub = EXPECTED_SRC_SHA_RE.subn(rf"\g<1>{src_sha}\g<3>", text)
         if n_sub:
             sha_updates += n_sub
+        new_text, _ = EXPECTED_GIT_COMMIT_RE.subn(rf"\g<1>{git_sha}\g<3>", new_text)
         if new_text != text:
             _set_cell_source_text(cell, new_text)
     if sha_updates < 2:
@@ -697,6 +700,18 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
     if "LeakageError" not in c4_src or "failures" not in c4_src:
         errors.append(
             f"{nb_path}:cell4: holdout recovery guard must inspect durable verified.failures / LeakageError"
+        )
+    if "HOLDOUT_RECOVERY_MAX_RETRIES" not in c4_src or "KEEPALIVE_AUTO_VERIFY_HOLDOUT" not in c4_src:
+        errors.append(
+            f"{nb_path}:cell4: keepalive loop must check _needs_holdout_recovery with bounded retries/backoff"
+        )
+    for meta_key in ('"src_sha256"', '"git_commit"', '"gpu_name"', '"vram_gb"', '"cuda_sm"'):
+        if meta_key not in c3_src:
+            errors.append(f"{nb_path}:cell3: meta.json must record {meta_key} provenance")
+    if "ledger_verifications_summary.json" not in c3_src:
+        errors.append(
+            f"{nb_path}:cell3: verifications.tar.gz sync must export ledger_verifications_summary.json "
+            "when ledger verification events exist"
         )
 
     try:
