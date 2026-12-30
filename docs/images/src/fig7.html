@@ -371,9 +371,9 @@
 
           <!-- Takeaway Banner -->
           <rect x="8" y="444" width="544" height="63" rx="6" fill="#E5EFF9" stroke="#1F4E79" stroke-width="1.55"/>
-          <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.0" fill="#183D61">Mode B V39 (Exact 423be42+): #1 Gate-Feasible (<tspan font-family="Menlo, monospace">0.323</tspan> / tpl <tspan font-family="Menlo, monospace">0.329</tspan>)</text>
-          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.7" fill="#1E2A26"><tspan font-weight="700" fill="#154023">Holdout PASSED:</tspan> <tspan font-family="Menlo, monospace" font-weight="700" fill="#154023">0.293</tspan> (+0.107 vs Seed · All-10 <tspan font-family="Menlo, monospace" font-weight="700">0.317</tspan> · Pr 88% ✓)</text>
-          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.2" fill="#4A5550">0/9 FMs pass · Mode A CPU (10/10): 0.265 (#1 static GF, &gt; Ridge 0.253) · 0% viol</text>
+          <text x="280" y="464.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.6" fill="#183D61">2/2 Holdouts PASS ✓: Mode A CPU <tspan font-family="Menlo, monospace" fill="#154023">0.308</tspan> &amp; Mode B GPU <tspan font-family="Menlo, monospace" fill="#154023">0.293</tspan></text>
+          <text x="280" y="484" text-anchor="middle" font-family="Georgia, serif" font-size="12.3" fill="#1E2A26"><tspan font-weight="700" fill="#154023">Mode A HO 0.308</tspan> (+0.110) Beats Mode B (<tspan font-family="Menlo, monospace">0.293</tspan>) &amp; #1 Ext GF (<tspan font-family="Menlo, monospace">0.304</tspan>)!</text>
+          <text x="280" y="500.5" text-anchor="middle" font-family="Menlo, monospace" font-size="10.0" fill="#4A5550">4/4 V39 Holdouts PASS ✓ · Mode B Tr 0.323 (All-10 0.317) · 0/9 FMs pass · 0% viol</text>
         </svg>
       </div>
     </div>
@@ -402,13 +402,13 @@
           <path d="M244,8 H236 Q233.4,8 233.4,11.5 V17.5 Q233.4,21 236,21 H244 Z" fill="url(#hatch-grey)" stroke="#706A5E" stroke-width="1.25" stroke-dasharray="3 1.8"/>
           <text x="252" y="18.0" font-family="Menlo, monospace" font-size="11.0" fill="#5A635D">-0.005 / 0.000 · <tspan font-family="Georgia, serif" font-style="italic" fill="#6C746E">fit-only Exp +0.049 · V28‡ Exp -0.067</tspan></text>
 
-          <!-- Row 2: ★ Ours · Mode A (V39 CPU G3a) +0.0789 tpl (+0.0706 ep) -> x=244..401.8 -->
+          <!-- Row 2: ★ Ours · Mode A (V39 CPU G4 Fin) +0.0812 G4 pooled (+0.0789 tpl, +0.0706 g3a) -> x=244..406.4 -->
           <use href="#evo-star" x="14" y="34" transform="translate(14,34) scale(0.84) translate(-14,-34)"/>
           <text x="182" y="38" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#154023">Ours · Mode A (V39*)</text>
-          <path d="M244,27.5 H397.8 Q401.8,27.5 401.8,31.5 V36.5 Q401.8,40.5 397.8,40.5 H244 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.5"/>
-          <text x="407" y="38" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.3" fill="#154023">+0.079</text>
-          <rect x="466" y="26.5" width="276" height="16.0" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.3"/>
-          <text x="604" y="37.8" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.7" fill="#154023">100% ✓ · 8/8 &gt; 0 tpl (ep +0.071)</text>
+          <path d="M244,27.5 H402.4 Q406.4,27.5 406.4,31.5 V36.5 Q406.4,40.5 402.4,40.5 H244 Z" fill="#2E7D52" stroke="#154023" stroke-width="1.5"/>
+          <text x="411.5" y="38" class="val-halo" font-family="Menlo, monospace" font-weight="700" font-size="12.3" fill="#154023">+0.081</text>
+          <rect x="468" y="26.5" width="274" height="16.0" rx="3.5" fill="#E1F1E4" stroke="#1B4D2B" stroke-width="1.3"/>
+          <text x="605" y="37.8" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.5" fill="#154023">G4 Fin · 8/8 &gt; 0 (tpl +0.079, 100% ✓)</text>
 
           <!-- Row 3: Expert (Eq. V30+ log1p) +0.0928 -> x=244..429.6 -->
           <text x="182" y="57.5" text-anchor="end" font-family="Georgia, serif" font-weight="700" font-size="12.5" fill="#785715">Expert (Eq. V30+)</text>
@@ -432,7 +432,7 @@
           <text x="244" y="96.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.0" fill="#1E2A26">0.00</text>
           <text x="344" y="96.5" text-anchor="middle" font-family="Menlo, monospace" font-size="11.0" fill="#4A5550">+0.05</text>
           <text x="444" y="96.5" text-anchor="middle" font-family="Menlo, monospace" font-size="11.0" fill="#4A5550">+0.10</text>
-          <text x="742" y="96.5" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#5A635D">*V39 Mode A (1st adopt, G4) · ‡V28 pre-V30</text>
+          <text x="742" y="96.5" text-anchor="end" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#5A635D">*V39 Mode A G4 fin (HO unverified) · ‡V28 pre-V30</text>
         </svg>
       </div>
     </div>
