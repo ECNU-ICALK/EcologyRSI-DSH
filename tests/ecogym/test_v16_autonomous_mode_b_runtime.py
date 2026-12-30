@@ -1194,6 +1194,7 @@ def predict(weights, history, spec, future=None, meta=None):
                 cache=broker.cache,
             )
             try:
+                # V41: transient TimeoutError MUST NOT open the warmup circuit breaker.
                 with (
                     mock.patch.object(
                         broker, "_worker_call_with_arrays", side_effect=TimeoutError("simulated timeout")
@@ -1205,11 +1206,25 @@ def predict(weights, history, spec, future=None, meta=None):
                         fit_time=fit_t, fit_values=fit_v, stage_time=st_t, stage_values=st_v,
                         step="1h", spec=spec, context_length=6, timeout=30.0,
                     )
+                self.assertEqual(broker.warmup_circuit_breaker_status(), [])
+
+                # Deterministic model/CUDA failure DOES open the warmup circuit breaker.
+                with (
+                    mock.patch.object(
+                        broker, "_worker_call_with_arrays", side_effect=RuntimeError("CUDA out of memory")
+                    ),
+                    self.assertRaises(RuntimeError),
+                ):
+                    broker.warmup_stage_tsfm(
+                        "chronos3_cov", stage="calibration_uq", columns=["y"],
+                        fit_time=fit_t, fit_values=fit_v, stage_time=st_t, stage_values=st_v,
+                        step="1h", spec=spec, context_length=6, timeout=30.0,
+                    )
 
                 status = broker.warmup_circuit_breaker_status()
                 self.assertEqual(len(status), 1)
                 self.assertEqual(status[0]["model_id"], "chronos3_cov")
-                self.assertTrue(status[0]["is_timeout"])
+                self.assertFalse(status[0]["is_timeout"])
 
                 with self.assertRaises(WarmupCircuitBreakerOpen) as exc_ctx:
                     broker.warmup_stage_tsfm(
@@ -1218,7 +1233,7 @@ def predict(weights, history, spec, future=None, meta=None):
                         step="1h", spec=spec, context_length=6, timeout=30.0,
                     )
                 self.assertEqual(exc_ctx.exception.model_id, "chronos3_cov")
-                self.assertTrue(exc_ctx.exception.is_timeout)
+                self.assertFalse(exc_ctx.exception.is_timeout)
 
                 # Judge call surfaces explicit circuit_breaker_open metadata!
                 res = broker.handle_judge_call(

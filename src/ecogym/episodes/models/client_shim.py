@@ -1269,6 +1269,8 @@ def forecast_tsfm(
     When ``use_known_future`` is ``None`` (the default), the broker automatically enables
     known-future covariates on tasks whose spec declares ``known_future_columns``. Pass
     ``use_known_future=False`` explicitly to force a past-only ablation.
+    For multi-origin OOF calibration inside ``fit()``, prefer ``forecast_tsfm_batch(model_id,
+    history, spec, origins, future=...)`` so all cache misses execute in ONE batched GPU forward pass.
     """
 
     wire_params = dict(params)
@@ -1542,6 +1544,248 @@ def forecast_tsfm(
         arrays,
     )
     return _restore_forecasts(result["forecasts"])
+
+
+def forecast_tsfm_batch(
+    model_id: str,
+    history: Any,
+    spec: dict[str, Any],
+    origins: Sequence[int] | np.ndarray,
+    *,
+    future: Any = None,
+    use_known_future: bool | None = None,
+    mask_future_columns: Sequence[str] | None = None,
+    mask_future_roles: Sequence[str] | None = None,
+    covariates: Any = None,
+    future_covariates: Any = None,
+    future_to_past_col_map: Any = None,
+    segment_id: Any = None,
+    context_length: int = 512,
+    max_covariates: int | None = None,
+    return_dict: bool = False,
+    **params: Any,
+) -> list[dict[str, list[float]]] | dict[int, dict[str, list[float]]]:
+    """Batched strictly-causal OOF TSFM forecasting over ``origins`` in ONE batched GPU call.
+
+    Each 0-based origin ``o`` in ``origins`` sees strictly ``history[max(0, o + 1 - context_length) : o + 1]``
+    (rows ``> max(origins)`` are never transmitted or accessed). Checks the broker's per-origin
+    ``eff_cache`` for every origin, batches all unique cache misses into ONE GPU worker call using
+    the same batched ``predict_quantiles`` path as stage warmup, writes back per-origin cache
+    entries (interoperable with single-origin ``forecast_tsfm``), and returns forecasts aligned to
+    ``origins`` (a ``list`` by default, or ``{{origin: forecasts}}`` when ``return_dict=True``).
+
+    Accepts ``future`` in any of:
+    - ``dict[col_name, 2D (T, H) or (N, H) array]`` (the exact ``future`` passed into ``fit()``),
+    - 3D ``(T, H, F)`` or ``(N, H, F)`` array, or
+    - sequence of ``N`` per-origin future DataFrames / dicts / 2D arrays.
+    Pass ``mask_future_columns`` or ``mask_future_roles`` (e.g. ``mask_future_roles=["action"]``)
+    for control-blind batched OOF calibration.
+    """
+
+    origins_arr = np.asarray(origins, dtype=np.int64).reshape(-1)
+    if origins_arr.size == 0:
+        return {{}} if return_dict else []
+
+    eff_ctx = max(1, int(context_length))
+    wire_params = dict(params)
+    if max_covariates is not None:
+        wire_params["max_covariates"] = int(max_covariates)
+    req_fcols = list(spec.get("known_future_columns") or ()) if isinstance(spec, Mapping) else None
+    param_masked = wire_params.pop("masked_future_columns", None)
+    param_mask_alt = wire_params.pop("mask_future_columns", None)
+    param_roles_alt = wire_params.pop("mask_future_roles", None)
+    combined_mask_cols = _canonical_mask_future_columns(mask_future_columns)
+    combined_mask_cols.extend(_canonical_mask_future_columns(param_masked))
+    combined_mask_cols.extend(_canonical_mask_future_columns(param_mask_alt))
+    eff_roles = mask_future_roles if mask_future_roles is not None else param_roles_alt
+    sorted_masked = _resolve_masked_future_columns(
+        spec if isinstance(spec, Mapping) else None,
+        combined_mask_cols or None,
+        eff_roles,
+        candidate_future_cols=req_fcols,
+    )
+    if sorted_masked:
+        wire_params["masked_future_columns"] = sorted_masked
+
+    hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    if hist_mat.ndim == 1:
+        hist_mat = hist_mat[:, None]
+    if hist_mat.ndim != 2 or hist_mat.shape[0] <= 0:
+        raise ModelToolError(
+            f"forecast_tsfm_batch requires non-empty 2D history, got {{hist_mat.shape}}"
+        )
+    n_rows = int(hist_mat.shape[0])
+    min_o = int(np.min(origins_arr))
+    max_o = int(np.max(origins_arr))
+    if min_o < 0 or max_o >= n_rows:
+        raise IndexError(
+            f"origin indices out of bounds for history length {{n_rows}}: min={{min_o}}, max={{max_o}}"
+        )
+    lo_row = max(0, min_o + 1 - eff_ctx)
+    hi_row = max_o + 1
+    rebased_origins = (origins_arr - lo_row).astype(np.int64)
+    if hist_cols and "history_columns" not in wire_params:
+        wire_params["history_columns"] = list(hist_cols)
+
+    arrays: dict[str, np.ndarray] = {{
+        "history": np.ascontiguousarray(hist_mat[lo_row:hi_row], dtype=np.float64),
+        "origin_indices": rebased_origins,
+    }}
+    eff_seg = (
+        _to_segment_id_array(segment_id)
+        if segment_id is not None
+        else _extract_embedded_segment_id(history, expected_len=n_rows)
+    )
+    if eff_seg is not None:
+        if eff_seg.shape[0] != n_rows:
+            raise ModelToolError(
+                f"segment_id length ({{eff_seg.shape[0]}}) must match history rows ({{n_rows}})"
+            )
+        arrays["segment_id"] = np.ascontiguousarray(eff_seg[lo_row:hi_row], dtype=np.int64)
+
+    if covariates is not None:
+        cov_arr = _to_array(covariates)
+        if cov_arr.ndim == 1:
+            cov_arr = cov_arr[:, None]
+        if cov_arr.ndim == 2:
+            if cov_arr.shape[0] < hi_row:
+                raise ModelToolError(
+                    f"2D covariates rows ({{cov_arr.shape[0]}}) shorter than max(origins)+1 ({{hi_row}})"
+                )
+            arrays["covariates"] = np.ascontiguousarray(cov_arr[lo_row:hi_row], dtype=np.float64)
+        elif cov_arr.ndim == 3:
+            if cov_arr.shape[0] != int(origins_arr.size):
+                raise ModelToolError(
+                    f"3D covariates leading dim ({{cov_arr.shape[0]}}) must match len(origins) ({{origins_arr.size}})"
+                )
+            arrays["covariates"] = np.ascontiguousarray(cov_arr, dtype=np.float64)
+        else:
+            raise ModelToolError(f"unsupported covariates rank {{cov_arr.ndim}}")
+
+    eff_future = future_covariates if future_covariates is not None else future
+    if eff_future is not None and (use_known_future is None or bool(use_known_future)):
+        n_orig = int(origins_arr.size)
+        fcov_cols: list[str] = []
+        raw_f3: np.ndarray
+        if isinstance(eff_future, Mapping):
+            f_names = list(req_fcols) if req_fcols else [str(c) for c in eff_future.keys()]
+            mats_f: list[np.ndarray] = []
+            used_f: list[str] = []
+            for fn in f_names:
+                if fn not in eff_future:
+                    continue
+                fa_c = _to_array(eff_future[fn])
+                if fa_c.ndim == 1:
+                    fa_c = fa_c[:, None]
+                mats_f.append(fa_c)
+                used_f.append(fn)
+            if not mats_f and req_fcols:
+                for fn in eff_future.keys():
+                    fa_c = _to_array(eff_future[fn])
+                    if fa_c.ndim == 1:
+                        fa_c = fa_c[:, None]
+                    mats_f.append(fa_c)
+                    used_f.append(str(fn))
+            if mats_f:
+                fcov_cols = used_f
+                raw_f3 = np.stack(mats_f, axis=-1)
+            else:
+                raw_f3 = np.zeros((0, 0, 0), dtype=np.float64)
+        elif (
+            isinstance(eff_future, (list, tuple))
+            and len(eff_future) == n_orig
+            and n_orig > 0
+            and not isinstance(eff_future[0], (int, float, np.number))
+        ):
+            per_o_f: list[np.ndarray] = []
+            for f_item in eff_future:
+                fa_i, fc_i = _to_future_array_with_cols(f_item, requested_columns=req_fcols)
+                if fc_i and not fcov_cols:
+                    fcov_cols = fc_i
+                arr_i = np.asarray(fa_i, dtype=np.float64)
+                if arr_i.ndim == 1:
+                    arr_i = arr_i[:, None]
+                per_o_f.append(arr_i)
+            raw_f3 = np.stack(per_o_f, axis=0)
+        else:
+            raw_f3 = _to_array(eff_future)
+            if raw_f3.ndim == 2:
+                raw_f3 = raw_f3[:, :, None]
+            if req_fcols and raw_f3.ndim == 3 and len(req_fcols) == raw_f3.shape[2]:
+                fcov_cols = list(req_fcols)
+
+        if raw_f3.ndim == 3 and raw_f3.shape[0] > 0 and raw_f3.shape[1] > 0 and raw_f3.shape[2] > 0:
+            if raw_f3.shape[0] == n_rows and (
+                n_orig != n_rows or not np.array_equal(origins_arr, np.arange(n_rows))
+            ):
+                fcov_3d = np.ascontiguousarray(raw_f3[origins_arr], dtype=np.float64)
+            elif raw_f3.shape[0] == n_orig:
+                fcov_3d = np.ascontiguousarray(raw_f3, dtype=np.float64)
+            elif raw_f3.shape[0] >= hi_row:
+                fcov_3d = np.ascontiguousarray(raw_f3[origins_arr], dtype=np.float64)
+            else:
+                raise ModelToolError(
+                    f"future leading dimension ({{raw_f3.shape[0]}}) must match len(origins) ({{n_orig}}) "
+                    f"or history rows ({{n_rows}})"
+                )
+            if eff_roles is not None and fcov_cols:
+                sorted_masked = _resolve_masked_future_columns(
+                    spec if isinstance(spec, Mapping) else None,
+                    sorted_masked or None,
+                    eff_roles,
+                    candidate_future_cols=fcov_cols,
+                )
+                if sorted_masked:
+                    wire_params["masked_future_columns"] = sorted_masked
+            f2p_arr = (
+                np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+                if future_to_past_col_map is not None
+                else None
+            )
+            if sorted_masked and fcov_cols:
+                mask_set = set(sorted_masked)
+                keep_idx = [
+                    j for j in range(fcov_3d.shape[2])
+                    if not (j < len(fcov_cols) and fcov_cols[j] in mask_set)
+                ]
+                if keep_idx:
+                    fcov_3d = np.ascontiguousarray(fcov_3d[:, :, keep_idx], dtype=np.float64)
+                    fcov_cols = [fcov_cols[j] for j in keep_idx if j < len(fcov_cols)]
+                    if f2p_arr is not None and f2p_arr.size >= max(keep_idx) + 1:
+                        f2p_arr = np.asarray(f2p_arr[keep_idx], dtype=np.int32)
+                else:
+                    fcov_3d = np.zeros((0, 0, 0), dtype=np.float64)
+                    fcov_cols = []
+                    f2p_arr = None
+            if fcov_3d.size > 0:
+                arrays["future_covariates"] = fcov_3d
+                if fcov_cols:
+                    wire_params["future_columns"] = fcov_cols
+                if f2p_arr is not None:
+                    arrays["future_to_past_col_map"] = f2p_arr
+                elif covariates is None and hist_cols and fcov_cols:
+                    pairings = (spec.get("future_pairings") or {{}}) if isinstance(spec, Mapping) else {{}}
+                    h_idx = {{str(c): i for i, c in enumerate(hist_cols)}}
+                    inferred = [h_idx.get(str(pairings.get(c, c)), -1) for c in fcov_cols]
+                    if any(idx >= 0 for idx in inferred):
+                        arrays["future_to_past_col_map"] = np.asarray(inferred, dtype=np.int32)
+            else:
+                wire_params.pop("future_columns", None)
+
+    result, _ = _dispatch(
+        "forecast_tsfm_batch",
+        {{
+            "model_id": str(model_id),
+            "spec": dict(spec),
+            "context_length": eff_ctx,
+            "params": wire_params,
+        }},
+        arrays,
+    )
+    restored = [_restore_forecasts(fc) for fc in (result.get("forecasts_batch") or [])]
+    if return_dict:
+        return {{int(o): fc for o, fc in zip(origins_arr.tolist(), restored)}}
+    return restored
 
 
 def fit_tabular(
@@ -2958,6 +3202,7 @@ __all__ = [
     "fit_sequence",
     "fit_tabular",
     "forecast_tsfm",
+    "forecast_tsfm_batch",
     "list_acquired_models",
     "list_acquired_packages",
     "list_available",

@@ -2464,15 +2464,20 @@ def _call_chronos_bolt_chunk(
 ) -> np.ndarray:
     """Invoke ``ChronosBoltPipeline`` safely across chronos-forecasting 1.x/2.x/3.x signatures."""
 
-    mat = np.stack([np.asarray(a, dtype=np.float32) for a in chunk_arrs], axis=0)
+    np_list = [np.asarray(a, dtype=np.float32) for a in chunk_arrs]
+    uniform_len = bool(np_list) and len({int(a.shape[0]) for a in np_list}) == 1
+    mat = np.stack(np_list, axis=0) if uniform_len else None
     try:
         import torch  # type: ignore[import-not-found]
 
-        ctx_tensor: Any = torch.from_numpy(np.ascontiguousarray(mat, dtype=np.float32))
-        ctx_list: Any = [torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) for a in chunk_arrs]
+        ctx_tensor: Any = (
+            torch.from_numpy(np.ascontiguousarray(mat, dtype=np.float32)) if mat is not None else None
+        )
+        ctx_list: Any = [torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) for a in np_list]
     except Exception:
         ctx_tensor = mat
-        ctx_list = [np.asarray(a, dtype=np.float32) for a in chunk_arrs]
+        ctx_list = np_list
+    ctx_candidates = (ctx_tensor, ctx_list) if ctx_tensor is not None else (ctx_list,)
 
     if hasattr(pipe, "predict_quantiles"):
         fn = pipe.predict_quantiles
@@ -2484,7 +2489,7 @@ def _call_chronos_bolt_chunk(
         arg_name = "context" if "context" in sig_params else ("inputs" if "inputs" in sig_params else None)
         has_bs = "batch_size" in sig_params
         attempts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        for ctx_obj in (ctx_tensor, ctx_list):
+        for ctx_obj in ctx_candidates:
             base_kw: dict[str, Any] = {
                 "prediction_length": max_h,
                 "quantile_levels": [0.5],
@@ -2513,7 +2518,7 @@ def _call_chronos_bolt_chunk(
 
     fn_pred = pipe.predict
     extra_kw_p = _disable_cross_learning_kwargs(pipe, fn_pred)
-    for ctx_obj in (ctx_tensor, ctx_list):
+    for ctx_obj in ctx_candidates:
         try:
             fc = fn_pred(ctx_obj, prediction_length=max_h, **extra_kw_p)
             return _extract_chronos_point(fc, None, len(chunk_arrs), max_h, quantile_axis=-2)
@@ -2523,7 +2528,8 @@ def _call_chronos_bolt_chunk(
                 return _extract_chronos_point(fc, None, len(chunk_arrs), max_h, quantile_axis=-2)
             except TypeError:
                 continue
-    fc = fn_pred(ctx_tensor, prediction_length=max_h)
+    fallback_ctx = ctx_tensor if ctx_tensor is not None else ctx_list
+    fc = fn_pred(fallback_ctx, prediction_length=max_h)
     return _extract_chronos_point(fc, None, len(chunk_arrs), max_h, quantile_axis=-2)
 
 
@@ -2599,12 +2605,18 @@ def _run_tsfm_batch(
     fit_hi: np.ndarray | None = None,
     live_exog_mask: np.ndarray | None = None,
     selected_cov_indices: np.ndarray | None = None,
+    valid_lengths: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     targets = list(spec.get("targets") or [])
     horizons = [int(h) for h in (spec.get("horizons") or [1])]
     n_targets = len(targets) if targets else windows.shape[2]
     max_h = max(horizons)
     n_items, seq_len, n_cols = windows.shape
+    vlen_list: list[int] | None = None
+    if valid_lengths is not None:
+        raw_vl = np.asarray(valid_lengths, dtype=np.int64).reshape(-1)
+        if raw_vl.size == n_items:
+            vlen_list = [max(1, min(seq_len, int(v))) for v in raw_vl.tolist()]
     season_steps = int(spec.get("season_steps") or 24)
     batch_size = int(params.get("batch_size", 32))
     raw_max_cov = params.get("max_covariates")
@@ -2700,14 +2712,14 @@ def _run_tsfm_batch(
         for ti in range(n_targets):
             y_win = windows[:, :, ti]
             fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-            win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+            items_bolt: list[np.ndarray] = []
             fallback = np.empty(n_items, dtype=np.float64)
             for i in range(n_items):
-                med_i = _per_window_causal_fallback(y_win[i], fit_m)
-                imp_i = _causal_impute_1d(y_win[i], med_i)
-                win_imp[i] = imp_i.astype(np.float32)
+                y_i = y_win[i, seq_len - vlen_list[i] :] if vlen_list is not None else y_win[i]
+                med_i = _per_window_causal_fallback(y_i, fit_m)
+                imp_i = _causal_impute_1d(y_i, med_i)
+                items_bolt.append(imp_i.astype(np.float32))
                 fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
-            items_bolt = [win_imp[i] for i in range(n_items)]
 
             def _run_chunk_bolt(chunk_arrs: Sequence[np.ndarray], bs: int) -> np.ndarray:
                 return _call_chronos_bolt_chunk(pipe, chunk_arrs, max_h, bs)
@@ -2756,7 +2768,8 @@ def _run_tsfm_batch(
                     f2p_map=f2p_map,
                     policy_ctx=tsfm_pol_ctx,
                 )
-            target_cov_cols = (
+            per_item_cov_sel = bool(use_cov and vlen_list is not None and selected_cov_indices is None)
+            shared_target_cov_cols = (
                 [
                     ci
                     for ci in _resolve_target_cov_indices(
@@ -2769,12 +2782,12 @@ def _run_tsfm_batch(
                     )
                     if ci not in masked_past_c
                 ]
-                if use_cov
+                if (use_cov and not per_item_cov_sel)
                 else []
             )
-            if use_cov:
+            if use_cov and not per_item_cov_sel:
                 guard_info["covariates_selected"] = max(
-                    int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+                    int(guard_info.get("covariates_selected", 0)), len(shared_target_cov_cols)
                 )
 
             paired_past_set = (
@@ -2788,22 +2801,44 @@ def _run_tsfm_batch(
             )
             items: list[dict[str, Any]] = []
             for i in range(n_items):
-                med_i = _per_window_causal_fallback(y_win[i], fit_m)
-                imp_i = _causal_impute_1d(y_win[i], med_i)
+                start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                win_i = windows[i, start_i:, :]
+                len_i = int(win_i.shape[0])
+                y_i = win_i[:, ti]
+                med_i = _per_window_causal_fallback(y_i, fit_m)
+                imp_i = _causal_impute_1d(y_i, med_i)
                 fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
-                y_seq = y_win[i].astype(np.float32, copy=True)
+                y_seq = y_i.astype(np.float32, copy=True)
                 if not np.any(np.isfinite(y_seq)):
                     y_seq[:] = float(med_i)
                 if not use_cov:
                     items.append({"target": y_seq})
                 else:
+                    if per_item_cov_sel:
+                        target_cov_cols = [
+                            ci
+                            for ci in _resolve_target_cov_indices(
+                                ti,
+                                n_cols,
+                                win_i[None, :, :],
+                                live_exog_mask=live_exog_mask,
+                                selected_cov_indices=None,
+                                max_covariates=max_covariates,
+                            )
+                            if ci not in masked_past_c
+                        ]
+                        guard_info["covariates_selected"] = max(
+                            int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+                        )
+                    else:
+                        target_cov_cols = shared_target_cov_cols
                     past_cov: dict[str, np.ndarray] = {}
                     for ci in target_cov_cols:
-                        col_vals = windows[i, :, ci]
+                        col_vals = win_i[:, ci]
                         is_paired = ci in paired_past_set
                         if not is_paired and live_exog_mask is None and selected_cov_indices is None:
                             fin_c = col_vals[np.isfinite(col_vals)]
-                            if fin_c.size < max(2, int(0.05 * seq_len)) or float(np.std(fin_c)) <= 1e-8:
+                            if fin_c.size < max(2, int(0.05 * len_i)) or float(np.std(fin_c)) <= 1e-8:
                                 continue
                         # Avoid tight fit-quantile Winsor cliffs between past_cov and unclipped fut_cov.
                         c_lo = (
@@ -2822,11 +2857,11 @@ def _run_tsfm_batch(
                         for ci in range(n_past_ext):
                             if ci in masked_fut_pol_c:
                                 continue
-                            past_cov[f"ext_{ci}"] = covariates[i, :, ci].astype(np.float32, copy=False)
+                            past_cov[f"ext_{ci}"] = covariates[i, start_i:, ci].astype(np.float32, copy=False)
                     fut_cov: dict[str, np.ndarray] = {}
                     if past_clock is not None and fut_clock is not None:
                         for ki in range(past_clock.shape[2]):
-                            past_cov[f"clk_{ki}"] = past_clock[i, :, ki].astype(np.float32, copy=False)
+                            past_cov[f"clk_{ki}"] = past_clock[i, start_i:, ki].astype(np.float32, copy=False)
                             fut_cov[f"clk_{ki}"] = fut_clock[i, :, ki].astype(np.float32, copy=False)
                     if future_covariates is not None and future_covariates.ndim == 3:
                         for ci in range(future_covariates.shape[2]):
@@ -2837,7 +2872,7 @@ def _run_tsfm_batch(
                                 key_p = f"col_{p_idx}"
                                 if key_p not in past_cov:
                                     # Keep paired past channel (unclipped to match fut_cov physical scale).
-                                    past_cov[key_p] = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                                    past_cov[key_p] = _clean_exog_window_col(win_i[:, p_idx], lo=None, hi=None)
                                 if key_p not in fut_cov:
                                     fut_cov[key_p] = future_covariates[i, :, ci].astype(np.float32, copy=False)
                                 else:
@@ -2849,7 +2884,7 @@ def _run_tsfm_batch(
                             else:
                                 # Chronos-2/3 requires set(future_covariates) <= set(past_covariates).
                                 key_f = f"fext_{ci}"
-                                past_cov[key_f] = np.full(seq_len, np.nan, dtype=np.float32)
+                                past_cov[key_f] = np.full(len_i, np.nan, dtype=np.float32)
                                 fut_cov[key_f] = future_covariates[i, :, ci].astype(np.float32, copy=False)
                     item_dict: dict[str, Any] = {"target": y_seq}
                     if past_cov:
@@ -2900,15 +2935,16 @@ def _run_tsfm_batch(
         )
         return out_preds, guard_info
 
-    def _impute_target_windows(ti: int) -> tuple[np.ndarray, np.ndarray]:
+    def _impute_target_windows(ti: int) -> tuple[list[np.ndarray], np.ndarray]:
         y_win = windows[:, :, ti]
         fit_m = float(fit_medians[ti]) if (fit_medians is not None and ti < fit_medians.size) else None
-        win_imp = np.empty((n_items, seq_len), dtype=np.float32)
+        win_imp: list[np.ndarray] = []
         fallback = np.empty(n_items, dtype=np.float64)
         for i in range(n_items):
-            med_i = _per_window_causal_fallback(y_win[i], fit_m)
-            imp_i = _causal_impute_1d(y_win[i], med_i)
-            win_imp[i] = imp_i.astype(np.float32)
+            y_i = y_win[i, seq_len - vlen_list[i] :] if vlen_list is not None else y_win[i]
+            med_i = _per_window_causal_fallback(y_i, fit_m)
+            imp_i = _causal_impute_1d(y_i, med_i)
+            win_imp.append(imp_i.astype(np.float32))
             fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
         return win_imp, fallback
 
@@ -2969,26 +3005,29 @@ def _run_tsfm_batch(
                         cov_key = f"cov_{ci}_{fname}"
                         p_idx = f2p_map[ci] if (f2p_map is not None and ci < len(f2p_map)) else -1
                         for i in range(n_items):
+                            start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                            len_i = seq_len - start_i
                             if 0 <= p_idx < n_cols and p_idx != ti and p_idx not in masked_past_tfm:
+                                p_slice = windows[i, start_i:, p_idx]
                                 c_med = (
                                     float(fit_medians[p_idx])
                                     if (fit_medians is not None and p_idx < fit_medians.size)
-                                    else _per_window_causal_fallback(windows[i, :, p_idx], None)
+                                    else _per_window_causal_fallback(p_slice, None)
                                 )
-                                cleaned_p = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                                cleaned_p = _clean_exog_window_col(p_slice, lo=None, hi=None)
                                 p_ch = _causal_impute_1d(cleaned_p, c_med)
                             elif covariates is not None and ci < n_past_ext and ci not in masked_fut_pol_tfm:
-                                p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
+                                p_ch = _causal_impute_1d(covariates[i, start_i:, ci], 0.0)
                             else:
                                 f_raw_i = future_covariates[i, :max_h, ci]
                                 fin_f = f_raw_i[np.isfinite(f_raw_i)]
                                 f0 = float(fin_f[0]) if fin_f.size else 0.0
-                                p_ch = np.full(seq_len, f0, dtype=np.float64)
+                                p_ch = np.full(len_i, f0, dtype=np.float64)
                             fill_f = float(p_ch[-1]) if p_ch.size else 0.0
                             f_ch = _causal_impute_1d(future_covariates[i, :max_h, ci], fill_f)
                             full_cov = np.concatenate([p_ch, f_ch]).astype(np.float32)
                             if (
-                                full_cov.shape[0] == seq_len + max_h
+                                full_cov.shape[0] == len_i + max_h
                                 and np.all(np.isfinite(full_cov))
                                 and float(np.std(full_cov)) > 1e-8
                             ):
@@ -3095,21 +3134,27 @@ def _run_tsfm_batch(
                 f2p_map=f2p_map,
                 policy_ctx=tx_pol_ctx,
             )
-            target_cov_cols = [
-                ci
-                for ci in _resolve_target_cov_indices(
-                    ti,
-                    n_cols,
-                    windows,
-                    live_exog_mask=live_exog_mask,
-                    selected_cov_indices=selected_cov_indices,
-                    max_covariates=max_covariates,
-                )
-                if ci not in masked_past_tx
-            ]
-            guard_info["covariates_selected"] = max(
-                int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+            per_item_tx_cov = bool(vlen_list is not None and selected_cov_indices is None)
+            shared_tx_cov_cols = (
+                [
+                    ci
+                    for ci in _resolve_target_cov_indices(
+                        ti,
+                        n_cols,
+                        windows,
+                        live_exog_mask=live_exog_mask,
+                        selected_cov_indices=selected_cov_indices,
+                        max_covariates=max_covariates,
+                    )
+                    if ci not in masked_past_tx
+                ]
+                if not per_item_tx_cov
+                else []
             )
+            if not per_item_tx_cov:
+                guard_info["covariates_selected"] = max(
+                    int(guard_info.get("covariates_selected", 0)), len(shared_tx_cov_cols)
+                )
             paired_past_set = (
                 {
                     p_idx
@@ -3128,6 +3173,27 @@ def _run_tsfm_batch(
             }
             items_tx: list[dict[str, np.ndarray]] = []
             for i in range(n_items):
+                start_i = (seq_len - vlen_list[i]) if vlen_list is not None else 0
+                win_i = windows[i, start_i:, :]
+                len_i = int(win_i.shape[0])
+                if per_item_tx_cov:
+                    target_cov_cols = [
+                        ci
+                        for ci in _resolve_target_cov_indices(
+                            ti,
+                            n_cols,
+                            win_i[None, :, :],
+                            live_exog_mask=live_exog_mask,
+                            selected_cov_indices=None,
+                            max_covariates=max_covariates,
+                        )
+                        if ci not in masked_past_tx
+                    ]
+                    guard_info["covariates_selected"] = max(
+                        int(guard_info.get("covariates_selected", 0)), len(target_cov_cols)
+                    )
+                else:
+                    target_cov_cols = shared_tx_cov_cols
                 entry: dict[str, np.ndarray] = {"target": win_imp[i][None, :]}
                 other_cols: list[np.ndarray] = []
                 for ci in target_cov_cols:
@@ -3136,19 +3202,20 @@ def _run_tsfm_batch(
                     c_lo = float(fit_lo[ci]) if (fit_lo is not None and ci < fit_lo.size) else None
                     c_hi = float(fit_hi[ci]) if (fit_hi is not None and ci < fit_hi.size) else None
                     c_med = float(fit_medians[ci]) if (fit_medians is not None and ci < fit_medians.size) else 0.0
-                    cleaned = _clean_exog_window_col(windows[i, :, ci], lo=c_lo, hi=c_hi)
+                    cleaned = _clean_exog_window_col(win_i[:, ci], lo=c_lo, hi=c_hi)
                     other_cols.append(_causal_impute_1d(cleaned, c_med).astype(np.float32))
                 if covariates is not None and covariates.ndim == 3:
                     for ci in range(n_past_ext):
                         if ci in paired_ext_set or ci in masked_fut_pol_tx:
                             continue
-                        other_cols.append(_causal_impute_1d(covariates[i, :, ci], 0.0).astype(np.float32))
+                        other_cols.append(_causal_impute_1d(covariates[i, start_i:, ci], 0.0).astype(np.float32))
                 if other_cols:
                     entry["past_covariates"] = np.ascontiguousarray(np.vstack(other_cols), dtype=np.float32)
                 fut_cols: list[np.ndarray] = []
                 if past_clock is not None and fut_clock is not None:
                     for ki in range(past_clock.shape[2]):
-                        p_clk_safe = np.where(np.isfinite(past_clock[i, :, ki]), past_clock[i, :, ki], 0.0)
+                        p_clk_i = past_clock[i, start_i:, ki]
+                        p_clk_safe = np.where(np.isfinite(p_clk_i), p_clk_i, 0.0)
                         fut_cols.append(
                             np.concatenate([p_clk_safe, fut_clock[i, :, ki]]).astype(np.float32)
                         )
@@ -3164,12 +3231,12 @@ def _run_tsfm_batch(
                                 else 0.0
                             )
                             # Keep paired past channel unclipped to match fut_cov physical scale.
-                            cleaned = _clean_exog_window_col(windows[i, :, p_idx], lo=None, hi=None)
+                            cleaned = _clean_exog_window_col(win_i[:, p_idx], lo=None, hi=None)
                             p_ch = _causal_impute_1d(cleaned, c_med)
                         elif covariates is not None and ci < n_past_ext and ci not in masked_fut_pol_tx:
-                            p_ch = _causal_impute_1d(covariates[i, :, ci], 0.0)
+                            p_ch = _causal_impute_1d(covariates[i, start_i:, ci], 0.0)
                         else:
-                            p_ch = np.zeros(seq_len, dtype=np.float64)
+                            p_ch = np.zeros(len_i, dtype=np.float64)
                         fill_f = float(p_ch[-1]) if p_ch.size else 0.0
                         f_ch = _causal_impute_1d(future_covariates[i, :, ci], fill_f)
                         fut_cols.append(np.concatenate([p_ch, f_ch]).astype(np.float32))
@@ -10294,6 +10361,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             fit_hi=arrays.get("fit_hi"),
             live_exog_mask=arrays.get("live_exog_mask"),
             selected_cov_indices=arrays.get("selected_cov_indices"),
+            valid_lengths=arrays.get("valid_lengths"),
         )
         out_arr = fc[0] if single else fc
         _save_npz(msg["resp_ipc"], {"forecasts": out_arr})
