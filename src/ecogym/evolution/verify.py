@@ -562,10 +562,13 @@ def _attempts(ledger: Ledger, keys: set[str] | None = None) -> dict[str, list[di
 
 
 def complete(body: dict[str, Any] | None) -> bool:
-    """A recorded holdout verification with a scored episode for every version and task."""
+    """A recorded holdout verification with a scored episode for every version and task,
+    or a cleanly settled ``no_change_from_seed`` holdout verdict."""
 
     if not body or body.get("complete") is False:
         return False
+    if body.get("status") == "no_change_from_seed" or body.get("no_change_from_seed"):
+        return True
     tasks, held = body.get("tasks") or [], body.get("versions") or {}
     return bool(tasks and held) and all(
         (entry := (version.get("episodes") or {}).get(task, {})).get("status") in SCORED_STATUSES
@@ -582,6 +585,134 @@ def _prediction_intact(entry: dict[str, Any]) -> bool:
         return file_digest(path) == expected if expected else path.is_file()
     except OSError:
         return False
+
+
+def _prediction_present_corrupt(entry: dict[str, Any]) -> bool:
+    """True when the prediction file exists on disk yet fails digest verification (tampered/corrupt local file,
+    distinct from a missing-on-disk file on a rolled-over VM where parent trajectories were not migrated)."""
+
+    if not entry.get("predictions"):
+        return False
+    path = Path(entry["predictions"])
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    expected = entry.get("predictions_digest")
+    if not expected:
+        return False
+    try:
+        return file_digest(path) != expected
+    except OSError:
+        return False
+
+
+def _find_parent_verified_holdout(
+    ledger: Ledger,
+    view: Mapping[str, Any],
+    *,
+    suite_id: str,
+    seed_digest: str,
+) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
+    """Locate a completed holdout verification from an ancestor or prior run on ``suite_id`` for ``seed_digest``.
+
+    Returns ``(source_run_id, inherited_summary, means_for_seed)``. Never fabricates scores when absent.
+    """
+
+    if not seed_digest:
+        return None, None, {}
+    run_id = str(view.get("run_id") or "")
+    candidate_ids: list[str] = []
+    seen: set[str] = {run_id} if run_id else set()
+
+    # 1. Walk explicit parent_run_id / seed.from_run ancestry chain first (newest ancestor first).
+    cur_view: Mapping[str, Any] | None = view
+    for _ in range(16):
+        if not isinstance(cur_view, Mapping):
+            break
+        raw_parent = cur_view.get("parent_run_id")
+        if not raw_parent and isinstance(cur_view.get("config"), Mapping):
+            raw_parent = cur_view["config"].get("parent_run_id")
+        if not raw_parent and isinstance(cur_view.get("seed"), Mapping):
+            raw_parent = cur_view["seed"].get("from_run")
+        pid = str(raw_parent or "").strip()
+        if not pid or pid in seen:
+            break
+        seen.add(pid)
+        candidate_ids.append(pid)
+        try:
+            pevents = ledger.events(pid)
+            cur_view = fold(pevents) if pevents and pevents[0].kind == "evolve_started" else None
+        except Exception:
+            cur_view = None
+
+    # 2. Fallback to any other prior run in the ledger (newest first) for the same suite & digest.
+    try:
+        for rid in reversed(ledger.runs(first="evolve_started")):
+            if rid not in seen:
+                seen.add(rid)
+                candidate_ids.append(rid)
+    except Exception:
+        pass
+
+    for anc_id in candidate_ids:
+        try:
+            events = ledger.events(anc_id)
+            if not events or events[0].kind != "evolve_started":
+                continue
+            anc_view = fold(events)
+        except Exception:
+            continue
+        anc_suite_obj = anc_view.get("suite") if isinstance(anc_view.get("suite"), Mapping) else {}
+        anc_cfg = anc_view.get("config") if isinstance(anc_view.get("config"), Mapping) else {}
+        anc_suite_id = str(anc_suite_obj.get("id") or anc_cfg.get("suite") or "").strip()
+        if suite_id and anc_suite_id and anc_suite_id != suite_id:
+            continue
+        anc_ver = anc_view.get("verification") if isinstance(anc_view.get("verification"), Mapping) else {}
+        anc_held = anc_ver.get("holdout")
+        if not isinstance(anc_held, Mapping) or anc_held.get("complete") is False:
+            continue
+        # Forward inherited provenance across multi-rollover chains if the ancestor itself was no_change_from_seed.
+        if anc_held.get("status") == "no_change_from_seed" or anc_held.get("no_change_from_seed"):
+            anc_inh = anc_held.get("inherited_holdout")
+            anc_src = str(anc_held.get("inherited_from_run") or "").strip()
+            if isinstance(anc_inh, Mapping) and str(anc_inh.get("digest") or "") == seed_digest and anc_src:
+                anc_means = anc_held.get("means") if isinstance(anc_held.get("means"), Mapping) else {}
+                seed_mean = anc_means.get("seed")
+                return anc_src, dict(anc_inh), ({"seed": seed_mean} if seed_mean is not None else {})
+            continue
+        anc_versions = anc_held.get("versions") if isinstance(anc_held.get("versions"), Mapping) else {}
+        matched_label: str | None = None
+        for cand_lbl in ("final", "seed"):
+            v_info = anc_versions.get(cand_lbl)
+            if isinstance(v_info, Mapping) and str(v_info.get("digest") or "") == seed_digest:
+                matched_label = cand_lbl
+                break
+        if matched_label is None:
+            continue
+        anc_means = anc_held.get("means") if isinstance(anc_held.get("means"), Mapping) else {}
+        matched_mean = anc_means.get(matched_label)
+        anc_dec = anc_held.get("decision") if isinstance(anc_held.get("decision"), Mapping) else None
+        anc_dp = anc_held.get("diagnostic_probes") if isinstance(anc_held.get("diagnostic_probes"), Mapping) else None
+        inherited_summary: dict[str, Any] = {
+            "source_run_id": anc_id,
+            "matched_version": matched_label,
+            "digest": seed_digest,
+            "at": anc_held.get("at"),
+            "tasks": list(anc_held.get("tasks") or ()),
+            "judge_protocol": anc_held.get("judge_protocol"),
+            **({"repeats": anc_held.get("repeats")} if anc_held.get("repeats") is not None else {}),
+            "means": dict(anc_means),
+            "decision": dict(anc_dec) if anc_dec is not None else None,
+            **(
+                {"diagnostic_probes_mean_pass_rate": dict(anc_dp["mean_pass_rate"])}
+                if isinstance(anc_dp, Mapping) and isinstance(anc_dp.get("mean_pass_rate"), Mapping)
+                else {}
+            ),
+        }
+        return anc_id, inherited_summary, ({"seed": matched_mean} if matched_mean is not None else {})
+    return None, None, {}
 
 
 def _holdout_outcome_payload(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -1811,7 +1942,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                    cancel: threading.Event | None = None,
                    allow_unverified_gates: bool = False,
                    force: bool = False,
-                   repeats: int | None = None) -> dict[str, Any]:
+                   repeats: int | None = None,
+                   settle_no_change: bool = False) -> dict[str, Any]:
     """Setting ``cancel`` stops the running episodes (recorded as interrupted, so they may run again).
 
     Setting ``force=True`` reclaims orphaned ``running`` holdout attempts and unstarted exposure claims left
@@ -1819,6 +1951,9 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     Setting ``repeats`` runs ``repeats`` independent holdout episodes per ``(version, task)`` (defaulting to
     ``resolve_holdout_target_repeats(...)`` up to ``R = 4`` when concurrency and reserve allow) and passes all
     replicate ``Evaluation`` objects into ``_compare`` with a backward-compatible ledger schema.
+    When ``final == seed`` (0 adoptions in a run/rollover), cleanly settles holdout with ``complete=True``
+    and ``status="no_change_from_seed"`` (inheriting parent verified holdout metadata when available) rather
+    than burning GPU/CPU compute on a 1-arm comparison that unconditionally returns ``decision=None``.
     """
 
     view = _finished_view(ledger_path, run_id)
@@ -1834,6 +1969,21 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     expected_protocol = judge_protocol_for(config.model_tools_enabled)
     recorded = view["verification"]["holdout"] or {}
     version_list = versions(view)
+    seed_only_no_change = (
+        len(version_list) == 1
+        and version_list[0][0] == "seed"
+        and (
+            bool(settle_no_change)
+            or bool(config.parent_run_id)
+            or int(config.rollover_index or 0) > 0
+            or bool(config.auto_verify_on_finish)
+            or bool(view.get("rounds"))
+            or (
+                isinstance(recorded, Mapping)
+                and (recorded.get("status") == "no_change_from_seed" or bool(recorded.get("no_change_from_seed")))
+            )
+        )
+    )
     eff_repeats = _resolve_holdout_repeats(
         config,
         view,
@@ -1867,7 +2017,57 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             )
             raise LeakageError(f"holdout isolation violated: {detail}")
         expert_until = _holdout_expert_until(ledger, run_id, recorded)
-        recorded_fallback: dict[tuple[str, str, int], dict[str, Any]] = {}
+        if seed_only_no_change:
+            seed_dig = str(version_list[0][1])
+            if (
+                isinstance(recorded, Mapping)
+                and recorded.get("complete") is True
+                and (recorded.get("status") == "no_change_from_seed" or recorded.get("no_change_from_seed"))
+                and str(((recorded.get("versions") or {}).get("seed") or {}).get("digest") or "") == seed_dig
+                and list(recorded.get("tasks") or ()) == [task.id for task in tasks]
+            ):
+                return dict(recorded)
+            inh_run, inh_summary, inh_means = _find_parent_verified_holdout(
+                ledger,
+                view,
+                suite_id=suite.id,
+                seed_digest=seed_dig,
+            )
+            settled_body: dict[str, Any] = {
+                "tasks": [task.id for task in tasks],
+                "versions": {"seed": {"digest": seed_dig, "episodes": {}}},
+                "judge_protocol": (
+                    inh_summary.get("judge_protocol")
+                    if isinstance(inh_summary, Mapping) and inh_summary.get("judge_protocol")
+                    else expected_protocol
+                ),
+                "expert_until": expert_until,
+                "means": inh_means,
+                "decision": {
+                    "adopted": False,
+                    "delta": 0.0,
+                    "interval": [0.0, 0.0],
+                    "reason": "no_change_from_seed",
+                    "no_change_from_seed": True,
+                },
+                "missing": [],
+                "complete": True,
+                "status": "no_change_from_seed",
+                "no_change_from_seed": True,
+                **(
+                    {
+                        "inherited_from_run": inh_run,
+                        "inherited_holdout": inh_summary,
+                    }
+                    if inh_run and inh_summary
+                    else {}
+                ),
+            }
+            if recorded and settled_body == {key: value for key, value in recorded.items() if key != "at"}:
+                return dict(recorded)
+            ledger.append(run_id, "holdout_verified", settled_body)
+            return settled_body
+        recorded_corrupt: dict[tuple[str, str, int], dict[str, Any]] = {}
         for label, harness in version_list:
             held = ((recorded.get("versions") or {}).get(label) or {}).get("episodes") or {}
             for task in tasks:
@@ -1889,8 +2089,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                         rec_entry = _entry(valid, reused=True)
                         if _prediction_intact(rec_entry):
                             rep_results[label][task.id][rep_idx] = rec_entry
-                        else:
-                            recorded_fallback[(label, task.id, rep_idx)] = rec_entry
+                        elif _prediction_present_corrupt(rec_entry):
+                            recorded_corrupt[(label, task.id, rep_idx)] = rec_entry
 
     all_rec_entries = [
         r_ent
@@ -1943,9 +2143,18 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 if done:
                     done_entries = [_entry(record, reused=True) for record in done]
                     intact = [item for item in done_entries if _prediction_intact(item)]
-                    rep_results[label][task.id][rep_idx] = intact[-1] if intact else done_entries[-1]
-                elif (label, task.id, rep_idx) in recorded_fallback:
-                    rep_results[label][task.id][rep_idx] = recorded_fallback[(label, task.id, rep_idx)]
+                    corrupt = [item for item in done_entries if _prediction_present_corrupt(item)]
+                    if intact:
+                        rep_results[label][task.id][rep_idx] = intact[-1]
+                    elif corrupt:
+                        # On-disk corrupt/digest-mismatched file: refuse second-bite re-run.
+                        rep_results[label][task.id][rep_idx] = corrupt[-1]
+                    else:
+                        # On-disk scored.npz is missing (e.g. rolled-over VM without parent trajectories):
+                        # NEVER bind a broken record; queue a fresh evaluation instead.
+                        jobs.append((label, harness, task, rep_idx, key))
+                elif (label, task.id, rep_idx) in recorded_corrupt:
+                    rep_results[label][task.id][rep_idx] = recorded_corrupt[(label, task.id, rep_idx)]
                 else:
                     jobs.append((label, harness, task, rep_idx, key))
 
@@ -1980,7 +2189,11 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 if done:  # another verification finished it meanwhile
                     done_entries = [_entry(record, reused=True) for record in done]
                     intact = [item for item in done_entries if _prediction_intact(item)]
-                    return label, task.id, rep_idx, (intact[-1] if intact else done_entries[-1])
+                    corrupt = [item for item in done_entries if _prediction_present_corrupt(item)]
+                    if intact:
+                        return label, task.id, rep_idx, intact[-1]
+                    if corrupt:
+                        return label, task.id, rep_idx, corrupt[-1]
                 claim = next((item for item in ledger.exposures(task=task.id) if item["key"] == key), None)
                 live = [record for record in tried
                         if (
@@ -1995,6 +2208,10 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                                 and score_usable((record.get("scored") or {}).get("status"),
                                                  (record.get("scored") or {}).get("rejudged"))
                                 and _holdout_episode_infra_valid(record, budget_seconds=float(config.minutes) * 60.0)
+                                and (
+                                    _prediction_intact(_entry(record))
+                                    or _prediction_present_corrupt(_entry(record))
+                                )
                             )
                         )
                         and _age(record["updated_at"]) < stale]

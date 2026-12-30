@@ -108,6 +108,8 @@ STALL_COMPENSATION_SHARE = 0.5  # compensate up to 50% of base budget lost to pr
 STALL_COMPENSATION_MAX_SECONDS = 900.0  # hard cap on stall compensation (15 min) so runs never hang indefinitely
 HARD_STALL_COMPENSATION_MAX_SECONDS = 600.0  # decoupled hard-429/queue stall budget (10 min)
 COMBINED_COMPENSATION_MAX_SECONDS = 1200.0  # combined ceiling (20 min) when hard-429 stall and SSE throttle co-occur
+MAX_CONSECUTIVE_STREAM_IDLE_TIMEOUTS = 3  # fast-abort dying session after 3 back-to-back 180s stream idle timeouts
+STALL_ABORT_UNCOMPENSATED_SHARE = 0.40  # abort actively-failing session once uncompensated hard stall hits 40% budget
 UPSTREAM_SLOW_WAIT_WINDOW_SECONDS = 300.0  # sliding window for sustained slow-stream dispatch pacing
 UPSTREAM_SLOW_WAIT_DISPATCH_THRESHOLD_SECONDS = 180.0  # sustained excess slow wait scaling outer dispatch concurrency
 UPSTREAM_TRANSIENT_RETRY_STATUSES = (429, 502, 503)  # pre-header transient upstream statuses retried inside gateway
@@ -217,6 +219,14 @@ class GatewayTimeouts:
                         gateway.stall_compensation_cap,
                         min(COMBINED_COMPENSATION_MAX_SECONDS, float(base_budget) * (2.0 / 3.0)),
                     ),
+                )
+            if (
+                float(base_budget) > 0.0
+                and getattr(gateway, "max_uncompensated_stall_seconds", None) is None
+            ):
+                gateway.max_uncompensated_stall_seconds = max(
+                    HARD_STALL_COMPENSATION_MAX_SECONDS,
+                    STALL_ABORT_UNCOMPENSATED_SHARE * float(base_budget),
                 )
         else:
             gateway.stall_compensation_cap = float(self.stall_compensation_seconds)
@@ -3031,6 +3041,8 @@ class Gateway:
                  slow_wait_compensation_cap: float | None = None,
                  throttle_compensation_cap: float | None = None,
                  combined_compensation_cap: float | None = None,
+                 max_consecutive_stream_idle_timeouts: int = MAX_CONSECUTIVE_STREAM_IDLE_TIMEOUTS,
+                 max_uncompensated_stall_seconds: float | None = None,
                  upstream_retry_max_attempts: int | None = None,
                  upstream_retry_base_delay: float = UPSTREAM_TRANSIENT_RETRY_BASE_DELAY,
                  upstream_retry_max_delay: float = UPSTREAM_TRANSIENT_RETRY_MAX_DELAY,
@@ -3076,6 +3088,13 @@ class Gateway:
         self._combined_compensation_cap: float | None = (
             None if combined_compensation_cap is None else max(0.0, float(combined_compensation_cap))
         )
+        self.max_consecutive_stream_idle_timeouts: int = max(0, int(max_consecutive_stream_idle_timeouts))
+        self.max_uncompensated_stall_seconds: float | None = (
+            None if max_uncompensated_stall_seconds is None else max(0.0, float(max_uncompensated_stall_seconds))
+        )
+        self._consecutive_stream_idle_timeouts: int = 0
+        self.stall_aborted: bool = False
+        self.stall_abort_reason: str = ""
         self.upstream_retry_max_attempts: int = (
             max(0, int(upstream_retry_max_attempts))
             if upstream_retry_max_attempts is not None
@@ -3605,6 +3624,9 @@ class Gateway:
                 "last_chat_was_sse_degenerate": bool(self.last_chat_was_sse_degenerate),
                 "tool_loop_aborted": bool(self.tool_loop_aborted),
                 "tool_loop_reason": str(self.tool_loop_reason or ""),
+                "stall_aborted": bool(self.stall_aborted),
+                "stall_abort_reason": str(self.stall_abort_reason or ""),
+                "consecutive_stream_idle_timeouts": int(self._consecutive_stream_idle_timeouts),
                 "budget_hints_emitted": int(self.budget_hints_emitted),
                 "zero_eval_checkpoints_emitted": int(self.zero_eval_checkpoints_emitted),
                 "token_budget_hints_emitted": int(self.token_budget_hints_emitted),
@@ -3786,16 +3808,48 @@ class Gateway:
         hard_cap = self.hard_stall_compensation_cap
         if hard_cap <= 0.0:
             return 0.0
+        eff_ongoing = bool(include_ongoing) and not bool(getattr(self, "stall_aborted", False))
         hard_total = self._wait_seconds(
             until,
             include_outcomes=True,
             include_stalled=True,
             include_cutoff=False,
             include_queued=True,
-            include_ongoing=include_ongoing,
+            include_ongoing=eff_ongoing,
             require_answered=True,
         )
         return min(hard_cap, hard_total)
+
+    def _check_uncompensated_stall_abort(self, now: float | None = None) -> bool:
+        """Trip ``stall_aborted`` when an actively failing session exceeds ``max_uncompensated_stall_seconds``."""
+
+        if self.stall_aborted:
+            return True
+        max_uncomp = getattr(self, "max_uncompensated_stall_seconds", None)
+        if max_uncomp is None or float(max_uncomp) <= 0.0:
+            return False
+        if not self.failing:
+            return False
+        hard_raw = self._wait_seconds(
+            now,
+            include_outcomes=True,
+            include_stalled=True,
+            include_cutoff=False,
+            include_queued=True,
+            include_ongoing=True,
+            require_answered=True,
+        )
+        hard_comp = min(self.hard_stall_compensation_cap, hard_raw)
+        uncomp = max(0.0, hard_raw - hard_comp)
+        if uncomp >= float(max_uncomp):
+            with self._lock:
+                if not self.stall_aborted:
+                    self.stall_aborted = True
+                    self.stall_abort_reason = (
+                        f"uncompensated upstream stall ({uncomp:.0f}s >= {float(max_uncomp):.0f}s)"
+                    )
+            return True
+        return False
 
     def _sse_remaining_cap(self, hard_comp: float) -> float:
         """Remaining compensation envelope for slow-wait + active-SSE throttle after decoupled hard-stall."""
@@ -3998,6 +4052,8 @@ class Gateway:
         if self.tool_loop_aborted:
             return self.tool_loop_reason or "degenerate tool-call loop detected"
         now_awake = clock.now()
+        if self.stall_aborted or self._check_uncompensated_stall_abort(now_awake):
+            return f"repeated upstream stalls aborted session ({self.stall_abort_reason or 'stall cap reached'})"
         eff = self.effective_deadline(now_awake)
         if eff is not None and now_awake > eff:  # awake time: a sleep or bounded provider stall spends no budget
             return "the session deadline has passed"
@@ -4139,6 +4195,7 @@ class Gateway:
                     call_out_tokens = output_tokens_of(entry.get("usage"))
                     self.output_tokens += call_out_tokens
                     self._consecutive_hard_failures = 0
+                    self._consecutive_stream_idle_timeouts = 0
                     finished_at = ended if (ended is not None and ended >= began) else (began + call_wait)
                     self._outcomes.append((began, True))
                     self._outcome_events.append((began, finished_at, True))
@@ -4331,6 +4388,23 @@ class Gateway:
                 else:
                     self.failed += 1
                     failed_at = ended if (ended is not None and ended >= began) else (began + call_wait)
+                    err_low = str(entry.get("error") or "").lower()
+                    if "upstream stream idle timeout" in err_low:
+                        self._consecutive_stream_idle_timeouts += 1
+                        max_idle_to = int(getattr(self, "max_consecutive_stream_idle_timeouts", 0) or 0)
+                        if (
+                            max_idle_to > 0
+                            and self._consecutive_stream_idle_timeouts >= max_idle_to
+                            and not self.stall_aborted
+                        ):
+                            self.stall_aborted = True
+                            self.stall_abort_reason = (
+                                f"consecutive upstream stream idle timeouts "
+                                f"({self._consecutive_stream_idle_timeouts})"
+                            )
+                            entry["stall_aborted"] = self.stall_abort_reason
+                    else:
+                        self._consecutive_stream_idle_timeouts = 0
                     if _is_hard_outage_entry(entry):
                         self._consecutive_hard_failures += 1
                         self._hard_failure_timestamps.append(failed_at)
@@ -4348,6 +4422,8 @@ class Gateway:
             entry["seq"] = self.calls
             entry["tokens_total"] = self.tokens
             entry["metered_total"] = self.metered
+        if not self.stall_aborted and self.failing:
+            self._check_uncompensated_stall_abort(ended if ended is not None else clock.now())
         if slow_wait_for_limiter is not None:
             with _LIMITERS_LOCK:
                 existing_lim = _UPSTREAM_LIMITERS.get(slow_wait_for_limiter[0])
@@ -5177,6 +5253,10 @@ def _handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                         )
                     if remaining_to_limit <= 0.0:
                         raise _StreamAbortedError("the session deadline has passed")
+                    if gateway.stall_aborted:
+                        raise _StreamAbortedError(
+                            f"repeated upstream stalls aborted session ({gateway.stall_abort_reason})"
+                        )
                     if gateway._closed:
                         raise _StreamAbortedError("the session has ended")
                     if remaining_to_cap <= 0.0:
@@ -5483,13 +5563,15 @@ __all__ = ["BASELINE_STREAM_TPS_ENV", "CACHE_WEIGHT", "CALL_TIMEOUT", "COMBINED_
            "CONNECT_TIMEOUT", "DNS_RETRY_SLEEP",
            "EARLY_PACING_LLM_WAIT_SHARE", "EARLY_PACING_MAX_REMAINING_SHARE",
            "EARLY_PACING_MIN_CALLS", "HARD_STALL_COMPENSATION_MAX_SECONDS",
-           "LOCAL_QUEUE_MAX_WAIT", "MAX_SSE_DEGENERATE_RECOVERY_RETRIES",
+           "LOCAL_QUEUE_MAX_WAIT", "MAX_CONSECUTIVE_STREAM_IDLE_TIMEOUTS",
+           "MAX_SSE_DEGENERATE_RECOVERY_RETRIES",
            "MCP_TOOL_PREFIX", "MIN_STREAM_BYTES_PER_SEC", "OUTAGE_REPORT_COOLDOWN_SECONDS",
            "OUTAGE_ROLLING_WINDOW_SECONDS", "OUTAGE_TRIP_CONSECUTIVE_FAILURES", "OUTAGE_TRIP_ROLLING_FAILURES",
            "OVERLOAD_STATUSES", "PREFIX", "ROUTE_PREFIX", "SEARCH_PATH",
            "SLOW_CALL_BASELINE_SECONDS", "SLOW_CALL_THRESHOLD_SECONDS", "SLOW_TTFB_THRESHOLD_SECONDS",
            "SLOW_WAIT_COMPENSATION_MAX_SECONDS", "SLOW_WAIT_COMPENSATION_SHARE", "SLOW_WAIT_COMPENSATION_WEIGHT",
-           "SSE_KEEPALIVE_INTERVAL", "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
+           "SSE_KEEPALIVE_INTERVAL", "STALL_ABORT_UNCOMPENSATED_SHARE",
+           "STALL_COMPENSATION_MAX_SECONDS", "STALL_COMPENSATION_SHARE",
            "STREAM_CALL_TIMEOUT", "STREAM_PAUSE_THRESHOLD_SECONDS", "STREAM_TIMEOUT",
            "THROTTLE_COMPENSATION_MAX_SECONDS", "THROTTLE_COMPENSATION_SHARE", "THROTTLE_SATURATED_RATIO",
            "THROTTLE_TARGET_RATIO", "THROTTLE_TRIGGER_RATIO",

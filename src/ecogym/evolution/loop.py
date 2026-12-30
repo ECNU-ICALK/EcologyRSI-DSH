@@ -289,8 +289,166 @@ PUBLIC_REFERENCE_SECONDS = 120.0  # shared by all tasks in this optional develop
 # kept its template already scored it), and the budget is a cap, not a wait
 TEMPLATE_ATTRIBUTION_SECONDS = 600.0
 TEMPLATE_ATTRIBUTION_SECONDS_MODELS = 1200.0
+EVOLVER_STALL_COMPENSATION_SHARE = 0.35
+EVOLVER_STALL_COMPENSATION_MAX_SECONDS = 600.0
+EVOLVER_EARLY_CRIPPLED_STALL_SHARE = 0.40
 _MODEL_BROKER_REF_LOCK = threading.Lock()
 _ACTIVE_MODEL_RUNS = 0
+_RUNTIME_HW_LOCK = threading.Lock()
+_RUNTIME_HW_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize hardware metadata into a domain-agnostic compute tier for rollover adaptation.
+
+    Tiers:
+    - ``datacenter_bf16`` (rank 3): CUDA sm>=8.0 with >=36 GB VRAM (e.g. A100/H100/L40).
+    - ``mid_bf16`` (rank 2): CUDA sm>=8.0 with <36 GB VRAM (e.g. L4/A10G/RTX 30-40).
+    - ``legacy_fp16`` (rank 1): CUDA sm<8.0 (e.g. Turing T4 sm_75, Volta V100 sm_70) without native bf16.
+    - ``cpu`` (rank 0): CPU or non-CUDA accelerator.
+    """
+
+    device = str(hw.get("device") or hw.get("effective_device") or "cpu").strip().lower()
+    gpu_name_raw = hw.get("gpu_name") or hw.get("cuda_device_name")
+    gpu_name = str(gpu_name_raw).strip() if gpu_name_raw else None
+    raw_vram = hw.get("vram_gb")
+    vram_gb: float | None = (
+        round(float(raw_vram), 2)
+        if isinstance(raw_vram, (int, float))
+        and not isinstance(raw_vram, bool)
+        and math.isfinite(float(raw_vram))
+        and float(raw_vram) > 0.0
+        else None
+    )
+    sm_maj = hw.get("cuda_sm_major")
+    sm_min = hw.get("cuda_sm_minor")
+    if (sm_maj is None or sm_min is None) and isinstance(hw.get("cuda_sm"), str):
+        m_sm = re.match(r"^sm_(\d)(\d+)$", str(hw["cuda_sm"]).strip().lower())
+        if m_sm:
+            sm_maj = int(m_sm.group(1))
+            sm_min = int(m_sm.group(2))
+    cuda_sm_major = int(sm_maj) if isinstance(sm_maj, int) and not isinstance(sm_maj, bool) else None
+    cuda_sm_minor = int(sm_min) if isinstance(sm_min, int) and not isinstance(sm_min, bool) else None
+    cuda_sm = (
+        f"sm_{cuda_sm_major}{cuda_sm_minor}"
+        if cuda_sm_major is not None and cuda_sm_minor is not None
+        else (str(hw.get("cuda_sm")).strip().lower() if hw.get("cuda_sm") else None)
+    )
+    raw_cpu = hw.get("cpu_count")
+    cpu_count = (
+        int(raw_cpu)
+        if isinstance(raw_cpu, int) and not isinstance(raw_cpu, bool) and int(raw_cpu) > 0
+        else (os.cpu_count() or 1)
+    )
+    has_cuda = device == "cuda" or bool(hw.get("cuda_available")) or bool(gpu_name)
+    if not has_cuda or device == "cpu":
+        return {
+            "device": "cpu" if device == "cpu" else device,
+            "gpu_name": None,
+            "cuda_sm": None,
+            "cuda_sm_major": None,
+            "cuda_sm_minor": None,
+            "vram_gb": None,
+            "bf16_supported": False,
+            "gpu_tier": "cpu",
+            "tier_rank": 0,
+            "recommended_max_gpu_jobs": 0,
+            "cpu_count": cpu_count,
+        }
+    explicit_bf16 = hw.get("bf16_supported")
+    if cuda_sm_major is not None:
+        bf16_supported = bool((cuda_sm_major, cuda_sm_minor or 0) >= (8, 0))
+    elif isinstance(explicit_bf16, bool):
+        bf16_supported = explicit_bf16
+    elif vram_gb is not None:
+        bf16_supported = vram_gb >= 20.0
+    else:
+        bf16_supported = False
+
+    if bf16_supported and vram_gb is not None and vram_gb >= 36.0:
+        gpu_tier = "datacenter_bf16"
+        tier_rank = 3
+        rec_jobs = 3 if vram_gb >= 38.0 else 2
+    elif bf16_supported:
+        gpu_tier = "mid_bf16"
+        tier_rank = 2
+        rec_jobs = 2 if (vram_gb is not None and vram_gb >= 20.0) else 1
+    else:
+        gpu_tier = "legacy_fp16"
+        tier_rank = 1
+        rec_jobs = 1
+
+    return {
+        "device": "cuda",
+        "gpu_name": gpu_name,
+        "cuda_sm": cuda_sm,
+        "cuda_sm_major": cuda_sm_major,
+        "cuda_sm_minor": cuda_sm_minor,
+        "vram_gb": vram_gb,
+        "bf16_supported": bf16_supported,
+        "gpu_tier": gpu_tier,
+        "tier_rank": tier_rank,
+        "recommended_max_gpu_jobs": rec_jobs,
+        "cpu_count": cpu_count,
+    }
+
+
+def detect_runtime_hardware(requested_device: str = "auto", *, refresh: bool = False) -> dict[str, Any]:
+    """Fast, cached host hardware probe (``gpu_name``, ``cuda_sm``, ``vram_gb``, ``gpu_tier``)."""
+
+    req = str(requested_device or "auto").strip().lower() or "auto"
+    if not refresh:
+        with _RUNTIME_HW_LOCK:
+            cached = _RUNTIME_HW_CACHE.get(req)
+            if cached is not None:
+                return dict(cached)
+    cpu_count = os.cpu_count() or 1
+    raw: dict[str, Any] = {
+        "device": "cpu",
+        "gpu_name": None,
+        "cuda_sm": None,
+        "cuda_sm_major": None,
+        "cuda_sm_minor": None,
+        "vram_gb": None,
+        "bf16_supported": False,
+        "cpu_count": cpu_count,
+    }
+    if req != "cpu":
+        nvidia_smi = shutil.which("nvidia-smi") or (
+            "/opt/bin/nvidia-smi" if Path("/opt/bin/nvidia-smi").is_file() else None
+        )
+        if nvidia_smi:
+            for query in ("name,memory.total,compute_cap", "name,memory.total"):
+                try:
+                    proc = subprocess.run(
+                        [nvidia_smi, f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                except Exception:
+                    break
+                if proc.returncode == 0 and proc.stdout.strip():
+                    first = proc.stdout.strip().splitlines()[0]
+                    parts = [p.strip() for p in first.split(",")]
+                    if parts and parts[0]:
+                        raw["device"] = "cuda"
+                        raw["gpu_name"] = parts[0]
+                    if len(parts) > 1:
+                        with contextlib.suppress(ValueError):
+                            raw["vram_gb"] = round(float(parts[1]) / 1024.0, 2)
+                    if len(parts) > 2 and "." in parts[2]:
+                        maj_s, min_s = parts[2].split(".", 1)
+                        with contextlib.suppress(ValueError):
+                            raw["cuda_sm_major"] = int(maj_s)
+                            raw["cuda_sm_minor"] = int(min_s)
+                            raw["cuda_sm"] = f"sm_{int(maj_s)}{int(min_s)}"
+                    break
+    classified = classify_gpu_tier(raw)
+    with _RUNTIME_HW_LOCK:
+        _RUNTIME_HW_CACHE[req] = dict(classified)
+    return classified
 
 
 def _call_judge_program(
@@ -299,14 +457,23 @@ def _call_judge_program(
     check_runtime_diagnostics: bool,
     **kwargs: Any,
 ) -> tuple[dict[str, Any], Any]:
-    """Call ``judge_program`` with explicit ``check_runtime_diagnostics`` while tolerating legacy mock signatures."""
+    """Call ``judge_program`` with explicit ``check_runtime_diagnostics`` and optional ``wall_deadline``
+    while tolerating legacy mock signatures that omit either keyword."""
 
-    try:
-        return fn(*args, check_runtime_diagnostics=check_runtime_diagnostics, **kwargs)
-    except TypeError as exc:
-        if "check_runtime_diagnostics" not in str(exc):
-            raise
-        return fn(*args, **kwargs)
+    call_kwargs = {"check_runtime_diagnostics": check_runtime_diagnostics, **kwargs}
+    for _ in range(3):
+        try:
+            return fn(*args, **call_kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            dropped = False
+            for opt_key in ("wall_deadline", "check_runtime_diagnostics"):
+                if opt_key in call_kwargs and opt_key in msg:
+                    call_kwargs.pop(opt_key, None)
+                    dropped = True
+            if not dropped:
+                raise
+    return fn(*args, **call_kwargs)
 # ``auto_fast_track``: VOI-based automatic fast-track gate using paired UCB over recent agent-round
 # ``episode_over_template`` gains (triggers when ``UCB < gates.min_delta`` AND template keep rate
 # >= ``AUTO_FAST_TRACK_MIN_KEEP``). Falls back to ``AUTO_FAST_TRACK_FALLBACK_KEEP`` only when
@@ -4769,8 +4936,27 @@ class Evolution:
             return result
         try:
             view = self.view(run_id)
-        except Exception:
-            return result
+        except Exception as exc:
+            err_type = type(exc).__name__
+            err_msg = str(exc)
+            err_text = f"verification failed: {err_type}: {err_msg}"
+            with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                ledger.append(
+                    run_id,
+                    "verify_failed",
+                    {
+                        "kind": "holdout",
+                        "stage": None,
+                        "error_type": err_type,
+                        "message": err_msg[:1000],
+                        "error": err_text[:1000],
+                    },
+                )
+            return {
+                **result,
+                "holdout_verified": False,
+                "holdout_verification_error": f"{err_type}: {err_msg}"[:1000],
+            }
         if view.get("status") != "finished":
             return result
         final_dig = str(view.get("incumbent") or result.get("final") or "").strip()
@@ -4787,12 +4973,23 @@ class Evolution:
                 return {**result, "holdout_verified": True, "holdout_verification_reused": True}
         from .verify import verify_holdout
 
+        vh_kwargs: dict[str, Any] = {
+            "concurrency": self.config.concurrency,
+            "cancel": self.cancel,
+        }
+        if final_dig and seed_dig and final_dig == seed_dig:
+            with contextlib.suppress(TypeError, ValueError):
+                vh_params = inspect.signature(verify_holdout).parameters
+                if "settle_no_change" in vh_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in vh_params.values()
+                ):
+                    vh_kwargs["settle_no_change"] = True
+
         try:
             verified = verify_holdout(
                 self.ledger_path,
                 run_id,
-                concurrency=self.config.concurrency,
-                cancel=self.cancel,
+                **vh_kwargs,
             )
         except (Cancelled, KeyboardInterrupt):
             raise
@@ -4937,11 +5134,13 @@ class Evolution:
         for ref in dict.fromkeys(r for r in probed_refs if r):
             providers.check(ref)  # route, model and key: refuse a run whose agents could not get a reply
             providers.probe(ref)  # and one tiny request: settings may list a model the key cannot use
+        runtime_hw = detect_runtime_hardware(self.config.model_device)
         self._log(run_id, "evolve_started", {
             "label": label, "config": self.config.to_dict(), "ecogym": __version__,
             # the process that runs it, from the start: one that dies before its first round (opening the benches
             # takes a while) reads as stale and is resumed by the service, instead of looking ownerless forever
             "owner": owner(),
+            "hardware": runtime_hw,
             "auto_rollover": bool(self.config.auto_rollover),
             "rollover_session_hours": float(self.config.rollover_session_hours),
             "max_rollovers": int(self.config.max_rollovers),
@@ -5308,6 +5507,82 @@ class Evolution:
                     return True
         return False
 
+    def _prior_run_incumbent_ft_provenance(self, view: Mapping[str, Any]) -> bool:
+        """True when the current incumbent on a warm-start rollover / prior-run continuation already operated
+        or was adopted in fast-track mode on its parent/prior run on the same suite."""
+
+        use_prior = bool(getattr(self.config, "use_prior_runs", False))
+        parent_rid = str(
+            view.get("parent_run_id") or getattr(self.config, "parent_run_id", None) or ""
+        ).strip()
+        rollover_idx = int(view.get("rollover_index") or getattr(self.config, "rollover_index", 0) or 0)
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        seed_from_run = str(seed_obj.get("from_run") or "").strip()
+        if not (use_prior or parent_rid or rollover_idx > 0 or seed_from_run):
+            return False
+        incumbent_dig = str(view.get("incumbent") or "").strip()
+        seed_dig = str(seed_obj.get("digest") or "").strip()
+        if not incumbent_dig or (seed_dig and incumbent_dig != seed_dig):
+            return False
+        ledger_path = getattr(self, "ledger_path", None)
+        if not isinstance(ledger_path, Path) or not ledger_path.is_file():
+            return False
+        run_id = str(view.get("run_id") or "")
+        suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
+        suite_id = str(suite_obj.get("id") or getattr(self.config, "suite", "") or "").strip()
+        candidate_rids: list[str] = []
+        seen: set[str] = {run_id} if run_id else set()
+        try:
+            with Ledger(ledger_path) as ledger:
+                cur_pid = parent_rid or seed_from_run
+                for _ in range(8):
+                    if not cur_pid or cur_pid in seen:
+                        break
+                    seen.add(cur_pid)
+                    candidate_rids.append(cur_pid)
+                    evs = ledger.events(cur_pid)
+                    if not evs or evs[0].kind != "evolve_started":
+                        break
+                    pv = fold(evs)
+                    nxt = str(pv.get("parent_run_id") or (pv.get("seed") or {}).get("from_run") or "").strip()
+                    cur_pid = nxt
+                if use_prior:
+                    for rid in reversed(ledger.runs(first="evolve_started")):
+                        if rid not in seen:
+                            seen.add(rid)
+                            candidate_rids.append(rid)
+                if not candidate_rids:
+                    return False
+                events_map = ledger.events_by_runs(candidate_rids)
+        except Exception:
+            return False
+        for anc_rid in candidate_rids:
+            ev_list = events_map.get(anc_rid) or ()
+            if not ev_list:
+                continue
+            try:
+                pview = fold(ev_list)
+            except Exception:
+                continue
+            p_suite_obj = pview.get("suite") if isinstance(pview.get("suite"), Mapping) else {}
+            p_cfg = pview.get("config") if isinstance(pview.get("config"), Mapping) else {}
+            p_suite_id = str(p_suite_obj.get("id") or p_cfg.get("suite") or "").strip()
+            if suite_id and p_suite_id and p_suite_id != suite_id:
+                continue
+            for rd in reversed(pview.get("rounds") or ()):
+                if not isinstance(rd, Mapping) or not rd.get("finished"):
+                    continue
+                if int(rd.get("generation") or 0) <= 0:
+                    continue
+                rd_inc_after = str(rd.get("incumbent_after") or rd.get("incumbent") or "")
+                rd_inc_before = str(rd.get("incumbent") or "")
+                if incumbent_dig not in (rd_inc_after, rd_inc_before):
+                    continue
+                plan_ft = bool((rd.get("plan") or {}).get("fast_track"))
+                if plan_ft or round_eval_scale(rd) == EVAL_SCALE_TEMPLATE:
+                    return True
+        return False
+
     def _auto_fast_track_state(
         self,
         view: Mapping[str, Any],
@@ -5344,8 +5619,16 @@ class Evolution:
             and math.isfinite(float(raw_min_pr))
             else None
         )
+        prior_ft_prov = self._prior_run_incumbent_ft_provenance(view)
+        n_suite_tasks = len(getattr(self, "tasks", ()) or ())
+        if n_suite_tasks <= 0:
+            suite_train = (view.get("suite") or {}).get("train") if isinstance(view.get("suite"), Mapping) else None
+            if isinstance(suite_train, Sequence) and not isinstance(suite_train, (str, bytes)):
+                n_suite_tasks = len(suite_train)
+        eff_min_episodes = min(8, max(2, n_suite_tasks)) if (prior_ft_prov and n_suite_tasks >= 2) else 8
         return _auto_fast_track_status(
             view,
+            min_episodes=eff_min_episodes,
             max_episode_seconds=self.config.minutes * 60.0,
             min_delta=min_delta,
             task_cap=task_cap,
@@ -5354,6 +5637,8 @@ class Evolution:
             min_probe_pass_rate=min_probe_rate,
             gate_policy=self._gate_policy() if hasattr(self, "suite") else None,
             ignore_reprobe_due=ignore_reprobe_due,
+            prior_ft_provenance=prior_ft_prov,
+            expected_suite_tasks=(n_suite_tasks if n_suite_tasks > 0 else None),
         )
 
     def _auto_fast_track_force_template_only(self, generation: int, view: Mapping[str, Any]) -> bool:
@@ -10976,10 +11261,13 @@ class Evolution:
                 return {"status": "budget_exhausted"}
             capped = replace(limits, total_seconds=seconds, fit_seconds=min(limits.fit_seconds, seconds),
                              forecast_seconds=min(limits.forecast_seconds, seconds))
+            # judge.py enforces wall_deadline on time.monotonic(), whereas ``deadline`` is on awake clock.now().
+            wall_deadline = time.monotonic() + float(seconds)
             try:
                 judge_kwargs: dict[str, Any] = {
                     "limits": capped,
                     "cancel": self.cancel,
+                    "wall_deadline": wall_deadline,
                 }
                 if model_context is not None:
                     judge_kwargs["model_context"] = model_context
@@ -12292,10 +12580,26 @@ class Evolution:
                     if fast_track_note_override is not None
                     else self._fast_track_note(generation, view)
                 )
+                # Cap evolver stall-stretch compensation so a dying evolver call aborts and retries fast
+                # instead of stretching 2700s -> 4375s while preserving INV-10 gateway caps for episodes.
+                ev_budget_s = max(60.0, float(active_settings.minutes) * 60.0)
+                ev_stall_cap = min(
+                    float(active_settings.timeouts.stall_compensation_seconds),
+                    EVOLVER_STALL_COMPENSATION_MAX_SECONDS,
+                    EVOLVER_STALL_COMPENSATION_SHARE * ev_budget_s,
+                )
+                ev_run_settings = (
+                    replace(
+                        active_settings,
+                        timeouts=replace(active_settings.timeouts, stall_compensation_seconds=ev_stall_cap),
+                    )
+                    if ev_stall_cap < float(active_settings.timeouts.stall_compensation_seconds)
+                    else active_settings
+                )
                 outcome = run_evolver(
                     run_id=run_id, generation=generation, incumbent=incumbent, suite=self.suite,
                     tasks=self.tasks, benches=self.benches, view=view, ledger_path=self.ledger_path,
-                    settings=active_settings, repeats=config.repeats, episode_minutes=config.minutes,
+                    settings=ev_run_settings, repeats=config.repeats, episode_minutes=config.minutes,
                     episode_tokens=config.tokens, model=config.model, limits=config.limits,
                     expert_text=expert.render(advice) if advice else "", cancel=self.cancel,
                     workers=workers if workers is not None else config.concurrency,
@@ -12405,8 +12709,22 @@ class Evolution:
                     no_proposed = False
             # failed calls kept the evolver from working for most of its time and it left nothing to compare: the
             # provider decided this generation, not the evidence (evo:0f0d4068b8b1 generation 5: 871 of 900 s, two
-            # duplicates without proposals), so the generation is reviewed again rather than spent
-            crippled = stalled > STALL_SHARE * budget and no_proposed
+            # duplicates without proposals), so the generation is reviewed again rather than spent. Also treat
+            # gateway stall-aborted sessions or >=40% lost-stall empty sessions as crippled so they retry promptly.
+            upstream_err_low = str(session.get("upstream_error") or "").lower()
+            stall_aborted_session = bool(
+                session.get("stall_aborted")
+                or "consecutive upstream stream idle" in upstream_err_low
+                or "repeated upstream stalls" in upstream_err_low
+            )
+            crippled = (
+                (
+                    stalled > STALL_SHARE * budget
+                    or stalled >= EVOLVER_EARLY_CRIPPLED_STALL_SHARE * budget
+                    or stall_aborted_session
+                )
+                and no_proposed
+            )
             crashed_empty = (
                 str(session.get("status") or "").strip().lower() == "crashed"
                 and no_proposed
@@ -13406,6 +13724,119 @@ class Evolution:
             ))
         return resolved
 
+    def _carryover_rollover_lineage_signals(
+        self,
+        run_id: str,
+        view: Mapping[str, Any],
+        incumbent: Harness,
+        *,
+        inc_pred_lines: int,
+    ) -> tuple[int, bool]:
+        """Compute ``(stagnant_rounds, monolith_growing)`` carrying over trailing stagnation and prior incumbent
+        LOC across rollover ``parent_run_id`` chains when the child run has not yet adopted a new harness."""
+
+        stagnant_b = 0
+        hit_adoption = False
+        monolith_growing_b = False
+        found_prev_inc = False
+
+        def _scan_view(v: Mapping[str, Any]) -> None:
+            nonlocal stagnant_b, hit_adoption, monolith_growing_b, found_prev_inc
+            if not hit_adoption:
+                for rd_b in reversed(v.get("rounds") or ()):
+                    if not isinstance(rd_b, Mapping) or not rd_b.get("finished"):
+                        continue
+                    if int(rd_b.get("generation") or 0) <= 0:
+                        break
+                    if rd_b.get("outcome") == "adopted" or rd_b.get("adopted"):
+                        hit_adoption = True
+                        break
+                    stagnant_b += 1
+            if inc_pred_lines >= 800 and not found_prev_inc:
+                for rd_prev in reversed(v.get("rounds") or ()):
+                    if not isinstance(rd_prev, Mapping) or not rd_prev.get("finished"):
+                        continue
+                    prev_inc_dig = str(rd_prev.get("incumbent") or "")
+                    if prev_inc_dig and prev_inc_dig != incumbent.digest:
+                        found_prev_inc = True
+                        with contextlib.suppress(Exception):
+                            prev_h = resolve(prev_inc_dig)
+                            prev_p = getattr(prev_h, "root", None)
+                            if isinstance(prev_p, Path) and (prev_p / "template" / "predictor.py").is_file():
+                                prev_l = len(
+                                    (prev_p / "template" / "predictor.py")
+                                    .read_text(encoding="utf-8", errors="replace")
+                                    .splitlines()
+                                )
+                                monolith_growing_b = inc_pred_lines > prev_l
+                        break
+                if not found_prev_inc:
+                    s_dig = str((v.get("seed") or {}).get("digest") or "")
+                    if s_dig and s_dig != incumbent.digest:
+                        found_prev_inc = True
+                        with contextlib.suppress(Exception):
+                            prev_h = resolve(s_dig)
+                            prev_p = getattr(prev_h, "root", None)
+                            if isinstance(prev_p, Path) and (prev_p / "template" / "predictor.py").is_file():
+                                prev_l = len(
+                                    (prev_p / "template" / "predictor.py")
+                                    .read_text(encoding="utf-8", errors="replace")
+                                    .splitlines()
+                                )
+                                monolith_growing_b = inc_pred_lines > prev_l
+
+        _scan_view(view)
+        if hit_adoption and (inc_pred_lines < 800 or found_prev_inc):
+            return stagnant_b, monolith_growing_b
+
+        ledger_path = getattr(self, "ledger_path", None)
+        if not isinstance(ledger_path, Path) or not ledger_path.is_file():
+            return stagnant_b, monolith_growing_b
+
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        cur_parent = str(
+            view.get("parent_run_id")
+            or getattr(self.config, "parent_run_id", None)
+            or seed_obj.get("from_run")
+            or ""
+        ).strip()
+        if not cur_parent and bool(getattr(self.config, "use_prior_runs", False)):
+            # Fallback for warm-start without explicit parent_run_id: find latest prior run whose final == seed.
+            seed_dig = str(seed_obj.get("digest") or "")
+            suite_id = str((view.get("suite") or {}).get("id") or getattr(self.config, "suite", "") or "").strip()
+            if seed_dig:
+                with contextlib.suppress(Exception), Ledger(ledger_path) as ledger:
+                    for rid in reversed(ledger.runs(first="evolve_started")):
+                        if rid == run_id:
+                            continue
+                        evs = ledger.events(rid)
+                        if not evs or evs[0].kind != "evolve_started":
+                            continue
+                        pv = fold(evs)
+                        ps_id = str((pv.get("suite") or {}).get("id") or (pv.get("config") or {}).get("suite") or "")
+                        if suite_id and ps_id and ps_id != suite_id:
+                            continue
+                        if str(pv.get("incumbent") or "") == seed_dig:
+                            cur_parent = rid
+                            break
+
+        seen: set[str] = {run_id} if run_id else set()
+        with contextlib.suppress(Exception), Ledger(ledger_path) as ledger:
+            for _ in range(8):
+                if not cur_parent or cur_parent in seen:
+                    break
+                if hit_adoption and (inc_pred_lines < 800 or found_prev_inc):
+                    break
+                seen.add(cur_parent)
+                evs = ledger.events(cur_parent)
+                if not evs or evs[0].kind != "evolve_started":
+                    break
+                pview = fold(evs)
+                _scan_view(pview)
+                p_seed_obj = pview.get("seed") if isinstance(pview.get("seed"), Mapping) else {}
+                cur_parent = str(pview.get("parent_run_id") or p_seed_obj.get("from_run") or "").strip()
+        return stagnant_b, monolith_growing_b
+
     def _run_beam_branches(
         self,
         run_id: str,
@@ -13467,32 +13898,12 @@ class Evolution:
             if inc_mods_p.is_dir() and not inc_mods_p.is_symlink():
                 with contextlib.suppress(Exception):
                     inc_mod_count_b = len(load_modules_from_dir(inc_mods_p))
-        stagnant_b = 0
-        for rd_b in reversed(view.get("rounds") or ()):
-            if not isinstance(rd_b, Mapping) or not rd_b.get("finished"):
-                continue
-            if int(rd_b.get("generation") or 0) <= 0:
-                break
-            if rd_b.get("outcome") == "adopted" or rd_b.get("adopted"):
-                break
-            stagnant_b += 1
-        if inc_pred_lines_b >= 800:
-            for rd_prev in reversed(view.get("rounds") or ()):
-                if not isinstance(rd_prev, Mapping) or not rd_prev.get("finished"):
-                    continue
-                prev_inc_dig = str(rd_prev.get("incumbent") or "")
-                if prev_inc_dig and prev_inc_dig != incumbent.digest:
-                    with contextlib.suppress(Exception):
-                        prev_h = resolve(prev_inc_dig)
-                        prev_p = getattr(prev_h, "root", None)
-                        if isinstance(prev_p, Path) and (prev_p / "template" / "predictor.py").is_file():
-                            prev_l = len(
-                                (prev_p / "template" / "predictor.py")
-                                .read_text(encoding="utf-8", errors="replace")
-                                .splitlines()
-                            )
-                            monolith_growing_b = inc_pred_lines_b > prev_l
-                    break
+        stagnant_b, monolith_growing_b = self._carryover_rollover_lineage_signals(
+            run_id,
+            view,
+            incumbent,
+            inc_pred_lines=inc_pred_lines_b,
+        )
         branch_charters = assign_beam_branch_charters(
             n_branches,
             parents=[p_info for p_info, _ in branch_plan],
@@ -18185,6 +18596,8 @@ def _auto_fast_track_status(
     min_probe_pass_rate: float | None = None,
     gate_policy: GatePolicy | None = None,
     ignore_reprobe_due: bool = False,
+    prior_ft_provenance: bool = False,
+    expected_suite_tasks: int | None = None,
 ) -> tuple[bool, str]:
     """Outlier-robust, sign-honest VOI-based auto-fast-track gate on paired task lifts ``{d_i}`` over a
     non-naive template (``mean_tpl > WEAK_START_THRESHOLD = 0.05``):
@@ -18281,7 +18694,8 @@ def _auto_fast_track_status(
                 f"起始模板评分率 {keep_txt}），内循环无新增空间，保持确定性快速通道{runtime_guard}",
             )
     if voi is not None:
-        if int(voi.get("n_episodes") or 0) < max(1, int(min_episodes)):
+        voi_n_eps = int(voi.get("n_episodes") or 0)
+        if voi_n_eps < max(1, int(min_episodes)):
             return False, ""
         eff_keep = (
             min(keep, float(voi["keep_rate"]))
@@ -18302,6 +18716,14 @@ def _auto_fast_track_status(
         max_over = float(voi.get("max_over", mean_over))
         non_naive_tpl = mean_tpl > WEAK_START_THRESHOLD
         inc_domain_has_voi = _any_domain_has_positive_voi(group_voi, float(min_delta))
+        # When unlocking Gen-1 fast-track on a 1-rep warm-start rollover (n_episodes < 8) via verified parent
+        # fast-track provenance, strictly require full suite coverage and 0 tasks with >= min_delta positive VOI.
+        if prior_ft_provenance and voi_n_eps < 8:
+            if expected_suite_tasks is not None and n_voi < int(expected_suite_tasks):
+                return False, ""
+            if max_over >= float(min_delta) or not non_naive_tpl or inc_domain_has_voi:
+                return False, ""
+            runtime_guard = f"{runtime_guard}（已继承父代快通谱系并通过本代 1-rep 零正向 VOI 复核）"
         # Resistant to a single moderate lucky spike (< eff_task_cap) on 1 of >=6 tasks when the rest of the
         # suite is flat-saturated (while strictly preserving max_over < eff_task_cap so genuine >=task_cap
         # single-task agent headroom is never suppressed).
