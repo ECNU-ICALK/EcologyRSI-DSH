@@ -937,11 +937,13 @@ def _calibrate_correlated_pareto_tails(
     """
 
     resamples = int(suite_draws.size)
-    if resamples < 2 or n_tasks < 1 or alpha_cand <= 0.0 or w_pareto_total <= 0.0:
+    if n_tasks < 1 or alpha_cand <= 0.0 or w_pareto_total <= 0.0:
         return alpha_cand, 0.0
+    if resamples < 2:
+        return PARETO_SUITE_ALPHA_SHARE * alpha_cand, (1.0 - PARETO_SUITE_ALPHA_SHARE) * alpha_cand
     suite_centered = suite_draws - float(np.mean(suite_draws))
     if float(np.std(suite_centered)) <= 0.0:
-        return alpha_cand, 0.0
+        return PARETO_SUITE_ALPHA_SHARE * alpha_cand, (1.0 - PARETO_SUITE_ALPHA_SHARE) * alpha_cand
 
     def _upper_empirical_p(centered: np.ndarray) -> np.ndarray:
         order = np.argsort(centered, kind="mergesort")
@@ -1918,8 +1920,20 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     stratified_safety_ok = (basis != "stratified_bootstrap") or (
         not uncapped_task_losses and not regressed_groups
     )
+    # On K=2 pure holdout suites (allow_pareto=False), prevent an artificial R=1 vs R>=2 tie discontinuity
+    # where ceil(0.75 * 2) = 2 would reject (+gain, 0.00) under R>=2 while passing it under R=1: accept
+    # better_count >= 1 with strict non-regression across all tasks (still rejecting any loss < -eff_pareto_tie).
+    k2_holdout_tie_breadth_ok = bool(
+        basis == "stratified_bootstrap"
+        and n_tasks == 2
+        and not allow_pareto
+        and better_count >= 1
+        and all_non_regressing_tie
+    )
     stratified_breadth_ok = stratified_safety_ok and (
-        basis != "stratified_bootstrap" or better_count >= req_better
+        basis != "stratified_bootstrap"
+        or better_count >= req_better
+        or k2_holdout_tie_breadth_ok
     )
     if not (math.isfinite(delta) and math.isfinite(interval[0]) and math.isfinite(interval[1])):
         adopted, reason = False, "nonfinite_score"
@@ -2007,7 +2021,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             adopted, reason = (True, "feasibility_improvement") if feasibility_dominates else (
                 False, "group_regression:" + ",".join(regressed_groups)
             )
-        elif better_count < req_better:
+        elif better_count < req_better and not k2_holdout_tie_breadth_ok:
             if can_pareto and all_non_regressing_tie and deterministic and has_credible_task_gain:
                 adopted, reason = True, "pareto_improvement"
             elif feasibility_dominates:

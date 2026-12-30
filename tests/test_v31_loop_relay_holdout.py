@@ -682,10 +682,11 @@ class TestPillar2ZeroPiggybackingCoEvolutionAndLocalFinalists(unittest.TestCase)
             {"name": "a", "template_only": True, "smoke": good_smoke},
             {"name": "b", "template_only": True, "smoke": bad_smoke},
         ]
-        # len(items) == 2 <= cap == 2 -> DO NOT pre-prune local_degraded candidate!
+        # V40 RC-P0-2: ex-ante prune strictly degraded sibling `b` alongside positive non-degraded `a`
+        # even when len(items) == 2 <= cap == 2 (preserving Bonferroni power on hidden eval!).
         kept_2, pruned_2 = select_local_finalists(cands_2, limit=2, total_tasks=4, prefer_template_only=True)
-        self.assertEqual([c["name"] for c in kept_2], ["a", "b"])
-        self.assertEqual(pruned_2, [])
+        self.assertEqual([c["name"] for c in kept_2], ["a"])
+        self.assertEqual([c["name"] for c, _ in pruned_2], ["b"])
 
         # len(items) == 3 > cap == 2 -> non-degraded ranked strictly ahead, degraded pruned (preserving Bonferroni cap)
         cands_3 = [
@@ -1044,10 +1045,10 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
-                # 2 arms * 2 holdout * 2 reps / C=8 -> 1 wave * 35m + 15m = 50m = 3000s
+                # V40 SSoT: 2 arms * 2 holdout * R=4 reps / C=8 -> 2 waves * 35m + 15m = 85m = 5100s
                 self.assertEqual(
                     _reserve_for(tmp, minutes=35.0, concurrency=8, n_holdout=2, incumbent="final_d"),
-                    3000.0,
+                    5100.0,
                 )
                 # 2 arms * 2 holdout * 1 rep / C=2 -> 2 waves * 35m + 15m = 85m = 5100s
                 self.assertEqual(
@@ -1172,7 +1173,7 @@ class TestPillar5VelocityBootstrapPoolRelayAndHoldout(unittest.TestCase):
 
             self.assertTrue(res.get("ended_early"))
             self.assertEqual(res.get("reason"), "wall_clock_deadline")
-            self.assertEqual(res.get("holdout_verify_reserve_seconds"), 3000.0)
+            self.assertEqual(res.get("holdout_verify_reserve_seconds"), 5100.0)
             self.assertTrue(res.get("holdout_verified"))
             self.assertEqual(verify_calls, [run_id])
             view_after = evo.view(run_id)

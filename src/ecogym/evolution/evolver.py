@@ -15441,8 +15441,8 @@ class EvolverTools:
                         warnings.append(
                             f"⚠ 本地检验整体偏弱提醒（local_smoke_degraded，非阻塞）：候选 {name} "
                             f"本地均分差 {d_md:+.4f}（仅 {d_imp}/{d_tot} 个任务优于在任模板）；"
-                            "已放行供终审检验跨期/结构收益"
-                            "（候选数超上限时 `select_local_finalists` 将优先保留非退化候选）。"
+                            "已放行供终审检验跨期/结构收益（若存在非退化正收益兄弟候选，"
+                            "`select_local_finalists` 将在终审前 ex-ante 淘汰明显退化候选以保护 Bonferroni 检验力）。"
                         )
                 if changes:
                     cand_de_pr = (
@@ -17952,7 +17952,8 @@ class EvolverTools:
                     f"⚠ 本地检验整体偏弱提醒（local_smoke_degraded，非阻塞）：均值差 {md_val:+.4f}，"
                     f"仅 {imp_cnt}/{len(paired_d)} 个任务优于在任模板；"
                     + (
-                        "不阻塞 check_candidate，候选数超上限时 `select_local_finalists` 将优先保留非退化候选。"
+                        "不阻塞 check_candidate；若存在非退化正收益兄弟候选，"
+                        "`select_local_finalists` 将在终审前 ex-ante 淘汰明显退化候选以保护 Bonferroni 检验力。"
                         if inc_has_positive_baseline
                         else "建议先修复回归任务后再提交候选。"
                     )
@@ -32520,46 +32521,38 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "",
         f"- 候选：{candidate_list}{seed_note}，直接修改，"
         "或先用 `reset_candidate` 换成在任版本或某个存档版本；",
-        "- 理由：写在工作区根目录的 `proposals/<名字>.md`（已有模板），不要放进候选目录——候选目录里的每个文件都会成为"
-        "这个 Harness 的一部分，交给内循环智能体；建议在提案顶部填好结构化根因归因与假设头（YAML Frontmatter）"
-        "以便宿主自动核销并防范单任务补丁：\n"
+        "- 理由：写在根目录 `proposals/<名字>.md`（勿放入候选目录），顶部建议填 YAML Frontmatter 以便自动核销：\n"
         "  ```yaml\n"
         "  ---\n"
         "  base: incumbent\n"
         "  evidence_refs: [triage.md, data_atlas.md]\n"
-        "  observed_failure: '跨组长时距残差漂移或探针失效现象'\n"
+        "  observed_failure: '跨组残差漂移或探针失效'\n"
         "  root_cause_class: nonstationarity_drift\n"
-        "  root_cause: '失效背后的统计/物理/结构根因（禁止写单任务打补丁）'\n"
-        "  generalizable_capability: '抽离出的可迁移通用能力'\n"
+        "  root_cause: '统计/物理/结构根因（禁止单任务补丁）'\n"
+        "  generalizable_capability: '可迁移通用能力'\n"
         "  capability_form: code_module\n"
-        "  why_not_patch: '说明为何在未见任务/换列名/换尺度后依然成立'\n"
-        "  transfer_scope: '触发该能力的可观测统计/角色工况'\n"
+        "  why_not_patch: '换任务/列名/尺度后仍成立的理由'\n"
+        "  transfer_scope: '触发工况'\n"
         "  mechanism_tags: [cross_target_coupling]\n"
         "  edit_scope: [template_feature]\n"
         "  expected_direction: {overall: '+', h1: '+', h6: '+'}\n"
         "  expected_groups: {all: '+'}\n"
-        "  falsification: '若目标时距在隐藏期未见正增益则推翻'\n"
+        "  falsification: '隐藏期未见正增益则推翻'\n"
         "  ablation_variants: []\n"
         "  ---\n"
         "  ```",
         "- **Mode A 能力模块（`modules/<id>/`，纯 CPU）**："
-        "可用 `scaffold_module(candidate, module_id, kind, scope, root_cause_class, summary)` 一键生成合法的 "
-        "`modules/<id>/{module.toml, impl.py, contract_test.py}` 脚手架"
-        "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`，`scope=\"predictor\"` 保留快速通道），"
-        "`predictor`/`shared` 自动挂载为 `harness_modules` 供 `predictor.py` 导入，"
-        "`agent_tool`/`shared` 通过沙箱 MCP 暴露给内循环；"
-        "`check_candidate` 会运行模块契约自测与黑盒真实 Schema 列名置换不变性探针；"
-        "**`pareto_modularize` 通道**：当在任 `template/predictor.py >= 500` 行且候选将 `>= 30%` 行数抽离到"
-        "已通过校验的 `scope=\"predictor\"` 模块并满足非劣化与全部硬门控时，即使 `Δ ≈ 0` 也可被采纳"
-        "（优先级 rank 1，严格低于 `improved`，且保留快速通道）。",
+        "`scaffold_module(...)` 生成 `{module.toml,impl.py,contract_test.py}`"
+        "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`；`predictor`/`shared` 挂 `harness_modules`，"
+        "`agent_tool`/`shared` 供 MCP；`check_candidate` 验契约与列名置换）。"
+        "`pareto_modularize`：`predictor.py>=500L` 抽离 `>=30%` 至已验 `scope=\"predictor\"` 模块"
+        "且非劣化过硬门控即可采纳（rank 1<`improved`，保留快速通道）。",
         *(
             [
-                f"- **模块化抽取提示（非阻塞 · 可触发 `pareto_modularize`）**："
-                f"当前在任 `template/predictor.py` 已达 {inc_pred_lines} 行"
-                f"（≥ {PREDICTOR_MODULARIZE_HINT_LINES} 行）；将跨任务复用的确定性规则、变换、校准或约束原语"
-                '通过 `scaffold_module(..., scope="predictor")` 抽取为独立 `modules/<id>/` 模块'
-                "并精简 `predictor.py >= 30%` 行数，"
-                "即使 `Δ ≈ 0` 也可走 `pareto_modularize`（rank 1，严格低于 `improved`，保留快速通道）洁净落地。",
+                f"- **模块化抽取提示（非阻塞 · `pareto_modularize`）**："
+                f"当前 `predictor.py` 已 {inc_pred_lines} 行（≥{PREDICTOR_MODULARIZE_HINT_LINES}L）；"
+                '用 `scaffold_module(..., scope="predictor")` 抽离复用原语并精简 `>=30%` 行数，'
+                "即使 `Δ≈0` 也可走 `pareto_modularize`（rank 1<`improved`，保留快速通道）。",
             ]
             if inc_pred_lines >= PREDICTOR_MODULARIZE_HINT_LINES
             else []

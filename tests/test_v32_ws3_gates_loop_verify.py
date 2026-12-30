@@ -1401,7 +1401,8 @@ class TestO19HoldoutReserveAutoVerifyDisabled(unittest.TestCase):
                 evo_on = Evolution(cfg_on, Path(tmp) / "on.sqlite3")
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
-                self.assertEqual(evo_on._holdout_verify_reserve_seconds(view), 3000.0)
+                # V40 SSoT: C=8, 2 arms, 2 holdout -> target R=4 -> 2 waves * 35m + 15m = 5100s
+                self.assertEqual(evo_on._holdout_verify_reserve_seconds(view), 5100.0)
 
 
 if __name__ == "__main__":

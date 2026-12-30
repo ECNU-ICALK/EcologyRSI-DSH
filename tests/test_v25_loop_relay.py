@@ -827,11 +827,11 @@ class TestTask4CanonicalIsLocallyDegradedSmoke(unittest.TestCase):
                 },
             },
         ]
-        # V31 Pillar 2: never pre-prune degraded candidates when len(items) <= cap;
-        # rank non-degraded strictly ahead and prune degraded when len(items) > cap!
+        # V40 RC-P0-2: ex-ante prune strictly degraded sibling `b` (robust_delta < -min_delta, <50% better)
+        # whenever a non-degraded positive sibling (`a`) exists, even when len(items) <= cap!
         kept_within, pruned_within = select_local_finalists(cands, limit=2, total_tasks=4)
-        self.assertEqual([c["name"] for c in kept_within], ["a", "b"])
-        self.assertEqual(pruned_within, [])
+        self.assertEqual([c["name"] for c in kept_within], ["a"])
+        self.assertEqual([c["name"] for c, _ in pruned_within], ["b"])
 
         kept, pruned = select_local_finalists(cands, limit=1, total_tasks=4)
         self.assertEqual([c["name"] for c in kept], ["a"])

@@ -841,6 +841,7 @@ class Service:
         self._evolutions: dict[str, Any] = {}  # run id -> Evolution, for abort and shutdown
         self._cancels: dict[str, threading.Event] = {}  # holdout verifications
         self._exporting: dict[str, threading.Thread] = {}
+        self._rollover_threads: set[threading.Thread] = set()  # in-flight post-finish rollover hooks
         self._model_checks: dict[str, tuple[float, dict[str, Any]]] = {}
         self._model_tool_checks: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._closing = threading.Event()  # set by close: background loops end
@@ -1351,15 +1352,22 @@ class Service:
                 with self._state_lock:
                     self._errors[run_id] = f"{type(error).__name__}: {error}"
             finally:
+                should_rollover = False
                 with self._jobs:  # a finished run keeps no benches or predictions in memory
                     if self._evolutions.get(run_id) is evolution:
                         del self._evolutions[run_id], self._stops[run_id], self._threads[run_id]
-            if completed_cleanly and not self._closing.is_set():
+                    if completed_cleanly and not self._closing.is_set():
+                        self._rollover_threads.add(threading.current_thread())
+                        should_rollover = True
+            if should_rollover:
                 try:
                     self._maybe_trigger_rollover(run_id)
                 except Exception as error:
                     with self._state_lock:
                         self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
+                finally:
+                    with self._jobs:
+                        self._rollover_threads.discard(threading.current_thread())
 
         thread = threading.Thread(target=work, name=run_id, daemon=True)
         self._stops[run_id] = stop
@@ -1657,13 +1665,18 @@ class Service:
         view: Mapping[str, Any],
         *,
         all_views: Mapping[str, Mapping[str, Any]] | None = None,
+        allow_legacy_rollover: bool = False,
+        max_rollovers: int | None = None,
     ) -> dict[str, Any] | None:
         """Return the chained rollover launch plan if ``view`` qualifies for automatic continuation, else None.
 
         Triggers strictly when:
-        1. ``status == "finished"`` and ``result["reason"] == "wall_clock_deadline"``;
+        1. ``status == "finished"`` and ``result["reason"] == "wall_clock_deadline"``
+           (or ``allow_legacy_rollover=True`` with ``reason == ""`` and ``ended_early=True`` for pre-reason
+           ledgers; NEVER matches ``consecutive_no_candidates_circuit_breaker`` or other non-deadline reasons);
         2. ``last_generation < planned_generations``;
-        3. ``auto_rollover is True`` and ``rollover_index < max_rollovers``;
+        3. ``auto_rollover is True`` (or ``allow_legacy_rollover=True`` for pre-V40 ledgers) and
+           ``rollover_index < eff_max_rollovers``;
         4. If ``auto_verify_on_finish`` is enabled and the suite has holdout tasks, holdout verification
            has settled (completed or durably failed) and is no longer actively verifying;
         5. No child run already has ``parent_run_id == run_id`` (and ``rollover_child_run_id`` is unset);
@@ -1677,7 +1690,11 @@ class Service:
         if not run_id or view.get("status") != "finished":
             return None
         result = view.get("result")
-        if not isinstance(result, Mapping) or str(result.get("reason") or "") != "wall_clock_deadline":
+        if not isinstance(result, Mapping):
+            return None
+        reason = str(result.get("reason") or "").strip()
+        is_legacy_wall_clock = bool(allow_legacy_rollover and reason == "" and bool(view.get("ended_early")))
+        if reason != "wall_clock_deadline" and not is_legacy_wall_clock:
             return None
         if self._alive(run_id) or self._alive(run_id, verifying=True):
             return None
@@ -1688,10 +1705,15 @@ class Service:
             cfg = EvolveConfig.from_dict(dict(view.get("config") or {}))
         except (KeyError, TypeError, ValueError):
             return None
-        if not bool(cfg.auto_rollover):
+        if not bool(cfg.auto_rollover) and not allow_legacy_rollover:
             return None
         prev_idx = int(cfg.rollover_index or 0)
-        if prev_idx >= int(cfg.max_rollovers):
+        eff_max_rollovers = (
+            int(max_rollovers)
+            if max_rollovers is not None and int(max_rollovers) >= 0
+            else int(cfg.max_rollovers)
+        )
+        if prev_idx >= eff_max_rollovers:
             return None
         raw_planned = result.get("planned_generations")
         planned_gens = (
@@ -1773,6 +1795,7 @@ class Service:
         concurrency: int | None = None,
         rollover_session_hours: float | None = None,
         max_rollovers: int | None = None,
+        allow_legacy_rollover: bool = False,
     ) -> dict[str, Any] | None:
         """Idempotently launch a chained continuation session after a ``wall_clock_deadline`` finish.
 
@@ -1791,7 +1814,12 @@ class Service:
             view = all_views.get(run_id)
             if view is None:
                 return None
-            plan = self.rollover_eligible(view, all_views=all_views)
+            plan = self.rollover_eligible(
+                view,
+                all_views=all_views,
+                allow_legacy_rollover=allow_legacy_rollover,
+                max_rollovers=max_rollovers,
+            )
             if plan is None:
                 return None
             eff_hours = (
@@ -1876,10 +1904,16 @@ class Service:
         concurrency: int | None = None,
         rollover_session_hours: float | None = None,
         max_rollovers: int | None = None,
+        allow_legacy_rollover: bool = False,
+        suites: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Scan persisted ledger runs and launch chained continuation sessions for any eligible
-        ``wall_clock_deadline`` runs that ended with remaining generations and ``auto_rollover=True``."""
+        ``wall_clock_deadline`` runs that ended with remaining generations (and ``auto_rollover=True``,
+        or pre-V40 legacy runs when ``allow_legacy_rollover=True``)."""
 
+        allowed_suites: set[str] | None = None
+        if suites is not None:
+            allowed_suites = {str(s).strip() for s in suites if str(s).strip()}
         with Ledger(self.ledger_path) as ledger:
             self._sync_read_model(ledger)
         with self._cache_lock:
@@ -1888,7 +1922,23 @@ class Service:
         triggered: list[dict[str, Any]] = []
         for rid in order:
             view = views.get(rid)
-            if view is None or self.rollover_eligible(view, all_views=views) is None:
+            if view is None:
+                continue
+            if allowed_suites is not None:
+                s_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
+                c_obj = view.get("config") if isinstance(view.get("config"), Mapping) else {}
+                s_id = str(s_obj.get("id") or c_obj.get("suite") or "").strip()
+                if s_id not in allowed_suites:
+                    continue
+            if (
+                self.rollover_eligible(
+                    view,
+                    all_views=views,
+                    allow_legacy_rollover=allow_legacy_rollover,
+                    max_rollovers=max_rollovers,
+                )
+                is None
+            ):
                 continue
             try:
                 res = self._maybe_trigger_rollover(
@@ -1897,6 +1947,7 @@ class Service:
                     concurrency=concurrency,
                     rollover_session_hours=rollover_session_hours,
                     max_rollovers=max_rollovers,
+                    allow_legacy_rollover=allow_legacy_rollover,
                 )
             except ApiError as error:
                 triggered.append({"parent_run_id": rid, "triggered": False, "error": str(error)})
@@ -1914,9 +1965,15 @@ class Service:
         """HTTP endpoint for startup/on-demand rollover reconciliation against the persisted ledger."""
 
         dry = _flag(body.get("dry")) if body.get("dry") not in (None, "") else False
+        allow_legacy_rollover = (
+            _flag(body.get("allow_legacy_rollover"))
+            if body.get("allow_legacy_rollover") not in (None, "")
+            else False
+        )
         concurrency: int | None = None
         rollover_session_hours: float | None = None
         max_rollovers: int | None = None
+        suites: list[str] | None = None
         try:
             if body.get("concurrency") not in (None, ""):
                 concurrency = _int(body["concurrency"])
@@ -1930,6 +1987,11 @@ class Service:
                 max_rollovers = _int(body["max_rollovers"])
                 if max_rollovers < 0:
                     raise ValueError("max_rollovers must be non-negative")
+            if body.get("suites") is not None:
+                raw_suites = body["suites"]
+                if not isinstance(raw_suites, (list, tuple)) or not all(isinstance(s, str) for s in raw_suites):
+                    raise TypeError("suites must be a list of suite IDs")
+                suites = [s.strip() for s in raw_suites if s.strip()]
         except (TypeError, ValueError) as error:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
         items = self.reconcile_rollovers(
@@ -1937,6 +1999,8 @@ class Service:
             concurrency=concurrency,
             rollover_session_hours=rollover_session_hours,
             max_rollovers=max_rollovers,
+            allow_legacy_rollover=allow_legacy_rollover,
+            suites=suites,
         )
         return {"rollovers": items}
 
@@ -2082,16 +2146,23 @@ class Service:
                             },
                         )
                 finally:
+                    should_rollover = False
                     with self._jobs:
                         if self._verifying.get(run_id) is threading.current_thread():
                             self._verifying.pop(run_id, None)
                             self._cancels.pop(run_id, None)
-                if kind == "holdout" and not self._closing.is_set():
+                        if kind == "holdout" and not self._closing.is_set():
+                            self._rollover_threads.add(threading.current_thread())
+                            should_rollover = True
+                if should_rollover:
                     try:
                         self._maybe_trigger_rollover(run_id)
                     except Exception as error:
                         with self._state_lock:
                             self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
+                    finally:
+                        with self._jobs:
+                            self._rollover_threads.discard(threading.current_thread())
 
             with self._state_lock:
                 self._errors.pop(run_id, None)
@@ -2701,26 +2772,35 @@ class Service:
 
         self._closing.set()
         self._broadcaster.wake()
-        with self._jobs:
-            stops, cancels = list(self._stops.values()), list(self._cancels.values())
-            evolutions = dict(self._evolutions)
-            threads = {
-                **self._threads,
-                **{f"verify {key}": value for key, value in self._verifying.items()},
-                **{f"export {key}": value for key, value in self._exporting.items()},
-            }
-        for evolution in evolutions.values():  # a shutdown, not a person: the run may resume by itself
-            if evolution.stop_reason is None:
-                evolution.stop_reason = "shutdown"
-        for event in stops:
-            event.set()
-        for evolution in evolutions.values():
-            evolution.cancel.set()
-        for event in cancels:
-            event.set()
         deadline = time.monotonic() + timeout
-        for thread in threads.values():
-            thread.join(max(0.0, deadline - time.monotonic()))
+        joined_threads: dict[str, threading.Thread] = {}
+        evolutions: dict[str, Any] = {}
+        while True:
+            with self._jobs:
+                stops, cancels = list(self._stops.values()), list(self._cancels.values())
+                cur_evolutions = dict(self._evolutions)
+                cur_threads: dict[str, threading.Thread] = {
+                    **self._threads,
+                    **{f"verify {key}": value for key, value in self._verifying.items()},
+                    **{f"export {key}": value for key, value in self._exporting.items()},
+                    **{f"rollover {id(t)}": t for t in self._rollover_threads},
+                }
+            evolutions.update(cur_evolutions)
+            for evolution in cur_evolutions.values():  # a shutdown, not a person: the run may resume by itself
+                if evolution.stop_reason is None:
+                    evolution.stop_reason = "shutdown"
+            for event in stops:
+                event.set()
+            for evolution in cur_evolutions.values():
+                evolution.cancel.set()
+            for event in cancels:
+                event.set()
+            joined_threads.update(cur_threads)
+            pending = [t for t in cur_threads.values() if t.is_alive()]
+            if not pending or time.monotonic() >= deadline:
+                break
+            for thread in pending:
+                thread.join(max(0.0, deadline - time.monotonic()))
         with self._starting_done:
             while self._starting:
                 remaining = deadline - time.monotonic()
@@ -2728,7 +2808,7 @@ class Service:
                     break
                 self._starting_done.wait(remaining)
             still_starting = bool(self._starting)
-        busy = [run_id for run_id, thread in threads.items() if thread.is_alive()]
+        busy = [run_id for run_id, thread in joined_threads.items() if thread.is_alive()]
         if busy:
             for run_id in busy:
                 if run_id in evolutions:

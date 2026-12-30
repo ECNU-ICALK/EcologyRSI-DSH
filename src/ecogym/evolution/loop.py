@@ -13697,11 +13697,14 @@ class Evolution:
     ) -> list[dict[str, Any]]:
         """Apply local finalist pre-screening, logging proposed survivors and local_pruned rejections."""
 
+        suite_gates = getattr(self.suite, "gates", None)
+        suite_min_delta = getattr(suite_gates, "min_delta", 0.005)
         kept, pruned = select_local_finalists(
             pending,
             limit=self._local_finalist_limit(),
             total_tasks=len(self.tasks),
             prefer_template_only=prefer_template_only,
+            min_delta=suite_min_delta,
         )
         found: list[dict[str, Any]] = []
         for item in kept:
@@ -16801,20 +16804,45 @@ def _linear_quantile(values: Sequence[float], q: float) -> float:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
+def resolve_holdout_target_repeats(
+    config: EvolveConfig,
+    n_arms: int = 2,
+    n_holdout: int = 1,
+    concurrency: int | None = None,
+) -> int:
+    """Single source of truth for target holdout replicate count shared by reserve sizing and verification.
+
+    Returns ``1`` when ``config.repeats <= 1``; otherwise scales up to ``R = 4`` (or ``config.repeats`` if higher)
+    whenever concurrency supports ``2`` waves across ``(2 * n_holdout)`` task-arms,
+    matching ``verify._resolve_holdout_repeats``.
+    """
+
+    if int(config.repeats) <= 1:
+        return 1
+    eff_conc = max(1, int(concurrency if concurrency is not None else config.concurrency))
+    eff_holdout = max(1, int(n_holdout))
+    _ = max(1, int(n_arms))
+    return min(
+        max(int(config.repeats), 4),
+        max(2, (eff_conc // (2 * eff_holdout)) * 2),
+    )
+
+
 def compute_holdout_verify_reserve_seconds(
     config: EvolveConfig,
     view: Mapping[str, Any] | None = None,
     *,
     holdout_task_count: int | None = None,
     assume_two_arms: bool = False,
+    concurrency: int | None = None,
 ) -> float:
     """Single source of truth for wave-max holdout verification reserve seconds before ``deadline_unix``.
 
     Returns ``0.0`` when ``config.auto_verify_on_finish`` is False. Otherwise honors
     ``ECOGYM_HOLDOUT_RESERVE_MINUTES`` when set, falls back to ``config.holdout_verify_reserve_seconds``
-    when no holdout tasks are present, uses the nominal wave reserve when no real episodes have run yet,
-    and adapts from observed ``p90`` extended episode duration plus 1 retry buffer slot (bounded cleanly)
-    once real agent episodes are recorded.
+    when no holdout tasks are present, prices waves against ``resolve_holdout_target_repeats(...)`` (so
+    ``R = 4`` holdout targets on ``C >= 8`` are never starved by a stale ``R = 2`` reserve), and adapts
+    from observed ``p90`` extended episode duration plus a failure/cap-saturation-driven retry buffer slot.
     """
 
     if not bool(getattr(config, "auto_verify_on_finish", False)):
@@ -16857,8 +16885,9 @@ def compute_holdout_verify_reserve_seconds(
         if not inc_dig:
             inc_dig = seed_dig
         n_arms = 1 if (seed_dig and inc_dig and inc_dig == seed_dig) else 2
-    holdout_reps = max(1, min(int(config.repeats), 2))
-    waves = max(1, math.ceil((n_arms * n_holdout * holdout_reps) / max(1, int(config.concurrency))))
+    eff_conc = max(1, int(concurrency if concurrency is not None else config.concurrency))
+    holdout_reps = resolve_holdout_target_repeats(config, n_arms, n_holdout, eff_conc)
+    waves = max(1, math.ceil((n_arms * n_holdout * holdout_reps) / eff_conc))
     nominal_ep_s = float(config.minutes) * 60.0
     nominal_est = waves * nominal_ep_s + 900.0
     nominal_reserve = min(5400.0, max(2400.0, nominal_est))
@@ -18389,5 +18418,5 @@ def _relay_template_keep_rate(completed_stages: Sequence[Mapping[str, Any]], *, 
 
 __all__ = ["Evolution", "EvolveConfig", "HostFailure", "RunBusy", "RunStopped", "ServiceDown", "Snapshot", "State",
            "claim_resume", "compute_holdout_verify_reserve_seconds", "estimate_upcoming_round_seconds", "finish_run",
-           "measured_sources", "orchestration_sources", "owner", "parse_model_ring", "result_of", "run_models",
-           "spent_by", "stale", "usable"]
+           "measured_sources", "orchestration_sources", "owner", "parse_model_ring", "resolve_holdout_target_repeats",
+           "result_of", "run_models", "spent_by", "stale", "usable"]

@@ -280,17 +280,14 @@ class TestV39P02GatewayAimdAndCleanExitKeepStart(unittest.TestCase):
         self.assertEqual(order, [410.0, 450.0, 500.0])
 
         # Dispatch concurrency throttles when effective_limit < max_inflight (even if rate_429 <= 0.10)
-        self.assertGreaterEqual(effective_dispatch_concurrency(12), 2)
         burst_key = ("https", "v39-dispatch-test.invalid", 443, "")
-        try:
+        with patch.dict(gw_mod._UPSTREAM_LIMITERS, {}, clear=True):
+            self.assertGreaterEqual(effective_dispatch_concurrency(12), 2)
             blim = _UpstreamLimiter(max_inflight=16, min_inflight=4, rate_limit_min_inflight=2)
             blim.aimd_controller._current = 3
             with gw_mod._LIMITERS_LOCK:
                 gw_mod._UPSTREAM_LIMITERS[burst_key] = blim
             self.assertEqual(effective_dispatch_concurrency(12), 4)
-        finally:
-            with gw_mod._LIMITERS_LOCK:
-                gw_mod._UPSTREAM_LIMITERS.pop(burst_key, None)
 
         # _effective_queue_wait_timeout scales gracefully on tiny upstream_timeout
         with tempfile.TemporaryDirectory() as tmp:

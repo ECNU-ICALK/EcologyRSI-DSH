@@ -209,7 +209,14 @@ class TestV40RCP04StarvationAndDecoupledGateway(unittest.TestCase):
                 self.assertAlmostEqual(gw.hard_stall_compensated_seconds(include_ongoing=False), 600.0, places=2)
                 self.assertAlmostEqual(gw.throttle_compensated_seconds(include_ongoing=False), 600.0, places=2)
                 self.assertAlmostEqual(gw.compensated_seconds(include_ongoing=False), 1200.0, places=2)
+                # V32 G4 monotonicity: 700s < 0.90*900s=810s stays False (no eff_cap hair-trigger!);
+                # >= 810s (e.g., 850s) flips True monotonically!
+                self.assertFalse(gw.throttle_cap_saturated(include_ongoing=False))
+                gw.throttle_excess_seconds = 850.0
+                gw._throttle_events = [(t0 + 50.0, 850.0)]
                 self.assertTrue(gw.throttle_cap_saturated(include_ongoing=False))
+                gw.throttle_excess_seconds = 700.0
+                gw._throttle_events = [(t0 + 50.0, 700.0)]
 
                 # Adding 400s TTFB slow_wait stays jointly bounded under 1200s (hard=600, slow=240, throttle=360)
                 gw._compensated_slow_wait_seconds = 400.0
@@ -221,27 +228,27 @@ class TestV40RCP04StarvationAndDecoupledGateway(unittest.TestCase):
                 gw.close()
 
     def test_effective_dispatch_concurrency_scales_down_under_sustained_slow_wait_with_floor_2(self) -> None:
-        # Direct explicit excess_slow_wait_seconds scaling (monotone & floor >= 2)
-        c0 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=0.0)
-        c1 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=180.0)
-        c2 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=540.0)
-        c3 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=5000.0)
-        self.assertGreaterEqual(c0, c1)
-        self.assertGreaterEqual(c1, c2)
-        self.assertGreaterEqual(c2, c3)
-        self.assertLess(c1, 12)
-        self.assertGreaterEqual(c3, 2)
+        with patch.dict(gw_mod._UPSTREAM_LIMITERS, {}, clear=True):
+            # Direct explicit excess_slow_wait_seconds scaling (monotone & floor >= 2)
+            c0 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=0.0)
+            c1 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=180.0)
+            c2 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=540.0)
+            c3 = effective_dispatch_concurrency(12, excess_slow_wait_seconds=5000.0)
+            self.assertGreaterEqual(c0, c1)
+            self.assertGreaterEqual(c1, c2)
+            self.assertGreaterEqual(c2, c3)
+            self.assertLess(c1, 12)
+            self.assertGreaterEqual(c3, 2)
 
-        # Limiter sliding-window slow-wait tracking + fast-call recovery
-        now = [1000.0]
-        slow_key = ("https", "v40-slow-dispatch.invalid", 443, "")
-        lim = _UpstreamLimiter(
-            max_inflight=16,
-            min_inflight=4,
-            rate_limit_min_inflight=2,
-            clock_fn=lambda: now[0],
-        )
-        try:
+            # Limiter sliding-window slow-wait tracking + fast-call recovery
+            now = [1000.0]
+            slow_key = ("https", "v40-slow-dispatch.invalid", 443, "")
+            lim = _UpstreamLimiter(
+                max_inflight=16,
+                min_inflight=4,
+                rate_limit_min_inflight=2,
+                clock_fn=lambda: now[0],
+            )
             with gw_mod._LIMITERS_LOCK:
                 gw_mod._UPSTREAM_LIMITERS[slow_key] = lim
             self.assertEqual(effective_dispatch_concurrency(12), 12)
@@ -254,9 +261,6 @@ class TestV40RCP04StarvationAndDecoupledGateway(unittest.TestCase):
             for i in range(8):
                 lim.record_fast_call(now=1020.0 + i)
             self.assertEqual(effective_dispatch_concurrency(12), 12)
-        finally:
-            with gw_mod._LIMITERS_LOCK:
-                gw_mod._UPSTREAM_LIMITERS.pop(slow_key, None)
 
 
 class TestV40RCP05GatewaySlotReleasingRetry(unittest.TestCase):
@@ -1179,6 +1183,145 @@ class TestV40RCP21AndP22ModularizeAntipatchEcotkAndExperience(unittest.TestCase)
         self.assertGreaterEqual(summary["stepping_stone_noops"][0]["incumbent_delta"], 0.011)
         self.assertEqual(summary["verdicts_detail"]["INEFFECTIVE_NOOP_STEPPING_STONE"], 1)
         self.assertEqual(summary["verdicts_detail"]["INEFFECTIVE_NOOP_INCUMBENT"], 1)
+
+
+class TestV40HardeningGatewayBriefAndLimiterIsolation(unittest.TestCase):
+    """Targeted regressions for V40 hardening P1 #4, P1 #6, and P1 #8."""
+
+    def test_p1_4_throttle_cap_saturated_monotonicity_preserved_with_decoupled_1200s_caps(self) -> None:
+        """P1 #4: V32 G4 monotonicity (False at 700 < 810, True at >=810) across all hard_comp values."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = clock.now() - 1000.0
+            gw = Gateway(key=None, token="tok", log_path=Path(tmp) / "g4_v40.jsonl", deadline=t0 + 1800.0)
+            GatewayTimeouts().apply(gw, base_budget=1800.0)
+            try:
+                gw.answered = 3
+                for hc in (0.0, 300.0, 600.0, 900.0):
+                    gw._stalled_spans = [(t0, t0 + hc)] if hc > 0 else []
+                    # Below 0.90 * throttle_cap (700 < 810): MUST be False monotonically!
+                    gw.throttle_excess_seconds = 700.0
+                    gw._throttle_events = [(t0 + 900.0, 700.0)]
+                    self.assertFalse(gw.throttle_cap_saturated(include_ongoing=False), f"700s at hc={hc}")
+                    # At/above 0.90 * throttle_cap (810, 850): MUST be True monotonically!
+                    for ex in (810.0, 850.0):
+                        gw.throttle_excess_seconds = ex
+                        gw._throttle_events = [(t0 + 900.0, ex)]
+                        self.assertTrue(gw.throttle_cap_saturated(include_ongoing=False), f"{ex}s at hc={hc}")
+                # Decoupled 600 + 600 = 1200s cap stays intact!
+                gw._stalled_spans = [(t0, t0 + 750.0)]
+                gw.throttle_excess_seconds = 850.0
+                gw._throttle_events = [(t0 + 900.0, 850.0)]
+                self.assertAlmostEqual(gw.hard_stall_compensated_seconds(include_ongoing=False), 600.0, places=2)
+                self.assertAlmostEqual(gw.throttle_compensated_seconds(include_ongoing=False), 600.0, places=2)
+                self.assertAlmostEqual(gw.compensated_seconds(include_ongoing=False), 1200.0, places=2)
+            finally:
+                gw.close()
+
+    def test_p1_6_mode_b_brief_stays_under_10k_with_pareto_modularize_rules(self) -> None:
+        """P1 #6: Full Mode B brief() stays <= 10,000 chars while keeping all pareto_modularize rules."""
+
+        from ecogym.episodes.models import ModelToolsConfig, ModelToolsContext
+        from ecogym.episodes.models.artifacts import ArtifactStore
+        from ecogym.harness import resolve as resolve_harness
+        from ecogym.task.suite import SuiteGates, SuiteSpec
+        from tests.ecogym.helpers import synthetic_frame
+
+        all_b = [synthetic_bench(frame=synthetic_frame(days=30, seed=10 + i)) for i in range(6)]
+        tasks = [b.task for b in all_b]
+        benches = {b.task.id: b for b in all_b}
+        suite = SuiteSpec(
+            id="v40.brief@1",
+            title="V40",
+            train=tuple(t.id for t in tasks),
+            holdout=(),
+            gates=SuiteGates(
+                confidence=0.95,
+                min_delta=0.005,
+                task_cap=0.05,
+                require_probes=True,
+                min_probe_pass_rate=0.70,
+                probe_regression_tol=0.02,
+                max_diagnostic_violation_rate=0.05,
+            ),
+        )
+        inc = resolve_harness("seed")
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = ModelToolsContext.from_config(
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    model_training_enabled=True,
+                    model_acquire_enabled=True,
+                ),
+                run_id="evo:v40_brief_cap",
+                generation=3,
+                artifacts=ArtifactStore(Path(tmp) / "arts"),
+            )
+            md = brief(
+                generation=3,
+                suite=suite,
+                tasks=tasks,
+                benches=benches,
+                names=("a", "b"),
+                repeats=2,
+                episode_minutes=35.0,
+                episode_tokens=1_000_000,
+                model=None,
+                incumbent=inc,
+                limits=Limits(),
+                forbidden=("term_x",),
+                minutes=60.0,
+                tokens=6_000_000,
+                deadline=clock.now() + 3600.0,
+                archived={"g1a": inc, "g2a": inc},
+                has_crossover_brief=True,
+                has_data_atlas=True,
+                has_experience_bank=True,
+                has_attribution_ledger=True,
+                has_lineage_chain=True,
+                has_trial_journal=True,
+                model_context=ctx,
+                has_model_artifacts=True,
+                has_model_trainers=True,
+                model_artifact_count=2,
+                has_acquired_resources=True,
+                model_acquire_enabled=True,
+                stagnant_rounds=2,
+                acquired_resource_count=1,
+                agent_local_baseline={tasks[0].id: 0.22},
+                has_sibling_screens=True,
+                unused_acquired_packages=["custom_pkg==1.0.0"],
+                is_model_family_branch=True,
+            )
+            self.assertLessEqual(len(md), 10_000, f"Full Mode B brief exceeded 10,000 chars: {len(md)}")
+            for tok in ("pareto_modularize", "500", "30%", 'scope="predictor"', "rank 1"):
+                self.assertIn(tok, md)
+
+    def test_p1_8_gateway_close_evicts_idle_loopback_limiter_without_touching_remote_pools(self) -> None:
+        """P1 #8: Closing a loopback Gateway clears its idle _UPSTREAM_LIMITERS entry so slow-wait never leaks."""
+
+        remote_key = ("https", "v40-remote-pool.invalid", 443, "")
+        with patch.dict(gw_mod._UPSTREAM_LIMITERS, {}, clear=True):
+            remote_lim = _limiter_for(remote_key)
+            with tempfile.TemporaryDirectory() as tmp:
+                gw = Gateway(
+                    key="k",
+                    token="tok",
+                    log_path=Path(tmp) / "loopback_clean.jsonl",
+                    upstream="http://127.0.0.1:45123",
+                )
+                loop_key = gw.pool_key(urlparse("http://127.0.0.1:45123"))
+                loop_lim = _limiter_for(loop_key)
+                loop_lim.record_slow_wait(900.0)
+                # While open, slow-wait paces effective_dispatch_concurrency down
+                self.assertLess(effective_dispatch_concurrency(12), 12)
+                gw.close()
+                # Loopback limiter evicted on close -> no leak into subsequent tests!
+                self.assertNotIn(loop_key, gw_mod._UPSTREAM_LIMITERS)
+                self.assertEqual(effective_dispatch_concurrency(12), 12)
+                # Remote non-loopback limiter remains untouched!
+                self.assertIs(gw_mod._UPSTREAM_LIMITERS.get(remote_key), remote_lim)
 
 
 if __name__ == "__main__":

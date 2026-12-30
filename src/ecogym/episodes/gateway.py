@@ -3185,6 +3185,8 @@ class Gateway:
         self._thread_sse_last_graceful: dict[str, bool] = {}
         self._search_http_200 = 0  # answered HTTP 200 calls on SEARCH_PATH in this session
         self._search_auth_failed = 0  # HTTP 401/403 auth failures on SEARCH_PATH in this session
+        self._pool_keys_lock = threading.Lock()
+        self._touched_pool_keys: set[tuple[str, str, int, str]] = set()
 
     @property
     def port(self) -> int:
@@ -3298,6 +3300,19 @@ class Gateway:
         with self._lock:
             self.unsettled = len(self._active)
             self._sealed = True
+        with self._pool_keys_lock:
+            touched_keys = tuple(self._touched_pool_keys)
+        if touched_keys:
+            with _LIMITERS_LOCK:
+                for pk in touched_keys:
+                    if pk[1] not in ("127.0.0.1", "::1", "localhost"):
+                        continue
+                    lim = _UPSTREAM_LIMITERS.get(pk)
+                    if lim is None:
+                        continue
+                    with lim._lock:
+                        if lim.inflight == 0 and not lim._waiters:
+                            _UPSTREAM_LIMITERS.pop(pk, None)
         with self._write_lock:
             if self._log_stream is not None:
                 with contextlib.suppress(OSError):
@@ -3833,7 +3848,7 @@ class Gateway:
         return min(eff_cap, throttle_excess)
 
     def throttle_cap_saturated(self, until: float | None = None, *, include_ongoing: bool = True) -> bool:
-        """True when active SSE throttle compensation reached >= 90% of its available cap monotonically."""
+        """True when active SSE throttle compensation reached >= 90% of ``throttle_compensation_cap`` monotonically."""
 
         throttle_excess = self._throttle_excess_until(until)
         if throttle_excess <= 0.0 or self.stall_compensation_cap <= 0.0 or self.throttle_compensation_cap <= 0.0:
@@ -3844,9 +3859,9 @@ class Gateway:
         throttle_cap = self.throttle_compensation_cap
         remaining_sse = self._sse_remaining_cap(hard_comp)
         eff_cap = min(throttle_cap, max(0.0, remaining_sse - slow_comp))
-        if eff_cap > 0.0 and throttle_comp >= THROTTLE_SATURATED_RATIO * eff_cap - 1e-9:
-            return True
         sat_threshold = THROTTLE_SATURATED_RATIO * throttle_cap
+        if throttle_comp >= sat_threshold - 1e-9:
+            return True
         return bool(throttle_excess >= sat_threshold - 1e-9 and throttle_excess > eff_cap)
 
     def compensated_seconds(self, until: float | None = None, *, include_ongoing: bool = True) -> float:
@@ -3994,7 +4009,10 @@ class Gateway:
         host = upstream.hostname or ""
         port = upstream.port or (443 if upstream.scheme == "https" else 80)
         proxy_id = self.proxy.geturl() if self.proxy is not None else ""
-        return (upstream.scheme or "https", host, port, proxy_id)
+        key = (upstream.scheme or "https", host, port, proxy_id)
+        with self._pool_keys_lock:
+            self._touched_pool_keys.add(key)
+        return key
 
     def connection(self, upstream: Any) -> http.client.HTTPConnection:
         """A connection whose timeout covers connecting only (``connect_timeout``): ``_relay`` connects it, then

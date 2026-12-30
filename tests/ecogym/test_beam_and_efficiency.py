@@ -2473,7 +2473,9 @@ class DualRunForensicOptimizationTests(unittest.TestCase):
                 2, stage_cands, completed, view_seed_inc, stage_tasks=tasks, incumbent_baseline=baseline,
             )
             self.assertTrue(use_ft)
-            self.assertFalse(judge_inc)  # MUST NOT re-score seed's 0.0 naive template; uses agent baseline!
+            # V40 RC-P0-3: naive seed (keep_rate=0) judges incumbent on deterministic template scale
+            # for template-vs-template scale parity inside relay stages (outer Final Round stays stochastic!).
+            self.assertTrue(judge_inc)
 
             # If a candidate edited non-template files (template_only=False), relay fast-track stays OFF
             use_ft_nt, _ = evo_hi._relay_stage_fast_track(

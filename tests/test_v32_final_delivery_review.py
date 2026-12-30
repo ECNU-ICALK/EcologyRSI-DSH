@@ -175,9 +175,10 @@ class TestWaveReserveSSoTAndVerifyParity(unittest.TestCase):
                 cfg_cap = EvolveConfig.from_dict(v_cap["config"])
                 with patch.dict(os.environ, {}, clear=False):
                     os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
+                    # V40 RC-P0-1 SSoT: C=8, 2 arms, 2 holdout -> target R=4 -> 2 waves -> 2*2100 + 900 = 5100s
                     self.assertEqual(
                         compute_holdout_verify_reserve_seconds(cfg_blk, v_blk, assume_two_arms=True),
-                        3000.0,
+                        5100.0,
                     )
                     self.assertEqual(
                         compute_holdout_verify_reserve_seconds(cfg_cap, v_cap, assume_two_arms=True),
@@ -207,7 +208,7 @@ class TestWaveReserveSSoTAndVerifyParity(unittest.TestCase):
                     os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
                     self.assertEqual(
                         compute_holdout_verify_reserve_seconds(cfg_blk, v_list_suite, assume_two_arms=True),
-                        3000.0,
+                        5100.0,
                     )
             finally:
                 svc.close()
@@ -319,7 +320,13 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                 nb = json.loads(nb_path.read_text(encoding="utf-8"))
                 c4 = "".join(nb["cells"][4]["source"])
                 tree = ast.parse(c4)
-                # Extract the `if AUTO_START_IF_MISSING:` block from Cell 4 and execute it directly against mock _api
+                # Extract Cell 4's top-level recovery/rollover helper defs and `if AUTO_START_IF_MISSING:` block
+                helper_segs = [
+                    ast.get_source_segment(c4, node)
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name in ("_needs_holdout_recovery", "_eligible_for_rollover")
+                ]
                 start_if = next(
                     node
                     for node in tree.body
@@ -327,8 +334,9 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                     and isinstance(node.test, ast.Name)
                     and node.test.id == "AUTO_START_IF_MISSING"
                 )
-                block_src = ast.get_source_segment(c4, start_if)
-                assert block_src is not None
+                start_seg = ast.get_source_segment(c4, start_if)
+                assert start_seg is not None
+                block_src = "\n\n".join([*(s for s in helper_segs if s), start_seg])
 
                 def _run_block(
                     latest_run: dict[str, Any],
@@ -352,7 +360,11 @@ class TestColabInterruptedHoldoutRecoveryAndPersistSearch(unittest.TestCase):
                         "launched_count": 0,
                         "STAGGER_LAUNCH_SECONDS": 0,
                         "VM_BORN_FILE": Path("/tmp/unused_vm_born_ts"),
-                        "ECOGYM_COLAB_MAX_HOURS": 10.5,
+                        "EVO_START_FILE": Path("/tmp/unused_evo_start_ts"),
+                        "ECOGYM_COLAB_MAX_HOURS": 24.0,
+                        "ECOGYM_AUTO_ROLLOVER": False,
+                        "ECOGYM_MAX_ROLLOVERS": 8,
+                        "ECOGYM_CHAIN_HARNESS": "",
                         "ECOGYM_CONCURRENCY": 8,
                         "DOMAIN_EVOLVE_CFGS": {},
                         "os": os,

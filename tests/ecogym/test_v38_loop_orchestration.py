@@ -1254,9 +1254,9 @@ class TestV38Gen0ReusePerModeDurationAdaptiveReserveAndS1Crosscheck(unittest.Tes
         )
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
-            # 1) No real episodes yet -> preserves exact nominal reserve (1*2100 + 900 = 3000s)
+            # 1) No real episodes yet -> V40 R=4 target on C=12, 2 arms, 2 holdout -> 2 waves (2*2100 + 900 = 5100s)
             v_empty = {"suite": {"holdout_tasks": 2}, "rounds": []}
-            self.assertEqual(compute_holdout_verify_reserve_seconds(cfg, v_empty, assume_two_arms=True), 3000.0)
+            self.assertEqual(compute_holdout_verify_reserve_seconds(cfg, v_empty, assume_two_arms=True), 5100.0)
 
             # 2) Observed 429 throttle extensions stretching p90 to ~2980s (49.7m):
             #    waves=1 -> 1*p90 + 1 retry slot (p90) + 300s >= 6000s, bounded <= 9000s!

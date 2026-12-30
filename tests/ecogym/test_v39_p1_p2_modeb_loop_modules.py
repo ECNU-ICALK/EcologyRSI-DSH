@@ -140,19 +140,20 @@ class TestV39P11LifecycleReserveAndRule3b(unittest.TestCase):
             repeats=2,
             concurrency=8,  # 2 arms * 2 holdout * 2 reps = 8 eps -> 1 wave; nominal_reserve = 3000s
         )
-        # 0% failure rate -> 0.25 * p90 retry slot (stays at nominal_reserve = 3000s instead of 4200s!)
+        # V40 R=4 target on C=8, 2 arms, 2 holdout -> 2 waves -> nominal_reserve = 5100s
+        # 0% failure rate -> 0.25 * p90 retry slot (max(5100, 4725) = 5100s)
         r_clean = compute_holdout_verify_reserve_seconds(
             cfg, _make_view([2100.0] * 20, bad_count=0), holdout_task_count=2
         )
-        # 5% (< 10%) failure rate -> 0.50 * p90 retry slot (2100 + 1050 = 3150s)
+        # 5% (< 10%) failure rate -> 0.50 * p90 retry slot (2*2100 + 1050 = 5250s)
         r_low = compute_holdout_verify_reserve_seconds(
             cfg, _make_view([2100.0] * 20, bad_count=1), holdout_task_count=2
         )
-        # 25% (>= 10%) failure rate -> 1.00 * p90 retry slot (2100 + 2100 = 4200s)
+        # 25% (>= 10%) failure rate -> 1.00 * p90 retry slot (2*2100 + 2100 = 6300s)
         r_high = compute_holdout_verify_reserve_seconds(
             cfg, _make_view([2100.0] * 20, bad_count=5), holdout_task_count=2
         )
-        self.assertEqual(r_clean, 3000.0)
+        self.assertEqual(r_clean, 5100.0)
         self.assertLess(r_clean, r_low)
         self.assertLess(r_low, r_high)
 

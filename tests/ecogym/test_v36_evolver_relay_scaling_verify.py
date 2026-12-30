@@ -1307,7 +1307,10 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
             )
 
             run_calls: list[tuple[str, int]] = []
-            scores_by_arm = {"seed_h": [0.20, 0.30], "final_h": [0.40, 0.50]}
+            scores_by_arm = {
+                "seed_h": [0.20, 0.30, 0.20, 0.30],
+                "final_h": [0.40, 0.50, 0.40, 0.50],
+            }
             evals_by_path: dict[str, Evaluation] = {}
 
             def _fake_run_ep(ep_cfg, ledger_path, **kw):
@@ -1374,23 +1377,23 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
                 patch.object(verify_mod, "run_episode", side_effect=_fake_run_ep),
                 patch.object(verify_mod, "_compare", side_effect=_fake_compare),
             ):
-                # Default repeats=None with auto_verify_on_finish=True & sufficient reserve -> runs 2 replicates!
+                # V40 RC-P0-1: Default repeats=None with C=4, n_holdout=1 & sufficient reserve -> runs R=4 replicates!
                 body = verify_mod.verify_holdout(lp, run_id, concurrency=4)
                 # Second call is idempotent -> 0 additional episodes!
-                body2 = verify_mod.verify_holdout(lp, run_id, concurrency=4, repeats=2)
+                body2 = verify_mod.verify_holdout(lp, run_id, concurrency=4, repeats=4)
 
             self.assertTrue(body["complete"])
-            self.assertEqual(body["repeats"], 2)
-            self.assertEqual(len(run_calls), 4)  # 2 arms x 1 task x 2 replicates
-            self.assertEqual(len(captured_evals["seed"]["syn:h0"]), 2)
-            self.assertEqual(len(captured_evals["final"]["syn:h0"]), 2)
-            self.assertEqual(len(body["versions"]["seed"]["episodes"]["syn:h0"]["replicates"]), 2)
-            self.assertEqual(len(body["versions"]["final"]["episodes"]["syn:h0"]["replicates"]), 2)
+            self.assertEqual(body["repeats"], 4)
+            self.assertEqual(len(run_calls), 8)  # 2 arms x 1 task x 4 replicates
+            self.assertEqual(len(captured_evals["seed"]["syn:h0"]), 4)
+            self.assertEqual(len(captured_evals["final"]["syn:h0"]), 4)
+            self.assertEqual(len(body["versions"]["seed"]["episodes"]["syn:h0"]["replicates"]), 4)
+            self.assertEqual(len(body["versions"]["final"]["episodes"]["syn:h0"]["replicates"]), 4)
             self.assertAlmostEqual(body["means"]["seed"], 0.25, places=2)
             self.assertAlmostEqual(body["means"]["final"], 0.45, places=2)
             self.assertEqual(body2["versions"], body["versions"])
 
-            # Verify sealed_plan reads both holdout replicate episode IDs cleanly
+            # Verify sealed_plan reads all holdout replicate episode IDs cleanly
             with (
                 Ledger(lp) as db,
                 patch.object(verify_mod, "suite_spec", return_value=suite),
@@ -1399,7 +1402,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
                 view_after = verify_mod.fold(db.events(run_id))
                 looks, missing = verify_mod.sealed_plan(db, view_after, suite, "validation")
             self.assertEqual(missing, [])
-            self.assertEqual({lk.label: len(lk.episodes) for lk in looks}, {"seed": 2, "final": 2})
+            self.assertEqual({lk.label: len(lk.episodes) for lk in looks}, {"seed": 4, "final": 4})
 
     def test_colab_v36_release_defaults_and_mode_b_evolver_minutes(self) -> None:
         script_path = REPO_ROOT / "scripts" / "build_colab_release.py"
@@ -1408,7 +1411,7 @@ class TestV36Repro5SpeedupZvpRelayVoiVerify(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod
         spec.loader.exec_module(mod)
-        self.assertEqual(mod.DEFAULT_RELEASE, "v39")
+        self.assertEqual(mod.DEFAULT_RELEASE, "v40")
         nb_b = json.loads((REPO_ROOT / mod.MODE_B_TEMPLATE).read_text(encoding="utf-8"))
         c4_src = "".join(nb_b["cells"][4]["source"])
         _base_cfg, domain_cfgs = mod._extract_cell4_static_configs(c4_src)

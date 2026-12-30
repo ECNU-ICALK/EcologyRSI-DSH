@@ -632,24 +632,25 @@ class TestV40LoopRootFixes(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ECOGYM_HOLDOUT_RESERVE_MINUTES", None)
+            # V40 SSoT: C=8, 2 arms, 2 holdout -> target R=4 -> 2 waves (so R=4 is never starved!).
             # 1) Exact V39 mc2_mode_b profile: p90=2485.46s (> 1.05*2100=2205s), 0% failures!
-            #    MUST use retry_mult=0.25 (NOT 1.0!): 2485.46 + 0.25*2485.46 + 300 = 3406.8s (was 5270.9s!)
+            #    MUST use retry_mult=0.25 (NOT 1.0!): 2*2485.46 + 0.25*2485.46 + 300 = 5892.3s (vs 7756.4s at 1.0!)
             r_mc2 = compute_holdout_verify_reserve_seconds(cfg, _view([2485.46] * 48, bad_count=0))
-            self.assertAlmostEqual(r_mc2, round(2485.46 * 1.25 + 300.0, 1), places=1)
-            self.assertLess(r_mc2, 3500.0)
+            self.assertAlmostEqual(r_mc2, round(2485.46 * 2.25 + 300.0, 1), places=1)
+            self.assertGreaterEqual(r_mc2, 4500.0)  # enough for R=4 (2 waves * 2100 + 300 = 4500s)
 
             # 2) Exact V39 gh1_mode_b profile: p90=2689.6s, 2/68 = 2.9% bad (< 10%):
-            #    MUST use retry_mult=0.50: 2689.6 * 1.50 + 300 = 4334.4s (was 5681.6s!)
+            #    MUST use retry_mult=0.50: 2*2689.6 + 0.50*2689.6 + 300 = 7024.0s (vs 8368.8s at 1.0!)
             r_gh1 = compute_holdout_verify_reserve_seconds(cfg, _view([2689.6] * 68, bad_count=2))
-            self.assertAlmostEqual(r_gh1, round(2689.6 * 1.50 + 300.0, 1), places=1)
+            self.assertAlmostEqual(r_gh1, round(2689.6 * 2.50 + 300.0, 1), places=1)
 
-            # 3) >=10% failure rate at p90=2485.46s -> MUST use retry_mult=1.0 (5270.9s)!
+            # 3) >=10% failure rate at p90=2485.46s -> MUST use retry_mult=1.0 (7756.4s)!
             r_fail = compute_holdout_verify_reserve_seconds(cfg, _view([2485.46] * 20, bad_count=2))
-            self.assertAlmostEqual(r_fail, round(2485.46 * 2.0 + 300.0, 1), places=1)
+            self.assertAlmostEqual(r_fail, round(2485.46 * 3.0 + 300.0, 1), places=1)
 
             # 4) >=10% explicit throttle_cap_saturated even with status=finished -> MUST use retry_mult=1.0!
             r_sat = compute_holdout_verify_reserve_seconds(cfg, _view([2485.46] * 20, bad_count=0, cap_sat_count=2))
-            self.assertAlmostEqual(r_sat, round(2485.46 * 2.0 + 300.0, 1), places=1)
+            self.assertAlmostEqual(r_sat, round(2485.46 * 3.0 + 300.0, 1), places=1)
 
     def test_rc_p0_3_naive_incumbent_relay_scale_parity_and_split_lane_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1329,6 +1330,269 @@ class TestV40LoopRootFixes(unittest.TestCase):
                 {},
                 "Winner's Curse guard: role=='candidate' episodes MUST NEVER be reused as incumbent!",
             )
+
+
+class TestV40HardeningRolloverCloseAndLoopWiring(unittest.TestCase):
+    """Targeted regressions for V40 hardening P0 #3, P1 #5, and P1 #8."""
+
+    def test_p0_3_reconcile_rollovers_legacy_opt_in_suites_filter_and_circuit_breaker_block(self) -> None:
+        """P0 #3: allow_legacy_rollover rolls over pre-V40 wall_clock_deadline runs, filters suites,
+        and NEVER rolls over consecutive_no_candidates_circuit_breaker even with ended_early=True!"""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "ledger.sqlite3"
+            # 1) Pre-V40 V39 wall_clock_deadline run (auto_rollover=False, holdout settled)
+            _seed_finished_rollover_run(
+                lp,
+                "evo:v39_legacy",
+                suite_id="greenhouse.control.climate@1",
+                auto_rollover=False,
+                reason="wall_clock_deadline",
+                planned_generations=10,
+                last_generation=3,
+                holdout_verified=True,
+            )
+            # 2) Circuit breaker run with ended_early=True (MUST NEVER rollover even with allow_legacy_rollover=True!)
+            _seed_finished_rollover_run(
+                lp,
+                "evo:cb_stop",
+                suite_id="aquatics.neon.daily@1",
+                auto_rollover=True,
+                reason="consecutive_no_candidates_circuit_breaker",
+                planned_generations=10,
+                last_generation=4,
+                holdout_verified=True,
+            )
+            # Patch evo:cb_stop evolve_finished ended_early=True explicitly (matching loop.py:5033!)
+            _seed_finished_rollover_run(
+                lp,
+                "evo:other_suite",
+                suite_id="microcosm.control.world_model@2",
+                auto_rollover=False,
+                reason="wall_clock_deadline",
+                planned_generations=10,
+                last_generation=2,
+                holdout_verified=True,
+            )
+            # Explicitly verify legacy ledger with ended_early=True and reason=""
+            with Ledger(lp) as db:
+                db.append("evo:cb_early", "evolve_started", {
+                    "label": "CB Early",
+                    "config": EvolveConfig(suite="suite.cb", generations=10, auto_rollover=True).to_dict(),
+                    "suite": {"id": "suite.cb", "train": ["t0"], "holdout_tasks": 0},
+                    "seed": {"digest": "a" * 64, "name": "seed"},
+                })
+                db.append("evo:cb_early", "evolve_finished", {
+                    "final": "a" * 64,
+                    "ended_early": True,
+                    "reason": "consecutive_no_candidates_circuit_breaker",
+                    "planned_generations": 10,
+                    "last_generation": 3,
+                })
+                db.append("evo:pre_reason", "evolve_started", {
+                    "label": "Pre-Reason Legacy",
+                    "config": EvolveConfig(suite="suite.legacy", generations=10, auto_rollover=False).to_dict(),
+                    "suite": {"id": "suite.legacy", "train": ["t0"], "holdout_tasks": 0},
+                    "seed": {"digest": "a" * 64, "name": "seed"},
+                })
+                db.append("evo:pre_reason", "evolve_finished", {
+                    "final": "b" * 64,
+                    "ended_early": True,
+                    "planned_generations": 10,
+                    "last_generation": 2,
+                })
+
+            svc = Service(lp)
+            try:
+                # Without allow_legacy_rollover, none of the legacy/CB runs are eligible
+                self.assertEqual(svc.reconcile_rollovers(dry=True), [])
+
+                # With allow_legacy_rollover=True and suites filter: ONLY matching deadline runs!
+                dry_gh = svc.reconcile_rollovers_api({
+                    "dry": True,
+                    "allow_legacy_rollover": True,
+                    "suites": ["greenhouse.control.climate@1"],
+                })["rollovers"]
+                self.assertEqual([d["parent_run_id"] for d in dry_gh], ["evo:v39_legacy"])
+
+                # All suites with allow_legacy_rollover=True: includes legacy/deadline runs — NEVER cb_stop/cb_early!
+                dry_all = svc.reconcile_rollovers_api({"dry": True, "allow_legacy_rollover": True})["rollovers"]
+                eligible_ids = {d["parent_run_id"] for d in dry_all}
+                self.assertEqual(eligible_ids, {"evo:v39_legacy", "evo:other_suite", "evo:pre_reason"})
+                self.assertNotIn("evo:cb_stop", eligible_ids)
+                self.assertNotIn("evo:cb_early", eligible_ids)
+            finally:
+                svc.close(timeout=2.0)
+
+    def test_p0_3_colab_cell4_eligible_blocks_circuit_breaker_and_keepalive_never_hangs(self) -> None:
+        """P0 #3: Colab Cell 4 _eligible_for_rollover blocks circuit breaker, delegates to reconcile-rollovers,
+        and resets rollover_pending=False when reconcile-rollovers returns [] so keepalive reaches FINAL_SYNC."""
+
+        import ast
+
+        for nb_path in (MODE_A_NB, MODE_B_NB):
+            with self.subTest(notebook=nb_path.name):
+                nb = json.loads(nb_path.read_text(encoding="utf-8"))
+                c4 = "".join(nb["cells"][4]["source"])
+                tree = ast.parse(c4)
+                fn_segs = [
+                    ast.get_source_segment(c4, node)
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name in ("_needs_holdout_recovery", "_eligible_for_rollover")
+                ]
+                ns: dict = {
+                    "ECOGYM_AUTO_ROLLOVER": True,
+                    "ECOGYM_MAX_ROLLOVERS": 8,
+                }
+                exec(compile("\n\n".join(s for s in fn_segs if s), f"{nb_path.name}:helpers", "exec"), ns)
+                elig = ns["_eligible_for_rollover"]
+
+                base_item = {
+                    "status": "finished",
+                    "active": False,
+                    "verifying": False,
+                    "rollover_child_run_id": None,
+                    "suite": {"id": "greenhouse.control.climate@1", "holdout_tasks": 2},
+                    "verified": {"holdout": True, "incomplete": [], "failures": {}},
+                    "generations": 10,
+                    "rounds_finished": 3,
+                    "auto_rollover": True,
+                    "rollover_index": 0,
+                }
+                # Circuit breaker with ended_early=True MUST return False!
+                self.assertFalse(
+                    elig({
+                        **base_item,
+                        "finish_reason": "consecutive_no_candidates_circuit_breaker",
+                        "ended_early": True,
+                    })
+                )
+                # wall_clock_deadline returns True!
+                self.assertTrue(
+                    elig({**base_item, "finish_reason": "wall_clock_deadline", "ended_early": True})
+                )
+                # Pre-V40 legacy ledger with reason="" and ended_early=True returns True!
+                self.assertTrue(
+                    elig({**base_item, "finish_reason": "", "ended_early": True, "auto_rollover": False})
+                )
+                # Normal early-stop with another non-deadline reason returns False!
+                self.assertFalse(
+                    elig({**base_item, "finish_reason": "user_stopped", "ended_early": True})
+                )
+
+                # Confirm keepalive resets rollover_pending = False unconditionally after clean /reconcile-rollovers!
+                self.assertIn('"allow_legacy_rollover": True', c4)
+                # Verify rollover_pending = False appears AFTER `if any(rr.get("triggered")...)`
+                keepalive_slice = c4.split("KEEPALIVE_AUTO_ROLLOVER", 1)[1].split("KEEPALIVE_ROLLOVER_ERR", 1)[0]
+                self.assertIn("rollover_pending = False", keepalive_slice)
+
+    def test_p1_5_service_close_waits_for_in_flight_rollover_hook_before_returning(self) -> None:
+        """P1 #5: Service.close() joins active post-verify/post-finish _maybe_trigger_rollover threads cleanly."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "svc_close_race.sqlite3"
+            with Ledger(lp) as db:
+                db.append("evo:done", "evolve_started", {"seed": {"digest": "s0"}, "config": {}, "tasks": []})
+                db.append("evo:done", "evolve_finished", {"incumbent": "s0"})
+            svc = Service(lp)
+            entered_rollover = threading.Event()
+            release_rollover = threading.Event()
+            rollover_finished = threading.Event()
+
+            def _slow_rollover(_run_id: str, **_kw):
+                entered_rollover.set()
+                release_rollover.wait(timeout=5.0)
+                with Ledger(lp) as db:
+                    _ = db.events("evo:done")
+                rollover_finished.set()
+                return None
+
+            with (
+                patch("ecogym.evolution.verify_holdout", return_value=None),
+                patch.object(svc, "_maybe_trigger_rollover", side_effect=_slow_rollover),
+            ):
+                svc.verify_evolution("evo:done", {"kind": "holdout"})
+                self.assertTrue(entered_rollover.wait(timeout=5.0))
+                # Wait until _verifying has already been popped while _maybe_trigger_rollover is STILL running!
+                for _ in range(50):
+                    with svc._jobs:
+                        if "evo:done" not in svc._verifying:
+                            break
+                    time.sleep(0.01)
+                with svc._jobs:
+                    self.assertNotIn("evo:done", svc._verifying)
+                    self.assertTrue(svc._rollover_threads)
+
+                close_done = threading.Event()
+                close_res: list[bool] = []
+
+                def _run_close() -> None:
+                    close_res.append(svc.close(timeout=5.0))
+                    close_done.set()
+
+                t_close = threading.Thread(target=_run_close, daemon=True)
+                t_close.start()
+                # close() MUST NOT return while rollover hook is still touching the ledger!
+                self.assertFalse(close_done.wait(timeout=0.15))
+                release_rollover.set()
+                self.assertTrue(close_done.wait(timeout=5.0))
+                self.assertTrue(rollover_finished.is_set())
+                self.assertEqual(close_res, [True])
+
+    def test_p1_8_finalize_local_candidates_forwards_suite_min_delta(self) -> None:
+        """P1 #8: Evolution._finalize_local_candidates passes self.suite.gates.min_delta to select_local_finalists."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = [synthetic_task(id=f"syn:t{i}", dataset=f"g{i % 2}") for i in range(4)]
+
+            def _run_with_min_delta(md: float) -> list[str]:
+                suite = SimpleNamespace(
+                    id="syn_md",
+                    title="syn_md",
+                    train=[t.id for t in tasks],
+                    holdout=[],
+                    digest="sd_md",
+                    gates=SuiteGates(min_delta=md, task_cap=0.03),
+                    tasks=lambda kind="train": tasks if kind == "train" else [],
+                )
+                cfg = EvolveConfig(suite="syn_md", generations=2, candidates=2, repeats=2)
+                with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                    evo = Evolution(cfg, root / f"l_{md}.sqlite3")
+                good_smoke = {
+                    "tasks": {
+                        f"syn:t{i}": {"status": "ok", "score": 0.25, "incumbent_score": 0.20}
+                        for i in range(4)
+                    }
+                }
+                # Sibling b has robust_delta = -0.02: pruned at min_delta=0.005, NOT pruned at min_delta=0.50!
+                mild_bad_smoke = {
+                    "tasks": {
+                        f"syn:t{i}": {"status": "ok", "score": 0.18, "incumbent_score": 0.20}
+                        for i in range(4)
+                    }
+                }
+                pending = [
+                    {
+                        "name": "a", "digest": "da", "smoke": good_smoke,
+                        "_body": {"name": "a", "status": "proposed", "problems": []},
+                        "_candidate": {"name": "a", "status": "proposed", "problems": []},
+                    },
+                    {
+                        "name": "b", "digest": "db", "smoke": mild_bad_smoke,
+                        "_body": {"name": "b", "status": "proposed", "problems": []},
+                        "_candidate": {"name": "b", "status": "proposed", "problems": []},
+                    },
+                ]
+                with patch.object(evo, "_log"):
+                    kept = evo._finalize_local_candidates(
+                        "evo:md", pending, prefer_template_only=False, keep_keys=("name", "digest")
+                    )
+                return [item["name"] for item in kept]
+
+            self.assertEqual(_run_with_min_delta(0.005), ["a"])
+            self.assertEqual(_run_with_min_delta(0.50), ["a", "b"])
 
 
 if __name__ == "__main__":

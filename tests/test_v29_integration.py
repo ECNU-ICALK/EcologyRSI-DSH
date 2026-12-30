@@ -1040,6 +1040,13 @@ class TestV29Contract3And4TransportAndTelemetryParity(unittest.TestCase):
                         final=lambda: {"n": 1},
                         best_passing_eval=lambda: {"n": 1},
                     )
+                    eval_only_tools = SimpleNamespace(
+                        evaluations=3,
+                        submissions=[],
+                        kept_start=None,
+                        final=lambda: None,
+                        best_passing_eval=lambda: None,
+                    )
                     cases = [
                         ("tool_loop_aborted", "timeout", True, 12_000, 1200.0, 720.0, 20.0, empty_tools, False),
                         ("status_finished", "finished", False, 15_000, 1200.0, 720.0, 20.0, prog_tools, False),
@@ -1054,7 +1061,20 @@ class TestV29Contract3And4TransportAndTelemetryParity(unittest.TestCase):
                             empty_tools,
                             False,
                         ),
-                        ("throttled_low_tps", "timeout", False, 12_000, 1200.0, 660.0, 60.0, prog_tools, True),
+                        # V40 RC-P0-4: passing submission protects real work from false provider_starved;
+                        # throttled low-TPS timeout with 0 passing submissions still flags provider_starved!
+                        ("throttled_low_tps_passing", "timeout", False, 12_000, 1200.0, 660.0, 60.0, prog_tools, False),
+                        (
+                            "throttled_low_tps_no_passing",
+                            "timeout",
+                            False,
+                            12_000,
+                            1200.0,
+                            660.0,
+                            60.0,
+                            eval_only_tools,
+                            True,
+                        ),
                         ("unknown_tps_low_prog", "timeout", False, None, 1000.0, 620.0, 40.0, empty_tools, True),
                     ]
                     for label, st, tla, out_tok, lw, ex_s, s_comp, t_obj, exp in cases:
@@ -1088,6 +1108,7 @@ class TestV29Contract3And4TransportAndTelemetryParity(unittest.TestCase):
                                 "termination_reason": term_str,
                                 "local_evaluations": int(t_obj.evaluations),
                                 "submissions": len(t_obj.submissions),
+                                "accepted_submissions": 1 if t_obj.final() is not None else 0,
                                 "budget_seconds": 1800.0,
                                 **r_telem,
                             }

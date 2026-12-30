@@ -115,7 +115,12 @@ from ..task.suite import suite_spec
 from .ancestry import ancestry
 from .fold import SCORED_STATUSES, fold
 from .lifecycle import _booted_at, _pid_alive
-from .loop import COLD_START_NAIVE_LOCAL_SCORE, EvolveConfig, compute_holdout_verify_reserve_seconds
+from .loop import (
+    COLD_START_NAIVE_LOCAL_SCORE,
+    EvolveConfig,
+    compute_holdout_verify_reserve_seconds,
+    resolve_holdout_target_repeats,
+)
 from .records import is_zvp_compute_skip, source_incumbent_episode_id
 
 HOLDOUT = "holdout"
@@ -1730,10 +1735,7 @@ def _resolve_holdout_repeats(
     eff_conc = max(1, int(concurrency or config.concurrency))
     eff_arms = max(1, int(n_arms))
     eff_holdout = max(1, int(n_holdout))
-    target = min(
-        max(int(config.repeats), 4),
-        max(2, (eff_conc // (2 * eff_holdout)) * 2),
-    )
+    target = resolve_holdout_target_repeats(config, eff_arms, eff_holdout, eff_conc)
     if target <= 1:
         return 1
     reserve_s = compute_holdout_verify_reserve_seconds(
@@ -1741,6 +1743,7 @@ def _resolve_holdout_repeats(
         view,
         holdout_task_count=n_holdout,
         assume_two_arms=(n_arms >= 2),
+        concurrency=eff_conc,
     )
     if reserve_s <= 0.0:
         return 1
@@ -1814,8 +1817,8 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
     Setting ``force=True`` reclaims orphaned ``running`` holdout attempts and unstarted exposure claims left
     behind by a crashed/preempted VM without ever re-running already-scored valid holdout episodes.
     Setting ``repeats`` runs ``repeats`` independent holdout episodes per ``(version, task)`` (defaulting to
-    ``min(config.repeats, 2)`` when holdout wave reserve allows) and passes all replicate ``Evaluation`` objects
-    into ``_compare`` with a backward-compatible ledger schema.
+    ``resolve_holdout_target_repeats(...)`` up to ``R = 4`` when concurrency and reserve allow) and passes all
+    replicate ``Evaluation`` objects into ``_compare`` with a backward-compatible ledger schema.
     """
 
     view = _finished_view(ledger_path, run_id)

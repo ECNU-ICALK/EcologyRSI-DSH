@@ -245,8 +245,8 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
         cls.rel = _load_module("_test_v31_build_colab_release_2", RELEASE_SCRIPT_PATH)
 
     def test_release_module_v31_defaults_and_variants(self) -> None:
-        self.assertEqual(self.rel.DEFAULT_RELEASE, "v39")
-        self.assertEqual(self.rel.DEFAULT_NOTEBOOKS_DIR_REL, "dist/v39_notebooks")
+        self.assertEqual(self.rel.DEFAULT_RELEASE, "v40")
+        self.assertEqual(self.rel.DEFAULT_NOTEBOOKS_DIR_REL, "dist/v40_notebooks")
         self.assertEqual(self.rel.V31_NOTEBOOKS_DIR_REL, "dist/v31_notebooks")
         self.assertEqual(len(self.rel.V31_VARIANTS), 6)
         slugs = [v.slug for v in self.rel.V31_VARIANTS]
@@ -262,8 +262,8 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
             ],
         )
         for v in self.rel.V31_VARIANTS:
-            self.assertIn("10.5h自动留出验证（可配置）", v.h1_template)
-            self.assertIn("10.5h自动留出验证（可配置）", v.evo_label_template)
+            self.assertIn("24h目标预算+自动续跑留出验证（可配置）", v.h1_template)
+            self.assertIn("24h目标预算+自动续跑留出验证（可配置）", v.evo_label_template)
             self.assertNotIn("23.2", v.h1_template)
             self.assertNotIn("23.2", v.evo_label_template)
         # Python library default remains False for offline CI safety!
@@ -306,7 +306,7 @@ class TestV31ColabTemplatesAndReleasePipeline(unittest.TestCase):
             # 1) Hardcoded 23.2 regression
             nb_232 = copy.deepcopy(mode_a_orig)
             c4 = "".join(nb_232["cells"][4]["source"]).replace(
-                "born + ECOGYM_COLAB_MAX_HOURS * 3600.0", "born + 23.2 * 3600.0"
+                "time.time() + ECOGYM_COLAB_MAX_HOURS * 3600.0", "time.time() + 23.2 * 3600.0"
             )
             nb_232["cells"][4]["source"] = c4.splitlines(keepends=True)
             p_232 = tdir / "bad_232.ipynb"

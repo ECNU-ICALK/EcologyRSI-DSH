@@ -1189,9 +1189,11 @@ class TestV36GatewaySlowStreamCompensation(unittest.TestCase):
                 total_c = gw.compensated_seconds(include_ongoing=False)
                 self.assertAlmostEqual(hard_c, 400.0, places=1)
                 self.assertAlmostEqual(slow_c, 240.0, places=1)
-                self.assertAlmostEqual(throt_c, 260.0, places=1)
-                self.assertAlmostEqual(total_c, 900.0, places=1)
-                self.assertLessEqual(hard_c + slow_c + throt_c, gw.stall_compensation_cap + 1e-6)
+                # V40 RC-P0-4: decoupled combined_compensation_cap=1200s preserves remaining SSE budget
+                # (1200 - 400 = 800s; minus 240s slow_comp -> 560s throttle_comp, total=1200s).
+                self.assertAlmostEqual(throt_c, 560.0, places=1)
+                self.assertAlmostEqual(total_c, 1200.0, places=1)
+                self.assertLessEqual(hard_c + slow_c + throt_c, gw.combined_compensation_cap + 1e-6)
             finally:
                 gw.close()
 

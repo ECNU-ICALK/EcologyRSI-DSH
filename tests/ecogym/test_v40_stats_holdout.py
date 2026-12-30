@@ -1181,5 +1181,132 @@ class TestV40ScaleInvarianceMonotonicityZVPAndParetoModularize(unittest.TestCase
         )
 
 
+class TestV40HardeningStatsAndHoldoutRegressions(unittest.TestCase):
+    """Targeted regressions for V40 hardening P0 #1, P0 #2, and P1 #7."""
+
+    def test_p0_1_zero_variance_deterministic_pareto_falls_back_analytically(self) -> None:
+        """P0 #1: std(suite_centered) == 0 NEVER zeroes pareto_alpha; deterministic single-task fix adopts!"""
+
+        alpha = 0.05
+        suite_const = np.full(2000, 0.25, dtype=float)
+        task_draws = [np.full(2000, 1.0, dtype=float)] + [np.zeros(2000, dtype=float) for _ in range(3)]
+        st, pa = _calibrate_correlated_pareto_tails(suite_const, task_draws, alpha_cand=alpha, n_tasks=4)
+        self.assertAlmostEqual(st, suite_mod.PARETO_SUITE_ALPHA_SHARE * alpha, places=12)
+        self.assertAlmostEqual(pa, (1.0 - suite_mod.PARETO_SUITE_ALPHA_SHARE) * alpha, places=12)
+        self.assertGreater(pa, 0.0)
+
+        # End-to-end compare_suite with exact zero-block-variance deterministic single-task fix (+1.0, 0, 0, 0)
+        stage = _make_b_block_stage(n_blocks=10, n_cells=1)
+        inc_ev = _eval_from_block_errors(stage, np.full((1, 10), 1.0), name="inc")
+        better_ev = _eval_from_block_errors(stage, np.zeros((1, 10)), name="better")
+        pairs = [
+            TaskPair("t0", (better_ev,), (inc_ev,), group="g0"),
+            TaskPair("t1", (inc_ev,), (inc_ev,), group="g1"),
+            TaskPair("t2", (inc_ev,), (inc_ev,), group="g2"),
+            TaskPair("t3", (inc_ev,), (inc_ev,), group="g3"),
+        ]
+        gates = SuiteGates(min_delta=0.005, confidence=0.95, task_cap=0.03, resamples=1000, test="t")
+        dec = compare_suite(pairs, gates, "p0-1-zero-var", deterministic=True)
+        self.assertTrue(dec.adopted, f"Zero-variance deterministic Pareto fix MUST adopt: {dec}")
+        self.assertEqual(dec.reason, "pareto_improvement")
+        self.assertAlmostEqual(dec.delta, 0.25, places=6)
+
+    def test_p1_7_k2_holdout_r1_vs_r2_r4_tie_continuity_and_loss_rejection(self) -> None:
+        """P1 #7: K=2 holdout (+0.19, 0.00) passes continuously across R=1, R=2, R=4; losses still rejected!"""
+
+        gates = SuiteGates(min_delta=0.005, confidence=0.95, task_cap=0.03, resamples=2000, test="t")
+        stage = _make_b_block_stage(n_blocks=20, n_cells=1)
+
+        def _k2_pairs(d0: float, d1: float, reps: int, *, value_scale: float = 1.0) -> list[TaskPair]:
+            st = _make_b_block_stage(n_blocks=20, n_cells=1, value_scale=value_scale)
+            rng = np.random.default_rng(77)
+
+            def _ev_list(target_skill: float, offset: int) -> tuple[Evaluation, ...]:
+                out = []
+                for r in range(reps):
+                    jit = rng.normal(0.0, 0.002, size=20)
+                    jit -= jit.mean()
+                    # Tiny replicate jitter (0.001) around target_skill
+                    rep_shift = (0.001 if r % 2 == 0 else -0.001) if reps >= 2 else 0.0
+                    raw = max(0.05, 1.0 - (target_skill + rep_shift))
+                    err = np.clip(raw + jit, 0.05, 2.0)[None, :]
+                    err *= raw / math.sqrt(float(np.mean(err[0] ** 2)))
+                    out.append(_eval_from_block_errors(st, err, value_scale=value_scale, name=f"m{offset}_{r}"))
+                return tuple(out)
+
+            base_s = 0.20
+            return [
+                TaskPair("Sonoma", _ev_list(base_s + d0, 0), _ev_list(base_s, 1), group="gh_sonoma"),
+                TaskPair("Automatoes", _ev_list(base_s + d1, 2), _ev_list(base_s, 3), group="gh_auto"),
+            ]
+
+        # 1) (+0.19, 0.00) MUST PASS continuously across R=1, R=2, and R=4 under allow_pareto=False!
+        for reps in (1, 2, 4):
+            dec = compare_suite(_k2_pairs(0.19, 0.00, reps), gates, f"k2-tie-r{reps}", allow_pareto=False)
+            self.assertTrue(dec.adopted, f"K=2 (+0.19, 0.00) MUST PASS at R={reps}: {dec}")
+            self.assertEqual(dec.reason, "improved")
+            self.assertGreater(dec.interval[0], 0.0)
+
+        # 2) Any genuine task loss < -eff_pareto_tie (e.g., (+0.19, -0.01)) MUST STILL BE REJECTED at R=2 & R=4!
+        for reps in (2, 4):
+            dec_loss = compare_suite(_k2_pairs(0.19, -0.01, reps), gates, f"k2-loss-r{reps}", allow_pareto=False)
+            self.assertFalse(dec_loss.adopted, f"K=2 (+0.19, -0.01) MUST FAIL at R={reps}: {dec_loss}")
+            self.assertEqual(dec_loss.reason, "insufficient_task_breadth")
+
+        # 3) Zero-variance exact tie on task 2 at R=2 also passes cleanly
+        inc0 = _eval_from_block_errors(stage, np.full((1, 20), 0.80), name="i0")
+        cand0 = _eval_from_block_errors(stage, np.full((1, 20), 0.61), name="c0")
+        dec_exact = compare_suite(
+            [
+                TaskPair("Sonoma", (cand0, cand0), (inc0, inc0), group="gh_sonoma"),
+                TaskPair("Automatoes", (inc0, inc0), (inc0, inc0), group="gh_auto"),
+            ],
+            gates,
+            "k2-exact-tie",
+            allow_pareto=False,
+        )
+        self.assertTrue(dec_exact.adopted, dec_exact)
+        self.assertEqual(dec_exact.reason, "improved")
+
+    def test_p0_2_reserve_and_verify_share_r4_target_without_starvation(self) -> None:
+        """P0 #2: Clean C=8 and C=12 runs reserve 2 waves for R=4 so _resolve_holdout_repeats NEVER starves 4->2."""
+
+        from ecogym.evolution.loop import compute_holdout_verify_reserve_seconds, resolve_holdout_target_repeats
+
+        clean_view = {
+            "seed": {"digest": "s0"},
+            "incumbent": "c1",
+            "suite": {"holdout_tasks": 2},
+            "rounds": [{
+                "generation": 1,
+                "finished": True,
+                "episodes": [
+                    {"episode": f"ep:{i}", "status": "finished", "seconds": 2485.5}
+                    for i in range(16)
+                ],
+            }],
+        }
+        for conc in (8, 12):
+            cfg = EvolveConfig(
+                suite="greenhouse.control.climate@1",
+                minutes=35.0,
+                repeats=2,
+                concurrency=conc,
+                auto_verify_on_finish=True,
+                holdout_verify_reserve_seconds=2400.0,
+            )
+            self.assertEqual(resolve_holdout_target_repeats(cfg, 2, 2, conc), 4)
+            reserve_s = compute_holdout_verify_reserve_seconds(
+                cfg, clean_view, holdout_task_count=2, assume_two_arms=True
+            )
+            # Preserves RC-P1-4 decoupled retry_mult=0.25 while pricing 2 waves for R=4!
+            self.assertAlmostEqual(reserve_s, round(2.25 * 2485.5 + 300.0, 1), places=1)
+            self.assertGreaterEqual(reserve_s, 4500.0)
+            resolved_r = verify_mod._resolve_holdout_repeats(
+                cfg, clean_view, n_arms=2, n_holdout=2, concurrency=conc, repeats=None, recorded=None
+            )
+            self.assertEqual(resolved_r, 4, f"C={conc} clean run MUST resolve R=4 (reserve={reserve_s}s)")
+
+
 if __name__ == "__main__":
     unittest.main()
