@@ -2384,13 +2384,56 @@ def _normalize_reference_schema(reference_schema: Mapping[str, object] | None) -
     }
 
 
+INVARIANCE_PROBE_DEFAULT_TIMEOUT_SECONDS = 45.0
+INVARIANCE_PROBE_MIN_TIMEOUT_SECONDS = 45.0
+INVARIANCE_PROBE_MAX_TIMEOUT_SECONDS = 60.0
+
+
+def resolve_invariance_probe_timeout(
+    limits: object | None = None,
+    *,
+    timeout_seconds: float | None = None,
+) -> float:
+    """Resolve schema-renaming invariance probe wall timeout scaled proportionally to ``limits.fit_seconds``.
+
+    Explicit ``timeout_seconds`` takes precedence (bounded >= 1.0s). Otherwise scales as
+    ``min(60.0, max(45.0, 0.5 * limits.fit_seconds))`` when ``limits`` supplies a positive finite
+    ``fit_seconds``, defaulting to ``45.0s`` so single-threaded twin-world ``2 x (fit + forecast)``
+    checks do not spuriously timeout legitimate tree ensembles.
+    """
+
+    if timeout_seconds is not None:
+        return max(1.0, float(timeout_seconds))
+    fit_sec: float | None = None
+    if limits is not None:
+        raw_fit = (
+            limits.get("fit_seconds")
+            if isinstance(limits, Mapping)
+            else getattr(limits, "fit_seconds", None)
+        )
+        if isinstance(raw_fit, (int, float)) and not isinstance(raw_fit, bool):
+            val = float(raw_fit)
+            if val == val and val > 0.0 and val < float("inf"):
+                fit_sec = val
+    if fit_sec is not None:
+        return round(
+            min(
+                INVARIANCE_PROBE_MAX_TIMEOUT_SECONDS,
+                max(INVARIANCE_PROBE_MIN_TIMEOUT_SECONDS, 0.5 * fit_sec),
+            ),
+            2,
+        )
+    return INVARIANCE_PROBE_DEFAULT_TIMEOUT_SECONDS
+
+
 def run_schema_renaming_invariance_probe(
     program_dir: Path,
     runtime: Runtime | None,
     *,
     reference_schema: Mapping[str, object] | None = None,
     modules_dir: Path | str | None = None,
-    timeout_seconds: float = 15.0,
+    limits: object | None = None,
+    timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     """Black-box anti-patch probe checking that ``Predictor`` predictions are invariant to column renaming.
 
@@ -2420,7 +2463,7 @@ def run_schema_renaming_invariance_probe(
         }
 
     norm_ref = _normalize_reference_schema(reference_schema)
-    eff_timeout = max(1.0, float(timeout_seconds))
+    eff_timeout = resolve_invariance_probe_timeout(limits, timeout_seconds=timeout_seconds)
     with tempfile.TemporaryDirectory(prefix="ecogym-invprobe-", dir=scratch_root()) as tmp:
         stage_dir = Path(tmp)
         try:
@@ -2465,8 +2508,19 @@ def run_schema_renaming_invariance_probe(
             "checked": True,
             "passed": False,
             "max_abs_diff": None,
-            "error": f"schema renaming invariance probe timed out after {eff_timeout:g}s",
+            "error": (
+                f"schema renaming invariance probe timed out after {eff_timeout:g}s "
+                "(runtime overhead in single-threaded twin-world 2x fit+forecast, NOT a schema-hardcoding "
+                "divergence — likely slow single-row sklearn/tree inference or heavy ensemble fit; "
+                "consider batched predict() calls or tuning n_estimators/max_depth)"
+            ),
             "reason": "timeout",
+            "timeout_seconds": round(eff_timeout, 2),
+            "timeout_category": "runtime_overhead_not_schema_divergence",
+            "remediation_hint": (
+                "Reduce single-row inference overhead via batched/vectorized predict() calls or "
+                "lighter tree ensemble n_estimators/max_depth rather than treating timeout as column-name hardcoding."
+            ),
         }
     raw = (stdout or "").strip()
     if not raw:
@@ -2523,9 +2577,13 @@ def run_schema_renaming_invariance_probe(
 
 __all__ = [
     "INVARIANCE_ATOL",
+    "INVARIANCE_PROBE_DEFAULT_TIMEOUT_SECONDS",
+    "INVARIANCE_PROBE_MAX_TIMEOUT_SECONDS",
+    "INVARIANCE_PROBE_MIN_TIMEOUT_SECONDS",
     "MAX_AUDIT_WARNINGS_PER_MODULE",
     "MAX_AUDIT_WARNING_CHARS",
     "MAX_MODULE_OUTPUT_BYTES",
+    "resolve_invariance_probe_timeout",
     "run_audit_rule_modules",
     "run_module_contract_tests",
     "run_sandboxed_module",

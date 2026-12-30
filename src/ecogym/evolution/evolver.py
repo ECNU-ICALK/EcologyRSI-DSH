@@ -116,6 +116,7 @@ from ..episodes.models import sequence_features as _sequence_features
 from ..episodes.models import tabular_features as _tabular_features
 from ..episodes.models.broker import drain_stream_bounded, kill_process_tree
 from ..episodes.module_runner import (
+    resolve_invariance_probe_timeout,
     run_module_contract_tests,
     run_schema_renaming_invariance_probe,
 )
@@ -149,6 +150,10 @@ from ..episodes.tools import (
 from ..episodes.workspace import LOCAL_STAGE, SCORED_STAGE
 from ..evaluation.gates import (
     CALIBRATED_PROBE_FLOOR,
+    LOCAL_TASK_SPARSE_HARD_FLOOR,
+    LOCAL_TASK_SPARSE_MAX_CUSHION,
+    LOCAL_TASK_SPARSE_REF_ORIGINS,
+    LOCAL_TASK_SPARSE_SE_SCALE,
     CandidateValidityVerdict,
     GatePolicy,
     LocalCollapseVerdict,
@@ -2411,6 +2416,8 @@ LOCAL_PRE_COLLAPSE_GAIN_FLOOR = -0.03  # V38: check_candidate calibration_pre co
 LOCAL_PRE_UQ_DIVERGENCE_CAP = 0.15  # V38: check_candidate per-task (uq - pre) divergence ceiling
 LOCAL_PRE_INCUMBENT_HEALTHY_FLOOR = -0.05  # incumbent calibration_pre health floor enabling pre collapse gate
 PREDICTOR_MODULARIZE_HINT_LINES = 500  # non-blocking brief() hint threshold for extracting scope="predictor" modules
+PREDICTOR_MONOLITH_MAINTAINABILITY_LINES = 1000  # pure software-hygiene monolith gate when len(modules) == 0
+PURE_MEMORY_ONLY_WEAK_SKILL_THRESHOLD = 0.15  # reject pure memory/lessons.md-only edits when incumbent skill < 0.15
 DEFAULT_MAX_FAILED_TRAINS_PER_GEN = 3  # V38: separate per-generation failed custom/builtin train attempt cap
 _MASKED_RUNTIME_BUG_RE = re.compile(r"\b(NameError|TypeError|AttributeError)\s*:")
 PROJECTED_HIDDEN_RUNTIME_WARN_RATIO = 0.80  # warn when projected hidden runtime > share of total_seconds
@@ -3941,7 +3948,7 @@ def _template_monolith_check(
             f"（> 建议单文件预警线 {TEMPLATE_MODULE_WARN_LINES} 行；当前非原生总计 {total_user_lines} 行 / "
             f"硬上限 {TEMPLATE_TOTAL_HARD_MAX_LINES} 行），"
             '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽取为 `modules/<id>/`'
-            "（保留快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数至已验 "
+            "（保留快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 15%` 行数或抽离 `>= 100` 行至已验活跃 "
             "`scope=\"predictor\"` 模块时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
             "优先级 rank 1 严格低于 `improved`）"
             "或拆分至 `template/ecotk/*.py`，便于内循环阅读与局部迭代。",
@@ -3955,6 +3962,96 @@ def _template_monolith_check(
             '建议清理未激活分支并将通用原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/`。',
         )
     return None, None
+
+
+def _monolith_maintainability_problem(
+    staging: Path,
+    baseline: Path,
+    *,
+    mod_validation_problems: Sequence[str] = (),
+) -> str | None:
+    """Honest single-file maintainability gate (pure software engineering hygiene, zero domain rules).
+
+    Once incumbent ``template/predictor.py > 1000L`` AND incumbent has ``0`` ``modules/<id>/``,
+    blocks candidates that add net positive lines (``+LOC``) to ``template/predictor.py`` without
+    introducing at least one verified ``modules/<id>/`` (or extracting helper code into non-stock
+    ``template/ecotk/*.py``). Shrinking or bug-fixing in place (``<= inc_lines``) is always allowed.
+    """
+
+    inc_pred = baseline / "template" / "predictor.py"
+    cand_pred = staging / "template" / "predictor.py"
+    if (
+        not inc_pred.is_file()
+        or inc_pred.is_symlink()
+        or not cand_pred.is_file()
+        or cand_pred.is_symlink()
+    ):
+        return None
+    inc_lines = len(_read_text(inc_pred, 400_000).splitlines())
+    if inc_lines <= PREDICTOR_MONOLITH_MAINTAINABILITY_LINES:
+        return None
+    inc_mdir = baseline / "modules"
+    inc_mod_count = 0
+    if inc_mdir.is_dir() and not inc_mdir.is_symlink():
+        with contextlib.suppress(Exception):
+            inc_mod_count = len(load_modules_from_dir(inc_mdir))
+    if inc_mod_count > 0:
+        return None
+    cand_lines = len(_read_text(cand_pred, 400_000).splitlines())
+    if cand_lines <= inc_lines:
+        return None
+    cand_mdir = staging / "modules"
+    cand_mod_count = 0
+    if not mod_validation_problems and cand_mdir.is_dir() and not cand_mdir.is_symlink():
+        with contextlib.suppress(Exception):
+            cand_mod_count = len(load_modules_from_dir(cand_mdir))
+    if cand_mod_count >= 1:
+        return None
+    inc_ecotk_map = {
+        rel: lc
+        for rel, _, lc in _template_user_python_modules(baseline / "template")
+        if rel.startswith("ecotk/")
+    }
+    cand_ecotk_map = {
+        rel: lc
+        for rel, _, lc in _template_user_python_modules(staging / "template")
+        if rel.startswith("ecotk/")
+    }
+    extracted_to_ecotk = any(
+        (rel not in inc_ecotk_map and lc > 0) or (lc > inc_ecotk_map.get(rel, 0))
+        for rel, lc in cand_ecotk_map.items()
+    )
+    if extracted_to_ecotk:
+        return None
+    added_loc = cand_lines - inc_lines
+    return (
+        f"单文件可维护性硬拦截（monolith_maintainability_gate）：当前在任 `template/predictor.py` 已达 {inc_lines} 行"
+        f"（> {PREDICTOR_MONOLITH_MAINTAINABILITY_LINES} 行）且 `modules/` 模块数为 0，"
+        f"但本候选继续净增 +{added_loc} 行至 {cand_lines} 行且未抽取任何已校验 `modules/<id>/` 或 "
+        "`template/ecotk/` 辅助模块。"
+        '请先调用 `scaffold_module(..., scope="predictor")` 将可跨任务复用的确定性原语抽离至 `modules/<id>/`'
+        "（附 `contract_test.py` 并由 `template/predictor.py` 经 `harness_modules` 导入，完全保留快速通道；"
+        "精简 >= 15% 或抽离 >= 100 行还可触发 `pareto_modularize`），"
+        "或将通用辅助逻辑拆分至 `template/ecotk/*.py`，切勿继续膨胀超千行单文件。"
+    )
+
+
+def _is_pure_memory_lessons_only_edit(
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    effective_agent_changed: bool = False,
+) -> bool:
+    """True when a candidate ONLY edits ``memory/lessons.md`` (plus optional ``harness.toml`` summary)
+    with zero edits to ``template/``, ``modules/``, ``skills/``, ``hooks/``, ``instructions.md``,
+    or ``harness.toml[agent]``."""
+
+    if not changes or effective_agent_changed:
+        return False
+    paths = [str(item.get("path") or "").strip() for item in changes if isinstance(item, Mapping)]
+    paths = [p for p in paths if p]
+    if not paths or "memory/lessons.md" not in paths:
+        return False
+    return all(p in ("memory/lessons.md", "harness.toml") for p in paths)
 
 
 def _report_stage_origins(
@@ -5852,7 +5949,7 @@ def bloat_warnings(staging: Path) -> list[str]:
                 f"template/ecotk/ 自定义辅助模块 {len(ecotk_helpers)} 个）。"
                 '建议将可跨任务复用的确定性清洗/校准/约束原语通过 `scaffold_module(..., scope="predictor")` '
                 "抽取为独立 `modules/<id>/`（保留自动快速通道；当在任 `predictor.py >= 500` 行且"
-                "抽离精简 `>= 30%` 行数时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
+                "抽离精简 `>= 15%` 行数或抽离 `>= 100` 行时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
                 "优先级 rank 1 严格低于 `improved`），"
                 "其余管线辅助逻辑拆分至 template/ecotk/*.py，便于内循环快速阅读与局部迭代。"
             )
@@ -6651,7 +6748,28 @@ def _run_local_collapse_check(
         explosive_rmse_ratio=LOCAL_COLLAPSE_EXPLOSIVE_RMSE_RATIO,
         skipped_empty=skipped_empty,
         task_origins_fallback=origins_fb,
+        sparse_hard_floor=LOCAL_TASK_SPARSE_HARD_FLOOR,
+        sparse_ref_origins=LOCAL_TASK_SPARSE_REF_ORIGINS,
+        sparse_max_cushion=LOCAL_TASK_SPARSE_MAX_CUSHION,
+        sparse_se_scale=LOCAL_TASK_SPARSE_SE_SCALE,
+        enable_sparse_cushion=True,
     )
+
+
+def _format_sparse_cushioned_tasks(verdict: LocalCollapseVerdict) -> list[str]:
+    """Format bounded small-n sparse-site cushioned tasks as non-blocking advisory labels."""
+
+    out: list[str] = []
+    for entry in getattr(verdict, "sparse_cushioned_tasks", ()) or ():
+        tid = str(entry.get("task") or "?")
+        sc = finite_float(entry.get("score"))
+        elig = entry.get("eligible_origins")
+        c_fl = finite_float(entry.get("cushioned_floor"))
+        sc_s = f"{sc:+.4f}" if sc is not None else "NaN"
+        fl_s = f"{c_fl:+.4f}" if c_fl is not None else f"{LOCAL_TASK_COLLAPSE_FLOOR:+.4f}"
+        n_s = f"n_elig={elig}<{LOCAL_TASK_SPARSE_REF_ORIGINS}" if elig is not None else "sparse"
+        out.append(f"`{tid}`({n_s}, score={sc_s}, cushioned_floor={fl_s})")
+    return out
 
 
 def _format_local_collapse_verdict(
@@ -7823,7 +7941,7 @@ def _detect_masked_runtime_bugs(
                         (tmp_tpl / "predictor.py").write_text(rewritten, encoding="utf-8")
                         probe_kw = _filter_optional_kwargs(
                             run_schema_renaming_invariance_probe,
-                            {"reference_schema": reference_schema, "timeout_seconds": 8.0},
+                            {"reference_schema": reference_schema, "timeout_seconds": 15.0},
                         )
                         p_res = run_schema_renaming_invariance_probe(tmp_tpl, runtime, **probe_kw)
                         p_err = str(p_res.get("error") or "").strip()
@@ -14539,8 +14657,9 @@ class EvolverTools:
         if bool(getattr(self, "force_template_only", False)) and changes and not untouched_seeded:
             if not (template_changed or diff_cls.predictor_only_modules):
                 problems.append(
-                    f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 未修改 `template/` 下任何文件；"
-                    "请在 `template/` 中做出实质建模改进后再提交。"
+                    f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 未修改 `template/` 或 "
+                    "`scope=\"predictor\"` `modules/<id>/` 下任何文件；"
+                    "请在 `template/` 或 `scope=\"predictor\"` `modules/<id>/` 中做出实质建模改进后再提交。"
                 )
             else:
                 non_pred_paths = [
@@ -14554,11 +14673,17 @@ class EvolverTools:
                         offending.append("harness.toml[agent]")
                     problems.append(
                         f"纯模板引导模式硬拦截（force_template_only=True）：候选 {name} 修改了超限非模板外壳"
-                        f"（{', '.join(offending)}）；冷启动引导阶段仅允许修改 `template/`"
-                        "（及 `harness.toml` summary），"
+                        f"（{', '.join(offending)}）；冷启动引导与快速通道阶段第一类允许修改 `template/` 与 "
+                        "`scope=\"predictor\"` `modules/<id>/`（及 `harness.toml` summary），"
                         f"或配套不超过 {TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行且通过检查的 "
                         "`memory/lessons.md` 经验记录。"
                     )
+        if template_changed and not untouched_seeded:
+            monolith_maint_prob = _monolith_maintainability_problem(
+                staging, baseline, mod_validation_problems=mod_validation_problems
+            )
+            if monolith_maint_prob is not None:
+                problems.append(monolith_maint_prob)
         ref_sums = self._ref_summaries(name, base_label=base_label, use_current_base=False)
         if (template_changed or non_template_changed) and harness.summary.strip() in ref_sums:
             warnings.append(_STALE_SUMMARY_WARN)
@@ -14658,7 +14783,11 @@ class EvolverTools:
         ):
             inv_kwargs = _filter_optional_kwargs(
                 run_schema_renaming_invariance_probe,
-                {"reference_schema": ref_schema_insp},
+                {
+                    "reference_schema": ref_schema_insp,
+                    "limits": self.limits,
+                    "timeout_seconds": resolve_invariance_probe_timeout(self.limits),
+                },
             )
             inv_res = run_schema_renaming_invariance_probe(staging / "template", self.runtime, **inv_kwargs)
             if inv_res.get("checked") and not inv_res.get("passed"):
@@ -14689,6 +14818,17 @@ class EvolverTools:
                         "在相同数值与角色元数据下仅匿名重命名列名即导致预测结果偏移；"
                         "请移除按列名/词干的条件分支，改用 `spec['targets']`、`spec['columns']` 角色、"
                         "`spec['future_pairings']` 与 `spec['target_covariate_pairings']` 驱动。"
+                    )
+                elif inv_reason == "timeout":
+                    t_sec = (
+                        finite_float(inv_res.get("timeout_seconds"))
+                        or resolve_invariance_probe_timeout(self.limits)
+                    )
+                    problems.append(
+                        f"黑盒列名置换不变性探针超时（timeout={t_sec:g}s；属单线程双世界 2×fit+forecast 推理开销超时，"
+                        "并非列名硬编码偏移）：常见原因为 sklearn/树集成单行推理开销过高或集成规模过大；"
+                        "建议改用批量 `predict()` 向量化推理、合并多目标预测或适当调小 "
+                        "`n_estimators`/`max_depth` 后重试。"
                     )
                 else:
                     detail = inv_err or inv_reason
@@ -14950,6 +15090,15 @@ class EvolverTools:
                             f"⚠ 极小本地样本（n < {LOCAL_COLLAPSE_MIN_CELL_N}）统计波动提醒（已降级为非阻塞提醒，"
                             "未触发局部塌陷硬拦截；非有限/爆炸预测仍硬拦截）："
                             + "；".join(tiny_parts)
+                            + "。"
+                        )
+                    sparse_cushioned = _format_sparse_cushioned_tasks(collapse_verdict)
+                    if sparse_cushioned:
+                        warnings.append(
+                            "⚠ 稀疏站点小样本统计缓冲提醒（套件均增为正且处于有界小样本缓冲区间，"
+                            f"已豁免标准 {LOCAL_TASK_COLLAPSE_FLOOR:+.2f} 硬拦截；"
+                            f"< {LOCAL_TASK_SPARSE_HARD_FLOOR:+.2f} 爆炸塌陷或大样本塌陷仍硬拦截）："
+                            + "、".join(sparse_cushioned[:4])
                             + "。"
                         )
                     zero_cell_msg = _zero_skill_cell_collapse_problem(zero_cell_tasks)
@@ -15968,6 +16117,7 @@ class EvolverTools:
                   ),
                   "origin_label": origin_label,
                   "non_template_shell_digest": shell_digest,
+                  "effective_agent_changed": bool(effective_agent_changed),
                   **(
                       {"artifact_digests": list(mt_scan.get("artifact_digests") or [])}
                       if (
@@ -17332,6 +17482,60 @@ class EvolverTools:
                 shown["ok"] = False
                 shown["status"] = "duplicate"
                 rejected_post = True
+        if shown.get("ok") and _is_pure_memory_lessons_only_edit(
+            result.get("changes", []),
+            effective_agent_changed=bool(result.get("effective_agent_changed")),
+        ):
+            inc_skill_mean: float | None = None
+            if self.smoke is not None and self.incumbent is not None:
+                with contextlib.suppress(Exception):
+                    inc_skill_mean = self._reports_mean_score(self.incumbent_smoke())
+            weak_incumbent_tpl = bool(
+                inc_skill_mean is not None and inc_skill_mean < PURE_MEMORY_ONLY_WEAK_SKILL_THRESHOLD - 1e-9
+            )
+            with self._lock:
+                ft_sibling_checked = any(
+                    other != name
+                    and self.checks.get(other, {}).get("ok")
+                    and (
+                        self.checks.get(other, {}).get("template_only")
+                        or self.checks.get(other, {}).get("trivial_doc_edit")
+                    )
+                    for other in self.names
+                )
+            ft_sibling_on_disk = False
+            if not ft_sibling_checked and self.incumbent is not None and len(self.names) >= 2:
+                inc_tpl_dig_chk = _effective_template_digest(self.incumbent.root / "template")
+                for other in self.names:
+                    if other == name:
+                        continue
+                    other_tpl = self.work / "candidates" / other / "template"
+                    if other_tpl.is_dir():
+                        with contextlib.suppress(Exception):
+                            if _effective_template_digest(other_tpl) != inc_tpl_dig_chk:
+                                ft_sibling_on_disk = True
+                                break
+            ft_sibling_active = bool(self.fast_track_active or ft_sibling_checked or ft_sibling_on_disk)
+            if weak_incumbent_tpl or ft_sibling_active:
+                reason_bits: list[str] = []
+                if weak_incumbent_tpl and inc_skill_mean is not None:
+                    weak_thr = PURE_MEMORY_ONLY_WEAK_SKILL_THRESHOLD
+                    reason_bits.append(
+                        f"当前在任模板本地技能偏弱（{inc_skill_mean:+.4f} < {weak_thr:.2f}）"
+                    )
+                if ft_sibling_active:
+                    reason_bits.append("当前会话存在活跃快速通道模板分支/兄弟候选")
+                shown["problems"] = [
+                    *shown.get("problems", []),
+                    f"纯经验笔记改动硬拦截（pure_memory_only_rejected）：候选 {name} 仅修改了 `memory/lessons.md`"
+                    "（对 `template/`、`modules/`、`skills/`、`hooks/`、`instructions.md` 均无任何改动），"
+                    f"且{'、'.join(reason_bits)}。纯文案记忆微调无法替代结构性建模或能力模块改进，"
+                    "且会在接力分道评测中引入单重复随机噪声干扰；请对 `template/` 或 `scope=\"predictor\"` "
+                    "`modules/<id>/`（或实质性技能/钩子/指令机制）做出可验证的结构改进后再提交。",
+                ]
+                shown["ok"] = False
+                shown["status"] = "invalid"
+                rejected_post = True
         if shown.get("ok") and self.fast_track_active and not shown.get("template_only"):
             changed_paths = [str(item.get("path") or "") for item in shown.get("changes", [])]
             has_tpl = any(p.startswith("template/") for p in changed_paths)
@@ -17358,8 +17562,9 @@ class EvolverTools:
                     shown["problems"] = [
                         *shown.get("problems", []),
                         f"自动快速通道纯模板硬拦截（force_template_only=True）：候选 {name} 改动了超限非模板外壳"
-                        f"（{', '.join(offending_ft)}）；冷启动引导阶段仅允许修改 `template/` 或配套 ≤ "
-                        f"{lessons_cap} 行且通过检查的 `memory/lessons.md`。",
+                        f"（{', '.join(offending_ft)}）；冷启动引导与快速通道阶段第一类允许修改 `template/` 与 "
+                        '`scope="predictor"` `modules/<id>/`，'
+                        f"或配套 ≤ {lessons_cap} 行且通过检查的 `memory/lessons.md`。",
                     ]
                     shown["ok"] = False
                     shown["status"] = "invalid"
@@ -18454,7 +18659,12 @@ class EvolverTools:
                                     )
                                     inv_kw_scr = _filter_optional_kwargs(
                                         run_schema_renaming_invariance_probe,
-                                        {"reference_schema": ref_schema_scr, "modules_dir": merged_mods},
+                                        {
+                                            "reference_schema": ref_schema_scr,
+                                            "modules_dir": merged_mods,
+                                            "limits": self.limits,
+                                            "timeout_seconds": resolve_invariance_probe_timeout(self.limits),
+                                        },
                                     )
                                     inv_scr = run_schema_renaming_invariance_probe(
                                         m_tpl if needs_ecotk_stage else vdir,
@@ -18464,7 +18674,11 @@ class EvolverTools:
                             else:
                                 inv_kw_scr = _filter_optional_kwargs(
                                     run_schema_renaming_invariance_probe,
-                                    {"reference_schema": ref_schema_scr},
+                                    {
+                                        "reference_schema": ref_schema_scr,
+                                        "limits": self.limits,
+                                        "timeout_seconds": resolve_invariance_probe_timeout(self.limits),
+                                    },
                                 )
                                 inv_scr = run_schema_renaming_invariance_probe(vdir, self.runtime, **inv_kw_scr)
                             if inv_key and isinstance(inv_scr, Mapping):
@@ -18512,6 +18726,19 @@ class EvolverTools:
                                             "请移除按列名/词干分支，改用 `spec['columns']`/`spec['future_pairings']`/"
                                             "`spec['target_covariate_pairings']` 驱动。"
                                         )
+                                    elif inv_r == "timeout":
+                                        t_sec_s = (
+                                            finite_float(inv_scr.get("timeout_seconds"))
+                                            or resolve_invariance_probe_timeout(self.limits)
+                                        )
+                                        inv_blk = (
+                                            f"黑盒列名置换不变性探针超时（timeout={t_sec_s:g}s；"
+                                            "属单线程双世界推理开销超时，并非列名硬编码偏移）："
+                                            "请优化 sklearn/树集成单行推理（批量 `predict()` 或"
+                                            "调小 `n_estimators`/`max_depth`）。"
+                                        )
+                                        if inv_e:
+                                            item["invariance_error"] = inv_e[:400]
                                     else:
                                         detail = inv_e or inv_r
                                         inv_trace = str(inv_scr.get("trace") or "").strip()
@@ -19834,6 +20061,14 @@ class EvolverTools:
         collapse_tiny_msg = _format_screen_tiny_n_advisory(collapse_verdict)
         if collapse_tiny_msg:
             out["tiny_n_collapse_advisory"] = collapse_tiny_msg
+        sparse_cush_scr = _format_sparse_cushioned_tasks(collapse_verdict)
+        if sparse_cush_scr:
+            out["sparse_cushioned_tasks"] = sparse_cush_scr
+            out["sparse_collapse_advisory"] = (
+                "⚠ 稀疏站点小样本统计缓冲提醒（套件均增为正，豁免标准 "
+                f"{LOCAL_TASK_COLLAPSE_FLOOR:+.2f} 硬拦截；< {LOCAL_TASK_SPARSE_HARD_FLOOR:+.2f} 仍硬拦截）："
+                + "、".join(sparse_cush_scr[:4])
+            )
         zero_cell_tasks, zero_cell_advisory_tasks = _zero_skill_cell_collapse_split(reports, reference)
         if zero_cell_tasks:
             out["zero_cell_tasks"] = zero_cell_tasks
@@ -30827,7 +31062,8 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
             found.append(
                 f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块（含 `modules/`），"
                 '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/`'
-                "（保留自动快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数至已验 "
+                "（保留自动快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 15%` 行数或"
+                "抽离 `>= 100` 行至已验活跃 "
                 "`scope=\"predictor\"` 模块时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
                 "优先级 rank 1 严格低于 `improved`）"
                 "或拆分至 `template/ecotk/*.py` / 标记 `# EVOLVE-BLOCK` 槽位，"
@@ -30839,7 +31075,7 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
                 f"（≥ {PREDICTOR_MODULARIZE_HINT_LINES} 行；已拆分 {len(helper_py)} 个辅助模块、"
                 f"{len(mod_dirs)} 个 Mode A `modules/` 能力模块），"
                 '建议把独立确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/` '
-                "——当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数并满足非劣化约束时，"
+                "——当在任 `predictor.py >= 500` 行且抽离精简 `>= 15%` 行数（或抽离 `>= 100` 行）并满足非劣化约束时，"
                 "即使 `Δ ≈ 0` 也可触发 `pareto_modularize` 通道采纳（rank 1，严格低于 `improved`，保留自动快速通道）。"
             )
     slowest_task = ""
@@ -32545,13 +32781,13 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "`scaffold_module(...)` 生成 `{module.toml,impl.py,contract_test.py}`"
         "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`；`predictor`/`shared` 挂 `harness_modules`，"
         "`agent_tool`/`shared` 供 MCP；`check_candidate` 验契约与列名置换）。"
-        "`pareto_modularize`：`predictor.py>=500L` 抽离 `>=30%` 至已验 `scope=\"predictor\"` 模块"
-        "且非劣化过硬门控即可采纳（rank 1<`improved`，保留快速通道）。",
+        "`pareto_modularize`：`predictor.py>=500L` 抽离 `>=15%`（或 `>=100L`）至已验活跃 `scope=\"predictor\"` 模块"
+        "且非劣化过硬门控即可采纳（rank 1<`improved`，保留快速通道；`improved` 打平 `<=0.001` 优先含活跃模块）。",
         *(
             [
-                f"- **模块化抽取提示（非阻塞 · `pareto_modularize`）**："
+                f"- **模块化抽取提示（`pareto_modularize`）**："
                 f"当前 `predictor.py` 已 {inc_pred_lines} 行（≥{PREDICTOR_MODULARIZE_HINT_LINES}L）；"
-                '用 `scaffold_module(..., scope="predictor")` 抽离复用原语并精简 `>=30%` 行数，'
+                '用 `scaffold_module(..., scope="predictor")` 抽离复用原语精简 `>=15%`（或 `>=100L`），'
                 "即使 `Δ≈0` 也可走 `pareto_modularize`（rank 1<`improved`，保留快速通道）。",
             ]
             if inc_pred_lines >= PREDICTOR_MODULARIZE_HINT_LINES
@@ -32561,8 +32797,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "两个候选的改动大部分相同时会有提醒。可选 `hooks/audit_submission.py` 会做语法与沙箱冒烟测试。",
         *(
             [
-                "- **纯模板约束（`force_template_only=True`）**：本引导阶段仅允许修改 `template/`"
-                "（及 `harness.toml` `summary`），或配套不超过 "
+                "- **纯模板约束（`force_template_only=True`）**：本引导与快速通道阶段第一类允许修改 `template/` 与 "
+                "`scope=\"predictor\"` `modules/<id>/`（及 `harness.toml` `summary`），或配套不超过 "
                 f"{TRIVIAL_DOC_SHELL_MAX_LINES_BY_PATH['memory/lessons.md']} 行且通过检查的 "
                 "`memory/lessons.md`；其余非模板外壳改动将被拦截。",
             ]
@@ -33884,6 +34120,30 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         for m in unified_dead_end_mechanisms(exp_artifacts.get("playbook"))
         if m not in MODE_B_SCOPED_MECHANISMS
     ]
+    inc_pred_lines_op = 0
+    inc_mod_count_op = 0
+    inc_monolith_growing = False
+    inc_root_op = getattr(incumbent, "root", None)
+    if isinstance(inc_root_op, Path):
+        inc_pred_p_op = inc_root_op / "template" / "predictor.py"
+        if inc_pred_p_op.is_file() and not inc_pred_p_op.is_symlink():
+            inc_pred_lines_op = len(_read_text(inc_pred_p_op, 400_000).splitlines())
+        inc_mods_p_op = inc_root_op / "modules"
+        if inc_mods_p_op.is_dir() and not inc_mods_p_op.is_symlink():
+            with contextlib.suppress(Exception):
+                inc_mod_count_op = len(load_modules_from_dir(inc_mods_p_op))
+    if inc_pred_lines_op >= 800 and archived:
+        for arch_h in archived.values():
+            arch_r = getattr(arch_h, "root", None)
+            if isinstance(arch_r, Path) and arch_h.digest != incumbent.digest:
+                arch_p = arch_r / "template" / "predictor.py"
+                if (
+                    arch_p.is_file()
+                    and not arch_p.is_symlink()
+                    and inc_pred_lines_op > len(_read_text(arch_p, 400_000).splitlines())
+                ):
+                    inc_monolith_growing = True
+                    break
     op_guide = operator_schedule_section(
         names, points=all_points, children_counts=children, pairs=pairs,
         seeded_bases=custom_seeded_bases, has_crossover_brief=bool(crossover_md),
@@ -33901,6 +34161,9 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
         unused_acquired=unused_acquired_resources,
         untouched_gpu_families=untouched_gpu_fams,
         playbook_dead_ends=pb_dead_end_ids,
+        incumbent_predictor_lines=inc_pred_lines_op,
+        incumbent_module_count=inc_mod_count_op,
+        monolith_growing=inc_monolith_growing,
     )
     if mode_b and not mode_b_pretrained_on:
         mode_b_fams = frozenset({
@@ -34073,7 +34336,11 @@ def run_evolver(*, run_id: str, generation: int, incumbent: Harness, suite: Suit
                 ref_schema_pf = _extract_reference_schema_for_invariance_probe(tasks, pf_benches)
                 inv_kw_pf = _filter_optional_kwargs(
                     run_schema_renaming_invariance_probe,
-                    {"reference_schema": ref_schema_pf},
+                    {
+                        "reference_schema": ref_schema_pf,
+                        "limits": limits,
+                        "timeout_seconds": resolve_invariance_probe_timeout(limits),
+                    },
                 )
                 pf_res = run_schema_renaming_invariance_probe(inc_root_pf / "template", runtime, **inv_kw_pf)
                 if isinstance(pf_res, Mapping) and pf_res.get("checked") and not pf_res.get("passed"):

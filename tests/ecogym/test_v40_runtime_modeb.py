@@ -1295,7 +1295,7 @@ class TestV40HardeningGatewayBriefAndLimiterIsolation(unittest.TestCase):
                 is_model_family_branch=True,
             )
             self.assertLessEqual(len(md), 10_000, f"Full Mode B brief exceeded 10,000 chars: {len(md)}")
-            for tok in ("pareto_modularize", "500", "30%", 'scope="predictor"', "rank 1"):
+            for tok in ("pareto_modularize", "500", "15%", 'scope="predictor"', "rank 1"):
                 self.assertIn(tok, md)
 
     def test_p1_8_gateway_close_evicts_idle_loopback_limiter_without_touching_remote_pools(self) -> None:

@@ -38,6 +38,13 @@ AUTO_MIN_GROUP_PROBE_FLOOR = 0.50  # automatic per-group floor on multi-group su
 AUTO_MIN_GROUP_PROBE_SLACK = 0.20  # max slack below required overall pass rate for per-group floor
 LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT = 3.5  # max single-task drop (x task_cap) for feasible-beats-infeasible dominance
 LEXICOGRAPHIC_MIN_TASK_FLOOR = -0.05  # min per-task score floor for feasible-beats-infeasible dominance
+PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO = 0.15  # incremental LOC reduction threshold for pareto_modularize
+PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES = 100  # absolute extracted-LOC alternative for large monoliths
+PARETO_MODULARIZE_NEAR_TIE_EPS = 0.001  # tight delta tie window where verified active modules/ wins
+LOCAL_TASK_SPARSE_HARD_FLOOR = -0.15  # unconditional hard floor regardless of small-n sparse cushion
+LOCAL_TASK_SPARSE_REF_ORIGINS = 60  # reference eligible origin count above which zero sparse cushion applies
+LOCAL_TASK_SPARSE_MAX_CUSHION = 0.08  # maximum bounded statistical small-n cushion on sparse tasks
+LOCAL_TASK_SPARSE_SE_SCALE = 0.50  # 1/sqrt(n) SE scaling factor for sparse-task collapse cushion
 ADOPTION_REASON_RANKS: Mapping[str, int] = {
     "improved": 4,
     "pareto_improvement": 3,
@@ -55,6 +62,63 @@ def adoption_reason_rank(reason: str | None) -> int:
     if not reason:
         return 0
     return int(ADOPTION_REASON_RANKS.get(str(reason).strip(), 0))
+
+
+def _effective_adoption_rank(decision: Mapping[str, Any]) -> int:
+    reason = str(decision.get("reason") or "").strip()
+    rank = adoption_reason_rank(reason)
+    if rank == 0 and reason == "deterministic_template_superior_nondegrading":
+        return 3
+    if rank == 0 and decision.get("adopted"):
+        return 2
+    return rank
+
+
+def select_winning_adoption(
+    passing: Sequence[tuple[Mapping[str, Any], Any]],
+    *,
+    near_tie_eps: float = PARETO_MODULARIZE_NEAR_TIE_EPS,
+) -> tuple[Mapping[str, Any], Any]:
+    """Select the winning adopted candidate from ``passing`` ``(decision, candidate)`` pairs.
+
+    Precedence:
+    1. Strictly highest ``adoption_reason_rank`` (e.g. ``improved`` > ``pareto_improvement`` >
+       ``feasibility_improvement`` > ``pareto_speedup`` / ``pareto_modularize``).
+    2. When top-ranked winners are ``improved`` and within a tight near-tie
+       (``abs(delta_diff) <= near_tie_eps``, default ``0.001``), prefer a candidate that extracted
+       verified active ``scope='predictor'``/``'shared'`` ``modules/`` imported by ``template/``.
+    3. Otherwise highest suite ``delta``.
+    """
+
+    if not passing:
+        raise ValueError("passing must be non-empty")
+    eps = max(0.0, float(near_tie_eps))
+
+    def _delta_val(dec: Mapping[str, Any]) -> float:
+        d = _finite_float(dec.get("delta"))
+        return d if d is not None else float("-inf")
+
+    def _active_mods(dec: Mapping[str, Any]) -> int:
+        raw = dec.get("verified_predictor_modules_added")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+            return max(0, int(raw))
+        return 1 if bool(dec.get("extracted_active_modules")) else 0
+
+    max_rank = max(_effective_adoption_rank(dec) for dec, _ in passing)
+    top_rank_items = [(dec, cand) for dec, cand in passing if _effective_adoption_rank(dec) == max_rank]
+    best_delta = max(_delta_val(dec) for dec, _ in top_rank_items)
+    if max_rank == adoption_reason_rank("improved") and math.isfinite(best_delta):
+        near_tie_mod_items = [
+            (dec, cand)
+            for dec, cand in top_rank_items
+            if _active_mods(dec) > 0 and _delta_val(dec) >= best_delta - eps - _RATE_EPS
+        ]
+        if near_tie_mod_items:
+            return max(
+                near_tie_mod_items,
+                key=lambda item: (_delta_val(item[0]), _active_mods(item[0])),
+            )
+    return max(top_rank_items, key=lambda item: (_delta_val(item[0]), _active_mods(item[0])))
 
 
 @dataclass(frozen=True, slots=True)
@@ -440,7 +504,8 @@ class GatePolicy:
     pareto_speedup_noninf_eps: float = 0.002
     pareto_speedup_max_mean_drop: float = 0.001
     pareto_modularize_enabled: bool = True
-    pareto_modularize_min_reduction_ratio: float = 0.30
+    pareto_modularize_min_reduction_ratio: float = PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO
+    pareto_modularize_min_extracted_lines: int = PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES
     pareto_modularize_min_incumbent_lines: int = 500
     pareto_modularize_noninf_eps: float = 0.002
     pareto_modularize_max_mean_drop: float = 0.001
@@ -483,6 +548,7 @@ class GatePolicy:
                 pareto_speedup_max_mean_drop=gates.pareto_speedup_max_mean_drop,
                 pareto_modularize_enabled=gates.pareto_modularize_enabled,
                 pareto_modularize_min_reduction_ratio=gates.pareto_modularize_min_reduction_ratio,
+                pareto_modularize_min_extracted_lines=gates.pareto_modularize_min_extracted_lines,
                 pareto_modularize_min_incumbent_lines=gates.pareto_modularize_min_incumbent_lines,
                 pareto_modularize_noninf_eps=gates.pareto_modularize_noninf_eps,
                 pareto_modularize_max_mean_drop=gates.pareto_modularize_max_mean_drop,
@@ -512,7 +578,12 @@ class GatePolicy:
         ps_noninf = _finite_float(getattr(gates, "pareto_speedup_noninf_eps", 0.002))
         ps_max_drop = _finite_float(getattr(gates, "pareto_speedup_max_mean_drop", 0.001))
         pm_enabled = bool(getattr(gates, "pareto_modularize_enabled", True))
-        pm_ratio = _finite_float(getattr(gates, "pareto_modularize_min_reduction_ratio", 0.30))
+        pm_ratio = _finite_float(
+            getattr(gates, "pareto_modularize_min_reduction_ratio", PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO)
+        )
+        pm_extracted = _finite_float(
+            getattr(gates, "pareto_modularize_min_extracted_lines", PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES)
+        )
         pm_lines = _finite_float(getattr(gates, "pareto_modularize_min_incumbent_lines", 500))
         pm_noninf = _finite_float(getattr(gates, "pareto_modularize_noninf_eps", 0.002))
         pm_max_drop = _finite_float(getattr(gates, "pareto_modularize_max_mean_drop", 0.001))
@@ -534,7 +605,16 @@ class GatePolicy:
             pareto_speedup_noninf_eps=0.002 if ps_noninf is None else max(0.0, ps_noninf),
             pareto_speedup_max_mean_drop=0.001 if ps_max_drop is None else max(0.0, ps_max_drop),
             pareto_modularize_enabled=pm_enabled,
-            pareto_modularize_min_reduction_ratio=0.30 if pm_ratio is None else max(0.05, min(0.95, pm_ratio)),
+            pareto_modularize_min_reduction_ratio=(
+                PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO
+                if pm_ratio is None
+                else max(0.05, min(0.95, pm_ratio))
+            ),
+            pareto_modularize_min_extracted_lines=(
+                PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES
+                if pm_extracted is None
+                else max(1, int(pm_extracted))
+            ),
             pareto_modularize_min_incumbent_lines=500 if pm_lines is None else max(100, int(pm_lines)),
             pareto_modularize_noninf_eps=0.002 if pm_noninf is None else max(0.0, pm_noninf),
             pareto_modularize_max_mean_drop=0.001 if pm_max_drop is None else max(0.0, pm_max_drop),
@@ -661,6 +741,7 @@ def evaluate_pareto_modularize(
     incumbent_predictor_lines: int | None,
     candidate_predictor_lines: int | None,
     verified_predictor_modules_added: int = 0,
+    active_predictor_modules_imported: bool | None = None,
     hard_gates_passed: bool = True,
     score_reason: str | None = None,
 ) -> bool:
@@ -669,15 +750,19 @@ def evaluate_pareto_modularize(
     Returns ``True`` iff ALL hold:
     - ``policy.pareto_modularize_enabled`` is True and all hard safety/probe/diagnostic/regression gates passed;
     - failure is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``);
-    - candidate added >= 1 verified ``scope='predictor'`` (or ``shared``) module;
+    - candidate added >= 1 verified active ``scope='predictor'`` (or ``shared``) module imported by
+      ``template/predictor.py`` (unless ``active_predictor_modules_imported`` is omitted for legacy callers);
     - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 500);
-    - ``predictor.py`` line count dropped by >= ``policy.pareto_modularize_min_reduction_ratio`` (default 30%);
+    - ``predictor.py`` line count dropped by >= ``policy.pareto_modularize_min_reduction_ratio`` (default 15%)
+      OR extracted >= ``policy.pareto_modularize_min_extracted_lines`` (default 100 lines);
     - ``ci_lo >= -policy.pareto_modularize_noninf_eps`` and ``mean_delta >= -policy.pareto_modularize_max_mean_drop``.
     """
 
     if not policy.pareto_modularize_enabled or not bool(hard_gates_passed):
         return False
     if int(verified_predictor_modules_added or 0) < 1:
+        return False
+    if active_predictor_modules_imported is False:
         return False
     if incumbent_predictor_lines is None or candidate_predictor_lines is None:
         return False
@@ -694,12 +779,15 @@ def evaluate_pareto_modularize(
             return False
     elif delta_v > float(policy.min_delta) and ci_lo_v > 0.0:
         return False
-    reduction_ratio = float(inc_l - cand_l) / float(inc_l)
+    lines_reduced = inc_l - cand_l
+    reduction_ratio = float(lines_reduced) / float(inc_l)
     min_red = max(0.05, float(policy.pareto_modularize_min_reduction_ratio))
+    min_ext = max(1, int(policy.pareto_modularize_min_extracted_lines))
     noninf_eps = max(0.0, float(policy.pareto_modularize_noninf_eps))
     max_drop = max(0.0, float(policy.pareto_modularize_max_mean_drop))
+    size_qualified = (reduction_ratio + _RATE_EPS >= min_red) or (lines_reduced >= min_ext)
     return bool(
-        reduction_ratio + _RATE_EPS >= min_red
+        size_qualified
         and ci_lo_v + _RATE_EPS >= -noninf_eps
         and delta_v + _RATE_EPS >= -max_drop
     )
@@ -1584,6 +1672,7 @@ class LocalCollapseVerdict:
     collapsed_cells: list[dict[str, Any]] = field(default_factory=list)
     tiny_n_tasks: list[dict[str, Any]] = field(default_factory=list)
     tiny_n_cells: list[dict[str, Any]] = field(default_factory=list)
+    sparse_cushioned_tasks: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def has_blocking_collapse(self) -> bool:
@@ -1625,6 +1714,11 @@ def check_local_collapse(
     explosive_rmse_ratio: float = 20.0,
     skipped_empty: Iterable[str] | None = None,
     task_origins_fallback: Mapping[str, int] | None = None,
+    sparse_hard_floor: float = LOCAL_TASK_SPARSE_HARD_FLOOR,
+    sparse_ref_origins: int = LOCAL_TASK_SPARSE_REF_ORIGINS,
+    sparse_max_cushion: float = LOCAL_TASK_SPARSE_MAX_CUSHION,
+    sparse_se_scale: float = LOCAL_TASK_SPARSE_SE_SCALE,
+    enable_sparse_cushion: bool = True,
 ) -> LocalCollapseVerdict:
     """Single-source-of-truth local task/cell collapse guard shared by screening and candidate validation.
 
@@ -1636,12 +1730,17 @@ def check_local_collapse(
       or ``rmse > explosive_rmse_ratio * baseline_rmse``): always hard-blocked regardless of ``n``.
     - Severe finite drawdown on tiny samples (``0 < n < min_cell_n``): downgraded to non-blocking
       ``tiny_n_tasks`` / ``tiny_n_cells`` warnings; ``n >= min_cell_n`` (or unknown ``n``) hard-blocks.
+    - Bounded statistical small-n cushion on sparse tasks (``min_cell_n <= n_eff < sparse_ref_origins``):
+      when suite mean delta is strictly positive, relaxes ``task_floor`` by a bounded ``1/sqrt(n)``
+      SE cushion while ALWAYS hard-blocking explosive collapse (``< sparse_hard_floor``, default ``-0.15``)
+      or large-n collapse (``n_eff >= sparse_ref_origins``).
     """
 
     collapsed_tasks: list[dict[str, Any]] = []
     collapsed_cells: list[dict[str, Any]] = []
     tiny_n_tasks: list[dict[str, Any]] = []
     tiny_n_cells: list[dict[str, Any]] = []
+    sparse_cushioned_tasks: list[dict[str, Any]] = []
 
     if not isinstance(reports, Mapping):
         return LocalCollapseVerdict()
@@ -1649,6 +1748,28 @@ def check_local_collapse(
     ref_map: Mapping[str, Any] = reference if isinstance(reference, Mapping) else {}
     skipped_set = {str(tid) for tid in (skipped_empty or ())}
     origins_fb: Mapping[str, int] = task_origins_fallback if isinstance(task_origins_fallback, Mapping) else {}
+
+    # Compute suite mean delta across eligible ok tasks so sparse-task small-n cushion only unlocks
+    # when overall suite performance is strictly positive.
+    suite_deltas: list[float] = []
+    for t_id_s, t_rep_s in sorted(reports.items(), key=lambda item: str(item[0])):
+        tid_str = str(t_id_s)
+        if not isinstance(t_rep_s, Mapping) or tid_str in skipped_set:
+            continue
+        if "status" in t_rep_s:
+            raw_st_s = str(t_rep_s.get("status") or "").strip().lower()
+            if raw_st_s and raw_st_s != "ok":
+                continue
+        sc_s = _finite_float(t_rep_s.get("score"))
+        if sc_s is None:
+            continue
+        ref_s = ref_map.get(tid_str) if isinstance(ref_map.get(tid_str), Mapping) else None
+        inc_s = _finite_float(ref_s.get("score")) if isinstance(ref_s, Mapping) else None
+        suite_deltas.append(sc_s - (inc_s if inc_s is not None else 0.0))
+    suite_mean_delta: float | None = (
+        (sum(suite_deltas) / len(suite_deltas)) if suite_deltas else None
+    )
+    eff_sparse_hard_floor = min(float(task_floor), float(sparse_hard_floor))
 
     for t_id_raw, t_rep in sorted(reports.items(), key=lambda item: str(item[0])):
         t_id = str(t_id_raw)
@@ -1674,6 +1795,27 @@ def check_local_collapse(
             fb_orig = _exact_int(origins_fb.get(t_id))
             if fb_orig is not None and fb_orig > 0:
                 task_origins = fb_orig
+
+        # Effective eligible origin count for sparse-site statistical cushion (respects sparse cell
+        # eligibility when calendar stage size exceeds actual sensor-eligible origins).
+        pos_cell_elig = sorted(
+            v
+            for _, c_item in cell_entries
+            if (v := _exact_int(c_item.get("eligible"))) is not None and v > 0
+        )
+        if not pos_cell_elig:
+            pos_cell_elig = sorted(
+                v
+                for _, c_item in cell_entries
+                if (v := _exact_int(c_item.get("n"))) is not None and v > 0
+            )
+        if pos_cell_elig:
+            med_elig = pos_cell_elig[len(pos_cell_elig) // 2]
+            eff_eligible_origins: int | None = (
+                min(task_origins, med_elig) if task_origins is not None else med_elig
+            )
+        else:
+            eff_eligible_origins = task_origins
 
         ref_t = ref_map.get(t_id) if isinstance(ref_map.get(t_id), Mapping) else None
         inc_sc = _finite_float(ref_t.get("score")) if isinstance(ref_t, Mapping) else None
@@ -1715,7 +1857,33 @@ def check_local_collapse(
             if task_origins is not None and task_origins < int(min_cell_n):
                 tiny_n_tasks.append(task_finding)
             else:
-                collapsed_tasks.append(task_finding)
+                sparse_cushioned = False
+                if (
+                    enable_sparse_cushion
+                    and suite_mean_delta is not None
+                    and suite_mean_delta > 0.0
+                    and eff_eligible_origins is not None
+                    and int(min_cell_n) <= eff_eligible_origins < int(sparse_ref_origins)
+                    and t_sc >= eff_sparse_hard_floor - _RATE_EPS
+                ):
+                    raw_cushion = float(sparse_se_scale) * (
+                        (1.0 / math.sqrt(float(eff_eligible_origins)))
+                        - (1.0 / math.sqrt(float(sparse_ref_origins)))
+                    )
+                    cushion = min(max(0.0, float(sparse_max_cushion)), max(0.0, raw_cushion))
+                    cushioned_floor = max(eff_sparse_hard_floor, eff_task_floor - cushion)
+                    if t_sc >= cushioned_floor - _RATE_EPS:
+                        sparse_cushioned = True
+                        sparse_cushioned_tasks.append({
+                            **task_finding,
+                            "reason": "sparse_small_n_cushioned",
+                            "eligible_origins": eff_eligible_origins,
+                            "cushioned_floor": round(cushioned_floor, 6),
+                            "cushion": round(cushion, 6),
+                            "suite_mean_delta": round(suite_mean_delta, 6),
+                        })
+                if not sparse_cushioned:
+                    collapsed_tasks.append(task_finding)
 
         ref_cell_map: dict[str, float] = {}
         if isinstance(ref_t, Mapping):
@@ -1838,6 +2006,7 @@ def check_local_collapse(
         collapsed_cells=collapsed_cells,
         tiny_n_tasks=tiny_n_tasks,
         tiny_n_cells=tiny_n_cells,
+        sparse_cushioned_tasks=sparse_cushioned_tasks,
     )
 
 
@@ -1984,6 +2153,13 @@ __all__ = [
     "CALIBRATED_PROBE_RATCHET_CAP",
     "LEXICOGRAPHIC_CATASTROPHIC_DROP_MULT",
     "LEXICOGRAPHIC_MIN_TASK_FLOOR",
+    "LOCAL_TASK_SPARSE_HARD_FLOOR",
+    "LOCAL_TASK_SPARSE_MAX_CUSHION",
+    "LOCAL_TASK_SPARSE_REF_ORIGINS",
+    "LOCAL_TASK_SPARSE_SE_SCALE",
+    "PARETO_MODULARIZE_DEFAULT_MIN_EXTRACTED_LINES",
+    "PARETO_MODULARIZE_DEFAULT_MIN_REDUCTION_RATIO",
+    "PARETO_MODULARIZE_NEAR_TIE_EPS",
     "CandidateValidityVerdict",
     "CellVerdict",
     "Decision",
@@ -2000,4 +2176,5 @@ __all__ = [
     "is_probe_record_feasible",
     "lexicographic_dominates_infeasible",
     "objective_interval",
+    "select_winning_adoption",
 ]

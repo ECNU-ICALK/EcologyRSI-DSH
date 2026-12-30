@@ -102,7 +102,16 @@ _CANONICAL_DIMENSION_DIRECTIVES: dict[str, tuple[str, str]] = {
         DIMENSION_LABELS.get("harness_workflow", "内循环指令、技能、经验、钩子与流程"),
         "侧重优化内循环诊断流程、技能脚本或提交前护栏以提升样本内实验效率与本地验证可靠性。",
     ),
+    "modular_capability": (
+        "Mode A 模块化能力封装与建模增强（modules/）",
+        '调用 `scaffold_module(..., scope="predictor")` 将可跨任务复用的确定性原语封装至 `modules/<id>/`'
+        "（附 `contract_test.py` 并由 `template/predictor.py` 经 `harness_modules` 导入调用），"
+        "在精简主文件复杂度的同时推进建模性能提升（完全保留快速通道资格）。",
+    ),
 }
+
+MODULAR_CHARTER_MIN_LINES = 500
+MODULAR_CHARTER_PLATEAU_LINES = 800
 
 
 def _is_strictly_horizon_dominated(
@@ -127,6 +136,10 @@ def assign_beam_branch_charters(
     coverage_audit: Mapping[str, Any] | None = None,
     fast_track_active: bool = False,
     model_tools_enabled: bool = False,
+    incumbent_predictor_lines: int = 0,
+    incumbent_module_count: int = 0,
+    stagnant_rounds: int = 0,
+    monolith_growing: bool = False,
 ) -> list[dict[str, Any]]:
     """Assign complementary primary mechanism-axis focus themes across parallel beam branches.
 
@@ -134,6 +147,11 @@ def assign_beam_branch_charters(
     ``harness_workflow`` under template-only fast-track), gives each parallel branch a distinct suggested
     ``dimension`` focus, and encourages complementary exploration while permitting cross-axis synthesis when
     empirical evidence warrants.
+
+    Whenever ``incumbent_predictor_lines >= 500`` and ``incumbent_module_count == 0`` (or
+    ``incumbent_predictor_lines >= 800`` with a growing monolith or plateau ``stagnant_rounds >= 1``),
+    actively assigns a ``modular_capability`` charter to slot #2 (when ``n_branches >= 2``, preserving
+    ``fast_track`` eligibility!) so 2-candidate runs reliably activate Mode A ``modules/<id>/``.
     """
 
     count = max(1, int(n_branches))
@@ -210,6 +228,21 @@ def assign_beam_branch_charters(
             ranked_dims[0], ranked_dims[1] = ranked_dims[1], ranked_dims[0]
 
     assigned: list[tuple[str, str, str]] = [ranked_dims[i % len(ranked_dims)] for i in range(count)]
+
+    pred_l = max(0, int(incumbent_predictor_lines or 0))
+    mod_cnt = max(0, int(incumbent_module_count or 0))
+    stag = max(0, int(stagnant_rounds or 0))
+    need_modular_charter = bool(
+        (pred_l >= MODULAR_CHARTER_MIN_LINES and mod_cnt == 0)
+        or (pred_l >= MODULAR_CHARTER_PLATEAU_LINES and (stag >= 1 or monolith_growing))
+    )
+    if need_modular_charter and count >= 2:
+        mod_lbl, mod_desc = _CANONICAL_DIMENSION_DIRECTIVES["modular_capability"]
+        if model_tools_enabled and canonical_exploration_dimension(assigned[1][0]) == "nonlinear_model":
+            # Keep Mode B model-family exploration active on branch 0 while giving slot #2 modular_capability
+            assigned[0] = assigned[1]
+        assigned[1] = ("modular_capability", mod_lbl, mod_desc)
+
     charters: list[dict[str, Any]] = []
     for idx in range(count):
         dim_id, lbl, desc = assigned[idx]
@@ -230,6 +263,21 @@ def assign_beam_branch_charters(
         lines = [
             f"- **建议优先主攻方向**：`{dim_id}`（{lbl}）—— {desc}",
         ]
+        if dim_id == "modular_capability":
+            lines.append(
+                f"- **Mode A 模块化任务书（当前 `predictor.py` {pred_l} 行、`modules/` {mod_cnt} 个）**："
+                '请调用 `scaffold_module(..., scope="predictor")` 封装至少 1 个通用跨任务确定性原语至 '
+                "`modules/<id>/`（附 `contract_test.py` 并由 `template/predictor.py` 经 `harness_modules` 导入调用），"
+                "同步推进建模性能改进；`scope=\"predictor\"` **保留自动快速通道**，"
+                "精简 `>= 15%`（或抽离 `>= 100` 行）可触发 `pareto_modularize`，"
+                "主指标 `improved` 接近打平（`|Δ差| <= 0.001`）时优先采纳含已验活跃 `modules/` 的候选。"
+            )
+        elif need_modular_charter and count == 1:
+            lines.append(
+                f"- **Mode A 模块化抽离建议（当前 `predictor.py` {pred_l} 行、`modules/` {mod_cnt} 个）**："
+                '可在推进本轴建模的同时调用 `scaffold_module(..., scope="predictor")` '
+                "抽离通用确定性原语至 `modules/<id>/`（附 `contract_test.py`，保留快速通道）。"
+            )
         if is_inc_fork:
             lines.append(
                 "- **同源在任分叉互补侧重**：本分支与分支 1 共享同一在任起点，建议优先沿着上述机制方向探索与分支 1 "
@@ -246,6 +294,12 @@ def assign_beam_branch_charters(
             "label": lbl,
             "directive": desc,
             "incumbent_fork": is_inc_fork,
+            "modular_capability": dim_id == "modular_capability",
+            "preserves_fast_track": (
+                True
+                if dim_id == "modular_capability"
+                else (not fast_track_active or dim_id != "harness_workflow")
+            ),
             "excluded_dimensions": [assigned[j][0] for j in range(count) if j != idx],
             "markdown": "\n".join(lines),
         })

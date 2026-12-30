@@ -3686,6 +3686,231 @@ def _extract_verified_inner_discoveries(
     return selected
 
 
+RECURRING_FAILED_PROBE_MIN_SHARE = 0.50
+RECURRING_FAILED_PROBE_MIN_TASKS = 2
+
+
+def _extract_failed_probe_names_from_obj(raw: Any) -> tuple[bool, list[str]]:
+    """Extract ``(observed, failed_probe_names)`` from an episode/candidate/decision probe summary."""
+
+    if not isinstance(raw, Mapping):
+        return False, []
+    src: Mapping[str, Any] = raw.get("summary") if isinstance(raw.get("summary"), Mapping) else raw
+    st = str(src.get("probe_status") or src.get("status") or "").strip().lower()
+    if st in ("skipped_inactive", "not_declared", "missing", "error"):
+        return False, []
+    observed = bool(
+        st in ("passed", "failed", "ok")
+        or src.get("probe_pass_rate") is not None
+        or src.get("pass_rate") is not None
+        or src.get("evaluated") is not None
+        or src.get("probe_passed") is not None
+        or "failed_probes" in src
+        or isinstance(src.get("probes"), Sequence)
+    )
+    if not observed:
+        return False, []
+    names_out: list[str] = []
+    seen_local: set[str] = set()
+
+    def _add_name(raw_name: Any) -> None:
+        if isinstance(raw_name, Mapping):
+            raw_name = raw_name.get("name")
+        s = str(raw_name or "").strip()
+        if not s or "<" in s or "=" in s:
+            return
+        if s not in seen_local:
+            seen_local.add(s)
+            names_out.append(s)
+
+    raw_failed = src.get("failed_probes")
+    if isinstance(raw_failed, Sequence) and not isinstance(raw_failed, (str, bytes)):
+        for item in raw_failed:
+            _add_name(item)
+    raw_probes = src.get("probes")
+    if isinstance(raw_probes, Sequence) and not isinstance(raw_probes, (str, bytes)):
+        for p_item in raw_probes:
+            if not isinstance(p_item, Mapping):
+                continue
+            p_st = str(p_item.get("status") or "").strip().lower()
+            if p_st.startswith("skipped"):
+                continue
+            if p_item.get("passed") is False:
+                _add_name(p_item.get("name"))
+    return True, names_out
+
+
+def collect_recurring_failed_probes(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    min_share: float = RECURRING_FAILED_PROBE_MIN_SHARE,
+    min_tasks: int = RECURRING_FAILED_PROBE_MIN_TASKS,
+) -> dict[str, Any]:
+    """Identify probes failing on >= ``min_share`` (default 50%) of observed tasks across the suite.
+
+    Prioritizes the latest measurements of the active ``incumbent`` (across both fast-track and
+    agent rounds, decisions, and episode records), falling back to the latest finished round's
+    observed tasks when incumbent probe telemetry is not yet populated.
+    """
+
+    done_rounds = _completed_rounds(view)
+    incumbent = str(view.get("incumbent") or "")
+    rec_map = records if isinstance(records, Mapping) else {}
+    inc_task_failed: dict[str, list[str]] = {}
+    fallback_task_failed: dict[str, list[str]] = {}
+
+    def _record_probe(target: dict[str, list[str]], tid: str, probe_obj: Any) -> None:
+        if not tid:
+            return
+        obs, fnames = _extract_failed_probe_names_from_obj(probe_obj)
+        if obs:
+            target[tid] = fnames
+
+    for round_ in done_rounds:
+        # 1) Inspect round episodes (agent + fast_track) chronologically so latest overwrites stale.
+        for item in round_episodes(round_):
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("task") or "")
+            if not tid:
+                continue
+            h_dig = str(item.get("harness") or "")
+            ep_id = str(item.get("episode") or "")
+            rec = rec_map.get(ep_id) if ep_id else None
+            probe_obj = item.get("probes")
+            if probe_obj is None and isinstance(rec, Mapping):
+                scored_r = rec.get("scored")
+                if isinstance(scored_r, Mapping):
+                    probe_obj = scored_r.get("probes")
+            if probe_obj is None:
+                continue
+            _record_probe(fallback_task_failed, tid, probe_obj)
+            if incumbent and h_dig == incumbent:
+                _record_probe(inc_task_failed, tid, probe_obj)
+
+        # 2) Inspect candidate decisions (decision.tasks[*].failed_probes & decision.probe_failures)
+        #    and candidate smoke task probes (especially relevant for fast-track adoptions).
+        for cand in round_.get("candidates") or ():
+            if not isinstance(cand, Mapping):
+                continue
+            c_dig = str(cand.get("digest") or "")
+            is_inc_cand = bool(incumbent and c_dig == incumbent)
+            dec = cand.get("decision")
+            if isinstance(dec, Mapping):
+                p_failures_map = dec.get("probe_failures")
+                t_rows = dec.get("tasks") or ()
+                for t_row in t_rows:
+                    if not isinstance(t_row, Mapping):
+                        continue
+                    tid = str(t_row.get("task") or "")
+                    if not tid:
+                        continue
+                    has_probe_signal = (
+                        t_row.get("probe_pass_rate") is not None
+                        or t_row.get("probe_passed") is not None
+                        or "failed_probes" in t_row
+                        or (isinstance(p_failures_map, Mapping) and tid in p_failures_map)
+                    )
+                    if not has_probe_signal:
+                        continue
+                    t_failed_raw: list[Any] = list(t_row.get("failed_probes") or ())
+                    if isinstance(p_failures_map, Mapping) and isinstance(p_failures_map.get(tid), Sequence):
+                        t_failed_raw.extend(p_failures_map[tid])
+                    probe_synth = {
+                        "probe_status": t_row.get("probe_status") or ("failed" if t_failed_raw else "passed"),
+                        "probe_pass_rate": t_row.get("probe_pass_rate"),
+                        "failed_probes": t_failed_raw,
+                    }
+                    _record_probe(fallback_task_failed, tid, probe_synth)
+                    if is_inc_cand:
+                        _record_probe(inc_task_failed, tid, probe_synth)
+                if isinstance(p_failures_map, Mapping):
+                    for tid_raw, f_list in p_failures_map.items():
+                        tid = str(tid_raw or "")
+                        if not tid or not isinstance(f_list, Sequence) or isinstance(f_list, (str, bytes)):
+                            continue
+                        probe_synth = {"probe_status": "failed", "failed_probes": list(f_list)}
+                        if tid not in fallback_task_failed:
+                            _record_probe(fallback_task_failed, tid, probe_synth)
+                        if is_inc_cand and tid not in inc_task_failed:
+                            _record_probe(inc_task_failed, tid, probe_synth)
+            smoke = cand.get("smoke")
+            if isinstance(smoke, Mapping) and isinstance(smoke.get("tasks"), Mapping):
+                for tid_raw, t_body in smoke["tasks"].items():
+                    tid = str(tid_raw or "")
+                    if not tid or not isinstance(t_body, Mapping):
+                        continue
+                    p_src = t_body.get("probes") if isinstance(t_body.get("probes"), Mapping) else t_body
+                    if tid not in fallback_task_failed:
+                        _record_probe(fallback_task_failed, tid, p_src)
+                    if is_inc_cand and tid not in inc_task_failed:
+                        _record_probe(inc_task_failed, tid, p_src)
+
+    task_map = inc_task_failed if len(inc_task_failed) >= max(1, int(min_tasks)) else fallback_task_failed
+    if (
+        inc_task_failed
+        and len(inc_task_failed) < max(1, int(min_tasks))
+        and len(fallback_task_failed) > len(inc_task_failed)
+    ):
+        task_map = {**fallback_task_failed, **inc_task_failed}
+    total_tasks = len(task_map)
+    if total_tasks < max(1, int(min_tasks)):
+        return {"total_tasks": total_tasks, "recurring": []}
+
+    probe_to_tasks: dict[str, list[str]] = {}
+    for tid in sorted(task_map):
+        for pname in task_map[tid]:
+            probe_to_tasks.setdefault(pname, []).append(tid)
+
+    eff_share = max(0.0, min(1.0, float(min_share)))
+    recurring: list[dict[str, Any]] = []
+    for pname, tids in probe_to_tasks.items():
+        share = len(tids) / float(total_tasks)
+        if share + 1e-9 >= eff_share:
+            recurring.append({
+                "probe": pname,
+                "failed_tasks": len(tids),
+                "total_tasks": total_tasks,
+                "failure_rate": round(share, 4),
+                "tasks": list(tids),
+            })
+    recurring.sort(key=lambda item: (-int(item["failed_tasks"]), str(item["probe"])))
+    return {
+        "total_tasks": total_tasks,
+        "recurring": recurring,
+    }
+
+
+def _render_recurring_failed_probes_section(
+    view: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[str]:
+    summary = collect_recurring_failed_probes(view, records)
+    recurring = summary.get("recurring") or ()
+    if not recurring:
+        return []
+    out = [
+        "### 跨任务高频失效探针根因靶点（Recurring Failed Probes · ≥50% 任务共现）",
+        "",
+        "以下反事实/结构探针在 **≥ 50% 的观测任务**上重复失效，属于跨任务系统性结构缺陷"
+        "（非单任务随机噪声），请将其列为本代**首要结构根因修复目标**"
+        "（基于 `spec['columns']` 角色与 `spec['future_pairings']` 修复通用因果/耦合通路，严禁按任务打补丁）：",
+        "",
+        "| 失效探针名称 | 失效任务 / 观测任务 | 跨任务失效率 | 受影响任务样本 |",
+        "|---|---:|---:|---|",
+    ]
+    for row in recurring[:8]:
+        sample_tasks = "、".join(f"`{t}`" for t in row["tasks"][:4])
+        extra = f" 等 {len(row['tasks'])} 项" if len(row["tasks"]) > 4 else ""
+        out.append(
+            f"| `{row['probe']}` | {row['failed_tasks']} / {row['total_tasks']} | "
+            f"{row['failure_rate']:.0%} | {sample_tasks}{extra} |"
+        )
+    out.append("")
+    return out
+
+
 def triage(
     view: dict[str, Any],
     records: dict[str, dict[str, Any]],
@@ -3966,6 +4191,10 @@ def triage(
             *latest_diag_blocks,
             "",
         ]
+
+    recurring_probe_lines = _render_recurring_failed_probes_section(view, records)
+    if recurring_probe_lines:
+        lines += recurring_probe_lines
 
     if not scored_items:
         lines.append("（暂无已评分回合可供分诊。）")
@@ -5309,10 +5538,12 @@ def render_modules_starter_guide() -> str:
         "",
         "## `pareto_modularize` 非劣化模块化采纳通道（≥500 行自动解锁）",
         "",
-        "- 当在任 `template/predictor.py` 达到 **≥ 500 行** 时，若候选通过新增已校验的 `scope = \"predictor\"` "
-        "模块将 `template/predictor.py` 精简 **≥ 30% 行数**，且通过全部硬门控（探针/诊断/单任务回归）并满足非劣化要求"
+        "- 当在任 `template/predictor.py` 达到 **≥ 500 行** 时，若候选通过新增已校验且被导入调用的 "
+        '`scope = "predictor"` 模块将 `template/predictor.py` 精简 **≥ 15% 行数（或抽离 ≥ 100 行）**，'
+        "且通过全部硬门控（探针/诊断/单任务回归）并满足非劣化要求"
         "（`mean_delta >= -0.001`、`ci_lo >= -0.002`），**即使主指标 `Δ ≈ 0` 也可走 `pareto_modularize` 通道采纳**"
-        "（rank 1，严格低于 `improved`，同时保留自动快速通道）。",
+        "（rank 1，严格低于 `improved`，同时保留自动快速通道）；"
+        "且当多个 `improved` 候选打平（`|Δ差| <= 0.001`）时优先采纳含已验活跃 `modules/` 的候选。",
         "",
         "## 最小 `ecogym.module/1` 清单示例（`module.toml`）",
         "",
@@ -5441,9 +5672,10 @@ def render_modules_evidence(
             lines.append(f"  - 反补丁依据：{mod['why_not_patch']}")
     lines.append("")
     lines.append(
-        "> 提示：当在任 `template/predictor.py` ≥ 500 行时，继续将可复用确定性逻辑抽离至已校验的 "
-        "`scope = \"predictor\"` 模块并精简 `predictor.py >= 30%` 行数，即使 `Δ ≈ 0` 也可触发 "
-        "`pareto_modularize` 非劣化采纳通道（rank 1，严格低于 `improved`，保留快速通道）。"
+        "> 提示：当在任 `template/predictor.py` ≥ 500 行时，继续将可复用确定性逻辑抽离至已校验且被导入的 "
+        "`scope = \"predictor\"` 模块并精简 `predictor.py >= 15%` 行数（或抽离 `>= 100` 行），即使 `Δ ≈ 0` 也可触发 "
+        "`pareto_modularize` 非劣化采纳通道（rank 1，严格低于 `improved`，保留快速通道）；"
+        "多个 `improved` 候选接近打平（`|Δ差| <= 0.001`）时优先采纳含已验活跃 `modules/` 的候选。"
     )
     lines.append("")
     if errored_ids or unused_ids:
@@ -5946,7 +6178,7 @@ def write_evidence(target: Path, *, ledger: Ledger, view: dict[str, Any], tasks:
     }
 
 
-__all__ = ["archive", "contrast_pairs", "contrasts", "episode_summary", "innovations", "lessons",
-           "model_artifacts_summary", "overview", "prior_runs", "program_diff", "related_runs",
-           "render_modules_evidence", "render_modules_starter_guide", "same_tasks", "transcript",
-           "triage", "version_label", "write_evidence"]
+__all__ = ["archive", "collect_recurring_failed_probes", "contrast_pairs", "contrasts", "episode_summary",
+           "innovations", "lessons", "model_artifacts_summary", "overview", "prior_runs", "program_diff",
+           "related_runs", "render_modules_evidence", "render_modules_starter_guide", "same_tasks",
+           "transcript", "triage", "version_label", "write_evidence"]
