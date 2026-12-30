@@ -1174,7 +1174,8 @@ class TestV19EpisodesModelsFixes(unittest.TestCase):
                     )
                 self.assertEqual(len(b._warmup_failures), 0)
 
-                # 3) Genuine worker execution timeout MUST trip circuit breaker
+                # 3) Shrunk-budget / transient worker TimeoutError MUST NOT trip circuit breaker,
+                #    while deterministic RuntimeError (e.g. CUDA OOM / loader crash) MUST trip it.
                 with (
                     patch.object(
                         b,
@@ -1182,6 +1183,29 @@ class TestV19EpisodesModelsFixes(unittest.TestCase):
                         side_effect=TimeoutError("model worker op 'forecast_tsfm' timed out after 5.0s"),
                     ),
                     self.assertRaises(TimeoutError),
+                ):
+                    b.warmup_stage_tsfm(
+                        "chronos2_univar",
+                        stage="val",
+                        columns=["y"],
+                        fit_time=fit_t,
+                        fit_values=fit_v,
+                        stage_time=st_t,
+                        stage_values=st_v,
+                        step="1h",
+                        spec=spec,
+                        context_length=8,
+                        timeout=5.0,
+                    )
+                self.assertEqual(len(b._warmup_failures), 0)
+
+                with (
+                    patch.object(
+                        b,
+                        "_worker_call_with_arrays",
+                        side_effect=RuntimeError("CUDA out of memory"),
+                    ),
+                    self.assertRaises(RuntimeError),
                 ):
                     b.warmup_stage_tsfm(
                         "chronos2_univar",

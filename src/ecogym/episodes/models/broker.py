@@ -167,6 +167,338 @@ class _ComputeSlotWaitTimeoutError(TimeoutError):
     """Raised when a worker call expires before execution while waiting for a compute slot lock."""
 
 
+_BROKER_THREAD_STATE = threading.local()
+
+
+def _current_broker_session_id() -> str | None:
+    sid = getattr(_BROKER_THREAD_STATE, "session_id", None)
+    return str(sid) if sid else None
+
+
+def _add_thread_gpu_slot_wait(seconds: float) -> None:
+    if seconds > 0.0:
+        cur = float(getattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds", 0.0) or 0.0)
+        _BROKER_THREAD_STATE.gpu_slot_wait_seconds = cur + float(seconds)
+
+
+class _FairSlotWaiter:
+    __slots__ = ("seq", "sid", "start_tag")
+
+    def __init__(self, start_tag: float, seq: int, sid: str) -> None:
+        self.start_tag = float(start_tag)
+        self.seq = int(seq)
+        self.sid = str(sid)
+
+
+class _FairSlotQueue:
+    """Start-Time Fair Queuing (SFQ) slot gate guaranteeing per-session fairness across a compute lane.
+
+    - Queries ``capacity_fn()`` dynamically so runtime capacity reconfigurations take effect immediately.
+    - Tracks virtual service finish time ``_last_finish[sid]`` per caller session; newly arriving or
+      under-served sessions (``last_finish < vclock``) receive immediate next-slot catch-up without
+      monopolizing consecutive turns, eliminating 300s-900s starvation during background storms.
+    - Raises ``_ComputeSlotWaitTimeoutError`` on slot-wait expiry (never opening TSFM circuit breakers).
+    """
+
+    def __init__(self, lane: str, capacity_fn: Callable[[], int]) -> None:
+        self.lane = str(lane)
+        self._capacity_fn = capacity_fn
+        self._cond = threading.Condition()
+        self._in_use = 0
+        self._vclock = 0.0
+        self._seq = 0
+        self._last_finish: dict[str, float] = {}
+        self._waiters: list[_FairSlotWaiter] = []
+        self._closed = False
+
+    def acquire(
+        self,
+        session_id: str | None = None,
+        *,
+        timeout: float | None = None,
+        cancel: threading.Event | None = None,
+    ) -> tuple[str, float, float]:
+        sid = str(session_id) if session_id else f"tid:{threading.get_ident()}"
+        eff_timeout = max(0.05, float(timeout)) if timeout is not None else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("ModelBroker is shut down")
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("model broker call cancelled")
+            prev_fin = self._last_finish.get(sid)
+            if prev_fin is None or prev_fin < self._vclock:
+                start_tag = max(0.0, self._vclock - 1e-6) if self._vclock > 0.0 else 0.0
+            else:
+                start_tag = prev_fin
+            self._seq += 1
+            cap = max(1, int(self._capacity_fn()))
+            if self._in_use < cap and not self._waiters:
+                self._in_use += 1
+                if start_tag > self._vclock:
+                    self._vclock = start_tag
+                return sid, start_tag, time.monotonic()
+
+            waiter = _FairSlotWaiter(start_tag=start_tag, seq=self._seq, sid=sid)
+            self._waiters.append(waiter)
+            try:
+                while True:
+                    if self._closed:
+                        raise RuntimeError("ModelBroker is shut down")
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError("model broker call cancelled")
+                    cap = max(1, int(self._capacity_fn()))
+                    if self._in_use < cap and self._waiters:
+                        best = min(self._waiters, key=lambda w: (w.start_tag, w.seq))
+                        if best is waiter:
+                            self._waiters.remove(waiter)
+                            self._in_use += 1
+                            if waiter.start_tag > self._vclock:
+                                self._vclock = waiter.start_tag
+                            return sid, waiter.start_tag, time.monotonic()
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            assert eff_timeout is not None
+                            raise _ComputeSlotWaitTimeoutError(
+                                f"timed out after {eff_timeout:.2f}s waiting for fair {self.lane} compute slot "
+                                f"(in_use={self._in_use}, capacity={cap})"
+                            )
+                        wait_slice = min(0.1, rem)
+                    else:
+                        wait_slice = 0.1
+                    self._cond.wait(timeout=wait_slice)
+            except BaseException:
+                with contextlib.suppress(ValueError):
+                    self._waiters.remove(waiter)
+                self._cond.notify_all()
+                raise
+
+    def release(
+        self,
+        sid: str,
+        start_tag: float,
+        acquired_at: float,
+        *,
+        extra_sessions: Sequence[str] = (),
+    ) -> None:
+        dur = max(0.001, time.monotonic() - float(acquired_at))
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            all_sids = {str(sid)}
+            for extra in extra_sessions:
+                if extra:
+                    all_sids.add(str(extra))
+            share = max(0.001, dur / float(max(1, len(all_sids))))
+            base_v = max(self._vclock, float(start_tag))
+            for s in all_sids:
+                prev = self._last_finish.get(s, 0.0)
+                s_base = max(base_v, prev)
+                self._last_finish[s] = s_base + share
+            if self._in_use == 0 and not self._waiters:
+                self._vclock = 0.0
+                self._last_finish.clear()
+            elif len(self._last_finish) > 256:
+                active_wait_sids = {w.sid for w in self._waiters}
+                for old_s in [
+                    k
+                    for k, fin in self._last_finish.items()
+                    if fin <= self._vclock and k not in active_wait_sids
+                ]:
+                    self._last_finish.pop(old_s, None)
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class _BatchCancelView:
+    """Cancel view that triggers only when EVERY live item in a coalesced batch is cancelled."""
+
+    __slots__ = ("_cancels",)
+
+    def __init__(self, cancels: Sequence[threading.Event | None]) -> None:
+        self._cancels = tuple(cancels)
+
+    def is_set(self) -> bool:
+        if not self._cancels:
+            return False
+        return all(c is not None and c.is_set() for c in self._cancels)
+
+
+class _PendingTsfmItem:
+    __slots__ = (
+        "cache_key",
+        "cancel",
+        "cancelled",
+        "cov",
+        "deadline",
+        "device_used",
+        "done",
+        "eff_cache",
+        "eff_device",
+        "eff_params",
+        "error",
+        "f2p",
+        "fut",
+        "hist",
+        "key_meta",
+        "model_id",
+        "requeue",
+        "result_fc",
+        "session_id",
+        "single_lru_key",
+        "spec",
+    )
+
+    def __init__(
+        self,
+        *,
+        cache_key: str,
+        single_lru_key: tuple[str, str],
+        hist: np.ndarray,
+        cov: np.ndarray | None,
+        fut: np.ndarray | None,
+        f2p: np.ndarray | None,
+        spec: dict[str, Any],
+        eff_params: dict[str, Any],
+        key_meta: dict[str, Any],
+        eff_cache: ModelCache,
+        eff_device: str,
+        model_id: str,
+        session_id: str,
+        deadline: float,
+        cancel: threading.Event | None,
+    ) -> None:
+        self.cache_key = cache_key
+        self.single_lru_key = single_lru_key
+        self.hist = hist
+        self.cov = cov
+        self.fut = fut
+        self.f2p = f2p
+        self.spec = spec
+        self.eff_params = eff_params
+        self.key_meta = key_meta
+        self.eff_cache = eff_cache
+        self.eff_device = eff_device
+        self.model_id = model_id
+        self.session_id = session_id
+        self.deadline = deadline
+        self.cancel = cancel
+        self.done = threading.Event()
+        self.requeue = False
+        self.cancelled = False
+        self.result_fc: np.ndarray | None = None
+        self.device_used = ""
+        self.error: BaseException | None = None
+
+
+class _PendingTsfmBatch:
+    __slots__ = ("batch_key", "items", "sealed")
+
+    def __init__(self, batch_key: tuple[Any, ...], items: list[_PendingTsfmItem]) -> None:
+        self.batch_key = batch_key
+        self.items = items
+        self.sealed = False
+
+
+def _pack_tsfm_variable_batch(
+    hists: Sequence[np.ndarray],
+    *,
+    covs: Sequence[np.ndarray | None] | None = None,
+    futs: Sequence[np.ndarray | None] | None = None,
+    f2p: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Pack variable-length single-origin TSFM inputs into one right-aligned batched worker payload."""
+
+    n_items = len(hists)
+    if n_items == 0:
+        raise ValueError("cannot pack empty TSFM batch")
+    if n_items == 1:
+        in_arr: dict[str, np.ndarray] = {"history": np.ascontiguousarray(hists[0], dtype=np.float64)}
+        if covs is not None and covs[0] is not None:
+            in_arr["covariates"] = np.ascontiguousarray(covs[0], dtype=np.float64)
+        if futs is not None and futs[0] is not None:
+            in_arr["future_covariates"] = np.ascontiguousarray(futs[0], dtype=np.float64)
+            if f2p is not None:
+                in_arr["future_to_past_col_map"] = np.asarray(f2p, dtype=np.int32)
+        return in_arr
+
+    n_cols = int(hists[0].shape[1])
+    max_len = max(int(h.shape[0]) for h in hists)
+    windows = np.full((n_items, max_len, n_cols), np.nan, dtype=np.float64)
+    valid_lengths = np.empty(n_items, dtype=np.int64)
+    for i, h in enumerate(hists):
+        vlen = int(h.shape[0])
+        valid_lengths[i] = vlen
+        windows[i, max_len - vlen :, :] = h
+    packed: dict[str, np.ndarray] = {
+        "batch_windows": windows,
+        "valid_lengths": valid_lengths,
+    }
+    if covs is not None and any(c is not None for c in covs):
+        cov_dim = next(int(c.shape[-1]) for c in covs if c is not None)
+        cov_3d = np.full((n_items, max_len, cov_dim), np.nan, dtype=np.float64)
+        for i, c in enumerate(covs):
+            if c is None:
+                continue
+            c2 = np.asarray(c, dtype=np.float64)
+            if c2.ndim == 3:
+                c2 = c2[0]
+            elif c2.ndim == 1:
+                c2 = c2[:, None]
+            clen = min(max_len, int(c2.shape[0]))
+            cov_3d[i, max_len - clen :, :] = c2[-clen:, :]
+        packed["covariates"] = cov_3d
+    if futs is not None and all(f is not None for f in futs):
+        fut_list = []
+        for f in futs:
+            assert f is not None
+            fa = np.asarray(f, dtype=np.float64)
+            if fa.ndim == 1:
+                fa = fa[:, None]
+            fut_list.append(fa)
+        packed["future_covariates"] = np.ascontiguousarray(np.stack(fut_list, axis=0), dtype=np.float64)
+        if f2p is not None:
+            packed["future_to_past_col_map"] = np.asarray(f2p, dtype=np.int32)
+    return packed
+
+
+def _make_tsfm_batch_key(
+    model_id: str,
+    eff_device: str,
+    spec: Mapping[str, Any],
+    eff_params: Mapping[str, Any],
+    hist: np.ndarray,
+    cov: np.ndarray | None,
+    fut: np.ndarray | None,
+    f2p: np.ndarray | None,
+) -> tuple[Any, ...]:
+    """Build a strict compatibility key for coalescing concurrent single-origin TSFM misses."""
+
+    spec_fields = _extract_tsfm_cache_spec_fields(spec)
+    return (
+        str(model_id),
+        str(eff_device),
+        tuple(str(t) for t in (spec.get("targets") or ())),
+        tuple(int(h) for h in (spec.get("horizons") or (1,))),
+        int(hist.shape[1]),
+        (True, int(cov.shape[-1])) if cov is not None else (False, 0),
+        (True, tuple(int(d) for d in fut.shape)) if fut is not None else (False, ()),
+        tuple(int(v) for v in f2p.tolist()) if f2p is not None else None,
+        json.dumps(eff_params, sort_keys=True, separators=(",", ":"), default=str),
+        json.dumps(
+            {**spec_fields, "season_steps": spec.get("season_steps")},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ),
+    )
+
+
 _FALLBACK_GPU_LOCK = threading.Lock()
 _FALLBACK_CPU_MODEL_LOCK = threading.Lock()
 _GLOBAL_BROKER_LOCK = threading.Lock()
@@ -238,8 +570,18 @@ def _governor_slot(
                     slot_kwargs["timeout"] = max(0.05, float(timeout))
             except (TypeError, ValueError):
                 pass
-        with gov.slot(**slot_kwargs):
+        cm = gov.slot(**slot_kwargs)
+        try:
+            cm.__enter__()
+        except TimeoutError as exc:
+            raise _ComputeSlotWaitTimeoutError(str(exc)) from None
+        try:
             yield
+        except BaseException:
+            if not cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            cm.__exit__(None, None, None)
         return
 
     deadline = (time.monotonic() + max(0.05, float(timeout))) if timeout is not None else None
@@ -2184,7 +2526,7 @@ class _ResidentWorkerPool:
                         raise RuntimeError("model broker call cancelled")
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
-                        raise TimeoutError(
+                        raise _ComputeSlotWaitTimeoutError(
                             f"timed out waiting for {self.lane} worker[{idx}] after {eff_timeout:.1f}s"
                         )
                     self._cond.wait(timeout=min(0.2, rem))
@@ -2268,7 +2610,7 @@ class _ResidentWorkerPool:
                 # 3) All cap workers are busy; wait bounded by (timeout, cancel).
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    raise TimeoutError(
+                    raise _ComputeSlotWaitTimeoutError(
                         f"timed out waiting for free {self.lane} worker in pool (max_workers={cap}) "
                         f"after {eff_timeout:.1f}s"
                     )
@@ -3889,6 +4231,11 @@ class ModelBroker:
             lambda idx: self._make_resident_worker("gpu", idx),
             python_resolver=self._resolve_worker_python,
         )
+        self._gpu_fair_queue = _FairSlotQueue("gpu", lambda: _lane_pool_capacity("gpu"))
+        self._tsfm_coalesce_lock = threading.Lock()
+        self._tsfm_open_batches: dict[tuple[Any, ...], _PendingTsfmBatch] = {}
+        self._tsfm_max_coalesce_batch = 32
+        self._tsfm_coalesce_stats: dict[str, int] = {"batches": 0, "coalesced_items": 0, "dedup_hits": 0}
         self._resolved_gpu_device: str = ""
         self._handles_lock = threading.Lock()
         self._session_handles: dict[str, dict[str, dict[str, Any]]] = {}
@@ -4406,6 +4753,77 @@ class ModelBroker:
             )
         return total_closed
 
+    @contextlib.contextmanager
+    def _session_scope(self, session_id: str | None) -> Iterator[None]:
+        prev_sid = getattr(_BROKER_THREAD_STATE, "session_id", None)
+        prev_wait = getattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds", None)
+        if session_id is not None:
+            _BROKER_THREAD_STATE.session_id = str(session_id)
+        if prev_wait is None:
+            _BROKER_THREAD_STATE.gpu_slot_wait_seconds = 0.0
+        try:
+            yield
+        finally:
+            if prev_sid is None:
+                with contextlib.suppress(AttributeError):
+                    delattr(_BROKER_THREAD_STATE, "session_id")
+            else:
+                _BROKER_THREAD_STATE.session_id = prev_sid
+            if prev_wait is None:
+                with contextlib.suppress(AttributeError):
+                    delattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds")
+            else:
+                _BROKER_THREAD_STATE.gpu_slot_wait_seconds = prev_wait
+
+    @contextlib.contextmanager
+    def _fair_gpu_slot(
+        self,
+        session_id: str | None = None,
+        *,
+        timeout: float | None = None,
+        cancel: threading.Event | None = None,
+        extra_sessions_out: list[str] | None = None,
+    ) -> Iterator[None]:
+        """Acquire a fair per-session GPU checkout and the process-wide ``_gpu_slot`` (reentrant)."""
+
+        held_set: set[int] | None = getattr(_BROKER_THREAD_STATE, "gpu_fair_held_brokers", None)
+        if held_set is not None and id(self) in held_set:
+            yield
+            return
+        if held_set is None:
+            held_set = set()
+            _BROKER_THREAD_STATE.gpu_fair_held_brokers = held_set
+        eff_sid = str(session_id) if session_id else _current_broker_session_id()
+        eff_timeout = max(0.05, float(timeout)) if timeout is not None else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        t_wait0 = time.monotonic()
+        sid, start_tag, acq_at = self._gpu_fair_queue.acquire(
+            eff_sid,
+            timeout=eff_timeout,
+            cancel=cancel,
+        )
+        try:
+            rem_gov = (deadline - time.monotonic()) if deadline is not None else None
+            if rem_gov is not None and rem_gov <= 0.0:
+                raise _ComputeSlotWaitTimeoutError(
+                    f"timed out waiting for gpu compute slot after {eff_timeout:.1f}s"
+                )
+            gov_cm = _enter_slot(_gpu_slot, cancel=cancel, timeout=rem_gov)
+            with gov_cm:
+                _add_thread_gpu_slot_wait(max(0.0, time.monotonic() - t_wait0))
+                held_set.add(id(self))
+                try:
+                    yield
+                finally:
+                    held_set.discard(id(self))
+        finally:
+            self._gpu_fair_queue.release(
+                sid,
+                start_tag,
+                acq_at,
+                extra_sessions=tuple(extra_sessions_out or ()),
+            )
+
     def _worker_call_with_arrays(
         self,
         op: str,
@@ -4439,10 +4857,10 @@ class ModelBroker:
                 payload["resp_ipc"] = str(resp_path)
 
             slot_rem = max(0.1, call_deadline - time.monotonic())
-            slot_cm = _enter_slot(
-                _gpu_slot if eff_lane == "gpu" else _cpu_model_slot,
-                cancel=cancel,
-                timeout=slot_rem,
+            slot_cm = (
+                self._fair_gpu_slot(timeout=slot_rem, cancel=cancel)
+                if eff_lane == "gpu"
+                else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=slot_rem)
             )
             with slot_cm:
                 rem = call_deadline - time.monotonic()
@@ -4478,8 +4896,8 @@ class ModelBroker:
                                 )
                     rem_exec = call_deadline - time.monotonic()
                     if rem_exec <= 0.0:
-                        raise TimeoutError(
-                            f"model worker op {op!r} timed out after {eff_timeout:.1f}s"
+                        raise _ComputeSlotWaitTimeoutError(
+                            f"model worker op {op!r} timed out waiting for {eff_lane} worker after {eff_timeout:.1f}s"
                         )
                     result = worker.call(
                         payload,
@@ -4766,6 +5184,16 @@ class ModelBroker:
                 server.shutdown()
             with contextlib.suppress(Exception):
                 server.server_close()
+        self._gpu_fair_queue.close()
+        with self._tsfm_coalesce_lock:
+            pending_batches = list(self._tsfm_open_batches.values())
+            self._tsfm_open_batches.clear()
+            for pbatch in pending_batches:
+                pbatch.sealed = True
+                for pitem in pbatch.items:
+                    if not pitem.done.is_set():
+                        pitem.error = RuntimeError("ModelBroker is shut down")
+                        pitem.done.set()
         self._cpu_pool.stop(mark_closed=True)
         self._gpu_pool.stop(mark_closed=True)
         with self._stage_dense_stats_lock:
@@ -4893,6 +5321,255 @@ class ModelBroker:
         except Exception:
             return None
 
+    def _tsfm_coalesce_execute(
+        self,
+        *,
+        batch_key: tuple[Any, ...],
+        cache_key: str,
+        single_lru_key: tuple[str, str],
+        hist: np.ndarray,
+        cov: np.ndarray | None,
+        fut: np.ndarray | None,
+        f2p: np.ndarray | None,
+        spec: Mapping[str, Any],
+        eff_params: dict[str, Any],
+        key_meta: dict[str, Any],
+        eff_cache: ModelCache,
+        eff_device: str,
+        model_id: str,
+        session_id: str | None,
+        timeout: float,
+        cancel: threading.Event | None,
+        meta_out: dict[str, Any] | None,
+    ) -> tuple[dict[str, list[float]], bool]:
+        """Coalesce concurrent compatible single-origin TSFM misses into one batched GPU worker call."""
+
+        eff_sid = str(session_id) if session_id else (_current_broker_session_id() or f"tid:{threading.get_ident()}")
+        eff_timeout = max(0.05, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("model broker call cancelled")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise _ComputeSlotWaitTimeoutError(
+                    f"forecast_tsfm timed out waiting for gpu compute slot after {eff_timeout:.1f}s"
+                )
+            with self._tsfm_single_pred_lock:
+                ram_hit = self._tsfm_single_pred_lru.get(single_lru_key)
+                if ram_hit is not None:
+                    self._tsfm_single_pred_lru.move_to_end(single_lru_key)
+            if ram_hit is not None:
+                ram_fc, ram_dev = ram_hit
+                _record_meta_device(meta_out, ram_dev or _normalize_device_label(eff_device))
+                return _forecasts_matrix_to_dict(ram_fc, spec), True
+
+            my_item = _PendingTsfmItem(
+                cache_key=cache_key,
+                single_lru_key=single_lru_key,
+                hist=hist,
+                cov=cov,
+                fut=fut,
+                f2p=f2p,
+                spec=dict(spec),
+                eff_params=dict(eff_params),
+                key_meta=dict(key_meta),
+                eff_cache=eff_cache,
+                eff_device=eff_device,
+                model_id=model_id,
+                session_id=eff_sid,
+                deadline=deadline,
+                cancel=cancel,
+            )
+            my_batch: _PendingTsfmBatch | None = None
+            is_leader = False
+            with self._tsfm_coalesce_lock:
+                if self._closed:
+                    raise RuntimeError("ModelBroker is shut down")
+                open_batch = self._tsfm_open_batches.get(batch_key)
+                if (
+                    open_batch is not None
+                    and not open_batch.sealed
+                    and len(open_batch.items) < self._tsfm_max_coalesce_batch
+                ):
+                    open_batch.items.append(my_item)
+                    is_leader = False
+                else:
+                    my_batch = _PendingTsfmBatch(batch_key=batch_key, items=[my_item])
+                    self._tsfm_open_batches[batch_key] = my_batch
+                    is_leader = True
+
+            if not is_leader:
+                t_wait_f = time.monotonic()
+                while not my_item.done.is_set():
+                    if cancel is not None and cancel.is_set():
+                        with self._tsfm_coalesce_lock:
+                            my_item.cancelled = True
+                        if my_item.done.is_set() and not my_item.requeue:
+                            break
+                        raise RuntimeError("model broker call cancelled")
+                    rem_f = deadline - time.monotonic()
+                    if rem_f <= 0.0:
+                        with self._tsfm_coalesce_lock:
+                            my_item.cancelled = True
+                        if my_item.done.is_set() and not my_item.requeue:
+                            break
+                        raise _ComputeSlotWaitTimeoutError(
+                            f"forecast_tsfm timed out waiting in coalescing batch after {eff_timeout:.1f}s"
+                        )
+                    my_item.done.wait(timeout=min(0.1, rem_f))
+                _add_thread_gpu_slot_wait(max(0.0, time.monotonic() - t_wait_f))
+                if my_item.requeue:
+                    continue
+                if my_item.error is not None:
+                    raise my_item.error
+                assert my_item.result_fc is not None
+                _record_meta_device(meta_out, my_item.device_used or _normalize_device_label(eff_device))
+                return _forecasts_matrix_to_dict(my_item.result_fc, spec), False
+
+            assert my_batch is not None
+            extra_sids: list[str] = []
+            acquired_slot = False
+            try:
+                with self._fair_gpu_slot(
+                    eff_sid,
+                    timeout=rem,
+                    cancel=cancel,
+                    extra_sessions_out=extra_sids,
+                ):
+                    acquired_slot = True
+                    with self._tsfm_coalesce_lock:
+                        my_batch.sealed = True
+                        if self._tsfm_open_batches.get(batch_key) is my_batch:
+                            self._tsfm_open_batches.pop(batch_key, None)
+                        live_items = [it for it in my_batch.items if not it.cancelled]
+                    extra_sids.extend(sorted({it.session_id for it in live_items if it.session_id != eff_sid}))
+                    if not live_items:
+                        raise RuntimeError("model broker call cancelled")
+
+                    unique_miss: list[_PendingTsfmItem] = []
+                    groups_by_ck: dict[str, list[_PendingTsfmItem]] = {}
+                    for it in live_items:
+                        with self._tsfm_single_pred_lock:
+                            hit_now = self._tsfm_single_pred_lru.get(it.single_lru_key)
+                            if hit_now is not None:
+                                self._tsfm_single_pred_lru.move_to_end(it.single_lru_key)
+                        if hit_now is not None:
+                            it.result_fc = hit_now[0]
+                            it.device_used = hit_now[1]
+                            it.done.set()
+                            continue
+                        if it.cache_key not in groups_by_ck:
+                            groups_by_ck[it.cache_key] = [it]
+                            unique_miss.append(it)
+                        else:
+                            groups_by_ck[it.cache_key].append(it)
+
+                    if unique_miss:
+                        n_u = len(unique_miss)
+                        packed_arrays = _pack_tsfm_variable_batch(
+                            [it.hist for it in unique_miss],
+                            covs=[it.cov for it in unique_miss],
+                            futs=[it.fut for it in unique_miss],
+                            f2p=unique_miss[0].f2p,
+                        )
+                        now_exec = time.monotonic()
+                        exec_rem = max(
+                            0.1,
+                            max((it.deadline - now_exec) for it in live_items),
+                        )
+                        batch_cancel: Any = (
+                            cancel
+                            if len(live_items) == 1
+                            else _BatchCancelView([it.cancel for it in live_items])
+                        )
+                        try:
+                            res, out_arrays = self._worker_call_with_arrays(
+                                "forecast_tsfm",
+                                {"model_id": model_id, "spec": dict(spec), "params": dict(eff_params)},
+                                packed_arrays,
+                                expect_out_arrays=True,
+                                device=eff_device,
+                                timeout=exec_rem,
+                                cancel=batch_cancel,
+                            )
+                        except BaseException as exc:
+                            for grp in groups_by_ck.values():
+                                for it in grp:
+                                    it.error = exc
+                                    it.done.set()
+                            raise
+
+                        self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
+                        raw_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64)
+                        dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+                        if n_u == 1:
+                            fc_list = [raw_fc[0] if raw_fc.ndim == 3 else raw_fc]
+                        else:
+                            fc_list = [np.ascontiguousarray(raw_fc[i], dtype=np.float64) for i in range(n_u)]
+
+                        if len(live_items) > 1:
+                            with self._tsfm_coalesce_lock:
+                                self._tsfm_coalesce_stats["batches"] += 1
+                                self._tsfm_coalesce_stats["coalesced_items"] += len(live_items)
+                                self._tsfm_coalesce_stats["dedup_hits"] += max(0, len(live_items) - n_u)
+
+                        for idx_u, u_item in enumerate(unique_miss):
+                            fc_u = np.ascontiguousarray(fc_list[idx_u], dtype=np.float64)
+                            written_roots: set[str] = set()
+                            for grp_item in groups_by_ck[u_item.cache_key]:
+                                root_str = str(grp_item.eff_cache.root.resolve())
+                                if root_str not in written_roots:
+                                    written_roots.add(root_str)
+                                    grp_item.eff_cache.put(
+                                        "infer",
+                                        grp_item.cache_key,
+                                        {"forecasts": fc_u},
+                                        meta={
+                                            **grp_item.key_meta,
+                                            **({"device_used": dev_used} if dev_used else {}),
+                                        },
+                                    )
+                                    with self._tsfm_single_pred_lock:
+                                        self._tsfm_single_pred_lru[grp_item.single_lru_key] = (fc_u, dev_used)
+                                        self._tsfm_single_pred_lru.move_to_end(grp_item.single_lru_key)
+                                        while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
+                                            self._tsfm_single_pred_lru.popitem(last=False)
+                                grp_item.result_fc = fc_u
+                                grp_item.device_used = dev_used
+                                grp_item.done.set()
+            except BaseException:
+                if not acquired_slot:
+                    with self._tsfm_coalesce_lock:
+                        my_item.cancelled = True
+                        my_batch.sealed = True
+                        if self._tsfm_open_batches.get(batch_key) is my_batch:
+                            self._tsfm_open_batches.pop(batch_key, None)
+                        for other in my_batch.items:
+                            if other is not my_item and not other.done.is_set():
+                                other.requeue = True
+                                other.done.set()
+                else:
+                    with self._tsfm_coalesce_lock:
+                        for other in my_batch.items:
+                            if not other.done.is_set():
+                                other.requeue = True
+                                other.done.set()
+                raise
+
+            if my_item.error is not None:
+                raise my_item.error
+            assert my_item.result_fc is not None
+            _record_meta_device(meta_out, my_item.device_used or _normalize_device_label(eff_device))
+            return _forecasts_matrix_to_dict(my_item.result_fc, spec), False
+
+    def tsfm_coalesce_stats(self) -> dict[str, int]:
+        """Return dynamic micro-batching statistics for concurrent single-origin TSFM misses."""
+
+        with self._tsfm_coalesce_lock:
+            return dict(self._tsfm_coalesce_stats)
+
     def forecast_tsfm(
         self,
         model_id: str,
@@ -4909,6 +5586,7 @@ class ModelBroker:
         cache: ModelCache | None = None,
         timeout: float = 300.0,
         cancel: threading.Event | None = None,
+        session_id: str | None = None,
         meta_out: dict[str, Any] | None = None,
     ) -> tuple[dict[str, list[float]], bool]:
         eff_cache = cache if cache is not None else self.cache
@@ -4934,6 +5612,7 @@ class ModelBroker:
         eff_params.pop("mask_future_roles", None)
 
         in_arrays: dict[str, np.ndarray] = {"history": hist}
+        cov_clean: np.ndarray | None = None
         if covariates is not None:
             cov_arr = np.asarray(covariates, dtype=np.float64)
             if cov_arr.ndim == 1:
@@ -4943,6 +5622,9 @@ class ModelBroker:
             elif cov_arr.ndim == 3 and cov_arr.shape[1] > hist.shape[0]:
                 cov_arr = cov_arr[:, -hist.shape[0] :, :]
             in_arrays["covariates"] = cov_arr
+            cov_clean = cov_arr
+        fut_clean: np.ndarray | None = None
+        f2p_clean: np.ndarray | None = None
         if future_covariates is not None:
             fcov_arr: np.ndarray | None = np.asarray(future_covariates, dtype=np.float64)
             if fcov_arr is not None and fcov_arr.ndim == 1:
@@ -4962,8 +5644,10 @@ class ModelBroker:
                     eff_params.pop("future_columns", None)
             if fcov_arr is not None and fcov_arr.size > 0:
                 in_arrays["future_covariates"] = fcov_arr
+                fut_clean = fcov_arr
                 if f2p_arr is not None:
                     in_arrays["future_to_past_col_map"] = f2p_arr
+                    f2p_clean = f2p_arr
             else:
                 eff_params.pop("future_columns", None)
 
@@ -5002,31 +5686,302 @@ class ModelBroker:
             _record_meta_device(meta_out, c_dev)
             return _forecasts_matrix_to_dict(fc_cached, spec), True
 
-        res, out_arrays = self._worker_call_with_arrays(
-            "forecast_tsfm",
-            {"model_id": model_id, "spec": dict(spec), "params": eff_params},
-            in_arrays,
-            expect_out_arrays=True,
-            device=eff_device,
+        batch_key = _make_tsfm_batch_key(
+            model_id, eff_device, spec, eff_params, hist, cov_clean, fut_clean, f2p_clean
+        )
+        return self._tsfm_coalesce_execute(
+            batch_key=batch_key,
+            cache_key=cache_key,
+            single_lru_key=single_lru_key,
+            hist=hist,
+            cov=cov_clean,
+            fut=fut_clean,
+            f2p=f2p_clean,
+            spec=spec,
+            eff_params=eff_params,
+            key_meta=key_meta,
+            eff_cache=eff_cache,
+            eff_device=eff_device,
+            model_id=model_id,
+            session_id=session_id,
             timeout=timeout,
             cancel=cancel,
+            meta_out=meta_out,
         )
+
+    def forecast_tsfm_batch(
+        self,
+        model_id: str,
+        history: np.ndarray,
+        spec: Mapping[str, Any],
+        origins: Sequence[int] | np.ndarray,
+        *,
+        covariates: np.ndarray | None = None,
+        future_covariates: np.ndarray | None = None,
+        future_to_past_col_map: Sequence[int] | None = None,
+        segment_id: np.ndarray | Sequence[int] | None = None,
+        context_length: int = 512,
+        params: Mapping[str, Any] | None = None,
+        cache_meta: Mapping[str, Any] | None = None,
+        device: str | None = None,
+        cache: ModelCache | None = None,
+        timeout: float = 300.0,
+        cancel: threading.Event | None = None,
+        session_id: str | None = None,
+        meta_out: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, list[float]]], bool]:
+        """Strictly-causal batched OOF TSFM forecasting over ``origins`` in ONE batched GPU call.
+
+        - Origin ``o`` sees strictly ``history[max(0, o + 1 - context_length) : o + 1]`` (zero future
+          leakage: rows ``> max(origins)`` are discarded prior to hashing, caching, and execution).
+        - Uses the exact same per-origin cache keys and RAM LRU as ``forecast_tsfm`` so overlapping
+          origins across stages or single-origin calls hit ``eff_cache`` in O(1).
+        - All unique cache misses execute together in ONE batched GPU worker call using the same
+          ``predict_quantiles`` / batched worker path as ``warmup_stage_tsfm``, then write back
+          per-origin cache entries.
+        """
+
+        eff_cache = cache if cache is not None else self.cache
+        eff_device = str(device or self.device).strip().lower()
+        self._validate_model_interface(str(model_id), "forecast_tsfm")
+        origins_arr = np.asarray(origins, dtype=np.int64).reshape(-1)
+        if origins_arr.size == 0:
+            if meta_out is not None:
+                meta_out["cache_hits"] = 0
+                meta_out["cache_misses"] = 0
+            return [], True
+
+        hist_2d = np.asarray(history, dtype=np.float64)
+        if hist_2d.ndim == 1:
+            hist_2d = hist_2d[:, None]
+        if hist_2d.ndim != 2 or hist_2d.shape[0] <= 0:
+            raise ValueError(f"forecast_tsfm_batch requires non-empty 2D history, got {hist_2d.shape}")
+        n_rows = int(hist_2d.shape[0])
+        min_o = int(np.min(origins_arr))
+        max_o = int(np.max(origins_arr))
+        if min_o < 0 or max_o >= n_rows:
+            raise IndexError(
+                f"origin indices out of bounds for history length {n_rows}: min={min_o}, max={max_o}"
+            )
+        causal_len = max_o + 1
+        hist_causal = np.ascontiguousarray(hist_2d[:causal_len], dtype=np.float64)
+        eff_ctx = max(1, int(context_length))
+        n_orig = int(origins_arr.size)
+
+        seg_causal: np.ndarray | None = None
+        if segment_id is not None:
+            seg_arr = _coerce_segment_id_array(segment_id)
+            if seg_arr.shape[0] != n_rows and seg_arr.shape[0] != causal_len:
+                raise ValueError(
+                    f"segment_id length ({seg_arr.shape[0]}) must match history rows ({n_rows})"
+                )
+            seg_causal = np.ascontiguousarray(seg_arr[:causal_len], dtype=np.int64)
+
+        eff_params, _, _ = self._prepare_tsfm_params(model_id, eff_ctx, params)
+        req_fcols = [
+            str(c)
+            for c in (
+                eff_params.get("future_columns")
+                or (spec.get("known_future_columns") if isinstance(spec, Mapping) else ())
+                or ()
+            )
+        ]
+        sorted_masked = _resolve_tsfm_masked_future_columns(eff_params, spec, req_fcols)
+        eff_params.pop("masked_future_columns", None)
+        eff_params.pop("mask_future_columns", None)
+        eff_params.pop("mask_future_roles", None)
+
+        cov_2d: np.ndarray | None = None
+        cov_3d: np.ndarray | None = None
+        if covariates is not None:
+            raw_cov = np.asarray(covariates, dtype=np.float64)
+            if raw_cov.ndim == 1:
+                raw_cov = raw_cov[:, None]
+            if raw_cov.ndim == 2:
+                if raw_cov.shape[0] < causal_len:
+                    raise ValueError(
+                        f"2D covariates rows ({raw_cov.shape[0]}) shorter than max(origins)+1 ({causal_len})"
+                    )
+                cov_2d = np.ascontiguousarray(raw_cov[:causal_len], dtype=np.float64)
+            elif raw_cov.ndim == 3:
+                if raw_cov.shape[0] != n_orig:
+                    raise ValueError(
+                        f"3D covariates leading dim ({raw_cov.shape[0]}) must match len(origins) ({n_orig})"
+                    )
+                cov_3d = np.ascontiguousarray(raw_cov, dtype=np.float64)
+            else:
+                raise ValueError(f"unsupported covariates rank {raw_cov.ndim}")
+
+        fut_3d: np.ndarray | None = None
+        f2p_arr: np.ndarray | None = (
+            np.asarray(future_to_past_col_map, dtype=np.int32).reshape(-1)
+            if future_to_past_col_map is not None
+            else None
+        )
+        if future_covariates is not None:
+            raw_f = np.asarray(future_covariates, dtype=np.float64)
+            if raw_f.ndim == 2:
+                raw_f = raw_f[:, :, None]
+            if raw_f.ndim == 3 and raw_f.shape[0] > 0 and raw_f.shape[1] > 0 and raw_f.shape[2] > 0:
+                if raw_f.shape[0] == n_rows and (
+                    n_orig != n_rows or not np.array_equal(origins_arr, np.arange(n_rows))
+                ):
+                    fut_3d = np.ascontiguousarray(raw_f[origins_arr], dtype=np.float64)
+                elif raw_f.shape[0] == n_orig:
+                    fut_3d = np.ascontiguousarray(raw_f, dtype=np.float64)
+                elif raw_f.shape[0] >= causal_len:
+                    fut_3d = np.ascontiguousarray(raw_f[origins_arr], dtype=np.float64)
+                else:
+                    raise ValueError(
+                        f"future_covariates leading dim ({raw_f.shape[0]}) must match len(origins) ({n_orig}) "
+                        f"or history rows ({n_rows})"
+                    )
+                if sorted_masked:
+                    fut_3d, f2p_arr, kept_fcols = _apply_tsfm_future_column_mask(
+                        fut_3d, f2p_arr, req_fcols, sorted_masked
+                    )
+                    if kept_fcols:
+                        eff_params["future_columns"] = kept_fcols
+                    else:
+                        eff_params.pop("future_columns", None)
+            if fut_3d is None or fut_3d.size == 0:
+                fut_3d = None
+                f2p_arr = None
+                eff_params.pop("future_columns", None)
+
+        key_meta = {
+            "op": "forecast_tsfm",
+            "model_id": model_id,
+            "device": eff_device,
+            "targets": list(spec.get("targets") or []),
+            "horizons": [int(h) for h in (spec.get("horizons") or [1])],
+            "params": eff_params,
+            **({"masked_future_columns": sorted_masked} if sorted_masked else {}),
+            **_extract_tsfm_cache_spec_fields(spec),
+            **(dict(cache_meta or {})),
+        }
+        cache_root_str = str(eff_cache.root.resolve())
+
+        results_fc: list[np.ndarray | None] = [None] * n_orig
+        dev_used = ""
+        n_hits = 0
+        miss_order: list[str] = []
+        miss_groups: dict[str, list[int]] = {}
+        miss_payloads: dict[str, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+
+        for idx, orig_i in enumerate(origins_arr.tolist()):
+            end_i = int(orig_i) + 1
+            start_i = max(0, end_i - eff_ctx)
+            h_i = np.ascontiguousarray(hist_causal[start_i:end_i], dtype=np.float64)
+            if seg_causal is not None:
+                h_i = _mask_window_for_segment(h_i, seg_causal[start_i:end_i])
+            in_arrays_i: dict[str, np.ndarray] = {"history": h_i}
+            cov_i: np.ndarray | None = None
+            if cov_2d is not None:
+                cov_i = np.ascontiguousarray(cov_2d[start_i:end_i], dtype=np.float64)
+                in_arrays_i["covariates"] = cov_i
+            elif cov_3d is not None:
+                cov_i = np.ascontiguousarray(cov_3d[idx], dtype=np.float64)
+                if cov_i.shape[0] > h_i.shape[0]:
+                    cov_i = cov_i[-h_i.shape[0] :]
+                in_arrays_i["covariates"] = cov_i
+            fut_i: np.ndarray | None = None
+            if fut_3d is not None:
+                fut_i = np.ascontiguousarray(fut_3d[idx], dtype=np.float64)
+                in_arrays_i["future_covariates"] = fut_i
+                if f2p_arr is not None:
+                    in_arrays_i["future_to_past_col_map"] = f2p_arr
+
+            ck_i = eff_cache.make_key("infer", key_meta, in_arrays_i)
+            lru_k_i = (cache_root_str, ck_i)
+            with self._tsfm_single_pred_lock:
+                ram_hit = self._tsfm_single_pred_lru.get(lru_k_i)
+                if ram_hit is not None:
+                    self._tsfm_single_pred_lru.move_to_end(lru_k_i)
+            if ram_hit is not None:
+                results_fc[idx] = ram_hit[0]
+                if ram_hit[1] and not dev_used:
+                    dev_used = ram_hit[1]
+                n_hits += 1
+                continue
+
+            disk_hit = eff_cache.get("infer", ck_i)
+            if disk_hit is not None:
+                d_arrs, d_meta = disk_hit
+                fc_d = d_arrs["forecasts"]
+                d_dev = _extract_device_used(d_meta) or _normalize_device_label(eff_device)
+                with self._tsfm_single_pred_lock:
+                    self._tsfm_single_pred_lru[lru_k_i] = (fc_d, d_dev)
+                    self._tsfm_single_pred_lru.move_to_end(lru_k_i)
+                    while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
+                        self._tsfm_single_pred_lru.popitem(last=False)
+                results_fc[idx] = fc_d
+                if d_dev and not dev_used:
+                    dev_used = d_dev
+                n_hits += 1
+                continue
+
+            if ck_i not in miss_groups:
+                miss_groups[ck_i] = [idx]
+                miss_order.append(ck_i)
+                miss_payloads[ck_i] = (h_i, cov_i, fut_i)
+            else:
+                miss_groups[ck_i].append(idx)
+
+        n_unique_misses = len(miss_order)
+        if n_unique_misses == 0:
+            _record_meta_device(meta_out, dev_used or _normalize_device_label(eff_device))
+            if meta_out is not None:
+                meta_out["cache_hits"] = n_hits
+                meta_out["cache_misses"] = 0
+            return [_forecasts_matrix_to_dict(fc_m, spec) for fc_m in results_fc if fc_m is not None], True
+
+        packed = _pack_tsfm_variable_batch(
+            [miss_payloads[ck][0] for ck in miss_order],
+            covs=[miss_payloads[ck][1] for ck in miss_order],
+            futs=[miss_payloads[ck][2] for ck in miss_order],
+            f2p=f2p_arr,
+        )
+        with self._session_scope(session_id):
+            res, out_arrays = self._worker_call_with_arrays(
+                "forecast_tsfm",
+                {"model_id": model_id, "spec": dict(spec), "params": dict(eff_params)},
+                packed,
+                expect_out_arrays=True,
+                device=eff_device,
+                timeout=timeout,
+                cancel=cancel,
+            )
         self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
-        fc_mat = out_arrays["forecasts"]
-        dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+        raw_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64)
+        dev_used = _extract_device_used(res) or dev_used or _normalize_device_label(eff_device)
+        if n_unique_misses == 1:
+            fc_list = [raw_fc[0] if raw_fc.ndim == 3 else raw_fc]
+        else:
+            fc_list = [np.ascontiguousarray(raw_fc[k], dtype=np.float64) for k in range(n_unique_misses)]
+
+        for k, ck_k in enumerate(miss_order):
+            fc_k = np.ascontiguousarray(fc_list[k], dtype=np.float64)
+            eff_cache.put(
+                "infer",
+                ck_k,
+                {"forecasts": fc_k},
+                meta={**key_meta, **({"device_used": dev_used} if dev_used else {})},
+            )
+            lru_k = (cache_root_str, ck_k)
+            with self._tsfm_single_pred_lock:
+                self._tsfm_single_pred_lru[lru_k] = (fc_k, dev_used)
+                self._tsfm_single_pred_lru.move_to_end(lru_k)
+                while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
+                    self._tsfm_single_pred_lru.popitem(last=False)
+            for idx_dst in miss_groups[ck_k]:
+                results_fc[idx_dst] = fc_k
+
         _record_meta_device(meta_out, dev_used)
-        eff_cache.put(
-            "infer",
-            cache_key,
-            {"forecasts": fc_mat},
-            meta={**key_meta, **({"device_used": dev_used} if dev_used else {})},
-        )
-        with self._tsfm_single_pred_lock:
-            self._tsfm_single_pred_lru[single_lru_key] = (fc_mat, dev_used)
-            self._tsfm_single_pred_lru.move_to_end(single_lru_key)
-            while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
-                self._tsfm_single_pred_lru.popitem(last=False)
-        return _forecasts_matrix_to_dict(fc_mat, spec), False
+        if meta_out is not None:
+            meta_out["cache_hits"] = n_hits
+            meta_out["cache_misses"] = n_unique_misses
+        return [_forecasts_matrix_to_dict(fc_m, spec) for fc_m in results_fc if fc_m is not None], False
 
     def clear_warmup_failures(self, *, model_id: str | None = None, stage: str | None = None) -> int:
         """Clear open TSFM warmup circuit-breaker records (all, or filtered by ``model_id`` / ``stage``)."""
@@ -5554,6 +6509,7 @@ class ModelBroker:
         timeout: float = 600.0,
         cancel: threading.Event | None = None,
         bypass_circuit_breaker: bool = False,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Dense causal warmup over ALL ``0..len(stage_time)-1`` rows (never filtering by ``stream.ask``)."""
 
@@ -5698,44 +6654,33 @@ class ModelBroker:
                 worker_tsfm_params.pop("future_columns", None)
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
-                raise TimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
+                raise _ComputeSlotWaitTimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
             try:
-                res, out_arrays = self._worker_call_with_arrays(
-                    "forecast_tsfm",
-                    {"model_id": model_id, "spec": dict(spec), "params": worker_tsfm_params},
-                    in_arrays,
-                    expect_out_arrays=True,
-                    device=eff_device,
-                    timeout=call_rem,
-                    cancel=cancel,
-                )
-            except (TimeoutError, RuntimeError) as exc:
-                is_lock_wait_timeout = isinstance(exc, _ComputeSlotWaitTimeoutError) or (
-                    isinstance(exc, TimeoutError)
-                    and "waiting for" in str(exc).lower()
-                    and "lock" in str(exc).lower()
-                )
-                if (cancel is None or not cancel.is_set()) and not is_lock_wait_timeout:
-                    is_timeout_err = isinstance(exc, TimeoutError)
-                    recorded_timeout: float | None = eff_timeout if is_timeout_err else None
-                    ttl = WARMUP_TIMEOUT_FAILURE_TTL if is_timeout_err else WARMUP_FAILURE_TTL
+                with self._session_scope(session_id):
+                    res, out_arrays = self._worker_call_with_arrays(
+                        "forecast_tsfm",
+                        {"model_id": model_id, "spec": dict(spec), "params": worker_tsfm_params},
+                        in_arrays,
+                        expect_out_arrays=True,
+                        device=eff_device,
+                        timeout=call_rem,
+                        cancel=cancel,
+                    )
+            except TimeoutError:
+                # Never trip WarmupCircuitBreakerOpen on GPU queue-wait / shrunk-budget / transient
+                # TimeoutError: poisoning 2,000+ subsequent calls on contention corrupts episodes.
+                raise
+            except RuntimeError as exc:
+                if cancel is None or not cancel.is_set():
                     with self._warmup_lock:
-                        prev = self._warmup_failures.get(lru_key)
-                        if (
-                            prev is not None
-                            and time.monotonic() < float(prev[0])
-                            and prev[2] is not None
-                            and recorded_timeout is not None
-                        ):
-                            recorded_timeout = max(float(prev[2]), recorded_timeout)
                         self._warmup_failures[lru_key] = (
-                            time.monotonic() + ttl,
+                            time.monotonic() + WARMUP_FAILURE_TTL,
                             f"{type(exc).__name__}: {exc}"[:400],
-                            recorded_timeout,
+                            None,
                             model_id,
                             str(stage),
                             stage_key,
-                            is_timeout_err,
+                            False,
                         )
                 raise
             dense = out_arrays["forecasts"]
@@ -5788,6 +6733,7 @@ class ModelBroker:
         timeout: float = 600.0,
         cancel: threading.Event | None = None,
         bypass_circuit_breaker: bool = False,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Sparse causal TSFM inference ONLY on explicit non-sealed probe ``probe_positions``.
 
@@ -5985,44 +6931,31 @@ class ModelBroker:
                 worker_probe_params.pop("future_columns", None)
             call_rem = warmup_deadline - time.monotonic()
             if call_rem <= 0.0:
-                raise TimeoutError(f"warmup_probe_tsfm timed out after {eff_timeout:.1f}s")
+                raise _ComputeSlotWaitTimeoutError(f"warmup_probe_tsfm timed out after {eff_timeout:.1f}s")
             try:
-                res, out_arrays = self._worker_call_with_arrays(
-                    "forecast_tsfm",
-                    {"model_id": model_id, "spec": dict(spec), "params": worker_probe_params},
-                    in_arrays,
-                    expect_out_arrays=True,
-                    device=eff_device,
-                    timeout=call_rem,
-                    cancel=cancel,
-                )
-            except (TimeoutError, RuntimeError) as exc:
-                is_lock_wait_timeout = isinstance(exc, _ComputeSlotWaitTimeoutError) or (
-                    isinstance(exc, TimeoutError)
-                    and "waiting for" in str(exc).lower()
-                    and "lock" in str(exc).lower()
-                )
-                if (cancel is None or not cancel.is_set()) and not is_lock_wait_timeout:
-                    is_timeout_err = isinstance(exc, TimeoutError)
-                    recorded_timeout: float | None = eff_timeout if is_timeout_err else None
-                    ttl = WARMUP_TIMEOUT_FAILURE_TTL if is_timeout_err else WARMUP_FAILURE_TTL
+                with self._session_scope(session_id):
+                    res, out_arrays = self._worker_call_with_arrays(
+                        "forecast_tsfm",
+                        {"model_id": model_id, "spec": dict(spec), "params": worker_probe_params},
+                        in_arrays,
+                        expect_out_arrays=True,
+                        device=eff_device,
+                        timeout=call_rem,
+                        cancel=cancel,
+                    )
+            except TimeoutError:
+                raise
+            except RuntimeError as exc:
+                if cancel is None or not cancel.is_set():
                     with self._warmup_lock:
-                        prev = self._warmup_failures.get(lru_key)
-                        if (
-                            prev is not None
-                            and time.monotonic() < float(prev[0])
-                            and prev[2] is not None
-                            and recorded_timeout is not None
-                        ):
-                            recorded_timeout = max(float(prev[2]), recorded_timeout)
                         self._warmup_failures[lru_key] = (
-                            time.monotonic() + ttl,
+                            time.monotonic() + WARMUP_FAILURE_TTL,
                             f"{type(exc).__name__}: {exc}"[:400],
-                            recorded_timeout,
+                            None,
                             model_id,
                             str(stage),
                             probe_key,
-                            is_timeout_err,
+                            False,
                         )
                 raise
             sparse_fc = out_arrays["forecasts"]
@@ -6064,7 +6997,7 @@ class ModelBroker:
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem <= 0.0:
-                        raise TimeoutError("warmup_stage_tsfm timed out waiting for warmup lock")
+                        raise _ComputeSlotWaitTimeoutError("warmup_stage_tsfm timed out waiting for warmup lock")
                     wait_slice = min(0.2, rem)
                 if key_lock.acquire(timeout=wait_slice):
                     break
@@ -6632,10 +7565,10 @@ class ModelBroker:
             cmd = _sandbox.confine_model_inference(
                 work_dir, ro_dir, rt, profile_path, argv, allow_gpu=allow_gpu
             )
-            slot_cm = _enter_slot(
-                _gpu_slot if allow_gpu else _cpu_model_slot,
-                cancel=cancel,
-                timeout=eff_timeout,
+            slot_cm = (
+                self._fair_gpu_slot(timeout=eff_timeout, cancel=cancel)
+                if allow_gpu
+                else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=eff_timeout)
             )
             with slot_cm:
                 proc = subprocess.Popen(
@@ -6864,10 +7797,10 @@ class ModelBroker:
                 prefix=f"ecogym-sbox-cust-{hid[-8:]}-",
             )
 
-        slot_cm = _enter_slot(
-            _gpu_slot if allow_gpu else _cpu_model_slot,
-            cancel=cancel,
-            timeout=timeout,
+        slot_cm = (
+            self._fair_gpu_slot(timeout=timeout, cancel=cancel)
+            if allow_gpu
+            else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=timeout)
         )
         with self._borrow_sandbox_worker(worker_key, _make_custom_worker) as worker, slot_cm:
             res, out_arrays = worker.predict(in_arrays, spec=spec_dict, timeout=timeout, cancel=cancel)
@@ -7676,10 +8609,10 @@ class ModelBroker:
                 if (eff_ctrl_mask and has_sb_fut)
                 else [((), False, None)]
             )
-            slot_cm = _enter_slot(
-                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
-                cancel=cancel,
-                timeout=timeout,
+            slot_cm = (
+                self._fair_gpu_slot(timeout=timeout, cancel=cancel)
+                if eff_device != "cpu"
+                else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=timeout)
             )
             with (
                 self._borrow_sandbox_model_def_worker(
@@ -8299,10 +9232,10 @@ class ModelBroker:
             if eff_fut_cols:
                 sb_spec.setdefault("_future_columns", eff_fut_cols)
                 sb_spec.setdefault("known_future_columns", eff_fut_cols)
-            slot_cm = _enter_slot(
-                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
-                cancel=cancel,
-                timeout=eff_timeout,
+            slot_cm = (
+                self._fair_gpu_slot(timeout=eff_timeout, cancel=cancel)
+                if eff_device != "cpu"
+                else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=eff_timeout)
             )
             sb_chunks: list[np.ndarray] = []
             with (
@@ -8850,10 +9783,10 @@ class ModelBroker:
                     plan_i.append((sb_idx, t_names_g))
                 sb_item_plan.append(plan_i)
 
-            slot_cm = _enter_slot(
-                _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
-                cancel=cancel,
-                timeout=timeout,
+            slot_cm = (
+                self._fair_gpu_slot(timeout=timeout, cancel=cancel)
+                if eff_device != "cpu"
+                else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=timeout)
             )
             with (
                 self._borrow_sandbox_model_def_worker(
@@ -9464,10 +10397,10 @@ class ModelBroker:
                 if fut_cols:
                     sb_spec.setdefault("_future_columns", fut_cols)
                     sb_spec.setdefault("known_future_columns", fut_cols)
-                slot_cm = _enter_slot(
-                    _gpu_slot if eff_device != "cpu" else _cpu_model_slot,
-                    cancel=cancel,
-                    timeout=eff_timeout,
+                slot_cm = (
+                    self._fair_gpu_slot(timeout=eff_timeout, cancel=cancel)
+                    if eff_device != "cpu"
+                    else _enter_slot(_cpu_model_slot, cancel=cancel, timeout=eff_timeout)
                 )
                 with (
                     self._borrow_sandbox_model_def_worker(
@@ -10892,6 +11825,67 @@ class ModelBroker:
             if context is not None and not context.is_model_allowed(model_id, category=category):
                 raise PermissionError(f"model tool {model_id!r} is not enabled in this run configuration")
 
+        with self._session_scope(session_id):
+            return self._handle_judge_call_in_scope(
+                method,
+                payload,
+                session_id=session_id,
+                ipc_path=ipc_path,
+                stage=stage,
+                columns=columns,
+                fit_time=fit_time,
+                fit_values=fit_values,
+                stage_time=stage_time,
+                stage_values=stage_values,
+                step=step,
+                spec=spec,
+                position=position,
+                fit_future=fit_future,
+                stage_future=stage_future,
+                future_columns=future_columns,
+                future_to_past_col_map=future_to_past_col_map,
+                fit_segment_id=fit_segment_id,
+                stage_segment_id=stage_segment_id,
+                probe_positions=probe_positions,
+                context=context,
+                eff_device=eff_device,
+                eff_cache=eff_cache,
+                timeout=timeout,
+                cancel=cancel,
+                check_allowed=_check_allowed,
+            )
+
+    def _handle_judge_call_in_scope(
+        self,
+        method: str,
+        payload: Mapping[str, Any],
+        *,
+        session_id: str,
+        ipc_path: Path,
+        stage: str,
+        columns: Sequence[str],
+        fit_time: np.ndarray,
+        fit_values: np.ndarray,
+        stage_time: np.ndarray,
+        stage_values: np.ndarray,
+        step: str,
+        spec: Mapping[str, Any],
+        position: int | None,
+        fit_future: np.ndarray | None,
+        stage_future: np.ndarray | None,
+        future_columns: Sequence[str],
+        future_to_past_col_map: Sequence[int] | None,
+        fit_segment_id: np.ndarray | None,
+        stage_segment_id: np.ndarray | None,
+        probe_positions: Sequence[int] | np.ndarray | None,
+        context: ModelToolsContext | None,
+        eff_device: str | None,
+        eff_cache: ModelCache | None,
+        timeout: float,
+        cancel: threading.Event | None,
+        check_allowed: Callable[[str, str | None], None],
+    ) -> dict[str, Any]:
+        _check_allowed = check_allowed
         try:
             req_arrays: dict[str, np.ndarray] = {}
             req_ipc_file = payload.get("ipc_file")
@@ -10989,6 +11983,71 @@ class ModelBroker:
                     }
                 stage_dense_miss_reason = miss_reason or "unknown"
                 self._record_stage_dense_miss(stage_dense_miss_reason)
+
+            if method == "forecast_tsfm_batch":
+                model_id = str(payload["model_id"])
+                _check_allowed(model_id, category="pretrained")
+                if "history" not in req_arrays or "origin_indices" not in req_arrays:
+                    raise ValueError("forecast_tsfm_batch requires 'history' and 'origin_indices' arrays")
+                req_spec_b = (
+                    payload.get("spec")
+                    if isinstance(payload.get("spec"), Mapping) and payload.get("spec")
+                    else spec
+                )
+                params_b = dict(payload.get("params") or {})
+                if columns and "history_columns" not in params_b:
+                    params_b["history_columns"] = [str(c) for c in columns]
+                fut_b = req_arrays.get("future_covariates")
+                if fut_b is None:
+                    fut_b = req_arrays.get("future")
+                f2p_b = req_arrays.get("future_to_past_col_map")
+                if fut_b is not None and f2p_b is None:
+                    eff_fc_b = [str(c) for c in (params_b.get("future_columns") or future_columns or ())]
+                    hist_b = np.asarray(req_arrays["history"], dtype=np.float64)
+                    n_p_b = hist_b.shape[1] if hist_b.ndim == 2 else 1
+                    n_f_b = fut_b.shape[-1] if fut_b.ndim >= 2 else 1
+                    f2p_b = _resolve_future_to_past_col_map(
+                        n_future_cols=n_f_b,
+                        n_past_cols=n_p_b,
+                        columns=(params_b.get("history_columns") or columns),
+                        future_columns=eff_fc_b,
+                        future_to_past_col_map=None,
+                        spec=req_spec_b,
+                    )
+                batch_meta: dict[str, Any] = {}
+                fcs_b, hit_b = self.forecast_tsfm_batch(
+                    model_id,
+                    req_arrays["history"],
+                    req_spec_b,
+                    req_arrays["origin_indices"],
+                    covariates=req_arrays.get("covariates"),
+                    future_covariates=fut_b,
+                    future_to_past_col_map=f2p_b,
+                    segment_id=req_arrays.get("segment_id"),
+                    context_length=int(payload.get("context_length", 512)),
+                    params=params_b,
+                    device=eff_device,
+                    cache=eff_cache,
+                    timeout=timeout,
+                    cancel=cancel,
+                    session_id=session_id,
+                    meta_out=batch_meta,
+                )
+                tsfm_dev_b = _extract_device_used(batch_meta)
+                gpu_wait_b = float(getattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds", 0.0) or 0.0)
+                return {
+                    "ok": True,
+                    "result": {
+                        "forecasts_batch": [_json_safe_forecasts(fc_i) for fc_i in fcs_b],
+                        "count": len(fcs_b),
+                        "cache_hits": int(batch_meta.get("cache_hits", 0)),
+                        "cache_misses": int(batch_meta.get("cache_misses", 0)),
+                    },
+                    "error": None,
+                    "cache_hit": hit_b,
+                    **({"device": tsfm_dev_b, "device_used": tsfm_dev_b} if tsfm_dev_b else {}),
+                    **({"gpu_slot_wait_seconds": round(gpu_wait_b, 4)} if gpu_wait_b > 0.0 else {}),
+                }
 
             if method == "forecast_tsfm":
                 model_id = str(payload["model_id"])
@@ -11468,8 +12527,9 @@ class ModelBroker:
                                     self._record_stage_dense_miss("tsfm_batch1_storm")
                                     tsfm_warning = (
                                         f"tsfm_batch1_storm: >{_TSFM_BATCH1_STORM_THRESHOLD} uncached raw_history "
-                                        f"batch-1 TSFM fallbacks (model={model_id}, stage={stage}); pass "
-                                        "mask_future_columns or mask_future_roles for batched dense warmup"
+                                        f"batch-1 TSFM fallbacks (model={model_id}, stage={stage}); use "
+                                        "forecast_tsfm_batch for multi-origin OOF or pass mask_future_columns/"
+                                        "mask_future_roles for batched dense stage warmup"
                                     )
                                     tsfm_storm_meta = {
                                         "misses": b1_cnt,
@@ -11719,6 +12779,7 @@ class ModelBroker:
                 if tsfm_stage_cache_bundle is not None:
                     tsfm_result["tsfm_stage_dense_cache"] = tsfm_stage_cache_bundle
                     tsfm_result["ipc_file"] = tsfm_stage_cache_bundle["ipc_file"]
+                gpu_wait_s = float(getattr(_BROKER_THREAD_STATE, "gpu_slot_wait_seconds", 0.0) or 0.0)
                 return {
                     "ok": True,
                     "result": tsfm_result,
@@ -11727,6 +12788,7 @@ class ModelBroker:
                     **({"warning": tsfm_warning} if tsfm_warning else {}),
                     **({"tsfm_batch1_storm": tsfm_storm_meta} if tsfm_storm_meta else {}),
                     **({"device": tsfm_dev, "device_used": tsfm_dev} if tsfm_dev else {}),
+                    **({"gpu_slot_wait_seconds": round(gpu_wait_s, 4)} if gpu_wait_s > 0.0 else {}),
                 }
 
             call_meta: dict[str, Any] = {}
@@ -11970,6 +13032,10 @@ class ModelBroker:
     def _dispatch_http_rpc(self, req: Mapping[str, Any], sess: _HttpSession) -> tuple[int, dict[str, Any]]:
         """Execute an Agent HTTP RPC strictly on caller-supplied arrays (zero host dataset access)."""
 
+        with self._session_scope(sess.session_id):
+            return self._dispatch_http_rpc_in_scope(req, sess)
+
+    def _dispatch_http_rpc_in_scope(self, req: Mapping[str, Any], sess: _HttpSession) -> tuple[int, dict[str, Any]]:
         ctx = sess.context
         cancel = sess.cancel
         eff_device, eff_cache, _, _ = self._resolve_rpc_context(ctx)
@@ -11991,6 +13057,48 @@ class ModelBroker:
             if raw_b64 is not None and not isinstance(raw_b64, str):
                 raise ValueError("arrays_npz_b64 must be a base64 string")
             arrays = _decode_npz_b64(raw_b64) if raw_b64 else {}
+
+            if method == "forecast_tsfm_batch":
+                if "history" not in arrays or "origin_indices" not in arrays:
+                    return 400, {
+                        "ok": False,
+                        "error": "HTTP broker forecast_tsfm_batch requires explicit 'history' and 'origin_indices'",
+                    }
+                model_id = str(payload["model_id"])
+                _check_allowed(model_id, category="pretrained")
+                http_tsfm_b_meta: dict[str, Any] = {}
+                fut_hb = arrays.get("future_covariates")
+                if fut_hb is None:
+                    fut_hb = arrays.get("future")
+                fcs_hb, hit_hb = self.forecast_tsfm_batch(
+                    model_id,
+                    arrays["history"],
+                    payload.get("spec") or {},
+                    arrays["origin_indices"],
+                    covariates=arrays.get("covariates"),
+                    future_covariates=fut_hb,
+                    future_to_past_col_map=arrays.get("future_to_past_col_map"),
+                    segment_id=arrays.get("segment_id"),
+                    context_length=int(payload.get("context_length", 512)),
+                    params=payload.get("params") or {},
+                    device=eff_device,
+                    cache=eff_cache,
+                    cancel=cancel,
+                    session_id=sess.session_id,
+                    meta_out=http_tsfm_b_meta,
+                )
+                tsfm_dev_hb = _extract_device_used(http_tsfm_b_meta)
+                return 200, {
+                    "ok": True,
+                    "result": {
+                        "forecasts_batch": [_json_safe_forecasts(fc_i) for fc_i in fcs_hb],
+                        "count": len(fcs_hb),
+                        "cache_hits": int(http_tsfm_b_meta.get("cache_hits", 0)),
+                        "cache_misses": int(http_tsfm_b_meta.get("cache_misses", 0)),
+                    },
+                    "cache_hit": hit_hb,
+                    **({"device": tsfm_dev_hb, "device_used": tsfm_dev_hb} if tsfm_dev_hb else {}),
+                }
 
             if method == "forecast_tsfm":
                 if payload.get("source") == "raw_history" or "history" not in arrays:

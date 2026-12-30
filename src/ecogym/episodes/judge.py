@@ -21,6 +21,7 @@ reading its input: it kills the program's whole process group.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import hashlib
 import inspect
@@ -281,8 +282,119 @@ QUADRATIC_PROBE_SHORT_ROWS = 64
 QUADRATIC_PROBE_LONG_ROWS = 512
 QUADRATIC_PROBE_STEPS = 3
 QUADRATIC_PROBE_RATIO_THRESHOLD = 4.0
+QUADRATIC_PROBE_WALL_CAP_SECONDS = 45.0
+_QUADRATIC_PROBE_CACHE_MAX = 256
+_QUADRATIC_PROBE_CACHE_LOCK = threading.Lock()
+_QUADRATIC_PROBE_CACHE: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
+_QUADRATIC_PROBE_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
 FUTURE_SENSITIVITY_ORIGINS = 4
 _PRE_STAGE_LOCK = threading.Lock()
+
+
+def clear_quadratic_probe_cache() -> None:
+    """Clear the process-wide cached quadratic-scaling probe results."""
+
+    with _QUADRATIC_PROBE_CACHE_LOCK:
+        _QUADRATIC_PROBE_CACHE.clear()
+
+
+def _program_dir_digest(program_dir: Path) -> str:
+    """Return a deterministic content digest of all user Python files inside ``program_dir``."""
+
+    root = Path(program_dir).resolve()
+    sha = hashlib.sha256()
+    if not root.is_dir():
+        sha.update(str(root).encode("utf-8"))
+        return sha.hexdigest()[:24]
+    py_files: list[tuple[str, Path]] = []
+    for path in root.rglob("*.py"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        parts = rel.split("/")
+        if any(
+            p.startswith(".") or p in ("__pycache__", "tmp") or p.startswith("_ecogym_")
+            for p in parts
+        ):
+            continue
+        py_files.append((rel, path))
+    py_files.sort(key=lambda item: item[0])
+    for rel, path in py_files:
+        sha.update(rel.encode("utf-8"))
+        sha.update(b"\0")
+        with contextlib.suppress(OSError):
+            sha.update(path.read_bytes())
+        sha.update(b"\0")
+    return sha.hexdigest()[:24]
+
+
+def _quadratic_probe_cache_key(
+    program_dir: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    *,
+    step: str,
+    models_active: bool,
+) -> tuple[Any, ...]:
+    return (
+        _program_dir_digest(program_dir),
+        tuple(str(c) for c in stream.columns),
+        tuple(str(t) for t in (spec.get("targets") or ())),
+        tuple(int(h) for h in (spec.get("horizons") or ())),
+        tuple(str(c) for c in stream.future_columns),
+        bool(stream.fit_segment_id is not None or stream.stage_segment_id is not None),
+        bool(models_active),
+        str(step),
+    )
+
+
+def _should_trigger_quadratic_probe(run: Run, *, models_active: bool) -> bool:
+    """Return True only when a completed run warrants a synthetic 64-vs-512 quadratic scaling probe.
+
+    Suppresses false triggers on fast-Python Mode B predictors whose ``median_ms_per_origin > 15ms``
+    stems from RPC/model-tool overhead rather than Python compute (low ``python_seconds / origins``
+    and ``step_scaling_ratio < 2.0``), while retaining full sensitivity to true O(T^2) scaling.
+    """
+
+    if run.status != "ok" or run.wall_deadline_exceeded:
+        return False
+    n_origins = max(
+        int(run.stage_steps),
+        int(run.predicted.shape[2]) if run.predicted.ndim == 3 else 0,
+        1,
+    )
+    used_model_tools = bool(
+        models_active
+        and (
+            float(run.model_tool_seconds or 0.0) > 0.0
+            or int(run.model_cache_hits or 0) > 0
+            or int(run.model_cache_misses or 0) > 0
+        )
+    )
+    if used_model_tools:
+        if run.stage_steps >= 32 and run.step_scaling_ratio >= 2.0 and run.median_ms_per_origin >= 1.0:
+            return True
+        py_sec = (
+            float(run.stage_python_seconds)
+            if run.stage_python_seconds is not None
+            else (
+                float(run.python_seconds)
+                if run.python_seconds is not None
+                else max(0.0, float(run.seconds) - float(run.model_tool_seconds or 0.0))
+            )
+        )
+        py_ms_per_origin = (max(0.0, py_sec) / float(n_origins)) * 1000.0
+        if run.step_scaling_ratio < 2.0 and py_ms_per_origin <= QUADRATIC_PROBE_TRIGGER_MS:
+            return False
+        return bool(run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS)
+    return bool(
+        run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
+        or (
+            run.stage_steps >= 64
+            and run.step_scaling_ratio >= 3.0
+            and run.median_ms_per_origin >= 1.0
+        )
+    )
 
 
 def judge_protocol_for(model_tools_enabled: bool) -> str:
@@ -1042,6 +1154,7 @@ class Run:
     protocol: str = JUDGE_PROTOCOL
     model_tool_seconds: float = 0.0
     python_seconds: float | None = None
+    stage_python_seconds: float | None = None
     model_cache_hits: int = 0
     model_cache_misses: int = 0
     model_tool_error_count: int = 0
@@ -1561,6 +1674,17 @@ class _JudgeSession:
         if self.wall_deadline is not None:
             default_ext = min(default_ext, max(0.0, self.wall_deadline - self.deadline))
         self.max_tool_extension = default_ext
+        # Dedicated stage-warmup extension reserve so fit()-time GPU queue contention cannot
+        # crush warmup_stage_tsfm's budget down to a tiny shrunk timeout (clamped by wall_deadline).
+        warmup_res = (
+            min(self.warmup_call_limit, 300.0)
+            if (self.models_active and float(limits.total_seconds) >= 60.0)
+            else 0.0
+        )
+        if self.wall_deadline is not None:
+            warmup_res = min(warmup_res, max(0.0, self.wall_deadline - (self.deadline + self.max_tool_extension)))
+        self.stage_warmup_reserve = max(0.0, float(warmup_res))
+        self.stage_warmup_reserve_used = 0.0
         self.active_stage_future: np.ndarray | None = stream.stage_future
         self.active_stage_values: np.ndarray = stream.values
         self.active_probe_positions: np.ndarray | None = None
@@ -1725,7 +1849,16 @@ def _await_predictor_reply(
         )
         per_call_cap = session.warmup_call_limit if is_stage_warmup else session.tool_call_limit
         ext_remaining = max(0.0, session.max_tool_extension - session.tool_extension_used)
-        tc_remaining = (session.deadline - tc_started) + ext_remaining
+        warmup_res_rem = (
+            max(
+                0.0,
+                float(getattr(session, "stage_warmup_reserve", 0.0) or 0.0)
+                - float(getattr(session, "stage_warmup_reserve_used", 0.0) or 0.0),
+            )
+            if is_stage_warmup
+            else 0.0
+        )
+        tc_remaining = (session.deadline - tc_started) + ext_remaining + warmup_res_rem
         if session_wall_deadline is not None:
             tc_remaining = min(tc_remaining, session_wall_deadline - tc_started)
         if tc_remaining <= 0:
@@ -1861,8 +1994,19 @@ def _await_predictor_reply(
             slot_wait = max(0.0, finished_at - tc_end)
             session.model_tool_seconds += tc_elapsed
             session.slot_wait_seconds = float(getattr(session, "slot_wait_seconds", 0.0)) + slot_wait
-            granted = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
-            session.tool_extension_used += granted
+            granted_base = min(tc_elapsed, max(0.0, session.max_tool_extension - session.tool_extension_used))
+            session.tool_extension_used += granted_base
+            granted_extra = 0.0
+            if is_stage_warmup and tc_elapsed > granted_base:
+                w_rem = max(
+                    0.0,
+                    float(getattr(session, "stage_warmup_reserve", 0.0) or 0.0)
+                    - float(getattr(session, "stage_warmup_reserve_used", 0.0) or 0.0),
+                )
+                granted_extra = min(tc_elapsed - granted_base, w_rem)
+                if granted_extra > 0.0 and hasattr(session, "stage_warmup_reserve_used"):
+                    session.stage_warmup_reserve_used += granted_extra
+            granted = granted_base + granted_extra
             session.deadline += granted + slot_wait
             if session_wall_deadline is not None:
                 session.deadline = min(session.deadline, session_wall_deadline)
@@ -2095,14 +2239,19 @@ def _probe_quadratic_scaling_in_slot(
     probe_limits = Limits(
         fit_seconds=min(30.0, limits.fit_seconds),
         forecast_seconds=min(15.0, limits.forecast_seconds),
-        total_seconds=min(45.0, limits.total_seconds),
+        total_seconds=min(QUADRATIC_PROBE_WALL_CAP_SECONDS, limits.total_seconds),
         max_error_share=limits.max_error_share,
     )
+    eff_probe_wall_cap = min(QUADRATIC_PROBE_WALL_CAP_SECONDS, float(probe_limits.total_seconds))
+    probe_wall_deadline = time.monotonic() + eff_probe_wall_cap
+    norm_wd = _normalize_wall_deadline(wall_deadline)
+    if norm_wd is not None:
+        probe_wall_deadline = min(probe_wall_deadline, norm_wd)
     long_stream = _synthetic_scaled_stream(stream, QUADRATIC_PROBE_LONG_ROWS, QUADRATIC_PROBE_STEPS)
     long_rows = int(long_stream.fit_time.size)
     short_rows = min(QUADRATIC_PROBE_SHORT_ROWS, long_rows)
 
-    def _skipped(short_status: str, long_status: str) -> dict[str, Any]:
+    def _skipped(short_status: str, long_status: str, *, wall_exceeded: bool = False) -> dict[str, Any]:
         return {
             "triggered": True,
             "status": "skipped",
@@ -2112,7 +2261,11 @@ def _probe_quadratic_scaling_in_slot(
             "short_status": short_status,
             "long_status": long_status,
             "is_quadratic": False,
+            **({"wall_deadline_exceeded": True} if wall_exceeded else {}),
         }
+
+    if time.monotonic() >= probe_wall_deadline:
+        return _skipped("wall_timeout", "wall_timeout", wall_exceeded=True)
 
     work = Path(tempfile.mkdtemp(prefix="judge-scale-", dir=scratch_root()))
     try:
@@ -2132,7 +2285,7 @@ def _probe_quadratic_scaling_in_slot(
             session_prefix="judge-scale",
             watchdog_name="judge-scale-watchdog",
             runner_script=SCALE_PROBE_RUNNER,
-            wall_deadline=wall_deadline,
+            wall_deadline=probe_wall_deadline,
         )
         session.collect_stage_telemetry = False
 
@@ -2406,7 +2559,7 @@ def _probe_quadratic_scaling_in_slot(
         shutil.rmtree(work, ignore_errors=True)
 
     if short_status != "ok" or long_status != "ok" or not short_ms or not long_ms:
-        return _skipped(short_status, long_status)
+        return _skipped(short_status, long_status, wall_exceeded=bool(session.wall_deadline_exceeded))
     ms_short = float(np.median(short_ms))
     ms_long = float(np.median(long_ms))
     ratio = ms_long / max(ms_short, 0.05)
@@ -2426,6 +2579,92 @@ def _probe_quadratic_scaling_in_slot(
     }
 
 
+def _run_or_reuse_quadratic_probe_in_slot(
+    program_dir: Path,
+    stream: Stream,
+    spec: dict[str, Any],
+    runtime: Runtime,
+    *,
+    limits: Limits,
+    step: str,
+    cancel: threading.Event | None,
+    model_context: Any | None = None,
+    wall_deadline: float | None = None,
+) -> dict[str, Any] | None:
+    """Reuse a cached quadratic-probe verdict or single-flight execute one bounded by hard wall-clock."""
+
+    models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
+    qp_key = _quadratic_probe_cache_key(program_dir, stream, spec, step=step, models_active=models_active)
+    norm_wd = _normalize_wall_deadline(wall_deadline)
+
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("judging was cancelled")
+        if norm_wd is not None and (norm_wd - time.monotonic()) <= 5.0:
+            return None
+        inflight_ev: threading.Event | None = None
+        own_ev: threading.Event | None = None
+        with _QUADRATIC_PROBE_CACHE_LOCK:
+            cached = _QUADRATIC_PROBE_CACHE.get(qp_key)
+            if cached is not None:
+                _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
+                return {**cached, "cached": True}
+            inflight_ev = _QUADRATIC_PROBE_INFLIGHT.get(qp_key)
+            if inflight_ev is None:
+                own_ev = threading.Event()
+                _QUADRATIC_PROBE_INFLIGHT[qp_key] = own_ev
+
+        if inflight_ev is not None:
+            wait_cap = time.monotonic() + QUADRATIC_PROBE_WALL_CAP_SECONDS
+            if norm_wd is not None:
+                wait_cap = min(wait_cap, norm_wd)
+            try:
+                with judge_governor().yield_slot(cancel=cancel):
+                    while not inflight_ev.is_set():
+                        if cancel is not None and cancel.is_set():
+                            raise Cancelled("judging was cancelled")
+                        rem_w = wait_cap - time.monotonic()
+                        if rem_w <= 0.0:
+                            break
+                        inflight_ev.wait(timeout=min(0.1, rem_w))
+            except SlotCancelled:
+                raise Cancelled("judging was cancelled") from None
+            with _QUADRATIC_PROBE_CACHE_LOCK:
+                cached_after = _QUADRATIC_PROBE_CACHE.get(qp_key)
+                if cached_after is not None:
+                    _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
+                    return {**cached_after, "cached": True}
+            if norm_wd is not None and (norm_wd - time.monotonic()) <= 5.0:
+                return None
+            continue
+
+        assert own_ev is not None
+        try:
+            res = _probe_quadratic_scaling_in_slot(
+                program_dir,
+                stream,
+                spec,
+                runtime,
+                limits=limits,
+                step=step,
+                cancel=cancel,
+                model_context=model_context,
+                wall_deadline=norm_wd,
+            )
+            if isinstance(res, dict) and res.get("status") == "ok":
+                with _QUADRATIC_PROBE_CACHE_LOCK:
+                    _QUADRATIC_PROBE_CACHE[qp_key] = dict(res)
+                    _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
+                    while len(_QUADRATIC_PROBE_CACHE) > _QUADRATIC_PROBE_CACHE_MAX:
+                        _QUADRATIC_PROBE_CACHE.popitem(last=False)
+            return res
+        finally:
+            with _QUADRATIC_PROBE_CACHE_LOCK:
+                if _QUADRATIC_PROBE_INFLIGHT.get(qp_key) is own_ev:
+                    _QUADRATIC_PROBE_INFLIGHT.pop(qp_key, None)
+            own_ev.set()
+
+
 def probe_quadratic_scaling(
     program_dir: Path,
     stream: Stream,
@@ -2436,6 +2675,7 @@ def probe_quadratic_scaling(
     step: str = "1h",
     cancel: threading.Event | None = None,
     model_context: Any | None = None,
+    wall_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run the black-box 2-point length probe (64 vs 512 rows, 3 steps each) to detect O(T^2) inference."""
 
@@ -2451,6 +2691,7 @@ def probe_quadratic_scaling(
                 step=step,
                 cancel=cancel,
                 model_context=model_context,
+                wall_deadline=wall_deadline,
             )
     except SlotCancelled:
         raise Cancelled("judging was cancelled") from None
@@ -2886,19 +3127,10 @@ def run_predictor(
                 shutil.rmtree(work, ignore_errors=True)
             if (
                 run_diags
-                and run.status == "ok"
-                and not run.wall_deadline_exceeded
                 and (eff_wall_deadline is None or (eff_wall_deadline - time.monotonic()) > 5.0)
-                and (
-                    run.median_ms_per_origin > QUADRATIC_PROBE_TRIGGER_MS
-                    or (
-                        run.stage_steps >= 64
-                        and run.step_scaling_ratio >= 3.0
-                        and run.median_ms_per_origin >= 1.0
-                    )
-                )
+                and _should_trigger_quadratic_probe(run, models_active=models_active)
             ):
-                run.quadratic_probe = _probe_quadratic_scaling_in_slot(
+                run.quadratic_probe = _run_or_reuse_quadratic_probe_in_slot(
                     program_dir,
                     stream,
                     spec,
@@ -2972,6 +3204,7 @@ def _run_in(
     main_wall_deadline_exceeded: bool | None = None
     main_total_seconds: float | None = None
     main_python_seconds: float | None = None
+    main_stage_python_seconds: float | None = None
     main_model_tool_seconds: float | None = None
     main_model_cache_hits: int | None = None
     main_model_cache_misses: int | None = None
@@ -3022,6 +3255,9 @@ def _run_in(
                 else None
             )
             has_stage_future = bool(stream.future_columns and stream.stage_future is not None)
+            stage_t0 = time.monotonic()
+            stage_tool_before = session.model_tool_seconds
+            stage_slot_wait_before = session.slot_wait_seconds
             for position, row in enumerate(rows):
                 session.stop_if_cancelled()
                 step_msg: dict[str, Any] = {"op": "step", "time": stamps[position], "values": row}
@@ -3073,6 +3309,12 @@ def _run_in(
             )
             main_model_tool_seconds = session.model_tool_seconds
             main_python_seconds = max(0.0, main_total_seconds - main_model_tool_seconds)
+            main_stage_python_seconds = max(
+                0.0,
+                (time.monotonic() - stage_t0)
+                - (session.model_tool_seconds - stage_tool_before)
+                - (session.slot_wait_seconds - stage_slot_wait_before),
+            )
             main_model_cache_hits = session.model_cache_hits
             main_model_cache_misses = session.model_cache_misses
             main_model_tool_error_count = session.model_tool_error_count
@@ -3346,6 +3588,7 @@ def _run_in(
         protocol=session.protocol,
         model_tool_seconds=model_tool_seconds,
         python_seconds=python_seconds,
+        stage_python_seconds=main_stage_python_seconds,
         model_cache_hits=model_cache_hits,
         model_cache_misses=model_cache_misses,
         model_tool_error_count=model_tool_error_count,
@@ -3918,9 +4161,11 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
 
 __all__ = ["DEFAULT_TOOL_CALL_SECONDS", "FUTURE_SENSITIVITY_ORIGINS", "HOST_SENSITIVE", "JUDGE_PROTOCOL",
            "JUDGE_PROTOCOL_MODELS", "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
-           "QUADRATIC_PROBE_SHORT_ROWS", "QUADRATIC_PROBE_STEPS", "QUADRATIC_PROBE_TRIGGER_MS", "SUBMISSION",
+           "QUADRATIC_PROBE_SHORT_ROWS", "QUADRATIC_PROBE_STEPS", "QUADRATIC_PROBE_TRIGGER_MS",
+           "QUADRATIC_PROBE_WALL_CAP_SECONDS", "SUBMISSION",
            "Limits", "ProbeScenario", "Run", "Stream", "average", "build_joint_future_probe_scenario",
-           "calibration_fit_prefix_data", "calibration_pre_stage", "extract_future_tensor", "file_digest",
+           "calibration_fit_prefix_data", "calibration_pre_stage", "clear_quadratic_probe_cache",
+           "extract_future_tensor", "file_digest",
            "future_columns", "judge", "judge_program",
            "judge_protocol_for", "judge_steady", "load_predictions",
            "missing", "parse_step_seconds", "predictor_spec", "probe_quadratic_scaling", "reference_scores",
