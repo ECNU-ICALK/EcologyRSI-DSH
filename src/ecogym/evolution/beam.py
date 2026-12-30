@@ -140,6 +140,7 @@ def assign_beam_branch_charters(
     incumbent_module_count: int = 0,
     stagnant_rounds: int = 0,
     monolith_growing: bool = False,
+    generation: int | None = None,
 ) -> list[dict[str, Any]]:
     """Assign complementary primary mechanism-axis focus themes across parallel beam branches.
 
@@ -148,10 +149,16 @@ def assign_beam_branch_charters(
     ``dimension`` focus, and encourages complementary exploration while permitting cross-axis synthesis when
     empirical evidence warrants.
 
-    Whenever ``incumbent_predictor_lines >= 500`` and ``incumbent_module_count == 0`` (or
-    ``incumbent_predictor_lines >= 800`` with a growing monolith or plateau ``stagnant_rounds >= 1``),
-    actively assigns a ``modular_capability`` charter to slot #2 (when ``n_branches >= 2``, preserving
-    ``fast_track`` eligibility!) so 2-candidate runs reliably activate Mode A ``modules/<id>/``.
+    - In Mode A (``model_tools_enabled=False``): whenever ``incumbent_predictor_lines >= 500`` and
+      ``incumbent_module_count == 0`` (or ``>= 800`` with plateau/growing monolith), actively assigns a
+      ``modular_capability`` charter to slot #2 (preserving branch 0 for domain/feature exploration and
+      preserving ``fast_track`` eligibility).
+    - In Mode B (``model_tools_enabled=True``): never starves domain/feature/coupling exploration on
+      2-candidate runs (``n_branches == 2``). Below ``800L`` without monolith growth or stagnation, keeps
+      ``[domain_axis, nonlinear_model]`` with an inline modularization tip; at ``>= 800L`` (or growing
+      monolith / stagnation), rotates ``modular_capability`` against domain & model-family axes across
+      rounds so domain/feature exploration stays alive every cycle (and on ``n_branches >= 3``, assigns
+      ``modular_capability`` to slot #3 while preserving both domain and ``nonlinear_model`` slots).
     """
 
     count = max(1, int(n_branches))
@@ -236,12 +243,56 @@ def assign_beam_branch_charters(
         (pred_l >= MODULAR_CHARTER_MIN_LINES and mod_cnt == 0)
         or (pred_l >= MODULAR_CHARTER_PLATEAU_LINES and (stag >= 1 or monolith_growing))
     )
+    inline_modular_hint_idx: int | None = None
     if need_modular_charter and count >= 2:
         mod_lbl, mod_desc = _CANONICAL_DIMENSION_DIRECTIVES["modular_capability"]
-        if model_tools_enabled and canonical_exploration_dimension(assigned[1][0]) == "nonlinear_model":
-            # Keep Mode B model-family exploration active on branch 0 while giving slot #2 modular_capability
-            assigned[0] = assigned[1]
-        assigned[1] = ("modular_capability", mod_lbl, mod_desc)
+        mod_item = ("modular_capability", mod_lbl, mod_desc)
+        if not model_tools_enabled:
+            assigned[1] = mod_item
+        elif count >= 3:
+            # Mode B with >=3 slots: preserve branch 0 (domain/feature) + branch 1 (nonlinear_model)
+            # and place modular_capability in branch 2 so all three axes coexist.
+            assigned[2] = mod_item
+        else:
+            # Mode B with count == 2: never lock ["nonlinear_model", "modular_capability"] every round
+            # (which starves domain/feature/coupling exploration).
+            mode_b_modular_warranted = bool(
+                (pred_l >= MODULAR_CHARTER_PLATEAU_LINES and (mod_cnt == 0 or stag >= 1 or monolith_growing))
+                or (pred_l >= MODULAR_CHARTER_MIN_LINES and mod_cnt == 0 and (monolith_growing or stag >= 1))
+            )
+            if not mode_b_modular_warranted:
+                inline_modular_hint_idx = 0
+            else:
+                audit_cands = (
+                    sum(
+                        int(r.get("candidates") or 0)
+                        for r in (coverage_audit.get("rows") or ())
+                        if isinstance(r, Mapping)
+                    )
+                    if isinstance(coverage_audit, Mapping)
+                    else 0
+                )
+                if generation is not None:
+                    rot_idx = max(0, int(generation))
+                else:
+                    rot_idx = stag + (1 if monolith_growing else 0) + (audit_cands // max(1, count))
+                domain_item = assigned[0]
+                model_item = assigned[1]
+                if pred_l > 1000 and mod_cnt == 0:
+                    # Above the 1000L monolith maintainability gate: keep modular_capability active
+                    # while alternating branch 0 between domain/feature and nonlinear_model.
+                    assigned[0] = domain_item if (rot_idx % 2 == 0) else model_item
+                    assigned[1] = mod_item
+                elif rot_idx % 2 == 0:
+                    # Even cadence: keep [domain_axis, nonlinear_model] with inline modularization hint
+                    assigned[0] = domain_item
+                    assigned[1] = model_item
+                    inline_modular_hint_idx = 0
+                else:
+                    # Odd cadence: pair modular_capability with domain_axis on first odd cycle and
+                    # nonlinear_model on alternate odd cycle, keeping domain exploration alive >= 75% of rounds.
+                    assigned[0] = domain_item if ((rot_idx // 2) % 2 == 0) else model_item
+                    assigned[1] = mod_item
 
     charters: list[dict[str, Any]] = []
     for idx in range(count):
@@ -272,7 +323,7 @@ def assign_beam_branch_charters(
                 "精简 `>= 15%`（或抽离 `>= 100` 行）可触发 `pareto_modularize`，"
                 "主指标 `improved` 接近打平（`|Δ差| <= 0.001`）时优先采纳含已验活跃 `modules/` 的候选。"
             )
-        elif need_modular_charter and count == 1:
+        elif need_modular_charter and (count == 1 or inline_modular_hint_idx == idx):
             lines.append(
                 f"- **Mode A 模块化抽离建议（当前 `predictor.py` {pred_l} 行、`modules/` {mod_cnt} 个）**："
                 '可在推进本轴建模的同时调用 `scaffold_module(..., scope="predictor")` '

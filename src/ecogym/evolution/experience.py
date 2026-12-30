@@ -2954,6 +2954,7 @@ def _classify_verdict(
     template_groups: Mapping[str, float] | None = None,
     template_only: bool = False,
     incumbent_stochastic_crash: bool = False,
+    base_unadopted_failed: bool = False,
 ) -> tuple[str, list[str]]:
     """Deterministic 6-state confirmation verdict (+ inconclusive noise) and concrete evidence flags."""
 
@@ -2988,8 +2989,13 @@ def _classify_verdict(
     eff_base_deficit = base_deficit
     if eff_base_deficit is None and base_hidden_delta is not None:
         eff_base_deficit = hidden_delta - base_hidden_delta
+    # Never exempt a candidate from LOCAL_TO_HIDDEN_ILLUSION / failure attribution merely because
+    # it edged out an unadopted failed (or auto-inferred failed) base while still losing to the
+    # actual adopted incumbent.
+    unadopted_failed_loses_to_inc = bool(base_unadopted_failed and hidden_delta <= 0.0)
     non_inc_base_protected = bool(
-        base_hidden_delta is not None
+        not unadopted_failed_loses_to_inc
+        and base_hidden_delta is not None
         and (
             base_hidden_delta > 0.0
             or (
@@ -3000,6 +3006,7 @@ def _classify_verdict(
         )
     )
     attr_delta = base_hidden_delta if base_hidden_delta is not None else hidden_delta
+    illusion_delta = hidden_delta if unadopted_failed_loses_to_inc else attr_delta
     eff_template_gain = base_template_delta if base_template_delta is not None else template_gain
     eff_win_share = (
         base_win_share
@@ -3064,11 +3071,17 @@ def _classify_verdict(
                 flags.append("95% 置信区间跨零（单次样本不直接永久锁定过拟合陷阱，需显著或≥2次一致复现）")
             return VERDICT_LOCAL_TO_HIDDEN_ILLUSION, flags
     elif local_uq_delta is not None and (
-        (local_uq_delta >= 0.005 and attr_delta <= 0.0)
-        or (local_uq_delta >= 0.002 and attr_delta <= -0.001 and (local_uq_delta - attr_delta) >= 0.003)
-        or (local_uq_delta >= 0.02 and attr_delta <= 0.001)
+        (local_uq_delta >= 0.005 and illusion_delta <= 0.0)
+        or (local_uq_delta >= 0.002 and illusion_delta <= -0.001 and (local_uq_delta - illusion_delta) >= 0.003)
+        or (local_uq_delta >= 0.02 and illusion_delta <= 0.001)
     ):
-        if base_hidden_delta is not None:
+        if unadopted_failed_loses_to_inc:
+            b_lbl = base_label or "未采纳起点"
+            flags.append(
+                f"本地 {local_uq_delta:+.4f} → 相对在任隐藏 {hidden_delta:+.4f} 明显反转/缩水"
+                f"（继承未采纳失效起点 `{b_lbl}` 不免除过拟合假象归因）"
+            )
+        elif base_hidden_delta is not None:
             b_lbl = base_label or "非在任起点"
             flags.append(
                 f"本地 {local_uq_delta:+.4f} → 相对起点 `{b_lbl}` 隐藏 {base_hidden_delta:+.4f} 明显反转/缩水"
@@ -3104,16 +3117,19 @@ def _classify_verdict(
         )
         return VERDICT_TRADE_OFF_SPECIALIST, flags
 
-    # Confirmed regression (tautology removed): fire on either practical magnitude (|attr_delta| >= 0.005)
-    # OR unanimous statistically significant per-task regression (0/K wins, CI < 0, attr_delta <= -0.003,
+    # Confirmed regression (tautology removed): fire on either practical magnitude (|reg_delta| >= 0.005)
+    # OR unanimous statistically significant per-task regression (0/K wins, CI < 0, reg_delta <= -0.003,
     # eff_template_gain <= 0) so consistent -0.004 regressions are not dropped while noisy single-task dips stay safe.
-    has_practical_regression_mag = abs(attr_delta) >= 0.005
+    reg_delta = hidden_delta if unadopted_failed_loses_to_inc else attr_delta
+    reg_win_share = win_share if unadopted_failed_loses_to_inc else eff_win_share
+    reg_task_deltas = list(task_deltas) if unadopted_failed_loses_to_inc else eff_task_deltas
+    has_practical_regression_mag = abs(reg_delta) >= 0.005
     has_consistent_ci_regression = bool(
         ci_crosses_zero is False
-        and attr_delta <= -0.003
-        and eff_win_share == 0.0
-        and len(eff_task_deltas) >= 2
-        and all(d < 0.0 for d in eff_task_deltas)
+        and reg_delta <= -0.003
+        and reg_win_share == 0.0
+        and len(reg_task_deltas) >= 2
+        and all(d < 0.0 for d in reg_task_deltas)
         and tpl_not_positive
     )
     ci_blocks_regression = (ci_crosses_zero is True) and not (credible_veto and tpl_not_positive)
@@ -3122,23 +3138,23 @@ def _classify_verdict(
         and not non_inc_base_protected
         and (has_practical_regression_mag or has_consistent_ci_regression)
         and (hidden_delta < 0.0 or base_hidden_delta is not None)
-        and attr_delta < 0.0
+        and reg_delta < 0.0
         and not ci_blocks_regression
     ):
         if credible_veto:
             flags.append("触发单任务可信退化否决")
         elif has_consistent_ci_regression and not has_practical_regression_mag:
             flags.append(
-                f"全任务一致退化（0/{len(eff_task_deltas)} 胜且 95% CI < 0，Δ={attr_delta:+.4f}）"
+                f"全任务一致退化（0/{len(reg_task_deltas)} 胜且 95% CI < 0，Δ={reg_delta:+.4f}）"
             )
         return VERDICT_CONFIRMED_REGRESSION, flags
-    if not tpl_scissors and not non_inc_base_protected and attr_delta < 0.0 and (
+    if not tpl_scissors and not non_inc_base_protected and reg_delta < 0.0 and (
         ci_blocks_regression or not (has_practical_regression_mag or has_consistent_ci_regression)
     ):
         if ci_crosses_zero is True:
             flags.append("95% 置信区间跨零（未触发有效模板退化否决，不判确认退化）")
         elif not has_practical_regression_mag:
-            flags.append(f"隐藏期幅度 |Δ|={abs(attr_delta):.4f} < 0.005（噪声量级，不判确认退化）")
+            flags.append(f"隐藏期幅度 |Δ|={abs(reg_delta):.4f} < 0.005（噪声量级，不判确认退化）")
 
     # Site 2 (ceteris-paribus INEFFECTIVE_NOOP): when base_hidden_delta is available (base != incumbent),
     # trigger on abs(attr_delta) < 0.001 against actual base rather than requiring abs(hidden_delta) < 0.001
@@ -4347,8 +4363,50 @@ def build_attribution_records(
                 if base_deficit is not None
                 else ((hidden_delta - base_hidden_delta) if base_hidden_delta is not None else None)
             )
+            base_rec = (
+                next((r for r in reversed(records) if str(r.get("digest") or "") == base_digest), None)
+                if (base_digest and base_digest != round_inc and base_digest != digest_id)
+                else None
+            )
+            base_was_adopted_or_positive = bool(
+                base_digest in adopted_gen_by_digest
+                or base_digest == seed_dig
+                or base_digest in prior_verified_bases
+                or (
+                    base_rec is not None
+                    and (
+                        bool(base_rec.get("adopted"))
+                        or bool(base_rec.get("passed_gate"))
+                        or str(base_rec.get("verdict") or "")
+                        in (VERDICT_CONFIRMED_WIN, VERDICT_CONFIRMED_MICRO_STEP)
+                    )
+                )
+            )
+            base_rec_hd = finite_float(base_rec.get("hidden_delta")) if base_rec is not None else None
+            base_rec_verdict = str(base_rec.get("verdict") or "") if base_rec is not None else ""
+            base_shows_failure_or_deficit = bool(
+                base_rec_verdict in (
+                    VERDICT_LOCAL_TO_HIDDEN_ILLUSION,
+                    VERDICT_CONFIRMED_REGRESSION,
+                    VERDICT_INEFFECTIVE_NOOP,
+                )
+                or (eff_base_deficit_rec is not None and eff_base_deficit_rec < -0.0005)
+                or (base_rec_hd is not None and base_rec_hd <= 0.0)
+            )
+            base_unadopted_failed = bool(
+                base_digest
+                and base_digest != round_inc
+                and base_digest != digest_id
+                and not base_was_adopted_or_positive
+                and (
+                    (base_inferred and (base_rec is None or base_shows_failure_or_deficit))
+                    or (base_rec is not None and base_shows_failure_or_deficit)
+                )
+            )
+            unadopted_failed_loses_to_inc_rec = bool(base_unadopted_failed and hidden_delta <= 0.0)
             non_inc_base_protected_rec = bool(
-                base_hidden_delta is not None
+                not unadopted_failed_loses_to_inc_rec
+                and base_hidden_delta is not None
                 and (
                     base_hidden_delta > 0.0
                     or (
@@ -4404,6 +4462,7 @@ def build_attribution_records(
                     template_groups=tpl_groups_map or None,
                     template_only=cand_template_only,
                     incumbent_stochastic_crash=inc_stochastic_crash,
+                    base_unadopted_failed=base_unadopted_failed,
                 )
             exp_check = _check_expectations(
                 spec,
@@ -4459,6 +4518,7 @@ def build_attribution_records(
                 and eff_tpl_gain_rec >= 0.5 * local_ref
             )
             attr_delta_rec = base_hidden_delta if base_hidden_delta is not None else hidden_delta
+            consistency_delta_rec = hidden_delta if unadopted_failed_loses_to_inc_rec else attr_delta_rec
             if local_ref is None:
                 local_hidden_consistency = "no_local_signal"
             elif (tpl_scissors_rec or tpl_transferred_rec) and hidden_delta <= 0.0:
@@ -4467,13 +4527,13 @@ def build_attribution_records(
                 local_hidden_consistency = "base_improved_below_incumbent"
             elif local_baseline_mismatch and verdict != VERDICT_LOCAL_TO_HIDDEN_ILLUSION:
                 local_hidden_consistency = "baseline_mismatch"
-            elif local_ref >= 0.002 and attr_delta_rec <= -0.001:
+            elif local_ref >= 0.002 and consistency_delta_rec <= -0.001:
                 local_hidden_consistency = "local_to_hidden_reversal"
-            elif local_ref > 0.0 and attr_delta_rec > 0.0:
+            elif local_ref > 0.0 and consistency_delta_rec > 0.0:
                 local_hidden_consistency = "consistent_positive"
-            elif local_ref <= 0.0 and attr_delta_rec <= 0.0:
+            elif local_ref <= 0.0 and consistency_delta_rec <= 0.0:
                 local_hidden_consistency = "consistent_negative"
-            elif local_ref <= 0.0 and attr_delta_rec > 0.0:
+            elif local_ref <= 0.0 and consistency_delta_rec > 0.0:
                 local_hidden_consistency = "hidden_only_positive"
             else:
                 local_hidden_consistency = "local_only_positive"
@@ -4511,6 +4571,7 @@ def build_attribution_records(
                 "base_label": base_label,
                 "base_digest": base_digest,
                 **({"base_inferred": True} if base_inferred else {}),
+                **({"base_unadopted_failed": True} if base_unadopted_failed else {}),
                 **({"crossover_donors": crossover_donors} if crossover_donors else {}),
                 **({"base_hidden_mean": round(base_hidden_mean, 6)} if base_hidden_mean is not None else {}),
                 **({"base_hidden_delta": round(base_hidden_delta, 6)} if base_hidden_delta is not None else {}),

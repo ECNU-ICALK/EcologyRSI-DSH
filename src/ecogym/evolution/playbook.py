@@ -237,9 +237,16 @@ def _record_ci_crosses_zero(rec: Mapping[str, Any] | None) -> bool:
 
 def _has_non_incumbent_base_protection(rec: Mapping[str, Any] | None) -> bool:
     """Whether a non-incumbent-base candidate improved over (or stayed within noise of) its own base,
-    meaning a negative delta vs incumbent reflects pre-existing base deficit rather than mechanism failure."""
+    meaning a negative delta vs incumbent reflects pre-existing base deficit rather than mechanism failure.
+
+    Never protects candidates that inherited an unadopted failed base (``base_unadopted_failed=True``)
+    while still losing to the actual adopted incumbent (``hidden_delta <= 0``).
+    """
 
     if not isinstance(rec, Mapping):
+        return False
+    hd = finite_float(rec.get("hidden_delta"))
+    if rec.get("base_unadopted_failed") and hd is not None and hd <= 0.0:
         return False
     bhd = finite_float(rec.get("base_hidden_delta"))
     if bhd is None:
@@ -248,10 +255,8 @@ def _has_non_incumbent_base_protection(rec: Mapping[str, Any] | None) -> bool:
         return True
     if bhd >= -0.0005:
         bdef = finite_float(rec.get("base_deficit"))
-        if bdef is None:
-            hd = finite_float(rec.get("hidden_delta"))
-            if hd is not None:
-                bdef = hd - bhd
+        if bdef is None and hd is not None:
+            bdef = hd - bhd
         if bdef is not None and bdef < -0.0005:
             return True
     return False
@@ -262,13 +267,19 @@ def _is_non_refutable_single_candidate(
     *,
     target_mechs: Sequence[str] | None = None,
     verdict: str = "",
+    recurring_poison_mechs: set[str] | frozenset[str] | None = None,
+    mech_id: str | None = None,
+    allow_multi_mech_refute: bool = False,
 ) -> bool:
     """Whether a single candidate record must NOT emit permanent REFUTE / single-shot refuted status.
 
     Blocks false refutations from:
     1) template-positive scissors divergence (`template_gain >= +0.005`),
     2) non-incumbent-base candidates that improved over (or stayed within noise of) their actual base,
-    3) multi-mechanism (`>= 3` template tags) bundles from a single candidate,
+    3) single-shot multi-mechanism (`>= 3` template tags) bundles — UNLESS the mechanism is a cross-round
+       recurring poison pill (``recurring_poison_mechs`` / ``allow_multi_mech_refute``) OR the candidate
+       suffered a catastrophic local-to-hidden illusion collapse (``hidden_delta <= -0.020`` with
+       ``local_uq_delta >= +0.015`` and no ``local_baseline_mismatch``),
     4) naive-template vs strong-agent `local_baseline_mismatch=True` (except isolated single-tag
        absolute hidden collapse `LOCAL_TO_HIDDEN_ILLUSION` without positive template gain).
     """
@@ -282,7 +293,24 @@ def _is_non_refutable_single_candidate(
         target_mechs if target_mechs is not None else (rec.get("mechanism_tags") or ())
     )
     if len(mechs) >= 3:
-        return True
+        is_recurring = bool(allow_multi_mech_refute)
+        if not is_recurring and recurring_poison_mechs:
+            if mech_id is not None:
+                is_recurring = str(mech_id) in recurring_poison_mechs
+            else:
+                is_recurring = any(m in recurring_poison_mechs for m in mechs)
+        hd_v = finite_float(rec.get("hidden_delta"))
+        luq_v = finite_float(rec.get("local_uq_delta"))
+        severe_illusion_collapse = bool(
+            eff_verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION
+            and not rec.get("local_baseline_mismatch")
+            and hd_v is not None
+            and hd_v <= -0.020
+            and luq_v is not None
+            and luq_v >= 0.015
+        )
+        if not is_recurring and not severe_illusion_collapse:
+            return True
     if rec.get("local_baseline_mismatch"):
         all_mechs = _template_mech_tags(rec.get("mechanism_tags") or ())
         if (
@@ -304,6 +332,18 @@ def _ref_stats(
     pos = neg = illusions = sig_illusions = noops = noise = tradeoffs = 0
     pos_gens: set[int] = set()
     severe_reg = False
+    raw_neg_cands: set[tuple[int, str]] = set()
+    for r in refs:
+        verdict = str(r.get("verdict") or "")
+        if verdict not in _NEGATIVE_VERDICTS:
+            continue
+        gen = int(r.get("gen") or 0)
+        cand = str(r.get("cand") or "")
+        rec = records_by_key.get((gen, cand)) if records_by_key else None
+        if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
+            continue
+        raw_neg_cands.add((gen, cand))
+    multi_cand_recurring = len(raw_neg_cands) >= 2
     for r in refs:
         verdict = str(r.get("verdict") or "")
         gen = int(r.get("gen") or 0)
@@ -317,7 +357,9 @@ def _ref_stats(
                 noise += 1
                 continue
             neg += 1
-            non_refutable = _is_non_refutable_single_candidate(rec, verdict=verdict)
+            non_refutable = _is_non_refutable_single_candidate(
+                rec, verdict=verdict, allow_multi_mech_refute=multi_cand_recurring
+            )
             if verdict == VERDICT_LOCAL_TO_HIDDEN_ILLUSION and not non_refutable:
                 illusions += 1
                 if not _record_ci_crosses_zero(rec):
@@ -565,16 +607,66 @@ def _inferred_parents_by_digest(
     return inferred
 
 
+def _adopted_or_positive_digests(
+    attribution_records: Sequence[Mapping[str, Any]],
+    *,
+    view: Mapping[str, Any] | None = None,
+    trunk_digests: set[str] | frozenset[str] | None = None,
+) -> set[str]:
+    """Digests of adopted incumbents, trunk checkpoints, or positive stepping stones safe to diff against."""
+
+    good: set[str] = set(trunk_digests or ())
+    if isinstance(view, Mapping):
+        seed_dig = str((view.get("seed") or {}).get("digest") or "")
+        if seed_dig:
+            good.add(seed_dig)
+        inc_dig = str(view.get("incumbent") or "")
+        if inc_dig:
+            good.add(inc_dig)
+        for round_ in _completed_rounds(view):
+            r_inc = str(round_.get("incumbent") or "")
+            if r_inc:
+                good.add(r_inc)
+            for cand in round_.get("candidates") or ():
+                if not isinstance(cand, Mapping):
+                    continue
+                dig = str(cand.get("digest") or "")
+                if not dig:
+                    continue
+                dec = cand.get("decision") if isinstance(cand.get("decision"), Mapping) else {}
+                c_delta = finite_float(dec.get("delta"))
+                is_adopted = (cand.get("status") == "adopted") or bool(dec.get("adopted"))
+                is_positive_incomplete = bool(cand.get("missing")) and c_delta is not None and c_delta > 0.0
+                if is_adopted or is_positive_incomplete:
+                    good.add(dig)
+    for rec in attribution_records:
+        dig = str(rec.get("digest") or "")
+        if not dig:
+            continue
+        if (
+            rec.get("adopted")
+            or rec.get("passed_gate")
+            or str(rec.get("verdict") or "") in _POSITIVE_VERDICTS
+        ):
+            good.add(dig)
+    return good
+
+
 def _tradeoff_diff_mechanisms(
     rec: Mapping[str, Any],
     parent_mechs_by_digest: Mapping[str, set[str]],
     inferred_parents_by_digest: Mapping[str, str] | None = None,
+    *,
+    adopted_or_positive_digests: set[str] | frozenset[str] | None = None,
 ) -> list[str]:
-    """Return ONLY mechanisms newly introduced relative to the candidate's direct or inferred parent.
+    """Return ONLY mechanisms newly introduced relative to the candidate's adopted incumbent or winning parent.
 
-    Applied to all negative and mixed verdicts (TRADE_OFF_SPECIALIST, CONFIRMED_REGRESSION,
-    LOCAL_TO_HIDDEN_ILLUSION, INEFFECTIVE_NOOP) so a child's regression never refutes inherited
-    core mechanisms from its winning/stepping-stone parent.
+    - For negative verdicts losing to the adopted incumbent (``LOCAL_TO_HIDDEN_ILLUSION``,
+      ``CONFIRMED_REGRESSION``, ``INEFFECTIVE_NOOP`` with ``hidden_delta <= 0``), diffs against the
+      adopted incumbent (``parent``) rather than subtracting an unadopted failed sibling whose tags
+      would cancel to ``[]`` and blind the playbook to recurring poison pills.
+    - For mixed/positive trade-offs (or children of verified adopted/positive stepping stones),
+      preserves direct/inferred parent differencing so inherited winning core mechanisms are protected.
     """
 
     raw_tags = [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
@@ -588,6 +680,25 @@ def _tradeoff_diff_mechanisms(
         if (inferred_parents_by_digest and self_dig)
         else ""
     )
+    verdict = str(rec.get("verdict") or "")
+    hd = finite_float(rec.get("hidden_delta"))
+    loses_to_incumbent = verdict in _BAD_TRAILING_VERDICTS and (hd is None or hd <= 0.0)
+    if loses_to_incumbent:
+        if (
+            base_dig
+            and base_dig != self_dig
+            and base_dig != parent_dig
+            and not rec.get("base_unadopted_failed")
+            and (adopted_or_positive_digests is None or base_dig in adopted_or_positive_digests)
+            and base_dig in parent_mechs_by_digest
+        ):
+            base_diff = [m for m in raw_tags if m not in parent_mechs_by_digest[base_dig]]
+            if base_diff:
+                return base_diff
+        if parent_dig and parent_dig != self_dig and parent_dig in parent_mechs_by_digest:
+            return [m for m in raw_tags if m not in parent_mechs_by_digest[parent_dig]]
+        return raw_tags
+
     inherited: set[str] | None = None
     for cand_parent in (base_dig, inferred_dig, parent_dig):
         if cand_parent and cand_parent != self_dig and cand_parent in parent_mechs_by_digest:
@@ -598,6 +709,74 @@ def _tradeoff_diff_mechanisms(
     return [m for m in raw_tags if m not in inherited]
 
 
+def _recurring_poison_mechanisms(
+    attribution_records: Sequence[Mapping[str, Any]],
+    *,
+    up_to_generation: int | None = None,
+    parent_mechs_by_digest: Mapping[str, set[str]] | None = None,
+    inferred_parents_by_digest: Mapping[str, str] | None = None,
+    adopted_or_positive_digests: set[str] | frozenset[str] | None = None,
+) -> set[str]:
+    """Identify non-engineering mechanisms recurring across multiple rejected/regressing candidates/rounds.
+
+    A mechanism qualifies as a recurring poison pill (eligible to bypass single-candidate
+    ``len(mechs) >= 3`` suppression) iff it has ZERO positive/adopted outcomes AND either:
+    - appeared in >= 2 distinct negative candidates (``LOCAL_TO_HIDDEN_ILLUSION``,
+      ``CONFIRMED_REGRESSION``, ``INEFFECTIVE_NOOP``; non-pruned, non-scissors, non-base-protected), OR
+    - appeared in >= 1 negative candidate AND >= 1 additional unadopted/failing candidate from a
+      distinct generation (with ``hidden_delta <= 0.002`` or local mirage ``local_uq_delta >= 0.010``).
+    """
+
+    parent_map = parent_mechs_by_digest or {}
+    inferred_map = inferred_parents_by_digest or {}
+    pos_mechs: set[str] = set()
+    neg_cands_by_mech: dict[str, set[tuple[int, str]]] = {}
+    unadopted_gens_by_mech: dict[str, set[int]] = {}
+    for rec in attribution_records:
+        gen = int(rec.get("generation") or 0)
+        if up_to_generation is not None and gen > int(up_to_generation):
+            continue
+        if rec.get("timeout_contaminated"):
+            continue
+        verdict = str(rec.get("verdict") or "")
+        cand_lbl = str(rec.get("label") or rec.get("name") or "")
+        is_pruned = bool(rec.get("early_pruned") or str(rec.get("reason") or "") == "pruned_after_replicate_0")
+        tags = (
+            _tradeoff_diff_mechanisms(
+                rec,
+                parent_map,
+                inferred_map,
+                adopted_or_positive_digests=adopted_or_positive_digests,
+            )
+            if verdict in _PARENT_DIFF_VERDICTS
+            else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
+        )
+        tags = [t for t in tags if t and not is_engineering_ops_tag(t)]
+        if not tags:
+            continue
+        if rec.get("adopted") or verdict in _POSITIVE_VERDICTS:
+            pos_mechs.update(tags)
+            continue
+        if _has_positive_template_scissors(rec) or _has_non_incumbent_base_protection(rec):
+            continue
+        hd = finite_float(rec.get("hidden_delta"))
+        luq = finite_float(rec.get("local_uq_delta"))
+        if not is_pruned and verdict in _BAD_TRAILING_VERDICTS:
+            for t in tags:
+                neg_cands_by_mech.setdefault(t, set()).add((gen, cand_lbl))
+                unadopted_gens_by_mech.setdefault(t, set()).add(gen)
+        elif (hd is not None and hd <= 0.002) or (luq is not None and luq >= 0.010):
+            for t in tags:
+                unadopted_gens_by_mech.setdefault(t, set()).add(gen)
+    recurring: set[str] = set()
+    for mech, neg_set in neg_cands_by_mech.items():
+        if mech in pos_mechs:
+            continue
+        if len(neg_set) >= 2 or (len(neg_set) >= 1 and len(unadopted_gens_by_mech.get(mech, ())) >= 2):
+            recurring.add(mech)
+    return recurring
+
+
 def _synthesize_deterministic_entries(
     attribution_records: Sequence[Mapping[str, Any]],
     *,
@@ -605,6 +784,7 @@ def _synthesize_deterministic_entries(
     inherited: bool = False,
     parent_mechs_by_digest: Mapping[str, set[str]] | None = None,
     inferred_parents_by_digest: Mapping[str, str] | None = None,
+    adopted_or_positive_digests: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically fold attribution records into lifecycle-managed Playbook entries by mechanism."""
 
@@ -615,6 +795,17 @@ def _synthesize_deterministic_entries(
         else _parent_mechanisms_by_digest(attribution_records)
     )
     inferred_map = inferred_parents_by_digest if inferred_parents_by_digest is not None else {}
+    good_digests = (
+        adopted_or_positive_digests
+        if adopted_or_positive_digests is not None
+        else _adopted_or_positive_digests(attribution_records, trunk_digests=trunk_digests)
+    )
+    recurring_poison = _recurring_poison_mechanisms(
+        attribution_records,
+        parent_mechs_by_digest=parent_map,
+        inferred_parents_by_digest=inferred_map,
+        adopted_or_positive_digests=good_digests,
+    )
     buckets: dict[str, list[Mapping[str, Any]]] = {}
     tags_by_rec_id: dict[int, list[str]] = {}
     for rec in attribution_records:
@@ -625,7 +816,12 @@ def _synthesize_deterministic_entries(
         ):
             continue
         tags_for_rec = (
-            _tradeoff_diff_mechanisms(rec, parent_map, inferred_map)
+            _tradeoff_diff_mechanisms(
+                rec,
+                parent_map,
+                inferred_map,
+                adopted_or_positive_digests=good_digests,
+            )
             if str(rec.get("verdict") or "") in _PARENT_DIFF_VERDICTS
             else [str(t) for t in (rec.get("mechanism_tags") or ()) if str(t)]
         )
@@ -698,7 +894,8 @@ def _synthesize_deterministic_entries(
             is_scissors = _has_positive_template_scissors(rec)
             is_base_protected = _has_non_incumbent_base_protection(rec)
             bhd = finite_float(rec.get("base_hidden_delta"))
-            cmp_hd = bhd if bhd is not None else hd
+            unadopted_failed_loses = bool(rec.get("base_unadopted_failed") and hd <= 0.0)
+            cmp_hd = hd if unadopted_failed_loses else (bhd if bhd is not None else hd)
             if (
                 ld is not None
                 and abs(ld) >= 0.001
@@ -731,7 +928,11 @@ def _synthesize_deterministic_entries(
                     harmful += 1
                     recent_outcomes.append("neg")
                     non_refutable = _is_non_refutable_single_candidate(
-                        rec, target_mechs=rec_tags, verdict=verdict
+                        rec,
+                        target_mechs=rec_tags,
+                        verdict=verdict,
+                        recurring_poison_mechs=recurring_poison,
+                        mech_id=mech_id,
                     )
                     if not rec.get("local_baseline_mismatch"):
                         non_mismatch_harmful += 1
@@ -1668,6 +1869,14 @@ def curate_round_deltas(
         all_records, view=view, harness_templates=harness_templates
     )
     inferred_parents = _inferred_parents_by_digest(all_records, view=view)
+    good_digests = _adopted_or_positive_digests(all_records, view=view, trunk_digests=trunk)
+    recurring_poison = _recurring_poison_mechanisms(
+        all_records,
+        up_to_generation=int(generation),
+        parent_mechs_by_digest=parent_mechs_by_digest,
+        inferred_parents_by_digest=inferred_parents,
+        adopted_or_positive_digests=good_digests,
+    )
 
     # Track mechanisms already absorbed into earlier trunk generations so MARK_ABSORBED is not
     # spammed generation after generation on inherited trunk tags (e.g. exp-oof_stacking in Gens 2-4).
@@ -1735,7 +1944,12 @@ def curate_round_deltas(
         }
         is_trunk_adopted = bool(rec.get("adopted") and str(rec.get("digest") or "") in trunk)
         if verdict in _PARENT_DIFF_VERDICTS:
-            target_mechs = _tradeoff_diff_mechanisms(rec, parent_mechs_by_digest, inferred_parents)
+            target_mechs = _tradeoff_diff_mechanisms(
+                rec,
+                parent_mechs_by_digest,
+                inferred_parents,
+                adopted_or_positive_digests=good_digests,
+            )
         elif is_trunk_adopted:
             # Diff adopted trunk candidate tags against mechanisms already absorbed in prior trunk generations
             # so exp-oof_stacking etc. are not re-emitted with MARK_ABSORBED every generation.
@@ -1779,8 +1993,15 @@ def curate_round_deltas(
                     continue
                 # Never emit permanent REFUTE ops from template-positive scissors divergence,
                 # non-incumbent-base candidates that improved over their own base,
-                # multi-mechanism (>=3 tags) bundles, or naive-incumbent local_baseline_mismatch=True.
-                if _is_non_refutable_single_candidate(rec, target_mechs=target_mechs, verdict=verdict):
+                # single-shot multi-mechanism (>=3 tags) bundles (unless cross-round recurring poison-pill
+                # or severe illusion collapse), or naive-incumbent local_baseline_mismatch=True.
+                if _is_non_refutable_single_candidate(
+                    rec,
+                    target_mechs=target_mechs,
+                    verdict=verdict,
+                    recurring_poison_mechs=recurring_poison,
+                    mech_id=mech_id,
+                ):
                     continue
                 ops.append({
                     "op": "REFUTE",
@@ -1918,20 +2139,27 @@ def build_experience_playbook(
         )
     )
     chain = build_lineage_chain(view, own_records)
+    own_pmechs = _parent_mechanisms_by_digest(
+        own_records, view=view, harness_templates=harness_templates
+    )
+    own_inferred = _inferred_parents_by_digest(own_records, view=view)
+    own_good_digests = _adopted_or_positive_digests(
+        own_records, view=view, trunk_digests=chain["trunk_digests"]
+    )
     own_entries = _synthesize_deterministic_entries(
         own_records,
         trunk_digests=chain["trunk_digests"],
         inherited=False,
-        parent_mechs_by_digest=_parent_mechanisms_by_digest(
-            own_records, view=view, harness_templates=harness_templates
-        ),
-        inferred_parents_by_digest=_inferred_parents_by_digest(own_records, view=view),
+        parent_mechs_by_digest=own_pmechs,
+        inferred_parents_by_digest=own_inferred,
+        adopted_or_positive_digests=own_good_digests,
     )
 
     own_ids = {e["id"] for e in own_entries}
     merged: dict[str, dict[str, Any]] = {e["id"]: e for e in own_entries}
     prior_all_records: list[dict[str, Any]] = []
     prior_all_trunks: set[str] = set()
+    prior_good_digests: set[str] = set()
     prior_parent_mechs: dict[str, set[str]] = {}
     prior_inferred_parents: dict[str, str] = {}
     prior_curated_by_id: dict[str, dict[str, Any]] = {}
@@ -1946,11 +2174,15 @@ def build_experience_playbook(
             p_records, view=other, harness_templates=harness_templates
         )
         p_inferred = _inferred_parents_by_digest(p_records, view=other)
+        p_good = _adopted_or_positive_digests(
+            p_records, view=other, trunk_digests=p_chain["trunk_digests"]
+        )
         for d_k, m_set in p_pmechs.items():
             prior_parent_mechs.setdefault(d_k, set()).update(m_set)
         prior_inferred_parents.update(p_inferred)
         prior_all_records.extend(p_records)
         prior_all_trunks |= set(p_chain["trunk_digests"])
+        prior_good_digests |= p_good
         p_curated = [
             ev for ev in (other.get("playbook_deltas") or ())
             if isinstance(ev, Mapping) and str(ev.get("source") or "curated") != "deterministic"
@@ -1962,6 +2194,7 @@ def build_experience_playbook(
                 inherited=True,
                 parent_mechs_by_digest=p_pmechs,
                 inferred_parents_by_digest=p_inferred,
+                adopted_or_positive_digests=p_good,
             )
             p_base_by_id = {e["id"]: e for e in p_base}
             p_applied, _ = apply_playbook_deltas(p_base, p_curated, p_records)
@@ -1980,6 +2213,7 @@ def build_experience_playbook(
             inherited=True,
             parent_mechs_by_digest=prior_parent_mechs,
             inferred_parents_by_digest=prior_inferred_parents,
+            adopted_or_positive_digests=prior_good_digests,
         ):
             if pe["id"] not in own_ids:
                 merged[pe["id"]] = pe
