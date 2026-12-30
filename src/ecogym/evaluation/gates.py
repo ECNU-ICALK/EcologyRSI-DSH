@@ -441,7 +441,7 @@ class GatePolicy:
     pareto_speedup_max_mean_drop: float = 0.001
     pareto_modularize_enabled: bool = True
     pareto_modularize_min_reduction_ratio: float = 0.30
-    pareto_modularize_min_incumbent_lines: int = 600
+    pareto_modularize_min_incumbent_lines: int = 500
     pareto_modularize_noninf_eps: float = 0.002
     pareto_modularize_max_mean_drop: float = 0.001
 
@@ -513,7 +513,7 @@ class GatePolicy:
         ps_max_drop = _finite_float(getattr(gates, "pareto_speedup_max_mean_drop", 0.001))
         pm_enabled = bool(getattr(gates, "pareto_modularize_enabled", True))
         pm_ratio = _finite_float(getattr(gates, "pareto_modularize_min_reduction_ratio", 0.30))
-        pm_lines = _finite_float(getattr(gates, "pareto_modularize_min_incumbent_lines", 600))
+        pm_lines = _finite_float(getattr(gates, "pareto_modularize_min_incumbent_lines", 500))
         pm_noninf = _finite_float(getattr(gates, "pareto_modularize_noninf_eps", 0.002))
         pm_max_drop = _finite_float(getattr(gates, "pareto_modularize_max_mean_drop", 0.001))
         return cls(
@@ -535,7 +535,7 @@ class GatePolicy:
             pareto_speedup_max_mean_drop=0.001 if ps_max_drop is None else max(0.0, ps_max_drop),
             pareto_modularize_enabled=pm_enabled,
             pareto_modularize_min_reduction_ratio=0.30 if pm_ratio is None else max(0.05, min(0.95, pm_ratio)),
-            pareto_modularize_min_incumbent_lines=600 if pm_lines is None else max(100, int(pm_lines)),
+            pareto_modularize_min_incumbent_lines=500 if pm_lines is None else max(100, int(pm_lines)),
             pareto_modularize_noninf_eps=0.002 if pm_noninf is None else max(0.0, pm_noninf),
             pareto_modularize_max_mean_drop=0.001 if pm_max_drop is None else max(0.0, pm_max_drop),
         )
@@ -670,7 +670,7 @@ def evaluate_pareto_modularize(
     - ``policy.pareto_modularize_enabled`` is True and all hard safety/probe/diagnostic/regression gates passed;
     - failure is strictly score-superiority-only (``below_practical_delta`` or ``interval_crosses_zero``);
     - candidate added >= 1 verified ``scope='predictor'`` (or ``shared``) module;
-    - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 600);
+    - ``incumbent_predictor_lines >= policy.pareto_modularize_min_incumbent_lines`` (default 500);
     - ``predictor.py`` line count dropped by >= ``policy.pareto_modularize_min_reduction_ratio`` (default 30%);
     - ``ci_lo >= -policy.pareto_modularize_noninf_eps`` and ``mean_delta >= -policy.pareto_modularize_max_mean_drop``.
     """

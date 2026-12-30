@@ -87,7 +87,14 @@ STRATIFIED_MIN_DF_REP = 4  # below this replicate df, enforce exact analytical W
 STRATIFIED_MIN_WIN_SHARE = 0.75  # anti-specialization task breadth floor for small-K stratified adoption
 STRATIFIED_GROUP_TOL = 0.005  # material group-mean loss threshold for stratified anti-specialization veto
 STRATIFIED_MAX_RESAMPLES = 20_000  # upper resample cap for prepivoted small-K tail accuracy
-PARETO_SUITE_ALPHA_SHARE = 0.80  # union-FWER alpha split: 80% suite test, 20% Holm per-task Pareto pathway
+PARETO_SUITE_ALPHA_SHARE = 0.80  # analytical union-FWER alpha split fallback (80% suite, 20% Pareto)
+PARETO_WY_WEIGHT_TOTAL = 0.25  # relative Pareto weight in correlated Westfall-Young joint min-p calibration
+SKEWED_SMALL_BLOCK_MAX_B = 30  # small-block upper threshold for skewness-aware pivotal bootstrap-t
+SKEWED_BLOCK_MIN_ABS_G1 = 1.0  # dimensionless |skewness| threshold for heavy-skewed small-b block regimes
+SKEWED_STRATUM_MIN_VAR_SHARE = 0.15  # minimum variance share for a skewed small-b stratum to trigger pivotal-t
+STUDENTIZED_VAR_COLLAPSE_RATIO = 0.25  # scale-invariant resample/observed variance collapse ratio
+STUDENTIZED_VAR_COLLAPSE_MAX_FRAC = 0.10  # fallback to Welch-Satterthwaite Student-t when collapse share >= 10%
+LOO_JACKKNIFE_MAX_BLOCKS = 200  # cap for exact O(cells * b) leave-one-block-out jackknife variance tracking
 PARETO_TIE = 0.0005  # a deterministic task loss this small counts as no loss (``compare_suite(deterministic=True)``)
 PARETO_MIN_DELTA = 0.001  # minimum mean gain for a strict plateau Pareto improvement below min_delta
 PARETO_DELTA_SHARE = 0.2  # plateau Pareto improvement needs at least 20 % of min_delta when interval[0] > 0
@@ -863,6 +870,102 @@ def _objectives(
     ])
 
 
+def _loo_objectives(
+    evaluations: Sequence[Evaluation],
+    cluster_ids: np.ndarray | None = None,
+) -> np.ndarray:
+    """(replicates, blocks) leave-one-block-out objective per replicate in ``O(cells * blocks)``."""
+
+    rows: list[np.ndarray] = []
+    for item in evaluations:
+        bs = _pair_block_sums(item, cluster_ids)
+        b_cnt = int(bs.blocks.size)
+        if b_cnt < 2:
+            rows.append(np.full(b_cnt, float(item.score()), dtype=float))
+            continue
+        if (
+            np.all(np.isfinite(bs.eligible))
+            and np.all(np.isfinite(bs.n))
+            and np.all(np.isfinite(bs.sse_method))
+            and np.all(np.isfinite(bs.sse_base))
+        ):
+            loo_bs = BlockSums(
+                np.zeros(0),
+                bs.eligible.sum(axis=1, keepdims=True) - bs.eligible,
+                bs.n.sum(axis=1, keepdims=True) - bs.n,
+                bs.sse_method.sum(axis=1, keepdims=True) - bs.sse_method,
+                bs.sse_base.sum(axis=1, keepdims=True) - bs.sse_base,
+            )
+            rows.append(objective(loo_bs, item.stage.weights))
+        else:
+            counts_loo = np.ones((b_cnt, b_cnt), dtype=float) - np.eye(b_cnt, dtype=float)
+            rows.append(objective(bs.total(counts_loo), item.stage.weights))
+    return np.stack(rows)
+
+
+def _sample_skewness(values: np.ndarray) -> float:
+    """Dimensionless, strictly scale-invariant sample skewness ``g1``."""
+
+    if values.size < 3:
+        return 0.0
+    centered = values - float(np.mean(values))
+    var = float(np.mean(centered * centered))
+    if not math.isfinite(var) or var <= 0.0:
+        return 0.0
+    sd = math.sqrt(var)
+    skew = float(np.mean(centered * centered * centered)) / (sd * sd * sd)
+    return skew if math.isfinite(skew) else 0.0
+
+
+def _calibrate_correlated_pareto_tails(
+    suite_draws: np.ndarray,
+    task_draws: Sequence[np.ndarray],
+    *,
+    alpha_cand: float,
+    n_tasks: int,
+    w_pareto_total: float = PARETO_WY_WEIGHT_TOTAL,
+) -> tuple[float, float]:
+    """Westfall-Young correlated min-p joint FWER calibration over the shared centered null ``resamples`` matrix.
+
+    Calibrates the joint union rejection event ``{p_suite <= u} U {min_k p_k <= (w_pareto_total / K) * u}``
+    directly on the shared bootstrap resample draws so positive suite/task correlation eliminates the rigid
+    uncorrelated 80/20 double-Bonferroni tax while preserving:
+    - exact empirical null joint ``FWER <= alpha_cand``;
+    - exact rank-based score-scale invariance;
+    - strict monotonicity in ``alpha_cand = alpha / n_candidates``.
+    Returns ``(suite_tail, pareto_cand_alpha)``.
+    """
+
+    resamples = int(suite_draws.size)
+    if resamples < 2 or n_tasks < 1 or alpha_cand <= 0.0 or w_pareto_total <= 0.0:
+        return alpha_cand, 0.0
+    suite_centered = suite_draws - float(np.mean(suite_draws))
+    if float(np.std(suite_centered)) <= 0.0:
+        return alpha_cand, 0.0
+
+    def _upper_empirical_p(centered: np.ndarray) -> np.ndarray:
+        order = np.argsort(centered, kind="mergesort")
+        ranks = np.empty(resamples, dtype=float)
+        ranks[order] = np.arange(resamples, 0, -1, dtype=float)
+        return ranks / float(resamples)
+
+    q = _upper_empirical_p(suite_centered)
+    w_task = float(w_pareto_total) / float(max(1, n_tasks))
+    for dk in task_draws:
+        if dk.size != resamples:
+            continue
+        dc = dk - float(np.mean(dk))
+        if float(np.std(dc)) > 0.0:
+            pk = _upper_empirical_p(dc)
+            q = np.minimum(q, pk / w_task)
+    q_sorted = np.sort(q)
+    idx = max(0, math.floor(alpha_cand * resamples) - 1)
+    u_star = float(q_sorted[idx])
+    lo_bound = alpha_cand / (1.0 + float(w_pareto_total))
+    u_star = max(lo_bound, min(alpha_cand, u_star))
+    return u_star, float(w_pareto_total) * u_star
+
+
 def _t_one_sided_pvalue(t_stat: float, df: int) -> float:
     """Exact one-sided upper-tail P(T >= t_stat) for Student's t with integer ``df >= 1``."""
 
@@ -979,19 +1082,26 @@ def _prepivoted_stratified_interval(
     resamples: int,
     z_crit: float,
     t_ratio: float,
+    v_res_tot: np.ndarray | None = None,
+    v_obs_jack: float | None = None,
 ) -> tuple[float, float]:
-    """Fixed-task prepivoted hierarchical (task + repeat + block) bootstrap CI with exact small-df Student-t guard.
+    """Fixed-task prepivoted hierarchical (task + repeat + block) bootstrap CI with skewness-aware studentized-t.
 
-    Whenever replicate degrees of freedom are small (``v_rep_true > 0`` and ``df_rep < STRATIFIED_MIN_DF_REP``)
-    or the prepivoted Gaussian tail would clamp below ``MIN_TAIL_DRAWS / resamples`` (anti-conservative tail
-    truncation), intersects with the exact analytical Welch-Satterthwaite Student-t interval so small-df
-    calibration stays exact for arbitrarily tight Bonferroni tails.
+    - Small replicate df (``v_rep_true > 0`` and ``df_rep < STRATIFIED_MIN_DF_REP``): intersects with the exact
+      analytical Welch-Satterthwaite Student-t interval so small-df calibration stays exact for tight tails.
+    - Heavy-skewed small-``b`` block regimes (``b <= SKEWED_SMALL_BLOCK_MAX_B`` and ``|g1| > 1.0``): replaces raw
+      percentile far-tail clamping with a scale-invariant pivotal studentized bootstrap-t (falling back to exact
+      analytical Welch-Satterthwaite Student-t whenever per-resample variance collapses).
+    - Non-skewed regimes: uses Beran-prepivoted quantiles, plus centered multiplier scaling when replicate variance
+      is active so discrete ``R = 2`` support bounds never produce anti-conservative tail clipping.
     """
 
     suite_draws = np.stack(draws).mean(axis=0)
     v_block_boot = 0.0
     v_block_true = 0.0
     ws_denom_block = 0.0
+    stratum_meta: list[tuple[int, float, float]] = []
+    min_active_b: int | None = None
     for stratum_key, g_blks in block_stratum_draws.items():
         g_arr = np.stack(g_blks).sum(axis=0) / float(n_tasks)
         vg_boot = float(np.var(g_arr, ddof=1)) if g_arr.size >= 2 else 0.0
@@ -1003,6 +1113,8 @@ def _prepivoted_stratified_interval(
         v_block_true += vg_true
         if b_cnt >= 2:
             ws_denom_block += (vg_true * vg_true) / float(b_cnt - 1)
+            min_active_b = b_cnt if min_active_b is None else min(min_active_b, b_cnt)
+        stratum_meta.append((b_cnt, vg_true, _sample_skewness(g_arr)))
     if v_block_true > 0.0 and ws_denom_block > 0.0:
         df_block = max(1, math.floor((v_block_true * v_block_true) / ws_denom_block))
         t_block_ratio = t_quantile(1.0 - tail, df_block) / z_crit
@@ -1010,6 +1122,7 @@ def _prepivoted_stratified_interval(
         t_block_ratio = 1.0
     v_boot_tot = v_block_boot + v_rep_boot
     v_true_tot = v_block_true + v_rep_true
+    ws_denom_tot = ws_denom_block + ws_denom_rep
     var_ratio = math.sqrt(v_true_tot / v_boot_tot) if (v_boot_tot > 0.0 and v_true_tot > v_boot_tot) else 1.0
     rep_share = (v_rep_true / v_true_tot) if v_true_tot > 0.0 else 0.0
     block_share = (v_block_true / v_true_tot) if v_true_tot > 0.0 else 0.0
@@ -1020,17 +1133,67 @@ def _prepivoted_stratified_interval(
     overall = np.sort(suite_draws)
     boot_lo, boot_hi = percentile(overall, tail_eff), percentile(overall, 1.0 - tail_eff)
 
-    ws_denom_tot = ws_denom_block + ws_denom_rep
-    need_exact_t = bool(
-        (v_rep_true > 0.0 and df_rep < STRATIFIED_MIN_DF_REP)
-        or unclamped_tail < (MIN_TAIL_DRAWS / float(resamples))
+    if v_true_tot <= 0.0 or not math.isfinite(point_delta):
+        return (boot_lo, boot_hi)
+
+    # 1) Small replicate df (< STRATIFIED_MIN_DF_REP): enforce exact analytical Welch-Satterthwaite Student-t guard
+    if v_rep_true > 0.0 and df_rep < STRATIFIED_MIN_DF_REP:
+        if ws_denom_tot > 0.0:
+            df_ws = max(1, math.floor((v_true_tot * v_true_tot) / ws_denom_tot))
+            half_ws = t_quantile(1.0 - tail, df_ws) * math.sqrt(v_true_tot)
+            return (min(boot_lo, point_delta - half_ws), max(boot_hi, point_delta + half_ws))
+        return (boot_lo, boot_hi)
+
+    # 2) Skewed small-b block regime: scale-invariant pivotal studentized bootstrap-t (or WS Student-t fallback)
+    suite_skew = _sample_skewness(suite_draws)
+    has_skewed_small_b = bool(
+        (
+            min_active_b is not None
+            and min_active_b <= SKEWED_SMALL_BLOCK_MAX_B
+            and abs(suite_skew) > SKEWED_BLOCK_MIN_ABS_G1
+        )
+        or any(
+            (
+                b_c >= 2
+                and b_c <= SKEWED_SMALL_BLOCK_MAX_B
+                and abs(sk) > SKEWED_BLOCK_MIN_ABS_G1
+                and (vg_t / v_true_tot) >= SKEWED_STRATUM_MIN_VAR_SHARE
+            )
+            for b_c, vg_t, sk in stratum_meta
+        )
     )
-    if need_exact_t and v_true_tot > 0.0 and ws_denom_tot > 0.0 and math.isfinite(point_delta):
+    if has_skewed_small_b and ws_denom_tot > 0.0:
+        df_ws = max(1, math.floor((v_true_tot * v_true_tot) / ws_denom_tot))
+        t_ws = t_quantile(1.0 - tail, df_ws)
+        se_obs = math.sqrt(v_true_tot)
+        if v_res_tot is not None and v_obs_jack is not None and math.isfinite(v_obs_jack) and v_obs_jack > 0.0:
+            collapse_frac = float(np.mean(v_res_tot < STUDENTIZED_VAR_COLLAPSE_RATIO * v_obs_jack))
+            if collapse_frac < STUDENTIZED_VAR_COLLAPSE_MAX_FRAC:
+                se_r = np.sqrt(np.maximum(v_res_tot, 1e-30 * v_obs_jack))
+                t_star = np.sort((suite_draws - point_delta) / se_r)
+                t_hi = percentile(t_star, 1.0 - tail)
+                t_lo = percentile(t_star, tail)
+                if math.isfinite(t_hi) and math.isfinite(t_lo):
+                    t_eff_hi = max(t_hi, t_ws)
+                    t_eff_lo = min(t_lo, -t_ws)
+                    return (point_delta - t_eff_hi * se_obs, point_delta - t_eff_lo * se_obs)
+        half_ws = t_ws * se_obs
+        return (point_delta - half_ws, point_delta + half_ws)
+
+    # 3) Non-skewed regime with adequate df_rep: prevent discrete support clipping when df_rep == STRATIFIED_MIN_DF_REP
+    #    with zero block smoothing (e.g. zero-block-noise K=2, R=2 discrete corners truncating tail_eff).
+    lo_out, hi_out = boot_lo, boot_hi
+    if v_rep_true > 0.0 and df_rep <= STRATIFIED_MIN_DF_REP and v_block_true <= 0.0:
+        raw_lo, raw_hi = percentile(overall, tail), percentile(overall, 1.0 - tail)
+        scale_lo = point_delta + eff_mult * (raw_lo - point_delta)
+        scale_hi = point_delta + eff_mult * (raw_hi - point_delta)
+        lo_out, hi_out = min(lo_out, scale_lo), max(hi_out, scale_hi)
+    if unclamped_tail < (MIN_TAIL_DRAWS / float(resamples)) and ws_denom_tot > 0.0:
         df_ws = max(1, math.floor((v_true_tot * v_true_tot) / ws_denom_tot))
         half_ws = t_quantile(1.0 - tail, df_ws) * math.sqrt(v_true_tot)
-        ws_lo, ws_hi = point_delta - half_ws, point_delta + half_ws
-        return (min(boot_lo, ws_lo), max(boot_hi, ws_hi))
-    return (boot_lo, boot_hi)
+        lo_out = min(lo_out, point_delta - half_ws)
+        hi_out = max(hi_out, point_delta + half_ws)
+    return (lo_out, hi_out)
 
 
 def report_horizon_scores(report: Mapping[str, Any]) -> dict[int, float]:
@@ -1076,7 +1239,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                   incumbent_runtime_seconds: float | None = None,
                   incumbent_predictor_lines: int | None = None,
                   candidate_predictor_lines: int | None = None,
-                  verified_predictor_modules_added: int = 0) -> SuiteDecision:
+                  verified_predictor_modules_added: int = 0,
+                  allow_pareto: bool = True) -> SuiteDecision:
     """``deterministic``: each version is one fixed program judged once per task (a template comparison without
     agents), so a task gain is exact. A candidate no task of which loses more than ``PARETO_TIE`` then passes on
     its mean gain alone (``pareto_improvement``) when its per-task gain clears Holm-Bonferroni FWER adjustment
@@ -1126,31 +1290,38 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     # Determine basis strictly independently of n_candidates (at n_candidates=1 base_alpha) so adding
     # candidates (tighter Bonferroni tail) NEVER switches tasks_signed_rank into higher-power
     # stratified_bootstrap (strict monotonicity in n_candidates).
+    # Treat K < 3 (e.g. 2-task holdout suites) as a fixed-task stratified design (stratified_bootstrap
+    # when replicated/deterministic, or fixed-task block-bootstrap with Welch-Satterthwaite Student-t
+    # guard when R = 1), NEVER resampling 2 fixed holdout tasks with replacement.
     if n_tasks < 3:
-        basis = "bootstrap"
+        basis = "stratified_bootstrap" if (has_stratified_replication or deterministic) else "bootstrap"
     elif gates.test == "signed_rank" and signed_rank_critical(n_tasks, base_alpha) >= 0:
         basis = "tasks_signed_rank"
     elif n_tasks <= SMALL_FIXED_SUITE_MAX_TASKS and (has_stratified_replication or deterministic):
         basis = "stratified_bootstrap"
     else:  # the t interval, also where the signed-rank test cannot reject with this many tasks
         basis = "tasks_t"
-    can_pareto = bool(deterministic or has_stratified_replication)
-    # Split one-sided FWER budget across the union of `improved` ∪ `pareto_improvement` pathways when
-    # Pareto adoption is active so combined FWER <= alpha across all candidate comparisons.
+    # Disable Pareto single-task adoption when pure holdout transfer is checked (allow_pareto=False) or
+    # whenever K < 3 and not deterministic, giving the suite test the full one-sided tail = 1 - level.
+    can_pareto = bool(
+        allow_pareto
+        and (deterministic or (has_stratified_replication and n_tasks >= 3))
+    )
+    # Conservative lower-bound tails for sizing resamples deterministically before drawing.
     if can_pareto:
-        suite_tail = PARETO_SUITE_ALPHA_SHARE * tail
-        pareto_alpha = (1.0 - PARETO_SUITE_ALPHA_SHARE) * min(base_alpha, tail * float(cand_mult))
+        plan_suite_tail = PARETO_SUITE_ALPHA_SHARE * tail
+        plan_pareto_alpha = (1.0 - PARETO_SUITE_ALPHA_SHARE) * min(base_alpha, tail * float(cand_mult))
     else:
-        suite_tail = tail
-        pareto_alpha = 0.0
-    pareto_tail_min = (pareto_alpha / float(pareto_tests)) if pareto_alpha > 0.0 else task_tail
+        plan_suite_tail = tail
+        plan_pareto_alpha = 0.0
+    pareto_tail_min = (plan_pareto_alpha / float(pareto_tests)) if plan_pareto_alpha > 0.0 else task_tail
     pair_clusters: list[np.ndarray | None] = []
     for p in pairs:
         c_ids, is_seg = _stage_bootstrap_blocks(p.candidate[0].stage)
         pair_clusters.append(c_ids if is_seg else None)
-    z_crit = _norm_ppf(1.0 - suite_tail)
-    t_ratio = (t_quantile(1.0 - suite_tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
-    if basis == "stratified_bootstrap":
+    plan_z_crit = _norm_ppf(1.0 - plan_suite_tail)
+    plan_t_ratio = (t_quantile(1.0 - plan_suite_tail, df_rep) / plan_z_crit) if df_rep >= 1 else 1.0
+    if basis in ("stratified_bootstrap", "bootstrap"):
         stratum_block_sizes: dict[tuple[str, str], int] = {}
         for idx, (p, c_ids) in enumerate(zip(pairs, pair_clusters, strict=True)):
             if zvp_flags[idx]:
@@ -1170,10 +1341,10 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         blk_ratios = [math.sqrt(b / (b - 1)) for b in stratum_block_sizes.values() if b >= 2]
         max_var_ratio = max((*rep_ratios, *blk_ratios), default=1.0)
         df_blk_min = min((b - 1 for b in stratum_block_sizes.values() if b >= 2), default=0)
-        t_blk_worst = (t_quantile(1.0 - suite_tail, df_blk_min) / z_crit) if df_blk_min >= 1 else 1.0
-        max_t_ratio = max(t_ratio, t_blk_worst)
-        min_tail_eff = max(5e-4, _norm_cdf(-z_crit * max_var_ratio * max_t_ratio))
-        smallest = min(suite_tail, task_tail, min_tail_eff)
+        t_blk_worst = (t_quantile(1.0 - plan_suite_tail, df_blk_min) / plan_z_crit) if df_blk_min >= 1 else 1.0
+        max_t_ratio = max(plan_t_ratio, t_blk_worst)
+        min_tail_eff = max(5e-4, _norm_cdf(-plan_z_crit * max_var_ratio * max_t_ratio))
+        smallest = min(plan_suite_tail, task_tail, min_tail_eff)
         if can_pareto:
             smallest = min(smallest, max(5e-4, pareto_tail_min))
         resamples = max(
@@ -1181,7 +1352,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             min(STRATIFIED_MAX_RESAMPLES, math.ceil(MIN_TAIL_DRAWS / smallest) + 1),
         )
     else:
-        smallest = min(suite_tail, task_tail) if basis == "bootstrap" else task_tail
+        smallest = task_tail
         if can_pareto:
             smallest = min(smallest, max(5e-4, pareto_tail_min))
             resamples = max(
@@ -1200,6 +1371,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
     group_rep_arms: dict[str, list[tuple[float, float, int]]] = {}  # grp -> [(v_true_task, v_boot_task, df_arm)]
     block_stratum_draws: dict[tuple[str, str], list[np.ndarray]] = {}
     block_stratum_counts: dict[tuple[str, str], int] = {}
+    block_stratum_influences: dict[tuple[str, str], np.ndarray] = {}
+    block_stratum_counts_mat: dict[tuple[str, str], np.ndarray] = {}
+    v_rep_res = np.zeros(resamples, dtype=float)
     v_rep_true = 0.0
     v_rep_boot = 0.0
     ws_denom_rep = 0.0
@@ -1275,6 +1449,8 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 v_rep_boot += vc_b * inv_n2
                 ws_denom_rep += (vc_suite * vc_suite) / float(len(cand_scores) - 1)
                 group_rep_arms.setdefault(grp_key, []).append((vc_t, vc_b, len(cand_scores) - 1))
+                c_arr = np.asarray(cand_scores, dtype=float)
+                v_rep_res += (np.var(c_arr[picks_c], axis=1, ddof=1) / float(len(cand_scores))) * inv_n2
             elif not deterministic:
                 missing_cand_rep_arms += 1
             if len(inc_scores) >= 2 and all(math.isfinite(x) for x in inc_scores):
@@ -1287,9 +1463,28 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 v_rep_boot += vi_b * inv_n2
                 ws_denom_rep += (vi_suite * vi_suite) / float(len(inc_scores) - 1)
                 group_rep_arms.setdefault(grp_key, []).append((vi_t, vi_b, len(inc_scores) - 1))
+                i_arr = np.asarray(inc_scores, dtype=float)
+                v_rep_res += (np.var(i_arr[picks_i], axis=1, ddof=1) / float(len(inc_scores))) * inv_n2
             elif not deterministic:
                 missing_inc_rep_arms += 1
             b_cnt_t = int(blocks.size)
+            if (
+                basis in ("stratified_bootstrap", "bootstrap")
+                and 2 <= b_cnt_t <= LOO_JACKKNIFE_MAX_BLOCKS
+                and math.isfinite(point_c)
+                and math.isfinite(point_i)
+            ):
+                loo_c = _loo_objectives(pair.candidate, c_ids).mean(axis=0)
+                loo_i = _loo_objectives(pair.incumbent, c_ids).mean(axis=0)
+                loo_d = loo_c - loo_i
+                pt_d = point_c - point_i
+                loo_safe = np.where(np.isfinite(loo_d), loo_d, pt_d)
+                u_task = (float(b_cnt_t - 1) * (pt_d - loo_safe)) / float(n_tasks)
+                if stratum_key in block_stratum_influences:
+                    block_stratum_influences[stratum_key] = block_stratum_influences[stratum_key] + u_task
+                else:
+                    block_stratum_influences[stratum_key] = u_task
+                    block_stratum_counts_mat[stratum_key] = counts
             vb_boot_t = float(np.var(blk_gain, ddof=1)) if blk_gain.size >= 2 else 0.0
             if not math.isfinite(vb_boot_t) or vb_boot_t < 0.0:
                 vb_boot_t = 0.0
@@ -1417,6 +1612,65 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             v_rep_true += v_imp
             if v_imp > 0.0:
                 ws_denom_rep += (v_imp * v_imp) / float(max(1, df_rep))
+                v_rep_res += v_imp
+    # Calibrate joint FWER across `improved` U `pareto_improvement` over the shared centered null resamples
+    # matrix for stratified_bootstrap when replicate df is adequate (or deterministic), replacing the rigid
+    # uncorrelated 80/20 double-Bonferroni tax while keeping exact analytical calibration for small df_rep
+    # and between-task tests (tasks_signed_rank / tasks_t).
+    suite_draws_arr = np.stack(draws).mean(axis=0)
+    if not can_pareto:
+        suite_tail = tail
+        pareto_alpha = 0.0
+    elif (
+        basis == "stratified_bootstrap"
+        and (deterministic or v_rep_true <= 0.0 or df_rep >= STRATIFIED_MIN_DF_REP)
+    ):
+        suite_tail, pareto_cand_alpha = _calibrate_correlated_pareto_tails(
+            suite_draws_arr,
+            draws,
+            alpha_cand=tail,
+            n_tasks=n_tasks,
+            w_pareto_total=PARETO_WY_WEIGHT_TOTAL,
+        )
+        pareto_alpha = pareto_cand_alpha * float(cand_mult)
+    else:
+        suite_tail = PARETO_SUITE_ALPHA_SHARE * tail
+        pareto_alpha = (1.0 - PARETO_SUITE_ALPHA_SHARE) * min(base_alpha, tail * float(cand_mult))
+    z_crit = _norm_ppf(1.0 - suite_tail)
+    t_ratio = (t_quantile(1.0 - suite_tail, df_rep) / z_crit) if df_rep >= 1 else 1.0
+
+    # Assemble per-resample jackknife + replicate variance for pivotal studentized bootstrap-t.
+    v_res_tot: np.ndarray | None = None
+    v_obs_jack: float | None = None
+    if basis in ("stratified_bootstrap", "bootstrap") and block_stratum_draws:
+        v_res_acc = v_rep_res.copy()
+        v_obs_acc = float(v_rep_true)
+        for skey, g_blks in block_stratum_draws.items():
+            if skey in block_stratum_influences:
+                u_s = block_stratum_influences[skey]
+                cnt_s = block_stratum_counts_mat[skey]
+                b_s = int(u_s.size)
+                v_s_jack = float(np.var(u_s, ddof=1)) / float(b_s) if b_s >= 2 else 0.0
+                if math.isfinite(v_s_jack) and v_s_jack > 0.0:
+                    v_obs_acc += v_s_jack
+                    mu_r = (cnt_s @ u_s) / float(b_s)
+                    v_s_res = np.maximum(
+                        0.0, (cnt_s @ (u_s * u_s)) - float(b_s) * (mu_r * mu_r)
+                    ) / float(b_s * (b_s - 1))
+                    v_res_acc += v_s_res
+            else:
+                # Large-b (>200) stratum: variance of sample variance is negligible; add constant vg_true.
+                g_arr = np.stack(g_blks).sum(axis=0) / float(n_tasks)
+                vg_boot = float(np.var(g_arr, ddof=1)) if g_arr.size >= 2 else 0.0
+                b_cnt = block_stratum_counts.get(skey, 0)
+                vg_true = vg_boot * (float(b_cnt) / float(b_cnt - 1)) if b_cnt >= 2 else vg_boot
+                if math.isfinite(vg_true) and vg_true > 0.0:
+                    v_obs_acc += vg_true
+                    v_res_acc += vg_true
+        if math.isfinite(v_obs_acc) and v_obs_acc > 0.0:
+            v_res_tot = v_res_acc
+            v_obs_jack = v_obs_acc
+
     gains = np.array([verdict.delta for verdict in verdicts])
     delta = float(gains.mean())
     if basis == "tasks_t":
@@ -1424,7 +1678,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         interval = (delta - half, delta + half)
     elif basis == "tasks_signed_rank":
         interval = signed_rank_interval(gains, suite_tail)
-    elif basis == "stratified_bootstrap":
+    else:  # fixed-task stratified_bootstrap or fixed-task R=1 block-bootstrap (NEVER resamples fixed tasks!)
         interval = _prepivoted_stratified_interval(
             draws=draws,
             point_delta=delta,
@@ -1439,11 +1693,9 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             resamples=resamples,
             z_crit=z_crit,
             t_ratio=t_ratio,
+            v_res_tot=v_res_tot,
+            v_obs_jack=v_obs_jack,
         )
-    else:  # one column per resample for every drawn task: tasks of one group keep their shared day draw
-        picks = rng.integers(0, len(pairs), size=(resamples, len(pairs)))
-        overall = np.sort(np.stack(draws)[picks, columns].mean(axis=1))
-        interval = (percentile(overall, suite_tail), percentile(overall, 1.0 - suite_tail))
     failed = [verdict.task for verdict in verdicts if not verdict.passed]
     multi_unit = len(step_units) > 1
     if multi_unit:
@@ -1601,15 +1853,24 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
         idx in holm_sig and math.isfinite(verdicts[idx].delta) and verdicts[idx].delta >= gates.min_delta
         for idx in range(len(verdicts))
     )
+    # Scale-consistent tie/plateau tolerances when gates.min_delta is rescaled outside the standard [0.005, 0.05) band.
+    if gates.min_delta > 0.0 and (gates.min_delta < 0.005 or gates.min_delta >= 0.05):
+        eff_pareto_tie = 0.10 * gates.min_delta
+        eff_plateau_tol = 0.40 * gates.min_delta
+        eff_group_tol_base = gates.min_delta
+    else:
+        eff_pareto_tie = PARETO_TIE
+        eff_plateau_tol = PLATEAU_TASK_TOLERANCE
+        eff_group_tol_base = STRATIFIED_GROUP_TOL
     all_non_regressing_tie = all(
-        math.isfinite(verdict.delta) and verdict.delta >= -PARETO_TIE for verdict in verdicts
+        math.isfinite(verdict.delta) and verdict.delta >= -eff_pareto_tie for verdict in verdicts
     )
-    better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > PARETO_TIE)
+    better_count = sum(1 for verdict in verdicts if math.isfinite(verdict.delta) and verdict.delta > eff_pareto_tie)
     req_better = math.ceil(STRATIFIED_MIN_WIN_SHARE * len(verdicts))
     regressed_groups: list[str] = []
     uncapped_task_losses: list[str] = []
     if basis == "stratified_bootstrap":
-        group_tol = min(STRATIFIED_GROUP_TOL, gates.task_cap) if gates.task_cap > 0.0 else STRATIFIED_GROUP_TOL
+        group_tol = min(eff_group_tol_base, gates.task_cap) if gates.task_cap > 0.0 else eff_group_tol_base
         z_task = _norm_ppf(1.0 - task_tail)
         for grp, vals in sorted(group_gains.items()):
             if len(vals) < 2:
@@ -1621,7 +1882,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
             if grp_mean < -group_tol - 1e-12:
                 regressed_groups.append(grp)
                 continue
-            if grp_mean < -PLATEAU_TASK_TOLERANCE - 1e-12:
+            if grp_mean < -eff_plateau_tol - 1e-12:
                 n_g = len(vals)
                 inv_ng2 = 1.0 / float(n_g * n_g)
                 g_arms = group_rep_arms.get(grp, ())
@@ -1677,7 +1938,7 @@ def compare_suite(pairs: Sequence[TaskPair], gates: SuiteGates, seed: Any, *,
                 interval[0] > 0.0
                 and stratified_breadth_ok
                 and all(
-                    math.isfinite(verdict.delta) and verdict.delta >= -PLATEAU_TASK_TOLERANCE
+                    math.isfinite(verdict.delta) and verdict.delta >= -eff_plateau_tol
                     for verdict in verdicts
                 )
             )
