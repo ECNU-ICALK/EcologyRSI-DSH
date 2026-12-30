@@ -83,7 +83,11 @@ DEFAULT_HTTP_RPC_TIMEOUT = 300.0
 DEFAULT_MAX_TSFM_COVARIATES = 10
 WARMUP_FAILURE_TTL = 300.0
 WARMUP_TIMEOUT_FAILURE_TTL = 120.0
+WARMUP_TIMEOUT_MAX_FAILURE_TTL = 3600.0
 WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS = 180.0
+_STAGE_TSFM_CHUNK_ORIGINS = 160
+_TSFM_COALESCE_MICRO_WAIT_SECONDS = 0.008
+_TSFM_COALESCE_RECENT_WINDOW_SECONDS = 5.0
 _STAGE_LRU_MAX = 64
 _STAGE_ARTIFACT_LRU_MAX = 32
 _STAGE_ARTIFACT_CHUNK_ORIGINS = 512
@@ -4256,9 +4260,13 @@ class ModelBroker:
         )
         self._gpu_fair_queue = _FairSlotQueue("gpu", lambda: _lane_pool_capacity("gpu"))
         self._tsfm_coalesce_lock = threading.Lock()
+        self._tsfm_coalesce_cond = threading.Condition(self._tsfm_coalesce_lock)
         self._tsfm_open_batches: dict[tuple[Any, ...], _PendingTsfmBatch] = {}
         self._tsfm_max_coalesce_batch = 32
+        self._tsfm_coalesce_micro_wait_seconds = _TSFM_COALESCE_MICRO_WAIT_SECONDS
+        self._tsfm_recent_sessions: dict[str, float] = {}
         self._tsfm_coalesce_stats: dict[str, int] = {"batches": 0, "coalesced_items": 0, "dedup_hits": 0}
+        self._stage_tsfm_chunk_origins = _STAGE_TSFM_CHUNK_ORIGINS
         self._resolved_gpu_device: str = ""
         self._handles_lock = threading.Lock()
         self._session_handles: dict[str, dict[str, dict[str, Any]]] = {}
@@ -4270,8 +4278,10 @@ class ModelBroker:
         self._warmup_lock = threading.Lock()
         self._stage_warmup_lru: collections.OrderedDict[tuple[str, str], np.ndarray] = collections.OrderedDict()
         self._stage_warmup_device: dict[tuple[str, str], str] = {}
-        # lru_key -> (expires_at, error_msg, failed_timeout, model_id, stage, stage_key, is_timeout)
+        # lru_key -> (expires_at, error_msg, failed_timeout, model_id, stage, stage_key, is_timeout, failure_count)
         self._warmup_failures: dict[tuple[str, str], tuple[Any, ...]] = {}
+        self._warmup_timeout_strikes: dict[tuple[str, str], int] = {}
+        self._warmup_timeout_strike_meta: dict[tuple[str, str], tuple[str, str]] = {}
         self._warmup_inflight_lock = threading.Lock()
         self._warmup_inflight: dict[tuple[str, str], list[Any]] = {}
         # Zero-copy immutable stage matrix descriptors & precomputed warmup keys (eliminates
@@ -5155,6 +5165,8 @@ class ModelBroker:
 
     def close_session(self, session_id: str) -> int:
         sid = str(session_id)
+        with self._tsfm_coalesce_cond:
+            self._tsfm_recent_sessions.pop(sid, None)
         with self._stage_dense_stats_lock:
             self._session_tsfm_batch1_misses.pop(sid, None)
             for am_key in [k for k in self._session_tsfm_auto_masks if k[0] == sid]:
@@ -5219,15 +5231,17 @@ class ModelBroker:
             with contextlib.suppress(Exception):
                 server.server_close()
         self._gpu_fair_queue.close()
-        with self._tsfm_coalesce_lock:
+        with self._tsfm_coalesce_cond:
             pending_batches = list(self._tsfm_open_batches.values())
             self._tsfm_open_batches.clear()
+            self._tsfm_recent_sessions.clear()
             for pbatch in pending_batches:
                 pbatch.sealed = True
                 for pitem in pbatch.items:
                     if not pitem.done.is_set():
                         pitem.error = RuntimeError("ModelBroker is shut down")
                         pitem.done.set()
+            self._tsfm_coalesce_cond.notify_all()
         self._cpu_pool.stop(mark_closed=True)
         self._gpu_pool.stop(mark_closed=True)
         with self._stage_dense_stats_lock:
@@ -5259,6 +5273,8 @@ class ModelBroker:
             self._stage_warmup_lru.clear()
             self._stage_warmup_device.clear()
             self._warmup_failures.clear()
+            self._warmup_timeout_strikes.clear()
+            self._warmup_timeout_strike_meta.clear()
         with self._stage_matrix_lock:
             self._stage_matrix_lru.clear()
         with self._tsfm_single_pred_lock:
@@ -5339,7 +5355,9 @@ class ModelBroker:
                             if stat.S_ISREG(st.st_mode):
                                 size_bytes += int(st.st_size)
                                 files_count += 1
-            contract = _policy_contract.classify_weight_contract(repo_id)
+            from .acquire import classify_weight_execution_contract
+
+            contract = classify_weight_execution_contract(repo_id)
             recorded = reg.record_model(
                 repo_id,
                 local_path=lp_path,
@@ -5418,9 +5436,15 @@ class ModelBroker:
             )
             my_batch: _PendingTsfmBatch | None = None
             is_leader = False
-            with self._tsfm_coalesce_lock:
+            with self._tsfm_coalesce_cond:
                 if self._closed:
                     raise RuntimeError("ModelBroker is shut down")
+                now_c = time.monotonic()
+                stale_cutoff = now_c - _TSFM_COALESCE_RECENT_WINDOW_SECONDS
+                for old_sid in [s for s, ts in self._tsfm_recent_sessions.items() if ts < stale_cutoff]:
+                    self._tsfm_recent_sessions.pop(old_sid, None)
+                self._tsfm_recent_sessions[eff_sid] = now_c
+                active_peers = len(self._tsfm_recent_sessions)
                 open_batch = self._tsfm_open_batches.get(batch_key)
                 if (
                     open_batch is not None
@@ -5429,6 +5453,9 @@ class ModelBroker:
                 ):
                     open_batch.items.append(my_item)
                     is_leader = False
+                    target_n = min(active_peers, self._tsfm_max_coalesce_batch)
+                    if len(open_batch.items) >= target_n:
+                        self._tsfm_coalesce_cond.notify_all()
                 else:
                     my_batch = _PendingTsfmBatch(batch_key=batch_key, items=[my_item])
                     self._tsfm_open_batches[batch_key] = my_batch
@@ -5438,14 +5465,14 @@ class ModelBroker:
                 t_wait_f = time.monotonic()
                 while not my_item.done.is_set():
                     if cancel is not None and cancel.is_set():
-                        with self._tsfm_coalesce_lock:
+                        with self._tsfm_coalesce_cond:
                             my_item.cancelled = True
                         if my_item.done.is_set() and not my_item.requeue:
                             break
                         raise RuntimeError("model broker call cancelled")
                     rem_f = deadline - time.monotonic()
                     if rem_f <= 0.0:
-                        with self._tsfm_coalesce_lock:
+                        with self._tsfm_coalesce_cond:
                             my_item.cancelled = True
                         if my_item.done.is_set() and not my_item.requeue:
                             break
@@ -5465,6 +5492,7 @@ class ModelBroker:
             assert my_batch is not None
             extra_sids: list[str] = []
             acquired_slot = False
+            slot_req_t0 = time.monotonic()
             try:
                 with self._fair_gpu_slot(
                     eff_sid,
@@ -5473,7 +5501,39 @@ class ModelBroker:
                     extra_sessions_out=extra_sids,
                 ):
                     acquired_slot = True
-                    with self._tsfm_coalesce_lock:
+                    slot_wait_elapsed = max(0.0, time.monotonic() - slot_req_t0)
+                    with self._tsfm_coalesce_cond:
+                        # Bounded coalescing micro-wait ONLY when >=2 concurrent sessions are actively
+                        # streaming TSFM calls and the GPU slot was acquired immediately (0ms overhead
+                        # for single-worker runs or already-queued batches).
+                        now_mw = time.monotonic()
+                        stale_mw = now_mw - _TSFM_COALESCE_RECENT_WINDOW_SECONDS
+                        for old_sid in [s for s, ts in self._tsfm_recent_sessions.items() if ts < stale_mw]:
+                            self._tsfm_recent_sessions.pop(old_sid, None)
+                        self._tsfm_recent_sessions[eff_sid] = now_mw
+                        active_peers_now = len(self._tsfm_recent_sessions)
+                        micro_wait_cap = max(0.0, float(self._tsfm_coalesce_micro_wait_seconds))
+                        target_batch_n = min(active_peers_now, self._tsfm_max_coalesce_batch)
+                        if (
+                            active_peers_now >= 2
+                            and micro_wait_cap > 0.0
+                            and slot_wait_elapsed < micro_wait_cap
+                            and len(my_batch.items) < target_batch_n
+                            and not self._closed
+                            and (cancel is None or not cancel.is_set())
+                        ):
+                            rem_exec_mw = max(0.0, deadline - now_mw)
+                            mw_budget = min(micro_wait_cap - slot_wait_elapsed, rem_exec_mw * 0.1)
+                            mw_deadline = now_mw + mw_budget
+                            while (
+                                not self._closed
+                                and (cancel is None or not cancel.is_set())
+                                and len(my_batch.items) < target_batch_n
+                            ):
+                                mw_left = mw_deadline - time.monotonic()
+                                if mw_left <= 0.0:
+                                    break
+                                self._tsfm_coalesce_cond.wait(timeout=mw_left)
                         my_batch.sealed = True
                         if self._tsfm_open_batches.get(batch_key) is my_batch:
                             self._tsfm_open_batches.pop(batch_key, None)
@@ -6049,6 +6109,8 @@ class ModelBroker:
             if model_id is None and stage is None:
                 removed = len(self._warmup_failures)
                 self._warmup_failures.clear()
+                self._warmup_timeout_strikes.clear()
+                self._warmup_timeout_strike_meta.clear()
                 return removed
             for key in list(self._warmup_failures):
                 rec = self._warmup_failures[key]
@@ -6060,7 +6122,53 @@ class ModelBroker:
                     continue
                 self._warmup_failures.pop(key, None)
                 removed += 1
+            for key in list(self._warmup_timeout_strikes):
+                meta_pair = self._warmup_timeout_strike_meta.get(key)
+                rec_mid = meta_pair[0] if meta_pair is not None else None
+                rec_stage = meta_pair[1] if meta_pair is not None else None
+                if model_id is not None and rec_mid != model_id:
+                    continue
+                if stage is not None and rec_stage != stage:
+                    continue
+                self._warmup_timeout_strikes.pop(key, None)
+                self._warmup_timeout_strike_meta.pop(key, None)
         return removed
+
+    def _record_warmup_timeout_failure_locked(
+        self,
+        lru_key: tuple[str, str],
+        *,
+        exc: TimeoutError,
+        eff_timeout: float,
+        eff_compute_budget: float,
+        model_id: str,
+        stage: str,
+        stage_key: str,
+    ) -> None:
+        """Record a genuine execution-timeout failure with escalating TTL backoff (preventing 120s retry spirals)."""
+
+        strikes = int(self._warmup_timeout_strikes.get(lru_key, 0)) + 1
+        self._warmup_timeout_strikes[lru_key] = strikes
+        self._warmup_timeout_strike_meta[lru_key] = (str(model_id), str(stage))
+        base_ttl = max(
+            WARMUP_TIMEOUT_FAILURE_TTL,
+            min(float(eff_compute_budget), WARMUP_TIMEOUT_MAX_FAILURE_TTL),
+        )
+        ttl = min(WARMUP_TIMEOUT_MAX_FAILURE_TTL, base_ttl * (2 ** min(strikes - 1, 5)))
+        recorded_timeout = eff_timeout
+        prev = self._warmup_failures.get(lru_key)
+        if prev is not None and time.monotonic() < float(prev[0]) and prev[2] is not None:
+            recorded_timeout = max(float(prev[2]), recorded_timeout)
+        self._warmup_failures[lru_key] = (
+            time.monotonic() + ttl,
+            f"{type(exc).__name__}: {exc}"[:400],
+            recorded_timeout,
+            model_id,
+            str(stage),
+            stage_key,
+            True,
+            strikes,
+        )
 
     def warmup_circuit_breaker_status(self) -> list[dict[str, Any]]:
         """Return currently active (unexpired) warmup circuit-breaker entries with diagnostics."""
@@ -6082,6 +6190,7 @@ class ModelBroker:
                     "original_error": str(rec[1]),
                     "failed_timeout": rec[2],
                     "is_timeout": bool(rec[6]) if len(rec) > 6 else (rec[2] is not None),
+                    "failure_count": int(rec[7]) if len(rec) > 7 else 1,
                 })
         return active
 
@@ -6677,6 +6786,7 @@ class ModelBroker:
                     **({"device": c_dev, "device_used": c_dev} if c_dev else {}),
                 }
 
+            origin_steps_arr = np.asarray(stage_time, dtype=np.int64)
             windows = _build_dense_causal_windows(
                 fit_aligned,
                 stage_aligned,
@@ -6686,7 +6796,7 @@ class ModelBroker:
             )
             in_arrays = self._build_tsfm_warmup_arrays(
                 windows=windows,
-                origin_steps=np.asarray(stage_time, dtype=np.int64),
+                origin_steps=origin_steps_arr,
                 fit_aligned=fit_aligned,
                 columns=columns,
                 spec=spec,
@@ -6710,49 +6820,44 @@ class ModelBroker:
                     worker_tsfm_params["future_columns"] = kept_fcols
             else:
                 worker_tsfm_params.pop("future_columns", None)
-            call_rem = warmup_deadline - time.monotonic()
-            if call_rem <= 0.0:
-                raise _ComputeSlotWaitTimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
-            try:
-                with self._session_scope(session_id):
-                    res, out_arrays = self._worker_call_with_arrays(
-                        "forecast_tsfm",
-                        {"model_id": model_id, "spec": dict(spec), "params": worker_tsfm_params},
-                        in_arrays,
-                        expect_out_arrays=True,
-                        device=eff_device,
-                        timeout=call_rem,
-                        cancel=cancel,
-                    )
-            except (TimeoutError, RuntimeError) as exc:
+
+            n_stage = int(windows.shape[0])
+            chunk_size = max(1, int(getattr(self, "_stage_tsfm_chunk_origins", _STAGE_TSFM_CHUNK_ORIGINS)))
+            exp_targets = len(spec.get("targets") or []) or (
+                stage_aligned.shape[1] if stage_aligned.ndim == 2 else 1
+            )
+            exp_horizons = len(spec.get("horizons") or [1])
+            last_guard: Any = None
+            dev_used = ""
+
+            def _handle_warmup_exec_error(
+                exc: TimeoutError | RuntimeError,
+                budget_rem: float,
+                *,
+                made_progress: bool = False,
+            ) -> None:
                 if cancel is None or not cancel.is_set():
                     if isinstance(exc, TimeoutError):
                         # Never trip WarmupCircuitBreakerOpen on GPU queue-wait / lock-wait /
-                        # shrunk-budget (<180s) TimeoutError: poisoning 2,000+ subsequent calls on
-                        # contention corrupts episodes. Genuine uncontended compute hangs at
-                        # substantial budget (>=180s) still record a timeout-scoped circuit breaker.
-                        eff_compute_budget = min(eff_timeout, call_rem)
+                        # shrunk-budget (<180s) TimeoutError, or when earlier chunks already made
+                        # forward progress and were committed to cache (resume finishes cleanly).
+                        # Genuine uncontended compute hangs with 0 chunk progress at substantial
+                        # budget (>=180s) record an escalating-TTL timeout breaker.
+                        eff_compute_budget = min(eff_timeout, float(budget_rem))
                         if (
-                            not _is_warmup_contention_timeout(exc)
+                            not made_progress
+                            and not _is_warmup_contention_timeout(exc)
                             and eff_compute_budget >= WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
                         ):
-                            recorded_timeout = eff_timeout
                             with self._warmup_lock:
-                                prev = self._warmup_failures.get(lru_key)
-                                if (
-                                    prev is not None
-                                    and time.monotonic() < float(prev[0])
-                                    and prev[2] is not None
-                                ):
-                                    recorded_timeout = max(float(prev[2]), recorded_timeout)
-                                self._warmup_failures[lru_key] = (
-                                    time.monotonic() + WARMUP_TIMEOUT_FAILURE_TTL,
-                                    f"{type(exc).__name__}: {exc}"[:400],
-                                    recorded_timeout,
-                                    model_id,
-                                    str(stage),
-                                    stage_key,
-                                    True,
+                                self._record_warmup_timeout_failure_locked(
+                                    lru_key,
+                                    exc=exc,
+                                    eff_timeout=eff_timeout,
+                                    eff_compute_budget=eff_compute_budget,
+                                    model_id=model_id,
+                                    stage=str(stage),
+                                    stage_key=stage_key,
                                 )
                     else:
                         with self._warmup_lock:
@@ -6764,29 +6869,142 @@ class ModelBroker:
                                 str(stage),
                                 stage_key,
                                 False,
+                                1,
                             )
-                raise
-            dense = out_arrays["forecasts"]
-            self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
-            dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+
+            if n_stage <= chunk_size:
+                call_rem = warmup_deadline - time.monotonic()
+                if call_rem <= 0.0:
+                    raise _ComputeSlotWaitTimeoutError(f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s")
+                try:
+                    with self._session_scope(session_id):
+                        res, out_arrays = self._worker_call_with_arrays(
+                            "forecast_tsfm",
+                            {"model_id": model_id, "spec": dict(spec), "params": worker_tsfm_params},
+                            in_arrays,
+                            expect_out_arrays=True,
+                            device=eff_device,
+                            timeout=call_rem,
+                            cancel=cancel,
+                        )
+                except (TimeoutError, RuntimeError) as exc:
+                    _handle_warmup_exec_error(exc, call_rem)
+                    raise
+                dense = out_arrays["forecasts"]
+                last_guard = res.get("guard")
+                self._record_hf_catalog_fallback_provenance(last_guard, model_id=str(model_id))
+                dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+            else:
+                # Bounded chunked dense warmup: executes <= chunk_size origins per worker call and
+                # caches each chunk incrementally to eff_cache so partial progress survives timeouts,
+                # releases the fair GPU slot between chunks, and never triggers a monolithic 900s stall.
+                chunk_outputs: list[np.ndarray] = []
+                full_fut_in = in_arrays.get("future_covariates")
+                shared_fit_in = {
+                    k: v
+                    for k, v in in_arrays.items()
+                    if k not in ("batch_windows", "origin_steps", "future_covariates")
+                }
+                total_chunks = (n_stage + chunk_size - 1) // chunk_size
+                chunks_computed_this_call = 0
+                for c_idx, c_start in enumerate(range(0, n_stage, chunk_size)):
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError("model broker call cancelled")
+                    c_end = min(n_stage, c_start + chunk_size)
+                    chunk_key = eff_cache.make_key(
+                        "infer",
+                        {
+                            "op": "warmup_stage_tsfm_chunk",
+                            "stage_key": stage_key,
+                            "chunk_start": c_start,
+                            "chunk_end": c_end,
+                            "n_stage": n_stage,
+                        },
+                    )
+                    cached_chunk = eff_cache.get("infer", chunk_key)
+                    if cached_chunk is not None:
+                        c_fc = cached_chunk[0].get("forecasts")
+                        if (
+                            isinstance(c_fc, np.ndarray)
+                            and c_fc.ndim == 3
+                            and c_fc.shape == (c_end - c_start, exp_targets, exp_horizons)
+                        ):
+                            chunk_outputs.append(np.ascontiguousarray(c_fc, dtype=np.float64))
+                            if not dev_used:
+                                dev_used = _extract_device_used(cached_chunk[1])
+                            continue
+                    chunk_rem = warmup_deadline - time.monotonic()
+                    if chunk_rem <= 0.0:
+                        raise _ComputeSlotWaitTimeoutError(
+                            f"warmup_stage_tsfm timed out after {eff_timeout:.1f}s "
+                            f"(completed {c_idx}/{total_chunks} chunks)"
+                        )
+                    chunk_in_arrays: dict[str, np.ndarray] = {
+                        **shared_fit_in,
+                        "batch_windows": np.ascontiguousarray(windows[c_start:c_end]),
+                        "origin_steps": np.ascontiguousarray(origin_steps_arr[c_start:c_end]),
+                    }
+                    if full_fut_in is not None:
+                        chunk_in_arrays["future_covariates"] = np.ascontiguousarray(full_fut_in[c_start:c_end])
+                    try:
+                        with self._session_scope(session_id):
+                            res, out_arrays = self._worker_call_with_arrays(
+                                "forecast_tsfm",
+                                {"model_id": model_id, "spec": dict(spec), "params": worker_tsfm_params},
+                                chunk_in_arrays,
+                                expect_out_arrays=True,
+                                device=eff_device,
+                                timeout=chunk_rem,
+                                cancel=cancel,
+                            )
+                    except (TimeoutError, RuntimeError) as exc:
+                        _handle_warmup_exec_error(exc, chunk_rem, made_progress=(chunks_computed_this_call > 0))
+                        raise
+                    c_fc = np.ascontiguousarray(out_arrays["forecasts"], dtype=np.float64)
+                    last_guard = res.get("guard")
+                    self._record_hf_catalog_fallback_provenance(last_guard, model_id=str(model_id))
+                    c_dev = _extract_device_used(res) or _normalize_device_label(eff_device)
+                    if c_dev:
+                        dev_used = c_dev
+                    eff_cache.put(
+                        "infer",
+                        chunk_key,
+                        {"forecasts": c_fc},
+                        meta={
+                            "op": "warmup_stage_tsfm_chunk",
+                            "stage_key": stage_key,
+                            "chunk_start": c_start,
+                            "chunk_end": c_end,
+                            "n_stage": n_stage,
+                            **({"device_used": c_dev} if c_dev else {}),
+                        },
+                    )
+                    chunks_computed_this_call += 1
+                    chunk_outputs.append(c_fc)
+                dense = np.ascontiguousarray(np.concatenate(chunk_outputs, axis=0), dtype=np.float64)
+                if not dev_used:
+                    dev_used = _normalize_device_label(eff_device)
+
             eff_cache.put(
                 "infer",
                 stage_key,
                 {"forecasts": dense},
                 meta={
                     **key_meta,
-                    "guard": res.get("guard"),
+                    "guard": last_guard,
                     **({"device_used": dev_used} if dev_used else {}),
                 },
             )
             with self._warmup_lock:
                 self._warmup_failures.pop(lru_key, None)
+                self._warmup_timeout_strikes.pop(lru_key, None)
+                self._warmup_timeout_strike_meta.pop(lru_key, None)
             self._remember_stage_warmup(lru_key, dense, device_used=dev_used)
             return {
                 "forecasts": dense,
                 "cache_hit": False,
                 "stage_key": stage_key,
-                "guard": res.get("guard"),
+                "guard": last_guard,
                 **({"device": dev_used, "device_used": dev_used} if dev_used else {}),
             }
 
@@ -7034,23 +7252,15 @@ class ModelBroker:
                             not _is_warmup_contention_timeout(exc)
                             and eff_compute_budget >= WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
                         ):
-                            recorded_timeout = eff_timeout
                             with self._warmup_lock:
-                                prev = self._warmup_failures.get(lru_key)
-                                if (
-                                    prev is not None
-                                    and time.monotonic() < float(prev[0])
-                                    and prev[2] is not None
-                                ):
-                                    recorded_timeout = max(float(prev[2]), recorded_timeout)
-                                self._warmup_failures[lru_key] = (
-                                    time.monotonic() + WARMUP_TIMEOUT_FAILURE_TTL,
-                                    f"{type(exc).__name__}: {exc}"[:400],
-                                    recorded_timeout,
-                                    model_id,
-                                    str(stage),
-                                    probe_key,
-                                    True,
+                                self._record_warmup_timeout_failure_locked(
+                                    lru_key,
+                                    exc=exc,
+                                    eff_timeout=eff_timeout,
+                                    eff_compute_budget=eff_compute_budget,
+                                    model_id=model_id,
+                                    stage=str(stage),
+                                    stage_key=probe_key,
                                 )
                     else:
                         with self._warmup_lock:
@@ -7062,6 +7272,7 @@ class ModelBroker:
                                 str(stage),
                                 probe_key,
                                 False,
+                                1,
                             )
                 raise
             sparse_fc = out_arrays["forecasts"]
@@ -7069,6 +7280,8 @@ class ModelBroker:
             dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
             with self._warmup_lock:
                 self._warmup_failures.pop(lru_key, None)
+                self._warmup_timeout_strikes.pop(lru_key, None)
+                self._warmup_timeout_strike_meta.pop(lru_key, None)
             self._remember_stage_warmup(lru_key, sparse_fc, device_used=dev_used)
             return {
                 "forecasts": sparse_fc,
@@ -13414,6 +13627,7 @@ __all__ = [
     "MAX_IPC_ZIP_ENTRIES",
     "WARMUP_FAILURE_TTL",
     "WARMUP_TIMEOUT_FAILURE_TTL",
+    "WARMUP_TIMEOUT_MAX_FAILURE_TTL",
     "ModelBroker",
     "WarmupCircuitBreakerOpen",
     "drain_stream_bounded",

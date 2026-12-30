@@ -652,6 +652,56 @@ def classify_package_execution_contract(
     }
 
 
+def _reconcile_tabpfn_weight_contract(clean_repo: str, base: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Reconcile Prior-Labs/TabPFN* regressor repos with the built-in ``tabpfn`` bridge contract."""
+
+    low = clean_repo.lower()
+    if not low.startswith("prior-labs/tabpfn"):
+        return None
+    if any(tok in low for tok in ("-clf", "_clf", "classifier")):
+        return {
+            **base,
+            "repo_id": clean_repo,
+            "bridge_kind": "sandbox_worker_callable",
+            "family": "tabfm_foundation",
+            "ecogym_models_api": (
+                "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
+                "ecogym_models.predict_artifact(digest, ...)"
+            ),
+            "predictor_invocable": False,
+            "sandbox_worker_invocable": True,
+            "requires_sandbox_py_wrapper": True,
+            "companion_module": "tabpfn",
+            "companion_package": "tabpfn",
+            "loader_kind": "tabpfn",
+            "warning": None,
+        }
+    is_25 = any(tok in low for tok in ("2_5", "2.5", "2-5"))
+    model_id = "tabpfn_25" if is_25 else "tabpfn_v2"
+    return {
+        **base,
+        "repo_id": clean_repo,
+        "bridge_kind": "builtin_pretrained",
+        "family": "tabfm_foundation",
+        "model_ids": [model_id],
+        "primary_model_id": model_id,
+        "ecogym_models_api": f"ecogym_models.fit_tabular('{model_id}', ...)",
+        "predictor_invocable": True,
+        "sandbox_worker_invocable": True,
+        "requires_sandbox_py_wrapper": False,
+        "supports_known_future_covariates": True,
+        "supports_past_covariates": True,
+        "cuda_only": False,
+        "min_cuda_sm": None,
+        "companion_module": "tabpfn",
+        "companion_package": "tabpfn",
+        "min_companion_version": None,
+        "min_companion_spec": None,
+        "loader_kind": "tabpfn",
+        "warning": None,
+    }
+
+
 def classify_weight_execution_contract(repo_id: str) -> dict[str, Any]:
     """Classify a HuggingFace ``owner/repo`` into its verified Mode B execution contract."""
 
@@ -660,13 +710,19 @@ def classify_weight_execution_contract(repo_id: str) -> dict[str, Any]:
     if base["bridge_kind"] != "unbridged_model_python":
         return base
 
+    tabpfn_contract = _reconcile_tabpfn_weight_contract(clean_repo, base)
+    if tabpfn_contract is not None:
+        return tabpfn_contract
+
     companion = _companion_framework_for_repo(clean_repo)
     if companion is not None:
         mod_name, pip_hint = companion
+        pkg_meta = _PACKAGE_EXECUTION_CONTRACTS.get(_normalize_pkg_name(pip_hint.split("[", 1)[0]))
+        family = str(pkg_meta["family"]) if pkg_meta is not None else "tsfm_foundation"
         return {
             **base,
             "bridge_kind": "sandbox_worker_callable",
-            "family": "tsfm_foundation",
+            "family": family,
             "ecogym_models_api": (
                 "train_standalone_model(custom_script, inference_track='sandbox_py') -> "
                 "ecogym_models.predict_artifact(digest, ...)"
@@ -1086,6 +1142,38 @@ class AcquiredResourceRegistry:
                 final_key = candidate_key
                 if has_unpinned_alias:
                     merged["requested_revision"] = ""
+            # Heal stale persisted contracts/probes (e.g. V40 Prior-Labs/TabPFN-v2-reg recorded as
+            # sandbox_worker_callable) when current contract upgrades the repo to builtin_pretrained.
+            repo_raw = str(merged.get("repo_id") or "").strip()
+            if repo_raw:
+                with contextlib.suppress(ValueError):
+                    fresh_contract = classify_weight_execution_contract(repo_raw)
+                    if fresh_contract.get("bridge_kind") == "builtin_pretrained":
+                        old_ec = merged.get("execution_contract")
+                        if not isinstance(old_ec, Mapping) or old_ec.get("bridge_kind") != "builtin_pretrained":
+                            merged["execution_contract"] = fresh_contract
+                        old_cp = merged.get("capability_probe")
+                        if isinstance(old_cp, Mapping) and old_cp.get("bridge_kind") != "builtin_pretrained":
+                            saved_probe = {
+                                "importable": old_cp.get("companion_importable"),
+                                "version": old_cp.get("companion_version"),
+                                "error": old_cp.get("companion_error"),
+                                "loader_matched": old_cp.get("loader_matched"),
+                                "loader_symbol": old_cp.get("loader_symbol"),
+                                "xreg_available": old_cp.get("xreg_available"),
+                                "device": old_cp.get("device") or "cpu",
+                                "cuda_available": bool(old_cp.get("cuda_available", False)),
+                                "cuda_sm": old_cp.get("cuda_sm"),
+                            }
+                            refreshed_cp = _policy_contract.evaluate_weight_capability(
+                                fresh_contract,
+                                saved_probe if saved_probe["importable"] is not None else None,
+                                has_weight_files=bool(old_cp.get("has_weight_files", True)),
+                            )
+                            merged["capability_probe"] = {
+                                **dict(old_cp),
+                                **refreshed_cp,
+                            }
             reconciled[final_key] = merged
         return reconciled
 

@@ -1160,6 +1160,10 @@ class Run:
     model_tool_error_count: int = 0
     model_tool_errors: list[str] = field(default_factory=list)
     last_model_tool_error: str | None = None
+    model_tool_call_count: int = 0
+    model_tool_infra_error_count: int = 0
+    model_tool_contaminated: bool = False
+    model_tool_contamination_reason: str | None = None
     model_tool_device_used: str | None = None
     model_tool_devices_used: list[str] = field(default_factory=list)
     median_ms_per_origin: float = 0.0
@@ -1532,6 +1536,99 @@ class _CompositeCancel:
         return True
 
 
+def _is_model_tool_infra_error(response: Any, raw_error: str) -> tuple[bool, bool]:
+    """Classify a failed judge model-tool call -> ``(is_infra_error, is_circuit_breaker)``."""
+
+    err_lo = str(raw_error or "").lower()
+    is_cb = bool(isinstance(response, dict) and response.get("circuit_breaker_open")) or (
+        "warmupcircuitbreakeropen" in err_lo or "circuit breaker open" in err_lo
+    )
+    if is_cb:
+        return True, True
+    if any(
+        tok in err_lo
+        for tok in (
+            "timeouterror",
+            "timed out",
+            "compute slot",
+            "worker lock",
+            "warmup lock",
+            "worker pool",
+            "out of memory",
+            "cuda error",
+            "modelbroker is shut down",
+        )
+    ):
+        return True, False
+    if "model worker" in err_lo and any(
+        tok in err_lo for tok in ("exited", "crashed", "broken pipe", "eof", "closed", "shut down", "died")
+    ):
+        return True, False
+    return False, False
+
+
+def _assess_model_tool_contamination(
+    *,
+    models_active: bool,
+    stage_calls: int,
+    stage_infra_errors: int,
+    stage_tsfm_calls: int,
+    stage_tsfm_infra_errors: int,
+    fit_tsfm_calls: int,
+    total_calls: int,
+    total_infra_errors: int,
+    circuit_breaker_errors: int,
+    stage_steps: int,
+) -> tuple[bool, str | None]:
+    """Detect catastrophic TSFM/model-tool infrastructure degradation during judge scoring.
+
+    Leaves non-TSFM runs and isolated transient fallbacks unaffected while preventing silent
+    circuit-breaker/timeout fallback storms (e.g. thousands of WarmupCircuitBreakerOpen errors)
+    from being marked ``status="ok"`` / ``score_usable=True``.
+    """
+
+    if not models_active or total_infra_errors <= 0:
+        return False, None
+    # 1) High-rate infrastructure failure during stage streaming (>=5 errors AND >=25% stage call failure rate).
+    if (
+        stage_calls >= MODEL_TOOL_CONTAMINATION_MIN_STAGE_ERRORS
+        and stage_infra_errors >= MODEL_TOOL_CONTAMINATION_MIN_STAGE_ERRORS
+    ):
+        stage_rate = float(stage_infra_errors) / float(stage_calls)
+        if stage_rate >= MODEL_TOOL_CONTAMINATION_STAGE_ERROR_RATE:
+            return (
+                True,
+                f"stage_model_tool_infra_failure_rate={stage_rate:.1%} "
+                f"({stage_infra_errors}/{stage_calls} stage calls, cb={circuit_breaker_errors})",
+            )
+    # 2) Complete stage TSFM blackout (0% of stage TSFM calls succeeded due to infra/breaker failures,
+    #    catching predictors that trip a breaker or bail out after initial step failures).
+    if (
+        stage_tsfm_calls >= 1
+        and stage_tsfm_infra_errors == stage_tsfm_calls
+        and (
+            circuit_breaker_errors >= 1
+            or stage_tsfm_infra_errors >= 3
+            or (stage_steps >= 10 and fit_tsfm_calls >= 1)
+        )
+    ):
+        return (
+            True,
+            f"stage_tsfm_blackout ({stage_tsfm_infra_errors}/{stage_tsfm_calls} stage TSFM calls failed, "
+            f"cb={circuit_breaker_errors})",
+        )
+    # 3) Severe cumulative infra failure storm across fit()+stage (>=50 errors AND >=25% total failure rate).
+    if total_infra_errors >= MODEL_TOOL_CONTAMINATION_MIN_TOTAL_ERRORS and total_calls > 0:
+        total_rate = float(total_infra_errors) / float(total_calls)
+        if total_rate >= MODEL_TOOL_CONTAMINATION_STAGE_ERROR_RATE:
+            return (
+                True,
+                f"total_model_tool_infra_failure_rate={total_rate:.1%} "
+                f"({total_infra_errors}/{total_calls} calls, cb={circuit_breaker_errors})",
+            )
+    return False, None
+
+
 def _normalize_wall_deadline(wall_deadline: float | None) -> float | None:
     if wall_deadline is None or isinstance(wall_deadline, bool):
         return None
@@ -1662,6 +1759,14 @@ class _JudgeSession:
         self.model_tool_error_count = 0
         self.model_tool_errors: list[str] = []
         self.last_model_tool_error: str | None = None
+        self.model_tool_call_count = 0
+        self.model_tool_infra_error_count = 0
+        self.model_tool_circuit_breaker_error_count = 0
+        self.stage_model_tool_call_count = 0
+        self.stage_model_tool_infra_error_count = 0
+        self.stage_tsfm_call_count = 0
+        self.stage_tsfm_infra_error_count = 0
+        self.fit_tsfm_call_count = 0
         self.model_tool_devices_used: set[str] = set()
         self.tool_extension_used = 0.0
         # Cap default tool extension at min(total_seconds, 1200s) for standard budgets (never doubling
@@ -1733,11 +1838,15 @@ class _JudgeSession:
         return _await_predictor_reply(self, py_budget, position, use_probe_overrides=use_probe_overrides)
 
     def close(self) -> None:
-        if self.program.process.poll() is None and self.status in (
-            "timeout",
-            "too_many_errors",
-            "fit_timeout",
-            "cancelled",
+        if self.program.process.poll() is None and (
+            self.wall_deadline_exceeded
+            or self.status in (
+                "timeout",
+                "too_many_errors",
+                "fit_timeout",
+                "cancelled",
+                MODEL_TOOL_CONTAMINATED_STATUS,
+            )
         ):
             self.program.kill()
         self.limit[0] = min(self.limit[0], time.monotonic() + CLOSE_SECONDS + WRITE_GRACE)  # closing is bounded too
@@ -1748,7 +1857,11 @@ class _JudgeSession:
                 self.broker.close_session(self.session_id)
 
     def finalize_status(self, fit_seconds: float | None) -> tuple[float, float, str]:
-        if self.stopped and self.status not in ("ok", "cancelled"):  # the watchdog ended it: say why, not "crashed"
+        if self.stopped and self.status not in (
+            "ok",
+            "cancelled",
+            MODEL_TOOL_CONTAMINATED_STATUS,
+        ):  # the watchdog ended it
             self.status = (
                 "cancelled"
                 if self.stopped[0] == "cancelled"
@@ -1756,6 +1869,12 @@ class _JudgeSession:
                 if fit_seconds is None
                 else "timeout"
             )
+        if (
+            self.wall_deadline is not None
+            and self.status in ("timeout", "fit_timeout")
+            and time.monotonic() >= self.wall_deadline
+        ):
+            self.wall_deadline_exceeded = True
         if self.status == "cancelled":
             raise Cancelled("judging was cancelled")
         total_seconds = max(0.0, (time.monotonic() - self.started) - self.slot_wait_seconds)
@@ -1980,7 +2099,9 @@ def _await_predictor_reply(
             if session.cancel is not None and session.cancel.is_set():
                 session.status = "cancelled"
                 raise Cancelled("judging was cancelled") from None
-            if session_wall_deadline is not None and time.monotonic() >= session_wall_deadline:
+            if session_wall_deadline is not None and (
+                (wall_event is not None and wall_event.is_set()) or time.monotonic() >= session_wall_deadline
+            ):
                 session.wall_deadline_exceeded = True
                 return {"op": "timeout", "wall_deadline_exceeded": True}
             session.status = "cancelled"
@@ -2054,6 +2175,17 @@ def _await_predictor_reply(
                         session.tsfm_first_step_uncached = True
                 else:
                     session.tsfm_subsequent_calls += 1
+        is_tsfm_method = req_method in ("forecast_tsfm", "forecast_tsfm_batch")
+        in_stage_step = bool(position is not None and position >= 0)
+        if hasattr(session, "model_tool_call_count"):
+            session.model_tool_call_count = int(getattr(session, "model_tool_call_count", 0)) + 1
+        if in_stage_step:
+            if hasattr(session, "stage_model_tool_call_count"):
+                session.stage_model_tool_call_count = int(getattr(session, "stage_model_tool_call_count", 0)) + 1
+            if is_tsfm_method and hasattr(session, "stage_tsfm_call_count"):
+                session.stage_tsfm_call_count = int(getattr(session, "stage_tsfm_call_count", 0)) + 1
+        elif is_tsfm_method and hasattr(session, "fit_tsfm_call_count"):
+            session.fit_tsfm_call_count = int(getattr(session, "fit_tsfm_call_count", 0)) + 1
         ok = bool(isinstance(response, dict) and response.get("ok"))
         if ok:
             result_obj = response.get("result")
@@ -2079,6 +2211,25 @@ def _await_predictor_reply(
             )[:2000]
             wire["error"] = raw_err
             session.model_tool_error_count += 1
+            is_infra_err, is_cb_err = _is_model_tool_infra_error(response, raw_err)
+            if is_infra_err:
+                if hasattr(session, "model_tool_infra_error_count"):
+                    session.model_tool_infra_error_count = (
+                        int(getattr(session, "model_tool_infra_error_count", 0)) + 1
+                    )
+                if is_cb_err and hasattr(session, "model_tool_circuit_breaker_error_count"):
+                    session.model_tool_circuit_breaker_error_count = (
+                        int(getattr(session, "model_tool_circuit_breaker_error_count", 0)) + 1
+                    )
+                if in_stage_step:
+                    if hasattr(session, "stage_model_tool_infra_error_count"):
+                        session.stage_model_tool_infra_error_count = (
+                            int(getattr(session, "stage_model_tool_infra_error_count", 0)) + 1
+                        )
+                    if is_tsfm_method and hasattr(session, "stage_tsfm_infra_error_count"):
+                        session.stage_tsfm_infra_error_count = (
+                            int(getattr(session, "stage_tsfm_infra_error_count", 0)) + 1
+                        )
             labeled_err = f"{req_method}: {raw_err}" if req_method else raw_err
             compact_err = " ".join(labeled_err.split())[:MAX_MODEL_TOOL_ERROR_LEN]
             session.last_model_tool_error = compact_err
@@ -3230,6 +3381,10 @@ def _run_in(
     main_model_tool_error_count: int | None = None
     main_model_tool_errors: list[str] | None = None
     main_last_model_tool_error: str | None = None
+    main_model_tool_call_count: int | None = None
+    main_model_tool_infra_error_count: int | None = None
+    main_model_tool_contaminated: bool = False
+    main_model_tool_contamination_reason: str | None = None
     main_model_tool_devices_used: list[str] | None = None
     inline_probe_preds: list[np.ndarray] | None = None
     inline_probe_status = "ok"
@@ -3339,7 +3494,26 @@ def _run_in(
             main_model_tool_error_count = session.model_tool_error_count
             main_model_tool_errors = list(session.model_tool_errors)
             main_last_model_tool_error = session.last_model_tool_error
+            main_model_tool_call_count = session.model_tool_call_count
+            main_model_tool_infra_error_count = session.model_tool_infra_error_count
             main_model_tool_devices_used = sorted(session.model_tool_devices_used)
+            contaminated, contam_reason = _assess_model_tool_contamination(
+                models_active=session.models_active,
+                stage_calls=session.stage_model_tool_call_count,
+                stage_infra_errors=session.stage_model_tool_infra_error_count,
+                stage_tsfm_calls=session.stage_tsfm_call_count,
+                stage_tsfm_infra_errors=session.stage_tsfm_infra_error_count,
+                fit_tsfm_calls=session.fit_tsfm_call_count,
+                total_calls=session.model_tool_call_count,
+                total_infra_errors=session.model_tool_infra_error_count,
+                circuit_breaker_errors=session.model_tool_circuit_breaker_error_count,
+                stage_steps=stage_steps,
+            )
+            if contaminated and main_status in ("ok", "timeout"):
+                main_model_tool_contaminated = True
+                main_model_tool_contamination_reason = contam_reason
+                main_status = MODEL_TOOL_CONTAMINATED_STATUS
+                session.status = MODEL_TOOL_CONTAMINATED_STATUS
             session.model_tool_errors.clear()
             session.last_model_tool_error = None
 
@@ -3356,63 +3530,71 @@ def _run_in(
                     else None
                 )
                 if user_scenarios:
-                    # Grant dedicated bounded probe headroom so inline probes are not starved when the main
-                    # stage completes close to limits.total_seconds, strictly clamped to wall_deadline.
-                    probe_headroom = min(INLINE_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
-                    next_probe_dl = max(session.deadline, time.monotonic() + probe_headroom)
-                    if session.wall_deadline is not None:
-                        next_probe_dl = min(next_probe_dl, session.wall_deadline)
-                        session.deadline = next_probe_dl
-                        session.limit[0] = min(
-                            max(session.limit[0], session.deadline + WRITE_GRACE),
-                            session.wall_deadline,
-                        )
+                    if session.wall_deadline is not None and time.monotonic() >= session.wall_deadline:
+                        session.wall_deadline_exceeded = True
+                        inline_probe_status = "timeout"
                     else:
-                        session.deadline = next_probe_dl
-                        session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
-                    probe_t0 = time.monotonic()
-                    probe_tool_before = session.model_tool_seconds
-                    probe_slot_wait_before = session.slot_wait_seconds
-                    probe_hits_before = session.model_cache_hits
-                    probe_misses_before = session.model_cache_misses
-                    probe_err_count_before = session.model_tool_error_count
-                    probe_errs_len_before = len(session.model_tool_errors)
-                    saved_main_devs = set(session.model_tool_devices_used)
-                    session.model_tool_devices_used = set()
-                    try:
-                        inline_probe_preds, inline_probe_status, inline_probe_errors = _execute_scenarios_on_session(
-                            session,
-                            stream,
-                            user_scenarios,
-                            targets=targets,
-                            horizons=horizons,
-                            limits=limits,
-                            step=step,
-                            has_step=has_step,
-                            base_predicted=base_pred_map,
-                            need_initial_reset=True,
-                            release_snapshot_on_last=not run_joint_future,
+                        # Grant dedicated bounded probe headroom so inline probes are not starved when the main
+                        # stage completes close to limits.total_seconds, strictly clamped to wall_deadline.
+                        probe_headroom = min(INLINE_PROBE_HEADROOM_SECONDS, float(limits.total_seconds))
+                        next_probe_dl = max(session.deadline, time.monotonic() + probe_headroom)
+                        if session.wall_deadline is not None:
+                            next_probe_dl = min(next_probe_dl, session.wall_deadline)
+                            session.deadline = next_probe_dl
+                            session.limit[0] = min(
+                                max(session.limit[0], session.deadline + WRITE_GRACE),
+                                session.wall_deadline,
+                            )
+                        else:
+                            session.deadline = next_probe_dl
+                            session.limit[0] = max(session.limit[0], session.deadline + WRITE_GRACE)
+                        probe_t0 = time.monotonic()
+                        probe_tool_before = session.model_tool_seconds
+                        probe_slot_wait_before = session.slot_wait_seconds
+                        probe_hits_before = session.model_cache_hits
+                        probe_misses_before = session.model_cache_misses
+                        probe_err_count_before = session.model_tool_error_count
+                        probe_errs_len_before = len(session.model_tool_errors)
+                        saved_main_devs = set(session.model_tool_devices_used)
+                        session.model_tool_devices_used = set()
+                        try:
+                            (
+                                inline_probe_preds,
+                                inline_probe_status,
+                                inline_probe_errors,
+                            ) = _execute_scenarios_on_session(
+                                session,
+                                stream,
+                                user_scenarios,
+                                targets=targets,
+                                horizons=horizons,
+                                limits=limits,
+                                step=step,
+                                has_step=has_step,
+                                base_predicted=base_pred_map,
+                                need_initial_reset=True,
+                                release_snapshot_on_last=not run_joint_future,
+                            )
+                        finally:
+                            inline_probe_err_counts = list(getattr(session, "_last_scenario_error_counts", ()))
+                            probe_model_tool_devices_used = sorted(session.model_tool_devices_used)
+                            session.model_tool_devices_used = saved_main_devs | session.model_tool_devices_used
+                        probe_total_seconds = max(
+                            0.0, (time.monotonic() - probe_t0) - (session.slot_wait_seconds - probe_slot_wait_before)
                         )
-                    finally:
-                        inline_probe_err_counts = list(getattr(session, "_last_scenario_error_counts", ()))
-                        probe_model_tool_devices_used = sorted(session.model_tool_devices_used)
-                        session.model_tool_devices_used = saved_main_devs | session.model_tool_devices_used
-                    probe_total_seconds = max(
-                        0.0, (time.monotonic() - probe_t0) - (session.slot_wait_seconds - probe_slot_wait_before)
-                    )
-                    probe_model_tool_seconds = max(0.0, session.model_tool_seconds - probe_tool_before)
-                    probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
-                    probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
-                    probe_model_cache_misses = max(0, session.model_cache_misses - probe_misses_before)
-                    probe_model_tool_error_count = max(0, session.model_tool_error_count - probe_err_count_before)
-                    probe_new_errs = list(session.model_tool_errors[probe_errs_len_before:])
-                    if probe_model_tool_error_count > 0 and not probe_new_errs and session.last_model_tool_error:
-                        probe_new_errs = [session.last_model_tool_error]
-                    probe_model_tool_errors = probe_new_errs
-                    probe_last_model_tool_error = (
-                        session.last_model_tool_error if probe_model_tool_error_count > 0 else None
-                    )
-                    user_probes_completed_cleanly = bool(inline_probe_status == "ok" and not session.stopped)
+                        probe_model_tool_seconds = max(0.0, session.model_tool_seconds - probe_tool_before)
+                        probe_python_seconds = max(0.0, probe_total_seconds - probe_model_tool_seconds)
+                        probe_model_cache_hits = max(0, session.model_cache_hits - probe_hits_before)
+                        probe_model_cache_misses = max(0, session.model_cache_misses - probe_misses_before)
+                        probe_model_tool_error_count = max(0, session.model_tool_error_count - probe_err_count_before)
+                        probe_new_errs = list(session.model_tool_errors[probe_errs_len_before:])
+                        if probe_model_tool_error_count > 0 and not probe_new_errs and session.last_model_tool_error:
+                            probe_new_errs = [session.last_model_tool_error]
+                        probe_model_tool_errors = probe_new_errs
+                        probe_last_model_tool_error = (
+                            session.last_model_tool_error if probe_model_tool_error_count > 0 else None
+                        )
+                        user_probes_completed_cleanly = bool(inline_probe_status == "ok" and not session.stopped)
                 if (
                     run_joint_future
                     and joint_future_scen is not None
@@ -3493,6 +3675,16 @@ def _run_in(
         main_last_model_tool_error
         if main_model_tool_error_count is not None
         else session.last_model_tool_error
+    )
+    model_tool_call_count = (
+        main_model_tool_call_count
+        if main_model_tool_call_count is not None
+        else session.model_tool_call_count
+    )
+    model_tool_infra_error_count = (
+        main_model_tool_infra_error_count
+        if main_model_tool_infra_error_count is not None
+        else session.model_tool_infra_error_count
     )
     model_tool_devices_used = (
         list(main_model_tool_devices_used)
@@ -3613,6 +3805,10 @@ def _run_in(
         model_tool_error_count=model_tool_error_count,
         model_tool_errors=model_tool_errors,
         last_model_tool_error=last_model_tool_error,
+        model_tool_call_count=model_tool_call_count,
+        model_tool_infra_error_count=model_tool_infra_error_count,
+        model_tool_contaminated=main_model_tool_contaminated,
+        model_tool_contamination_reason=main_model_tool_contamination_reason,
         model_tool_device_used=model_tool_device_used,
         model_tool_devices_used=model_tool_devices_used,
         median_ms_per_origin=median_ms,
@@ -3988,6 +4184,17 @@ def report_of(bench: Bench, evaluation: Evaluation, run: Run | None, *,
         out["model_tool_errors"] = list(run.model_tool_errors[:MAX_MODEL_TOOL_ERRORS])
         if run.last_model_tool_error:
             out["last_model_tool_error"] = run.last_model_tool_error
+    if run is not None and (run.model_tool_infra_error_count > 0 or run.model_tool_contaminated):
+        out["model_tool_call_count"] = int(run.model_tool_call_count)
+        out["model_tool_infra_error_count"] = int(run.model_tool_infra_error_count)
+        if run.model_tool_call_count > 0:
+            out["model_tool_infra_error_rate"] = round(
+                float(run.model_tool_infra_error_count) / float(run.model_tool_call_count), 4
+            )
+    if run is not None and run.model_tool_contaminated:
+        out["model_tool_contaminated"] = True
+        if run.model_tool_contamination_reason:
+            out["model_tool_contamination_reason"] = str(run.model_tool_contamination_reason)
     if run is not None and run.quadratic_probe is not None:
         out["quadratic_probe"] = dict(run.quadratic_probe)
     if run is not None and run.future_sensitivity is not None:
@@ -4056,15 +4263,23 @@ def judge_program(
 
 # results the machine's load or transient worker crashes can cause (``judge_steady``)
 HOST_SENSITIVE = ("timeout", "fit_timeout", "crashed", "fit_failed")
+MODEL_TOOL_CONTAMINATED_STATUS = "model_tool_degraded"
+ALWAYS_UNUSABLE_STATUSES = (MODEL_TOOL_CONTAMINATED_STATUS,)
+MODEL_TOOL_CONTAMINATION_MIN_STAGE_ERRORS = 5
+MODEL_TOOL_CONTAMINATION_STAGE_ERROR_RATE = 0.25
+MODEL_TOOL_CONTAMINATION_MIN_TOTAL_ERRORS = 50
 
 
 def score_usable(status: str | None, rejudged: Any = None) -> bool:
     """Whether a judging result measures the program itself rather than an unconfirmed host-load timeout or crash.
 
     Older records without a recorded judging status (``None``) stay usable; a ``HOST_SENSITIVE`` status counts only
-    once ``judge_steady`` confirmed it with a second judging (``rejudged``).
+    once ``judge_steady`` confirmed it with a second judging (``rejudged``). Catastrophic model-tool infrastructure
+    degradation (``MODEL_TOOL_CONTAMINATED_STATUS``) is NEVER usable, even after rejudging.
     """
 
+    if status in ALWAYS_UNUSABLE_STATUSES:
+        return False
     return status not in HOST_SENSITIVE or bool(rejudged)
 
 
@@ -4076,13 +4291,15 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
                  check_runtime_diagnostics: bool | None = None,
                  wall_deadline: float | None = None) -> tuple[dict[str, Any], Evaluation]:
     """``judge_program``, run once more when its result is one the machine's load or a transient worker failure
-    can cause (``HOST_SENSITIVE``).
+    can cause (``HOST_SENSITIVE`` or ``ALWAYS_UNUSABLE_STATUSES``).
 
     The second result stands when it improves or matches coverage (keeping the better run if both fail), the
     replaced attempt recorded under ``rejudged``; still not ``ok``, the program is too slow or breaks by itself,
-    and its score counts as the program's. A program's forecasts do not depend on the load, its time does:
-    in evo:173a8ea6a062, 9 of 31 unchanged start templates timed out while 32 programs were judged at once on 12
-    CPUs, scoring down to -0.74 where the same program on the same task scored +0.17 to +0.27 when judged later."""
+    and its score counts as the program's (except ``ALWAYS_UNUSABLE_STATUSES`` such as catastrophic TSFM
+    circuit-breaker degradation, which remain unusable until a clean retry succeeds). A program's forecasts do not
+    depend on the load, its time does: in evo:173a8ea6a062, 9 of 31 unchanged start templates timed out while 32
+    programs were judged at once on 12 CPUs, scoring down to -0.74 where the same program on the same task scored
+    +0.17 to +0.27 when judged later."""
 
     fn = judge_program if judge is None else judge
     eff_wall_deadline = _normalize_wall_deadline(wall_deadline)
@@ -4093,8 +4310,9 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
         extra["check_runtime_diagnostics"] = check_runtime_diagnostics
     if eff_wall_deadline is not None and (fn is judge_program or _accepts_kwarg(fn, "wall_deadline")):
         extra["wall_deadline"] = eff_wall_deadline
+    retryable = HOST_SENSITIVE + ALWAYS_UNUSABLE_STATUSES
     report, evaluation = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
-    if report["status"] not in HOST_SENSITIVE:
+    if report["status"] not in retryable:
         return report, evaluation
     if report.get("wall_deadline_exceeded") or (
         eff_wall_deadline is not None and time.monotonic() >= eff_wall_deadline
@@ -4104,6 +4322,13 @@ def judge_steady(bench: Bench, program_dir: Path, stage: str, runtime: Runtime, 
     report2, evaluation2 = fn(bench, program_dir, stage, runtime, limits=limits, sealed=sealed, cancel=cancel, **extra)
     cov1 = float(report.get("coverage") or 0.0)
     cov2 = float(report2.get("coverage") or 0.0)
+    if report["status"] in ALWAYS_UNUSABLE_STATUSES and report2["status"] in retryable:
+        second = {key: report2.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
+        if report2["status"] in ALWAYS_UNUSABLE_STATUSES:
+            report2["rejudged"] = first
+            return report2, evaluation2
+        report["rejudged"] = second
+        return report, evaluation
     if report2["status"] in HOST_SENSITIVE and cov1 > cov2:
         second = {key: report2.get(key) for key in ("status", "coverage", "score", "fit_seconds", "seconds")}
         report["rejudged"] = second
@@ -4178,8 +4403,9 @@ def reference_scores(bench: Bench, stage: str) -> dict[str, float]:
     return scores
 
 
-__all__ = ["DEFAULT_TOOL_CALL_SECONDS", "FUTURE_SENSITIVITY_ORIGINS", "HOST_SENSITIVE", "JUDGE_PROTOCOL",
-           "JUDGE_PROTOCOL_MODELS", "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
+__all__ = ["ALWAYS_UNUSABLE_STATUSES", "DEFAULT_TOOL_CALL_SECONDS", "FUTURE_SENSITIVITY_ORIGINS",
+           "HOST_SENSITIVE", "JUDGE_PROTOCOL", "JUDGE_PROTOCOL_MODELS", "MODEL_TOOL_CONTAMINATED_STATUS",
+           "PRE_LOCAL_STAGE", "QUADRATIC_PROBE_LONG_ROWS", "QUADRATIC_PROBE_RATIO_THRESHOLD",
            "QUADRATIC_PROBE_SHORT_ROWS", "QUADRATIC_PROBE_STEPS", "QUADRATIC_PROBE_TRIGGER_MS",
            "QUADRATIC_PROBE_WALL_CAP_SECONDS", "SUBMISSION",
            "Limits", "ProbeScenario", "Run", "Stream", "average", "build_joint_future_probe_scenario",
