@@ -490,12 +490,26 @@ class TestV42ReplayDeadlineAndRolloverIntelligence(unittest.TestCase):
             "vram_gb": 40.0,
         })
         l4 = classify_gpu_tier({"device": "cuda", "gpu_name": "NVIDIA L4", "cuda_sm": "sm_89", "vram_gb": 22.5})
+        h100 = classify_gpu_tier({"device": "cuda", "gpu_name": "NVIDIA H100", "cuda_sm": "sm_90", "vram_gb": 80.0})
+        b200 = classify_gpu_tier({"device": "cuda", "gpu_name": "NVIDIA B200", "cuda_sm": "sm_100", "vram_gb": 192.0})
+        rtx5090 = classify_gpu_tier(
+            {"device": "cuda", "gpu_name": "NVIDIA GeForce RTX 5090", "cuda_sm": "sm_120", "vram_gb": 32.0}
+        )
         t4 = classify_gpu_tier({"device": "cuda", "gpu_name": "Tesla T4", "cuda_sm": "sm_75", "vram_gb": 15.0})
         cpu = classify_gpu_tier({"device": "cpu"})
 
         self.assertEqual((a100["gpu_tier"], a100["tier_rank"], a100["bf16_supported"]), ("datacenter_bf16", 3, True))
+        self.assertEqual((a100["cuda_sm_major"], a100["cuda_sm_minor"]), (8, 0))
         self.assertEqual((l4["gpu_tier"], l4["tier_rank"], l4["bf16_supported"]), ("mid_bf16", 2, True))
+        self.assertEqual((l4["cuda_sm_major"], l4["cuda_sm_minor"]), (8, 9))
+        self.assertEqual((h100["gpu_tier"], h100["tier_rank"], h100["bf16_supported"]), ("datacenter_bf16", 3, True))
+        self.assertEqual((h100["cuda_sm_major"], h100["cuda_sm_minor"]), (9, 0))
+        self.assertEqual((b200["gpu_tier"], b200["tier_rank"], b200["bf16_supported"]), ("datacenter_bf16", 3, True))
+        self.assertEqual((b200["cuda_sm_major"], b200["cuda_sm_minor"]), (10, 0))
+        self.assertEqual((rtx5090["gpu_tier"], rtx5090["tier_rank"], rtx5090["bf16_supported"]), ("mid_bf16", 2, True))
+        self.assertEqual((rtx5090["cuda_sm_major"], rtx5090["cuda_sm_minor"]), (12, 0))
         self.assertEqual((t4["gpu_tier"], t4["tier_rank"], t4["bf16_supported"]), ("legacy_fp16", 1, False))
+        self.assertEqual((t4["cuda_sm_major"], t4["cuda_sm_minor"]), (7, 5))
         self.assertEqual((cpu["gpu_tier"], cpu["tier_rank"], cpu["bf16_supported"]), ("cpu", 0, False))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1024,6 +1038,194 @@ class TestV42GatewayStallCapAndColabSync(unittest.TestCase):
                 self.assertIsNotNone(gw.refusal())
             finally:
                 gw.close()
+
+    def test_v42_hardening_seed_only_no_change_and_service_mock_and_simplenamespace_and_colab_backup(self) -> None:
+        """V42 Bugs #2, #3, #4, #5 regression tests."""
+        import shutil
+
+        # Bug #2: Direct verify_holdout(..., settle_no_change=False) on a fresh ri=0 run with auto_verify_on_finish=True
+        # and rounds MUST NOT hijack into seed_only_no_change (must still enforce remote-host PermissionError lock!),
+        # whereas explicit settle_no_change=True DOES settle cleanly.
+        bench = synthetic_bench(task=synthetic_task(id="syn.lock@1"), frame=synthetic_frame(days=90))
+        suite = SimpleNamespace(
+            id="syn.lock_suite@1",
+            digest="sdig_lock",
+            train=("syn.t0",),
+            holdout=(bench.task.id,),
+            tasks=lambda kind="train": [bench.task] if kind == "holdout" else [],
+            gates=SuiteGates(),
+        )
+        cfg_ri0 = EvolveConfig(
+            suite=suite.id,
+            harness="s" * 64,
+            generations=2,
+            auto_verify_on_finish=True,
+            rollover_index=0,
+            parent_run_id=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            with Ledger(lp) as db:
+                db.append("evo:ri0_lock", "evolve_started", {
+                    "seed": {"digest": "s" * 64},
+                    "suite": {"id": suite.id, "digest": suite.digest, "train": ["syn.t0"], "holdout_tasks": 1},
+                    "config": cfg_ri0.to_dict(),
+                })
+                db.append("evo:ri0_lock", "round_started", {"generation": 0, "incumbent": "s" * 64})
+                db.append("evo:ri0_lock", "round_finished", {"generation": 0, "incumbent": "s" * 64, "adopted": None})
+                db.append("evo:ri0_lock", "evolve_finished", {"final": "s" * 64})
+                assert db.claim_exposure(
+                    "exp-lock", task=bench.task.id, stage="holdout", method="s" * 64, run_id="evo:ri0_lock"
+                )
+                db.append("ep:remote_orphan", "episode_started", {
+                    "task_id": bench.task.id,
+                    "harness": {"digest": "s" * 64},
+                    "model": cfg_ri0.model,
+                    "minutes": cfg_ri0.minutes,
+                    "tokens": cfg_ri0.tokens,
+                    "local_selection": cfg_ri0.local_selection,
+                    "owner": {"pid": 4242, "host": "other-remote-vm.invalid"},
+                    "context": {
+                        "evolution": "evo:ri0_lock", "role": "holdout", "version": "seed",
+                        "exposure": "exp-lock", "attempt": 0,
+                    },
+                })
+            with (
+                patch.object(verify_mod, "suite_spec", return_value=suite),
+                patch.object(verify_mod, "_open", side_effect=lambda tid, c: c.setdefault(tid, bench)),
+                patch.object(verify_mod, "exposure_key", return_value="exp-lock"),
+                patch.object(verify_mod, "holdout_leakage", return_value=[]),
+            ):
+                with self.assertRaises(PermissionError):
+                    verify_mod.verify_holdout(lp, "evo:ri0_lock", concurrency=1, force=False, settle_no_change=False)
+                settled = verify_mod.verify_holdout(lp, "evo:ri0_lock", concurrency=1, settle_no_change=True)
+                self.assertTrue(settled["complete"])
+                self.assertEqual(settled["status"], "no_change_from_seed")
+
+            # Bug #3: Service.verify_evolution inspects side_effect signature on MagicMock wrappers
+            # (does not inject settle_no_change into strict mocks, DOES pass it when explicitly accepted).
+            svc = Service(lp)
+            try:
+                seen_strict: list[dict] = []
+                done_strict = threading.Event()
+
+                def _strict_vh(ledger_path, run_id, *, concurrency=None, cancel=None, force=False):
+                    seen_strict.append({"run_id": run_id, "concurrency": concurrency, "force": force})
+                    done_strict.set()
+                    return {}
+
+                with patch("ecogym.evolution.verify_holdout", side_effect=_strict_vh):
+                    svc.verify_evolution("evo:ri0_lock", {"kind": "holdout", "concurrency": 2, "force": True})
+                    self.assertTrue(done_strict.wait(timeout=5.0))
+                    for _ in range(50):
+                        if not svc._alive("evo:ri0_lock", verifying=True):
+                            break
+                        time.sleep(0.02)
+                self.assertEqual(seen_strict, [{"run_id": "evo:ri0_lock", "concurrency": 2, "force": True}])
+                with svc._state_lock:
+                    self.assertNotIn("evo:ri0_lock", svc._errors)
+
+                seen_settle: list[bool] = []
+                done_settle = threading.Event()
+
+                def _settle_vh(
+                    ledger_path, run_id, *, concurrency=None, cancel=None, force=False, settle_no_change=False
+                ):
+                    seen_settle.append(bool(settle_no_change))
+                    done_settle.set()
+                    return {}
+
+                with patch("ecogym.evolution.verify_holdout", side_effect=_settle_vh):
+                    svc.verify_evolution("evo:ri0_lock", {"kind": "holdout", "concurrency": 2, "force": False})
+                    self.assertTrue(done_settle.wait(timeout=5.0))
+                    for _ in range(50):
+                        if not svc._alive("evo:ri0_lock", verifying=True):
+                            break
+                        time.sleep(0.02)
+                self.assertEqual(seen_settle, [True])
+            finally:
+                svc.close(timeout=2.0)
+
+            # Bug #4: Evolution._run_evolver_session handles non-dataclass SimpleNamespace settings & timeouts cleanly
+            cfg_ns = EvolveConfig(suite=suite.id, generations=2, candidates=2, repeats=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg_ns, lp)
+            inc = _make_harness(root / "ns_inc", name="ns_inc", n_lines=10)
+            captured_caps: list[float] = []
+
+            def _fake_ev(**kw):
+                captured_caps.append(float(kw["settings"].timeouts.stall_compensation_seconds))
+                return {"session": {"status": "finished", "seconds": 1.0, "tokens": 10}, "candidates": []}
+
+            ns_timeouts = SimpleNamespace(stall_compensation_seconds=900.0, other_flag=True)
+            ns_settings = SimpleNamespace(
+                minutes=45.0, tokens=1000, model="deepseek-v4-pro", reasoning_effort="high",
+                candidates=2, timeouts=ns_timeouts,
+            )
+            with (
+                patch("ecogym.evolution.loop.run_evolver", side_effect=_fake_ev),
+                patch("ecogym.episodes.expert.guidance", return_value=[]),
+                patch.object(evo, "_incumbent_fold_evals", return_value=({}, {})),
+                patch.object(evo, "_gate", return_value=None),
+            ):
+                evo._run_evolver_session("evo:ns", 1, inc, {"rounds": []}, Snapshot(0, {}), settings=ns_settings)
+            self.assertEqual(len(captured_caps), 1)
+            self.assertLessEqual(captured_caps[0], EVOLVER_STALL_COMPENSATION_MAX_SECONDS)
+            self.assertEqual(ns_timeouts.stall_compensation_seconds, 900.0)  # original caller object untouched
+
+            # Bug #5: Colab Cell 3 _sync_backup works without EXPECTED_SRC_SHA/EXPECTED_GIT_COMMIT/_detect_meta_hardware
+            for nb_path in (MODE_A_NB, MODE_B_NB):
+                with self.subTest(notebook=nb_path.name):
+                    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+                    c3 = "".join(nb["cells"][3]["source"])
+                    tree = ast.parse(c3)
+                    fn_srcs = [
+                        ast.get_source_segment(c3, n)
+                        for n in tree.body
+                        if isinstance(n, ast.FunctionDef)
+                        and n.name in (
+                            "_write_tar_gz_atomic",
+                            "_format_run_summary_item",
+                            "_sync_backup",
+                        )
+                    ]
+                    base = root / f"colab_guard_{nb_path.stem}"
+                    eco = base / "eco"
+                    snap = base / "snap"
+                    acq = base / "acq"
+                    drv_root = base / "drive_root"
+                    drv = drv_root / "persist"
+                    for d in (eco, snap, acq, drv):
+                        d.mkdir(parents=True, exist_ok=True)
+                    sim_code = "\n\n".join(s for s in fn_srcs if s).replace(
+                        '"/content/drive/MyDrive"', repr(str(drv_root))
+                    )
+                    ns_nb: dict = {
+                        "Path": Path,
+                        "os": os,
+                        "shutil": shutil,
+                        "sqlite3": sqlite3,
+                        "tarfile": tarfile,
+                        "json": json,
+                        "time": time,
+                        "ECOGYM_HOME": eco,
+                        "SNAP_DIR": snap,
+                        "ACQUIRED_MODELS_DIR": acq,
+                        "DRIVE_PERSIST_DIR": drv,
+                        "VM_BORN_FILE": base / "born",
+                        "_BACKUP_LOCK": threading.Lock(),
+                        "_SYNCED_TRAJ_STATE": {},
+                        "_fetch_runs_summary_local": lambda: ["evo:1:running"],
+                    }
+                    exec(compile(sim_code, f"{nb_path.name}:guard", "exec"), ns_nb)
+                    res_sync = ns_nb["_sync_backup"](runs_summary=["evo:1:running"])
+                    self.assertIn("drive_ok", res_sync, res_sync)
+                    meta = json.loads((drv / "meta.json").read_text(encoding="utf-8"))
+                    self.assertEqual(meta["src_sha256"], "")
+                    self.assertEqual(meta["git_commit"], "")
+                    self.assertIsNone(meta["gpu_name"])
+                    self.assertFalse(meta["bf16_supported"])
 
 
 if __name__ == "__main__":

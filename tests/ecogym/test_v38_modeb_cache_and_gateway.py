@@ -298,6 +298,7 @@ class TestV38SubprocessLocalTsfmStageCache(unittest.TestCase):
                 python_executable=sys.executable,
             )
             worker_calls = 0
+            chunk_sizes: list[int] = []
 
             def _fake_worker(op: str, meta: dict[str, Any], in_arrays: dict[str, np.ndarray] | None = None, **kw: Any):
                 nonlocal worker_calls
@@ -305,6 +306,7 @@ class TestV38SubprocessLocalTsfmStageCache(unittest.TestCase):
                 assert in_arrays is not None
                 if "batch_windows" in in_arrays:
                     bw = in_arrays["batch_windows"]
+                    chunk_sizes.append(int(bw.shape[0]))
                     last_y = bw[:, -1, 0:1]  # (N, 1)
                     if "future_covariates" in in_arrays:
                         fc_fut = in_arrays["future_covariates"][:, :, 0]  # (N, 2)
@@ -374,7 +376,13 @@ class TestV38SubprocessLocalTsfmStageCache(unittest.TestCase):
                                 context_length=32,
                             )
                         )
-                    self.assertEqual(worker_calls, 1)
+                    # V42 chunked warmup splits 800 stage origins into 160-origin chunks (800 / 160 = 5 worker calls)
+                    chunk_sz = broker._stage_tsfm_chunk_origins
+                    expected_chunks = (n_stage + chunk_sz - 1) // chunk_sz
+                    self.assertEqual(expected_chunks, 5)
+                    self.assertEqual(worker_calls, expected_chunks)
+                    self.assertEqual(sum(chunk_sizes), n_stage)
+                    self.assertTrue(all(1 <= sz <= chunk_sz for sz in chunk_sizes), chunk_sizes)
                     self.assertEqual(rpc_state["rpc_calls"], 2)
                     stats_cold = shim._tsfm_stage_dense_cache_stats()
                     self.assertEqual(stats_cold["local_tsfm_cache_hits"], n_stage - 2)
@@ -412,7 +420,7 @@ class TestV38SubprocessLocalTsfmStageCache(unittest.TestCase):
                         np.testing.assert_allclose(
                             pred_w["y_target"], cold_preds[pos]["y_target"], atol=1e-12
                         )
-                    self.assertEqual(worker_calls, 1)
+                    self.assertEqual(worker_calls, expected_chunks)
                     self.assertEqual(rpc_state["rpc_calls"], 1)
                     stats_warm = shim._tsfm_stage_dense_cache_stats()
                     self.assertEqual(stats_warm["local_tsfm_cache_hits"], n_stage - 1)

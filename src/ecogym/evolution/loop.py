@@ -78,9 +78,10 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -323,7 +324,7 @@ def classify_gpu_tier(hw: Mapping[str, Any]) -> dict[str, Any]:
     sm_maj = hw.get("cuda_sm_major")
     sm_min = hw.get("cuda_sm_minor")
     if (sm_maj is None or sm_min is None) and isinstance(hw.get("cuda_sm"), str):
-        m_sm = re.match(r"^sm_(\d)(\d+)$", str(hw["cuda_sm"]).strip().lower())
+        m_sm = re.match(r"^sm_(\d+)(\d)$", str(hw["cuda_sm"]).strip().lower())
         if m_sm:
             sm_maj = int(m_sm.group(1))
             sm_min = int(m_sm.group(2))
@@ -4979,10 +4980,13 @@ class Evolution:
         }
         if final_dig and seed_dig and final_dig == seed_dig:
             with contextlib.suppress(TypeError, ValueError):
-                vh_params = inspect.signature(verify_holdout).parameters
-                if "settle_no_change" in vh_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in vh_params.values()
-                ):
+                target_fn = (
+                    verify_holdout.side_effect
+                    if callable(getattr(verify_holdout, "side_effect", None))
+                    else verify_holdout
+                )
+                vh_params = inspect.signature(target_fn).parameters
+                if "settle_no_change" in vh_params:
                     vh_kwargs["settle_no_change"] = True
 
         try:
@@ -12583,19 +12587,31 @@ class Evolution:
                 # Cap evolver stall-stretch compensation so a dying evolver call aborts and retries fast
                 # instead of stretching 2700s -> 4375s while preserving INV-10 gateway caps for episodes.
                 ev_budget_s = max(60.0, float(active_settings.minutes) * 60.0)
-                ev_stall_cap = min(
-                    float(active_settings.timeouts.stall_compensation_seconds),
-                    EVOLVER_STALL_COMPENSATION_MAX_SECONDS,
-                    EVOLVER_STALL_COMPENSATION_SHARE * ev_budget_s,
-                )
-                ev_run_settings = (
-                    replace(
-                        active_settings,
-                        timeouts=replace(active_settings.timeouts, stall_compensation_seconds=ev_stall_cap),
+                active_timeouts = getattr(active_settings, "timeouts", None)
+                if active_timeouts is not None and hasattr(active_timeouts, "stall_compensation_seconds"):
+                    cur_stall_comp = float(active_timeouts.stall_compensation_seconds)
+                    ev_stall_cap = min(
+                        cur_stall_comp,
+                        EVOLVER_STALL_COMPENSATION_MAX_SECONDS,
+                        EVOLVER_STALL_COMPENSATION_SHARE * ev_budget_s,
                     )
-                    if ev_stall_cap < float(active_settings.timeouts.stall_compensation_seconds)
-                    else active_settings
-                )
+                    if ev_stall_cap < cur_stall_comp:
+                        if is_dataclass(active_timeouts) and not isinstance(active_timeouts, type):
+                            capped_timeouts = replace(active_timeouts, stall_compensation_seconds=ev_stall_cap)
+                        else:
+                            to_attrs = dict(vars(active_timeouts))
+                            to_attrs["stall_compensation_seconds"] = ev_stall_cap
+                            capped_timeouts = SimpleNamespace(**to_attrs)
+                        if is_dataclass(active_settings) and not isinstance(active_settings, type):
+                            ev_run_settings = replace(active_settings, timeouts=capped_timeouts)
+                        else:
+                            set_attrs = dict(vars(active_settings))
+                            set_attrs["timeouts"] = capped_timeouts
+                            ev_run_settings = SimpleNamespace(**set_attrs)
+                    else:
+                        ev_run_settings = active_settings
+                else:
+                    ev_run_settings = active_settings
                 outcome = run_evolver(
                     run_id=run_id, generation=generation, incumbent=incumbent, suite=self.suite,
                     tasks=self.tasks, benches=self.benches, view=view, ledger_path=self.ledger_path,
@@ -13915,6 +13931,7 @@ class Evolution:
             incumbent_module_count=inc_mod_count_b,
             stagnant_rounds=stagnant_b,
             monolith_growing=monolith_growing_b,
+            generation=generation,
         )
         sibling_screens_path: Path | None = None
         if n_branches > 1 and isinstance(getattr(self, "ledger_path", None), Path):

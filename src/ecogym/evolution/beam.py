@@ -275,7 +275,7 @@ def assign_beam_branch_charters(
                 if generation is not None:
                     rot_idx = max(0, int(generation))
                 else:
-                    rot_idx = stag + (1 if monolith_growing else 0) + (audit_cands // max(1, count))
+                    rot_idx = max(stag, audit_cands // max(1, count)) + (1 if monolith_growing else 0)
                 domain_item = assigned[0]
                 model_item = assigned[1]
                 if pred_l > 1000 and mod_cnt == 0:

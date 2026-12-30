@@ -28,7 +28,12 @@ import numpy as np
 from ecogym.episodes.judge import Limits
 from ecogym.episodes.models import ModelToolsConfig, ModelToolsContext
 from ecogym.episodes.models.artifacts import ArtifactStore
-from ecogym.evaluation.gates import ADOPTION_REASON_RANKS, _effective_adoption_rank, select_winning_adoption
+from ecogym.evaluation.gates import (
+    ADOPTION_REASON_RANKS,
+    _effective_adoption_rank,
+    adoption_reason_rank,
+    select_winning_adoption,
+)
 from ecogym.evaluation.harness import Evaluation
 from ecogym.evaluation.suite import (
     TaskPair,
@@ -64,7 +69,7 @@ from ecogym.kernel import clock
 from ecogym.kernel.ledger import Ledger
 from ecogym.solvers.base import Genome
 from ecogym.task.suite import SuiteGates, SuiteSpec
-from tests.ecogym.helpers import synthetic_bench, synthetic_frame
+from tests.ecogym.helpers import synthetic_bench, synthetic_frame, synthetic_task
 
 _LIVE_V40_MC2_MODE_B_DB = Path(
     "/Users/jiezhou/.gemini/antigravity/brain/1691a3dd-218c-482b-bc1f-4e011d417001"
@@ -497,6 +502,118 @@ class TestV42ModeBCharterStarvationFix(unittest.TestCase):
         )
         self.assertEqual(c_mode_a[1]["dimension"], "modular_capability")
         self.assertNotIn(c_mode_a[0]["dimension"], ("modular_capability",))
+
+    def test_mode_b_charter_rotation_no_parity_lock_and_loop_forwards_generation(self) -> None:
+        """V42 Bug #1 regression: no stag + audit_cands parity lock and loop._run_beam_branches forwards generation."""
+        from ecogym.evolution.loop import Evolution, EvolveConfig, Snapshot
+
+        for pred_l, mono_grow in ((850, False), (1050, False), (1050, True)):
+            for pass_gen in (True, False):
+                with self.subTest(pred_l=pred_l, mono_grow=mono_grow, pass_gen=pass_gen):
+                    domain_hits = 0
+                    model_hits = 0
+                    modular_hits = 0
+                    for r in range(1, 7):
+                        # Stagnant run: stag increments 0..5 AND audit_cands increments 0,2,4,6,8,10 simultaneously
+                        cov = {
+                            "rows": [
+                                {
+                                    "dimension": "feature_engineering",
+                                    "candidates": r - 1,
+                                    "screen_variants": 0,
+                                    "wins": 0,
+                                },
+                                {
+                                    "dimension": "model_family",
+                                    "candidates": r - 1,
+                                    "screen_variants": 0,
+                                    "wins": 0,
+                                },
+                            ],
+                            "blind_spots": [],
+                            "under_explored": [],
+                        }
+                        cs = assign_beam_branch_charters(
+                            2,
+                            coverage_audit=cov,
+                            model_tools_enabled=True,
+                            incumbent_predictor_lines=pred_l,
+                            incumbent_module_count=0,
+                            stagnant_rounds=r - 1,
+                            monolith_growing=mono_grow,
+                            generation=r if pass_gen else None,
+                        )
+                        dims = [c["dimension"] for c in cs]
+                        self.assertEqual(len(dims), 2)
+                        self.assertNotEqual(dims[0], dims[1])
+                        if any(d not in ("model_family", "nonlinear_model", "modular_capability") for d in dims):
+                            domain_hits += 1
+                        if any(d in ("model_family", "nonlinear_model") for d in dims):
+                            model_hits += 1
+                        if "modular_capability" in dims:
+                            modular_hits += 1
+                    self.assertGreaterEqual(domain_hits, 3, f"Domain exploration starved ({domain_hits}/6)")
+                    self.assertGreaterEqual(model_hits, 3, f"Model exploration starved ({model_hits}/6)")
+                    self.assertGreaterEqual(modular_hits, 3, f"Modular exploration starved ({modular_hits}/6)")
+
+        # End-to-end seam check: Evolution._run_beam_branches MUST forward generation=generation into beam.py
+        tasks = [synthetic_task(id="syn.b0", dataset="g0"), synthetic_task(id="syn.b1", dataset="g0")]
+        suite = SimpleNamespace(
+            id="syn.beam_gen",
+            title="syn.beam_gen",
+            train=[t.id for t in tasks],
+            holdout=[],
+            digest="sd_bg",
+            gates=SuiteGates(min_delta=0.005),
+            tasks=lambda kind="train": tasks if kind == "train" else [],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp = root / "ledger.sqlite3"
+            cfg = EvolveConfig(
+                suite=suite.id,
+                generations=6,
+                candidates=2,
+                beam_width=2,
+                concurrency=2,
+                model_tools_enabled=True,
+            )
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, lp)
+            inc = resolve("seed")
+            seen_gens: list[int | None] = []
+            orig_assign = assign_beam_branch_charters
+
+            def _spy_assign(*args, **kwargs):
+                seen_gens.append(kwargs.get("generation"))
+                return orig_assign(*args, **kwargs)
+
+            def _fake_session(*_a, **_kw):
+                return {"session": {"status": "finished", "seconds": 1.0, "tokens": 10}, "candidates": []}
+
+            view = {"run_id": "evo:bg", "seed": {"digest": inc.digest}, "rounds": [], "screens": []}
+            resolved_parents = [
+                ({"digest": inc.digest, "label": "inc", "role": "incumbent"}, inc),
+                ({"digest": inc.digest, "label": "inc#fork", "role": "incumbent_fork"}, inc),
+            ]
+            with (
+                patch("ecogym.evolution.loop.assign_beam_branch_charters", side_effect=_spy_assign),
+                patch.object(evo, "_run_evolver_session", side_effect=_fake_session),
+            ):
+                for gen in (1, 2, 3):
+                    evo._run_beam_branches(
+                        "evo:bg",
+                        gen,
+                        inc,
+                        view,
+                        Snapshot(0, {}),
+                        resolved_parents,
+                        total_candidates=2,
+                        total_minutes=10.0,
+                        total_tokens=1000,
+                        chosen_model="deepseek-v4-pro",
+                    )
+            self.assertEqual(seen_gens, [1, 2, 3])
 
 
 # ---------------------------------------------------------------------------
@@ -985,6 +1102,8 @@ class TestV42ParetoProbeRepairAndINV8(unittest.TestCase):
         self.assertAlmostEqual(dec.delta, sum(g9_deltas) / len(g9_deltas), places=4)
 
         # Rank precedence: improved (4) > pareto_improvement (3) > pareto_probe_repair (2) > pareto_speedup (1)
+        self.assertEqual(adoption_reason_rank("pareto_probe_repair"), 2)
+        self.assertEqual(ADOPTION_REASON_RANKS["pareto_probe_repair"], 2)
         self.assertEqual(_effective_adoption_rank({"adopted": True, "reason": "pareto_probe_repair"}), 2)
         self.assertGreater(ADOPTION_REASON_RANKS["improved"], 2)
         _, win = select_winning_adoption([

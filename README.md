@@ -6,7 +6,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![macOS & Linux Sandbox](https://img.shields.io/badge/sandbox-macOS%20%26%20Linux-555555)
 ![5 Domains · 19 Suites](https://img.shields.io/badge/domains-5%20Domains%20%C2%B7%2019%20Suites-0e8a16)
-![Tests: 2,988 OK](https://img.shields.io/badge/tests-2%2C988%20OK-2ea44f)
+![Tests: 3,029 OK](https://img.shields.io/badge/tests-3%2C029%20OK-2ea44f)
 ![DeepSeek Harness 0.2.2-rc.5](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.5-4d6bfe)
 
 面对真实的农业、水文与微生态调控，仅靠观测相关性训练的时间序列基础模型（TSFM）与机器学习模型虽能拿到很高的被动预测分，但一旦人为改动控制策略，往往会给出违背物理规律的相反预测。**`EcologyRSI-DSH`** 保持大语言模型（LLM）权重完全冻结，转而将智能体的研究方法沉淀为普通文件构成的**工作框架（Harness）**，在严格隔离的因果流式评测、反事实干预探针与统计硬门控下实现双闭环递归自我改进（RSI）。
@@ -251,7 +251,7 @@ ecogym serve                                               # 远程连接：ecog
 - [**系统设计与审计报告**](docs/evolution-experience-veel.md)：VEEL 经验闭环、[进化设计](docs/evolution.md)、[系统架构](docs/architecture.md)、[新领域接入](docs/new-domain.md)、[V39/V40 跨夜实跑法医审计报告（2026-12-31）](reports/v40-overnight-forensic-audit-2026-12-31.md)（历史归档：[V16 审计报告](reports/v16-4runs-live-audit-2026-12-18.md)）与 [CHANGELOG](CHANGELOG.md)。
 
 ```bash
-make test                                              # 运行全量单元测试（2,988 项；缺可选 ML/外部数据时自动跳过）
+make test                                              # 运行全量单元测试（3,029 项；缺可选 ML/外部数据时自动跳过）
 make lint                                              # ruff 代码规范检查
 node --check src/ecogym/web/plugin/lib/client.js       # DSH 面板前端语法检查
 uv lock --check --offline                              # 依赖锁文件一致性校验
