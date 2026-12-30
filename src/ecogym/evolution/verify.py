@@ -1976,8 +1976,6 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
             bool(settle_no_change)
             or bool(config.parent_run_id)
             or int(config.rollover_index or 0) > 0
-            or bool(config.auto_verify_on_finish)
-            or bool(view.get("rounds"))
             or (
                 isinstance(recorded, Mapping)
                 and (recorded.get("status") == "no_change_from_seed" or bool(recorded.get("no_change_from_seed")))

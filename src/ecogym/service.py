@@ -2274,10 +2274,13 @@ class Service:
                     if kind == "holdout":
                         vh_extra: dict[str, Any] = {}
                         with contextlib.suppress(TypeError, ValueError):
-                            vh_params = inspect.signature(verify_holdout).parameters
-                            if "settle_no_change" in vh_params or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD for p in vh_params.values()
-                            ):
+                            target_fn = (
+                                verify_holdout.side_effect
+                                if callable(getattr(verify_holdout, "side_effect", None))
+                                else verify_holdout
+                            )
+                            vh_params = inspect.signature(target_fn).parameters
+                            if "settle_no_change" in vh_params:
                                 vh_extra["settle_no_change"] = True
                         verify_holdout(
                             self.ledger_path,

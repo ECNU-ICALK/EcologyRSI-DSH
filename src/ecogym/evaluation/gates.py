@@ -49,6 +49,7 @@ ADOPTION_REASON_RANKS: Mapping[str, int] = {
     "improved": 4,
     "pareto_improvement": 3,
     "feasibility_improvement": 2,
+    "pareto_probe_repair": 2,
     "pareto_speedup": 1,
     "pareto_modularize": 1,
 }
