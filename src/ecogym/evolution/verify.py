@@ -1110,6 +1110,7 @@ def _compare(
     scope: str | None = None,
     allow_mixed_scope: bool = False,
     incumbent_is_naive_template: bool = False,
+    allow_pareto: bool = True,
 ) -> dict[str, Any] | None:
     """``labels[0]`` against ``labels[1]`` on the tasks both have, by the suite's gates; each task's programs are
     the replicates of its version.
@@ -1238,6 +1239,7 @@ def _compare(
         eff_gates,
         seed,
         incumbent_is_naive_template=incumbent_is_naive_template,
+        allow_pareto=allow_pareto,
     ).to_dict()
     if gates_waived:
         decision["gates_waived"] = gates_waived
@@ -1707,7 +1709,12 @@ def _resolve_holdout_repeats(
     repeats: int | None,
     recorded: Mapping[str, Any] | None,
 ) -> int:
-    """Resolve effective holdout replicate count (default ``min(config.repeats, 2)`` when reserve allows)."""
+    """Resolve effective holdout replicate count (default up to ``R = 4`` when concurrency and reserve allow).
+
+    Uses ``min(max(config.repeats, 4), max(2, (eff_conc // (2 * n_holdout)) * 2))`` whenever
+    ``config.repeats >= 2``, stepping down gracefully (``4 -> 2 -> 1``) only when reserve or deadline
+    genuinely requires fewer waves.
+    """
 
     if repeats is not None:
         if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
@@ -1718,7 +1725,15 @@ def _resolve_holdout_repeats(
         if isinstance(rec_reps, int) and not isinstance(rec_reps, bool) and rec_reps >= 1:
             return int(rec_reps)
         return 1
-    target = max(1, min(int(config.repeats), 2))
+    if int(config.repeats) <= 1:
+        return 1
+    eff_conc = max(1, int(concurrency or config.concurrency))
+    eff_arms = max(1, int(n_arms))
+    eff_holdout = max(1, int(n_holdout))
+    target = min(
+        max(int(config.repeats), 4),
+        max(2, (eff_conc // (2 * eff_holdout)) * 2),
+    )
     if target <= 1:
         return 1
     reserve_s = compute_holdout_verify_reserve_seconds(
@@ -1729,14 +1744,20 @@ def _resolve_holdout_repeats(
     )
     if reserve_s <= 0.0:
         return 1
-    eff_conc = max(1, int(concurrency or config.concurrency))
-    waves_t = max(1, math.ceil((max(1, n_arms) * max(1, n_holdout) * target) / eff_conc))
-    need_s = waves_t * (float(config.minutes) * 60.0) + 300.0
+    avail_s = reserve_s
     if config.deadline_unix is not None:
         rem_dl = float(config.deadline_unix) - time.time()
         if rem_dl > 0.0:
-            return target if rem_dl >= need_s else 1
-    return target if reserve_s >= need_s else 1
+            avail_s = rem_dl
+    candidate_reps = sorted({r for r in (target, 4, 2, 1) if 1 <= r <= target}, reverse=True)
+    for cand_r in candidate_reps:
+        if cand_r <= 1:
+            return 1
+        waves_r = max(1, math.ceil((eff_arms * eff_holdout * cand_r) / eff_conc))
+        need_s = waves_r * (float(config.minutes) * 60.0) + 300.0
+        if avail_s >= need_s:
+            return cand_r
+    return 1
 
 
 def _holdout_replicate_conditions(base_conditions: Mapping[str, Any], rep_idx: int) -> dict[str, Any]:
@@ -2174,6 +2195,7 @@ def verify_holdout(ledger_path: Path, run_id: str, *, concurrency: int | None = 
                 benches=benches,
                 allow_unverified_gates=allow_unverified_gates,
                 incumbent_is_naive_template=seed_is_naive,
+                allow_pareto=False,
             ),
             "missing": missing, "complete": not missing,
             "status": verification_status(missing, complete=not missing)}

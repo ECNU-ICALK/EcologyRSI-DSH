@@ -4081,6 +4081,60 @@ def _local_smoke_stats(smoke: Mapping[str, Any] | None) -> dict[str, Any] | None
 
 
 MATERIAL_FULL_HARNESS_OVERRIDE_MARGIN = 0.015
+_WORKFLOW_CHANGE_PREFIXES = ("skills/", "hooks/", "memory/")
+_WORKFLOW_CHANGE_EXACT = frozenset({"instructions.md", "harness.toml"})
+
+
+def _is_protected_orthogonal_lane(item: Mapping[str, Any]) -> bool:
+    """True when a candidate belongs to an orthogonal workflow or reusable-module lane.
+
+    Protected lanes cannot be reliably rejected solely by visible template smoke scores because their
+    primary mechanism acts through inner-agent workflow guidance, skills/hooks, or modular extraction.
+    """
+
+    body = item.get("_body") if isinstance(item.get("_body"), Mapping) else {}
+    for container in (item, body):
+        for flag in (
+            "protected_workflow_slot",
+            "protected_lane",
+            "protected_module_lane",
+            "workflow_lane",
+            "module_lane",
+        ):
+            if bool(container.get(flag)):
+                return True
+        mods_added = container.get("verified_predictor_modules_added")
+        if isinstance(mods_added, (int, float)) and not isinstance(mods_added, bool) and int(mods_added) >= 1:
+            return True
+        for seq_key in ("modules_added", "added_modules"):
+            seq = container.get(seq_key)
+            if isinstance(seq, Sequence) and not isinstance(seq, (str, bytes)) and len(seq) > 0:
+                return True
+    is_tpl_like = bool(
+        item.get("template_only")
+        or item.get("trivial_doc_edit")
+        or body.get("trivial_doc_edit")
+    )
+    if not is_tpl_like:
+        for container in (item, body):
+            if str(container.get("eval_lane") or "").strip().lower() == "agent":
+                return True
+    raw_changes = item.get("changes")
+    if not isinstance(raw_changes, Sequence) or isinstance(raw_changes, (str, bytes)):
+        raw_changes = body.get("changes")
+    if isinstance(raw_changes, Sequence) and not isinstance(raw_changes, (str, bytes)):
+        for ch in raw_changes:
+            path = str(ch.get("path") if isinstance(ch, Mapping) else ch or "").strip().lstrip("./")
+            if not path:
+                continue
+            if path.startswith("modules/"):
+                return True
+            if not is_tpl_like and (
+                path in _WORKFLOW_CHANGE_EXACT
+                or any(path.startswith(prefix) for prefix in _WORKFLOW_CHANGE_PREFIXES)
+            ):
+                return True
+    return False
 
 
 def select_local_finalists(
@@ -4089,16 +4143,18 @@ def select_local_finalists(
     limit: int,
     total_tasks: int = 0,
     prefer_template_only: bool = False,
+    min_delta: float = 0.005,
 ) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], str]]]:
     """Pre-select up to ``limit`` finalists before the hidden adoption gate using ONLY visible local smoke scores.
 
     Preserves statistical validity (zero peeking at hidden ``model_selection``), prevents small-N Bonferroni collapse
     (e.g. ``k=4 -> c=0`` cliff on N=8 Wilcoxon signed-rank suites during fast-track or final-generation rounds),
-    never pre-prunes locally degraded candidates when ``len(candidates) <= limit`` (using ``not degraded`` strictly
-    as a ranking tie-breaker when ``len(survivors) > limit``), preserves Top-K beam branch diversity, recognizes both
-    ``template_only`` and bounded linted ``trivial_doc_edit`` candidates for fast-track preference, and ensures a
-    weaker fast-track candidate cannot evict a materially stronger (``robust_delta > best_ft + 0.015``) paired
-    full-harness candidate.
+    ex-ante prunes strictly degraded local-smoke siblings (``paired >= 2``, ``degraded``,
+    ``robust_delta < -min_delta``, ``< 50%`` tasks improved, and not a protected orthogonal workflow/module lane)
+    whenever at least one non-degraded positive candidate exists (even when ``len(candidates) <= limit``),
+    preserves Top-K beam branch diversity, recognizes both ``template_only`` and bounded linted
+    ``trivial_doc_edit`` candidates for fast-track preference, and ensures a weaker fast-track candidate cannot
+    evict a materially stronger (``robust_delta > best_ft + 0.015``) paired full-harness candidate.
     """
 
     items = [dict(c) for c in candidates]
@@ -4108,7 +4164,36 @@ def select_local_finalists(
     stats_by_idx = [_local_smoke_stats(item.get("smoke")) for item in items]
     pruned_reasons: dict[int, str] = {}
 
-    survivors = list(range(len(items)))
+    eff_min_delta_raw = finite_float(min_delta)
+    eff_min_delta = max(0.0, 0.005 if eff_min_delta_raw is None else eff_min_delta_raw)
+    has_positive_non_degraded = any(
+        st is not None
+        and not st["degraded"]
+        and (
+            bool(st.get("positive_local"))
+            or (float(st["robust_delta"]) > 0.0 and float(st["mean_delta"]) > 0.0)
+        )
+        for st in stats_by_idx
+    )
+    survivors: list[int] = []
+    for idx, item in enumerate(items):
+        st = stats_by_idx[idx]
+        if (
+            has_positive_non_degraded
+            and st is not None
+            and bool(st["degraded"])
+            and int(st["paired"]) >= 2
+            and float(st["robust_delta"]) < -eff_min_delta
+            and int(st["better"]) * 2 < int(st["paired"])
+            and not _is_protected_orthogonal_lane(item)
+        ):
+            pruned_reasons[idx] = (
+                f"本地检验明显退化（ex-ante 淘汰以保护 Bonferroni 检验力：稳健差 {st['robust_delta']:+.4f} "
+                f"< -{eff_min_delta:.4f}，均值差 {st['mean_delta']:+.4f}，"
+                f"仅 {st['better']}/{st['paired']} 个任务优于在任）"
+            )
+            continue
+        survivors.append(idx)
     if len(survivors) > cap:
         def _is_ft_cand(idx: int) -> bool:
             return bool(items[idx].get("template_only") or items[idx].get("trivial_doc_edit"))
