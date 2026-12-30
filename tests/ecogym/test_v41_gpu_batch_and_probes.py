@@ -995,6 +995,70 @@ class TestV41WarmupCircuitBreakerAndBudget(unittest.TestCase):
             finally:
                 broker.close()
 
+    def test_contention_timeout_at_full_budget_never_trips_while_uncontended_240s_trips_scoped(self) -> None:
+        fit_t = np.arange(0, 12, dtype=np.int64)
+        fit_v = np.ones((12, 1), dtype=np.float64)
+        st_t = np.arange(12, 16, dtype=np.int64)
+        st_v = np.ones((4, 1), dtype=np.float64)
+        spec = {"targets": ["y"], "horizons": [1, 2]}
+        common = {
+            "stage": "calibration_uq",
+            "columns": ["y"],
+            "fit_time": fit_t,
+            "fit_values": fit_v,
+            "stage_time": st_t,
+            "stage_values": st_v,
+            "step": "1h",
+            "spec": spec,
+            "context_length": 6,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(root / "cache"),
+                artifacts=ArtifactStore(root / "arts"),
+                python_executable=sys.executable,
+            )
+            try:
+                # Even at full 600s timeout, slot/lock/queue contention TimeoutError NEVER trips breaker
+                for exc_obj in (
+                    _ComputeSlotWaitTimeoutError("timed out waiting for fair gpu compute slot after 600.0s"),
+                    TimeoutError("timed out after 600.0s waiting for a compute slot (in_use=1, capacity=1)"),
+                ):
+                    with (
+                        mock.patch.object(broker, "_worker_call_with_arrays", side_effect=exc_obj),
+                        self.assertRaises(TimeoutError),
+                    ):
+                        broker.warmup_stage_tsfm("chronos3_cov", timeout=600.0, **common)
+                    self.assertEqual(broker.warmup_circuit_breaker_status(), [])
+
+                # Uncontended substantial-budget (>=180s) compute hang trips timeout-scoped breaker
+                # (blocks <=240s calls, bypassed and cleared by full 600s warmup)
+                with (
+                    mock.patch.object(
+                        broker,
+                        "_worker_call_with_arrays",
+                        side_effect=TimeoutError("model worker op 'forecast_tsfm' timed out after 240.0s"),
+                    ),
+                    self.assertRaises(TimeoutError),
+                ):
+                    broker.warmup_stage_tsfm("chronos3_cov", timeout=240.0, **common)
+                cb = broker.warmup_circuit_breaker_status()
+                self.assertEqual(len(cb), 1)
+                self.assertTrue(cb[0]["is_timeout"])
+                with self.assertRaises(WarmupCircuitBreakerOpen):
+                    broker.warmup_stage_tsfm("chronos3_cov", timeout=200.0, **common)
+                fake_dense = np.full((4, 1, 2), 3.0, dtype=np.float64)
+                with mock.patch.object(
+                    broker, "_worker_call_with_arrays", return_value=({"guard": {}}, {"forecasts": fake_dense})
+                ):
+                    ok = broker.warmup_stage_tsfm("chronos3_cov", timeout=600.0, **common)
+                self.assertFalse(ok["cache_hit"])
+                self.assertEqual(broker.warmup_circuit_breaker_status(), [])
+            finally:
+                broker.close()
+
     def test_governor_slot_timeout_raises_compute_slot_wait_timeout_error(self) -> None:
         gov = ComputeGovernor(limit=1)
         with (
@@ -1353,6 +1417,190 @@ class TestV41QuadraticProbeWallCapTriggerAndCache(unittest.TestCase):
                 r4 = run_predictor(prog, stream, spec, RUNTIME, step=bench.frame.step)
                 self.assertEqual(probe_calls["n"], 2)
                 self.assertFalse((r4.quadratic_probe or {}).get("cached", False))
+
+
+class TestV41ForecastTsfmBatchIntegration(unittest.TestCase):
+    """V41 integration tests: forecast_tsfm_batch surfacing, stub invariance, and AST/family wiring."""
+
+    def test_mode_b_prompts_and_brief_surface_forecast_tsfm_batch_only_when_pretrained_enabled(self) -> None:
+        from ecogym.episodes.runner import _episode_prompt
+        from ecogym.episodes.workspace import _model_tools_section
+        from ecogym.evolution.evolver import brief
+        from ecogym.harness import resolve as resolve_harness
+        from ecogym.kernel import clock
+        from ecogym.task.suite import SuiteGates, SuiteSpec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arts = ArtifactStore(Path(tmp) / "arts")
+            ctx_pre = ModelToolsContext.from_config(
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=True,
+                    model_training_enabled=True,
+                ),
+                run_id="evo:v41_batch_surf_on",
+                generation=1,
+                artifacts=arts,
+            )
+            ctx_no_pre = ModelToolsContext.from_config(
+                ModelToolsConfig(
+                    model_tools_enabled=True,
+                    model_pretrained_enabled=False,
+                    model_training_enabled=True,
+                ),
+                run_id="evo:v41_batch_surf_off",
+                generation=1,
+                artifacts=arts,
+            )
+            # 1) Inner-loop initial prompt
+            p_pre = _episode_prompt(None, model_context=ctx_pre)
+            p_no_pre = _episode_prompt(None, model_context=ctx_no_pre)
+            p_mode_a = _episode_prompt(None, model_context=None)
+            self.assertIn("forecast_tsfm_batch", p_pre)
+            self.assertNotIn("forecast_tsfm_batch", p_no_pre)
+            self.assertNotIn("forecast_tsfm_batch", p_mode_a)
+
+            # 2) Inner-loop TASK.md model tools section
+            t_pre = _model_tools_section(ctx_pre)
+            t_no_pre = _model_tools_section(ctx_no_pre)
+            self.assertIn("forecast_tsfm_batch", t_pre)
+            self.assertIn("mask_future_roles", t_pre)
+            self.assertNotIn("forecast_tsfm_batch", t_no_pre)
+
+            # 3) Meta-Evolver EVOLVE.md brief()
+            b = synthetic_bench()
+            suite = SuiteSpec(
+                id="v41.surf@1",
+                title="V41",
+                train=(b.task.id,),
+                holdout=(),
+                gates=SuiteGates(0.95, 0.005, 0.05),
+            )
+            inc = resolve_harness("seed")
+            md_pre = brief(
+                generation=1,
+                suite=suite,
+                tasks=[b.task],
+                benches={b.task.id: b},
+                names=("a", "b"),
+                repeats=1,
+                episode_minutes=15.0,
+                episode_tokens=100_000,
+                model=None,
+                incumbent=inc,
+                limits=Limits(),
+                forbidden=(),
+                minutes=20.0,
+                tokens=200_000,
+                deadline=clock.now() + 1200.0,
+                model_context=ctx_pre,
+            )
+            md_no_pre = brief(
+                generation=1,
+                suite=suite,
+                tasks=[b.task],
+                benches={b.task.id: b},
+                names=("a", "b"),
+                repeats=1,
+                episode_minutes=15.0,
+                episode_tokens=100_000,
+                model=None,
+                incumbent=inc,
+                limits=Limits(),
+                forbidden=(),
+                minutes=20.0,
+                tokens=200_000,
+                deadline=clock.now() + 1200.0,
+                model_context=ctx_no_pre,
+            )
+            self.assertIn("forecast_tsfm_batch(", md_pre)
+            self.assertLessEqual(len(md_pre), 10_000)
+            self.assertNotIn("forecast_tsfm_batch", md_no_pre)
+
+    def test_ast_family_artifact_and_experience_scanners_recognize_forecast_tsfm_batch(self) -> None:
+        import ast
+
+        from ecogym.episodes.models.artifacts import _scan_python_model_calls
+        from ecogym.evolution.experience import (
+            _active_ast_lines_and_mode_b_tags,
+            _extract_unparsed_code_signals,
+        )
+        from ecogym.evolution.pareto import extract_model_families
+
+        code = (
+            "import ecogym_models\n"
+            "class Predictor:\n"
+            "    def __init__(self, spec):\n"
+            "        self.spec = spec\n"
+            "    def fit(self, history, future=None):\n"
+            "        self.oof = ecogym_models.forecast_tsfm_batch(\n"
+            "            'chronos3_cov', history, self.spec, [10, 20], future=future, mask_future_roles=['action']\n"
+            "        )\n"
+            "    def forecast(self, history, future=None):\n"
+            "        return {t: [0.0] * len(self.spec['horizons']) for t in self.spec['targets']}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / "predictor.py").write_text(code, encoding="utf-8")
+            imports_m, model_ids, art_digests, has_custom = _scan_python_model_calls(tdir)
+            self.assertTrue(imports_m)
+            self.assertIn("chronos3_cov", model_ids)
+            self.assertEqual(art_digests, [])
+            self.assertFalse(has_custom)
+
+            fams = extract_model_families(tdir, require_used=True)
+            self.assertIn("tsfm_foundation", fams)
+
+        tree = ast.parse(code)
+        _lines, mode_b_tags = _active_ast_lines_and_mode_b_tags([(code, tree)])
+        self.assertIn("pretrained_model_tool", mode_b_tags)
+        u_fams, u_tags = _extract_unparsed_code_signals(code)
+        self.assertIn("tsfm_foundation", u_fams)
+        self.assertIn("pretrained_model_tool", u_tags)
+
+    @unittest.skipUnless(HAVE_SANDBOX, "sandbox runtime unavailable")
+    def test_schema_renaming_invariance_probe_supports_forecast_tsfm_batch_stub(self) -> None:
+        from ecogym.episodes.module_runner import run_schema_renaming_invariance_probe
+
+        assert RUNTIME is not None
+        prog_code = (
+            "import numpy as np\n"
+            "import ecogym_models\n"
+            "class Predictor:\n"
+            "    def __init__(self, spec):\n"
+            "        self.spec = spec\n"
+            "        self.bias = {}\n"
+            "    def fit(self, history, future=None):\n"
+            "        n = len(history)\n"
+            "        origins = [max(2, n // 3), max(4, (2 * n) // 3)]\n"
+            "        oof = ecogym_models.forecast_tsfm_batch(\n"
+            "            'chronos3_cov', history, self.spec, origins,\n"
+            "            future=future, mask_future_roles=['action'], return_dict=True,\n"
+            "        )\n"
+            "        for t in self.spec['targets']:\n"
+            "            vals = [float(oof[o][t][0]) for o in origins if o in oof and t in oof[o]]\n"
+            "            self.bias[t] = 0.05 * (float(np.mean(vals)) if vals else 0.0)\n"
+            "    def forecast(self, history, future=None):\n"
+            "        fc = ecogym_models.forecast_tsfm(\n"
+            "            'chronos3_cov', history, self.spec, future=future, mask_future_roles=['action'],\n"
+            "        )\n"
+            "        return {\n"
+            "            t: [float(v) + 0.01 * self.bias.get(t, 0.0) for v in fc[t]]\n"
+            "            for t in self.spec['targets']\n"
+            "        }\n"
+        )
+        with tempfile.TemporaryDirectory(dir=sbx.scratch_root()) as tmp:
+            tdir = Path(tmp) / "tpl_batch"
+            tdir.mkdir()
+            (tdir / "predictor.py").write_text(prog_code, encoding="utf-8")
+            res = run_schema_renaming_invariance_probe(
+                tdir,
+                RUNTIME,
+                limits=Limits(fit_seconds=60.0),
+            )
+            self.assertTrue(res.get("checked"), res)
+            self.assertTrue(res.get("passed"), res)
+            self.assertTrue(res.get("mode_b_stub_used"), res)
 
 
 if __name__ == "__main__":

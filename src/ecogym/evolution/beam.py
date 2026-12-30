@@ -288,21 +288,19 @@ def assign_beam_branch_charters(
                 f"- **并行兄弟分支侧重**：{'；'.join(sibling_axes)}"
                 "（建议保持整体方向互补；当本地双折或探针证据表明跨轴协同/组合更优时，允许并鼓励进行跨轴综合）。"
             )
-        charters.append({
+        entry: dict[str, Any] = {
             "branch_index": idx,
             "dimension": dim_id,
             "label": lbl,
             "directive": desc,
             "incumbent_fork": is_inc_fork,
-            "modular_capability": dim_id == "modular_capability",
-            "preserves_fast_track": (
-                True
-                if dim_id == "modular_capability"
-                else (not fast_track_active or dim_id != "harness_workflow")
-            ),
             "excluded_dimensions": [assigned[j][0] for j in range(count) if j != idx],
             "markdown": "\n".join(lines),
-        })
+        }
+        if dim_id == "modular_capability":
+            entry["modular_capability"] = True
+            entry["preserves_fast_track"] = True
+        charters.append(entry)
     return charters
 
 

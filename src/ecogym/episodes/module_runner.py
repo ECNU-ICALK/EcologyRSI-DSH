@@ -559,6 +559,124 @@ def _install_mode_b_stub():
             use_known_future=use_known_future,
         )
 
+    def forecast_tsfm_batch(
+        model_id,
+        history,
+        spec,
+        origins,
+        *,
+        future=None,
+        use_known_future=None,
+        mask_future_columns=None,
+        mask_future_roles=None,
+        covariates=None,
+        future_covariates=None,
+        future_to_past_col_map=None,
+        segment_id=None,
+        context_length=512,
+        max_covariates=None,
+        return_dict=False,
+        **params,
+    ):
+        del model_id, covariates, future_to_past_col_map, segment_id, max_covariates
+        _MODE_B_STUB_STATE["used"] = True
+        origins_arr = np.asarray(origins, dtype=np.int64).reshape(-1)
+        if origins_arr.size == 0:
+            return {} if return_dict else []
+        origins_list = [int(o) for o in origins_arr.tolist()]
+        eff_ctx = max(1, int(context_length))
+        hist_mat, hist_cols = _extract_hist(history, spec=spec)
+        if hist_mat.ndim == 1:
+            hist_mat = hist_mat[:, None]
+        n_rows = int(hist_mat.shape[0])
+        min_o = min(origins_list)
+        max_o = max(origins_list)
+        if min_o < 0 or max_o >= n_rows:
+            raise IndexError(
+                f"origin indices out of bounds for history length {n_rows}: min={min_o}, max={max_o}"
+            )
+        m_cols = list(mask_future_columns or ())
+        for alt_k in ("masked_future_columns", "mask_future_columns"):
+            alt_v = params.get(alt_k)
+            if isinstance(alt_v, (list, tuple)):
+                m_cols.extend(alt_v)
+        m_roles = mask_future_roles if mask_future_roles is not None else params.get("mask_future_roles")
+        req_fcols = [str(c) for c in (spec.get("known_future_columns") or ())] if isinstance(spec, dict) else []
+        eff_fut = future_covariates if future_covariates is not None else future
+        per_origin_futs = None
+        fut_arr = None
+        eff_fut_cols = list(req_fcols)
+        if eff_fut is not None and (use_known_future is None or bool(use_known_future)):
+            if isinstance(eff_fut, dict):
+                f_names = list(req_fcols) if req_fcols else [str(c) for c in eff_fut.keys()]
+                mats_f = []
+                used_f = []
+                for fn in f_names:
+                    if fn in eff_fut and eff_fut[fn] is not None:
+                        fa_c = np.asarray(eff_fut[fn], dtype=np.float64)
+                        if fa_c.ndim == 1:
+                            fa_c = fa_c[:, None]
+                        mats_f.append(fa_c)
+                        used_f.append(fn)
+                if not mats_f and req_fcols:
+                    for fn, fv in eff_fut.items():
+                        if fv is not None:
+                            fa_c = np.asarray(fv, dtype=np.float64)
+                            if fa_c.ndim == 1:
+                                fa_c = fa_c[:, None]
+                            mats_f.append(fa_c)
+                            used_f.append(str(fn))
+                if mats_f:
+                    eff_fut_cols = used_f
+                    fut_arr = np.stack(mats_f, axis=-1)
+            elif (
+                isinstance(eff_fut, (list, tuple))
+                and len(eff_fut) == len(origins_list)
+                and not isinstance(eff_fut[0], (int, float, np.number))
+            ):
+                per_origin_futs = eff_fut
+            else:
+                raw_f = np.asarray(eff_fut, dtype=np.float64)
+                if raw_f.ndim == 2:
+                    raw_f = raw_f[:, :, None]
+                if raw_f.ndim == 3 and raw_f.size > 0:
+                    fut_arr = raw_f
+                    if len(eff_fut_cols) != raw_f.shape[2]:
+                        eff_fut_cols = []
+        out = []
+        full_range_origins = origins_list == list(range(n_rows))
+        for idx_i, o in enumerate(origins_list):
+            lo_i = max(0, o + 1 - eff_ctx)
+            hist_slice = hist_mat[lo_i : o + 1]
+            f_mat_i = None
+            f_cols_i = eff_fut_cols
+            if per_origin_futs is not None:
+                f_mat_i, f_cols_i = _extract_fut(per_origin_futs[idx_i], future_columns=req_fcols or None)
+            elif fut_arr is not None and fut_arr.size > 0:
+                if fut_arr.shape[0] == n_rows and (len(origins_list) != n_rows or not full_range_origins):
+                    f_mat_i = fut_arr[o]
+                elif fut_arr.shape[0] == len(origins_list):
+                    f_mat_i = fut_arr[idx_i]
+                elif fut_arr.shape[0] > o:
+                    f_mat_i = fut_arr[o]
+                else:
+                    f_mat_i = fut_arr[min(idx_i, fut_arr.shape[0] - 1)]
+            out.append(
+                _positional_forecast(
+                    hist_slice,
+                    hist_cols,
+                    f_mat_i,
+                    f_cols_i,
+                    spec,
+                    mask_future_columns=m_cols or None,
+                    mask_future_roles=m_roles,
+                    use_known_future=use_known_future,
+                )
+            )
+        if return_dict:
+            return {int(o): fc for o, fc in zip(origins_list, out)}
+        return out
+
     def predict_artifact(
         digest,
         payload,
@@ -981,6 +1099,7 @@ def _install_mode_b_stub():
 
     stub.ModelToolError = ModelToolError
     stub.forecast_tsfm = forecast_tsfm
+    stub.forecast_tsfm_batch = forecast_tsfm_batch
     stub.predict_artifact = predict_artifact
     stub.predict_artifact_batch = predict_artifact_batch
     stub.adapt_artifact_on_history = adapt_artifact_on_history

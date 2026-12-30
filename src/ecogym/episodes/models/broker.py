@@ -83,6 +83,7 @@ DEFAULT_HTTP_RPC_TIMEOUT = 300.0
 DEFAULT_MAX_TSFM_COVARIATES = 10
 WARMUP_FAILURE_TTL = 300.0
 WARMUP_TIMEOUT_FAILURE_TTL = 120.0
+WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS = 180.0
 _STAGE_LRU_MAX = 64
 _STAGE_ARTIFACT_LRU_MAX = 32
 _STAGE_ARTIFACT_CHUNK_ORIGINS = 512
@@ -165,6 +166,26 @@ class WarmupCircuitBreakerOpen(RuntimeError):
 
 class _ComputeSlotWaitTimeoutError(TimeoutError):
     """Raised when a worker call expires before execution while waiting for a compute slot lock."""
+
+
+def _is_warmup_contention_timeout(exc: TimeoutError) -> bool:
+    """True when ``TimeoutError`` reflects slot/lock/pool/queue contention rather than compute hang."""
+
+    if isinstance(exc, _ComputeSlotWaitTimeoutError):
+        return True
+    msg_lo = str(exc).lower()
+    return any(
+        tok in msg_lo
+        for tok in (
+            "waiting for",
+            "waiting in",
+            "compute slot",
+            "worker lock",
+            "warmup lock",
+            "coalescing batch",
+            "worker pool",
+        )
+    )
 
 
 _BROKER_THREAD_STATE = threading.local()
@@ -4899,11 +4920,22 @@ class ModelBroker:
                         raise _ComputeSlotWaitTimeoutError(
                             f"model worker op {op!r} timed out waiting for {eff_lane} worker after {eff_timeout:.1f}s"
                         )
-                    result = worker.call(
-                        payload,
-                        timeout=rem_exec,
-                        cancel=cancel,
-                    )
+                    try:
+                        result = worker.call(
+                            payload,
+                            timeout=rem_exec,
+                            cancel=cancel,
+                        )
+                    except TimeoutError as exc:
+                        if (
+                            rem_exec < WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
+                            and (eff_timeout - rem_exec) >= 1.0
+                        ):
+                            raise _ComputeSlotWaitTimeoutError(
+                                f"model worker op {op!r} timed out waiting for {eff_lane} compute slot "
+                                f"(remaining compute budget {rem_exec:.1f}s of {eff_timeout:.1f}s): {exc}"
+                            ) from exc
+                        raise
                     if isinstance(result, dict) and not _extract_device_used(result):
                         fallback_dev = (
                             "cpu"
@@ -6666,22 +6698,47 @@ class ModelBroker:
                         timeout=call_rem,
                         cancel=cancel,
                     )
-            except TimeoutError:
-                # Never trip WarmupCircuitBreakerOpen on GPU queue-wait / shrunk-budget / transient
-                # TimeoutError: poisoning 2,000+ subsequent calls on contention corrupts episodes.
-                raise
-            except RuntimeError as exc:
+            except (TimeoutError, RuntimeError) as exc:
                 if cancel is None or not cancel.is_set():
-                    with self._warmup_lock:
-                        self._warmup_failures[lru_key] = (
-                            time.monotonic() + WARMUP_FAILURE_TTL,
-                            f"{type(exc).__name__}: {exc}"[:400],
-                            None,
-                            model_id,
-                            str(stage),
-                            stage_key,
-                            False,
-                        )
+                    if isinstance(exc, TimeoutError):
+                        # Never trip WarmupCircuitBreakerOpen on GPU queue-wait / lock-wait /
+                        # shrunk-budget (<180s) TimeoutError: poisoning 2,000+ subsequent calls on
+                        # contention corrupts episodes. Genuine uncontended compute hangs at
+                        # substantial budget (>=180s) still record a timeout-scoped circuit breaker.
+                        eff_compute_budget = min(eff_timeout, call_rem)
+                        if (
+                            not _is_warmup_contention_timeout(exc)
+                            and eff_compute_budget >= WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
+                        ):
+                            recorded_timeout = eff_timeout
+                            with self._warmup_lock:
+                                prev = self._warmup_failures.get(lru_key)
+                                if (
+                                    prev is not None
+                                    and time.monotonic() < float(prev[0])
+                                    and prev[2] is not None
+                                ):
+                                    recorded_timeout = max(float(prev[2]), recorded_timeout)
+                                self._warmup_failures[lru_key] = (
+                                    time.monotonic() + WARMUP_TIMEOUT_FAILURE_TTL,
+                                    f"{type(exc).__name__}: {exc}"[:400],
+                                    recorded_timeout,
+                                    model_id,
+                                    str(stage),
+                                    stage_key,
+                                    True,
+                                )
+                    else:
+                        with self._warmup_lock:
+                            self._warmup_failures[lru_key] = (
+                                time.monotonic() + WARMUP_FAILURE_TTL,
+                                f"{type(exc).__name__}: {exc}"[:400],
+                                None,
+                                model_id,
+                                str(stage),
+                                stage_key,
+                                False,
+                            )
                 raise
             dense = out_arrays["forecasts"]
             self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
@@ -6943,20 +7000,43 @@ class ModelBroker:
                         timeout=call_rem,
                         cancel=cancel,
                     )
-            except TimeoutError:
-                raise
-            except RuntimeError as exc:
+            except (TimeoutError, RuntimeError) as exc:
                 if cancel is None or not cancel.is_set():
-                    with self._warmup_lock:
-                        self._warmup_failures[lru_key] = (
-                            time.monotonic() + WARMUP_FAILURE_TTL,
-                            f"{type(exc).__name__}: {exc}"[:400],
-                            None,
-                            model_id,
-                            str(stage),
-                            probe_key,
-                            False,
-                        )
+                    if isinstance(exc, TimeoutError):
+                        eff_compute_budget = min(eff_timeout, call_rem)
+                        if (
+                            not _is_warmup_contention_timeout(exc)
+                            and eff_compute_budget >= WARMUP_CIRCUIT_BREAKER_MIN_TIMEOUT_SECONDS
+                        ):
+                            recorded_timeout = eff_timeout
+                            with self._warmup_lock:
+                                prev = self._warmup_failures.get(lru_key)
+                                if (
+                                    prev is not None
+                                    and time.monotonic() < float(prev[0])
+                                    and prev[2] is not None
+                                ):
+                                    recorded_timeout = max(float(prev[2]), recorded_timeout)
+                                self._warmup_failures[lru_key] = (
+                                    time.monotonic() + WARMUP_TIMEOUT_FAILURE_TTL,
+                                    f"{type(exc).__name__}: {exc}"[:400],
+                                    recorded_timeout,
+                                    model_id,
+                                    str(stage),
+                                    probe_key,
+                                    True,
+                                )
+                    else:
+                        with self._warmup_lock:
+                            self._warmup_failures[lru_key] = (
+                                time.monotonic() + WARMUP_FAILURE_TTL,
+                                f"{type(exc).__name__}: {exc}"[:400],
+                                None,
+                                model_id,
+                                str(stage),
+                                probe_key,
+                                False,
+                            )
                 raise
             sparse_fc = out_arrays["forecasts"]
             self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))

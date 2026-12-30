@@ -315,7 +315,7 @@ _FAMILY_TOKENS: tuple[tuple[str, frozenset[str]], ...] = (
 )
 
 _LINALG_SOLVERS = frozenset({"solve", "lstsq", "cho_solve", "pinv"})
-_ECOGYM_MODEL_CALLS = frozenset({"forecast_tsfm", "fit_tabular", "fit_sequence"})
+_ECOGYM_MODEL_CALLS = frozenset({"forecast_tsfm", "forecast_tsfm_batch", "fit_tabular", "fit_sequence"})
 _ECOGYM_ARTIFACT_CALLS = frozenset({"predict_artifact", "load_artifact_tensors"})
 _ECOGYM_CUSTOM_MODEL_CALLS = frozenset({"fit_custom_model", "predict_custom_model"})
 _MODE_B_RUNTIME_FAMILIES = frozenset({
@@ -1502,7 +1502,7 @@ def extract_model_families(
                 had_active_em_call = True
                 uses_ecogym_models = True
                 if not matched_spec:
-                    if fn_name == "forecast_tsfm":
+                    if fn_name in ("forecast_tsfm", "forecast_tsfm_batch"):
                         families.add("tsfm_foundation")
                     elif fn_name == "fit_sequence":
                         families.add("deep_ts")

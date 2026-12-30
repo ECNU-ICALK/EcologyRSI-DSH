@@ -2044,7 +2044,7 @@ def _await_predictor_reply(
         if session.collect_stage_telemetry and position is not None and position >= 0:
             if req_method in ("predict_tabular", "predict_tabular_batch"):
                 session.tabular_calls += 1
-            elif req_method == "forecast_tsfm":
+            elif req_method in ("forecast_tsfm", "forecast_tsfm_batch"):
                 pos_int = int(position)
                 if session.tsfm_first_step_pos is None:
                     session.tsfm_first_step_pos = pos_int

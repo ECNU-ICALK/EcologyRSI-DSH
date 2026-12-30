@@ -1269,7 +1269,7 @@ def _scan_python_model_calls(template_dir: Path) -> tuple[bool, list[str], list[
     if not template_dir.is_dir():
         return False, [], [], False
 
-    model_call_names = {"forecast_tsfm", "fit_tabular", "fit_sequence"}
+    model_call_names = {"forecast_tsfm", "forecast_tsfm_batch", "fit_tabular", "fit_sequence"}
     artifact_call_names = {"predict_artifact", "load_artifact_tensors"}
     custom_call_names = {"fit_custom_model", "predict_custom_model"}
     all_call_names = model_call_names | artifact_call_names | custom_call_names | {

@@ -968,6 +968,15 @@ def _model_tools_section(model_context: Any) -> str:
             "含 `known_future_columns` 的任务在裁判期默认或设 `use_known_future=True` 自动注入未来协变量，"
             "自定义输入（`use_raw_history=False`）时传 `future_covariates=future`。"
         )
+        api_lines.append(
+            "  - `ecogym_models.forecast_tsfm_batch(model_id, history, spec, origins, *, future=None, "
+            "use_known_future=None, mask_future_columns=None, mask_future_roles=None, "
+            "context_length=512, max_covariates=None, return_dict=False, **params)`："
+            "**`fit()` 折外（OOF）因果批量推理**。将多个 0-based `origins` 合并为单次 GPU 批处理"
+            "（每起点严格仅见 `history[:o+1]`，复用 `forecast_tsfm` 逐起点缓存；`future` 可直传 `fit()` 收到的 "
+            "dict/3D/列表，配合 `mask_future_roles=['action']` 可做控制盲 OOF 校准），"
+            "切勿在 `fit()` 中循环串行调用 `forecast_tsfm`。"
+        )
     if training_on:
         api_lines.append(
             "  - `handle = ecogym_models.fit_custom_model(script_source, history, spec, *, future=None, "

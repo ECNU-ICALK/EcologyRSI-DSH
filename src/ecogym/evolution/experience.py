@@ -1259,7 +1259,7 @@ _DOCSTRING_OPEN_RE = re.compile(r'^[rRuUfFbB]{0,2}("""|\'\'\')')
 _IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _LINALG_SOLVER_RE = re.compile(r"\blinalg\.(?:" + "|".join(sorted(_LINALG_SOLVERS)) + r")\b")
 _EM_CALL_RE = re.compile(
-    r"\b(forecast_tsfm|fit_tabular|fit_sequence|predict_sequence|"
+    r"\b(forecast_tsfm_batch|forecast_tsfm|fit_tabular|fit_sequence|predict_sequence|"
     r"fit_custom_model|predict_custom_model|predict_artifact|load_artifact_tensors)\s*\(([^)]{0,240})"
 )
 _QUOTED_STR_RE = re.compile(r"""(['"])([^'"\n]+)\1""")
@@ -1591,7 +1591,7 @@ def _extract_unparsed_code_signals(
         elif fn_name in _ECOGYM_CUSTOM_MODEL_CALLS:
             families.add("custom_model")
             mode_b_tags.add("causal_model_training")
-        elif fn_name == "forecast_tsfm":
+        elif fn_name in ("forecast_tsfm", "forecast_tsfm_batch"):
             mode_b_tags.add("pretrained_model_tool")
             matched_spec = False
             for rid in raw_ids:
@@ -1768,7 +1768,7 @@ def _extract_code_model_families(
                                 found.add(spec.family)
                                 matched_spec = True
                         if not matched_spec:
-                            if fn_name == "forecast_tsfm":
+                            if fn_name in ("forecast_tsfm", "forecast_tsfm_batch"):
                                 found.add("tsfm_foundation")
                             elif fn_name == "fit_sequence":
                                 found.add("deep_ts")
@@ -1918,7 +1918,7 @@ def _active_ast_lines_and_mode_b_tags(
     active_lines: list[str] = []
     mode_b_tags: set[str] = set()
     all_em_fns = {
-        "forecast_tsfm", "fit_tabular", "predict_tabular", "predict_tabular_batch",
+        "forecast_tsfm", "forecast_tsfm_batch", "fit_tabular", "predict_tabular", "predict_tabular_batch",
         "fit_sequence", "predict_sequence", "fit_custom_model", "predict_custom_model",
         "predict_artifact", "load_artifact_tensors", "list_available",
     }
@@ -2014,7 +2014,7 @@ def _active_ast_lines_and_mode_b_tags(
         for fn_name, raw_ids in active_em_calls:
             if fn_name in ("predict_artifact", "load_artifact_tensors"):
                 mode_b_tags.add("standalone_model_artifact")
-            elif fn_name == "forecast_tsfm":
+            elif fn_name in ("forecast_tsfm", "forecast_tsfm_batch"):
                 mode_b_tags.add("pretrained_model_tool")
             elif fn_name in ("fit_sequence", "predict_sequence", "fit_custom_model", "predict_custom_model"):
                 mode_b_tags.add("causal_model_training")

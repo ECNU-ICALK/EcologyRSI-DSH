@@ -32557,15 +32557,14 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             mcp_tools_lines.append(
                 "  - `train_standalone_model(name, kind, trainer_or_script, ..., eval_scope='fast', "
                 "parent_artifact_digest='', control_blind=None, regime_step=None)`："
-                "无网训练并导出无 pickle 制品（`.onnx`/`model_def.py`+`.safetensors`/`.npz`；"
-                "脚本可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语；"
-                "显式 `control_blind=True` 始终生效以支持 `f_obs + g_ctrl(Δu)` 控制盲残差；"
-                "多尺度套件传 `regime_step` 按步长分区训练），结果记入 `evidence/model_artifacts.md`；"
+                "无网训练无 pickle 制品（`.onnx`/`model_def.py`+`.safetensors`/`.npz`；"
+                "可 `import ecogym_train_sdk` 复用只读原语；`control_blind=True` 支持 `f_obs+g_ctrl(Δu)` "
+                "控制盲残差；多尺度传 `regime_step` 分区），记入 `evidence/model_artifacts.md`；"
             )
             mcp_tools_lines.append(
                 "  - `dry_run_custom_trainer(trainer_or_script, ...)`："
-                "零配额消耗快速契约试运行（校验 `model_def.py` 形状/有限性/输入敏感性/`action_policy`，"
-                "不落库且不计入失败次数上限）；"
+                "零配额契约试运行（校验 `model_def.py` 形状/有限性/敏感性/`action_policy`，"
+                "不落库不计失败上限）；"
             )
         if acquire_on:
             mcp_tools_lines.append(
@@ -32587,6 +32586,8 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
             api_lines.append(
                 "  - `forecast_tsfm(model_id, history, spec, *, use_raw_history=True, use_known_future=None, "
                 "context_length=512, max_covariates=8)`（首步预热、后续 `<1ms`）；"
+                "`forecast_tsfm_batch(model_id, history, spec, origins, *, future=None, mask_future_roles=None)`"
+                "（`fit()` 折外 OOF 单次 GPU 批推，禁循环单调）；"
             )
         if pretrained_on or training_on:
             api_lines.append(
@@ -32603,8 +32604,7 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
                 "`mode=\"prefix_oof\"` 用 batch）；",
                 "  - `adapt_artifact_on_history(digest, history, spec, *, future=None, ridge_alpha=16.0, "
                 "max_origins=96, min_origins=12)` / `apply_artifact_calibration(preds, calibrator)`"
-                "（在目标任务自身 fit 切分上做保号单调因果在线重校准并按目标任务 OOF 技能自动门控权重，"
-                "避免冻结训练前缀权重在未见留出任务 OOD 塌陷）；",
+                "（目标任务 fit 切分保号单调因果在线重校准并按 OOF 技能门控权重，防未见留出任务 OOD 塌陷）；",
             ])
         if acquire_on:
             api_lines.append(

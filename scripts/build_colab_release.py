@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v40"
+DEFAULT_RELEASE = "v41"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -116,17 +116,17 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V37–V39 十二路实跑全量法医审计与对抗复核完成 V40 根因闭环——"
-    "全线默认升级 24h 目标预算（消除 10.5h 硬编码陷阱与 L4 静默 11h 截断，改为显式可选 ECOGYM_COLAB_L4_SAFE_CAP_HOURS，"
-    "deadline 从进化正式启动时刻起算不再扣除 20 分钟装包耗时）并落地 Service 级幂等自动跨会话链式续跑"
-    "（wall_clock_deadline 且留出验证落定后立即以在任冠军与 use_prior_runs=True 启动下一 24h 会话，"
-    "重启自动账本对账续跑）；"
-    "修复留出预留双倍计入健康慢流 p90 的问题（retry_mult 严格由观察到的失败/超时/饱和率驱动）、"
-    "冷启动朴素种子接力尺度对齐（模板对模板排序晋级随机终轮）、"
-    "崩溃评审会话丢弃宿主占位/未校验槽位仅保留已验证候选、"
-    "确定性非退化强模板对称门控豁免单任务在任幸运尖峰（严格拦截候选真退化）、"
-    "Gen-0 非原厂/续跑种子不变性预检与连续 3 轮同因 no_candidates 熔断器、"
-    "以及 candidate_proposed/round_planned 标志位一致性。"
+    "基于 V39–V40 实跑逐条法医审计完成 V41 根因闭环——"
+    "Mode B 新增批量 OOF 时序基座接口 ecogym_models.forecast_tsfm_batch()（fit() 单次 GPU 批推并复用逐起点缓存），"
+    "Broker 落地单起点并发动态微批合并与跨会话公平轮转调度，"
+    "严格豁免队列等待/缩减预算超时误触 WarmupCircuitBreakerOpen，"
+    "并强化 quadratic_probe 45s 硬墙钟上限、Python 耗时智能触发与进程级缓存复用；"
+    "Mode A 全面激活可复用代码能力模块 modules/（pareto_modularize 降至 15%/100 行且主指标近并列优先采纳活跃 modules/、"
+    "candidates=2 注入 modular_capability 章程、修正 force_template_only 文案、新增 >1000 行零模块单文件膨胀门控）；"
+    "分车道接力落地 1-rep 经验 SE 收缩、零成本快通决赛保护与弱模板期纯 memory/lessons.md 拦截；"
+    "黑盒列名置换不变性探针超时按 fit_seconds 比例缩放至 45–60s"
+    "（放行合法树模型，并内建 forecast_tsfm_batch 确定性桩），"
+    "并补齐跨任务高频失败探针归因摘要与稀疏站点小样本塌陷缓冲。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 

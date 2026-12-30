@@ -341,6 +341,10 @@ def _episode_prompt(
                 "（耗时约 10–200 秒，宿主自动延长看门狗且不计入 `forecast_seconds`），第 2..N 步命中缓存 `<1ms`；"
                 "严禁编写包含第 1 步在内的平均/单步耗时熔断开关（如 `avg_seconds > 2.5`），"
                 "回退仅使用 `try/except Exception` 或仅统计第 2 步及以后（`calls >= 2`）。"
+                "在 `fit()` 中对多起点做因果折外（OOF）推理/校准时，务必调用单次批量 "
+                "`ecogym_models.forecast_tsfm_batch(model_id, history, spec, origins, "
+                "future=..., mask_future_roles=...)`"
+                "（复用每起点缓存），严禁在 `fit()` 中用循环串行调用 `forecast_tsfm`。"
             )
         elif training_on:
             trainer_clause = f"可用内置训练器：{preview_str}；" if preview_str else ""
