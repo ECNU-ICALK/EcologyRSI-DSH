@@ -130,8 +130,8 @@
           <rect x="68" y="252" width="212" height="19" rx="4" fill="#F8E4E7" stroke="#C23A43" stroke-width="1.15"/>
           <text x="174" y="265" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.6" fill="#9E252E">INFEASIBLE (AC &lt; 70% · 19/30)</text>
 
-          <rect x="366" y="22" width="174" height="20" rx="4" fill="#1C542F"/>
-          <text x="453" y="35.6" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.0" fill="#FFFFFF">TARGET ZONE (BEATS EXPERT)</text>
+          <rect x="460" y="21" width="82" height="19" rx="4" fill="#1C542F"/>
+          <text x="501" y="34" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="9.2" fill="#FFFFFF">TARGET ZONE</text>
 
           <!-- External Gate-Feasible Pareto Frontier Dashed Line (Expert -> Pooled Ridge -> Huber) -->
           <polyline points="348.4,42.0 358.6,73.8 375.0,92.8" fill="none" stroke="#6B773C" stroke-width="1.8" stroke-dasharray="3.5 2.5"/>
@@ -174,16 +174,26 @@
           <polygon points="437.3,287.0 443.5,298.0 431.1,298.0" fill="#B56035" stroke="#1E2A26" stroke-width="1.45"/> <!-- ExtraTrees_Online (0.3261, 37.0%) -->
           <polygon points="502.1,187.4 508.8,199.0 495.4,199.0" fill="#B56035" stroke="#1E2A26" stroke-width="1.65"/> <!-- TabICLv2_Online (0.3582, 61.9%) -->
 
-          <!-- HERO POINT: ★ Ours · Mode A (CPU) at (0.3355, 95.0%) -> (456.3, 62.0) -->
+          <!-- HERO POINTS:
+               ★ Ours Mode A (V34 CPU) at (0.3355, 95.0%) -> (456.3, 62.0)
+               ★ Ours Mode B (V39 Dual-CUDA) at (0.3295, 95.0%) -> (444.2, 62.0)
+               ★ Ours Mode A (V39 CPU) at (0.3264, 100.0%) -> (437.9, 42.0) -->
+          <circle cx="437.9" cy="42.0" r="10.0" fill="#2E7D52" opacity="0.16"/>
+          <use href="#hero-star" x="437.9" y="42.0" transform="translate(437.9,42.0) scale(0.76) translate(-437.9,-42.0)"/>
+          <circle cx="444.2" cy="62.0" r="11.5" fill="#2E7D52" opacity="0.15"/>
+          <use href="#hero-star" x="444.2" y="62.0" transform="translate(444.2,62.0) scale(0.80) translate(-444.2,-62.0)"/>
           <circle cx="456.3" cy="62.0" r="14.5" fill="#1C542F" opacity="0.16"/>
           <use href="#hero-star" x="456.3" y="62.0"/>
 
           <!-- CRISP ZERO-COLLISION CALLOUT LABELS -->
-          <!-- Ours Mode A -->
-          <rect x="394" y="111" width="147" height="41" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
-          <line x1="458" y1="73" x2="466" y2="111" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="467.5" y="128" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.2" fill="#154023">★ Ours Mode A (CPU)</text>
-          <text x="467.5" y="145" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.6" fill="#1B4D2B">0.336 · AC 95% ✓</text>
+          <!-- Ours V34/V39 Cluster Callout -->
+          <text x="427" y="34" text-anchor="end" class="val-halo-mint" font-family="Menlo, monospace" font-weight="700" font-size="9.2" fill="#154023">V39 A .326</text>
+          <text x="427" y="45" text-anchor="end" class="val-halo-mint" font-family="Menlo, monospace" font-size="8.9" fill="#2E7D52">(AC 100%)</text>
+          <rect x="390" y="106" width="152" height="49" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
+          <line x1="456" y1="73" x2="466" y2="106" stroke="#1B4D2B" stroke-width="1.4"/>
+          <text x="466" y="121.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="11.6" fill="#154023">★ Ours (Gate-Feasible)</text>
+          <text x="466" y="136" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.8" fill="#1B4D2B">Mode A: 0.336 · AC 95%</text>
+          <text x="466" y="149.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.6" fill="#2E7D52">Mode B: 0.330 · AC 95%</text>
 
           <!-- Expert (Eq.) -->
           <text x="338" y="45" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="12.4" fill="#785715">Expert (0.282, 100%)</text>
@@ -279,11 +289,11 @@
           <rect x="388" y="21" width="154" height="19" rx="4" fill="#1C542F"/>
           <text x="465" y="34.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="9.6" fill="#FFFFFF">TARGET (BEATS EXPERT)</text>
 
-          <!-- ACTION-MASK CAUSAL DECOMPOSITION ARROW: Chronos-3 (516.3, 198.7) -> Ours Mode B (458.2, 70.4) -->
-          <path d="M514,189 Q509,115 470,77" fill="none" stroke="#1C542F" stroke-width="2.3" stroke-dasharray="5 3" marker-end="url(#arrow-pine)"/>
-          <rect x="448" y="104" width="93" height="28" rx="4.5" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.35"/>
-          <text x="494.5" y="116.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="10.8" fill="#154023">Action-Mask</text>
-          <text x="494.5" y="128.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.5" fill="#1B4D2B">+36pp probes!</text>
+          <!-- ACTION-MASK CAUSAL DECOMPOSITION ARROW: Chronos-3 (516.3, 198.7) -> Ours Mode B V39 (389.0, 75.0) -->
+          <path d="M510,190 Q454,142 400,85" fill="none" stroke="#1C542F" stroke-width="2.3" stroke-dasharray="5 3" marker-end="url(#arrow-pine)"/>
+          <rect x="454" y="99" width="88" height="28" rx="4.5" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.35"/>
+          <text x="498" y="111.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="10.5" fill="#154023">Action-Mask</text>
+          <text x="498" y="123.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.2" fill="#1B4D2B">+35pp probes!</text>
 
           <!-- ALL 29 IN-RANGE EXTERNAL BASELINES (Exact JSON coordinates; +naive off-chart = 30/30) -->
           <!-- Gate-Feasible (5/30) -->
@@ -323,22 +333,26 @@
           <circle cx="135.1" cy="320.0" r="3.8" fill="#6B773C" stroke="#1E2A26" stroke-width="0.9" opacity="0.58"/> <!-- DLinear_Proxy -->
           <rect x="97.5" y="316.0" width="8" height="8" rx="1.2" fill="#9B9587" stroke="#1E2A26" stroke-width="1.0" opacity="0.7"/> <!-- recipe_seed -->
 
-          <!-- HERO POINTS: ★ Ours Mode B (0.3747, 91.3%) -> (458.2, 70.4) & ★ Ours Mode A (0.2495, 100%) -> (289.9, 39.4) -->
-          <circle cx="458.2" cy="70.4" r="14.5" fill="#1C542F" opacity="0.16"/>
-          <use href="#hero-star" x="458.2" y="70.4"/>
-          <circle cx="289.9" cy="39.4" r="11.0" fill="#2E7D52" opacity="0.16"/>
-          <use href="#hero-star" x="289.9" y="39.4" transform="translate(289.9,39.4) scale(0.84) translate(-289.9,-39.4)"/>
+          <!-- HERO POINTS (Exact HEAD 423be42+ V39):
+               ★ Ours Mode B V39 (0.3232, 90.0%) -> (389.0, 75.0)
+               ★ Ours Mode A V39 CPU* (0.2526, 82.5%) -> (294.1, 101.8) -->
+          <circle cx="389.0" cy="75.0" r="14.5" fill="#1C542F" opacity="0.16"/>
+          <use href="#hero-star" x="389.0" y="75.0"/>
+          <circle cx="294.1" cy="101.8" r="11.0" fill="#2E7D52" opacity="0.16"/>
+          <use href="#hero-star" x="294.1" y="101.8" transform="translate(294.1,101.8) scale(0.84) translate(-294.1,-101.8)"/>
 
           <!-- CRISP ZERO-COLLISION CALLOUT LABELS -->
-          <!-- Ours Mode B -->
-          <rect x="291" y="61" width="144" height="39" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
-          <line x1="435" y1="74" x2="447" y2="71" stroke="#1B4D2B" stroke-width="1.4"/>
-          <text x="363" y="77" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="12.0" fill="#154023">★ Ours Mode B (L4†)</text>
-          <text x="363" y="93.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="11.4" fill="#1B4D2B">0.375 · Pr 91% ✓</text>
+          <!-- Ours Mode B V39 -->
+          <rect x="411" y="45" width="131" height="44" rx="6" fill="#FFFFFF" stroke="#1B4D2B" stroke-width="1.8"/>
+          <line x1="400" y1="73" x2="411" y2="69" stroke="#1B4D2B" stroke-width="1.4"/>
+          <text x="476.5" y="59.5" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="11.0" fill="#154023">★ Ours Mode B (V39)</text>
+          <text x="476.5" y="73.2" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="10.0" fill="#1B4D2B">Tr 0.323 · Pr 90% ✓</text>
+          <text x="476.5" y="84.5" text-anchor="middle" font-family="Menlo, monospace" font-weight="700" font-size="9.5" fill="#2E7D52">HO 0.293 PASSED ✓</text>
 
-          <!-- Ours Mode A -->
-          <text x="301" y="36" class="val-halo-mint" font-family="Georgia, serif" font-weight="700" font-size="11.0" fill="#154023">Mode A†</text>
-          <text x="301" y="48" class="val-halo-mint" font-family="Menlo, monospace" font-size="9.8" fill="#1B4D2B">0.250 (100%)</text>
+          <!-- Ours Mode A V39 CPU* -->
+          <line x1="286" y1="98" x2="255" y2="95" stroke="#2E7D52" stroke-width="1.15"/>
+          <text x="252" y="94" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="10.9" fill="#154023">Mode A V39*</text>
+          <text x="252" y="105" text-anchor="end" class="val-halo" font-family="Menlo, monospace" font-size="9.8" fill="#1B4D2B">0.253 (83% ✓)</text>
 
           <!-- Expert (Eq.) -->
           <text x="258" y="42" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-weight="700" font-size="12.2" fill="#785715">Expert (0.235, 100%)</text>
@@ -350,10 +364,10 @@
           <text x="344" y="121" class="val-halo-mint" font-family="Georgia, serif" font-weight="700" font-size="11.0" fill="#7D3F1E">Online CatBoost</text>
           <text x="344" y="133" class="val-halo-mint" font-family="Menlo, monospace" font-size="10.2" fill="#7D3F1E">0.283 (74% ✓)</text>
 
-          <line x1="291.9" y1="125.3" x2="255" y2="115" stroke="#7A4C72" stroke-width="1.05"/>
-          <text x="252" y="114" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.4" fill="#49334D">TabM (0.251, 76%)</text>
-          <line x1="294.6" y1="145.6" x2="256" y2="136" stroke="#6B773C" stroke-width="1.05"/>
-          <text x="252" y="138" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.2" fill="#485224">Ctrl Ridge (70%)</text>
+          <line x1="291.9" y1="125.3" x2="255" y2="122" stroke="#7A4C72" stroke-width="1.05"/>
+          <text x="252" y="124" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.2" fill="#49334D">TabM (0.251, 76%)</text>
+          <line x1="294.6" y1="145.6" x2="256" y2="141" stroke="#6B773C" stroke-width="1.05"/>
+          <text x="252" y="143" text-anchor="end" class="val-halo" font-family="Georgia, serif" font-size="11.0" fill="#485224">Ctrl Ridge (70%)</text>
 
           <!-- Infeasible Foundation / Online Models -->
           <text x="506" y="219" text-anchor="middle" class="val-halo-blush" font-family="Georgia, serif" font-weight="700" font-size="11.8" fill="#183D61">Chronos-3</text>
@@ -373,7 +387,7 @@
           <!-- Passive Group Label (clean pill so vertical line doesn't cut text) -->
           <rect x="68" y="290" width="286" height="17" rx="4" fill="#FDF1F2" opacity="0.92"/>
           <text x="211" y="302" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="11.0" fill="#9E252E">11 Passive / Univariate Models (AC = 0% · Pr = 21%)</text>
-          <text x="540" y="339" text-anchor="end" class="val-halo-blush" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#6C746E">← naive (0.00, 20%) · † pre-423be42 train</text>
+          <text x="540" y="339" text-anchor="end" class="val-halo-blush" font-family="Georgia, serif" font-style="italic" font-size="10.8" fill="#6C746E">← naive (0.00, 20%) · *Mode A G5a (G6 running)</text>
 
           <!-- Axes & Spines -->
           <line x1="62" y1="18" x2="62" y2="346" stroke="#1E2A26" stroke-width="2"/>
@@ -394,7 +408,7 @@
           <text x="357.8" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.30</text>
           <text x="492.2" y="363" text-anchor="middle" font-family="Menlo, monospace" font-size="12.4" fill="#4A5550">0.40</text>
           <text x="304" y="384" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="13.8" fill="#1E2A26">Train RMSE Skill (8 Compartments · HEAD 423be42+)</text>
-          <text x="304" y="402" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="11.5" fill="#5A635D">External Pr% = suite-level (5/30 feasible) · Ours† = pre-423be42 8-train</text>
+          <text x="304" y="402" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="11.4" fill="#5A635D">All points exact HEAD 423be42+ (5/30 external feasible) · Mode B HO 0.293 PASSED ✓</text>
         </svg>
       </div>
     </div>

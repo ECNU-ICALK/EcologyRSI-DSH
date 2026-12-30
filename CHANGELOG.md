@@ -1,5 +1,35 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-30 V41 V39–V40 六路实跑根因闭环：批量 OOF TSFM、增量 Mode A `modules/` 激活、分车道接力收缩与全量文档升级）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 1 路实时 V40 T4 自动滚动运行（R1）与 5 路 V39 长跑（R2–R6）的只读 SQLite 深度法医审计，针对 V40 实跑暴露的新 P0 GPU 争用与 V39 未解决的 0-模块/接力噪点/树超时根因，完成 3 条文件隔离工作流闭环重构并同步全部主线文档与图表：
+
+- **V41-P0-1 · 批量 OOF TSFM、Broker 动态微批/公平调度、队列等待豁免熔断与二次方探针硬墙钟**（`episodes/models/{client_shim,broker,worker_main}.py`、`episodes/{judge,prompt}.py`、`harness/seed/template/ecotk/models.py`、`tests/ecogym/test_v41_gpu_batch_and_probes.py`）：
+  - 新增 `ecogym_models.forecast_tsfm_batch(model_id, history, spec, origins, ...)`，复用 `warmup_stage_tsfm` 缓存键与单次批量 `predict_quantiles` GPU 推理路径，将 `fit()` 折外 96 次串行调用压缩为单次 GPU 批处理；
+  - `broker.py` 实现单起点并发 `forecast_tsfm` 的动态微批合并与跨会话公平轮转调度，防止冷缓存 `start_check` 风暴饿死在跑回合；严格区分队列等待超时与确定性模型/OOM 错误，队列等待绝不误触 `WarmupCircuitBreakerOpen` 毒化后续调用；
+  - `judge.py:_probe_quadratic_scaling_in_slot` 增加包含 `model_tool_seconds` 的硬墙钟上限与纯 Python 耗时触发守卫，避免高速 Python Mode B 预测器在合成二次方探针中消耗 16–23 分钟无缓存 GPU 调用。
+- **V41-P0-2 / P1-1 / P1-2 / P2-1 · Mode A `modules/` 增量激活、分车道接力收缩、比例不变性超时与高频探针归因**（`evaluation/gates.py`、`evolution/{beam,pareto,relay,loop,evolver,evidence}.py`、`episodes/module_runner.py`、`tests/ecogym/test_v41_modules_relay_invariance.py`）：
+  - `gates.py` 将 `pareto_modularize` 门槛由单次 `-30%` 降至增量 `≥ 15%`（或向活跃 `scope="predictor"` 模块提取 `≥ 100` 行）并引入近并列模块化优先；`beam.py`/`pareto.py` 修复 `candidates == 2` 时 `names[2:]` 死代码并在 `predictor.py ≥ 500L` 且 `len(modules) == 0` 时激活 `modular_capability` 槽位章程；`evolver.py` 修正 `force_template_only` 提示并增加 `> 1000L` 零模块单文件膨胀守卫；
+  - `loop.py`/`relay.py` 对 1-rep 随机 `agent_lane` 施加经验 SE 收缩并禁对纯文档/记忆编辑附加 `voi_shift` 加成，为无退化确定性 `fast_track` 胜者保留低成本决赛验证通道，并在 `check_candidate` 拦截弱模板期纯 `memory/lessons.md` 提案；
+  - `module_runner.py:run_schema_renaming_invariance_probe` 将硬编码 `15.0s` 超时升级为 `45–60s` 比例缩放超时（解除 `fit_len>=320` 对合法 sklearn 树集成的误杀）；`evidence.py` 在 `triage.md` 增加跨任务 `≥ 50%` 高频失败探针汇总，`evolver.py` 为稀疏站点提供有界小样本塌陷缓冲。
+- **全量 V39 突破结果同步至文档与图表**（`README.md`、`docs/technical-appendix.md`、`CHANGELOG.md`、`docs/images/{src/fig7.html,src/fig8.html,fig7-latest-benchmark-comparison.png,fig8-latest-pareto-frontier.png}`）：
+  - 晋升严格同口径 `HEAD 423be42+` 温室 **V39 Mode B（`evo:f36b0d8fabc4` / `e1ac97999a`）** 训 `0.3232`（纯模板 `0.3285`）/ **首次独立留出通过 `0.2926`（`+0.1072`）** / 全 10 `0.3171`，增补微宇宙 `@2` **V39 Mode B 首次双 CUDA 留出通过 `0.3295`（`+0.0864`）**、**V39 Mode A 留出 `0.3264`（`100%` pr/AC）**、**V39 温室 Mode A CPU `0.2526`** 与 **NEON 首次 Mode A 采纳 `+0.0706`（纯模板 `+0.0789`、`8/8` 正、`100%` pr/AC）**，并在附录 D 新增 V39 五路完整法医账本与逐任务实测表。
+
+## ecogym 0.6.0（2026-12-30 V40 24h 自动接续滚动、K=2 留出统计功效重构、解耦流式补偿与 Mode B 安全真源）
+
+包版本保持 `0.6.0`；提交链 `ff85a72` → `09037f3` → `e9ecf0a` → `868a1f9` → `33fd208`（`src_sha256 = 390cfa157760`，新增 3 套专项回归测试 `test_v40_{rollover_and_loop,stats_holdout,runtime_modeb}.py`）：
+
+- **24h 预算与幂等自动接续滚动（`loop.py`、`service.py`、`fold.py`、`colab/*.ipynb`）**：上线 `ECOGYM_COLAB_MAX_HOURS` 24h 跨会话幂等自动滚动（`Service.reconcile_rollovers` 单一真源、`rollover_index`/`remaining_generations` 继承、`Service.close()` 安全回收 `_rollover_threads`、阻止连续无候选熔断 `consecutive_no_candidates_circuit_breaker` 空转）。
+- **统计功效与门控重构（`evaluation/suite.py`、`evolution/{relay,verify,loop}.py`、`gates.py`）**：落地 `K=2` 固定任务分层留出设计与 `C>=8` 默认 `R=4` 复本（共享 `resolve_holdout_target_repeats` 预留对齐）、偏态枢轴-`t` CI + 相关 Westfall-Young max-T FWER（零方差确定性帕累托轮解析 80/20 回退）与事前兄弟剪枝，解决 20 孔左偏分布导致的假阴性阻断。
+- **运行时解耦补偿、网关 429 重试与 Mode B 安全真源（`episodes/{gateway,outcome}.py`、`episodes/models/{broker,policy_contract,worker_main}.py`、`evolution/{antipatch,evidence,evolver,experience}.py`）**：将硬停顿（`600s`）与 SSE 限速（`600s`）解耦为 `1200s` 补偿并引入 `not has_passing` 外生饥饿守卫；上线槽位释放式预响应头 `429` 重试与 `_filter_crashed_session_candidates`；收敛 `policy_contract.evaluate_artifact_inference_safety` 单一真源；修复 `min_passing_compliance_margin` 误报、稀疏站点 `_zero_skill_cell_collapse_split` 死锁与 `host_catalog_hf_fallback` 溯源记录，并同步 V40 Colab 发行模板。
+
+## ecogym 0.6.0（2026-12-30 V39 五路长跑基线检查点：零 `exit=0` 误杀、真 Schema 抗补丁与三路独立留出验收突破）
+
+包版本保持 `0.6.0`；检查点提交 `048455d`（`src_sha256 = 8667fcac5cd8`，涵盖 44 文件及 `test_v39_p0_gates_gateway_invariance.py` / `test_v39_p1_p2_modeb_loop_modules.py` 两套专项回归，全仓 2,901 项单测通过）：
+
+- **P0 根治**：落地 `calibration_pre` 单任务否决与冷启动溯源；根治 `exit=0` `infra_failed` 误杀（实跑 5 路 378 回合达成 **`infra_failed=0, exit0_infra=0`**）并收敛单 AIMD 限流与 `noop_hard_errors_emitted`；对齐快通确定性优势与 `trivial_doc_edit`；将 `target_covariate_pairings`、`fit_len>=320` 与规范 Mode B 桩接入黑盒列名置换不变性探针并加固 `antipatch.py`（5/5 优胜模板零硬编码异味）。
+- **P1/P2 与实跑验证**：升级生命周期留出预留与链式 Gen-0 波次规划、Mode B `dry_run_solver` ABI 预检 / 通配符 `"*"` 编译 / `dry_run_custom_trainer`、懒惰在任模板探针预热与 `pareto_modularize` 路径；实跑直接产出温室 `HEAD 423be42+` Mode B 首次留出通过（`0.2926`）、微宇宙 `@2` Mode B 首次双 CUDA 留出通过（`0.3295`）、微宇宙 `@2` Mode A 10/10 完结留出通过（`0.3264`, `100%` pr/AC）及 NEON 湖泊首次 Mode A 正式采纳（`+0.0706` / 模板 `+0.0789`）。
+
 ## ecogym 0.6.0（2026-12-28 V38 六路实跑法医审计全链路第一性原理根因重构与双模式加速闭环）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 V32–V37 六路长跑深度法医审计（涵盖 GH1 / MC2 / Lake1 的 Mode A 与 Mode B 实跑），通过 5 条文件隔离工作流（WS-1..WS-4 Wave 1 并行底座 → WS-5 Wave 2 进化器全链路集成、跨缝收口、集成验证与 `v38` 发行同步）及对抗验证加固，彻底根治全部 P0-1..P0-3 与 P1-1..P1-2 架构级根因，完成全仓 **2,868** 项单测闭环与确定性 `v38` Colab 发行同步：
