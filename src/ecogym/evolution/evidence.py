@@ -5302,10 +5302,17 @@ def render_modules_starter_guide() -> str:
     return "\n".join([
         "# Mode A 能力模块起步指南（当前在任 0 个模块）",
         "",
-        "当 `predictor.py` 趋于复杂（>500 行）或出现可跨任务复用的确定性规则/清洗/漂移门控/校准原语时，"
+        "当 `predictor.py` 趋于复杂（≥500 行）或出现可跨任务复用的确定性规则/清洗/漂移门控/校准原语时，"
         "可调用 `scaffold_module` 生成 `modules/<id>/{module.toml, impl.py, contract_test.py}`。"
         '**使用 `scope = "predictor"` 可保留快速通道（fast-track）速度**，'
         "并通过 `harness_modules` 自动挂载给预测器。",
+        "",
+        "## `pareto_modularize` 非劣化模块化采纳通道（≥500 行自动解锁）",
+        "",
+        "- 当在任 `template/predictor.py` 达到 **≥ 500 行** 时，若候选通过新增已校验的 `scope = \"predictor\"` "
+        "模块将 `template/predictor.py` 精简 **≥ 30% 行数**，且通过全部硬门控（探针/诊断/单任务回归）并满足非劣化要求"
+        "（`mean_delta >= -0.001`、`ci_lo >= -0.002`），**即使主指标 `Δ ≈ 0` 也可走 `pareto_modularize` 通道采纳**"
+        "（rank 1，严格低于 `improved`，同时保留自动快速通道）。",
         "",
         "## 最小 `ecogym.module/1` 清单示例（`module.toml`）",
         "",
@@ -5432,6 +5439,12 @@ def render_modules_evidence(
             lines.append(f"  - 泛化工况：{mod['generalization_scope']}")
         if mod["why_not_patch"]:
             lines.append(f"  - 反补丁依据：{mod['why_not_patch']}")
+    lines.append("")
+    lines.append(
+        "> 提示：当在任 `template/predictor.py` ≥ 500 行时，继续将可复用确定性逻辑抽离至已校验的 "
+        "`scope = \"predictor\"` 模块并精简 `predictor.py >= 30%` 行数，即使 `Δ ≈ 0` 也可触发 "
+        "`pareto_modularize` 非劣化采纳通道（rank 1，严格低于 `improved`，保留快速通道）。"
+    )
     lines.append("")
     if errored_ids or unused_ids:
         lines.append("## 维护建议")

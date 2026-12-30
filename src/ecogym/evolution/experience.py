@@ -83,7 +83,6 @@ from .playbook import (
     apply_playbook_deltas,
     audit_mechanism_coverage,
     build_experience_playbook,
-    curate_round_deltas,
     playbook_dead_ends,
     render_evolve_experience_summary,
     render_experience_bank,
@@ -91,6 +90,9 @@ from .playbook import (
 )
 from .playbook import (
     VERDICT_LABELS as _PLAYBOOK_VERDICT_LABELS,
+)
+from .playbook import (
+    curate_round_deltas as _playbook_curate_round_deltas,
 )
 
 VERDICT_HARD_GATE_BLOCKED_GAIN = "HARD_GATE_BLOCKED_GAIN"
@@ -3153,6 +3155,12 @@ def _classify_verdict(
     ):
         if eff_err_corr is not None and eff_err_corr >= 0.998:
             flags.append(f"err_corr={eff_err_corr:.4f} 近似恒等输出")
+        if base_hidden_delta is not None and hidden_delta >= float(min_delta) - 1e-9:
+            b_lbl = base_label or "非在任起点"
+            flags.append(
+                f"踏脚石增量空改（相对起点 `{b_lbl}` 增量 {base_hidden_delta:+.4f} ≈0，"
+                f"但相对在任仍领先 {hidden_delta:+.4f} ≥ {float(min_delta):.3f}）"
+            )
         return VERDICT_INEFFECTIVE_NOOP, flags
 
     # Trade-off specialist across horizons, task groups, or severe/inconsistent single-task regressions.
@@ -4581,6 +4589,15 @@ def build_attribution_records(
                 "judge_timeout_episodes": jto_count,
                 "timeout_contaminated": timeout_contaminated,
                 "verdict": verdict,
+                **(
+                    {"stepping_stone_noop": True}
+                    if (
+                        verdict == VERDICT_INEFFECTIVE_NOOP
+                        and base_hidden_delta is not None
+                        and hidden_delta >= dec_min_delta - 1e-9
+                    )
+                    else {}
+                ),
                 "verdict_flags": verdict_flags,
                 "expectation_check": exp_check,
             })
@@ -5868,6 +5885,64 @@ def episode_note_veracity_badge(
                 if not has_cmd_multi:
                     badges.append("⚠ 声称多窗/前滚验证但未检出对应记录")
     return f"[{' | '.join(badges)}]" if badges else ""
+
+
+def curate_round_deltas(
+    view: Mapping[str, Any],
+    generation: int,
+    *,
+    task_groups: Mapping[str, str] | None = None,
+    diversity: Mapping[str, Any] | None = None,
+    harness_templates: Mapping[str, Path] | None = None,
+) -> dict[str, Any] | None:
+    """Wrap ``playbook.curate_round_deltas`` and annotate stepping-stone ceteris-paribus noops in ``summary``."""
+
+    delta = _playbook_curate_round_deltas(
+        view,
+        generation,
+        task_groups=task_groups,
+        diversity=diversity,
+        harness_templates=harness_templates,
+    )
+    if not isinstance(delta, dict):
+        return delta
+    all_records = build_attribution_records(
+        view,
+        task_groups=task_groups,
+        diversity=diversity,
+        harness_templates=harness_templates,
+    )
+    round_records = [r for r in all_records if int(r.get("generation") or 0) == int(generation)]
+    stepping_noops = [
+        {
+            "label": str(r.get("label") or ""),
+            "base_label": str(r.get("base_label") or ""),
+            "base_delta": round(float(r["base_hidden_delta"]), 6),
+            "incumbent_delta": round(float(r["hidden_delta"]), 6),
+        }
+        for r in round_records
+        if r.get("stepping_stone_noop") is True
+        and finite_float(r.get("base_hidden_delta")) is not None
+        and finite_float(r.get("hidden_delta")) is not None
+    ]
+    summary = delta.get("summary")
+    if isinstance(summary, dict) and stepping_noops:
+        summary["stepping_stone_noops"] = stepping_noops
+        summary["stepping_stone_noop_count"] = len(stepping_noops)
+        verdicts_detail: dict[str, int] = {}
+        for r in round_records:
+            v = str(r.get("verdict") or "")
+            if v == VERDICT_INEFFECTIVE_NOOP:
+                v_key = (
+                    "INEFFECTIVE_NOOP_STEPPING_STONE"
+                    if r.get("stepping_stone_noop")
+                    else "INEFFECTIVE_NOOP_INCUMBENT"
+                )
+            else:
+                v_key = v
+            verdicts_detail[v_key] = verdicts_detail.get(v_key, 0) + 1
+        summary["verdicts_detail"] = verdicts_detail
+    return delta
 
 
 def build_experience_artifacts(

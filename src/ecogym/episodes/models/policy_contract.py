@@ -16,6 +16,7 @@ import copy
 import importlib
 import importlib.metadata
 import importlib.util
+import math
 import re
 import sys
 from collections.abc import Collection, Mapping, Sequence
@@ -30,6 +31,8 @@ except ImportError:  # standalone isolated model-python worker
     import tabular_features as _tf  # type: ignore[import-not-found,no-redef]
 
 COMPILED_POLICY_PROOF_VERSION = 1
+OOD_PRE_TO_UQ_DROP_THRESHOLD = 0.08
+OOD_OVERFIT_MAX_BLEND_W = 0.25
 
 _VER_TOKEN_RE = re.compile(r"\d+")
 _SPEC_CLAUSE_RE = re.compile(r"^\s*(==|!=|>=|<=|~=|>(?!=)|<(?!=))\s*([0-9][A-Za-z0-9._+-]*)\s*$")
@@ -1043,6 +1046,127 @@ def extract_compiled_policy_enforced(container: Mapping[str, Any] | None) -> boo
     return None
 
 
+def _opt_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def evaluate_artifact_inference_safety(
+    *,
+    action_policy_enforced: bool | None,
+    control_blind: bool | None,
+    blend_uq_gain: float | None = None,
+    probe_passed: bool | None = None,
+    blend_probe_safe: bool | None = None,
+    standalone_action_probes_na: bool = False,
+    tasks_have_probes: bool = False,
+    calibration_pre_mean: float | None = None,
+    calibration_uq_mean: float | None = None,
+    blend_w: float | None = None,
+    blend_weight_curve: Sequence[Mapping[str, Any]] | None = None,
+    has_action_policy: bool | None = None,
+    require_positive_gain_when_missing: bool = True,
+    pre_to_uq_drop_threshold: float = OOD_PRE_TO_UQ_DROP_THRESHOLD,
+    ood_max_blend_w: float = OOD_OVERFIT_MAX_BLEND_W,
+) -> dict[str, Any]:
+    """Single source of truth for Mode B artifact inference safety (shared by ``evolver.py`` and ``broker.py``).
+
+    Evaluates OOD overfit cap (``recommended_blend_w <= 0.25`` when ``pre - uq > 0.08``) FIRST, then
+    computes ``effective_blend_uq_gain`` at the capped operating weight (from ``blend_weight_curve`` over
+    ``w <= cap`` when the uncapped weight exceeded ``cap``) before deciding ``gain_ok`` and
+    ``safe_for_inference``.
+    """
+
+    pre_f = _opt_finite_float(calibration_pre_mean)
+    uq_f = _opt_finite_float(calibration_uq_mean)
+    pre_to_uq_drop = round(float(pre_f - uq_f), 4) if (pre_f is not None and uq_f is not None) else None
+    ood_overfit = bool(
+        pre_f is not None and uq_f is not None and (pre_f - uq_f) > float(pre_to_uq_drop_threshold) + 1e-12
+    )
+    raw_bw = _opt_finite_float(blend_w)
+    buq_f = _opt_finite_float(blend_uq_gain)
+    cap_w: float | None = float(ood_max_blend_w) if ood_overfit else None
+
+    # Parse valid positive-weight rows from blend_weight_curve.
+    curve_rows: list[tuple[float, float]] = []
+    if isinstance(blend_weight_curve, Sequence) and not isinstance(blend_weight_curve, (str, bytes)):
+        for row in blend_weight_curve:
+            if not isinstance(row, Mapping):
+                continue
+            rw = _opt_finite_float(row.get("w"))
+            rg = _opt_finite_float(row.get("uq_gain") if "uq_gain" in row else row.get("blend_uq_gain"))
+            if rw is not None and rw > 0.0 and rg is not None:
+                curve_rows.append((rw, rg))
+
+    # 1) Compute OOD-capped recommended_blend_w and effective_blend_uq_gain FIRST.
+    effective_blend_uq_gain: float | None = buq_f
+    if ood_overfit and cap_w is not None:
+        capped_rows = [(rw, rg) for rw, rg in curve_rows if rw <= cap_w + 1e-9]
+        if capped_rows and (raw_bw is None or raw_bw > cap_w + 1e-9):
+            best_w, best_g = max(capped_rows, key=lambda pair: (pair[1], -pair[0]))
+            recommended_blend_w: float | None = round(float(best_w), 4)
+            effective_blend_uq_gain = float(best_g)
+        elif raw_bw is None:
+            recommended_blend_w = round(float(cap_w), 4)
+        else:
+            recommended_blend_w = round(min(float(raw_bw), float(cap_w)), 4)
+            if capped_rows and effective_blend_uq_gain is None:
+                best_w, best_g = max(capped_rows, key=lambda pair: (pair[1], -pair[0]))
+                recommended_blend_w = round(float(best_w), 4)
+                effective_blend_uq_gain = float(best_g)
+    else:
+        recommended_blend_w = round(float(raw_bw), 4) if raw_bw is not None else None
+
+    # 2) Evaluate policy, gain, and probe safety uniformly.
+    eff_cb = bool(control_blind)
+    if has_action_policy is False:
+        policy_ok = action_policy_enforced is not False
+    else:
+        policy_ok = bool(action_policy_enforced is True or eff_cb)
+
+    if effective_blend_uq_gain is not None:
+        gain_ok = effective_blend_uq_gain > 0.0
+    else:
+        gain_ok = not bool(require_positive_gain_when_missing)
+
+    control_blind_blend_safe = bool(standalone_action_probes_na and eff_cb and blend_probe_safe is True)
+    if probe_passed is True or control_blind_blend_safe:
+        probe_ok = True
+    elif probe_passed is False:
+        probe_ok = False
+    else:
+        probe_ok = not bool(tasks_have_probes)
+
+    unsafe_reasons: list[str] = []
+    if not policy_ok:
+        unsafe_reasons.append("action_policy_not_enforced_and_not_control_blind")
+    if not gain_ok:
+        unsafe_reasons.append("non_positive_blend_uq_gain")
+    if not probe_ok:
+        unsafe_reasons.append("probe_gate_not_passed")
+
+    safe_for_inference = bool(policy_ok and gain_ok and probe_ok)
+    return {
+        "safe_for_inference": safe_for_inference,
+        "recommended_blend_w": recommended_blend_w,
+        "effective_blend_uq_gain": (
+            round(float(effective_blend_uq_gain), 4) if effective_blend_uq_gain is not None else None
+        ),
+        "pre_to_uq_drop": pre_to_uq_drop,
+        "ood_overfit": ood_overfit,
+        "ood_cap_applied": bool(ood_overfit and cap_w is not None),
+        "policy_ok": policy_ok,
+        "gain_ok": gain_ok,
+        "probe_ok": probe_ok,
+        "unsafe_reasons": unsafe_reasons,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 2. Unified Pretrained Execution Contract & Capability Probe SSoT
 # ---------------------------------------------------------------------------
@@ -1805,6 +1929,8 @@ def copy_weight_contracts() -> tuple[tuple[str, dict[str, Any]], ...]:
 __all__ = [
     "COMPANION_IMPORT_PROBE_SCRIPT",
     "COMPILED_POLICY_PROOF_VERSION",
+    "OOD_OVERFIT_MAX_BLEND_W",
+    "OOD_PRE_TO_UQ_DROP_THRESHOLD",
     "WEIGHT_EXECUTION_CONTRACTS",
     "CompiledPolicyProof",
     "build_sequence_policy_proof",
@@ -1812,6 +1938,7 @@ __all__ = [
     "classify_weight_contract",
     "control_blind_enforces_action_policy",
     "copy_weight_contracts",
+    "evaluate_artifact_inference_safety",
     "evaluate_weight_capability",
     "extract_compiled_policy_enforced",
     "extract_compiled_policy_proof",

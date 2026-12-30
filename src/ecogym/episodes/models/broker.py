@@ -3926,6 +3926,8 @@ class ModelBroker:
         self._gen_train_dedup_lock = threading.Lock()
         self._gen_train_dedup: dict[tuple[Any, ...], str] = {}
         self._gen_train_dedup_hits = 0
+        self._hf_fallback_lock = threading.Lock()
+        self._recorded_hf_fallbacks: set[str] = set()
 
         self._sandbox_infer_lock = threading.Lock()
         self._sandbox_infer_lru: collections.OrderedDict[
@@ -4146,18 +4148,6 @@ class ModelBroker:
                 if "standalone_action_probes_na" in metrics
                 else item.get("standalone_action_probes_na")
             )
-            control_blind_blend_safe = (
-                standalone_action_probes_na
-                and bool(control_blind)
-                and blend_probe_safe is True
-            )
-            safe_for_inference = not (
-                (probe_passed is False and not control_blind_blend_safe)
-                or (has_action_policy and action_policy_enforced is False)
-            )
-            if not include_unsafe and not safe_for_inference:
-                continue
-
             standalone_uq_mean = _opt_finite_float(
                 metrics.get("standalone_uq_mean")
                 if "standalone_uq_mean" in metrics
@@ -4171,19 +4161,107 @@ class ModelBroker:
                     )
                 )
             )
+            calibration_pre_mean = _opt_finite_float(
+                metrics.get("calibration_pre_mean")
+                if "calibration_pre_mean" in metrics
+                else item.get("calibration_pre_mean")
+            )
             blend_uq_gain = _opt_finite_float(
                 metrics.get("blend_uq_gain") if "blend_uq_gain" in metrics else item.get("blend_uq_gain")
             )
-            blend_w_hint = _opt_finite_float(
-                metrics.get("blend_w_hint")
-                if "blend_w_hint" in metrics
+            blend_w_raw = _opt_finite_float(
+                metrics.get("blend_w")
+                if "blend_w" in metrics
                 else (
-                    metrics.get("blend_w")
-                    if "blend_w" in metrics
+                    metrics.get("blend_w_hint")
+                    if "blend_w_hint" in metrics
                     else (
-                        item.get("blend_w_hint")
-                        if "blend_w_hint" in item
-                        else item.get("blend_w")
+                        item.get("blend_w")
+                        if "blend_w" in item
+                        else item.get("blend_w_hint")
+                    )
+                )
+            )
+            blend_weight_curve = (
+                metrics.get("blend_weight_curve")
+                if isinstance(metrics.get("blend_weight_curve"), Sequence)
+                and not isinstance(metrics.get("blend_weight_curve"), (str, bytes))
+                else (
+                    item.get("blend_weight_curve")
+                    if isinstance(item.get("blend_weight_curve"), Sequence)
+                    and not isinstance(item.get("blend_weight_curve"), (str, bytes))
+                    else None
+                )
+            )
+            safety = _policy_contract.evaluate_artifact_inference_safety(
+                action_policy_enforced=action_policy_enforced,
+                control_blind=control_blind,
+                blend_uq_gain=blend_uq_gain,
+                probe_passed=probe_passed,
+                blend_probe_safe=blend_probe_safe,
+                standalone_action_probes_na=standalone_action_probes_na,
+                tasks_have_probes=False,
+                calibration_pre_mean=calibration_pre_mean,
+                calibration_uq_mean=standalone_uq_mean,
+                blend_w=blend_w_raw,
+                blend_weight_curve=blend_weight_curve,
+                has_action_policy=has_action_policy,
+                require_positive_gain_when_missing=False,
+            )
+            safe_for_inference = bool(safety["safe_for_inference"])
+            eff_blend_uq_gain = (
+                safety["effective_blend_uq_gain"]
+                if safety["effective_blend_uq_gain"] is not None
+                else blend_uq_gain
+            )
+            recommended_blend_w = safety["recommended_blend_w"]
+            if (
+                not safe_for_inference
+                and metrics.get("requires_online_adaptation") is True
+                and isinstance(metrics.get("eval_with_online_adaptation"), Mapping)
+            ):
+                adapt_ev = metrics["eval_with_online_adaptation"]
+                adapt_safety = _policy_contract.evaluate_artifact_inference_safety(
+                    action_policy_enforced=action_policy_enforced,
+                    control_blind=control_blind,
+                    blend_uq_gain=_opt_finite_float(adapt_ev.get("blend_uq_gain")),
+                    probe_passed=probe_passed,
+                    blend_probe_safe=(
+                        _opt_bool(adapt_ev.get("blend_probe_safe"))
+                        if "blend_probe_safe" in adapt_ev
+                        else blend_probe_safe
+                    ),
+                    standalone_action_probes_na=standalone_action_probes_na,
+                    tasks_have_probes=False,
+                    calibration_pre_mean=_opt_finite_float(adapt_ev.get("pre_mean")),
+                    calibration_uq_mean=_opt_finite_float(adapt_ev.get("mean")),
+                    blend_w=_opt_finite_float(adapt_ev.get("blend_w")),
+                    has_action_policy=has_action_policy,
+                    require_positive_gain_when_missing=False,
+                )
+                if adapt_safety["safe_for_inference"]:
+                    safe_for_inference = True
+                    if adapt_safety["recommended_blend_w"] is not None:
+                        recommended_blend_w = adapt_safety["recommended_blend_w"]
+                    if adapt_safety["effective_blend_uq_gain"] is not None:
+                        eff_blend_uq_gain = adapt_safety["effective_blend_uq_gain"]
+            if not include_unsafe and not safe_for_inference:
+                continue
+
+            blend_w_hint = (
+                recommended_blend_w
+                if recommended_blend_w is not None
+                else _opt_finite_float(
+                    metrics.get("recommended_blend_w")
+                    if "recommended_blend_w" in metrics
+                    else (
+                        metrics.get("blend_w_hint")
+                        if "blend_w_hint" in metrics
+                        else (
+                            item.get("blend_w_hint")
+                            if "blend_w_hint" in item
+                            else blend_w_raw
+                        )
                     )
                 )
             )
@@ -4201,7 +4279,7 @@ class ModelBroker:
                 "action_policy_enforced": action_policy_enforced,
                 **({"compiled_policy_proof": compiled_policy_proof} if compiled_policy_proof is not None else {}),
                 "standalone_uq_mean": standalone_uq_mean,
-                "blend_uq_gain": blend_uq_gain,
+                "blend_uq_gain": eff_blend_uq_gain,
                 "blend_w_hint": blend_w_hint,
                 "safe_for_inference": safe_for_inference,
             })
@@ -4750,6 +4828,71 @@ class ModelBroker:
         eff_params["max_covariates"] = eff_max_cov
         return eff_params, True, eff_max_cov
 
+    def _record_hf_catalog_fallback_provenance(
+        self,
+        guard: Mapping[str, Any] | None,
+        *,
+        model_id: str,
+    ) -> dict[str, Any] | None:
+        """Atomically record host-side pretrained catalog HF Hub fallback loads in ``AcquiredResourceRegistry``.
+
+        Runs strictly on the host broker after a resident worker reports ``hf_fallback_provenance`` in its
+        response guard; inference sandboxes remain strictly ``HF_HUB_OFFLINE=1`` and read-only.
+        """
+
+        if not isinstance(guard, Mapping):
+            return None
+        prov = guard.get("hf_fallback_provenance")
+        if not isinstance(prov, Mapping):
+            return None
+        repo_id = str(prov.get("repo_id") or "").strip()
+        if not repo_id:
+            return None
+        repo_key = repo_id.lower()
+        with self._hf_fallback_lock:
+            if repo_key in self._recorded_hf_fallbacks:
+                return None
+        try:
+            from .acquire import AcquiredResourceRegistry, acquired_models_root
+
+            safe_root = _sandbox._safe_acquired_models_dir(must_exist=False) or acquired_models_root()
+            reg = AcquiredResourceRegistry(safe_root)
+            existing = reg.get_model(repo_id)
+            if existing is not None:
+                with self._hf_fallback_lock:
+                    self._recorded_hf_fallbacks.add(repo_key)
+                return existing
+            raw_lp = str(prov.get("local_path") or "").strip()
+            lp_path = Path(raw_lp).expanduser() if raw_lp else (safe_root / repo_id.replace("/", "__"))
+            size_bytes = 0
+            files_count = 0
+            if lp_path.is_dir() and not lp_path.is_symlink():
+                for dirpath, _dirnames, filenames in os.walk(lp_path, followlinks=False):
+                    base_d = Path(dirpath)
+                    for fname in filenames:
+                        if fname.startswith("."):
+                            continue
+                        with contextlib.suppress(OSError):
+                            st = (base_d / fname).lstat()
+                            if stat.S_ISREG(st.st_mode):
+                                size_bytes += int(st.st_size)
+                                files_count += 1
+            contract = _policy_contract.classify_weight_contract(repo_id)
+            recorded = reg.record_model(
+                repo_id,
+                local_path=lp_path,
+                resolved_revision=str(prov.get("resolved_revision") or "").strip() or None,
+                size_bytes=size_bytes,
+                files_count=files_count,
+                reason=f"host_catalog_hf_fallback:{model_id}",
+                execution_contract=contract,
+            )
+            with self._hf_fallback_lock:
+                self._recorded_hf_fallbacks.add(repo_key)
+            return recorded
+        except Exception:
+            return None
+
     def forecast_tsfm(
         self,
         model_id: str,
@@ -4868,6 +5011,7 @@ class ModelBroker:
             timeout=timeout,
             cancel=cancel,
         )
+        self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
         fc_mat = out_arrays["forecasts"]
         dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
         _record_meta_device(meta_out, dev_used)
@@ -5595,6 +5739,7 @@ class ModelBroker:
                         )
                 raise
             dense = out_arrays["forecasts"]
+            self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
             dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
             eff_cache.put(
                 "infer",
@@ -5881,6 +6026,7 @@ class ModelBroker:
                         )
                 raise
             sparse_fc = out_arrays["forecasts"]
+            self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
             dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
             with self._warmup_lock:
                 self._warmup_failures.pop(lru_key, None)

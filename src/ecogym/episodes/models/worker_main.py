@@ -119,6 +119,7 @@ _ST_TO_DTYPE: dict[str, str] = {st: np_dt for (_, (st, np_dt)) in _DTYPE_TO_ST.i
 
 _MODEL_CACHE: dict[str, Any] = {}
 _MODEL_DEVICE_USED: dict[str, str] = {}
+_MODEL_HF_FALLBACK_INFO: dict[str, dict[str, Any]] = {}
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _ARTIFACT_MODEL_LRU: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
 _ARTIFACT_LRU_MAX = 16
@@ -1785,6 +1786,27 @@ def _resolve_acquired_hf_source(repo_id: str) -> str:
     return raw
 
 
+def _resolve_hf_cache_snapshot_info(repo_id: str) -> dict[str, Any]:
+    """Read-only lookup of a cached HF Hub snapshot path & revision (strictly ``local_files_only=True``)."""
+
+    info: dict[str, Any] = {"repo_id": str(repo_id or "").strip(), "source": "hf_hub_fallback"}
+    clean_repo = info["repo_id"]
+    if not clean_repo:
+        return info
+    with contextlib.suppress(Exception):
+        import huggingface_hub as _hf_hub  # type: ignore[import-not-found]
+
+        snap_fn = getattr(_hf_hub, "snapshot_download", None)
+        if callable(snap_fn):
+            local_dir = snap_fn(repo_id=clean_repo, local_files_only=True)
+            if local_dir and Path(local_dir).is_dir():
+                snap_p = Path(local_dir).resolve()
+                info["local_path"] = str(snap_p)
+                if snap_p.parent.name == "snapshots" and snap_p.name:
+                    info["resolved_revision"] = snap_p.name
+    return info
+
+
 def _load_chronos(repo_id: str, device: str) -> Any:
     key = f"chronos::{repo_id}::{device}"
     if key in _MODEL_CACHE:
@@ -1811,6 +1833,7 @@ def _load_chronos(repo_id: str, device: str) -> Any:
     sources = [source, repo_id] if source != repo_id else [repo_id]
     last_exc: Exception | None = None
     pipe = None
+    loaded_from_hf_fallback = False
     for src in sources:
         is_local_src = src != repo_id and Path(src).is_dir()
         for loader_cls in loader_classes:
@@ -1824,6 +1847,7 @@ def _load_chronos(repo_id: str, device: str) -> Any:
             for kw in kw_attempts:
                 try:
                     pipe = loader_cls.from_pretrained(src, **kw)
+                    loaded_from_hf_fallback = not is_local_src
                     break
                 except TypeError as exc:
                     last_exc = exc
@@ -1840,6 +1864,10 @@ def _load_chronos(repo_id: str, device: str) -> Any:
             raise last_exc
         raise RuntimeError(f"failed to load Chronos model {repo_id!r}")
     _MODEL_CACHE[key] = pipe
+    if loaded_from_hf_fallback:
+        _MODEL_HF_FALLBACK_INFO[key] = {**_resolve_hf_cache_snapshot_info(repo_id), "device": device}
+    else:
+        _MODEL_HF_FALLBACK_INFO.pop(key, None)
     return pipe
 
 
@@ -1917,7 +1945,9 @@ def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32)
     sources = [source, repo_id] if source != repo_id else [repo_id]
     last_exc: Exception | None = None
     model = None
+    loaded_from_hf_fallback = False
     for src in sources:
+        is_local_src = src != repo_id and Path(src).is_dir()
         try:
             try:
                 model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(src, device=device)
@@ -1927,6 +1957,7 @@ def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32)
                     model.model.to(device)
                 elif hasattr(model, "to"):
                     model.to(device)
+            loaded_from_hf_fallback = not is_local_src
             break
         except Exception as exc:
             last_exc = exc
@@ -1948,6 +1979,10 @@ def _load_timesfm(device: str, *, max_context: int = 512, max_horizon: int = 32)
         pass
     model.compile(timesfm.ForecastConfig(**cfg_kw))
     _MODEL_CACHE[key] = model
+    if loaded_from_hf_fallback:
+        _MODEL_HF_FALLBACK_INFO[key] = {**_resolve_hf_cache_snapshot_info(repo_id), "device": device}
+    else:
+        _MODEL_HF_FALLBACK_INFO.pop(key, None)
     return model
 
 
@@ -1976,6 +2011,7 @@ def _load_tirex2(device: str) -> tuple[Any, Any]:
     last_exc: Exception | None = None
     for dev in devs:
         for src in sources:
+            is_local_src = src != repo_id and Path(src).is_dir()
             try:
                 model = load_model(src, device=dev)
                 res = (model, TimeseriesType)
@@ -1985,6 +2021,13 @@ def _load_tirex2(device: str) -> tuple[Any, Any]:
                 _MODEL_CACHE[req_key] = res
                 _MODEL_DEVICE_USED[actual_key] = actual_dev
                 _MODEL_DEVICE_USED[req_key] = actual_dev
+                if not is_local_src:
+                    fb_info = {**_resolve_hf_cache_snapshot_info(repo_id), "device": actual_dev}
+                    _MODEL_HF_FALLBACK_INFO[actual_key] = fb_info
+                    _MODEL_HF_FALLBACK_INFO[req_key] = fb_info
+                else:
+                    _MODEL_HF_FALLBACK_INFO.pop(actual_key, None)
+                    _MODEL_HF_FALLBACK_INFO.pop(req_key, None)
                 return res
             except Exception as exc:
                 last_exc = exc
@@ -2648,6 +2691,9 @@ def _run_tsfm_batch(
     if model_id in _CHRONOS_BOLT_REPOS:
         repo_id = _CHRONOS_BOLT_REPOS[model_id]
         pipe = _load_chronos(repo_id, device)
+        fb_prov = _MODEL_HF_FALLBACK_INFO.get(f"chronos::{repo_id}::{device}")
+        if fb_prov is not None:
+            guard_info["hf_fallback_provenance"] = dict(fb_prov)
         guard_info["covariates_supported"] = False
         if future_covariates is not None or covariates is not None:
             guard_info["covariates_ignored"] = True
@@ -2682,6 +2728,9 @@ def _run_tsfm_batch(
         if not use_cov and (future_covariates is not None or covariates is not None):
             guard_info["covariates_ignored"] = True
         pipe = _load_chronos(repo_id, device)
+        fb_prov = _MODEL_HF_FALLBACK_INFO.get(f"chronos::{repo_id}::{device}")
+        if fb_prov is not None:
+            guard_info["hf_fallback_provenance"] = dict(fb_prov)
         tsfm_pol_ctx = (
             _resolve_tsfm_action_policy(spec, params, n_cols=n_cols, targets=targets) if use_cov else None
         )
@@ -2865,6 +2914,11 @@ def _run_tsfm_batch(
 
     if model_id == "timesfm25":
         model = _load_timesfm(device, max_context=seq_len, max_horizon=max_h)
+        ctx_cap_fb = max(512, ((int(seq_len) + 255) // 256) * 256)
+        hor_cap_fb = max(32, ((int(max_h) + 31) // 32) * 32)
+        fb_prov = _MODEL_HF_FALLBACK_INFO.get(f"timesfm25::{device}::{ctx_cap_fb}::{hor_cap_fb}")
+        if fb_prov is not None:
+            guard_info["hf_fallback_provenance"] = dict(fb_prov)
         # Route strictly through shared _resolve_tsfm_action_policy (matching Chronos/TiRex-2):
         # preserves safe weather/calendar covariates under control_blind while fail-closing actions
         # and unnamed futures, and handles string mask_future_columns safely.
@@ -3018,6 +3072,9 @@ def _run_tsfm_batch(
 
         guard_info["covariates_supported"] = True
         model, ts_cls = _load_tirex2(device)
+        fb_prov = _MODEL_HF_FALLBACK_INFO.get(f"tirex2::{device}")
+        if fb_prov is not None:
+            guard_info["hf_fallback_provenance"] = dict(fb_prov)
         tx_dev = _MODEL_DEVICE_USED.get(f"tirex2::{device}")
         if tx_dev:
             guard_info["device_used"] = _normalize_device_label(tx_dev) or "cpu"

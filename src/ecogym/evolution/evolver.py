@@ -688,11 +688,19 @@ def _is_action_policy_enforced(
     cfg = mf.get("config") if isinstance(mf.get("config"), Mapping) else {}
     tout = train_out if isinstance(train_out, Mapping) else {}
 
-    # 1. Explicit CompiledPolicyProof['enforced'] is authoritative when present.
+    # 1. Explicit CompiledPolicyProof['enforced'] is authoritative when host-trusted.
+    # For non-builtin (custom) trainers, NEVER trust untrusted metrics.json self-claims;
+    # only accept host-verified proof mechanisms (control_blind_mask / empirical_perturbation_verified).
+    _HOST_VERIFIED_CUSTOM_MECHANISMS = frozenset({"control_blind_mask", "empirical_perturbation_verified"})
     for container in (mf, tout, metrics, fs, cfg):
         proof = container.get("compiled_policy_proof")
         if isinstance(proof, Mapping) and isinstance(proof.get("enforced"), bool):
-            return proof["enforced"]
+            if is_builtin_trainer:
+                return proof["enforced"]
+            if proof["enforced"] is False:
+                return False
+            if str(proof.get("mechanism") or "").strip() in _HOST_VERIFIED_CUSTOM_MECHANISMS:
+                return True
 
     # Resolve effective policy / control_mask and control_blind across containers.
     pol_obj = (
@@ -743,11 +751,13 @@ def _is_action_policy_enforced(
         ):
             return True
 
-    # 1c. Explicit action_policy_enforced fallback on any manifest/metrics container.
-    for container in (mf, tout, metrics, fs, cfg):
-        raw_enf = container.get("action_policy_enforced")
-        if isinstance(raw_enf, bool):
-            return raw_enf
+    # 1c. Explicit action_policy_enforced fallback strictly for built-in trainers ONLY
+    # (closes V35 WS-5 loophole where untrusted custom scripts self-claimed action_policy_enforced=True).
+    if is_builtin_trainer:
+        for container in (mf, tout, metrics, fs, cfg):
+            raw_enf = container.get("action_policy_enforced")
+            if isinstance(raw_enf, bool):
+                return raw_enf
 
     # 2. Built-in sequence trainers MUST explicitly confirm action_policy_enforced=True; never assume!
     if is_builtin_trainer and is_sequence:
@@ -762,7 +772,8 @@ def _is_action_policy_enforced(
             or cfg.get("per_target_monotone_signs")
         )
         return tabular_policy_applied
-    # 4. Custom sandbox_py / ONNX trainers: enforced when dry-run verified action_policy checks cleanly.
+    # 4. Custom sandbox_py / ONNX trainers: certified ONLY via host control_blind (1b) or host empirical
+    # counterfactual perturbation checks during dry-run (never untrusted metrics.json self-claims).
     return bool(isinstance(dry_run, Mapping) and dry_run.get("action_policy_checks_passed"))
 
 
@@ -2379,6 +2390,9 @@ ZERO_CELL_SKILL_EPS = 1e-6  # |cell skill| <= this counts as a zero-skill (naive
 ZERO_CELL_COLLAPSE_SHARE = 0.25  # check_candidate zero-cell collapse share floor on tasks with >= 4 cells
 ZERO_CELL_HARD_COLLAPSE_SHARE = 0.75  # >75% zero-skill cells ALWAYS hard-blocks even when task improves
 ZERO_CELL_IMPROVE_DOWNGRADE_MARGIN = 0.01  # task gain over naive/weak incumbent downgrading 25%-75% to warning
+ZERO_CELL_SUITE_DOWNGRADE_MAX_SHARE = 0.50  # max zero-skill share eligible for suite-aware warning downgrade
+ZERO_CELL_SUITE_DOWNGRADE_MIN_TASK_SCORE = -0.03  # minimum non-collapsed task score for suite-aware downgrade
+ZERO_CELL_SUITE_DOWNGRADE_MIN_SUITE_GAIN = 0.03  # min suite mean gain over naive incumbent for suite downgrade
 ZERO_CELL_MIN_CELLS = 4  # minimum cells on a task before zero-cell collapse gate applies
 HORIZON_ALIAS_TOL = 1e-12  # max|y[:, 0] - y[:, -1]| <= this flags identical h_min vs h_max horizon aliasing
 TEMPLATE_MONOLITH_HARD_MAX_LINES = 1200  # V31: per-file predictor.py advisory warning ceiling (no longer hard-blocking)
@@ -2567,63 +2581,58 @@ def _evaluate_standalone_artifact_ood_gate(
     calibration_pre_mean: float | None = None,
     calibration_uq_mean: float | None = None,
     blend_w: float | None = None,
+    blend_weight_curve: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate Mode B standalone artifact OOD & inference-safety gate.
+    """Evaluate Mode B standalone artifact OOD & inference-safety gate via the ``policy_contract`` SSoT.
 
-    Requires ``(action_policy_enforced or control_blind)`` AND ``blend_uq_gain > 0`` AND ``probe_passed``
-    for ``safe_for_inference=True``. Emits ``ood_overfit_warning`` and caps ``recommended_blend_w <= 0.25``
-    whenever ``calibration_pre_mean - calibration_uq_mean > 0.08``.
+    Computes the OOD cap ``recommended_blend_w <= 0.25`` FIRST, evaluates ``effective_blend_uq_gain`` at
+    the capped weight (using ``blend_weight_curve`` over ``w <= cap``), and then requires
+    ``(action_policy_enforced or control_blind)`` AND ``effective_blend_uq_gain > 0`` AND ``probe_passed``
+    for ``safe_for_inference=True``.
     """
 
-    policy_ok = bool(action_policy_enforced or control_blind)
-    buq_f = finite_float(blend_uq_gain)
-    gain_ok = buq_f is not None and buq_f > 0.0
-    if probe_passed is True or (standalone_action_probes_na and control_blind and blend_probe_safe is True):
-        probe_ok = True
-    elif probe_passed is False:
-        probe_ok = False
-    else:
-        probe_ok = not bool(tasks_have_probes)
+    from ..episodes.models.policy_contract import evaluate_artifact_inference_safety
 
-    unsafe_reasons: list[str] = []
-    if not policy_ok:
-        unsafe_reasons.append("action_policy_not_enforced_and_not_control_blind")
-    if not gain_ok:
-        unsafe_reasons.append("non_positive_blend_uq_gain")
-    if not probe_ok:
-        unsafe_reasons.append("probe_gate_not_passed")
-    safe_for_inference = bool(policy_ok and gain_ok and probe_ok)
-
+    safety = evaluate_artifact_inference_safety(
+        action_policy_enforced=bool(action_policy_enforced),
+        control_blind=bool(control_blind),
+        blend_uq_gain=blend_uq_gain,
+        probe_passed=probe_passed,
+        blend_probe_safe=blend_probe_safe,
+        standalone_action_probes_na=standalone_action_probes_na,
+        tasks_have_probes=tasks_have_probes,
+        calibration_pre_mean=calibration_pre_mean,
+        calibration_uq_mean=calibration_uq_mean,
+        blend_w=blend_w,
+        blend_weight_curve=blend_weight_curve,
+        has_action_policy=None,
+        require_positive_gain_when_missing=True,
+        pre_to_uq_drop_threshold=OOD_PRE_TO_UQ_DROP_THRESHOLD,
+        ood_max_blend_w=OOD_OVERFIT_MAX_BLEND_W,
+    )
     pre_f = finite_float(calibration_pre_mean)
     uq_f = finite_float(calibration_uq_mean)
-    pre_to_uq_drop = round(float(pre_f - uq_f), 4) if (pre_f is not None and uq_f is not None) else None
-    ood_overfit = bool(
-        pre_to_uq_drop is not None and (pre_f - uq_f) > OOD_PRE_TO_UQ_DROP_THRESHOLD + 1e-12  # type: ignore[operator]
-    )
-    raw_bw = finite_float(blend_w)
-    recommended_blend_w: float | None = round(float(raw_bw), 4) if raw_bw is not None else None
+    pre_to_uq_drop = safety["pre_to_uq_drop"]
+    recommended_blend_w = safety["recommended_blend_w"]
     ood_overfit_warning = ""
-    if ood_overfit:
-        assert pre_f is not None and uq_f is not None and pre_to_uq_drop is not None
-        if recommended_blend_w is None:
-            recommended_blend_w = OOD_OVERFIT_MAX_BLEND_W
-        else:
-            recommended_blend_w = round(min(float(recommended_blend_w), OOD_OVERFIT_MAX_BLEND_W), 4)
+    if safety["ood_overfit"] and pre_f is not None and uq_f is not None and pre_to_uq_drop is not None:
+        eff_rec_w = float(recommended_blend_w if recommended_blend_w is not None else OOD_OVERFIT_MAX_BLEND_W)
         ood_overfit_warning = (
             f"⚠ OOD 泛化衰减警报（pre→uq 下滑 {pre_to_uq_drop:+.4f} > {OOD_PRE_TO_UQ_DROP_THRESHOLD:.2f}："
             f"calibration_pre={pre_f:+.4f} → calibration_uq={uq_f:+.4f}）："
             f"已将推荐融合权重 recommended_blend_w 截顶至 ≤ {OOD_OVERFIT_MAX_BLEND_W:.2f}"
-            f"（{recommended_blend_w:.2f}）；"
+            f"（{eff_rec_w:.2f}）；"
             "请在模板 fit() 中调用 `ecogym_models.adapt_artifact_on_history(digest, history, spec, future=future)` "
             "+ `apply_artifact_calibration(preds, cal)` "
             "在目标任务自身可见历史上做严格因果在线重校准，避免冻结权重在未见留出任务塌陷。"
         )
     return {
-        "safe_for_inference": safe_for_inference,
+        "safe_for_inference": bool(safety["safe_for_inference"]),
         "recommended_blend_w": recommended_blend_w,
+        "effective_blend_uq_gain": safety["effective_blend_uq_gain"],
         "pre_to_uq_drop": pre_to_uq_drop,
         "ood_overfit_warning": ood_overfit_warning,
-        "unsafe_reasons": unsafe_reasons,
+        "unsafe_reasons": list(safety["unsafe_reasons"]),
     }
 WEAK_START_THRESHOLD = 0.05  # visible local score at/above which mid-tier anchoring risk can trigger
 ANCHORING_RISK_GAP_THRESHOLD = -0.015  # cand_local - agent_local_ref below this flags anchoring risk
@@ -3932,7 +3941,10 @@ def _template_monolith_check(
             f"（> 建议单文件预警线 {TEMPLATE_MODULE_WARN_LINES} 行；当前非原生总计 {total_user_lines} 行 / "
             f"硬上限 {TEMPLATE_TOTAL_HARD_MAX_LINES} 行），"
             '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽取为 `modules/<id>/`'
-            "（保留快速通道）或拆分至 `template/ecotk/*.py`，便于内循环阅读与局部迭代。",
+            "（保留快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数至已验 "
+            "`scope=\"predictor\"` 模块时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
+            "优先级 rank 1 严格低于 `improved`）"
+            "或拆分至 `template/ecotk/*.py`，便于内循环阅读与局部迭代。",
         )
 
     if total_user_lines > TEMPLATE_TOTAL_WARN_LINES and not total_unchanged:
@@ -4022,10 +4034,15 @@ def _zero_skill_cell_collapse_split(
 ) -> tuple[list[str], list[str]]:
     """Split per-task zero-skill-cell collapse findings into ``(blocking_tasks, warning_tasks)``.
 
-    Downgrades ``25%–75%`` zero-skill cells from hard blocker to warning when the task clearly improves
-    over a naive/weak incumbent (``t_sc >= inc_sc + 0.01``, ``coverage == 1.0``, zero runtime/model errors).
-    Keeps hard blocking whenever ``> 75%`` cells collapse, ``coverage < 1.0``, runtime/model errors occurred,
-    or the task does not improve meaningfully over a naive/weak incumbent (or breaks cells on a strong incumbent).
+    Downgrades zero-skill cells from hard blocker to diagnostic warning when:
+    1. Per-task improvement: ``25%–75%`` zero-skill cells on a task that clearly improves over a
+       naive/weak incumbent (``t_sc >= inc_sc + 0.01``, ``coverage == 1.0``, zero errors); OR
+    2. Suite-aware non-collapsed shrinkage: single isolated task with ``zero_share <= 50%``,
+       ``t_sc >= -0.03``, ``coverage == 1.0``, zero errors, AND suite mean gain over a naive
+       incumbent ``>= +0.03`` (with zero multi-task collapse and zero hard-collapsed tasks).
+
+    Keeps hard blocking whenever ``> 75%`` cells collapse, ``coverage < 1.0``, runtime/model errors
+    occurred, multi-task collapse occurred, or the suite/task fails the above criteria.
     """
 
     if not reports:
@@ -4047,8 +4064,49 @@ def _zero_skill_cell_collapse_split(
     if not cand_is_non_naive:
         return [], []
     ref_map = reference if isinstance(reference, Mapping) else {}
+
+    # Compute suite-level stats over eligible tasks to support suite-aware single-task downgrade
+    # while strictly preserving hard blocks for multi-task collapse, errors, low coverage, or >75% collapse.
+    suite_cand_scores: list[float] = []
+    suite_inc_scores: list[float] = []
+    suite_any_severe_collapse = False
+    for t_id_s, t_rep_s in sorted(reports.items()):
+        if not isinstance(t_rep_s, Mapping) or str(t_rep_s.get("status") or "") != "ok":
+            continue
+        if _is_empty_stage_report(t_rep_s):
+            continue
+        sc_s = finite_float(t_rep_s.get("score"))
+        if sc_s is not None:
+            suite_cand_scores.append(sc_s)
+            ref_s = ref_map.get(t_id_s) if isinstance(ref_map.get(t_id_s), Mapping) else None
+            inc_s = finite_float(ref_s.get("score")) if isinstance(ref_s, Mapping) else None
+            suite_inc_scores.append(inc_s if inc_s is not None else 0.0)
+            if sc_s < LOCAL_TASK_COLLAPSE_FLOOR - 1e-9:
+                suite_any_severe_collapse = True
+        cov_s = finite_float(t_rep_s.get("coverage"))
+        if cov_s is None or cov_s < 1.0 - 1e-9:
+            suite_any_severe_collapse = True
+        if (
+            bool(t_rep_s.get("errors"))
+            or int(t_rep_s.get("model_tool_error_count") or 0) > 0
+            or bool(t_rep_s.get("model_tool_errors"))
+        ):
+            suite_any_severe_collapse = True
+
+    suite_inc_mean = (
+        float(sum(suite_inc_scores) / len(suite_inc_scores)) if suite_inc_scores else 0.0
+    )
+    suite_cand_mean = (
+        float(sum(suite_cand_scores) / len(suite_cand_scores)) if suite_cand_scores else 0.0
+    )
+    suite_mean_gain = suite_cand_mean - suite_inc_mean
+    suite_is_naive_inc = bool(
+        suite_cand_scores and suite_inc_mean <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9
+    )
+
     blocking_tasks: list[str] = []
     warning_tasks: list[str] = []
+    suite_downgrade_candidates: list[tuple[str, str, str]] = []
     for t_id, t_rep in sorted(reports.items()):
         if not isinstance(t_rep, Mapping) or str(t_rep.get("status") or "") != "ok":
             continue
@@ -4097,7 +4155,7 @@ def _zero_skill_cell_collapse_split(
             or (inc_sc <= COLD_START_NAIVE_LOCAL_SCORE + 1e-9)
             or (not inc_task_non_naive)
         )
-        can_downgrade = (
+        can_task_downgrade = (
             zero_share <= ZERO_CELL_HARD_COLLAPSE_SHARE + 1e-9
             and inc_is_weak_or_naive
             and t_sc is not None
@@ -4105,12 +4163,40 @@ def _zero_skill_cell_collapse_split(
             and full_cov
             and not has_errors
         )
-        if can_downgrade:
+        can_suite_downgrade = (
+            zero_share <= ZERO_CELL_SUITE_DOWNGRADE_MAX_SHARE + 1e-9
+            and inc_is_weak_or_naive
+            and suite_is_naive_inc
+            and not suite_any_severe_collapse
+            and t_sc is not None
+            and t_sc >= ZERO_CELL_SUITE_DOWNGRADE_MIN_TASK_SCORE - 1e-9
+            and suite_mean_gain >= ZERO_CELL_SUITE_DOWNGRADE_MIN_SUITE_GAIN - 1e-9
+            and full_cov
+            and not has_errors
+        )
+        blk_lbl = f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%})"
+        if can_task_downgrade:
+            assert t_sc is not None
             warning_tasks.append(
                 f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%}, score={t_sc:+.4f})"
             )
+        elif can_suite_downgrade:
+            assert t_sc is not None
+            warn_lbl = (
+                f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%}, "
+                f"score={t_sc:+.4f}, suite_gain={suite_mean_gain:+.4f})"
+            )
+            suite_downgrade_candidates.append((t_id, blk_lbl, warn_lbl))
         else:
-            blocking_tasks.append(f"`{t_id}`({zero_cnt}/{len(cand_cell_skills)}={zero_share:.0%})")
+            blocking_tasks.append(blk_lbl)
+
+    # Multi-task collapse guard: only downgrade via suite-aware rule when strictly isolated
+    # (1 task eligible and zero hard-blocking zero-cell tasks elsewhere in the suite).
+    if len(suite_downgrade_candidates) == 1 and not blocking_tasks:
+        warning_tasks.append(suite_downgrade_candidates[0][2])
+    else:
+        for _tid, blk_lbl, _warn_lbl in suite_downgrade_candidates:
+            blocking_tasks.append(blk_lbl)
     return blocking_tasks, warning_tasks
 
 
@@ -4464,9 +4550,8 @@ def _build_train_prefix_schema_preview(benches: Sequence[Bench]) -> dict[str, An
         short_panel_advisory = (
             f"短轨迹/小窗口面板提示（全任务最高 p90_segment_len={max_p90_seg_len:.1f}、"
             f"总可用监督窗口 usable_windows={total_usable_windows}）："
-            "在此短面板/低样本量工况下，表格型梯度提升树或正则表格残差模型"
-            "（`lightgbm`/`catboost`/`tabm`/`realmlp`/`builtin_ridge_mlp`）"
-            "通常比深度长序列 Transformer 更稳健且不易过拟合；"
+            "在此短面板/低样本量工况下，低上下文表格模型、正则残差模型或因果核模型"
+            "通常比长回看窗口深度序列架构更稳健且不易过拟合；"
             "编写自定义脚本时可直接 `import ecogym_train_sdk` 复用宿主只读辅助原语"
             "并先调用 `dry_run_custom_trainer` 做零配额契约自检。"
         )
@@ -5766,8 +5851,10 @@ def bloat_warnings(staging: Path) -> list[str]:
                 f"当前 Mode A `modules/` 能力模块 {len(mod_dirs)} 个、"
                 f"template/ecotk/ 自定义辅助模块 {len(ecotk_helpers)} 个）。"
                 '建议将可跨任务复用的确定性清洗/校准/约束原语通过 `scaffold_module(..., scope="predictor")` '
-                "抽取为独立 `modules/<id>/`（保留自动快速通道），其余管线辅助逻辑拆分至 template/ecotk/*.py，"
-                "便于内循环快速阅读与局部迭代。"
+                "抽取为独立 `modules/<id>/`（保留自动快速通道；当在任 `predictor.py >= 500` 行且"
+                "抽离精简 `>= 30%` 行数时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
+                "优先级 rank 1 严格低于 `improved`），"
+                "其余管线辅助逻辑拆分至 template/ecotk/*.py，便于内循环快速阅读与局部迭代。"
             )
     return found
 
@@ -7312,11 +7399,14 @@ def _format_borderline_probe_warning(probe_agg: Mapping[str, Any] | None) -> str
     if not isinstance(probe_agg, Mapping):
         return None
     bl_list = probe_agg.get("borderline_probes")
-    min_m = finite_float(
-        probe_agg.get("min_compliance_margin")
-        if probe_agg.get("min_compliance_margin") is not None
-        else probe_agg.get("min_passing_compliance_margin")
-    )
+    pass_m = finite_float(probe_agg.get("min_passing_compliance_margin"))
+    if pass_m is not None:
+        min_m: float | None = pass_m if pass_m >= 0.0 else None
+    elif "min_passing_compliance_margin" not in probe_agg:
+        raw_legacy = finite_float(probe_agg.get("min_compliance_margin"))
+        min_m = raw_legacy if (raw_legacy is not None and raw_legacy >= 0.0) else None
+    else:
+        min_m = None
     valid_bl = [
         item
         for item in (bl_list if isinstance(bl_list, Sequence) and not isinstance(bl_list, (str, bytes)) else ())
@@ -7331,7 +7421,16 @@ def _format_borderline_probe_warning(probe_agg: Mapping[str, Any] | None) -> str
         )
     ]
     has_bl = bool(valid_bl)
-    if not has_bl and (min_m is None or min_m >= 0.05 - 1e-9):
+    if min_m is None and has_bl:
+        bl_margins = [
+            m
+            for item in valid_bl
+            if (m := finite_float(item.get("margin"))) is not None and m >= 0.0
+        ]
+        if bl_margins:
+            min_m = min(bl_margins)
+    borderline_margin = bool(min_m is not None and 0.0 <= min_m < 0.05 - 1e-9)
+    if not has_bl and not borderline_margin:
         return None
     valid_bl.sort(
         key=lambda p: (
@@ -8503,6 +8602,7 @@ def _project_hidden_runtime(
     worst_proj_ipc = 0.0
     blockers: list[str] = []
     warnings: list[str] = []
+    ipc_warnings: list[str] = []
 
     for tid, rep in sorted(reports.items()):
         if not isinstance(rep, Mapping) or str(rep.get("status") or "") != "ok":
@@ -8609,6 +8709,15 @@ def _project_hidden_runtime(
                 f"（投影至 {n_hidden} 起点达 {proj_ipc:.0f} 次，超过上限 {IPC_CALLS_PER_ORIGIN_HARD_CAP:.0f} 次/起点且 "
                 f"{PROJECTED_HIDDEN_IPC_HARD_CAP} 次总计）；请改用 `predict_tabular_batch` 批量推理或合并跨目标调用。"
             )
+        elif (mode_b or ipc_total > 0) and ipc_per_origin > 1.0 + 1e-9:
+            ipc_msg = (
+                f"⚠ 重复模型工具 IPC 提醒（非阻塞）：任务 `{tid}` 每起点平均发起 {ipc_per_origin:.2f} 次"
+                "模型推理 IPC 调用（> 1 次/起点，常见原因为把跨目标/跨时距共享的推理调用放在 `(target, h)` 循环内部）；"
+                "建议在 `forecast()` 外层按评估起点做原点级记忆化/单次批量调用，再在 `(target, h)` 循环内切片读取，"
+                "消除冗余跨进程往返开销。"
+            )
+            ipc_warnings.append(ipc_msg)
+            warnings.append(ipc_msg)
 
     return {
         "tasks": per_task,
@@ -8617,8 +8726,9 @@ def _project_hidden_runtime(
         "worst_ipc_calls_per_origin": round(worst_ipc_per_origin, 2) if worst_ipc_task else None,
         "worst_ipc_task": worst_ipc_task or None,
         "worst_projected_hidden_ipc": round(worst_proj_ipc) if worst_ipc_task else None,
+        "ipc_advisory": ipc_warnings[0] if ipc_warnings else None,
         "blockers": blockers[:3],
-        "warnings": warnings[:3],
+        "warnings": warnings[:4],
     }
 
 
@@ -10623,7 +10733,9 @@ class EvolverTools:
                  "低摩擦生成一个合法的纯 CPU Mode A 能力模块脚手架"
                  "（`modules/<module_id>/{module.toml, impl.py, contract_test.py}`），"
                  "使用 `ecogym.module/1` 规范枚举并自带可通过 `validate_modules` 与 `contract_test.py` 的最小模板；"
-                 "`scope=\"predictor\"` 保留自动快速通道，默认不覆盖已存在模块（显式传 `overwrite=true` 才覆盖）。",
+                 "`scope=\"predictor\"` 保留自动快速通道（在任 `predictor.py >= 500` 行时抽取精简 `>= 30%` 行数"
+                 "可走 `pareto_modularize` 非劣化通道采纳，即使 `Δ ≈ 0`），默认不覆盖已存在模块"
+                 "（显式传 `overwrite=true` 才覆盖）。",
                  {"type": "object",
                   "required": ["module_id", "kind", "scope", "root_cause_class", "summary"],
                   "properties": {
@@ -14725,9 +14837,15 @@ class EvolverTools:
                     smoke["projected_hidden_task"] = proj_rt["worst_projected_hidden_task"]
                 if proj_rt.get("worst_ipc_calls_per_origin") is not None:
                     smoke["ipc_calls_per_origin"] = proj_rt["worst_ipc_calls_per_origin"]
+                if proj_rt.get("ipc_advisory"):
+                    smoke["ipc_calls_per_origin_warning"] = proj_rt["ipc_advisory"]
                 if predictor_code_changed:
                     problems.extend(proj_rt.get("blockers") or ())
-                    warnings.extend(proj_rt.get("warnings") or ())
+                    for pw in proj_rt.get("warnings") or ():
+                        if pw not in warnings:
+                            warnings.append(pw)
+                    if proj_rt.get("ipc_advisory") and proj_rt["ipc_advisory"] not in warnings:
+                        warnings.append(proj_rt["ipc_advisory"])
                 timeout_tasks: list[str] = []
                 if predictor_code_changed:
                     rt_blockers, timeout_tasks = self._validate_template_runtime_and_quadratic_blockers(
@@ -18313,13 +18431,20 @@ class EvolverTools:
                                 (raw_var_dir / "modules").is_dir()
                                 and not (raw_var_dir / "modules").is_symlink()
                             )
-                            if has_inc_mods or has_var_mods:
+                            needs_ecotk_stage = (
+                                not (vdir / "ecotk").is_dir() and self._resolve_parent_ecotk_dir() is not None
+                            )
+                            if has_inc_mods or has_var_mods or needs_ecotk_stage:
                                 with tempfile.TemporaryDirectory(
                                     prefix="ecogym-invmods-", dir=scratch_root()
                                 ) as mtmp:
                                     m_folder = Path(mtmp)
+                                    m_tpl = m_folder / "template"
+                                    if needs_ecotk_stage:
+                                        copy_tree(vdir, m_tpl)
+                                        self._stage_variant_ecotk(vdir, m_tpl)
                                     self._stage_variant_modules(
-                                        raw_var_dir, vdir, m_folder / "template", m_folder
+                                        raw_var_dir, vdir, m_tpl, m_folder
                                     )
                                     merged_mods = (
                                         (m_folder / "modules")
@@ -18331,7 +18456,9 @@ class EvolverTools:
                                         {"reference_schema": ref_schema_scr, "modules_dir": merged_mods},
                                     )
                                     inv_scr = run_schema_renaming_invariance_probe(
-                                        vdir, self.runtime, **inv_kw_scr
+                                        m_tpl if needs_ecotk_stage else vdir,
+                                        self.runtime,
+                                        **inv_kw_scr,
                                     )
                             else:
                                 inv_kw_scr = _filter_optional_kwargs(
@@ -18434,6 +18561,7 @@ class EvolverTools:
                 "origin_mutation_warning",
                 "local_smoke_degraded_advisory",
                 "projected_hidden_runtime_warning",
+                "ipc_calls_per_origin_warning",
                 "ecotk_sync_hint",
                 "sibling_duplicate_warning",
                 "noop_edit_warning",
@@ -18992,6 +19120,65 @@ class EvolverTools:
                         + (f"会话剩下的时间不够，{'、'.join(skipped)} 没有试（status 为 skipped，不计入次数）："
                            "现在就把最好的结果做成候选，写好提案，用 check_candidate 检查。" if skipped else "")}
 
+    def _resolve_parent_ecotk_dir(self) -> Path | None:
+        """Locate the sibling ``template/ecotk/`` package from incumbent, archived bases, or active candidates."""
+
+        inc_root = getattr(getattr(self, "incumbent", None), "root", None)
+        if isinstance(inc_root, Path):
+            inc_ecotk = inc_root / "template" / "ecotk"
+            if inc_ecotk.is_dir() and not inc_ecotk.is_symlink() and any(inc_ecotk.glob("*.py")):
+                return inc_ecotk
+        for b_lbl in sorted(set(getattr(self, "bases", {}).values())):
+            b_h = getattr(self, "archived", {}).get(b_lbl)
+            b_root = getattr(b_h, "root", None)
+            if isinstance(b_root, Path):
+                b_ecotk = b_root / "template" / "ecotk"
+                if b_ecotk.is_dir() and not b_ecotk.is_symlink() and any(b_ecotk.glob("*.py")):
+                    return b_ecotk
+        work_dir = getattr(self, "work", None)
+        if isinstance(work_dir, Path):
+            for cand_name in getattr(self, "names", ()):
+                c_ecotk = work_dir / "candidates" / str(cand_name) / "template" / "ecotk"
+                if c_ecotk.is_dir() and not c_ecotk.is_symlink() and any(c_ecotk.glob("*.py")):
+                    return c_ecotk
+        return None
+
+    def _stage_variant_ecotk(self, source: Path, template: Path) -> bool:
+        """Auto-stage unchanged sibling ``template/ecotk/`` files into ``template/ecotk`` without clobbering edits."""
+
+        parent_ecotk = self._resolve_parent_ecotk_dir()
+        if parent_ecotk is None:
+            return False
+        dest_ecotk = template / "ecotk"
+        if dest_ecotk.is_symlink():
+            return False
+        if not dest_ecotk.exists():
+            copy_tree(parent_ecotk, dest_ecotk)
+            return True
+        if not dest_ecotk.is_dir():
+            return False
+        copied_any = False
+        src_root = parent_ecotk.resolve()
+        for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+            base_dir = Path(dirpath)
+            dirnames[:] = [
+                d for d in sorted(dirnames) if not d.startswith(".") and not (base_dir / d).is_symlink()
+            ]
+            rel_dir = base_dir.relative_to(src_root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                src_file = base_dir / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                dst_file = dest_ecotk / rel_dir / fname
+                if dst_file.exists() or dst_file.is_symlink():
+                    continue
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_file, dst_file)
+                copied_any = True
+        return copied_any
+
     def _stage_variant_modules(self, raw_source: Path, source: Path, template: Path, folder: Path) -> None:
         """Inherit incumbent ``modules/`` and overlay any ``variants/<name>/modules/`` into ``folder/modules``."""
 
@@ -19056,6 +19243,7 @@ class EvolverTools:
         )
         try:
             copy_tree(source, template)
+            self._stage_variant_ecotk(source, template)
             self._stage_variant_modules(raw_source, source, template, folder)
             cand_dig = tpl_digest or _effective_template_digest(
                 template, fallback_harness_root=getattr(getattr(self, "incumbent", None), "root", None)
@@ -19230,6 +19418,7 @@ class EvolverTools:
         try:
             try:
                 copy_tree(source, template)
+                self._stage_variant_ecotk(source, template)
                 self._stage_variant_modules(raw_source, source, template, folder)
             except (HarnessError, OSError) as error:
                 return {"name": name, "status": "invalid", "problem": str(error)}, None
@@ -19347,10 +19536,14 @@ class EvolverTools:
                 res["projected_hidden_seconds"] = proj_rt["worst_projected_hidden_seconds"]
             if proj_rt.get("worst_ipc_calls_per_origin") is not None:
                 res["ipc_calls_per_origin"] = proj_rt["worst_ipc_calls_per_origin"]
+            if proj_rt.get("ipc_advisory"):
+                res["ipc_calls_per_origin_warning"] = proj_rt["ipc_advisory"]
             if proj_rt.get("blockers"):
                 res["projected_hidden_runtime_blocker"] = proj_rt["blockers"][0]
             elif proj_rt.get("warnings"):
-                res["projected_hidden_runtime_warning"] = proj_rt["warnings"][0]
+                non_ipc_warns = [w for w in proj_rt["warnings"] if w != proj_rt.get("ipc_advisory")]
+                if non_ipc_warns:
+                    res["projected_hidden_runtime_warning"] = non_ipc_warns[0]
             rt_blks_s, _ = self._validate_template_runtime_and_quadratic_blockers(reports)
             for r_blk in rt_blks_s:
                 if "O(T²)" in r_blk and "quadratic_probe_blocker" not in res:
@@ -24703,6 +24896,13 @@ class EvolverTools:
                         parsed_m = json.loads(metrics_path.read_text(encoding="utf-8"))
                         if isinstance(parsed_m, dict):
                             custom_metrics = jsonable(parsed_m)
+                            # V40 RC-P1-1 / V35 WS-5: strip untrusted custom-script self-claims before
+                            # manifest persistence; host verification certifies policy enforcement exclusively.
+                            if "action_policy_enforced" in custom_metrics:
+                                custom_metrics["script_claimed_action_policy_enforced"] = custom_metrics.pop(
+                                    "action_policy_enforced"
+                                )
+                            custom_metrics.pop("compiled_policy_proof", None)
                 except (OSError, ValueError):
                     pass
 
@@ -27738,6 +27938,39 @@ class EvolverTools:
             eval_metrics["contract_version"] = stamped_contract_version
             eval_metrics["action_policy_enforced"] = bool(policy_enforced)
             eval_metrics["has_action_policy"] = has_requested_policy
+            if not is_builtin_trainer and has_requested_policy:
+                from ..episodes.models.policy_contract import (
+                    CompiledPolicyProof,
+                    control_blind_enforces_action_policy,
+                )
+
+                cb_cert = bool(
+                    eff_control_blind
+                    and control_blind_enforces_action_policy(
+                        eff_action_policy,
+                        control_mask=eff_control_mask,
+                        control_blind=True,
+                        action_columns=action_cols_train if train_data else None,
+                    )
+                )
+                dry_obj = train_out.get("contract_dry_run") if isinstance(train_out, Mapping) else None
+                emp_cert = bool(isinstance(dry_obj, Mapping) and dry_obj.get("action_policy_checks_passed"))
+                if policy_enforced and cb_cert:
+                    custom_mech = "control_blind_mask"
+                    custom_reasons: tuple[str, ...] = ()
+                elif policy_enforced and emp_cert:
+                    custom_mech = "empirical_perturbation_verified"
+                    custom_reasons = ()
+                else:
+                    custom_mech = "none"
+                    custom_reasons = ("custom_trainer_unverified_policy",)
+                eval_metrics["compiled_policy_proof"] = CompiledPolicyProof(
+                    enforced=bool(policy_enforced),
+                    policy_requested=True,
+                    trainer=str(trainer_label),
+                    mechanism=custom_mech,
+                    reasons=custom_reasons,
+                ).to_dict()
             action_policy_warning = ""
             if has_requested_policy and not policy_enforced:
                 action_policy_warning = (
@@ -27775,9 +28008,21 @@ class EvolverTools:
                     eval_metrics.get("calibration_uq_mean"), eval_result.get("mean")
                 ),
                 blend_w=_coalesce_finite(eval_result.get("blend_w"), eval_metrics.get("blend_w")),
+                blend_weight_curve=(
+                    eval_result.get("blend_weight_curve")
+                    if isinstance(eval_result.get("blend_weight_curve"), Sequence)
+                    and not isinstance(eval_result.get("blend_weight_curve"), (str, bytes))
+                    else (
+                        eval_metrics.get("blend_weight_curve")
+                        if isinstance(eval_metrics.get("blend_weight_curve"), Sequence)
+                        and not isinstance(eval_metrics.get("blend_weight_curve"), (str, bytes))
+                        else None
+                    )
+                ),
             )
             safe_for_inference = bool(ood_gate["safe_for_inference"])
             recommended_blend_w = ood_gate["recommended_blend_w"]
+            effective_blend_uq_gain = ood_gate.get("effective_blend_uq_gain")
             ood_overfit_warning = str(ood_gate["ood_overfit_warning"] or "")
             pre_to_uq_drop = ood_gate["pre_to_uq_drop"]
             eval_with_online_adaptation: dict[str, Any] | None = None
@@ -27907,6 +28152,12 @@ class EvolverTools:
                                 calibration_pre_mean=finite_float(adapt_res.get("pre_mean")),
                                 calibration_uq_mean=finite_float(adapt_res.get("mean")),
                                 blend_w=finite_float(adapt_res.get("blend_w")),
+                                blend_weight_curve=(
+                                    adapt_res.get("blend_weight_curve")
+                                    if isinstance(adapt_res.get("blend_weight_curve"), Sequence)
+                                    and not isinstance(adapt_res.get("blend_weight_curve"), (str, bytes))
+                                    else None
+                                ),
                             )
                             frozen_buq = _coalesce_finite(
                                 eval_result.get("blend_uq_gain"), eval_metrics.get("blend_uq_gain")
@@ -27964,6 +28215,8 @@ class EvolverTools:
         if recommended_blend_w is not None:
             eval_metrics["recommended_blend_w"] = recommended_blend_w
             eval_metrics["blend_w_hint"] = recommended_blend_w
+        if effective_blend_uq_gain is not None:
+            eval_metrics["effective_blend_uq_gain"] = effective_blend_uq_gain
         if pre_to_uq_drop is not None:
             eval_metrics["pre_to_uq_drop"] = pre_to_uq_drop
         if ood_overfit_warning:
@@ -30573,15 +30826,20 @@ def template_warnings(reports: dict[str, dict[str, Any]], reference: dict[str, d
             found.append(
                 f"可编辑性提醒：template/predictor.py 单文件已达 {len(lines)} 行且未拆分辅助模块（含 `modules/`），"
                 '建议将跨任务复用的确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/`'
-                "（保留自动快速通道）或拆分至 `template/ecotk/*.py` / 标记 `# EVOLVE-BLOCK` 槽位，"
+                "（保留自动快速通道；当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数至已验 "
+                "`scope=\"predictor\"` 模块时，即使 `Δ ≈ 0` 也可走 `pareto_modularize` 非劣化通道采纳，"
+                "优先级 rank 1 严格低于 `improved`）"
+                "或拆分至 `template/ecotk/*.py` / 标记 `# EVOLVE-BLOCK` 槽位，"
                 "降低内循环局部修改时触发 NameError/作用域错误的概率。"
             )
-        elif len(lines) > 500:
+        elif len(lines) >= PREDICTOR_MODULARIZE_HINT_LINES:
             found.append(
                 f"可编辑性提醒：template/predictor.py 主文件已达 {len(lines)} 行"
-                f"（已拆分 {len(helper_py)} 个辅助模块、{len(mod_dirs)} 个 Mode A `modules/` 能力模块），"
-                '建议继续把独立确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/` '
-                "或拆分至子模块，避免主文件过度膨胀拖累内循环修改效率。"
+                f"（≥ {PREDICTOR_MODULARIZE_HINT_LINES} 行；已拆分 {len(helper_py)} 个辅助模块、"
+                f"{len(mod_dirs)} 个 Mode A `modules/` 能力模块），"
+                '建议把独立确定性原语通过 `scaffold_module(..., scope="predictor")` 抽离至 `modules/<id>/` '
+                "——当在任 `predictor.py >= 500` 行且抽离精简 `>= 30%` 行数并满足非劣化约束时，"
+                "即使 `Δ ≈ 0` 也可触发 `pareto_modularize` 通道采纳（rank 1，严格低于 `improved`，保留自动快速通道）。"
             )
     slowest_task = ""
     slowest_sec = 0.0
@@ -32290,15 +32548,20 @@ def brief(*, generation: int, suite: SuiteSpec, tasks: Sequence[TaskSpec], bench
         "（`scope` 取 `predictor`/`agent_tool`/`shared`/`audit_rule`，`scope=\"predictor\"` 保留快速通道），"
         "`predictor`/`shared` 自动挂载为 `harness_modules` 供 `predictor.py` 导入，"
         "`agent_tool`/`shared` 通过沙箱 MCP 暴露给内循环；"
-        "`check_candidate` 会运行模块契约自测与黑盒真实 Schema 列名置换不变性探针。",
+        "`check_candidate` 会运行模块契约自测与黑盒真实 Schema 列名置换不变性探针；"
+        "**`pareto_modularize` 通道**：当在任 `template/predictor.py >= 500` 行且候选将 `>= 30%` 行数抽离到"
+        "已通过校验的 `scope=\"predictor\"` 模块并满足非劣化与全部硬门控时，即使 `Δ ≈ 0` 也可被采纳"
+        "（优先级 rank 1，严格低于 `improved`，且保留快速通道）。",
         *(
             [
-                f"- **模块化抽取提示（非阻塞）**：当前在任 `template/predictor.py` 已达 {inc_pred_lines} 行"
-                f"（>{PREDICTOR_MODULARIZE_HINT_LINES} 行）；建议将跨任务复用的确定性规则、变换、校准或约束原语"
-                "通过 `scaffold_module(..., scope=\"predictor\")` 抽取为独立 `modules/<id>/` 模块"
-                "（`scope=\"predictor\"` 保留快速通道且便于洁净重写复用）。",
+                f"- **模块化抽取提示（非阻塞 · 可触发 `pareto_modularize`）**："
+                f"当前在任 `template/predictor.py` 已达 {inc_pred_lines} 行"
+                f"（≥ {PREDICTOR_MODULARIZE_HINT_LINES} 行）；将跨任务复用的确定性规则、变换、校准或约束原语"
+                '通过 `scaffold_module(..., scope="predictor")` 抽取为独立 `modules/<id>/` 模块'
+                "并精简 `predictor.py >= 30%` 行数，"
+                "即使 `Δ ≈ 0` 也可走 `pareto_modularize`（rank 1，严格低于 `improved`，保留快速通道）洁净落地。",
             ]
-            if inc_pred_lines > PREDICTOR_MODULARIZE_HINT_LINES
+            if inc_pred_lines >= PREDICTOR_MODULARIZE_HINT_LINES
             else []
         ),
         "- 用 `check_candidate` 检查每个候选。没有通过检查、与在任版本或以往比较过的版本相同的候选不会运行；"
