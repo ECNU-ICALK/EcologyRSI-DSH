@@ -135,7 +135,9 @@ EVOLVE_FIELDS = {"harness": str, "generations": _int, "candidates": _int, "repea
                  "enabled_models": _id_tuple, "model_device": str, "model_train_seconds": _float,
                  "model_max_trains_per_gen": _int,
                  "deadline_unix": _float, "holdout_verify_reserve_seconds": _float,
-                 "auto_verify_on_finish": _flag}
+                 "auto_verify_on_finish": _flag,
+                 "auto_rollover": _flag, "rollover_session_hours": _float,
+                 "max_rollovers": _int, "parent_run_id": str, "rollover_index": _int}
 DEFAULT_MODEL_ACQUIRE_ENABLED = True
 DEFAULT_MODEL_PRETRAINED_ENABLED = False
 DEFAULT_MODEL_TRAINING_ENABLED = True
@@ -193,6 +195,8 @@ ROUTES = (
     Route("GET", "evolutions", "evolutions", "进化", "进化运行列表"),
     Route("POST", "evolutions", "start_evolution", "进化",
           "在后台开始一次进化（任务组、起点、代数、候选、回合、模型…）", status=201, body=True),
+    Route("POST", "evolutions/reconcile-rollovers", "reconcile_rollovers_api", "进化",
+          "检查持久化账本中因时间上限结束且需自动续跑的运行，幂等启动链式续跑会话", body=True),
     Route("GET", "evolutions/{run}", "evolution", "进化",
           "一次进化运行：各代、候选与比较、验证、训练任务的参考成绩、起点是哪些运行进化出来的、后端会不会自动继续它"),
     Route("GET", "evolutions/{run}/evolver/{generation}", "evolver_session", "进化",
@@ -826,6 +830,7 @@ class Service:
         self._benches: dict[str, Bench] = {}
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()  # guards _errors, _resume_notes, _model_checks
+        self._rollover_lock = threading.Lock()  # serializes idempotent auto-rollover checks & launches
         self._jobs = threading.RLock()  # held from "is it running?" until the new thread is registered
         self._starting: set[str] = set()  # in-flight start_evolution probes (outside _jobs)
         self._starting_done = threading.Condition(self._jobs)
@@ -1094,12 +1099,15 @@ class Service:
         with self._state_lock:
             errors_snapshot = list(self._errors.items())
         errors_by_run = dict(errors_snapshot)
+        children_by_parent = self._rollover_children_by_parent(views)
         runs = []
         for rid in order:
             view = views.get(rid)
             if view is None:
                 continue
             item = summary(view, spent.get(rid))
+            if not item.get("rollover_child_run_id") and rid in children_by_parent:
+                item["rollover_child_run_id"] = children_by_parent[rid]
             item["active"] = self._alive(item["run_id"])
             item["verifying"] = self._alive(item["run_id"], verifying=True)
             item["stale"] = not item["active"] and self._stale(view)
@@ -1137,6 +1145,10 @@ class Service:
                 if cached is None:
                     raise ApiError(HTTPStatus.NOT_FOUND, f"no evolution run {run_id}")
                 view = copy.deepcopy(cached)
+                if not view.get("rollover_child_run_id"):
+                    linked_child = self._rollover_children_by_parent(self._evo_views).get(run_id)
+                    if linked_child:
+                        view["rollover_child_run_id"] = linked_child
                 spent = copy.deepcopy(self._evo_spent.get(run_id))
                 ep_refs = dict(self._ep_refs)
                 ep_meta: dict[str, tuple[Any, Any]] = {}
@@ -1331,8 +1343,10 @@ class Service:
         stop = threading.Event()
 
         def work() -> None:
+            completed_cleanly = False
             try:
                 evolution.run(run_id, stop=stop.is_set)
+                completed_cleanly = True
             except Exception as error:  # logged as evolve_failed by the loop
                 with self._state_lock:
                     self._errors[run_id] = f"{type(error).__name__}: {error}"
@@ -1340,6 +1354,12 @@ class Service:
                 with self._jobs:  # a finished run keeps no benches or predictions in memory
                     if self._evolutions.get(run_id) is evolution:
                         del self._evolutions[run_id], self._stops[run_id], self._threads[run_id]
+            if completed_cleanly and not self._closing.is_set():
+                try:
+                    self._maybe_trigger_rollover(run_id)
+                except Exception as error:
+                    with self._state_lock:
+                        self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
 
         thread = threading.Thread(target=work, name=run_id, daemon=True)
         self._stops[run_id] = stop
@@ -1602,9 +1622,327 @@ class Service:
                 "every_seconds": AUTO_RESUME_EVERY, "checked_at": note.get("at"),
                 "waiting_for": note.get("waiting_for"), "error": note.get("error")}
 
+    @staticmethod
+    def _rollover_children_by_parent(views: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+        """Map ``parent_run_id -> child_run_id`` across folded ledger views (covering both explicit
+        ``rollover_triggered`` events and child ``parent_run_id`` links)."""
+
+        children: dict[str, str] = {}
+        for rid, view in views.items():
+            if not isinstance(view, Mapping):
+                continue
+            explicit_child = view.get("rollover_child_run_id")
+            if isinstance(explicit_child, str) and explicit_child.strip():
+                children[rid] = explicit_child.strip()
+        for rid, view in views.items():
+            if not isinstance(view, Mapping):
+                continue
+            cfg_map = view.get("config") if isinstance(view.get("config"), Mapping) else {}
+            parent = view.get("parent_run_id") or cfg_map.get("parent_run_id")
+            if isinstance(parent, str) and parent.strip() and parent.strip() not in children:
+                children[parent.strip()] = rid
+        return children
+
+    @staticmethod
+    def _format_rollover_label(base_label: str, rollover_index: int) -> str:
+        cleaned = re.sub(r"\s*\[rollover\s+#\d+\]\s*$", "", str(base_label or "").strip())
+        tag = f"[rollover #{rollover_index}]"
+        if not cleaned:
+            return tag
+        max_base = max(0, 200 - len(tag) - 1)
+        return f"{cleaned[:max_base]} {tag}".strip()
+
+    def rollover_eligible(
+        self,
+        view: Mapping[str, Any],
+        *,
+        all_views: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the chained rollover launch plan if ``view`` qualifies for automatic continuation, else None.
+
+        Triggers strictly when:
+        1. ``status == "finished"`` and ``result["reason"] == "wall_clock_deadline"``;
+        2. ``last_generation < planned_generations``;
+        3. ``auto_rollover is True`` and ``rollover_index < max_rollovers``;
+        4. If ``auto_verify_on_finish`` is enabled and the suite has holdout tasks, holdout verification
+           has settled (completed or durably failed) and is no longer actively verifying;
+        5. No child run already has ``parent_run_id == run_id`` (and ``rollover_child_run_id`` is unset);
+        6. No active or non-stale running evolution already exists on the same suite/chain.
+        """
+
+        from .evolution import EvolveConfig
+        from .evolution.fold import finished_rounds
+
+        run_id = str(view.get("run_id") or "").strip()
+        if not run_id or view.get("status") != "finished":
+            return None
+        result = view.get("result")
+        if not isinstance(result, Mapping) or str(result.get("reason") or "") != "wall_clock_deadline":
+            return None
+        if self._alive(run_id) or self._alive(run_id, verifying=True):
+            return None
+        with self._jobs:
+            if f"resuming:{run_id}" in self._starting:
+                return None
+        try:
+            cfg = EvolveConfig.from_dict(dict(view.get("config") or {}))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not bool(cfg.auto_rollover):
+            return None
+        prev_idx = int(cfg.rollover_index or 0)
+        if prev_idx >= int(cfg.max_rollovers):
+            return None
+        raw_planned = result.get("planned_generations")
+        planned_gens = (
+            int(raw_planned)
+            if isinstance(raw_planned, int) and not isinstance(raw_planned, bool) and raw_planned > 0
+            else int(cfg.generations)
+        )
+        raw_last = result.get("last_generation")
+        if isinstance(raw_last, int) and not isinstance(raw_last, bool):
+            last_gen = int(raw_last)
+        else:
+            done_gens = [int(r.get("generation") or 0) for r in finished_rounds(view)]
+            last_gen = max(done_gens) if done_gens else -1
+        if last_gen >= planned_gens:
+            return None
+        remaining_gens = max(1, planned_gens - max(0, last_gen))
+
+        suite_obj = view.get("suite") if isinstance(view.get("suite"), Mapping) else {}
+        suite_id = str(suite_obj.get("id") or cfg.suite or "").strip()
+        holdout_tasks = int(suite_obj.get("holdout_tasks") or 0)
+        if not suite_id:
+            return None
+
+        if bool(cfg.auto_verify_on_finish) and holdout_tasks > 0:
+            ver = view.get("verification") if isinstance(view.get("verification"), Mapping) else {}
+            held = ver.get("holdout")
+            failures = ver.get("failures") if isinstance(ver.get("failures"), Mapping) else {}
+            holdout_settled = (
+                (isinstance(held, Mapping) and held.get("complete") is not False)
+                or bool(failures.get("holdout"))
+            )
+            if not holdout_settled:
+                return None
+
+        if view.get("rollover_child_run_id"):
+            return None
+        views_map = all_views if all_views is not None else {}
+        children = self._rollover_children_by_parent(views_map)
+        if run_id in children:
+            return None
+
+        for other_id, other_view in views_map.items():
+            if other_id == run_id or not isinstance(other_view, Mapping):
+                continue
+            other_suite_obj = other_view.get("suite") if isinstance(other_view.get("suite"), Mapping) else {}
+            other_cfg = other_view.get("config") if isinstance(other_view.get("config"), Mapping) else {}
+            other_suite = str(other_suite_obj.get("id") or other_cfg.get("suite") or "").strip()
+            if other_suite != suite_id:
+                continue
+            if self._alive(other_id) or self._alive(other_id, verifying=True):
+                return None
+            with self._jobs:
+                if f"resuming:{other_id}" in self._starting:
+                    return None
+            if other_view.get("status") == "running" and not self._stale(dict(other_view)):
+                return None
+
+        seed_obj = view.get("seed") if isinstance(view.get("seed"), Mapping) else {}
+        prev_incumbent = str(view.get("incumbent") or seed_obj.get("digest") or "").strip()
+        if not prev_incumbent:
+            return None
+        return {
+            "parent_run_id": run_id,
+            "suite": suite_id,
+            "harness": prev_incumbent,
+            "generations": remaining_gens,
+            "planned_generations": planned_gens,
+            "last_generation": last_gen,
+            "rollover_index": prev_idx + 1,
+            "rollover_session_hours": float(cfg.rollover_session_hours),
+            "max_rollovers": int(cfg.max_rollovers),
+        }
+
+    def _maybe_trigger_rollover(
+        self,
+        run_id: str,
+        *,
+        dry: bool = False,
+        concurrency: int | None = None,
+        rollover_session_hours: float | None = None,
+        max_rollovers: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Idempotently launch a chained continuation session after a ``wall_clock_deadline`` finish.
+
+        Acquires ``self._rollover_lock``, re-reads the ledger to confirm no child already exists for
+        ``run_id`` and no active evolution is running on the same suite/chain, starts the child session
+        via ``start_evolution``, and records a durable ``rollover_triggered`` link on ``run_id``.
+        """
+
+        with self._rollover_lock:
+            if self._closing.is_set():
+                return None
+            with Ledger(self.ledger_path) as ledger:
+                self._sync_read_model(ledger)
+            with self._cache_lock:
+                all_views = {rid: copy.deepcopy(v) for rid, v in self._evo_views.items()}
+            view = all_views.get(run_id)
+            if view is None:
+                return None
+            plan = self.rollover_eligible(view, all_views=all_views)
+            if plan is None:
+                return None
+            eff_hours = (
+                float(rollover_session_hours)
+                if rollover_session_hours is not None
+                and math.isfinite(float(rollover_session_hours))
+                and float(rollover_session_hours) > 0.0
+                else float(plan["rollover_session_hours"])
+            )
+            eff_max_rollovers = (
+                int(max_rollovers)
+                if max_rollovers is not None and int(max_rollovers) >= 0
+                else int(plan["max_rollovers"])
+            )
+            if int(plan["rollover_index"]) > eff_max_rollovers:
+                return None
+            if dry:
+                return {
+                    **plan,
+                    "rollover_session_hours": eff_hours,
+                    "max_rollovers": eff_max_rollovers,
+                    "triggered": False,
+                }
+
+            parent_cfg = dict(view.get("config") or {})
+            child_body: dict[str, Any] = {}
+            for key in EVOLVE_FIELDS:
+                if key in parent_cfg and parent_cfg[key] is not None:
+                    child_body[key] = parent_cfg[key]
+            if isinstance(parent_cfg.get("limits"), Mapping):
+                child_body["limits"] = dict(parent_cfg["limits"])
+            if isinstance(parent_cfg.get("timeouts"), Mapping):
+                child_body["timeouts"] = dict(parent_cfg["timeouts"])
+
+            child_deadline = time.time() + eff_hours * 3600.0
+            child_body.update({
+                "suite": plan["suite"],
+                "label": self._format_rollover_label(str(view.get("label") or ""), int(plan["rollover_index"])),
+                "harness": plan["harness"],
+                "use_prior_runs": True,
+                "generations": int(plan["generations"]),
+                "deadline_unix": child_deadline,
+                "auto_rollover": True,
+                "rollover_session_hours": eff_hours,
+                "max_rollovers": eff_max_rollovers,
+                "parent_run_id": run_id,
+                "rollover_index": int(plan["rollover_index"]),
+            })
+            if concurrency is not None and int(concurrency) >= 1:
+                child_body["concurrency"] = int(concurrency)
+
+            started = self.start_evolution(child_body)
+            child_run_id = str(started["run_id"])
+            with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                ledger.append(
+                    run_id,
+                    "rollover_triggered",
+                    {
+                        "child_run_id": child_run_id,
+                        "parent_run_id": run_id,
+                        "rollover_index": int(plan["rollover_index"]),
+                        "parent_incumbent": plan["harness"],
+                        "remaining_generations": int(plan["generations"]),
+                        "rollover_session_hours": eff_hours,
+                        "deadline_unix": child_deadline,
+                    },
+                )
+            self._broadcaster.wake()
+            return {
+                **plan,
+                "child_run_id": child_run_id,
+                "rollover_session_hours": eff_hours,
+                "max_rollovers": eff_max_rollovers,
+                "deadline_unix": child_deadline,
+                "triggered": True,
+            }
+
+    def reconcile_rollovers(
+        self,
+        *,
+        dry: bool = False,
+        concurrency: int | None = None,
+        rollover_session_hours: float | None = None,
+        max_rollovers: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan persisted ledger runs and launch chained continuation sessions for any eligible
+        ``wall_clock_deadline`` runs that ended with remaining generations and ``auto_rollover=True``."""
+
+        with Ledger(self.ledger_path) as ledger:
+            self._sync_read_model(ledger)
+        with self._cache_lock:
+            order = list(reversed(self._evo_order))
+            views = {rid: copy.deepcopy(v) for rid, v in self._evo_views.items()}
+        triggered: list[dict[str, Any]] = []
+        for rid in order:
+            view = views.get(rid)
+            if view is None or self.rollover_eligible(view, all_views=views) is None:
+                continue
+            try:
+                res = self._maybe_trigger_rollover(
+                    rid,
+                    dry=dry,
+                    concurrency=concurrency,
+                    rollover_session_hours=rollover_session_hours,
+                    max_rollovers=max_rollovers,
+                )
+            except ApiError as error:
+                triggered.append({"parent_run_id": rid, "triggered": False, "error": str(error)})
+                continue
+            if res is not None:
+                triggered.append(res)
+                if res.get("triggered"):
+                    with Ledger(self.ledger_path) as ledger:
+                        self._sync_read_model(ledger)
+                    with self._cache_lock:
+                        views = {k: copy.deepcopy(v) for k, v in self._evo_views.items()}
+        return triggered
+
+    def reconcile_rollovers_api(self, body: dict[str, Any]) -> dict[str, Any]:
+        """HTTP endpoint for startup/on-demand rollover reconciliation against the persisted ledger."""
+
+        dry = _flag(body.get("dry")) if body.get("dry") not in (None, "") else False
+        concurrency: int | None = None
+        rollover_session_hours: float | None = None
+        max_rollovers: int | None = None
+        try:
+            if body.get("concurrency") not in (None, ""):
+                concurrency = _int(body["concurrency"])
+                if concurrency < 1:
+                    raise ValueError("concurrency must be a positive integer")
+            if body.get("rollover_session_hours") not in (None, ""):
+                rollover_session_hours = _float(body["rollover_session_hours"])
+                if rollover_session_hours <= 0.0:
+                    raise ValueError("rollover_session_hours must be positive")
+            if body.get("max_rollovers") not in (None, ""):
+                max_rollovers = _int(body["max_rollovers"])
+                if max_rollovers < 0:
+                    raise ValueError("max_rollovers must be non-negative")
+        except (TypeError, ValueError) as error:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{type(error).__name__}: {error}") from None
+        items = self.reconcile_rollovers(
+            dry=dry,
+            concurrency=concurrency,
+            rollover_session_hours=rollover_session_hours,
+            max_rollovers=max_rollovers,
+        )
+        return {"rollovers": items}
+
     def auto_resume(self) -> None:
-        """Every ``AUTO_RESUME_EVERY`` seconds, from ``AUTO_RESUME_DELAY`` after the start: ``resume_stopped``.
-        ``ecogym serve`` runs this in a thread; ``close`` ends it."""
+        """Every ``AUTO_RESUME_EVERY`` seconds, from ``AUTO_RESUME_DELAY`` after the start: ``resume_stopped``
+        and ``reconcile_rollovers``. ``ecogym serve`` runs this in a thread; ``close`` ends it."""
 
         self.auto_resuming = True
         if self._closing.wait(AUTO_RESUME_DELAY):
@@ -1615,6 +1953,13 @@ class Service:
                 for item in self.resume_stopped():
                     if item.get("resumed"):
                         print(f"ecogym: resumed {item['run_id']} by itself ({item['why']})", flush=True)
+                for item in self.reconcile_rollovers():
+                    if item.get("triggered"):
+                        print(
+                            f"ecogym: auto-rollover {item['parent_run_id']} -> {item['child_run_id']} "
+                            f"(index={item['rollover_index']}, remaining_gens={item['generations']})",
+                            flush=True,
+                        )
             except Exception:  # a scan that fails is tried again at the next one
                 traceback.print_exc()
             if self._closing.wait(AUTO_RESUME_EVERY):
@@ -1741,6 +2086,12 @@ class Service:
                         if self._verifying.get(run_id) is threading.current_thread():
                             self._verifying.pop(run_id, None)
                             self._cancels.pop(run_id, None)
+                if kind == "holdout" and not self._closing.is_set():
+                    try:
+                        self._maybe_trigger_rollover(run_id)
+                    except Exception as error:
+                        with self._state_lock:
+                            self._errors[f"rollover:{run_id}"] = f"{type(error).__name__}: {error}"
 
             with self._state_lock:
                 self._errors.pop(run_id, None)

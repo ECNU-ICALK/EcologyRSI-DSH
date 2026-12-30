@@ -45,7 +45,7 @@ def _default_bootstrap_max_steps_from_core() -> int:
     return 3
 
 
-DEFAULT_RELEASE = "v39"
+DEFAULT_RELEASE = "v40"
 MODE_A_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb"
 MODE_B_TEMPLATE = "colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb"
 SRC_TARBALL_REL = "dist/ecogym-src-v16-final.tar.gz"
@@ -116,20 +116,17 @@ FORBIDDEN_EXT_LIB_TERMS: tuple[str, ...] = (
 )
 
 _RELEASE_BANNER_SUMMARY = (
-    "基于 V37–V38 七路全量实跑逐条法医审计完成 P0-1..P0-4、P1-1..P1-3 与 P2-1..P2-2 根因闭环——"
-    "V39 落地全套/多数重度 calibration_pre 崩塌门控（单任务偶发退化降级预警不再误杀全套收益）"
-    "与 Draft 局部/外层分数严格隔离、"
-    "统一单控制器 429 AIMD（默认保底≥2并发、低档快速恢复、"
-    "STREAM_TIMEOUT<LOCAL_QUEUE_MAX_WAIT<CALL_TIMEOUT 与年龄保序队列）"
-    "及 clean exit=0 keep_start 防误判、非退化强模板采纳纳入 trivial_doc_edit 与低 N 随机基线展宽定向刷新（0.10）、"
-    "真实尺度（fit_len≥320）列名置换不变性探针 + Mode B 确定性 ecogym_models 桩 + "
-    "显式 target_covariate_pairings 与 antipatch 3 字符词干扫描、"
-    "100% 封顶不变性探针豁免误报与主动控制预警优先；"
-    "Mode B 落地通配符 action_policy 仅作用于 action 列、control_blind=True 结构化策略认证、"
-    "跨会话持久化 failed_packages ABI 预检、零配额 dry_run_custom_trainer 与只读 ecogym_train_sdk 宿主原语；"
-    "外循环落地经验失败率缩放留出预留、收尾期延迟非必要 VOI 复测、"
-    "variants/ 模块脚手架继承与 pareto_modularize 兜底通道、"
-    "以及 records.is_same_run_reuse 保留跨运行 Gen-0 复用证据。"
+    "基于 V37–V39 十二路实跑全量法医审计与对抗复核完成 V40 根因闭环——"
+    "全线默认升级 24h 目标预算（消除 10.5h 硬编码陷阱与 L4 静默 11h 截断，改为显式可选 ECOGYM_COLAB_L4_SAFE_CAP_HOURS，"
+    "deadline 从进化正式启动时刻起算不再扣除 20 分钟装包耗时）并落地 Service 级幂等自动跨会话链式续跑"
+    "（wall_clock_deadline 且留出验证落定后立即以在任冠军与 use_prior_runs=True 启动下一 24h 会话，"
+    "重启自动账本对账续跑）；"
+    "修复留出预留双倍计入健康慢流 p90 的问题（retry_mult 严格由观察到的失败/超时/饱和率驱动）、"
+    "冷启动朴素种子接力尺度对齐（模板对模板排序晋级随机终轮）、"
+    "崩溃评审会话丢弃宿主占位/未校验槽位仅保留已验证候选、"
+    "确定性非退化强模板对称门控豁免单任务在任幸运尖峰（严格拦截候选真退化）、"
+    "Gen-0 非原厂/续跑种子不变性预检与连续 3 轮同因 no_candidates 熔断器、"
+    "以及 candidate_proposed/round_planned 标志位一致性。"
 )
 _V31_BANNER_SUMMARY = _RELEASE_BANNER_SUMMARY
 
@@ -153,11 +150,11 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · 温室控制单域 Mode A CPU 纯 Harness 版"
             "（greenhouse.control.climate@1 · 并发 12 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · CPU High-RAM）"
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) 温室控制单域 Mode A 纯Harness自进化 "
-            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+SE校准内循环+10.5h自动留出验证（可配置）)"
+            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -168,11 +165,11 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · 温室控制单域 Mode B GPU 自主建模版"
             "（greenhouse.control.climate@1 · 并发 8 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · NVIDIA GPU）"
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) 温室控制单域 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+SE校准内循环+10.5h自动留出验证（可配置）)"
+            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -183,11 +180,11 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · NEON 湖泊生态 Mode A CPU 纯 Harness 版"
             "（aquatics.neon.daily@1 · 并发 12 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · CPU High-RAM）"
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) NEON湖泊生态 Mode A 纯Harness自进化 "
-            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+完整气象+10.5h自动留出验证（可配置）)"
+            "(并发12 · 8训2留出 · 去官僚门控+无棘轮探针+完整气象+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -198,11 +195,11 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · NEON 湖泊生态 Mode B GPU 自主建模版"
             "（aquatics.neon.daily@1 · 并发 8 · 8 训 2 留出 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · NVIDIA GPU）"
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) NEON湖泊生态 Mode B 自主建模自进化 "
-            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+完整气象+10.5h自动留出验证（可配置）)"
+            "(并发8 · 8训2留出 · Chronos预训练激活+保号融合+完整气象+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -213,11 +210,11 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · 微宇宙控制世界模型 @2 Mode A CPU 纯 Harness 版"
             "（microcosm.control.world_model@2 · 并发 12 · 4 训 2 留出物理孔隔离 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · CPU High-RAM）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · CPU High-RAM）"
         ),
         evo_label_template=(
             "Colab CPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode A 纯Harness自进化 "
-            "(并发12 · 4训2留出物理孔隔离 · 去官僚门控+无棘轮探针+SE校准内循环+10.5h自动留出验证（可配置）)"
+            "(并发12 · 4训2留出物理孔隔离 · 去官僚门控+无棘轮探针+SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
     ReleaseVariant(
@@ -228,11 +225,12 @@ RELEASE_VARIANTS: tuple[ReleaseVariant, ...] = (
         h1_template=(
             "# EcologyRSI-DSH {rel} ({sha}) · 微宇宙控制世界模型 @2 Mode B GPU 自主建模版"
             "（microcosm.control.world_model@2 · 并发 8 · 4 训 2 留出物理孔隔离 · "
-            "Sage-S2.1-Flash-Data · 10.5h自动留出验证（可配置） · NVIDIA L4 GPU）"
+            "Sage-S2.1-Flash-Data · 24h目标预算+自动续跑留出验证（可配置） · NVIDIA GPU）"
         ),
         evo_label_template=(
             "Colab GPU · {rel} ({sha}) 微宇宙控制世界模型@2 Mode B 自主建模自进化 "
-            "(并发8 · 4训2留出物理孔隔离 · Chronos预训练激活+保号融合+SE校准内循环+10.5h自动留出验证（可配置）)"
+            "(并发8 · 4训2留出物理孔隔离 · Chronos预训练激活+保号融合+"
+            "SE校准内循环+24h目标预算+自动续跑留出验证（可配置）)"
         ),
     ),
 )
@@ -637,7 +635,7 @@ def _has_best_effort_chronos_install(cell2_src: str) -> bool:
 
 
 def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
-    """Verify Colab execution contracts: 10.5h deadline, defaults, durable verify guard & Mode B ABI/replay."""
+    """Verify Colab execution contracts: 24h default + auto-rollover, durable verify guard & Mode B ABI/replay."""
 
     errors: list[str] = []
     try:
@@ -663,15 +661,27 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
 
     if "if ver < 16:" not in c1_src:
         errors.append(f"{nb_path}:cell1: _find_bundle_in_persist_dirs must allow v16+ without an upper version cap")
+    if not re.search(
+        r'os\.environ\.get\("ECOGYM_COLAB_MAX_HOURS",\s*"24\.0"\)',
+        c3_src,
+    ):
+        errors.append(f"{nb_path}:cell3: ECOGYM_COLAB_MAX_HOURS must default to '24.0' via os.environ.get")
     if "ECOGYM_COLAB_MAX_HOURS" not in c4_src:
         errors.append(f"{nb_path}:cell4: missing ECOGYM_COLAB_MAX_HOURS")
     elif not re.search(
-        r'ECOGYM_COLAB_MAX_HOURS\s*=\s*float\(os\.environ\.get\("ECOGYM_COLAB_MAX_HOURS",\s*"10\.5"\)\)',
+        r'ECOGYM_COLAB_MAX_HOURS\s*=\s*float\(os\.environ\.get\("ECOGYM_COLAB_MAX_HOURS",\s*"24\.0"\)\)',
         c4_src,
     ):
-        errors.append(f"{nb_path}:cell4: ECOGYM_COLAB_MAX_HOURS must default to '10.5' via os.environ.get")
-    if not re.search(r"deadline_unix\s*=\s*born\s*\+\s*ECOGYM_COLAB_MAX_HOURS\s*\*\s*3600\.0", c4_src):
-        errors.append(f"{nb_path}:cell4: deadline_unix must use born + ECOGYM_COLAB_MAX_HOURS * 3600.0")
+        errors.append(f"{nb_path}:cell4: ECOGYM_COLAB_MAX_HOURS must default to '24.0' via os.environ.get")
+    if not re.search(r"time\.time\(\)\s*\+\s*ECOGYM_COLAB_MAX_HOURS\s*\*\s*3600\.0", c4_src):
+        errors.append(
+            f"{nb_path}:cell4: deadline_unix must be computed from evolution start time "
+            "(time.time() + ECOGYM_COLAB_MAX_HOURS * 3600.0), not subtracting VM setup overhead"
+        )
+    if "ECOGYM_AUTO_ROLLOVER" not in c4_src or "ECOGYM_MAX_ROLLOVERS" not in c4_src:
+        errors.append(f"{nb_path}:cell4: missing ECOGYM_AUTO_ROLLOVER / ECOGYM_MAX_ROLLOVERS rollover controls")
+    if "ECOGYM_CHAIN_HARNESS" not in c4_src or "rollover_child_run_id" not in c4_src:
+        errors.append(f"{nb_path}:cell4: missing ECOGYM_CHAIN_HARNESS / rollover_child_run_id chain tracking")
     if "--no-auto-resume" not in c3_src:
         errors.append(
             f"{nb_path}:cell3: ecogym serve must pass --no-auto-resume so Cell 4 owns deadline-refreshed resume"
@@ -694,6 +704,18 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
     except Exception as exc:
         errors.append(f"{nb_path}:cell4: failed to extract static _BASE_EVOLVE_CFG/DOMAIN_EVOLVE_CFGS ({exc})")
         return errors
+
+    if base_cfg.get("auto_rollover") is not True:
+        errors.append(f"{nb_path}:cell4: _BASE_EVOLVE_CFG must set auto_rollover=True")
+    if float(base_cfg.get("rollover_session_hours") or 0.0) != 24.0:
+        errors.append(
+            f"{nb_path}:cell4: _BASE_EVOLVE_CFG must set rollover_session_hours=24.0, "
+            f"got {base_cfg.get('rollover_session_hours')!r}"
+        )
+    if int(base_cfg.get("max_rollovers") or 0) != 8:
+        errors.append(
+            f"{nb_path}:cell4: _BASE_EVOLVE_CFG must set max_rollovers=8, got {base_cfg.get('max_rollovers')!r}"
+        )
 
     base_boot = base_cfg.get("bootstrap_max_steps")
     if (
@@ -734,10 +756,14 @@ def validate_colab_contracts(nb_path: Path, *, is_mode_b: bool) -> list[str]:
                 f"{nb_path}:cell4: Mode B must set model_pretrained_enabled=True, "
                 f"got {base_cfg.get('model_pretrained_enabled')!r}"
             )
-        if "ECOGYM_COLAB_ALLOW_OVER_11H" not in c4_src or "ECOGYM_COLAB_MAX_HOURS > 11.0" not in c4_src:
+        if "ECOGYM_COLAB_L4_SAFE_CAP_HOURS" not in c4_src or "ECOGYM_COLAB_MAX_HOURS > 11.0" not in c4_src:
             errors.append(
-                f"{nb_path}:cell4: Mode B must guard ECOGYM_COLAB_MAX_HOURS > 11.0 on 12h L4 runtimes "
-                "(with ECOGYM_COLAB_ALLOW_OVER_11H opt-in override)"
+                f"{nb_path}:cell4: Mode B must expose opt-in ECOGYM_COLAB_L4_SAFE_CAP_HOURS (default 0) "
+                "and print a clear Drive-sync + rollover note when ECOGYM_COLAB_MAX_HOURS > 11.0"
+            )
+        if "ECOGYM_COLAB_MAX_HOURS = 11.0" in c4_src:
+            errors.append(
+                f"{nb_path}:cell4: Mode B must NOT silently hard-clamp ECOGYM_COLAB_MAX_HOURS = 11.0"
             )
     else:
         if base_cfg.get("model_pretrained_enabled") is not False:

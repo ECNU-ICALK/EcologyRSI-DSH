@@ -74,13 +74,21 @@ EVENT_KINDS = frozenset({
     "outage_started",  # a model service stopped answering: no session starts until it answers again
     "outage_ended",
     "evolve_resumed",  # who continued a stopped run (a person, or the service by itself) and why it had stopped
+    "rollover_triggered",  # idempotent record linking a finished wall_clock_deadline run to its chained child session
 })
 SCORED_STATUSES = (
     "finished",
     "timeout",
     "tool_loop_aborted",
 )  # agent ran; unrecovered tool_loop_aborted is retried/excluded via infra_valid
-AFTER_FINISH = frozenset({"holdout_verified", "sealed_task", "sealed_verified", "verify_failed", "adoption_checked"})
+AFTER_FINISH = frozenset({
+    "holdout_verified",
+    "sealed_task",
+    "sealed_verified",
+    "verify_failed",
+    "adoption_checked",
+    "rollover_triggered",
+})
 _EVOLVER_SIDE_FIELDS = {
     "evolver_note": "notes",
     "evolver_screen": "screens",
@@ -191,12 +199,35 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
     if not events or events[0].kind != START:
         raise ValueError("an evolution run starts with evolve_started")
     start = events[0]
+    _start_cfg = start.body.get("config") if isinstance(start.body.get("config"), Mapping) else {}
+    _raw_parent = start.body.get("parent_run_id", _start_cfg.get("parent_run_id"))
+    _parent_run_id = str(_raw_parent).strip() if isinstance(_raw_parent, str) and _raw_parent.strip() else None
+    _raw_ridx = start.body.get("rollover_index", _start_cfg.get("rollover_index", 0))
+    _rollover_index = int(_raw_ridx) if isinstance(_raw_ridx, int) and not isinstance(_raw_ridx, bool) else 0
+    _auto_rollover = bool(start.body.get("auto_rollover", _start_cfg.get("auto_rollover", False)))
+    _raw_rhours = start.body.get("rollover_session_hours", _start_cfg.get("rollover_session_hours", 24.0))
+    _rollover_session_hours = (
+        float(_raw_rhours)
+        if isinstance(_raw_rhours, (int, float))
+        and not isinstance(_raw_rhours, bool)
+        and math.isfinite(float(_raw_rhours))
+        and float(_raw_rhours) > 0.0
+        else 24.0
+    )
+    _raw_max_r = start.body.get("max_rollovers", _start_cfg.get("max_rollovers", 8))
+    _max_rollovers = int(_raw_max_r) if isinstance(_raw_max_r, int) and not isinstance(_raw_max_r, bool) else 8
     view: dict[str, Any] = {
         "run_id": start.run_id,
         "started_at": start.at,
         "updated_at": events[-1].at,
         "status": "running",
         **start.body,
+        "parent_run_id": _parent_run_id,
+        "rollover_index": _rollover_index,
+        "auto_rollover": _auto_rollover,
+        "rollover_session_hours": _rollover_session_hours,
+        "max_rollovers": _max_rollovers,
+        "rollover_child_run_id": None,
         "rounds": [],
         "bootstrap_steps": [],
         "bootstrap_frontier": [],
@@ -235,6 +266,12 @@ def fold(events: Sequence[Event]) -> dict[str, Any]:
         body = event.body
         if view["status"] == "finished" and event.kind not in AFTER_FINISH:
             view["ignored_after_finish"] = view.get("ignored_after_finish", 0) + 1
+            continue
+        if event.kind == "rollover_triggered":
+            child_id = body.get("child_run_id") or body.get("rollover_child_run_id")
+            if isinstance(child_id, str) and child_id.strip():
+                view["rollover_child_run_id"] = child_id.strip()
+                view["rollover_triggered_at"] = event.at
             continue
         if event.kind == "adoption_checked":  # attached to the round that adopted, whenever the check ran
             view["adoption_checks"] = [*view.get("adoption_checks", []), body]
@@ -986,7 +1023,20 @@ def summary(
                      **({"last_failure": dict(v_last_fail)} if isinstance(v_last_fail, Mapping) else {})},
         "adoption_gains": [item.get("delta") for item in view["adoptions"]],
         "ended_early": bool(view.get("ended_early")),
+        "finish_reason": result.get("reason"),
         "auto_verify_on_finish": bool(view["config"].get("auto_verify_on_finish", True)),
+        "parent_run_id": view.get("parent_run_id"),
+        "rollover_index": int(view.get("rollover_index") or 0),
+        "auto_rollover": bool(view.get("auto_rollover", view["config"].get("auto_rollover", False))),
+        "rollover_session_hours": float(
+            view.get("rollover_session_hours") or view["config"].get("rollover_session_hours") or 24.0
+        ),
+        "max_rollovers": int(
+            view.get("max_rollovers")
+            if view.get("max_rollovers") is not None
+            else view["config"].get("max_rollovers", 8)
+        ),
+        "rollover_child_run_id": view.get("rollover_child_run_id"),
         "error": summary_error,
         **({"verify_error_type": verify_error_type} if verify_error_type else {}),
         **boot_meta,

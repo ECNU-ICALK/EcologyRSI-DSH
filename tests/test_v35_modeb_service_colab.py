@@ -1150,7 +1150,7 @@ class TestV35H16M10ServiceDurabilityLeaseAndColab(unittest.TestCase):
         import dataclasses
 
         rel = _load_release_module()
-        self.assertEqual(rel.DEFAULT_RELEASE, "v39")
+        self.assertEqual(rel.DEFAULT_RELEASE, "v40")
         expected_bsteps = max(
             2,
             int(next(f.default for f in dataclasses.fields(EvolveConfig) if f.name == "bootstrap_max_steps")),

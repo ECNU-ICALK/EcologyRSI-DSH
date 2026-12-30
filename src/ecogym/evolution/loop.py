@@ -119,6 +119,7 @@ from ..episodes.models import (
     validate_model_tools_config,
 )
 from ..episodes.models.acquire import AcquiredResourceRegistry
+from ..episodes.module_runner import run_schema_renaming_invariance_probe
 from ..episodes.outcome import (
     classify_episode_outcome,
     episode_has_accepted_submission,
@@ -207,6 +208,7 @@ from .evolver import (
     SIMILAR_EDITS,
     EvolverSettings,
     _effective_template_digest,
+    _extract_reference_schema_for_invariance_probe,
     _forecast_digest,
     copy_tree,
     edit_lines,
@@ -539,6 +541,180 @@ INCUMBENT_REUSE_MAX_AGE_ROUNDS = 4  # refresh reused template-kept incumbent epi
 INCUMBENT_POOL_MAX_AGE_GENS = 4  # prefer incumbent pool replicates within this generation age window to limit drift
 STOCHASTIC_INCUMBENT_REUSE_MAX_AGE = 2  # shorter refresh horizon for agent-edited (non-template-kept) incumbents
 STOCHASTIC_INCUMBENT_MIN_POOL_REPS = 4  # top up stochastic incumbents (1 rep/task) until n_pool >= 4/task
+CONSECUTIVE_NO_CANDIDATES_CIRCUIT_BREAKER = 3  # stop cleanly after >=3 consecutive identical-blocker dead rounds
+_CRASHED_PLACEHOLDER_MARKERS = (
+    "宿主生成的占位提案",
+    "评审没有写提案",
+)
+
+
+def _classify_no_candidates_blocker(problem_text: str) -> str:
+    """Map a candidate rejection problem line to a canonical, domain-agnostic blocker family."""
+
+    low = str(problem_text or "").strip().lower()
+    if not low:
+        return "unspecified"
+    if any(tok in low for tok in ("invariance", "renam", "不变性", "列名置换", "schema_renaming")):
+        return "schema_invariance"
+    if any(tok in low for tok in ("probe", "探针", "active_control", "主动控制")):
+        return "probe_gate"
+    if any(tok in low for tok in ("diagnostic", "诊断", "violation")):
+        return "diagnostic_gate"
+    if "calibration_pre" in low or "pre_collapse" in low:
+        return "calibration_pre"
+    if "zero_cell" in low or "zero_skill" in low or "零技能" in low:
+        return "zero_cell"
+    if "local_smoke_degraded" in low or "smoke" in low:
+        return "local_smoke_degraded"
+    if "duplicate" in low or "内容相同" in low or "指纹完全一致" in low:
+        return "duplicate"
+    if "unchanged" in low or "未修改" in low:
+        return "unchanged"
+    if "crashed_session_unverified_placeholder" in low or "占位提案" in low:
+        return "crashed_placeholder"
+    if any(tok in low for tok in ("syntaxerror", "nameerror", "typeerror", "importerror", "traceback", "exception")):
+        return "syntax_or_runtime"
+    head = low.split(":", 1)[0].split("：", 1)[0].strip()
+    return head[:48] if head else "other"
+
+
+def _round_no_candidates_blocker_family(round_: Mapping[str, Any]) -> str:
+    """Extract a canonical blocker-family signature for a ``no_candidates`` round."""
+
+    families: set[str] = set()
+    for cand in round_.get("candidates") or ():
+        if not isinstance(cand, Mapping):
+            continue
+        probs = cand.get("problems") or ()
+        if isinstance(probs, Sequence) and not isinstance(probs, (str, bytes)) and probs:
+            for prob in probs:
+                families.add(_classify_no_candidates_blocker(str(prob)))
+        elif cand.get("status") not in (None, "proposed", "passed", "adopted"):
+            families.add(str(cand.get("status") or "rejected").strip().lower())
+    for st in round_.get("relay_stages") or ():
+        if not isinstance(st, Mapping):
+            continue
+        for rej in st.get("rejected") or ():
+            if not isinstance(rej, Mapping):
+                continue
+            probs = rej.get("problems") or ()
+            if isinstance(probs, Sequence) and not isinstance(probs, (str, bytes)) and probs:
+                for prob in probs:
+                    families.add(_classify_no_candidates_blocker(str(prob)))
+            elif rej.get("status") or rej.get("reason"):
+                families.add(str(rej.get("reason") or rej.get("status")).strip().lower())
+    if not families:
+        return "empty_evolver_output"
+    return "+".join(sorted(families))
+
+
+def _consecutive_no_candidates_blocker_streak(view: Mapping[str, Any]) -> tuple[int, str | None]:
+    """Count trailing consecutive ``no_candidates`` finished rounds sharing an identical blocker family."""
+
+    rounds = finished_rounds(view, include_gen0=False)
+    if not rounds:
+        return 0, None
+    streak = 0
+    expected_family: str | None = None
+    for rd in reversed(rounds):
+        if rd.get("adopted") is not None or str(rd.get("outcome") or "") != "no_candidates":
+            break
+        fam = _round_no_candidates_blocker_family(rd)
+        if expected_family is None:
+            expected_family = fam
+            streak = 1
+        elif fam == expected_family:
+            streak += 1
+        else:
+            break
+    return streak, expected_family
+
+
+def _extract_seed_invariance_advisory(
+    view: Mapping[str, Any],
+    incumbent_digest: str,
+) -> dict[str, Any] | None:
+    """Return any persisted ``seed_invariance_migration_required`` advisory matching ``incumbent_digest``."""
+
+    inc_d = str(incumbent_digest or "").strip()
+    for note in reversed(view.get("notes") or ()):
+        if not isinstance(note, Mapping):
+            continue
+        adv = note.get("seed_invariance_migration_required")
+        if not isinstance(adv, Mapping):
+            continue
+        adv_dig = str(adv.get("seed_digest") or "").strip()
+        if not inc_d or not adv_dig or adv_dig == inc_d:
+            return dict(adv)
+    return None
+
+
+def _render_seed_invariance_advisory_note(advisory: Mapping[str, Any] | None) -> str:
+    """Format a concise domain-agnostic migration advisory when a chained/non-stock seed fails invariance."""
+
+    if not isinstance(advisory, Mapping) or not advisory:
+        return ""
+    keys = [str(k) for k in (advisory.get("world_a_only_keys") or ()) if str(k).strip()][:12]
+    divs = [str(d) for d in (advisory.get("top_divergences") or ()) if str(d).strip()][:6]
+    max_diff = finite_float(advisory.get("max_abs_diff"))
+    lines = [
+        "## Seed Schema-Invariance Migration Required (`seed_invariance_migration_required`)",
+        "- Pre-check detected that the starting non-stock/chained seed fails the real-schema column-renaming "
+        "invariance probe against the active suite's reference schema.",
+        "- **Action required BEFORE incremental tuning**: remove literal column-name / prefix-stem branching "
+        "in `template/predictor.py` (and helpers) and resolve columns strictly through `spec['targets']`, "
+        "`spec['columns']` roles, `spec['future_pairings']`, and `spec['target_covariate_pairings']`.",
+    ]
+    if max_diff is not None:
+        lines.append(f"- Observed World-A vs World-B `max_abs_diff`: `{max_diff:.6g}`.")
+    if keys:
+        lines.append(f"- World-A-only literal keys accessed: `{', '.join(keys)}`.")
+    if divs:
+        lines.append(f"- Top divergences: `{'; '.join(divs)}`.")
+    err = str(advisory.get("error") or "").strip()
+    if err:
+        lines.append(f"- Probe error detail: `{err[:240]}`.")
+    return "\n".join(lines) + "\n"
+
+
+def _filter_crashed_session_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """On a crashed evolver session, drop unverified or host-placeholder candidate slots while keeping
+    strictly verified completed slots (preventing crashed stub slots from taxing Bonferroni alpha)."""
+
+    cleaned: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for raw_item in candidates:
+        item = dict(raw_item)
+        if str(item.get("status") or "") != "proposed":
+            cleaned.append(item)
+            continue
+        proposal_txt = str(item.get("proposal") or "").strip()
+        is_placeholder = (
+            not proposal_txt
+            or any(marker in proposal_txt for marker in _CRASHED_PLACEHOLDER_MARKERS)
+        )
+        smoke = item.get("smoke")
+        smoke_ok = (
+            isinstance(smoke, Mapping)
+            and bool(smoke)
+            and str(smoke.get("status") or "ok").strip().lower() == "ok"
+        )
+        has_problems = bool(item.get("problems"))
+        explicit_unverified = item.get("ok") is False or item.get("checked") is False
+        if is_placeholder or not smoke_ok or has_problems or explicit_unverified:
+            reason = (
+                "crashed_session_unverified_placeholder: evolver session crashed before completing/verifying "
+                f"candidate `{item.get('name', '?')}` "
+                f"({'placeholder/missing proposal' if is_placeholder else 'unverified local check'}); dropped."
+            )
+            item["status"] = "crashed_unverified_dropped"
+            item["ok"] = False
+            item["problems"] = [*list(item.get("problems") or ()), reason]
+            dropped.append(str(item.get("name") or "?"))
+        cleaned.append(item)
+    return cleaned, dropped
 
 
 _MODEL_SEP = re.compile(r"[,，]")
@@ -606,12 +782,18 @@ class EvolveConfig:
     deadline_unix: float | None = None  # optional host wall-clock deadline (Unix seconds) for graceful wind-down
     holdout_verify_reserve_seconds: float = 2400.0  # seconds reserved before deadline_unix for final holdout verify
     auto_verify_on_finish: bool = False  # automatically run verify_holdout on final incumbent when run finishes
+    auto_rollover: bool = False  # automatically launch a chained continuation session on wall_clock_deadline
+    rollover_session_hours: float = 24.0  # wall-clock target budget (hours) for each chained rollover session
+    max_rollovers: int = 8  # maximum chained auto-rollover sessions after the root run
+    parent_run_id: str | None = None  # run_id of preceding session in a rollover chain
+    rollover_index: int = 0  # 0 for root run, k+1 for chained rollover continuation
 
     def __post_init__(self) -> None:
         int_fields = (
             self.generations, self.repeats, self.concurrency, self.retries,
             self.candidates, self.beam_width, self.relay_stages, self.relay_batch, self.relay_candidates,
             self.tokens, self.evolver_tokens, self.model_max_trains_per_gen, self.bootstrap_max_steps,
+            self.max_rollovers, self.rollover_index,
         )
         if any(isinstance(v, bool) or not isinstance(v, int) for v in int_fields):
             raise ValueError("integer config fields must be integers, not booleans")
@@ -626,6 +808,7 @@ class EvolveConfig:
                 self.model_pretrained_enabled,
                 self.model_training_enabled,
                 self.auto_verify_on_finish,
+                self.auto_rollover,
             )
         ):
             raise ValueError("boolean config fields must be booleans")
@@ -635,11 +818,21 @@ class EvolveConfig:
             self.outage_minutes,
             self.model_train_seconds,
             self.holdout_verify_reserve_seconds,
+            self.rollover_session_hours,
         )
         if any(isinstance(v, bool) or not is_finite(v) for v in float_fields):
             raise ValueError("minute and timing budgets must be finite numbers")
         if self.holdout_verify_reserve_seconds < 0:
             raise ValueError("holdout_verify_reserve_seconds must be a finite number of seconds, 0 or more")
+        if self.rollover_session_hours <= 0:
+            raise ValueError("rollover_session_hours must be a positive finite number of hours")
+        if self.max_rollovers < 0 or self.rollover_index < 0:
+            raise ValueError("max_rollovers and rollover_index must be non-negative integers")
+        if self.parent_run_id is not None:
+            if not isinstance(self.parent_run_id, str):
+                raise ValueError("parent_run_id must be a string or None")
+            cleaned_parent = self.parent_run_id.strip()
+            object.__setattr__(self, "parent_run_id", cleaned_parent or None)
         if self.deadline_unix is not None and (
             isinstance(self.deadline_unix, bool)
             or not is_finite(self.deadline_unix)
@@ -4560,10 +4753,25 @@ class Evolution:
         except (Cancelled, KeyboardInterrupt):
             raise
         except Exception as exc:
+            err_type = type(exc).__name__
+            err_msg = str(exc)
+            err_text = f"verification failed: {err_type}: {err_msg}"
+            with contextlib.suppress(Exception), Ledger(self.ledger_path) as ledger:
+                ledger.append(
+                    run_id,
+                    "verify_failed",
+                    {
+                        "kind": "holdout",
+                        "stage": None,
+                        "error_type": err_type,
+                        "message": err_msg[:1000],
+                        "error": err_text[:1000],
+                    },
+                )
             return {
                 **result,
                 "holdout_verified": False,
-                "holdout_verification_error": f"{type(exc).__name__}: {exc}"[:1000],
+                "holdout_verification_error": f"{err_type}: {err_msg}"[:1000],
             }
         self._notify("holdout_verified", verified)
         return {**result, "holdout_verified": True, "holdout_verification": verified}
@@ -4690,6 +4898,11 @@ class Evolution:
             # the process that runs it, from the start: one that dies before its first round (opening the benches
             # takes a while) reads as stale and is resumed by the service, instead of looking ownerless forever
             "owner": owner(),
+            "auto_rollover": bool(self.config.auto_rollover),
+            "rollover_session_hours": float(self.config.rollover_session_hours),
+            "max_rollovers": int(self.config.max_rollovers),
+            "parent_run_id": self.config.parent_run_id,
+            "rollover_index": int(self.config.rollover_index),
             **({"method_registry_digest": self.method_registry.identity()} if self.method_registry is not None else {}),
             "suite": {"id": self.suite.id, "title": self.suite.title, "digest": self.suite.digest,
                       "train": list(self.suite.train), "holdout_tasks": len(self.suite.holdout)},
@@ -4747,8 +4960,26 @@ class Evolution:
                         view = fold(events)
                         spent = spent_by(ledger, view)
                     durations = run_durations(view, events, current_seconds=round(time.monotonic() - started, 1))
-                    deadline_meta = getattr(self, "_deadline_wind_down", None) or {}
-                    final_result = {**result_of(view, spent), **durations, **deadline_meta}
+                    finished_gens = [
+                        int(r.get("generation") or 0)
+                        for r in (view.get("rounds") or ())
+                        if isinstance(r, Mapping) and r.get("finished")
+                    ]
+                    rollover_meta = {
+                        "planned_generations": int(self.config.generations),
+                        "last_generation": max(finished_gens) if finished_gens else -1,
+                        "auto_rollover": bool(self.config.auto_rollover),
+                        "rollover_session_hours": float(self.config.rollover_session_hours),
+                        "max_rollovers": int(self.config.max_rollovers),
+                        "parent_run_id": self.config.parent_run_id,
+                        "rollover_index": int(self.config.rollover_index),
+                    }
+                    early_meta = (
+                        getattr(self, "_deadline_wind_down", None)
+                        or getattr(self, "_early_exit_meta", None)
+                        or {}
+                    )
+                    final_result = {**result_of(view, spent), **durations, **rollover_meta, **early_meta}
                     self._log(run_id, "evolve_finished", final_result)
             finally:
                 lease_lock = getattr(self, "_lease_lock", None)
@@ -4769,6 +5000,7 @@ class Evolution:
         prev_stop = getattr(self, "_active_stop", None)
         self._active_stop = stop
         self._deadline_wind_down: dict[str, Any] | None = None
+        self._early_exit_meta: dict[str, Any] | None = None
         resumed = True
         try:
             while True:
@@ -4789,6 +5021,24 @@ class Evolution:
                 state = self.state(view)
                 if state.generation > self.config.generations:
                     return None
+                if state.generation >= 1:
+                    streak, blocker_family = _consecutive_no_candidates_blocker_streak(view)
+                    if streak >= CONSECUTIVE_NO_CANDIDATES_CIRCUIT_BREAKER:
+                        done_gens = [
+                            int(r.get("generation") or 0)
+                            for r in (view.get("rounds") or ())
+                            if isinstance(r, Mapping) and r.get("finished")
+                        ]
+                        self._early_exit_meta = {
+                            "ended_early": True,
+                            "reason": "consecutive_no_candidates_circuit_breaker",
+                            "consecutive_no_candidates": int(streak),
+                            "blocker_family": blocker_family,
+                            "planned_generations": int(self.config.generations),
+                            "last_generation": max(done_gens) if done_gens else -1,
+                            "skipped_generation": int(state.generation),
+                        }
+                        return None
                 if stop is not None and stop():
                     raise RunStopped(f"stopped before round {state.generation}")
                 wind_down = self._deadline_wind_down_needed(view, state.generation)
@@ -7886,7 +8136,8 @@ class Evolution:
         if incumbent_is_naive_template or not _is_fast_track_eligible_candidate(candidate):
             return None
         orig_reason = str(stochastic_decision.get("reason") or "")
-        if orig_reason not in ("interval_crosses_zero", "below_practical_delta"):
+        is_task_reg_reason = orig_reason.startswith("task_regression:")
+        if orig_reason not in ("interval_crosses_zero", "below_practical_delta") and not is_task_reg_reason:
             return None
         if (
             stochastic_decision.get("probe_failures")
@@ -7895,8 +8146,29 @@ class Evolution:
         ):
             return None
         stoch_tasks = [t for t in (stochastic_decision.get("tasks") or ()) if isinstance(t, Mapping)]
-        if not stoch_tasks or not all(bool(t.get("passed", True)) for t in stoch_tasks):
+        if not stoch_tasks:
             return None
+        if any(str(t.get("reason") or "") == "nonfinite_score" for t in stoch_tasks):
+            return None
+        stoch_task_by_id: dict[str, Mapping[str, Any]] = {
+            str(t.get("task") or ""): t for t in stoch_tasks if str(t.get("task") or "")
+        }
+        regressed_tids: set[str] = {
+            str(t.get("task") or "")
+            for t in stoch_tasks
+            if not bool(t.get("passed", True)) and str(t.get("task") or "")
+        }
+        if is_task_reg_reason:
+            for raw_tid in orig_reason.partition(":")[2].split(","):
+                cleaned_tid = raw_tid.strip()
+                if cleaned_tid:
+                    regressed_tids.add(cleaned_tid)
+        if regressed_tids:
+            max_allowed_reg = max(1, math.floor(0.15 * len(stoch_tasks) + 1e-9))
+            if len(stoch_tasks) < 2 or len(regressed_tids) > max_allowed_reg:
+                return None
+            if any(tid not in stoch_task_by_id for tid in regressed_tids):
+                return None
         stoch_delta = finite_float(stochastic_decision.get("delta"))
         stoch_iv = stochastic_decision.get("interval")
         stoch_ci_hi = (
@@ -7936,11 +8208,10 @@ class Evolution:
             and cv > iv
         )
         stoch_win_share = stoch_wins / len(stoch_tasks)
-        keep_or_relative_win = bool(
-            cand_keep_rate >= 0.50 - 1e-9
-            or (cand_keep_rate >= inc_keep_rate - 1e-9 and stoch_win_share >= 0.625 - 1e-9)
-        )
-        if not keep_or_relative_win:
+        # Cheap pre-filter before evaluating missing deterministic templates:
+        # candidate must either keep its start template >= 50% OR win >= 62.5% of stochastic tasks
+        # (non-degradation vs template mean is verified right after deterministic template scores load).
+        if cand_keep_rate < 0.50 - 1e-9 and stoch_win_share < 0.625 - 1e-9:
             return None
 
         # Gather deterministic template evaluations per task for both candidate and incumbent,
@@ -7996,6 +8267,8 @@ class Evolution:
         )
         det_pairs: list[TaskPair] = []
         cand_tpl_scores: list[float] = []
+        cand_tpl_by_tid: dict[str, float] = {}
+        inc_tpl_by_tid: dict[str, float] = {}
         for task in self.tasks:
             c_ent = cand_tpl_entries[task.id]
             i_ent = inc_tpl_entries[task.id]
@@ -8007,9 +8280,14 @@ class Evolution:
             c_sc = finite_float(c_ent.get("score"))
             if c_sc is None:
                 c_sc = finite_float(c_eval.score())
-            if c_sc is None:
+            i_sc = finite_float(i_ent.get("score"))
+            if i_sc is None:
+                i_sc = finite_float(i_eval.score())
+            if c_sc is None or i_sc is None:
                 return None
             cand_tpl_scores.append(float(c_sc))
+            cand_tpl_by_tid[task.id] = float(c_sc)
+            inc_tpl_by_tid[task.id] = float(i_sc)
             v2_meta = self._task_pair_v2_metadata(
                 task,
                 [c_ent],
@@ -8021,6 +8299,27 @@ class Evolution:
                 shared_probe_cache=det_probe_cache,
             )
             det_pairs.append(self._build_task_pair(task, (c_eval,), (i_eval,), v2_meta))
+
+        raw_md = getattr(getattr(self, "suite", None), "gates", None)
+        md_val = finite_float(getattr(raw_md, "min_delta", None))
+        eff_min_delta = md_val if (md_val is not None and md_val > 0.0) else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
+
+        # RC-P0-6: If a stochastic task_cap miss occurred on <=1 (or <=15%) task(s), permit deterministic
+        # comparison ONLY when candidate's template strictly beat incumbent's template on that task AND
+        # candidate's stochastic rollout did not degrade its own template (incumbent upward lucky spike!).
+        if regressed_tids:
+            for reg_tid in regressed_tids:
+                c_tpl_t = cand_tpl_by_tid.get(reg_tid)
+                i_tpl_t = inc_tpl_by_tid.get(reg_tid)
+                c_ep_t = finite_float(stoch_task_by_id[reg_tid].get("candidate"))
+                if (
+                    c_tpl_t is None
+                    or i_tpl_t is None
+                    or c_ep_t is None
+                    or not (c_tpl_t > i_tpl_t + 1e-9)
+                    or c_ep_t < c_tpl_t - 0.5 * eff_min_delta - 1e-9
+                ):
+                    return None
 
         det_task_groups = {t.id: t.dataset for t in self.tasks if getattr(t, "dataset", "")}
         det_grp_probe_counts = self._pair_group_probe_counts(
@@ -8042,23 +8341,14 @@ class Evolution:
         ]
         cand_ep_mean = (sum(cand_ep_scores) / len(cand_ep_scores)) if cand_ep_scores else None
         cand_tpl_mean = sum(cand_tpl_scores) / len(cand_tpl_scores) if cand_tpl_scores else None
-        raw_md = getattr(getattr(self, "suite", None), "gates", None)
-        md_val = finite_float(getattr(raw_md, "min_delta", None))
-        eff_min_delta = md_val if (md_val is not None and md_val > 0.0) else AUTO_FAST_TRACK_DEFAULT_MIN_DELTA
         non_degrading_vs_tpl = (
             cand_ep_mean is not None
             and cand_tpl_mean is not None
-            and cand_ep_mean >= cand_tpl_mean - 0.5 * eff_min_delta
+            and cand_ep_mean >= cand_tpl_mean - 0.5 * eff_min_delta - 1e-9
         )
         retention_ok = bool(
             cand_keep_rate >= 0.50 - 1e-9
-            or (
-                cand_keep_rate >= inc_keep_rate - 1e-9
-                and stoch_win_share >= 0.625 - 1e-9
-                and cand_ep_mean is not None
-                and cand_tpl_mean is not None
-                and cand_ep_mean >= cand_tpl_mean - 1e-9
-            )
+            or (non_degrading_vs_tpl and stoch_win_share >= 0.625 - 1e-9)
         )
         strict_det_superior = bool(
             det_decision.adopted
@@ -8079,6 +8369,7 @@ class Evolution:
             "candidate_template_mean": round(float(cand_tpl_mean), 6) if cand_tpl_mean is not None else None,
             "candidate_episode_mean": round(float(cand_ep_mean), 6) if cand_ep_mean is not None else None,
             "non_degrading_vs_template": bool(non_degrading_vs_tpl),
+            **({"incumbent_spike_exempt_tasks": sorted(regressed_tids)} if regressed_tids else {}),
         }
 
     def _gen0_bootstrap_baseline(self, view: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -9091,6 +9382,7 @@ class Evolution:
         inc_refresh_reps: int | None = None
         inc_refresh_tasks: dict[str, int] | None = None
         if generation == 0 and not plan:
+            self._check_seed_invariance_advisory(run_id, view, incumbent)
             warm_inc, prior_ft_inc = self._prior_run_incumbent_gen0_profile(run_id, incumbent)
             gen0_reps = self._gen0_repeats(warm_start_incumbent=warm_inc, prior_ft_adopted=prior_ft_inc)
         elif generation == 0 and plan:
@@ -9383,6 +9675,8 @@ class Evolution:
                     "bootstrap_graduated": True,
                     "bootstrap_step": graduated_candidate.get("step"),
                     "bootstrap_det_score": graduated_candidate.get("det_score"),
+                    "template_only": True,
+                    "trivial_doc_edit": False,
                     **({"template_digest": grad_tpl_dig} if grad_tpl_dig else {}),
                     **({"non_template_shell_digest": grad_shell_dig} if grad_shell_dig else {}),
                     **({"template_sig": list(grad_tpl_sig)} if grad_tpl_sig is not None else {}),
@@ -11634,6 +11928,78 @@ class Evolution:
 
         return local_evals, pre_evals
 
+    def _check_seed_invariance_advisory(
+        self,
+        run_id: str,
+        view: Mapping[str, Any],
+        seed_harness: Harness,
+    ) -> dict[str, Any] | None:
+        """Gen-0 non-stock/chained seed invariance pre-check (RC-P0-7).
+
+        If the starting harness differs from the stock built-in ``seed`` and fails real-schema
+        column-renaming invariance against the active suite's reference schema, persists a
+        ``seed_invariance_migration_required`` advisory note into the ledger for Gen 1's brief.
+        """
+
+        cache = getattr(self, "_seed_invariance_advisories", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._seed_invariance_advisories = cache
+        cache_key = (run_id, str(getattr(seed_harness, "digest", "") or ""))
+        if cache_key in cache:
+            return cache[cache_key]
+        existing = _extract_seed_invariance_advisory(view, cache_key[1])
+        if existing is not None:
+            cache[cache_key] = existing
+            return existing
+        stock_digest: str | None = None
+        with contextlib.suppress(Exception):
+            stock_digest = resolve(SEED).digest
+        if stock_digest and cache_key[1] == stock_digest:
+            cache[cache_key] = None
+            return None
+        seed_root = getattr(seed_harness, "root", None)
+        if not isinstance(seed_root, Path) or not (seed_root / "template" / "predictor.py").is_file():
+            cache[cache_key] = None
+            return None
+        try:
+            runtime = discover_runtime()
+        except (SandboxUnavailable, OSError):
+            return None
+        benches_list = list(self.benches.values()) if isinstance(getattr(self, "benches", None), Mapping) else []
+        ref_schema = _extract_reference_schema_for_invariance_probe(self.tasks, benches_list)
+        try:
+            probe = run_schema_renaming_invariance_probe(
+                seed_root / "template",
+                runtime,
+                reference_schema=ref_schema,
+                modules_dir=_harness_modules_dir_of(seed_root),
+            )
+        except Exception:
+            return None
+        if not (isinstance(probe, Mapping) and probe.get("checked") is True and probe.get("passed") is False):
+            cache[cache_key] = None
+            return None
+        advisory: dict[str, Any] = {
+            "kind": "seed_invariance_migration_required",
+            "seed_digest": cache_key[1],
+            "reason": str(probe.get("reason") or "schema_renaming_invariance_failed"),
+            "max_abs_diff": finite_float(probe.get("max_abs_diff")),
+            "world_a_only_keys": [str(k) for k in (probe.get("world_a_only_keys") or ()) if str(k).strip()][:20],
+            "top_divergences": [str(d) for d in (probe.get("top_divergences") or ()) if str(d).strip()][:10],
+            "error": str(probe.get("error") or "")[:400],
+        }
+        summary_text = _render_seed_invariance_advisory_note(advisory).strip()
+        with contextlib.suppress(Exception):
+            self._log(run_id, "evolver_note", {
+                "generation": 0,
+                "kind": "seed_invariance_migration_required",
+                "text": summary_text,
+                "seed_invariance_migration_required": advisory,
+            })
+        cache[cache_key] = advisory
+        return advisory
+
     def _run_evolver_session(
         self,
         run_id: str,
@@ -11687,11 +12053,12 @@ class Evolution:
             else []
         )
         draft_note = self._render_cold_start_draft_note(cold_drafts)
-        effective_relay_note = (
-            f"{relay_note.strip()}\n\n{draft_note.strip()}\n"
-            if (relay_note.strip() and draft_note.strip())
-            else (draft_note if draft_note.strip() else relay_note)
-        )
+        seed_inv_advisory = _extract_seed_invariance_advisory(view, incumbent.digest)
+        if seed_inv_advisory is None and generation == 1:
+            seed_inv_advisory = self._check_seed_invariance_advisory(run_id, view, incumbent)
+        seed_inv_note = _render_seed_invariance_advisory_note(seed_inv_advisory)
+        note_parts = [p.strip() for p in (relay_note, seed_inv_note, draft_note) if p and p.strip()]
+        effective_relay_note = ("\n\n".join(note_parts) + "\n") if note_parts else ""
         active_settings = settings
         active_allow_discovery = False if suppress_discovery else allow_discovery
         active_inherited_discovery = inherited_discovery
@@ -11882,6 +12249,11 @@ class Evolution:
             session = outcome["session"]
             budget = active_settings.minutes * 60
             stalled = _builder_stalled(outcome)
+            if str(session.get("status") or "").strip().lower() == "crashed":
+                cleaned_cands, dropped_cands = _filter_crashed_session_candidates(outcome.get("candidates") or ())
+                outcome["candidates"] = cleaned_cands
+                if dropped_cands:
+                    session["dropped_crashed_candidates"] = list(dropped_cands)
             no_proposed = not any(item["status"] == "proposed" for item in outcome["candidates"])
             if session.get("status") in ("timeout", "tool_loop_aborted") and no_proposed:
                 salvaged_cand = self._salvage_clean_timed_out_candidate(
@@ -11908,6 +12280,11 @@ class Evolution:
             # provider decided this generation, not the evidence (evo:0f0d4068b8b1 generation 5: 871 of 900 s, two
             # duplicates without proposals), so the generation is reviewed again rather than spent
             crippled = stalled > STALL_SHARE * budget and no_proposed
+            crashed_empty = (
+                str(session.get("status") or "").strip().lower() == "crashed"
+                and no_proposed
+                and not reruns
+            )
             # Transient upstream content-filter / early-abort hiccup (e.g. PI_AI_ERROR sensitive content on step 8
             # after 55 s leaving 0 candidates): retry cleanly once without failing the run.
             early_abort = (
@@ -11955,6 +12332,7 @@ class Evolution:
             if (
                 session["status"] != "infra_failed"
                 and not crippled
+                and not crashed_empty
                 and not (early_abort and not reruns)
                 and not timed_out_empty
             ):
@@ -11994,6 +12372,12 @@ class Evolution:
                         f"evolver timed out with 0 candidates after {stalled:.0f}s provider stalls; retrying once"
                     )
                 body["rerun"] = True
+            elif crashed_empty and session["status"] != "infra_failed" and not crippled:
+                body["crashed_retry"] = (
+                    "evolver session crashed leaving 0 verified candidates after dropping "
+                    "unverified/placeholder slots; retrying once"
+                )
+                body["rerun"] = True
             elif crippled and session["status"] != "infra_failed":
                 body["status"] = "infra_failed"
                 body["stalled"] = (f"failed model calls kept the evolver from working for {stalled:.0f} of its "
@@ -12021,6 +12405,7 @@ class Evolution:
                     gate is not None
                     and not body.get("early_abort")
                     and not body.get("timeout_retry")
+                    and not body.get("crashed_retry")
                     and gate.confirm(session.get("upstream_error") or body.get("stalled") or "")
                 ):
                     gate.wait(self.cancel)  # ServiceDown once the outage outlasts outage_minutes
@@ -12255,8 +12640,9 @@ class Evolution:
         if prop_model:
             body["proposer_model"] = prop_model
         template_only = candidate["status"] == "proposed" and is_template_only_diff
-        if candidate["status"] == "proposed" and is_trivial_doc_edit:
-            body["trivial_doc_edit"] = True
+        trivial_doc_edit = candidate["status"] == "proposed" and is_trivial_doc_edit
+        body["template_only"] = bool(template_only)
+        body["trivial_doc_edit"] = bool(trivial_doc_edit)
         if isinstance(candidate.get("runtime_speedup"), Mapping):
             body["runtime_speedup"] = dict(candidate["runtime_speedup"])
         return body, template_only
@@ -13883,20 +14269,15 @@ class Evolution:
         have_all_inc_ft = all(t.id in existing_inc_ft for t in final_stage_tasks)
 
         inc_baseline_xc: dict[str, float] | None = None
-        if incumbent_is_naive_template and not have_all_inc_ft:
+        if not incumbent_is_naive_template and not have_all_inc_ft:
             with contextlib.suppress(Exception):
                 inc_baseline_xc = self._incumbent_baseline(
                     dict(view), incumbent, eff_snap, generation=generation, measurement=measurement
                 )
-        has_full_naive_baseline = bool(
-            incumbent_is_naive_template
-            and inc_baseline_xc is not None
-            and all(is_finite(inc_baseline_xc.get(t.id)) for t in final_stage_tasks)
-        )
 
         xc_cands: list[dict[str, Any]] = []
         xc_jobs: list[tuple[Harness, str, str | None]] = (
-            [] if (have_all_inc_ft or has_full_naive_baseline) else [(incumbent, "incumbent", None)]
+            [] if have_all_inc_ft else [(incumbent, "incumbent", None)]
         )
         for idx, item in enumerate(xc_items):
             dig = str(item.get("digest") or "")
@@ -14225,6 +14606,8 @@ class Evolution:
                 body["beam_parent_label"] = item["beam_parent_label"]
             if isinstance(item.get("runtime_speedup"), Mapping):
                 body["runtime_speedup"] = dict(item["runtime_speedup"])
+            body["template_only"] = bool(item.get("template_only"))
+            body["trivial_doc_edit"] = bool(item.get("trivial_doc_edit"))
             self._log(run_id, "candidate_proposed", body)
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,
@@ -14538,9 +14921,10 @@ class Evolution:
                         run_id, generation, ft_lane, usable_stage_entries, incumbent_harness=incumbent,
                     )
                 stage_inc_probes, stage_req_probe, stage_min_group_probe = _stage_lane_probe_setup(stage_entries)
+                ft_inc_baseline = None if (judge_inc_fast and stage_inc_is_naive) else baseline
                 ranked = rank_stage_candidates(
                     ft_lane, stage_entries, stage_tasks,
-                    incumbent_baseline=baseline,
+                    incumbent_baseline=ft_inc_baseline,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
                     required_probe_pass_rate=stage_req_probe,
@@ -14573,9 +14957,10 @@ class Evolution:
                         run_id, generation, ft_lane, usable_ft_entries, incumbent_harness=incumbent,
                     )
                 ft_inc_probes, ft_req_probe, ft_min_group_probe = _stage_lane_probe_setup(ft_entries)
+                ft_split_baseline = None if (judge_inc_fast and stage_inc_is_naive) else baseline
                 ranked_ft = rank_stage_candidates(
                     ft_lane, ft_entries, stage_tasks,
-                    incumbent_baseline=baseline,
+                    incumbent_baseline=ft_split_baseline,
                     min_delta=stage_min_delta,
                     task_cap=stage_task_cap,
                     required_probe_pass_rate=ft_req_probe,
@@ -15606,14 +15991,16 @@ class Evolution:
             and stage_tasks
             and all(is_finite(incumbent_baseline.get(task.id)) for task in stage_tasks)
         )
-        # V36 Two-Tier Relay Screening: screen pure-template (or bounded doc-only) Relay stages
-        # deterministically while keeping Outer adoption verification governed by _auto_fast_track_status
-        # (full stochastic agent repeats whenever inner agents add VOI). Substantive non-template
-        # shell edits are rejected above by _fast_track_eligible_candidates and stay stochastic.
+        # V40 RC-P0-3: Enforce strict evaluation-scale parity in Two-Tier Relay Screening.
+        # Pure-template (and predictor-only module / trivial-doc) candidates ALWAYS screen against
+        # incumbent's raw template on the template scale (including naive incumbents with tpl <= 0.05,
+        # never comparing raw templates against Gen-0's agent-episode baseline!), advancing top feasible
+        # templates into the full stochastic Final Round where they compete apples-to-apples vs agent
+        # episodes. Substantive non-template workflow edits are rejected above and stay on agent_lane.
         if non_naive_tpl:
             return True, True
         if has_full_baseline:
-            return True, False
+            return True, True
         return False, False
 
     def _relay_stage_lane_plan(
@@ -16479,12 +16866,18 @@ def compute_holdout_verify_reserve_seconds(
     if len(obs_ep_durs) >= 2:
         p90_ep_s = _linear_quantile(obs_ep_durs, 0.90)
         eff_ep_s = max(nominal_ep_s, min(2.0 * nominal_ep_s, p90_ep_s))
-        # Empirical failure/timeout rate across observed non-fast-track, non-same-run-reused agent episodes:
-        # keep full 1.0*p90 retry buffer under throttle stretching (p90 > 1.05*nominal) or >=10% failure rate,
-        # and scale down on clean, unthrottled runs (0.25*p90 at 0% failures, 0.50*p90 at <10% failures).
+        # V40 RC-P1-4: Decouple retry_mult from healthy slow-stream p90 stretching (eff_ep_s already
+        # prices in p90!). Drive retry_mult strictly by observed failure/timeout/starvation/cap-saturation
+        # rate (0.25 at 0%, 0.50 at <10%, 1.0 at >=10%), preventing healthy slow streams from inflating
+        # holdout reserve by an extra full p90 slot.
         obs_total_eps = 0
         obs_bad_eps = 0
+        obs_cap_sat_eps = 0
         seen_fail_eps: set[str] = set()
+        stall_cap_s = float(
+            getattr(getattr(config, "timeouts", None), "stall_compensation_seconds", 900.0) or 900.0
+        )
+        cap_sat_sec_threshold = max(1.30 * nominal_ep_s, nominal_ep_s + 0.75 * max(0.0, stall_cap_s))
         if isinstance(view, Mapping):
             for rd_f in view.get("rounds") or ():
                 if not isinstance(rd_f, Mapping):
@@ -16512,19 +16905,27 @@ def compute_holdout_verify_reserve_seconds(
                             "timeout", "infra_failed", "tool_loop_aborted", "crashed", "error"
                         ):
                             obs_bad_eps += 1
+                        ep_dur_f = finite_float(ep_f.get("seconds"))
+                        if (
+                            bool(ep_f.get("throttle_cap_saturated"))
+                            or bool(ep_f.get("provider_starved"))
+                            or (ep_dur_f is not None and float(ep_dur_f) >= cap_sat_sec_threshold)
+                        ):
+                            obs_cap_sat_eps += 1
         fail_rate = (obs_bad_eps / obs_total_eps) if obs_total_eps > 0 else 0.0
+        cap_sat_rate = (obs_cap_sat_eps / obs_total_eps) if obs_total_eps > 0 else 0.0
+        risk_rate = max(fail_rate, cap_sat_rate)
         base_retry_s = min(eff_ep_s, p90_ep_s)
-        is_throttled = p90_ep_s > 1.05 * nominal_ep_s
-        if is_throttled or fail_rate >= 0.10 - 1e-9:
+        if risk_rate >= 0.10 - 1e-9:
             retry_mult = 1.0
-        elif fail_rate > 0.0:
+        elif risk_rate > 0.0:
             retry_mult = 0.50
         else:
             retry_mult = 0.25
         retry_slot_s = retry_mult * base_retry_s
         overhead_s = 300.0 if p90_ep_s > nominal_ep_s else 0.0
         adaptive_est = waves * eff_ep_s + retry_slot_s + overhead_s
-        adaptive_cap = 9000.0 if is_throttled else 7200.0
+        adaptive_cap = 9000.0 if (p90_ep_s > 1.05 * nominal_ep_s or risk_rate >= 0.10 - 1e-9) else 7200.0
         wave_reserve = min(adaptive_cap, max(2400.0, nominal_reserve, adaptive_est))
         return round(max(cfg_reserve, wave_reserve), 1)
     return max(cfg_reserve, nominal_reserve)
