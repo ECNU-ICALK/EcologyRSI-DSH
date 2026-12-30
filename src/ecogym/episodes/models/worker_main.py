@@ -119,6 +119,8 @@ _ST_TO_DTYPE: dict[str, str] = {st: np_dt for (_, (st, np_dt)) in _DTYPE_TO_ST.i
 
 _MODEL_CACHE: dict[str, Any] = {}
 _MODEL_DEVICE_USED: dict[str, str] = {}
+_MODEL_DTYPE_USED: dict[str, str] = {}
+_CHRONOS_FORCE_FP32_KEYS: set[str] = set()
 _MODEL_HF_FALLBACK_INFO: dict[str, dict[str, Any]] = {}
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _ARTIFACT_MODEL_LRU: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
@@ -313,11 +315,14 @@ def _release_model_cache(
             if key != keep_key:
                 _MODEL_CACHE.pop(key, None)
                 _MODEL_DEVICE_USED.pop(key, None)
+                _MODEL_DTYPE_USED.pop(key, None)
         elif keep_prefix is None or not key.startswith(keep_prefix):
             _MODEL_CACHE.pop(key, None)
             _MODEL_DEVICE_USED.pop(key, None)
+            _MODEL_DTYPE_USED.pop(key, None)
     if keep_prefix is None and keep_key is None:
         _MODEL_DEVICE_USED.clear()
+        _MODEL_DTYPE_USED.clear()
         _ARTIFACT_MODEL_LRU.clear()
     elif evict_torch_artifacts:
         _evict_torch_artifact_lru()
@@ -1807,8 +1812,46 @@ def _resolve_hf_cache_snapshot_info(repo_id: str) -> dict[str, Any]:
     return info
 
 
-def _load_chronos(repo_id: str, device: str) -> Any:
+def _resolve_cuda_inference_dtype(
+    torch_mod: Any,
+    device: str,
+    *,
+    force_fp32: bool = False,
+) -> tuple[Any, str]:
+    """Select fast CUDA inference dtype: bf16 when supported, fp16 on sm>=7.0 (e.g. T4), else fp32."""
+
+    if force_fp32:
+        return torch_mod.float32, "float32"
+    if _normalize_device_label(device) != "cuda":
+        return torch_mod.float32, "float32"
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    bf16_fn = getattr(cuda_mod, "is_bf16_supported", None)
+    if callable(bf16_fn):
+        with contextlib.suppress(Exception):
+            if bool(bf16_fn()):
+                return torch_mod.bfloat16, "bfloat16"
+    # CUDA GPU without native bf16 (e.g. Volta V100 sm_70, Turing T4 sm_75): use fp16 Tensor Cores
+    # (~8x throughput vs fp32 on T4). Only stay on fp32 for pre-Volta GPUs (sm < 7.0) lacking fp16 TC.
+    cap_fn = getattr(cuda_mod, "get_device_capability", None)
+    if callable(cap_fn):
+        with contextlib.suppress(Exception):
+            cap = cap_fn(0)
+            if isinstance(cap, (tuple, list)) and len(cap) >= 2 and (int(cap[0]), int(cap[1])) < (7, 0):
+                return torch_mod.float32, "float32"
+    fp16_dt = getattr(torch_mod, "float16", None)
+    if fp16_dt is not None:
+        return fp16_dt, "float16"
+    return torch_mod.float32, "float32"
+
+
+def _load_chronos(repo_id: str, device: str, *, force_fp32: bool = False) -> Any:
     key = f"chronos::{repo_id}::{device}"
+    if force_fp32:
+        _CHRONOS_FORCE_FP32_KEYS.add(key)
+        if key in _MODEL_CACHE and _MODEL_DTYPE_USED.get(key) != "float32":
+            _MODEL_CACHE.pop(key, None)
+            _MODEL_DTYPE_USED.pop(key, None)
+            _clear_accelerator_cache()
     if key in _MODEL_CACHE:
         return _MODEL_CACHE[key]
     _release_model_cache(keep_key=key)
@@ -1829,41 +1872,57 @@ def _load_chronos(repo_id: str, device: str) -> Any:
         )
 
     source = _resolve_acquired_hf_source(repo_id)
-    dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    primary_dtype, primary_dtype_name = _resolve_cuda_inference_dtype(
+        torch,
+        device,
+        force_fp32=bool(force_fp32 or key in _CHRONOS_FORCE_FP32_KEYS),
+    )
+    dtype_candidates: list[tuple[Any, str]] = [(primary_dtype, primary_dtype_name)]
+    if primary_dtype_name == "float16":
+        dtype_candidates.append((torch.float32, "float32"))
+
     sources = [source, repo_id] if source != repo_id else [repo_id]
     last_exc: Exception | None = None
     pipe = None
     loaded_from_hf_fallback = False
-    for src in sources:
-        is_local_src = src != repo_id and Path(src).is_dir()
-        for loader_cls in loader_classes:
-            kw_attempts: list[dict[str, Any]] = []
-            base_extra = {"local_files_only": True} if is_local_src else {}
-            kw_attempts.append({"device_map": device, "dtype": dtype, **base_extra})
-            kw_attempts.append({"device_map": device, "torch_dtype": dtype, **base_extra})
-            if base_extra:
-                kw_attempts.append({"device_map": device, "dtype": dtype})
-                kw_attempts.append({"device_map": device, "torch_dtype": dtype})
-            for kw in kw_attempts:
-                try:
-                    pipe = loader_cls.from_pretrained(src, **kw)
-                    loaded_from_hf_fallback = not is_local_src
-                    break
-                except TypeError as exc:
-                    last_exc = exc
-                    continue
-                except Exception as exc:
-                    last_exc = exc
+    loaded_dtype_name = primary_dtype_name
+    for cand_dtype, cand_dtype_name in dtype_candidates:
+        for src in sources:
+            is_local_src = src != repo_id and Path(src).is_dir()
+            for loader_cls in loader_classes:
+                kw_attempts: list[dict[str, Any]] = []
+                base_extra = {"local_files_only": True} if is_local_src else {}
+                kw_attempts.append({"device_map": device, "dtype": cand_dtype, **base_extra})
+                kw_attempts.append({"device_map": device, "torch_dtype": cand_dtype, **base_extra})
+                if base_extra:
+                    kw_attempts.append({"device_map": device, "dtype": cand_dtype})
+                    kw_attempts.append({"device_map": device, "torch_dtype": cand_dtype})
+                for kw in kw_attempts:
+                    try:
+                        pipe = loader_cls.from_pretrained(src, **kw)
+                        loaded_from_hf_fallback = not is_local_src
+                        loaded_dtype_name = cand_dtype_name
+                        break
+                    except TypeError as exc:
+                        last_exc = exc
+                        continue
+                    except Exception as exc:
+                        last_exc = exc
+                        break
+                if pipe is not None:
                     break
             if pipe is not None:
                 break
         if pipe is not None:
+            if primary_dtype_name == "float16" and loaded_dtype_name == "float32":
+                _CHRONOS_FORCE_FP32_KEYS.add(key)
             break
     if pipe is None:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"failed to load Chronos model {repo_id!r}")
     _MODEL_CACHE[key] = pipe
+    _MODEL_DTYPE_USED[key] = loaded_dtype_name
     if loaded_from_hf_fallback:
         _MODEL_HF_FALLBACK_INFO[key] = {**_resolve_hf_cache_snapshot_info(repo_id), "device": device}
     else:
@@ -2700,6 +2759,55 @@ def _run_tsfm_batch(
     if n_items == 0:
         return out_preds, guard_info
 
+    def _run_chronos_items_with_fp16_guard(
+        repo_id_arg: str,
+        pipe_arg: Any,
+        items_arg: Sequence[Any],
+        req_bs_arg: int,
+        make_runner: Callable[[Any], Callable[[Sequence[Any], int], np.ndarray]],
+    ) -> tuple[Any, np.ndarray, int, float]:
+        """Run Chronos target batch; automatically reload in FP32 and retry if FP16 yields non-finite values."""
+
+        cache_key = f"chronos::{repo_id_arg}::{device}"
+        cur_pipe = pipe_arg
+        cur_dtype = _MODEL_DTYPE_USED.get(cache_key)
+        if cur_dtype:
+            guard_info["dtype_used"] = cur_dtype
+        runner = make_runner(cur_pipe)
+
+        need_fp32_fallback = False
+        safe_bs_out = 1
+        max_diff_out = 0.0
+        fc_mat_out: np.ndarray | None = None
+        try:
+            safe_bs_out, max_diff_out = _enforce_cross_batch_independence(items_arg, runner, req_bs_arg)
+            if cur_dtype == "float16" and not math.isfinite(float(max_diff_out)):
+                need_fp32_fallback = True
+            else:
+                fc_mat_out = np.vstack(_run_batched_with_oom_backoff(items_arg, runner, safe_bs_out))
+                if cur_dtype == "float16" and fc_mat_out.size > 0 and not np.all(np.isfinite(fc_mat_out)):
+                    need_fp32_fallback = True
+        except (RuntimeError, ValueError) as exc:
+            if cur_dtype == "float16" and not _is_oom_error(exc):
+                need_fp32_fallback = True
+            else:
+                raise
+
+        if need_fp32_fallback:
+            _MODEL_CACHE.pop(cache_key, None)
+            _MODEL_DTYPE_USED.pop(cache_key, None)
+            _CHRONOS_FORCE_FP32_KEYS.add(cache_key)
+            _clear_accelerator_cache()
+            cur_pipe = _load_chronos(repo_id_arg, device)
+            guard_info["fp16_fallback_fp32"] = True
+            guard_info["dtype_used"] = _MODEL_DTYPE_USED.get(cache_key, "float32")
+            runner_fp32 = make_runner(cur_pipe)
+            safe_bs_out, max_diff_out = _enforce_cross_batch_independence(items_arg, runner_fp32, req_bs_arg)
+            fc_mat_out = np.vstack(_run_batched_with_oom_backoff(items_arg, runner_fp32, safe_bs_out))
+
+        assert fc_mat_out is not None
+        return cur_pipe, fc_mat_out, safe_bs_out, max_diff_out
+
     if model_id in _CHRONOS_BOLT_REPOS:
         repo_id = _CHRONOS_BOLT_REPOS[model_id]
         pipe = _load_chronos(repo_id, device)
@@ -2721,12 +2829,16 @@ def _run_tsfm_batch(
                 items_bolt.append(imp_i.astype(np.float32))
                 fallback[i] = float(imp_i[-1]) if imp_i.size else med_i
 
-            def _run_chunk_bolt(chunk_arrs: Sequence[np.ndarray], bs: int) -> np.ndarray:
-                return _call_chronos_bolt_chunk(pipe, chunk_arrs, max_h, bs)
+            def _make_bolt_runner(p_obj: Any) -> Callable[[Sequence[Any], int], np.ndarray]:
+                def _run_chunk_bolt(chunk_arrs: Sequence[Any], bs: int) -> np.ndarray:
+                    return _call_chronos_bolt_chunk(p_obj, chunk_arrs, max_h, bs)
 
-            safe_bs, max_diff = _enforce_cross_batch_independence(items_bolt, _run_chunk_bolt, batch_size)
+                return _run_chunk_bolt
+
+            pipe, fc_mat, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
+                repo_id, pipe, items_bolt, batch_size, _make_bolt_runner
+            )
             _update_guard_info(safe_bs, max_diff, first=(ti == 0))
-            fc_mat = np.vstack(_run_batched_with_oom_backoff(items_bolt, _run_chunk_bolt, safe_bs))
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
@@ -2893,33 +3005,39 @@ def _run_tsfm_batch(
                         item_dict["future_covariates"] = fut_cov
                     items.append(item_dict)
 
-            def _run_chunk(chunk: Sequence[dict[str, Any]], bs: int) -> np.ndarray:
-                if hasattr(pipe, "predict_quantiles"):
-                    extra_kw = _disable_cross_learning_kwargs(pipe, pipe.predict_quantiles)
-                    try:
-                        q, m = pipe.predict_quantiles(
-                            inputs=list(chunk), prediction_length=max_h, quantile_levels=[0.5],
-                            batch_size=bs, **extra_kw,
-                        )
-                    except TypeError:
+            def _make_chronos_runner(p_obj: Any) -> Callable[[Sequence[Any], int], np.ndarray]:
+                def _run_chunk(chunk: Sequence[Any], bs: int) -> np.ndarray:
+                    if hasattr(p_obj, "predict_quantiles"):
+                        extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict_quantiles)
                         try:
-                            q, m = pipe.predict_quantiles(
-                                list(chunk), prediction_length=max_h, quantile_levels=[0.5], **extra_kw,
+                            q, m = p_obj.predict_quantiles(
+                                inputs=list(chunk), prediction_length=max_h, quantile_levels=[0.5],
+                                batch_size=bs, **extra_kw,
                             )
                         except TypeError:
-                            q, m = pipe.predict_quantiles(list(chunk), prediction_length=max_h, quantile_levels=[0.5])
-                    return _extract_chronos_point(q, m, len(chunk), max_h, quantile_axis=-1)
-                extra_kw = _disable_cross_learning_kwargs(pipe, pipe.predict)
-                try:
-                    fc = pipe.predict(list(chunk), prediction_length=max_h, **extra_kw)
-                except TypeError:
-                    fc = pipe.predict(list(chunk), prediction_length=max_h)
-                return _extract_chronos_point(fc, None, len(chunk), max_h, quantile_axis=-2)
+                            try:
+                                q, m = p_obj.predict_quantiles(
+                                    list(chunk), prediction_length=max_h, quantile_levels=[0.5], **extra_kw,
+                                )
+                            except TypeError:
+                                q, m = p_obj.predict_quantiles(
+                                    list(chunk), prediction_length=max_h, quantile_levels=[0.5]
+                                )
+                        return _extract_chronos_point(q, m, len(chunk), max_h, quantile_axis=-1)
+                    extra_kw = _disable_cross_learning_kwargs(p_obj, p_obj.predict)
+                    try:
+                        fc = p_obj.predict(list(chunk), prediction_length=max_h, **extra_kw)
+                    except TypeError:
+                        fc = p_obj.predict(list(chunk), prediction_length=max_h)
+                    return _extract_chronos_point(fc, None, len(chunk), max_h, quantile_axis=-2)
+
+                return _run_chunk
 
             req_bs = max(4, batch_size // 2) if use_cov else batch_size
-            safe_bs, max_diff = _enforce_cross_batch_independence(items, _run_chunk, req_bs)
+            pipe, fc_mat, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
+                repo_id, pipe, items, req_bs, _make_chronos_runner
+            )
             _update_guard_info(safe_bs, max_diff, first=(ti == 0))
-            fc_mat = np.vstack(_run_batched_with_oom_backoff(items, _run_chunk, safe_bs))
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
@@ -4813,8 +4931,33 @@ def _fit_tabular_estimator(
                 return _filter_factory_kwargs(factory, TabPFNRegressor, raw_kw)
             return _filter_init_kwargs(TabPFNRegressor, raw_kw)
 
+        def _resolve_acquired_tabpfn_ckpt() -> str | None:
+            candidate_repos = (
+                ("Prior-Labs/TabPFN-v2-reg", "Prior-Labs/TabPFN-v2", "Prior-Labs/tabpfn-v2-regressor")
+                if model_id == "tabpfn_v2"
+                else ("Prior-Labs/tabpfn_2_5", "Prior-Labs/TabPFN-2.5")
+            )
+            for cand_repo in candidate_repos:
+                src = _resolve_acquired_hf_source(cand_repo)
+                if src == cand_repo:
+                    continue
+                src_p = Path(src)
+                if not src_p.is_dir():
+                    continue
+                ckpts = sorted(
+                    p for p in src_p.rglob("*.ckpt") if p.is_file() and not p.is_symlink()
+                )
+                if not ckpts:
+                    continue
+                reg_ckpts = [p for p in ckpts if "regressor" in p.name.lower() or "reg" in p.name.lower()]
+                chosen = reg_ckpts[0] if reg_ckpts else ckpts[0]
+                return str(chosen)
+            return None
+
+        local_tabpfn_ckpt = None if "model_path" in clean_cfg else _resolve_acquired_tabpfn_ckpt()
+
         def _instantiate(filt: Mapping[str, Any]) -> Any:
-            if factory is not None:
+            if factory is not None and "model_path" not in filt:
                 return factory(v2_sentinel, **filt)
             return TabPFNRegressor(**filt)
 
@@ -4848,17 +4991,21 @@ def _fit_tabular_estimator(
             if allow_kv_cache:
                 attempts.append({**base_kw, "fit_mode": "fit_with_cache"})
             attempts.append(dict(base_kw))
+            if local_tabpfn_ckpt:
+                attempts.append({**base_kw, "model_path": local_tabpfn_ckpt})
             if eff_dev != "cpu":
                 cpu_kw = {**base_kw, "device": "cpu"}
                 if not explicit_fit_mode:
                     cpu_kw.pop("fit_mode", None)
                 attempts.append(cpu_kw)
+                if local_tabpfn_ckpt:
+                    attempts.append({**cpu_kw, "model_path": local_tabpfn_ckpt})
 
             reg = None
             last_exc: Exception | None = None
             seen_filtered: set[tuple[tuple[str, Any], ...]] = set()
             for att_kw in attempts:
-                filt = _filter_kw(att_kw)
+                filt = _filter_init_kwargs(TabPFNRegressor, att_kw) if "model_path" in att_kw else _filter_kw(att_kw)
                 sig = tuple(sorted((k, repr(v)) for k, v in filt.items()))
                 if sig in seen_filtered:
                     continue
@@ -10267,6 +10414,42 @@ def _run_smoke_probe(model_id: str, requested_device: str) -> dict[str, Any]:
         return {"ok": False, "status": "error", "device": dev, "detail": "", "error": err_text}
 
 
+def _classify_weight_contract_worker(repo_id: str) -> dict[str, Any]:
+    """Classify HF weight repo on the worker side, reconciling TabPFN v2/2.5 regressor repos."""
+
+    clean = str(repo_id or "").strip()
+    contract = _policy_contract.classify_weight_contract(clean)
+    if contract.get("bridge_kind") != "unbridged_model_python":
+        return contract
+    low = clean.lower()
+    if low.startswith("prior-labs/tabpfn") and not any(tok in low for tok in ("-clf", "_clf", "classifier")):
+        is_25 = any(tok in low for tok in ("2_5", "2.5", "2-5"))
+        mid = "tabpfn_25" if is_25 else "tabpfn_v2"
+        return {
+            **contract,
+            "repo_id": clean,
+            "bridge_kind": "builtin_pretrained",
+            "family": "tabfm_foundation",
+            "model_ids": [mid],
+            "primary_model_id": mid,
+            "ecogym_models_api": f"ecogym_models.fit_tabular({mid!r}, ...)",
+            "predictor_invocable": True,
+            "sandbox_worker_invocable": True,
+            "requires_sandbox_py_wrapper": False,
+            "supports_known_future_covariates": True,
+            "supports_past_covariates": True,
+            "cuda_only": False,
+            "min_cuda_sm": None,
+            "companion_module": "tabpfn",
+            "companion_package": "tabpfn",
+            "min_companion_version": None,
+            "min_companion_spec": None,
+            "loader_kind": "tabpfn",
+            "warning": None,
+        }
+    return contract
+
+
 def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, Any]:
     op = msg.get("op")
     req_dev = _resolve_device(str(msg.get("device") or default_device))
@@ -10280,7 +10463,7 @@ def _handle_request(msg: Mapping[str, Any], default_device: str) -> dict[str, An
             raise ValueError("probe_acquired_weights requires non-empty 'repo_id'")
         resolved_src = _resolve_acquired_hf_source(repo_id)
         local_hit = resolved_src != repo_id and Path(resolved_src).is_dir()
-        contract = _policy_contract.classify_weight_contract(repo_id)
+        contract = _classify_weight_contract_worker(repo_id)
         mod_name = contract.get("companion_module")
         probe_res = (
             _policy_contract.probe_companion_in_process(
