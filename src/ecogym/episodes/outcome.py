@@ -354,6 +354,12 @@ def is_provider_starved(
     tps_degraded = bool(tps is not None and tps < tps_floor)
 
     if has_split_telem:
+        # Strictly exogenous guard (matching Rule 5 combined_provider_loss): an episode that already
+        # produced a valid accepted submission before timing out MUST NOT be discarded as provider-starved
+        # (never peeks at hidden score Y; zero-submission timeouts still classify via Rules 1-5).
+        if has_passing:
+            return False
+
         # 1. True provider stall (pre-first-byte queueing + intra-stream silent freezes)
         if stall_wait > 0.0:
             if stall_wait >= PROVIDER_STARVED_STALL_SHARE * budget_s and (
@@ -420,6 +426,8 @@ def is_provider_starved(
         return comb_starved
 
     # Legacy pre-V27 stubs lacking split telemetry fields fall back cleanly to excess_slow_wait_seconds.
+    if has_passing:
+        return False
     excess_slow = _lookup_float(stats, nested, "uncompensated_excess_slow_wait_seconds")
     if excess_slow is None:
         raw_excess = _lookup_float(stats, nested, "excess_slow_wait_seconds")

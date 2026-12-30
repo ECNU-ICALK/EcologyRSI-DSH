@@ -232,13 +232,13 @@ class TestV30CanonicalOutcome(unittest.TestCase):
             self.assertFalse(out.infra_valid, bad_status)
             self.assertIn(bad_status, out.invalid_reason)
 
-        # Condition 2: provider_starved (relative degradation + uncompensated throttle delay)
+        # Condition 2: provider_starved (relative degradation + uncompensated throttle delay, zero accepted submission)
         starved_ep = {
             "status": "timeout",
             "exit_code": -9,
             "local_evaluations": 2,
-            "submissions": 1,
-            "accepted_submissions": 1,
+            "submissions": 0,
+            "accepted_submissions": 0,
             "ttfb_excess_seconds": 0.0,
             "stream_pause_seconds": 0.0,
             "throttle_excess_seconds": 720.0,
@@ -247,7 +247,7 @@ class TestV30CanonicalOutcome(unittest.TestCase):
             "baseline_stream_tps": 46.0,
             "budget_seconds": 1800.0,
         }
-        out_starved = classify_episode_outcome(starved_ep, scored={"start": False})
+        out_starved = classify_episode_outcome(starved_ep, scored={"start": True})
         self.assertTrue(out_starved.provider_starved)
         self.assertFalse(out_starved.infra_valid)
         self.assertEqual(out_starved.invalid_reason, "provider_starved")

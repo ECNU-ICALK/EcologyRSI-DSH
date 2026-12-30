@@ -537,6 +537,127 @@ def _extract_regex_pattern_constants(node: ast.Call) -> list[ast.Constant]:
     return out
 
 
+_INTERNAL_LABEL_NAME_RE = re.compile(
+    r"(?:^|_)(?:feat(?:ure)?_?names?|label(?:s)?|names?|diag(?:nostic)?_?names?|"
+    r"metric_?names?|stat_?names?|headers?|descs?|summary_?keys?|field_?names?)(?:$|_)",
+    re.IGNORECASE,
+)
+_SCHEMA_LOOKUP_NAME_RE = re.compile(
+    r"(?:^|_)(?:cols?|columns?|targets?|actions?|exog|schema|roles?|patterns?|"
+    r"regex(?:es)?|special|sensors?|vars?|pairings?|masks?|stems?|tokens?)(?:$|_)",
+    re.IGNORECASE,
+)
+_PROSE_OR_LOG_CALL_NAMES: frozenset[str] = frozenset({
+    "print", "warn", "warning", "error", "exception", "info", "debug", "log",
+    "format", "write", "writelines",
+})
+
+
+def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _assigned_target_names(node: ast.AST) -> list[str]:
+    names: list[str] = []
+    if isinstance(node, ast.Name):
+        names.append(node.id)
+    elif isinstance(node, ast.Attribute):
+        names.append(node.attr)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            names.extend(_assigned_target_names(elt))
+    return names
+
+
+def _enclosing_func_name(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> str:
+    cur = parent_map.get(id(node))
+    while cur is not None:
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return str(cur.name or "")
+        cur = parent_map.get(id(cur))
+    return ""
+
+
+def _is_inside_comparison_or_condition(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> bool:
+    cur = parent_map.get(id(node))
+    depth = 0
+    while cur is not None and depth < 4:
+        if isinstance(cur, (ast.Compare, ast.If, ast.IfExp, ast.Subscript)):
+            return True
+        if isinstance(cur, (ast.Assign, ast.AnnAssign, ast.Return, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        cur = parent_map.get(id(cur))
+        depth += 1
+    return False
+
+
+def _is_internal_feature_label_container(node: ast.AST, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when a list/tuple/set literal holds internal feature/diagnostic labels rather than schema selectors."""
+
+    if _is_inside_comparison_or_condition(node, parent_map):
+        return False
+    parent = parent_map.get(id(node))
+    candidate_names: list[str] = []
+    if isinstance(parent, ast.Assign):
+        for tgt in parent.targets:
+            candidate_names.extend(_assigned_target_names(tgt))
+    elif isinstance(parent, ast.AnnAssign):
+        candidate_names.extend(_assigned_target_names(parent.target))
+    elif isinstance(parent, ast.keyword) and parent.arg:
+        candidate_names.append(str(parent.arg))
+    elif isinstance(parent, ast.Return):
+        fn = _enclosing_func_name(node, parent_map)
+        if fn:
+            candidate_names.append(fn)
+    elif isinstance(parent, ast.Call):
+        fn_node = parent.func
+        attr = fn_node.attr if isinstance(fn_node, ast.Attribute) else (
+            fn_node.id if isinstance(fn_node, ast.Name) else ""
+        )
+        if attr in ("extend", "append") and isinstance(fn_node, ast.Attribute):
+            candidate_names.extend(_assigned_target_names(fn_node.value))
+    if not candidate_names:
+        return False
+    has_label_hint = any(_INTERNAL_LABEL_NAME_RE.search(nm) for nm in candidate_names)
+    has_schema_hint = any(_SCHEMA_LOOKUP_NAME_RE.search(nm) for nm in candidate_names)
+    return bool(has_label_hint and not has_schema_hint)
+
+
+def _is_logging_or_error_joined_str(node: ast.JoinedStr, parent_map: Mapping[int, ast.AST]) -> bool:
+    """True when an f-string is a human-readable error/log/prose message rather than a column-name template."""
+
+    const_parts = [
+        p.value
+        for p in node.values
+        if isinstance(p, ast.Constant) and isinstance(p.value, str)
+    ]
+    if not const_parts:
+        return True
+    if any(any(ch.isspace() for ch in s) for s in const_parts):
+        return True
+    cur = parent_map.get(id(node))
+    depth = 0
+    while cur is not None and depth < 4:
+        if isinstance(cur, ast.Raise):
+            return True
+        if isinstance(cur, ast.Call):
+            fn = cur.func
+            fn_name = (
+                fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            )
+            if fn_name in _PROSE_OR_LOG_CALL_NAMES:
+                return True
+        if isinstance(cur, (ast.Assign, ast.AnnAssign, ast.Return, ast.Subscript, ast.Compare)):
+            break
+        cur = parent_map.get(id(cur))
+        depth += 1
+    return False
+
+
 def analyze_patch_smells(
     source_text: str,
     *,
@@ -562,7 +683,13 @@ def analyze_patch_smells(
         return []
 
     norm_stems = {str(s).strip().lower() for s in target_stems if len(str(s).strip()) >= 3}
+    exact_raw_schema = {
+        str(s).strip().lower()
+        for s in (*target_stems, *schema_tokens)
+        if _is_distinctive_schema_token(str(s).strip().lower())
+    }
     norm_schema = _normalize_schema_tokens((*target_stems, *schema_tokens))
+    parent_map = _build_parent_map(tree)
     smells: list[PatchSmell] = []
     seen_keys: set[tuple[str, int, str]] = set()
     stem_lines: set[int] = set()
@@ -717,17 +844,42 @@ def analyze_patch_smells(
                             if matched is not None:
                                 _emit_schema_token(d_line, matched, "字面量映射表")
             elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+                is_internal_labels = _is_internal_feature_label_container(node, parent_map)
                 for elt in node.elts:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                         e_line = getattr(elt, "lineno", getattr(node, "lineno", 1))
                         e_end = getattr(elt, "end_lineno", e_line)
                         if _lines_intersect(e_line, e_end, added_lines):
                             is_rx = bool(_REGEX_META_HINT_RE.search(elt.value))
+                            raw_low = elt.value.strip().lower()
+                            if is_internal_labels and not is_rx and raw_low not in exact_raw_schema:
+                                continue
                             matched = _schema_token_match_in_literal(
-                                elt.value, norm_schema, allow_regex_prefix=is_rx, allow_prefix_stem=True
+                                elt.value,
+                                norm_schema,
+                                allow_regex_prefix=is_rx,
+                                allow_prefix_stem=not is_internal_labels,
                             )
                             if matched is not None:
                                 _emit_schema_token(e_line, matched, "字面量列/模式集合")
+            elif isinstance(node, ast.JoinedStr):
+                j_line = getattr(node, "lineno", 1)
+                j_end = getattr(node, "end_lineno", j_line)
+                if _lines_intersect(j_line, j_end, added_lines) and not _is_logging_or_error_joined_str(
+                    node, parent_map
+                ):
+                    for part in node.values:
+                        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                            p_line = getattr(part, "lineno", j_line)
+                            p_end = getattr(part, "end_lineno", p_line)
+                            if _lines_intersect(p_line, p_end, added_lines):
+                                matched = _schema_token_match_in_literal(
+                                    part.value,
+                                    norm_schema,
+                                    allow_prefix_stem=True,
+                                )
+                                if matched is not None:
+                                    _emit_schema_token(p_line, matched, "f-string 模板")
 
     smells.sort(key=lambda item: (item.lineno, item.kind))
     return smells
