@@ -1602,6 +1602,226 @@ class TestV41ForecastTsfmBatchIntegration(unittest.TestCase):
             self.assertTrue(res.get("passed"), res)
             self.assertTrue(res.get("mode_b_stub_used"), res)
 
+    def test_v41_hardening_future_alignment_http_cache_parity_and_segment_cov_mask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = ModelCache(root / "cache")
+            arts = ArtifactStore(root / "arts")
+            broker = ModelBroker(
+                device="cpu",
+                cache=cache,
+                artifacts=arts,
+                python_executable=sys.executable,
+            )
+            try:
+                def fake_worker(_op, _payload, arrays, **_kw):
+                    if "batch_windows" in arrays:
+                        w = arrays["batch_windows"]
+                        f = arrays.get("future_covariates")
+                        out = np.zeros((w.shape[0], 1, 1), dtype=np.float64)
+                        for i in range(w.shape[0]):
+                            fv = float(f[i, 0, 0]) if f is not None else 0.0
+                            out[i, 0, 0] = fv * 100.0 + float(w[i, -1, 0])
+                        return {"ok": True, "device": "cpu"}, {"forecasts": out}
+                    h = arrays["history"]
+                    f = arrays.get("future_covariates")
+                    fv = float(f[0, 0]) if f is not None else 0.0
+                    return {"ok": True, "device": "cpu"}, {
+                        "forecasts": np.array([[fv * 100.0 + float(h[-1, 0])]], dtype=np.float64)
+                    }
+
+                spec = {"targets": ["y"], "horizons": [1], "columns": ["y"], "known_future_columns": ["u"]}
+                ctx = ModelToolsContext.from_config(
+                    ModelToolsConfig(model_tools_enabled=True, model_pretrained_enabled=True),
+                    broker=broker,
+                    cache=cache,
+                    artifacts=arts,
+                )
+                sess = broker.register_http_session(context=ctx)
+                ns: dict[str, Any] = {}
+                exec(compile(generate_client_shim_source(), "<shim>", "exec"), ns)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {ns["BROKER_URL_ENV"]: sess["url"], ns["BROKER_TOKEN_ENV"]: sess["token"]},
+                ):
+                    with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=fake_worker):
+                        # 1A: Non-involution per-origin list when len(origins) == n_rows must NOT re-index.
+                        hist_4 = {"y": [10.0, 20.0, 30.0, 40.0]}
+                        per_o_fut = [{"u": [9.0]}, {"u": [8.0]}, {"u": [7.0]}, {"u": [6.0]}]
+                        res_1a = ns["forecast_tsfm_batch"](
+                            "chronos3_cov", hist_4, spec, origins=[1, 2, 3, 0], future=per_o_fut, context_length=4
+                        )
+                        self.assertEqual([r["y"][0] for r in res_1a], [920.0, 830.0, 740.0, 610.0])
+
+                        # 1B: Dict future sliced by client_shim when len(origins) == max(origins)+1
+                        # must NOT be double-indexed by broker.forecast_tsfm_batch.
+                        hist_10 = {"y": [float(i) for i in range(10)]}
+                        fut_10 = {"u": np.arange(1.0, 11.0).reshape(10, 1)}
+                        res_1b = ns["forecast_tsfm_batch"](
+                            "chronos3_cov",
+                            hist_10,
+                            spec,
+                            origins=[5, 0, 5, 0, 5, 0],
+                            future=fut_10,
+                            context_length=10,
+                        )
+                        self.assertEqual([r["y"][0] for r in res_1b], [605.0, 100.0, 605.0, 100.0, 605.0, 100.0])
+
+                    # 2: HTTP/array cache-key parity between forecast_tsfm_batch and forecast_tsfm.
+                    calls: list[tuple[str, Any]] = []
+
+                    def counting_worker(op, payload, arrays, **kw):
+                        calls.append((op, payload.get("params", {}).get("history_columns")))
+                        return fake_worker(op, payload, arrays, **kw)
+
+                    with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=counting_worker):
+                        df_p = {"y": [11.0, 22.0, 33.0, 44.0, 55.0]}
+                        spec_p = {"targets": ["y"], "horizons": [1], "columns": ["y"]}
+                        ns["forecast_tsfm_batch"]("chronos3_cov", df_p, spec_p, origins=[4], context_length=5)
+                        ns["forecast_tsfm"]("chronos3_cov", df_p, spec_p, context_length=5)
+                    self.assertEqual(len(calls), 1, calls)
+
+                # 3: 2D covariates must also be masked across segment_id boundaries.
+                captured: list[tuple[np.ndarray, np.ndarray]] = []
+
+                def cap_worker(_op, _payload, arrays, **_kw):
+                    captured.append((arrays["history"].copy(), arrays["covariates"].copy()))
+                    return {"ok": True, "device": "cpu"}, {"forecasts": np.zeros((1, 1), dtype=np.float64)}
+
+                with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=cap_worker):
+                    broker.forecast_tsfm_batch(
+                        "chronos3_cov",
+                        np.arange(12.0).reshape(6, 2),
+                        {"targets": ["y"], "horizons": [1]},
+                        origins=[4],
+                        covariates=np.arange(100.0, 112.0).reshape(6, 2),
+                        segment_id=[0, 0, 0, 1, 1, 1],
+                        context_length=6,
+                    )
+                self.assertTrue(bool(np.all(np.isnan(captured[0][0][:3]))))
+                self.assertTrue(bool(np.all(np.isnan(captured[0][1][:3]))))
+            finally:
+                broker.close()
+
+    def test_v41_hardening_coalesce_leader_ram_hit_isolated_from_follower_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            broker = ModelBroker(
+                device="cpu",
+                cache=ModelCache(root / "cache"),
+                artifacts=ArtifactStore(root / "arts"),
+                python_executable=sys.executable,
+            )
+            try:
+                spec = {"targets": ["y"], "horizons": [1]}
+                h_lead = np.array([[1.0], [2.0], [3.0]], dtype=np.float64)
+                h_foll = np.array([[1.0], [2.0], [9.0]], dtype=np.float64)
+                lead_ready = threading.Event()
+                foll_ready = threading.Event()
+
+                def hold_slot() -> None:
+                    with broker._fair_gpu_slot("holder"):
+                        lead_ready.wait(timeout=5.0)
+                        foll_ready.wait(timeout=5.0)
+                        eff_p, _, _ = broker._prepare_tsfm_params("chronos3_cov", 512, None)
+                        km = {
+                            "op": "forecast_tsfm",
+                            "model_id": "chronos3_cov",
+                            "device": "cpu",
+                            "targets": ["y"],
+                            "horizons": [1],
+                            "params": eff_p,
+                        }
+                        ck_l = broker.cache.make_key("infer", km, {"history": h_lead})
+                        lru_l = (str(broker.cache.root.resolve()), ck_l)
+                        with broker._tsfm_single_pred_lock:
+                            broker._tsfm_single_pred_lru[lru_l] = (np.array([[42.0]], dtype=np.float64), "cpu")
+                        time.sleep(0.05)
+
+                out_l: list[dict[str, list[float]]] = []
+                err_l: list[BaseException] = []
+                err_f: list[BaseException] = []
+
+                def run_lead() -> None:
+                    try:
+                        res, _ = broker.forecast_tsfm("chronos3_cov", h_lead, spec, session_id="lead")
+                        out_l.append(res)
+                    except BaseException as exc:
+                        err_l.append(exc)
+
+                def run_foll() -> None:
+                    try:
+                        broker.forecast_tsfm("chronos3_cov", h_foll, spec, session_id="foll")
+                    except BaseException as exc:
+                        err_f.append(exc)
+
+                with mock.patch.object(broker, "_worker_call_with_arrays", side_effect=RuntimeError("FOLLOWER_OOM")):
+                    th_h = threading.Thread(target=hold_slot)
+                    th_h.start()
+                    time.sleep(0.05)
+                    th_l = threading.Thread(target=run_lead)
+                    th_l.start()
+                    time.sleep(0.05)
+                    lead_ready.set()
+                    th_f = threading.Thread(target=run_foll)
+                    th_f.start()
+                    time.sleep(0.05)
+                    foll_ready.set()
+                    th_h.join(5.0)
+                    th_l.join(5.0)
+                    th_f.join(5.0)
+
+                self.assertEqual(out_l, [{"y": [42.0]}])
+                self.assertEqual(err_l, [])
+                self.assertEqual(len(err_f), 1)
+                self.assertIn("FOLLOWER_OOM", str(err_f[0]))
+            finally:
+                broker.close()
+
+    def test_v41_hardening_quadratic_probe_single_flight_shares_skipped_result(self) -> None:
+        clear_quadratic_probe_cache()
+        calls: list[int] = []
+
+        def slow_skipped(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            calls.append(1)
+            time.sleep(0.15)
+            return {
+                "triggered": True,
+                "status": "skipped",
+                "short_status": "fit_timeout",
+                "long_status": "fit_timeout",
+                "is_quadratic": False,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp)
+            (pdir / "predictor.py").write_text("class Predictor: pass\n", encoding="utf-8")
+            st = mock.MagicMock()
+            st.columns = ("y",)
+            st.future_columns = ()
+            st.fit_segment_id = None
+            st.stage_segment_id = None
+            spec = {"targets": ["y"], "horizons": [1]}
+            results: list[dict[str, Any] | None] = []
+            with mock.patch.object(judge_mod, "_probe_quadratic_scaling_in_slot", side_effect=slow_skipped):
+                def _run_one() -> None:
+                    with judge_mod.judge_governor().slot():
+                        results.append(
+                            judge_mod._run_or_reuse_quadratic_probe_in_slot(
+                                pdir, st, spec, mock.MagicMock(), limits=Limits(), step="1h", cancel=None
+                            )
+                        )
+
+                threads = [threading.Thread(target=_run_one) for _ in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(5.0)
+            self.assertEqual(len(calls), 1, f"expected 1 single-flight probe call, got {len(calls)}")
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(isinstance(r, dict) and r.get("status") == "skipped" for r in results))
+
 
 if __name__ == "__main__":
     unittest.main()

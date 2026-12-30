@@ -286,7 +286,7 @@ QUADRATIC_PROBE_WALL_CAP_SECONDS = 45.0
 _QUADRATIC_PROBE_CACHE_MAX = 256
 _QUADRATIC_PROBE_CACHE_LOCK = threading.Lock()
 _QUADRATIC_PROBE_CACHE: collections.OrderedDict[tuple[Any, ...], dict[str, Any]] = collections.OrderedDict()
-_QUADRATIC_PROBE_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+_QUADRATIC_PROBE_INFLIGHT: dict[tuple[Any, ...], dict[str, Any]] = {}
 FUTURE_SENSITIVITY_ORIGINS = 4
 _PRE_STAGE_LOCK = threading.Lock()
 
@@ -2596,34 +2596,35 @@ def _run_or_reuse_quadratic_probe_in_slot(
     models_active = bool(model_context is not None and getattr(model_context, "enabled", False))
     qp_key = _quadratic_probe_cache_key(program_dir, stream, spec, step=step, models_active=models_active)
     norm_wd = _normalize_wall_deadline(wall_deadline)
+    overall_wait_cap = time.monotonic() + QUADRATIC_PROBE_WALL_CAP_SECONDS
+    if norm_wd is not None:
+        overall_wait_cap = min(overall_wait_cap, norm_wd)
 
     while True:
         if cancel is not None and cancel.is_set():
             raise Cancelled("judging was cancelled")
         if norm_wd is not None and (norm_wd - time.monotonic()) <= 5.0:
             return None
-        inflight_ev: threading.Event | None = None
-        own_ev: threading.Event | None = None
+        inflight_entry: dict[str, Any] | None = None
+        own_entry: dict[str, Any] | None = None
         with _QUADRATIC_PROBE_CACHE_LOCK:
             cached = _QUADRATIC_PROBE_CACHE.get(qp_key)
             if cached is not None:
                 _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
                 return {**cached, "cached": True}
-            inflight_ev = _QUADRATIC_PROBE_INFLIGHT.get(qp_key)
-            if inflight_ev is None:
-                own_ev = threading.Event()
-                _QUADRATIC_PROBE_INFLIGHT[qp_key] = own_ev
+            inflight_entry = _QUADRATIC_PROBE_INFLIGHT.get(qp_key)
+            if inflight_entry is None:
+                own_entry = {"event": threading.Event(), "result": None}
+                _QUADRATIC_PROBE_INFLIGHT[qp_key] = own_entry
 
-        if inflight_ev is not None:
-            wait_cap = time.monotonic() + QUADRATIC_PROBE_WALL_CAP_SECONDS
-            if norm_wd is not None:
-                wait_cap = min(wait_cap, norm_wd)
+        if inflight_entry is not None:
+            inflight_ev: threading.Event = inflight_entry["event"]
             try:
                 with judge_governor().yield_slot(cancel=cancel):
                     while not inflight_ev.is_set():
                         if cancel is not None and cancel.is_set():
                             raise Cancelled("judging was cancelled")
-                        rem_w = wait_cap - time.monotonic()
+                        rem_w = overall_wait_cap - time.monotonic()
                         if rem_w <= 0.0:
                             break
                         inflight_ev.wait(timeout=min(0.1, rem_w))
@@ -2634,11 +2635,27 @@ def _run_or_reuse_quadratic_probe_in_slot(
                 if cached_after is not None:
                     _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
                     return {**cached_after, "cached": True}
+            shared_res = inflight_entry.get("result")
+            if isinstance(shared_res, dict):
+                return {**shared_res, "cached": True}
+            if time.monotonic() >= overall_wait_cap:
+                return {
+                    "triggered": True,
+                    "status": "skipped",
+                    "short_rows": QUADRATIC_PROBE_SHORT_ROWS,
+                    "long_rows": QUADRATIC_PROBE_LONG_ROWS,
+                    "steps": QUADRATIC_PROBE_STEPS,
+                    "short_status": "wall_timeout",
+                    "long_status": "wall_timeout",
+                    "is_quadratic": False,
+                    "wall_deadline_exceeded": True,
+                }
             if norm_wd is not None and (norm_wd - time.monotonic()) <= 5.0:
                 return None
             continue
 
-        assert own_ev is not None
+        assert own_entry is not None
+        own_ev: threading.Event = own_entry["event"]
         try:
             res = _probe_quadratic_scaling_in_slot(
                 program_dir,
@@ -2651,16 +2668,18 @@ def _run_or_reuse_quadratic_probe_in_slot(
                 model_context=model_context,
                 wall_deadline=norm_wd,
             )
-            if isinstance(res, dict) and res.get("status") == "ok":
-                with _QUADRATIC_PROBE_CACHE_LOCK:
-                    _QUADRATIC_PROBE_CACHE[qp_key] = dict(res)
-                    _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
-                    while len(_QUADRATIC_PROBE_CACHE) > _QUADRATIC_PROBE_CACHE_MAX:
-                        _QUADRATIC_PROBE_CACHE.popitem(last=False)
+            if isinstance(res, dict):
+                own_entry["result"] = dict(res)
+                if res.get("status") == "ok":
+                    with _QUADRATIC_PROBE_CACHE_LOCK:
+                        _QUADRATIC_PROBE_CACHE[qp_key] = dict(res)
+                        _QUADRATIC_PROBE_CACHE.move_to_end(qp_key)
+                        while len(_QUADRATIC_PROBE_CACHE) > _QUADRATIC_PROBE_CACHE_MAX:
+                            _QUADRATIC_PROBE_CACHE.popitem(last=False)
             return res
         finally:
             with _QUADRATIC_PROBE_CACHE_LOCK:
-                if _QUADRATIC_PROBE_INFLIGHT.get(qp_key) is own_ev:
+                if _QUADRATIC_PROBE_INFLIGHT.get(qp_key) is own_entry:
                     _QUADRATIC_PROBE_INFLIGHT.pop(qp_key, None)
             own_ev.set()
 

@@ -2205,11 +2205,7 @@ def is_prose_or_memory_only_candidate(row: Mapping[str, Any]) -> bool:
         return False
     if bool(row.get("prose_only_edit") or row.get("memory_only_edit")):
         return True
-    if bool(row.get("template_unchanged")) and not bool(row.get("modules_changed")):
-        return True
-    tpl_d = finite_float(row.get("template_delta"))
-    if tpl_d is not None and abs(tpl_d) <= 1e-12 and not bool(row.get("modules_changed")):
-        return True
+    paths: list[str] = []
     raw_changes = row.get("changes")
     if isinstance(raw_changes, Sequence) and not isinstance(raw_changes, (str, bytes)) and raw_changes:
         paths = [
@@ -2217,9 +2213,13 @@ def is_prose_or_memory_only_candidate(row: Mapping[str, Any]) -> bool:
             for item in raw_changes
             if isinstance(item, Mapping) and str(item.get("path") or "").strip()
         ]
-        if paths and not any(p.startswith(("template/", "modules/")) for p in paths):
-            return True
-    return False
+    has_mod_change = bool(row.get("modules_changed")) or any(p.startswith("modules/") for p in paths)
+    if bool(row.get("template_unchanged")) and not has_mod_change:
+        return True
+    tpl_d = finite_float(row.get("template_delta"))
+    if tpl_d is not None and abs(tpl_d) <= 1e-12 and not has_mod_change:
+        return True
+    return bool(paths and not any(p.startswith(("template/", "modules/")) for p in paths))
 
 
 def shrink_stochastic_lane_delta(

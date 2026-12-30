@@ -277,6 +277,8 @@ class _FairSlotQueue:
                             self._in_use += 1
                             if waiter.start_tag > self._vclock:
                                 self._vclock = waiter.start_tag
+                            if self._in_use < cap and self._waiters:
+                                self._cond.notify_all()
                             return sid, waiter.start_tag, time.monotonic()
                     if deadline is not None:
                         rem = deadline - time.monotonic()
@@ -5475,10 +5477,19 @@ class ModelBroker:
                         my_batch.sealed = True
                         if self._tsfm_open_batches.get(batch_key) is my_batch:
                             self._tsfm_open_batches.pop(batch_key, None)
-                        live_items = [it for it in my_batch.items if not it.cancelled]
+                        if self._closed:
+                            for pitem in my_batch.items:
+                                if not pitem.done.is_set():
+                                    pitem.error = RuntimeError("ModelBroker is shut down")
+                                    pitem.done.set()
+                            raise RuntimeError("ModelBroker is shut down")
+                        live_items = [it for it in my_batch.items if not it.cancelled and not it.done.is_set()]
                     extra_sids.extend(sorted({it.session_id for it in live_items if it.session_id != eff_sid}))
                     if not live_items:
-                        raise RuntimeError("model broker call cancelled")
+                        if my_item.done.is_set() and my_item.error is not None:
+                            raise my_item.error
+                        if not my_item.done.is_set() or my_item.result_fc is None:
+                            raise RuntimeError("model broker call cancelled")
 
                     unique_miss: list[_PendingTsfmItem] = []
                     groups_by_ck: dict[str, list[_PendingTsfmItem]] = {}
@@ -5507,15 +5518,17 @@ class ModelBroker:
                             f2p=unique_miss[0].f2p,
                         )
                         now_exec = time.monotonic()
+                        miss_items = [it for grp in groups_by_ck.values() for it in grp]
                         exec_rem = max(
                             0.1,
-                            max((it.deadline - now_exec) for it in live_items),
+                            max((it.deadline - now_exec) for it in miss_items),
                         )
                         batch_cancel: Any = (
-                            cancel
-                            if len(live_items) == 1
-                            else _BatchCancelView([it.cancel for it in live_items])
+                            miss_items[0].cancel
+                            if len(miss_items) == 1
+                            else _BatchCancelView([it.cancel for it in miss_items])
                         )
+                        worker_failed = False
                         try:
                             res, out_arrays = self._worker_call_with_arrays(
                                 "forecast_tsfm",
@@ -5527,50 +5540,53 @@ class ModelBroker:
                                 cancel=batch_cancel,
                             )
                         except BaseException as exc:
+                            worker_failed = True
                             for grp in groups_by_ck.values():
                                 for it in grp:
                                     it.error = exc
                                     it.done.set()
-                            raise
+                            if my_item.error is not None or my_item.result_fc is None:
+                                raise
 
-                        self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
-                        raw_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64)
-                        dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
-                        if n_u == 1:
-                            fc_list = [raw_fc[0] if raw_fc.ndim == 3 else raw_fc]
-                        else:
-                            fc_list = [np.ascontiguousarray(raw_fc[i], dtype=np.float64) for i in range(n_u)]
+                        if not worker_failed:
+                            self._record_hf_catalog_fallback_provenance(res.get("guard"), model_id=str(model_id))
+                            raw_fc = np.asarray(out_arrays["forecasts"], dtype=np.float64)
+                            dev_used = _extract_device_used(res) or _normalize_device_label(eff_device)
+                            if n_u == 1:
+                                fc_list = [raw_fc[0] if raw_fc.ndim == 3 else raw_fc]
+                            else:
+                                fc_list = [np.ascontiguousarray(raw_fc[i], dtype=np.float64) for i in range(n_u)]
 
-                        if len(live_items) > 1:
-                            with self._tsfm_coalesce_lock:
-                                self._tsfm_coalesce_stats["batches"] += 1
-                                self._tsfm_coalesce_stats["coalesced_items"] += len(live_items)
-                                self._tsfm_coalesce_stats["dedup_hits"] += max(0, len(live_items) - n_u)
+                            if len(live_items) > 1:
+                                with self._tsfm_coalesce_lock:
+                                    self._tsfm_coalesce_stats["batches"] += 1
+                                    self._tsfm_coalesce_stats["coalesced_items"] += len(live_items)
+                                    self._tsfm_coalesce_stats["dedup_hits"] += max(0, len(live_items) - n_u)
 
-                        for idx_u, u_item in enumerate(unique_miss):
-                            fc_u = np.ascontiguousarray(fc_list[idx_u], dtype=np.float64)
-                            written_roots: set[str] = set()
-                            for grp_item in groups_by_ck[u_item.cache_key]:
-                                root_str = str(grp_item.eff_cache.root.resolve())
-                                if root_str not in written_roots:
-                                    written_roots.add(root_str)
-                                    grp_item.eff_cache.put(
-                                        "infer",
-                                        grp_item.cache_key,
-                                        {"forecasts": fc_u},
-                                        meta={
-                                            **grp_item.key_meta,
-                                            **({"device_used": dev_used} if dev_used else {}),
-                                        },
-                                    )
-                                    with self._tsfm_single_pred_lock:
-                                        self._tsfm_single_pred_lru[grp_item.single_lru_key] = (fc_u, dev_used)
-                                        self._tsfm_single_pred_lru.move_to_end(grp_item.single_lru_key)
-                                        while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
-                                            self._tsfm_single_pred_lru.popitem(last=False)
-                                grp_item.result_fc = fc_u
-                                grp_item.device_used = dev_used
-                                grp_item.done.set()
+                            for idx_u, u_item in enumerate(unique_miss):
+                                fc_u = np.ascontiguousarray(fc_list[idx_u], dtype=np.float64)
+                                written_roots: set[str] = set()
+                                for grp_item in groups_by_ck[u_item.cache_key]:
+                                    root_str = str(grp_item.eff_cache.root.resolve())
+                                    if root_str not in written_roots:
+                                        written_roots.add(root_str)
+                                        grp_item.eff_cache.put(
+                                            "infer",
+                                            grp_item.cache_key,
+                                            {"forecasts": fc_u},
+                                            meta={
+                                                **grp_item.key_meta,
+                                                **({"device_used": dev_used} if dev_used else {}),
+                                            },
+                                        )
+                                        with self._tsfm_single_pred_lock:
+                                            self._tsfm_single_pred_lru[grp_item.single_lru_key] = (fc_u, dev_used)
+                                            self._tsfm_single_pred_lru.move_to_end(grp_item.single_lru_key)
+                                            while len(self._tsfm_single_pred_lru) > _TSFM_SINGLE_PRED_LRU_MAX:
+                                                self._tsfm_single_pred_lru.popitem(last=False)
+                                    grp_item.result_fc = fc_u
+                                    grp_item.device_used = dev_used
+                                    grp_item.done.set()
             except BaseException:
                 if not acquired_slot:
                     with self._tsfm_coalesce_lock:
@@ -5751,6 +5767,7 @@ class ModelBroker:
         covariates: np.ndarray | None = None,
         future_covariates: np.ndarray | None = None,
         future_to_past_col_map: Sequence[int] | None = None,
+        future_aligned_to_origins: bool = False,
         segment_id: np.ndarray | Sequence[int] | None = None,
         context_length: int = 512,
         params: Mapping[str, Any] | None = None,
@@ -5855,7 +5872,14 @@ class ModelBroker:
             if raw_f.ndim == 2:
                 raw_f = raw_f[:, :, None]
             if raw_f.ndim == 3 and raw_f.shape[0] > 0 and raw_f.shape[1] > 0 and raw_f.shape[2] > 0:
-                if raw_f.shape[0] == n_rows and (
+                if future_aligned_to_origins:
+                    if raw_f.shape[0] != n_orig:
+                        raise ValueError(
+                            f"origin-aligned future_covariates leading dim ({raw_f.shape[0]}) "
+                            f"must match len(origins) ({n_orig})"
+                        )
+                    fut_3d = np.ascontiguousarray(raw_f, dtype=np.float64)
+                elif raw_f.shape[0] == n_rows and (
                     n_orig != n_rows or not np.array_equal(origins_arr, np.arange(n_rows))
                 ):
                     fut_3d = np.ascontiguousarray(raw_f[origins_arr], dtype=np.float64)
@@ -5911,6 +5935,8 @@ class ModelBroker:
             cov_i: np.ndarray | None = None
             if cov_2d is not None:
                 cov_i = np.ascontiguousarray(cov_2d[start_i:end_i], dtype=np.float64)
+                if seg_causal is not None:
+                    cov_i = _mask_window_for_segment(cov_i, seg_causal[start_i:end_i])
                 in_arrays_i["covariates"] = cov_i
             elif cov_3d is not None:
                 cov_i = np.ascontiguousarray(cov_3d[idx], dtype=np.float64)
@@ -12075,7 +12101,13 @@ class ModelBroker:
                     else spec
                 )
                 params_b = dict(payload.get("params") or {})
-                if columns and "history_columns" not in params_b:
+                hist_b_arr = np.asarray(req_arrays["history"], dtype=np.float64)
+                if (
+                    columns
+                    and "history_columns" not in params_b
+                    and hist_b_arr.ndim == 2
+                    and hist_b_arr.shape[1] == len(columns)
+                ):
                     params_b["history_columns"] = [str(c) for c in columns]
                 fut_b = req_arrays.get("future_covariates")
                 if fut_b is None:
@@ -12083,8 +12115,7 @@ class ModelBroker:
                 f2p_b = req_arrays.get("future_to_past_col_map")
                 if fut_b is not None and f2p_b is None:
                     eff_fc_b = [str(c) for c in (params_b.get("future_columns") or future_columns or ())]
-                    hist_b = np.asarray(req_arrays["history"], dtype=np.float64)
-                    n_p_b = hist_b.shape[1] if hist_b.ndim == 2 else 1
+                    n_p_b = hist_b_arr.shape[1] if hist_b_arr.ndim == 2 else 1
                     n_f_b = fut_b.shape[-1] if fut_b.ndim >= 2 else 1
                     f2p_b = _resolve_future_to_past_col_map(
                         n_future_cols=n_f_b,
@@ -12103,6 +12134,7 @@ class ModelBroker:
                     covariates=req_arrays.get("covariates"),
                     future_covariates=fut_b,
                     future_to_past_col_map=f2p_b,
+                    future_aligned_to_origins=bool(payload.get("future_aligned_to_origins", False)),
                     segment_id=req_arrays.get("segment_id"),
                     context_length=int(payload.get("context_length", 512)),
                     params=params_b,
@@ -13158,6 +13190,7 @@ class ModelBroker:
                     covariates=arrays.get("covariates"),
                     future_covariates=fut_hb,
                     future_to_past_col_map=arrays.get("future_to_past_col_map"),
+                    future_aligned_to_origins=bool(payload.get("future_aligned_to_origins", False)),
                     segment_id=arrays.get("segment_id"),
                     context_length=int(payload.get("context_length", 512)),
                     params=payload.get("params") or {},

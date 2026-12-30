@@ -1172,6 +1172,87 @@ class TestV41P21RecurringProbeTriageAndSparseCollapseCushion(unittest.TestCase):
         self.assertTrue(v_expl.has_blocking_collapse)
         self.assertEqual([t["task"] for t in v_expl.collapsed_tasks], ["t_sparse"])
 
+    def test_v41_hardening_modules_only_not_prose_and_audit_rule_does_not_bypass_monolith_gate(self) -> None:
+        # 1) A candidate that edits modules/<id>/ without touching template/ must NEVER be branded prose_only.
+        row_mod = {
+            "template_unchanged": True,
+            "changes": [{"path": "modules/my_tool/impl.py", "added": 20, "removed": 0}],
+        }
+        self.assertFalse(is_prose_or_memory_only_candidate(row_mod))
+        row_prose = {
+            "template_unchanged": True,
+            "changes": [{"path": "memory/lessons.md", "added": 5, "removed": 0}],
+        }
+        self.assertTrue(is_prose_or_memory_only_candidate(row_prose))
+
+        # 2) Adding a non-predictor audit_rule module must NOT bypass the >1000L predictor.py maintainability gate.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = root / "inc"
+            cand = root / "cand"
+            (inc / "template").mkdir(parents=True)
+            (cand / "template").mkdir(parents=True)
+            (inc / "template" / "predictor.py").write_text("\n".join(["x = 1"] * 1050) + "\n", encoding="utf-8")
+            (cand / "template" / "predictor.py").write_text("\n".join(["x = 1"] * 1100) + "\n", encoding="utf-8")
+            _write_valid_predictor_module(cand, "dummy_audit")
+            mt = cand / "modules" / "dummy_audit" / "module.toml"
+            mt.write_text(
+                mt.read_text(encoding="utf-8")
+                .replace('scope = "predictor"', 'scope = "audit_rule"')
+                .replace('kind = "transform"', 'kind = "audit_rule"'),
+                encoding="utf-8",
+            )
+            prob = _monolith_maintainability_problem(cand, inc)
+            self.assertIsNotNone(prob)
+            assert prob is not None
+            self.assertIn("monolith_maintainability_gate", prob)
+
+        # 3) Evolution._candidate_record preserves modules_changed so relay never mislabels modules/-only edits.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            benches = [
+                synthetic_bench(
+                    synthetic_task(id=f"syn:m{i}", dataset="g0"),
+                    frame=synthetic_frame(days=25, seed=30 + i),
+                )
+                for i in range(2)
+            ]
+            tasks = [b.task for b in benches]
+            suite = SimpleNamespace(
+                id="syn_mod_rec",
+                title="syn_mod_rec",
+                train=[t.id for t in tasks],
+                holdout=[],
+                digest="sd_mod_rec",
+                gates=SuiteGates(min_delta=0.005, confidence=0.90, task_cap=0.03),
+                tasks=lambda kind="train": tasks if kind == "train" else [],
+            )
+            seed = resolve("seed")
+            cand_dir = root / "mod_cand"
+            shutil.copytree(seed.root, cand_dir)
+            _write_valid_predictor_module(cand_dir, "helper_mod")
+            cand_h = Harness.load(cand_dir)
+            cfg = EvolveConfig(suite="syn_mod_rec", generations=2, repeats=1, candidates=1)
+            with patch("ecogym.evolution.loop.suite_spec", return_value=suite):
+                evo = Evolution(cfg, root / "ledger.sqlite3")
+            body, _tpl_only = evo._candidate_record(
+                1,
+                seed,
+                {
+                    "name": "a",
+                    "status": "proposed",
+                    "digest": cand_h.digest,
+                    "harness": cand_h,
+                    "agent": {},
+                    "changes": [{"path": "modules/helper_mod/impl.py", "patch": "+def f(): pass"}],
+                    "modules_changed": True,
+                    "problems": [],
+                    "warnings": [],
+                },
+                seen=set(),
+            )
+            self.assertTrue(body.get("modules_changed"))
+
 
 if __name__ == "__main__":
     unittest.main()

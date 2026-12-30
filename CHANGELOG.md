@@ -4,7 +4,7 @@
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 1 路实时 V40 T4 自动滚动运行（R1）与 5 路 V39 长跑（R2–R6）的只读 SQLite 深度法医审计，针对 V40 实跑暴露的新 P0 GPU 争用与 V39 未解决的 0-模块/接力噪点/树超时根因，完成 3 条文件隔离工作流闭环重构并同步全部主线文档与图表：
 
-- **V41-P0-1 · 批量 OOF TSFM、Broker 动态微批/公平调度、队列等待豁免熔断与二次方探针硬墙钟**（`episodes/models/{client_shim,broker,worker_main}.py`、`episodes/{judge,prompt}.py`、`harness/seed/template/ecotk/models.py`、`tests/ecogym/test_v41_gpu_batch_and_probes.py`）：
+- **V41-P0-1 · 批量 OOF TSFM、Broker 动态微批/公平调度、队列等待豁免熔断与二次方探针硬墙钟**（`episodes/models/{client_shim,broker,worker_main,artifacts}.py`、`episodes/{judge,module_runner,runner,workspace}.py`、`evolution/{evolver,pareto,experience}.py`、`tests/ecogym/test_v41_gpu_batch_and_probes.py`）：
   - 新增 `ecogym_models.forecast_tsfm_batch(model_id, history, spec, origins, ...)`，复用 `warmup_stage_tsfm` 缓存键与单次批量 `predict_quantiles` GPU 推理路径，将 `fit()` 折外 96 次串行调用压缩为单次 GPU 批处理；
   - `broker.py` 实现单起点并发 `forecast_tsfm` 的动态微批合并与跨会话公平轮转调度，防止冷缓存 `start_check` 风暴饿死在跑回合；严格区分队列等待超时与确定性模型/OOM 错误，队列等待绝不误触 `WarmupCircuitBreakerOpen` 毒化后续调用；
   - `judge.py:_probe_quadratic_scaling_in_slot` 增加包含 `model_tool_seconds` 的硬墙钟上限与纯 Python 耗时触发守卫，避免高速 Python Mode B 预测器在合成二次方探针中消耗 16–23 分钟无缓存 GPU 调用。

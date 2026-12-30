@@ -3994,7 +3994,7 @@ def _monolith_maintainability_problem(
     inc_mod_count = 0
     if inc_mdir.is_dir() and not inc_mdir.is_symlink():
         with contextlib.suppress(Exception):
-            inc_mod_count = len(load_modules_from_dir(inc_mdir))
+            inc_mod_count = sum(1 for m in load_modules_from_dir(inc_mdir) if m.is_predictor_callable)
     if inc_mod_count > 0:
         return None
     cand_lines = len(_read_text(cand_pred, 400_000).splitlines())
@@ -4004,7 +4004,7 @@ def _monolith_maintainability_problem(
     cand_mod_count = 0
     if not mod_validation_problems and cand_mdir.is_dir() and not cand_mdir.is_symlink():
         with contextlib.suppress(Exception):
-            cand_mod_count = len(load_modules_from_dir(cand_mdir))
+            cand_mod_count = sum(1 for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable)
     if cand_mod_count >= 1:
         return None
     inc_ecotk_map = {

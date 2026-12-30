@@ -1481,6 +1481,8 @@ def forecast_tsfm(
             return _restore_forecasts(result["forecasts"])
 
     hist_mat, hist_cols = _to_numeric_matrix_with_cols(history, spec)
+    if hist_cols and "history_columns" not in wire_params:
+        wire_params["history_columns"] = list(hist_cols)
     arrays: dict[str, np.ndarray] = {{"history": hist_mat}}
     if covariates is not None:
         arrays["covariates"] = _to_numeric_matrix(covariates)
@@ -1667,6 +1669,7 @@ def forecast_tsfm_batch(
         n_orig = int(origins_arr.size)
         fcov_cols: list[str] = []
         raw_f3: np.ndarray
+        future_is_per_origin_list = False
         if isinstance(eff_future, Mapping):
             f_names = list(req_fcols) if req_fcols else [str(c) for c in eff_future.keys()]
             mats_f: list[np.ndarray] = []
@@ -1707,6 +1710,7 @@ def forecast_tsfm_batch(
                     arr_i = arr_i[:, None]
                 per_o_f.append(arr_i)
             raw_f3 = np.stack(per_o_f, axis=0)
+            future_is_per_origin_list = True
         else:
             raw_f3 = _to_array(eff_future)
             if raw_f3.ndim == 2:
@@ -1715,7 +1719,9 @@ def forecast_tsfm_batch(
                 fcov_cols = list(req_fcols)
 
         if raw_f3.ndim == 3 and raw_f3.shape[0] > 0 and raw_f3.shape[1] > 0 and raw_f3.shape[2] > 0:
-            if raw_f3.shape[0] == n_rows and (
+            if future_is_per_origin_list:
+                fcov_3d = np.ascontiguousarray(raw_f3, dtype=np.float64)
+            elif raw_f3.shape[0] == n_rows and (
                 n_orig != n_rows or not np.array_equal(origins_arr, np.arange(n_rows))
             ):
                 fcov_3d = np.ascontiguousarray(raw_f3[origins_arr], dtype=np.float64)
@@ -1779,6 +1785,7 @@ def forecast_tsfm_batch(
             "spec": dict(spec),
             "context_length": eff_ctx,
             "params": wire_params,
+            "future_aligned_to_origins": True,
         }},
         arrays,
     )

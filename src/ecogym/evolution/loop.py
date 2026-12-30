@@ -11353,7 +11353,12 @@ class Evolution:
                     base_measurement=base_meas,
                 )
                 for e in round_.get("episodes") or ():
-                    if isinstance(e, Mapping) and e.get("harness") == incumbent.digest and e.get("role") == "incumbent":
+                    if (
+                        isinstance(e, Mapping)
+                        and e.get("harness") == incumbent.digest
+                        and e.get("role") == "incumbent"
+                        and not e.get("fast_track")
+                    ):
                         candidate_hist.append(e)
                         if plan_ok:
                             matching_hist_peers.append(e)
@@ -12095,6 +12100,7 @@ class Evolution:
                 runtime,
                 reference_schema=ref_schema,
                 modules_dir=_harness_modules_dir_of(seed_root),
+                limits=self.config.limits,
             )
         except Exception:
             return None
@@ -12764,6 +12770,8 @@ class Evolution:
         trivial_doc_edit = candidate["status"] == "proposed" and is_trivial_doc_edit
         body["template_only"] = bool(template_only)
         body["trivial_doc_edit"] = bool(trivial_doc_edit)
+        if candidate.get("modules_changed"):
+            body["modules_changed"] = True
         if isinstance(candidate.get("runtime_speedup"), Mapping):
             body["runtime_speedup"] = dict(candidate["runtime_speedup"])
         return body, template_only
@@ -14696,7 +14704,8 @@ class Evolution:
         # finalist when limit=1 would otherwise evict it; the companion runs ONLY on its ~20s
         # deterministic gate (fast_track_only_gate=True) without inflating stochastic agent budget.
         protected_ft_raw = list(getattr(finalists_raw, "protected_fast_track_finalists", ()) or ())
-        if protected_ft_raw and finalists:
+        if protected_ft_raw:
+            had_primary_finalists = bool(finalists)
             existing_digs = {str(it.get("digest") or "") for it in finalists if it.get("digest")}
             for ft_comp in protected_ft_raw:
                 ft_dig = str(ft_comp.get("digest") or "")
@@ -14724,7 +14733,10 @@ class Evolution:
                 )
                 if ft_checked_list:
                     comp_item = dict(ft_checked_list[0])
-                    comp_item["fast_track_only_gate"] = True
+                    if had_primary_finalists:
+                        comp_item["fast_track_only_gate"] = True
+                    else:
+                        comp_item.pop("fast_track_only_gate", None)
                     comp_item["protected_fast_track_finalist"] = True
                     finalists.append(comp_item)
                     existing_digs.add(ft_dig)
@@ -15223,7 +15235,12 @@ class Evolution:
                         tpl_unch = bool(inc_tpl_dig_stage and c_tpl_dig and c_tpl_dig == inc_tpl_dig_stage)
                         if tpl_unch:
                             row_ag["template_unchanged"] = True
-                        if cand_meta_ag.get("modules_changed"):
+                        mods_chg_ag = bool(cand_meta_ag.get("modules_changed")) or any(
+                            isinstance(ch, Mapping) and str(ch.get("path") or "").strip().startswith("modules/")
+                            for ch in (c_changes or ())
+                            if isinstance(c_changes, Sequence) and not isinstance(c_changes, (str, bytes))
+                        )
+                        if mods_chg_ag:
                             row_ag["modules_changed"] = True
                         if is_prose_or_memory_only_candidate(row_ag):
                             row_ag["prose_only_edit"] = True

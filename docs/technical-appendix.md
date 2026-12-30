@@ -1,6 +1,6 @@
 # EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
 
-> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V37–V41 Mode A 代码能力模块与增量激活、V39 五路实跑与三路独立留出突破、V40 24h 自动滚动与 K=2/偏态枢轴统计重构、V41 批量 OOF TSFM 与分车道接力收缩，全量 2,984 项单元测试通过）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、全量 V39/V34/V32/V28 实跑与五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（HEAD 含 V37–V41 Mode A 代码能力模块与增量激活、V39 五路实跑与三路独立留出突破、V40 24h 自动滚动与 K=2/偏态枢轴统计重构、V41 批量 OOF TSFM 与分车道接力收缩，全量 2,988 项单元测试通过）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、全量 V39/V34/V32/V28 实跑与五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
 > [← 返回主 README](../README.md)
 
 ## 目录索引
@@ -766,7 +766,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ### E3 Colab 云端笔记本清单与 DSH 服务接口
 
-- **2 份全 5 域 19 套件主线笔记本（已同步至 V40+ 24h 自动滚动模板，经 `scripts/build_colab_release.py` 生成确定性源码包与 6 变体模板）**：
+- **2 份全 5 域 19 套件主线笔记本（已同步至 V41 24h 自动滚动模板，经 `scripts/build_colab_release.py --release v41` 生成确定性源码包与 6 变体模板）**：
   - Mode A 纯 CPU（24h Google Drive 持久化与幂等自动接续滚动 + V37–V41 Mode A `modules/` 增量激活与真 Schema 反补丁闭环 + 分车道 SE 收缩接力、K=2 固定任务 `R=4` 留出、偏态枢轴-`t`/WY FWER 与 O(1) `collect()`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
   - Mode B 自主 GPU（自动继承 Mode A 全部改进 + L4/A100/T4 显式预设 `model_pretrained_enabled=True`、24h 自动滚动守卫、批量 OOF TSFM `forecast_tsfm_batch` 与 Broker 动态微批/公平调度、`policy_contract` 安全真源、下载前 `torch` ABI 预检与 Cell 2 CUDA ABI 约束钉住）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
