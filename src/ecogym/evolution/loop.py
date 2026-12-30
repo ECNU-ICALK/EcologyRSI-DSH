@@ -144,6 +144,7 @@ from ..evaluation.gates import (
     adoption_reason_rank,
     evaluate_candidate_gates,
     extract_active_control_info,
+    select_winning_adoption,
 )
 from ..evaluation.harness import Bench, Evaluation
 from ..evaluation.suite import (
@@ -268,6 +269,7 @@ from .relay import (
     effective_relay_stages,
     effective_stage_minutes,
     extract_relay_stage_checkpoints,
+    is_prose_or_memory_only_candidate,
     pick_stage_elites,
     pick_stage_leader,
     rank_stage_candidates,
@@ -276,6 +278,7 @@ from .relay import (
     select_finalists,
     select_local_finalists,
     select_stage_tasks,
+    shrink_stochastic_lane_delta,
 )
 
 PATCH_LIMIT = 60_000  # characters of unified diff kept per candidate in the ledger
@@ -2070,20 +2073,59 @@ def _merge_split_lane_rankings(
         is_agent = str(row.get("eval_lane") or "") == "agent"
         if not is_agent:
             return rob, mean_d
+        prose_or_mem_only = is_prose_or_memory_only_candidate(row)
+        reps = int(row.get("candidate_replicates") or 1)
+        t_deltas = row.get("task_deltas") if isinstance(row.get("task_deltas"), Sequence) else None
+        paired_n = int(row.get("paired") or 0)
+        min_d_row = finite_float(row.get("min_delta"))
+        min_sd_row = finite_float(row.get("min_delta_task_sd"))
+        rob_shrunk, _ = shrink_stochastic_lane_delta(
+            rob,
+            task_deltas=t_deltas,
+            paired=paired_n,
+            min_delta=min_d_row,
+            min_delta_task_sd=min_sd_row,
+            replicates=reps,
+            reference_mean=mean_d,
+        )
+        mean_shrunk, _ = shrink_stochastic_lane_delta(
+            mean_d,
+            task_deltas=t_deltas,
+            paired=paired_n,
+            min_delta=min_d_row,
+            min_delta_task_sd=min_sd_row,
+            replicates=reps,
+        )
         tpl_d = finite_float(row.get("template_delta"))
         voi_lift = finite_float(row.get("agent_voi_lift"))
         non_degrading = mean_d is not None and mean_d >= -0.5 * eff_cap
         if tpl_d is not None and voi_lift is not None and non_degrading:
-            shrunk_lift = max(0.0, 0.5 * voi_lift)
-            unified = tpl_d + shrunk_lift
+            if prose_or_mem_only:
+                # NEVER boost pure prose/memory-only edits (template_delta == 0) via voi_shift/voi_lift
+                return rob_shrunk, mean_shrunk
+            shrunk_lift_raw = max(0.0, 0.5 * voi_lift)
+            shrunk_lift, _ = shrink_stochastic_lane_delta(
+                shrunk_lift_raw,
+                task_deltas=t_deltas,
+                paired=paired_n,
+                min_delta=min_d_row,
+                min_delta_task_sd=min_sd_row,
+                replicates=reps,
+            )
+            unified = tpl_d + (shrunk_lift if shrunk_lift is not None else 0.0)
             return unified, unified
-        if voi_shift > 0.0 and bool(row.get("beats_incumbent")) and non_degrading:
+        if (
+            voi_shift > 0.0
+            and bool(row.get("beats_incumbent"))
+            and non_degrading
+            and not prose_or_mem_only
+        ):
             adj = 0.5 * voi_shift
             return (
-                (rob + adj if rob is not None else None),
-                (mean_d + adj if mean_d is not None else None),
+                (rob_shrunk + adj if rob_shrunk is not None else None),
+                (mean_shrunk + adj if mean_shrunk is not None else None),
             )
-        return rob, mean_d
+        return rob_shrunk, mean_shrunk
 
     def _lane_row_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
         paired = int(row.get("paired") or 0)
@@ -2139,6 +2181,8 @@ def _merge_split_lane_rankings(
             for idx in range(2, len(combined)):
                 cand_row = combined[idx]
                 if str(cand_row.get("eval_lane") or "") != "agent":
+                    continue
+                if is_prose_or_memory_only_candidate(cand_row):
                     continue
                 is_feas = bool(cand_row.get("feasible", True))
                 paired = int(cand_row.get("paired") or 0)
@@ -7931,6 +7975,38 @@ class Evolution:
         return out
 
     @staticmethod
+    def _count_active_predictor_modules_added(
+        incumbent: Harness,
+        candidate_harness: Harness | None,
+    ) -> int:
+        """Count newly added verified ``scope='predictor'``/``'shared'`` modules actively imported by ``template/``."""
+
+        if candidate_harness is None:
+            return 0
+        inc_root = getattr(incumbent, "root", None)
+        cand_root = getattr(candidate_harness, "root", None)
+        if not isinstance(inc_root, Path) or not isinstance(cand_root, Path):
+            return 0
+        inc_mods: set[str] = set()
+        cand_mods: set[str] = set()
+        with contextlib.suppress(Exception):
+            inc_mdir = inc_root / "modules"
+            if inc_mdir.is_dir() and not inc_mdir.is_symlink():
+                inc_mods = {m.id for m in load_modules_from_dir(inc_mdir) if m.is_predictor_callable}
+        with contextlib.suppress(Exception):
+            cand_mdir = cand_root / "modules"
+            if cand_mdir.is_dir() and not cand_mdir.is_symlink():
+                cand_mods = {m.id for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable}
+        new_mod_ids = sorted(cand_mods - inc_mods)
+        if not new_mod_ids:
+            return 0
+        cand_tpl = cand_root / "template"
+        if not cand_tpl.is_dir():
+            return 0
+        usage = scan_predictor_module_usage(cand_tpl, new_mod_ids)
+        return sum(1 for mid in new_mod_ids if usage.get(mid, 0) > 0)
+
+    @staticmethod
     def _estimate_modularize_metrics(
         incumbent: Harness,
         candidate_harness: Harness | None,
@@ -7954,17 +8030,7 @@ class Evolution:
             cand_lines = len(cand_pred.read_text(encoding="utf-8", errors="replace").splitlines())
         except OSError:
             return None, None, 0
-        inc_mods: set[str] = set()
-        cand_mods: set[str] = set()
-        with contextlib.suppress(Exception):
-            inc_mdir = inc_root / "modules"
-            if inc_mdir.is_dir() and not inc_mdir.is_symlink():
-                inc_mods = {m.id for m in load_modules_from_dir(inc_mdir) if m.is_predictor_callable}
-        with contextlib.suppress(Exception):
-            cand_mdir = cand_root / "modules"
-            if cand_mdir.is_dir() and not cand_mdir.is_symlink():
-                cand_mods = {m.id for m in load_modules_from_dir(cand_mdir) if m.is_predictor_callable}
-        added_mods = len(cand_mods - inc_mods)
+        added_mods = Evolution._count_active_predictor_modules_added(incumbent, candidate_harness)
         return inc_lines, cand_lines, added_mods
 
     @staticmethod
@@ -9730,6 +9796,8 @@ class Evolution:
                     row["relay_origin"] = item["relay_origin"]
                 if item.get("bootstrap_graduated"):
                     row["bootstrap_graduated"] = True
+                if item.get("fast_track_only_gate"):
+                    row["fast_track_only_gate"] = True
                 for meta_key in ("beam_branch", "beam_parent", "beam_parent_label", "base"):
                     if item.get(meta_key) is not None:
                         row[meta_key] = item[meta_key]
@@ -9883,7 +9951,16 @@ class Evolution:
             if is_relay_empty:
                 self._record_round_playbook(run_id, generation)
             return
-        jobs = [(incumbent, "incumbent", None)] + [(item["harness"], "candidate", item["name"]) for item in candidates]
+        ft_companions = [item for item in candidates if item.get("fast_track_only_gate")]
+        agent_finalists = [item for item in candidates if not item.get("fast_track_only_gate")]
+        has_ft_companions = bool(ft_companions) and not fast_tracked
+        jobs = (
+            [(incumbent, "incumbent", None)]
+            + [
+                (item["harness"], "candidate", item["name"])
+                for item in (agent_finalists if has_ft_companions else candidates)
+            ]
+        )
         zvp_map: dict[tuple[str, str], dict[str, Any]] = {}
         if pre_entries is not None:
             entries = pre_entries
@@ -9892,15 +9969,16 @@ class Evolution:
         elif fast_tracked:
             entries = self._fast_track_templates(run_id, generation, jobs, snapshot, plan["id"])
         else:
-            if generation > 0 and candidates:
+            eval_candidates_for_agent = agent_finalists if has_ft_companions else candidates
+            if generation > 0 and eval_candidates_for_agent:
                 zvp_map = self._identify_zero_variance_paired_tasks(
-                    run_id, generation, incumbent, candidates, view, measurement
+                    run_id, generation, incumbent, eval_candidates_for_agent, view, measurement
                 )
-            relay_screened_positive = bool(candidates) and all(
+            relay_screened_positive = bool(eval_candidates_for_agent) and all(
                 isinstance(item.get("relay_origin"), Mapping)
                 and bool(item["relay_origin"].get("beats_incumbent"))
                 and (finite_float(item["relay_origin"].get("mean_delta")) or 0.0) > 0.0
-                for item in candidates
+                for item in eval_candidates_for_agent
             )
             inc_reps_kw = (
                 gen0_reps
@@ -10013,8 +10091,18 @@ class Evolution:
                         for tid, vals in zvp_inc_pool.items()
                     }
                 entries = self._synthesize_zero_variance_paired_entries(
-                    candidates, entries, zvp_filtered_inc, zvp_map, snapshot
+                    eval_candidates_for_agent, entries, zvp_filtered_inc, zvp_map, snapshot
                 )
+            if has_ft_companions:
+                # Zero-cost deterministic gate for surviving feasible zero-regression fast_track
+                # companion finalist(s): runs ~20s pure deterministic evaluation with 0 agent episodes.
+                ft_comp_jobs = [(incumbent, "incumbent", None)] + [
+                    (item["harness"], "candidate", item["name"]) for item in ft_companions
+                ]
+                ft_comp_entries = self._fast_track_templates(
+                    run_id, generation, ft_comp_jobs, snapshot, f"{plan['id']}-ftcomp"
+                )
+                entries = [*entries, *ft_comp_entries]
         if pre_entries is not None or fast_tracked:
             stale_tps_refreshed = False
         shared_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -10083,8 +10171,14 @@ class Evolution:
         research = None
         if self.method_registry is not None:  # every relay stage's probes, not the last stage's alone
             research = round_research(self.view(run_id)["rounds"][-1])
+        agent_scope_entries = [e for e in entries if not e.get("fast_track")] if has_ft_companions else entries
+        ft_comp_inc_by_task: dict[str, list[dict[str, Any]]] = {}
+        if has_ft_companions:
+            for entry in entries:
+                if entry.get("role") == "incumbent" and entry.get("fast_track") and usable(entry):
+                    ft_comp_inc_by_task.setdefault(str(entry.get("task") or ""), []).append(entry)
         pool = self._pool_incumbent_entries(
-            view, incumbent, snapshot, measurement, generation, entries,
+            view, incumbent, snapshot, measurement, generation, agent_scope_entries,
             allow_pool=bool(
                 (self.config.reuse_incumbent or is_graduation) and not fast_tracked and not stale_tps_refreshed
             ),
@@ -10098,7 +10192,7 @@ class Evolution:
             }
         round_inc_by_task: dict[str, list[dict[str, Any]]] = {}
         round_inc_all = [
-            entry for entry in entries if entry.get("role") == "incumbent" and usable(entry)
+            entry for entry in agent_scope_entries if entry.get("role") == "incumbent" and usable(entry)
         ]
         with self._reuse_ledger(round_inc_all) as inc_ledger:
             for task in self.tasks:
@@ -10131,6 +10225,9 @@ class Evolution:
         task_groups_round = {t.id: t.dataset for t in self.tasks if getattr(t, "dataset", "")}
         with self._reuse_ledger(all_cand_usable) as cand_ledger:
             for candidate in candidates:
+                is_ft_companion = bool(candidate.get("fast_track_only_gate")) and not fast_tracked
+                cand_req_reps = 1 if (fast_tracked or is_ft_companion) else required_replicates
+                cand_max_under_rep = max(1, len(self.tasks) // 4) if cand_req_reps >= 2 else 0
                 pruned = any(entry.get("status") == "pruned" and entry.get("candidate") == candidate["name"]
                              for entry in entries)
                 pairs, missing, under_replicated = [], [], []
@@ -10144,14 +10241,26 @@ class Evolution:
                 inc_pool_count = 0
                 inc_round_count = 0
                 for task in self.tasks:
-                    own_raw = [entry for entry in entries if entry["role"] == "candidate" and entry["task"] == task.id
-                               and entry["candidate"] == candidate["name"] and usable(entry)]
+                    own_raw = [
+                        entry for entry in entries
+                        if entry["role"] == "candidate" and entry["task"] == task.id
+                        and entry["candidate"] == candidate["name"] and usable(entry)
+                        and (
+                            bool(entry.get("fast_track"))
+                            if is_ft_companion
+                            else (not has_ft_companions or not entry.get("fast_track"))
+                        )
+                    ]
                     own = _filter_degenerate_arm_entries(
                         own_raw, ledger=cand_ledger, check_crash_outlier=True, peers=own_raw
                     )
-                    theirs = filtered_pool.get(task.id, [])
+                    theirs = (
+                        ft_comp_inc_by_task.get(task.id, [])
+                        if is_ft_companion
+                        else filtered_pool.get(task.id, [])
+                    )
                     have = min(len(own), len(theirs))
-                    needed = 1 if pruned else required_replicates
+                    needed = 1 if pruned else cand_req_reps
                     if have < 1:
                         missing.append(task.id)
                         continue
@@ -10159,7 +10268,8 @@ class Evolution:
                         under_replicated.append(task.id)
                     inc_timeout_only = (
                         not pruned
-                        and _is_timeout_only_incumbent_arm(theirs, required_replicates=required_replicates)
+                        and not is_ft_companion
+                        and _is_timeout_only_incumbent_arm(theirs, required_replicates=cand_req_reps)
                     )
                     if inc_timeout_only:
                         timeout_only_under_rep_incumbent.append(task.id)
@@ -10168,7 +10278,11 @@ class Evolution:
                     own_by_task_cand[task.id] = list(own)
                     theirs_by_task_cand[task.id] = list(theirs)
                     inc_pool_count += len(theirs)
-                    cur_inc_entries = round_inc_by_task.get(task.id, [])
+                    cur_inc_entries = (
+                        ft_comp_inc_by_task.get(task.id, [])
+                        if is_ft_companion
+                        else round_inc_by_task.get(task.id, [])
+                    )
                     inc_round_count += len(cur_inc_entries)
                     own_scores = [s for e in own if (s := finite_float(e.get("score"))) is not None]
                     cur_inc_scores = [s for e in cur_inc_entries if (s := finite_float(e.get("score"))) is not None]
@@ -10199,7 +10313,7 @@ class Evolution:
                     pairs.append(pair)
                     if not inc_timeout_only:
                         clean_pairs.append(pair)
-                too_few_replicates = not pruned and len(under_replicated) > max_under_replicated
+                too_few_replicates = not pruned and len(under_replicated) > cand_max_under_rep
                 blocking_missing = [*missing, *(under_replicated if too_few_replicates else [])]
                 zvp_tasks_for_cand = sorted(p.task for p in pairs if p.zero_variance_paired)
                 body: dict[str, Any] = {
@@ -10214,13 +10328,13 @@ class Evolution:
                     body["under_replicated"] = under_replicated
                 if timeout_only_under_rep_incumbent:
                     body["timeout_only_under_rep_incumbent"] = list(timeout_only_under_rep_incumbent)
-                if fast_tracked:
+                if fast_tracked or is_ft_companion:
                     body["fast_track"] = True
                 if pairs:
                     # template programs judged once each (or agent rounds where every compared episode on both sides —
                     # including any pooled incumbent replicates — scored on its fixed start template) are deterministic:
                     # a Pareto gain may pass (compare_suite)
-                    pair_det = fast_tracked or _all_scored_on_fixed_start(
+                    pair_det = fast_tracked or is_ft_companion or _all_scored_on_fixed_start(
                         compared_entries, candidate["name"], self.tasks
                     )
                     cand_is_tpl_only = _is_fast_track_eligible_candidate(candidate)
@@ -10240,6 +10354,11 @@ class Evolution:
                         candidate.get("harness"),
                         pair_det=pair_det,
                     )
+                    active_mods_any_c = (
+                        added_mods_c
+                        if pair_det
+                        else self._count_active_predictor_modules_added(incumbent, candidate.get("harness"))
+                    )
                     decision = compare_suite(
                         pairs,
                         self.suite.gates,
@@ -10256,6 +10375,8 @@ class Evolution:
                         verified_predictor_modules_added=added_mods_c,
                         **({"deterministic": True} if pair_det else {}),
                     ).to_dict()
+                    if active_mods_any_c > 0:
+                        decision["verified_predictor_modules_added"] = active_mods_any_c
                     decision["pooled_delta"] = decision.get("delta")
                     decision["within_round_delta"] = (
                         round(sum(within_round_task_deltas) / len(within_round_task_deltas), 6)
@@ -10341,7 +10462,7 @@ class Evolution:
                     passing.append((decision, candidate))
         adopted = None
         if passing:
-            decision, adopted = max(passing, key=lambda item: self._adoption_priority(item[0]))
+            decision, adopted = select_winning_adoption(passing)
             self._log(run_id, "harness_adopted", {
                 "generation": generation, "name": adopted["name"],
                 "digest": adopted["digest"], "delta": decision["delta"],
@@ -13325,6 +13446,45 @@ class Evolution:
                 build_attribution_records(view),
                 view.get("screens") or (),
             )
+        inc_pred_lines_b = 0
+        inc_mod_count_b = 0
+        monolith_growing_b = False
+        inc_root_b = getattr(incumbent, "root", None)
+        if isinstance(inc_root_b, Path):
+            inc_pred_p = inc_root_b / "template" / "predictor.py"
+            if inc_pred_p.is_file() and not inc_pred_p.is_symlink():
+                with contextlib.suppress(OSError):
+                    inc_pred_lines_b = len(inc_pred_p.read_text(encoding="utf-8", errors="replace").splitlines())
+            inc_mods_p = inc_root_b / "modules"
+            if inc_mods_p.is_dir() and not inc_mods_p.is_symlink():
+                with contextlib.suppress(Exception):
+                    inc_mod_count_b = len(load_modules_from_dir(inc_mods_p))
+        stagnant_b = 0
+        for rd_b in reversed(view.get("rounds") or ()):
+            if not isinstance(rd_b, Mapping) or not rd_b.get("finished"):
+                continue
+            if int(rd_b.get("generation") or 0) <= 0:
+                break
+            if rd_b.get("outcome") == "adopted" or rd_b.get("adopted"):
+                break
+            stagnant_b += 1
+        if inc_pred_lines_b >= 800:
+            for rd_prev in reversed(view.get("rounds") or ()):
+                if not isinstance(rd_prev, Mapping) or not rd_prev.get("finished"):
+                    continue
+                prev_inc_dig = str(rd_prev.get("incumbent") or "")
+                if prev_inc_dig and prev_inc_dig != incumbent.digest:
+                    with contextlib.suppress(Exception):
+                        prev_h = resolve(prev_inc_dig)
+                        prev_p = getattr(prev_h, "root", None)
+                        if isinstance(prev_p, Path) and (prev_p / "template" / "predictor.py").is_file():
+                            prev_l = len(
+                                (prev_p / "template" / "predictor.py")
+                                .read_text(encoding="utf-8", errors="replace")
+                                .splitlines()
+                            )
+                            monolith_growing_b = inc_pred_lines_b > prev_l
+                    break
         branch_charters = assign_beam_branch_charters(
             n_branches,
             parents=[p_info for p_info, _ in branch_plan],
@@ -13332,6 +13492,10 @@ class Evolution:
             coverage_audit=cov_audit,
             fast_track_active=fast_track_active,
             model_tools_enabled=self._model_tools_enabled(),
+            incumbent_predictor_lines=inc_pred_lines_b,
+            incumbent_module_count=inc_mod_count_b,
+            stagnant_rounds=stagnant_b,
+            monolith_growing=monolith_growing_b,
         )
         sibling_screens_path: Path | None = None
         if n_branches > 1 and isinstance(getattr(self, "ledger_path", None), Path):
@@ -14528,6 +14692,43 @@ class Evolution:
             incumbent_template_probes=fin_inc_tpl_probes or None,
             incumbent_is_naive_template=fin_inc_is_naive,
         )
+        # Preserve a surviving feasible, zero-regression fast_track relay winner alongside an agent
+        # finalist when limit=1 would otherwise evict it; the companion runs ONLY on its ~20s
+        # deterministic gate (fast_track_only_gate=True) without inflating stochastic agent budget.
+        protected_ft_raw = list(getattr(finalists_raw, "protected_fast_track_finalists", ()) or ())
+        if protected_ft_raw and finalists:
+            existing_digs = {str(it.get("digest") or "") for it in finalists if it.get("digest")}
+            for ft_comp in protected_ft_raw:
+                ft_dig = str(ft_comp.get("digest") or "")
+                if not ft_dig or ft_dig in existing_digs:
+                    continue
+                ft_checked_list = self._crosscheck_unverified_s1_finalists(
+                    run_id,
+                    generation,
+                    incumbent,
+                    completed_stages,
+                    [ft_comp],
+                    limit=1,
+                    view=live_view,
+                    snapshot=snapshot,
+                    measurement=measurement,
+                    min_delta=getattr(gates, "min_delta", None),
+                    task_cap=getattr(gates, "task_cap", None),
+                    required_probe_pass_rate=fin_req_probe,
+                    max_diagnostic_violation_rate=policy.max_diagnostic_violation_rate,
+                    task_groups=fin_task_groups or None,
+                    min_group_probe_rate=(policy.min_group_probe_rate if fin_req_probe is not None else None),
+                    incumbent_probes=fin_inc_probes or None,
+                    incumbent_template_probes=fin_inc_tpl_probes or None,
+                    incumbent_is_naive_template=fin_inc_is_naive,
+                )
+                if ft_checked_list:
+                    comp_item = dict(ft_checked_list[0])
+                    comp_item["fast_track_only_gate"] = True
+                    comp_item["protected_fast_track_finalist"] = True
+                    finalists.append(comp_item)
+                    existing_digs.add(ft_dig)
+                    break
         resolved_finalists: list[tuple[str, str, dict[str, Any], Harness]] = []
         for idx, item in enumerate(finalists):
             final_name = NAMES[idx]
@@ -14611,11 +14812,14 @@ class Evolution:
                 body["runtime_speedup"] = dict(item["runtime_speedup"])
             body["template_only"] = bool(item.get("template_only"))
             body["trivial_doc_edit"] = bool(item.get("trivial_doc_edit"))
+            if item.get("fast_track_only_gate"):
+                body["fast_track_only_gate"] = True
             self._log(run_id, "candidate_proposed", body)
             promoted.append({
                 "name": final_name, "digest": item["digest"], "harness": harness_obj,
                 "template_only": bool(item.get("template_only")), "relay_origin": origin,
                 **({"trivial_doc_edit": True} if item.get("trivial_doc_edit") else {}),
+                **({"fast_track_only_gate": True} if item.get("fast_track_only_gate") else {}),
                 **(
                     {"runtime_speedup": dict(item["runtime_speedup"])}
                     if isinstance(item.get("runtime_speedup"), Mapping)
@@ -15004,8 +15208,25 @@ class Evolution:
                     incumbent_probes=agent_inc_probes or None,
                     incumbent_is_naive_template=stage_inc_is_naive,
                 )
+                agent_by_name = {str(c.get("name") or ""): c for c in agent_lane if isinstance(c, Mapping)}
+                inc_tpl_dig_stage = _safe_template_digest(incumbent)
                 for row_ag in ranked_agent:
                     row_ag["eval_lane"] = "agent"
+                    cand_meta_ag = agent_by_name.get(str(row_ag.get("name") or ""))
+                    if cand_meta_ag is not None:
+                        c_changes = cand_meta_ag.get("changes")
+                        if isinstance(c_changes, Sequence) and not isinstance(c_changes, (str, bytes)):
+                            row_ag["changes"] = list(c_changes)
+                        c_tpl_dig = cand_meta_ag.get("template_digest") or _safe_template_digest(
+                            cand_meta_ag.get("harness")
+                        )
+                        tpl_unch = bool(inc_tpl_dig_stage and c_tpl_dig and c_tpl_dig == inc_tpl_dig_stage)
+                        if tpl_unch:
+                            row_ag["template_unchanged"] = True
+                        if cand_meta_ag.get("modules_changed"):
+                            row_ag["modules_changed"] = True
+                        if is_prose_or_memory_only_candidate(row_ag):
+                            row_ag["prose_only_edit"] = True
 
                 stage_entries = [*ft_entries, *agent_entries]
                 stage_req_probe = agent_req_probe if agent_req_probe is not None else ft_req_probe

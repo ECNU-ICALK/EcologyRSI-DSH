@@ -2193,6 +2193,113 @@ def _robust_norm_from_deltas(
     )
 
 
+def is_prose_or_memory_only_candidate(row: Mapping[str, Any]) -> bool:
+    """True when a relay candidate/row leaves ``template/`` and ``modules/`` identical to incumbent.
+
+    Detects pure prose / ``memory/lessons.md`` edits via explicit flags, ``template_delta == 0``,
+    or inspection of ``changes`` so split-lane ranking NEVER awards ``+0.5 * voi_shift`` to
+    pure prose/memory tweaks.
+    """
+
+    if not isinstance(row, Mapping):
+        return False
+    if bool(row.get("prose_only_edit") or row.get("memory_only_edit")):
+        return True
+    if bool(row.get("template_unchanged")) and not bool(row.get("modules_changed")):
+        return True
+    tpl_d = finite_float(row.get("template_delta"))
+    if tpl_d is not None and abs(tpl_d) <= 1e-12 and not bool(row.get("modules_changed")):
+        return True
+    raw_changes = row.get("changes")
+    if isinstance(raw_changes, Sequence) and not isinstance(raw_changes, (str, bytes)) and raw_changes:
+        paths = [
+            str(item.get("path") or "").strip()
+            for item in raw_changes
+            if isinstance(item, Mapping) and str(item.get("path") or "").strip()
+        ]
+        if paths and not any(p.startswith(("template/", "modules/")) for p in paths):
+            return True
+    return False
+
+
+def shrink_stochastic_lane_delta(
+    delta: float | None,
+    *,
+    task_deltas: Sequence[Any] | None = None,
+    incumbent_sds: Sequence[float] | None = None,
+    paired: int = 0,
+    min_delta: float | None = None,
+    min_delta_task_sd: float | None = None,
+    replicates: int = 1,
+    reference_mean: float | None = None,
+) -> tuple[float | None, float]:
+    """Empirical-SE uncertainty shrinkage (1-SE LCB / James-Stein) for 1-rep stochastic ``agent_lane`` deltas.
+
+    Prevents single-replicate winner's-curse noise from beating zero-variance deterministic ``fast_track``
+    gains while leaving low-variance, consistent multi-task agent gains virtually unpenalized.
+    When ``reference_mean`` (or ``task_deltas`` mean) is available, applies the candidate's mean-based
+    signal-to-noise shrinkage factor ``max(0, 1 - SE / mean)`` consistently so outlier-trimmed medians
+    (Hodges-Lehmann) cannot mask single-task regressions. Returns ``(shrunk_delta, empirical_se)``.
+    """
+
+    d_val = finite_float(delta)
+    if d_val is None:
+        return None, 0.0
+    d_vals: list[float] = []
+    sd_vals: list[float] = [
+        float(sv) for raw_s in (incumbent_sds or ()) if (sv := finite_float(raw_s)) is not None and sv > 0.0
+    ]
+    if task_deltas:
+        for item in task_deltas:
+            if isinstance(item, Mapping):
+                dv = finite_float(item.get("delta"))
+                if dv is not None:
+                    d_vals.append(dv)
+                sv = finite_float(item.get("incumbent_sd"))
+                if sv is not None and sv > 0.0:
+                    sd_vals.append(sv)
+            else:
+                dv = finite_float(item)
+                if dv is not None:
+                    d_vals.append(dv)
+    sample_se = 0.0
+    sample_mean: float | None = None
+    if len(d_vals) >= 2:
+        sample_mean = sum(d_vals) / len(d_vals)
+        var_d = sum((x - sample_mean) ** 2 for x in d_vals) / (len(d_vals) - 1)
+        sample_se = math.sqrt(max(0.0, var_d) / len(d_vals))
+    elif len(d_vals) == 1:
+        sample_mean = d_vals[0]
+    inc_se = 0.0
+    eff_n = len(d_vals) if d_vals else max(0, int(paired or 0))
+    if sd_vals and eff_n >= 1:
+        inc_se = math.sqrt(sum(s * s for s in sd_vals)) / float(max(eff_n, len(sd_vals)))
+    se = max(sample_se, inc_se)
+    if se <= 0.0:
+        min_sd = finite_float(min_delta_task_sd)
+        if min_sd is not None and min_sd > 0.0 and eff_n >= 1:
+            se = min_sd / math.sqrt(float(eff_n))
+        else:
+            min_d = finite_float(min_delta)
+            if min_d is not None and min_d < d_val and eff_n >= 2:
+                se = (d_val - min_d) / max(2.0, math.sqrt(float(eff_n)) * 1.5)
+    if d_val <= 0.0 or int(replicates or 1) > 1 or se <= 0.0:
+        return round(d_val, 6), round(se, 6)
+    ref_m = finite_float(reference_mean)
+    if ref_m is None:
+        ref_m = sample_mean if sample_mean is not None else d_val
+    if ref_m <= 0.0:
+        return 0.0, round(se, 6)
+    # Consistent 1-SE LCB / James-Stein shrinkage factor grounded in observed mean SNR (ref_m / se):
+    # - SNR <= 1 (se >= ref_m): shrinks cleanly to 0.0;
+    # - Noisy 1-rep split (e.g. mean=+0.0104, se=0.0067 -> factor=0.35): prevents beating clean FT gain;
+    # - Low-variance consistent win (e.g. mean=+0.030, se=0.0009 -> factor=0.97): retains ~97% of gain.
+    lcb_factor = max(0.0, 1.0 - (se / ref_m))
+    js_factor = max(0.0, 1.0 - (se * se) / (ref_m * ref_m))
+    factor = min(lcb_factor, js_factor)
+    return round(d_val * factor, 6), round(se, 6)
+
+
 class RelayFinalistSelection(list[dict[str, Any]]):
     """List-compatible relay finalist selection carrying structured cross-check metadata.
 
@@ -2201,6 +2308,9 @@ class RelayFinalistSelection(list[dict[str, Any]]):
     - ``crosscheck_candidates``: tuple of selected unverified earlier-stage finalists whose
       ``stages_tested`` omits ``final_stage`` and should be cross-checked deterministically on
       ``final_stage`` before expensive Outer promotion;
+    - ``protected_fast_track_finalists``: tuple of feasible, zero-regression ``fast_track`` relay
+      winners that were outside ``limit`` (e.g. ``limit=1`` behind an ``agent`` finalist) and should
+      still be allowed to complete their cheap deterministic gate without burning agent episodes;
     - ``stage_offsets``: calibrated cross-stage anchor shifts ``{stage: offset}``;
     - ``final_stage``: integer index of the final completed relay stage.
     """
@@ -2210,11 +2320,15 @@ class RelayFinalistSelection(list[dict[str, Any]]):
         items: Sequence[dict[str, Any]] = (),
         *,
         crosscheck_candidates: Sequence[dict[str, Any]] = (),
+        protected_fast_track_finalists: Sequence[dict[str, Any]] = (),
         stage_offsets: Mapping[int, float] | None = None,
         final_stage: int = 0,
     ) -> None:
         super().__init__(items)
         self.crosscheck_candidates: tuple[dict[str, Any], ...] = tuple(crosscheck_candidates)
+        self.protected_fast_track_finalists: tuple[dict[str, Any], ...] = tuple(
+            protected_fast_track_finalists
+        )
         self.stage_offsets: dict[int, float] = {
             int(k): round(float(v), 6) for k, v in (stage_offsets or {}).items()
         }
@@ -2237,6 +2351,7 @@ def select_finalists(
     incumbent_is_naive_template: bool = False,
     probe_target: float | None = None,
     diag_cap: float | None = None,
+    include_protected_fast_track: bool = False,
 ) -> RelayFinalistSelection:
     """Select up to ``limit`` best distinct candidates across all completed relay stages for the final gate.
 
@@ -3015,6 +3130,46 @@ def select_finalists(
         for s in all_stages:
             stage_offsets.setdefault(s, 0.0)
 
+    # Classify each merged candidate's evaluation lane ("fast_track" vs "agent") so cross-lane
+    # comparisons apply empirical-SE uncertainty shrinkage to 1-replicate stochastic agent candidates.
+    bucket_eval_lane: dict[str, str] = {}
+    for _lk, _lb in merged.items():
+        _is_ft = (
+            ("fast_track" in _lb["eval_lanes"] and "agent" not in _lb["eval_lanes"])
+            or (
+                not _lb["eval_lanes"]
+                and bool(_lb["cand"].get("template_only") or _lb["cand"].get("trivial_doc_edit"))
+            )
+        )
+        bucket_eval_lane[_lk] = "fast_track" if _is_ft else "agent"
+    has_mixed_lanes = (
+        "fast_track" in bucket_eval_lane.values() and "agent" in bucket_eval_lane.values()
+    )
+
+    def _effective_final_stage_signal(cand_key: str, raw_sig: float) -> float:
+        if not has_mixed_lanes or bucket_eval_lane.get(cand_key) != "agent":
+            return raw_sig
+        st_td = stage_task_deltas.get((cand_key, final_stage)) or {}
+        st_sds_map = stage_task_inc_sd.get((cand_key, final_stage)) or {}
+        st_reps_map = stage_task_reps.get((cand_key, final_stage)) or {}
+        rep_vals = [r for rs in st_reps_map.values() for r in rs]
+        st_reps = max(rep_vals) if rep_vals else int(
+            (merged.get(cand_key) or {}).get("fallback_row", {}).get("candidate_replicates") or 1
+        )
+        st_per_task = [sum(vs) / len(vs) for vs in st_td.values() if vs]
+        st_sds = [sum(vs) / len(vs) for vs in st_sds_map.values() if vs]
+        fb_r = (merged.get(cand_key) or {}).get("fallback_row") or {}
+        shrunk, _ = shrink_stochastic_lane_delta(
+            raw_sig,
+            task_deltas=st_per_task or None,
+            incumbent_sds=st_sds or None,
+            paired=len(st_per_task) or int(fb_r.get("paired") or 0),
+            min_delta=(min(st_per_task) if st_per_task else fb_r.get("min_delta")),
+            min_delta_task_sd=fb_r.get("min_delta_task_sd"),
+            replicates=st_reps,
+        )
+        return float(shrunk) if shrunk is not None else raw_sig
+
     # Determine head-to-head champion on the final relay stage when a carried leader was cross-checked there.
     # Require full coverage on final_stage so a partial-coverage candidate that crashed/missed a task cannot
     # outrank a full-coverage candidate as h2h champion.
@@ -3058,7 +3213,7 @@ def select_finalists(
             return False
 
         beating_final = [
-            (k, d)
+            (k, _effective_final_stage_signal(k, d))
             for k, (b, d) in final_stage_deltas.items()
             if b
             and final_stage_feasible.get(k, True)
@@ -3071,17 +3226,24 @@ def select_finalists(
                 k for k in final_carried_keys if final_stage_feasible.get(k, True)
             ]
             carried_deltas = [
-                final_stage_deltas[k][1] for k in feasible_final_carried if k in final_stage_deltas
+                _effective_final_stage_signal(k, final_stage_deltas[k][1])
+                for k in feasible_final_carried
+                if k in final_stage_deltas
             ]
             carried_beats = any(
                 final_stage_deltas[k][0] for k in feasible_final_carried if k in final_stage_deltas
             )
             carried_locs = [
-                stage_loc_scores[k][final_stage]
+                _effective_final_stage_signal(k, stage_loc_scores[k][final_stage])
                 for k in feasible_final_carried
                 if k in stage_loc_scores and final_stage in stage_loc_scores[k]
             ]
-            best_loc = (stage_loc_scores.get(best_k) or {}).get(final_stage)
+            best_loc_raw = (stage_loc_scores.get(best_k) or {}).get(final_stage)
+            best_loc = (
+                _effective_final_stage_signal(best_k, best_loc_raw)
+                if best_loc_raw is not None
+                else None
+            )
             if (
                 best_k in final_carried_keys
                 or not feasible_final_carried
@@ -3526,6 +3688,81 @@ def select_finalists(
             if (key, s) in stage_outcomes and stage_outcomes[(key, s)][3] is not None
         ]
         all_stages_nonpositive = bool(stage_means_seen) and all(float(m) <= 0.0 for m in stage_means_seen)
+        cand_eval_lane = bucket_eval_lane.get(key, "fast_track" if cand_is_ft_default else "agent")
+        cand_reps_all = [r for rs in bucket["task_reps"].values() for r in rs]
+        cand_max_reps = max(cand_reps_all) if cand_reps_all else int(fb.get("candidate_replicates") or 1)
+        cand_inc_sds_all = [sum(vs) / len(vs) for vs in bucket["task_inc_sd"].values() if vs]
+        cand_per_task_vals = (
+            [sum(vs) / len(vs) for vs in bucket["task_deltas"].values() if vs]
+            if bucket["task_deltas"]
+            else []
+        )
+        rank_cal_rob = calibrated_robust
+        rank_cal_delta = calibrated_delta
+        rank_rob_norm = robust_norm_delta
+        rank_norm_mean = norm_mean_delta
+        rank_mean_delta = mean_delta
+        empirical_se = 0.0
+        if has_mixed_lanes and cand_eval_lane == "agent" and cand_max_reps <= 1:
+            rank_mean_delta, empirical_se = shrink_stochastic_lane_delta(
+                mean_delta,
+                task_deltas=cand_per_task_vals or None,
+                incumbent_sds=cand_inc_sds_all or None,
+                paired=paired,
+                min_delta=min_merged,
+                min_delta_task_sd=fb.get("min_delta_task_sd"),
+                replicates=cand_max_reps,
+            )
+            rank_cal_rob, _ = shrink_stochastic_lane_delta(
+                calibrated_robust,
+                task_deltas=cand_per_task_vals or None,
+                incumbent_sds=cand_inc_sds_all or None,
+                paired=paired,
+                min_delta=min_merged,
+                min_delta_task_sd=fb.get("min_delta_task_sd"),
+                replicates=cand_max_reps,
+                reference_mean=mean_delta,
+            )
+            rank_cal_delta, _ = shrink_stochastic_lane_delta(
+                calibrated_delta,
+                task_deltas=cand_per_task_vals or None,
+                incumbent_sds=cand_inc_sds_all or None,
+                paired=paired,
+                min_delta=min_merged,
+                min_delta_task_sd=fb.get("min_delta_task_sd"),
+                replicates=cand_max_reps,
+                reference_mean=mean_delta,
+            )
+            rank_rob_norm, _ = shrink_stochastic_lane_delta(
+                robust_norm_delta,
+                task_deltas=cand_per_task_vals or None,
+                incumbent_sds=cand_inc_sds_all or None,
+                paired=paired,
+                min_delta=min_merged,
+                min_delta_task_sd=fb.get("min_delta_task_sd"),
+                replicates=cand_max_reps,
+                reference_mean=mean_delta,
+            )
+            rank_norm_mean, _ = shrink_stochastic_lane_delta(
+                norm_mean_delta,
+                task_deltas=cand_per_task_vals or None,
+                incumbent_sds=cand_inc_sds_all or None,
+                paired=paired,
+                min_delta=min_merged,
+                min_delta_task_sd=fb.get("min_delta_task_sd"),
+                replicates=cand_max_reps,
+                reference_mean=mean_delta,
+            )
+        is_zero_regression_ft = bool(
+            cand_eval_lane == "fast_track"
+            and is_feasible
+            and all_stages_feasible
+            and beats
+            and paired > 0
+            and mean_delta is not None
+            and float(mean_delta) > 0.0
+            and (min_merged is None or float(min_merged) >= -TAIL_TOLERANCE - 1e-9)
+        )
         if constraints_active:
             score_key: tuple[Any, ...] = (
                 feas_dominates,
@@ -3541,11 +3778,11 @@ def select_finalists(
                 verified_tier,
                 all_stages_feasible,
                 positive_robust,
-                calibrated_robust if calibrated_robust is not None else -math.inf,
-                calibrated_delta if calibrated_delta is not None else -math.inf,
-                robust_norm_delta if robust_norm_delta is not None else -math.inf,
-                norm_mean_delta if norm_mean_delta is not None else -math.inf,
-                mean_delta if mean_delta is not None else -math.inf,
+                rank_cal_rob if rank_cal_rob is not None else -math.inf,
+                rank_cal_delta if rank_cal_delta is not None else -math.inf,
+                rank_rob_norm if rank_rob_norm is not None else -math.inf,
+                rank_norm_mean if rank_norm_mean is not None else -math.inf,
+                rank_mean_delta if rank_mean_delta is not None else -math.inf,
                 len(bucket["stages_seen"]),
                 bucket["stage"],
                 win_rate,
@@ -3559,11 +3796,11 @@ def select_finalists(
                 is_h2h_champ,
                 verified_tier,
                 positive_robust,
-                calibrated_robust if calibrated_robust is not None else -math.inf,
-                calibrated_delta if calibrated_delta is not None else -math.inf,
-                robust_norm_delta if robust_norm_delta is not None else -math.inf,
-                norm_mean_delta if norm_mean_delta is not None else -math.inf,
-                mean_delta if mean_delta is not None else -math.inf,
+                rank_cal_rob if rank_cal_rob is not None else -math.inf,
+                rank_cal_delta if rank_cal_delta is not None else -math.inf,
+                rank_rob_norm if rank_rob_norm is not None else -math.inf,
+                rank_norm_mean if rank_norm_mean is not None else -math.inf,
+                rank_mean_delta if rank_mean_delta is not None else -math.inf,
                 len(bucket["stages_seen"]),
                 bucket["stage"],
                 win_rate,
@@ -3574,6 +3811,7 @@ def select_finalists(
             "stages_tested": list(bucket["stages_seen"]),
             "name": bucket["name"],
             "label": bucket["label"],
+            "eval_lane": cand_eval_lane,
             "mean_delta": mean_delta,
             "hl_delta": round(float(hl_merged), 6) if hl_merged is not None else None,
             "min_delta": round(float(min_merged), 6) if min_merged is not None else None,
@@ -3588,6 +3826,15 @@ def select_finalists(
             "total_tasks": total_tasks,
             "beats_incumbent": beats,
             **({"feasibility_dominates_incumbent": True} if feas_dominates else {}),
+            **(
+                {
+                    "shrunk_delta": rank_mean_delta,
+                    "empirical_se": empirical_se,
+                }
+                if (has_mixed_lanes and cand_eval_lane == "agent" and cand_max_reps <= 1)
+                else {}
+            ),
+            **({"zero_regression_fast_track": True} if is_zero_regression_ft else {}),
             "probe_pass_rate": c_meta["probe_pass_rate"],
             "probe_feasible": c_meta["probe_feasible"],
             "probe_deficit": c_meta["probe_deficit"],
@@ -3716,6 +3963,8 @@ def select_finalists(
     def _finalize_selection(selected_items: Sequence[dict[str, Any]]) -> RelayFinalistSelection:
         out_items: list[dict[str, Any]] = []
         cc_items: list[dict[str, Any]] = []
+        selected_digests: set[str] = set()
+        selected_has_agent = False
         for sel_item in selected_items:
             ro_sel = sel_item.get("relay_origin")
             stages_seen_sel = (ro_sel.get("stages_tested") or ()) if isinstance(ro_sel, Mapping) else ()
@@ -3723,13 +3972,52 @@ def select_finalists(
             needs_cc = bool(final_stage > 1 and final_stage not in stages_seen_sel and paired_sel > 0)
             if isinstance(ro_sel, dict):
                 ro_sel["needs_final_stage_crosscheck"] = needs_cc
+                if str(ro_sel.get("eval_lane") or "") == "agent":
+                    selected_has_agent = True
             sel_item["needs_final_stage_crosscheck"] = needs_cc
             out_items.append(sel_item)
+            if sel_item.get("digest"):
+                selected_digests.add(str(sel_item["digest"]))
             if needs_cc:
                 cc_items.append(sel_item)
+
+        # Protect a surviving feasible, zero-regression fast_track relay winner from eviction under
+        # limit=1 (or whenever an agent finalist fills the primary slot): expose it as a dedicated
+        # zero-cost deterministic companion finalist so it completes its ~20s deterministic gate
+        # without adding any stochastic agent episodes.
+        protected_ft_items: list[dict[str, Any]] = []
+        if selected_has_agent:
+            for cand_v in viable:
+                v_dig = str(cand_v.get("digest") or "")
+                if v_dig and v_dig in selected_digests:
+                    continue
+                ro_v = cand_v.get("relay_origin")
+                if not isinstance(ro_v, Mapping):
+                    continue
+                if not bool(ro_v.get("zero_regression_fast_track")):
+                    continue
+                comp = dict(cand_v)
+                comp_ro = dict(ro_v)
+                stages_seen_v = comp_ro.get("stages_tested") or ()
+                paired_v = int(comp_ro.get("paired") or 0)
+                needs_cc_v = bool(final_stage > 1 and final_stage not in stages_seen_v and paired_v > 0)
+                comp_ro["needs_final_stage_crosscheck"] = needs_cc_v
+                comp_ro["protected_fast_track_finalist"] = True
+                comp["relay_origin"] = comp_ro
+                comp["needs_final_stage_crosscheck"] = needs_cc_v
+                comp["fast_track_only_gate"] = True
+                comp["protected_fast_track_finalist"] = True
+                protected_ft_items.append(comp)
+                if include_protected_fast_track:
+                    out_items.append(comp)
+                    if needs_cc_v:
+                        cc_items.append(comp)
+                break
+
         return RelayFinalistSelection(
             out_items,
             crosscheck_candidates=cc_items,
+            protected_fast_track_finalists=protected_ft_items,
             stage_offsets=stage_offsets,
             final_stage=final_stage,
         )
@@ -4663,6 +4951,7 @@ __all__ = [
     "effective_stage_minutes",
     "extract_relay_stage_checkpoints",
     "is_locally_degraded_smoke",
+    "is_prose_or_memory_only_candidate",
     "pick_stage_elites",
     "pick_stage_leader",
     "rank_stage_candidates",
@@ -4671,4 +4960,5 @@ __all__ = [
     "select_finalists",
     "select_local_finalists",
     "select_stage_tasks",
+    "shrink_stochastic_lane_delta",
 ]

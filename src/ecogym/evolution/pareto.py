@@ -4182,12 +4182,29 @@ def operator_schedule_section(
     unused_acquired: Sequence[str] | None = None,
     untouched_gpu_families: Sequence[str] | None = None,
     playbook_dead_ends: Iterable[str] = (),
+    incumbent_predictor_lines: int = 0,
+    incumbent_module_count: int = 0,
+    monolith_growing: bool = False,
 ) -> str:
     """Explicit orthogonal mutation roles across parallel candidate slots in one generation."""
 
     if not names:
         return ""
     lines: list[str] = []
+    pred_l = max(0, int(incumbent_predictor_lines or 0))
+    mod_cnt = max(0, int(incumbent_module_count or 0))
+    need_modular_slot = bool(
+        (pred_l >= 500 and mod_cnt == 0)
+        or (pred_l >= 800 and (int(stagnant_rounds or 0) >= 1 or monolith_growing))
+    )
+    modular_charter_body = (
+        f"当前在任 `template/predictor.py` 已达 {pred_l} 行（`modules/` {mod_cnt} 个）："
+        '请调用 `scaffold_module(..., scope="predictor")` 封装至少 1 个可跨任务复用的通用确定性原语至 '
+        "`modules/<id>/`（含 `contract_test.py` 并由 `template/predictor.py` 经 `harness_modules` 导入调用），"
+        "在压降单文件复杂度的同时推进建模性能改进；`scope=\"predictor\"` **保留快速通道（fast-track）资格**，"
+        "精简 `>= 15%`（或抽离 `>= 100` 行）可触发 `pareto_modularize`，"
+        "`improved` 主指标接近打平（`|Δ差| <= 0.001`）时优先采纳含已验活跃 `modules/` 的候选。"
+    )
     eff_mode_b_training = bool(mode_b) if mode_b_training is None else bool(mode_b_training)
     eff_mode_b_pretrained = bool(mode_b) if mode_b_pretrained is None else bool(mode_b_pretrained)
     mode_b_enabled = bool(mode_b or eff_mode_b_training or eff_mode_b_pretrained)
@@ -4342,12 +4359,18 @@ def operator_schedule_section(
                     "避免只改同类超参。"
                 )
                 lines.append(f"- **候选 `{names[1]}`（结构探索 / Explore or Crossover）**：{explore_hint}")
+            if need_modular_slot:
+                lines.append(
+                    f"- **候选 `{names[1]}` 专项任务书（`modular_capability` · Mode A 模块化与建模协同）**："
+                    f"{modular_charter_body}"
+                )
 
         for extra_idx, extra in enumerate(names[2:]):
             if fast_track_active:
                 lines.append(
-                    f"- **候选 `{extra}`（纯模板正交探索 / Template-Only Explore）**：当前代已满足快速通道条件，"
-                    "请优先仅修改 `template/`（或仅配套 ≤ 40 行 `memory/lessons.md` / ≤ 15 行 `instructions.md` "
+                    f"- **候选 `{extra}`（纯模板与 `scope=\"predictor\"` 模块正交探索 / Template-Only Explore）**："
+                    "当前代已满足快速通道条件，请优先仅修改 `template/` 与 `scope=\"predictor\"` `modules/<id>/`"
+                    "（或仅配套 ≤ 40 行 `memory/lessons.md` / ≤ 15 行 `instructions.md` "
                     "的轻量经验更新以保留快速通道；若需实质改动工作流/技能/钩子层，宿主将自动转入配对内循环评测），"
                     "探索与前序候选不同模型族、外生驱动选择或分时距集成结构。"
                 )
@@ -4381,6 +4404,13 @@ def operator_schedule_section(
                     f"- **候选 `{extra}`（补充正交模型探索 / Orthogonal Model Explore）**：探索与前序候选不同模型族"
                     "、跨目标耦合或外生驱动架构，避免把多个槽位浪费在无模板改动的文案微调上。"
                 )
+    elif need_modular_slot and not (generation == 1 and is_seed_start):
+        lines += [
+            "",
+            "### 本代单槽模块化与建模协同任务书（`modular_capability`）",
+            "",
+            f"- **候选 `{names[0]}`（`modular_capability` · Mode A 模块化与建模协同）**：{modular_charter_body}",
+        ]
 
     # AST Model-Family Inventory + Saturated-Family Blacklist + Unused Installed ML Libraries
     inc_fams = sorted({str(f) for f in incumbent_families if f})
