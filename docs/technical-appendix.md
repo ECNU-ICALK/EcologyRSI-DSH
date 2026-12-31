@@ -1,6 +1,6 @@
 # EcologyRSI-DSH 技术附录（完整工程、算法与实验参考）
 
-> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（含 V37–V42 Mode A 代码能力模块与增量激活、V39 五路实跑与 4/4 独立留出全线通过 ✅、V40 24h 自动滚动与 K=2/偏态枢轴统计重构、V41 批量 OOF TSFM 与分车道接力收缩、V42 T4 FP16 / 分块预热 / 无致盲经验手册与留出修复，全量 3,029 项单元测试通过）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、全量 V40/V39/V34/V32/V28 实跑与五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
+> **定位**：本文档为 [`README.md`](../README.md) 的永久技术深潜附录，集中收录 `ecogym 0.6.0`（含 V37–V43 Mode A 代码能力模块与增量激活、V39 五路实跑 4/4 与 V40 MC2 Mode A 独立留出全线通过 ✅、V40 24h 自动滚动与 K=2/偏态枢轴统计重构、V41 批量 OOF TSFM 与分车道接力收缩、V42 T4 FP16 / 分块预热 / 无致盲经验手册与留出修复、以及 `faa40e3` + V43 Mode B TSFM 基础设施全对齐与五大工作流根因闭环）的双闭环自进化机制、Mode B 自主 GPU 建模与因果序列编译公式、5 域 14 数据集 19 套件协议、全量 V42/V40/V39/V34/V32/V28 实跑与五套件法医对比账本，以及全部 20 项 CLI 命令、环境变量与工程边界。  
 > [← 返回主 README](../README.md)
 
 ## 目录索引
@@ -22,6 +22,7 @@
   - [C3 三重防泄漏隔离与野外稀疏传感器逐格准入（V29+V30）](#c3-三重防泄漏隔离与野外稀疏传感器逐格准入v29v30)
   - [C4 评分公式、反事实探针、裁剪前诊断与成对统计检验矩阵](#c4-评分公式反事实探针裁剪前诊断与成对统计检验矩阵)
 - [附录 D 全量最新实验法医账本与逐代逐任务对比](#附录-d-全量最新实验法医账本与逐代逐任务对比)
+  - [D0-V42 2026-12-31 双账号 7 路 V40/V42 实跑法医账本、V40 MC2 Mode A 留出通过与 V43 根因闭环](#d0-v42-2026-12-31-双账号-7-路-v40v42-实跑法医账本v40-mc2-mode-a-留出通过与-v43-根因闭环)
   - [D0-V39 2026-12-29/31 V39 五路收官法医账本（4/4 留出通过 ✅）、V40 跨夜实跑与 V38–V42 架构演进](#d0-v39-2026-12-2931-v39-五路收官法医账本44-留出通过-v40-跨夜实跑与-v38v42-架构演进)
   - [D0-Latest 2026-12-26/27 最新 4 路 V32/V34 22.5h 长跑与留出验收记录](#d0-latest-2026-12-2627-最新-4-路-v32v34-225h-长跑与留出验收记录)
   - [D0 多代进化轨迹总览与逐代法医明细（V28 及历史归档）](#d0-多代进化轨迹总览与逐代法医明细v28-及历史归档)
@@ -29,8 +30,8 @@
   - [D2 微宇宙 @2 物理孔隔离（4 路 10/10 代完结）](#d2-微宇宙-2-物理孔隔离4-路-1010-代完结)
   - [D3 跨领域 @1 全量进化记录与探针门控消融](#d3-跨领域-1-全量进化记录与探针门控消融)
   - [D4 四轨 244 项外部基线完整榜单（最新 v2_disjoint 126 项 + 历史 v1 118 项）](#d4-四轨-244-项外部基线完整榜单最新-v2_disjoint-126-项--历史-v1-118-项)
-    - [D4.1 温室控制 v2 完整 33 模型总榜（greenhouse.control.climate@1，HEAD 423be42+，ps=32）](#d41-温室控制-v2-完整-33-模型总榜greenhousecontrolclimate1head-423be42ps32)
-    - [D4.2 微宇宙控制 v2_disjoint 完整 30 模型总榜（microcosm.control.world_model@2，ps=32）](#d42-微宇宙控制-v2_disjoint-完整-30-模型总榜microcosmcontrolworld_model2ps32)
+    - [D4.1 温室控制 v2 完整 33 模型总榜（greenhouse.control.climate@1 · HEAD 423be42+）](#d41-温室控制-v2-完整-33-模型总榜greenhousecontrolclimate1--head-423be42)
+    - [D4.2 微宇宙控制 @2 物理孔零交集完整 30 模型总榜（microcosm.control.world_model@2）](#d42-微宇宙控制-2-物理孔零交集完整-30-模型总榜microcosmcontrolworld_model2)
     - [D4.2b 温室动作掩码因果 FM 消融与 Mode B 基础设施差距剖析](#d42b-温室动作掩码因果-fm-消融与-mode-b-基础设施差距剖析)
     - [D4.3 温室 v1 完整 30 模型 + 自进化总榜（greenhouse.wide.climate@2）](#d43-温室-v1-完整-30-模型--自进化总榜greenhousewideclimate2)
     - [D4.4 微宇宙 v1 完整 29 模型 + 自进化总榜（microcosm.community@1）](#d44-微宇宙-v1-完整-29-模型--自进化总榜microcosmcommunity1)
@@ -288,6 +289,40 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 ## 附录 D 全量最新实验法医账本与逐代逐任务对比
 
 > **严格分口径声明**：以下区块严格按数据集版本、协议版本（最新 `@2 v2_disjoint` vs 历史 `@1` / `v1`）、探针口径与评测阶段（`model_selection` 隐藏期 vs `holdout` vs 封存 `validation`）隔离汇报，**不做跨口径混比**。最新 120 项 `v2_disjoint`（温室 `HEAD 423be42+` 30 模型 × 微宇宙 `@2` 物理孔隔离 30 模型）完整榜单、Train/Holdout/Strata 分榜与配对 Wilcoxon 检验详见 [`benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md)。
+
+### D0-V42 2026-12-31 双账号 7 路 V40/V42 实跑法医账本、V40 MC2 Mode A 留出通过与 V43 根因闭环
+
+> **法医口径与部署边界**：以下全部指标直接提取自只读 SQLite 账本（`mode=ro&immutable=1`，零插值，快照时刻 `2026-12-31 06:51–06:56 UTC`，全 7 库 `PRAGMA quick_check=ok`），覆盖前序审计截点（`2026-12-30 16:19 UTC`）之后 `jiezhousmile`（4 路）与 `zhinsist`（3 路）全部 7 路活跃/收官实跑。其中 **3 路部署 V40（`868a1f9`, `390cfa157760`）**、**4 路部署 V42（`25ff9a3`, `29ef681eb20a`）**、**0 路部署 `HEAD faa40e3`（`f0d8014cf2ba`）**；全部 4 路 V42 运行在快照时刻仍处于 **`RUNNING`（`exposures=0`）**，仅作过程里程碑归档，不替代已完结的独立留出冠军。完整逐代逐回合明细与去重矩阵见 [`reports/v42-v40-7runs-forensic-audit-2026-12-31.md`](../reports/v42-v40-7runs-forensic-audit-2026-12-31.md)。
+
+#### 1. Post-16:19Z 双账号 7 路实跑总账（3 路 V40 + 4 路 V42）
+
+| # | 运行别名 / `run_id` | 队列 · 套件 · 模式 · 硬件 | 状态与耗时（UTC） | 训练集关键进展 | 独立留出状态（`exposures`） | 核心里程碑与暴露根因 |
+| :-: | --- | --- | --- | --- | --- | --- |
+| 1 | **`v40_mc2_mode_a`**<br>`evo:6acc1bd3205b` | V40 `868a1f9` · `mc@2` · Mode A 8 vCPU (`c=12`, `ri=0`) | **FINISHED 10/10** (`9.75h` 活跃 + `6.01h` 空转) | **7 采纳**：`0.2243 →` **`0.3124`** (FT det, `96.88%/95.46%/0%`) | **VERIFIED PASS ✅ (`#904`, `R=[4,4]`, `16` exp)**：`0.2806 →` **`0.3172`** (`+0.0366`, CI `[+0.0093,+0.0571]`, **`100%/100%/0%`**, `15/15` 正, **`B1 0.3689`**) | 首个实跑 `pareto_modularize` (`319L` `segment_layout`, `-34.5%` LOC) + `loaders/6` `B1_OOD_B` 新高；潜伏 `_design_row` 广播错在 G9 VOI 与 3/4 留出 `B2` 触发（V43 RC-G）。 |
+| 2 | **`v40_mc2_mode_b`**<br>`evo:149d0663af20` (`ri=1`) | V40 `868a1f9` · `mc@2` · Mode B L4 (`c=8`) | **FINISHED 4/4** (`6.07h` + `2.53h` 空转 L4；`15:06Z` 后 `0` 新事件) | `0/4` 采纳（`0.3139` 持平，`806→983L`，`0` 模块） | **INCOMPLETE (`#1107`)**：`4× predictions_unavailable`；`R=4` 种子均值 **`0.3314`**（`B1 0.3578`, `B2 0.3049`） | 空烧 `2.53h` L4（V43 PF-5）；`#881` 记录 TSFM 预热非确定性（`0.6187` vs `0.5683`）；`#1107`/`#749`/致盲已在 V42 修复（AF-2..4）。 |
+| 3 | **`v40_gh1_mode_b`**<br>`evo:380195cc630d` (`ri=1`) | V40 `868a1f9` · `gh@1` · Mode B T4 (`c=8`) | **STOPPED** G1 中途 (`10.30h`, `#926` `17:46Z`) | G0 崩塌 `0.3285 → 0.1913`（`86,595` `mt_err`, 8/8 探针 fail）；G1 局部快筛健康 `0.3101→0.3139` | 无新留出（父 `f36b0d8f` 已 PASS `0.2926`） | G1 局部健康反证崩塌源于全长 FP32 预热超时；T4 FP16 + 分块预热已在 V42 闭合（AF-1）。 |
+| 4 | **`v42_mc2_mode_a`**<br>`evo:80aa4779a21f` | V42 `25ff9a3` · `mc@2` · Mode A 8 vCPU (`c=12`, `ri=0`) | **RUNNING (G6)** (`4.48h`, `0` TO) | **2 采纳**：G5b (`7e40fe23`) FT **`0.2780 → 0.2993`** (`+0.02132`, `4/4` 正, `98.44%/97.73%/0%`) | `RUNNING` (`exposures=0`) | **首个 3 活跃模块组合（`283L`：`panel_discovery`/`resid_boost`/`act_path`）** + V42 无致盲 `REFUTE` 验真 (`#626`)；实锤 `scaffold_module` root 权限缺陷（RC-B）与 `schema_token_hardcoding` 误报（RC-F）。 |
+| 5 | **`v42_mc2_mode_b`**<br>`evo:057f3c410ae0` | V42 `25ff9a3` · `mc@2` · Mode B L4 (`c=8`, `ri=0`) | **RUNNING (G5)** (`8.53h`, `84` 回合, **`0` FT**) | **2 采纳**：G4b (`31908041`) **`0.2901 → 0.3038`** (`+0.01366`, tpl `0.3015`, **`100%/100%/0%`**, TabM `0.20`) | `RUNNING` (`exposures=0`) | `3.7h` `seed` 停滞（RC-E）；P0 `forecast_tsfm_batch` HTTP 500（10 回合，PF-1）+ `use_raw_history=True` 稀释探针倒挂（RC-A）+ 14L 样板模块误计分（RC-B）。 |
+| 6 | **`v42_gh1_mode_a`**<br>`evo:e426b4e58e8b` | V42 `25ff9a3` · `gh@1` · Mode A 8 vCPU (`c=12`, `ri=0`) | **RUNNING (G2 S2)** (`4.51h`, `34` 完/`1` token 耗尽) | `0` 采纳：G1 `615be762` `0.2266`（tpl **`0.2084`**, `7/8` 正, `100%/100%/0%`）被单任务否决；G2 `r1c` `0.2129` (`2.7×` 加速) | `RUNNING` (`exposures=0`) | 违约复用 G0 `seed` 单任务否决强模板（`#507`, RC-E）；659 次 bash / 58.56M tokens 未熔断死循环（`#495`, RC-D）；死代码 `exp-gbdt` 标签与单位串误报（RC-F）。 |
+| 7 | **`v42_gh1_mode_b`**<br>`evo:b31b92bcc704` | V42 `25ff9a3` · `gh@1` · Mode B **2 vCPU 12.7G T4** (`c=8`, `ri=0`) | **RUNNING (G2 40/40)** (`12.82h`, **`29` TO/`2` TLA**) | **1 采纳**：G1 **`0.2217`** (`+0.0984`, `100%/100%`)；G2 40/40 实时均分 **`0.2288`** (`8/8` > `0.2145`) | `RUNNING` (`exposures=0`) | **V42 T4 FP16 实证 `0` `mt_err`/`0` 熔断**；2-vCPU + `c=8` 致 `36.0%` 失败与 `89%` GPU 闲置（PF-4）；3/3 样板死模块（RC-B）、Track-2 硬编码全列名（RC-C）、TabPFN 离线报错（PF-2）与局部探针/棘轮超时（PF-3）。 |
+
+#### 2. `v40_868a1f9_mc2_mode_a_cpu_c12`（`evo:6acc1bd3205b`）`R=[4,4]` 独立留出详表与 `pareto_modularize` 里程碑
+
+- **模块化实跑里程碑**：G9b（`e73ef3bf`, `#675`）为本项目**首个经 SQLite 验真的 `pareto_modularize` 正式采纳**：抽取 `319L` 真实活跃模块 `modules/segment_layout/impl.py`（配套 `123L` 列名/置换不变性契约测试），将主模板 `predictor.py` 由 `640L` 压缩至 `423L`（`-34.5%`）；G10b（`1c6b0d12`, `#692`, `510L + 319L` 模块）叠加时距堆叠直预测头 + 跨目标池化 + 样条残差，在 4 训任务上达 **`0.3124`**（`4/4` 正，`96.88%/95.46%/0%`）。
+- **`R=[4,4]` 独立未见留出明细（`seq=904`, `1c6b0d12` vs `fc74fc10`, `status="verified"`, `complete=True`, `adopted=True`）**：
+
+| 留出任务 / 指标 | `seed` (`fc74fc10`) | `final` (`1c6b0d12`) | `Δ` | 95% CI | 复本明细（`final` `R=4`） | 探针 / AC / 不变性 / 违约 |
+| --- | ---: | ---: | ---: | --- | --- | :---: |
+| **`B1_OOD_B`** | `0.31914` | **`0.36888`** | **`+0.04974`** | `[+0.02660, +0.08112]` | `[0.3735, 0.3830, 0.3606, 0.3585]` | `16/16` · `11/11` · `5/5` · `0.0%` |
+| **`B2_OOD_B`** | `0.24208` | **`0.26554`** | **`+0.02346`** | `[-0.03134, +0.05603]` | `[0.2635, 0.2635, 0.2635, 0.2716]`† | `14/14` · `10/10` · `4/4` · `0.0%` |
+| **总体均值** | **`0.28061`** | **`0.31721`** | **`+0.03660`** | **`[+0.00932, +0.05713]`** | **`15/15` 目标×时距格全正**（`h=1 +0.03279, h=2 +0.03084, h=3 +0.04617`） | **`100.0%` (`30/30`) / `100.0%` (`21/21`) / `100.0%` (`9/9`) / `0.0%`** |
+
+> *同口径透明注*：`v40_mc2_mode_a` 以 `B1_OOD_B = 0.36888` 刷新最新零泄漏 `ecogym.loaders/6`（`V35–V40`）单项纪录（超越 V39 Mode B L4 `0.3534`、V40 Mode B `R=4` `0.3578` 与 V39 Mode A `0.3485`），而 V34 Mode A（`8142e490`, `B1 0.3820` / 总体 `0.3355`）仍保持总体留出历史峰值。`†` `B2_OOD_B` 前 3 个 `kept_start` 复本（`0.2635`）在首行 `log_total_density` 为 NaN 的流式起点触发潜伏 `_design_row` 广播异常 `(32,)(33,)`（已在 V43 RC-G 通过 `error_elimination_tiebreak` 与 `triage.md` 异常汇总根治）。
+
+#### 3. `HEAD faa40e3` + V43 架构根因闭环总览（`WS-1..WS-5`）
+
+- **`faa40e3`（Mode B TSFM 基础设施 6 项限幅全解除）**：协变量上限 `10→32` + 活跃同行目标优先 + 死目标剔除、9 分位均值 `0.1..0.9`、宽稳健毛刺守卫 + 独立 `fit_min` 非负零守卫、逐起点因果配对插补 + 100%-NaN 省略、分段屏障感知漂移/锯齿滤波、T4 `including_emulation=False` + TiRex-2 完整对齐。
+- **V43 五大工作流闭环（闭合全部 `PF-1..PF-5` 与 `RC-A..RC-G`）**：① **WS-1**：Chronos 异构键批分组（零 HTTP 500）、分段面板 `valid_lengths` 裁剪 + 缓存 `10/11/12` + 自定义 `future` 隔离、离线 TabPFN `repo_id`/本地 `.ckpt` 优先/`sandbox_py` 环境变量与 HF 符号链接真实体积统计；② **WS-2**：外生零进展 Shell 循环熔断（`60`/`120` 轮）、`quadratic_probe` 纯 Python 拟合上限 + Mode B `180s` 棘轮升级宽限与日志、`walk_forward/1` `error_elimination_tiebreak` 稳健去错平局采纳；③ **WS-3**：宿主写入归属同步 `_sync_workspace_ownership`、AST 样板与僵尸死模块硬拒、纯 `pareto_modularize` 判重豁免、Track-2 自定义制品静态纯净度 + 黑盒列名置换不变性检验、`antipatch.py` 去噪 + 不变性通过抑制误报 + 常量死分支机制裁剪、`triage.md` 在任异常汇总与低核终检超时平滑扩展；④ **WS-4**：新跑/滚动全硬件感知并发（`cpu_count`/`ram_gb`/`gpu_tier`）、80/20 联合 FWER 守恒的 `deterministic_template_beats_seed_agent` 有原则 `seed` 逃逸、零违约候选 `task_cap` 排除违约在任回合、样板模块计分封堵；⑤ **WS-5**：Colab V43 同步、`POST_FINISH_HOLD_HOURS=0.25`（15m 宽限）与空闲 GPU 释放、Cell 3/4 CPU 感知并发与动态版本横幅，以及全套文档与法医报告升级。
 
 ### D0-V39 2026-12-29/31 V39 五路收官法医账本（4/4 留出通过 ✅）、V40 跨夜实跑与 V38–V42 架构演进
 
@@ -641,7 +676,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 | **`Chronos2_ActionMasked`**（动作盲 Chronos-2 + 拟合期符号岭头） | **0.3528** | **0.3369** | **0.3496** | **100% / 100%** | **0.00%** | **✓ / ✓ / ✓** | 轻量 114s/种子，全 10 隔间 47/47 探针全通 |
 | **V39 Mode B 自进化**（`e1ac9799`, `chronos3_cov` + 符号 IRLS 岭） | **0.3232** *(模板 `0.3285`)* | **0.2926** | **0.3171** | **90% / 89%** *(留 `88%/83%`)* | **0.00%** | **✓ / ✓ / ✓** | 自主发现相同分解结构；与上行 `+0.067` 差距源于 Mode B 代理层限幅 |
 
-- **Mode B 代理/推理层基础设施差距（Track B 独立优化项）**：代码逐行核验（`src/ecogym/episodes/models/{catalog,broker,worker_main}.py`）表明，V39 Mode B 虽与外部基准接收 100% 比特一致的 `fit_df`（含 46 行隔离带）与因果历史，但 Mode B 内部 TSFM 代理存在 4 项工程限幅：① `max_covariates=8/10` 截断其余目标通道、历史设定值及 10–15 路物理传感器（外部放开全部 19–28 路安全外生列）；② `worker_main.py` Chronos 仅取单分位数 `quantile_levels=[0.5]`（外部取 `0.1..0.9` 九分位均值）；③ `broker.py` 对非配对历史通道及被 `mask_future_roles=["action"]` 移出配对集的历史动作列施加过紧 `[p0.5, p99.5]` Winsor 裁剪（外部宽 IQR 守卫裁剪率 `0.0%`）；④ `worker_main.py` 向 Chronos 直传未插补未来/配对历史 NaN（`AICU` `stage_future` 缺测率 `36.2%`）且未过滤单调漂移列。后续在 Mode B 基础设施侧解除上述 4 项限幅即可在进化闭环内直接释放该 `+0.06–0.08` 精度空间。
+- **Mode B 代理/推理层基础设施差距（`faa40e3` + V43 已在 `src/` 全量闭合，待 Colab V43 复测）**：代码逐行核验（`src/ecogym/episodes/models/{catalog,broker,worker_main}.py`）表明，V39 Mode B 虽与外部基准接收 100% 比特一致的 `fit_df`（含 46 行隔离带）与因果历史，但当时 Mode B 内部 TSFM 代理存在 6 项工程限幅：① `max_covariates=8/10` 截断其余目标通道、历史设定值及 10–15 路物理传感器（外部放开全部 19–28 路安全外生列）；② `worker_main.py` Chronos 仅取单分位数 `quantile_levels=[0.5]`（外部取 `0.1..0.9` 九分位均值）；③ `broker.py` 对非配对历史通道及被 `mask_future_roles=["action"]` 移出配对集的历史动作列施加过紧 `[p0.5, p99.5]` Winsor 裁剪（外部宽 IQR 守卫裁剪率 `0.0%`）；④ `worker_main.py` 向 Chronos 直传未插补未来/配对历史 NaN（`AICU` `stage_future` 缺测率 `36.2%`）且未过滤单调漂移列；⑤ T4 `sm_75` 在 PyTorch ≥ 2.3 下 `is_bf16_supported()` 默认含软件模拟导致隐性回退；⑥ TiRex-2 缺少分位均值与拟合期协变量标准化。**提交 `faa40e3` 现已在 `src/` 中全面解除上述 6 项限幅，并由 V43 WS-1 进一步闭合 V42 实跑暴露的 Chronos 异构键批分组（零 HTTP 500）、分段面板 `valid_lengths` 裁剪（消除 497 行假中位数平台与稀释探针倒挂，缓存升级至 `10/11/12`）与离线 TabPFN / HF 符号链接溯源**，待 Colab V43 发行部署后重新基准复测以验证该 `+0.06–0.08` 精度空间的闭环释放。
 - **历史 `@1` 切分归档说明**：旧版 `2026-12-16` `@1` 榜单（`results_v2_control/BENCHMARK_SUMMARY.md` 与 `images/fig6-external-baselines-leaderboard.png`）中微宇宙 `@1` 因同物理孔跨日切分与跨任务复用使 `TabPFNv2_Pooled (0.4725)` 等分数较严格 `@2` 物理孔零交集（`0.3174`）虚高约 `+0.15`，现仅作历史方法论对照存档，不再作为主榜引用。
 
 #### D4.3 温室 v1 完整 30 模型 + 自进化总榜（`greenhouse.wide.climate@2`）
@@ -733,6 +768,7 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 - **口径演进**：`2026-12-16` 外部 v2 基线（提交 `7a967e6`）采用全时距严格探针（温室 10 隔间共 `49` 项、微宇宙 `@1` 共 `90` 项）。此后主干在 `probes.py` 放宽了跨时距聚合并对微宇宙回合内恒定处理实行历史同步扰动；在现行 `HEAD` 口径下，温室精度–因果断层依然显著（`Chronos-3 ≤ 53%`、`TabM ≤ 71%` vs 本项目 **`100.0%`**），微宇宙 `@1` `past_only` 探针由 `30%` 升至 `70.0%`（但 25× 脉冲稀释项仍为 `0%`），温室 `ventilation_to_temp` 设 `min_abs_delta = 0.0` 使 `past_only` 录得 `38%–40%`。
 - **完整审计报告**：
+  - [**`reports/v42-v40-7runs-forensic-audit-2026-12-31.md`**](../reports/v42-v40-7runs-forensic-audit-2026-12-31.md)（双账号 7 路 V40/V42 实跑全量法医审计、`v40_mc2_a` `R=[4,4]` 留出通过与 V43 根因闭环）
   - [**`reports/v40-overnight-forensic-audit-2026-12-31.md`**](../reports/v40-overnight-forensic-audit-2026-12-31.md)（V39 收官 + V40 跨夜实跑全量法医审计与 V42 根因修复映射）
   - [`reports/v16-4runs-live-audit-2026-12-18.md`](../reports/v16-4runs-live-audit-2026-12-18.md)（[12-17 前序版](../reports/v16-4runs-live-audit-2026-12-17.md)）
   - [`reports/v9-v14-evolution-audit-2026-12-15.md`](../reports/v9-v14-evolution-audit-2026-12-15.md)（[12-14 版](../reports/v9-v14-evolution-audit-2026-12-14.md)）
@@ -795,16 +831,16 @@ Mode B（`--model-tools`）默认开启按需获取（`--model-acquire`）与自
 
 ### E3 Colab 云端笔记本清单与 DSH 服务接口
 
-- **2 份全 5 域 19 套件主线笔记本（已同步至 V41 24h 自动滚动模板，经 `scripts/build_colab_release.py --release v41` 生成确定性源码包与 6 变体模板）**：
-  - Mode A 纯 CPU（24h Google Drive 持久化与幂等自动接续滚动 + V37–V41 Mode A `modules/` 增量激活与真 Schema 反补丁闭环 + 分车道 SE 收缩接力、K=2 固定任务 `R=4` 留出、偏态枢轴-`t`/WY FWER 与 O(1) `collect()`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
-  - Mode B 自主 GPU（自动继承 Mode A 全部改进 + L4/A100/T4 显式预设 `model_pretrained_enabled=True`、24h 自动滚动守卫、批量 OOF TSFM `forecast_tsfm_batch` 与 Broker 动态微批/公平调度、`policy_contract` 安全真源、下载前 `torch` ABI 预检与 Cell 2 CUDA ABI 约束钉住）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
+- **2 份全 5 域 19 套件主线笔记本（由 `scripts/build_colab_release.py` 生成确定性源码包与 6 变体模板；V43 升级 15 分钟收官保活宽限、CPU/RAM/GPU 硬件感知并发与全量 Mode B TSFM 闭环）**：
+  - Mode A 纯 CPU（24h Google Drive 持久化与幂等自动接续滚动 + V37–V43 Mode A `modules/` 所有权同步/防样板激活与去噪反补丁闭环 + 分车道 SE 收缩接力、K=2 固定任务 `R=4` 留出、偏态枢轴-`t`/WY FWER、有原则 `seed` 逃逸与 O(1) `collect()`）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeA_CPU_C32.ipynb)
+  - Mode B 自主 GPU（自动继承 Mode A 全部改进 + L4/A100/T4 显式预设 `model_pretrained_enabled=True`、24h 自动滚动与硬件感知并发守卫、`faa40e3` + V43 全对齐 TSFM 批分组/分段 `valid_lengths`/T4 FP16 与分块预热、`policy_contract` + Track-2 列名不变性安全真源、离线 TabPFN / `torch` ABI 预检与 Cell 2 CUDA ABI 约束钉住）：[`colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb`](../colab/EcologyRSI_Colab_V16_AllDomains_ModeB_GPU_C16.ipynb)
 - **5 份历史归档笔记本**：`V14_Final_L4`、`V14_HarnessOnly_CPU`、`V15_ControlV2_HarnessOnly_CPU`、`V15_ControlV2_L4`、`V15_Deliverable_HarnessOnly_CPU`（均位于 [`colab/`](../colab/)）。
 - **DSH 服务接口**：[`src/ecogym/service.py`](../src/ecogym/service.py) 提供 **`38` 项** JSON/SSE 路由（含 V40 `POST /api/evolutions/reconcile-rollovers`），覆盖 `/api/events`（SSE 实时推送）、`/api/evolutions*`、`/api/episodes*`、`/api/harnesses*`、`/api/models/*`、`/api/expert*` 与 `/api/exports*`；前端侧栏插件 [`@ecogym/dsh-plugin`](../src/ecogym/web/plugin/) 已在 DeepSeek Harness `0.2.2-rc.5` 上验证。
 
 ### E4 当前工程边界与后续演进
 
 1. **单用户研究工作台定位**：后端服务默认仅监听 `127.0.0.1`，远程监控通过 `ecogym dsh remote <URL> --token <TOKEN>` 的 Bearer Token 代理完成，非多租户公网 SaaS。
-2. **独立留出验收与封存未来期进展**：微宇宙 `@2`（V34 Mode A `0.3355`、V39 Mode B 双 CUDA `0.3295` / V40 `R=4` `0.3314`、V39 Mode A `0.3264`）与温室控制 v2 `HEAD 423be42+`（**V39 Mode A 纯 CPU `0.3077`**、V39 Mode B GPU `0.2926`）全部已完成并**通过**未见站点/孔位独立留出验收（V39 已执行留出 **`4/4` 全线通过 ✅**）；V39 NEON Mode A（`evo:5d94007310a1`）已于 G4 收官（池化在任 `+0.0812`，留出待补测），全套件封存未来期（`--sealed validation` → `final_test`）留待最终版本统一一次性曝光。
+2. **独立留出验收与封存未来期进展**：微宇宙 `@2`（V34 Mode A `0.3355`、V39 Mode B 双 CUDA `0.3295` / V40 `R=4` `0.3314`、V39 Mode A `0.3264`、**V40 Mode A `0.3172` [首个真实 `modules/` 留出通 · `loaders/6` `B1_OOD_B 0.3689` 新高]**）与温室控制 v2 `HEAD 423be42+`（**V39 Mode A 纯 CPU `0.3077`**、V39 Mode B GPU `0.2926`）全部已完成并**通过**未见站点/孔位独立留出验收（V39 `4/4` + V40 MC2 Mode A 全线通过 ✅）；V39 NEON Mode A（`evo:5d94007310a1`）已于 G4 收官（池化在任 `+0.0812`，留出待补测），4 路 V42 在跑实测（`exposures=0`）待完结与 V43 重新基准复测，全套件封存未来期（`--sealed validation` → `final_test`）留待最终版本统一一次性曝光。
 3. **小幅平台期增益的统计功效**：在强模板平台期（单代净增益 `+0.005~+0.015`），建议优先使用 8+ 任务的 `tasks_signed_rank` 套件以获得充足统计功效；纯快通采纳版本在封存验收时按独立曝光键 `template_direct` 计分，如需验收完整智能体解题轨迹须经至少一代 `agent_episode`（默认末代自动回归）。
 4. **外部基线与 V30 校准同步**：`@2` 物理孔隔离 + 温室 `HEAD 423be42+` 全量 **`126/126 valid_ok`** CPU+GPU 外部基线（含 Track A `probe_sample_size=32` 对齐刷新、精确 `ecogym` `GatePolicy` 训/留分拆门控、`≤1800s` 单种子墙钟审计及 3 项温室因果动作掩码/仅天气 FM 消融）已复现并归档至 [`benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md`](../benchmarks/external_baselines/results_v2_control_disjoint/BENCHMARK_SUMMARY.md)（33 温室 × 30 微宇宙 `@2`，按 `R2_static` 门控可行 / `R3_online` TTA / 门控不可行三层独立分榜，原 `2026-12-16` `@1` 118 项归档保留作历史对照）；后续将补齐淡水水域（含 V30 `87917e1` 校准后 `aquatics` 专家）、水文水库与生物反应器三个新领域的外部基线。
 

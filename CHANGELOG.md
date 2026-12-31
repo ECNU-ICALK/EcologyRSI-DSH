@@ -1,5 +1,31 @@
 # Changelog
 
+## ecogym 0.6.0（2026-12-31 V43 双账号 7 路 V40/V42 实跑法医审计、Mode B TSFM 基础设施全对齐与五大工作流根因闭环）
+
+包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；继 V42（`f1ea3a6`..`25ff9a3`：T4 FP16 / 分块预热 / 无致盲经验手册 / 留出结算与 3,029 项单测）、`b1ba8c8`（`v2_disjoint` `ps=32` 精确门控对齐与动作掩码因果 FM 消融）与 `faa40e3`（解除 Mode B TSFM 代理层 6 项基础设施限幅）之后，对双 Google Drive 账号（`jiezhousmile` 4 路 + `zhinsist` 3 路）在 `2026-12-30 16:19 UTC` 之后的全部 **7 路实跑**（3 路 V40 `868a1f9` + 4 路 V42 `25ff9a3`）完成只读 SQLite 逐行法医审计，去重 5 类已闭环项（`AF-1..AF-5`），并通过 5 条文件隔离工作流（`WS-1..WS-5`）彻底闭合全部 5 项残余边界（`PF-1..PF-5`）与 7 项未解根因（`RC-A..RC-G`），同步升级主线文档与法医报告（完整全仓单测总数以发布集成门控 `make test` 最终实测为准）：
+
+- **`faa40e3` · 解除 Mode B TSFM 代理层 6 项基础设施限幅**（`episodes/models/{broker,worker_main,catalog}.py`、`episodes/workspace.py`、`evolution/{evolver,pareto}.py`、`tests/test_v43_modeb_tsfm_parity_fixes.py`）：
+  - 将协变量上限由 `10` 提升至 `32` 并实施活跃同行目标优先与全 NaN 死目标剔除；将 Chronos 单中位数 `q50` 升级为 `0.1..0.9` 九分位均值；以宽稳健毛刺守卫 + 独立 `fit_min` 非负零守卫取代过紧 `[p0.5,p99.5]` 裁剪；落地逐起点严格因果配对插补与 100%-NaN 省略、分段屏障感知漂移/锯齿滤波、T4 `including_emulation=False` 修正与 TiRex-2 完整对齐。
+- **WS-1 · Mode B TSFM 批分组、分段 `valid_lengths` 裁剪与离线 TabPFN / HF 符号链接溯源**（`episodes/models/{worker_main,broker,catalog,sandbox_py,client_shim}.py`、`tests/ecogym/test_v43_ws1_tsfm_batch_segment_tabpfn.py`）：
+  - **PF-1**：在 `worker_main._run_tsfm_batch` Chronos 分支按精确 `(past_keys, fut_keys)` 签名分组推理后散射回原索引，根治 `v42_mc2_b` 10 回合 HTTP 500（`All past_covariates must have same keys`），保持 `INV-1` 零跨起点耦合；
+  - **RC-A**：为 `_build_dense_causal_windows` / `_build_sparse_causal_windows` 输出活跃段精确 `valid_lengths` 并透传至阶段/探针预热与批推理，根除 15 天分段面板 ~497 行前置 NaN 被插补为假中位数平台引发的稀释探针倒挂；升级 `tsfm_prep_version` 至 `10/11/12` 并隔离自定义 `future` 缓存键；
+  - **PF-2**：为 `tabpfn_v2` 补齐 `repo_id="Prior-Labs/TabPFN-v2-reg"`，离线优先本地 `.ckpt`（兼容受限 HF 符号链接）并向 `sandbox_py`/`ecogym_train_sdk` 导出 `TABPFN_MODEL_CACHE_DIR` / `ECOGYM_TABPFN_CKPT_PATH`；修复 `host_catalog_hf_fallback` 符号链接统计（按 `(st_dev, st_ino)` 去重记录真实文件数与体积）。
+- **WS-2 · 零进展 Shell 循环熔断、Mode B 二次方探针/棘轮加固与稳健去错平局采纳**（`episodes/{gateway,judge,tools,runner}.py`、`tests/ecogym/test_v43_ws2_runtime_loop_ratchet_probe.py`）：
+  - **RC-D**：在 `_ToolLoopBreaker` 新增严格外生零进展 shell 轮次熔断（30/45 轮预警，无评估回合满 60 轮硬中止 `zero_progress_shell_loop`，已评估/进化器放宽至 120 轮），杜绝 `v42_gh1_a` 659 次 bash / 58.56M tokens 空烧并守恒 `INV-10`；
+  - **PF-3**：`judge.py:_probe_quadratic_scaling_in_slot` 仅对纯 Python 拟合施加 `30s` 上限（Mode B 总墙钟封顶 `90s`）；`upgrade_ratchet_eval` 为 Mode B 提供 `180s` 升级宽限并在 `episode_finished` 记录结构化 `ratchet_upgrade_outcome`；
+  - **RC-G**：`tools.py` 新增 `error_elimination_tiebreak`，仅当 `start_errors > 0` 且候选严格消除运行错误、非退化（`Δ >= -1e-4`）、全覆盖且探针不降时采纳稳健修复，保持常规 `0.003` 反噪门槛零放松。
+- **WS-3 · `modules/` 归属同步与样板/僵尸拦截、纯 `pareto_modularize` 豁免、Track-2 列名不变性与反补丁去噪**（`harness/modules.py`、`evolution/{evolver,antipatch,experience,evidence}.py`、`tests/ecogym/test_v43_ws3_modules_antipatch_custom_invariance.py`）：
+  - **RC-B**：新增 `_sync_workspace_ownership` 对齐所有宿主 MCP 写入归属（根治 4/7 路 `scaffold_module` root 只读）；导出 AST 归一化 `is_scaffold_boilerplate_impl`，在 `_inspect` 硬拒未改动样板与零调用死模块，并对已验真 `pareto_modularize` 豁免 `sig == ref_sig` 判重拦截；
+  - **RC-C**：在 `dry_run_custom_trainer` 与 `train_standalone_model` 对 `trainer_source.py` 与 `model_def.py` 强制执行静态纯净度与黑盒双射列名置换不变性检验（`max_abs_diff <= 1e-6`），闭环拦截 Track-2 制品硬编码列名；
+  - **PF-2 / RC-F / RC-G / PF-4**：`evolver.py` 统一查询 `acquire.classify_weight_execution_contract` 消除 `weights_sandbox_only` 矛盾；收窄 `antipatch.py` 内部字典/单位函数误报并在不变性严格通过时抑制 `schema_token_hardcoding`；`experience.py` 裁剪模块级常量关闭的死分支机制标签；`evidence.py` 在 `triage.md` 汇总白名单在任异常；低核主机（`cpu_count <= 4`）平滑扩展终检超时（`360s→540s`）。
+- **WS-4 · 全硬件感知新跑并发、有原则 `seed` 逃逸、违约在任 `task_cap` 豁免与样板计分封堵**（`evolution/loop.py`、`service.py`、`evaluation/{suite,gates}.py`、`tests/ecogym/test_v43_ws4_hw_concurrency_seed_escape.py`）：
+  - **PF-4**：新增 `recommend_hardware_concurrency` 综合 `cpu_count`/`ram_gb`/`gpu_tier` 约束**新跑（`ri=0`）与滚动**并发与最大裁判数（可由 `ECOGYM_FORCE_CONCURRENCY=1` 覆写），消除 2-vCPU + `c=8` 36% 超时抖动；
+  - **RC-E**：新增 80/20 Bonferroni 拆分 `deterministic_template_beats_seed_agent`（仅将确定性候选模板与 `seed` 随机智能体回合配对检验，经蒙特卡洛验证严守 `INV-8` FWER `≤ 0.05` 与 `INV-3` 尺度不变）；零违约候选仅在 `task_cap` 检验中排除含诊断违约的在任回合（主套件 `Δ`/CI 完全不变）；
+  - **RC-B**：`loop._count_active_predictor_modules_added` 接入 `is_scaffold_boilerplate_impl` 封堵样板模块误获计分。
+- **WS-5 · Colab V43 发行同步与 SQLite 验真文档晋升**（`colab/*.ipynb`、`scripts/build_colab_release.py`、`README.md`、`docs/technical-appendix.md`、`CHANGELOG.md`、`reports/v42-v40-7runs-forensic-audit-2026-12-31.md`）：
+  - **PF-5**：Colab 收官保活默认由 `6.0h` 降至 `0.25h`（15 分钟宽限，可配）并释放空闲 GPU 模型，同步 Cell 3/4 CPU 感知并发、动态版本横幅与 `v43` 确定性源码包；
+  - **主线文档实证晋升**：在 `README.md` 与 `docs/technical-appendix.md`（新增 `D0-V42`、更新 `D4.2b`/`D5`/`E4`）晋升已完结的 **`v40_868a1f9_mc2_mode_a_cpu_c12`（`evo:6acc1bd3205b` / `1c6b0d12`）** 10/10 完结（训 `0.2243 → 0.3124`，首个 `319L` 活跃 `modules/segment_layout`）与 **`R=[4,4]` 独立留出 PASS ✅（`0.2806 → 0.3172`, `100%/100%/0%`, `15/15` 格正，`loaders/6` `B1_OOD_B 0.3689` 新高）**，如实归档 4 路在跑 V42 里程碑（标明 `RUNNING` / `exposures=0`），并新增 7 路全量法医报告。
+
 ## ecogym 0.6.0（2026-12-30 V41 V39–V40 六路实跑根因闭环：批量 OOF TSFM、增量 Mode A `modules/` 激活、分车道接力收缩与全量文档升级）
 
 包版本保持 `0.6.0`（与 `uv.lock`、`pyproject.toml`、`plugin/package.json` 一致）；基于 1 路实时 V40 T4 自动滚动运行（R1）与 5 路 V39 长跑（R2–R6）的只读 SQLite 深度法医审计，针对 V40 实跑暴露的新 P0 GPU 争用与 V39 未解决的 0-模块/接力噪点/树超时根因，完成 3 条文件隔离工作流闭环重构并同步全部主线文档与图表：
