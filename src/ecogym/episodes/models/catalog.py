@@ -108,6 +108,7 @@ class ModelToolSpec:
     optional_packages: tuple[str, ...] = ()
     repo_id: str | None = None
     gated: bool = False
+    self_managed_weights: bool = False
     cuda_only: bool = False
     builtin: bool = False
     supported: bool = True
@@ -300,7 +301,9 @@ MODEL_CATALOG: dict[str, ModelToolSpec] = {
             "with native NaN support; best suited for short-panel / low-origin tasks or batched inference."
         ),
         requires_packages=("torch", "tabpfn"),
+        repo_id="Prior-Labs/TabPFN-v2-reg",
         gated=False,
+        self_managed_weights=True,
     ),
     "tabpfn_25": ModelToolSpec(
         id="tabpfn_25",
@@ -1165,7 +1168,7 @@ def probe_capabilities(device: str = "auto", *, refresh: bool = False) -> dict[s
         elif spec.gated and not weights_cached and not has_hf_token:
             status = "gated"
             reason = "HuggingFace gated checkpoint requires HF_TOKEN"
-        elif spec.repo_id and not weights_cached:
+        elif spec.repo_id and not weights_cached and not spec.self_managed_weights:
             status = "uncached"
             reason = f"Packages installed; weights for {spec.repo_id} will download on first use"
         else:

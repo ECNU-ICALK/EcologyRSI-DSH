@@ -3184,11 +3184,34 @@ def _run_tsfm_batch(
 
                 return _run_chunk
 
+            def _chronos_item_sig(entry: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+                p_cov = entry.get("past_covariates")
+                f_cov = entry.get("future_covariates")
+                p_keys = tuple(sorted(p_cov.keys())) if isinstance(p_cov, Mapping) and p_cov else ()
+                f_keys = tuple(sorted(f_cov.keys())) if isinstance(f_cov, Mapping) and f_cov else ()
+                return (p_keys, f_keys)
+
             req_bs = max(4, batch_size // 2) if use_cov else batch_size
-            pipe, fc_mat, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
-                repo_id, pipe, items, req_bs, _make_chronos_runner
-            )
-            _update_guard_info(safe_bs, max_diff, first=(ti == 0))
+            sig_groups_c: dict[tuple[tuple[str, ...], tuple[str, ...]], list[int]] = {}
+            for i_idx, it_c in enumerate(items):
+                sig_groups_c.setdefault(_chronos_item_sig(it_c), []).append(i_idx)
+            fc_mat = np.full((n_items, max_h), np.nan, dtype=np.float64)
+            any_multi_c = any(len(g) >= 2 for g in sig_groups_c.values())
+            first_c_grp = (ti == 0)
+            updated_c_guard = False
+            for grp_idxs in sig_groups_c.values():
+                grp_items = [items[idx_g] for idx_g in grp_idxs]
+                pipe, fc_grp, safe_bs, max_diff = _run_chronos_items_with_fp16_guard(
+                    repo_id, pipe, grp_items, req_bs, _make_chronos_runner
+                )
+                if len(grp_items) >= 2 or not any_multi_c:
+                    _update_guard_info(safe_bs, max_diff, first=(first_c_grp and not updated_c_guard))
+                    updated_c_guard = True
+                fc_mat[grp_idxs] = fc_grp
+            if len(sig_groups_c) > 1:
+                guard_info["covariate_key_groups"] = max(
+                    int(guard_info.get("covariate_key_groups", 1)), len(sig_groups_c)
+                )
             for hi, h in enumerate(horizons):
                 col = fc_mat[:, h - 1]
                 out_preds[:, ti, hi] = np.where(np.isfinite(col), col, fallback)
@@ -5349,21 +5372,130 @@ def _fit_tabular_estimator(
                 if model_id == "tabpfn_v2"
                 else ("Prior-Labs/tabpfn_2_5", "Prior-Labs/TabPFN-2.5")
             )
+            allowed_roots: list[Path] = []
+            acq_root_p = _acquired_models_root()
+            if acq_root_p.is_dir() and not acq_root_p.is_symlink():
+                with contextlib.suppress(OSError):
+                    allowed_roots.append(acq_root_p.resolve())
+            hf_home_raw = os.environ.get("HF_HOME", "").strip()
+            hf_hub_raw = os.environ.get("HF_HUB_CACHE", "").strip()
+            hf_hub_p = (
+                Path(hf_hub_raw).expanduser()
+                if hf_hub_raw
+                else (
+                    (Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface"))
+                    / "hub"
+                )
+            )
+            if hf_hub_p.is_dir():
+                with contextlib.suppress(OSError):
+                    allowed_roots.append(hf_hub_p.resolve())
+            tabpfn_cache_raw = os.environ.get("TABPFN_MODEL_CACHE_DIR", "").strip()
+            tabpfn_cache_p: Path | None = None
+            if tabpfn_cache_raw:
+                cand_tc = Path(tabpfn_cache_raw).expanduser()
+                if cand_tc.is_dir() and not cand_tc.is_symlink():
+                    tabpfn_cache_p = cand_tc
+                    with contextlib.suppress(OSError):
+                        allowed_roots.append(cand_tc.resolve())
+
+            def _is_safe_ckpt(p: Path, extra_roots: Sequence[Path] = ()) -> str | None:
+                if p.suffix.lower() != ".ckpt":
+                    return None
+                roots = (*allowed_roots, *extra_roots)
+                try:
+                    if p.is_symlink():
+                        resolved = p.resolve(strict=True)
+                        if not roots or not any(resolved.is_relative_to(r) for r in roots):
+                            return None
+                        st = resolved.stat()
+                        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                            # Preserve .ckpt filename on valid HF snapshot symlinks (blobs lack extension).
+                            return str(p.parent.resolve() / p.name)
+                        return None
+                    st = p.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        resolved = p.resolve()
+                        if not roots or any(resolved.is_relative_to(r) for r in roots):
+                            return str(resolved)
+                except (OSError, ValueError):
+                    return None
+                return None
+
+            def _ckpt_matches_version(name: str) -> bool:
+                low = name.lower()
+                is_25_name = any(tok in low for tok in ("2.5", "2_5", "v25"))
+                return is_25_name if model_id == "tabpfn_25" else (not is_25_name)
+
+            def _pick_ckpt_in_dir(base_dir: Path, *, require_version_match: bool = False) -> str | None:
+                if not base_dir.is_dir() or base_dir.is_symlink():
+                    return None
+                extra: list[Path] = []
+                try:
+                    base_res = base_dir.resolve()
+                    extra.append(base_res)
+                    if base_res.parent.name == "snapshots" and base_res.parent.parent.name.startswith("models--"):
+                        extra.append(base_res.parent.parent.resolve())
+                except OSError:
+                    return None
+                found: list[tuple[str, str]] = []
+                for dirpath, dirnames, filenames in os.walk(base_res, followlinks=False):
+                    bd = Path(dirpath)
+                    dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and not (bd / d).is_symlink()]
+                    for fname in sorted(filenames):
+                        if fname.startswith(".") or not fname.lower().endswith(".ckpt"):
+                            continue
+                        if require_version_match and not _ckpt_matches_version(fname):
+                            continue
+                        safe_p = _is_safe_ckpt(bd / fname, extra_roots=extra)
+                        if safe_p is not None:
+                            found.append((fname.lower(), safe_p))
+                if not found:
+                    return None
+                reg_ckpts = [sp for nm, sp in found if "regressor" in nm or "reg" in nm]
+                return reg_ckpts[0] if reg_ckpts else found[0][1]
+
+            env_ckpt = os.environ.get("ECOGYM_TABPFN_CKPT_PATH", "").strip()
+            if env_ckpt:
+                env_p = Path(env_ckpt).expanduser()
+                if _ckpt_matches_version(env_p.name):
+                    safe_env = _is_safe_ckpt(env_p)
+                    if safe_env is not None:
+                        return safe_env
+
             for cand_repo in candidate_repos:
                 src = _resolve_acquired_hf_source(cand_repo)
-                if src == cand_repo:
-                    continue
-                src_p = Path(src)
-                if not src_p.is_dir():
-                    continue
-                ckpts = sorted(
-                    p for p in src_p.rglob("*.ckpt") if p.is_file() and not p.is_symlink()
-                )
-                if not ckpts:
-                    continue
-                reg_ckpts = [p for p in ckpts if "regressor" in p.name.lower() or "reg" in p.name.lower()]
-                chosen = reg_ckpts[0] if reg_ckpts else ckpts[0]
-                return str(chosen)
+                if src != cand_repo:
+                    hit = _pick_ckpt_in_dir(Path(src))
+                    if hit is not None:
+                        return hit
+                if acq_root_p.is_dir() and not acq_root_p.is_symlink():
+                    slug_low = cand_repo.replace("/", "__").lower()
+                    with contextlib.suppress(OSError):
+                        for child in sorted(acq_root_p.iterdir(), key=lambda p: p.name):
+                            cname_low = child.name.lower()
+                            if cname_low == slug_low or cname_low.startswith(slug_low + "@"):
+                                hit = _pick_ckpt_in_dir(child)
+                                if hit is not None:
+                                    return hit
+                hf_info = _resolve_hf_cache_snapshot_info(cand_repo)
+                hf_lp = str(hf_info.get("local_path") or "").strip()
+                if hf_lp:
+                    hit = _pick_ckpt_in_dir(Path(hf_lp))
+                    if hit is not None:
+                        return hit
+                snaps_dir = hf_hub_p / ("models--" + cand_repo.replace("/", "--")) / "snapshots"
+                if snaps_dir.is_dir() and not snaps_dir.is_symlink():
+                    with contextlib.suppress(OSError):
+                        for snap_child in sorted(snaps_dir.iterdir(), key=lambda p: p.name, reverse=True):
+                            hit = _pick_ckpt_in_dir(snap_child)
+                            if hit is not None:
+                                return hit
+
+            if tabpfn_cache_p is not None:
+                hit = _pick_ckpt_in_dir(tabpfn_cache_p, require_version_match=True)
+                if hit is not None:
+                    return hit
             return None
 
         local_tabpfn_ckpt = None if "model_path" in clean_cfg else _resolve_acquired_tabpfn_ckpt()
@@ -5400,18 +5532,22 @@ def _fit_tabular_estimator(
                 base_kw["device"] = "cpu"
             eff_dev = str(base_kw.get("device") or used_dev)
             attempts: list[dict[str, Any]] = []
+            # Prioritize acquired local .ckpt FIRST (especially under HF_HUB_OFFLINE=1) so tabpfn>=10.5
+            # never triggers TabPFNLicenseError by attempting bare online model_version downloads first.
+            if local_tabpfn_ckpt:
+                if allow_kv_cache:
+                    attempts.append({**base_kw, "model_path": local_tabpfn_ckpt, "fit_mode": "fit_with_cache"})
+                attempts.append({**base_kw, "model_path": local_tabpfn_ckpt})
             if allow_kv_cache:
                 attempts.append({**base_kw, "fit_mode": "fit_with_cache"})
             attempts.append(dict(base_kw))
-            if local_tabpfn_ckpt:
-                attempts.append({**base_kw, "model_path": local_tabpfn_ckpt})
             if eff_dev != "cpu":
                 cpu_kw = {**base_kw, "device": "cpu"}
                 if not explicit_fit_mode:
                     cpu_kw.pop("fit_mode", None)
-                attempts.append(cpu_kw)
                 if local_tabpfn_ckpt:
                     attempts.append({**cpu_kw, "model_path": local_tabpfn_ckpt})
+                attempts.append(cpu_kw)
 
             reg = None
             last_exc: Exception | None = None

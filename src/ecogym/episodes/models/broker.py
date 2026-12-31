@@ -81,6 +81,9 @@ MAX_HTTP_CUSTOM_FIT_TIMEOUT = 300.0
 HTTP_SOCKET_READ_TIMEOUT = 30.0
 DEFAULT_HTTP_RPC_TIMEOUT = 300.0
 DEFAULT_MAX_TSFM_COVARIATES = 32
+TSFM_PREP_VERSION_BASE = 10
+TSFM_PREP_VERSION_FUTURE = 11
+TSFM_PREP_VERSION_TIMESFM_FUTURE = 12
 WARMUP_FAILURE_TTL = 300.0
 WARMUP_TIMEOUT_FAILURE_TTL = 120.0
 WARMUP_TIMEOUT_MAX_FAILURE_TTL = 3600.0
@@ -438,6 +441,7 @@ def _pack_tsfm_variable_batch(
     covs: Sequence[np.ndarray | None] | None = None,
     futs: Sequence[np.ndarray | None] | None = None,
     f2p: np.ndarray | None = None,
+    valid_lengths: Sequence[int] | None = None,
 ) -> dict[str, np.ndarray]:
     """Pack variable-length single-origin TSFM inputs into one right-aligned batched worker payload."""
 
@@ -445,7 +449,12 @@ def _pack_tsfm_variable_batch(
     if n_items == 0:
         raise ValueError("cannot pack empty TSFM batch")
     if n_items == 1:
-        in_arr: dict[str, np.ndarray] = {"history": np.ascontiguousarray(hists[0], dtype=np.float64)}
+        h0 = np.ascontiguousarray(hists[0], dtype=np.float64)
+        in_arr: dict[str, np.ndarray] = {"history": h0}
+        if valid_lengths is not None and len(valid_lengths) == 1:
+            v0 = max(1, min(int(h0.shape[0]), int(valid_lengths[0])))
+            if v0 < int(h0.shape[0]):
+                in_arr["valid_lengths"] = np.array([v0], dtype=np.int64)
         if covs is not None and covs[0] is not None:
             in_arr["covariates"] = np.ascontiguousarray(covs[0], dtype=np.float64)
         if futs is not None and futs[0] is not None:
@@ -457,14 +466,17 @@ def _pack_tsfm_variable_batch(
     n_cols = int(hists[0].shape[1])
     max_len = max(int(h.shape[0]) for h in hists)
     windows = np.full((n_items, max_len, n_cols), np.nan, dtype=np.float64)
-    valid_lengths = np.empty(n_items, dtype=np.int64)
+    vlen_arr = np.empty(n_items, dtype=np.int64)
     for i, h in enumerate(hists):
-        vlen = int(h.shape[0])
-        valid_lengths[i] = vlen
-        windows[i, max_len - vlen :, :] = h
+        h_len = int(h.shape[0])
+        if valid_lengths is not None and i < len(valid_lengths):
+            vlen_arr[i] = max(1, min(h_len, int(valid_lengths[i])))
+        else:
+            vlen_arr[i] = max(1, h_len)
+        windows[i, max_len - h_len :, :] = h
     packed: dict[str, np.ndarray] = {
         "batch_windows": windows,
-        "valid_lengths": valid_lengths,
+        "valid_lengths": vlen_arr,
     }
     if covs is not None and any(c is not None for c in covs):
         cov_dim = next(int(c.shape[-1]) for c in covs if c is not None)
@@ -1976,26 +1988,73 @@ def _combine_fit_stage_segments(
     return np.concatenate([fit_s, stg_s], axis=0) if n_fit > 0 else stg_s
 
 
+def _segment_keep_mask(seg_chunk: np.ndarray) -> np.ndarray:
+    """Boolean mask selecting rows belonging to the active segment at ``seg_chunk[-1]``."""
+
+    n = int(seg_chunk.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    cur_seg = int(seg_chunk[-1])
+    if cur_seg < 0:
+        if n >= 2 and int(seg_chunk[-2]) >= 0:
+            cur_seg = int(seg_chunk[-2])
+            return (seg_chunk == cur_seg) | (np.arange(n) == n - 1)
+        keep = np.zeros(n, dtype=bool)
+        keep[-1] = True
+        return keep
+    return seg_chunk == cur_seg
+
+
+def _active_segment_valid_length(seg_chunk: np.ndarray) -> int:
+    """Active-segment window length from earliest kept row to window end (clamped ``>= 1``)."""
+
+    n = int(seg_chunk.shape[0])
+    if n == 0:
+        return 1
+    keep = _segment_keep_mask(seg_chunk)
+    kept_idx = np.flatnonzero(keep)
+    if kept_idx.size == 0:
+        return 1
+    return max(1, n - int(kept_idx[0]))
+
+
 def _mask_window_for_segment(chunk: np.ndarray, seg_chunk: np.ndarray) -> np.ndarray:
     """Mask cross-segment rows inside a causal lookback window to ``np.nan`` (zero cross-segment leakage)."""
 
     if chunk.shape[0] == 0 or seg_chunk.shape[0] != chunk.shape[0]:
         return chunk
-    cur_seg = int(seg_chunk[-1])
-    if cur_seg < 0:
-        if seg_chunk.shape[0] >= 2 and int(seg_chunk[-2]) >= 0:
-            cur_seg = int(seg_chunk[-2])
-            keep = (seg_chunk == cur_seg) | (np.arange(seg_chunk.shape[0]) == seg_chunk.shape[0] - 1)
-        else:
-            keep = np.zeros(seg_chunk.shape[0], dtype=bool)
-            keep[-1] = True
-    else:
-        keep = seg_chunk == cur_seg
+    keep = _segment_keep_mask(seg_chunk)
     if bool(np.all(keep)):
         return chunk
     masked = chunk.copy()
     masked[~keep, :] = np.nan
     return masked
+
+
+def _trim_window_for_segment(
+    chunk: np.ndarray,
+    seg_chunk: np.ndarray,
+    *,
+    context_length: int | None = None,
+) -> np.ndarray:
+    """Mask cross-segment rows and trim leading out-of-segment rows so TSFM never imputes flat plateaus."""
+
+    if chunk.shape[0] == 0 or seg_chunk.shape[0] != chunk.shape[0]:
+        return chunk
+    if context_length is not None and chunk.shape[0] > int(context_length):
+        eff_lb = max(1, int(context_length))
+        chunk = chunk[-eff_lb:]
+        seg_chunk = seg_chunk[-eff_lb:]
+    keep = _segment_keep_mask(seg_chunk)
+    kept_idx = np.flatnonzero(keep)
+    first_kept = int(kept_idx[0]) if kept_idx.size > 0 else max(0, int(chunk.shape[0]) - 1)
+    trimmed = chunk[first_kept:]
+    trimmed_keep = keep[first_kept:]
+    if bool(np.all(trimmed_keep)):
+        return np.ascontiguousarray(trimmed, dtype=np.float64)
+    out = np.array(trimmed, dtype=np.float64, copy=True)
+    out[~trimmed_keep, :] = np.nan
+    return out
 
 
 def _build_dense_causal_windows(
@@ -2005,12 +2064,16 @@ def _build_dense_causal_windows(
     *,
     fit_segment_id: np.ndarray | None = None,
     stage_segment_id: np.ndarray | None = None,
-) -> np.ndarray:
+    return_valid_lengths: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Build strictly causal ``<= position`` lookback windows for ALL ``0..len(stage_values)-1`` rows.
 
     Intentionally NEVER reads or accepts ``stream.ask``: every dense stage position receives an
     identical causal window ending at that position. When segment IDs are supplied, rows belonging to
-    other segments are masked to ``np.nan`` to prevent cross-segment leakage.
+    other segments are masked to ``np.nan`` to prevent cross-segment leakage. When
+    ``return_valid_lengths=True``, also returns per-origin active-segment valid lengths (or actual
+    causal prefix lengths ``min(end_idx, lb)`` when unsegmented, clamped ``>= 1``) so TSFM workers
+    trim leading NaN padding instead of imputing synthetic flat plateaus.
     """
 
     fit_arr = np.asarray(fit_values, dtype=np.float64)
@@ -2023,13 +2086,24 @@ def _build_dense_causal_windows(
     lb = max(2, min(int(context_length), max(2, full.shape[0])))
 
     windows = np.full((n_stage, lb, n_cols), np.nan, dtype=np.float64)
+    valid_lengths = np.empty(n_stage, dtype=np.int64)
     for pos in range(n_stage):
         end_idx = n_fit + pos + 1
         start_idx = max(0, end_idx - lb)
         chunk = full[start_idx:end_idx]
         if full_seg is not None:
-            chunk = _mask_window_for_segment(chunk, full_seg[start_idx:end_idx])
+            seg_sl = full_seg[start_idx:end_idx]
+            keep = _segment_keep_mask(seg_sl)
+            kept_idx = np.flatnonzero(keep)
+            valid_lengths[pos] = max(1, int(chunk.shape[0]) - int(kept_idx[0])) if kept_idx.size > 0 else 1
+            if not bool(np.all(keep)):
+                chunk = chunk.copy()
+                chunk[~keep, :] = np.nan
+        else:
+            valid_lengths[pos] = max(1, int(chunk.shape[0]))
         windows[pos, lb - chunk.shape[0] :, :] = chunk
+    if return_valid_lengths:
+        return windows, valid_lengths
     return windows
 
 
@@ -2041,7 +2115,8 @@ def _build_sparse_causal_windows(
     *,
     fit_segment_id: np.ndarray | None = None,
     stage_segment_id: np.ndarray | None = None,
-) -> np.ndarray:
+    return_valid_lengths: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Build strictly causal ``<= pos`` lookback windows ONLY for explicit probe ``positions``."""
 
     fit_arr = np.asarray(fit_values, dtype=np.float64)
@@ -2055,13 +2130,24 @@ def _build_sparse_causal_windows(
     lb = max(2, min(int(context_length), max(2, full.shape[0])))
 
     windows = np.full((pos_arr.size, lb, n_cols), np.nan, dtype=np.float64)
+    valid_lengths = np.empty(pos_arr.size, dtype=np.int64)
     for out_i, pos in enumerate(pos_arr):
         end_idx = n_fit + int(pos) + 1
         start_idx = max(0, end_idx - lb)
         chunk = full[start_idx:end_idx]
         if full_seg is not None:
-            chunk = _mask_window_for_segment(chunk, full_seg[start_idx:end_idx])
+            seg_sl = full_seg[start_idx:end_idx]
+            keep = _segment_keep_mask(seg_sl)
+            kept_idx = np.flatnonzero(keep)
+            valid_lengths[out_i] = max(1, int(chunk.shape[0]) - int(kept_idx[0])) if kept_idx.size > 0 else 1
+            if not bool(np.all(keep)):
+                chunk = chunk.copy()
+                chunk[~keep, :] = np.nan
+        else:
+            valid_lengths[out_i] = max(1, int(chunk.shape[0]))
         windows[out_i, lb - chunk.shape[0] :, :] = chunk
+    if return_valid_lengths:
+        return windows, valid_lengths
     return windows
 
 
@@ -2840,7 +2926,7 @@ def _ensure_offline_acquired_env(env: Mapping[str, str]) -> dict[str, str]:
         safe_acq = _sandbox._safe_acquired_models_dir(must_exist=False)
         if safe_acq is not None:
             out["ECOGYM_ACQUIRED_MODELS_DIR"] = str(safe_acq)
-    return out
+    return _sandbox_py.enrich_offline_tabpfn_env(out)
 
 
 def _client_shim_bytes() -> bytes:
@@ -5414,7 +5500,7 @@ class ModelBroker:
     ) -> tuple[dict[str, Any], bool, int]:
         eff_params = dict(params or {})
         eff_params["context_length"] = int(context_length)
-        eff_params["tsfm_prep_version"] = 7
+        eff_params["tsfm_prep_version"] = TSFM_PREP_VERSION_BASE
         uses_cov = model_id in ("chronos3_cov", "chronos2_cov", "tirex2")
         if not uses_cov:
             return eff_params, False, 0
@@ -5464,16 +5550,56 @@ class ModelBroker:
             size_bytes = 0
             files_count = 0
             if lp_path.is_dir() and not lp_path.is_symlink():
-                for dirpath, _dirnames, filenames in os.walk(lp_path, followlinks=False):
+                lp_resolved = lp_path.resolve()
+                allowed_roots: list[Path] = [lp_resolved]
+                if lp_resolved.parent.name == "snapshots" and lp_resolved.parent.parent.name.startswith("models--"):
+                    with contextlib.suppress(OSError):
+                        allowed_roots.append(lp_resolved.parent.parent.resolve())
+                hf_hub_raw = os.environ.get("HF_HUB_CACHE", "").strip()
+                hf_home_raw = os.environ.get("HF_HOME", "").strip()
+                hf_hub_p = (
+                    Path(hf_hub_raw).expanduser()
+                    if hf_hub_raw
+                    else (
+                        (Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface"))
+                        / "hub"
+                    )
+                )
+                if hf_hub_p.is_dir():
+                    with contextlib.suppress(OSError):
+                        allowed_roots.append(hf_hub_p.resolve())
+                if safe_root.is_dir():
+                    with contextlib.suppress(OSError):
+                        allowed_roots.append(safe_root.resolve())
+                seen_inodes: set[tuple[int, int]] = set()
+                for dirpath, dirnames, filenames in os.walk(lp_resolved, followlinks=False):
                     base_d = Path(dirpath)
+                    dirnames[:] = [
+                        d for d in dirnames if not d.startswith(".") and not (base_d / d).is_symlink()
+                    ]
                     for fname in filenames:
                         if fname.startswith("."):
                             continue
-                        with contextlib.suppress(OSError):
-                            st = (base_d / fname).lstat()
-                            if stat.S_ISREG(st.st_mode):
-                                size_bytes += int(st.st_size)
-                                files_count += 1
+                        fpath = base_d / fname
+                        with contextlib.suppress(OSError, ValueError):
+                            lst = fpath.lstat()
+                            if stat.S_ISREG(lst.st_mode):
+                                st = lst
+                            elif stat.S_ISLNK(lst.st_mode):
+                                target = fpath.resolve(strict=True)
+                                if not any(target.is_relative_to(r) for r in allowed_roots):
+                                    continue
+                                st = target.stat()
+                                if not stat.S_ISREG(st.st_mode):
+                                    continue
+                            else:
+                                continue
+                            inode_key = (int(st.st_dev), int(st.st_ino))
+                            if inode_key in seen_inodes:
+                                continue
+                            seen_inodes.add(inode_key)
+                            size_bytes += int(st.st_size)
+                            files_count += 1
             from .acquire import classify_weight_execution_contract
 
             contract = classify_weight_execution_contract(repo_id)
@@ -6102,14 +6228,17 @@ class ModelBroker:
         n_hits = 0
         miss_order: list[str] = []
         miss_groups: dict[str, list[int]] = {}
-        miss_payloads: dict[str, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+        miss_payloads: dict[str, tuple[np.ndarray, np.ndarray | None, np.ndarray | None, int]] = {}
 
         for idx, orig_i in enumerate(origins_arr.tolist()):
             end_i = int(orig_i) + 1
             start_i = max(0, end_i - eff_ctx)
             h_i = np.ascontiguousarray(hist_causal[start_i:end_i], dtype=np.float64)
+            vlen_i = max(1, int(h_i.shape[0]))
             if seg_causal is not None:
-                h_i = _mask_window_for_segment(h_i, seg_causal[start_i:end_i])
+                seg_sl_i = seg_causal[start_i:end_i]
+                vlen_i = _active_segment_valid_length(seg_sl_i)
+                h_i = _mask_window_for_segment(h_i, seg_sl_i)
             in_arrays_i: dict[str, np.ndarray] = {"history": h_i}
             cov_i: np.ndarray | None = None
             if cov_2d is not None:
@@ -6161,7 +6290,7 @@ class ModelBroker:
             if ck_i not in miss_groups:
                 miss_groups[ck_i] = [idx]
                 miss_order.append(ck_i)
-                miss_payloads[ck_i] = (h_i, cov_i, fut_i)
+                miss_payloads[ck_i] = (h_i, cov_i, fut_i, vlen_i)
             else:
                 miss_groups[ck_i].append(idx)
 
@@ -6178,6 +6307,7 @@ class ModelBroker:
             covs=[miss_payloads[ck][1] for ck in miss_order],
             futs=[miss_payloads[ck][2] for ck in miss_order],
             f2p=f2p_arr,
+            valid_lengths=([miss_payloads[ck][3] for ck in miss_order] if seg_causal is not None else None),
         )
         with self._session_scope(session_id):
             res, out_arrays = self._worker_call_with_arrays(
@@ -6631,9 +6761,9 @@ class ModelBroker:
         dense_meta: dict[str, Any] = {
             "op": "warmup_stage_tsfm",
             "tsfm_prep_version": (
-                9
+                TSFM_PREP_VERSION_TIMESFM_FUTURE
                 if (stage_fut_arr is not None and model_id == "timesfm25")
-                else (8 if stage_fut_arr is not None else 7)
+                else (TSFM_PREP_VERSION_FUTURE if stage_fut_arr is not None else TSFM_PREP_VERSION_BASE)
             ),
             "model_id": model_id,
             "device": eff_device,
@@ -6712,6 +6842,7 @@ class ModelBroker:
         col_map_arr: np.ndarray | None,
         future_columns: Sequence[str] = (),
         fit_segment_id: np.ndarray | None = None,
+        valid_lengths: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         n_targets = len(spec.get("targets") or []) or (fit_aligned.shape[1] if fit_aligned.ndim == 2 else 1)
         fit_stats = (
@@ -6741,6 +6872,8 @@ class ModelBroker:
             "origin_steps": origin_steps,
             **fit_stats,
         }
+        if valid_lengths is not None:
+            in_arrays["valid_lengths"] = np.ascontiguousarray(valid_lengths, dtype=np.int64)
         if stage_fut_slice is not None and col_map_arr is not None:
             # Strictly fit-only live filter for paired future channels (>= min_coverage, default 0.20)
             # with explicit exemption for declared action channels.
@@ -6915,12 +7048,13 @@ class ModelBroker:
                 }
 
             origin_steps_arr = np.asarray(stage_time, dtype=np.int64)
-            windows = _build_dense_causal_windows(
+            windows, valid_lengths = _build_dense_causal_windows(
                 fit_aligned,
                 stage_aligned,
                 int(context_length),
                 fit_segment_id=fit_segment_id,
                 stage_segment_id=stage_segment_id,
+                return_valid_lengths=True,
             )
             in_arrays = self._build_tsfm_warmup_arrays(
                 windows=windows,
@@ -6934,6 +7068,7 @@ class ModelBroker:
                 col_map_arr=col_map_arr,
                 future_columns=eff_future_columns,
                 fit_segment_id=fit_segment_id,
+                valid_lengths=valid_lengths,
             )
             worker_tsfm_params = dict(eff_params)
             if columns and "history_columns" not in worker_tsfm_params:
@@ -7032,7 +7167,7 @@ class ModelBroker:
                 shared_fit_in = {
                     k: v
                     for k, v in in_arrays.items()
-                    if k not in ("batch_windows", "origin_steps", "future_covariates")
+                    if k not in ("batch_windows", "origin_steps", "future_covariates", "valid_lengths")
                 }
                 total_chunks = (n_stage + chunk_size - 1) // chunk_size
                 chunks_computed_this_call = 0
@@ -7072,6 +7207,7 @@ class ModelBroker:
                         **shared_fit_in,
                         "batch_windows": np.ascontiguousarray(windows[c_start:c_end]),
                         "origin_steps": np.ascontiguousarray(origin_steps_arr[c_start:c_end]),
+                        "valid_lengths": np.ascontiguousarray(valid_lengths[c_start:c_end], dtype=np.int64),
                     }
                     if full_fut_in is not None:
                         chunk_in_arrays["future_covariates"] = np.ascontiguousarray(full_fut_in[c_start:c_end])
@@ -7325,13 +7461,14 @@ class ModelBroker:
                     }
                 _check_probe_circuit_locked()
 
-            windows = _build_sparse_causal_windows(
+            windows, valid_lengths = _build_sparse_causal_windows(
                 fit_aligned,
                 stage_aligned,
                 pos_arr,
                 int(context_length),
                 fit_segment_id=fit_segment_id,
                 stage_segment_id=stage_segment_id,
+                return_valid_lengths=True,
             )
             in_arrays = self._build_tsfm_warmup_arrays(
                 windows=windows,
@@ -7345,6 +7482,7 @@ class ModelBroker:
                 col_map_arr=col_map_arr,
                 future_columns=eff_future_columns,
                 fit_segment_id=fit_segment_id,
+                valid_lengths=valid_lengths,
             )
             worker_probe_params = dict(eff_params)
             if columns and "history_columns" not in worker_probe_params:
@@ -12515,24 +12653,23 @@ class ModelBroker:
                     raw_ukf = params.pop("use_known_future")
                 else:
                     params.pop("use_known_future", None)
-                if raw_ukf is None:
-                    if empty_future_flag and "future_covariates" not in req_arrays:
-                        use_known_future = False
-                    else:
-                        req_spec_ukf = (
-                            payload.get("spec")
-                            if isinstance(payload.get("spec"), Mapping) and payload.get("spec")
-                            else spec
-                        )
-                        has_known_future_cols = bool(
-                            (req_spec_ukf.get("known_future_columns") if isinstance(req_spec_ukf, Mapping) else None)
-                            or (spec.get("known_future_columns") if isinstance(spec, Mapping) else None)
-                            or future_columns
-                        )
-                        use_known_future = bool(
-                            (has_known_future_cols and (stage_future is not None or fit_future is not None))
-                            or ("future_covariates" in req_arrays)
-                        )
+                if empty_future_flag and "future_covariates" not in req_arrays:
+                    use_known_future = False
+                elif raw_ukf is None:
+                    req_spec_ukf = (
+                        payload.get("spec")
+                        if isinstance(payload.get("spec"), Mapping) and payload.get("spec")
+                        else spec
+                    )
+                    has_known_future_cols = bool(
+                        (req_spec_ukf.get("known_future_columns") if isinstance(req_spec_ukf, Mapping) else None)
+                        or (spec.get("known_future_columns") if isinstance(spec, Mapping) else None)
+                        or future_columns
+                    )
+                    use_known_future = bool(
+                        (has_known_future_cols and (stage_future is not None or fit_future is not None))
+                        or ("future_covariates" in req_arrays)
+                    )
                 else:
                     use_known_future = bool(raw_ukf)
                 tsfm_warning: str | None = None
@@ -12625,7 +12762,9 @@ class ModelBroker:
                             and fit_aligned.shape[0] > 0
                             and fit_seg_use.shape[0] == fit_aligned.shape[0]
                         ):
-                            fit_aligned = _mask_window_for_segment(fit_aligned, fit_seg_use)
+                            fit_aligned = _trim_window_for_segment(
+                                fit_aligned, fit_seg_use, context_length=context_length
+                            )
                         fit_fut_last: np.ndarray | None = None
                         fit_f2p: np.ndarray | None = None
                         if sub_raw_fcov is not None:
@@ -12784,8 +12923,10 @@ class ModelBroker:
                                 if rlen < eff_needed:
                                     tail_sl = avail_al[avail_len - rlen : avail_len]
                                     if full_seg_chk is not None:
-                                        tail_sl = _mask_window_for_segment(
-                                            tail_sl, full_seg_chk[avail_len - rlen : avail_len]
+                                        tail_sl = _trim_window_for_segment(
+                                            tail_sl,
+                                            full_seg_chk[avail_len - rlen : avail_len],
+                                            context_length=context_length,
                                         )
                                     use_short_raw_tail = tail_sl
                         use_modified_raw_future = False
@@ -12807,6 +12948,11 @@ class ModelBroker:
                                 raw_fut_matches = False
                                 explicit_set = set(explicit_masked)
                                 req_fcols_sub = [str(c) for c in (params.get("future_columns") or ())]
+                                req_f2p_chk = (
+                                    np.asarray(req_arrays["future_to_past_col_map"], dtype=np.int32).reshape(-1)
+                                    if "future_to_past_col_map" in req_arrays
+                                    else None
+                                )
                                 if stage_future is not None:
                                     sf_chk = np.asarray(stage_future, dtype=np.float64)
                                     if sf_chk.ndim == 2:
@@ -12814,8 +12960,28 @@ class ModelBroker:
                                     pos_i_chk = int(position)
                                     if sf_chk.ndim == 3 and 0 <= pos_i_chk < sf_chk.shape[0]:
                                         exp_f_chk = sf_chk[pos_i_chk]
-                                        if sub_f_2d.shape == exp_f_chk.shape and (
-                                            not req_fcols_sub or req_fcols_sub == stage_fcols_list
+                                        stage_f2p_resolved = (
+                                            _resolve_future_to_past_col_map(
+                                                n_future_cols=exp_f_chk.shape[1],
+                                                n_past_cols=int(stage_desc["combined_aligned"].shape[1]),
+                                                columns=columns,
+                                                future_columns=stage_fcols_list,
+                                                future_to_past_col_map=future_to_past_col_map,
+                                                spec=req_spec,
+                                            )
+                                            if req_f2p_chk is not None
+                                            else None
+                                        )
+                                        if (
+                                            sub_f_2d.shape == exp_f_chk.shape
+                                            and (not req_fcols_sub or req_fcols_sub == stage_fcols_list)
+                                            and (
+                                                req_f2p_chk is None
+                                                or (
+                                                    stage_f2p_resolved is not None
+                                                    and np.array_equal(req_f2p_chk, stage_f2p_resolved)
+                                                )
+                                            )
                                         ):
                                             def _col_name_at(idx_c: int) -> str:
                                                 return (
@@ -12882,18 +13048,29 @@ class ModelBroker:
                                             and set(req_fcols_sub).issubset(stage_fcols_list)
                                         ):
                                             stage_idx_map = {c: i for i, c in enumerate(stage_fcols_list)}
-                                            ok_subset = True
+                                            sub_f2p_ok = req_f2p_chk is None or (
+                                                stage_f2p_resolved is not None
+                                                and np.array_equal(
+                                                    req_f2p_chk,
+                                                    np.asarray(
+                                                        [stage_f2p_resolved[stage_idx_map[c]] for c in req_fcols_sub],
+                                                        dtype=np.int32,
+                                                    ),
+                                                )
+                                            )
+                                            ok_subset = bool(sub_f2p_ok)
                                             nan_subset_cols: set[str] = set()
-                                            for j, cname in enumerate(req_fcols_sub):
-                                                sj = stage_idx_map[cname]
-                                                if np.array_equal(sub_f_2d[:, j], exp_f_chk[:, sj], equal_nan=True):
-                                                    continue
-                                                if cname in explicit_set or bool(np.all(np.isnan(sub_f_2d[:, j]))):
-                                                    if bool(np.all(np.isnan(sub_f_2d[:, j]))):
-                                                        nan_subset_cols.add(cname)
-                                                    continue
-                                                ok_subset = False
-                                                break
+                                            if ok_subset:
+                                                for j, cname in enumerate(req_fcols_sub):
+                                                    sj = stage_idx_map[cname]
+                                                    if np.array_equal(sub_f_2d[:, j], exp_f_chk[:, sj], equal_nan=True):
+                                                        continue
+                                                    if cname in explicit_set or bool(np.all(np.isnan(sub_f_2d[:, j]))):
+                                                        if bool(np.all(np.isnan(sub_f_2d[:, j]))):
+                                                            nan_subset_cols.add(cname)
+                                                        continue
+                                                    ok_subset = False
+                                                    break
                                             if ok_subset:
                                                 raw_fut_matches = True
                                                 dropped_cols = set(stage_fcols_list) - set(req_fcols_sub)
@@ -12915,7 +13092,11 @@ class ModelBroker:
                                 hist_mod = stage_desc["combined_aligned"][:avail_mod]
                                 full_seg_mod = stage_desc["full_seg"]
                                 if full_seg_mod is not None and hist_mod.shape[0] > 0:
-                                    hist_mod = _mask_window_for_segment(hist_mod, full_seg_mod[: hist_mod.shape[0]])
+                                    hist_mod = _trim_window_for_segment(
+                                        hist_mod,
+                                        full_seg_mod[: hist_mod.shape[0]],
+                                        context_length=context_length,
+                                    )
                             eff_mod_fut: np.ndarray | None = None
                             if sub_f_2d is not None and sub_f_2d.size > 0:
                                 eff_mod_fut = np.ascontiguousarray(sub_f_2d, dtype=np.float64)

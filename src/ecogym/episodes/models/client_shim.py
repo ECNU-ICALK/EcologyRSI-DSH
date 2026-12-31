@@ -357,6 +357,7 @@ def _tsfm_stage_cache_context_sig(
     has_segment: bool,
     f2p_list: list[int] | None,
     extra_params: Mapping[str, Any],
+    empty_future: bool = False,
 ) -> str:
     canonical_targets: list[str] = []
     canonical_horizons: list[int] = [1]
@@ -410,6 +411,7 @@ def _tsfm_stage_cache_context_sig(
             "hist_cols": [str(c) for c in hist_cols],
             "fut_cols": [str(c) for c in fut_cols],
             "has_future": bool(has_future),
+            "empty_future": bool(empty_future),
             "has_segment": bool(has_segment),
             "f2p": f2p_list,
             "extra_options_digest": extra_digest,
@@ -1390,6 +1392,7 @@ def forecast_tsfm(
                 sub_seg_cache is not None,
                 f2p_raw_list,
                 wire_params,
+                empty_future=bool(raw_payload.get("empty_future", False)),
             )
             eff_ctx_local = max(1, int(context_length))
             use_len_local = min(int(raw_hmat.shape[0]), eff_ctx_local)

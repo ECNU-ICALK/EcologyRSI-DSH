@@ -13,16 +13,32 @@ Strictly domain-agnostic and self-contained (Python stdlib + NumPy only inside t
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import stat
+from collections.abc import Mapping
 from pathlib import Path
 
 TRAIN_SDK_FILENAME = "ecogym_train_sdk.py"
+TABPFN_CACHE_DIR_ENV = "TABPFN_MODEL_CACHE_DIR"
+TABPFN_CKPT_PATH_ENV = "ECOGYM_TABPFN_CKPT_PATH"
+_TABPFN_V2_REPO_SLUGS: tuple[str, ...] = (
+    "Prior-Labs__TabPFN-v2-reg",
+    "Prior-Labs__TabPFN-v2",
+    "Prior-Labs__tabpfn-v2-regressor",
+)
+_TABPFN_25_REPO_SLUGS: tuple[str, ...] = (
+    "Prior-Labs__tabpfn_2_5",
+    "Prior-Labs__TabPFN-2.5",
+)
 
 _TRAIN_SDK_SOURCE = '''"""Read-only host-provided Mode B Track-2 custom trainer & sandbox_py inference SDK."""
 
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -30,6 +46,8 @@ from typing import Any
 import numpy as np
 
 META_NPZ_KEY = "__ecogym_meta_json__"
+TABPFN_CACHE_DIR_ENV = "TABPFN_MODEL_CACHE_DIR"
+TABPFN_CKPT_PATH_ENV = "ECOGYM_TABPFN_CKPT_PATH"
 
 
 def slice_segment_tail(
@@ -187,16 +205,304 @@ def load_weights_npz(path: str | Path) -> tuple[dict[str, np.ndarray], dict[str,
     return weights, metadata
 
 
+def _safe_tabpfn_ckpt_in_dir(base_dir: Path, allowed_roots: tuple[Path, ...]) -> str | None:
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return None
+    try:
+        base_res = base_dir.resolve()
+    except OSError:
+        return None
+    roots = (*allowed_roots, base_res)
+    if base_res.parent.name == "snapshots" and base_res.parent.parent.name.startswith("models--"):
+        try:
+            roots = (*roots, base_res.parent.parent.resolve())
+        except OSError:
+            pass
+    found: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(base_res, followlinks=False):
+        bd = Path(dirpath)
+        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and not (bd / d).is_symlink()]
+        for fname in sorted(filenames):
+            if fname.startswith(".") or not fname.lower().endswith(".ckpt"):
+                continue
+            fp = bd / fname
+            try:
+                if fp.is_symlink():
+                    target = fp.resolve(strict=True)
+                    if not any(target.is_relative_to(r) for r in roots):
+                        continue
+                    st = target.stat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        found.append((fname.lower(), str(fp.parent.resolve() / fp.name)))
+                else:
+                    st = fp.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        res_fp = fp.resolve()
+                        if any(res_fp.is_relative_to(r) for r in roots):
+                            found.append((fname.lower(), str(res_fp)))
+            except (OSError, ValueError):
+                continue
+    if not found:
+        return None
+    reg = [p for nm, p in found if "regressor" in nm or "reg" in nm]
+    return reg[0] if reg else found[0][1]
+
+
+def resolve_acquired_tabpfn_ckpt(
+    version: str = "v2",
+    *,
+    acquired_dir: str | Path | None = None,
+) -> str | None:
+    """Locate a local acquired TabPFN ``.ckpt`` file under ``ECOGYM_ACQUIRED_MODELS_DIR`` (offline-safe)."""
+
+    is_25 = str(version or "v2").strip().lower() in ("2.5", "2_5", "v25", "tabpfn_25")
+    env_ckpt = os.environ.get(TABPFN_CKPT_PATH_ENV, "").strip()
+    if env_ckpt:
+        ep = Path(env_ckpt).expanduser()
+        nm_low = ep.name.lower()
+        name_is_25 = any(tok in nm_low for tok in ("2.5", "2_5", "v25"))
+        if name_is_25 == is_25 and ep.suffix.lower() == ".ckpt":
+            try:
+                st = ep.stat()
+                if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    return str(ep.parent.resolve() / ep.name)
+            except OSError:
+                pass
+    raw_acq = (
+        str(acquired_dir)
+        if acquired_dir is not None
+        else os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    )
+    if not raw_acq:
+        return None
+    acq_root = Path(raw_acq).expanduser()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return None
+    try:
+        acq_res = acq_root.resolve()
+    except OSError:
+        return None
+    allowed_list: list[Path] = [acq_res]
+    hf_hub_raw = os.environ.get("HF_HUB_CACHE", "").strip()
+    hf_home_raw = os.environ.get("HF_HOME", "").strip()
+    hf_hub_p = (
+        Path(hf_hub_raw).expanduser()
+        if hf_hub_raw
+        else ((Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface")) / "hub")
+    )
+    if hf_hub_p.is_dir():
+        try:
+            allowed_list.append(hf_hub_p.resolve())
+        except OSError:
+            pass
+    allowed = tuple(allowed_list)
+    slugs = (
+        ("prior-labs__tabpfn_2_5", "prior-labs__tabpfn-2.5")
+        if is_25
+        else ("prior-labs__tabpfn-v2-reg", "prior-labs__tabpfn-v2", "prior-labs__tabpfn-v2-regressor")
+    )
+    try:
+        children = sorted(acq_res.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for slug in slugs:
+        for child in children:
+            cname = child.name.lower()
+            if cname == slug or cname.startswith(slug + "@"):
+                hit = _safe_tabpfn_ckpt_in_dir(child, allowed)
+                if hit is not None:
+                    return hit
+    return None
+
+
+def configure_offline_tabpfn_env(version: str = "v2") -> dict[str, str]:
+    """Populate ``TABPFN_MODEL_CACHE_DIR`` and ``ECOGYM_TABPFN_CKPT_PATH`` when acquired weights exist."""
+
+    exported: dict[str, str] = {}
+    ckpt = resolve_acquired_tabpfn_ckpt(version=version)
+    if ckpt:
+        cache_dir = str(Path(ckpt).parent)
+        os.environ.setdefault(TABPFN_CACHE_DIR_ENV, cache_dir)
+        os.environ.setdefault(TABPFN_CKPT_PATH_ENV, ckpt)
+        exported[TABPFN_CACHE_DIR_ENV] = os.environ[TABPFN_CACHE_DIR_ENV]
+        exported[TABPFN_CKPT_PATH_ENV] = os.environ[TABPFN_CKPT_PATH_ENV]
+    return exported
+
+
+try:
+    configure_offline_tabpfn_env("v2")
+except Exception:
+    pass
+
+
 __all__ = [
     "META_NPZ_KEY",
+    "TABPFN_CACHE_DIR_ENV",
+    "TABPFN_CKPT_PATH_ENV",
+    "configure_offline_tabpfn_env",
     "export_torch_linear",
     "linear_forward",
     "load_weights_npz",
+    "resolve_acquired_tabpfn_ckpt",
     "save_weights_npz",
     "slice_segment_tail",
     "validate_feature_matrix",
 ]
 '''
+
+
+def _safe_ckpt_candidates_in_dir(base_dir: Path, allowed_roots: tuple[Path, ...]) -> list[tuple[str, Path]]:
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return []
+    try:
+        base_res = base_dir.resolve()
+    except OSError:
+        return []
+    roots = (*allowed_roots, base_res)
+    if base_res.parent.name == "snapshots" and base_res.parent.parent.name.startswith("models--"):
+        with contextlib.suppress(OSError):
+            roots = (*roots, base_res.parent.parent.resolve())
+    found: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(base_res, followlinks=False):
+        bd = Path(dirpath)
+        dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".") and not (bd / d).is_symlink()]
+        for fname in sorted(filenames):
+            if fname.startswith(".") or not fname.lower().endswith(".ckpt"):
+                continue
+            fp = bd / fname
+            try:
+                if fp.is_symlink():
+                    target = fp.resolve(strict=True)
+                    if not any(target.is_relative_to(r) for r in roots):
+                        continue
+                    st = target.stat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        found.append((fname.lower(), fp.parent.resolve() / fp.name))
+                else:
+                    st = fp.lstat()
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        res_fp = fp.resolve()
+                        if any(res_fp.is_relative_to(r) for r in roots):
+                            found.append((fname.lower(), res_fp))
+            except (OSError, ValueError):
+                continue
+    return found
+
+
+def resolve_acquired_tabpfn_paths(
+    acquired_dir: Path | str | None = None,
+    *,
+    version: str = "v2",
+) -> tuple[Path | None, Path | None]:
+    """Locate ``(cache_dir, ckpt_path)`` for acquired TabPFN weights under ``acquired_dir``.
+
+    Allows regular ``.ckpt`` files and valid resolved symlinks staying within ``acquired_dir`` or
+    the HuggingFace hub cache root; rejects symlinks escaping outside those roots.
+    """
+
+    raw_acq = (
+        str(acquired_dir).strip()
+        if acquired_dir is not None
+        else os.environ.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    )
+    if not raw_acq:
+        return None, None
+    acq_root = Path(raw_acq).expanduser()
+    if not acq_root.is_dir() or acq_root.is_symlink():
+        return None, None
+    try:
+        acq_res = acq_root.resolve()
+    except OSError:
+        return None, None
+    allowed_list: list[Path] = [acq_res]
+    hf_hub_raw = os.environ.get("HF_HUB_CACHE", "").strip()
+    hf_home_raw = os.environ.get("HF_HOME", "").strip()
+    hf_hub_p = (
+        Path(hf_hub_raw).expanduser()
+        if hf_hub_raw
+        else ((Path(hf_home_raw).expanduser() if hf_home_raw else (Path.home() / ".cache" / "huggingface")) / "hub")
+    )
+    if hf_hub_p.is_dir():
+        with contextlib.suppress(OSError):
+            allowed_list.append(hf_hub_p.resolve())
+    allowed = tuple(allowed_list)
+
+    is_25 = str(version or "v2").strip().lower() in ("2.5", "2_5", "v25", "tabpfn_25")
+    slugs_low = tuple(s.lower() for s in (_TABPFN_25_REPO_SLUGS if is_25 else _TABPFN_V2_REPO_SLUGS))
+    repo_lows = (
+        ("prior-labs/tabpfn_2_5", "prior-labs/tabpfn-2.5")
+        if is_25
+        else ("prior-labs/tabpfn-v2-reg", "prior-labs/tabpfn-v2", "prior-labs/tabpfn-v2-regressor")
+    )
+
+    candidate_dirs: list[Path] = []
+    reg_path = acq_res / "registry.json"
+    if reg_path.is_file() and not reg_path.is_symlink():
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            models = data.get("models") if isinstance(data, dict) else None
+            if isinstance(models, dict):
+                for entry in models.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    rid = str(entry.get("repo_id") or "").strip().lower()
+                    if rid not in repo_lows:
+                        continue
+                    rel_p = str(entry.get("rel_path") or "").strip()
+                    if (
+                        rel_p
+                        and not rel_p.startswith(("/", "\\"))
+                        and "\\" not in rel_p
+                        and ".." not in Path(rel_p).parts
+                    ):
+                        candidate_dirs.append(acq_res / rel_p)
+                    lp = str(entry.get("local_path") or "").strip()
+                    if lp:
+                        candidate_dirs.append(Path(lp).expanduser())
+    with contextlib.suppress(OSError):
+        children = sorted(acq_res.iterdir(), key=lambda p: p.name)
+        for slug in slugs_low:
+            for child in children:
+                cname = child.name.lower()
+                if cname == slug or cname.startswith(slug + "@"):
+                    candidate_dirs.append(child)
+
+    seen_dirs: set[Path] = set()
+    for cand in candidate_dirs:
+        if not cand.is_dir() or cand.is_symlink():
+            continue
+        try:
+            cand_res = cand.resolve()
+        except OSError:
+            continue
+        if cand_res in seen_dirs:
+            continue
+        if not any(cand_res.is_relative_to(r) for r in allowed):
+            continue
+        seen_dirs.add(cand_res)
+        ckpts = _safe_ckpt_candidates_in_dir(cand_res, allowed)
+        if ckpts:
+            reg = [p for nm, p in ckpts if "regressor" in nm or "reg" in nm]
+            chosen = reg[0] if reg else ckpts[0][1]
+            return chosen.parent, chosen
+    return None, None
+
+
+def enrich_offline_tabpfn_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Export ``TABPFN_MODEL_CACHE_DIR`` and ``ECOGYM_TABPFN_CKPT_PATH`` when acquired TabPFN weights exist."""
+
+    out = dict(env)
+    acq_dir = out.get("ECOGYM_ACQUIRED_MODELS_DIR", "").strip()
+    if not acq_dir:
+        return out
+    cache_dir, ckpt_path = resolve_acquired_tabpfn_paths(acq_dir, version="v2")
+    if cache_dir is None:
+        cache_dir, ckpt_path = resolve_acquired_tabpfn_paths(acq_dir, version="2.5")
+    if cache_dir is not None and not out.get(TABPFN_CACHE_DIR_ENV):
+        out[TABPFN_CACHE_DIR_ENV] = str(cache_dir)
+    if ckpt_path is not None and not out.get(TABPFN_CKPT_PATH_ENV):
+        out[TABPFN_CKPT_PATH_ENV] = str(ckpt_path)
+    return out
 
 
 def generate_train_sdk_source() -> str:
@@ -221,7 +527,11 @@ def install_train_sdk(target_dir: Path | str) -> Path:
 
 
 __all__ = [
+    "TABPFN_CACHE_DIR_ENV",
+    "TABPFN_CKPT_PATH_ENV",
     "TRAIN_SDK_FILENAME",
+    "enrich_offline_tabpfn_env",
     "generate_train_sdk_source",
     "install_train_sdk",
+    "resolve_acquired_tabpfn_paths",
 ]
