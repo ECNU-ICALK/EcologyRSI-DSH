@@ -68,7 +68,10 @@ def adoption_reason_rank(reason: str | None) -> int:
 def _effective_adoption_rank(decision: Mapping[str, Any]) -> int:
     reason = str(decision.get("reason") or "").strip()
     rank = adoption_reason_rank(reason)
-    if rank == 0 and reason == "deterministic_template_superior_nondegrading":
+    if rank == 0 and reason in (
+        "deterministic_template_superior_nondegrading",
+        "deterministic_template_beats_seed_agent",
+    ):
         return 3
     if rank == 0 and decision.get("adopted"):
         return 2
@@ -2146,6 +2149,53 @@ def lexicographic_dominates_infeasible(
     return True
 
 
+def filter_clean_incumbent_indices(
+    candidate_violation_rate: float | None,
+    candidate_diagnostic_status: str | None,
+    incumbent_episode_violation_rates: Sequence[float | None] = (),
+    *,
+    incumbent_aggregate_violation_rate: float | None = None,
+    n_incumbent: int = 0,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Partition incumbent episode indices into ``(clean_indices, violated_indices)`` for feasibility-first
+    per-task ``task_cap`` checks (matching V35 lexicographic feasibility ordering).
+
+    Applies strictly when the candidate has verified ``0.0`` diagnostic violations on the task while one or
+    more incumbent episodes on that task recorded ``violation_rate > 0.0``. When the candidate is not
+    verified violation-free or no incumbent episode violated diagnostics, returns ``(tuple(range(n)), ())``.
+    """
+
+    has_per_ep = bool(incumbent_episode_violation_rates)
+    n = len(incumbent_episode_violation_rates) if has_per_ep else max(0, int(n_incumbent))
+    if n <= 0:
+        return (), ()
+    all_idx = tuple(range(n))
+    cand_st = str(candidate_diagnostic_status or "").strip().lower()
+    cand_vr = _finite_float(candidate_violation_rate)
+    cand_clean = bool(
+        cand_vr is not None
+        and cand_vr <= _RATE_EPS
+        and cand_st not in ("error", "missing", "not_declared", "skipped_empty")
+    )
+    if not cand_clean:
+        return all_idx, ()
+    if has_per_ep and (n_incumbent <= 0 or len(incumbent_episode_violation_rates) == int(n_incumbent)):
+        violated = tuple(
+            j
+            for j, raw_vr in enumerate(incumbent_episode_violation_rates)
+            if (vr := _finite_float(raw_vr)) is not None and vr > _RATE_EPS
+        )
+        if not violated:
+            return all_idx, ()
+        viol_set = set(violated)
+        clean = tuple(j for j in range(len(incumbent_episode_violation_rates)) if j not in viol_set)
+        return clean, violated
+    inc_agg = _finite_float(incumbent_aggregate_violation_rate)
+    if not has_per_ep and n == 1 and inc_agg is not None and inc_agg > _RATE_EPS:
+        return (), (0,)
+    return all_idx, ()
+
+
 __all__ = [
     "ADOPTION_REASON_RANKS",
     "AUTO_MIN_GROUP_PROBE_FLOOR",
@@ -2174,6 +2224,7 @@ __all__ = [
     "evaluate_pareto_speedup",
     "evaluate_protocol_feasibility",
     "extract_active_control_info",
+    "filter_clean_incumbent_indices",
     "is_probe_record_feasible",
     "lexicographic_dominates_infeasible",
     "objective_interval",
